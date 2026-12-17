@@ -45,36 +45,25 @@ public class DecommissionComputeNodeClauseTest {
     }
 
     @Test
-    public void testDecommissionComputeNodeToAndExclude() {
+    public void testDecommissionComputeNodeExclude() {
         AlterSystemStmt stmt = (AlterSystemStmt) SqlParser.parseSingleStatement(
-                "ALTER SYSTEM DECOMMISSION COMPUTE NODE \"cn01:9050\", \"cn02:9050\" TO \"cn03:9050\", 'cn04:9050' "
+                "ALTER SYSTEM DECOMMISSION COMPUTE NODE \"cn01:9050\", \"cn02:9050\" "
                         + "EXCLUDE \"cn05:9050\"", SqlModeHelper.MODE_DEFAULT);
         DecommissionComputeNodeClause clause = (DecommissionComputeNodeClause) stmt.getAlterClause();
         Assertions.assertEquals(List.of("cn01:9050", "cn02:9050"), clause.getHostPorts());
-        Assertions.assertEquals(List.of("cn03:9050", "cn04:9050"), clause.getTargetHostPorts());
         Assertions.assertEquals(List.of("cn05:9050"), clause.getExcludeHostPorts());
         // filled by the analyzer
-        Assertions.assertTrue(clause.getTargetHostPortPairs().isEmpty());
         Assertions.assertTrue(clause.getExcludeHostPortPairs().isEmpty());
-
-        stmt = (AlterSystemStmt) SqlParser.parseSingleStatement(
-                "alter system decommission compute node 'cn01:9050' to 'cn03:9050'", SqlModeHelper.MODE_DEFAULT);
-        clause = (DecommissionComputeNodeClause) stmt.getAlterClause();
-        Assertions.assertEquals(List.of("cn01:9050"), clause.getHostPorts());
-        Assertions.assertEquals(List.of("cn03:9050"), clause.getTargetHostPorts());
-        Assertions.assertTrue(clause.getExcludeHostPorts().isEmpty());
 
         stmt = (AlterSystemStmt) SqlParser.parseSingleStatement(
                 "alter system decommission compute node 'cn01:9050' exclude 'cn05:9050', 'cn06:9050'",
                 SqlModeHelper.MODE_DEFAULT);
         clause = (DecommissionComputeNodeClause) stmt.getAlterClause();
         Assertions.assertEquals(List.of("cn01:9050"), clause.getHostPorts());
-        Assertions.assertTrue(clause.getTargetHostPorts().isEmpty());
         Assertions.assertEquals(List.of("cn05:9050", "cn06:9050"), clause.getExcludeHostPorts());
 
-        // without TO and EXCLUDE both lists are empty
+        // without EXCLUDE the list is empty
         clause = new DecommissionComputeNodeClause(List.of("cn01:9050"));
-        Assertions.assertTrue(clause.getTargetHostPorts().isEmpty());
         Assertions.assertTrue(clause.getExcludeHostPorts().isEmpty());
     }
 
@@ -95,12 +84,10 @@ public class DecommissionComputeNodeClauseTest {
                 // no warehouse and no FORCE: the node is found by its address, and the statement never drops it
                 "ALTER SYSTEM DECOMMISSION COMPUTE NODE \"cn01:9050\" FROM WAREHOUSE warehouse1",
                 "ALTER SYSTEM DECOMMISSION COMPUTE NODE \"cn01:9050\" FORCE",
-                "ALTER SYSTEM DECOMMISSION COMPUTE NODE \"cn01:9050\" TO",
                 "ALTER SYSTEM DECOMMISSION COMPUTE NODE \"cn01:9050\" EXCLUDE",
-                "ALTER SYSTEM DECOMMISSION COMPUTE NODE \"cn01:9050\" TO cn02",
-                // TO comes before EXCLUDE, and each at most once
-                "ALTER SYSTEM DECOMMISSION COMPUTE NODE \"cn01:9050\" EXCLUDE \"cn02:9050\" TO \"cn03:9050\"",
-                "ALTER SYSTEM DECOMMISSION COMPUTE NODE \"cn01:9050\" TO \"cn02:9050\" TO \"cn03:9050\"",
+                "ALTER SYSTEM DECOMMISSION COMPUTE NODE \"cn01:9050\" EXCLUDE cn02",
+                // EXCLUDE is given at most once
+                "ALTER SYSTEM DECOMMISSION COMPUTE NODE \"cn01:9050\" EXCLUDE \"cn02:9050\" EXCLUDE \"cn03:9050\"",
         };
         for (String sqlText : bad) {
             Assertions.assertThrows(ParsingException.class,

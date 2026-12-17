@@ -120,28 +120,26 @@ products: [oss, enterprise, cloud, anywhere]
 
     ```SQL
     ALTER SYSTEM DECOMMISSION COMPUTE NODE "host:heartbeat_service_port"[, ...]
-    [TO "host:heartbeat_service_port"[, ...]]
     [EXCLUDE "host:heartbeat_service_port"[, ...]]
     ```
 
     下线中的 CN 上的 Tablet 会在后台分批交接给同一 Warehouse 内的其他 CN。在其他 CN 准备好之前，该 CN 继续为对应的 Tablet 提供服务，因此这些 Tablet 上的查询和导入不会中断。与 Tablet 无关的工作（例如外表查询）不再发给该 CN。
 
-    - `TO`：只把 Tablet 交接给这些 CN。这些 CN 必须存活，并且没有在下线。在下线的 CN 被删除或其下线被撤销之前，`TO` 中的 CN 除了接手下线 CN 交接过来的 Tablet 之外，不会再被分配新的 Tablet。
     - `EXCLUDE`：不把 Tablet 交接给这些 CN。
 
-    `TO` 和 `EXCLUDE` 中的 CN 必须与要下线的 CN 在同一 Warehouse 内，不能是本次要下线的 CN，也不能同时出现在两个列表中。对已经在下线的 CN 再次执行带 `TO` 或 `EXCLUDE` 的语句，会替换它原有的列表。
+    `EXCLUDE` 中的 CN 必须与要下线的 CN 在同一 Warehouse 内，并且不能是本次要下线的 CN。对已经在下线的 CN 再次执行带 `EXCLUDE` 的语句，会替换它原有的列表。
 
-    没有指定 `TO` 时，同一 Warehouse 内除该 CN 外至少还要有一个存活、没有在下线，并且不在 `EXCLUDE` 中的 CN，否则报错。指定了 `TO` 时，由 `TO` 中的 CN 接手，不再要求有其他 CN。
+    同一 Warehouse 内除该 CN 外至少还要有一个存活、没有在下线，并且不在 `EXCLUDE` 中的 CN，否则报错。
 
     该 CN 不会被自动删除，其上的缓存数据也会保留。您可以通过 [SHOW COMPUTE NODES](SHOW_COMPUTE_NODES.md) 查看进度：该 CN 的 Tablet 正在交接给其他 CN，或者该 CN 上还有未完成的工作时，`DecommissionStatus` 为 `DRAINING`；Tablet 全部交接完成并且没有任何工作之后变为 `DRAINED`。请在变为 `DRAINED` 之后再停止或删除该 CN。默认情况下，系统会一直等待该 CN 排空，没有时间限制。如果 FE 配置项 `decommission_max_drain_time_sec` 设置为大于 `0` 的值，并且该 CN 在下线开始后经过这么多秒仍未排空，`DecommissionStatus` 会变为 `DRAIN_TIMEOUT`，此时可以不指定 `FORCE` 直接删除该 CN。系统仍然不会自动删除该 CN，不会取消其上的工作，也不会停止 Tablet 的交接：SHOW COMPUTE NODES 返回的 `NumPendingTablets` 等列显示此时删除该 CN 会损失什么。您可以通过 [CANCEL DECOMMISSION](CANCEL_DECOMMISSION.md) 撤销下线，撤销后交接停止，该 CN 恢复为普通 CN。
 
-    如需逐个替换一个 Warehouse 内的 CN，并让每个新 CN 恰好接手一个旧 CN 的 Tablet，请对每个旧 CN 重复以下步骤：
+    如需用一个新 CN 替换 Warehouse 内的一个 CN，请按以下步骤操作：
 
     ```SQL
     -- 添加新 CN。
     ALTER SYSTEM ADD COMPUTE NODE "n1:9050";
-    -- 新 CN 存活之后，把旧 CN 下线到新 CN。
-    ALTER SYSTEM DECOMMISSION COMPUTE NODE "cn1:9050" TO "n1:9050";
+    -- 等 SHOW COMPUTE NODES 中 n1 的 Alive 变为 true 之后，下线旧 CN。
+    ALTER SYSTEM DECOMMISSION COMPUTE NODE "cn1:9050";
     -- 等 SHOW COMPUTE NODES 中 cn1 的 DecommissionStatus 变为 DRAINED 之后，删除旧 CN。
     ALTER SYSTEM DROP COMPUTE NODE "cn1:9050";
     ```

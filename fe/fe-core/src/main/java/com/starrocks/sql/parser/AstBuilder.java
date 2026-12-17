@@ -5332,11 +5332,9 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
             com.starrocks.sql.parser.StarRocksParser.DecommissionComputeNodeClauseContext context) {
         List<String> hostPorts =
                 context.nodes.stream().map(c -> ((StringLiteral) visit(c)).getStringValue()).collect(toList());
-        List<String> targets =
-                context.targets.stream().map(c -> ((StringLiteral) visit(c)).getStringValue()).collect(toList());
         List<String> excludes =
                 context.excludes.stream().map(c -> ((StringLiteral) visit(c)).getStringValue()).collect(toList());
-        return new DecommissionComputeNodeClause(hostPorts, targets, excludes, createPos(context));
+        return new DecommissionComputeNodeClause(hostPorts, excludes, createPos(context));
     }
 
     @Override

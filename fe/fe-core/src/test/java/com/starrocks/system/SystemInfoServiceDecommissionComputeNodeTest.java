@@ -171,7 +171,7 @@ public class SystemInfoServiceDecommissionComputeNodeTest {
 
     private void verifyNoWorkerMarkChanged() throws DdlException {
         verify(starOSAgent, never()).setWorkerDraining(anyString(), anyLong(), anyBoolean());
-        verify(starOSAgent, never()).setWorkerDraining(anyString(), anyLong(), anyList(), anyList());
+        verify(starOSAgent, never()).setWorkerDraining(anyString(), anyLong(), anyList());
     }
 
     private static List<String> hostPorts(long... ids) {
@@ -182,14 +182,11 @@ public class SystemInfoServiceDecommissionComputeNodeTest {
         return hostPorts;
     }
 
-    private static DecommissionComputeNodeClause decommissionClause(long[] ids, long[] targets, long[] excludes) {
-        DecommissionComputeNodeClause clause = new DecommissionComputeNodeClause(hostPorts(ids), hostPorts(targets),
-                hostPorts(excludes), NodePosition.ZERO);
+    private static DecommissionComputeNodeClause decommissionClause(long[] ids, long[] excludes) {
+        DecommissionComputeNodeClause clause = new DecommissionComputeNodeClause(hostPorts(ids), hostPorts(excludes),
+                NodePosition.ZERO);
         for (long id : ids) {
             clause.getHostPortPairs().add(new HostPort(host(id), HEARTBEAT_PORT));
-        }
-        for (long id : targets) {
-            clause.getTargetHostPortPairs().add(new HostPort(host(id), HEARTBEAT_PORT));
         }
         for (long id : excludes) {
             clause.getExcludeHostPortPairs().add(new HostPort(host(id), HEARTBEAT_PORT));
@@ -431,89 +428,78 @@ public class SystemInfoServiceDecommissionComputeNodeTest {
         Assertions.assertTrue(be3.isDecommissioned());
     }
 
-    // ==================== DECOMMISSION COMPUTE NODE ... TO ... EXCLUDE ... ====================
+    // ==================== DECOMMISSION COMPUTE NODE ... EXCLUDE ... ====================
 
     @Test
-    public void testDecommissionWithHandoverListsCallsStarMgrThenWritesEditLog() throws Exception {
+    public void testDecommissionWithExcludeCallsStarMgrThenWritesEditLog() throws Exception {
         ComputeNode cn1 = addComputeNode(1);
         addComputeNode(2);
         addComputeNode(3);
         addComputeNode(4);
 
-        service.decommissionComputeNodes(decommissionClause(ids(1), ids(2, 3), ids(4)));
+        service.decommissionComputeNodes(decommissionClause(ids(1), ids(3, 4)));
 
         Assertions.assertTrue(cn1.isDecommissioned());
         InOrder inOrder = Mockito.inOrder(editLog, starOSAgent);
-        inOrder.verify(starOSAgent).setWorkerDraining(workerAddr(1), 0L, List.of(workerAddr(2), workerAddr(3)),
-                List.of(workerAddr(4)));
+        inOrder.verify(starOSAgent).setWorkerDraining(workerAddr(1), 0L, List.of(workerAddr(3), workerAddr(4)));
         inOrder.verify(editLog).logBackendStateChange(any(UpdateBackendInfo.class), any());
         verify(editLog, times(1)).logBackendStateChange(any(UpdateBackendInfo.class), any());
         verify(starOSAgent, never()).setWorkerDraining(anyString(), anyLong(), anyBoolean());
     }
 
     @Test
-    public void testDecommissionWithOnlyToOrOnlyExclude() throws Exception {
-        addComputeNode(1);
-        addComputeNode(2);
-        addComputeNode(3);
-
-        service.decommissionComputeNodes(decommissionClause(ids(1), ids(3), ids()));
-        verify(starOSAgent).setWorkerDraining(workerAddr(1), 0L, List.of(workerAddr(3)), List.of());
-
-        service.decommissionComputeNodes(decommissionClause(ids(2), ids(), ids(1)));
-        verify(starOSAgent).setWorkerDraining(workerAddr(2), 0L, List.of(), List.of(workerAddr(1)));
-    }
-
-    @Test
-    public void testDecommissionWithHandoverListsFailsWhenStarMgrFails() throws Exception {
+    public void testDecommissionWithExcludeFailsWhenStarMgrFails() throws Exception {
         ComputeNode cn1 = addComputeNode(1);
         ComputeNode cn2 = addComputeNode(2);
         addComputeNode(3);
+        addComputeNode(4);
         doThrow(new DdlException("starmgr is down")).when(starOSAgent)
-                .setWorkerDraining(anyString(), anyLong(), anyList(), anyList());
+                .setWorkerDraining(anyString(), anyLong(), anyList());
 
         DdlException e = Assertions.assertThrows(DdlException.class,
-                () -> service.decommissionComputeNodes(decommissionClause(ids(1, 2), ids(3), ids())));
+                () -> service.decommissionComputeNodes(decommissionClause(ids(1, 2), ids(3))));
         Assertions.assertTrue(e.getMessage().contains("starmgr is down"), e.getMessage());
 
-        // The lists could not be set, so no node is marked: a mark alone would later be sent to StarMgr without them.
+        // The list could not be set, so no node is marked: a mark alone would later be sent to StarMgr without it.
         Assertions.assertFalse(cn1.isDecommissioned());
         Assertions.assertFalse(cn2.isDecommissioned());
         verifyNoStateChangeLogged();
-        verify(starOSAgent, times(1)).setWorkerDraining(anyString(), anyLong(), anyList(), anyList());
+        verify(starOSAgent, times(1)).setWorkerDraining(anyString(), anyLong(), anyList());
     }
 
     @Test
-    public void testDecommissionWithHandoverListsFailsWithoutStarletPort() throws Exception {
+    public void testDecommissionWithExcludeFailsWithoutStarletPort() throws Exception {
         ComputeNode cn1 = addComputeNode(1);
         cn1.setStarletPort(0);
         addComputeNode(2);
+        addComputeNode(3);
 
         DdlException e = Assertions.assertThrows(DdlException.class,
-                () -> service.decommissionComputeNodes(decommissionClause(ids(1), ids(2), ids())));
-        Assertions.assertTrue(e.getMessage().contains("has not reported its starlet port yet"), e.getMessage());
+                () -> service.decommissionComputeNodes(decommissionClause(ids(1), ids(2))));
+        Assertions.assertTrue(e.getMessage().contains("Cannot decommission " + host(1) + ":" + HEARTBEAT_PORT
+                + " with EXCLUDE: the node has not reported its starlet port yet"), e.getMessage());
         Assertions.assertFalse(cn1.isDecommissioned());
         verifyNoStateChangeLogged();
         verifyNoWorkerMarkChanged();
     }
 
     @Test
-    public void testDecommissionAgainWithHandoverListsReplacesThem() throws Exception {
+    public void testDecommissionAgainWithExcludeReplacesTheList() throws Exception {
         ComputeNode cn1 = addComputeNode(1);
         addComputeNode(2);
         addComputeNode(3);
         cn1.setDecommissioned(true);
 
-        service.decommissionComputeNodes(decommissionClause(ids(1), ids(2), ids(3)));
+        service.decommissionComputeNodes(decommissionClause(ids(1), ids(3)));
 
-        // The lists are sent again, the mark the node already has is not logged again.
+        // The list is sent again, the mark the node already has is not logged again.
         Assertions.assertTrue(cn1.isDecommissioned());
-        verify(starOSAgent).setWorkerDraining(workerAddr(1), 0L, List.of(workerAddr(2)), List.of(workerAddr(3)));
+        verify(starOSAgent).setWorkerDraining(workerAddr(1), 0L, List.of(workerAddr(3)));
         verifyNoStateChangeLogged();
     }
 
     @Test
-    public void testDecommissionWithInvalidHandoverLists() throws Exception {
+    public void testDecommissionWithInvalidExclude() throws Exception {
         ComputeNode cn1 = addComputeNode(1);
         ComputeNode cn2 = addComputeNode(2);
         ComputeNode cn3 = addComputeNode(3);
@@ -521,62 +507,45 @@ public class SystemInfoServiceDecommissionComputeNodeTest {
 
         // an unknown node
         DdlException e = Assertions.assertThrows(DdlException.class,
-                () -> service.decommissionComputeNodes(decommissionClause(ids(1), ids(9), ids())));
+                () -> service.decommissionComputeNodes(decommissionClause(ids(1), ids(9))));
         Assertions.assertTrue(e.getMessage().contains("compute node does not exists[" + host(9)), e.getMessage());
-        e = Assertions.assertThrows(DdlException.class,
-                () -> service.decommissionComputeNodes(decommissionClause(ids(1), ids(), ids(9))));
-        Assertions.assertTrue(e.getMessage().contains("compute node does not exists[" + host(9)), e.getMessage());
-
-        // a node in both lists
-        e = Assertions.assertThrows(DdlException.class,
-                () -> service.decommissionComputeNodes(decommissionClause(ids(1), ids(2), ids(2))));
-        Assertions.assertTrue(e.getMessage().contains("Node " + addr2 + " is in both TO and EXCLUDE"), e.getMessage());
 
         // a node that the statement decommissions
         e = Assertions.assertThrows(DdlException.class,
-                () -> service.decommissionComputeNodes(decommissionClause(ids(1, 2), ids(2, 3), ids())));
-        Assertions.assertTrue(e.getMessage().contains("Node " + addr2 + " is being decommissioned by this statement"),
-                e.getMessage());
-        e = Assertions.assertThrows(DdlException.class,
-                () -> service.decommissionComputeNodes(decommissionClause(ids(1, 2), ids(), ids(2))));
-        Assertions.assertTrue(e.getMessage().contains("Node " + addr2 + " is being decommissioned by this statement"),
-                e.getMessage());
+                () -> service.decommissionComputeNodes(decommissionClause(ids(1, 2), ids(2))));
+        Assertions.assertTrue(e.getMessage().contains("Node " + addr2
+                + " is being decommissioned by this statement and cannot be used in EXCLUDE"), e.getMessage());
 
-        // a TO node that is dead or decommissioned
-        String notUsable = "Node " + addr2 + " cannot be used in TO: it must be alive and not decommissioned";
+        // a node that is dead or decommissioned is fine in EXCLUDE
         cn2.setAlive(false);
-        e = Assertions.assertThrows(DdlException.class,
-                () -> service.decommissionComputeNodes(decommissionClause(ids(1), ids(2, 3), ids())));
-        Assertions.assertTrue(e.getMessage().contains(notUsable), e.getMessage());
+        service.decommissionComputeNodes(decommissionClause(ids(1), ids(2)));
+        Assertions.assertTrue(cn1.isDecommissioned());
+        cn1.setDecommissioned(false);
         cn2.setAlive(true);
         cn2.setDecommissioned(true);
-        e = Assertions.assertThrows(DdlException.class,
-                () -> service.decommissionComputeNodes(decommissionClause(ids(1), ids(2, 3), ids())));
-        Assertions.assertTrue(e.getMessage().contains(notUsable), e.getMessage());
-        // such a node is fine in EXCLUDE
-        service.decommissionComputeNodes(decommissionClause(ids(1), ids(), ids(2)));
+        service.decommissionComputeNodes(decommissionClause(ids(1), ids(2)));
         Assertions.assertTrue(cn1.isDecommissioned());
         cn1.setDecommissioned(false);
         cn2.setDecommissioned(false);
         Mockito.clearInvocations(starOSAgent, editLog);
 
         // a node of another warehouse, or of another node group of the same warehouse
-        String otherGroup = "Node " + addr2 + " cannot be used in TO or EXCLUDE: it is not in the warehouse node group"
+        String otherGroup = "Node " + addr2 + " cannot be used in EXCLUDE: it is not in the warehouse node group"
                 + " of " + host(1) + ":" + HEARTBEAT_PORT;
         cn2.setWarehouseId(WH + 1);
         e = Assertions.assertThrows(DdlException.class,
-                () -> service.decommissionComputeNodes(decommissionClause(ids(1), ids(2), ids())));
+                () -> service.decommissionComputeNodes(decommissionClause(ids(1), ids(2))));
         Assertions.assertTrue(e.getMessage().contains(otherGroup), e.getMessage());
         cn2.setWarehouseId(WH);
         cn2.setWorkerGroupId(cn1.getWorkerGroupId() + 1);
         e = Assertions.assertThrows(DdlException.class,
-                () -> service.decommissionComputeNodes(decommissionClause(ids(1), ids(), ids(2))));
+                () -> service.decommissionComputeNodes(decommissionClause(ids(1), ids(2))));
         Assertions.assertTrue(e.getMessage().contains(otherGroup), e.getMessage());
         cn2.setWorkerGroupId(cn1.getWorkerGroupId());
 
         // EXCLUDE leaves no node to take over
         e = Assertions.assertThrows(DdlException.class,
-                () -> service.decommissionComputeNodes(decommissionClause(ids(1), ids(), ids(2, 3))));
+                () -> service.decommissionComputeNodes(decommissionClause(ids(1), ids(2, 3))));
         Assertions.assertTrue(e.getMessage().contains("Cannot decommission " + host(1) + ":" + HEARTBEAT_PORT
                 + ": no other alive node that is not decommissioned, and that EXCLUDE allows,"
                 + " is left in its warehouse node group"), e.getMessage());
@@ -584,7 +553,7 @@ public class SystemInfoServiceDecommissionComputeNodeTest {
         // a backend is not a compute node
         addBackend(8);
         e = Assertions.assertThrows(DdlException.class,
-                () -> service.decommissionComputeNodes(decommissionClause(ids(1), ids(8), ids())));
+                () -> service.decommissionComputeNodes(decommissionClause(ids(1), ids(8))));
         Assertions.assertTrue(e.getMessage().contains("compute node does not exists[" + host(8)), e.getMessage());
 
         Assertions.assertFalse(cn1.isDecommissioned());
@@ -630,7 +599,7 @@ public class SystemInfoServiceDecommissionComputeNodeTest {
         replayNextStateChange();
         Assertions.assertEquals(be2.getDecommissionStartTimeMs(), follower.getBackend(2).getDecommissionStartTimeMs());
 
-        // decommissioning a node again, as with new TO and EXCLUDE lists, keeps the start time
+        // decommissioning a node again keeps the start time
         long start = cn1.getDecommissionStartTimeMs();
         service.decommissionComputeNodes(decommissionClause(1));
         Assertions.assertEquals(start, cn1.getDecommissionStartTimeMs());

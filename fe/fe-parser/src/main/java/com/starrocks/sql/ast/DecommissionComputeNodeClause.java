@@ -21,11 +21,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 public class DecommissionComputeNodeClause extends ComputeNodeClause {
-    // TO: the only nodes the tablets of the decommissioned nodes may be handed over to. Empty means any node.
-    private final List<String> targetHostPorts;
     // EXCLUDE: the nodes the tablets of the decommissioned nodes are never handed over to.
     private final List<String> excludeHostPorts;
-    private final List<HostPort> targetHostPortPairs = new ArrayList<>();
     private final List<HostPort> excludeHostPortPairs = new ArrayList<>();
 
     public DecommissionComputeNodeClause(List<String> hostPorts) {
@@ -33,26 +30,16 @@ public class DecommissionComputeNodeClause extends ComputeNodeClause {
     }
 
     public DecommissionComputeNodeClause(List<String> hostPorts, NodePosition pos) {
-        this(hostPorts, List.of(), List.of(), pos);
+        this(hostPorts, List.of(), pos);
     }
 
-    public DecommissionComputeNodeClause(List<String> hostPorts, List<String> targetHostPorts,
-                                         List<String> excludeHostPorts, NodePosition pos) {
+    public DecommissionComputeNodeClause(List<String> hostPorts, List<String> excludeHostPorts, NodePosition pos) {
         super(hostPorts, pos);
-        this.targetHostPorts = targetHostPorts;
         this.excludeHostPorts = excludeHostPorts;
-    }
-
-    public List<String> getTargetHostPorts() {
-        return targetHostPorts;
     }
 
     public List<String> getExcludeHostPorts() {
         return excludeHostPorts;
-    }
-
-    public List<HostPort> getTargetHostPortPairs() {
-        return targetHostPortPairs;
     }
 
     public List<HostPort> getExcludeHostPortPairs() {

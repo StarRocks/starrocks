@@ -543,9 +543,9 @@ public class SystemHandlerTest {
         // nothing else is set, and the mark is never cleared here
         Mockito.verify(starOSAgent, Mockito.times(4))
                 .setWorkerDraining(Mockito.anyString(), Mockito.anyLong(), Mockito.anyBoolean());
-        // the round never sends the TO and EXCLUDE nodes, which the FE does not keep
+        // the round never sends the EXCLUDE nodes, which the FE does not keep
         Mockito.verify(starOSAgent, Mockito.never())
-                .setWorkerDraining(Mockito.anyString(), Mockito.anyLong(), Mockito.anyList(), Mockito.anyList());
+                .setWorkerDraining(Mockito.anyString(), Mockito.anyLong(), Mockito.anyList());
         Mockito.verify(starOSAgent, Mockito.never()).isWorkerDraining("192.168.9.4:0");
         Mockito.verify(starOSAgent, Mockito.never()).isWorkerDraining("192.168.9.5:9070");
 

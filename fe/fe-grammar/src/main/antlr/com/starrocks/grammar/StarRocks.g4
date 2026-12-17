@@ -1097,7 +1097,7 @@ dropComputeNodeClause
 
 decommissionComputeNodeClause
    : DECOMMISSION COMPUTE NODE nodes+=string (',' nodes+=string)*
-        (TO targets+=string (',' targets+=string)*)? (EXCLUDE excludes+=string (',' excludes+=string)*)?
+        (EXCLUDE excludes+=string (',' excludes+=string)*)?
    ;
 
 modifyBrokerClause

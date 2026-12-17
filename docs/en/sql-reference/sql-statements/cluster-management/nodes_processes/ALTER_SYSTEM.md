@@ -119,28 +119,26 @@ ALTER SYSTEM Manages FE, BE, CN, Broker nodes, and metadata snapshots in a clust
 
   ```SQL
   ALTER SYSTEM DECOMMISSION COMPUTE NODE "<cn_host>:<heartbeat_service_port>"[, ...]
-  [TO "<cn_host>:<heartbeat_service_port>"[, ...]]
   [EXCLUDE "<cn_host>:<heartbeat_service_port>"[, ...]]
   ```
 
   The tablets of a CN that is being decommissioned are handed over to other CNs in the same warehouse in batches in the background. The CN keeps serving a tablet until another CN is ready for it, so queries and loads on its tablets are not interrupted. Work that is not bound to a tablet, such as queries on external tables, is no longer sent to the CN.
 
-  - `TO`: The tablets are handed over only to these CNs. Each of them must be alive and not decommissioned. Until the decommissioned CN is dropped or its decommission is canceled, a CN in `TO` receives no new tablets other than the ones handed over from the decommissioned CN.
   - `EXCLUDE`: The tablets are never handed over to these CNs.
 
-  The CNs in `TO` and `EXCLUDE` must be in the same warehouse as the CNs to decommission, cannot be among the CNs to decommission, and cannot appear in both lists. Executing the statement with `TO` or `EXCLUDE` on a CN that is already being decommissioned replaces its lists.
+  The CNs in `EXCLUDE` must be in the same warehouse as the CNs to decommission, and cannot be among the CNs to decommission. Executing the statement with `EXCLUDE` on a CN that is already being decommissioned replaces its list.
 
-  If `TO` is not specified, the operation requires at least one other CN in the same warehouse that is alive, not decommissioned, and not in `EXCLUDE`. Otherwise, an error is returned. If `TO` is specified, the CNs in `TO` are the ones that take over, and no other CN is required.
+  The operation requires at least one other CN in the same warehouse that is alive, not decommissioned, and not in `EXCLUDE`. Otherwise, an error is returned.
 
   The CN is not dropped automatically, and the cached data on it is kept. You can check the progress using [SHOW COMPUTE NODES](SHOW_COMPUTE_NODES.md): `DecommissionStatus` is `DRAINING` while the tablets of the CN are being handed over to other CNs or the CN still has work to finish, and `DRAINED` after all its tablets are handed over and the CN has nothing left to do. Stop or drop the CN after it is `DRAINED`. By default, the system waits for the CN to drain without a time limit. If the FE configuration item `decommission_max_drain_time_sec` is set to a value greater than `0` and the CN is not drained that many seconds after it was decommissioned, `DecommissionStatus` becomes `DRAIN_TIMEOUT`, and the CN can be dropped without `FORCE`. The system still does not drop the CN, cancel the work on it, or stop the handover of its tablets: `NumPendingTablets` and the other columns of SHOW COMPUTE NODES show what is lost if you drop the CN at that point. You can cancel the operation using [CANCEL DECOMMISSION](CANCEL_DECOMMISSION.md), after which the handover stops and the CN is used as a normal CN again.
 
-  To replace the CNs of a warehouse one by one, with each new CN taking over the tablets of exactly one old CN, repeat the following steps for each old CN:
+  To replace a CN of a warehouse with a new CN, follow these steps:
 
   ```SQL
   -- Add the new CN.
   ALTER SYSTEM ADD COMPUTE NODE "n1:9050";
-  -- After the new CN is alive, decommission the old CN to it.
-  ALTER SYSTEM DECOMMISSION COMPUTE NODE "cn1:9050" TO "n1:9050";
+  -- After Alive of n1 in SHOW COMPUTE NODES becomes true, decommission the old CN.
+  ALTER SYSTEM DECOMMISSION COMPUTE NODE "cn1:9050";
   -- After DecommissionStatus of cn1 in SHOW COMPUTE NODES becomes DRAINED, drop the old CN.
   ALTER SYSTEM DROP COMPUTE NODE "cn1:9050";
   ```

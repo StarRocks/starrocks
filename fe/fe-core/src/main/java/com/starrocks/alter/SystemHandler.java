@@ -366,9 +366,9 @@ public class SystemHandler extends AlterHandler {
      * Sets the draining mark on the StarMgr worker of every decommissioned node that does not carry it: the call
      * made by the statement failed, the node had no worker yet, or its worker was replaced since.
      *
-     * The FE does not keep the TO and EXCLUDE nodes of DECOMMISSION COMPUTE NODE, so a worker marked here is drained
-     * to any node of its group. A statement that gives them does not rely on this round: it fails if it cannot set
-     * them on the worker.
+     * The FE does not keep the EXCLUDE nodes of DECOMMISSION COMPUTE NODE, so a worker marked here is drained to any
+     * node of its group. A statement that gives them does not rely on this round: it fails if it cannot set them on
+     * the worker.
      *
      * Synchronized like process() and cancel(): CANCEL DECOMMISSION clears the worker mark before the node's, and a
      * round that ran between the two would set the worker mark again on a node that is then no longer decommissioned.

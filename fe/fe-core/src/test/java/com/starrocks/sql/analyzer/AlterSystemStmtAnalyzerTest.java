@@ -134,19 +134,17 @@ public class AlterSystemStmtAnalyzerTest extends StarRocksTestBase {
         DecommissionComputeNodeClause clause = (DecommissionComputeNodeClause) stmt.getAlterClause();
         Assertions.assertEquals("[127.0.0.1:8080, 127.0.0.2:8081]", clause.getHostPortPairs().toString());
 
-        Assertions.assertTrue(clause.getTargetHostPortPairs().isEmpty());
         Assertions.assertTrue(clause.getExcludeHostPortPairs().isEmpty());
 
         stmt = (AlterSystemStmt) analyzeSuccess("ALTER SYSTEM DECOMMISSION COMPUTE NODE \"127.0.0.1:8080\" "
-                + "TO \"127.0.0.2:8081\", \"127.0.0.3:8081\" EXCLUDE \"127.0.0.4:8081\"");
+                + "EXCLUDE \"127.0.0.3:8081\", \"127.0.0.4:8081\"");
         clause = (DecommissionComputeNodeClause) stmt.getAlterClause();
         Assertions.assertEquals("[127.0.0.1:8080]", clause.getHostPortPairs().toString());
-        Assertions.assertEquals("[127.0.0.2:8081, 127.0.0.3:8081]", clause.getTargetHostPortPairs().toString());
-        Assertions.assertEquals("[127.0.0.4:8081]", clause.getExcludeHostPortPairs().toString());
+        Assertions.assertEquals("[127.0.0.3:8081, 127.0.0.4:8081]", clause.getExcludeHostPortPairs().toString());
 
         analyzeFail("ALTER SYSTEM DECOMMISSION COMPUTE NODE \"127.0.0.1\"");
         analyzeFail("ALTER SYSTEM DECOMMISSION COMPUTE NODE \"127.0.0.1:99999\"");
-        analyzeFail("ALTER SYSTEM DECOMMISSION COMPUTE NODE \"127.0.0.1:8080\" TO \"127.0.0.2\"");
+        analyzeFail("ALTER SYSTEM DECOMMISSION COMPUTE NODE \"127.0.0.1:8080\" EXCLUDE \"127.0.0.2\"");
         analyzeFail("ALTER SYSTEM DECOMMISSION COMPUTE NODE \"127.0.0.1:8080\" EXCLUDE \"127.0.0.2:99999\"");
     }
 

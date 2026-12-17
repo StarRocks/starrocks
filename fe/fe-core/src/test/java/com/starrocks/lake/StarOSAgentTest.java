@@ -1754,9 +1754,8 @@ public class StarOSAgentTest {
 
             @Mock
             public WorkerInfo updateWorker(String serviceId, long workerId, long workerGroupId, Boolean draining,
-                                           List<Long> drainTargetWorkerIds, List<Long> drainExcludeWorkerIds) {
-                calls.add(Arrays.asList(serviceId, workerId, workerGroupId, draining, drainTargetWorkerIds,
-                        drainExcludeWorkerIds));
+                                           List<Long> drainExcludeWorkerIds) {
+                calls.add(Arrays.asList(serviceId, workerId, workerGroupId, draining, drainExcludeWorkerIds));
                 return WorkerInfo.newBuilder().setWorkerId(workerId).build();
             }
         };
@@ -1764,31 +1763,23 @@ public class StarOSAgentTest {
     }
 
     @Test
-    public void testSetWorkerDrainingWithTargetsAndExcludes() throws Exception {
+    public void testSetWorkerDrainingWithExcludes() throws Exception {
         List<List<Object>> calls = mockUpdateWorker();
         Deencapsulation.setField(starosAgent, "serviceId", "1");
 
         // The addresses are translated to worker ids.
         starosAgent.setWorkerDraining("127.0.0.1:8090", 5L,
-                Lists.newArrayList("127.0.0.1:8091", "127.0.0.1:8092"), Lists.newArrayList("127.0.0.1:8093"));
+                Lists.newArrayList("127.0.0.1:8091", "127.0.0.1:8093"));
         // An empty list is sent as such, so that it replaces the list StarMgr has.
-        starosAgent.setWorkerDraining("127.0.0.1:8090", 5L, Lists.newArrayList(), Lists.newArrayList("127.0.0.1:8093"));
+        starosAgent.setWorkerDraining("127.0.0.1:8090", 5L, Lists.newArrayList());
 
         Assertions.assertEquals(2, calls.size());
-        Assertions.assertEquals(
-                Arrays.asList("1", 10L, 5L, true, Lists.newArrayList(11L, 12L), Lists.newArrayList(13L)),
-                calls.get(0));
-        Assertions.assertEquals(
-                Arrays.asList("1", 10L, 5L, true, Lists.newArrayList(), Lists.newArrayList(13L)),
-                calls.get(1));
+        Assertions.assertEquals(Arrays.asList("1", 10L, 5L, true, Lists.newArrayList(11L, 13L)), calls.get(0));
+        Assertions.assertEquals(Arrays.asList("1", 10L, 5L, true, Lists.newArrayList()), calls.get(1));
 
-        // A node of a list that has no worker fails the call before StarMgr is asked to change anything.
-        ExceptionChecker.expectThrowsWithMsg(DdlException.class, "worker 127.0.0.1:8190 does not exist",
-                () -> starosAgent.setWorkerDraining("127.0.0.1:8090", 5L, Lists.newArrayList("127.0.0.1:8190"),
-                        Lists.newArrayList()));
+        // A node of the list that has no worker fails the call before StarMgr is asked to change anything.
         ExceptionChecker.expectThrowsWithMsg(DdlException.class, "worker 127.0.0.1:8191 does not exist",
-                () -> starosAgent.setWorkerDraining("127.0.0.1:8090", 5L, Lists.newArrayList(),
-                        Lists.newArrayList("127.0.0.1:8191")));
+                () -> starosAgent.setWorkerDraining("127.0.0.1:8090", 5L, Lists.newArrayList("127.0.0.1:8191")));
         Assertions.assertEquals(2, calls.size());
     }
 
@@ -1826,7 +1817,7 @@ public class StarOSAgentTest {
                 result = workerInfo;
                 client.updateWorkerDraining("1", 10L, 5L, false);
                 result = new StarClientException(StatusCode.GRPC, "network error");
-                client.updateWorker("1", 10L, 5L, (Boolean) any, (List<Long>) any, (List<Long>) any);
+                client.updateWorker("1", 10L, 5L, (Boolean) any, (List<Long>) any);
                 result = new StarClientException(StatusCode.GRPC, "network error");
             }
         };
@@ -1835,7 +1826,7 @@ public class StarOSAgentTest {
                 () -> starosAgent.setWorkerDraining("127.0.0.1:8090", 5L, false));
         ExceptionChecker.expectThrowsWithMsg(DdlException.class,
                 "Failed to set worker draining. error:",
-                () -> starosAgent.setWorkerDraining("127.0.0.1:8090", 5L, Lists.newArrayList(), Lists.newArrayList()));
+                () -> starosAgent.setWorkerDraining("127.0.0.1:8090", 5L, Lists.newArrayList()));
     }
 
     @Test

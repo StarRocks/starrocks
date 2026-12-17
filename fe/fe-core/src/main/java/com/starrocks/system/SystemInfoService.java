@@ -38,7 +38,6 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Multimap;
@@ -496,7 +495,7 @@ public class SystemInfoService implements GsonPostProcessable {
         if (decommissionBackends.isEmpty()) {
             LOG.info("No backends will be decommissioned.");
         } else if (RunMode.isSharedDataMode()) {
-            decommissionNodesInSharedData(decommissionBackends, Lists.newArrayList(), Lists.newArrayList());
+            decommissionNodesInSharedData(decommissionBackends, Lists.newArrayList());
         } else {
             // when decommission backends in shared_data mode, unnecessary to check clusterCapacity or table replica
             if (RunMode.isSharedNothingMode()) {
@@ -566,17 +565,16 @@ public class SystemInfoService implements GsonPostProcessable {
      * work that is not bound to a tablet stops going to the node at once. Nothing drops it afterwards: the operator
      * removes it with DROP COMPUTE NODE.
      *
-     * With TO or EXCLUDE the statement also applies to a node that is already decommissioned, whose lists it
-     * replaces. Without them such a node is skipped.
+     * With EXCLUDE the statement also applies to a node that is already decommissioned, whose exclude list it
+     * replaces. Without it such a node is skipped.
      */
     public void decommissionComputeNodes(DecommissionComputeNodeClause clause) throws DdlException {
         if (!RunMode.isSharedDataMode()) {
             throw new DdlException("DECOMMISSION COMPUTE NODE is only supported in shared-data mode");
         }
         List<ComputeNode> nodes = getComputeNodesByHostPorts(clause.getHostPortPairs());
-        List<ComputeNode> targets = getComputeNodesByHostPorts(clause.getTargetHostPortPairs());
         List<ComputeNode> excludes = getComputeNodesByHostPorts(clause.getExcludeHostPortPairs());
-        if (targets.isEmpty() && excludes.isEmpty()) {
+        if (excludes.isEmpty()) {
             nodes.removeIf(node -> {
                 if (node.isDecommissioned()) {
                     LOG.info("{} has already been decommissioned and will be ignored.", node.getAddress());
@@ -585,8 +583,8 @@ public class SystemInfoService implements GsonPostProcessable {
                 return false;
             });
         }
-        checkHandoverNodes(nodes, targets, excludes);
-        decommissionNodesInSharedData(nodes, targets, excludes);
+        checkExcludeNodes(nodes, excludes);
+        decommissionNodesInSharedData(nodes, excludes);
     }
 
     private List<ComputeNode> getComputeNodesByHostPorts(List<HostPort> hostPorts) throws DdlException {
@@ -610,29 +608,18 @@ public class SystemInfoService implements GsonPostProcessable {
         return NetUtils.getHostPortInAccessibleFormat(node.getHost(), node.getStarletPort());
     }
 
-    /** Checks the nodes given by TO and EXCLUDE of DECOMMISSION COMPUTE NODE against the nodes to decommission. */
-    private void checkHandoverNodes(List<ComputeNode> nodes, List<ComputeNode> targets, List<ComputeNode> excludes)
-            throws DdlException {
+    /** Checks the nodes given by EXCLUDE of DECOMMISSION COMPUTE NODE against the nodes to decommission. */
+    private void checkExcludeNodes(List<ComputeNode> nodes, List<ComputeNode> excludes) throws DdlException {
         Set<Long> decommissionIds = nodes.stream().map(ComputeNode::getId).collect(Collectors.toSet());
-        Set<Long> excludeIds = excludes.stream().map(ComputeNode::getId).collect(Collectors.toSet());
-        for (ComputeNode target : targets) {
-            if (excludeIds.contains(target.getId())) {
-                throw new DdlException("Node " + heartbeatAddress(target) + " is in both TO and EXCLUDE");
-            }
-            if (!target.isAvailable()) {
-                throw new DdlException("Node " + heartbeatAddress(target) + " cannot be used in TO:" +
-                        " it must be alive and not decommissioned");
-            }
-        }
-        for (ComputeNode listed : Iterables.concat(targets, excludes)) {
-            if (decommissionIds.contains(listed.getId())) {
-                throw new DdlException("Node " + heartbeatAddress(listed) +
-                        " is being decommissioned by this statement and cannot be used in TO or EXCLUDE");
+        for (ComputeNode excluded : excludes) {
+            if (decommissionIds.contains(excluded.getId())) {
+                throw new DdlException("Node " + heartbeatAddress(excluded) +
+                        " is being decommissioned by this statement and cannot be used in EXCLUDE");
             }
             for (ComputeNode node : nodes) {
-                if (listed.getWarehouseId() != node.getWarehouseId()
-                        || listed.getWorkerGroupId() != node.getWorkerGroupId()) {
-                    throw new DdlException("Node " + heartbeatAddress(listed) + " cannot be used in TO or EXCLUDE:" +
+                if (excluded.getWarehouseId() != node.getWarehouseId()
+                        || excluded.getWorkerGroupId() != node.getWorkerGroupId()) {
+                    throw new DdlException("Node " + heartbeatAddress(excluded) + " cannot be used in EXCLUDE:" +
                             " it is not in the warehouse node group of " + heartbeatAddress(node));
                 }
             }
@@ -642,51 +629,46 @@ public class SystemInfoService implements GsonPostProcessable {
     /**
      * Marks the nodes as decommissioning, in the FE metadata and on their StarMgr workers.
      *
-     * Without targets and excludes the FE mark is written first and decides: if the StarMgr call fails the statement
-     * still succeeds, and SystemHandler sets the worker mark on its next round.
+     * Without excludes the FE mark is written first and decides: if the StarMgr call fails the statement still
+     * succeeds, and SystemHandler sets the worker mark on its next round.
      *
-     * The targets and excludes are kept by StarMgr only, so SystemHandler cannot send them again. When any is given,
-     * StarMgr is therefore called first and its failure fails the statement before the FE mark of the node is
-     * written; otherwise SystemHandler would later mark the worker without them, and StarMgr would hand the tablets
-     * over to nodes the statement ruled out.
+     * The excludes are kept by StarMgr only, so SystemHandler cannot send them again. When any is given, StarMgr is
+     * therefore called first and its failure fails the statement before the FE mark of the node is written;
+     * otherwise SystemHandler would later mark the worker without them, and StarMgr would hand the tablets over to
+     * nodes the statement ruled out.
      */
-    private void decommissionNodesInSharedData(List<? extends ComputeNode> nodes, List<ComputeNode> targets,
-                                               List<ComputeNode> excludes) throws DdlException {
+    private void decommissionNodesInSharedData(List<? extends ComputeNode> nodes, List<ComputeNode> excludes)
+            throws DdlException {
         Set<Long> decommissionIds = nodes.stream().map(ComputeNode::getId).collect(Collectors.toSet());
-        Set<Long> targetIds = targets.stream().map(ComputeNode::getId).collect(Collectors.toSet());
         Set<Long> excludeIds = excludes.stream().map(ComputeNode::getId).collect(Collectors.toSet());
-        boolean hasHandoverLists = !targets.isEmpty() || !excludes.isEmpty();
+        boolean hasExcludes = !excludes.isEmpty();
         // Every node group must keep a node that can take over: StarMgr hands the tablets of a decommissioning node
-        // over to the other nodes of the same warehouse node group, or to the TO nodes only when there are any.
+        // over to the other nodes of the same warehouse node group that are not excluded.
         for (ComputeNode node : nodes) {
             boolean hasSuccessor = backendAndComputeNodeStream().anyMatch(other ->
                     other.getWarehouseId() == node.getWarehouseId()
                             && other.getWorkerGroupId() == node.getWorkerGroupId()
                             && !decommissionIds.contains(other.getId())
                             && other.isAvailable()
-                            && (targetIds.isEmpty()
-                            ? !excludeIds.contains(other.getId()) : targetIds.contains(other.getId())));
+                            && !excludeIds.contains(other.getId()));
             if (!hasSuccessor) {
                 throw new DdlException("Cannot decommission " + heartbeatAddress(node) +
-                        (targetIds.isEmpty()
-                                ? ": no other alive node that is not decommissioned" +
-                                (hasHandoverLists ? ", and that EXCLUDE allows," : "")
-                                : ": no alive node of TO that is not decommissioned") +
+                        ": no other alive node that is not decommissioned" +
+                        (hasExcludes ? ", and that EXCLUDE allows," : "") +
                         " is left in its warehouse node group. Add a node to the node group first.");
             }
         }
 
-        List<String> targetWorkers = targets.stream().map(SystemInfoService::workerAddress).collect(Collectors.toList());
         List<String> excludeWorkers =
                 excludes.stream().map(SystemInfoService::workerAddress).collect(Collectors.toList());
         for (ComputeNode node : nodes) {
-            if (hasHandoverLists) {
+            if (hasExcludes) {
                 if (node.getStarletPort() == 0) {
                     throw new DdlException("Cannot decommission " + heartbeatAddress(node) +
-                            " with TO or EXCLUDE: the node has not reported its starlet port yet");
+                            " with EXCLUDE: the node has not reported its starlet port yet");
                 }
                 GlobalStateMgr.getCurrentState().getStarOSAgent().setWorkerDraining(workerAddress(node),
-                        node.getWorkerGroupId(), targetWorkers, excludeWorkers);
+                        node.getWorkerGroupId(), excludeWorkers);
             }
             if (!node.isDecommissioned()) {
                 UpdateBackendInfo info = new UpdateBackendInfo(node.getId());
@@ -696,7 +678,7 @@ public class SystemInfoService implements GsonPostProcessable {
                         info, wal -> replayBackendStateChange((UpdateBackendInfo) wal));
                 LOG.info("set node {} to decommission", node.getId());
             }
-            if (!hasHandoverLists) {
+            if (!hasExcludes) {
                 try {
                     syncWorkerDecommission(node);
                 } catch (DdlException e) {

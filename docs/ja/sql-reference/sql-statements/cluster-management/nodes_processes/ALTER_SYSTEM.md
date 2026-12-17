@@ -121,28 +121,26 @@ products: [oss, enterprise, cloud, anywhere]
 
   ```SQL
   ALTER SYSTEM DECOMMISSION COMPUTE NODE "<cn_host>:<heartbeat_service_port>"[, ...]
-  [TO "<cn_host>:<heartbeat_service_port>"[, ...]]
   [EXCLUDE "<cn_host>:<heartbeat_service_port>"[, ...]]
   ```
 
   退役中の CN のタブレットは、バックグラウンドで数回に分けて同じウェアハウス内の他の CN に引き継がれます。他の CN の準備ができるまでは退役中の CN がそのタブレットを担当し続けるため、これらのタブレットに対するクエリとロードは中断されません。外部テーブルへのクエリなど、タブレットに結び付かない処理は、その CN に送られなくなります。
 
-  - `TO`：タブレットをこれらの CN にのみ引き継ぎます。これらの CN は稼働中で、退役中でない必要があります。退役中の CN が削除されるか、その退役がキャンセルされるまで、`TO` の CN には、退役中の CN から引き継ぐタブレット以外の新しいタブレットは割り当てられません。
   - `EXCLUDE`：タブレットをこれらの CN には引き継ぎません。
 
-  `TO` と `EXCLUDE` の CN は、退役させる CN と同じウェアハウス内にある必要があり、退役させる CN 自身は指定できず、両方のリストに同時に指定することもできません。すでに退役中の CN に対して `TO` または `EXCLUDE` を指定してステートメントを実行すると、その CN のリストが置き換えられます。
+  `EXCLUDE` の CN は、退役させる CN と同じウェアハウス内にある必要があり、退役させる CN 自身は指定できません。すでに退役中の CN に対して `EXCLUDE` を指定してステートメントを実行すると、その CN のリストが置き換えられます。
 
-  `TO` を指定しない場合、この操作には、同じウェアハウス内に、稼働中で、退役中でなく、`EXCLUDE` に含まれていない CN が他に少なくとも 1 つ必要です。そうでない場合はエラーが返されます。`TO` を指定した場合は `TO` の CN が引き継ぐため、他の CN は必要ありません。
+  この操作には、同じウェアハウス内に、稼働中で、退役中でなく、`EXCLUDE` に含まれていない CN が他に少なくとも 1 つ必要です。そうでない場合はエラーが返されます。
 
   CN は自動的には削除されず、その CN 上のキャッシュデータも保持されます。進行状況は [SHOW COMPUTE NODES](SHOW_COMPUTE_NODES.md) で確認できます。CN のタブレットが他の CN に引き継がれている間、または CN に完了していない処理が残っている間は `DecommissionStatus` が `DRAINING` で、すべてのタブレットが引き継がれ、処理がなくなると `DRAINED` になります。`DRAINED` になってから CN を停止または削除してください。デフォルトでは、システムは CN のドレインを時間制限なしで待ちます。FE 設定項目 `decommission_max_drain_time_sec` が `0` より大きい値に設定されていて、退役の開始からその秒数が経過しても CN がドレインされていない場合、`DecommissionStatus` は `DRAIN_TIMEOUT` になり、CN を `FORCE` なしで削除できます。その場合でも、システムが CN を自動的に削除すること、CN 上の処理をキャンセルすること、タブレットの引き継ぎを停止することはありません。SHOW COMPUTE NODES の `NumPendingTablets` などの列で、その時点で CN を削除すると何が失われるかを確認できます。[CANCEL DECOMMISSION](CANCEL_DECOMMISSION.md) を使用して操作をキャンセルでき、キャンセル後は引き継ぎが停止し、CN は通常の CN に戻ります。
 
-  ウェアハウス内の CN を 1 つずつ置き換え、新しい CN それぞれに古い CN ちょうど 1 つ分のタブレットを引き継がせるには、古い CN ごとに次の手順を繰り返します。
+  ウェアハウス内の CN を新しい CN に置き換えるには、次の手順に従います。
 
   ```SQL
   -- 新しい CN を追加します。
   ALTER SYSTEM ADD COMPUTE NODE "n1:9050";
-  -- 新しい CN が稼働状態になったら、古い CN をその CN に退役させます。
-  ALTER SYSTEM DECOMMISSION COMPUTE NODE "cn1:9050" TO "n1:9050";
+  -- SHOW COMPUTE NODES で n1 の Alive が true になったら、古い CN を退役させます。
+  ALTER SYSTEM DECOMMISSION COMPUTE NODE "cn1:9050";
   -- SHOW COMPUTE NODES で cn1 の DecommissionStatus が DRAINED になったら、古い CN を削除します。
   ALTER SYSTEM DROP COMPUTE NODE "cn1:9050";
   ```

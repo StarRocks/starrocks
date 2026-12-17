@@ -471,35 +471,30 @@ public class StarOSAgent {
     }
 
     /**
-     * Sets the draining mark of a worker together with the workers its replicas may be handed over to.
-     * A non-empty targetWorkerIpPorts makes them the only workers that receive the replicas; the workers in
-     * excludeWorkerIpPorts never receive them. Both lists replace the ones StarMgr stored for the worker before,
-     * and StarMgr drops them when the draining mark is cleared.
+     * Sets the draining mark of a worker together with the workers its replicas are never handed over to.
+     * The list replaces the one StarMgr stored for the worker before, and StarMgr drops it when the draining mark
+     * is cleared.
      */
-    public void setWorkerDraining(String workerIpPort, long workerGroupId, List<String> targetWorkerIpPorts,
-                                  List<String> excludeWorkerIpPorts) throws DdlException {
+    public void setWorkerDraining(String workerIpPort, long workerGroupId, List<String> excludeWorkerIpPorts)
+            throws DdlException {
         prepare();
 
         long workerId = getExistingWorker(workerIpPort);
-        List<Long> targetWorkerIds = new ArrayList<>();
-        for (String target : targetWorkerIpPorts) {
-            targetWorkerIds.add(getExistingWorker(target));
-        }
         List<Long> excludeWorkerIds = new ArrayList<>();
         for (String exclude : excludeWorkerIpPorts) {
             excludeWorkerIds.add(getExistingWorker(exclude));
         }
         try {
-            updateDrainingWorker(workerId, workerGroupId, targetWorkerIds, excludeWorkerIds);
+            updateDrainingWorker(workerId, workerGroupId, excludeWorkerIds);
         } catch (StarClientException e) {
             throw new DdlException("Failed to set worker draining. error: " + e.getMessage());
         }
     }
 
-    // The only call of the client method that sets the draining mark of a worker with its handover lists.
-    private void updateDrainingWorker(long workerId, long workerGroupId, List<Long> targetWorkerIds,
-                                      List<Long> excludeWorkerIds) throws StarClientException {
-        client.updateWorker(serviceId, workerId, workerGroupId, true, targetWorkerIds, excludeWorkerIds);
+    // The only call of the client method that sets the draining mark of a worker with its exclude list.
+    private void updateDrainingWorker(long workerId, long workerGroupId, List<Long> excludeWorkerIds)
+            throws StarClientException {
+        client.updateWorker(serviceId, workerId, workerGroupId, true, excludeWorkerIds);
     }
 
     private long getExistingWorker(String workerIpPort) throws DdlException {
