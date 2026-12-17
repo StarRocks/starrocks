@@ -37,11 +37,15 @@ package com.starrocks.planner;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.common.FeConstants;
 import com.starrocks.sql.analyzer.SemanticException;
+import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.sql.plan.PlanTestBase;
+import com.starrocks.thrift.TPartialUpdateMode;
+import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -118,6 +122,22 @@ public class VectorIndexTest extends PlanTestBase {
                 + "DUPLICATE KEY(c0) "
                 + "DISTRIBUTED BY HASH(c0) BUCKETS 1 "
                 + "PROPERTIES ('replication_num'='1');");
+
+        for (String[] t : new String[][] {
+                {"test_pk_vector", ""},
+                {"test_pk_vector_with_default", " DEFAULT [0, 0, 0, 0, 0]"}}) {
+            starRocksAssert.withTable("CREATE TABLE test." + t[0] + " ("
+                    + " c0 INT NOT NULL,"
+                    + " c1 array<float> NOT NULL" + t[1] + ","
+                    + " c2 VARCHAR(20),"
+                    + " c3 INT,"
+                    + " INDEX index_vector1 (c1) USING VECTOR ('metric_type' = 'l2_distance', "
+                    + "'is_vector_normed' = 'false', 'M' = '16', 'index_type' = 'hnsw', 'dim'='5') "
+                    + ") "
+                    + "PRIMARY KEY(c0) "
+                    + "DISTRIBUTED BY HASH(c0) BUCKETS 1 "
+                    + "PROPERTIES ('replication_num'='1');");
+        }
     }
 
     @Test
@@ -1014,6 +1034,43 @@ public class VectorIndexTest extends PlanTestBase {
         } finally {
             connectContext.getSessionVariable().setCboUseDBLock(originalLock);
         }
+    }
+
+    // An auto-mode UPDATE with a WHERE clause is a row mode partial update, whose publish writes a key that no longer
+    // exists as a new row with defaults in the columns it fills, and the vector index rejects an empty vector. This
+    // branch does not check whether the default of a vector column is a vector its index accepts, so the statement
+    // writes every vector index column with the value it read, also one whose default the index would accept.
+    @Test
+    public void testWhereUpdateWritesVectorIndexColumns() throws Exception {
+        String originalMode = connectContext.getSessionVariable().getPartialUpdateMode();
+        try {
+            connectContext.getSessionVariable().setPartialUpdateMode("auto");
+            ExecPlan plan = planDml("update test_pk_vector set c2 = 'b' where c0 = 1");
+            assertEquals(TPartialUpdateMode.ROW_MODE, sinkOf(plan).getPartialUpdateMode());
+            assertEquals(List.of("c0", "c1", "c2"), sinkColumnsOf(plan));
+            plan = planDml("update test_pk_vector set c1 = [1, 2, 3, 4, 5] where c0 = 1");
+            assertEquals(TPartialUpdateMode.ROW_MODE, sinkOf(plan).getPartialUpdateMode());
+            assertEquals(List.of("c0", "c1"), sinkColumnsOf(plan));
+            plan = planDml("update test_pk_vector_with_default set c2 = 'b' where c0 = 1");
+            assertEquals(TPartialUpdateMode.ROW_MODE, sinkOf(plan).getPartialUpdateMode());
+            assertEquals(List.of("c0", "c1", "c2"), sinkColumnsOf(plan));
+        } finally {
+            connectContext.getSessionVariable().setPartialUpdateMode(originalMode);
+        }
+    }
+
+    private static ExecPlan planDml(String sql) throws Exception {
+        return UtFrameUtils.getPlanAndFragment(connectContext, sql).second;
+    }
+
+    private static OlapTableSink sinkOf(ExecPlan plan) {
+        return (OlapTableSink) plan.getFragments().get(0).getSink();
+    }
+
+    private static List<String> sinkColumnsOf(ExecPlan plan) {
+        return sinkOf(plan).getTupleDescriptor().getSlots().stream()
+                .map(slot -> slot.getColumn().getName())
+                .collect(Collectors.toList());
     }
 
     // count(*) over an ANN top-k whose other column is read only by the WHERE. The scan then outputs only the

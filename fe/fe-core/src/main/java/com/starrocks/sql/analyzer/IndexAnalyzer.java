@@ -21,6 +21,7 @@ import com.starrocks.catalog.Index;
 import com.starrocks.catalog.IndexParams;
 import com.starrocks.catalog.IndexParams.IndexParamItem;
 import com.starrocks.catalog.IndexParams.IndexParamType;
+import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.InvertedIndexParams;
@@ -40,6 +41,7 @@ import com.starrocks.type.ScalarType;
 import com.starrocks.type.Type;
 import org.apache.commons.lang3.StringUtils;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
@@ -457,6 +459,28 @@ public class IndexAnalyzer {
                 .collect(Collectors.toMap(entry -> entry.getKey().toLowerCase(), entry -> entry.getValue().toLowerCase()));
         properties.clear();
         properties.putAll(lowerProperties);
+    }
+
+    // The vector index columns of a primary key table whose default the vector index rejects: a partial update must
+    // write them, since its publish gives a row with a new key the default of each column it does not write. This
+    // branch does not check a vector column's default against its index, so it counts every vector index column.
+    public static List<Column> findVectorIndexColumnsWithoutValidDefault(OlapTable table) {
+        List<Column> columns = new ArrayList<>();
+        if (table.getKeysType() != KeysType.PRIMARY_KEYS) {
+            return columns;
+        }
+        for (Index index : table.getIndexes()) {
+            if (index.getIndexType() != IndexDef.IndexType.VECTOR) {
+                continue;
+            }
+            for (ColumnId columnId : index.getColumns()) {
+                Column column = table.getIdToColumn().get(columnId);
+                if (column != null) {
+                    columns.add(column);
+                }
+            }
+        }
+        return columns;
     }
 
     /**
