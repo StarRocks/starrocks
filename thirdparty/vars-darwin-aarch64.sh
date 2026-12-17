@@ -29,7 +29,7 @@ CURL_NAME="curl-8.16.0.tar.gz"
 CURL_SOURCE="curl-8.16.0"
 CURL_MD5SUM="3db9de72cc8f04166fa02d3173ac78bb"
 
-DARWIN_UNSUPPORTED_PACKAGES="starcache tenann pprof paimon_cpp libnl kafel nsjail prometheus_cpp crc32c nlohmann_json google_cloud_cpp"
+DARWIN_UNSUPPORTED_PACKAGES="starcache tenann pprof paimon_cpp paimon_lumina libnl kafel nsjail prometheus_cpp crc32c nlohmann_json google_cloud_cpp"
 
 darwin_is_unsupported_package() {
     local package_name
