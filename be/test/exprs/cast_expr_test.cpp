@@ -2108,6 +2108,28 @@ TEST_F(VectorizedCastExprTest, timeToInt) {
     }
 }
 
+TEST_F(VectorizedCastExprTest, negativeTimeToInt) {
+    expr_node.child_type = TPrimitiveType::TIME;
+    expr_node.type = gen_type_desc(TPrimitiveType::INT);
+
+    std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(expr_node));
+    expr_node.type = gen_type_desc(expr_node.child_type);
+    // -21:21:02
+    MockVectorizedExpr<TYPE_TIME> col1(expr_node, 2, -76862);
+    expr->_children.push_back(&col1);
+
+    {
+        ColumnPtr ptr = expr->evaluate(nullptr, nullptr);
+
+        // right cast
+        auto d = ColumnHelper::cast_to<TYPE_INT>(ptr);
+        ASSERT_EQ(2, d->size());
+
+        ASSERT_EQ(-212102, d->immutable_data()[0]);
+        ASSERT_EQ(-212102, d->immutable_data()[1]);
+    }
+}
+
 TEST_F(VectorizedCastExprTest, timeToVarchar) {
     expr_node.child_type = TPrimitiveType::TIME;
     expr_node.type = gen_type_desc(TPrimitiveType::VARCHAR);

@@ -457,12 +457,17 @@ Timestamp timestamp::sub(Timestamp timestamp, int64_t count) {
     return timestamp::add<UNIT>(timestamp, negated);
 }
 
+// Returns the time as the number [-]HHMMSS, as MySQL does: 00:40:00 is 4000 and -00:00:10 is -10.
+// A fraction of a second is dropped.
 double timestamp::time_to_literal(double time) {
-    uint64_t t = time;
-    uint64_t hour = t / 3600;
-    uint64_t minute = t / 60 % 60;
-    uint64_t second = t % 60;
-    return hour * 10000 + minute * 100 + second;
+    const bool negative = time < 0;
+    // Convert the absolute value: the conversion of a negative double to an unsigned integer is undefined.
+    const uint64_t t = negative ? -time : time;
+    const int64_t hour = t / 3600;
+    const int64_t minute = t / 60 % 60;
+    const int64_t second = t % 60;
+    const int64_t literal = hour * 10000 + minute * 100 + second;
+    return negative ? -literal : literal;
 }
 
 Timestamp timestamp::of_epoch_second(int64_t seconds, int64_t nanoseconds) {
