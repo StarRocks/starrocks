@@ -19,6 +19,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <stop_token>
 #include <thread>
 
 #include "base/testutil/assert.h"
@@ -986,6 +987,7 @@ struct GroupedLeafIO {
     int opened = 0;
     int closed = 0;
     int child_sequence[2] = {};
+    std::stop_token root_stop[2];
     std::vector<std::pair<int, TScanRange>> inputs;
     std::vector<std::weak_ptr<RowidRangeOption>> child_ranges;
 
@@ -1007,7 +1009,11 @@ public:
         ++_io->opened;
         int driver = runtime_membership_filter_eval_context.driver_sequence;
         _io->inputs.emplace_back(driver, _range);
-        if (_split_context != nullptr) _marker = 100 * driver + ++_io->child_sequence[driver];
+        if (_split_context != nullptr) {
+            _marker = 100 * driver + ++_io->child_sequence[driver];
+        } else {
+            _io->root_stop[driver] = _scan_stop;
+        }
         return Status::OK();
     }
     Status get_next(RuntimeState* state, ChunkPtr* chunk) override {
@@ -1112,7 +1118,7 @@ private:
 
 class GroupedConnectorLifecycleTest : public ConnectorScanNodeTest {
 protected:
-    void init(int groups = 1) {
+    void init(int groups = 1, bool shared_output = false) {
         TQueryOptions options;
         options.__set_connector_io_tasks_per_scan_operator(2);
         state = create_runtime_state(options);
@@ -1185,6 +1191,7 @@ protected:
         ASSERT_FALSE(queues->is_shared());
         ASSERT_FALSE(queues->could_local_shuffle());
         ASSERT_FALSE(queues->enable_random_append_split_morsel());
+        node->enable_shared_scan(shared_output);
         factory = std::make_shared<pipeline::ConnectorScanOperatorFactory>(
                 1, node.get(), state.get(), groups + 1,
                 std::make_unique<pipeline::DynamicChunkBufferLimiter>(64, 64, 1L << 26, 1));
@@ -1486,6 +1493,55 @@ TEST_F(GroupedConnectorLifecycleTest, GroupedCancelRunningChildren) {
     EXPECT_TRUE(ops[0]->is_finished());
     EXPECT_TRUE(factory->get_active_inputs().empty());
     EXPECT_TRUE(factory->get_chunk_buffer().empty(0));
+}
+
+TEST_F(GroupedConnectorLifecycleTest, FinishingOneDriverStopsOnlyItsInFlightRead) {
+    init(2);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(ops[0]->pull_chunk(state.get()).ok());
+    ASSERT_TRUE(ops[1]->pull_chunk(state.get()).ok());
+    ASSERT_TRUE(wait_io([&] { return io->roots_entered == 2; }));
+    // Both data sources are blocked in get_next. A downstream LIMIT finishes only driver 0.
+    ASSERT_TRUE(io->root_stop[0].stop_possible());
+    ASSERT_TRUE(io->root_stop[1].stop_possible());
+    EXPECT_FALSE(io->root_stop[0].stop_requested());
+    ASSERT_OK(ops[0]->set_finishing(state.get()));
+    EXPECT_TRUE(io->root_stop[0].stop_requested());
+    EXPECT_FALSE(io->root_stop[1].stop_requested());
+    EXPECT_FALSE(state->is_cancelled());
+
+    release_roots();
+    ASSERT_TRUE(wait_io([&] { return io->closed == 2; }));
+    ASSERT_TRUE(wait_idle());
+    ASSERT_TRUE(ops[1]->pull_chunk(state.get()).ok());
+    ASSERT_TRUE(wait_io([&] { return io->children_entered == 2; }));
+    io->release_all();
+    ASSERT_TRUE(wait_io([&] { return io->closed == 4; }));
+    ASSERT_TRUE(wait_idle());
+    std::vector<int64_t> rows;
+    ASSERT_TRUE(drain(1, &rows));
+    std::sort(rows.begin(), rows.end());
+    EXPECT_EQ((std::vector<int64_t>{101, 102}), rows);
+}
+
+TEST_F(GroupedConnectorLifecycleTest, SharedOutputStopsReadersIndependentlyBeforeIoReturns) {
+    // Exercise round-robin output with two controlled, independent in-flight reads.
+    init(2, true);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(ops[0]->pull_chunk(state.get()).ok());
+    ASSERT_TRUE(ops[1]->pull_chunk(state.get()).ok());
+    ASSERT_TRUE(wait_io([&] { return io->roots_entered == 2; }));
+    ASSERT_OK(ops[0]->set_finishing(state.get()));
+    EXPECT_TRUE(io->root_stop[0].stop_requested());
+    EXPECT_FALSE(io->root_stop[1].stop_requested());
+    EXPECT_FALSE(ops[1]->is_finished());
+    ASSERT_OK(ops[1]->set_finishing(state.get()));
+    EXPECT_TRUE(io->root_stop[1].stop_requested());
+    EXPECT_FALSE(state->is_cancelled());
+    release_roots();
+    ASSERT_TRUE(wait_io([&] { return io->closed == 2; }));
+    ASSERT_TRUE(wait_idle());
+    EXPECT_TRUE(factory->get_active_inputs().empty());
 }
 
 TEST_F(GroupedConnectorLifecycleTest, GroupedLimitFinishesWithHeldRoot) {

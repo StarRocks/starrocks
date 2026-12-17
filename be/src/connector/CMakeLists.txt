@@ -55,6 +55,10 @@ ADD_BE_LIB(ConnectorHive
         hive/scanner/hdfs_scanner_partition.cpp
         hive/scanner/hdfs_scanner_text.cpp
         hive/scanner/jni_scanner.cpp
+        hive/scanner/odps/odps_arrow_converter.cpp
+        hive/scanner/odps/odps_map_key_deduplicator.cpp
+        hive/scanner/odps/odps_native_scanner.cpp
+        hive/scanner/odps/odps_rest_reader.cpp
         hive/paimon/paimon_cpp_loader.cpp
 )
 
