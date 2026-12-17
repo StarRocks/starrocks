@@ -380,6 +380,12 @@ struct TFlatJsonConfig {
     3: optional double flat_json_sparsity_factor;
     4: optional i64 flat_json_column_max;
     5: optional i64 version;
+
+    // Enterprise-only fields start at 50, reserve some fields for upstream StarRocks so a sync
+    // never collides on ordinals.
+    // flat_json.zero.null.slots: write zeros into the value slots of the NULL rows of flat JSON sub-columns
+    // wherever they hold anything else. Unset means false.
+    50: optional bool zero_null_slots;
 }
 
 struct TOlapTableIndexSchema {
