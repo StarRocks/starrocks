@@ -1,0 +1,27 @@
+-- name: test_bitmap_index_range_page_gap_${uuid0}
+CREATE DATABASE test_bitmap_index_range_page_gap_${uuid0};
+USE test_bitmap_index_range_page_gap_${uuid0};
+
+-- The bitmap index dictionary of 1,000,000 distinct BIGINTs (c = id * 1000) spans two 1 MB data pages: with
+-- frame-of-reference encoding the first page holds the values of ids 0..789631. The bound 789631500 falls between
+-- the last value of the first page and the first value of the second. Range predicates on it must return the same
+-- rows as on any other bound. The page boundary depends on that encoding and on the 1 MB page size: if either
+-- changes, the test still passes but no longer puts the bound between two pages.
+CREATE TABLE t_bitmap_page_gap (
+  id bigint(20) NOT NULL COMMENT "",
+  c bigint(20) NOT NULL COMMENT "",
+  INDEX idx_c (c) USING BITMAP COMMENT ''
+) ENGINE=OLAP DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ("replication_num"="1");
+INSERT INTO t_bitmap_page_gap SELECT g, g * 1000 FROM TABLE(generate_series(0, 999999)) AS s(g);
+
+-- the bound between the two dictionary pages
+SELECT count(*) FROM t_bitmap_page_gap WHERE c >= 789631500;
+SELECT count(*) FROM t_bitmap_page_gap WHERE c > 789631500;
+SELECT count(*) FROM t_bitmap_page_gap WHERE c < 789631500;
+SELECT count(*) FROM t_bitmap_page_gap WHERE c <= 789631500;
+SELECT count(*), min(id), max(id) FROM t_bitmap_page_gap WHERE c >= 789631500 AND c < 789681000;
+-- a bound inside the first page
+SELECT count(*), min(id), max(id) FROM t_bitmap_page_gap WHERE c >= 789624500 AND c < 789674000;
+
+DROP DATABASE test_bitmap_index_range_page_gap_${uuid0};
