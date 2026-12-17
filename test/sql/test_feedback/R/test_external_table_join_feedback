@@ -1,6 +1,8 @@
--- name: test_external_table_join_feedback
-create external catalog iceberg_catalog_${uuid0} PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hive", "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}","enable_iceberg_metadata_cache"="true");
+-- name: test_external_table_join_feedback @sequential
+-- Plan Advisor state is shared by sessions on the same FE.
+function: create_catalog("iceberg_catalog_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "true"})
 -- result:
+None
 -- !result
 create database iceberg_catalog_${uuid0}.iceberg_db_${uuid0};
 -- result:
@@ -38,9 +40,6 @@ set enable_plan_analyzer=true;
 -- result:
 -- !result
 use iceberg_catalog_${uuid0}.iceberg_db_${uuid0};
--- result:
--- !result
-set low_cardinality_optimize_on_lake = false;
 -- result:
 -- !result
 set catalog default_catalog;

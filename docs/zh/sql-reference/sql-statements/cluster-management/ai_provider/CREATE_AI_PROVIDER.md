@@ -12,6 +12,8 @@ products: [oss, enterprise, cloud, anywhere]
 - `embedding`——为 [ai_embed](../../../sql-functions/ai-functions/ai_embed.md) 提供向量端点。semantic-context 模块在 `CONTEXT UPSERT` 写入和 `query_text` 检索时使用 OpenAI 兼容的 `/v1/embeddings` 端点。
 - `chat`——为 [ai_complete](../../../sql-functions/ai-functions/ai_complete.md) 等函数提供聊天生成端点。
 
+在 v4.2.0 中，[ai_complete](../../../sql-functions/ai-functions/ai_complete.md) 和 [ai_embed](../../../sql-functions/ai-functions/ai_embed.md) 要求 `openai` 协议。使用其他已注册协议调用这些函数时，会在查询规划阶段报错。
+
 provider 对象（含 `api_key` 属性）持久化在 FE 元数据 journal 与 image 中，重启和升级后凭证仍保留。
 这些设置没有 `fe.conf` 开关。
 
@@ -58,7 +60,7 @@ PROPERTIES (
 | --------------- | -------------- | ---- | ------------------------------------------------------------------------------------ |
 | `endpoint`      | 全部           | 是   | HTTP(S) 端点 URL，必须以 `http://` 或 `https://` 开头。                               |
 | `model`         | 全部           | 是   | 请求体 `model` 字段的模型名（如 `text-embedding-3-small`）。 |
-| `protocol`      | 全部           | 否   | SQL AI 函数支持 OpenAI 兼容协议（`openai`）和阿里云百炼原生协议（`dashscope`）。`chat` 和 `embedding` 默认使用 `openai`。 |
+| `protocol`      | 全部           | 否   | SQL AI 函数支持 OpenAI 兼容协议（`openai`）和阿里云百炼原生协议（`dashscope`）。`chat` 和 `embedding` 默认使用 `openai`。`dashscope` 自 v4.2.1 起支持。 |
 | `dimensions`    | embedding      | 否   | embedding 向量维度（正整数）。必须与 provider 输出及向量索引维度一致。                |
 | `timeout_ms`    | 全部           | 否   | 单次 HTTP 请求的超时时间，单位为毫秒，取值为正整数。 |
 | `api_key`       | 全部           | 否   | `Authorization` 头的 Bearer token。本地免鉴权 provider 可省略。                       |

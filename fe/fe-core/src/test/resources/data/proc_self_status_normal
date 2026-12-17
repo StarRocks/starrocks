@@ -1,0 +1,36 @@
+Name:	java
+Umask:	0022
+State:	S (sleeping)
+Tgid:	25480
+Ngid:	0
+Pid:	25480
+PPid:	1
+TracerPid:	0
+Uid:	1004	1004	1004	1004
+Gid:	1004	1004	1004	1004
+FDSize:	1024
+Groups:	1004 
+NStgid:	25480
+NSpid:	25480
+NSpgid:	25479
+NSsid:	25479
+Kthread:	0
+VmPeak:	38114224 kB
+VmSize:	38048688 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	 6421504 kB
+VmRSS:	 6291456 kB
+RssAnon:	 6260840 kB
+RssFile:	   30616 kB
+RssShmem:	       0 kB
+VmData:	 9172512 kB
+VmStk:	     132 kB
+VmExe:	       4 kB
+VmLib:	   22560 kB
+VmPTE:	   14324 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+Threads:	612

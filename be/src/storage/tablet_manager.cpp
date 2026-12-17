@@ -254,22 +254,23 @@ Status TabletManager::create_tablet(const TCreateTabletReq& request, std::vector
     }
 
     // set alter type to schema-change. it is useless
-    tablet = _internal_create_tablet_unlocked(AlterTabletType::SCHEMA_CHANGE, request, is_schema_change,
-                                              base_tablet.get(), stores);
-    if (tablet == nullptr) {
-        LOG(WARNING) << "Fail to create tablet " << request.tablet_id;
+    auto tablet_or = _internal_create_tablet_unlocked(AlterTabletType::SCHEMA_CHANGE, request, is_schema_change,
+                                                      base_tablet.get(), stores);
+    if (!tablet_or.ok()) {
+        LOG(WARNING) << "Fail to create tablet " << request.tablet_id << ": " << tablet_or.status();
         StorageMetrics::instance()->create_tablet_requests_failed.increment(1);
-        return Status::InternalError("fail to create tablet");
+        return tablet_or.status().clone_and_prepend("fail to create tablet");
     }
 
     LOG(INFO) << "Created tablet " << tablet_id << ", cost " << (MonotonicMillis() - start_ms) << "ms.";
     return Status::OK();
 }
 
-TabletSharedPtr TabletManager::_internal_create_tablet_unlocked(AlterTabletType alter_type,
-                                                                const TCreateTabletReq& request, bool is_schema_change,
-                                                                const Tablet* base_tablet,
-                                                                const std::vector<DataDir*>& data_dirs) {
+StatusOr<TabletSharedPtr> TabletManager::_internal_create_tablet_unlocked(AlterTabletType alter_type,
+                                                                          const TCreateTabletReq& request,
+                                                                          bool is_schema_change,
+                                                                          const Tablet* base_tablet,
+                                                                          const std::vector<DataDir*>& data_dirs) {
     // If in schema-change state, base_tablet must also be provided.
     // i.e., is_schema_change and base_tablet are either assigned or not assigned
     DCHECK((is_schema_change && base_tablet) || (!is_schema_change && !base_tablet));
@@ -277,10 +278,8 @@ TabletSharedPtr TabletManager::_internal_create_tablet_unlocked(AlterTabletType 
     // NOTE: The existence of tablet_id and schema_hash has already been checked,
     // no need check again here.
 
-    auto tablet = _create_tablet_meta_and_dir_unlocked(request, is_schema_change, base_tablet, data_dirs);
-    if (tablet == nullptr) {
-        return nullptr;
-    }
+    ASSIGN_OR_RETURN(auto tablet,
+                     _create_tablet_meta_and_dir_unlocked(request, is_schema_change, base_tablet, data_dirs));
     CHECK_EQ(request.tablet_id, tablet->tablet_id());
     CHECK_EQ(request.tablet_schema.schema_hash, tablet->schema_hash());
 
@@ -355,30 +354,43 @@ TabletSharedPtr TabletManager::_internal_create_tablet_unlocked(AlterTabletType 
     }
     // something is wrong, we need clear environment
     if (is_tablet_added) {
-        status = _drop_tablet_unlocked(tablet->tablet_id(), kMoveFilesToTrash);
-        LOG_IF(WARNING, !status.ok()) << "Fail to drop tablet when create tablet failed: " << status.to_string();
+        // Not reachable today: is_tablet_added is set by the last step above, so status is always OK once it
+        // is true. Kept for a failing step added after _add_tablet_unlocked, which must remove the tablet from
+        // the tablet map instead of only deleting its files.
+        Status drop_st = _drop_tablet_unlocked(tablet->tablet_id(), kMoveFilesToTrash);
+        LOG_IF(WARNING, !drop_st.ok()) << "Fail to drop tablet when create tablet failed: " << drop_st.to_string();
     } else {
         tablet->delete_all_files();
         (void)TabletMetaManager::remove(data_dir, tablet->tablet_id(), tablet->schema_hash());
     }
-    return nullptr;
+    return status;
 }
 
-TabletSharedPtr TabletManager::_create_tablet_meta_and_dir_unlocked(const TCreateTabletReq& request,
-                                                                    bool is_schema_change, const Tablet* base_tablet,
-                                                                    const std::vector<DataDir*>& data_dirs) {
+StatusOr<TabletSharedPtr> TabletManager::_create_tablet_meta_and_dir_unlocked(const TCreateTabletReq& request,
+                                                                              bool is_schema_change,
+                                                                              const Tablet* base_tablet,
+                                                                              const std::vector<DataDir*>& data_dirs) {
+    // Only the steps that touch a data dir are retried on the next one, so that a single bad disk
+    // does not fail the creation. The last disk error is returned if every data dir fails.
+    Status last_status = Status::InternalError("no data dir available to create tablet");
     for (const auto& data_dir : data_dirs) {
-        TabletMetaSharedPtr tablet_meta;
-        Status st = _create_tablet_meta_unlocked(request, data_dir, is_schema_change, base_tablet, &tablet_meta);
+        uint64_t shard_id = 0;
+        Status st = data_dir->get_shard(&shard_id);
         if (!st.ok()) {
-            LOG(WARNING) << "Fail to create tablet meta. root=" << data_dir->path() << " status=" << st.to_string();
+            LOG(WARNING) << "Fail to get root path shard. root=" << data_dir->path() << " status=" << st;
+            last_status = st.clone_and_prepend("fail to get root path shard");
             continue;
         }
+
+        // The tablet meta does not depend on the data dir, so a failure here is not retried on other data dirs.
+        TabletMetaSharedPtr tablet_meta;
+        RETURN_IF_ERROR(_create_tablet_meta_unlocked(request, shard_id, is_schema_change, base_tablet, &tablet_meta));
 
         TabletSharedPtr new_tablet = Tablet::create_tablet_from_meta(tablet_meta, data_dir, _table_metrics_mgr);
         st = fs::create_directories(new_tablet->schema_hash_path());
         if (!st.ok()) {
             LOG(WARNING) << "Fail to create " << new_tablet->schema_hash_path() << ": " << st.to_string();
+            last_status = st;
             continue;
         }
 
@@ -388,18 +400,20 @@ TabletSharedPtr TabletManager::_create_tablet_meta_and_dir_unlocked(const TCreat
             Status st = fs::sync_dir(tablet_id_path.string());
             if (!st.ok()) {
                 LOG(WARNING) << "Fail to sync " << tablet_id_path.string() << ": " << st.to_string();
+                last_status = st;
                 continue;
             }
             std::filesystem::path shard_id_path = tablet_id_path.parent_path();
             st = fs::sync_dir(shard_id_path.string());
             if (!st.ok()) {
                 LOG(WARNING) << "Fail to sync " << shard_id_path.string() << ": " << st.to_string();
+                last_status = st;
                 continue;
             }
         }
         return new_tablet;
     }
-    return nullptr;
+    return last_status;
 }
 
 Status TabletManager::drop_tablet(TTabletId tablet_id, TabletDropFlag flag) {
@@ -1497,7 +1511,7 @@ Status TabletManager::_create_inital_rowset_unlocked(const TCreateTabletReq& req
     return st;
 }
 
-Status TabletManager::_create_tablet_meta_unlocked(const TCreateTabletReq& request, DataDir* store,
+Status TabletManager::_create_tablet_meta_unlocked(const TCreateTabletReq& request, uint64_t shard_id,
                                                    bool is_schema_change, const Tablet* base_tablet,
                                                    TabletMetaSharedPtr* tablet_meta) {
     uint32_t next_unique_id = 0;
@@ -1507,10 +1521,11 @@ Status TabletManager::_create_tablet_meta_unlocked(const TCreateTabletReq& reque
         normal_request.tablet_schema.columns.emplace_back();
         TColumn& column = normal_request.tablet_schema.columns.back();
         column.__set_column_name(Schema::FULL_ROW_COLUMN);
-        TColumnType ctype;
-        ctype.__set_type(TPrimitiveType::VARCHAR);
-        ctype.__set_len(TypeDescriptor::MAX_VARCHAR_LENGTH);
-        column.__set_column_type(ctype);
+        column.__set_type_desc(TYPE_VARCHAR_DESC.to_thrift());
+        // Keep index_len at 0, the value the legacy TColumnType path always produced for this column.
+        // Leaving it unset would make t_column_to_pb_column fall back to 10 for VARCHAR and change the
+        // persisted ColumnPB.index_length of newly created tablets.
+        column.__set_index_len(0);
         column.__set_aggregation_type(TAggregationType::REPLACE);
         column.__set_is_allow_null(false);
         column.__set_default_value("");
@@ -1578,11 +1593,6 @@ Status TabletManager::_create_tablet_meta_unlocked(const TCreateTabletReq& reque
                   << base_tablet_schema->next_column_unique_id() << " to:" << next_unique_id;
     }
 
-    uint64_t shard_id = 0;
-    if (!store->get_shard(&shard_id).ok()) {
-        LOG(WARNING) << "Fail to get root path shard";
-        return Status::InternalError("fail to get root path shard");
-    }
     // We generate a new tablet_uid for this new tablet.
     return TabletMeta::create(normal_request, TabletUid::gen_uid(), shard_id, next_unique_id, col_idx_to_unique_id,
                               tablet_meta);

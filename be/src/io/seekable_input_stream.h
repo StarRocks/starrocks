@@ -101,8 +101,9 @@ public:
     // and returns at once; a later read of such a block joins the fill in flight instead of issuing a GET
     // of its own. Only the shared-data cache implements it, and only while the remote I/O scheduler is
     // enabled. Unlike touch_cache(), a stream that cannot do it says so instead of pretending to succeed.
-    // `urgent` marks blocks the caller is about to read anyway and only wants fetched in parallel: they are
-    // scheduled as a demand, ahead of read-ahead and outside its bounds.
+    // `urgent` marks blocks the caller is about to read anyway and only wants fetched in parallel: the first of them,
+    // up to twice the remote I/O scheduler's IO threads, are scheduled as reads the caller waits for, ahead of
+    // read-ahead and outside its bounds; the rest are read-ahead like the blocks of a call that is not urgent.
     virtual StatusOr<std::shared_ptr<CacheWarmHandle>> warm_cache_async(int64_t offset, size_t length,
                                                                         bool urgent = false) {
         return Status::NotSupported("warm_cache_async");

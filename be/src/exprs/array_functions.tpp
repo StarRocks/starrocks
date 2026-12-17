@@ -1263,8 +1263,13 @@ public:
     static ColumnPtr process(FunctionContext* ctx, const Columns& columns) {
         DCHECK_EQ(columns.size(), 2);
 
-        if (columns[0]->only_null() || columns[1]->only_null()) {
+        if (columns[0]->only_null()) {
             return columns[0];
+        }
+        if (columns[1]->only_null()) {
+            // columns[0] may be a column of the input chunk, and the caller may wrap the result in a NullableColumn
+            // or filter it in place, so hand back a column of its own.
+            return columns[0]->clone();
         }
 
         size_t chunk_size = columns[0]->size();
@@ -1768,6 +1773,20 @@ static inline Status array_generate_too_many_elements() {
             fmt::format("array_generate would produce more than {} elements", kArrayGenerateMaxElements));
 }
 
+// The next element of a DATE/DATETIME series. DateValue::add returns INVALID_DATE for any result outside
+// [0000-01-01, 9999-12-31], but a series also accepts the zero date 0000-00-00 (is_valid_non_strict), 32 days
+// before 0000-01-01. A DAY or WEEK step that lands exactly on it keeps reaching it, as before the range check.
+template <TimeUnit TIME_UNIT, typename ValueType>
+static inline ValueType array_generate_next(const ValueType& current, int32_t step) {
+    if constexpr (std::is_same_v<ValueType, DateValue> && (TIME_UNIT == TimeUnit::DAY || TIME_UNIT == TimeUnit::WEEK)) {
+        const int64_t days = TIME_UNIT == TimeUnit::WEEK ? 7 * static_cast<int64_t>(step) : step;
+        if (static_cast<int64_t>(current.julian()) + days == date::ZERO_EPOCH_JULIAN) {
+            return DateValue{date::ZERO_EPOCH_JULIAN};
+        }
+    }
+    return current.template add<TIME_UNIT>(step);
+}
+
 #define DEFINE_ARRAY_GENERATE_FN(NAME, TIME_UNIT)                                                                  \
     template <LogicalType LType, LogicalType ResultType>                                                           \
     static StatusOr<ColumnPtr> array_generate_function_##NAME(FunctionContext* ctx, const Columns& columns) {      \
@@ -1860,7 +1879,7 @@ static inline Status array_generate_too_many_elements() {
                 data_column->append_datum(current);                                                                \
                 total_elements_num++;                                                                              \
                                                                                                                    \
-                ValueType next = current.template add<TIME_UNIT>(actual_step);                                     \
+                ValueType next = array_generate_next<TIME_UNIT>(current, actual_step);                             \
                                                                                                                    \
                 if (!next.is_valid_non_strict()) break;                                                            \
                                                                                                                    \

@@ -26,6 +26,7 @@ pull_request_rules:
     actions:
       comment:
         # The author of a backport is Mergify itself; its assignees are the people to ping.
-        message: "{% for login in assignee %}@{{ login }} {% endfor %}This backport has
+        # Mergify only substitutes variables (no Jinja2); {{ assignees }} renders as @-mentions.
+        message: "{{ assignees }} This backport has
           conflicts. Resolve them on this branch and push, then remove the `conflicts`
           label; or close it and open your own backport PR."

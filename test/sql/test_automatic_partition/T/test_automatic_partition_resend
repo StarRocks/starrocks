@@ -1,0 +1,29 @@
+-- name: test_automatic_partition_resend_keeps_null_filtered
+-- A Merge Commit load runs on the pipeline engine and its plan has no output exprs, so the tablet sink validates the
+-- chunk in place. When one chunk holds a row whose partition does not exist yet and a row with a NULL in a NOT NULL
+-- column, the sink requests the partition and gets the same chunk again once it exists: the NULL row must stay
+-- filtered on that second send, not be written with the value under the NULL.
+create database db_${uuid0};
+use db_${uuid0};
+CREATE TABLE t_key (k1 BIGINT NOT NULL, dt DATETIME NOT NULL, v1 BIGINT NOT NULL, v2 VARCHAR(32) NULL) PRIMARY KEY (k1, dt) PARTITION BY date_trunc('day', dt) DISTRIBUTED BY HASH(k1) BUCKETS 2 PROPERTIES ("replication_num" = "1");
+CREATE TABLE t_strict (k1 BIGINT NOT NULL, dt DATETIME NOT NULL, v1 BIGINT NOT NULL, v2 VARCHAR(32) NULL) PRIMARY KEY (k1, dt) PARTITION BY date_trunc('day', dt) DISTRIBUTED BY HASH(k1) BUCKETS 2 PROPERTIES ("replication_num" = "1");
+CREATE TABLE t_val (k1 BIGINT NOT NULL, dt DATETIME NOT NULL, v1 BIGINT NOT NULL, v2 VARCHAR(32) NULL) PRIMARY KEY (k1, dt) PARTITION BY date_trunc('day', dt) DISTRIBUTED BY HASH(k1) BUCKETS 2 PROPERTIES ("replication_num" = "1");
+INSERT INTO t_key VALUES (0, '2026-12-02 00:00:00', 999, 'orig');
+INSERT INTO t_strict VALUES (0, '2026-12-02 00:00:00', 999, 'orig');
+
+-- Row 1 needs the new partition p20261203. Row 2 has a NULL key, which would become 0 and overwrite the existing row.
+-- Each load prints its status, then its own state and scan / sink / filtered rows, looked up by the label it returns
+-- once the state is final. The commands sit in { ...; }: SQL-Tester takes a leading name= as a variable to set.
+shell: { r=$(printf '1,2026-12-03 00:00:00,10,a\n\\N,2026-12-02 00:00:00,20,b\n2,2026-12-02 00:00:00,30,c' | curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "enable_merge_commit:true" -H "merge_commit_async:false" -H "merge_commit_interval_ms:1000" -H "merge_commit_parallel:1" -H "max_filter_ratio:1" -H "column_separator:," --data-binary @- ${url}/api/db_${uuid0}/t_key/_stream_load); printf '%s' "$r" | jq -r '.Status'; l=$(printf '%s' "$r" | jq -r '.Label'); for i in $(seq 1 30); do s=$(${mysql_cmd} -Ne "select STATE, SCAN_ROWS, SINK_ROWS, FILTERED_ROWS from information_schema.loads where LABEL = '$l'"); case "$s" in FINISHED*|CANCELLED*) break;; esac; sleep 1; done; printf '%s\n' "$s"; }
+select * from t_key order by dt, k1;
+function: print_query_columns("show partitions from t_key", "PartitionName")
+
+-- The same load with the default max_filter_ratio 0 fails on the data quality check, for the one filtered row, and
+-- leaves the existing row as it was.
+shell: { r=$(printf '1,2026-12-03 00:00:00,10,a\n\\N,2026-12-02 00:00:00,20,b\n2,2026-12-02 00:00:00,30,c' | curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "enable_merge_commit:true" -H "merge_commit_async:false" -H "merge_commit_interval_ms:1000" -H "merge_commit_parallel:1" -H "column_separator:," --data-binary @- ${url}/api/db_${uuid0}/t_strict/_stream_load); printf '%s' "$r" | jq -r '.Status, (.Message | contains("data quality issue"))'; l=$(printf '%s' "$r" | jq -r '.Label'); for i in $(seq 1 30); do s=$(${mysql_cmd} -Ne "select STATE, SCAN_ROWS, SINK_ROWS, FILTERED_ROWS from information_schema.loads where LABEL = '$l'"); case "$s" in FINISHED*|CANCELLED*) break;; esac; sleep 1; done; printf '%s\n' "$s"; }
+select * from t_strict order by dt, k1;
+
+-- A NULL in the NOT NULL value column, all rows in the new partition p20261203.
+shell: { r=$(printf '1,2026-12-03 00:00:00,10,a\n2,2026-12-03 00:00:00,\\N,b\n3,2026-12-03 00:00:00,30,c' | curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "enable_merge_commit:true" -H "merge_commit_async:false" -H "merge_commit_interval_ms:1000" -H "merge_commit_parallel:1" -H "max_filter_ratio:1" -H "column_separator:," --data-binary @- ${url}/api/db_${uuid0}/t_val/_stream_load); printf '%s' "$r" | jq -r '.Status'; l=$(printf '%s' "$r" | jq -r '.Label'); for i in $(seq 1 30); do s=$(${mysql_cmd} -Ne "select STATE, SCAN_ROWS, SINK_ROWS, FILTERED_ROWS from information_schema.loads where LABEL = '$l'"); case "$s" in FINISHED*|CANCELLED*) break;; esac; sleep 1; done; printf '%s\n' "$s"; }
+select * from t_val order by dt, k1;
+drop database db_${uuid0} force;

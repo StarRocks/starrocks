@@ -245,7 +245,11 @@ public class TFragmentInstanceFactory {
 
                 result.setPred_tree_params(sessionVariable.getPredicateTreeParams());
 
-                if (CollectionUtils.isNotEmpty(fragment.getCollectExecStatsIds())) {
+                // The ids cover the whole query, and a BE takes them only from the first request of the query
+                // (QueryRuntimeState::init_node_exec_stats runs once). Send them with the requests that carry the
+                // query's descriptor table, the first one to each worker, rather than with every request: in a
+                // plan with thousands of fragments the copies made up most of the deployed bytes.
+                if (descTable == jobSpec.getDescTable() && CollectionUtils.isNotEmpty(fragment.getCollectExecStatsIds())) {
                     result.setExec_stats_node_ids(fragment.getCollectExecStatsIds());
                 }
             }

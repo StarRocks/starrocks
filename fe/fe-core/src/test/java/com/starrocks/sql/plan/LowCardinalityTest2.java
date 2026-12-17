@@ -20,6 +20,7 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.planner.OlapScanNode;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
 import com.starrocks.sql.optimizer.dump.QueryDumpSerializer;
@@ -41,6 +42,8 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class LowCardinalityTest2 extends PlanTestBase {
     @BeforeAll
@@ -204,7 +207,6 @@ public class LowCardinalityTest2 extends PlanTestBase {
         connectContext.getSessionVariable().setSqlMode(2);
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
         connectContext.getSessionVariable().setCboCteReuse(false);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
         connectContext.getSessionVariable().setEnableEliminateAgg(false);
         connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(false);
     }
@@ -213,7 +215,6 @@ public class LowCardinalityTest2 extends PlanTestBase {
     public static void afterClass() {
         connectContext.getSessionVariable().setSqlMode(0);
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(false);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(false);
     }
 
     // Query-dump capture path: enabling the dump makes buildPlan install a real QueryDumpInfo (shouldDumpQuery()
@@ -1063,9 +1064,14 @@ public class LowCardinalityTest2 extends PlanTestBase {
         sql = "select count(*) from supplier where if(S_ADDRESS = 'kks',cast(S_COMMENT as boolean), false) " +
                 "and S_COMMENT not like '%kks%'";
         plan = getFragmentPlan(sql);
-        assertContains(plan, "  1:SELECT\n" +
+        assertContains(plan, "  2:SELECT\n" +
                 "  |  predicates: if(DictDecode(12: S_ADDRESS, [<place-holder> = 'kks']), " +
                 "DictDecode(13: S_COMMENT, [CAST(<place-holder> AS BOOLEAN)]), FALSE)\n" +
+                "  |  \n" +
+                "  1:Project\n" +
+                "  |  <slot 11> : 1\n" +
+                "  |  <slot 12> : 12: S_ADDRESS\n" +
+                "  |  <slot 13> : 13: S_COMMENT\n" +
                 "  |  \n" +
                 "  0:OlapScanNode\n" +
                 "     TABLE: supplier\n" +
@@ -1824,7 +1830,7 @@ public class LowCardinalityTest2 extends PlanTestBase {
             String sql = "with v1 as( select S_ADDRESS a, count(*) b from supplier group by S_ADDRESS) " +
                     "select x1.a, x1.b from v1 x1 join v1 x2 on x1.a=x2.a";
             String plan = getThriftPlan(sql);
-            Assertions.assertFalse(
+            Assertions.assertTrue(
                     plan.contains("query_global_dicts:[TGlobalDict(columnId:28, strings:[6D 6F 63 6B], ids:[1]"));
         } finally {
             connectContext.getSessionVariable().setCboCteReuse(cboCteReuse);
@@ -3400,16 +3406,16 @@ public class LowCardinalityTest2 extends PlanTestBase {
                   """;
         String plan = getVerboseExplain(sql);
         assertContains(plan, "  Global Dict Exprs:\n" +
-                "    36: DictDefine(35: c_user, [upper(<place-holder>)])\n" +
-                "    37: DictDefine(35: c_user, [<place-holder>])\n" +
+                "    37: DictDefine(35: c_user, [upper(<place-holder>)])\n" +
+                "    38: DictDefine(35: c_user, [<place-holder>])\n" +
                 "\n" +
-                "  10:Decode\n" +
-                "  |  <dict id 36> : <string id 34>\n" +
+                "  11:Decode\n" +
+                "  |  <dict id 37> : <string id 34>\n" +
                 "  |  cardinality: 1\n" +
                 "  |  \n" +
-                "  9:Project\n" +
+                "  10:Project\n" +
                 "  |  output columns:\n" +
-                "  |  36 <-> DictDefine([37: c_user, INT, true], [upper[(<place-holder>); args: VARCHAR; result: " +
+                "  |  37 <-> DictDefine([38: c_user, INT, true], [upper[(<place-holder>); args: VARCHAR; result: " +
                 "VARCHAR; args nullable: true; result nullable: true]])\n" +
                 "  |  cardinality: 1", plan);
     }
@@ -3633,5 +3639,131 @@ public class LowCardinalityTest2 extends PlanTestBase {
                 "  3:SELECT\n" +
                 "  |  predicates: DictDecode(16: c_user, [<place-holder> = 'str'])\n" +
                 "  |  cardinality: 1", plan);
+    }
+
+    // Every column a dict expression of a CTE producer's fragment refers to must be read or computed in that fragment;
+    // otherwise it was inherited from the fragment holding the CTE anchor. The FE check in
+    // PlanFragment.toThrift only rejects dict expressions in a fragment without any dict, so a producer with dicts of
+    // its own hides such a leak; check the plan text instead. Returns the number of CTE producers.
+    private static int assertCteProducersOnlyCarryTheirOwnDictExprs(String plan) {
+        int producers = 0;
+        for (String fragment : plan.split("(?=PLAN FRAGMENT )")) {
+            if (!fragment.contains("MultiCastDataSinks")) {
+                continue;
+            }
+            producers++;
+            int start = fragment.indexOf("Global Dict Exprs:");
+            if (start < 0) {
+                continue;
+            }
+            int end = fragment.indexOf("\n\n", start);
+            String exprs = fragment.substring(start, end < 0 ? fragment.length() : end);
+            String rest = fragment.substring(0, start) + (end < 0 ? "" : fragment.substring(end));
+            // "<id>: DictDefine(<column id>: <column>, ...)": the fragment uses the expression if it reads the column or
+            // refers to the expression's own id, e.g. in a Decode node ("<dict id <id>>") or as a slot ("[<id>: ")
+            Matcher matcher = Pattern.compile("(\\d+): Dict\\w+\\((?:\\d+: )?(\\w+)").matcher(exprs);
+            while (matcher.find()) {
+                String id = matcher.group(1);
+                String column = matcher.group(2);
+                Assertions.assertTrue(Pattern.compile("\\b" + column + "\\b|dict id " + id + ">|\\[" + id + ": ")
+                                .matcher(rest).find(),
+                        "CTE producer carries a dict expression on " + column + " that it does not use:\n" + fragment);
+            }
+        }
+        return producers;
+    }
+
+    @Test
+    public void testCteProducersOnlyCarryTheirOwnDictExprs() throws Exception {
+        // The shapes that make a CTE producer, with and without a dict of the producer's own (which hides a leaked
+        // dict expression from the FE check), in one- and two-phase aggregation.
+        List<String> sqls = List.of(
+                // an explicit WITH referenced twice
+                "with c as (select S_COMMENT, max(S_NAME) n from supplier group by S_COMMENT) " +
+                        "select upper(S_ADDRESS) from supplier join c on supplier.S_COMMENT = c.S_COMMENT union all " +
+                        "select lower(S_ADDRESS) from supplier join c on supplier.S_NAME = c.n",
+                // nested CTEs: the inner producer must not inherit the outer producer's dict columns either
+                "with a as (select S_COMMENT, S_NAME from supplier where S_SUPPKEY > 1), " +
+                        "b as (select max(S_COMMENT) m from a union all select min(S_NAME) from a) " +
+                        "select S_ADDRESS from supplier where S_COMMENT in (select m from b) union all " +
+                        "select S_PHONE from supplier where S_NAME in (select m from b)",
+                // NOT IN builds its CTE by itself
+                "select S_ADDRESS not in (select S_COMMENT from supplier group by S_COMMENT), " +
+                        "S_ADDRESS = (select max(S_COMMENT) from supplier) from supplier",
+                // the producer outputs dict columns that the consumers compute on
+                "with c as (select S_ADDRESS, S_COMMENT from supplier where S_SUPPKEY > 1) " +
+                        "select upper(S_ADDRESS) from c where S_COMMENT = 'a' union all select lower(S_COMMENT) from c");
+        SessionVariable sv = connectContext.getSessionVariable();
+        boolean cteReuse = sv.isCboCteReuse();
+        double cteReuseRatio = sv.getCboCTERuseRatio();
+        int aggStage = sv.getNewPlannerAggStage();
+        sv.setCboCteReuse(true);
+        sv.setCboCTERuseRatio(0);
+        try {
+            for (int stage : List.of(1, 2)) {
+                sv.setNewPlanerAggStage(stage);
+                for (String sql : sqls) {
+                    String plan = getVerboseExplain(sql);
+                    Assertions.assertTrue(assertCteProducersOnlyCarryTheirOwnDictExprs(plan) > 0,
+                            "no CTE producer for " + sql + "\n" + plan);
+                    Assertions.assertTrue(plan.contains("Dict"), "no dict optimization for " + sql + "\n" + plan);
+                    getThriftPlan(sql);
+                }
+            }
+        } finally {
+            sv.setCboCteReuse(cteReuse);
+            sv.setCboCTERuseRatio(cteReuseRatio);
+            sv.setNewPlanerAggStage(aggStage);
+        }
+    }
+
+    // A CTE whose consumers are self-joined with a shuffle join on its string columns (TPC-DS Q47/Q57 shape):
+    // the shuffle join decodes the consumer columns, but that must not stop the CTE producer from keeping the
+    // columns dict-encoded through its aggregate and analytic functions.
+    @Test
+    public void testCTEConsumerShuffleJoinKeepsProducerEncoded() throws Exception {
+        String sql = """
+                WITH v1 AS (
+                  SELECT c_dept, c_user, d_date, sum(cpc) s,
+                    avg(sum(cpc)) OVER (PARTITION BY c_dept, c_user) avg_s,
+                    rank() OVER (PARTITION BY c_dept, c_user ORDER BY d_date) rn
+                  FROM low_card_t1
+                  GROUP BY c_dept, c_user, d_date
+                )
+                SELECT /*+ SET_VAR(cbo_cte_reuse=true, cbo_cte_reuse_rate_v2=0) */
+                  v1.c_dept, v1.c_user, v1.s, v2.s, v3.s
+                FROM v1 JOIN [shuffle] v1 v2
+                  ON v1.c_dept = v2.c_dept AND v1.c_user = v2.c_user AND v1.rn = v2.rn + 1
+                JOIN [shuffle] v1 v3
+                  ON v1.c_dept = v3.c_dept AND v1.c_user = v3.c_user AND v1.rn = v3.rn - 1
+                ORDER BY v1.c_dept, v1.c_user
+                LIMIT 100
+                """;
+        String plan = getFragmentPlan(sql);
+        assertContains(plan, "  6:Decode\n" +
+                "  |  <dict id 59> : <string id 2>\n" +
+                "  |  <dict id 60> : <string id 3>\n" +
+                "  |  \n" +
+                "  5:Project");
+        assertContains(plan, "  3:ANALYTIC\n" +
+                "  |  functions: [, rank(), ]\n" +
+                "  |  partition by: 60: c_dept, 59: c_user");
+        assertContains(plan, "  |  analytic partition by: 60: c_dept, 59: c_user");
+        assertContains(plan, "  |  group by: 60: c_dept, 59: c_user, 1: d_date");
+    }
+
+    // A CTE consumer column that is decoded at the CTE produce must not leave the other UNION ALL branch, whose
+    // dictionary was merged with the producer column, dict-encoded.
+    @Test
+    public void testCTEProduceDecodeWithUnionMergedDict() throws Exception {
+        String sql = """
+                WITH v AS (SELECT S_ADDRESS FROM supplier GROUP BY S_ADDRESS)
+                SELECT /*+ SET_VAR(cbo_cte_reuse=true, cbo_cte_reuse_rate_v2=0) */ u.S_ADDRESS
+                FROM (SELECT S_ADDRESS FROM v UNION ALL SELECT S_ADDRESS FROM supplier) u
+                JOIN [shuffle] v b ON u.S_ADDRESS = b.S_ADDRESS
+                """;
+        // plan validation rejects a UNION whose branches disagree on the column type
+        getVerboseExplain(sql);
+        getThriftPlan(sql);
     }
 }

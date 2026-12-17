@@ -387,7 +387,15 @@ protected:
             constexpr int max_simd_case_when_size = 8;
 
             // optimization for no-nullable Arithmetic Type
-            if constexpr (isArithmeticLT<ResultType>) {
+#if defined(__AVX2__)
+            constexpr bool enable_simd_mulselector = isArithmeticLT<ResultType> || lt_is_date_or_datetime<ResultType>;
+#else
+            constexpr bool enable_simd_mulselector = isArithmeticLT<ResultType>;
+#endif
+            if constexpr (enable_simd_mulselector) {
+                static_assert(!lt_is_date_or_datetime<ResultType> ||
+                              (std::is_trivially_copyable_v<RunTimeCppType<ResultType>> &&
+                               (sizeof(RunTimeCppType<ResultType>) == 4 || sizeof(RunTimeCppType<ResultType>) == 8)));
                 bool then_columns_has_null = false;
                 for (const auto& column : then_columns) {
                     then_columns_has_null |= column->has_null();
@@ -406,9 +414,6 @@ protected:
                     }
                     for (int i = 0; i < when_column_size; ++i) {
                         when_columns[i] = ColumnHelper::unpack_and_duplicate_const_column(size, when_columns[i]);
-                    }
-                    for (int i = 0; i < when_column_size; ++i) {
-                        ColumnHelper::merge_nullable_filter(when_columns[i]->as_mutable_raw_ptr());
                     }
 
                     using ResultContainer = typename RunTimeColumnType<ResultType>::Container;
@@ -728,6 +733,17 @@ private:
     //   If ALL `WHEN` is null, return NULL
     //   If `CASE` equals `WHEN`, return `THEN`
     //   If `CASE` can't match ANY `WHEN`, return NULL
+    // An ARRAY / MAP / STRUCT value matches a WHEN the way v = w is true, as in CASE WHEN v = w: a NULL element
+    // makes the comparison NULL, which does not match, so the result does not depend on how many WHENs there
+    // are (a single WHEN is planned as if(v = w, ...)). Other row-wise types keep the null-safe comparison.
+    static bool _when_matches(const Column& when_column, const Column& case_data, size_t row) {
+        if constexpr (lt_is_collection<WhenType>) {
+            return when_column.equals(row, case_data, row, false) == Column::EQUALS_TRUE;
+        } else {
+            return when_column.equals(row, case_data, row);
+        }
+    }
+
     StatusOr<ColumnPtr> evaluate_case(ExprContext* context, Chunk* chunk) {
         ColumnPtr else_column = nullptr;
         if (!_has_else_expr) {
@@ -800,7 +816,7 @@ private:
             for (auto row = 0; row < size; ++row) {
                 int i = 0;
                 while ((i < when_num) && ((case_nulls != nullptr && case_nulls->immutable_data()[row]) ||
-                                          !when_columns[i]->equals(row, *case_data, row))) {
+                                          !_when_matches(*when_columns[i], *case_data, row))) {
                     ++i;
                 }
                 if (then_columns[i]->is_null(row)) {

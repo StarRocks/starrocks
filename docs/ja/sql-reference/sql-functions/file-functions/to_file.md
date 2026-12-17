@@ -13,6 +13,8 @@ import Experimental from '../../../_assets/commonMarkdown/_experimental.mdx'
 
 `named_struct(...)` や STRUCT カラムなどの STRUCT 式から一時的な [FILE](../../data-types/other-data-types/FILE.md) 値を構築します。ストレージへのアクセスやメタデータの推論は行いません。
 
+この関数は v4.2.1 以降でサポートされています。
+
 ## 構文
 
 ```sql

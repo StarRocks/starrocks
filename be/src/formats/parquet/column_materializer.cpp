@@ -282,6 +282,13 @@ Status ColumnMaterializer::fill_dst_column(SlotId slot_id, ColumnPtr& dst, Colum
 void ColumnMaterializer::collect_io_ranges(std::vector<SharedBufferedInputStream::IORange>* ranges, int64_t* end,
                                            ColumnIOTypeFlags types) {
     _read_range_planner->collect_ranges(_active_column_indices, true, ranges, end, types);
+    // Reserved slots are read with the active columns. A physical one (_row_id written by compaction) must join the
+    // coalesced ranges too, or each of its pages becomes a separate direct read.
+    for (const auto* slot : _param.scan_ctx->reserved_field_slots) {
+        if (auto it = _column_readers->find(slot->id()); it != _column_readers->end()) {
+            it->second->collect_column_io_range(ranges, end, types, true);
+        }
+    }
     // Still plan lazy column ranges so that materialize_slot() can read them
     // when triggered during compound OR eval.  Range planning alone does NOT
     // cause IO — only read_range() does.

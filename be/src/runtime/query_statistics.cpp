@@ -124,16 +124,15 @@ void QueryStatistics::to_pb(PQueryStatistics* statistics) {
         for (const auto& [plan_node_id, counters] : _per_scan_stats_items) {
             per_scan_counters_to_pb(plan_node_id, counters, statistics->add_per_scan_stats_items());
         }
-    }
-
-    for (const auto& [node_id, exec_stats_item] : _exec_stats_items) {
-        auto new_exec_stats_item = statistics->add_node_exec_stats_items();
-        new_exec_stats_item->set_node_id(node_id);
-        new_exec_stats_item->set_push_rows(exec_stats_item->push_rows);
-        new_exec_stats_item->set_pull_rows(exec_stats_item->pull_rows);
-        new_exec_stats_item->set_index_filter_rows(exec_stats_item->index_filter_rows);
-        new_exec_stats_item->set_rf_filter_rows(exec_stats_item->rf_filter_rows);
-        new_exec_stats_item->set_pred_filter_rows(exec_stats_item->pred_filter_rows);
+        for (const auto& [node_id, exec_stats_item] : _exec_stats_items) {
+            auto new_exec_stats_item = statistics->add_node_exec_stats_items();
+            new_exec_stats_item->set_node_id(node_id);
+            new_exec_stats_item->set_push_rows(exec_stats_item->push_rows);
+            new_exec_stats_item->set_pull_rows(exec_stats_item->pull_rows);
+            new_exec_stats_item->set_index_filter_rows(exec_stats_item->index_filter_rows);
+            new_exec_stats_item->set_rf_filter_rows(exec_stats_item->rf_filter_rows);
+            new_exec_stats_item->set_pred_filter_rows(exec_stats_item->pred_filter_rows);
+        }
     }
 }
 
@@ -193,10 +192,10 @@ void QueryStatistics::clear() {
     read_local_cnt = 0;
     read_remote_cnt = 0;
     transmitted_bytes = 0;
-    _stats_items.clear();
-    _exec_stats_items.clear();
     {
         std::lock_guard l(_lock);
+        _stats_items.clear();
+        _exec_stats_items.clear();
         _ai_statistics.reset();
         _per_scan_stats_items.clear();
     }
@@ -252,6 +251,7 @@ void QueryStatistics::add_stats_item(QueryStatisticsItemPB& stats_item) {
 
 void QueryStatistics::add_exec_stats_item(uint32_t node_id, int64_t push, int64_t pull, int64_t pred_filter,
                                           int64_t index_filter, int64_t rf_filter) {
+    std::lock_guard l(_lock);
     update_exec_stats_item(node_id, push, pull, pred_filter, index_filter, rf_filter);
 }
 

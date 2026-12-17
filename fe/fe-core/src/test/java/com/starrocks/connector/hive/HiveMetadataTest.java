@@ -306,6 +306,17 @@ public class HiveMetadataTest {
     }
 
     @Test
+    public void testGetTableStatisticsWithoutPartitionKeysDeclines() {
+        // a partitioned table given no partition keys has no statistics: counting every partition could list the
+        // whole table while planning
+        HiveTable hiveTable = (HiveTable) hiveMetadata.getTable(new ConnectContext(), "db1", "table1");
+        Map<ColumnRefOperator, Column> columns = new HashMap<>();
+        columns.put(new ColumnRefOperator(0, IntegerType.INT, "col1", true), null);
+        Assertions.assertNull(hiveMetadata.getTableStatistics(optimizerContext, hiveTable, columns, null, null, -1,
+                TvrTableSnapshot.empty()));
+    }
+
+    @Test
     public void testShowCreateHiveTbl() {
         HiveTable hiveTable = (HiveTable) hiveMetadata.getTable(new ConnectContext(), "db1", "table1");
         Assertions.assertEquals("CREATE TABLE `table1` (\n" +
@@ -593,7 +604,7 @@ public class HiveMetadataTest {
         hiveMetadata.finishSink("hive_db", "hive_table", Lists.newArrayList(appendCommitInfo()), null);
 
         Assertions.assertEquals(List.of(new TableName("hive_catalog", "hive_db", "hive_table")), invalidated);
-        Assertions.assertEquals(List.of(Config.hive_commit_invalidate_other_fe_timeout_ms), timeouts);
+        Assertions.assertEquals(List.of(Config.external_table_commit_invalidate_other_fe_timeout_ms), timeouts);
         Assertions.assertEquals(List.of(true), committedWhenInvalidated);
         // the other FEs, including one of an earlier version, reload only the written partitions, before the wait
         Assertions.assertEquals(List.of("refresh " + new TableName("hive_catalog", "hive_db", "hive_table")

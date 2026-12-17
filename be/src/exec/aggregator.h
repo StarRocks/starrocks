@@ -579,6 +579,12 @@ public:
 
     void build_hash_set(size_t chunk_size);
     void build_hash_set_with_selection(size_t chunk_size);
+    // Inserts the group by keys of the current chunk into the hash set and, through streaming_selection(),
+    // marks the rows whose key was not in the set before.
+    void build_hash_set_with_new_keys(size_t chunk_size);
+    // Builds the result chunk of a DISTINCT aggregation from the rows build_hash_set_with_new_keys() marked.
+    // The group by columns are filtered in place.
+    Status output_new_distinct_keys(ChunkPtr* chunk);
     void convert_hash_set_to_chunk(int32_t chunk_size, ChunkPtr* chunk);
 
     bool is_pre_cache() { return _aggr_mode == AM_BLOCKING_PRE_CACHE || _aggr_mode == AM_STREAMING_PRE_CACHE; }

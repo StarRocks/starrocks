@@ -166,8 +166,6 @@ public class RangeGroupedScanPlanTest {
         try {
             FeConstants.USE_MOCK_DICT_MANAGER = true;
             context.getSessionVariable().setEnableLowCardinalityOptimize(true);
-            context.getSessionVariable().setUseLowCardinalityOptimizeOnLake(true);
-            context.getSessionVariable().setUseLowCardinalityOptimizeV2(false);
             String sql = SQL.replace("from t ", "from with_dict ")
                     .replace("dt >= 0", "dt >= 0 and label = 'mock'");
             for (String query : List.of(sql, sql + " having count(distinct uid) > 0 order by exp_group limit 10")) {
@@ -188,13 +186,11 @@ public class RangeGroupedScanPlanTest {
         boolean savedMock = FeConstants.USE_MOCK_DICT_MANAGER;
         try {
             FeConstants.USE_MOCK_DICT_MANAGER = true;
-            context.getSessionVariable().setUseLowCardinalityOptimizeOnLake(true);
             String sql = SQL.replace("from t ", "from with_dict ")
                     .replace("dt >= 0", "dt >= 0 and label = 'mock'");
             context.getSessionVariable().setEnableLowCardinalityOptimize(false);
             assertGrouped(plan(sql));
             context.getSessionVariable().setEnableLowCardinalityOptimize(true);
-            context.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
             assertGrouped(plan(sql));
         } finally {
             FeConstants.USE_MOCK_DICT_MANAGER = savedMock;

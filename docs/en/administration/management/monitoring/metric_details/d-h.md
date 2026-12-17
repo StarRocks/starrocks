@@ -413,6 +413,24 @@ For more information on how to build a monitoring service for your StarRocks clu
 - Type: Average
 - Description: Number of jobs in schema change.
 
+## `flat_json_compaction_fallback_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Number of fallback attempts to plain JSON after flattening fails during compaction. This excludes normal plain-JSON merges and memory-budget fallbacks counted by `flat_json_compaction_plain_fallback_total`.
+
+## `flat_json_write_declined_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Number of segment-column writes where JSON flattening is declined because the configured NULL-row threshold is exceeded. All-NULL columns and ordinary results with no useful paths are excluded.
+
+## `flat_json_write_fallback_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Number of fallback attempts to plain JSON after flattening fails during ingestion. Columns with no paths worth flattening are excluded.
+
 ## `float_column_pool_bytes`
 
 - Unit: Bytes
@@ -453,6 +471,26 @@ For more information on how to build a monitoring service for your StarRocks clu
 - Type: Instantaneous
 - Labels: `is_leader`
 - Description: How far the gtid generator's last timestamp is ahead of the local wall clock on the Leader FE (`max(0, lastTimestamp - now)`). A positive value means the generator is ahead of this FE's clock. After failover this is normally at most `gtid_batch_window_ms` and falls back to `0` as wall-clock time catches up. A value that stays much larger than the window means a previously issued timestamp was far ahead of this FE's clock and has been persisted. Reported only by the Leader FE (`is_leader="true"`). Returns `0` before any gtid has been issued, and when the wall clock has caught up.
+
+## `heap_actual_size_bytes`
+
+- Unit: Bytes
+- Type: Instantaneous
+- Description: Memory that the old generation of the FE JVM still held at the end of the last garbage collection that collected it. The current usage of the old generation (`jvm_old_size_bytes` with `type="used"` in the FE metrics) also counts the garbage that has accumulated since that collection, while this metric does not, so it is closer to the memory the FE really needs. It is for diagnosis and is not meant to be alerted on.
+  - In the Prometheus output of the FE, this metric is named `starrocks_fe_heap_actual_size_bytes`. In `information_schema.fe_metrics`, it is named `heap_actual_size_bytes`.
+  - How often the value is refreshed depends on the garbage collector. G1 starts to collect the old generation only after its occupancy reaches the threshold that triggers concurrent marking, so the value is not refreshed before that. After that, it is refreshed at the end of every concurrent marking cycle and after every mixed or full collection.
+  - With a garbage collector that has no generations, such as ZGC or Shenandoah in non-generational mode, the value is the usage of the whole heap after the last collection.
+  - The value is `0` until the first such collection after the FE starts, and `-1` if the JVM does not report it.
+
+## `heap_memory_ratio`
+
+- Unit: Percent
+- Type: Instantaneous
+- Description: `heap_actual_size_bytes` as a percentage of the maximum heap size of the FE JVM (the value of `-Xmx`), from 0 to 100, rounded to two decimal places. It shows how much of the heap is taken by what the old generation still held after its last garbage collection.
+  - In the Prometheus output of the FE, this metric is named `starrocks_fe_heap_memory_ratio`. In `information_schema.fe_metrics`, it is named `heap_memory_ratio`.
+  - The value is refreshed only when `heap_actual_size_bytes` is.
+  - Memory outside the Java heap, such as direct buffers and Metaspace, is not counted.
+  - The value is `0` until the first garbage collection of the old generation after the FE starts, and `-1` if the JVM does not report the values it is calculated from.
 
 ## `hive_write_bytes`
 

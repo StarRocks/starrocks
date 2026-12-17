@@ -16,7 +16,9 @@
 
 #include <algorithm>
 #include <boost/iterator/counting_iterator.hpp>
+#include <cstring>
 
+#include "column/binary_column.h"
 #include "column/column_helper.h"
 #include "column/datum_convert.h"
 #include "column/schema.h"
@@ -27,6 +29,59 @@
 #include "types/logical_type.h"
 
 namespace starrocks {
+
+namespace {
+
+// Compares a routed row's CHAR value with a CHAR bound. The bound was parsed with its value cut at the
+// first NUL (datum_from_string), so the row value is cut the same way. An empty slice may have no
+// buffer behind it, so it never reaches strnlen or memcmp.
+int compare_char_row_with_bound(Slice row, Slice bound) {
+    row.size = row.size > 0 ? strnlen(row.data, row.size) : 0;
+    if (row.size == 0 || bound.size == 0) {
+        return row.size == bound.size ? 0 : (row.size < bound.size ? -1 : 1);
+    }
+    return row.compare(bound);
+}
+
+// The order of PartionKeyComparator (storage_primitive/tablet_info.h; keep the NULL handling in sync),
+// except that a CHAR column is compared by the row value cut at its first NUL. OlapTableSink pads CHAR
+// slots with NULs before the rows are routed, and comparing the padded bytes would put the row
+// ("b", 600) after the bound ("b", 632), because "b\0\0\0" > "b" decides before the second column is
+// looked at. Used only as the comparator of std::upper_bound, which passes the routed row first and a
+// bound second.
+struct CharAwareKeyComparator {
+    const std::vector<bool>* char_columns;
+
+    bool operator()(const ChunkRow& row, const ChunkRow& bound) const {
+        DCHECK_EQ(row.columns->size(), bound.columns->size());
+        for (size_t i = 0; i < row.columns->size(); ++i) {
+            const Column* lc = (*row.columns)[i].get();
+            const Column* rc = (*bound.columns)[i].get();
+            const bool is_l_null = lc->is_null(row.index);
+            const bool is_r_null = rc->is_null(bound.index);
+            int cmp;
+            if (is_l_null || is_r_null) {
+                cmp = is_l_null && is_r_null ? 0 : (is_l_null ? -1 : 1);
+            } else {
+                const Column* ldc = ColumnHelper::get_data_column(lc);
+                const Column* rdc = ColumnHelper::get_data_column(rc);
+                if ((*char_columns)[i]) {
+                    DCHECK(ldc->is_binary() && rdc->is_binary());
+                    cmp = compare_char_row_with_bound(down_cast<const BinaryColumn*>(ldc)->get_slice(row.index),
+                                                      down_cast<const BinaryColumn*>(rdc)->get_slice(bound.index));
+                } else {
+                    cmp = ldc->compare_at(row.index, bound.index, *rdc, -1);
+                }
+            }
+            if (cmp != 0) {
+                return cmp < 0;
+            }
+        }
+        return false;
+    }
+};
+
+} // namespace
 
 Status RangeRouter::init(const std::vector<TTabletRange>& tablet_ranges, const std::vector<TypeDescriptor>& key_types) {
     const size_t num_columns = key_types.size();
@@ -58,8 +113,9 @@ Status RangeRouter::init(const std::vector<TTabletRange>& tablet_ranges, const s
             TypeDescriptor boundary_type = TypeDescriptor::from_thrift(boundary->type);
             // CHAR and VARCHAR share one string domain: StarRocks normalizes CHAR to VARCHAR in
             // expression typing, so a CHAR sort key surfaces here as a VARCHAR routing key while the
-            // tablet-range boundary keeps its declared CHAR type. Their routing comparison is the same
-            // raw-byte memcmp for either type, so accept a CHAR/VARCHAR pairing instead of rejecting it.
+            // tablet-range boundary keeps its declared CHAR type. Accept a CHAR/VARCHAR pairing instead
+            // of rejecting it; a column whose boundary type is CHAR is compared by its value cut at the
+            // first NUL (see CharAwareKeyComparator).
             if (boundary_type.type != key_types[i].type &&
                 !(is_string_type(boundary_type.type) && is_string_type(key_types[i].type))) {
                 return Status::InternalError(fmt::format(
@@ -105,6 +161,14 @@ Status RangeRouter::init(const std::vector<TTabletRange>& tablet_ranges, const s
         if (type_descs[i] == nullptr) {
             return Status::InvalidArgument(fmt::format("Missing concrete type for range boundary at index {}", i));
         }
+    }
+
+    // The declared boundary type, not the routing key type: a CHAR sort key can reach here as a
+    // VARCHAR routing key.
+    _char_columns.assign(num_columns, false);
+    for (size_t i = 0; i < num_columns; ++i) {
+        _char_columns[i] = type_descs[i]->type == TYPE_CHAR;
+        _has_char_column = _has_char_column || _char_columns[i];
     }
 
     auto parse_bound = [&](const TTuple& bound, MutableColumns& boundary_columns) {
@@ -284,6 +348,11 @@ Status RangeRouter::_validate_range(const std::vector<TTabletRange>& tablet_rang
 size_t RangeRouter::_find_tablet_index_for_row(const ChunkRow& check_row) const {
     DCHECK(!_upper_boundaries.empty());
     DCHECK(_upper_boundaries[0] != nullptr);
+    if (_has_char_column) {
+        return std::upper_bound(_upper_boundaries_slice.begin(), _upper_boundaries_slice.end(), check_row,
+                                CharAwareKeyComparator{&_char_columns}) -
+               _upper_boundaries_slice.begin();
+    }
     return std::upper_bound(_upper_boundaries_slice.begin(), _upper_boundaries_slice.end(), check_row,
                             PartionKeyComparator()) -
            _upper_boundaries_slice.begin();

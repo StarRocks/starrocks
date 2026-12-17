@@ -17,6 +17,7 @@ package com.starrocks.sql.plan;
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.FunctionName;
 import com.starrocks.catalog.FunctionSet;
+import com.starrocks.catalog.SqlFunction;
 import com.starrocks.catalog.TableFunction;
 import com.starrocks.common.Config;
 import com.starrocks.persist.gson.GsonUtils;
@@ -29,9 +30,15 @@ import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.CreateFunctionStmt;
 import com.starrocks.sql.ast.DropFunctionStmt;
 import com.starrocks.sql.ast.HdfsURI;
+import com.starrocks.sql.ast.QueryStatement;
+import com.starrocks.sql.ast.expression.ArrayExpr;
+import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalTableFunctionOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.thrift.TFunctionBinaryType;
+import com.starrocks.type.ArrayType;
+import com.starrocks.type.GeoType;
+import com.starrocks.type.GeoTypeDescriptor;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.Type;
 import com.starrocks.type.VarcharType;
@@ -216,6 +223,40 @@ public class UDFTest extends PlanTestBase {
                 getFragmentPlan(sql, dropViewFunc);
             });
             Config.enable_udf = false;
+        }
+    }
+
+    @Test
+    public void testSqlFunctionWithNestedGeo() throws Exception {
+        boolean oldEnableUdf = Config.enable_udf;
+        Config.enable_udf = true;
+        try {
+            starRocksAssert.ddl("CREATE FUNCTION geo_wkt(wkt STRING) "
+                    + "RETURNS ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1])");
+
+            var db = connectContext.getGlobalStateMgr().getLocalMetastore().getDb(connectContext.getDatabase());
+            SqlFunction saved = Assertions.assertInstanceOf(SqlFunction.class, db.getNameToFunction().get("geo_wkt").get(0));
+            Assertions.assertTrue(saved.getSql().contains("ARRAY<GEOMETRY('EPSG:03857')>"), saved::getSql);
+
+            QueryStatement query = (QueryStatement) UtFrameUtils.parseStmtWithNewParser(
+                    "SELECT geo_wkt('POINT (1 2)')", connectContext);
+            FunctionCallExpr call = Assertions.assertInstanceOf(FunctionCallExpr.class,
+                    query.getQueryRelation().getOutputExpression().get(0));
+            SqlFunction bound = Assertions.assertInstanceOf(SqlFunction.class, call.getFn());
+            Assertions.assertEquals(saved.getSql(), bound.getSql());
+            Assertions.assertTrue(call.getType().isVarchar());
+
+            ArrayExpr array = Assertions.assertInstanceOf(ArrayExpr.class, bound.getAnalyzeExpr().getChild(0).getChild(0));
+            ArrayType arrayType = Assertions.assertInstanceOf(ArrayType.class, array.getType());
+            GeoType item = Assertions.assertInstanceOf(GeoType.class, arrayType.getItemType());
+            Assertions.assertEquals(new GeoTypeDescriptor(GeoTypeDescriptor.LogicalType.GEOMETRY,
+                    GeoTypeDescriptor.EdgeAlgorithm.PLANAR, "EPSG:03857", 3857), item.getGeoDescriptor());
+        } finally {
+            try {
+                starRocksAssert.ddl("DROP FUNCTION IF EXISTS geo_wkt(STRING)");
+            } finally {
+                Config.enable_udf = oldEnableUdf;
+            }
         }
     }
 

@@ -1,0 +1,76 @@
+-- name: test_monotonic_minmax_rewrite_projection
+create table t (k int, v varchar(20), ts bigint) duplicate key(k) distributed by hash(k) buckets 1 properties("replication_num" = "1");
+-- result:
+-- !result
+insert into t values (1, "a", 1700000000), (1, "b", 1700090000), (2, "c", 1700180000), (3, "d", 1700270000), (3, "e", 1700001234);
+-- result:
+-- !result
+set time_zone = "Asia/Shanghai";
+-- result:
+-- !result
+set cbo_rewrite_monotonic_minmax_aggregation = true;
+-- result:
+-- !result
+function: wait_plan_contains("select max(from_unixtime(ts)) from t", "max(3: ts)")
+-- result:
+None
+-- !result
+select k, concat(max(from_unixtime(ts)), "!"), count(*) + 1 from t group by k order by k;
+-- result:
+1	2023-11-16 07:13:20!	3
+2	2023-11-17 08:13:20!	2
+3	2023-11-18 09:13:20!	3
+-- !result
+select k, date(max(from_unixtime(ts))) from t group by k order by k;
+-- result:
+1	2023-11-16
+2	2023-11-17
+3	2023-11-18
+-- !result
+select concat(max(from_unixtime(ts)), "!"), max(from_unixtime(ts)) from t;
+-- result:
+2023-11-18 09:13:20!	2023-11-18 09:13:20
+-- !result
+select k, date_diff("millisecond", min(to_datetime(ts)), max(to_datetime(ts))) from t group by k order by k;
+-- result:
+1	-90000000
+2	0
+3	-268766000
+-- !result
+select k, max(from_unixtime(ts)), count(*) from t group by k order by k;
+-- result:
+1	2023-11-16 07:13:20	2
+2	2023-11-17 08:13:20	1
+3	2023-11-18 09:13:20	2
+-- !result
+set cbo_rewrite_monotonic_minmax_aggregation = false;
+-- result:
+-- !result
+select k, concat(max(from_unixtime(ts)), "!"), count(*) + 1 from t group by k order by k;
+-- result:
+1	2023-11-16 07:13:20!	3
+2	2023-11-17 08:13:20!	2
+3	2023-11-18 09:13:20!	3
+-- !result
+select k, date(max(from_unixtime(ts))) from t group by k order by k;
+-- result:
+1	2023-11-16
+2	2023-11-17
+3	2023-11-18
+-- !result
+select concat(max(from_unixtime(ts)), "!"), max(from_unixtime(ts)) from t;
+-- result:
+2023-11-18 09:13:20!	2023-11-18 09:13:20
+-- !result
+select k, date_diff("millisecond", min(to_datetime(ts)), max(to_datetime(ts))) from t group by k order by k;
+-- result:
+1	-90000000
+2	0
+3	-268766000
+-- !result
+select k, max(from_unixtime(ts)), count(*) from t group by k order by k;
+-- result:
+1	2023-11-16 07:13:20	2
+2	2023-11-17 08:13:20	1
+3	2023-11-18 09:13:20	2
+-- !result

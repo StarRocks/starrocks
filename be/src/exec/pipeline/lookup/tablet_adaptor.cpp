@@ -217,7 +217,7 @@ Status OlapScanTabletAdaptor::init_schema(RuntimeState* state) {
             auto columns_desc_copy = thrift_olap_scan_node.columns_desc;
             Status preprocess_status = preprocess_default_expr_for_tcolumns(columns_desc_copy);
             WARN_IF_ERROR(preprocess_status, "Failed to preprocess default_expr in olap_scan_tablet_adaptor");
-            _tablet_schema = TabletSchema::copy(*_tablet->tablet_schema(), columns_desc_copy);
+            ASSIGN_OR_RETURN(_tablet_schema, TabletSchema::copy(*_tablet->tablet_schema(), columns_desc_copy));
         } else {
             _tablet_schema = _tablet->tablet_schema();
         }

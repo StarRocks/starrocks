@@ -20,7 +20,7 @@ MAX_N(<expr>, <n>)
 ## Parameters
 
 - `expr`: An expression of any sortable type (STRING, BOOLEAN, DATE, DATETIME, or numeric type).
-- `n`: An INTEGER literal greater than 0. The maximum value is `10000`.
+- `n`: An INTEGER literal greater than 0. The maximum value is set by the FE configuration item [`minmax_n_max_size`](../../../administration/configuration/FE_parameters/user_query_loading.md#minmax_n_max_size) and defaults to `10000`.
 
 ## Return value
 

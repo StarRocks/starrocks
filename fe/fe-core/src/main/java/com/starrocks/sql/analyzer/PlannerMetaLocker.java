@@ -44,6 +44,7 @@ import com.starrocks.sql.ast.Relation;
 import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.sql.ast.SetOperationRelation;
 import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.ast.SubqueryRelation;
 import com.starrocks.sql.ast.TableRef;
 import com.starrocks.sql.ast.TableRelation;
 import com.starrocks.sql.ast.UnionRelation;
@@ -690,6 +691,21 @@ public class PlannerMetaLocker implements AutoCloseable {
         }
 
         /**
+         * In {@code WITH x AS (...) (SELECT ...)} the parser puts the with clause on the parenthesized query, a
+         * subquery, and the analyzer reads it there as on any query. {@link AstTraverser} walks only the subquery's
+         * query, so walk its CTEs here: their tables are read whether or not the query uses them, and a name the
+         * query reads that they define is a CTE, not a table.
+         */
+        @Override
+        public Void visitSubqueryRelation(SubqueryRelation node, Void context) {
+            withCtes(node.getCteRelations(), node.isHasRecursiveCTE(), () -> {
+                node.getCteRelations().forEach(cte -> visit(cte, context));
+                super.visitSubqueryRelation(node, context);
+            });
+            return null;
+        }
+
+        /**
          * Run {@code body} in a new with-clause scope, which {@link #visitCTE} fills as the CTEs are walked.
          * {@code recursive}: whether the clause is WITH RECURSIVE.
          */
@@ -728,26 +744,32 @@ public class PlannerMetaLocker implements AutoCloseable {
                 declareCte(node);
                 return null;
             }
-            if (union.hasWithClause()) {
-                // The union's own with clause is not in scope for its operands here, but the analyzer reads its
-                // CTEs when it falls back to a CTE that is not recursive. Walk them in a scope of their own.
-                withCtes(union.getCteRelations(), union.isHasRecursiveCTE(),
-                        () -> union.getCteRelations().forEach(cte -> visit(cte, context)));
-            }
-            // The anchor, the first operand, comes before the name; the recursive members after it.
+            // The union's own with clause is in scope for all its operands, as the analyzer has it, so a name an
+            // operand reads that the clause defines is that CTE, not a table to lock. The recursive CTE's own name
+            // belongs to the enclosing with clause, which has to keep it once the union's scope is left.
+            Set<String> enclosingScope = cteNames.peek();
             List<QueryRelation> operands = union.getRelations();
-            visit(operands.get(0), context);
-            declareCte(node);
-            for (QueryRelation member : operands.subList(1, operands.size())) {
-                visit(member, context);
-            }
+            withCtes(union.getCteRelations(), union.isHasRecursiveCTE(), () -> {
+                union.getCteRelations().forEach(cte -> visit(cte, context));
+                // The anchor, the first operand, comes before the name; the recursive members after it.
+                visit(operands.get(0), context);
+                declareCte(enclosingScope, node);
+                for (QueryRelation member : operands.subList(1, operands.size())) {
+                    visit(member, context);
+                }
+            });
             return null;
         }
 
         /** Bring the name of {@code cte} into scope in the with clause being walked. */
         private void declareCte(CTERelation cte) {
-            if (!cteNames.isEmpty() && cte.getName() != null) {
-                cteNames.peek().add(cte.getName());
+            declareCte(cteNames.peek(), cte);
+        }
+
+        /** Bring the name of {@code cte} into {@code scope}, a with clause's scope; none when null. */
+        private void declareCte(Set<String> scope, CTERelation cte) {
+            if (scope != null && cte.getName() != null) {
+                scope.add(cte.getName());
             }
         }
 

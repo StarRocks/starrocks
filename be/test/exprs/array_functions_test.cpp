@@ -4274,6 +4274,64 @@ TEST_F(ArrayFunctionsTest, array_top_n_non_positive_count) {
     ASSERT_STREQ(dest_column->debug_string().c_str(), "[[], [], [7]]");
 }
 
+// Only n is nullable: the result has to be nullable although the array argument is not.
+TEST_F(ArrayFunctionsTest, array_top_n_only_count_nullable) {
+    auto src_column =
+            ColumnTestHelper::build_array_column<int32_t>(TYPE_ARRAY_INT_DESC, false, {{3, 1, 5}, {7, 8}, {2}});
+    auto count_column = ColumnTestHelper::build_nullable_column<int32_t>({2, 0, 1}, {0, 1, 0});
+
+    auto dest_column = ArrayFunctions::array_top_n(nullptr, {std::move(src_column), std::move(count_column)}).value();
+    ASSERT_EQ(3, dest_column->size());
+    ASSERT_TRUE(dest_column->is_nullable());
+    ASSERT_STREQ(dest_column->debug_string().c_str(), "[[5,3], NULL, [2]]");
+}
+
+// The results below must not share a column with their arguments: the caller may wrap a result in a NullableColumn
+// or filter it in place in a chunk that also holds the argument, and a shared column would then be compacted twice.
+TEST_F(ArrayFunctionsTest, array_sortby_null_key_does_not_share_array) {
+    ColumnPtr src_column = ColumnTestHelper::build_array_column<int32_t>(TYPE_ARRAY_INT_DESC, false, {{3, 1}, {2}});
+    ColumnPtr key_column = ColumnHelper::create_const_null_column(2);
+
+    auto dest_column = ArraySortBy<TYPE_INT>::process(nullptr, {src_column, key_column});
+    ASSERT_NE(src_column.get(), dest_column.get());
+    ASSERT_EQ("[[3,1], [2]]", dest_column->debug_string());
+}
+
+TEST_F(ArrayFunctionsTest, array_distinct_and_reverse_any_type_own_null_column) {
+    ColumnPtr src_column = ColumnTestHelper::build_array_column<Slice>(TYPE_ARRAY_VARCHAR_DESC, true,
+                                                                       {{"a", "a", "b"}, NullArrayRow{}, {"c"}});
+    const Column* src_nulls = down_cast<const NullableColumn*>(src_column.get())->null_column().get();
+
+    auto distinct_column = ArrayFunctions::array_distinct_any_type(nullptr, {src_column}).value();
+    ASSERT_TRUE(distinct_column->is_nullable());
+    ASSERT_NE(src_nulls, down_cast<const NullableColumn*>(distinct_column.get())->null_column().get());
+    ASSERT_EQ("[['a','b'], NULL, ['c']]", distinct_column->debug_string());
+
+    auto reverse_column = ArrayFunctions::array_reverse_any_types(nullptr, {src_column}).value();
+    ASSERT_TRUE(reverse_column->is_nullable());
+    ASSERT_NE(src_nulls, down_cast<const NullableColumn*>(reverse_column.get())->null_column().get());
+    ASSERT_EQ("[['b','a','a'], NULL, ['c']]", reverse_column->debug_string());
+}
+
+// The generic array_contains_all / arrays_overlap / array_contains_seq paths, with only one side nullable.
+TEST_F(ArrayFunctionsTest, array_contains_generic_owns_null_column) {
+    ColumnPtr nullable = ColumnTestHelper::build_array_column<ArrayRow<Slice>>(TYPE_ARRAY_ARRAY_VARCHAR_DESC, true,
+                                                                               {{{"a"}}, NullArrayRow{}});
+    ColumnPtr not_null = ColumnTestHelper::build_array_column<ArrayRow<Slice>>(TYPE_ARRAY_ARRAY_VARCHAR_DESC, false,
+                                                                               {{{"a"}}, {{"a"}}});
+    const Column* nulls = down_cast<const NullableColumn*>(nullable.get())->null_column().get();
+
+    for (const auto& args : {Columns{nullable, not_null}, Columns{not_null, nullable}}) {
+        for (auto* fn : {&ArrayFunctions::array_contains_all, &ArrayFunctions::array_contains_any,
+                         &ArrayFunctions::array_contains_seq}) {
+            auto result = fn(nullptr, args).value();
+            ASSERT_TRUE(result->is_nullable());
+            ASSERT_NE(nulls, down_cast<const NullableColumn*>(result.get())->null_column().get());
+            ASSERT_EQ("[1, NULL]", result->debug_string());
+        }
+    }
+}
+
 // A constant n is the shape the planner produces for `array_top_n(col, 3)`.
 TEST_F(ArrayFunctionsTest, array_top_n_const_count) {
     auto src_column = ColumnTestHelper::build_array_column<Slice>(TYPE_ARRAY_VARCHAR_DESC, false,
@@ -5360,6 +5418,47 @@ TEST_F(ArrayFunctionsTest, array_generate_date_with_day_unit) {
 
     ASSERT_TRUE(ArrayGenerate<TYPE_DATE>::close(ctx, FunctionContext::FRAGMENT_LOCAL).ok());
     delete ctx;
+}
+
+// The zero date 0000-00-00 (what BE FROM_DAYS(-1) returns) is 32 days before 0000-01-01. A DATE series that
+// steps onto it exactly keeps it as the last element, even though the scalar date add functions give NULL there.
+TEST_F(ArrayFunctionsTest, array_generate_date_reaches_zero_date) {
+    const DateValue zero_date{date::ZERO_EPOCH_JULIAN};
+    ASSERT_TRUE(zero_date.is_valid_non_strict());
+    ASSERT_FALSE(zero_date.is_valid());
+
+    // {unit, start, step}: 32 days, and 5 weeks (35 days), back to the zero date.
+    const std::vector<std::tuple<const char*, DateValue, int32_t>> cases = {
+            {"day", DateValue::create(0, 1, 1), 32},
+            {"week", DateValue::create(0, 1, 4), 5},
+    };
+    for (const auto& [unit, start, step] : cases) {
+        std::vector<FunctionContext::TypeDesc> arg_types = {TYPE_DATE_DESC, TYPE_DATE_DESC, TYPE_INT_DESC,
+                                                            TYPE_VARCHAR_DESC};
+        auto ctx = FunctionContext::create_test_context(std::move(arg_types),
+                                                        TypeDescriptor::create_array_type(TYPE_DATE_DESC));
+        auto unit_column = ColumnHelper::create_const_column<TYPE_VARCHAR>(Slice(unit), 1);
+        ctx->set_constant_columns({nullptr, nullptr, nullptr, unit_column});
+        ASSERT_TRUE(ArrayGenerate<TYPE_DATE>::prepare(ctx, FunctionContext::FRAGMENT_LOCAL).ok());
+
+        auto start_column = ColumnHelper::create_column(TYPE_DATE_DESC, true);
+        auto stop_column = ColumnHelper::create_column(TYPE_DATE_DESC, true);
+        auto step_column = ColumnHelper::create_column(TYPE_INT_DESC, true);
+        start_column->append_datum(start);
+        stop_column->append_datum(zero_date);
+        step_column->append_datum(Datum(step));
+
+        auto dest_column =
+                ArrayGenerate<TYPE_DATE>::process(ctx, {start_column, stop_column, step_column, unit_column}).value();
+        ASSERT_EQ(dest_column->size(), 1) << unit;
+        auto array = dest_column->get(0).get_array();
+        ASSERT_EQ(array.size(), 2) << unit;
+        EXPECT_EQ(start, array[0].get_date()) << unit;
+        EXPECT_EQ(zero_date, array[1].get_date()) << unit;
+
+        ASSERT_TRUE(ArrayGenerate<TYPE_DATE>::close(ctx, FunctionContext::FRAGMENT_LOCAL).ok());
+        delete ctx;
+    }
 }
 
 TEST_F(ArrayFunctionsTest, array_generate_datetime_with_hour_unit) {

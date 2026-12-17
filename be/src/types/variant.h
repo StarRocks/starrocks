@@ -19,8 +19,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <sstream>
 #include <string_view>
+#include <vector>
 
 #include "base/decimal_types.h"
 #include "base/status.h"
@@ -141,6 +143,9 @@ public:
     // return the field name for the index
     StatusOr<std::string_view> get_key(uint32_t index) const;
 
+    // Decode and cache the dictionary index so copies of this metadata share it instead of each building its own.
+    Status ensure_lookup_index() const { return _build_lookup_index(); }
+
     // return the metadata raw string view
     std::string_view raw() const { return _metadata; }
 
@@ -166,7 +171,17 @@ private:
         if (_dict_size != -1) {
             return _dict_size;
         }
+        // A metadata read from an external file is not validated on read: never look past its end. A count that does
+        // not fit reports an empty dictionary; the decoders then reject the value through their own bounds checks.
+        if (_metadata.empty()) {
+            _dict_size = 0;
+            return 0;
+        }
         const uint8_t offset_sz = offset_size();
+        if (_metadata.size() < kHeaderSizeBytes + offset_sz) {
+            _dict_size = 0;
+            return 0;
+        }
         _dict_size = VariantUtil::read_little_endian_unsigned32(_metadata.data() + kHeaderSizeBytes, offset_sz);
         return _dict_size;
     }
@@ -182,9 +197,12 @@ private:
     Status _build_lookup_index() const;
 
     // fields for optimization. they are computed lazily
+    // The decoded dictionary is shared between copies of the same metadata: copying a VariantMetadata is a hot
+    // operation (every VariantRowRef view copies one) and used to copy one string_view per dictionary key.
+    // The views point into the metadata bytes the views of this object already borrow, so sharing them is safe.
     struct LookupIndex {
         bool has_built = false;
-        std::vector<std::string_view> dict_strings;
+        std::shared_ptr<const std::vector<std::string_view>> dict_strings;
     };
 
     mutable LookupIndex _lookup_index;
@@ -331,6 +349,13 @@ public:
     // Get the value of the object field by key.
     // returns the value of the field with the given key
     StatusOr<VariantValue> get_object_by_key(const VariantMetadata& metadata, std::string_view key) const;
+
+    // Get the values of several object fields in one pass: the object header is parsed once and the field ids are
+    // indexed once, instead of once per key. `values` is resized to keys.size(); a key the object does not have
+    // leaves the shared empty value there (raw().data() == kEmptyValue.data()). Returns false when this value is
+    // not an object.
+    bool get_object_field_values(const VariantMetadata& metadata, const std::vector<std::string_view>& keys,
+                                 std::vector<VariantValue>* values) const;
 
     // Get a field by its position in the object's field-id list, without a dictionary lookup.
     // Object offsets need not be monotonic: the returned view is the child's exact encoded extent.

@@ -34,6 +34,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.Optional;
+import java.util.regex.Pattern;
 
 import static com.starrocks.server.WarehouseManager.DEFAULT_WAREHOUSE_ID;
 import static org.hamcrest.CoreMatchers.containsString;
@@ -412,6 +413,66 @@ public class AggregateTest extends PlanTestBase {
                 "  |  STREAMING\n" +
                 "  |  group by: 1: L_ORDERKEY, 2: L_PARTKEY, 15: L_SHIPMODE");
         connectContext.getSessionVariable().setNewPlanerAggStage(0);
+    }
+
+    @Test
+    public void testCountDistinctWithMultiArgsOnOneColumn() throws Exception {
+        // count(distinct t1b, NULL) reads one column but has two arguments. multi_distinct_count reads only its
+        // first argument, so it must not be used for it, or the NULL argument is lost and the count is not 0
+        // (RB-1124). count(distinct t1c) may still use it.
+        String[] sqls = {
+                "select count(distinct t1b, NULL) from test_all_type",
+                "select t1d, count(distinct t1b, NULL) from test_all_type group by t1d",
+                "select count(distinct t1b, NULL), count(distinct t1b) from test_all_type",
+                "select count(distinct t1b, NULL), count(distinct t1c) from test_all_type",
+                "select t1d, count(distinct t1b, NULL), count(distinct t1c) from test_all_type group by t1d",
+        };
+        for (int stage : new int[] {0, 2}) {
+            connectContext.getSessionVariable().setNewPlanerAggStage(stage);
+            try {
+                for (String sql : sqls) {
+                    String plan = getFragmentPlan(sql);
+                    Assertions.assertFalse(Pattern.compile("multi_distinct_count\\(\\d+: t1b").matcher(plan).find(),
+                            plan);
+                }
+            } finally {
+                connectContext.getSessionVariable().setNewPlanerAggStage(0);
+            }
+        }
+        // a single argument still uses multi_distinct_count in the two stage aggregate
+        connectContext.getSessionVariable().setNewPlanerAggStage(2);
+        try {
+            assertContains(getFragmentPlan("select count(distinct t1b) from test_all_type"), "multi_distinct_count");
+        } finally {
+            connectContext.getSessionVariable().setNewPlanerAggStage(0);
+        }
+    }
+
+    @Test
+    public void testCountDistinctWithMultiConstantArgs() throws Exception {
+        // count(distinct 1, NULL) has no distinct column, so the split rules planned it like a single-argument
+        // distinct and multi_distinct_count read only the 1: it returned 1 instead of 0. It is rewritten to the
+        // single argument if(1 IS NULL OR NULL IS NULL, NULL, 1).
+        String[] sqls = {
+                "select count(distinct 1, NULL) from test_all_type",
+                "select count(distinct 1, 2) from test_all_type",
+                "select t1d, count(distinct 1, NULL) from test_all_type group by t1d",
+                "select count(distinct 1, NULL), sum(t1c) from test_all_type",
+        };
+        for (int stage = 0; stage <= 4; stage++) {
+            connectContext.getSessionVariable().setNewPlanerAggStage(stage);
+            try {
+                for (String sql : sqls) {
+                    String plan = getFragmentPlan(sql);
+                    Assertions.assertFalse(Pattern.compile("count\\((1, |NULL, )").matcher(plan).find(), plan);
+                    assertContains(plan, "IS NULL");
+                }
+            } finally {
+                connectContext.getSessionVariable().setNewPlanerAggStage(0);
+            }
+        }
+        // a single constant argument is left alone
+        assertContains(getFragmentPlan("select count(distinct 1) from test_all_type"), "count(1)");
     }
 
     @Test
@@ -2123,6 +2184,50 @@ public class AggregateTest extends PlanTestBase {
                 "  |  <slot 3> : -9223372036854775808");
     }
 
+    // RewriteSumByAssociativeRule removes the cast around the summed column when sum(fromType) exists, but that
+    // lookup ignores the result type: it stripped cast(BOOLEAN AS DOUBLE / DECIMAL) and cast(INT AS LARGEINT) and
+    // built sum(BOOLEAN) -> DOUBLE or sum(INT) -> LARGEINT, which the BE rejects with "Invalid agg function plan".
+    @Test
+    public void testRewriteSumByAssociativeKeepsCastForUnsupportedSum() throws Exception {
+        String[][] cases = {
+                {"sum(cast(cast(t1c as boolean) as int) + (3 / 2))", "args: BOOLEAN; result: DOUBLE"},
+                {"sum(cast(t1c as boolean) + 1.5)", "args: BOOLEAN; result: DECIMAL128"},
+                {"sum(cast(t1c as largeint) + 1)", "args: INT; result: LARGEINT"},
+        };
+        for (String[] c : cases) {
+            String plan = getVerboseExplain("select " + c[0] + " from test_all_type");
+            assertNotContains(plan, c[1]);
+            // the rule still applies: sum(x + c) -> sum(x) + count(x) * c
+            assertContains(plan, "count[");
+        }
+        // a cast whose sum keeps the result type is still removed: sum(BOOLEAN) -> BIGINT
+        String plan = getVerboseExplain("select sum(cast(t1c as boolean) + 1) from test_all_type");
+        assertContains(plan, "args: BOOLEAN; result: BIGINT");
+    }
+
+    // sum over a DECIMAL256 returns DECIMAL256, so sum(x + c) is rewritten to sum(x) + count(x) * c in DECIMAL256:
+    // both the new sum and count(x) * c keep that width instead of falling back to DECIMAL128.
+    @Test
+    public void testRewriteSumByAssociativeOnDecimal256() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE t_sum_dec256 (k int NOT NULL, d256 decimal(76, 2)) " +
+                "DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        try {
+            for (String sum : new String[] {"sum(d256 + 1)", "sum(d256 - 1)", "sum(1 + d256)", "sum(d256 + 1.555)"}) {
+                String plan = getVerboseExplain("select " + sum + " from t_sum_dec256");
+                assertContains(plan, "count[");
+                assertContains(plan, "args: DECIMAL256; result: DECIMAL256(76,");
+                assertNotContains(plan, "DECIMAL128");
+            }
+        } finally {
+            starRocksAssert.dropTable("t_sum_dec256");
+        }
+        // the cast to DECIMAL256 stays: sum(DECIMAL64) returns DECIMAL128, not the DECIMAL256 of the original sum
+        String plan = getVerboseExplain("select sum(cast(id_decimal as decimal(76, 2)) + 1) from test_all_type");
+        assertContains(plan, "count[");
+        assertContains(plan, "args: DECIMAL256; result: DECIMAL256(76,2)");
+        assertNotContains(plan, "args: DECIMAL64; result: DECIMAL256");
+    }
+
     @Test
     public void testRewriteSumByAssociativeRule() throws Exception {
         // 1. different types
@@ -3383,7 +3488,7 @@ public class AggregateTest extends PlanTestBase {
             // '1' is the aggregated value, so it is not re-appended to the merge phase args --
             // only the remaining constant args ('2' and the separator) are carried over.
             assertContains(plan, "  2:AGGREGATE (merge finalize)\n" +
-                    "  |  output: group_concat(4: group_concat, '2', ',')\n" +
+                    "  |  output: group_concat(DISTINCT 4: group_concat, '2', ',')\n" +
                     "  |  group by: 1: v1\n" +
                     "  |  \n" +
                     "  1:AGGREGATE (update serialize)\n" +

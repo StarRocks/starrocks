@@ -53,8 +53,6 @@ public final class RoutineLoadPropertyNames {
     static final long ERROR_WINDOW_ROWS_PER_BATCH_ROW = 10;
     // the legacy lower bound max_batch_rows >= 200000 in rows of the window
     static final long MIN_ERROR_WINDOW_ROWS = 200000L * ERROR_WINDOW_ROWS_PER_BATCH_ROW;
-    // the legacy lower bound max_batch_interval >= 5 in milliseconds
-    static final long MIN_LOAD_INTERVAL_MS = 5000L;
 
     // A unit is required: a bare "500" could be read as either milliseconds or seconds.
     private static final Pattern DURATION_PATTERN = Pattern.compile("^\\s*(\\d+)\\s*(ms|s)\\s*$",
@@ -66,9 +64,10 @@ public final class RoutineLoadPropertyNames {
     /**
      * Returns a copy of {@code properties} in which every descriptive name holds its normalized value and is joined
      * by its legacy name, converted to the legacy unit. Fails when a property is given under both names, or when a
-     * descriptive value is invalid.
+     * descriptive value is invalid; the load interval has the minimum of {@code mode}.
      */
-    public static Map<String, String> resolve(Map<String, String> properties) throws AnalysisException {
+    public static Map<String, String> resolve(Map<String, String> properties, RoutineLoadExecutionMode mode)
+            throws AnalysisException {
         Map<String, String> resolved = Maps.newHashMap(properties);
         for (Map.Entry<String, String> entry : LEGACY_NAMES.entrySet()) {
             String name = entry.getKey();
@@ -81,11 +80,51 @@ public final class RoutineLoadPropertyNames {
                         + " are two names of the same property and cannot be set together");
             }
             String value = properties.get(name);
-            resolved.put(name, normalize(name, value, MIN_LOAD_INTERVAL_MS));
-            resolved.put(legacyName, String.valueOf(toLegacyValue(name, value, MIN_LOAD_INTERVAL_MS)));
+            resolved.put(name, normalize(name, value, mode.getMinLoadIntervalMs()));
+            resolved.put(legacyName, String.valueOf(toLegacyValue(name, value, mode.getMinLoadIntervalMs())));
         }
         checkTimeoutExceedsConsumeDuration(properties, resolved);
         return resolved;
+    }
+
+    /**
+     * Fails when resolved {@code changedProperties} set a load interval below the minimum of {@code mode}. ALTER is
+     * analyzed before the job, and so its execution mode, is known; the job checks the change again with its mode.
+     */
+    public static void checkLoadInterval(Map<String, String> changedProperties, RoutineLoadExecutionMode mode)
+            throws AnalysisException {
+        String value = changedProperties.get(LOAD_INTERVAL);
+        if (value != null) {
+            if (parseDurationMs(LOAD_INTERVAL, value) < mode.getMinLoadIntervalMs()) {
+                throw new AnalysisException(LOAD_INTERVAL + " should be at least "
+                        + formatDurationMs(mode.getMinLoadIntervalMs()) + " in the " + mode.toPropertyValue()
+                        + " execution mode, but is " + value);
+            }
+            return;
+        }
+        String legacyValue = changedProperties.get(CreateRoutineLoadStmt.MAX_BATCH_INTERVAL_SEC_PROPERTY);
+        Long seconds = parseLongOrNull(legacyValue);
+        if (seconds != null && seconds < mode.getMinLoadIntervalSecond()) {
+            throw new AnalysisException(CreateRoutineLoadStmt.MAX_BATCH_INTERVAL_SEC_PROPERTY + " should be at least "
+                    + mode.getMinLoadIntervalSecond() + " in the " + mode.toPropertyValue()
+                    + " execution mode, but is " + legacyValue);
+        }
+    }
+
+    /**
+     * Returns a duration setting of a job in milliseconds: the stored descriptive value when it still matches the
+     * legacy seconds, which keeps a sub-second value, or else the legacy seconds.
+     */
+    public static long durationMs(Map<String, String> jobProperties, String name, long legacySeconds) {
+        String value = matchingDescriptiveValue(jobProperties, name, legacySeconds);
+        if (value != null) {
+            try {
+                return parseDurationMs(name, value);
+            } catch (AnalysisException e) {
+                // a matching value always parses
+            }
+        }
+        return legacySeconds > Long.MAX_VALUE / 1000 ? Long.MAX_VALUE : legacySeconds * 1000;
     }
 
     // A task consumes and times out in whole seconds, so the timeout has to stay larger once both are rounded up. The
@@ -154,13 +193,22 @@ public final class RoutineLoadPropertyNames {
      * A stored value stops matching when an FE that only knows the legacy name changed the setting.
      */
     public static String matchingDescriptiveValue(Map<String, String> jobProperties, String name, long legacyValue) {
+        // the value was checked against its mode's minimum when it was set
+        return matchingDescriptiveValue(jobProperties, name, legacyValue, 0);
+    }
+
+    /**
+     * The same for a job that runs in a mode whose minimum load interval is {@code minLoadIntervalMs}: a shorter stored
+     * load_interval, set before an ALTER switched the job to that mode, does not match either.
+     */
+    public static String matchingDescriptiveValue(Map<String, String> jobProperties, String name, long legacyValue,
+                                                  long minLoadIntervalMs) {
         String value = jobProperties.get(name);
         if (value == null) {
             return null;
         }
         try {
-            // the value was checked against the minimum when it was set
-            return toLegacyValue(name, value, 0) == legacyValue ? value : null;
+            return toLegacyValue(name, value, minLoadIntervalMs) == legacyValue ? value : null;
         } catch (AnalysisException e) {
             return null;
         }

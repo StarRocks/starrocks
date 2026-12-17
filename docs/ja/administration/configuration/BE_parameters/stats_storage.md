@@ -755,15 +755,6 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: 共有データモードでのプライマリキーインデックス early sst コンパクションの閾値。
 - 導入バージョン: -
 
-### pk_index_map_shard_size
-
-- デフォルト: 4096
-- タイプ: Int
-- 単位: Count
-- 変更可能: No
-- 説明: lake の UpdateManager におけるプライマリキーインデックスシャードマップで使用されるシャード数。UpdateManager はこのサイズの `PkIndexShard` ベクトルを割り当て、ビットマスク (tablet_id & (`pk_index_map_shard_size` - 1)) を使って tablet id をシャードにマップします。`pk_index_map_shard_size` を増やすと、本来同じシャードを共有しているタブレット間のロック競合を低減できますが、ミューテックスオブジェクトの数が増えメモリ使用量がやや増加します。コードはビットマスクによるインデックス化に依存しているため、値は 2 の累乗でなければなりません。サイズ決定の参考は `tablet_map_shard_size` のヒューリスティックを参照してください: total_num_of_tablets_in_BE / 512.
-- 導入バージョン: v3.2.0
-
 ### pk_index_memtable_flush_threadpool_max_threads
 
 - デフォルト: 0
@@ -890,6 +881,14 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: ストレージ・コンピューティング分離クラスタにおける、プライマリキーインデックス SSTable ファイルのサンプリング間隔サイズ。SSTable ファイルのサイズがこの閾値を超える場合、システムはこの間隔で SSTable からキーをサンプリングし、コンパクションタスクの境界分割を最適化します。この閾値より小さい SSTable については、開始キーのみが境界キーとして使用されます。デフォルトは 16 MB です。
 - 導入バージョン: -
 
+### enable_pk_index_sstable_index_block_prefix_compression
+
+- デフォルト: false
+- タイプ: Boolean
+- 単位: -
+- 変更可能: はい
+- 説明: 共有データモードで新しく書き込まれる主キーインデックス SSTable の index block をプレフィックス圧縮するかどうか。有効にすると、index block 内の各キーを直前のキーとの差分として保存し、16 キーごとに完全なキーを保持するため、メモリに常駐する index block が小さくなります。SSTable に存在しないキーの検索コストはわずかに増えます。新しく書き込まれる SSTable にのみ適用されます。どのバージョンもいずれの設定で書き込まれた SSTable も読み取れるため、いつでも無効にできます。
+- 導入バージョン: -
 ### pk_index_target_file_size
 
 - デフォルト: 67108864
@@ -897,6 +896,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: 共有データモードでのプライマリキーインデックスのターゲットファイルサイズ。デフォルトは 64MB です。
+- 導入バージョン: -
+
+### pk_index_large_sstable_bloom_filter_bits_per_key
+
+- デフォルト: 10
+- タイプ: Int
+- 単位: -
+- 変更可能: はい
+- 説明: 共有データモードで、プライマリキーインデックスの大規模なコンパクションが書き出す SST ファイルの Bloom filter の 1 キーあたりのビット数。ベースレベルをマージするコンパクション、または入力が Tablet のインデックスファイルの 4 分の 1 以上となるコンパクションが大規模とみなされます。これらのファイルはキーの大部分を保持するため、その Bloom filter が常駐インデックスメモリの大半を占めます。それ以外のコンパクションの出力とメモリテーブルのフラッシュで生成されるファイルは常に 10 ビットを使用します。値を小さくするとメモリを節約できますが偽陽性率が上がり、まだ存在しないキーを検索するロード（新しいキーの挿入や存在しないキーの削除など）は Publish 時により多くのインデックスブロックを読み取ります。社内テストでは、`8` で常駐 Bloom filter メモリが約 18% 減少し Publish レイテンシーへの影響はわずかでしたが、`6` では約 26% 減少した一方、新しいキーの挿入で読み取るインデックスブロックが約 3 倍になりました。新しい値は以降のコンパクションが書き出す SST ファイルに適用され、既存のファイルはコンパクションで書き換えられるまで元の Bloom filter を保持します。
 - 導入バージョン: -
 
 ### pk_index_eager_build_threshold_bytes
@@ -915,7 +923,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: 行
 - 変更可能: はい
 - 説明: 共有データクラスタの主キーテーブルに適用されます。ロードで生成された削除ファイルの行数がこの値以上の場合、システムはロード時にそのファイルの PK インデックスファイルも構築します。ロードの公開時には、削除された各キーをメモリ上の PK インデックスに書き込む代わりに、そのファイルを直接取り込みます。この条件は `pk_index_eager_build_threshold_bytes` と併せて機能し、削除ファイルがいずれかの条件を満たすとインデックスファイルが構築されます。`0` 以下に設定するとこの条件は無効になります。
-- 導入バージョン: -
+- 導入バージョン: v4.2.1
 
 ### pk_vector_chunk_size
 
@@ -924,7 +932,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: 行
 - 変更可能: はい
 - 説明: 主キーテーブルが apply フェーズ（ロードまたはコンパクションの結果の適用）でセグメントからデータを読み取る際の、1 バッチあたりの行数。共有なしクラスタと共有データクラスタの両方に適用され、ロードされたデータの主キー、部分更新で読み取る列、コンパクション出力の主キーの読み取りが対象です。この項目は `vector_chunk_size` とは独立しているため、クエリ実行に影響を与えずに調整できます。値を小さくすると各バッチが保持するメモリが減り、値を大きくすると読み取り回数が減ります。`0` 以下の値は `4096` として、`65535` を超える値は `65535` として扱われます。セグメントから主キーインデックスを再構築する処理では、この項目は使用されません。
-- 導入バージョン: -
+- 導入バージョン: v4.2.1
 
 ### primary_key_limit_size
 
@@ -1068,7 +1076,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: ストレージファイルをクリーンアップするために使用されるスレッドの数。`0` はノード内の CPU コアの半数を示します。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### storage_flood_stage_left_capacity_bytes
 
@@ -1224,7 +1232,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: ミリ秒
 - 変更可能: はい
 - 説明: shared-nothing クラスターのセカンダリ BE が segment 複製リクエストを受信する際の、ロック待機時間の合計上限です。`0` 以下の値は `be_exit_after_disk_write_hang_second` をミリ秒に換算した値を使用し、正の値はその上限を上書きします。LoadChannel のミューテックスと LocalTabletsChannel の共有ロックは、BRPC リクエストハンドラーの開始時に一度だけ計算した同じ期限を使用します。いずれかのロック待機がタイムアウトすると、segment の書き込みを投入する前に RPC がタイムアウトエラーを返します。RPC タイムアウトとは独立しており、その後の segment flush や commit の処理時間は制限しません。segment 複製の受信経路にのみ適用されます。writer のハングによる終了判定とは計測開始時点が異なるため、BE 終了前のロックタイムアウトを保証するものではありません。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### transaction_apply_worker_count
 

@@ -34,6 +34,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -250,6 +251,13 @@ public:
     // mark the segment dirty when its memory usage may have changed.
     void update_cache_size();
 
+    // A column reader of this segment, sub-column readers included, calls this when its mem_usage()
+    // changes by |delta| bytes after the segment took it, e.g. when it loads an index. mem_usage() adds
+    // up these reports instead of walking every column reader on each call.
+    void add_column_reader_mem_usage(int64_t delta) {
+        _column_readers_mem_usage.fetch_add(delta, std::memory_order_relaxed);
+    }
+
     bool is_default_column(const TabletColumn& column) { return !_column_readers.contains(column.unique_id()); }
 
     const FileEncryptionInfo* encryption_info() const { return _encryption_info.get(); };
@@ -273,6 +281,10 @@ public:
 #ifdef BE_TEST
     static void toggle_batch_update_cache_mode(bool enabled) { _s_allow_batch_update_mode = enabled; }
 #endif
+
+    // Whether the segment-level zone maps exclude the whole segment for |read_options|.pred_tree_for_zone_map: the
+    // test new_iterator() applies before it reads anything. It reads only the footer, which an open segment holds.
+    bool pruned_by_segment_zone_map(const SegmentReadOptions& read_options);
 
 private:
     friend struct SegmentZoneMapPruner;
@@ -351,6 +363,10 @@ private:
     // This means that this segment has no data for that column, which may be added
     // after this segment is generated.
     std::map<int32_t, std::unique_ptr<ColumnReader>> _column_readers;
+    // Sum of mem_usage() over _column_readers: each reader is added when the segment takes it, and
+    // add_column_reader_mem_usage() applies every later change. Signed, because a reader the segment
+    // never took (only unit tests create one) still reports its changes here.
+    std::atomic<int64_t> _column_readers_mem_usage{0};
 
     // used to guarantee that short key index will be loaded at most once in a thread-safe way
     OnceFlag _load_index_once;

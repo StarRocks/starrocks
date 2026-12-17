@@ -52,6 +52,16 @@ public:
     void append_wkb(Slice wkb);
     // Batch ingestion from external buffers (must not alias this column).
     void append_wkb_batch(const Slice* values, size_t count);
+    // Byte-level batch appends, same as append_wkb_batch(). They let readers that hand over raw values as
+    // slices (e.g. the binary plain page decoder) fill a GeoColumn, or a NullableColumn over one, through
+    // the generic interface. The bytes are taken as WKB without parsing; this is not a SQL string-to-GEO
+    // conversion, which stays in the FE.
+    [[nodiscard]] bool append_strings(const Slice* data, size_t size) override;
+    [[nodiscard]] bool append_continuous_strings(const Slice* data, size_t size) override;
+    // Borrowed slices over the WKB bytes, one per row, same as BinaryColumn::build_slices(). For byte-level
+    // writers such as the segment column writer. NULL is tracked by an outer NullableColumn, so a NULL row
+    // returns whatever bytes are stored for it. Slices are invalidated by any mutation of this column.
+    void build_slices(Buffer<Slice>& slices) const { _data->build_slices(slices); }
     // Copies source bytes; source and this column must not alias.
     void append_wkb_column(const BinaryColumn& source);
     // Whole-column transport. WKB remains opaque.
@@ -62,6 +72,7 @@ public:
     // Inspection returns a pointer-free value without retaining execution state.
     StatusOr<GeoWkbInfo> inspect_wkb(size_t row) const;
 
+    bool is_geo() const override { return true; }
     size_t size() const override { return _data->size(); }
     size_t capacity() const override { return _data->capacity(); }
     size_t type_size() const override { return sizeof(Slice); }

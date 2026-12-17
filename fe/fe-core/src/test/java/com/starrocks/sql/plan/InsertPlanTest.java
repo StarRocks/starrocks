@@ -48,6 +48,8 @@ import com.starrocks.sql.ast.txn.BeginStmt;
 import com.starrocks.sql.ast.txn.RollbackStmt;
 import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalValuesOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.thrift.TDataSink;
@@ -57,6 +59,7 @@ import com.starrocks.transaction.TransactionStmtExecutor;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.StringType;
+import com.starrocks.type.Type;
 import mockit.Expectations;
 import mockit.Mock;
 import mockit.MockUp;
@@ -71,6 +74,8 @@ import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -461,17 +466,81 @@ public class InsertPlanTest extends PlanTestBase {
         sql = "insert into duplicate_table_with_default values " +
                 "('2020-06-25', '2020-06-25 00:16:23', 'beijing', 'haidian', default, 87, -31785, " +
                 "default, default, -18446744073709550633, default, default, -2.18);";
-        try {
-            getInsertExecPlan(sql);
-        } catch (SemanticException e) {
-            Assertions.assertTrue(e.getMessage().equals("Getting analyzing error. Detail message: " +
-                    "Column has no default value, column=k5."), e.getMessage());
-        }
+        explainString = getInsertExecPlan(sql);
+        assertContains(explainString, "constant exprs: \n" +
+                "         '2020-06-25' | '2020-06-25 00:16:23' | 'beijing' | 'haidian' | NULL | " +
+                "87 | -31785 | 0 | 0 | -18446744073709550633 | -1.0 | 0.0 | -2.18");
 
         sql = "insert into duplicate_table_with_default(K1,k2,k3) " +
                 "values('2020-06-25', '2020-06-25 00:16:23', 'beijing')";
         explainString = getInsertExecPlan(sql);
         Assertions.assertTrue(explainString.contains("<slot 1> : 1: column_0"));
+    }
+
+    @Test
+    public void testInsertNullableDefaults() throws Exception {
+        starRocksAssert.withTable("""
+                CREATE TABLE insert_nullable_defaults (
+                    id INT NOT NULL, a INT NULL DEFAULT NULL, b VARCHAR(100) NULL,
+                    c BOOLEAN NULL, d DATE NULL, e DECIMAL(10,2) NULL,
+                    f INT NULL DEFAULT '100', g INT NOT NULL DEFAULT '200'
+                ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+                PROPERTIES ("replication_num" = "1")
+                """);
+        String sql = "insert into insert_nullable_defaults values (1, default, default, default, default, default, " +
+                "default, default)";
+        InsertStmt stmt = (InsertStmt) SqlParser.parse(sql, connectContext.getSessionVariable().getSqlMode()).get(0);
+        ExecPlan plan = getInsertExecPlanObject(stmt, sql);
+        assertContains(plan.getExplainString(TExplainLevel.NORMAL),
+                "1 | NULL | NULL | NULL | NULL | NULL | 100 | 200");
+
+        PhysicalValuesOperator values =
+                Assertions.assertInstanceOf(PhysicalValuesOperator.class, plan.getPhysicalPlan().getOp());
+        List<ScalarOperator> row = values.getRows().get(0);
+        List<Column> columns = stmt.getTargetTable().getBaseSchema();
+        for (int i = 1; i <= 5; i++) {
+            Assertions.assertTrue(row.get(i).isConstantNull(), columns.get(i).getName());
+            Assertions.assertEquals(columns.get(i).getType(), row.get(i).getType());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testInsertMixedArrayDefault(boolean defaultFirst) throws Exception {
+        starRocksAssert.withTable("""
+                CREATE TABLE insert_mixed_array_default (
+                    id INT NOT NULL, v ARRAY<INT> NULL DEFAULT NULL
+                ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+                PROPERTIES ("replication_num" = "1")
+                """);
+        try {
+            String sql = "INSERT INTO insert_mixed_array_default VALUES " +
+                    (defaultFirst ? "(1, DEFAULT), (2, [7, 8])" : "(2, [7, 8]), (1, DEFAULT)");
+            InsertStmt stmt = (InsertStmt) SqlParser.parse(sql, connectContext.getSessionVariable().getSqlMode()).get(0);
+            ExecPlan plan = getInsertExecPlanObject(stmt, sql);
+            PhysicalValuesOperator values =
+                    Assertions.assertInstanceOf(PhysicalValuesOperator.class, plan.getPhysicalPlan().getOp());
+            Type targetType = stmt.getTargetTable().getBaseSchema().get(1).getType();
+            Assertions.assertEquals(targetType, values.getRows().get(0).get(1).getType());
+            Assertions.assertEquals(targetType, values.getRows().get(1).get(1).getType());
+            Assertions.assertTrue(values.getRows().get(defaultFirst ? 0 : 1).get(1).isConstantNull());
+            assertContains(plan.getExplainString(TExplainLevel.NORMAL), "2 | [7,8]");
+        } finally {
+            starRocksAssert.dropTable("insert_mixed_array_default");
+        }
+    }
+
+    @Test
+    public void testInsertNotNullWithoutDefault() throws Exception {
+        starRocksAssert.withTable("""
+                CREATE TABLE insert_not_null_without_default (id INT NOT NULL, required_v INT NOT NULL)
+                DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+                PROPERTIES ("replication_num" = "1")
+                """);
+        SemanticException error = Assertions.assertThrows(SemanticException.class,
+                () -> getInsertExecPlan("insert into insert_not_null_without_default values (1, default)"));
+        Assertions.assertEquals("Getting analyzing error. Detail message: " +
+                "Column has no default value, column=required_v.", error.getMessage());
     }
 
     public static DataSink getDataSink(String originStmt) throws Exception {
@@ -1480,6 +1549,48 @@ public class InsertPlanTest extends PlanTestBase {
     }
 
     @Test
+    public void testInsertIcebergTimestamptzWriteDefaultUsesSessionTimezone() throws Exception {
+        long utcMicros = ((Number) org.apache.iceberg.expressions.Literal.of("2026-01-01T10:00:00Z")
+                .to(Types.TimestampType.withZone()).value()).longValue();
+        Schema icebergSchema = new Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional("ts_tz")
+                        .withId(2)
+                        .ofType(Types.TimestampType.withZone())
+                        .withWriteDefault(org.apache.iceberg.expressions.Literal.of(utcMicros))
+                        .build()
+        );
+        List<Column> fullSchema = com.starrocks.connector.iceberg.IcebergApiConverter.toFullSchemas(icebergSchema);
+        Assertions.assertEquals("2026-01-01 10:00", fullSchema.get(1).getDefaultValue());
+
+        String catalogName = "iceberg_catalog_tz_write_default";
+        String tableName = "iceberg_tz_write_default_table";
+        long tableId = 12345588L;
+        String prevTz = connectContext.getSessionVariable().getTimeZone();
+        connectContext.getSessionVariable().setTimeZone("Asia/Shanghai");
+        try {
+            String omittedPlan = getIcebergStaticPartitionInsertExecPlan(
+                    catalogName, tableName, tableId, icebergSchema, PartitionSpec.unpartitioned(),
+                    fullSchema, Lists.newArrayList(), Lists.newArrayList(), "(id) values (1)");
+            Assertions.assertTrue(omittedPlan.contains("2026-01-01 18:00:00"),
+                    "Omitted timestamptz write-default should be materialized in session timezone:\n" + omittedPlan);
+            Assertions.assertFalse(omittedPlan.contains("2026-01-01 10:00"),
+                    "Omitted timestamptz write-default must not stay in UTC wall clock:\n" + omittedPlan);
+
+            String explicitDefaultPlan = getInsertExecPlan(String.format(
+                    "explain insert into %s.iceberg_db.%s values (1, default)", catalogName, tableName));
+            Assertions.assertTrue(explicitDefaultPlan.contains("2026-01-01 18:00:00"),
+                    "Explicit DEFAULT on timestamptz should be materialized in session timezone:\n"
+                            + explicitDefaultPlan);
+
+            // Cached schema column default must stay session-independent (UTC string).
+            Assertions.assertEquals("2026-01-01 10:00", fullSchema.get(1).getDefaultValue());
+        } finally {
+            connectContext.getSessionVariable().setTimeZone(prevTz);
+        }
+    }
+
+    @Test
     public void testInsertIcebergWithGlobalShuffleTruncateTransformPartition() throws Exception {
         Schema icebergSchema = new Schema(
                 Types.NestedField.required(1, "data", Types.StringType.get()),
@@ -2155,6 +2266,12 @@ public class InsertPlanTest extends PlanTestBase {
         Assertions.assertFalse(plan.isPlainInsertOnEmptyPartitions());
         Assertions.assertNotEquals(TPartialUpdateMode.UNKNOWN_MODE,
                 ((OlapTableSink) plan.getFragments().get(0).getSink()).getPartialUpdateMode());
+        assertContains(getInsertExecPlan("insert into tpk_autoinc values (1, default, 2)"), "1 | NULL | 2");
+        SemanticException nullError = Assertions.assertThrows(SemanticException.class,
+                () -> getInsertExecPlan("insert into tpk_autoinc values (1, null, 2)"));
+        assertContains(nullError.getMessage(),
+                " `NULL` value is not supported for an AUTO_INCREMENT column: id You can use `default` for an" +
+                        " AUTO INCREMENT column");
 
         // An automatic-partition table with no partition yet: nothing has ever been committed to it, the
         // partitions this load creates start at the initial version and the commit check covers them.

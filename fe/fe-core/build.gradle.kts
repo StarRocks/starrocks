@@ -306,10 +306,12 @@ dependencies {
     // for HangingTestWatchdog, a TestExecutionListener
     testImplementation("org.junit.platform:junit-platform-launcher")
     implementation("org.mariadb.jdbc:mariadb-java-client")
-    testImplementation("org.mockito:mockito-inline:4.11.0")
-    // Force ByteBuddy 1.14.9+ for Java 21 class file format support
-    testImplementation("net.bytebuddy:byte-buddy:1.14.9")
-    testImplementation("net.bytebuddy:byte-buddy-agent:1.14.9")
+    // Keep in step with mockito.version and bytebuddy.version in fe/pom.xml. Mockito 5 makes the inline mock maker
+    // the default, so mockito-inline is no longer needed, and its jar can be loaded as a -javaagent (see jvmArgs below).
+    testImplementation("org.mockito:mockito-core:5.23.0")
+    // Mockito 5's Byte Buddy reads Java 21 class files; pin both artifacts to the version mockito-core declares
+    testImplementation("net.bytebuddy:byte-buddy:1.17.7")
+    testImplementation("net.bytebuddy:byte-buddy-agent:1.17.7")
     testImplementation("org.openjdk.jmh:jmh-core:1.37")
     testImplementation("org.openjdk.jmh:jmh-generator-annprocess:1.37")
     implementation("org.owasp.encoder:encoder")
@@ -612,12 +614,14 @@ tasks.test {
         .orNull
         ?.let { systemProperty("starrocks.ut.exit.dump.dir", it) }
 
-    // Add JMockit Java agent to JVM arguments
+    // Add the JMockit and Mockito Java agents to JVM arguments, as the Maven surefire argLine does
     val jmockitPath = configurations.testCompileClasspath.get().find { it.name.contains("jmockit") }?.absolutePath
+    val mockitoPath = configurations.testCompileClasspath.get().find { it.name.startsWith("mockito-core") }?.absolutePath
     jvmArgs(
         "-Djdk.attach.allowAttachSelf",
         "-Duser.timezone=Asia/Shanghai",
         "-javaagent:${jmockitPath}",
+        "-javaagent:${mockitoPath}",
         // JIT tuning to match Maven surefire config
         "-XX:TieredStopAtLevel=1",
         "-XX:CICompilerCount=1",

@@ -158,9 +158,75 @@ public class PaimonWriteCapabilitiesTest {
     }
 
     @Test
+    public void testFileIndexOptionsAreRejectedForWrites() {
+        assertUnsupported(false, Map.of("bucket", "-1", "file-index.bitmap.columns", "value"), "file indexes");
+        assertUnsupported(true, Map.of("bucket", "1", "file-index.bitmap.columns", "value",
+                "file-index.in-manifest-threshold", "0b"), "file indexes");
+        assertUnsupported(true, Map.of("bucket", "1", "file-index.bitmap.columns", "value",
+                "file-index.format.version", "2"), "file indexes");
+        assertUnsupported(false, Map.of("file-index.bloom-filter.columns", "id"), "file indexes");
+        assertUnsupported(false, Map.of("file-index.bitmap.value.foo", "bar"), "file indexes");
+
+        Assertions.assertDoesNotThrow(() -> PaimonWriteCapabilities.validateWrite(
+                table(false, Map.of("file-index.read.enabled", "false"))));
+        Assertions.assertDoesNotThrow(() -> PaimonWriteCapabilities.validateWrite(
+                table(false, Map.of("file-index.in-manifest-threshold", "0b"))));
+        Assertions.assertDoesNotThrow(() -> PaimonWriteCapabilities.validateWrite(
+                table(false, Map.of("file-index.format.version", "2"))));
+    }
+
+    @Test
     public void testNonFileStoreTableIsRejected() {
         Assertions.assertThrows(StarRocksConnectorException.class,
                 () -> PaimonWriteCapabilities.validateWrite(mock(Table.class)));
+    }
+
+    @Test
+    public void testRowLevelDeleteRejectsLossyTimestampKeysAndSequenceFields() {
+        Map<String, String> pkOpts = Map.of("bucket", "2", "file.format", "parquet");
+
+        // Primary key with TIMESTAMP(9) or TIMESTAMP_LTZ is rejected for row-level DELETE.
+        Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelDelete(
+                        pkTableWithTypes(DataTypes.TIMESTAMP(9).notNull(), DataTypes.INT(), pkOpts)));
+        Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelDelete(
+                        pkTableWithTypes(DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6).notNull(), DataTypes.INT(),
+                                pkOpts)));
+
+        // sequence.field with TIMESTAMP(9) or TIMESTAMP_LTZ is rejected for row-level DELETE.
+        Map<String, String> seqOpts = Map.of("bucket", "2", "file.format", "parquet", "sequence.field", "seq");
+        Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelDelete(
+                        pkTableWithTypes(DataTypes.INT().notNull(), DataTypes.TIMESTAMP(9), seqOpts)));
+        Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelDelete(
+                        pkTableWithTypes(DataTypes.INT().notNull(), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3),
+                                seqOpts)));
+
+        // TIMESTAMP(6) in PK or sequence.field is lossless and allowed.
+        Assertions.assertDoesNotThrow(() -> PaimonWriteCapabilities.validateRowLevelDelete(
+                pkTableWithTypes(DataTypes.TIMESTAMP(6).notNull(), DataTypes.TIMESTAMP(6), seqOpts)));
+
+        // Non-PK, non-sequence TIMESTAMP(9) and TIMESTAMP_LTZ value columns are allowed.
+        Assertions.assertDoesNotThrow(() -> PaimonWriteCapabilities.validateRowLevelDelete(
+                pkTableWithTypes(DataTypes.INT().notNull(), DataTypes.TIMESTAMP(9), pkOpts)));
+        Assertions.assertDoesNotThrow(() -> PaimonWriteCapabilities.validateRowLevelDelete(
+                pkTableWithTypes(DataTypes.INT().notNull(), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6), pkOpts)));
+    }
+
+    private static FileStoreTable pkTableWithTypes(DataType pkType, DataType secondType, Map<String, String> options) {
+        Schema.Builder builder = Schema.newBuilder()
+                .column("id", pkType)
+                .column("seq", secondType)
+                .primaryKey("id");
+        Schema schema = builder.build();
+        TableSchema tableSchema = new TableSchema(0, schema.fields(), builder.getHighestFieldId(),
+                schema.partitionKeys(), schema.primaryKeys(), new HashMap<>(options), null);
+        FileStoreTable table = mock(FileStoreTable.class);
+        when(table.schema()).thenReturn(tableSchema);
+        when(table.options()).thenReturn(new HashMap<>(options));
+        return table;
     }
 
     private static void assertUnsupported(boolean primaryKey, Map<String, String> options, String message) {

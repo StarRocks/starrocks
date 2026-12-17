@@ -112,6 +112,7 @@ set(COMPUTE_ENV_LOAD_SPILL_FILES
 )
 
 set(COMPUTE_ENV_STAROS_FILES
+    staros/cache_fill_fault_injector.cpp
     staros/staros_status.cpp
     staros/staros_starcache.cpp
     staros/staros_worker.cpp

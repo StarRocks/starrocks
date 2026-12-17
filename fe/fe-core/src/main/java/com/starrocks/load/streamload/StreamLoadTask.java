@@ -306,8 +306,9 @@ public class StreamLoadTask extends AbstractStreamLoadTask {
         return endTimeMs();
     }
 
-    public void beginTxnFromBackend(TUniqueId requestId, String clientIp, long backendId, TransactionResult resp) {
-        beginTxn(0, 1, requestId, TxnCoordinator.fromBackend(clientIp, backendId), resp);
+    public void beginTxnFromBackend(TUniqueId requestId, String clientIp, long backendId, TUniqueId processUid,
+                                    TransactionResult resp) {
+        beginTxn(0, 1, requestId, TxnCoordinator.fromBackend(clientIp, backendId, processUid), resp);
     }
 
     @Override
@@ -936,6 +937,15 @@ public class StreamLoadTask extends AbstractStreamLoadTask {
         // the global one.
         if (streamLoadInfo.isLogRejectedRecordNumSet()) {
             context.getSessionVariable().setLogRejectedRecordNum(streamLoadInfo.getLogRejectedRecordNum());
+        }
+        // The request's timezone is the session time zone of the load: the coordinator takes the query globals' time
+        // zone, which the compute nodes evaluate from_unixtime() and now() in, from this task's session (JobSpec), and
+        // the planner computes DEFAULT CURRENT_TIMESTAMP in it. A request that does not set timezone keeps the
+        // session's, which a new session takes from the global time_zone. JobSpec cannot parse the CST alias that the
+        // request may use, so pass the zone it stands for.
+        if (streamLoadParams.getTimezone().isPresent()) {
+            String timezone = streamLoadInfo.getTimezone();
+            context.getSessionVariable().setTimeZone(TimeUtils.TIME_ZONE_ALIAS_MAP.getOrDefault(timezone, timezone));
         }
         LoadPlanner loadPlanner = new LoadPlanner(id, loadId, txnId, dbId, dbName, table,
                 streamLoadInfo.isStrictMode(), streamLoadInfo.getTimezone(), streamLoadInfo.isPartialUpdate(),

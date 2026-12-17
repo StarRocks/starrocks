@@ -22,6 +22,7 @@ import com.google.common.cache.Cache;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.DeltaLakeTable;
+import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.connector.ConnectorProperties;
@@ -34,12 +35,19 @@ import com.starrocks.connector.hive.HiveMetaClient;
 import com.starrocks.connector.hive.HiveMetastore;
 import com.starrocks.connector.hive.HiveMetastoreTest;
 import com.starrocks.connector.metastore.MetastoreTable;
+import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.OptimizerFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.sql.optimizer.statistics.scan.AnalyzeScanStatsPolicy;
+import com.starrocks.sql.optimizer.statistics.scan.PartitionRowsEstimate;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSources;
 import io.delta.kernel.Table;
 import io.delta.kernel.data.ColumnarBatch;
 import io.delta.kernel.data.FilteredColumnarBatch;
@@ -49,6 +57,7 @@ import io.delta.kernel.internal.SnapshotImpl;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.utils.CloseableIterator;
 import org.apache.hadoop.conf.Configuration;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.openjdk.jol.info.GraphLayout;
@@ -63,6 +72,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 /**
  * FE planning micro-benchmark on a synthetic, metadata-heavy Delta table (no data files: planning only).
@@ -222,6 +232,55 @@ public class DeltaLakePlanningBench {
                 new ConnectorProperties(ConnectorType.DELTALAKE));
     }
 
+    // The Delta file-level source as MetadataScanStatsSources serves it to the policy, so this benchmark and the
+    // enumeration tests measure the path a query actually plans with.
+    static final class DeltaScanStatsSources implements ScanStatsSources {
+        private final DeltaLakeMetadata metadata;
+
+        DeltaScanStatsSources(DeltaLakeMetadata metadata) {
+            this.metadata = metadata;
+        }
+
+        @Override
+        public Statistics analyzed(ScanStatsRequest request) {
+            return null;
+        }
+
+        @Override
+        public Statistics connectorMetadata(ScanStatsRequest request) {
+            return StatisticsUtils.buildDefaultStatistics(request.columns().keySet());
+        }
+
+        @Override
+        public ScanStatsPlan fileMetadata(ScanStatsRequest request) {
+            return metadata.planFileStatistics(request);
+        }
+
+        @Override
+        public Map<String, Pair<Double, Double>> partitionSourceColumnRanges(ScanStatsRequest request) {
+            return Map.of();
+        }
+
+        @Override
+        public PartitionRowsEstimate analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
+                                                           Supplier<Map<String, Pair<Double, Double>>> ranges) {
+            return null;
+        }
+
+        @Override
+        public long fileSourceBudgetMs(ScanStatsRequest request) {
+            return Config.delta_lake_scan_stats_planning_budget_ms;
+        }
+    }
+
+    static Statistics plannedStatistics(DeltaLakeMetadata metadata, Env env, OptimizerContext oc,
+                                        Map<ColumnRefOperator, Column> columns, ScalarOperator predicate) {
+        ScanStatsRequest request = new ScanStatsRequest(oc, env.table.getCatalogName(), env.table, columns,
+                null, predicate, -1, TvrTableSnapshot.of(env.table.getDeltaSnapshot().getVersion()));
+        return new AnalyzeScanStatsPolicy().estimate(request, new DeltaScanStatsSources(metadata), false)
+                .scanStatistics();
+    }
+
     private static void bench(String label, long startNs, String extra) {
         System.out.printf("BENCH %-34s %8.1f ms %s%n", label, (System.nanoTime() - startNs) / 1e6, extra);
     }
@@ -275,12 +334,10 @@ public class DeltaLakePlanningBench {
             bench(label + " convert to FileScanTask retain=" + retain, t, "files=" + rows + " kept=" + kept.size());
         }
 
-        // the per-file bookkeeping collectDeltaLakePlanFiles adds on top of the conversion
+        // the per-file aggregation the statistics add on top of the conversion
         for (int variant = 0; variant < 3; variant++) {
             DeltaStatisticProvider provider = new DeltaStatisticProvider();
-            com.starrocks.connector.PredicateSearchKey key = com.starrocks.connector.PredicateSearchKey.of("db", "t",
-                    GetRemoteFilesParams.newBuilder().setTableVersionRange(
-                            TvrTableSnapshot.of(env.table.getDeltaSnapshot().getVersion())).build());
+            DeltaLakeFileStats aggregate = null;
             java.util.Set<String> none = new java.util.HashSet<>();
             java.util.Set<String> part = java.util.Set.of("dt");
             t = System.nanoTime();
@@ -289,11 +346,11 @@ public class DeltaLakePlanningBench {
                 while (it.hasNext()) {
                     Pair<FileScanTask, DeltaLakeAddFileStatsSerDe> p = it.next();
                     if (variant == 1) {
-                        provider.updateFileStats(env.table, key, p.first, p.second, none, part);
+                        aggregate = provider.accumulate(aggregate, env.table, p.first, p.second, none, part);
                     } else if (variant == 2) {
                         try (com.starrocks.common.profile.Timer ignored = com.starrocks.common.profile.Tracers.watchScope(
                                 com.starrocks.common.profile.Tracers.Module.EXTERNAL, "DELTA_LAKE.x")) {
-                            provider.updateFileStats(env.table, key, p.first, p.second, none, part);
+                            aggregate = provider.accumulate(aggregate, env.table, p.first, p.second, none, part);
                         }
                     }
                 }
@@ -305,13 +362,18 @@ public class DeltaLakePlanningBench {
             oc.getSessionVariable().setEnableDeltaLakeColumnStatistics(colStats);
             DeltaLakeMetadata metadata = newMetadata();
             t = System.nanoTime();
-            Statistics stats = metadata.getTableStatistics(oc, env.table, columns, null, null, -1,
-                    TvrTableSnapshot.of(env.table.getDeltaSnapshot().getVersion()));
+            Statistics stats = plannedStatistics(metadata, env, oc, columns, null);
             long elapsed = System.nanoTime() - t;
-            Map<?, ?> splitTasks = field(metadata, DeltaLakeMetadata.class, "splitTasks");
+            // outside the timing: the benchmark must measure a real collection, not the default statistics
+            Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA, stats.getStatsSource());
+            Assertions.assertTrue(stats.getOutputRowCount() > 0);
+            if (colStats) {
+                Assertions.assertTrue(stats.getColumnStatistics().values().stream()
+                        .anyMatch(statistic -> !statistic.isUnknown()), "column statistics were not collected");
+            }
             // the JOL walk is slow; it runs after the timing is taken
-            long retained = GraphLayout.parseInstance(splitTasks).totalSize();
-            System.out.printf("BENCH %-34s %8.1f ms rows=%.0f retainedSplitTasks=%dMB%n",
+            long retained = GraphLayout.parseInstance(metadata).totalSize();
+            System.out.printf("BENCH %-34s %8.1f ms rows=%.0f retainedMetadata=%dMB%n",
                     label + " getTableStatistics colStats=" + colStats, elapsed / 1e6, stats.getOutputRowCount(),
                     retained >> 20);
 

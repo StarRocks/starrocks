@@ -44,6 +44,7 @@ import com.starrocks.common.StarRocksException;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.iceberg.IcebergApiConverter;
 import com.starrocks.connector.iceberg.IcebergRowLineageUtils;
 import com.starrocks.connector.paimon.PaimonSinkExtra;
 import com.starrocks.connector.paimon.PaimonUtils;
@@ -514,7 +515,7 @@ public class InsertPlanner {
 
         //1. Process the literal value of the insert values type and cast it into the type of the target table
         if (queryRelation instanceof ValuesRelation) {
-            castLiteralToTargetColumnsType(insertStmt);
+            castLiteralToTargetColumnsType(insertStmt, session);
         }
 
         //2. Build Logical plan
@@ -525,7 +526,8 @@ public class InsertPlanner {
         }
 
         //3. Fill in the default value and NULL
-        OptExprBuilder optExprBuilder = fillDefaultValue(logicalPlan, columnRefFactory, insertStmt, outputColumns);
+        OptExprBuilder optExprBuilder =
+                fillDefaultValue(logicalPlan, columnRefFactory, insertStmt, outputColumns, session);
 
         //4. Fill key partition columns constant value for data lake format tables.
         if (targetTable.isPaimonTable() && insertStmt.isStaticKeyPartitionInsert()) {
@@ -889,11 +891,13 @@ public class InsertPlanner {
 
 
 
-    private void castLiteralToTargetColumnsType(InsertStmt insertStatement) {
+    private void castLiteralToTargetColumnsType(InsertStmt insertStatement, ConnectContext session) {
         Preconditions.checkState(insertStatement.getQueryStatement().getQueryRelation() instanceof ValuesRelation,
                 "must values");
         ValuesRelation values = (ValuesRelation) insertStatement.getQueryStatement().getQueryRelation();
         RelationFields fields = insertStatement.getQueryStatement().getQueryRelation().getRelationFields();
+        Table targetTable = insertStatement.getTargetTable();
+        List<String> targetColumnNames = insertStatement.getTargetColumnNames();
 
         // The values rows do not contain the columns skipped by needToSkip() (e.g. partition columns of
         // a static partition insert, which may be at any position for Iceberg tables) nor generated
@@ -908,52 +912,39 @@ public class InsertPlanner {
             if (targetColumn.isGeneratedColumn()) {
                 continue;
             }
-            int valueIdx = sourceIdx++;
-            boolean isAutoIncrement = targetColumn.isAutoIncrement();
-            if (insertStatement.getTargetColumnNames() == null) {
-                for (List<Expr> row : values.getRows()) {
-                    if (isAutoIncrement && row.get(valueIdx).getType() == NullType.NULL) {
-                        throw new SemanticException(" `NULL` value is not supported for an AUTO_INCREMENT column: " +
-                                targetColumn.getName() + " You can use `default` for an" +
-                                " AUTO INCREMENT column");
-                    }
-                    if (row.get(valueIdx) instanceof DefaultValueExpr) {
-                        if (isAutoIncrement) {
-                            row.set(valueIdx, new NullLiteral());
-                        } else {
-                            row.set(valueIdx, new StringLiteral(targetColumn.calculatedDefaultValue()));
-                        }
-                    }
-                    row.set(valueIdx, TypeManager.addCastExpr(row.get(valueIdx), targetColumn.getType()));
-                }
-                fields.getFieldByIndex(valueIdx).setType(targetColumn.getType());
-            } else {
-                int idx = insertStatement.getTargetColumnNames().indexOf(targetColumn.getName().toLowerCase());
-                if (idx != -1) {
-                    for (List<Expr> row : values.getRows()) {
-                        if (isAutoIncrement && row.get(idx).getType() == NullType.NULL) {
-                            throw new SemanticException(
-                                    " `NULL` value is not supported for an AUTO_INCREMENT column: " +
-                                            targetColumn.getName() + " You can use `default` for an" +
-                                            " AUTO INCREMENT column");
-                        }
-                        if (row.get(idx) instanceof DefaultValueExpr) {
-                            if (isAutoIncrement) {
-                                row.set(idx, new NullLiteral());
-                            } else {
-                                row.set(idx, new StringLiteral(targetColumn.calculatedDefaultValue()));
-                            }
-                        }
-                        row.set(idx, TypeManager.addCastExpr(row.get(idx), targetColumn.getType()));
-                    }
-                    fields.getFieldByIndex(idx).setType(targetColumn.getType());
-                }
+            int valueIdx = targetColumnNames == null ? sourceIdx++
+                    : targetColumnNames.indexOf(targetColumn.getName().toLowerCase());
+            if (valueIdx == -1) {
+                continue;
             }
+
+            boolean isAutoIncrement = targetColumn.isAutoIncrement();
+            for (List<Expr> row : values.getRows()) {
+                Expr value = row.get(valueIdx);
+                if (isAutoIncrement && value.getType() == NullType.NULL) {
+                    throw new SemanticException(" `NULL` value is not supported for an AUTO_INCREMENT column: " +
+                            targetColumn.getName() + " You can use `default` for an AUTO INCREMENT column");
+                }
+                if (value instanceof DefaultValueExpr) {
+                    if (isAutoIncrement) {
+                        value = new NullLiteral();
+                    } else if (targetTable.isNativeTable() &&
+                            targetColumn.getDefaultValueType() == Column.DefaultValueType.NULL) {
+                        value = NullLiteral.create(targetColumn.getType());
+                    } else {
+                        value = new StringLiteral(
+                                IcebergApiConverter.resolveInsertDefaultValue(targetTable, targetColumn, session));
+                    }
+                }
+                row.set(valueIdx, TypeManager.addCastExpr(value, targetColumn.getType()));
+            }
+            fields.getFieldByIndex(valueIdx).setType(targetColumn.getType());
         }
     }
 
     private OptExprBuilder fillDefaultValue(LogicalPlan logicalPlan, ColumnRefFactory columnRefFactory,
-                                            InsertStmt insertStatement, List<ColumnRefOperator> outputColumns) {
+                                            InsertStmt insertStatement, List<ColumnRefOperator> outputColumns,
+                                            ConnectContext session) {
         Map<ColumnRefOperator, ScalarOperator> columnRefMap = new HashMap<>();
 
         // Same as castLiteralToTargetColumnsType(): the query output does not contain skipped
@@ -988,7 +979,9 @@ public class InsertPlanner {
                             }
                             scalarOperator = SqlToScalarOperatorTranslator.translate(expr);
                         } else {
-                            scalarOperator = ConstantOperator.createVarchar(targetColumn.calculatedDefaultValue());
+                            scalarOperator = ConstantOperator.createVarchar(
+                                    IcebergApiConverter.resolveInsertDefaultValue(
+                                            insertStatement.getTargetTable(), targetColumn, session));
                         }
                     } else if (defaultValueType == Column.DefaultValueType.VARY) {
                         if (isValidDefaultFunction(targetColumn.getDefaultExpr().getExpr())) {

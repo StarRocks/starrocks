@@ -80,16 +80,23 @@ public:
               _first_value(0),
               _last_value(0) {
         _bit_width = (Type == TYPE_BOOLEAN) ? 1 : SIZE_OF_TYPE * 8;
+        // Seeking inside a page walks the runs from the page start, so hold no more values than a bitshuffle
+        // page of this type would. Without the cap, skewed data packs over a million values into one page.
+        _max_count = std::max<uint32_t>(1, static_cast<uint32_t>(_options.data_page_size / SIZE_OF_TYPE));
         _rle_encoder = std::make_unique<RleEncoder<CppType>>(&_buf, _bit_width);
         reset();
     }
 
     ~RlePageBuilder() override = default;
 
-    bool is_page_full() override { return _rle_encoder->len() >= _options.data_page_size; }
+    bool is_page_full() override { return _rle_encoder->len() >= _options.data_page_size || _count >= _max_count; }
 
     uint32_t add(const uint8_t* vals, uint32_t count) override {
         DCHECK(!_finished);
+        count = std::min(count, _max_count - _count);
+        if (count == 0) {
+            return 0;
+        }
         auto new_vals = reinterpret_cast<const CppType*>(vals);
         for (int i = 0; i < count; ++i) {
             // note: vals is not guaranteed to be aligned for now, thus memcpy here
@@ -155,6 +162,7 @@ private:
 
     PageBuilderOptions _options;
     uint32_t _count{0};
+    uint32_t _max_count{0};
     bool _finished{false};
     int _bit_width{0};
     std::unique_ptr<RleEncoder<CppType>> _rle_encoder;

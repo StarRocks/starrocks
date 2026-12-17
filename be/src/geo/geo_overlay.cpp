@@ -42,13 +42,6 @@ using OverlayMultiPolygon = PlanarModels<long double>::MultiPolygon;
 constexpr auto kSemantics = WkbCoordinateSemantics::GEOMETRY_CARTESIAN;
 constexpr size_t kMaxInputBytes = 256 * 1024;
 
-size_t coordinate_count(const WkbGeometry& geometry) {
-    size_t count = geometry.coordinates.size();
-    for (const auto& ring : geometry.rings) count += ring.size();
-    for (const auto& child : geometry.children) count += coordinate_count(child);
-    return count;
-}
-
 OverlayMultiPolygon to_overlay_model(const WkbGeometry& geometry, WkbCoordinate origin) {
     OverlayMultiPolygon result;
     if (geometry.type == WkbGeometryType::POLYGON) {
@@ -95,10 +88,6 @@ StatusOr<WkbGeometry> intersection_contacts(WkbGeometry area, const OverlayMulti
     for (auto& line : lines) line.erase(std::unique(line.begin(), line.end(), same_point), line.end());
     lines.erase(std::remove_if(lines.begin(), lines.end(), [](const auto& line) { return line.size() < 2; }),
                 lines.end());
-    const auto non_point_coordinates = bg::num_points(lines) + coordinate_count(area);
-    if (non_point_coordinates > kGeoOverlayMaxOutputCoordinates) {
-        return Status::InvalidArgument("Polygon intersection result exceeds coordinate limit");
-    }
     OverlayMultiPoint points;
     bg::intersection(a, b, points);
     std::sort(points.begin(), points.end(), [](const auto& x, const auto& y) {
@@ -157,9 +146,6 @@ StatusOr<WkbGeometry> intersection_contacts(WkbGeometry area, const OverlayMulti
                 (!lines.empty() && bg::covered_by(rounded, lines))) {
                 continue;
             }
-            if (non_point_coordinates + children.size() >= kGeoOverlayMaxOutputCoordinates) {
-                return Status::InvalidArgument("Polygon intersection result exceeds coordinate limit");
-            }
             WkbGeometry child;
             child.type = WkbGeometryType::POINT;
             child.coordinates.emplace_back(value);
@@ -187,7 +173,6 @@ StatusOr<WkbGeometry> intersection_contacts(WkbGeometry area, const OverlayMulti
 struct PreparedGeoPolygon::Impl {
     OverlayMultiPolygon polygons;
     WkbCoordinate origin;
-    size_t coordinates = 0;
 };
 
 PreparedGeoPolygon::PreparedGeoPolygon(std::unique_ptr<Impl> impl) : _impl(std::move(impl)) {}
@@ -202,11 +187,6 @@ StatusOr<std::unique_ptr<PreparedGeoPolygon>> PreparedGeoPolygon::prepare(Slice 
             return Status::InvalidArgument("Polygon overlay requires POLYGON or MULTIPOLYGON inputs");
         }
         auto impl = std::make_unique<Impl>();
-        impl->coordinates = coordinate_count(geometry);
-        if (impl->coordinates > kGeoOverlayMaxCoordinates ||
-            impl->coordinates * impl->coordinates > kGeoOverlayMaxWork) {
-            return Status::InvalidArgument("Polygon overlay input exceeds coordinate/work limit");
-        }
         if (!geometry.rings.empty()) impl->origin = geometry.rings.front().front();
         for (const auto& child : geometry.children) {
             if (!child.empty) {
@@ -226,11 +206,6 @@ StatusOr<std::unique_ptr<PreparedGeoPolygon>> PreparedGeoPolygon::prepare(Slice 
 
 StatusOr<WkbGeometry> PreparedGeoPolygon::overlay(const PreparedGeoPolygon& right, GeoOverlayKind kind) const {
     try {
-        const auto n = _impl->coordinates;
-        const auto m = right._impl->coordinates;
-        if (n * n + m * m + n * m > kGeoOverlayMaxWork) {
-            return Status::InvalidArgument("Polygon overlay pair exceeds work limit");
-        }
         // Prepared models remain immutable. Only the other operand needs translation
         // into this operand's local coordinate system; all Boost scratch is call-local.
         auto right_model = right._impl->polygons;
@@ -259,25 +234,13 @@ StatusOr<WkbGeometry> PreparedGeoPolygon::overlay(const PreparedGeoPolygon& righ
             break;
         case GeoOverlayKind::SYMMETRIC_DIFFERENCE: {
             // Boost 1.80 sym_difference computes two differences followed by a union.
-            // Use those public primitives explicitly to bound the intermediate pair.
+            // Use those public primitives explicitly.
             OverlayMultiPolygon left_only, right_only;
             bg::difference(_impl->polygons, right_model, left_only);
-            const auto left_count = bg::num_points(left_only);
-            if (left_count > kGeoOverlayMaxOutputCoordinates) {
-                return Status::InvalidArgument("Polygon overlay intermediate exceeds coordinate limit");
-            }
             bg::difference(right_model, _impl->polygons, right_only);
-            const auto right_count = bg::num_points(right_only);
-            if (right_count > kGeoOverlayMaxOutputCoordinates ||
-                left_count * left_count + right_count * right_count + left_count * right_count > kGeoOverlayMaxWork) {
-                return Status::InvalidArgument("Polygon overlay intermediate exceeds coordinate/work limit");
-            }
             bg::union_(left_only, right_only, output);
             break;
         }
-        }
-        if (bg::num_points(output) > kGeoOverlayMaxOutputCoordinates) {
-            return Status::InvalidArgument("Polygon overlay result exceeds coordinate limit");
         }
         if (!valid(output)) return Status::InvalidArgument("Polygon overlay produced invalid topology");
 

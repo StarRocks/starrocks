@@ -169,9 +169,6 @@ void set_key_columns(TCreateTabletReq* request) {
     TColumn k9;
     k9.column_name = "k9";
     k9.__set_is_key(true);
-    k9.column_type.type = TPrimitiveType::DECIMALV2;
-    k9.column_type.__set_precision(6);
-    k9.column_type.__set_scale(3);
     set_decimal_type(&k9, TPrimitiveType::DECIMALV2, 6, 3);
     request->tablet_schema.columns.push_back(k9);
 

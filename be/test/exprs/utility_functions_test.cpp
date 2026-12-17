@@ -453,4 +453,30 @@ TEST_F(UtilityFunctionsTest, encodeSortKeyConstNullColumn) {
     }
 }
 
+// The message argument can be an only-null const column, e.g. a CASE that is NULL for every row of the chunk
+TEST_F(UtilityFunctionsTest, assertTrueOnlyNullMessage) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+
+    {
+        Columns columns{ColumnHelper::create_const_column<TYPE_BOOLEAN>(true, 3),
+                        ColumnHelper::create_const_null_column(3)};
+        ASSIGN_OR_ABORT(auto result, UtilityFunctions::assert_true(ctx.get(), columns));
+        ASSERT_EQ(3, result->size());
+        ASSERT_TRUE(ColumnHelper::get_const_value<TYPE_BOOLEAN>(result));
+    }
+
+    {
+        auto cond = BooleanColumn::create();
+        cond->append(1);
+        cond->append(0);
+        Columns columns{std::move(cond), ColumnHelper::create_const_null_column(2)};
+        try {
+            (void)UtilityFunctions::assert_true(ctx.get(), columns);
+            FAIL() << "assert_true should fail on a false value";
+        } catch (const std::runtime_error& e) {
+            ASSERT_STREQ("assert_true failed due to false value", e.what());
+        }
+    }
+}
+
 } // namespace starrocks

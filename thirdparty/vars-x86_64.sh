@@ -40,13 +40,20 @@ TENANN_SOURCE="tenann-v0.5.1-rc2"
 TENANN_MD5SUM="d3ee63132e0d3633fb417789feb9cb03"
 
 # starcache
-STARCACHE_DOWNLOAD="https://cdn-thirdparty.starrocks.com/starcache/v4.3-rc2/starcache-centos7_amd64.tar.gz"
+STARCACHE_DOWNLOAD="https://cdn-thirdparty.starrocks.com/starcache/v4.3-rc3/starcache-centos7_amd64.tar.gz"
 STARCACHE_NAME="starcache.tar.gz"
 STARCACHE_SOURCE="starcache"
-STARCACHE_MD5SUM="ef647eb27cbb4b0038f73a14daf9b6b8"
+STARCACHE_MD5SUM="33feda524ae1c47f2828f09da77e98e6"
 
 # pprof
 PPROF_DOWNLOAD="https://github.com/StarRocks/pprof/releases/download/release%2F20261120/pprof-linux-amd64"
 PPROF_NAME="pprof"
 PPROF_SOURCE="pprof"
 PPROF_MD5SUM="3a5d99f3efe82a2a1e83824701888ed4"
+
+# Lance native SDK (independently built and tested).
+LANCE_DOWNLOAD="https://github.com/StarRocks/starrocks-thirdparties/releases/download/lance-ffi-0.1.2/lance-ffi-0.1.2-centos7-x86_64.tar.gz"
+LANCE_NAME="lance-ffi-0.1.2-centos7-x86_64.tar.gz"
+LANCE_SOURCE="lance-ffi-0.1.2-centos7-x86_64"
+LANCE_MD5SUM="1a5a5123cefd0730378481c5e57d7cc1"
+LANCE_SHA256="381a217c5252a15ab47bef503e6a709618f4e2ce2340bfa1f23ebed5084d1692"

@@ -59,7 +59,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: Milliseconds
 - 変更可能: はい
 - 説明: Lake Compaction の詳細な Profile スローログを出力するための実行時間しきい値です。通常の Compaction Attempt または並列 Compaction Subtask の完了後、その Attempt または Subtask の実行時間がこの値以上の場合にのみ、StarRocks はタスク識別子、ステータス、完全な JSON Profile を含む INFO ログを出力します。`0` に設定すると、完了したすべての Attempt または Subtask が記録されます。INFO ログの量を減らすには、この値を大きくします。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### log_buffer_level
 
@@ -186,7 +186,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - タイプ: Boolean
 - 単位: -
 - 変更可能: いいえ
-- 導入時期: v4.2.0
+- 導入時期: v4.1.3
 - 説明: true の場合、ほとんどの外部 BE HTTP エンドポイントで HTTP Basic 認証が必要になります。資格情報は Thrift `checkAuth` RPC で FE Leader に転送されて検証され、ユーザー名/パスワードは FE 側の認証システム（LDAP / security integration を含む）を正としています。次のエンドポイントは常に除外されます：
   - トークン認証の内部転送（FE/BE 間の tablet clone と load エラーファイル取得に使用）: `/api/_tablet/_download`、`/api/_download_load`。これらは各自の token チェックで保護されており、`enable_http_auth=true` を有効にしても `enable_token_check=false` の影響を補うことはできません。
   - ハンドラ内でロードラベル + テーブル権限から認証する Stream Load / transaction エンドポイント: `/api/{db}/{table}/_stream_load`、`/api/transaction/{txn_op}`、`/api/transaction/load`。
@@ -199,7 +199,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - タイプ: Boolean
 - 単位: -
 - 変更可能: いいえ
-- 導入時期: -
+- 導入時期: v4.2.0
 - 説明: BE プロセスをシャットダウンする BE `/api/_stop_be` HTTP エンドポイントを有効にするかどうか。`false` の場合、このエンドポイントへのリクエストは HTTP 403 で拒否され、BE プロセスは終了しません。このパラメータを反映するには BE の再起動が必要です。
 
 ### be_port
@@ -218,7 +218,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: 秒
 - 変更可能: はい
 - 説明: BE がキャッシュされた bRPC stub を確認し、接続が失敗した stub をリセットする間隔。bRPC は失敗した接続が解放されるまで数秒ごとにヘルスチェックを行い、到達不能なアドレス（Kubernetes で再起動された BE Pod の古い IP アドレスなど）に対しては、チェックのたびに `Fail to wait EPOLLOUT` をログに出力します。stub をリセットすると失敗した接続が解放され、stub は次の RPC で新しい接続を確立します。`0` 以下の値を指定すると、このチェックは無効になります。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### brpc_max_body_size
 
@@ -272,6 +272,28 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: Seconds
 - 変更可能: Yes
 - 説明: BRPC stub キャッシュの有効期限。デフォルトは60分です。
+- 導入バージョン: -
+
+### brpc_stub_selection_policy
+
+- デフォルト: round_robin
+- タイプ: String
+- 単位: -
+- 変更可能: はい
+- 説明: リモート BE への bRPC 接続が複数ある場合（`brpc_max_connections_per_server` を参照）、Exchange が各 RPC を送信する接続の選び方。有効な値:
+  - `round_robin`: Exchange チャネルのすべての RPC を、そのチャネルの作成時に割り当てられた接続で送信します。各チャネルにはラウンドロビン方式で接続が割り当てられます。
+  - `least_loaded`: 各 RPC を、リモート BE への接続のうち処理中の RPC 数とバイト数が最も少ない接続で送信し、すべての接続がビジー状態の場合は `brpc_max_connections_per_server` に達するまで新しい接続を作成します。`brpc_connection_type` が `single` で、かつ `brpc_max_connections_per_server` が 1 より大きい場合にのみ有効です。それ以外の場合は `round_robin` として動作します。なお、`least_loaded` では Exchange チャネルは特定の接続に固定されず、1 つのチャネルが使用する接続数は `brpc_max_stubs_per_exchange_channel` で制限されます。同時に実行される大規模なクエリの数とこの上限の積が `brpc_max_connections_per_server` に達すると、それらのクエリがすべての接続を占有し、小規模なクエリは負荷の低い接続を見つけられず、`round_robin` の場合より遅くなることがあります。
+
+  変更は、その後に開始するクエリに適用されます。
+- 導入バージョン: -
+
+### brpc_max_stubs_per_exchange_channel
+
+- デフォルト: 2
+- タイプ: Int
+- 単位: -
+- 変更可能: はい
+- 説明: `brpc_stub_selection_policy` が `least_loaded` で有効な場合に、1 つの Exchange チャネルが RPC の送信に使用するリモート BE への bRPC 接続の最大数。チャネルはまず自身が使用している接続のうちアイドル状態のものを使用し、自身の接続がすべてビジー状態の場合にのみリモート BE への接続を追加で取得します。この数に達した後は、自身の接続のうち最も負荷の低いものを使用します。これにより、大規模なクエリの Exchange は少数の接続のみを使用し、残りの接続は小規模なクエリのために空けておかれます。`0` は制限なしを意味します。この場合、各 RPC はリモート BE への接続のうち最も負荷の低いものに送信され、大規模なクエリの Exchange はすべての接続に分散されます。変更は、その後に開始するクエリに適用されます。
 - 導入バージョン: -
 
 ### compress_rowbatches
@@ -452,7 +474,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: シリアライズされた chunk のサイズが圧縮コーデックの最大入力サイズを超えた場合の動作を制御します。`true`（デフォルト）に設定すると、StarRocks は警告ログを記録して圧縮をスキップし、非圧縮のままデータを送信します。`false` に設定すると、StarRocks は `InternalError` を返して RPC を中断します。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### enable_threadpool_catch_task_exception
 
@@ -461,7 +483,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 動的に変更可能: はい
 - 説明: ThreadPool のワーカースレッドが、タスクがスローした例外を飲み込んで次のタスクの実行を続けるかどうかを指定します。`false`（デフォルト）に設定すると、タスク本体を囲む catch 句が存在しないため、タスクからエスケープした例外はハンドラーを見つけられず、スローされた地点で BE プロセスを終了させます。`true` に設定すると、例外は ERROR レベルでログに記録され、プロセス全体のメトリクス [`threadpool_task_exception_total`](../../management/monitoring/metric_details/t-z.md#threadpool_task_exception_total) が加算され、ワーカースレッドは次のタスクに進むため、プロセスは存続します。ただし、ワーカースレッドが存続することはタスクが例外安全であることを意味しません。タスクが `DeferOp` またはデストラクターから完了を通知し、結果を記録する文がスキップされた場合、未設定の `Status` は OK として読み取られるため、待機側はそのタスクを成功と見なします。この場合、障害はエラーではなく誤った結果を生成します。クラッシュループを緩和する必要がある場合にのみ `true` に設定し、該当する障害がサイレントになることを想定してください。
-- 導入バージョン: v4.2.0
+- 導入バージョン: v4.1.6
 
 ### ssl_private_key_path
 

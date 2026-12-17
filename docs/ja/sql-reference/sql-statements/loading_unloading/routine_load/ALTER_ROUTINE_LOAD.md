@@ -71,7 +71,11 @@ FROM data_source
 
   - `task_timeout_second` または `load_timeout`
 
+  説明的な名前（`max_concurrency`、`max_error_rows`、`load_interval`、`error_window_rows`、`max_consume_duration`、`load_timeout`）は v4.2.1 以降でサポートされています。
+
   - `max_batch_size`
+
+  - `execution_mode`
 
   - `jsonpaths`
 

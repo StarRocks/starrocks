@@ -282,14 +282,6 @@ public:
 
     DynamicCache<uint64_t, LakePersistentIndex>& index_cache() { return _index_cache; }
 
-    void lock_shard_pk_index_shard(int64_t tablet_id) { _get_pk_index_shard_lock(tablet_id).lock_shared(); }
-
-    void unlock_shard_pk_index_shard(int64_t tablet_id) { _get_pk_index_shard_lock(tablet_id).unlock_shared(); }
-
-    bool try_lock_pk_index_shard(int64_t tablet_id) { return _get_pk_index_shard_lock(tablet_id).try_lock(); }
-
-    void unlock_pk_index_shard(int64_t tablet_id) { _get_pk_index_shard_lock(tablet_id).unlock(); }
-
     void try_remove_cache(uint32_t tablet_id, int64_t txn_id);
 
     // With unshare, rewrite the index files the tablet cannot keep as they are instead of picking by size, unless the
@@ -313,6 +305,8 @@ private:
     Status _do_delete(uint32_t del_id, uint32_t del_rssid, const RowsetUpdateStateParams& params,
                       RowsetUpdateState& state, LakePersistentIndex& index, DeletesMap* new_deletes,
                       std::vector<FileMetaPB>* orphan_files);
+    Status _do_auto_increment_delete(const RowsetUpdateState& state, uint32_t segment_id, uint32_t rssid,
+                                     LakePersistentIndex& index, DeletesMap* new_deletes);
 
     // Performs condition-based merge update using parallel chunk-level execution for segments
     // WITHOUT pre-materialized SST files. Unlike the SST-backed sibling, new-row condition values
@@ -330,8 +324,6 @@ private:
 
     Status _handle_index_op(int64_t tablet_id, int64_t base_version, bool need_lock,
                             const std::function<void(LakePersistentIndex&)>& op);
-
-    std::shared_mutex& _get_pk_index_shard_lock(int64_t tabletId) { return _get_pk_index_shard(tabletId).lock; }
 
     // Processes a single chunk during parallel condition merge.
     // Compares condition column values between old and new rows to decide which rows to delete.
@@ -352,12 +344,6 @@ private:
                                               const SegmentPKIteratorPtr& upsert, LakePersistentIndex& index,
                                               DeletesMap* new_deletes);
 
-    struct PkIndexShard {
-        mutable std::shared_mutex lock;
-    };
-
-    PkIndexShard& _get_pk_index_shard(int64_t tabletId);
-
     static const size_t kPrintMemoryStatsInterval = 300; // 5min
 private:
     // default 6min
@@ -376,8 +362,6 @@ private:
     MemTracker* _primary_key_mem_tracker = nullptr;
     std::unique_ptr<MemTracker> _index_cache_mem_tracker;
     std::unique_ptr<MemTracker> _update_state_mem_tracker;
-
-    std::vector<PkIndexShard> _pk_index_shards;
 
     std::unique_ptr<PersistentIndexBlockCache> _block_cache;
 };

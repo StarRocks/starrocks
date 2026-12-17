@@ -28,6 +28,7 @@
 #include "storage/lake/tablet_writer.h"
 #include "storage/lake/txn_log_applier.h"
 #include "test_util.h"
+#include "testutil/exprs_test_helper.h"
 #include "types/type_descriptor.h"
 
 namespace starrocks::lake {
@@ -764,7 +765,7 @@ TEST_F(AlterTabletMetaTest, test_do_process_update_tablet_meta_copies_range) {
     for (int i = 0; i < 2; ++i) {
         TColumn c;
         c.__set_column_name("k" + std::to_string(i));
-        c.column_type.__set_type(TPrimitiveType::INT);
+        c.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         c.__set_col_unique_id(100 + i);
         c.__set_is_key(true);
         c.__set_is_allow_null(i == 1);
@@ -773,7 +774,7 @@ TEST_F(AlterTabletMetaTest, test_do_process_update_tablet_meta_copies_range) {
     {
         TColumn v;
         v.__set_column_name("v");
-        v.column_type.__set_type(TPrimitiveType::INT);
+        v.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         v.__set_col_unique_id(200);
         v.__set_is_key(false);
         v.__set_is_allow_null(true);

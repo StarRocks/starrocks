@@ -596,6 +596,18 @@ struct TTableFunctionTable {
 
     // escape character for CSV unload. Used together with csv_enclose.
     14: optional i8 csv_escape
+
+    // Enterprise-only fields start at 300, reserve some fields for upstream StarRocks so a sync
+    // never collides on ordinals.
+
+    // User-chosen start of the unloaded file names, used instead of the query id. Files are named
+    // {file_name_prefix}{seq}.{ext} when write_single_file is set, and
+    // {file_name_prefix}{be_number}_{driver_id}_{seq}.{ext} otherwise.
+    300: optional string file_name_prefix
+
+    // Set with file_name_prefix when the unload may replace files that already have its names: the
+    // writers then truncate an existing file instead of failing on it.
+    301: optional bool allow_overwrite
 }
 
 // External Iceberg schema identity, not a native StarRocks SQL type.
@@ -635,6 +647,10 @@ struct TIcebergSchemaField {
     // Names the field may have in data files without field ids, from the table's schema.name-mapping.default
     // (all names kept across renames). Readers resolve such files by these names instead of the current name.
     6: optional list<string> mapped_names
+
+    // True for Iceberg timestamptz (TimestampType.withZone()) fields so writers encode values in UTC
+    // and set Parquet TimestampLogicalType.isAdjustedToUTC=true. Unset/false preserves wall-clock encoding.
+    7: optional bool is_adjusted_to_utc
 
     // Children fields for struct, map and list(array)
     100: optional list<TIcebergSchemaField> children

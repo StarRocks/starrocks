@@ -23,6 +23,7 @@ import org.junit.jupiter.api.Test;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
@@ -84,5 +85,55 @@ public class TemporaryTableMgrTest {
         Assertions.assertEquals(temporaryTableMgr.listSessions().size(), 1);
 
         temporaryTableMgr.clear();
+    }
+
+    @Test
+    public void testAddLoadedTemporaryTable() {
+        TemporaryTableMgr temporaryTableMgr = new TemporaryTableMgr();
+        UUID sessionId = UUIDUtil.genUUID();
+
+        temporaryTableMgr.addLoadedTemporaryTable(sessionId, 1L, "t", 10L);
+        Assertions.assertEquals(Long.valueOf(10L), temporaryTableMgr.getTable(sessionId, 1L, "t"));
+        // Loading the same table again changes nothing.
+        temporaryTableMgr.addLoadedTemporaryTable(sessionId, 1L, "t", 10L);
+        Assertions.assertEquals(Map.of(10L, sessionId), temporaryTableMgr.getAllTemporaryTables(Set.of(1L)).row(1L));
+    }
+
+    // A journal or an image of a version that registered the tables of an image under random sessions can hold two
+    // tables of one name in a session. Whichever comes first, the session keeps the newer one, and the older one goes
+    // under a session of its own, which no FE reports as alive, for the cleaner to drop.
+    @Test
+    public void testAddLoadedTemporaryTableOfANameTheSessionHas() {
+        for (List<Long> loadOrder : List.of(List.of(10L, 20L), List.of(20L, 10L))) {
+            TemporaryTableMgr temporaryTableMgr = new TemporaryTableMgr();
+            UUID sessionId = UUIDUtil.genUUID();
+            for (long tableId : loadOrder) {
+                temporaryTableMgr.addLoadedTemporaryTable(sessionId, 1L, "t", tableId);
+            }
+
+            Assertions.assertEquals(Long.valueOf(20L), temporaryTableMgr.getTable(sessionId, 1L, "t"));
+            Map<Long, UUID> sessionOfTable = temporaryTableMgr.getAllTemporaryTables(Set.of(1L)).row(1L);
+            Assertions.assertEquals(Set.of(10L, 20L), sessionOfTable.keySet());
+            Assertions.assertNotNull(sessionOfTable.get(10L));
+            Assertions.assertNotEquals(sessionId, sessionOfTable.get(10L));
+            Assertions.assertEquals(2, temporaryTableMgr.listSessions().size());
+        }
+    }
+
+    @Test
+    public void testDropTemporaryTableById() {
+        TemporaryTableMgr temporaryTableMgr = new TemporaryTableMgr();
+        UUID sessionId = UUIDUtil.genUUID();
+        temporaryTableMgr.addLoadedTemporaryTable(sessionId, 1L, "t", 10L);
+        temporaryTableMgr.addLoadedTemporaryTable(sessionId, 1L, "t", 20L);
+
+        // The session registers the newer table under the name, so dropping the older one leaves it.
+        temporaryTableMgr.dropTemporaryTable(sessionId, 1L, "t", 10L);
+        Assertions.assertEquals(Long.valueOf(20L), temporaryTableMgr.getTable(sessionId, 1L, "t"));
+
+        temporaryTableMgr.dropTemporaryTable(sessionId, 1L, "t", 20L);
+        Assertions.assertNull(temporaryTableMgr.getTable(sessionId, 1L, "t"));
+        // A session that has no tables.
+        temporaryTableMgr.dropTemporaryTable(UUIDUtil.genUUID(), 1L, "t", 20L);
     }
 }

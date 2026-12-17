@@ -1,0 +1,161 @@
+-- name: test_distinct_execution_requirements
+set enable_constant_execute_in_fe = false;
+set streaming_preaggregation_mode = 'force_preaggregation';
+
+set new_planner_agg_stage = 0;
+select count(distinct 7), count(distinct 8) from (values (1), (2), (3), (4)) t(x);
+-- result:
+1	1
+-- !result
+select array_length(array_agg(distinct case when x > 0 then 'a' else 'a' end)), array_length(array_agg(distinct case when x > 0 then 'b' else 'b' end)), array_length(array_agg(case when x > 0 then 'c' else 'c' end)) from (values (1), (2), (3), (4)) t(x);
+-- result:
+1	1	4
+-- !result
+select count(distinct 7), count(distinct 8) from (values (1), (2), (3), (4)) t(x) where x < 0;
+-- result:
+0	0
+-- !result
+select array_agg(distinct case when x > 0 then cast(7 as decimal(18,2)) else cast(7 as decimal(18,2)) end) from (values (1), (2), (3), (4)) t(x);
+-- result:
+[7.00]
+-- !result
+select group_concat(distinct case when x > 0 then 'a' else 'a' end, 'b' separator '|') from (values (1), (2), (3), (4)) t(x);
+-- result:
+ab
+-- !result
+select array_agg(distinct case when x > 0 then cast(7 as decimal(18,2)) else cast(7 as decimal(18,2)) end), group_concat(distinct case when x > 0 then 'a' else 'a' end, 'b' separator '|') from (values (1), (2), (3), (4)) t(x);
+-- result:
+[7.00]	ab
+-- !result
+select array_sort(array_agg(distinct cast(d as decimal(18,2)))), count(distinct d) from (values (1), (1), (2), (NULL)) t(d);
+-- result:
+[null,1.00,2.00]	2
+-- !result
+
+set new_planner_agg_stage = 1;
+select array_length(array_agg(distinct curtime())), array_length(array_agg(distinct timediff('2026-01-02','2026-01-01'))), array_length(array_agg(curtime())) from (values (1),(2)) t(x);
+-- result:
+1	1	2
+-- !result
+select count(distinct 7), count(distinct 8) from (values (1), (2), (3), (4)) t(x);
+-- result:
+1	1
+-- !result
+select array_length(array_agg(distinct case when x > 0 then 'a' else 'a' end)), array_length(array_agg(distinct case when x > 0 then 'b' else 'b' end)), array_length(array_agg(case when x > 0 then 'c' else 'c' end)) from (values (1), (2), (3), (4)) t(x);
+-- result:
+1	1	4
+-- !result
+select count(distinct 7), count(distinct 8) from (values (1), (2), (3), (4)) t(x) where x < 0;
+-- result:
+0	0
+-- !result
+select array_agg(distinct case when x > 0 then cast(7 as decimal(18,2)) else cast(7 as decimal(18,2)) end) from (values (1), (2), (3), (4)) t(x);
+-- result:
+[7.00]
+-- !result
+select group_concat(distinct case when x > 0 then 'a' else 'a' end, 'b' separator '|') from (values (1), (2), (3), (4)) t(x);
+-- result:
+ab
+-- !result
+select array_agg(distinct case when x > 0 then cast(7 as decimal(18,2)) else cast(7 as decimal(18,2)) end), group_concat(distinct case when x > 0 then 'a' else 'a' end, 'b' separator '|') from (values (1), (2), (3), (4)) t(x);
+-- result:
+[7.00]	ab
+-- !result
+select array_sort(array_agg(distinct cast(d as decimal(18,2)))), count(distinct d) from (values (1), (1), (2), (NULL)) t(d);
+-- result:
+[null,1.00,2.00]	2
+-- !result
+
+set new_planner_agg_stage = 2;
+select count(distinct 7), count(distinct 8) from (values (1), (2), (3), (4)) t(x);
+-- result:
+1	1
+-- !result
+select array_length(array_agg(distinct case when x > 0 then 'a' else 'a' end)), array_length(array_agg(distinct case when x > 0 then 'b' else 'b' end)), array_length(array_agg(case when x > 0 then 'c' else 'c' end)) from (values (1), (2), (3), (4)) t(x);
+-- result:
+1	1	4
+-- !result
+select count(distinct 7), count(distinct 8) from (values (1), (2), (3), (4)) t(x) where x < 0;
+-- result:
+0	0
+-- !result
+select array_agg(distinct case when x > 0 then cast(7 as decimal(18,2)) else cast(7 as decimal(18,2)) end) from (values (1), (2), (3), (4)) t(x);
+-- result:
+[7.00]
+-- !result
+select group_concat(distinct case when x > 0 then 'a' else 'a' end, 'b' separator '|') from (values (1), (2), (3), (4)) t(x);
+-- result:
+ab
+-- !result
+select array_agg(distinct case when x > 0 then cast(7 as decimal(18,2)) else cast(7 as decimal(18,2)) end), group_concat(distinct case when x > 0 then 'a' else 'a' end, 'b' separator '|') from (values (1), (2), (3), (4)) t(x);
+-- result:
+[7.00]	ab
+-- !result
+select array_sort(array_agg(distinct cast(d as decimal(18,2)))), count(distinct d) from (values (1), (1), (2), (NULL)) t(d);
+-- result:
+[null,1.00,2.00]	2
+-- !result
+
+set new_planner_agg_stage = 3;
+select count(distinct 7), count(distinct 8) from (values (1), (2), (3), (4)) t(x);
+-- result:
+1	1
+-- !result
+select array_length(array_agg(distinct case when x > 0 then 'a' else 'a' end)), array_length(array_agg(distinct case when x > 0 then 'b' else 'b' end)), array_length(array_agg(case when x > 0 then 'c' else 'c' end)) from (values (1), (2), (3), (4)) t(x);
+-- result:
+1	1	4
+-- !result
+select count(distinct 7), count(distinct 8) from (values (1), (2), (3), (4)) t(x) where x < 0;
+-- result:
+0	0
+-- !result
+select array_agg(distinct case when x > 0 then cast(7 as decimal(18,2)) else cast(7 as decimal(18,2)) end) from (values (1), (2), (3), (4)) t(x);
+-- result:
+[7.00]
+-- !result
+select group_concat(distinct case when x > 0 then 'a' else 'a' end, 'b' separator '|') from (values (1), (2), (3), (4)) t(x);
+-- result:
+ab
+-- !result
+select array_agg(distinct case when x > 0 then cast(7 as decimal(18,2)) else cast(7 as decimal(18,2)) end), group_concat(distinct case when x > 0 then 'a' else 'a' end, 'b' separator '|') from (values (1), (2), (3), (4)) t(x);
+-- result:
+[7.00]	ab
+-- !result
+select array_sort(array_agg(distinct cast(d as decimal(18,2)))), count(distinct d) from (values (1), (1), (2), (NULL)) t(d);
+-- result:
+[null,1.00,2.00]	2
+-- !result
+
+set new_planner_agg_stage = 4;
+select count(distinct 7), count(distinct 8) from (values (1), (2), (3), (4)) t(x);
+-- result:
+1	1
+-- !result
+select array_length(array_agg(distinct case when x > 0 then 'a' else 'a' end)), array_length(array_agg(distinct case when x > 0 then 'b' else 'b' end)), array_length(array_agg(case when x > 0 then 'c' else 'c' end)) from (values (1), (2), (3), (4)) t(x);
+-- result:
+1	1	4
+-- !result
+select count(distinct 7), count(distinct 8) from (values (1), (2), (3), (4)) t(x) where x < 0;
+-- result:
+0	0
+-- !result
+select array_agg(distinct case when x > 0 then cast(7 as decimal(18,2)) else cast(7 as decimal(18,2)) end) from (values (1), (2), (3), (4)) t(x);
+-- result:
+[7.00]
+-- !result
+select group_concat(distinct case when x > 0 then 'a' else 'a' end, 'b' separator '|') from (values (1), (2), (3), (4)) t(x);
+-- result:
+ab
+-- !result
+select array_agg(distinct case when x > 0 then cast(7 as decimal(18,2)) else cast(7 as decimal(18,2)) end), group_concat(distinct case when x > 0 then 'a' else 'a' end, 'b' separator '|') from (values (1), (2), (3), (4)) t(x);
+-- result:
+[7.00]	ab
+-- !result
+select array_sort(array_agg(distinct cast(d as decimal(18,2)))), count(distinct d) from (values (1), (1), (2), (NULL)) t(d);
+-- result:
+[null,1.00,2.00]	2
+-- !result
+
+set new_planner_agg_stage = 0;
+set enable_constant_execute_in_fe = true;
+set streaming_preaggregation_mode = 'auto';

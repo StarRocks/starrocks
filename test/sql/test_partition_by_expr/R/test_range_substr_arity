@@ -10,7 +10,14 @@ DUPLICATE KEY(k)
 PARTITION BY RANGE(substr(k)) ()
 DISTRIBUTED BY HASH(k);
 -- result:
-E: (1064, "Getting syntax error from line 3, column 19 to line 3, column 27. Detail message: Unsupported expr 'substr()' in PARTITION BY clause.")
+E: (1064, "Getting syntax error from line 3, column 19 to line 3, column 27. Detail message: Unsupported expr 'substr(k)' in PARTITION BY clause.")
+-- !result
+CREATE TABLE ddl5 (k VARCHAR(10) NOT NULL)
+DUPLICATE KEY(k)
+PARTITION BY RANGE(substr(k, 1, 2, 3)) ()
+DISTRIBUTED BY HASH(k);
+-- result:
+E: (1064, "Getting syntax error from line 3, column 19 to line 3, column 36. Detail message: Unsupported expr 'substr(k, 1, 2, 3)' in PARTITION BY clause.")
 -- !result
 CREATE TABLE ddl4 (k VARCHAR(10) NOT NULL)
 DUPLICATE KEY(k)

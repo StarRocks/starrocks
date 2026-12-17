@@ -19,6 +19,7 @@ import com.starrocks.sql.ast.AstVisitor;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.type.BooleanType;
 
+import java.util.Map;
 import java.util.Objects;
 
 public class MatchExpr extends Expr {
@@ -35,9 +36,19 @@ public class MatchExpr extends Expr {
     }
 
     public MatchExpr(MatchOperator operator, Expr e1, Expr e2, NodePosition pos) {
+        this(operator, e1, e2, null, pos);
+    }
+
+    public MatchExpr(MatchOperator operator, Expr e1, Expr e2, Map<String, String> ginProperties) {
+        this(operator, e1, e2, ginProperties, NodePosition.ZERO);
+    }
+
+    private MatchExpr(MatchOperator operator, Expr e1, Expr e2, Map<String, String> ginProperties,
+                      NodePosition pos) {
         super(pos);
         Preconditions.checkNotNull(operator);
         this.matchOperator = operator;
+        this.ginProperties = ginProperties;
         Preconditions.checkNotNull(e1);
         children.add(e1);
         Preconditions.checkNotNull(e2);
@@ -48,6 +59,7 @@ public class MatchExpr extends Expr {
     protected MatchExpr(MatchExpr other) {
         super(other);
         this.matchOperator = other.matchOperator;
+        this.ginProperties = other.ginProperties;
         this.children.clear();
         for (Expr child : other.getChildren()) {
             Preconditions.checkNotNull(child);
@@ -77,6 +89,14 @@ public class MatchExpr extends Expr {
     }
 
     private final MatchOperator matchOperator;
+
+    // Properties of the GIN index on the matched column, or null when the column has none we know of.
+    // Lets the BE evaluate a MATCH the scan cannot answer from the index with the index's own tokenizer.
+    private final Map<String, String> ginProperties;
+
+    public Map<String, String> getGinProperties() {
+        return ginProperties;
+    }
 
     @Override
     public Expr clone() {

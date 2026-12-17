@@ -89,3 +89,65 @@ jobs:
             echo "Re-run failed!"
             exit 1
           fi
+
+  # `Re-run CASE FILES`: rerun the required CASE FILES check alone. For a CASE FILES run that
+  # failed to start (startup_failure): it has no job to re-run, and the PR waits on "CASE FILES
+  # Expected" until a new run exists. This rechecks the PR head and reports a CASE FILES commit
+  # status on it; why a status, why two jobs, and every step live in StarRocks/ci-tool
+  # bin/ci_case_files_rerun.sh.
+  case-files-rerun:
+    name: CASE FILES RERUN
+    # Self-hosted, like ci-sql-tester-case-files.yml: ci-tool is private and the runners carry
+    # it at /var/lib/ci-tool.
+    runs-on: [self-hosted, quick]
+    if: >
+      contains(github.event.issue.pull_request.html_url, 'pull') &&
+      contains(github.event.comment.body, 'Re-run CASE FILES')
+    # Read-only: this job works in a tree the PR controls.
+    permissions:
+      contents: read
+      pull-requests: read
+    concurrency:
+      group: case-files-rerun-${{ github.event.issue.number }}
+    outputs:
+      sha: ${{ steps.check.outputs.sha }}
+      result: ${{ steps.check.outputs.result }}
+
+    steps:
+      # The default branch; the script fetches and checks out the PR head itself.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: CASE FILES
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          rm -rf ./ci-tool && cp -rf /var/lib/ci-tool ./ci-tool
+          ( cd ci-tool && git pull -q ) || echo "::warning::ci-tool git pull failed; running the cached copy on this runner"
+          bash ./ci-tool/bin/ci_case_files_rerun.sh check
+
+  case-files-rerun-report:
+    name: CASE FILES RERUN REPORT
+    needs: case-files-rerun
+    # Also when the check failed: a failed check is a result to report. No sha means the PR
+    # was closed or the check never got that far, and there is nothing to report on.
+    if: always() && needs.case-files-rerun.outputs.sha != ''
+    runs-on: [self-hosted, quick]
+    # The only job holding a token that can write statuses; it never checks out the PR.
+    permissions:
+      statuses: write
+
+    steps:
+      - name: REPORT
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.case-files-rerun.outputs.sha }}
+          RESULT: ${{ needs.case-files-rerun.outputs.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          rm -rf ./ci-tool && cp -rf /var/lib/ci-tool ./ci-tool
+          ( cd ci-tool && git pull -q ) || echo "::warning::ci-tool git pull failed; running the cached copy on this runner"
+          bash ./ci-tool/bin/ci_case_files_rerun.sh report

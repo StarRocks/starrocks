@@ -39,6 +39,7 @@ import com.starrocks.qe.scheduler.dag.FragmentInstanceExecState;
 import com.starrocks.qe.scheduler.dag.JobSpec;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.task.LoadEtlTask;
+import com.starrocks.thrift.TKafkaScanRangeReport;
 import com.starrocks.thrift.TLoadDataCacheMetrics;
 import com.starrocks.thrift.TReportExecStatusParams;
 import com.starrocks.thrift.TSinkCommitInfo;
@@ -127,6 +128,8 @@ public class QueryRuntimeProfile {
     private final Map<String, String> loadCounters = Maps.newHashMap();
     private String trackingUrl = "";
     private final Set<String> rejectedRecordPaths = Sets.newHashSet();
+    // what the Kafka scan ranges of a routine load round consumed, merged over the instances; null for other loads
+    private TKafkaScanRangeReport kafkaScanRangeReport;
 
     // ------------------------------------------------------------------------------------
     // Fields for export.
@@ -192,6 +195,10 @@ public class QueryRuntimeProfile {
 
     public List<String> getRejectedRecordPaths() {
         return new ArrayList<>(rejectedRecordPaths);
+    }
+
+    public TKafkaScanRangeReport getKafkaScanRangeReport() {
+        return kafkaScanRangeReport;
     }
 
     public List<TTabletCommitInfo> getCommitInfos() {
@@ -435,11 +442,38 @@ public class QueryRuntimeProfile {
         if (params.isSetLoad_datacache_metrics()) {
             updates.add(() -> updateDataCacheSelectMetrics(params.backend_id, params.load_datacache_metrics));
         }
+        if (params.isSetKafka_scan_range_report()) {
+            updates.add(() -> mergeKafkaScanRangeReport(params.getKafka_scan_range_report()));
+        }
         if (paimonSink) {
             // A sink instance must report its producers even when no commit payload was received.
             updates.add(() -> paimonOperation.getCommitValidator().validateReport(execState.getInstanceId(), params));
         }
         return updates;
+    }
+
+    // A Kafka partition is consumed by only one instance of a round, so the offsets of the instances never overlap.
+    private void mergeKafkaScanRangeReport(TKafkaScanRangeReport report) {
+        if (kafkaScanRangeReport == null) {
+            kafkaScanRangeReport = new TKafkaScanRangeReport();
+            kafkaScanRangeReport.setPartition_cmt_offset(Maps.newHashMap());
+            kafkaScanRangeReport.setPartition_cmt_offset_timestamp(Maps.newHashMap());
+            kafkaScanRangeReport.setReceived_bytes(0);
+            kafkaScanRangeReport.setReceived_rows(0);
+        }
+        if (report.isSetPartition_cmt_offset()) {
+            kafkaScanRangeReport.getPartition_cmt_offset().putAll(report.getPartition_cmt_offset());
+        }
+        if (report.isSetPartition_cmt_offset_timestamp()) {
+            kafkaScanRangeReport.getPartition_cmt_offset_timestamp().putAll(report.getPartition_cmt_offset_timestamp());
+        }
+        kafkaScanRangeReport.setReceived_bytes(kafkaScanRangeReport.getReceived_bytes() + report.getReceived_bytes());
+        kafkaScanRangeReport.setReceived_rows(kafkaScanRangeReport.getReceived_rows() + report.getReceived_rows());
+        // the round reached the end only if every instance did
+        if (report.isSetReached_end()) {
+            kafkaScanRangeReport.setReached_end(report.isReached_end()
+                    && (!kafkaScanRangeReport.isSetReached_end() || kafkaScanRangeReport.isReached_end()));
+        }
     }
 
     public RuntimeProfile buildQueryProfile(boolean needMerge) {

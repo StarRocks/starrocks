@@ -39,7 +39,9 @@
 #include "storage/lake/tablet_manager.h"
 #include "storage/lake/tablet_metadata.h"
 #include "storage/metadata_util.h"
+#include "storage/protobuf_file.h"
 #include "storage/tablet_schema.h"
+#include "testutil/exprs_test_helper.h"
 
 namespace starrocks::lake {
 
@@ -158,14 +160,14 @@ protected:
 
         TColumn c0;
         c0.__set_column_name("c0");
-        c0.column_type.__set_type(TPrimitiveType::INT);
+        c0.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         c0.__set_is_key(true);
         c0.__set_is_allow_null(false);
         schema.columns.push_back(c0);
 
         TColumn c1;
         c1.__set_column_name("c1");
-        c1.column_type.__set_type(TPrimitiveType::INT);
+        c1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         c1.__set_is_key(false);
         c1.__set_is_allow_null(false);
         schema.columns.push_back(c1);
@@ -603,6 +605,38 @@ TEST_F(TableSchemaServiceTest, load_fallback_to_schema_file) {
 
         auto result = _schema_service->get_schema_for_load(create_schema_info(schema_id, 100, 101), tablet_id, 1);
         ASSERT_TRUE(result.status().is_internal_error());
+    }
+}
+
+TEST_F(TableSchemaServiceTest, load_fallback_preserves_geo_descriptor) {
+    ScopedSyncPoint sp;
+    setup_rpc_method_not_found();
+    const GeoTypeDescriptor descriptor{GEO_LOGICAL_TYPE_GEOGRAPHY, GEO_EDGE_ALGORITHM_SPHERICAL, "OGC:CRS84",
+                                       std::nullopt};
+    for (bool schema_file : {true, false}) {
+        SCOPED_TRACE(schema_file);
+        const auto tablet_id = next_id();
+        const auto schema_id = next_id();
+        auto metadata = create_tablet_metadata(tablet_id, schema_id);
+        auto* schema = metadata->mutable_schema();
+        auto* column = schema->add_column();
+        column->set_unique_id(30);
+        column->set_name("g");
+        column->set_type("GEOGRAPHY");
+        *column->mutable_geo() = descriptor.to_protobuf();
+        if (schema_file) {
+            const auto path = join_path(_tablet_manager->tablet_root_location(tablet_id), schema_filename(schema_id));
+            ASSERT_OK(ProtobufFile(path).save(*schema));
+        } else {
+            ASSERT_OK(_tablet_manager->put_tablet_metadata(*metadata));
+            _tablet_manager->prune_metacache();
+        }
+        const auto key = create_schema_info(schema_id, 100, 101);
+        ASSIGN_OR_ABORT(auto loaded, _schema_service->get_schema_for_load(key, tablet_id, 1));
+        const auto& geo_column = loaded->column(loaded->num_columns() - 1);
+        EXPECT_EQ(TYPE_GEOGRAPHY, geo_column.type());
+        ASSERT_NE(nullptr, geo_column.geo_descriptor());
+        EXPECT_EQ(descriptor, *geo_column.geo_descriptor());
     }
 }
 

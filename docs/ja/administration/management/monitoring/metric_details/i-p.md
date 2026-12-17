@@ -233,6 +233,20 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - 単位: バイト
 - 説明: INT8カラムプールによって使用されるメモリ。
 
+## `internal_service_rpc_request_bytes`
+
+- 単位: バイト
+- タイプ: 累積
+- ラベル: `method` (BE 内部サービスの bRPC メソッド名。例: `transmit_chunk`)
+- 説明: BE 内部サービスが受信したリクエストペイロードの合計サイズ。つまり、リクエストメッセージのサイズとそのアタッチメントのサイズの合計。
+
+## `internal_service_rpc_response_bytes`
+
+- 単位: バイト
+- タイプ: 累積
+- ラベル: `method` (BE 内部サービスの bRPC メソッド名。例: `transmit_chunk`)
+- 説明: BE 内部サービスが送信したレスポンスペイロードの合計サイズ。つまり、レスポンスメッセージのサイズとそのアタッチメントのサイズの合計。
+
 ## `jwks_fetch_latency_ms`
 
 - 単位: ms
@@ -388,6 +402,7 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - 単位: 操作回数
 - タイプ: Counter
 - 説明: 共有データモードで、Index Delta Group（IDG）の `.idx` 初期化時のファイル欠落によるフォールバックと、各ビットマップインデックスイテレータが遅延ページ読み取りで最初に検出したファイル欠落を計上します。ブルームフィルタページの遅延読み取り失敗は含みません。同じ欠落ファイルを再度開くと再計上されるため、ファイルの重複を除いた件数ではありません。値の増加はインデックスによる絞り込みの低下を示し、例えば Vacuum とクエリの競合や、ダウングレード後の再アップグレードで発生することがあります。
+- 導入バージョン: v4.2.1
 
 ## `lake_pk_index_cache_delvec_bytes`
 
@@ -419,6 +434,12 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - タイプ: 瞬時値
 - 説明: 共有データモード専用。この BE でキャッシュされている主キーインデックスの MemTable（書き込み中のものとフラッシュ中のものの両方）が使用するメモリ。`lake_pk_index_cache_index_block_bytes`、`lake_pk_index_cache_filter_bytes` とこの指標の合計が、主キーインデックスキャッシュに計上されるメモリです。`information_schema.be_tablets` の `INDEX_MEM` は、このメモリを tablet ごとに示します。
 
+## `lake_pk_index_compaction_dropped_total`
+
+- 単位: 件数
+- タイプ: 累積
+- 説明: 共有データモード専用。Publish 時に適用されずに破棄された主キーインデックスの Compaction 結果（並列 Compaction の SST 部分を含む）の数。Compaction の入力となった SST ファイルのグループが、tablet の主キーインデックスに 1 つも見つからなくなっていた場合に破棄されます。想定される原因は、Compaction タスクの開始後に起きた次のいずれかです。クロスクラスターデータ移行ツールが共有なしクラスターから tablet を全量コピーした、主キーインデックスが再構築された（`DROP PERSISTENT INDEX` による再構築など）、またはそれより前の Compaction が同じ SST ファイルをすでに置き換えたか、グループを組み替えていた。破棄された結果のために書き出された SST ファイルは Vacuum による削除の対象になります。破棄された結果 1 つにつき 1 回数えられ、1 回の Publish で複数の結果が破棄されることもあります。Publish が再試行されると、再生中に破棄された結果はすべてもう一度数えられます。以前の試行ですでに数えられた結果も含みます。これらの原因で説明できない増加は調査が必要です。主キーインデックスが SST ファイルを失っている可能性があります。BE ログで対応する WARNING `Drop index compaction whose input sstables were all replaced` を探すと、tablet とトランザクションがわかります。
+
 ## `lake_pk_index_load_duration_us`
 
 - 単位: us
@@ -436,42 +457,49 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - 単位: 件数
 - タイプ: 累積
 - 説明: 共有データクラスタで、完了しなかった試行を再試行したバッチ発行の回数。つまり、バッチの最初のトランザクションが以前の試行ですでに送信されていたものです。`lake_enable_batch_publish_retry_freeze` が `true` の場合、このような再試行には以前の試行のトランザクションだけが含まれます。このカウンタを増加させるのは Leader FE のみです。
+- 導入バージョン: v4.2.1
 
 ## `lake_publish_partial_meta_written`
 
 - 単位: 件数
 - タイプ: Gauge
 - 説明: この BE/CN の起動以降、tablet の publish 結果をこのノードの Data Cache に書き込んだ累積回数。BE 設定項目 `lake_enable_publish_partial_meta` が `true` の場合のみ、File Bundling が有効なテーブルについてカウントされます。tablet の publish がリクエスト到着から publish RPC タイムアウト + 3 秒を超えて完了した場合、または publish が再試行の場合に結果を書き込みます。保持済みの結果を使った再試行でも、もう一度書き込みます。同じノードでの後続の再試行は、再適用せずにこの結果を読み出します（`lake_publish_skipped_by_partial_meta` を参照）。共有データクラスタのみ。`dump_metrics_with_bvar` が有効な場合に `/metrics` で公開されます。
+- 導入バージョン: v4.2.1
 
 ## `lake_publish_skipped_by_partial_meta`
 
 - 単位: 件数
 - タイプ: Gauge
 - 説明: この BE/CN の起動以降、再試行された publish が、このノードの Data Cache に保持された tablet の publish 結果（`lake_publish_partial_meta_written` を参照）を使い、トランザクションを再適用しなかった tablet の累積回数。BE 設定項目 `lake_enable_publish_partial_meta` が `true` の場合のみ、File Bundling が有効なテーブルについてカウントされます。共有データクラスタのみ。`dump_metrics_with_bvar` が有効な場合に `/metrics` で公開されます。
+- 導入バージョン: v4.2.1
 
 ## `lake_publish_version_skipped_durable`
 
 - 単位: 件数
 - タイプ: Gauge
 - 説明: この BE/CN の起動以降、再試行された publish が、ストレージにすでに書き込まれている新しいバージョンの tablet メタデータを使い、トランザクションを再適用しなかった tablet の累積回数。再試行（そのパーティションの以前の publish リクエストが送信され、完了しなかった場合）で、新しいバージョンがメタデータキャッシュにない場合のみカウントされます。メタデータキャッシュでヒットした tablet と初回の publish はカウントされません。共有データクラスタのみ。`dump_metrics_with_bvar` が有効な場合に `/metrics` で公開されます。
+- 導入バージョン: v4.2.1
 
 ## `lake_scan_read_ahead_blocks`
 
 - 単位: 個
 - タイプ: 瞬時値
 - 説明: 共有データモード専用。この BE/CN 上のすべてのクエリスキャンが先読みとして取得を要求し、まだ読んでいないキャッシュブロックの合計数。各 Segment の先読みウィンドウ（`remote_prefetch_window_blocks`）と、早めに開始した Segment（`lake_scan_read_ahead_segments`）を含みます。上限は `lake_scan_read_ahead_max_blocks` で制御します。
+- 導入バージョン: v4.2.1
 
 ## `lake_scan_read_ahead_capped_total`
 
 - 単位: 件数
 - タイプ: 累積
 - 説明: 共有データモード専用。この BE/CN がすでに `lake_scan_read_ahead_max_blocks` 個の先読みブロックを保持していた、または Segment が自分の分をすでに保持していたため、クエリスキャンが先読みを減らした、または次の Segment を早めに開始しなかった回数。値が増え続ける場合は上限が先読みを抑えており、該当するデータは読む時点で取得されます。
+- 導入バージョン: v4.2.1
 
 ## `lake_scan_read_ahead_windows`
 
 - 単位: 個
 - タイプ: 瞬時値
 - 説明: 共有データモード専用。この BE/CN 上のクエリスキャンで先読み中の Segment の数。`lake_scan_read_ahead_max_blocks` が設定されている場合、各 Segment が保持できる先読みブロックは、その上限をこの数で割った数までです。
+- 導入バージョン: v4.2.1
 
 ## `lake_segment_cache_hit_minute`
 
@@ -753,12 +781,31 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - 単位: カウント
 - 説明: ネットワーク経由で送信されたパケットの合計数。
 
+## `object_storage_dns_lookup_total`
+
+- 単位: カウント
+- タイプ: 累積
+- 説明: 解決結果が DNS キャッシュになかったために、オブジェクトストレージクライアントが開始した DNS 解決の回数（`enable_object_storage_shared_dns_cache`）。`enable_poco_client_for_aws_sdk` が `false` の場合に登録されます。
+
+## `object_storage_dns_slow_lookup_total`
+
+- 単位: カウント
+- タイプ: 累積
+- 説明: DNS 解決に 1 秒以上かかったオブジェクトストレージリクエストの数。1 秒以上かかって解決に失敗したものも含みます。それぞれ警告ログにも出力されます。`enable_poco_client_for_aws_sdk` が `false` の場合に登録されます。
+
 ## `object_storage_fast_retry_total`
 
 - 単位: カウント
 - タイプ: 累積
 - ラベル: `request` (`put_object`、`head_object`、または `get_object`)、`result` (`expired`、`resend_fast`、`resend_slow`、`resend_error`、または `no_budget`)
-- 説明: 共有データクラスタのオブジェクトストレージへの小さなリクエストに対する高速再送（`enable_object_storage_fast_retry`）のイベント数。`expired`: 短いタイムアウトを設定した送信が時間内に応答を受け取れず、中断されました。`get_object` の場合は、無受信時間の上限を超えてもデータを受信できなかった送信です。`resend_fast`: 再送が短いタイムアウト以内に応答を受け取りました。`resend_slow`: 再送は応答を受け取りましたが、短いタイムアウトより長くかかりました。`resend_error`: 再送がネットワークエラーで終了し、その後は SDK が通常どおりリクエストをリトライします。`no_budget`: 予算（`object_storage_fast_retry_budget_percent`）が尽きたため、短いタイムアウトなしで送信されました。`get_object` の場合は、無受信時間の上限を超えたものの、予算が尽きていたため中断されなかった送信です。`enable_poco_client_for_aws_sdk` が `false` の場合に登録されます。
+- 説明: 共有データクラスタのオブジェクトストレージへの小さなリクエストに対する高速再送（`enable_object_storage_fast_retry`）のイベント数。`expired`: 短いタイムアウトを設定した送信が時間内に応答を受け取れず、中断されました。`get_object` の場合は、無受信時間の上限を超えてもデータを受信できなかった送信です。`resend_fast`: 再送が短いタイムアウト以内に応答を受け取りました。`resend_slow`: 再送は応答を受け取りましたが、短いタイムアウトより長くかかりました。`resend_error`: 再送がネットワークエラーで終了し、その後は SDK が通常どおりリクエストをリトライします。`no_budget`: 予算（`object_storage_fast_retry_budget_percent`、`object_storage_fast_retry_budget_max_tokens`）が尽きたため、短いタイムアウトなしで送信されました。`get_object` の場合は、無受信時間の上限を超えたものの、予算が尽きていたため中断されなかった送信です。`enable_poco_client_for_aws_sdk` が `false` の場合に登録されます。
+- 導入バージョン: v4.2.1
+
+## `object_storage_new_socket_total`
+
+- 単位: カウント
+- タイプ: 累積
+- 説明: オブジェクトストレージクライアントが新しい接続のために開いたソケットの数。試行したアドレスごとに 1 つ数え、アドレスが DNS キャッシュから得られたか新たな解決から得られたかを問いません。`object_storage_dns_lookup_total` と比べると、キャッシュのアドレスを使った新しい接続の数がわかります。`enable_poco_client_for_aws_sdk` が `false` の場合に登録されます。
 
 ## `ordinal_index_mem_bytes`
 
@@ -888,6 +935,25 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - 説明: このプロセスが使用するメモリ。
 
 このメトリクスには、`passthrough_mem_bytes` が追跡するローカル pass-through バッファのメモリが含まれます。pass-through メトリクスはプロセス合計の一部であり、追加のメモリではありません。合計使用量を計算する際に両者を加算しないでください。このメモリ計上値はコンテナの RSS とは異なります。
+
+## `process_memory_bytes`
+
+- 単位: バイト
+- タイプ: 瞬時値
+- 説明: FE プロセスの常駐メモリ（RSS）。`/proc/self/status` の `VmRSS` の値です。Java ヒープのうち使用されたことのある部分と、direct buffer、Metaspace、スレッドスタックなどヒープ外のすべてのメモリを含みます。
+  - FE の Prometheus 出力でのメトリクス名は `starrocks_fe_process_memory_bytes`、`information_schema.fe_metrics` での名前は `process_memory_bytes` です。
+  - RSS を読み取れない場合（Linux 以外のオペレーティングシステムなど）、値は `-1` です。
+
+## `process_memory_ratio`
+
+- 単位: パーセント
+- タイプ: 瞬時値
+- 説明: FE プロセスのメモリ上限に対する `process_memory_bytes` の割合。値の範囲は 0～100 で、小数点以下 2 桁に丸められます。FE プロセスの cgroup にメモリ上限（コンテナのメモリ制限など）が設定されており、かつその上限がマシンの物理メモリより小さい場合は、その cgroup の上限をメモリ上限とします。それ以外の場合は、マシンの物理メモリをメモリ上限とします。
+  - FE の Prometheus 出力でのメトリクス名は `starrocks_fe_process_memory_ratio`、`information_schema.fe_metrics` での名前は `process_memory_ratio` です。
+  - `heap_memory_ratio` と異なり、このメトリクスは Java ヒープ外のメモリも反映します。ただし、ヒープ全体が一度使用された後は、ヒープ内の使用状況は反映しません。
+  - メモリ上限は FE の起動時に一度だけ読み取られます。FE の実行中にメモリ上限を変更した場合、このメトリクスに反映されるのは FE の再起動後です。
+  - FE プロセス自身の cgroup ではなく、その親 cgroup にのみ設定されたメモリ上限は検出されません。
+  - RSS またはメモリ上限を読み取れない場合（Linux 以外のオペレーティングシステムなど）、値は `-1` です。
 
 ## `process_thread_num`
 

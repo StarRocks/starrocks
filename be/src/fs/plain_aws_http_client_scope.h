@@ -16,8 +16,9 @@
 
 namespace starrocks::fs {
 
-// AWS SDK clients created on this thread while an instance is alive get the SDK's own curl HTTP client, also
-// when object storage fast retry is enabled (enable_object_storage_fast_retry). BE creates the clients for its
+// AWS SDK clients created on this thread while an instance is alive get the SDK's curl HTTP client without fast
+// retry, also when object storage fast retry is enabled (enable_object_storage_fast_retry). They still share the
+// DNS cache of object storage connections (enable_object_storage_shared_dns_cache). BE creates the clients for its
 // own object storage access (external tables, unload, backup) in such a scope, so fast retry only applies to
 // the clients that starlet creates for shared-data storage.
 class ScopedPlainAwsHttpClient {

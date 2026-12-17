@@ -116,10 +116,6 @@ public class ThreadPoolManager {
             ThreadPoolManager.newCollectThreadPool(Config.dict_collect_thread_pool_size, "cache-stats"
             );
 
-    private static final ThreadPoolExecutor STATS_CACHE_THREAD_POOL_FOR_LAKE =
-            ThreadPoolManager.newCollectThreadPool(Config.dict_collect_thread_pool_for_lake_size,
-                    "cache-stats-lake");
-
     private static ThreadPoolExecutor newCollectThreadPool(int maxNumThread, String poolName) {
         if (Config.dict_collect_reject_policy.equals("ignore")) {
             return newDaemonCacheThreadPool(maxNumThread, poolName, false);
@@ -134,15 +130,22 @@ public class ThreadPoolManager {
         return STATS_CACHE_THREAD_POOL;
     }
 
-    public static ThreadPoolExecutor getStatsCacheThreadPoolForLake() {
-        return STATS_CACHE_THREAD_POOL_FOR_LAKE;
-    }
-
     public static void registerAllThreadPoolMetric() {
         for (Map.Entry<String, ThreadPoolExecutor> entry : nameToThreadPoolMap.entrySet()) {
             registerThreadPoolMetric(entry.getKey(), entry.getValue());
         }
         nameToThreadPoolMap.clear();
+    }
+
+    /**
+     * Registers the gauges of one pool created after the FE start registered the others, such as a pool created on
+     * first use. Unlike {@link #registerAllThreadPoolMetric()} it touches no shared state, so pools created at the
+     * same time do not drop each other. Does nothing before the metric system is up and on the checkpoint thread.
+     */
+    public static void registerLazyThreadPoolMetric(String poolName, ThreadPoolExecutor threadPool) {
+        if (MetricRepo.hasInit && !GlobalStateMgr.isCheckpointThread()) {
+            registerThreadPoolMetric(poolName, threadPool);
+        }
     }
 
     public static void registerThreadPoolMetric(String poolName, ThreadPoolExecutor threadPool) {

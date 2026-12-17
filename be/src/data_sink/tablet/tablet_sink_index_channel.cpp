@@ -29,6 +29,7 @@
 #include "common/config_compression_fwd.h"
 #include "common/config_exec_flow_fwd.h"
 #include "common/config_ingest_fwd.h"
+#include "common/flexible_partial_update.h"
 #include "common/statusor.h"
 #include "common/tracer.h"
 #include "common/util/thrift_util.h"
@@ -64,8 +65,22 @@ AddChunksBatchPayload AddChunksBatchAccumulator::take_batch(ChunkUniquePtr chunk
 }
 
 PTabletWriterAddChunksRequest AddChunksRequestBuilder::build(const std::vector<std::vector<int64_t>>& tablet_ids,
-                                                             const AddChunksSendOptions& opts) const {
+                                                             const AddChunksSendOptions& opts) {
     PTabletWriterAddChunksRequest req;
+    // Flexible partial update: the entries of the load's per-row column-set dictionary (column-NAME sets)
+    // that no earlier request of this channel carried, read from this process's registry by txn_id. The json
+    // scanners of this plan intern a row's set before the row reaches the sink, so the entries up to the
+    // dictionary's current size cover every set-id of this request, and the tablet writers need them before
+    // their memtables flush. Requests reach a node in order, so every entry arrives before the rows that use
+    // it. Names rather than unique ids, because the writer owns the tablet schema and translates them.
+    const size_t first_new_set = _column_sets_sent;
+    std::vector<std::vector<std::string>> new_sets;
+    if (_spec.flexible_partial_update && !_spec.indexes.empty()) {
+        if (auto dict = FlexiblePartialUpdateRegistry::instance()->get(_spec.indexes[0].txn_id); dict != nullptr) {
+            new_sets = dict->snapshot(first_new_set);
+            _column_sets_sent += new_sets.size();
+        }
+    }
     if (_spec.load_id != nullptr) {
         req.mutable_id()->CopyFrom(*_spec.load_id);
     }
@@ -96,6 +111,18 @@ PTabletWriterAddChunksRequest AddChunksRequestBuilder::build(const std::vector<s
             if (it != _spec.index_id_to_partition_ids->end()) {
                 for (auto pid : it->second) {
                     sub->add_partition_ids(pid);
+                }
+            }
+        }
+        // Every index's tablets channel on the node receives the entries: each merges them into the node's
+        // registry before it writes the rows, whichever of them processes the request first.
+        if (!new_sets.empty()) {
+            auto* dict_pb = sub->mutable_column_set_dict();
+            dict_pb->set_first_set_id(static_cast<int32_t>(first_new_set));
+            for (const auto& names : new_sets) {
+                auto* set_pb = dict_pb->add_sets();
+                for (const auto& name : names) {
+                    set_pb->add_column_names(name);
                 }
             }
         }
@@ -174,6 +201,7 @@ Status NodeChannel::init(RuntimeState* state) {
     spec.load_id = &_parent->_load_id;
     spec.enable_colocate_mv_index = _enable_colocate_mv_index;
     spec.index_id_to_partition_ids = &_parent->_index_id_partition_ids;
+    spec.flexible_partial_update = _parent->_flexible_partial_update;
     spec.indexes.reserve(_index_tablets_map.size());
     for (const auto& [index_id, tablets] : _index_tablets_map) {
         PerIndexSpec s;
@@ -246,6 +274,12 @@ void NodeChannel::_open(int64_t index_id, RefCountClosure<PTabletWriterOpenResul
     } else if (_parent->_partial_update_mode == TPartialUpdateMode::type::COLUMN_UPDATE_MODE) {
         request.set_partial_update_mode(PartialUpdateMode::COLUMN_UPDATE_MODE);
     }
+    // Flexible partial update: forward TOlapTableSink.flexible_partial_update to the tablet writer as
+    // the explicit PTabletWriterOpenRequest.flexible_partial_update flag; the writer never infers it from the
+    // slot names. Left unset for non-flexible loads so the request is byte-identical to before.
+    if (_parent->_flexible_partial_update) {
+        request.set_flexible_partial_update(true);
+    }
     request.set_allocated_id(&_parent->_load_id);
     request.set_index_id(index_id);
     request.set_txn_id(_parent->_txn_id);
@@ -269,6 +303,9 @@ void NodeChannel::_open(int64_t index_id, RefCountClosure<PTabletWriterOpenResul
         request.mutable_lake_tablet_params()->set_multi_node_write(_parent->_enable_multi_node_write);
         if (_parent->_has_flat_json_config) {
             request.mutable_lake_tablet_params()->mutable_flat_json_config()->CopyFrom(_parent->_flat_json_config);
+        }
+        if (_parent->_enable_tablet_write_log) {
+            request.mutable_lake_tablet_params()->set_enable_tablet_write_log(true);
         }
     }
     request.set_is_replicated_storage(_parent->_enable_replicated_storage);
@@ -587,16 +624,73 @@ bool NodeChannel::is_full() {
 
 void NodeChannel::_reset_cur_chunk(Chunk* input) {
     int64_t before_consumed_bytes = CurrentThread::current().get_consumed_bytes();
-    _cur_chunk = input->clone_empty_with_slot();
+    if (_parent->_flexible_partial_update) {
+        // The slots join the chunk as its rows need them (see _append_flexible_rows()).
+        _cur_chunk = std::make_unique<Chunk>();
+        _cur_chunk_slots.assign(_tuple_desc->slots().size(), 0);
+    } else {
+        _cur_chunk = input->clone_empty_with_slot();
+    }
     int64_t after_consumed_bytes = CurrentThread::current().get_consumed_bytes();
     _cur_chunk_mem_usage += after_consumed_bytes - before_consumed_bytes;
 }
 
 void NodeChannel::_append_data_to_cur_chunk(const Chunk& src, const uint32_t* indexes, uint32_t from, uint32_t size) {
     int64_t before_consumed_bytes = CurrentThread::current().get_consumed_bytes();
-    _cur_chunk->append_selective(src, indexes, from, size);
+    if (_parent->_flexible_partial_update) {
+        _append_flexible_rows(src, indexes, from, size);
+    } else {
+        _cur_chunk->append_selective(src, indexes, from, size);
+    }
     int64_t after_consumed_bytes = CurrentThread::current().get_consumed_bytes();
     _cur_chunk_mem_usage += after_consumed_bytes - before_consumed_bytes;
+}
+
+// Flexible partial update: a row writes only the columns of its set, and the cells of the other columns are
+// placeholders that no tablet writer applies, so a chunk need not carry a column that none of its rows declares.
+// A wide table's load whose rows each declare a few columns would otherwise copy, serialize, compress, send and
+// deserialize a placeholder in every column of every row. The receiver reads the columns of such a chunk from its
+// own meta (PTabletWriterAddChunkRequest.flexible_column_subset).
+void NodeChannel::_append_flexible_rows(const Chunk& src, const uint32_t* indexes, uint32_t from, uint32_t size) {
+    const auto& slots = _tuple_desc->slots();
+    _parent->_flexible_slots_of_rows(indexes, from, size, &_appended_rows_slots);
+    bool grows = false;
+    for (size_t i = 0; i < slots.size(); ++i) {
+        if (_appended_rows_slots[i] && !_cur_chunk_slots[i]) {
+            grows = true;
+            break;
+        }
+    }
+    if (grows) {
+        // The chunk keeps the slots in the order of the output tuple, "__op" last, as a chunk with every slot has
+        // them. The rows it holds take a placeholder in the slots it gains.
+        const size_t num_rows = _cur_chunk->num_rows();
+        auto chunk = std::make_unique<Chunk>();
+        for (size_t i = 0; i < slots.size(); ++i) {
+            const SlotId slot_id = slots[i]->id();
+            if (_cur_chunk_slots[i]) {
+                chunk->append_column(_cur_chunk->get_column_by_slot_id(slot_id), slot_id);
+            } else if (_appended_rows_slots[i]) {
+                auto column = src.get_column_by_slot_id(slot_id)->clone_empty();
+                column->append_default(num_rows);
+                chunk->append_column(std::move(column), slot_id);
+                _cur_chunk_slots[i] = 1;
+            }
+        }
+        _cur_chunk = std::move(chunk);
+    }
+    for (size_t i = 0; i < slots.size(); ++i) {
+        if (!_cur_chunk_slots[i]) {
+            continue;
+        }
+        const SlotId slot_id = slots[i]->id();
+        Column* dest = _cur_chunk->get_column_raw_ptr_by_slot_id(slot_id);
+        if (_appended_rows_slots[i]) {
+            dest->append_selective(*src.get_column_by_slot_id(slot_id), indexes, from, size);
+        } else {
+            dest->append_default(size);
+        }
+    }
 }
 
 Status NodeChannel::add_chunk(Chunk* input, const std::vector<int64_t>& tablet_ids,
@@ -841,6 +935,11 @@ Status NodeChannel::_send_request(bool eos, bool finished) {
         if ((!_enable_colocate_mv_index || i == 0) && chunk->num_rows() > 0) {
             auto pchunk = request.mutable_requests(i)->mutable_chunk();
             RETURN_IF_ERROR(_serialize_chunk(chunk.get(), pchunk));
+            if (_parent->_flexible_partial_update) {
+                // The chunk holds only the slots its rows need (see _append_flexible_rows()), which its ChunkPB
+                // lists.
+                request.mutable_requests(i)->set_flexible_column_subset(true);
+            }
         }
     }
 

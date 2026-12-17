@@ -119,6 +119,23 @@ public class CommitRateLimiter {
     }
 
     /**
+     * Returns how many times its write duration a commit into a partition with this compaction score is delayed: 0
+     * below the slowdown threshold, or while the slowdown is off. A load that wants its commit to make the timeout of
+     * its transaction can size its writes by it.
+     */
+    public static double commitDelayFactor(double compactionScore) {
+        if (!slowdownDelaysCommits() || compactionScore <= slowdownThreshold()) {
+            return 0;
+        }
+        return (compactionScore - slowdownThreshold()) * slowdownRatio();
+    }
+
+    // Whether the ingestion slowdown delays any commit now; while it does not, commitDelayFactor is 0 for every score.
+    public static boolean slowdownDelaysCommits() {
+        return Config.lake_enable_ingest_slowdown && slowdownRatio() > 0;
+    }
+
+    /**
      * Whether a commit into a partition with this compaction score is delayed or rejected right now, i.e. whether
      * loads already feel the score. Mirrors the commit path: the limiter only runs when lake_enable_ingest_slowdown
      * is on (LakeTableTxnStateListener.preCommit), a commit is delayed only above the slowdown threshold with a

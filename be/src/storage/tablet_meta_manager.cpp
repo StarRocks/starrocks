@@ -1759,13 +1759,6 @@ Status TabletMetaManager::remove_table_persistent_index_meta(DataDir* store, TTa
     return meta->write_batch(&batch);
 }
 
-Status TabletMetaManager::remove_tablet_persistent_index_meta(DataDir* store, TTabletId tablet_id) {
-    KVStore* meta = store->get_meta();
-    WriteBatch batch;
-    RETURN_IF_ERROR(clear_persistent_index(store, &batch, tablet_id));
-    return meta->write_batch(&batch);
-}
-
 Status TabletMetaManager::put_pending_rowset_meta(DataDir* store, WriteBatch* batch, TTabletId tablet_id,
                                                   int64_t version, const RowsetMetaPB& rowset) {
     auto h = store->get_meta()->handle(META_COLUMN_FAMILY_INDEX);

@@ -57,6 +57,7 @@
 #include "exprs/expr_context.h"
 #include "exprs/unary_function.h"
 #include "gutil/casts.h"
+#include "gutil/strings/fastmem.h"
 #include "runtime/exception.h"
 #include "runtime/runtime_state.h"
 #include "types/datetime_value.h"
@@ -183,7 +184,19 @@ static ColumnPtr cast_to_json_fn(ColumnPtr& column, const cctz::time_zone& zone)
 
         JsonValue value;
         bool overflow = false;
-        if constexpr (lt_is_integer<FromType>) {
+        if constexpr (FromType == TYPE_LARGEINT) {
+            // JSON encodes an integer as either int64 or uint64, so a LARGEINT above int64's range
+            // is still representable as long as it fits in uint64.
+            constexpr int128_t min = RunTimeTypeLimits<TYPE_BIGINT>::min_value();
+            constexpr int128_t max = RunTimeTypeLimits<TYPE_BIGINT>::max_value();
+            constexpr int128_t umax = std::numeric_limits<uint64_t>::max();
+            overflow = viewer.value(row) < min || viewer.value(row) > umax;
+            if (viewer.value(row) > max) {
+                value = JsonValue::from_uint(static_cast<uint64_t>(viewer.value(row)));
+            } else {
+                value = JsonValue::from_int(static_cast<int64_t>(viewer.value(row)));
+            }
+        } else if constexpr (lt_is_integer<FromType>) {
             constexpr int64_t min = RunTimeTypeLimits<TYPE_BIGINT>::min_value();
             constexpr int64_t max = RunTimeTypeLimits<TYPE_BIGINT>::max_value();
             overflow = viewer.value(row) < min || viewer.value(row) > max;
@@ -1357,12 +1370,28 @@ public:
                         RETURN_IF(!l->getType()->isFloatingPointTy(),
                                   Status::JitCompileError("Check overflow failed, data type is not float point"));
 
-                        auto* max = llvm::ConstantFP::get(l->getType(),
-                                                          static_cast<double>(std::numeric_limits<ToCppType>::max()));
-                        auto* min = llvm::ConstantFP::get(
-                                l->getType(), static_cast<double>(std::numeric_limits<ToCppType>::lowest()));
-                        max_overflow = b.CreateFCmpOGT(l, max);
-                        min_overflow = b.CreateFCmpOLT(l, min);
+                        if constexpr (std::is_integral_v<ToCppType>) {
+                            // The bounds of check_signed_number_overflow, which the interpreted cast uses: the integer
+                            // max 2^n - 1 rounds up to 2^n in floating point, so "value > max" let 2^n through and the
+                            // conversion wrapped (CAST(CAST(BIGINT_MAX AS DOUBLE) AS BIGINT) gave INT64_MIN). The
+                            // value must lie in [lowest, 2^n); the ordered comparisons also put NaN out of range.
+                            auto* lower = llvm::ConstantFP::get(
+                                    l->getType(),
+                                    static_cast<double>(floating_to_integral_lower_bound<FromCppType, ToCppType>));
+                            auto* upper = llvm::ConstantFP::get(
+                                    l->getType(),
+                                    static_cast<double>(floating_to_integral_upper_bound<FromCppType, ToCppType>));
+                            auto* in_range = b.CreateAnd(b.CreateFCmpOGE(l, lower), b.CreateFCmpOLT(l, upper));
+                            max_overflow = b.CreateNot(in_range);
+                            min_overflow = b.getFalse();
+                        } else {
+                            auto* max = llvm::ConstantFP::get(
+                                    l->getType(), static_cast<double>(std::numeric_limits<ToCppType>::max()));
+                            auto* min = llvm::ConstantFP::get(
+                                    l->getType(), static_cast<double>(std::numeric_limits<ToCppType>::lowest()));
+                            max_overflow = b.CreateFCmpOGT(l, max);
+                            min_overflow = b.CreateFCmpOLT(l, min);
+                        }
                     }
 
                     auto* is_overflow = b.CreateOr(max_overflow, min_overflow);
@@ -1460,29 +1489,63 @@ DEFINE_STRING_UNARY_FN_WITH_IMPL(DoubleCastToString, v) {
     return {buf, len};
 }
 
-// clang-format off
 // The StringUnaryFunction templace is defined in unary_function.h
 // This place is a trait for this, it's for performance.
 // CastToString will copy string when returning value,
 // it will consume 400ms when casting 10^8 rows.
 // It's better to eliminate the CastToString overload.
+// Sizes the bytes for the longest possible value up front and writes each row straight into
+// them, like the temporal casts below: appending row by row with bytes.insert() costs an
+// out-of-line vector range insert per row, plus regrowth whenever a value outgrows the
+// reserve. When the values turn out much shorter than the longest one, the bytes are shrunk
+// to fit so that a column of small numbers does not keep the whole reserve.
+template <LogicalType FromType>
+inline ColumnPtr int_cast_to_string_in_place(const ColumnPtr& v1) {
+    using FromCppType = RunTimeCppType<FromType>;
+    // digits10 + 1 digits, plus a sign; LARGEINT spells out its 39 digits.
+    constexpr size_t kMaxLen = FromType == TYPE_LARGEINT ? 40 : std::numeric_limits<FromCppType>::digits10 + 2;
+    const auto& r1 = ColumnHelper::cast_to_raw<FromType>(v1)->get_data();
+    auto result = RunTimeColumnType<TYPE_VARCHAR>::create();
+    const size_t size = v1->size();
+    auto& offset = result->get_offset();
+    offset.resize(size + 1);
+    auto& bytes = result->get_bytes();
+    bytes.resize(kMaxLen * size);
+    char* dst = reinterpret_cast<char*>(bytes.data());
+    size_t off = 0;
+    for (size_t i = 0; i < size; ++i) {
+        const FromCppType v = r1[i];
+        if constexpr (FromType == TYPE_LARGEINT) {
+            // fmt::format_int has no __int128 overload: values in the int64 range (the usual
+            // case) take it, only wider ones are formatted as __int128.
+            if (v >= std::numeric_limits<int64_t>::min() && v <= std::numeric_limits<int64_t>::max()) {
+                auto f = fmt::format_int(static_cast<int64_t>(v));
+                strings::memcpy_inlined(dst + off, f.data(), f.size());
+                off += f.size();
+            } else {
+                off = fmt::format_to(dst + off, "{}", v) - dst;
+            }
+        } else {
+            auto f = fmt::format_int(v);
+            strings::memcpy_inlined(dst + off, f.data(), f.size());
+            off += f.size();
+        }
+        DCHECK_LE(off, kMaxLen * (i + 1));
+        offset.set(i + 1, off);
+    }
+    bytes.resize(off);
+    if (bytes.capacity() > off + off / 2) {
+        bytes.shrink_to_fit();
+    }
+    return result;
+}
+
+// clang-format off
 #define DEFINE_INT_CAST_TO_STRING(FROM_TYPE, TO_TYPE)                                                       \
     template <>                                                                                             \
     template <>                                                                                             \
     inline ColumnPtr StringUnaryFunction<CastToString>::evaluate<FROM_TYPE, TO_TYPE>(const ColumnPtr& v1) { \
-        auto& r1 = ColumnHelper::cast_to_raw<FROM_TYPE>(v1)->get_data();                                    \
-        auto result = RunTimeColumnType<TO_TYPE>::create();                                                 \
-        auto& offset = result->get_offset();                                                                \
-        offset.resize(v1->size() + 1);                                                                      \
-        auto& bytes = result->get_bytes();                                                                  \
-        bytes.reserve(sizeof(RunTimeColumnType<FROM_TYPE>) * v1->size());                                   \
-        int size = v1->size();                                                                              \
-        for (int i = 0; i < size; ++i) {                                                                    \
-            auto f = fmt::format_int(r1[i]);                                                                \
-            bytes.insert(bytes.end(), (uint8_t*)f.data(), (uint8_t*)f.data() + f.size());                   \
-            offset.set(i + 1, bytes.size());                                                               \
-        }                                                                                                   \
-        return result;                                                                                      \
+        return int_cast_to_string_in_place<FROM_TYPE>(v1);                                                  \
     }
 // clang-format on
 
@@ -1491,6 +1554,7 @@ DEFINE_INT_CAST_TO_STRING(TYPE_TINYINT, TYPE_VARCHAR);
 DEFINE_INT_CAST_TO_STRING(TYPE_SMALLINT, TYPE_VARCHAR);
 DEFINE_INT_CAST_TO_STRING(TYPE_INT, TYPE_VARCHAR);
 DEFINE_INT_CAST_TO_STRING(TYPE_BIGINT, TYPE_VARCHAR);
+DEFINE_INT_CAST_TO_STRING(TYPE_LARGEINT, TYPE_VARCHAR);
 
 // Specialized temporal-to-string: writes directly into the bytes buffer via to_string(char*, n),
 // avoiding per-row std::string allocation + copy that the generic StringUnaryFunction path does.

@@ -197,6 +197,22 @@ public class PartitionUtilTest {
         Assertions.assertEquals("2007-01-01 10:35:00", res.get(0));
         Assertions.assertEquals("2007-01-01 10:35:00.00", res.get(1));
         Assertions.assertEquals("2007-01-01 10:35:00.000", res.get(2));
+
+        // fractions with leading zeros keep them instead of being space-padded
+        partitionValues = Lists.newArrayList("2007-01-01 10:35:00.012", "2007-01-01 10:35:00.000001",
+                "2007-01-01 10:35:00.5", "2007-01-01 10:35:00.1203");
+        columns = new ArrayList<>();
+        columns.add(new Column("a", DateType.DATETIME));
+        columns.add(new Column("b", DateType.DATETIME));
+        columns.add(new Column("c", DateType.DATETIME));
+        columns.add(new Column("d", DateType.DATETIME));
+        partitionKey = PartitionUtil.createPartitionKey(partitionValues, columns, Table.TableType.HIVE);
+        res = PartitionUtil.fromPartitionKey(partitionKey);
+        Assertions.assertEquals(partitionValues, res);
+        // makePartName escapes ':' as %3A
+        Assertions.assertEquals("a=2007-01-01 10%3A35%3A00.012/b=2007-01-01 10%3A35%3A00.000001/"
+                        + "c=2007-01-01 10%3A35%3A00.5/d=2007-01-01 10%3A35%3A00.1203",
+                PartitionUtil.toHivePartitionName(ImmutableList.of("a", "b", "c", "d"), partitionKey));
     }
 
     @Test

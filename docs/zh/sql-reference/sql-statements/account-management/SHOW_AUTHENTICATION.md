@@ -16,7 +16,7 @@ products: [oss, enterprise, cloud, anywhere]
 
 :::
 
-通过安全集成登录的用户不会在 StarRocks 中创建：StarRocks 只在会话中为其创建一个虚拟用户。这类用户可以用不带 `FOR` 的 `SHOW AUTHENTICATION` 查看自己的认证信息，但不能在 `FOR USERNAME` 中指定（它只接受在 StarRocks 中创建的用户），`SHOW ALL AUTHENTICATION` 也不会返回这类用户。
+通过安全集成登录的用户不会在 StarRocks 中创建：StarRocks 只在会话中为其创建一个虚拟用户。自 v4.2.1 起，这类用户可以用不带 `FOR` 的 `SHOW AUTHENTICATION` 查看自己的认证信息，但不能在 `FOR USERNAME` 中指定（它只接受在 StarRocks 中创建的用户），`SHOW ALL AUTHENTICATION` 也不会返回这类用户。
 
 ## 语法
 

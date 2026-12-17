@@ -88,7 +88,15 @@ StatusOr<GeoWkbInfo> GeoColumn::inspect_wkb(size_t row) const {
 }
 
 void GeoColumn::append_wkb_batch(const Slice* values, size_t count) {
-    (void)_data->append_strings(values, count);
+    (void)append_strings(values, count);
+}
+
+bool GeoColumn::append_strings(const Slice* data, size_t size) {
+    return _data->append_strings(data, size);
+}
+
+bool GeoColumn::append_continuous_strings(const Slice* data, size_t size) {
+    return _data->append_continuous_strings(data, size);
 }
 
 void GeoColumn::append_wkb_column(const BinaryColumn& source) {

@@ -63,6 +63,7 @@ import com.starrocks.sql.optimizer.transformer.SqlToScalarOperatorTranslator;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.spm.SPMFunctions;
+import com.starrocks.thrift.TFunctionBinaryType;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.BooleanType;
 import com.starrocks.type.DateType;
@@ -71,6 +72,7 @@ import com.starrocks.type.FloatType;
 import com.starrocks.type.GeoType;
 import com.starrocks.type.GeoTypeDescriptor;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.MapType;
 import com.starrocks.type.NullType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
@@ -332,6 +334,23 @@ public class FunctionAnalyzer {
         }
     }
 
+    private static boolean containsMetricType(Type type) {
+        if (type.isOnlyMetricType()) {
+            return true;
+        }
+        if (type.isArrayType()) {
+            return containsMetricType(((ArrayType) type).getItemType());
+        }
+        if (type.isMapType()) {
+            MapType mapType = (MapType) type;
+            return containsMetricType(mapType.getKeyType()) || containsMetricType(mapType.getValueType());
+        }
+        if (type.isStructType()) {
+            return ((StructType) type).getFields().stream().anyMatch(field -> containsMetricType(field.getType()));
+        }
+        return false;
+    }
+
     private static void analyzeBuiltinAggFunction(FunctionCallExpr functionCallExpr) {
         String fnName = functionCallExpr.getFunctionName();
         FunctionParams fnParams = functionCallExpr.getParams();
@@ -353,6 +372,17 @@ public class FunctionAnalyzer {
         }
 
         if (fnParams.isDistinct()) {
+            if (fnName.equals(FunctionSet.ARRAY_AGG) &&
+                    functionCallExpr.getFn().getBinaryType() == TFunctionBinaryType.BUILTIN) {
+                Type valueType = functionCallExpr.getChild(0).getType();
+                // ARRAY_AGG retains its input type. Metric columns lack native DISTINCT equality and cannot
+                // be deduplicated through grouping. COUNT's bitmap/HLL rewrites remain valid.
+                if (containsMetricType(valueType)) {
+                    throw new SemanticException("DISTINCT ARRAY_AGG is not supported for " +
+                            valueType.toSql().toUpperCase(Locale.ROOT) + " type: " + ExprToSql.toSql(functionCallExpr),
+                            functionCallExpr.getPos());
+                }
+            }
             for (Expr child : functionCallExpr.getChildren()) {
                 Type type = child.getType();
                 // PERCENTILE has no distinct rewrite and would reach the BE's binary distinct path;
@@ -1093,7 +1123,22 @@ public class FunctionAnalyzer {
                                                         List<Type> newArgumentTypes) {
         Function fn = null;
         String fnName = node.getFunctionName();
-        if (fnName.equalsIgnoreCase("typeof") && argumentTypes.length == 1) {
+        if (FunctionSet.FROM_UTF8.equalsIgnoreCase(fnName) && argumentTypes.length == 2) {
+            // Resolve on the original types before generic coercion can turn a binary,
+            // fractional or numeric-looking string replacement into a different overload.
+            Type input = argumentTypes[0];
+            Type replacement = argumentTypes[1];
+            boolean integral = replacement.isTinyint() || replacement.isSmallint()
+                    || replacement.isInt() || replacement.isBigint();
+            if ((!input.isBinaryType() && !input.isNull())
+                    || (!replacement.isStringType() && !replacement.isNull() && !integral)) {
+                throw new SemanticException("from_utf8 requires VARBINARY input and a BIGINT or VARCHAR replacement",
+                        node.getPos());
+            }
+            argumentTypes[0] = VarbinaryType.VARBINARY;
+            argumentTypes[1] = replacement.isStringType() ? VarcharType.VARCHAR : IntegerType.BIGINT;
+            fn = ExprUtils.getBuiltinFunction(fnName, argumentTypes, Function.CompareMode.IS_IDENTICAL);
+        } else if (fnName.equalsIgnoreCase("typeof") && argumentTypes.length == 1) {
             // For the typeof function, the parameter type of the function is the result of this function.
             // At this time, the parameter type has been obtained. You can directly replace the current
             // function with StringLiteral. However, since the parent node of the current node in ast

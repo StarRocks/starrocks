@@ -18,7 +18,9 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Column;
+import com.starrocks.catalog.DefaultExpr;
 import com.starrocks.catalog.IcebergTable;
+import com.starrocks.catalog.MaterializedIndexMeta;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
@@ -44,10 +46,14 @@ import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.common.TypeManager;
 import com.starrocks.type.NullType;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 import static com.starrocks.sql.common.UnsupportedException.unsupportedException;
@@ -59,6 +65,92 @@ public class UpdateAnalyzer {
         } else {
             return false;
         }
+    }
+
+    // The columns that an auto-mode UPDATE with a WHERE clause writes as a row mode partial update, or null where it
+    // writes whole rows as before. The partial update writes the keys, the set columns and the unset columns that must
+    // go with them, which take the values the statement read, as `SET c = c` would; publish fills every other column
+    // from the row as it is then, so what other transactions commit to those columns after the read stays. The unset
+    // columns written with the set ones:
+    //   - the sort key columns: a row mode partial update orders its rows by them, and BE refuses one without them;
+    //   - each generated column that is a sort key column, reads a written non-key column or reads no non-key column,
+    //     recomputed, and every column it reads: publish does not recompute a generated column, so it is written
+    //     together with its inputs. One that reads only keys costs no other column, and for a key that no longer
+    //     exists publish would leave it NULL. A generated column that reads a non-key column the statement does not
+    //     write is filled from the row like that column;
+    //   - the auto-increment columns, the columns whose default is a variable expression, such as uuid() or now(6), and
+    //     the vector index columns without a valid default: for a key that no longer exists, publish writes the row
+    //     with the default of each column it fills, which is 0 for an auto-increment column, the type's default
+    //     instead of a generated value, and a vector that the vector index rejects.
+    // It writes whole rows:
+    //   - for a column_with_row table: once a column has been dropped, a shared-nothing row mode partial update takes
+    //     column unique ids for positions when it rebuilds the row column;
+    //   - for a table that is not NORMAL: during a schema change the sink also writes the shadow index, whose renamed
+    //     columns and sort key a partial update of the base columns does not cover;
+    //   - when it writes every column that is not generated: publish would have nothing to fill.
+    private static Set<String> columnsWrittenByRow(OlapTable table, Set<String> setColumns) {
+        if (table.hasRowStorageType() || table.getState() != OlapTable.OlapTableState.NORMAL) {
+            return null;
+        }
+        Set<String> written = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        written.addAll(setColumns);
+        List<Column> schema = table.getBaseSchema();
+        for (Column column : schema) {
+            if (column.isKey() || column.isAutoIncrement() || hasVariableDefault(column)) {
+                written.add(column.getName());
+            }
+        }
+        MaterializedIndexMeta baseIndexMeta = table.getIndexMetaByMetaId(table.getBaseIndexMetaId());
+        if (baseIndexMeta != null && baseIndexMeta.getSortKeyIdxes() != null) {
+            for (Integer sortKeyIdx : baseIndexMeta.getSortKeyIdxes()) {
+                written.add(baseIndexMeta.getSchema().get(sortKeyIdx).getName());
+            }
+        }
+        for (Column column : IndexAnalyzer.findVectorIndexColumnsWithoutValidDefault(table)) {
+            written.add(column.getName());
+        }
+        Map<String, List<Column>> inputsByGeneratedColumn = new LinkedHashMap<>();
+        for (Column column : schema) {
+            if (!column.isGeneratedColumn()) {
+                continue;
+            }
+            List<Column> inputs = new ArrayList<>();
+            for (SlotRef ref : column.getGeneratedColumnRef(table.getIdToColumn())) {
+                Column input = table.getColumn(ref.getColumnName());
+                if (input != null) {
+                    inputs.add(input);
+                }
+            }
+            inputsByGeneratedColumn.put(column.getName(), inputs);
+        }
+        // A generated column cannot read another generated column, but the inputs that one brings in can make
+        // another one read a written column: repeat until no column is added.
+        boolean added = true;
+        while (added) {
+            added = false;
+            for (Map.Entry<String, List<Column>> entry : inputsByGeneratedColumn.entrySet()) {
+                List<Column> inputs = entry.getValue();
+                if (written.contains(entry.getKey()) || inputs.stream().allMatch(Column::isKey)
+                        || inputs.stream().anyMatch(input -> !input.isKey() && written.contains(input.getName()))) {
+                    added |= written.add(entry.getKey());
+                    for (Column input : inputs) {
+                        added |= written.add(input.getName());
+                    }
+                }
+            }
+        }
+        boolean fillsAnyColumn =
+                schema.stream().anyMatch(column -> !column.isGeneratedColumn() && !written.contains(column.getName()));
+        return fillsAnyColumn ? written : null;
+    }
+
+    // A time function default with a precision is a variable one however it is written. Go by its text: on the FE that
+    // ran the DDL, DEFAULT now(6) and DEFAULT (current_timestamp(6)) are constant defaults until it reads the metadata
+    // back, and the same UPDATE would write other columns after a restart.
+    private static boolean hasVariableDefault(Column column) {
+        return column.getDefaultValueType() == Column.DefaultValueType.VARY
+                || (column.getDefaultExpr() != null
+                        && DefaultExpr.isTimeFunctionWithArguments(column.getDefaultExpr().getExpr()));
     }
 
     private static void analyzeProperties(UpdateStmt updateStmt, ConnectContext session) {
@@ -245,10 +337,14 @@ public class UpdateAnalyzer {
             }
         }
 
+        // Decided again on every analysis: a plan retry analyzes the same statement against the metadata as it is then.
+        updateStmt.setUsePartialUpdate(false);
+        // The columns of a row mode partial update, for an auto-mode UPDATE with a WHERE clause that writes one.
+        Set<String> rowModeColumns = null;
         if (table.isOlapTable() || table.isCloudNativeTable()) {
             if (session.getSessionVariable().getPartialUpdateMode().equalsIgnoreCase("column")) {
                 // use partial update by column
-                updateStmt.setUsePartialUpdate();
+                updateStmt.setUsePartialUpdate(true);
                 if (((OlapTable) table).hasRowStorageType()) {
                     throw new SemanticException("column_with_row table do not support column mode update");
                 }
@@ -261,9 +357,18 @@ public class UpdateAnalyzer {
                             // 1. Columns updated are less than 4
                             // 2. The proportion of columns updated is less than 30%
                             // 3. No where predicate in update stmt
-                            updateStmt.setUsePartialUpdate();
+                            updateStmt.setUsePartialUpdate(true);
                         }
                     }
+                } else {
+                    // A WHERE UPDATE that rewrites whole rows takes every column it does not set from its read
+                    // snapshot, so its publish reverts what any transaction committed to those columns after the
+                    // snapshot. A row mode partial update writes only the keys, the set columns and the columns
+                    // that must go with them, and its publish takes the other columns from the rows as they are
+                    // then. UpdatePlanner writes every partial update of an auto-mode UPDATE with a WHERE clause in
+                    // row mode, with the columns of the query below.
+                    rowModeColumns = columnsWrittenByRow((OlapTable) table, assignmentByColName.keySet());
+                    updateStmt.setUsePartialUpdate(rowModeColumns != null);
                 }
             }
         }
@@ -310,12 +415,18 @@ public class UpdateAnalyzer {
                 selectList.addItem(item);
                 assignColumnList.add(col);
             } else if (col.isGeneratedColumn()) {
+                if (rowModeColumns != null && !rowModeColumns.contains(col.getName())) {
+                    // The statement writes none of its inputs: publish fills it from the row, as it does them.
+                    continue;
+                }
                 Expr expr = col.getGeneratedColumnExpr(table.getIdToColumn());
                 item = new SelectListItem(expr, col.getName());
                 mcToItem.put(col, item);
                 selectList.addItem(item);
                 assignColumnList.add(col);
-            } else if (!updateStmt.usePartialUpdate() || col.isKey()) {
+            } else if (!updateStmt.usePartialUpdate() || col.isKey()
+                    || (rowModeColumns != null && rowModeColumns.contains(col.getName()))) {
+                // A row mode partial update writes an unset column of rowModeColumns with the value it read.
                 item = new SelectListItem(new SlotRef(tableName, col.getName()), col.getName());
                 selectList.addItem(item);
                 assignColumnList.add(col);
@@ -338,6 +449,10 @@ public class UpdateAnalyzer {
             }
 
             SelectListItem item = mcToItem.get(column);
+            if (item == null) {
+                // A generated column that a row mode partial update does not write.
+                continue;
+            }
             Expr orginExpr = item.getExpr();
 
             ExpressionAnalyzer.analyzeExpression(orginExpr, new AnalyzeState(),

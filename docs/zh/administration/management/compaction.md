@@ -23,9 +23,9 @@ Compaction Score 反映了分区的数据文件合并状态。分数越高，表
 
 大多数情况下，一个数据文件对应的 Compaction Score 为 1，也就是说，假设一个分区只有一个 Tablet，如果第一次数据导入这个 Tablet 内产生了 10 个数据文件，那么这个分区的 Max Compaction Score 就是 10，并且一个事务在一个 Tablet 内产生的所有数据文件被称作是一个 Rowset。
 
-除了以上的分数计算规则，实际的 Compaction Score 计算时还会把这个 Tablet 的所有 Rowset 按照大小规则进行分组，然后以 Score 最大的那一组作为其 Compaction Score。
+除了以上的分数计算规则，实际的 Compaction Score 计算时还会把这个 Tablet 的所有 Rowset 按照大小规则进行分组，然后以 Score 最大的那一组作为其 Compaction Score。主键表以外的表在默认的 size-tiered 策略下（CN 参数 `enable_size_tiered_compaction_strategy` 为 `true`），只有这一组的 Score 达到 CN 参数 `min_cumulative_compaction_num_singleton_deltas` 和 `size_tiered_level_multiple` 中的较小值（默认都是 5，最小为 2）时，自动 Compaction 才会合并它；在此之前，Tablet 的 Compaction Score 为 0。
 
-假设一个 Tablet 经历了 7 次导入，生成了 7 个 Rowset，数据大小分别是 100 MB、100 MB、100 MB、10 MB、10 MB、10 MB、10 MB，那么计算时，首先会将其中三个 100 MB 分为一组，四个 10 MB 分为另一组，然后分别统计两个组内的数据文件数量，以数据文件多的那个组的 Compaction Score 作为这个 Tablet 的 Compaction Score。如果 Compaction Score 满足要求，后续进行 Compaction 时，会挑选分数最高的一组 Rowset 进行 Compaction。比如在这个例子里，如果是第二组 Compaction Score 更高，那么经过 Compaction，这个 Tablet 的 Rowset 分布会变成 100 MB、100 MB、100 MB、40 MB。
+假设一个 Tablet 经历了 8 次导入，生成了 8 个 Rowset，数据大小分别是 100 MB、100 MB、100 MB、10 MB、10 MB、10 MB、10 MB、10 MB，那么计算时，首先会将其中三个 100 MB 分为一组，五个 10 MB 分为另一组，然后分别统计两个组内的数据文件数量，以数据文件多的那个组的 Compaction Score 作为这个 Tablet 的 Compaction Score，即 5。这个分区被选中进行 Compaction 时，会合并这一组 Rowset，之后这个 Tablet 的 Rowset 分布会变成 100 MB、100 MB、100 MB、50 MB。如果只有四个 10 MB 的 Rowset，两组的 Score 都不到 5，这个 Tablet 的 Compaction Score 为 0，直到下一次导入再产生一个 Rowset。
 
 ## 整体流程
 
@@ -371,7 +371,7 @@ WHERE name = "compact_threads";
 - 单位：-
 - 是否动态：是
 - 描述：存算分离集群下，主键表的某个大小层中待合并的 Rowset 达到该数量时，即使该层得分不是最高，也会被合并。Size-tiered Compaction 策略每轮只合并得分最高的一层。持续导入时，最新写入的小 Rowset 所在层每轮得分都最高，由较大 Rowset（之前 Compaction 的产物和中等批次的导入）组成的层会一直增长，导致查询需要读取的 Segment 增多，并在 Compaction 刚完成时表现为 Compaction Score 的尖峰。当某个未被选中的层中待合并的 Rowset 达到该数量，且这些 Rowset 能与已选中的 Rowset 在同一次 Compaction 任务中合并时，该层会并入该次 Compaction 任务。设置为 `0` 表示关闭该行为。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### 手动触发 Compaction 任务
 

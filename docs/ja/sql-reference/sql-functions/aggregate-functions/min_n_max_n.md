@@ -20,7 +20,7 @@ MAX_N(<expr>, <n>)
 ## パラメータ
 
 - `expr`: 任意のソート可能なタイプ (STRING, BOOLEAN, DATE, DATETIME, または数値タイプ) の式。
-- `n`: 0 より大きい INTEGER リテラル。最大値は `10000` です。
+- `n`: 0 より大きい INTEGER リテラル。最大値は FE 設定項目 [`minmax_n_max_size`](../../../administration/configuration/FE_parameters/user_query_loading.md#minmax_n_max_size) で設定され、デフォルトは `10000` です。
 
 ## 戻り値
 

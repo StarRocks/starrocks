@@ -78,11 +78,18 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
     }
 
     private List<String> calculatePartitionNames(LogicalOlapScanOperator scanOperator) {
-        Set<String> partitionNames = scanOperator.getPartitionNames() != null ?
-                new HashSet<>(scanOperator.getPartitionNames().getPartitionNames()) : new HashSet<>();
+        // Partition lookup ignores case. One partition must be named once, or MetaScan reads it twice.
+        Set<String> partitionNames = new HashSet<>();
+        Table table = scanOperator.getTable();
+        if (scanOperator.getPartitionNames() != null) {
+            boolean temporary = scanOperator.getPartitionNames().isTemp();
+            for (String requested : scanOperator.getPartitionNames().getPartitionNames()) {
+                Partition partition = table.getPartition(requested, temporary);
+                partitionNames.add(partition != null ? partition.getName() : requested);
+            }
+        }
         List<Long> selectedPartitionIds = scanOperator.getSelectedPartitionId() != null ?
                 scanOperator.getSelectedPartitionId() : new ArrayList<>();
-        Table table = scanOperator.getTable();
         for (Long selectedPartitionId : selectedPartitionIds) {
             String partitionName = table.getPartition(selectedPartitionId).getName();
             partitionNames.add(partitionName);
@@ -384,6 +391,16 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
         LogicalAggregationOperator aggregationOperator = input.getOp().cast();
         LogicalOlapScanOperator scanOperator = input.inputAt(0).inputAt(0).getOp().cast();
         OlapTable table = (OlapTable) scanOperator.getTable();
+        // The folded constant covers whole partitions, but TABLET(...) reads only some of their tablets.
+        List<Long> hintsTabletIds = scanOperator.getHintsTabletIds();
+        if (hintsTabletIds != null && !hintsTabletIds.isEmpty()) {
+            return Optional.empty();
+        }
+        // Before partition prune, PARTITION(...) leaves selectedPartitionId null, which
+        // containsAllPartitions reads as all partitions.
+        if (scanOperator.getSelectedPartitionId() == null && scanOperator.getPartitionNames() != null) {
+            return Optional.empty();
+        }
         if (!containsAllPartitions(table, scanOperator.getSelectedPartitionId())) {
             return Optional.empty();
         }
@@ -443,7 +460,6 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
         }
 
         aggregationOperator.getGroupingKeys().forEach(c -> constantMap.put(c, c));
-        LogicalProjectOperator project = new LogicalProjectOperator(constantMap);
 
         if (constantMap.size() == aggregationOperator.getAggregations().size()) {
             // all aggregations can be replaced
@@ -451,10 +467,13 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
             ColumnRefOperator dummy = factory.create("dummy", IntegerType.BIGINT, true);
             LogicalValuesOperator row = new LogicalValuesOperator(List.of(dummy),
                     List.of(List.of(ConstantOperator.createExampleValueByType(IntegerType.BIGINT))));
-            return Optional.of(OptExpression.create(project, OptExpression.create(row)));
+            return Optional.of(OptExpression.create(new LogicalProjectOperator(constantMap), OptExpression.create(row)));
         }
 
-        // some aggregations can be replaced, but not all
+        // some aggregations can be replaced, but not all: the project above the remaining aggregation must still
+        // output the aggregations it keeps, a sort or window above may read them
+        newAggCalls.keySet().forEach(c -> constantMap.put(c, c));
+        LogicalProjectOperator project = new LogicalProjectOperator(constantMap);
         LogicalAggregationOperator newAgg = LogicalAggregationOperator.builder()
                 .withOperator(aggregationOperator)
                 .setAggregations(newAggCalls)

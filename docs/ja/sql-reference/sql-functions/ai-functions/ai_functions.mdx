@@ -135,6 +135,8 @@ SELECT ai_complete(
 
 ### オブジェクトストレージ上の動画をベクトル化する {/* #video-embedding */}
 
+この機能は v4.2.1 以降でサポートされています。
+
 DashScope ネイティブのマルチモーダル埋め込みエンドポイントを使う `vision_embedding` を作成します。この例は `media_volume` という S3 タイプのストレージボリュームを使用します。[get_presigned_file](../file-functions/presigned_functions.md#get_presigned_file) を呼び出すには、このボリュームに対する USAGE 権限が必要です。オブジェクト URI を、そのボリュームで読み取れる MP4 動画の URI に置き換えてください。署名付き URL にはモデルサービスからアクセスできる必要があります。
 
 ```sql
@@ -210,6 +212,8 @@ options は、モデルサービスがサポートする追加のリクエスト
 | `ai_embed` | `openai` 互換 Embeddings | 対応 | 非対応 | 非対応 |
 | `ai_embed` | `dashscope` ネイティブのテキスト埋め込み | 対応 | 非対応 | 非対応 |
 | `ai_embed` | `dashscope` ネイティブのマルチモーダル埋め込み | 対応 | インラインまたは URL | URL のみ |
+
+`dashscope` の行は v4.2.1 以降でサポートされています。v4.2.0 では `openai` の行のみが該当します。
 
 動画を渡す場合は、`dashscope` ネイティブのマルチモーダルエンドポイントを使用してください。FILE を取るオーバーロードは音声と PDF に対応していません。
 

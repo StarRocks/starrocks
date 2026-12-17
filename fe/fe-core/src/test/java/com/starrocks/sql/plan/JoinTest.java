@@ -959,6 +959,8 @@ public class JoinTest extends PlanTestBase {
                 "  |  <slot 7> : 1: v1 + 1\n" +
                 "  |  \n" +
                 "  3:HASH JOIN\n" +
+                "  |  join op: LEFT SEMI JOIN");
+        assertContains(plan, "  7:HASH JOIN\n" +
                 "  |  join op: LEFT OUTER JOIN");
     }
 
@@ -3743,5 +3745,17 @@ public class JoinTest extends PlanTestBase {
 
         String plan = getFragmentPlan(sql1);
         assertNotContains(plan, "CAST(29: id_date AS VARCHAR) >= '2025-06-15 00:00:00'");
+    }
+
+    @Test
+    public void testPruneEmptyAntiJoinKeepsPostJoinPredicate() throws Exception {
+        String sql = "select * from t0 left anti join (select * from t1 where 1 = 0) t on t0.v1 = t.v4 " +
+                "where t0.v2 + rand() > 1";
+        String plan = getFragmentPlan(sql);
+        assertContains(plan, "  1:SELECT\n" +
+                "  |  predicates: CAST(2: v2 AS DOUBLE) + rand() > 1.0\n" +
+                "  |  \n" +
+                "  0:OlapScanNode\n" +
+                "     TABLE: t0");
     }
 }

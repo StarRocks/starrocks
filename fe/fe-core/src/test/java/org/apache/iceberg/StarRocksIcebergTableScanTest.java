@@ -15,6 +15,7 @@
 package org.apache.iceberg;
 
 import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
@@ -32,45 +33,42 @@ public class StarRocksIcebergTableScanTest {
     public void testGetCompleteCachedFilesReturnsMatchingCacheEntry() {
         ManifestFile manifest = mockManifestFile("matching-manifest", 1, 1);
 
-        @SuppressWarnings("unchecked")
-        Cache<String, Set<DataFile>> cache = Mockito.mock(Cache.class);
+        Cache<String, Set<DataFile>> cache = Caffeine.newBuilder().build();
         Set<DataFile> files = Set.of(Mockito.mock(DataFile.class), Mockito.mock(DataFile.class));
-        Mockito.when(cache.getIfPresent(manifest.path())).thenReturn(files);
+        cache.put(manifest.path(), files);
 
         Set<DataFile> cachedFiles = StarRocksIcebergTableScan.getCompleteCachedFiles(cache, manifest);
 
         Assertions.assertSame(files, cachedFiles);
-        Mockito.verify(cache, Mockito.never()).invalidate(manifest.path());
+        Assertions.assertSame(files, cache.getIfPresent(manifest.path()));
     }
 
     @Test
     public void testGetCompleteCachedFilesInvalidatesPartialCacheEntry() {
         ManifestFile manifest = mockManifestFile("partial-manifest", 2, 1);
 
-        @SuppressWarnings("unchecked")
-        Cache<String, Set<DataFile>> cache = Mockito.mock(Cache.class);
+        Cache<String, Set<DataFile>> cache = Caffeine.newBuilder().build();
         Set<DataFile> files = Set.of(Mockito.mock(DataFile.class), Mockito.mock(DataFile.class));
-        Mockito.when(cache.getIfPresent(manifest.path())).thenReturn(files);
+        cache.put(manifest.path(), files);
 
         Set<DataFile> cachedFiles = StarRocksIcebergTableScan.getCompleteCachedFiles(cache, manifest);
 
         Assertions.assertNull(cachedFiles);
-        Mockito.verify(cache, Mockito.times(1)).invalidate(manifest.path());
+        Assertions.assertNull(cache.getIfPresent(manifest.path()));
     }
 
     @Test
     public void testGetCompleteCachedFilesRejectsEmptyPlaceholderWhenCountsUnknown() {
         ManifestFile manifest = mockManifestFile("placeholder-manifest", null, null);
 
-        @SuppressWarnings("unchecked")
-        Cache<String, Set<DataFile>> cache = Mockito.mock(Cache.class);
+        Cache<String, Set<DataFile>> cache = Caffeine.newBuilder().build();
         Set<DataFile> files = Set.of();
-        Mockito.when(cache.getIfPresent(manifest.path())).thenReturn(files);
+        cache.put(manifest.path(), files);
 
         Set<DataFile> cachedFiles = StarRocksIcebergTableScan.getCompleteCachedFiles(cache, manifest);
 
         Assertions.assertNull(cachedFiles);
-        Mockito.verify(cache, Mockito.times(1)).invalidate(manifest.path());
+        Assertions.assertNull(cache.getIfPresent(manifest.path()));
     }
 
     @Test

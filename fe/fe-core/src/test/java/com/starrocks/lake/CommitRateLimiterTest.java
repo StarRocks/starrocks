@@ -433,6 +433,38 @@ public class CommitRateLimiterTest {
         }
     }
 
+    @Test
+    public void testCommitDelayFactor() {
+        boolean oldSlowdown = Config.lake_enable_ingest_slowdown;
+        long oldThreshold = Config.lake_ingest_slowdown_threshold;
+        double oldMinScore = Config.lake_compaction_score_selector_min_score;
+        double oldRatio = Config.lake_ingest_slowdown_ratio;
+        try {
+            Config.lake_enable_ingest_slowdown = true;
+            Config.lake_ingest_slowdown_threshold = 100;
+            Config.lake_compaction_score_selector_min_score = 10;
+            Config.lake_ingest_slowdown_ratio = 0.1;
+            // no delay up to the threshold, then (score - threshold) * ratio times the write duration
+            Assertions.assertEquals(0, CommitRateLimiter.commitDelayFactor(100), 1e-9);
+            Assertions.assertEquals(5.0, CommitRateLimiter.commitDelayFactor(150), 1e-9);
+            // the threshold is never below the score at which compaction selects a partition
+            Config.lake_compaction_score_selector_min_score = 200;
+            Assertions.assertEquals(0, CommitRateLimiter.commitDelayFactor(150), 1e-9);
+            Assertions.assertEquals(1.0, CommitRateLimiter.commitDelayFactor(210), 1e-9);
+            // nothing is delayed without a positive ratio, or with the slowdown off
+            Config.lake_ingest_slowdown_ratio = 0;
+            Assertions.assertEquals(0, CommitRateLimiter.commitDelayFactor(1000), 1e-9);
+            Config.lake_ingest_slowdown_ratio = 0.1;
+            Config.lake_enable_ingest_slowdown = false;
+            Assertions.assertEquals(0, CommitRateLimiter.commitDelayFactor(1000), 1e-9);
+        } finally {
+            Config.lake_enable_ingest_slowdown = oldSlowdown;
+            Config.lake_ingest_slowdown_threshold = oldThreshold;
+            Config.lake_compaction_score_selector_min_score = oldMinScore;
+            Config.lake_ingest_slowdown_ratio = oldRatio;
+        }
+    }
+
     /**
      * A lake alter that waits for earlier transactions is cancelled once a partition of its table rejects commits
      * (LakeAlterWaitGuard), so the lookup must find a partition exactly where check() rejects a commit into it.

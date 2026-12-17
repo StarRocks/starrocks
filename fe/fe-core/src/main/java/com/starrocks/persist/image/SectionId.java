@@ -27,6 +27,10 @@ import java.util.Objects;
  */
 public class SectionId {
     public static final SectionId INVALID = new SectionId(0, "INVALID");
+    public static final SectionId NODE_MGR = new SectionId(10, "NODE_MGR");
+    public static final SectionId RESOURCE_MGR = new SectionId(60, "RESOURCE_MGR");
+    public static final SectionId CATALOG_MGR = new SectionId(210, "CATALOG_MGR");
+    public static final SectionId GLOBAL_FUNCTION_MGR = new SectionId(260, "GLOBAL_FUNCTION_MGR");
 
     private final int value;
     private final String name;

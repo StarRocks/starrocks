@@ -373,11 +373,9 @@ public class IcebergCachingFileIOTest {
         IcebergPlanningIoStats stats = new IcebergPlanningIoStats();
         try (IcebergPlanningIoStats.Scope ignored = stats.enter()) {
             // a read through the cache fills it from storage: one GET, and no stat with a known length.
-            // The memory cache has no capacity in UT, so the second read fills it again.
-            Assertions.assertEquals(content, readAll(cachingFileIO.newInputFile(path, content.length())));
             Assertions.assertEquals(content, readAll(cachingFileIO.newInputFile(path, content.length())));
         }
-        Assertions.assertEquals(2, stats.getGetRequests());
+        Assertions.assertEquals(1, stats.getGetRequests());
         Assertions.assertEquals(0, stats.getHeadRequests());
     }
 
@@ -511,6 +509,75 @@ public class IcebergCachingFileIOTest {
         Assertions.assertEquals("OAuth",
                 configuration.get("fs.azure.account.auth.type.account.dfs.core.windows.net"));
         Assertions.assertFalse(fingerprint(configuration).isEmpty());
+    }
+
+    @Test
+    public void testNoCopyWithoutPerPathCredentials() throws StarRocksException {
+        // every manifest open builds this; copying a Configuration locks the source, so all planning threads
+        // queued on it. Only a vended Azure/GCS token or a credential-keyed scheme needs a copy.
+        IcebergCachingFileIO cachingFileIO = new IcebergCachingFileIO();
+        Configuration baseConf = new Configuration();
+        cachingFileIO.setConf(baseConf);
+        for (String path : List.of("s3://bucket/t/metadata/m1.avro", "oss://bucket/t/metadata/m1.avro",
+                "hdfs://nn/t/metadata/m1.avro", "/warehouse/t/metadata/m1.avro")) {
+            Assertions.assertSame(baseConf, cachingFileIO.buildConfFromProperties(new HashMap<>(), path), path);
+        }
+        Map<String, String> s3Vended = new HashMap<>();
+        s3Vended.put("s3.access-key-id", "ak");
+        s3Vended.put("s3.secret-access-key", "sk");
+        Assertions.assertSame(baseConf, cachingFileIO.buildConfFromProperties(s3Vended, "s3://bucket/t/m1.avro"));
+
+        Assertions.assertNotSame(baseConf, cachingFileIO.buildConfFromProperties(new HashMap<>(), "gs://bucket/t/m1.avro"));
+        Map<String, String> gcsVended = new HashMap<>();
+        gcsVended.put(GCS_ACCESS_TOKEN, "token");
+        Configuration copied = cachingFileIO.buildConfFromProperties(gcsVended, "s3://bucket/t/m1.avro");
+        Assertions.assertNotSame(baseConf, copied);
+        // the base is never written
+        Assertions.assertNull(baseConf.get("fs.gs.temporary.access.token"));
+    }
+
+    @Test
+    public void testPathConfIsCopiedExactlyWhenChanged() throws StarRocksException {
+        // Whatever applies to a path, the base must come out unchanged, and the result is the base exactly when it
+        // carries nothing more than the base.
+        Map<String, String> adls = new HashMap<>();
+        adls.put(ADLS_SAS_TOKEN + "account." + ADLS_ENDPOINT, "sas");
+        Map<String, String> blob = new HashMap<>();
+        blob.put(ADLS_SAS_TOKEN + "account." + BLOB_ENDPOINT, "sas");
+        Map<String, String> gcs = new HashMap<>();
+        gcs.put(GCS_ACCESS_TOKEN, "token");
+        Map<String, String> none = new HashMap<>();
+        List<Map<String, String>> propertySets = List.of(adls, blob, gcs, none);
+        List<String> paths = List.of("abfss://c@account.dfs.core.windows.net/p", "wasbs://c@account.blob.core.windows.net/p",
+                "gs://bucket/p", "s3://bucket/p", "oss://bucket/p", "hdfs://nn/p", "/p");
+        for (Map<String, String> properties : propertySets) {
+            for (String path : paths) {
+                IcebergCachingFileIO cachingFileIO = new IcebergCachingFileIO();
+                Configuration baseConf = new Configuration();
+                baseConf.set(GCPCloudConfigurationProvider.IMPERSONATION_SERVICE_ACCOUNT_KEY, "sa@p.iam.gserviceaccount.com");
+                Map<String, String> before = toMap(baseConf);
+                cachingFileIO.setConf(baseConf);
+                String what = properties.keySet() + " " + path;
+                Configuration result;
+                try {
+                    result = cachingFileIO.buildConfFromProperties(properties, path);
+                } catch (StarRocksException e) {
+                    // a Blob SAS token on a path that is not a Blob URI is refused; it must not touch the base either
+                    Assertions.assertEquals(before, toMap(baseConf), what);
+                    continue;
+                }
+                Assertions.assertEquals(before, toMap(baseConf), what);
+                Assertions.assertEquals(result == baseConf, toMap(result).equals(before), what);
+            }
+        }
+    }
+
+    private static Map<String, String> toMap(Configuration conf) {
+        Map<String, String> map = new java.util.TreeMap<>();
+        for (Map.Entry<String, String> entry : conf) {
+            map.put(entry.getKey(), entry.getValue());
+        }
+        return map;
     }
 
     private static Configuration buildConf(Map<String, String> properties, String path) throws StarRocksException {

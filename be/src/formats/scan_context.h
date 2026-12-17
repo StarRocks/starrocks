@@ -83,6 +83,15 @@ struct FormatScannerStats {
     // on-demand (suggests active/lazy classification could be improved).
     int64_t parquet_lazy_full_trigger_count = 0;
 
+    // Parquet VARIANT: rows read through the typed-only fast path, which reads neither the metadata nor the base payload.
+    int64_t parquet_variant_typed_only_rows = 0;
+    // Parquet VARIANT: rows of batches where the typed-only fast path found per-field fallback values and the batch
+    // was read again together with the base payload.
+    int64_t parquet_variant_fast_path_fallback_rows = 0;
+    // Parquet VARIANT: rows read together with the metadata and the base payload (the typed-only fast path did not
+    // apply to the query).
+    int64_t parquet_variant_base_payload_rows = 0;
+
     // Join runtime filters evaluated against decoded rows. Names mirror the OLAP
     // storage layer's rf_cond_* stats so profiles diff directly against an OLAP run.
     int64_t rf_cond_input_rows = 0;
@@ -143,18 +152,6 @@ struct FormatScannerStats {
 
     // late materialize round-by-round
     int64_t group_min_round_cost = 0;
-
-    // Parquet global-dict opt application, populated by parquet::GroupReader as
-    // it wraps column readers with dict-aware adapters.  These counters answer
-    // "did the FE global-dict optimization actually reach Parquet column readers
-    // on this scan instance, and through which wrapper path?" for Hive/Iceberg
-    // workloads where the connector-level dict map can otherwise lie about
-    // schema-evolved files.
-    int64_t global_dict_total_row_groups = 0;       // selected row groups this scanner read
-    int64_t global_dict_applied_row_groups = 0;     // row groups with >=1 dict-wrapped slot
-    int64_t global_dict_applied_slots = 0;          // sum of wrapped slots across row groups
-    int64_t global_dict_dict_code_reader_slots = 0; // wrapped via LowCardColumnReader
-    int64_t global_dict_encode_reader_slots = 0;    // wrapped via LowRowsColumnReader
 
     // orc stripe information
     std::vector<int64_t> orc_stripe_sizes{};
@@ -285,9 +282,6 @@ struct FormatScanContext {
 
     // Table column access paths for complex/variant projection.
     std::vector<ColumnAccessPathPtr> column_access_paths;
-
-    // FE-provided global dictionary maps, if any.
-    ColumnIdToGlobalDictMap* global_dictmaps = &EMPTY_GLOBAL_DICTMAPS;
 
     std::string timezone;
 

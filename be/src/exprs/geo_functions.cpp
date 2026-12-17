@@ -1391,9 +1391,9 @@ StatusOr<ColumnPtr> construct_geometry(FunctionContext* context, const Columns& 
     ColumnViewer<TYPE_VARCHAR> crs(columns[1]);
     if (crs.is_null(0)) return Status::InvalidArgument("GEOMETRY constructor requires a non-empty CRS");
     const Slice crs_value = crs.value(0);
-    const auto& return_type = context->get_return_type();
-    if (!return_type.geo_type.has_value() ||
-        return_type.geo_type->crs != std::string_view(crs_value.data, crs_value.size)) {
+    const std::string_view crs_text(crs_value.data, crs_value.size);
+    const auto& type = context->get_return_type().geo_type;
+    if (!type || (type->crs != crs_text && type->crs != canonicalize_geo_crs(std::string(crs_text)))) {
         return Status::InvalidArgument("GEOMETRY constructor CRS does not match its return descriptor");
     }
 
@@ -1489,17 +1489,6 @@ StatusOr<ColumnPtr> geo_measure(FunctionContext* context, const Columns& columns
     return output;
 }
 
-static ALWAYS_NOINLINE StatusOr<bool> geography_is_valid(const WkbGeometry& geometry) {
-    if (geometry.empty) return true;
-    if (geometry.type == WkbGeometryType::POLYGON && geometry.rings.size() == 1) {
-        GeoCoordinateList coordinates;
-        coordinates.list.reserve(geometry.rings[0].size());
-        for (const auto& point : geometry.rings[0]) coordinates.add({point.x, point.y});
-        return GeoPolygon::is_valid_ring_direct(coordinates);
-    }
-    return spherical_is_valid(geometry);
-}
-
 template <LogicalType Type>
 StatusOr<ColumnPtr> geo_validity(FunctionContext* context, const Columns& columns) {
     constexpr auto semantics = Type == TYPE_GEOGRAPHY ? WkbCoordinateSemantics::GEOGRAPHY_CRS84
@@ -1522,7 +1511,7 @@ StatusOr<ColumnPtr> geo_validity(FunctionContext* context, const Columns& column
         ASSIGN_OR_RETURN(const auto* geometry,
                          unary_geometry(input, row, semantics, prepared, &constant_geometry, &varying_geometry));
         if constexpr (Type == TYPE_GEOGRAPHY) {
-            ASSIGN_OR_RETURN(auto valid, geography_is_valid(*geometry));
+            ASSIGN_OR_RETURN(auto valid, spherical_is_valid(*geometry));
             result.append(valid);
         } else {
             ASSIGN_OR_RETURN(auto valid, planar_is_valid(*geometry));
@@ -2156,7 +2145,7 @@ StatusOr<ColumnPtr> GeoFunctions::st_geometry_intersects(FunctionContext* contex
 Status GeoFunctions::native_geo_unary_prepare(FunctionContext* context, FunctionContext::FunctionStateScope scope) {
     if (scope != FunctionContext::FRAGMENT_LOCAL || !context->is_constant_column(0)) return Status::OK();
     const auto* argument_type = context->get_arg_type(0);
-    if (argument_type == nullptr || (argument_type->type != TYPE_GEOGRAPHY && argument_type->type != TYPE_GEOMETRY)) {
+    if (argument_type == nullptr || !is_geo_type(argument_type->type)) {
         return Status::InvalidArgument("Native GEO unary function requires GEOGRAPHY or GEOMETRY");
     }
     auto state = std::make_unique<NativeGeoUnaryState>();

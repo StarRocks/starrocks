@@ -368,7 +368,7 @@ public abstract class Type implements Cloneable {
 
     public boolean supportBloomFilter() {
         return isScalarType() && !isFloatingPointType() && !isTinyint() && !isBoolean() && !isDecimalV3() &&
-                !isJsonType() && !isOnlyMetricType() && !isFunctionType() && !isBinaryType();
+                !isJsonType() && !isOnlyMetricType() && !isFunctionType() && !isBinaryType() && !isGeoType();
     }
 
     public boolean supportZoneMap() {
