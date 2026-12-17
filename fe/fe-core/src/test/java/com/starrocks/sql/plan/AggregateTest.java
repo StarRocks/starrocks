@@ -3634,7 +3634,6 @@ public class AggregateTest extends PlanTestBase {
         assertContains(plan, "named_struct('a', 4: sum, 'b', 5: max).a");
     }
 
-<<<<<<< HEAD
     @Test
     public void testNoRuntimeAdaptiveDopWithSpill() throws Exception {
         String sql = "select t0.v1, t0.v2 from t1 cross join t0 group by t0.v1, t0.v2";
@@ -3681,7 +3680,9 @@ public class AggregateTest extends PlanTestBase {
         } finally {
             connectContext.getSessionVariable().setNewPlanerAggStage(stage);
             connectContext.getSessionVariable().setEnableEliminateAgg(eliminateAgg);
-=======
+        }
+    }
+
     // count(v) on a VARIANT counts it as VARIANT. Counting cast(v as VARCHAR) instead turned a variant null into a SQL
     // NULL and dropped it from the count, although `v IS NULL` is false.
     @Test
@@ -3707,7 +3708,6 @@ public class AggregateTest extends PlanTestBase {
             }
         } finally {
             connectContext.getSessionVariable().setNewPlanerAggStage(oldStage);
->>>>>>> 36091cd ([BugFix][RB-1573] Count variant nulls in count(VARIANT) and keep scalar types in CAST(VARIANT AS JSON) (#83939))
         }
     }
 }

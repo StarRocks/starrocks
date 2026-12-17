@@ -134,12 +134,7 @@ StatusOr<JsonValue> JsonValue::parse_json_text(const Slice& src) {
                 text = Slice(padded);
             }
         }
-        vpack::Exception error(vpack::Exception::InternalError);
-        vpack::Options options = parse_options_from_config();
-        auto b = vpack::Parser::tryFromJson(text.get_data(), text.get_size(), &error, &options);
-        if (b == nullptr) {
-            return fromVPackException(error);
-        }
+        auto b = vpack::Parser::fromJson(text.get_data(), text.get_size());
         JsonValue res;
         res.assign(*b);
         return res;
