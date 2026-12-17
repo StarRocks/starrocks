@@ -310,6 +310,12 @@ message FlatJsonConfigPB {
     optional double flat_json_sparsity_factor = 3;
     optional int64 flat_json_max_column_max = 4;
     optional int64 version = 5;
+
+    // Enterprise-only fields start at 50, reserve some fields for upstream StarRocks so a sync
+    // never collides on ordinals.
+    // flat_json.zero.null.slots: write zeros into the value slots of the NULL rows of flat JSON sub-columns
+    // wherever they hold anything else. Unset means false.
+    optional bool zero_null_slots = 50;
 }
 
 message TabletMetaPB {
