@@ -51,6 +51,9 @@ public class ArithmeticExpr extends Expr {
             .build();
 
     private final Operator op;
+    // Set by a parser whose dialect divides integers with truncation, such as Trino. It is not derived from the
+    // session, so an expression stored by one dialect keeps its meaning when another dialect re-analyzes it.
+    private boolean integerOperandsTruncate = false;
 
     public enum OperatorPosition {
         BINARY_INFIX,
@@ -80,6 +83,7 @@ public class ArithmeticExpr extends Expr {
     protected ArithmeticExpr(ArithmeticExpr other) {
         super(other);
         this.op = other.op;
+        this.integerOperandsTruncate = other.integerOperandsTruncate;
     }
 
     public static boolean isArithmeticExpr(String functionName) {
@@ -101,12 +105,13 @@ public class ArithmeticExpr extends Expr {
             return false;
         }
 
-        return op == ((ArithmeticExpr) obj).op;
+        ArithmeticExpr other = (ArithmeticExpr) obj;
+        return op == other.op && integerOperandsTruncate == other.integerOperandsTruncate;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), op);
+        return Objects.hash(super.hashCode(), op, integerOperandsTruncate);
     }
 
     @Override
@@ -127,6 +132,14 @@ public class ArithmeticExpr extends Expr {
 
     public Operator getOp() {
         return op;
+    }
+
+    public boolean isIntegerOperandsTruncate() {
+        return integerOperandsTruncate;
+    }
+
+    public void setIntegerOperandsTruncate(boolean integerOperandsTruncate) {
+        this.integerOperandsTruncate = integerOperandsTruncate;
     }
 
     public enum Operator {
