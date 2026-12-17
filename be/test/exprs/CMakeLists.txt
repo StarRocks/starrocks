@@ -40,6 +40,7 @@ set(EXPR_TEST_FILES
     binary_function_test.cpp
     binary_functions_test.cpp
     binary_predicate_test.cpp
+    bit_functions_test.cpp
     bitmap_functions_test.cpp
     geography_functions_test.cpp
     geo_overlay_test.cpp
