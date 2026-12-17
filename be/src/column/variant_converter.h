@@ -75,8 +75,7 @@ public:
             result.append(static_cast<ToType>(value));
         } else if constexpr (std::is_arithmetic_v<FromType> || std::is_same_v<FromType, int128_t>) {
             if (check_signed_number_overflow<FromType, ToType>(value)) {
-                return Status::VariantError(
-                        fmt::format("Variant number is out of range of {}", logical_type_to_string(ResultType)));
+                return Status::VariantError("variant number is out of the range of the target type");
             }
             result.append(static_cast<ToType>(value));
         } else if constexpr (lt_is_float<ResultType>) {

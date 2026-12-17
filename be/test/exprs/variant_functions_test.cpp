@@ -18,6 +18,7 @@
 #include <gtest/gtest-param-test.h>
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -1933,6 +1934,41 @@ TEST_F(VariantFunctionsTest, variant_query_array_of_variant_path_with_fallback) 
         std::ignore = VariantFunctions::variant_segments_close(ctx.get(),
                                                                FunctionContext::FunctionStateScope::FRAGMENT_LOCAL);
     }
+}
+
+// The typed fast path (const path, exact typed hit, typed DOUBLE != BIGINT) must range-check like the row path:
+// a double BIGINT cannot hold reads as NULL instead of a wrapped or undefined value.
+TEST_F(VariantFunctionsTest, get_variant_int_shredded_double_out_of_range_returns_null) {
+    auto variant_column = VariantColumn::create();
+    auto metadata_col = BinaryColumn::create();
+    auto remain_col = BinaryColumn::create();
+    VariantRowValue remain_variant;
+    create_variant_from_test_data("primitive_int8.metadata", "primitive_int8.value", remain_variant);
+    auto remain_metadata = remain_variant.get_metadata().raw();
+    auto remain_value = remain_variant.get_value().raw();
+    for (int i = 0; i < 4; ++i) {
+        metadata_col->append(Slice(remain_metadata.data(), remain_metadata.size()));
+        remain_col->append(Slice(remain_value.data(), remain_value.size()));
+    }
+
+    MutableColumns typed;
+    typed.emplace_back(
+            build_nullable_double_column({7.0, 1e20, std::numeric_limits<double>::quiet_NaN(), -3.5}, {0, 0, 0, 0}));
+    variant_column->set_shredded_columns({"typed_only"}, {TYPE_DOUBLE_DESC}, std::move(typed), std::move(metadata_col),
+                                         std::move(remain_col));
+    ColumnPtr col = std::move(variant_column);
+
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+    auto columns = const_path_columns(col, "$.typed_only", ctx.get());
+    auto result = VariantFunctions::get_variant_int(ctx.get(), columns);
+    std::ignore =
+            VariantFunctions::variant_segments_close(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL);
+    ASSERT_TRUE(result.ok()) << result.status().to_string();
+    ASSERT_EQ(4, result.value()->size());
+    EXPECT_EQ(7, result.value()->get(0).get_int64());
+    EXPECT_TRUE(result.value()->is_null(1));
+    EXPECT_TRUE(result.value()->is_null(2));
+    EXPECT_EQ(-3, result.value()->get(3).get_int64());
 }
 
 } // namespace starrocks
