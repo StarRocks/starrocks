@@ -131,6 +131,19 @@ SELECT * FROM source_wiki_edit;
 
 ## Example
 
+### ネイティブ GEO 列への挿入（実験的）
+
+[実験的なネイティブ GEO テーブル](../table_bucket_part_index/CREATE_TABLE.md)では、明示的な WKT または WKB コンストラクターを使用します。`GEOMETRY` 値の CRS は、ASCII 英字の大文字と小文字を区別せずに挿入先と一致する必要があります。先頭のゼロは区別されます。文字列やバイナリ値からの暗黙のキャスト、および 2 つの GEO 型間の暗黙のキャストはサポートされません。
+
+この例では、`location GEOGRAPHY` 列と `shape GEOMETRY('EPSG:03857')` 列が NULL を許容します。`DEFAULT NULL` の明示の有無にかかわらず、`DEFAULT` は SQL の `NULL` を書き込みます。
+
+```sql
+INSERT INTO locations (id, location, shape)
+VALUES (1, ST_GeogFromText('POINT (1 2)'),
+           ST_GeomFromText('POINT (1000 2000)', 'EpSg:03857'));
+INSERT INTO locations (id, location, shape) VALUES (2, DEFAULT, DEFAULT);
+```
+
 ### Example 1: 一般的な使用法
 
 以下の例は、`test` テーブルを基にしており、`c1` と `c2` の2つのカラムを含んでいます。`c2` カラムはデフォルト値としてDEFAULTを持っています。
