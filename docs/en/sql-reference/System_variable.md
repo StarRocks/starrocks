@@ -1224,6 +1224,8 @@ If a Join (other than Broadcast Join and Replicated Join) has multiple equi-join
 * **Data type**: boolean
 * **Introduced in**: v3.2.0
 
+StarRocks disables runtime adaptive DOP for fragments that contain a hash join.
+
 ### enable_runtime_filter_scan_range_pruning
 
 * **Scope**: Session
