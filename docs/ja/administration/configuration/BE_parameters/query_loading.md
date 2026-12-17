@@ -1258,6 +1258,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: スピルするソートオペレーターを、ポーリングスピンの代わりにパイプラインイベントスケジューラーで駆動します。
 - 導入バージョン: v4.2.0
 
+### enable_simd_csv
+
+- デフォルト: true
+- 型: Boolean
+- 単位: -
+- 変更可能: はい
+- 説明: CSV リーダーが CSV データの行をフィールドに分割する際に SIMD 命令を使用するかどうかを指定します。この項目は CSV データの解析速度にのみ影響し、どちらの値でも解析結果の行は同じです。変更は、変更後に開かれるデータファイルと Stream Load ジョブに適用されます。
+- 導入バージョン: -
+
 ### enable_stream_load_verbose_log
 
 - デフォルト: false
