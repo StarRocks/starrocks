@@ -228,7 +228,11 @@ public class BinaryPredicateStatisticCalculator {
             ColumnStatistic estimatedColumnStatistic = ColumnStatistic.buildFrom(columnStatistic).setNullsFraction(0).build();
             double rowCount = Math.max(0.0, statistics.getOutputRowCount() * (1 - columnStatistic.getNullsFraction())
                     - estimateColumnEqualToConstant(columnRefOperator, columnStatistic, constant, statistics)
+<<<<<<< HEAD
                     .getOutputRowCount());
+=======
+                            .getOutputRowCount());
+>>>>>>> 344230f ([Enhancement] Exclude null fractions in row count estimation for predicates  <, > and != in column to constant comparison cases (#74960))
 
             return columnRefOperator.map(operator -> Statistics.buildFrom(statistics)
                             .setOutputRowCount(rowCount).addColumnStatistic(operator, estimatedColumnStatistic).build())
