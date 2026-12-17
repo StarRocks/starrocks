@@ -430,22 +430,9 @@ public class Pipe implements GsonPostProcessable {
         this.fileRunner = type == Type.FILE ? new FilePipeRunner(this) : null;
         this.lock = new ReentrantReadWriteLock();
         this.lastErrorInfo = new ErrorInfo();
-<<<<<<< HEAD
-        pipeSource.initPipeId(id);
-=======
         // Not persisted, and Gson skips its initializer; a stored poll_interval overrides it below.
         this.pollIntervalSecond = Config.pipe_default_poll_interval_s;
-        // File pipes written before these fields existed carry neither.
-        if (authModeName == null && type == Type.FILE) {
-            authModeName = PipeAuthMode.ROOT_COMPAT.name();
-        }
-        if (definitionVersion == 0) {
-            definitionVersion = 1;
-        }
-        checkSourceMatchesType();
-        checkRunAsIdentity();
-        getSource().initPipeId(id);
->>>>>>> 5d9899525fc... [BugFix][RB-2678] Keep the default poll interval of a pipe after an FE restart (#73886)
+        pipeSource.initPipeId(id);
         replayProperties(this.properties);
     }
 
