@@ -17,3 +17,65 @@ package com.starrocks.statistic.base;
 import com.starrocks.catalog.Type;
 import com.starrocks.common.util.SqlUtils;
 import com.starrocks.statistic.sample.SampleInfo;
+
+import static com.starrocks.sql.optimizer.statistics.ColumnStatistic.DEFAULT_COLLECTION_SIZE;
+
+// for single column statistics
+public abstract class BaseColumnStats implements ColumnStats {
+
+    protected final String columnName;
+
+    protected final Type columnType;
+
+    protected BaseColumnStats(String columnName, Type columnType) {
+        this.columnName = columnName;
+        this.columnType = columnType;
+    }
+
+    public boolean supportMeta() {
+        return columnType.canStatistic() && !columnType.getPrimitiveType().isCharFamily();
+    }
+
+    public boolean supportData() {
+        return columnType.canStatistic();
+    }
+
+    public long getTypeSize() {
+        return columnType.getTypeSize();
+    }
+
+    public Type getColumnType() {
+        return columnType;
+    }
+
+    @Override
+    public String getColumnName() {
+        return columnName;
+    }
+
+    @Override
+    public String getColumnNameStr() {
+        return SqlUtils.escapeSqlString(columnName);
+    }
+
+    public String getQuotedColumnName() {
+        return "`" + columnName + "`";
+    }
+
+    public String getCollectionSize() {
+        return String.valueOf(DEFAULT_COLLECTION_SIZE);
+    }
+
+    public String getFullNullCount() {
+        return "COUNT(*) - COUNT(" + getQuotedColumnName() + ")";
+    }
+
+    public String getSampleNDV(SampleInfo info) {
+        return "";
+    }
+
+    @Override
+    public String getCombinedMultiColumnKey() {
+        return "";
+    }
+}
