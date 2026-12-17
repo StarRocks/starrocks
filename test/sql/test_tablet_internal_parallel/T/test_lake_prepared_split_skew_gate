@@ -14,14 +14,16 @@ function: update_be_config('lake_tablet_rows_splitted_ratio', '1.0')
 create database db_${uuid0};
 use db_${uuid0};
 
--- 4 buckets => up to 4 tablets; pipeline_dop is set to 4 below so the scan-range count reaches dop and the
--- plain count gate says "no split". A single dominant key (0) creates one skewed big tablet; a spread of
--- other keys keeps the remaining buckets non-empty so num_scan_ranges reaches pipeline_dop.
+-- pipeline_dop is set to 4 below. The count gate compares pipeline_dop with the scan ranges ONE compute node
+-- receives, not the table-wide tablet count, so on a multi-CN cluster 4 buckets left every CN below dop and
+-- the count gate split even in (A). 48 buckets keep each CN at >= 4 scan ranges (16 each on 3 CNs), so the
+-- plain count gate says "no split" everywhere and only the skew gate can flip the decision. A single dominant
+-- key (0) creates one skewed big tablet; a spread of other keys keeps the remaining buckets non-empty.
 create table t (
     k int,
     v bigint
 ) duplicate key(k)
-distributed by hash(k) buckets 4
+distributed by hash(k) buckets 48
 properties('replication_num' = '1');
 
 -- ~40k rows all with k=0 => one dominant (skewed) tablet; ~4k rows over k=1..4000 => the other buckets.

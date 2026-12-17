@@ -25,7 +25,7 @@ create table t (
     k int,
     v bigint
 ) duplicate key(k)
-distributed by hash(k) buckets 4
+distributed by hash(k) buckets 48
 properties('replication_num' = '1');
 -- result:
 -- !result
