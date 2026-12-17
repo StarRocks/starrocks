@@ -1,0 +1,16 @@
+-- name: test_having_agg_compared_with_agg
+-- HAVING max(x) = max(x) (an aggregate compared with an aggregate) was pushed below the aggregate as a filter on a
+-- column the scan does not have and failed with "Unknown error".
+CREATE DATABASE test_having_agg_compared_with_agg_${uuid0};
+USE test_having_agg_compared_with_agg_${uuid0};
+CREATE TABLE t (k INT NOT NULL, g INT NULL, v INT NULL, s VARCHAR(10) NULL) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t VALUES (1, 1, 10, 'a'), (2, 1, 20, 'b'), (3, 2, 5, 'c'), (4, 2, NULL, 'd'), (5, 3, NULL, NULL);
+SELECT g, max(v) FROM t GROUP BY g HAVING max(v) = max(v) ORDER BY g;
+SELECT g, max(v) FROM t GROUP BY g HAVING CAST(max(v) AS BIGINT) = max(v) ORDER BY g;
+SELECT s, max(s) FROM t GROUP BY s HAVING max(s) BETWEEN max(s) AND max(s) ORDER BY s;
+SELECT g, min(v) FROM t GROUP BY g HAVING min(v) <= min(v) + 1 ORDER BY g;
+SELECT (SELECT max(v) FROM t GROUP BY g HAVING CAST(max(v) AS BIGINT) = max(v) ORDER BY 1 LIMIT 1);
+SELECT k, MAP{k: (SELECT max(v) FROM t GROUP BY g HAVING CAST(max(v) AS BIGINT) = max(v) ORDER BY 1 DESC LIMIT 1)} FROM t ORDER BY k;
+SELECT g, max(v) FROM t GROUP BY g HAVING max(v) = 20 ORDER BY g;
+SELECT g, min(v) FROM t GROUP BY g HAVING min(v) = 5 ORDER BY g;
+DROP DATABASE test_having_agg_compared_with_agg_${uuid0} FORCE;
