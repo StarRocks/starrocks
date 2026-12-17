@@ -32,6 +32,7 @@ FE_PACKAGE_LIB=/path/to/starrocks/fe/lib
 ```
 
 SQL Tester uploads the files under a per-case UUID and Iceberg commits the
-metadata at runtime. Run the case explicitly with `-d
-experimental/test_native_geo_iceberg_insert_select` on a cluster whose FE starts
-with `enable_experimental_geo_table=true`.
+metadata at runtime. The standard SQL Tester selection includes this case.
+To run it on its own from `test/`, use
+`python3 run.py -d sql/test_native_geo_iceberg_insert_select -v`
+with `enable_experimental_geo_table=true` on the FE.
