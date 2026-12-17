@@ -198,16 +198,14 @@ public class SelectAnalyzer {
              * ORDER BY  expressions should only be resolvable against output scope,
              * group by expressions and aggregation expressions.
              */
-            List<FunctionCallExpr> aggregationsInOrderBy = Lists.newArrayList();
-            TreeNode.collect(orderByExpressions, ExprUtils.isAggregatePredicate(), aggregationsInOrderBy);
+            List<FunctionCallExpr> aggregationsInOrderBy = AggregateCollector.collect(orderByExpressions);
 
             /*
              * Prohibit the use of aggregate sorting for non-aggregated query,
              * To prevent the generation of incorrect data during non-scalar aggregation (at least 1 row in no-scalar agg)
              * eg. select 1 from t0 order by sum(v)
              */
-            List<FunctionCallExpr> aggregationsInOutput = Lists.newArrayList();
-            TreeNode.collect(sourceExpressions, ExprUtils.isAggregatePredicate(), aggregationsInOutput);
+            List<FunctionCallExpr> aggregationsInOutput = AggregateCollector.collect(sourceExpressions);
             if (!AnalyzerUtils.isAggregate(aggregationsInOutput, groupByExpressions) &&
                     !aggregationsInOrderBy.isEmpty()) {
                 throw new SemanticException(
@@ -636,8 +634,7 @@ public class SelectAnalyzer {
 
     private List<FunctionCallExpr> analyzeAggregations(AnalyzeState analyzeState, Scope sourceScope,
                                                        List<Expr> outputAndOrderByExpressions) {
-        List<FunctionCallExpr> aggregations = Lists.newArrayList();
-        TreeNode.collect(outputAndOrderByExpressions, ExprUtils.isAggregatePredicate()::apply, aggregations);
+        List<FunctionCallExpr> aggregations = AggregateCollector.collect(outputAndOrderByExpressions);
         aggregations.forEach(e -> analyzeExpression(e, analyzeState, sourceScope));
 
         for (FunctionCallExpr agg : aggregations) {
