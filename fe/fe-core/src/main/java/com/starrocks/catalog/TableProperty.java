@@ -597,9 +597,7 @@ public class TableProperty implements Writable, GsonPostProcessable {
 
     public TableProperty buildFlatJsonConfig() {
         if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ENABLE) ||
-                properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR) ||
-                properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR) ||
-                properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX)) {
+                PropertyAnalyzer.containsFlatJsonTuningProperty(properties)) {
             boolean enableFlatJson = PropertyAnalyzer.analyzeFlatJsonEnabled(properties);
             // Read with get(), not analyzerDoubleProp/analyzeIntProp: those remove() the keys, and this
             // runs on every image load (gsonPostProcess), so the factors would be lost on the next
@@ -634,6 +632,10 @@ public class TableProperty implements Writable, GsonPostProcessable {
                 }
                 flatJsonConfig = new FlatJsonConfig(enableFlatJson, flatJsonNullFactor,
                         flatJsonSparsityFactory, flatJsonColumnMax);
+                String zeroNullSlots = properties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS);
+                if (zeroNullSlots != null) {
+                    flatJsonConfig.setZeroNullSlots(Boolean.parseBoolean(zeroNullSlots));
+                }
                 String version = properties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_VERSION);
                 if (version != null) {
                     flatJsonConfig.setVersion(Long.parseLong(version));

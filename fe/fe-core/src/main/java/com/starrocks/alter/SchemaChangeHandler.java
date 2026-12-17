@@ -3829,9 +3829,7 @@ public class SchemaChangeHandler extends AlterHandler {
             } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_CLOUD_NATIVE_FAST_SCHEMA_EVOLUTION_V2)) {
                 return processAlterCloudNativeFastSchemaEvolutionV2Property(db, olapTable, properties).orElse(null);
             } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ENABLE)
-                    || properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR)
-                    || properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR)
-                    || properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX)) {
+                    || PropertyAnalyzer.containsFlatJsonTuningProperty(properties)) {
                 FlatJsonConfig newConfig = olapTable.containsFlatJsonConfig()
                         ? new FlatJsonConfig(olapTable.getFlatJsonConfig())
                         : new FlatJsonConfig();
@@ -3839,10 +3837,7 @@ public class SchemaChangeHandler extends AlterHandler {
                 // The analyzer's enabled-check ran without the table lock, so a concurrent ALTER
                 // may have disabled flat_json since; re-validate against the locked state so a
                 // factor change cannot land on a disabled config (mirrors updateFlatJsonConfigMeta).
-                if (!newConfig.getFlatJsonEnable()
-                        && (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR)
-                        || properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR)
-                        || properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX))) {
+                if (!newConfig.getFlatJsonEnable() && PropertyAnalyzer.containsFlatJsonTuningProperty(properties)) {
                     throw new DdlException("flat JSON configuration must be set after enabling flat JSON.");
                 }
                 newConfig.incVersion();
@@ -4043,9 +4038,7 @@ public class SchemaChangeHandler extends AlterHandler {
         }
         
         // Check if other flat JSON properties are set when flat_json.enable is false
-        if (!flatJsonEnabled && (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR) ||
-                properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR) ||
-                properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX))) {
+        if (!flatJsonEnabled && PropertyAnalyzer.containsFlatJsonTuningProperty(properties)) {
             throw new RuntimeException("flat JSON configuration must be set after enabling flat JSON.");
         }
         
@@ -4070,6 +4063,13 @@ public class SchemaChangeHandler extends AlterHandler {
                 hasChanged = true;
             }
         }
+        if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS)) {
+            boolean zeroNullSlots = PropertyAnalyzer.analyzeFlatJsonZeroNullSlots(properties);
+            if (zeroNullSlots != newFlatJsonConfig.getZeroNullSlots()) {
+                newFlatJsonConfig.setZeroNullSlots(zeroNullSlots);
+                hasChanged = true;
+            }
+        }
         if (!hasChanged) {
             LOG.info("table {} flat json config is same as the previous config, so nothing need to do", olapTable.getName());
             return true;
@@ -4089,9 +4089,7 @@ public class SchemaChangeHandler extends AlterHandler {
                 // which would persist an invalid disabled-with-factor state (the factor is dropped
                 // by toProperties() while disabled, diverging in-memory vs replay/failover).
                 if (!newFlatJsonConfig.getFlatJsonEnable()
-                        && (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR)
-                        || properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR)
-                        || properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX))) {
+                        && PropertyAnalyzer.containsFlatJsonTuningProperty(properties)) {
                     throw new RuntimeException("flat JSON configuration must be set after enabling flat JSON.");
                 }
             }
