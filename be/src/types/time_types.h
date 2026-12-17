@@ -463,10 +463,12 @@ double timestamp::time_to_literal(double time) {
     const bool negative = time < 0;
     // Convert the absolute value: the conversion of a negative double to an unsigned integer is undefined.
     const uint64_t t = negative ? -time : time;
-    const int64_t hour = t / 3600;
-    const int64_t minute = t / 60 % 60;
-    const int64_t second = t % 60;
-    const int64_t literal = hour * 10000 + minute * 100 + second;
+    const uint64_t hour = t / 3600;
+    const uint64_t minute = t / 60 % 60;
+    const uint64_t second = t % 60;
+    // Unsigned arithmetic, as before: in a signed type the literal would overflow for a TIME of 2^63 / 10000 hours
+    // or more, which a cast from a large integer can make
+    const double literal = static_cast<double>(hour * 10000 + minute * 100 + second);
     return negative ? -literal : literal;
 }
 
