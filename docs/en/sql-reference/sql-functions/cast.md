@@ -11,6 +11,8 @@ products: [oss, enterprise, cloud, anywhere]
 
 Converts an input into the specified type. For example, `cast (input as BIGINT)` converts the input into a BIGINT value.
 
+Distinct integers can compare equal after conversion to `DOUBLE`. For example, both `9007199254740992` and `9007199254740993` convert to the same `DOUBLE` value. Compare integer IDs directly when you need an exact match.
+
 From v2.4, StarRocks supports conversion to the ARRAY type.
 
 :::note
