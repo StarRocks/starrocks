@@ -3682,4 +3682,32 @@ public class AggregateTest extends PlanTestBase {
             connectContext.getSessionVariable().setEnableEliminateAgg(eliminateAgg);
         }
     }
+
+    // count(v) on a VARIANT counts it as VARIANT. Counting cast(v as VARCHAR) instead turned a variant null into a SQL
+    // NULL and dropped it from the count, although `v IS NULL` is false.
+    @Test
+    public void testCountVariantDoesNotCastToVarchar() throws Exception {
+        int oldStage = connectContext.getSessionVariable().getNewPlannerAggStage();
+        try {
+            for (int stage : new int[] {0, 1, 2}) {
+                connectContext.getSessionVariable().setNewPlanerAggStage(stage);
+                String plan = getVerboseExplain(
+                        "select t1b, count(cast(t1a as variant)) from test_all_type group by t1b");
+                assertContains(plan, "count[([11: cast, VARIANT, true]); args: VARIANT; result: BIGINT");
+                assertNotContains(plan, "as VARCHAR");
+            }
+            // There is no distinct aggregate over VARIANT: count distinct still casts its argument to VARCHAR, so
+            // the multi-phase split never hands a VARIANT column to a VARCHAR distinct state.
+            for (int stage : new int[] {0, 1, 2, 3, 4}) {
+                connectContext.getSessionVariable().setNewPlanerAggStage(stage);
+                String plan = getVerboseExplain(
+                        "select count(distinct cast(t1a as variant)) from test_all_type");
+                assertContains(plan, "VARIANT, true] as VARCHAR)");
+                assertNotContains(plan, "as VARIANT)); args: CHAR");
+                assertNotContains(plan, "VARIANT, true]); args: CHAR");
+            }
+        } finally {
+            connectContext.getSessionVariable().setNewPlanerAggStage(oldStage);
+        }
+    }
 }
