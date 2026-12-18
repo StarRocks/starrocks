@@ -17,8 +17,10 @@ on:
 
 permissions:
   contents: read
+  # A comment on a pull request (issues/N/comments) needs pull-requests write as well as issues
+  # write; with pull-requests read GitHub answers 403 and no confirmation can be recorded.
   issues: write
-  pull-requests: read
+  pull-requests: write
   statuses: write
 
 concurrency:
