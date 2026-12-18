@@ -23,13 +23,13 @@
 #include <string>
 #include <vector>
 
-#include "base/testutil/sync_point.h"
-#include "base/utility/defer_op.h"
-#include "common/config_http_fwd.h"
-#include "platform/http/http_channel.h"
-#include "platform/http/http_method.h"
-#include "platform/http/http_request.h"
-#include "platform/http/http_status.h"
+#include "common/config.h"
+#include "http/http_channel.h"
+#include "http/http_method.h"
+#include "http/http_request.h"
+#include "http/http_status.h"
+#include "testutil/sync_point.h"
+#include "util/defer_op.h"
 
 namespace starrocks {
 
@@ -88,7 +88,7 @@ TEST_F(DownloadActionTest, handle_normal_returns_when_is_directory_fails) {
     evhttp_request* ev_req = evhttp_request_new(nullptr, nullptr);
     DeferOp free_req([&]() { evhttp_request_free(ev_req); });
 
-    DownloadAction action(std::vector<std::string>{_test_dir});
+    DownloadAction action(nullptr, std::vector<std::string>{_test_dir});
     HttpRequest req(ev_req);
     req.set_method(HttpMethod::GET);
     req.set_handler(&action);
