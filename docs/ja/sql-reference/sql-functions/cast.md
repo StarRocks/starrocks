@@ -9,6 +9,8 @@ products: [oss, enterprise, cloud, anywhere]
 
 入力を指定された型に変換します。例えば、`cast (input as BIGINT)` は入力を BIGINT 値に変換します。
 
+異なる整数でも、`DOUBLE` に変換すると等しくなることがあります。たとえば、`9007199254740992` と `9007199254740993` は同じ `DOUBLE` 値に変換されます。整数の ID を正確に照合するには、整数のまま比較してください。
+
 バージョン 2.4 から、StarRocks は ARRAY 型への変換をサポートしています。
 
 :::note
