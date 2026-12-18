@@ -1252,6 +1252,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：列模式部分更新的分区过程在刷写到 spill 文件之前最多缓冲的行的大小。小于 1 MB 的值按 1 MB 处理，大于 1 GB 的值按 1 GB 处理。缓冲的行一旦超过该值就会刷写，即使一个从更新文件读出的批次还没有处理完，因此最多超出一行的大小加上缓冲区的空闲容量。刷写时还会同时持有缓冲区的序列化副本，因此内存峰值约为已缓冲字节数的两倍（较大的缓冲区扩容时，已缓冲字节数本身最多可达该值的两倍），再加上正在从更新文件读取的一批行，以及该更新文件的路由信息（每行 12 字节）。读回这些行时，每个源 segment 的任务会同时持有一条刷写记录的原始数据和解码后的数据，当一个源 segment 占了一次刷写的大部分时最多约为该值的两倍，再加上一个更新文件中属于该 segment 的行及其排序后的副本，并且这些任务并行执行。参见 `lake_pk_column_mode_spill_min_source_segments`。
 - 引入版本：v4.2.1
 
+### enable_load_spill_to_remote_storage
+
+- 默认值：true
+- 类型：Boolean
+- 单位：-
+- 是否动态：是
+- 描述：允许导入 Spill 在本地存储分配或写入失败时回退到对象存储。设置为 `false` 时，导入 Spill 仅使用本地磁盘，并直接返回本地错误，不访问远程 Spill 存储。该参数在每个导入 Spill Block Manager 初始化时读取，修改不会影响已初始化的 Manager。此参数独立于查询会话变量 `enable_spill_to_remote_storage`。
+- 引入版本：-
+
 ### enable_load_spill_parallel_merge
 
 - 默认值：true

@@ -22,6 +22,9 @@
 #include <unordered_set>
 
 #include "base/testutil/assert.h"
+#include "base/testutil/sync_point.h"
+#include "base/uid_util.h"
+#include "base/utility/defer_op.h"
 #include "column/chunk.h"
 #include "column/field.h"
 #include "column/fixed_length_column.h"
@@ -32,6 +35,7 @@
 #include "compute_env/load_spill/load_spill_block_manager.h"
 #include "compute_env/load_spill/load_spill_slot_tracker.h"
 #include "compute_env/spill/dir_manager.h"
+#include "compute_env/spill/spill_metrics.h"
 #include "compute_env/spill/spiller.h"
 #include "fs/fs.h"
 #include "fs/fs_factory.h"
@@ -124,6 +128,46 @@ protected:
     std::unique_ptr<LoadChunkSpiller> _spiller;
     std::shared_ptr<Schema> _schema;
 };
+
+TEST_F(LoadChunkSpillerTest, disk_full_respects_remote_spill_setting) {
+    const bool previous = config::enable_load_spill_to_remote_storage;
+    DeferOp restore_config([previous] { config::enable_load_spill_to_remote_storage = previous; });
+    TEST_ENABLE_ERROR_POINT("PosixFileSystem::pre_allocate",
+                            Status::CapacityLimitExceed("injected pre_allocate error"));
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp disable_error_point([] {
+        TEST_DISABLE_ERROR_POINT("PosixFileSystem::pre_allocate");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    for (bool remote_enabled : {false, true}) {
+        config::enable_load_spill_to_remote_storage = remote_enabled;
+        auto manager = std::make_unique<LoadSpillBlockManager>(TUniqueId(), TUniqueId(), kTestDir, nullptr,
+                                                               _local_spill_dir_mgr.get());
+        ASSERT_OK(manager->init());
+        auto* group = manager->block_container()->create_block_group(0);
+        LoadSpillOutputDataStream stream(manager.get(), group);
+        auto* metrics = SpillMetrics::instance();
+        const auto remote_blocks_before = metrics->load_spill_remote_blocks_write_total.value();
+        const auto remote_bytes_before = metrics->load_spill_remote_bytes_write_total.value();
+        auto status = stream.append(nullptr, {Slice("data")}, 4, 1);
+        if (remote_enabled) {
+            ASSERT_OK(status);
+            ASSERT_TRUE(stream.is_remote());
+            ASSERT_OK(stream.flush());
+            ASSERT_EQ(remote_blocks_before + 1, metrics->load_spill_remote_blocks_write_total.value());
+            ASSERT_EQ(remote_bytes_before + 4, metrics->load_spill_remote_bytes_write_total.value());
+        } else {
+            ASSERT_TRUE(status.is_capacity_limit_exceeded()) << status;
+            ASSERT_EQ(status.message(), "injected pre_allocate error");
+            ASSERT_FALSE(stream.is_remote());
+            ASSERT_EQ(remote_blocks_before, metrics->load_spill_remote_blocks_write_total.value());
+            ASSERT_EQ(remote_bytes_before, metrics->load_spill_remote_bytes_write_total.value());
+            ASSERT_TRUE(FileSystem::Default()
+                                ->path_exists(std::string(kTestDir) + "/load_spill/" + print_id(TUniqueId()))
+                                .is_not_found());
+        }
+    }
+}
 
 TEST_F(LoadChunkSpillerTest, test_spill_without_query_context_uses_local_spill_counter) {
     auto chunk = gen_data(100, 0);

@@ -468,6 +468,7 @@
         "enable_stream_load_verbose_log",
         "enable_flexible_partial_update",
         "enable_load_spill",
+        "enable_load_spill_to_remote_storage",
         "load_spill_max_chunk_bytes",
         "load_spill_max_merge_bytes",
         "load_spill_memory_usage_per_merge",

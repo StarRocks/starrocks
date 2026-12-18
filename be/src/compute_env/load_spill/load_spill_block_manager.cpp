@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "base/uid_util.h"
+#include "common/config_ingest_fwd.h"
 #include "compute_env/spill/file_block_manager.h"
 #include "compute_env/spill/hybird_block_manager.h"
 #include "compute_env/spill/log_block_manager.h"
@@ -80,33 +81,31 @@ Status LoadSpillBlockManager::clear_parent_path() {
 }
 
 Status LoadSpillBlockManager::init() {
-    // init remote block manager
-    std::vector<std::shared_ptr<spill::Dir>> remote_dirs;
-    // Remote FS can also use data cache to speed up.
-
-    if (!_fs) {
-        ASSIGN_OR_RETURN(_fs, FileSystemFactory::CreateSharedFromString(_remote_spill_path));
-    }
-    if (_fs->type() != FileSystem::Type::STARLET) {
-        // in starlet fs, there is opt create_missing_parent and it will create the parent dir if not exists.
-        // but in other fs, we need to create the parent dir manually.
-        RETURN_IF_ERROR(_fs->create_dir_if_missing(_remote_spill_path));
-    }
-    auto dir = std::make_shared<spill::RemoteDir>(_remote_spill_path, std::move(_fs), nullptr, INT64_MAX);
-    remote_dirs.emplace_back(dir);
-    _remote_dir_manager = std::make_unique<spill::DirManager>(remote_dirs);
-
-    // init block manager
     if (_local_spill_dir_mgr == nullptr) {
         return Status::InternalError("LoadSpillBlockManager requires local spill dir manager");
     }
     auto local_block_manager = std::make_unique<spill::LogBlockManager>(_load_id, _local_spill_dir_mgr);
-    // A load reads its spill back as a load, one flow per load.
-    auto remote_block_manager = std::make_unique<spill::FileBlockManager>(
-            _load_id, _remote_dir_manager.get(),
-            RemoteReadContext::for_load(RemoteReadContext::flow_id_of(_load_id.hi, _load_id.lo)));
-    _block_manager = std::make_unique<spill::HyBirdBlockManager>(_load_id, std::move(local_block_manager),
-                                                                 std::move(remote_block_manager));
+    if (config::enable_load_spill_to_remote_storage) {
+        // Remote FS can also use data cache to speed up.
+        if (!_fs) {
+            ASSIGN_OR_RETURN(_fs, FileSystemFactory::CreateSharedFromString(_remote_spill_path));
+        }
+        if (_fs->type() != FileSystem::Type::STARLET) {
+            // Starlet creates missing parents automatically; other filesystems need the parent directory.
+            RETURN_IF_ERROR(_fs->create_dir_if_missing(_remote_spill_path));
+        }
+        auto dir = std::make_shared<spill::RemoteDir>(_remote_spill_path, std::move(_fs), nullptr, INT64_MAX);
+        _remote_dir_manager = std::make_unique<spill::DirManager>(std::vector<std::shared_ptr<spill::Dir>>{dir});
+        // A load reads its spill back as a load, one flow per load.
+        auto remote_block_manager = std::make_unique<spill::FileBlockManager>(
+                _load_id, _remote_dir_manager.get(),
+                RemoteReadContext::for_load(RemoteReadContext::flow_id_of(_load_id.hi, _load_id.lo)));
+        _block_manager = std::make_unique<spill::HyBirdBlockManager>(_load_id, std::move(local_block_manager),
+                                                                     std::move(remote_block_manager));
+    } else {
+        // Avoid remote filesystem initialization and preserve local allocation errors.
+        _block_manager = std::move(local_block_manager);
+    }
     // init block container
     _block_container = std::make_unique<LoadSpillBlockContainer>();
     _initialized = true;
@@ -115,6 +114,9 @@ Status LoadSpillBlockManager::init() {
 
 // acquire Block from BlockManager
 StatusOr<spill::BlockPtr> LoadSpillBlockManager::acquire_block(size_t block_size, bool force_remote) {
+    if (force_remote && !remote_spill_enabled()) {
+        return Status::CapacityLimitExceed("remote load spilling is disabled");
+    }
     spill::AcquireBlockOptions opts;
     opts.query_id = _load_id; // load id as query id
     opts.fragment_instance_id = _fragment_instance_id;
