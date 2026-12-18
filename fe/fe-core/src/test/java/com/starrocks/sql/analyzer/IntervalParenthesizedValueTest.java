@@ -14,10 +14,10 @@
 
 package com.starrocks.sql.analyzer;
 
+import com.starrocks.analysis.TimestampArithmeticExpr;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.SelectListItem;
 import com.starrocks.sql.ast.SelectRelation;
-import com.starrocks.sql.ast.expression.TimestampArithmeticExpr;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
