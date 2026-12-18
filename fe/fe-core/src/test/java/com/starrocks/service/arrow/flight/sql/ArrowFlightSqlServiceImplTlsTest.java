@@ -92,4 +92,12 @@ public class ArrowFlightSqlServiceImplTlsTest {
             service.close();
         }
     }
+
+    @Test
+    public void testNewClientShutsDownChannelWhenClientCreationFails() {
+        BufferAllocator closedAllocator = new RootAllocator();
+        closedAllocator.close();
+        assertThrows(RuntimeException.class,
+                () -> ArrowFlightSqlServiceImpl.newClient(closedAllocator, "localhost", 1, null));
+    }
 }

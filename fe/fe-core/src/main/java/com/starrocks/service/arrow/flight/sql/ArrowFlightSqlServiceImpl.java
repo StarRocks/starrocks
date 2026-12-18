@@ -677,7 +677,7 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
     }
 
     @VisibleForTesting
-    FlightClient createClient(String host, int port, boolean peerIsFe) {
+    FlightClient createClient(String host, int port, boolean peerIsFe) throws SSLException {
         return newClient(rootAllocator, host, port, usesTls(peerIsFe) ? tlsConfig : null);
     }
 
@@ -686,7 +686,8 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
      * Over TLS, the server's certificate is verified against the CA certificates, or the default trust store of the JVM
      * if there are none, and if client authentication is required this FE presents its own certificate.
      */
-    static FlightClient newClient(BufferAllocator allocator, String host, int port, ArrowFlightSqlTlsConfig tls) {
+    static FlightClient newClient(BufferAllocator allocator, String host, int port, ArrowFlightSqlTlsConfig tls)
+            throws SSLException {
         // FlightClient.Builder resolves the host once and pins the channel to that IP, so a node that came back
         // on a new IP stayed unreachable through its cached client. A channel built from the host name lets gRPC
         // resolve it again when it reconnects. Message limits match what FlightClient.Builder sets.
@@ -705,11 +706,7 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
                 sslBuilder.keyManager(new ByteArrayInputStream(tls.getCertPem()),
                         new ByteArrayInputStream(tls.getKeyPem()));
             }
-            try {
-                channelBuilder.sslContext(sslBuilder.build());
-            } catch (SSLException e) {
-                throw new RuntimeException(e);
-            }
+            channelBuilder.sslContext(sslBuilder.build());
         }
         ManagedChannel channel = channelBuilder.build();
         try {
