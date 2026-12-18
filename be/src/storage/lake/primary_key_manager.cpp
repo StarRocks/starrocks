@@ -321,7 +321,7 @@ StatusOr<TabletMetadataPtr> PrimaryKeyManager::flush_pk_memtable(const TabletMet
     // it holds. This node can cache the index at an older version: the tablet was published on another node since
     // this one loaded it, or a publish that wrote no data moved the version on. Run the check a publish runs first:
     // an older index is dropped so that it is rebuilt from |metadata|, and a newer one fails the flush.
-    RETURN_IF_ERROR(check_meta_version(tablet, base_version));
+    RETURN_IF_ERROR(check_meta_version(tablet, base_version, metadata.get()));
 
     std::unique_ptr<std::lock_guard<std::shared_timed_mutex>> write_guard;
     ASSIGN_OR_RETURN(auto* index_entry, prepare_primary_index(metadata, &builder, base_version,
@@ -2420,7 +2420,8 @@ void PrimaryKeyManager::unload_primary_index(int64_t tablet_id) {
     _index_cache.release(index_entry);
 }
 
-Status PrimaryKeyManager::check_meta_version(const Tablet& tablet, int64_t base_version) {
+Status PrimaryKeyManager::check_meta_version(const Tablet& tablet, int64_t base_version,
+                                             const TabletMetadata* base_metadata) {
     auto index_entry = _index_cache.get(tablet.id());
     if (index_entry == nullptr) {
         // if primary index not in cache, just return true, and continue publish
@@ -2438,6 +2439,23 @@ Status PrimaryKeyManager::check_meta_version(const Tablet& tablet, int64_t base_
             LOG(WARNING)
                     << "Primary index version is less than the base version, remove primary index cache, tablet_id: "
                     << tablet.id() << " index_version: " << index.data_version() << " base_version: " << base_version;
+            if (!_index_cache.remove(index_entry)) {
+                return Status::InternalError("lake primary index cache ref mismatch");
+            }
+        } else if (base_metadata != nullptr && base_metadata->enable_persistent_index() &&
+                   base_metadata->persistent_index_type() == PersistentIndexTypePB::CLOUD_NATIVE &&
+                   !index.sstables_match(base_metadata->sstable_meta())) {
+            // The index has the base version but not its sstables. A publish that reaches a node after the version
+            // it publishes was already written there (FE resends a batch whose reply it never got) and finds
+            // neither the version's metadata nor the index cached applies the txns again, so the index it builds
+            // flushes other sstables than the written version's. If no metadata is written for that attempt and a
+            // later attempt returns the written version without applying, the index is left at the base version
+            // with sstables that no metadata references. Reusing it would persist those sstables over the stored
+            // ones, and an index compaction planned from the stored metadata could then never be applied: its
+            // publish fails with "sstables are not ordered" on every retry. Rebuild the index from the metadata.
+            LOG(WARNING) << "Primary index sstables differ from the base version, remove primary index cache, "
+                            "tablet_id: "
+                         << tablet.id() << " base_version: " << base_version;
             if (!_index_cache.remove(index_entry)) {
                 return Status::InternalError("lake primary index cache ref mismatch");
             }

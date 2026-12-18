@@ -198,8 +198,10 @@ public:
 
     void unload_primary_index(int64_t tablet_id);
 
-    // if base version != index.data_version, need to clear index cache
-    Status check_meta_version(const Tablet& tablet, int64_t base_version);
+    // if base version != index.data_version, need to clear index cache. With |base_metadata|, also clears an index
+    // of the base version whose sstables are not those of |base_metadata|.
+    Status check_meta_version(const Tablet& tablet, int64_t base_version,
+                              const TabletMetadata* base_metadata = nullptr);
 
     // update primary index data version when meta file finalize success.
     void update_primary_index_data_version(const Tablet& tablet, int64_t version);

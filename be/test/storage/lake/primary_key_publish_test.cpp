@@ -5382,6 +5382,110 @@ TEST_P(LakePrimaryKeyPublishTest, test_same_cache_second_upsert_preserves_old_ro
     EXPECT_EQ(expected_new_value, cached_point_get(tablet_id, kLowKey));
 }
 
+// A publish that arrives after its version was already written, on a node that has neither the version's metadata
+// cached nor the index loaded (FE resent a batch whose reply it never got, e.g. after its RPC timed out while the
+// aggregator went on to write the bundle, or after a leader change), applies the txns again and flushes other index
+// sstables than the written version's. If no metadata is written for that attempt (another tablet of the batch
+// failed) and a later attempt returns the written version without applying (the index has the version), the index
+// is left at the version with sstables no metadata references. Reusing it persisted those sstables over the written
+// ones, and an index compaction planned from the written metadata failed its publish on every retry with
+// "sstables are not ordered".
+TEST_P(LakePrimaryKeyPublishTest, test_reloaded_index_sstables_differ_from_base_version) {
+    // Each publish flushes the memtable into an index sstable.
+    ConfigResetGuard<int64_t> l0_guard(&config::l0_max_mem_usage, 256);
+    ConfigResetGuard<int64_t> min_segments(&config::lake_pk_compaction_min_input_segments, 1);
+    // The fixture's 1 MB metacache evicts at once; this test controls eviction itself.
+    auto* metacache = _tablet_mgr->metacache();
+    const size_t old_capacity = metacache->tablet_metadata_capacity();
+    metacache->update_tablet_metadata_capacity(256L << 20);
+    DeferOp restore_capacity([&] { metacache->update_tablet_metadata_capacity(old_capacity); });
+
+    const int64_t tablet_id = _tablet_metadata->id();
+    auto load = [&](int shift) {
+        auto [chunk, indexes] = gen_data_and_index(kChunkSize * 4, shift, true, true);
+        auto txn_id = next_id();
+        ASSIGN_OR_ABORT(auto writer, DeltaWriterBuilder()
+                                             .set_tablet_manager(_tablet_mgr.get())
+                                             .set_tablet_id(tablet_id)
+                                             .set_txn_id(txn_id)
+                                             .set_partition_id(_partition_id)
+                                             .set_mem_tracker(_mem_tracker.get())
+                                             .set_schema_id(_tablet_schema->id())
+                                             .set_slot_descriptors(&_slot_pointers)
+                                             .set_profile(&_dummy_runtime_profile)
+                                             .build());
+        CHECK_OK(writer->open());
+        CHECK_OK(writer->write(*chunk, indexes.data(), indexes.size()));
+        CHECK_OK(writer->finish_with_txnlog());
+        writer->close();
+        return txn_id;
+    };
+    // The part of a file bundling publish that runs on the node of |tablet_id|; |write_bundle| is what the
+    // aggregator does once every tablet of the partition succeeded.
+    auto publish = [&](int64_t base_version, const std::vector<int64_t>& txn_ids, bool write_bundle,
+                       bool is_retry_publish) -> Status {
+        std::vector<TxnInfoPB> txns;
+        for (auto txn_id : txn_ids) {
+            txns.emplace_back(TEST_txn_info(txn_id, time(nullptr)));
+        }
+        ASSIGN_OR_RETURN(
+                auto metadata,
+                publish_version(_tablet_mgr.get(), PublishTabletInfo(tablet_id), base_version,
+                                base_version + txn_ids.size(), txns, /*skip_write_tablet_metadata=*/true,
+                                /*fe_built_version=*/0, InitialMetadataOrder::kPerTabletFirst, is_retry_publish));
+        if (!write_bundle) {
+            return Status::OK();
+        }
+        std::map<int64_t, TabletMetadataPB> tablet_metas{{tablet_id, *metadata}};
+        return _tablet_mgr->put_bundle_tablet_metadata(tablet_metas);
+    };
+
+    int64_t version = 1;
+    for (int i = 0; i < 13; i++) {
+        ASSERT_OK(publish(version, {load(i % 7)}, true, false));
+        version++;
+    }
+    std::vector<int64_t> batch;
+    for (int i = 13; i < 18; i++) {
+        batch.push_back(load(i % 7));
+    }
+    const int64_t base_version = version;
+    version += batch.size();
+
+    // Attempt 1 writes the version; FE does not get the reply.
+    ASSERT_OK(publish(base_version, batch, true, false));
+    // Memory pressure evicts the version's metadata and the index. Attempt 2 applies the txns again on this node,
+    // and no metadata is written for it.
+    metacache->prune();
+    ASSERT_TRUE(_primary_key_mgr->try_remove_primary_index_cache(tablet_id));
+    ASSERT_OK(publish(base_version, batch, false, false));
+    // The metadata is evicted again, the index is not. Attempt 3 returns the written version and it becomes visible.
+    metacache->prune();
+    ASSERT_OK(publish(base_version, batch, true, true));
+
+    // A compaction planned at the visible version, while loads keep publishing on this node.
+    auto compaction_txn_id = next_id();
+    auto task_context =
+            std::make_unique<CompactionTaskContext>(compaction_txn_id, tablet_id, version, false, false, nullptr);
+    ASSIGN_OR_ABORT(auto task, _tablet_mgr->compact(task_context.get()));
+    ASSERT_OK(task->execute(CompactionTask::kNoCancelFn));
+    ASSIGN_OR_ABORT(auto compaction_log, _tablet_mgr->get_txn_log(tablet_id, compaction_txn_id));
+    ASSERT_GT(compaction_log->op_compaction().input_sstables_size(), 0);
+    for (int i = 0; i < 2; i++) {
+        ASSERT_OK(publish(version, {load(i)}, true, false));
+        version++;
+    }
+
+    ASSIGN_OR_ABORT(auto before, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+    const auto rows_before = read_rows(tablet_id, version);
+    // Without the fix this fails on every retry with "sstables are not ordered".
+    ASSERT_OK(publish(version, {compaction_txn_id}, true, false));
+    version++;
+    ASSIGN_OR_ABORT(auto after, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+    EXPECT_LT(after->rowsets_size(), before->rowsets_size());
+    EXPECT_EQ(rows_before, read_rows(tablet_id, version));
+}
+
 INSTANTIATE_TEST_SUITE_P(LakePrimaryKeyPublishTest, LakePrimaryKeyPublishTest,
                          ::testing::Values(PrimaryKeyParam{true, PersistentIndexTypePB::CLOUD_NATIVE},
                                            PrimaryKeyParam{true, PersistentIndexTypePB::CLOUD_NATIVE,
