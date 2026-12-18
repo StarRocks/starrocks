@@ -671,22 +671,9 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
             } else if (name.equalsIgnoreCase(FILE_PATH)) {
                 value = LiteralExprFactory.create(file.location(), StringType.STRING);
                 setExtendedColumns(slot, extendedColumns, value);
-<<<<<<< HEAD
-=======
             } else if (name.equalsIgnoreCase(SAMPLE_WEIGHT)) {
                 value = new FloatLiteral(IcebergSampledScanTask.weightOf(task), FloatType.DOUBLE);
                 setExtendedColumns(slot, extendedColumns, value);
-            } else if (IcebergFileShuffleKey.isFileShuffleKeyColumn(name, table.getNativeTable().schema())) {
-                if (fileShuffleKeyValues == null) {
-                    if (fileShuffleKey == null) {
-                        fileShuffleKey = new IcebergFileShuffleKey(table);
-                    }
-                    fileShuffleKeyValues = fileShuffleKey.buildKeyValues(file);
-                }
-                value = fileShuffleKeyValues.get(name);
-                Preconditions.checkState(value != null, "no value for Iceberg file shuffle key column %s", name);
-                setExtendedColumns(slot, extendedColumns, value);
->>>>>>> c976923264b... [Enhancement][RB-1306] Weight the Iceberg histogram file sample by file size (#74407)
             }
         }
 

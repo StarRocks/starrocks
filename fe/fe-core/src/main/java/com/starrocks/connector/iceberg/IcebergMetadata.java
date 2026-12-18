@@ -1608,13 +1608,9 @@ public class IcebergMetadata implements ConnectorMetadata {
                     try (Timer ignored = Tracers.watchScope(EXTERNAL, "ICEBERG.buildSplitScanTask")) {
                         icebergSplitScanTask = buildIcebergSplitScanTask(scanTask, icebergPredicate, key);
                     }
-<<<<<<< HEAD
-=======
                     if (scanTask instanceof IcebergSampledScanTask sampled) {
                         icebergSplitScanTask = new IcebergSampledScanTask(icebergSplitScanTask, sampled.getWeight());
                     }
-
->>>>>>> c976923264b... [Enhancement][RB-1306] Weight the Iceberg histogram file sample by file size (#74407)
                 }
                 icebergScanTasks.add(icebergSplitScanTask);
             }
