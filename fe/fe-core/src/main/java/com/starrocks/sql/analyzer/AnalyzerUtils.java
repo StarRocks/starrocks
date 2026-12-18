@@ -142,6 +142,7 @@ import com.starrocks.thrift.TFunctionBinaryType;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.BooleanType;
 import com.starrocks.type.DateType;
+import com.starrocks.type.GeoType;
 import com.starrocks.type.InvalidType;
 import com.starrocks.type.MapType;
 import com.starrocks.type.PrimitiveType;
@@ -1905,6 +1906,11 @@ public class AnalyzerUtils {
     // For double and float types, since they may be selected as key columns,
     // the key column must be an exact value, so we unified into a default decimal type.
     public static Type transformTableColumnType(Type srcType, boolean convertDouble, boolean preferStringForVarchar) {
+        // A native GEO type carries its semantic descriptor (CRS, edges). Rebuilding it from the primitive type
+        // would drop the descriptor, so keep it as it is.
+        if (srcType instanceof GeoType) {
+            return srcType;
+        }
         Type newType = srcType;
         if (srcType.isScalarType()) {
             if (PrimitiveType.VARCHAR == srcType.getPrimitiveType() ||
