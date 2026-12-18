@@ -15,9 +15,13 @@
 #include <gtest/gtest.h>
 
 #include <limits>
+#include <memory>
 #include <vector>
 
+#include "base/utility/defer_op.h"
+#include "column/container_resource.h"
 #include "column/fixed_length_column.h"
+#include "common/config_local_io_fwd.h"
 #include "types/date_value.h"
 #include "types/timestamp_value.h"
 
@@ -83,6 +87,29 @@ TEST(FixedLengthColumnCoreTest, FilterBasic) {
     for (int i = 0; i < 5; ++i) {
         EXPECT_EQ(2 * i + 1, column->get(i).get_int32());
     }
+}
+
+// A column that borrows its values from a resource copies them out on the first write, and keeps
+// them through the write.
+TEST(FixedLengthColumnCoreTest, AppendAfterZeroCopyResource) {
+    const bool old_zero_copy = config::enable_zero_copy_from_page_cache;
+    config::enable_zero_copy_from_page_cache = true;
+    DeferOp restore_zero_copy([old_zero_copy] { config::enable_zero_copy_from_page_cache = old_zero_copy; });
+
+    auto owner = std::make_shared<std::vector<int32_t>>(std::vector<int32_t>{7, 8, 9});
+    ContainerResource res(owner, owner->data(), owner->size() * sizeof(int32_t));
+
+    auto column = Int32Column::create();
+    ASSERT_EQ(3, column->append_numbers(res));
+    ASSERT_FALSE(column->_resource.empty());
+    EXPECT_EQ(owner->data(), column->immutable_data().data());
+
+    column->append(10);
+    EXPECT_TRUE(column->_resource.empty());
+    EXPECT_NE(owner->data(), column->immutable_data().data());
+    EXPECT_EQ((std::vector<int32_t>{7, 8, 9, 10}),
+              std::vector<int32_t>(column->get_data().begin(), column->get_data().end()));
+    EXPECT_EQ((std::vector<int32_t>{7, 8, 9}), *owner);
 }
 
 } // namespace starrocks
