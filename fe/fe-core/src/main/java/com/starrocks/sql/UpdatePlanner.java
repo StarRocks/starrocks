@@ -20,6 +20,7 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
@@ -27,6 +28,7 @@ import com.starrocks.catalog.system.SystemTable;
 import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.connector.iceberg.IcebergMetadata;
+import com.starrocks.connector.paimon.PaimonUtils;
 import com.starrocks.planner.DataSink;
 import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.IcebergRowDeltaSink;
@@ -36,7 +38,6 @@ import com.starrocks.planner.SchemaTableSink;
 import com.starrocks.planner.SlotDescriptor;
 import com.starrocks.planner.TupleDescriptor;
 import com.starrocks.qe.ConnectContext;
-import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.QueryRelation;
@@ -69,6 +70,7 @@ import com.starrocks.sql.optimizer.transformer.RelationTransformer;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.sql.plan.PlanFragmentBuilder;
 import com.starrocks.thrift.TIcebergWriteMode;
+import com.starrocks.thrift.TPaimonDmlType;
 import com.starrocks.thrift.TPartialUpdateMode;
 import com.starrocks.thrift.TResultSinkType;
 
@@ -97,6 +99,9 @@ public class UpdatePlanner {
 
         if (targetTable instanceof IcebergTable icebergTable) {
             requiredProperty = IcebergPlannerUtils.createShuffleProperty(icebergTable, outputColumns);
+        } else if (targetTable instanceof PaimonTable paimonTable) {
+            PaimonUtils.validateWriteTarget(paimonTable);
+            requiredProperty = new PhysicalPropertySet();
         } else {
             // OLAP/System: cast output column types to target schema types
             optExprBuilder = castOutputColumnsTypeToTargetColumns(columnRefFactory, targetTable,
@@ -117,6 +122,9 @@ public class UpdatePlanner {
                                       Table targetTable, PhysicalPropertySet requiredProperty) {
         boolean isEnablePipeline = session.getSessionVariable().isEnablePipelineEngine();
         boolean canUsePipeline = isEnablePipeline && DataSink.canTableSinkUsePipeline(targetTable);
+        if (targetTable instanceof PaimonTable && !canUsePipeline) {
+            throw new SemanticException("Paimon writes require the pipeline engine");
+        }
         boolean forceDisablePipeline = isEnablePipeline && !canUsePipeline;
         if (targetTable instanceof IcebergTable && canUsePipeline) {
             // Before planning, so the optimizer and the fragments see spill on.
@@ -146,13 +154,16 @@ public class UpdatePlanner {
             if (targetTable instanceof IcebergTable icebergTable) {
                 setupIcebergRowDeltaSink(execPlan, colNames, icebergTable, updateStmt.getTargetBranch(), session);
                 IcebergPlannerUtils.configureIcebergSinkPipeline(execPlan, session, canUsePipeline);
+            } else if (targetTable instanceof PaimonTable paimonTable) {
+                PaimonPlannerUtils.setupPaimonDmlSink(execPlan, paimonTable, TPaimonDmlType.UPDATE, session);
+                PaimonPlannerUtils.configurePaimonSinkPipeline(execPlan, session, canUsePipeline);
             } else if (targetTable instanceof OlapTable) {
                 setupOlapTableSink(execPlan, updateStmt, session, targetTable, canUsePipeline, colNames);
             } else if (targetTable instanceof SystemTable) {
                 DataSink dataSink = new SchemaTableSink((SystemTable) targetTable,
                         ConnectContext.get().getCurrentComputeResource());
                 execPlan.getFragments().get(0).setSink(dataSink);
-                configureSinkPipelineDop(execPlan, session, canUsePipeline, false);
+                DmlPlannerUtils.configureSinkPipeline(execPlan, session, canUsePipeline, null, true);
             } else {
                 throw new SemanticException("Unsupported table type: " + targetTable.getClass().getName());
             }
@@ -267,7 +278,8 @@ public class UpdatePlanner {
             throw new SemanticException(e.getMessage());
         }
 
-        configureSinkPipelineDop(execPlan, session, canUsePipeline, true);
+        DmlPlannerUtils.configureSinkPipeline(execPlan, session, canUsePipeline,
+                PlanFragment::setHasOlapTableSink, true);
     }
 
     private void setupIcebergRowDeltaSink(ExecPlan execPlan, List<String> colNames,
@@ -305,31 +317,6 @@ public class UpdatePlanner {
         dataSink.setSinkExtraInfo(icebergSinkExtra);
 
         execPlan.getFragments().get(0).setSink(dataSink);
-    }
-
-    /**
-     * Configures pipeline DOP for OLAP table sink.
-     */
-    private void configureSinkPipelineDop(ExecPlan execPlan, ConnectContext session,
-                                           boolean canUsePipeline, boolean isOlapSink) {
-        if (!canUsePipeline) {
-            execPlan.getFragments().get(0).setPipelineDop(1);
-            return;
-        }
-        PlanFragment sinkFragment = execPlan.getFragments().get(0);
-        SessionVariable sv = session.getSessionVariable();
-        if (sv.getEnableAdaptiveSinkDop()) {
-            long warehouseId = session.getCurrentComputeResource().getWarehouseId();
-            sinkFragment.setPipelineDop(sv.getSinkDegreeOfParallelism(warehouseId));
-        } else {
-            sinkFragment.setPipelineDop(sv.getParallelExecInstanceNum());
-        }
-        if (isOlapSink) {
-            sinkFragment.setHasOlapTableSink();
-        }
-        sinkFragment.setForceSetTableSinkDop();
-        sinkFragment.setForceAssignScanRangesPerDriverSeq();
-        sinkFragment.disableRuntimeAdaptiveDop();
     }
 
     private static OptExprBuilder castOutputColumnsTypeToTargetColumns(ColumnRefFactory columnRefFactory,
