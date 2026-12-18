@@ -67,8 +67,10 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -235,7 +237,7 @@ public class IcebergScanNode extends ScanNode {
 
         scanRangeSource = new IcebergConnectorScanRangeSource(icebergTable,
                 remoteFileInfoSource, morParams, desc, bucketProperties, partitionIdGenerator, true,
-                scanOptimizeOption.getCanUseMinMaxOpt());
+                scanOptimizeOption.getCanUseMinMaxOpt(), false, List.copyOf(getNonNullCountSlots().values()));
         scanRangeSource.setRuntimeFilterPruningColumns(runtimeFilterPruningColumns);
     }
 
@@ -275,10 +277,15 @@ public class IcebergScanNode extends ScanNode {
             scanRowsCap = sessionVariable.getExternalStatsScanRowsCap();
         }
 
-        // the min/max optimization reads the file statistics of the scanned columns only; the runtime filter probe
-        // columns add theirs when the manifest cache keeps them
+        // the min/max optimization reads the file statistics of the scanned columns only, and a rewritten COUNT(col)
+        // the null counts of the columns it counts; the runtime filter probe columns add theirs when the manifest
+        // cache keeps them
         boolean canUseMinMaxOpt = scanOptimizeOption.getCanUseMinMaxOpt();
-        Set<String> statsColumnNames = new HashSet<>();
+        Set<String> countedColumnNames = getNonNullCountSlots().values().stream()
+                .map(slot -> slot.getColumn().getName())
+                .collect(Collectors.toSet());
+        boolean requiresColumnStats = canUseMinMaxOpt || !countedColumnNames.isEmpty();
+        Set<String> statsColumnNames = new HashSet<>(countedColumnNames);
         if (canUseMinMaxOpt) {
             statsColumnNames.addAll(requiredColumnNames);
         }
@@ -293,7 +300,7 @@ public class IcebergScanNode extends ScanNode {
                         .setEnableColumnStats(canUseMinMaxOpt || !statsColumnNames.isEmpty())
                         .setStatsColumnNames(canUseMinMaxOpt || !statsColumnNames.isEmpty() ? statsColumnNames : null)
                         // the runtime filter probe columns alone only want what the manifest cache already keeps
-                        .setOptionalColumnStats(!canUseMinMaxOpt)
+                        .setOptionalColumnStats(!requiresColumnStats)
                         .setUsedForDelete(usedForDelete)
                         .setFieldNames(requiredColumnNames)
                         .setScanBytesCap(scanBytesCap)
@@ -324,8 +331,23 @@ public class IcebergScanNode extends ScanNode {
 
         scanRangeSource = new IcebergConnectorScanRangeSource(icebergTable,
                 remoteFileInfoSource, morParams, desc, bucketProperties, partitionIdGenerator, false,
-                scanOptimizeOption.getCanUseMinMaxOpt(), usedForDelete);
+                scanOptimizeOption.getCanUseMinMaxOpt(), usedForDelete, List.copyOf(getNonNullCountSlots().values()));
         scanRangeSource.setRuntimeFilterPruningColumns(runtimeFilterPruningColumns);
+    }
+
+    /**
+     * Each COUNT(col) placeholder slot id, paired with the slot of the column it counts. The counted slot is
+     * found by name because a low-cardinality rewrite may have replaced its column ref after the count rewrite.
+     */
+    private Map<Integer, SlotDescriptor> getNonNullCountSlots() {
+        Map<Integer, SlotDescriptor> slots = new HashMap<>();
+        scanOptimizeOption.getNonNullCountColumns().forEach((placeholderId, countedName) -> {
+            SlotDescriptor counted = desc.getColumnSlot(countedName);
+            if (desc.getSlot(placeholderId) != null && counted != null) {
+                slots.put(placeholderId, counted);
+            }
+        });
+        return slots;
     }
 
     // A DATETIME slot only from an Iceberg timestamp (with or without time zone; the bounds of the former are
@@ -734,6 +756,11 @@ public class IcebergScanNode extends ScanNode {
         }
         msg.hdfs_scan_node.setTable_name(icebergTable.getName());
         HdfsScanNode.setScanOptimizeOptionToThrift(tHdfsScanNode, this);
+        Map<Integer, SlotDescriptor> nonNullCountSlots = getNonNullCountSlots();
+        if (!nonNullCountSlots.isEmpty()) {
+            tHdfsScanNode.setNon_null_count_slots(nonNullCountSlots.entrySet().stream()
+                    .collect(Collectors.toMap(Map.Entry::getKey, entry -> entry.getValue().getId().asInt())));
+        }
         IcebergVendedCredentials vended = vendedCredentials;
         if (vended != null) {
             tHdfsScanNode.setCloud_configuration(toThrift(vended));

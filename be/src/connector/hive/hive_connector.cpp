@@ -15,6 +15,7 @@
 #include "connector/hive/hive_connector.h"
 
 #include <filesystem>
+#include <unordered_set>
 
 #include "base/failpoint/fail_point.h"
 #include "base/time/time.h"
@@ -580,6 +581,9 @@ void HiveDataSource::_init_tuples_and_slots(RuntimeState* state) {
     if (hdfs_scan_node.__isset.can_use_count_opt) {
         _scanner_ctx.format_scan_context.options.use_count_opt = hdfs_scan_node.can_use_count_opt;
     }
+    if (hdfs_scan_node.__isset.non_null_count_slots) {
+        _scanner_ctx.format_scan_context.non_null_count_slots = hdfs_scan_node.non_null_count_slots;
+    }
     if (hdfs_scan_node.__isset.use_partition_column_value_only) {
         _scanner_ctx.format_scan_context.options.use_partition_column_value_only =
                 hdfs_scan_node.use_partition_column_value_only;
@@ -604,8 +608,17 @@ void HiveDataSource::_init_tuples_and_slots(RuntimeState* state) {
         }
         return true;
     };
+    auto check_count_opt = [&]() {
+        if (hdfs_scan_node.non_null_count_slots.empty()) {
+            return check_partition_opt();
+        }
+        return can_count_non_nulls_from_metadata(hdfs_scan_node.non_null_count_slots, _scan_range,
+                                                 _scanner_ctx.materialize_slots);
+    };
     if (!check_partition_opt()) {
         _scanner_ctx.format_scan_context.options.use_partition_column_value_only = false;
+    }
+    if (!check_count_opt()) {
         _scanner_ctx.format_scan_context.options.use_count_opt = false;
     }
 
@@ -876,6 +889,37 @@ Status HiveDataSource::reject_query_global_dicts(const FragmentDictState* fragme
         }
     }
     return Status::OK();
+}
+
+bool HiveDataSource::can_count_non_nulls_from_metadata(const std::map<SlotId, SlotId>& non_null_count_slots,
+                                                       const THdfsScanRange& scan_range,
+                                                       const std::vector<SlotDescriptor*>& materialize_slots) {
+    if (!scan_range.__isset.record_count || !scan_range.delete_files.empty()) {
+        return false;
+    }
+    std::unordered_set<SlotId> placeholder_slots;
+    std::unordered_set<SlotId> counted_slots;
+    for (const auto& [placeholder, counted] : non_null_count_slots) {
+        if (!scan_range.null_value_counts.contains(counted)) {
+            return false;
+        }
+        placeholder_slots.insert(placeholder);
+        counted_slots.insert(counted);
+    }
+    size_t materialized_count_slots = 0;
+    for (const auto* slot : materialize_slots) {
+        if (placeholder_slots.contains(slot->id())) {
+            materialized_count_slots++;
+        } else if (counted_slots.contains(slot->id())) {
+            if (!slot->is_nullable()) {
+                return false;
+            }
+            materialized_count_slots++;
+        } else if (slot->col_name() != "___count___") {
+            return false;
+        }
+    }
+    return materialized_count_slots == placeholder_slots.size() + counted_slots.size();
 }
 
 Status HiveDataSource::_init_scanner(RuntimeState* state) {

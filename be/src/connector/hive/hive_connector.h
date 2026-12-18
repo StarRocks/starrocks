@@ -14,7 +14,9 @@
 
 #pragma once
 
+#include <map>
 #include <unordered_map>
+#include <vector>
 
 #include "column/column_access_path.h"
 #include "column/vectorized_fwd.h"
@@ -100,6 +102,15 @@ public:
     // Returns GLOBAL_DICT_NOT_MATCH when the fragment carries a query global dict for a slot of this scan.
     static Status reject_query_global_dicts(const FragmentDictState* fragment_dict_state,
                                             const TupleDescriptor* tuple_desc);
+
+    // Whether the scan range answers every COUNT(col) placeholder in non_null_count_slots (placeholder slot to
+    // counted slot) from its file's record count and null counts, without reading the file. That needs both for
+    // every counted slot and no delete files. The placeholders and counted slots must then be the only materialized
+    // slots besides ___count___, and the counted slots must be nullable, because the count optimization leaves
+    // them NULL instead of reading them.
+    static bool can_count_non_nulls_from_metadata(const std::map<SlotId, SlotId>& non_null_count_slots,
+                                                  const THdfsScanRange& scan_range,
+                                                  const std::vector<SlotDescriptor*>& materialize_slots);
 
 private:
     const HiveDataSourceProvider* _provider;
