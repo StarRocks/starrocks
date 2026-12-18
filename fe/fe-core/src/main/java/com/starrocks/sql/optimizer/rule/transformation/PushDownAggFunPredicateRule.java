@@ -19,6 +19,7 @@ import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalFilterOperator;
@@ -110,12 +111,16 @@ public class PushDownAggFunPredicateRule extends TransformationRule {
     private Optional<BinaryPredicateOperator> getMatchedPredicate(LogicalAggregationOperator logicalAggOperator) {
         List<ScalarOperator> sourcePrd = Utils.extractConjuncts(logicalAggOperator.getPredicate());
         Map<ColumnRefOperator, CallOperator> aggFunMap = logicalAggOperator.getAggregations();
+        ColumnRefSet aggOutputs = new ColumnRefSet(aggFunMap.keySet());
         for (ScalarOperator so : sourcePrd) {
             if (so instanceof BinaryPredicateOperator) {
                 BinaryPredicateOperator binarySo = (BinaryPredicateOperator) so;
                 ScalarOperator key = binarySo.getChild(0);
                 CallOperator aggFun = aggFunMap.get(key);
-                if (aggFun != null) {
+                // The pushed-down filter compares the aggregate argument with the other side below the aggregate,
+                // so the other side must not read an aggregate output (HAVING max(x) = max(x)); such a filter
+                // would reference a column the child does not produce
+                if (aggFun != null && !binarySo.getChild(1).getUsedColumns().isIntersect(aggOutputs)) {
                     return Optional.of(binarySo);
                 }
             }
