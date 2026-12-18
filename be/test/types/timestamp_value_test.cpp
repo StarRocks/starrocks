@@ -17,6 +17,7 @@
 
 #define private public
 
+#include <cmath>
 #include <limits>
 #include <random>
 #include <string>
@@ -77,8 +78,9 @@ TEST(TimestampValueTest, timeToLiteral) {
     ASSERT_EQ(10, timestamp::time_to_literal(10.9));
     ASSERT_EQ(-10, timestamp::time_to_literal(-10.9));
     ASSERT_EQ(0, timestamp::time_to_literal(-0.5));
-    // A TIME of more than 2^63 / 10000 hours, which a cast from a large integer can make: the arithmetic has to stay
-    // unsigned, or the literal overflows
+    // not -0
+    ASSERT_FALSE(std::signbit(timestamp::time_to_literal(-0.5)));
+    // A TIME of more than 2^63 / 10000 hours, which a cast from a large integer can make: the literal must not overflow
     ASSERT_EQ(1e19, timestamp::time_to_literal(3.6e18));
     ASSERT_EQ(-1e19, timestamp::time_to_literal(-3.6e18));
 }
