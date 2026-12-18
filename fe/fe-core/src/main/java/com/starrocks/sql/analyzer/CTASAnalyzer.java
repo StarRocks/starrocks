@@ -21,7 +21,6 @@ import com.starrocks.common.Config;
 import com.starrocks.connector.ConnectorType;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
-import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.ColumnDef;
 import com.starrocks.sql.ast.CreateTableAsSelectStmt;
 import com.starrocks.sql.ast.CreateTableStmt;
@@ -116,13 +115,6 @@ public class CTASAnalyzer {
                 ColumnDef columnDef = new ColumnDef(finalColumnNames.get(i), new TypeDef(type), false,
                         null, null, allowNull, ColumnDef.DefaultValueDef.NOT_SET, "");
                 createTableStmt.addColumnDef(columnDef);
-            }
-        } else if (createTableStmt.getColumnDefs().stream().anyMatch(column -> column.getType() instanceof GeoType)) {
-            // CTAS has no aggregate declarations. Discard NONE assigned to DUPLICATE KEY values in the first pass.
-            for (ColumnDef column : createTableStmt.getColumnDefs()) {
-                if (column.getAggregateType() == AggregateType.NONE) {
-                    column.setAggregateType(null);
-                }
             }
         }
 

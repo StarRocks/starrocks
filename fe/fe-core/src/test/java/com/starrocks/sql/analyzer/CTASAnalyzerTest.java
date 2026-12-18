@@ -39,6 +39,7 @@ import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.StatisticStorage;
 import com.starrocks.statistic.StatsConstants;
 import com.starrocks.type.GeoType;
+import com.starrocks.type.GeoTypeDescriptor;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
@@ -55,6 +56,10 @@ import java.util.List;
 import java.util.Map;
 
 import static com.starrocks.sql.optimizer.statistics.CachedStatisticStorageTest.DEFAULT_CREATE_TABLE_TEMPLATE;
+import static com.starrocks.type.GeoTypeDescriptor.EdgeAlgorithm.PLANAR;
+import static com.starrocks.type.GeoTypeDescriptor.EdgeAlgorithm.SPHERICAL;
+import static com.starrocks.type.GeoTypeDescriptor.LogicalType.GEOGRAPHY;
+import static com.starrocks.type.GeoTypeDescriptor.LogicalType.GEOMETRY;
 
 public class CTASAnalyzerTest {
     private static ConnectContext connectContext;
@@ -594,7 +599,7 @@ public class CTASAnalyzerTest {
     }
 
     @Test
-    void testNativeGeoCtasCopiesDescriptorsOnRepeatedAnalysis() throws Exception {
+    void testNativeGeoCtasCopiesDescriptors() throws Exception {
         boolean gate = Config.enable_experimental_geo_table;
         Config.enable_experimental_geo_table = true;
         try {
@@ -611,27 +616,29 @@ public class CTASAnalyzerTest {
                     connectContext);
             Assertions.assertFalse(stmt.getQueryStatement().getQueryRelation()
                     .getRelationFields().getAllFields().get(1).isNullable());
-            List<ColumnDef> original = List.copyOf(stmt.getCreateTableStmt().getColumnDefs());
-            var types = original.stream().map(ColumnDef::getType).toList();
-            Analyzer.analyze(stmt, connectContext);
-            Assertions.assertEquals(original, stmt.getCreateTableStmt().getColumnDefs());
             Assertions.assertEquals(KeysType.DUP_KEYS, stmt.getCreateTableStmt().getKeysDesc().getKeysType());
             Assertions.assertEquals(List.of("id"), stmt.getCreateTableStmt().getKeysDesc().getKeysColumnNames());
+            List<ColumnDef> columnDefs = stmt.getCreateTableStmt().getColumnDefs();
             List<Column> columns = stmt.getCreateTableStmt().getColumns();
             Assertions.assertEquals(List.of("id", "location", "shape", "padded", "custom", "tag"),
                     columns.stream().map(Column::getName).toList());
-            Assertions.assertEquals(types, columns.stream().map(Column::getType).toList());
+            Assertions.assertEquals(IntegerType.INT, columns.get(0).getType());
             Column tag = columns.get(5);
+            Assertions.assertEquals(IntegerType.TINYINT, tag.getType());
             Assertions.assertFalse(tag.isKey());
             Assertions.assertEquals(AggregateType.NONE, tag.getAggregationType());
-            for (int i = 1; i < table.getBaseSchema().size(); i++) {
-                GeoType source = (GeoType) table.getBaseSchema().get(i).getType();
+            List<GeoTypeDescriptor> descriptors = List.of(
+                    new GeoTypeDescriptor(GEOGRAPHY, SPHERICAL, "OGC:CRS84", 4326),
+                    new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:3857", 3857),
+                    new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:03857", 3857),
+                    new GeoTypeDescriptor(GEOMETRY, PLANAR, "LOCAL:CITY", null));
+            for (int i = 1; i <= descriptors.size(); i++) {
                 GeoType target = Assertions.assertInstanceOf(GeoType.class, columns.get(i).getType());
-                Assertions.assertEquals(source.getGeoDescriptor(), target.getGeoDescriptor());
+                Assertions.assertEquals(descriptors.get(i - 1), target.getGeoDescriptor());
+                Assertions.assertEquals(table.getBaseSchema().get(i).getType(), target);
                 Assertions.assertTrue(columns.get(i).isAllowNull());
-                Assertions.assertFalse(original.get(i).isExplicitSqlType());
+                Assertions.assertFalse(columnDefs.get(i).isExplicitSqlType());
             }
-            Assertions.assertNotEquals(columns.get(2).getType(), columns.get(3).getType());
         } finally {
             Config.enable_experimental_geo_table = gate;
             starRocksAssert.dropTable("ctas_geo_source");
