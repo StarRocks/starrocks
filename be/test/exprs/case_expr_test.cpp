@@ -27,11 +27,13 @@
 #include "column/chunk.h"
 #include "column/column_helper.h"
 #include "column/column_viewer.h"
+#include "column/container_resource.h"
 #include "column/fixed_length_column.h"
 #include "column/variant_column.h"
 #include "column/variant_encoder.h"
 #include "column/vectorized_fwd.h"
 #include "common/config_expr_fwd.h"
+#include "common/config_local_io_fwd.h"
 #include "common/object_pool.h"
 #include "exprs/column_ref.h"
 #include "exprs/exprs_test_helper.h"
@@ -1746,4 +1748,63 @@ TEST_F(VectorizedCaseExprTest, simdMultiSelectorNonCanonicalTruthyBytes) {
     verify_simd_multi_selector_non_canonical_truthy_bytes<TYPE_INT>();
     verify_simd_multi_selector_non_canonical_truthy_bytes<TYPE_BIGINT>();
 }
+// CASE WHEN over INT columns that view their values, as columns read from the page cache do, reads them where they
+// are: it neither copies them nor changes the columns.
+TEST_F(VectorizedCaseExprTest, NoCaseReadsViewedColumnsInPlace) {
+    const bool old_zero_copy = config::enable_zero_copy_from_page_cache;
+    config::enable_zero_copy_from_page_cache = true;
+    DeferOp restore_zero_copy([old_zero_copy] { config::enable_zero_copy_from_page_cache = old_zero_copy; });
+
+    constexpr size_t kRows = 4096;
+    constexpr size_t kThens = 3;
+    std::vector<std::shared_ptr<std::vector<int32_t>>> values;
+    std::vector<ColumnPtr> then_columns;
+    for (size_t t = 0; t < kThens; ++t) {
+        auto owner = std::make_shared<std::vector<int32_t>>(kRows);
+        for (size_t i = 0; i < kRows; ++i) {
+            (*owner)[i] = static_cast<int32_t>(t * 100000 + i);
+        }
+        auto column = Int32Column::create();
+        column->append_numbers(ContainerResource(owner, owner->data(), kRows * sizeof(int32_t)));
+        ASSERT_EQ(owner->data(), column->immutable_data().data());
+        values.emplace_back(std::move(owner));
+        then_columns.emplace_back(std::move(column));
+    }
+    std::vector<uint8_t> when0(kRows), when1(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+        when0[i] = i % 3 == 0;
+        when1[i] = i % 5 == 0;
+    }
+
+    expr_node.child_type = TPrimitiveType::BOOLEAN;
+    expr_node.type = gen_type_desc(TPrimitiveType::INT);
+    expr_node.case_expr.has_case_expr = false;
+    expr_node.case_expr.has_else_expr = true;
+    expr_node.is_nullable = false;
+    std::unique_ptr<Expr> expr(VectorizedCaseExprFactory::from_thrift(expr_node, TYPE_INT, TYPE_BOOLEAN));
+
+    MockExpr w0(TYPE_BOOLEAN_DESC, ColumnTestHelper::build_column<uint8_t>(when0));
+    MockExpr t0(TYPE_INT_DESC, then_columns[0]);
+    MockExpr w1(TYPE_BOOLEAN_DESC, ColumnTestHelper::build_column<uint8_t>(when1));
+    MockExpr t1(TYPE_INT_DESC, then_columns[1]);
+    MockExpr e(TYPE_INT_DESC, then_columns[2]);
+    for (Expr* child : {static_cast<Expr*>(&w0), static_cast<Expr*>(&t0), static_cast<Expr*>(&w1),
+                        static_cast<Expr*>(&t1), static_cast<Expr*>(&e)}) {
+        expr->_children.push_back(child);
+    }
+
+    Chunk chunk;
+    ColumnPtr result = expr->evaluate(nullptr, &chunk);
+    ASSERT_EQ(kRows, result->size());
+    const auto data = down_cast<const Int32Column*>(ColumnHelper::get_data_column(result.get()))->immutable_data();
+    for (size_t i = 0; i < kRows; ++i) {
+        const size_t t = when0[i] ? 0 : (when1[i] ? 1 : 2);
+        ASSERT_EQ((*values[t])[i], data[i]) << "row " << i;
+    }
+    for (size_t t = 0; t < kThens; ++t) {
+        ASSERT_EQ(values[t]->data(), down_cast<const Int32Column*>(then_columns[t].get())->immutable_data().data());
+    }
+    expr->_children.clear();
+}
+
 } // namespace starrocks
