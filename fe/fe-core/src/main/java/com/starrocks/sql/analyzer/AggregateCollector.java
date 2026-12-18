@@ -30,7 +30,7 @@ import java.util.Map;
  * against the earlier calls of its bucket instead of all of them. Equal calls always share a bucket: the same function
  * name, the same number of arguments and, for each argument that is a plain {@link SlotRef} without a descriptor, the
  * same column name up to case. Other arguments do not narrow the bucket, because some of them equal an argument of
- * another class (literals) or of another name (ScopeFieldReference). Two slots with descriptors are equal by slot id
+ * another class (literals) or of another name (a SlotRef subclass). Two slots with descriptors are equal by slot id
  * whatever their names, so once one shows up every call is bucketed by function name alone.
  */
 final class AggregateCollector {

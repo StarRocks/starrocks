@@ -68,6 +68,26 @@ public class AggregateCollectorTest {
     private static final SlotDescriptor SLOT_1_AS_Y = new SlotDescriptor(new SlotId(1), "y", IntegerType.BIGINT, true);
     private static final SlotDescriptor SLOT_2_AS_X = new SlotDescriptor(new SlotId(2), "x", IntegerType.BIGINT, true);
 
+    // A slot whose equality ignores its column name, so its name must not pick the bucket.
+    private static final class FieldSlotRef extends SlotRef {
+        private final Object field;
+
+        FieldSlotRef(Object field, String name) {
+            super(null, name);
+            this.field = field;
+        }
+
+        @Override
+        public boolean equalsWithoutChild(Object other) {
+            return other instanceof FieldSlotRef reference && field == reference.field;
+        }
+
+        @Override
+        public int hashCode() {
+            return System.identityHashCode(field);
+        }
+    }
+
     @BeforeAll
     public static void beforeClass() throws Exception {
         AnalyzeTestUtil.init();
@@ -178,15 +198,12 @@ public class AggregateCollectorTest {
     }
 
     @Test
-    public void testScopeFieldReferencesEqualByFieldWhateverTheirNames() {
-        ScopeFieldReference field = new ScopeFieldReference(
-                new ScopeFieldReference.InternalField("f", IntegerType.BIGINT));
-        ScopeFieldReference renamed = (ScopeFieldReference) field.clone();
-        renamed.setColumnName("g");
-        ScopeFieldReference otherField = new ScopeFieldReference(
-                new ScopeFieldReference.InternalField("f", IntegerType.BIGINT));
+    public void testSlotRefSubclassesEqualByFieldWhateverTheirNames() {
+        Object field = new Object();
+        Object otherField = new Object();
         List<FunctionCallExpr> collected = assertSameAsTreeNodeCollect(List.of(
-                sum(field), sum(renamed), sum(otherField), sum(column("f"))));
+                sum(new FieldSlotRef(field, "f")), sum(new FieldSlotRef(field, "g")),
+                sum(new FieldSlotRef(otherField, "f")), sum(column("f"))));
         assertEquals(3, collected.size());
     }
 
