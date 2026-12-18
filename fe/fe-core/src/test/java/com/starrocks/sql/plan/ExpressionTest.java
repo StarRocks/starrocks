@@ -1797,7 +1797,7 @@ public class ExpressionTest extends PlanTestBase {
     public void testBitNotLargeInt() throws Exception {
         String sql = "select bitnot(cast(power(-2,127) as largeint)+1);";
         String plan = getFragmentPlan(sql);
-        assertContains(plan, "~ CAST(power(-2.0, 127.0) AS LARGEINT) + 1");
+        assertContains(plan, "~ (CAST(power(-2.0, 127.0) AS LARGEINT) + 1)");
     }
 
     @Test

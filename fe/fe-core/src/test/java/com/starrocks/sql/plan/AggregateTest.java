@@ -2369,7 +2369,7 @@ public class AggregateTest extends PlanTestBase {
                 "  |  16 <-> [18: sum, BIGINT, true] + 2\n" +
                 "  |  17 <-> ([18: sum, BIGINT, true] + ([19: count, BIGINT, true] * 2)) + 1");
         assertContains(plan, "  |  group by: [3: t1c, INT, true]\n" +
-                "  |  having: [18: sum, BIGINT, true] + [19: count, BIGINT, true] * 1 > 10");
+                "  |  having: [18: sum, BIGINT, true] + ([19: count, BIGINT, true] * 1) > 10");
         // 5. agg after join
         sql = "select sum(t2.t1b+1) from test_all_type as t1 join test_all_type_not_null as t2 " +
                 "on t1.t1c = t2.t1c";
@@ -3334,7 +3334,7 @@ public class AggregateTest extends PlanTestBase {
         assertContains(plan, "  1:AGGREGATE (update finalize)\n" +
                 "  |  output: sum(1: v1)\n" +
                 "  |  group by: 2: v2, 3: v3\n" +
-                "  |  having: 2: v2 + 2 + 5: sum > 0");
+                "  |  having: (2: v2 + 2) + 5: sum > 0");
     }
 
     @Test
