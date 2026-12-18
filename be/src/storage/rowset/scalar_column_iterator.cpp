@@ -266,8 +266,8 @@ bool ScalarColumnIterator::_geo_destination_matches(const Column* dst) const {
         return true;
     }
     const auto* nullable = dynamic_cast<const NullableColumn*>(dst);
-    const auto* geo = nullable == nullptr ? nullptr : dynamic_cast<const GeoColumn*>(nullable->data_column_raw_ptr());
-    return geo != nullptr && geo->descriptor().type == *descriptor;
+    const auto* geo = dynamic_cast<const GeoColumn*>(nullable != nullptr ? nullable->data_column_raw_ptr() : dst);
+    return geo != nullptr && (nullable != nullptr || !_reader->is_nullable()) && geo->descriptor().type == *descriptor;
 }
 
 Status ScalarColumnIterator::next_batch(size_t* n, Column* dst) {
