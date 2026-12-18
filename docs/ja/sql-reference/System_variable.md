@@ -744,18 +744,7 @@ MySQL クライアント互換性のために使用されます。実際の用�
 * **デフォルト**: auto
 * **導入バージョン**: v3.3.2
 
-<<<<<<< HEAD
 ### enable_datacache_io_adaptor
-=======
-### enable_sleep_function
-
-* **スコープ**: Session、Global
-* **説明**: `sleep()` が実際にスリープするかどうか。`false` に設定すると、`sleep(n)` はスリープせずに通常の結果（`true`、引数が `NULL` の場合は `NULL`）をすぐに返します。`WHERE` 句の `sleep()` は行ごとに実行され、クエリ全体の間スキャンスレッドを占有します。アプリケーション経由で注入された SQL がすべての BE のスキャンスレッドを停滞させるのを防ぐため、管理者は `SET GLOBAL enable_sleep_function = false` を実行できます。他のグローバル変数と同様に、新しい値は現在のセッションと新しいセッションにのみ適用されます。既存の接続（アプリケーションの接続プール内の接続など）にも適用するには、[REFRESH CONNECTIONS](sql-statements/cluster-management/config_vars/REFRESH_CONNECTIONS.md) を実行します。すでに実行中のステートメントには影響しません。
-* **デフォルト**: `true`
-* **データ型**: boolean
-
-### enable_sort_aggregate
->>>>>>> 3327f5a ([BugFix] Keep sleep() out of scan predicates and add enable_sleep_function (#87379))
 
 * **説明**: Data Cache I/O アダプタを有効にするかどうか。この機能を有効にすると、ディスク I/O 負荷が高い場合にシステムが一部のキャッシュ要求をリモートストレージに自動的にルーティングし、ディスクの負荷を軽減します。
 * **デフォルト**: true
@@ -831,6 +820,13 @@ MySQL クライアント互換性のために使用されます。実際の用�
 
 * **説明**: パイプライン実行エンジンを有効にするかどうかを指定します。`true` は有効を示し、`false` は無効を示します。デフォルト値: `true`。
 * **デフォルト**: true
+
+### enable_sleep_function
+
+* **スコープ**: Session、Global
+* **説明**: `sleep()` が実際にスリープするかどうか。`false` に設定すると、`sleep(n)` はスリープせずに通常の結果（`true`、引数が `NULL` の場合は `NULL`）をすぐに返します。`WHERE` 句の `sleep()` は行ごとに実行され、クエリ全体の間スキャンスレッドを占有します。アプリケーション経由で注入された SQL がすべての BE のスキャンスレッドを停滞させるのを防ぐため、管理者は `SET GLOBAL enable_sleep_function = false` を実行できます。他のグローバル変数と同様に、新しい値は現在のセッションと新しいセッションにのみ適用されます。すでに実行中のステートメントには影響しません。
+* **デフォルト**: `true`
+* **データ型**: boolean
 
 ### enable_sort_aggregate
 

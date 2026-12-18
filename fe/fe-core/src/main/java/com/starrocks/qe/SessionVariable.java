@@ -585,13 +585,8 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_COLUMN_EXPR_PREDICATE = "enable_column_expr_predicate";
     public static final String ENABLE_EXCHANGE_PASS_THROUGH = "enable_exchange_pass_through";
     public static final String ENABLE_EXCHANGE_PERF = "enable_exchange_perf";
-<<<<<<< HEAD
     public static final String ENABLE_EXCHANGE_SINK_BUFFER_FLUSH = "enable_exchange_sink_buffer_flush";
-=======
-    public static final String ENABLE_EXCHANGE_SINK_BUFFER_FLUSH =
-            "enable_exchange_sink_buffer_flush";
     public static final String ENABLE_SLEEP_FUNCTION = "enable_sleep_function";
->>>>>>> 3327f5a ([BugFix] Keep sleep() out of scan predicates and add enable_sleep_function (#87379))
 
     public static final String SINGLE_NODE_EXEC_PLAN = "single_node_exec_plan";
 
@@ -6091,11 +6086,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         tResult.setEnable_collect_table_level_scan_stats(enableCollectTableLevelScanStats);
         tResult.setEnable_pipeline_level_shuffle(enablePipelineLevelShuffle);
         tResult.setEnable_exchange_sink_buffer_flush(enableExchangeSinkBufferFlush);
-<<<<<<< HEAD
-=======
         tResult.setEnable_sleep_function(enableSleepFunction);
-        tResult.setExchange_hash_function_version(exchangeHashFunctionVersion);
->>>>>>> 3327f5a ([BugFix] Keep sleep() out of scan predicates and add enable_sleep_function (#87379))
         tResult.setEnable_hyperscan_vec(enableHyperscanVec);
         tResult.setJit_level(jitLevel);
         tResult.setEnable_result_sink_accumulate(enableResultSinkAccumulate);
