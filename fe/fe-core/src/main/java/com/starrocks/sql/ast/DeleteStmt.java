@@ -83,22 +83,16 @@ public class DeleteStmt extends DmlStmt {
         this(tableRef, partitionNames, usingRelations, wherePredicate, commonTableExpressions, null, pos);
     }
 
-<<<<<<< HEAD
     public DeleteStmt(TableRef tableRef, PartitionRef partitionNames, List<Relation> usingRelations,
                       Expr wherePredicate, List<CTERelation> commonTableExpressions, String targetBranch,
                       NodePosition pos) {
-=======
-    public DeleteStmt(TableRef tableRef, PartitionRef partitionNames, List<Long> tabletIds,
-                      List<Relation> usingRelations, Expr wherePredicate, List<CTERelation> commonTableExpressions,
-                      String targetBranch, NodePosition pos) {
-        this(tableRef, partitionNames, tabletIds, usingRelations, null, wherePredicate, commonTableExpressions,
-                targetBranch, pos);
+        this(tableRef, partitionNames, usingRelations, null, wherePredicate, commonTableExpressions, targetBranch,
+                pos);
     }
 
-    public DeleteStmt(TableRef tableRef, PartitionRef partitionNames, List<Long> tabletIds,
-                      List<Relation> usingRelations, List<Boolean> usingRelationLaterals, Expr wherePredicate,
+    public DeleteStmt(TableRef tableRef, PartitionRef partitionNames, List<Relation> usingRelations,
+                      List<Boolean> usingRelationLaterals, Expr wherePredicate,
                       List<CTERelation> commonTableExpressions, String targetBranch, NodePosition pos) {
->>>>>>> 61f2b1b94a0... [BugFix][RB-1127] Keep LATERAL after a comma in FROM, in SELECT and UPDATE ... FROM (#72697)
         super(pos);
         this.usingRelationLaterals = usingRelationLaterals;
         this.tableRef = tableRef;

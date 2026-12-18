@@ -157,7 +157,7 @@ private:
 
     const std::string _location;
     std::shared_ptr<arrow::io::OutputStream> _output_stream;
-    ArrowMemoryPool _memory_pool;
+    std::shared_ptr<ArrowMemoryPool> _memory_pool = std::make_shared<ArrowMemoryPool>();
     const std::vector<std::string> _column_names;
     const std::vector<TypeDescriptor> _type_descs;
     std::vector<std::unique_ptr<ColumnEvaluator>> _column_evaluators;

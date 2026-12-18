@@ -62,6 +62,7 @@ import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.persist.metablock.SRMetaBlockReaderV2;
 import com.starrocks.proto.TxnInfoPB;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.QueryState;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.LocalMetastore;
 import com.starrocks.server.RunMode;
@@ -94,6 +95,7 @@ import com.starrocks.transaction.TabletCommitInfo;
 import com.starrocks.transaction.TransactionState;
 import com.starrocks.transaction.TransactionStateBatch;
 import com.starrocks.transaction.TransactionStatus;
+import com.starrocks.transaction.VisibleStateWaiter;
 import com.starrocks.type.IntegerType;
 import com.starrocks.utframe.MockedWarehouseManager;
 import com.starrocks.utframe.StarRocksAssert;
@@ -124,6 +126,8 @@ import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -820,6 +824,480 @@ public class LakeTableSchemaChangeJobTest {
         Partition partition = table.getPartitions().stream().findFirst().get();
         Assertions.assertEquals(0, partition.getDefaultPhysicalPartition()
                 .getLatestMaterializedIndices(MaterializedIndex.IndexExtState.SHADOW).size());
+    }
+
+    /**
+     * RB-1928: an explicit transaction draws its id at BEGIN, but adds a table to its table list only when one of its
+     * statements writes that table. One that began before the watershed and has written only another table so far can
+     * still write this one after the job has stopped waiting. Its rows then land in a version above the one the job
+     * rewrites, the publish leaves the shadow index out for a transaction below the watershed, and the job's final
+     * publish never finds that version's log on the shadow tablets. The write takes priority: the job waits until the
+     * transaction has finished.
+     */
+    @Test
+    public void testWaitsForEarlierExplicitTransactionWritingAnotherTable() throws Exception {
+        LakeTable side = createTable(connectContext,
+                "CREATE TABLE side(c0 INT) duplicate key(c0) distributed by hash(c0) buckets 1");
+        GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+        ConnectContext session = ConcurrentLoad.beginExplicit("rb1928_other_table_" + UUID.randomUUID());
+        try {
+            long txnId = session.getTxnId();
+            // What INSERT INTO side does inside the transaction: register it with the database, then add side.
+            txnMgr.registerExplicitTransactionState(txnId, db.getId());
+            txnMgr.activateExplicitTransactionTable(txnId, db.getId(), side.getId());
+
+            LakeTableSchemaChangeJob schemaChangeJob = alterTableAddColumn();
+            drivePendingJob(schemaChangeJob);
+            Assertions.assertEquals(AlterJobV2.JobState.WAITING_TXN, schemaChangeJob.getJobState());
+            Assertions.assertTrue(txnId < schemaChangeJob.watershedTxnId);
+
+            schemaChangeJob.runWaitingTxnJob();
+            Assertions.assertEquals(AlterJobV2.JobState.WAITING_TXN, schemaChangeJob.getJobState());
+
+            // INSERT INTO t0 inside the same transaction.
+            txnMgr.activateExplicitTransactionTable(txnId, db.getId(), table.getId());
+            schemaChangeJob.runWaitingTxnJob();
+            Assertions.assertEquals(AlterJobV2.JobState.WAITING_TXN, schemaChangeJob.getJobState());
+
+            ConcurrentLoad.rollbackExplicit(session);
+            schemaChangeJob.runWaitingTxnJob();
+            Assertions.assertEquals(AlterJobV2.JobState.RUNNING, schemaChangeJob.getJobState());
+            schemaChangeJob.cancel("test done");
+        } finally {
+            ConcurrentLoad.rollbackExplicit(session);
+        }
+    }
+
+    /**
+     * RB-1928: an explicit transaction that has run only BEGIN belongs to no database yet, so nothing tells which tables
+     * it will write. The job waits for it as well.
+     */
+    @Test
+    public void testWaitsForEarlierExplicitTransactionWithoutTables() throws Exception {
+        ConnectContext session = ConcurrentLoad.beginExplicit("rb1928_no_table_" + UUID.randomUUID());
+        try {
+            LakeTableSchemaChangeJob schemaChangeJob = alterTableAddColumn();
+            drivePendingJob(schemaChangeJob);
+            Assertions.assertEquals(AlterJobV2.JobState.WAITING_TXN, schemaChangeJob.getJobState());
+            Assertions.assertTrue(session.getTxnId() < schemaChangeJob.watershedTxnId);
+
+            schemaChangeJob.runWaitingTxnJob();
+            Assertions.assertEquals(AlterJobV2.JobState.WAITING_TXN, schemaChangeJob.getJobState());
+
+            ConcurrentLoad.rollbackExplicit(session);
+            schemaChangeJob.runWaitingTxnJob();
+            Assertions.assertEquals(AlterJobV2.JobState.RUNNING, schemaChangeJob.getJobState());
+            schemaChangeJob.cancel("test done");
+        } finally {
+            ConcurrentLoad.rollbackExplicit(session);
+        }
+    }
+
+    /**
+     * RB-1928: BEGIN draws the transaction id before it registers the explicit transaction. The job must not stop
+     * waiting in between, while a transaction below its watershed is still invisible to it.
+     */
+    @Test
+    public void testWaitsForExplicitTransactionStillBeginning() throws Exception {
+        LakeTableSchemaChangeJob schemaChangeJob = alterTableAddColumn();
+        AtomicReference<Thread> beginThread = new AtomicReference<>();
+        CompletableFuture<Void> idDrawn = new CompletableFuture<>();
+        CompletableFuture<Void> releaseBegin = new CompletableFuture<>();
+        // BEGIN sets the prepare time of the state it builds after drawing the id and before registering the
+        // transaction. Hold it there, outside the id generator, so that the job can still draw its watershed.
+        new MockUp<TransactionState>() {
+            @Mock
+            public void setPrepareTime(Invocation invocation, long prepareTime) {
+                if (Thread.currentThread() == beginThread.get()) {
+                    idDrawn.complete(null);
+                    releaseBegin.orTimeout(30, TimeUnit.SECONDS).join();
+                }
+                invocation.proceed(prepareTime);
+            }
+        };
+        // Two threads of its own, so that the check runs while the BEGIN is held up whatever the machine's core count.
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        CompletableFuture<ConnectContext> begin = CompletableFuture.supplyAsync(() -> {
+            beginThread.set(Thread.currentThread());
+            return ConcurrentLoad.beginExplicit("rb1928_beginning_" + UUID.randomUUID());
+        }, executor);
+        try {
+            idDrawn.get(30, TimeUnit.SECONDS);
+            drivePendingJob(schemaChangeJob);
+            Assertions.assertEquals(AlterJobV2.JobState.WAITING_TXN, schemaChangeJob.getJobState());
+
+            long watershedTxnId = schemaChangeJob.watershedTxnId;
+            AtomicReference<Thread> checkThread = new AtomicReference<>();
+            CompletableFuture<Boolean> previousLoadFinished = CompletableFuture.supplyAsync(() -> {
+                checkThread.set(Thread.currentThread());
+                try {
+                    return schemaChangeJob.isPreviousLoadFinished(db.getId(), table.getId(), watershedTxnId);
+                } catch (AnalysisException e) {
+                    throw new IllegalStateException(e);
+                }
+            }, executor);
+            // Keep the BEGIN held until the check has run into it: either the check is blocked (on the lock the
+            // BEGIN holds) or it has already answered, which without that lock it does before the transaction is
+            // registered. Releasing earlier would let the check start after the registration and pass either way.
+            long deadlineMs = System.currentTimeMillis() + 30_000;
+            while (!previousLoadFinished.isDone()
+                    && (checkThread.get() == null || checkThread.get().getState() != Thread.State.BLOCKED)) {
+                Assertions.assertTrue(System.currentTimeMillis() < deadlineMs, "the check neither blocked nor returned");
+                Thread.sleep(5);
+            }
+            releaseBegin.complete(null);
+            ConnectContext session = begin.get(30, TimeUnit.SECONDS);
+            Assertions.assertTrue(session.getTxnId() < watershedTxnId);
+            Assertions.assertFalse(previousLoadFinished.get(30, TimeUnit.SECONDS));
+
+            ConcurrentLoad.rollbackExplicit(session);
+            Assertions.assertTrue(schemaChangeJob.isPreviousLoadFinished(db.getId(), table.getId(), watershedTxnId));
+            schemaChangeJob.cancel("test done");
+        } finally {
+            releaseBegin.complete(null);
+            ConnectContext session = begin.handle((started, error) -> started).get(30, TimeUnit.SECONDS);
+            if (session != null) {
+                ConcurrentLoad.rollbackExplicit(session);
+            }
+            executor.shutdownNow();
+        }
+    }
+
+    /**
+     * RB-1928: COMMIT clears the explicit state once the commit has succeeded, before it waits for the publish, so the
+     * transaction may still be only COMMITTED then. From then on the job finds the transaction through its table list,
+     * which is complete by then, and waits until it is VISIBLE.
+     */
+    @Test
+    public void testWaitsForCommittedExplicitTransactionUntilVisible() throws Exception {
+        ConcurrentLoad.holdPublishDaemon();
+        GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+        ConnectContext session = ConcurrentLoad.beginExplicit("rb1928_committed_" + UUID.randomUUID());
+        try {
+            long txnId = session.getTxnId();
+            LakeTableSchemaChangeJob schemaChangeJob = alterTableAddColumn();
+            drivePendingJob(schemaChangeJob);
+            Assertions.assertEquals(AlterJobV2.JobState.WAITING_TXN, schemaChangeJob.getJobState());
+            Assertions.assertTrue(txnId < schemaChangeJob.watershedTxnId);
+
+            // INSERT INTO t0 inside the transaction, then a COMMIT that returns COMMITTED: the commit covers every
+            // tablet, the publish is held back, and the explicit state is cleared as COMMIT does once it has committed.
+            txnMgr.registerExplicitTransactionState(txnId, db.getId());
+            txnMgr.activateExplicitTransactionTable(txnId, db.getId(), table.getId());
+            TransactionState committed = ConcurrentLoad.commit(db, table, txnId);
+            Assertions.assertEquals(TransactionStatus.COMMITTED, committed.getTransactionStatus());
+            txnMgr.clearExplicitTxnState(txnId);
+            session.setTxnId(0);
+
+            schemaChangeJob.runWaitingTxnJob();
+            Assertions.assertEquals(AlterJobV2.JobState.WAITING_TXN, schemaChangeJob.getJobState());
+
+            ConcurrentLoad.makeVisible(db, committed);
+            schemaChangeJob.runWaitingTxnJob();
+            Assertions.assertEquals(AlterJobV2.JobState.RUNNING, schemaChangeJob.getJobState());
+            schemaChangeJob.cancel("test done");
+        } finally {
+            ConcurrentLoad.rollbackExplicit(session);
+        }
+    }
+
+    /**
+     * RB-1928: COMMIT ends the explicit registration once the commit has succeeded, not when it returns. Between the
+     * two it waits for the publish and collects statistics, and a job on a table the transaction did not write has no
+     * reason to wait for that, nor to be cancelled meanwhile because commits into its table are rejected.
+     */
+    @Test
+    public void testStopsWaitingForExplicitTransactionOnceItsCommitSucceeds() throws Exception {
+        ConcurrentLoad.holdPublishDaemon();
+        LakeTable side = createTable(connectContext,
+                "CREATE TABLE side(c0 INT) duplicate key(c0) distributed by hash(c0) buckets 1");
+        GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+        ConnectContext session = ConcurrentLoad.beginExplicit("rb1928_commit_" + UUID.randomUUID());
+        try {
+            long txnId = session.getTxnId();
+            LakeTableSchemaChangeJob schemaChangeJob = alterTableAddColumn();
+            drivePendingJob(schemaChangeJob);
+            Assertions.assertEquals(AlterJobV2.JobState.WAITING_TXN, schemaChangeJob.getJobState());
+            long watershedTxnId = schemaChangeJob.watershedTxnId;
+            Assertions.assertTrue(txnId < watershedTxnId);
+
+            // INSERT INTO side inside the transaction: the job waits, as the transaction may still write t0.
+            ConcurrentLoad.loadExplicit(session, db, side);
+            Assertions.assertFalse(schemaChangeJob.isPreviousLoadFinished(db.getId(), table.getId(), watershedTxnId));
+
+            // COMMIT, checked while it waits for the publish, which the held daemon does not run.
+            AtomicReference<Boolean> finishedWhileCommitWaits = new AtomicReference<>();
+            new MockUp<VisibleStateWaiter>() {
+                @Mock
+                public boolean await(long timeout, TimeUnit unit) {
+                    try {
+                        finishedWhileCommitWaits.set(
+                                schemaChangeJob.isPreviousLoadFinished(db.getId(), table.getId(), watershedTxnId));
+                    } catch (AnalysisException e) {
+                        throw new IllegalStateException(e);
+                    }
+                    return false;
+                }
+            };
+            ConcurrentLoad.commitExplicit(session);
+            TransactionState committed = txnMgr.getTransactionState(db.getId(), txnId);
+            Assertions.assertEquals(TransactionStatus.COMMITTED, committed.getTransactionStatus());
+            Assertions.assertEquals(Boolean.TRUE, finishedWhileCommitWaits.get());
+
+            // The transaction did not write t0, so the job goes on while it is still COMMITTED.
+            schemaChangeJob.runWaitingTxnJob();
+            Assertions.assertEquals(AlterJobV2.JobState.RUNNING, schemaChangeJob.getJobState());
+            schemaChangeJob.cancel("test done");
+            ConcurrentLoad.makeVisible(db, committed);
+        } finally {
+            ConcurrentLoad.rollbackExplicit(session);
+        }
+    }
+
+    /**
+     * RB-1928: ROLLBACK ends the explicit registration once the transaction is aborted, not when it returns, so a job
+     * on a table the transaction did not write stops waiting for it then, not after the load job records that follow.
+     */
+    @Test
+    public void testStopsWaitingForExplicitTransactionOnceItsRollbackAborts() throws Exception {
+        LakeTable side = createTable(connectContext,
+                "CREATE TABLE side(c0 INT) duplicate key(c0) distributed by hash(c0) buckets 1");
+        GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+        ConnectContext session = ConcurrentLoad.beginExplicit("rb1928_rollback_" + UUID.randomUUID());
+        try {
+            long txnId = session.getTxnId();
+            LakeTableSchemaChangeJob schemaChangeJob = alterTableAddColumn();
+            drivePendingJob(schemaChangeJob);
+            Assertions.assertEquals(AlterJobV2.JobState.WAITING_TXN, schemaChangeJob.getJobState());
+            long watershedTxnId = schemaChangeJob.watershedTxnId;
+            Assertions.assertTrue(txnId < watershedTxnId);
+
+            // INSERT INTO side inside the transaction: the job waits, as the transaction may still write t0.
+            ConcurrentLoad.loadExplicit(session, db, side);
+            Assertions.assertFalse(schemaChangeJob.isPreviousLoadFinished(db.getId(), table.getId(), watershedTxnId));
+
+            // ROLLBACK, checked when it reports its success, which it does after the abort and the load job records
+            // and before it returns.
+            Thread testThread = Thread.currentThread();
+            AtomicReference<Boolean> finishedWhenRollbackReports = new AtomicReference<>();
+            new MockUp<QueryState>() {
+                @Mock
+                public void setOk(Invocation invocation, long affectedRows, int warningRows, String infoMessage) {
+                    if (Thread.currentThread() == testThread && finishedWhenRollbackReports.get() == null) {
+                        try {
+                            finishedWhenRollbackReports.set(
+                                    schemaChangeJob.isPreviousLoadFinished(db.getId(), table.getId(), watershedTxnId));
+                        } catch (AnalysisException e) {
+                            throw new IllegalStateException(e);
+                        }
+                    }
+                    invocation.proceed(affectedRows, warningRows, infoMessage);
+                }
+            };
+            ConcurrentLoad.rollbackExplicit(session);
+            Assertions.assertFalse(session.getState().isError(), session.getState().getErrorMessage());
+            Assertions.assertEquals(TransactionStatus.ABORTED,
+                    txnMgr.getTransactionState(db.getId(), txnId).getTransactionStatus());
+            Assertions.assertEquals(Boolean.TRUE, finishedWhenRollbackReports.get());
+
+            schemaChangeJob.runWaitingTxnJob();
+            Assertions.assertEquals(AlterJobV2.JobState.RUNNING, schemaChangeJob.getJobState());
+            schemaChangeJob.cancel("test done");
+        } finally {
+            ConcurrentLoad.rollbackExplicit(session);
+        }
+    }
+
+    /**
+     * RB-1928: an earlier explicit transaction does not keep a job waiting once the job's table is dropped. Nothing
+     * writes the table any more, so the job is cancelled at once, as it is when no transaction holds it back.
+     */
+    @Test
+    public void testTableDroppedWhileWaitingForExplicitTransaction() throws Exception {
+        ConnectContext session = ConcurrentLoad.beginExplicit("rb1928_dropped_" + UUID.randomUUID());
+        try {
+            LakeTableSchemaChangeJob schemaChangeJob = alterTableAddColumn();
+            drivePendingJob(schemaChangeJob);
+            Assertions.assertEquals(AlterJobV2.JobState.WAITING_TXN, schemaChangeJob.getJobState());
+            schemaChangeJob.runWaitingTxnJob();
+            Assertions.assertEquals(AlterJobV2.JobState.WAITING_TXN, schemaChangeJob.getJobState());
+
+            db.dropTable(table.getName());
+            Exception exception = Assertions.assertThrows(AlterCancelException.class,
+                    () -> schemaChangeJob.runWaitingTxnJob());
+            Assertions.assertTrue(exception.getMessage().contains("Table does not exist."), exception.getMessage());
+
+            db.registerTableUnlocked(table);
+            schemaChangeJob.cancel("test");
+            Assertions.assertEquals(AlterJobV2.JobState.CANCELLED, schemaChangeJob.getJobState());
+        } finally {
+            ConcurrentLoad.rollbackExplicit(session);
+        }
+    }
+
+    /**
+     * RB-1928: an explicit transaction aborted elsewhere (a stream load cancel, for example) keeps the job waiting
+     * until its session ends it, even after the database has evicted the finished record. The database recorded the
+     * abort on a copy, so the explicit state still reads PREPARE; and once the record is gone, the session's next
+     * statement registers the transaction again and may write the table, which a job that had stopped waiting would
+     * miss.
+     */
+    @Test
+    public void testWaitsForExplicitTransactionAbortedElsewhereUntilItsSessionEndsIt() throws Exception {
+        LakeTable side = createTable(connectContext,
+                "CREATE TABLE side(c0 INT) duplicate key(c0) distributed by hash(c0) buckets 1");
+        GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+        ConnectContext session = ConcurrentLoad.beginExplicit("rb1928_aborted_" + UUID.randomUUID());
+        int oldLabelKeepMaxNum = Config.label_keep_max_num;
+        try {
+            long txnId = session.getTxnId();
+            txnMgr.registerExplicitTransactionState(txnId, db.getId());
+            txnMgr.activateExplicitTransactionTable(txnId, db.getId(), side.getId());
+            txnMgr.abortTransaction(db.getId(), txnId, "cancelled elsewhere");
+            Assertions.assertEquals(TransactionStatus.ABORTED,
+                    txnMgr.getTransactionState(db.getId(), txnId).getTransactionStatus());
+            Assertions.assertTrue(txnMgr.getExplicitTxnState(txnId).getTransactionState().isRunning());
+
+            LakeTableSchemaChangeJob schemaChangeJob = alterTableAddColumn();
+            drivePendingJob(schemaChangeJob);
+            Assertions.assertTrue(txnId < schemaChangeJob.watershedTxnId);
+            schemaChangeJob.runWaitingTxnJob();
+            Assertions.assertEquals(AlterJobV2.JobState.WAITING_TXN, schemaChangeJob.getJobState());
+
+            // The database evicts the finished record by count; the job still waits for the session.
+            Config.label_keep_max_num = 0;
+            txnMgr.getDatabaseTransactionMgr(db.getId()).removeExpiredTxns(System.currentTimeMillis());
+            Assertions.assertNull(txnMgr.getTransactionState(db.getId(), txnId));
+            schemaChangeJob.runWaitingTxnJob();
+            Assertions.assertEquals(AlterJobV2.JobState.WAITING_TXN, schemaChangeJob.getJobState());
+
+            ConcurrentLoad.rollbackExplicit(session);
+            schemaChangeJob.runWaitingTxnJob();
+            Assertions.assertEquals(AlterJobV2.JobState.RUNNING, schemaChangeJob.getJobState());
+            schemaChangeJob.cancel("test done");
+        } finally {
+            Config.label_keep_max_num = oldLabelKeepMaxNum;
+            ConcurrentLoad.rollbackExplicit(session);
+        }
+    }
+
+    /**
+     * RB-1928: a job waiting only for an explicit transaction that has not written its table is cancelled once a
+     * partition of the table rejects commits, as it is for a load that writes the table: the table does not compact
+     * while the job waits, and the write takes priority over the job. The message names that transaction by id only,
+     * not by the label of a load on another table.
+     */
+    @Test
+    public void testCancelledWhileWaitingForExplicitTransactionOnceCommitsAreRejected() throws Exception {
+        String label = "rb1928_rejected_" + UUID.randomUUID();
+        ConnectContext session = ConcurrentLoad.beginExplicit(label);
+        try {
+            assertCancelledOnceCommitsAreRejectedWithoutLabel(session.getTxnId(), label);
+        } finally {
+            ConcurrentLoad.rollbackExplicit(session);
+        }
+    }
+
+    /**
+     * RB-1928: a statement of an explicit transaction registers the transaction with the database before it adds its
+     * table to the transaction (TransactionStmtExecutor#loadData). In between, the job waits for the transaction as for
+     * any transaction of the database whose table list is still empty, since it may write any table, and is cancelled
+     * for it once a partition rejects commits. Its label may be that of a load on another table, so the message names
+     * it by id only.
+     */
+    @Test
+    public void testCancelledWhileWaitingForTransactionWithoutTablesOnceCommitsAreRejected() throws Exception {
+        createTable(connectContext,
+                "CREATE TABLE side(c0 INT) duplicate key(c0) distributed by hash(c0) buckets 1");
+        GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+        String label = "rb1928_registered_" + UUID.randomUUID();
+        ConnectContext session = ConcurrentLoad.beginExplicit(label);
+        try {
+            // INSERT INTO side inside the transaction, up to registering the transaction with the database.
+            TransactionState registered =
+                    txnMgr.registerExplicitTransactionState(session.getTxnId(), db.getId());
+            Assertions.assertTrue(registered.getTableIdList().isEmpty());
+            TransactionState scanned =
+                    txnMgr.getOldestPreviousRunningTransaction(Long.MAX_VALUE, db.getId(), List.of(table.getId()));
+            Assertions.assertEquals(session.getTxnId(), scanned.getTransactionId());
+
+            assertCancelledOnceCommitsAreRejectedWithoutLabel(session.getTxnId(), label);
+        } finally {
+            ConcurrentLoad.rollbackExplicit(session);
+        }
+    }
+
+    // Drives a job that waits for the transaction until a partition of its table rejects commits, and checks that the
+    // job is cancelled with a message that names the transaction by id and leaves its label out.
+    private void assertCancelledOnceCommitsAreRejectedWithoutLabel(long txnId, String label) throws Exception {
+        PhysicalPartition physicalPartition =
+                table.getPartitions().stream().findFirst().get().getDefaultPhysicalPartition();
+        PartitionIdentifier partition = new PartitionIdentifier(db.getId(), table.getId(), physicalPartition.getId());
+        CompactionMgr compactionMgr = GlobalStateMgr.getCurrentState().getCompactionMgr();
+        boolean oldSlowdown = Config.lake_enable_ingest_slowdown;
+        long oldUpperBound = Config.lake_compaction_score_upper_bound;
+        try {
+            LakeTableSchemaChangeJob schemaChangeJob = alterTableAddColumn();
+            drivePendingJob(schemaChangeJob);
+            Assertions.assertEquals(AlterJobV2.JobState.WAITING_TXN, schemaChangeJob.getJobState());
+            Config.lake_enable_ingest_slowdown = true;
+            Config.lake_compaction_score_upper_bound = 100;
+
+            // Under the bound the job keeps waiting for the transaction.
+            schemaChangeJob.runWaitingTxnJob();
+            Assertions.assertEquals(AlterJobV2.JobState.WAITING_TXN, schemaChangeJob.getJobState());
+
+            compactionMgr.handleLoadingFinished(partition, physicalPartition.getVisibleVersion(),
+                    System.currentTimeMillis(), new Quantiles(1.0, 1.0, 101.0));
+            schemaChangeJob.run();
+            Assertions.assertEquals(AlterJobV2.JobState.CANCELLED, schemaChangeJob.getJobState());
+            Assertions.assertTrue(schemaChangeJob.errMsg.contains("transaction " + txnId), schemaChangeJob.errMsg);
+            Assertions.assertFalse(schemaChangeJob.errMsg.contains(label), schemaChangeJob.errMsg);
+            Assertions.assertEquals(OlapTable.OlapTableState.NORMAL, table.getState());
+        } finally {
+            Config.lake_enable_ingest_slowdown = oldSlowdown;
+            Config.lake_compaction_score_upper_bound = oldUpperBound;
+            compactionMgr.handleLoadingFinished(partition, physicalPartition.getVisibleVersion(),
+                    System.currentTimeMillis(), new Quantiles(0.0, 0.0, 0.0));
+        }
+    }
+
+    /**
+     * The job does not wait for an explicit transaction that began after its watershed, nor for one that writes another
+     * database.
+     */
+    @Test
+    public void testDoesNotWaitForLaterOrOtherDatabaseExplicitTransactions() throws Exception {
+        String otherDbName = DB_NAME + "_other";
+        GlobalStateMgr.getCurrentState().getLocalMetastore().createDb(otherDbName);
+        Database otherDb = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(otherDbName);
+        LakeTable otherTable = createTable(connectContext, "CREATE TABLE " + otherDbName
+                + ".t_other(c0 INT) duplicate key(c0) distributed by hash(c0) buckets 1");
+        GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+        ConnectContext otherDbSession = ConcurrentLoad.beginExplicit("rb1928_other_db_" + UUID.randomUUID());
+        ConnectContext laterSession = null;
+        try {
+            long otherDbTxnId = otherDbSession.getTxnId();
+            txnMgr.registerExplicitTransactionState(otherDbTxnId, otherDb.getId());
+            txnMgr.activateExplicitTransactionTable(otherDbTxnId, otherDb.getId(), otherTable.getId());
+
+            LakeTableSchemaChangeJob schemaChangeJob = alterTableAddColumn();
+            drivePendingJob(schemaChangeJob);
+            Assertions.assertEquals(AlterJobV2.JobState.WAITING_TXN, schemaChangeJob.getJobState());
+            Assertions.assertTrue(otherDbTxnId < schemaChangeJob.watershedTxnId);
+            laterSession = ConcurrentLoad.beginExplicit("rb1928_later_" + UUID.randomUUID());
+            Assertions.assertTrue(laterSession.getTxnId() > schemaChangeJob.watershedTxnId);
+
+            schemaChangeJob.runWaitingTxnJob();
+            Assertions.assertEquals(AlterJobV2.JobState.RUNNING, schemaChangeJob.getJobState());
+            schemaChangeJob.cancel("test done");
+        } finally {
+            ConcurrentLoad.rollbackExplicit(otherDbSession);
+            if (laterSession != null) {
+                ConcurrentLoad.rollbackExplicit(laterSession);
+            }
+            GlobalStateMgr.getCurrentState().getLocalMetastore().dropDb(connectContext, otherDbName, true);
+        }
     }
 
     @Test

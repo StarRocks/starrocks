@@ -103,20 +103,10 @@ public class OptimizerTaskTest {
         ctx.getSessionVariable().setCboPushDownAggregateMode(-1);
         ctx.getSessionVariable().setEnableGlobalLateMaterialization(false);
         ctx.setDumpInfo(new MockDumpInfo());
-        call = new CallOperator(FunctionSet.SUM, IntegerType.BIGINT, Lists.newArrayList(ConstantOperator.createBigint(1)));
-        new Expectations(call) {
-            {
-                call.getUsedColumns();
-                result = new ColumnRefSet();
-                minTimes = 0;
-
-                call.getFunction();
-                minTimes = 0;
-                result = AggregateFunction.createBuiltin(FunctionSet.SUM,
-                        Lists.<Type>newArrayList(IntegerType.INT), IntegerType.BIGINT,
-                        IntegerType.BIGINT, false, true, false);
-            }
-        };
+        call = new CallOperator(FunctionSet.SUM, IntegerType.BIGINT,
+                Lists.newArrayList(ConstantOperator.createBigint(1)),
+                AggregateFunction.createBuiltin(FunctionSet.SUM, List.of(IntegerType.BIGINT), IntegerType.BIGINT,
+                        IntegerType.BIGINT, false, true, false));
 
         columnRefFactory = new ColumnRefFactory();
         column1 = columnRefFactory.create("t1", IntegerType.INT, true);
@@ -864,17 +854,11 @@ public class OptimizerTaskTest {
             }
         };
 
-        CallOperator call =
-                new CallOperator(FunctionSet.SUM, IntegerType.BIGINT, Lists.newArrayList(ConstantOperator.createBigint(1)));
-        new Expectations(call) {
-            {
-                call.getFunction();
-                minTimes = 0;
-                result = AggregateFunction.createBuiltin(FunctionSet.SUM,
-                        Lists.<Type>newArrayList(IntegerType.INT), IntegerType.BIGINT,
-                        IntegerType.BIGINT, false, true, false);
-            }
-        };
+        // Splitting clones the call, so its resolved function must be part of the actual fixture.
+        CallOperator call = new CallOperator(FunctionSet.SUM, IntegerType.BIGINT,
+                Lists.newArrayList(ConstantOperator.createBigint(1)),
+                AggregateFunction.createBuiltin(FunctionSet.SUM, List.of(IntegerType.BIGINT), IntegerType.BIGINT,
+                        IntegerType.BIGINT, false, true, false));
 
         Map<ColumnRefOperator, ScalarOperator> projectColumnMap = Maps.newHashMap();
         projectColumnMap.put(column2, column2);

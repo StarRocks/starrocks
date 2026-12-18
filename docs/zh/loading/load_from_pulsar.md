@@ -95,7 +95,7 @@ Routine Load 支持以下 Pulsar 的自定义参数。
 | 参数                                      | 必需   | 描述                                                          |
 | ---------------------------------------- | -------- | ------------------------------------------------------------ |
 | property.pulsar_default_initial_position | 否       | 当订阅 Topic 的分区时的默认初始位置。该参数在未指定 `pulsar_initial_positions` 时生效。其有效值与 `pulsar_initial_positions` 的有效值相同。示例：`"``property.pulsar_default_initial_position" = "POSITION_EARLIEST"` |
-| property.auth.token                      | 否       | 如果 Pulsar 启用了使用安全令牌验证客户端身份，则需要令牌字符串来验证您的身份。示例：`"p``roperty.auth.token" = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUJzdWIiOiJqaXV0aWFuY2hlbiJ9.lulGngOC72vE70OW54zcbyw7XdKSOxET94WT_hIqD"` |
+| property.auth.token                      | 否       | 如果 Pulsar 启用了使用安全令牌验证客户端身份，则需要令牌字符串来验证您的身份。示例：`"property.auth.token" = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUJzdWIiOiJqaXV0aWFuY2hlbiJ9.lulGngOC72vE70OW54zcbyw7XdKSOxET94WT_hIqD"` |
 
 ## 检查导入作业和任务
 

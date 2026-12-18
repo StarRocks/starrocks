@@ -686,6 +686,126 @@ public class IcebergFileStatsSourceTest {
         assertEquals(Set.of(2), accumulator.stats().getMaxValues().keySet());
     }
 
+    // A Puffin NDV of the snapshot read adds no work: it goes with the statistics of the columns aggregated anyway, and
+    // is reported apart for the merge with an ANALYZE distribution.
+    @Test
+    public void testPuffinNdvOfTheSnapshotRead() {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("tenant").build();
+        org.apache.iceberg.Table table = new HadoopTables(new Configuration()).create(SCHEMA, spec,
+                Map.of("format-version", "2"), tempDir.resolve("puffin").toString());
+        java.time.LocalDateTime day10 = java.time.LocalDateTime.of(2026, 10, 10, 0, 10);
+        table.newFastAppend().appendFile(withTsBounds(spec, "tenant=1", 2000, day10, day10.plusHours(1)))
+                .appendFile(withTsBounds(spec, "tenant=2", 100000, day10.minusDays(9), day10.plusHours(1)))
+                .commit();
+        long snapshotId = table.currentSnapshot().snapshotId();
+        table.updateStatistics().setStatistics(new org.apache.iceberg.GenericStatisticsFile(snapshotId,
+                "/path/to/stats.puffin", 100, 10, List.of(new org.apache.iceberg.GenericBlobMetadata(
+                        org.apache.iceberg.puffin.StandardBlobTypes.APACHE_DATASKETCHES_THETA_V1, snapshotId, 1,
+                        List.of(2), Map.of("ndv", "500")), new org.apache.iceberg.GenericBlobMetadata(
+                        org.apache.iceberg.puffin.StandardBlobTypes.APACHE_DATASKETCHES_THETA_V1, snapshotId, 1,
+                        List.of(1), Map.of("ndv", "1000"))))).commit();
+        ScanStatsRequest tenantOnly = request(table, snapshotId);
+        ColumnRefOperator tenant = tenantOnly.columns().keySet().iterator().next();
+        ColumnRefOperator ts = new ColumnRefOperator(2, DateType.DATETIME, "ts", true);
+        Map<ColumnRefOperator, Column> columns = new HashMap<>(tenantOnly.columns());
+        columns.put(ts, new Column("ts", DateType.DATETIME));
+        ScanStatsRequest request = new ScanStatsRequest(tenantOnly.session(), tenantOnly.catalogName(),
+                tenantOnly.table(), columns, tenantOnly.partitionKeys(), tenantOnly.predicate(), -1,
+                tenantOnly.versionRange());
+        IcebergCatalog catalog = mock(IcebergCatalog.class);
+
+        // nothing aggregated: rows only, the Puffin NDV reported by itself
+        ScanStatsPlan rowsOnlyWithNdv = plan(request, catalog);
+        assertEquals(false, rowsOnlyWithNdv.work().decodesBounds());
+        Statistics statistics = rowsOnlyWithNdv.collector().collect(ScanStatsDeadline.NONE, true);
+        assertEquals(2000, statistics.getOutputRowCount());
+        assertEquals(true, statistics.getColumnStatistic(ts).isUnknown());
+        long computedAt = table.snapshot(snapshotId).timestampMillis();
+        // tenant = 1 is applied exactly: one tenant in the scan, not the snapshot's 1000
+        assertEquals(Map.of(ts, new Statistics.VersionNdv(500, computedAt), tenant, Statistics.VersionNdv.exact(1)),
+                statistics.getVersionDistinctValues());
+
+        // the columns aggregated anyway carry it, with the identity partition values of the counted files: one tenant
+        request.session().getSessionVariable().setEnableIcebergColumnStatistics(true);
+        ScanStatsPlan withBounds = plan(request, catalog);
+        assertEquals(true, withBounds.work().decodesBounds());
+        statistics = withBounds.collector().collect(ScanStatsDeadline.NONE, true);
+        ColumnStatistic tsStatistic = statistics.getColumnStatistic(ts);
+        assertEquals(500, tsStatistic.getDistinctValuesCount());
+        assertEquals(3600, tsStatistic.getMaxValue() - tsStatistic.getMinValue());
+        assertEquals(Map.of(ts, new Statistics.VersionNdv(500, computedAt), tenant, Statistics.VersionNdv.exact(1)),
+                statistics.getVersionDistinctValues());
+
+        // a position delete may remove a partition's last rows: the identity count is no longer exact
+        table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(spec).ofPositionDeletes()
+                .withPath("/data/puffin-delete.parquet").withPartitionPath("tenant=1")
+                .withRecordCount(1).withFileSizeInBytes(10).build()).commit();
+        long deleteSnapshotId = table.currentSnapshot().snapshotId();
+        ScalarOperator bothTenants = new BinaryPredicateOperator(BinaryType.GE, tenant, ConstantOperator.createInt(1));
+        ScanStatsRequest afterDelete = new ScanStatsRequest(request.session(), request.catalogName(),
+                request.table(), columns, request.partitionKeys(), bothTenants, -1,
+                request(table, deleteSnapshotId).versionRange());
+        statistics = plan(afterDelete, catalog).collector().collect(ScanStatsDeadline.NONE, true);
+        assertEquals(false, statistics.getVersionDistinctValues().containsKey(tenant));
+        assertNotEquals(2, statistics.getColumnStatistic(tenant).getDistinctValuesCount());
+        request.session().getSessionVariable().setEnableIcebergColumnStatistics(false);
+
+        // not read: rows only
+        request.session().getSessionVariable().setEnableReadIcebergPuffinNdv(false);
+        ScanStatsPlan rowsOnly = plan(request, catalog);
+        assertEquals(false, rowsOnly.work().decodesBounds());
+        assertEquals(Map.of(tenant, Statistics.VersionNdv.exact(1)),
+                rowsOnly.collector().collect(ScanStatsDeadline.NONE, true).getVersionDistinctValues());
+    }
+
+    // A partly matched file may keep no row of its identity partition value: the count is then not exact.
+    @Test
+    public void testPartlyMatchedFileMakesIdentityCountNotExact() {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("tenant").day("ts").build();
+        org.apache.iceberg.Table table = new HadoopTables(new Configuration()).create(SCHEMA, spec,
+                Map.of("format-version", "2"), tempDir.resolve("partial-identity").toString());
+        table.newFastAppend().appendFile(file(spec, "tenant=1/ts_day=2026-12-02", 100))
+                .appendFile(file(spec, "tenant=2/ts_day=2026-12-02", 200)).commit();
+        IcebergTable icebergTable = mock(IcebergTable.class);
+        when(icebergTable.getNativeTable()).thenReturn(table);
+        when(icebergTable.getReadSchema()).thenAnswer(invocation -> table.schema());
+        when(icebergTable.getPartitionSourceColumnNames()).thenReturn(Set.of("tenant", "ts"));
+        when(icebergTable.getPartitionColumnNames()).thenReturn(List.of("tenant", "ts"));
+        ColumnRefOperator tenant = new ColumnRefOperator(1, IntegerType.INT, "tenant", true);
+        ColumnRefOperator ts = new ColumnRefOperator(2, DateType.DATETIME, "ts", true);
+        ScalarOperator partial = new BinaryPredicateOperator(BinaryType.GE, ts,
+                ConstantOperator.createDatetime(java.time.LocalDateTime.parse("2026-12-02T18:00:00")));
+        ScanStatsRequest request = new ScanStatsRequest(OptimizerFactory.mockContext(new ColumnRefFactory()),
+                "catalog", icebergTable, Map.of(tenant, new Column("tenant", IntegerType.INT),
+                ts, new Column("ts", DateType.DATETIME)), List.of(), partial, -1,
+                TvrTableSnapshot.of(Optional.of(table.currentSnapshot().snapshotId())));
+        request.session().getSessionVariable().setEnableIcebergColumnStatistics(true);
+        Statistics statistics = plan(request, mock(IcebergCatalog.class)).collector()
+                .collect(ScanStatsDeadline.NONE, true);
+        assertEquals(List.of(partial), statistics.getEstimatedConjuncts());
+        assertEquals(false, statistics.getVersionDistinctValues().containsKey(tenant));
+        assertNotEquals(2, statistics.getColumnStatistic(tenant).getDistinctValuesCount());
+        // aligned with the day: both files kept whole, the count is exact
+        ScalarOperator aligned = new BinaryPredicateOperator(BinaryType.GE, ts,
+                ConstantOperator.createDatetime(java.time.LocalDateTime.parse("2026-12-02T00:00:00")));
+        statistics = plan(withPredicate(request, aligned, -1), mock(IcebergCatalog.class)).collector()
+                .collect(ScanStatsDeadline.NONE, true);
+        assertEquals(Statistics.VersionNdv.exact(2), statistics.getVersionDistinctValues().get(tenant));
+    }
+
+    // A file its deletion vectors delete whole keeps no row of its identity partition: its value is not counted.
+    @Test
+    public void testFileDeletedWholeAddsNoIdentityValue() {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("tenant").build();
+        org.apache.iceberg.Table table = new HadoopTables(new Configuration()).create(SCHEMA, spec,
+                Map.of("format-version", "2"), tempDir.resolve("dv-identity").toString());
+        IcebergFileStatsSource.BoundsAccumulator accumulator = new IcebergFileStatsSource.BoundsAccumulator(table,
+                new IcebergStatisticProvider(), true, Set.of(1));
+        accumulator.add(withBounds(spec, "tenant=1", 7, 1, 1), 7, 1, Set.of());
+        accumulator.add(withBounds(spec, "tenant=2", 9, 2, 2), 3, 1, Set.of());
+        assertEquals(Map.of(1, 1L), accumulator.identityPartitionNdv());
+    }
+
     // A file whose ts column (field 2) holds values in [min, max].
     private static DataFile withTsBounds(PartitionSpec spec, String partition, long rows,
                                          java.time.LocalDateTime min, java.time.LocalDateTime max) {

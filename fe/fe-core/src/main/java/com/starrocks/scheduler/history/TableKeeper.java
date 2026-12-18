@@ -14,11 +14,13 @@
 
 package com.starrocks.scheduler.history;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.common.Config;
 import com.starrocks.common.util.FrontendDaemon;
+import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.load.loadv2.LoadsHistorySyncer;
 import com.starrocks.load.rejected.RejectedRecordsTable;
 import com.starrocks.qe.SimpleExecutor;
@@ -42,21 +44,39 @@ public class TableKeeper {
 
     private static final Logger LOG = LogManager.getLogger(TableKeeper.class);
 
+    /**
+     * The table property that turns flat JSON off, for the CREATE TABLE of a table whose keeper keeps flat JSON off.
+     * See {@link #disableFlatJson()}.
+     */
+    public static final String FLAT_JSON_DISABLED_PROPERTY =
+            "'" + PropertyAnalyzer.PROPERTIES_FLAT_JSON_ENABLE + "' = 'false'";
+
     private final String databaseName;
     private final String tableName;
     private final String createTableSql;
 
     private final boolean tableCorrected = false;
     private final Supplier<Integer> ttlSupplier;
+    // Whether the keeper keeps flat JSON off on its table, see disableFlatJson().
+    private final boolean flatJsonOff;
 
     public TableKeeper(String database,
                        String table,
                        String createTable,
                        Supplier<Integer> ttlSupplier) {
+        this(database, table, createTable, ttlSupplier, false);
+    }
+
+    public TableKeeper(String database,
+                       String table,
+                       String createTable,
+                       Supplier<Integer> ttlSupplier,
+                       boolean flatJsonOff) {
         this.databaseName = database;
         this.tableName = table;
         this.createTableSql = createTable;
         this.ttlSupplier = ttlSupplier;
+        this.flatJsonOff = flatJsonOff;
     }
 
     public synchronized void run() {
@@ -70,6 +90,8 @@ public class TableKeeper {
                 LOG.info("table created: {}", tableName);
             }
             if (checkTableExists()) {
+                // First: it handles its own failures, so one in the corrections below cannot keep it from running.
+                disableFlatJson();
                 correctTable();
                 changeTTL();
             }
@@ -137,6 +159,51 @@ public class TableKeeper {
         } catch (Throwable e) {
             LOG.warn("change table TTL failed", e);
         }
+    }
+
+    /**
+     * Turns flat JSON off on the table of a keeper created with flatJsonOff, when the table has a JSON column and no
+     * flat_json property of its own.
+     *
+     * <p>Without a flat_json property a table follows the flat JSON settings in be.conf. loads_history.runtime_details
+     * keys its backends maps by load id, so every INSERT and broker load adds new keys. Under loose settings
+     * (json_flat_sparsity_factor 0, json_flat_column_max 0) each key becomes a sub-column, and the compaction of a day
+     * partition, which keeps the union of its inputs' sub-columns, grows with every load until it runs out of memory.
+     * Nothing reads those columns by path, so flat JSON buys them nothing. Such a table gets
+     * {@link #FLAT_JSON_DISABLED_PROPERTY} in its CREATE TABLE; this corrects the tables created before that. A table
+     * with a flat_json property, such as one a user set with ALTER TABLE, is left as it is.
+     */
+    public void disableFlatJson() {
+        if (!flatJsonOff) {
+            return;
+        }
+        Optional<OlapTable> table = mayGetTable();
+        if (table.isEmpty()) {
+            return;
+        }
+        OlapTable olapTable = table.get();
+        if (olapTable.containsFlatJsonConfig() ||
+                olapTable.getBaseSchema().stream().noneMatch(column -> column.getType().isJsonType())) {
+            return;
+        }
+        if (olapTable.getState() != OlapTable.OlapTableState.NORMAL) {
+            // An ALTER is running, e.g. on a shared-data table the one an earlier round issued: it would refuse
+            // another. Try again in the next round.
+            return;
+        }
+        String sql = String.format("ALTER TABLE %s.%s SET (%s)", databaseName, tableName, FLAT_JSON_DISABLED_PROPERTY);
+        try {
+            SimpleExecutor.getRepoExecutor().executeDDL(sql);
+            // A shared-data table takes the property when the alter job this started finishes.
+            LOG.info("issued ALTER TABLE to turn flat json off on table {}.{}", databaseName, tableName);
+        } catch (Throwable e) {
+            LOG.warn("failed to turn flat json off on table {}.{}", databaseName, tableName, e);
+        }
+    }
+
+    @VisibleForTesting
+    public boolean keepsFlatJsonOff() {
+        return flatJsonOff;
     }
 
     private Optional<OlapTable> mayGetTable() {

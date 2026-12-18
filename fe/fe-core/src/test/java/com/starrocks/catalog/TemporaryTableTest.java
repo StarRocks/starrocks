@@ -36,6 +36,7 @@ import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
 
+import java.util.ArrayList;
 import java.util.List;
 
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
@@ -335,7 +336,11 @@ public class TemporaryTableTest {
         starRocksAssert.withTemporaryTable("create temporary table t1(c1 int,c2 int, c3 int) " +
                 "engine=olap duplicate key(`c1`) distributed by hash(`c1`) " +
                 "properties('replication_num'='1')");
+        List<Long> tabletIds = getIndexedTabletIds((OlapTable) MetaUtils.getSessionAwareTable(
+                connectContext, starRocksAssert.getDb("test"), new TableName("test", "t1")));
         starRocksAssert.dropTemporaryTable("t1", false);
+        // A temporary table cannot be recovered, so it is deleted even without FORCE.
+        assertTabletsNotIndexed(tabletIds);
         ExceptionChecker.expectThrowsWithMsg(AnalysisException.class, "", () -> starRocksAssert.dropTemporaryTable("t1", false));
         starRocksAssert.dropTemporaryTable("t1", true);
 
@@ -365,9 +370,37 @@ public class TemporaryTableTest {
         Assertions.assertNotNull(table);
         Assertions.assertTrue(table.isOlapTable());
         Assertions.assertTrue(((OlapTable) table).isTemporaryTable());
+        List<Long> tabletIds = getIndexedTabletIds((OlapTable) table);
         // non-master node can replay drop temporary table successfully
         GlobalStateMgr.getCurrentState().setFrontendNodeType(FrontendNodeType.FOLLOWER);
         localMetastore.replayDropTable(database, table.getId(), false);
         GlobalStateMgr.getCurrentState().setFrontendNodeType(FrontendNodeType.LEADER);
+        // Deleted as on the leader, although the drop was not forced.
+        Assertions.assertNull(database.getTable(table.getId()));
+        assertTabletsNotIndexed(tabletIds);
+    }
+
+    private static List<Long> getIndexedTabletIds(OlapTable table) {
+        List<Long> tabletIds = new ArrayList<>();
+        for (PhysicalPartition partition : table.getAllPhysicalPartitions()) {
+            for (MaterializedIndex index : partition.getAllMaterializedIndices(MaterializedIndex.IndexExtState.ALL)) {
+                for (Tablet tablet : index.getTablets()) {
+                    tabletIds.add(tablet.getId());
+                }
+            }
+        }
+        Assertions.assertFalse(tabletIds.isEmpty());
+        TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
+        for (long tabletId : tabletIds) {
+            Assertions.assertNotNull(invertedIndex.getTabletMeta(tabletId), "tablet " + tabletId);
+        }
+        return tabletIds;
+    }
+
+    private static void assertTabletsNotIndexed(List<Long> tabletIds) {
+        TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
+        for (long tabletId : tabletIds) {
+            Assertions.assertNull(invertedIndex.getTabletMeta(tabletId), "tablet " + tabletId);
+        }
     }
 }

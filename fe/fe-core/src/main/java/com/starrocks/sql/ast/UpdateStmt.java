@@ -133,8 +133,8 @@ public class UpdateStmt extends DmlStmt {
         return queryStatement;
     }
 
-    public void setUsePartialUpdate() {
-        this.usePartialUpdate = true;
+    public void setUsePartialUpdate(boolean usePartialUpdate) {
+        this.usePartialUpdate = usePartialUpdate;
     }
 
     public boolean usePartialUpdate() {

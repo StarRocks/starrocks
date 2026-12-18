@@ -1159,6 +1159,16 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
 
             planParams.query_options.setLoad_job_type(TLoadJobType.ROUTINE_LOAD);
 
+            // Look up the txn before registering anything for the task: nothing unregisters what a failed plan
+            // registered, so a query registered before this check would keep its coordinator in QeProcessorImpl until
+            // the FE restarts. OlapTableSink found the txn while planning, but it can be gone by now: aborted, e.g. by
+            // its timeout while plan waited for the table lock, then removed by LoadLabelCleaner.
+            TransactionState txnState =
+                    GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getTransactionState(db.getId(), txnId);
+            if (txnState == null) {
+                throw new StarRocksException("txn does not exist: " + txnId);
+            }
+
             // Register the task only after planning succeeded, so a plan failure (schema change in
             // flight, no available replica, pinned BE unavailable, ...) does not leave an orphan
             // StreamLoadTask registered in StreamLoadMgr.
@@ -1171,12 +1181,6 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
             streamLoadTask.markLoadingStarted();
 
             QeProcessorImpl.INSTANCE.registerQuery(loadId, coord);
-
-            TransactionState txnState =
-                    GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getTransactionState(db.getId(), txnId);
-            if (txnState == null) {
-                throw new StarRocksException("txn does not exist: " + txnId);
-            }
 
             planParams.setImport_label(txnState.getLabel());
             planParams.setDb_name(db.getFullName());

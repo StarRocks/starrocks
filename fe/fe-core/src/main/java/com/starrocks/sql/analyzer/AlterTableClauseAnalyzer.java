@@ -450,9 +450,7 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
         } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ENABLE)) {
             // Allow setting flat_json.enable to true or false
             PropertyAnalyzer.analyzeFlatJsonEnabled(properties);
-        } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR) ||
-                properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR) ||
-                properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX)) {
+        } else if (PropertyAnalyzer.containsFlatJsonTuningProperty(properties)) {
             if (table instanceof OlapTable) {
                 OlapTable olapTable = (OlapTable) table;
                 if (olapTable.getFlatJsonConfig() != null && olapTable.getFlatJsonConfig().getFlatJsonEnable()) {
@@ -462,6 +460,8 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
                         PropertyAnalyzer.analyzeFlatJsonSparsityFactor(properties);
                     } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX)) {
                         PropertyAnalyzer.analyzeFlatJsonColumnMax(properties);
+                    } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS)) {
+                        PropertyAnalyzer.analyzeFlatJsonZeroNullSlots(properties);
                     }
                 } else {
                     ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
@@ -774,8 +774,17 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
         return null;
     }
 
+    // Only SchemaChangeHandler skips the columns that already exist. A connector runs the ADD as written, so a rerun
+    // would fail there; reject IF NOT EXISTS on tables other than native tables.
+    private void checkAddColumnIfNotExistsSupported(boolean ifNotExists, AlterClause clause) {
+        if (ifNotExists && !table.isOlapOrCloudNativeTable()) {
+            throw new SemanticException("ADD COLUMN IF NOT EXISTS is only supported for native tables", clause.getPos());
+        }
+    }
+
     @Override
     public Void visitAddColumnClause(AddColumnClause clause, ConnectContext context) {
+        checkAddColumnIfNotExistsSupported(clause.isIfNotExists(), clause);
         ColumnDef columnDef = clause.getColumnDef();
         if (columnDef == null) {
             throw new SemanticException("No column definition in add column clause.");
@@ -880,6 +889,7 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
 
     @Override
     public Void visitAddColumnsClause(AddColumnsClause clause, ConnectContext context) {
+        checkAddColumnIfNotExistsSupported(clause.isIfNotExists(), clause);
         List<ColumnDef> columnDefs = clause.getColumnDefs();
         if (columnDefs == null || columnDefs.isEmpty()) {
             throw new SemanticException("Columns is empty in add columns clause.");

@@ -15,7 +15,6 @@
 #pragma once
 
 #include <memory>
-#include <span>
 
 #include "column/binary_column.h"
 #include "types/geo_type_descriptor.h"
@@ -34,9 +33,9 @@ struct TypeDescriptor;
 class GeoColumn final : public CowFactory<Column, GeoColumn> {
 public:
     using ValueType = Slice;
-    // Generic templates require an indexable, contiguous view type. No such view is
-    // exposed until scalar GEO operations are supported; use get_wkb() for transport.
-    using ImmContainer = std::span<const Slice>;
+    // Same indexable view as BinaryColumn: element i is the WKB of row i. Typed code paths must treat
+    // GEO like string/binary (see lt_is_geo); callers decide which operations are meaningful.
+    using ImmContainer = BinaryImmContainer;
 
     // Untyped physical placeholders, not an inferred CRS or a native SQL value.
     explicit GeoColumn(size_t size = 0);
@@ -46,7 +45,7 @@ public:
 
     const GeoColumnDescriptor& descriptor() const { return _descriptor; }
     Slice get_wkb(size_t row) const { return _data->get_slice(row); }
-    ImmContainer immutable_data() const;
+    ImmContainer immutable_data() const { return _data->immutable_data(); }
     static ValueType min_value();
     static ValueType max_value();
     void append_wkb(Slice wkb);

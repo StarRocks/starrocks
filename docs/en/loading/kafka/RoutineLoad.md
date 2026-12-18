@@ -396,7 +396,7 @@ The data type mapping between the Avro data fields you want to load and the Star
 
 | Avro    | StarRocks |
 | ------- | --------- |
-| nul     | NULL      |
+| null    | NULL      |
 | boolean | BOOLEAN   |
 | int     | INT       |
 | long    | BIGINT    |

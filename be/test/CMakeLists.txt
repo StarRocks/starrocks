@@ -13,6 +13,7 @@ set(EXEC_FILES
         ./exec/pipeline/schedule/observer_test.cpp
         ./compute_env/spill/spill_observable_test.cpp
         ./exec/pipeline/spill_process_channel_test.cpp
+        ./exec/hash_join_components_test.cpp
         ./exec/pipeline/hash_join_build_chunk_slicer_test.cpp
         ./exec/pipeline/partial_runtime_filter_merger_test.cpp
         ./exec/pipeline/block_reason_test.cpp
@@ -59,6 +60,7 @@ set(EXEC_FILES
         ./exec/sink/connector_sink_operator_test.cpp
         ./exec/sink/sink_io_buffer_test.cpp
         ./exec/agg_hash_map_test.cpp
+        ./exec/agg_hash_set_new_keys_test.cpp
         ./exec/compress_serializer_test.cpp
         ./exec/aggregator_hash_variant_test.cpp
         ./exec/hash_variant_test.cpp
@@ -137,6 +139,7 @@ set(EXEC_FILES
         ./formats/parquet/dict_encoding_test.cpp
         ./formats/parquet/statistics_helper_test.cpp
         ./http/default_path_handlers_test.cpp
+        ./http/download_action_test.cpp
         ./http/dump_tablet_metadata_action_test.cpp
         ./http/greplog_action_test.cpp
         ./http/handler_required_privilege_test.cpp

@@ -1024,6 +1024,9 @@ public class MaterializedViewHandler extends AlterHandler {
                 }
             }
         }
+        if (rollupSchema.stream().map(Column::getType).anyMatch(type -> type.isGeoType() || type.hasNestedGeoType())) {
+            throw new DdlException("Native GEO columns are not supported in rollups");
+        }
         return rollupSchema;
     }
 

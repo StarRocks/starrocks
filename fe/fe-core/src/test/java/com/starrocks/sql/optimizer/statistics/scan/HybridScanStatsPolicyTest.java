@@ -18,6 +18,7 @@ import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.tvr.TvrTableSnapshot;
+import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.OptimizerFactory;
@@ -29,7 +30,9 @@ import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.statistics.Bucket;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
+import com.starrocks.sql.optimizer.statistics.Histogram;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.type.IntegerType;
 import org.junit.jupiter.api.AfterEach;
@@ -47,6 +50,7 @@ import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class HybridScanStatsPolicyTest {
@@ -83,6 +87,12 @@ public class HybridScanStatsPolicyTest {
         int metadataCalls;
         boolean blocked;
         boolean hasAnalyze = true;
+        // ANALYZE statistics with every column unknown, as a blacklisted table reads them
+        boolean unknownAnalyze;
+        // only a histogram (UPDATE HISTOGRAM without a column ANALYZE): no row count
+        boolean histogramOnlyAnalyze;
+        // the histogram of the ANALYZE statistics, with the counts of the rows its collection read
+        Histogram histogram;
         ScanStatsPlan partitionPlan;
         int partitionCollectCalls;
         // how long planning the file-level source takes
@@ -121,9 +131,17 @@ public class HybridScanStatsPolicyTest {
             if (!hasAnalyze) {
                 return null;
             }
+            if (unknownAnalyze || histogramOnlyAnalyze) {
+                ColumnStatistic c1 = !histogramOnlyAnalyze ? ColumnStatistic.unknown()
+                        : ColumnStatistic.buildFrom(ColumnStatistic.unknown()).setHistogram(
+                                new Histogram(List.of(new Bucket(0, 10, 40L, 5L)), Map.of("3", 10L))).build();
+                return Statistics.builder().addColumnStatistic(C1, c1)
+                        .setStatsSource(Statistics.StatsSource.ANALYZE).build();
+            }
             return Statistics.builder().setOutputRowCount(100)
                     .addColumnStatistic(C1, ColumnStatistic.builder().setMinValue(0).setMaxValue(10)
-                            .setDistinctValuesCount(10).setAverageRowSize(4).build())
+                            .setDistinctValuesCount(10).setAverageRowSize(4).setNullsFraction(0)
+                            .setHistogram(histogram).build())
                     .setStatsSource(Statistics.StatsSource.ANALYZE).build();
         }
 
@@ -233,6 +251,19 @@ public class HybridScanStatsPolicyTest {
     }
 
     @Test
+    public void testMetadataWithoutStatisticsFallsBackToDefault() {
+        // no ANALYZE statistics and a connector that declines: the default statistics, applying nothing
+        FakeSources sources = new FakeSources(null);
+        sources.hasAnalyze = false;
+        ScanStatsResult result = new AnalyzeScanStatsPolicy().estimate(request(false), sources, false);
+        assertEquals(1, sources.metadataCalls);
+        assertEquals(StatisticsUtils.buildDefaultStatistics(Set.of(C1)).getOutputRowCount(),
+                result.scanStatistics().getOutputRowCount(), 0.001);
+        assertEquals(Statistics.StatsSource.NONE, result.scanStatistics().getStatsSource());
+        assertTrue(result.decisions().contains("no table metadata: default statistics"), result.decisions().toString());
+    }
+
+    @Test
     public void testPartitionPredicateOnlyPrunedByMetadataIsLeftToThePartitionRows() {
         // day(ts) partitions; ts IN (t1, t2) inside one day: the files kept already hold only those two values (200
         // rows), and the predicate is not absorbed exactly. The per-partition ANALYZE rows estimate it (200), not the
@@ -282,7 +313,7 @@ public class HybridScanStatsPolicyTest {
         FakeSources sources = new FakeSources(metadata(true));
         ScanStatsResult result = estimate(request(true), sources);
         assertEquals(5000, result.scanStatistics().getOutputRowCount(), 0.001);
-        assertEquals(Statistics.StatsSource.TABLE_METADATA, result.scanStatistics().getStatsSource());
+        assertEquals(Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE, result.scanStatistics().getStatsSource());
         assertEquals(10, result.scanStatistics().getColumnStatistic(C1).getDistinctValuesCount(), 0.001);
     }
 
@@ -292,7 +323,7 @@ public class HybridScanStatsPolicyTest {
         FakeSources sources = new FakeSources(metadata(false));
         ScanStatsResult result = estimate(request(true), sources);
         assertEquals(5000, result.scanStatistics().getOutputRowCount(), 0.001);
-        assertEquals(Statistics.StatsSource.TABLE_METADATA, result.scanStatistics().getStatsSource());
+        assertEquals(Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE, result.scanStatistics().getStatsSource());
         assertEquals(10, result.scanStatistics().getColumnStatistic(C1).getDistinctValuesCount(), 0.001);
         // with one, whole manifests cannot tell the partitions apart: the ANALYZE rows estimate it
         ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
@@ -387,7 +418,7 @@ public class HybridScanStatsPolicyTest {
         sources.partitionPlan = plan;
         result = estimate(request(true, tsGe, false), sources);
         assertEquals(5000, result.scanStatistics().getOutputRowCount(), 0.001);
-        assertEquals(Statistics.StatsSource.TABLE_METADATA, result.scanStatistics().getStatsSource());
+        assertEquals(Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE, result.scanStatistics().getStatsSource());
         assertEquals(1, calls[0]);
 
         // rows that apply only some of the partition conjuncts cannot estimate the partly kept partitions: the
@@ -398,7 +429,7 @@ public class HybridScanStatsPolicyTest {
         sources.partitionPlan = plan;
         result = estimate(request(true, tsGe, false), sources);
         assertEquals(5000, result.scanStatistics().getOutputRowCount(), 0.001);
-        assertEquals(Statistics.StatsSource.TABLE_METADATA, result.scanStatistics().getStatsSource());
+        assertEquals(Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE, result.scanStatistics().getStatsSource());
 
         // a count that is exact anyway stands either way
         sources = new FakeSources(metadata(false));
@@ -434,6 +465,45 @@ public class HybridScanStatsPolicyTest {
         Statistics whole = metadata(false);
         sources.partitionPlan = plan(1, () -> whole);
         assertEquals(whole, collect(request(true), sources));
+    }
+
+    // A statistics connection reads no statistics for its table: a NaN row count would make every plan cost NaN.
+    @Test
+    public void testBlacklistWithoutAnalyzeGetsDefaultRowCount() {
+        FakeSources sources = new FakeSources(metadata(false));
+        sources.blocked = true;
+        sources.unknownAnalyze = true;
+        assertEquals(1, estimate(request(true), sources).scanStatistics().getOutputRowCount());
+        sources.unknownAnalyze = false;
+        sources.histogramOnlyAnalyze = true;
+        assertEquals(1, estimate(request(true), sources).scanStatistics().getOutputRowCount());
+        sources.hasAnalyze = false;
+        assertEquals(1, estimate(request(true), sources).scanStatistics().getOutputRowCount());
+        assertEquals(0, sources.metadataCalls);
+    }
+
+    // A histogram collected over 1M rows next to column statistics of 100 rows: scaled once, to the chosen row count,
+    // so the most common value keeps its 90% share instead of being rounded through the older row count first.
+    @Test
+    public void testHistogramScaledOnceToTheChosenRowCount() {
+        FakeSources sources = new FakeSources(metadata(false));
+        sources.histogram = new Histogram(List.of(new Bucket(0, 10, 100000L, 5000L)), Map.of("3", 900000L));
+        // the metadata row count of an Iceberg table
+        Histogram hybrid = estimate(request(true), sources).scanStatistics().getColumnStatistic(C1).getHistogram();
+        assertEquals(4500L, hybrid.getMCV().get("3"));
+        // the ANALYZE row count of a table without file-level metadata
+        Histogram analyze = estimate(request(false), sources).scanStatistics().getColumnStatistic(C1).getHistogram();
+        assertEquals(90L, analyze.getMCV().get("3"));
+    }
+
+    // A histogram alone has no row count: the metadata gives it, and the histogram is kept.
+    @Test
+    public void testHistogramWithoutColumnStatisticsUsesMetadataRowCount() {
+        FakeSources sources = new FakeSources(metadata(false));
+        sources.histogramOnlyAnalyze = true;
+        Statistics statistics = estimate(request(true), sources).scanStatistics();
+        assertEquals(5000, statistics.getOutputRowCount());
+        assertNotNull(statistics.getColumnStatistic(C1).getHistogram());
     }
 
     @Test

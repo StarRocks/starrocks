@@ -1078,6 +1078,13 @@ StarRocks は 2 種類の RF を提供します：ローカル RF とグロー�
 * **デフォルト**: false
 * **導入バージョン**: v3.2.3
 
+### enable_sleep_function
+
+* **スコープ**: Session、Global
+* **説明**: `sleep()` が実際にスリープするかどうか。`false` に設定すると、`sleep(n)` はスリープせずに通常の結果（`true`、引数が `NULL` の場合は `NULL`）をすぐに返します。`WHERE` 句の `sleep()` は行ごとに実行され、クエリ全体の間スキャンスレッドを占有します。アプリケーション経由で注入された SQL がすべての BE のスキャンスレッドを停滞させるのを防ぐため、管理者は `SET GLOBAL enable_sleep_function = false` を実行できます。他のグローバル変数と同様に、新しい値は現在のセッションと新しいセッションにのみ適用されます。既存の接続（アプリケーションの接続プール内の接続など）にも適用するには、[REFRESH CONNECTIONS](sql-statements/cluster-management/config_vars/REFRESH_CONNECTIONS.md) を実行します。すでに実行中のステートメントには影響しません。
+* **デフォルト**: `true`
+* **データ型**: boolean
+
 ### enable_sort_aggregate
 
 * **説明**: ソートされたストリーミングを有効にするかどうかを指定します。`true` はソートされたストリーミングが有効で、データストリーム内のデータをソートします。
@@ -1344,7 +1351,7 @@ Broker Load も、ジョブプロパティ `load_mem_limit` が指定されて�
 ### low_cardinality_optimize_v2
 
 * **スコープ**: Session
-* **説明**: オプティマイザが適用する low-cardinality 最適化のどのリライトを選択するかを制御するセッションレベルの boolean。`true` の場合、オプティマイザは `LowCardinalityRewriteRule` によって実装された新しい V2 リライト（`DecodeCollector` / `DecodeRewriter` を使用して low-cardinality な VARCHAR カラムをエンコード/デコード）を試行します。`false` の場合、オプティマイザは `AddDecodeNodeForDictStringRule` によって実装されたレガシーなリライトにフォールバックします。どちらのリライトを実行する場合でも `enableLowCardinalityOptimize` が有効である必要があり、`enableLowCardinalityOptimize` が無効な場合は low-cardinality のリライトは実行されません。この変数は適切な変換を選択するためにオプティマイザのツリー書き換え経路でチェックされます。
+* **説明**: 非推奨であり、効果はありません。レガシーな low-cardinality リライト（`AddDecodeNodeForDictStringRule`）は削除され、`cbo_enable_low_cardinality_optimize` が有効な場合、オプティマイザは常に `LowCardinalityRewriteRule` を使用します。既存の `SET` 文が引き続き成功するように、この変数は残されています。
 * **デフォルト**: `true`
 * **タイプ**: boolean
 * **導入バージョン**: v3.3.0, v3.4.0, v3.5.0
@@ -1448,7 +1455,7 @@ MySQL クライアント互換性のために使用されます。実際の用�
 
 ### one_tablet_opt_max_tablet_rows
 
-* **説明**: Tablet のサイズに基づいて単一 Tablet 最適化を制御します。クエリが単一の Tablet に絞り込まれると、StarRocks は集計を 1 フェーズで実行し、結果を単一ノードに集約して Shuffle を省略できます。小さな Tablet には効率的ですが、Tablet が大きい場合はクエリ全体を単一ノードで直列化します。選択された単一 Tablet の行数がこのしきい値を超える場合、この最適化は無効になり、通常の分散（Shuffle）プランが使用されます。`-1` に設定すると、このゲートが無効になり、Tablet のサイズに関係なく常に単一 Tablet 最適化が適用されます。
+* **説明**: クエリが 1 つの Tablet のみをスキャンする場合、StarRocks は集計を 1 フェーズで実行し、Shuffle を省略して結果を返すことができます。Tablet の行数がこのしきい値を超えると、通常は分散プランを使用します。範囲分散テーブルで範囲キーとソートキーの先頭列が同じ場合、StarRocks はその列のヒストグラムから対象範囲の行数を推定します。推定行数が 1,048,576 行以下で、かつこのしきい値以下であれば、単一 Tablet 最適化を適用できます。利用可能なヒストグラムがない場合は、Tablet 全体の行数で判断します。`-1` に設定すると、行数のチェックを無効にします。
 * **デフォルト**: 10000000
 * **データ型**: Long
 * **導入バージョン**: v4.2
