@@ -669,7 +669,10 @@ Status HiveDataSource::_decompose_conjunct_ctxs(RuntimeState* state) {
                 }
             }
         }
-        if (!single_slot || slot_ids.empty() || !single_field) {
+        // A conjunct calling rand() and the like stays with the scanner, which evaluates it per row: one by slot on a
+        // partition or extended column, constant within a scan range, would be evaluated once and keep or drop the
+        // whole range (e.g. a row sample rand() <= 0.1 * $sample_weight).
+        if (!single_slot || slot_ids.empty() || !single_field || root_expr->contains_random_value()) {
             _scanner_ctx.format_scan_context.conjuncts.scanner_ctxs.emplace_back(ctx);
             for (SlotId slot_id : slot_ids) {
                 _scanner_ctx.format_scan_context.conjuncts.slots_of_multi_field.insert(slot_id);
