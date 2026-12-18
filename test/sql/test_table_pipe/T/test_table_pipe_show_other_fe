@@ -1,0 +1,18 @@
+-- name: test_table_pipe_show_pipes_other_fe @cloud @multi_fe
+-- Test Point: SHOW PIPES run on a non-leader FE is forwarded to the leader, and the cells the leader leaves NULL stay
+--             NULL there instead of arriving as empty strings.
+-- Method: a suspended table pipe that has never run has a NULL LAST_ERROR, STATE_REASON and LAST_SUCCESS_TIME; SHOW
+--         PIPES on this FE and on another FE both print them as NULL.
+-- Scope: SHOW results forwarded from a non-leader FE (ShowResultSet.tothrift)
+create database db_${uuid0};
+use db_${uuid0};
+CLEANUP {
+    drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
+create table src (k bigint) duplicate key(k) distributed by hash(k) buckets 1;
+create table tgt (k bigint) duplicate key(k) distributed by hash(k) buckets 1;
+create pipe p as insert into tgt select k from src;
+alter pipe p suspend;
+other_fe: sync;
+show pipes where name = 'p';
+other_fe: show pipes where name = 'p';
