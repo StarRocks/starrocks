@@ -14,16 +14,23 @@
 
 package com.starrocks.metric;
 
+import com.starrocks.connector.CatalogConnector;
+import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.memory.MemoryStat;
 import com.starrocks.memory.MemoryTrackable;
 import com.starrocks.memory.MemoryUsageTracker;
+import com.starrocks.server.GlobalStateMgr;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -51,6 +58,7 @@ class MemoryUsageMetricsTest {
 
         var previousTasks = MemoryUsageTracker.REFERENCE.put("Task", Map.of("TaskRunManager", tasks));
         var previousTransactions = MemoryUsageTracker.REFERENCE.put("Transaction", Map.of("GlobalTransactionMgr", transactions));
+        var previousTaskUsage = MemoryUsageTracker.MEMORY_USAGE.remove("Task");
         var previousBytes = MetricRepo.GAUGE_MEMORY_USAGE_STATS;
         var previousCounts = MetricRepo.GAUGE_OBJECT_COUNT_STATS;
         try {
@@ -87,9 +95,68 @@ class MemoryUsageMetricsTest {
         } finally {
             MemoryUsageTracker.REFERENCE.compute("Task", (key, value) -> previousTasks);
             MemoryUsageTracker.REFERENCE.compute("Transaction", (key, value) -> previousTransactions);
+            MemoryUsageTracker.MEMORY_USAGE.compute("Task", (key, value) -> previousTaskUsage);
             MemoryUsageTracker.trackMemory();
             MetricRepo.GAUGE_MEMORY_USAGE_STATS = previousBytes;
             MetricRepo.GAUGE_OBJECT_COUNT_STATS = previousCounts;
+        }
+    }
+
+    @Test
+    void testConnectorCountsFollowCatalogLifecycle() {
+        var manager = GlobalStateMgr.getCurrentState().getConnectorMgr();
+        CatalogConnector connector = mock(CatalogConnector.class);
+        when(connector.supportMemoryTrack()).thenReturn(true);
+        when(connector.normalConnectorClassName()).thenReturn("TestConnector");
+        when(connector.estimateCount()).thenReturn(Map.of("Files", 7L));
+        var files = new MemoryUsageTracker.ObjectCount("Connector", "TestConnector.metrics_test", "Files", 7L);
+        manager.addConnector("metrics_test", connector);
+        var previous = MemoryUsageTracker.REFERENCE.put("Internal", Map.of("Tracker", () -> Map.of("Jobs", 2L)));
+        try {
+            MemoryUsageTracker.trackMemory();
+            var counts = MemoryUsageTracker.getObjectCounts();
+            assertTrue(counts.contains(new MemoryUsageTracker.ObjectCount("Internal", "Tracker", "Jobs", 2L)));
+            assertTrue(counts.contains(files));
+        } finally {
+            manager.removeConnector("metrics_test");
+            MemoryUsageTracker.REFERENCE.compute("Internal", (key, value) -> previous);
+            MemoryUsageTracker.trackMemory();
+        }
+        assertFalse(MemoryUsageTracker.getObjectCounts().contains(files));
+        verify(connector).estimateCount();
+        verify(connector, never()).estimateSize();
+    }
+
+    @ParameterizedTest(name = "Connector failure during discovery = {0}")
+    @ValueSource(booleans = {true, false})
+    void testInternalCountsRefreshOnConnectorFailure(boolean failDiscovery) {
+        var manager = GlobalStateMgr.getCurrentState().getConnectorMgr();
+        CatalogConnector connector = mock(CatalogConnector.class);
+        StarRocksConnectorException failure = new StarRocksConnectorException("test failure");
+        if (failDiscovery) {
+            when(connector.supportMemoryTrack()).thenThrow(failure);
+        } else {
+            when(connector.supportMemoryTrack()).thenReturn(true);
+            when(connector.normalConnectorClassName()).thenReturn("TestConnector");
+            when(connector.estimateCount()).thenThrow(failure);
+        }
+        MemoryTrackable internal = mock(MemoryTrackable.class);
+        when(internal.estimateCount()).thenReturn(Map.of("Jobs", 1L)).thenReturn(Map.of("Jobs", 2L));
+        manager.addConnector("metrics_test", connector);
+        var previous = MemoryUsageTracker.REFERENCE.put("Internal", Map.of("Tracker", internal));
+        try {
+            for (long jobs : List.of(1L, 2L)) {
+                assertSame(failure, assertThrows(StarRocksConnectorException.class, MemoryUsageTracker::trackMemory));
+                assertTrue(MemoryUsageTracker.getObjectCounts().contains(
+                        new MemoryUsageTracker.ObjectCount("Internal", "Tracker", "Jobs", jobs)));
+            }
+            verify(internal, times(2)).estimateCount();
+            verify(internal, never()).estimateSize();
+            verify(connector, never()).estimateSize();
+        } finally {
+            manager.removeConnector("metrics_test");
+            MemoryUsageTracker.REFERENCE.compute("Internal", (key, value) -> previous);
+            MemoryUsageTracker.trackMemory();
         }
     }
 

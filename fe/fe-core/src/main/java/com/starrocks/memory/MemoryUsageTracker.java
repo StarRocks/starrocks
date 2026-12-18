@@ -34,7 +34,6 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentSkipListMap;
@@ -123,9 +122,15 @@ public class MemoryUsageTracker extends FrontendDaemon {
 
     // Periodic call - only collects counts, no estimateSize()
     public static void trackMemory() {
-        Map<String, Map<String, MemoryTrackable>> trackers = new LinkedHashMap<>(REFERENCE);
-        trackers.put("Connector", GlobalStateMgr.getCurrentState().getConnectorMgr().getMemTrackers());
-        trackCount(trackers);
+        List<ObjectCount> counts = new ArrayList<>();
+        trackCount(REFERENCE, counts);
+        try {
+            trackCount(ImmutableMap.of("Connector",
+                    GlobalStateMgr.getCurrentState().getConnectorMgr().getMemTrackers()), counts);
+        } finally {
+            // Keep internal counts fresh even if connector discovery or sampling fails.
+            objectCounts = List.copyOf(counts);
+        }
 
         LOG.info("jvm: {}", getJVMMemory());
     }
@@ -219,8 +224,7 @@ public class MemoryUsageTracker extends FrontendDaemon {
         return jvmMap;
     }
 
-    private static void trackCount(Map<String, Map<String, MemoryTrackable>> trackers) {
-        List<ObjectCount> counts = new ArrayList<>();
+    private static void trackCount(Map<String, Map<String, MemoryTrackable>> trackers, List<ObjectCount> counts) {
         for (Map.Entry<String, Map<String, MemoryTrackable>> entry : trackers.entrySet()) {
             String moduleName = entry.getKey();
             Map<String, MemoryTrackable> statMap = entry.getValue();
@@ -239,8 +243,6 @@ public class MemoryUsageTracker extends FrontendDaemon {
                 LOG.info("Module {} - {}. Contains {}", moduleName, className, sb.toString());
             }
         }
-        // Publish a complete pass, dropping counters that disappeared since the previous pass.
-        objectCounts = List.copyOf(counts);
     }
 
     private static void collectFullMemory(Map<String, Map<String, MemoryTrackable>> trackers) {
