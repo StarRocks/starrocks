@@ -28,6 +28,8 @@ public class UpdateStmt extends DmlStmt {
     private final TableName tableName;
     private final List<ColumnAssignment> assignments;
     private final List<Relation> fromRelations;
+    // for each of fromRelations, whether LATERAL comes before it: FROM a, LATERAL b
+    private final List<Boolean> fromRelationLaterals;
     private final Expr wherePredicate;
     private final List<CTERelation> commonTableExpressions;
     private final Set<String> assignmentColumns;
@@ -44,8 +46,27 @@ public class UpdateStmt extends DmlStmt {
 
     public UpdateStmt(TableName tableName, List<ColumnAssignment> assignments, List<Relation> fromRelations,
                       Expr wherePredicate, List<CTERelation> commonTableExpressions, NodePosition pos) {
+<<<<<<< HEAD
         super(pos);
         this.tableName = tableName;
+=======
+        this(tableRef, assignments, fromRelations, wherePredicate, commonTableExpressions, null, pos);
+    }
+
+    public UpdateStmt(TableRef tableRef, List<ColumnAssignment> assignments, List<Relation> fromRelations,
+                      Expr wherePredicate, List<CTERelation> commonTableExpressions, String targetBranch,
+                      NodePosition pos) {
+        this(tableRef, assignments, fromRelations, null, wherePredicate, commonTableExpressions, targetBranch, pos);
+    }
+
+    public UpdateStmt(TableRef tableRef, List<ColumnAssignment> assignments, List<Relation> fromRelations,
+                      List<Boolean> fromRelationLaterals, Expr wherePredicate, List<CTERelation> commonTableExpressions,
+                      String targetBranch, NodePosition pos) {
+        super(pos);
+        this.fromRelationLaterals = fromRelationLaterals;
+        this.targetBranch = targetBranch;
+        this.tableRef = tableRef;
+>>>>>>> 60a036b ([BugFix] Keep LATERAL after a comma in FROM, in SELECT and UPDATE ... FROM (#86983))
         this.assignments = assignments;
         this.fromRelations = fromRelations;
         this.wherePredicate = wherePredicate;
@@ -81,6 +102,10 @@ public class UpdateStmt extends DmlStmt {
 
     public List<Relation> getFromRelations() {
         return fromRelations;
+    }
+
+    public boolean isLateralFromRelation(int index) {
+        return fromRelationLaterals != null && fromRelationLaterals.get(index);
     }
 
     public Expr getWherePredicate() {

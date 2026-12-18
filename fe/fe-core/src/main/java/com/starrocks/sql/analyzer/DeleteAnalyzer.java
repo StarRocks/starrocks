@@ -196,6 +196,134 @@ public class DeleteAnalyzer {
         properties.put(LoadStmt.TIMEOUT_PROPERTY, String.valueOf(session.getSessionVariable().getInsertTimeoutS()));
     }
 
+<<<<<<< HEAD
+=======
+    /**
+     * Analyze Iceberg table delete statement.
+     * For Iceberg delete, we convert:
+     *   DELETE FROM table WHERE condition
+     * to:
+     *   INSERT INTO iceberg_delete_sink
+     *   SELECT _file, _pos FROM table WHERE condition
+     */
+    private static void analyzeIcebergTable(DeleteStmt deleteStatement, Table table, ConnectContext session) {
+        deleteStatement.setTable(table);
+
+        if (deleteStatement.getWherePredicate() == null) {
+            throw new SemanticException("Delete must specify where clause to prevent full table delete");
+        }
+        if (deleteStatement.getPartitionNames() != null) {
+            throw new SemanticException("Delete for Iceberg table do not support specifying partitions",
+                    deleteStatement.getPartitionNames().getPos());
+        }
+
+        TableName tableName = TableName.fromTableRef(deleteStatement.getTableRef());
+        // Create select list: SELECT _file, _pos, partition_col1, partition_col2, ...
+        SelectList selectList = new SelectList();
+        // Add _file column
+        SlotRef filePathColumn = new SlotRef(tableName, IcebergTable.FILE_PATH);
+        selectList.addItem(new SelectListItem(filePathColumn, IcebergTable.FILE_PATH));
+
+        // Add _pos column
+        SlotRef posColumn = new SlotRef(tableName, IcebergTable.ROW_POSITION);
+        selectList.addItem(new SelectListItem(posColumn, IcebergTable.ROW_POSITION));
+
+        // Add partition columns for shuffle
+        List<Column> partitionColumns = table.getPartitionColumns().stream().filter(java.util.Objects::nonNull).toList();
+        for (Column partitionCol : partitionColumns) {
+            SlotRef partitionColumnRef = new SlotRef(tableName, partitionCol.getName());
+            selectList.addItem(new SelectListItem(partitionColumnRef, partitionCol.getName()));
+        }
+
+        // Create table relation with WHERE predicate
+        TableRelation tableRelation = new TableRelation(tableName);
+        AnalyzerUtils.setIcebergWriteBranch(tableRelation, table, deleteStatement.getTargetBranch());
+        Relation relation = tableRelation;
+        if (deleteStatement.getUsingRelations() != null) {
+            List<Relation> usingRelations = deleteStatement.getUsingRelations();
+            for (int i = 0; i < usingRelations.size(); i++) {
+                relation = new JoinRelation(null, relation, usingRelations.get(i), null,
+                        deleteStatement.isLateralUsingRelation(i));
+            }
+            // a row joined to several USING rows must be deleted once, or the delete file counts it twice
+            selectList.setIsDistinct(true);
+        }
+        SelectRelation selectRelation = new SelectRelation(
+                selectList,
+                relation,
+                deleteStatement.getWherePredicate(),
+                null,
+                null
+        );
+        if (deleteStatement.getCommonTableExpressions() != null) {
+            deleteStatement.getCommonTableExpressions().forEach(selectRelation::addCTERelation);
+        }
+
+        // Create query statement
+        QueryStatement queryStatement = new QueryStatement(selectRelation);
+        queryStatement.setIsExplain(deleteStatement.isExplain(), deleteStatement.getExplainLevel());
+
+        // Analyze the query statement
+        new QueryAnalyzer(session).analyze(queryStatement);
+        deleteStatement.setQueryStatement(queryStatement);
+    }
+
+    private static void analyzePaimonTable(DeleteStmt deleteStatement, PaimonTable paimonTable,
+                                           ConnectContext session) {
+        PaimonTable writeTarget = PaimonUtils.prepareDmlWriteTarget(
+                paimonTable, session, deleteStatement.getTargetBranch(), "DELETE");
+        if (writeTarget.getPrimaryKeyColumnNames().isEmpty()) {
+            throw new SemanticException("Paimon DELETE is only supported for primary-key tables");
+        }
+        if (new CoreOptions(writeTarget.getNativeTable().options()).ignoreDelete()) {
+            throw new SemanticException("Paimon DELETE is not supported when table option 'ignore-delete' is true");
+        }
+        if (deleteStatement.getPartitionNames() != null) {
+            throw new SemanticException("Delete for Paimon table does not support specifying partitions",
+                    deleteStatement.getPartitionNames().getPos());
+        }
+        if (deleteStatement.getUsingRelations() != null) {
+            throw new SemanticException("Delete for Paimon table does not support `using` clause");
+        }
+        if (deleteStatement.getCommonTableExpressions() != null) {
+            throw new SemanticException("Delete for Paimon table does not support `with` clause");
+        }
+
+        TableName tableName = TableName.fromTableRef(deleteStatement.getTableRef());
+        List<Column> targetColumns = writeTarget.getFullSchema();
+        SelectList selectList = new SelectList();
+        for (Column col : targetColumns) {
+            selectList.addItem(new SelectListItem(new SlotRef(tableName, col.getName()), col.getName()));
+        }
+
+        TableRelation tableRelation = new TableRelation(tableName);
+        tableRelation.setTable(writeTarget);
+        SelectRelation selectRelation = new SelectRelation(
+                selectList,
+                tableRelation,
+                deleteStatement.getWherePredicate(),
+                null,
+                null
+        );
+        QueryStatement queryStatement = new QueryStatement(selectRelation);
+        queryStatement.setIsExplain(deleteStatement.isExplain(), deleteStatement.getExplainLevel());
+        new QueryAnalyzer(session).analyze(queryStatement);
+
+        List<Expr> outputExprs = queryStatement.getQueryRelation().getOutputExpression();
+        List<Expr> castOutputExprs = Lists.newArrayListWithCapacity(targetColumns.size());
+        for (int i = 0; i < targetColumns.size(); i++) {
+            castOutputExprs.add(TypeManager.addCastExpr(outputExprs.get(i), targetColumns.get(i).getType()));
+        }
+        ((SelectRelation) queryStatement.getQueryRelation()).setOutputExpr(castOutputExprs);
+        ((SelectRelation) queryStatement.getQueryRelation()).setColumnOutputNames(
+                targetColumns.stream().map(Column::getName).collect(Collectors.toList()));
+
+        deleteStatement.setTable(writeTarget);
+        deleteStatement.setQueryStatement(queryStatement);
+    }
+
+
+>>>>>>> 60a036b ([BugFix] Keep LATERAL after a comma in FROM, in SELECT and UPDATE ... FROM (#86983))
     public static void analyze(DeleteStmt deleteStatement, ConnectContext session) {
         analyzeProperties(deleteStatement, session);
 
@@ -252,8 +380,10 @@ public class DeleteAnalyzer {
 
         Relation relation = new TableRelation(tableName);
         if (deleteStatement.getUsingRelations() != null) {
-            for (Relation r : deleteStatement.getUsingRelations()) {
-                relation = new JoinRelation(null, relation, r, null, false);
+            List<Relation> usingRelations = deleteStatement.getUsingRelations();
+            for (int i = 0; i < usingRelations.size(); i++) {
+                relation = new JoinRelation(null, relation, usingRelations.get(i), null,
+                        deleteStatement.isLateralUsingRelation(i));
             }
         }
         SelectRelation selectRelation =
