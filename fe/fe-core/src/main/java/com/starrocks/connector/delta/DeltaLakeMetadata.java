@@ -20,6 +20,7 @@ import com.starrocks.catalog.Database;
 import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.Table;
+import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
@@ -32,8 +33,10 @@ import com.starrocks.connector.GetRemoteFilesParams;
 import com.starrocks.connector.HdfsEnvironment;
 import com.starrocks.connector.MetastoreType;
 import com.starrocks.connector.PartitionCastPredicatePruner;
+import com.starrocks.connector.PartitionUtil;
 import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.RemoteFileInfoSource;
+import com.starrocks.connector.ScanBudgetSampler;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.connector.statistics.TableChangesSince;
@@ -69,13 +72,17 @@ import org.apache.logging.log4j.Logger;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -135,8 +142,12 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
     public List<RemoteFileInfo> getRemoteFiles(Table table, GetRemoteFilesParams params) {
         List<RemoteFileInfo> files = new ArrayList<>();
         try (Timer ignored = Tracers.watchScope(Tracers.get(), EXTERNAL, "DELTA_LAKE.processSplit." + table.getName());
+<<<<<<< HEAD
                 CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator =
                         buildFileScanTaskIterator(table, params.getPredicate(), params.isEnableColumnStats())) {
+=======
+                CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator = scanFileTasks(table, params)) {
+>>>>>>> 1a8cccc2580... [Enhancement][RB-1306] Add bounded-cost scan budget and histogram support for Delta Lake ANALYZE (#74469)
             while (iterator.hasNext()) {
                 files.add(new DeltaRemoteFileInfo(iterator.next().first));
             }
@@ -353,15 +364,15 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         DeltaLakeEngine engine = (DeltaLakeEngine) table.getDeltaEngine();
         StructType schema = metadata.getSchema();
         Set<String> partitionColumns = metadata.getPartitionColNames();
-        List<String> fieldNames = columns.values().stream().map(Column::getName).collect(Collectors.toList());
+        // Only columns the Delta log schema knows: a hidden meta column such as _file has no Delta stats.
+        List<String> fieldNames = columns.values().stream().map(Column::getName)
+                .filter(column -> schema.indexOf(column) >= 0).collect(Collectors.toList());
         Set<String> nonPartitionPrimitiveColumns = fieldNames.stream()
-                .filter(column -> schema.get(column) != null
-                        && DeltaDataType.canUseStatsType(schema.get(column).getDataType())
+                .filter(column -> DeltaDataType.canUseStatsType(schema.get(column).getDataType())
                         && !partitionColumns.contains(column))
                 .collect(Collectors.toSet());
         Set<String> partitionPrimitiveColumns = fieldNames.stream()
-                .filter(column -> schema.get(column) != null
-                        && DeltaDataType.canUseStatsType(schema.get(column).getDataType())
+                .filter(column -> DeltaDataType.canUseStatsType(schema.get(column).getDataType())
                         && partitionColumns.contains(column))
                 .collect(Collectors.toSet());
 
@@ -530,6 +541,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
     // `needStats`. `deadline`: checked before each batch and each file read, past it the iterator throws
     // DeadlinePassed. The caller wraps it with the engine's file system access.
     private CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> scanFiles(
+<<<<<<< HEAD
             Table table, Predicate deltaLakePredicate, boolean needStats, ScanStatsDeadline deadline) {
         DeltaLakeTable deltaLakeTable = (DeltaLakeTable) table;
         Metadata metadata = deltaLakeTable.getDeltaMetadata();
@@ -538,6 +550,22 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         ScanBuilderImpl scanBuilder = (ScanBuilderImpl) snapshot.getScanBuilder();
         ScanImpl scan = (ScanImpl) scanBuilder.withFilter(deltaLakePredicate).build();
         long estimateRowSize = table.getColumns().stream().mapToInt(column -> column.getType().getTypeSize()).sum();
+=======
+            Table table, DeltaScanContext context, Predicate deltaLakePredicate, boolean needStats,
+            ScanStatsDeadline deadline) {
+        return scanFiles(context, deltaLakePredicate, needStats, deadline, estimateRowSize(table, context));
+    }
+
+    private static CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> scanFiles(
+            DeltaScanContext context, Predicate deltaLakePredicate, boolean needStats, ScanStatsDeadline deadline,
+            long estimateRowSize) {
+        Metadata metadata = context.metadata();
+        DeltaLakeEngine engine = (DeltaLakeEngine) context.engine();
+        SnapshotImpl snapshot = context.snapshot();
+        ScanBuilderImpl scanBuilder = (ScanBuilderImpl) snapshot.getScanBuilder();
+        ScanImpl scan = (ScanImpl) (deltaLakePredicate == null ? scanBuilder.build()
+                : scanBuilder.withFilter(deltaLakePredicate).build());
+>>>>>>> 1a8cccc2580... [Enhancement][RB-1306] Add bounded-cost scan budget and histogram support for Delta Lake ANALYZE (#74469)
         return new CloseableIterator<>() {
             CloseableIterator<FilteredColumnarBatch> scanFilesAsBatches;
             CloseableIterator<Row> scanFileRows;
@@ -648,9 +676,249 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         return result;
     }
 
+<<<<<<< HEAD
     private RemoteFileInfoSource buildRemoteInfoSource(Table table, GetRemoteFilesParams params) {
         CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator =
                 buildFileScanTaskIterator(table, params.getPredicate(), params.isEnableColumnStats());
+=======
+    // Overridable for a connector whose scan carries its own snapshot and engine.
+    protected DeltaScanContext scanContext(Table table, GetRemoteFilesParams params) {
+        return DeltaScanContext.of((DeltaLakeTable) table);
+    }
+
+    // Bytes per row for an add-file without numRecords; overridable for a table holding a narrowed schema.
+    protected long estimateRowSize(Table table, DeltaScanContext context) {
+        return defaultRowSize(table);
+    }
+
+    // Bytes per visible column of a row, for an add-file without numRecords. Hidden meta columns are not read;
+    // a governed view overrides this with the physical table's row width.
+    static long defaultRowSize(Table table) {
+        if (table instanceof DeltaLakeTable deltaTable) {
+            return deltaTable.getRowSizeForEstimation();
+        }
+        return table.getFullVisibleSchema().stream().mapToInt(column -> column.getType().getTypeSize()).sum();
+    }
+
+    // Per-partition live row counts from the transaction log's add-files, for bounded-cost ANALYZE extrapolation.
+    // Only add-files with an explicit numRecords (minus their deletion vector cardinality) contribute: a partition
+    // holding an add-file whose row count would have to be estimated from bytes is left out, because an estimate
+    // cannot be a fallback total (it could exceed the exact rows a full scan reports). Returns an empty map when
+    // maxFiles / deadlineMillis / cancelled ends the scan early, since a partial scan cannot give a partition total.
+    public static Map<String, Long> partitionRowCounts(DeltaLakeTable table) {
+        return partitionRowCounts(table, 0, 0, null);
+    }
+
+    public static Map<String, Long> partitionRowCounts(DeltaLakeTable table, long maxFiles, long deadlineMillis,
+                                                        BooleanSupplier cancelled) {
+        DeltaScanContext context = DeltaScanContext.of(table);
+        List<String> partitionColumns = table.getPartitionColumnNames();
+        long rowSize = Math.max(1, defaultRowSize(table));
+        Map<String, long[]> perPartition = new HashMap<>(); // partition -> {rows, exact(1) / unknown(0)}
+        long seen = 0;
+        CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> files =
+                ((DeltaLakeEngine) context.engine()).withFileSystemAccess(
+                        scanFiles(context, null, false, ScanStatsDeadline.NONE, rowSize));
+        try (files) {
+            while (files.hasNext()) {
+                if (cancelled != null && cancelled.getAsBoolean()) {
+                    LOG.info("[ExternalStats] Delta partition row-count scan stopped early | table={} files={} " +
+                            "reason=cancelled", table.getName(), seen);
+                    return Collections.emptyMap();
+                }
+                if (deadlineMillis > 0 && System.currentTimeMillis() > deadlineMillis) {
+                    LOG.info("[ExternalStats] Delta partition row-count scan stopped early | table={} files={} " +
+                            "reason=deadline", table.getName(), seen);
+                    return Collections.emptyMap();
+                }
+                if (maxFiles > 0 && seen >= maxFiles) {
+                    LOG.info("[ExternalStats] Delta partition row-count scan stopped early | table={} files={} " +
+                            "reason=maxFiles", table.getName(), seen);
+                    return Collections.emptyMap();
+                }
+                seen++;
+                FileScanTask task = files.next().first;
+                String partitionName;
+                if (partitionColumns.isEmpty()) {
+                    partitionName = table.getName();
+                } else {
+                    List<String> values = new ArrayList<>(partitionColumns.size());
+                    for (String column : partitionColumns) {
+                        values.add(task.getPartitionValues().get(column));
+                    }
+                    partitionName = PartitionUtil.toHivePartitionName(partitionColumns, values);
+                }
+                long[] agg = perPartition.computeIfAbsent(partitionName, key -> new long[] {0, 1});
+                if (task.isRecordsEstimated()) {
+                    agg[1] = 0;
+                    continue;
+                }
+                long rows = task.getRecords();
+                if (task.getDv() != null) {
+                    long cardinality = task.getDv().getCardinality();
+                    if (cardinality < 0) {
+                        agg[1] = 0;
+                        continue;
+                    }
+                    if (cardinality > 0) {
+                        rows = Math.max(0, rows - cardinality);
+                    }
+                }
+                agg[0] += Math.max(0, rows);
+            }
+        } catch (IOException e) {
+            throw new StarRocksConnectorException("Failed to collect Delta Lake partition row counts", e);
+        }
+        Map<String, Long> counts = new HashMap<>();
+        for (Map.Entry<String, long[]> entry : perPartition.entrySet()) {
+            if (entry.getValue()[1] == 1) {
+                counts.put(entry.getKey(), entry.getValue()[0]);
+            }
+        }
+        return counts;
+    }
+
+    // The files of a remote-files request, with the bounded-cost statistics-scan budget applied when the request
+    // carries one. Shared with a governed catalog's enumeration.
+    protected CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> scanFileTasks(Table table,
+                                                                                              GetRemoteFilesParams params) {
+        DeltaScanContext context = scanContext(table, params);
+        CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator =
+                buildFileScanTaskIterator(table, context, params.getPredicate(), params.isEnableColumnStats());
+        return maybeApplyScanBudget(iterator, table, context, params);
+    }
+
+    private CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> maybeApplyScanBudget(
+            CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> delegate, Table table,
+            DeltaScanContext context, GetRemoteFilesParams params) {
+        if (params == null || !params.hasScanBudget()) {
+            return delegate;
+        }
+        long rowSize = Math.max(1, estimateRowSize(table, context));
+        long filesCap = params.getScanFilesCap();
+        return boundedFileScanTaskIterator(delegate, rowSize, params.getScanBytesCap(), filesCap,
+                params.getScanRowsCap(), ScanBudgetSampler.maxEnumeratedFiles(filesCap,
+                        Config.connector_table_analyze_sample_enumeration_ratio));
+    }
+
+    // Package-private for unit testing. Wraps a delta file-scan-task iterator with the bounded-cost
+    // statistics-scan budget through the connector-neutral sampler (ScanBudgetSampler).
+    static CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> boundedFileScanTaskIterator(
+            CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> delegate, long rowSize,
+            long bytesCap, long filesCap, long rowsCap, long maxEnumerated) {
+        ScanBudgetSampler.CloseableTaskIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator =
+                ScanBudgetSampler.boundedIterator(skipEmptyTasks(delegate), taskView(rowSize), bytesCap, filesCap,
+                        rowsCap, maxEnumerated);
+        return new CloseableIterator<>() {
+            @Override
+            public boolean hasNext() {
+                return iterator.hasNext();
+            }
+
+            @Override
+            public Pair<FileScanTask, DeltaLakeAddFileStatsSerDe> next() {
+                return iterator.next();
+            }
+
+            @Override
+            public void close() {
+                iterator.close();
+            }
+        };
+    }
+
+    // Package-private for unit testing. Picks the statistics sample under the bounded-cost scan budget.
+    @VisibleForTesting
+    static List<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> pickSampleTasks(
+            Iterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> tasks, long rowSize, long bytesCap,
+            long filesCap, long rowsCap, long maxEnumerated) {
+        return ScanBudgetSampler.pickSampleTasks(tasks, taskView(rowSize), bytesCap, filesCap, rowsCap, maxEnumerated);
+    }
+
+    private static Function<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>, ScanBudgetSampler.Task> taskView(
+            long rowSize) {
+        return pair -> {
+            FileScanTask task = pair.first;
+            long bytes = task.getFileSize();
+            long rows;
+            if (task.isRecordsEstimated()) {
+                // An add-file without numRecords: estimate by the row width, the same fallback the scan uses.
+                // A non-empty file costs at least one row so a rows-only cap still binds on tiny files.
+                rows = bytes > 0 ? Math.max(1, bytes / Math.max(1, rowSize)) : 0;
+            } else {
+                rows = task.getRecords();
+                if (task.getDv() != null && task.getDv().getCardinality() > 0) {
+                    rows = Math.max(0, rows - task.getDv().getCardinality());
+                }
+            }
+            return new ScanBudgetSampler.Task(sampleHash(task), bytes, Math.max(0, rows));
+        };
+    }
+
+    // Drops add-files that provably hold no live rows before the statistics sample picks among them, so a very
+    // small files cap cannot select only empty files and collect a zero-row sample from a non-empty partition.
+    private static CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> skipEmptyTasks(
+            CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> delegate) {
+        return new CloseableIterator<>() {
+            private Pair<FileScanTask, DeltaLakeAddFileStatsSerDe> next;
+            private boolean finished;
+
+            private void advance() {
+                while (next == null && !finished) {
+                    if (!delegate.hasNext()) {
+                        finished = true;
+                        break;
+                    }
+                    Pair<FileScanTask, DeltaLakeAddFileStatsSerDe> candidate = delegate.next();
+                    if (!isEmptyForStatistics(candidate.first)) {
+                        next = candidate;
+                    }
+                }
+            }
+
+            @Override
+            public boolean hasNext() {
+                advance();
+                return next != null;
+            }
+
+            @Override
+            public Pair<FileScanTask, DeltaLakeAddFileStatsSerDe> next() {
+                advance();
+                if (next == null) {
+                    throw new NoSuchElementException();
+                }
+                Pair<FileScanTask, DeltaLakeAddFileStatsSerDe> result = next;
+                next = null;
+                return result;
+            }
+
+            @Override
+            public void close() throws IOException {
+                delegate.close();
+            }
+        };
+    }
+
+    private static boolean isEmptyForStatistics(FileScanTask task) {
+        if (task.isRecordsEstimated()) {
+            return task.getFileSize() <= 0;
+        }
+        long rows = task.getRecords();
+        if (task.getDv() != null && task.getDv().getCardinality() > 0) {
+            rows = Math.max(0, rows - task.getDv().getCardinality());
+        }
+        return rows <= 0;
+    }
+
+    @VisibleForTesting
+    static long sampleHash(FileScanTask task) {
+        return ScanBudgetSampler.sampleHash(task.getFileStatus().getPath(), 0);
+    }
+
+    private RemoteFileInfoSource buildRemoteInfoSource(Table table, GetRemoteFilesParams params) {
+        CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator = scanFileTasks(table, params);
+>>>>>>> 1a8cccc2580... [Enhancement][RB-1306] Add bounded-cost scan budget and histogram support for Delta Lake ANALYZE (#74469)
         return new RemoteFileInfoSource() {
             @Override
             public RemoteFileInfo getOutput() {

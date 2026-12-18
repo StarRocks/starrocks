@@ -112,6 +112,29 @@ public class ExternalHistogramStatisticsCollectJobTest extends HistogramStatisti
         Assertions.assertFalse(icebergJob(noFilesCap).isWeightedSample());
     }
 
+    @Test
+    public void testDeltaHistogramNullsTheMostCommonValuesInTheProjection() {
+        ExternalHistogramTraits traits = deltaTraits();
+        String sql = traits.buildHistogramQuery(0.1, 64L, Map.of("1", "10"), "c1", IntegerType.BIGINT);
+        Assertions.assertTrue(sql.contains("SELECT if(`c1` in (1), NULL, `c1`) as column_key"), sql);
+        Assertions.assertFalse(sql.contains("not in"), sql);
+    }
+
+    private static ExternalHistogramTraits deltaTraits() {
+        Table table = Mockito.mock(Table.class);
+        Mockito.when(table.isDeltalakeTable()).thenReturn(true);
+        Mockito.when(table.getName()).thenReturn("t1");
+        Mockito.when(table.getUUID()).thenReturn("delta0.db1.t1");
+        ExternalHistogramStatisticsCollectJob job = new ExternalHistogramStatisticsCollectJob("delta0",
+                new Database(1, "db1"), table, List.of("c1"), List.of(IntegerType.BIGINT),
+                StatsConstants.AnalyzeType.HISTOGRAM, StatsConstants.ScheduleType.ONCE, Maps.newHashMap());
+        return new ExternalHistogramTraits(job, new HistogramCollectParams(Map.of(
+                StatsConstants.HISTOGRAM_SAMPLE_RATIO, "0.1",
+                StatsConstants.HISTOGRAM_BUCKET_NUM, "64",
+                StatsConstants.HISTOGRAM_MCV_SIZE, "100",
+                StatsConstants.HISTOGRAM_COLLECT_BUCKET_NDV_MODE, "none")));
+    }
+
     private static ExternalHistogramTraits icebergTraits() {
         return icebergTraits(Maps.newHashMap());
     }

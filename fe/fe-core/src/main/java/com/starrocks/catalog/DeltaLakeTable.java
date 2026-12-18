@@ -55,6 +55,8 @@ public class DeltaLakeTable extends Table {
     private MetastoreTable metastoreTable;
 
     public static final String PARTITION_NULL_VALUE = "null";
+    // Hidden meta column carrying the scanned file's path, filled per scan range as an extended column.
+    public static final String FILE_PATH = "_file";
 
     public DeltaLakeTable() {
         super(TableType.DELTALAKE);
@@ -158,6 +160,27 @@ public class DeltaLakeTable extends Table {
         return partColumnNames.isEmpty();
     }
 
+<<<<<<< HEAD
+=======
+    // User-visible schema: synthetic hidden meta columns (such as _file) stay in getFullSchema() for internal
+    // statistics SQL and scan planning, but do not appear in SHOW COLUMNS or the MySQL field list.
+    @Override
+    public List<Column> getBaseSchema() {
+        return getFullVisibleSchema();
+    }
+
+    // Bytes per row for an add-file without numRecords, over the visible columns.
+    public long getRowSizeForEstimation() {
+        return fullSchema.stream().filter(column -> !column.isHidden())
+                .mapToInt(column -> column.getType().getTypeSize()).sum();
+    }
+
+    // Overridable for a table whose log metadata is unreachable once planning is over.
+    public RemoteFileInputFormat getRemoteFileFormat() {
+        return DeltaUtils.getRemoteFileFormat(getDeltaMetadata().getFormat().getProvider());
+    }
+
+>>>>>>> 1a8cccc2580... [Enhancement][RB-1306] Add bounded-cost scan budget and histogram support for Delta Lake ANALYZE (#74469)
     public THdfsPartition toHdfsPartition(DescriptorTable.ReferencedPartitionInfo info) {
         Metadata deltaMetadata = getDeltaMetadata();
         PartitionKey key = info.getKey();
@@ -192,7 +215,7 @@ public class DeltaLakeTable extends Table {
             partitionColumnNames.add(column.getName());
         }
 
-        for (Column column : getBaseSchema()) {
+        for (Column column : getFullSchema()) {
             if (partitionColumnNames.contains(column.getName())) {
                 continue;
             }

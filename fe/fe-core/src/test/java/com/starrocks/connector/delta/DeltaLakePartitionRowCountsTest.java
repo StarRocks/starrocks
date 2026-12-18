@@ -1,0 +1,145 @@
+// Copyright 2021-present StarRocks, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package com.starrocks.connector.delta;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.starrocks.catalog.DeltaLakeTable;
+import com.starrocks.connector.hive.IHiveMetastore;
+import com.starrocks.connector.metastore.MetastoreTable;
+import io.delta.kernel.internal.SnapshotImpl;
+import org.apache.hadoop.conf.Configuration;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.mockito.Mockito;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+
+// Per-partition row counts from the Delta transaction log, used by bounded-cost ANALYZE extrapolation.
+public class DeltaLakePartitionRowCountsTest {
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    @TempDir
+    public Path temp;
+
+    private DeltaLakeTable table(Path tableDir, String schema, String partitionColumns, String... adds)
+            throws Exception {
+        return tableWithConfig(tableDir, schema, partitionColumns, "{}", adds);
+    }
+
+    private DeltaLakeTable tableWithConfig(Path tableDir, String schema, String partitionColumns,
+                                           String configuration, String... adds) throws Exception {
+        Path log = Files.createDirectories(tableDir.resolve("_delta_log"));
+        StringBuilder sb = new StringBuilder();
+        sb.append("{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":2}}\n");
+        sb.append("{\"metaData\":{\"id\":\"test\",\"format\":{\"provider\":\"parquet\",\"options\":{}},"
+                + "\"schemaString\":").append(MAPPER.writeValueAsString(schema))
+                .append(",\"partitionColumns\":").append(partitionColumns)
+                .append(",\"configuration\":").append(configuration).append(",\"createdTime\":0}}\n");
+        for (String add : adds) {
+            sb.append("{\"add\":").append(add).append("}\n");
+        }
+        Files.writeString(log.resolve("00000000000000000000.json"), sb.toString());
+
+        DeltaLakeEngine engine = DeltaLakeEngine.create(new Configuration(),
+                new DeltaLakeCatalogProperties(Map.of()), null, null, false);
+        SnapshotImpl snapshot = (SnapshotImpl) io.delta.kernel.Table.forPath(engine, tableDir.toString())
+                .getLatestSnapshot(engine);
+        return DeltaUtils.convertDeltaSnapshotToSRTable("delta0",
+                new DeltaLakeSnapshot("db", "t", engine, snapshot,
+                        new MetastoreTable("db", "t", tableDir.toString(), 0)));
+    }
+
+    private static String add(String path, String partitionValues, long size, String stats) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("{\"path\":\"").append(path).append("\",\"partitionValues\":").append(partitionValues)
+                .append(",\"size\":").append(size).append(",\"modificationTime\":0,\"dataChange\":true");
+        if (stats != null) {
+            sb.append(",\"stats\":").append(stats);
+        }
+        sb.append("}");
+        return sb.toString();
+    }
+
+    @Test
+    public void testPartitionRowCountsFromNumRecordsAndBytesFallback() throws Exception {
+        String schema = "{\"type\":\"struct\",\"fields\":["
+                + "{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}},"
+                + "{\"name\":\"p\",\"type\":\"string\",\"nullable\":true,\"metadata\":{}}]}";
+        DeltaLakeTable table = table(temp.resolve("table"), schema, "[\"p\"]",
+                add("p=a/a.parquet", "{\"p\":\"a\"}", 1000, "\"{\\\"numRecords\\\":100}\""),
+                add("p=a/b.parquet", "{\"p\":\"a\"}", 1000, "\"{\\\"numRecords\\\":50}\""),
+                add("p=b/c.parquet", "{\"p\":\"b\"}", 2000, null),
+                add("p=c/d.parquet", "{\"p\":\"c\"}", 2000, "\"{\\\"numRecords\\\":0}\""));
+
+        Map<String, Long> counts = DeltaLakeMetadata.partitionRowCounts(table);
+        Assertions.assertEquals(150L, counts.get("p=a"));
+        // A partition whose only add-file has no numRecords has an unknown total, not a bytes estimate.
+        Assertions.assertFalse(counts.containsKey("p=b"));
+        // An explicit numRecords of 0 is an exact zero-row partition.
+        Assertions.assertEquals(0L, counts.get("p=c"));
+    }
+
+    @Test
+    public void testBoundedScanStopsEarly() throws Exception {
+        String schema = "{\"type\":\"struct\",\"fields\":["
+                + "{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}}]}";
+        DeltaLakeTable table = table(temp.resolve("bounded"), schema, "[]",
+                add("a.parquet", "{}", 1000, "\"{\\\"numRecords\\\":7}\""),
+                add("b.parquet", "{}", 1000, "\"{\\\"numRecords\\\":3}\""));
+        Assertions.assertTrue(DeltaLakeMetadata.partitionRowCounts(table, 1, 0, null).isEmpty());
+        Assertions.assertTrue(DeltaLakeMetadata.partitionRowCounts(table, 0, System.currentTimeMillis() - 1, null)
+                .isEmpty());
+        Assertions.assertTrue(DeltaLakeMetadata.partitionRowCounts(table, 0, 0, () -> true).isEmpty());
+    }
+
+    @Test
+    public void testColumnMappedPartitionEnumerationUsesLogicalNames() throws Exception {
+        String schema = "{\"type\":\"struct\",\"fields\":["
+                + "{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}},"
+                + "{\"name\":\"p\",\"type\":\"string\",\"nullable\":true,\"metadata\":{"
+                + "\"delta.columnMapping.id\":1,\"delta.columnMapping.physicalName\":\"col-p\"}}]}";
+        Path dir = temp.resolve("cm");
+        DeltaLakeTable table = tableWithConfig(dir, schema, "[\"p\"]",
+                "{\"delta.columnMapping.mode\":\"name\"}",
+                add("p=a/a.parquet", "{\"col-p\":\"a\"}", 1000, "\"{\\\"numRecords\\\":100}\""));
+
+        Assertions.assertEquals(Map.of("p=a", 100L), DeltaLakeMetadata.partitionRowCounts(table));
+        IHiveMetastore delegate = Mockito.mock(IHiveMetastore.class);
+        Mockito.when(delegate.getMetastoreTable("db", "t"))
+                .thenReturn(new MetastoreTable("db", "t", dir.toString(), 0));
+        HMSBackedDeltaMetastore metastore = new HMSBackedDeltaMetastore("delta-cm-test", delegate,
+                new Configuration(), new DeltaLakeCatalogProperties(Map.of()));
+        try {
+            Assertions.assertEquals(List.of("p=a"), metastore.getPartitionKeys("db", "t"));
+        } finally {
+            metastore.releaseCaches();
+        }
+    }
+
+    @Test
+    public void testUnpartitionedTableIsKeyedByName() throws Exception {
+        String schema = "{\"type\":\"struct\",\"fields\":["
+                + "{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}}]}";
+        DeltaLakeTable table = table(temp.resolve("flat"), schema, "[]",
+                add("a.parquet", "{}", 1000, "\"{\\\"numRecords\\\":7}\""),
+                add("b.parquet", "{}", 1000, "\"{\\\"numRecords\\\":3}\""));
+
+        Assertions.assertEquals(Map.of("t", 10L), DeltaLakeMetadata.partitionRowCounts(table));
+    }
+}

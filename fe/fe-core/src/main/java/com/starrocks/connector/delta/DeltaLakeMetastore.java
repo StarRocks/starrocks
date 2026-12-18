@@ -38,7 +38,6 @@ import io.delta.kernel.data.ColumnarBatch;
 import io.delta.kernel.data.FilteredColumnarBatch;
 import io.delta.kernel.data.Row;
 import io.delta.kernel.exceptions.TableNotFoundException;
-import io.delta.kernel.internal.InternalScanFileUtils;
 import io.delta.kernel.internal.SnapshotImpl;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.utils.CloseableIterator;
@@ -194,6 +193,7 @@ public abstract class DeltaLakeMetastore implements IDeltaLakeMetastore {
 
         ScanBuilder scanBuilder = deltaLakeTable.getDeltaSnapshot().getScanBuilder();
         Scan scan = scanBuilder.build();
+        ScanFileUtils.RowContext rowContext = new ScanFileUtils.RowContext(deltaLakeTable.getDeltaMetadata());
         try (FileSystemAccess access = deltaEngine.acquireFileSystemAccess();
                 CloseableIterator<FilteredColumnarBatch> scanFilesAsBatches = scan.getScanFiles(deltaEngine)) {
             while (scanFilesAsBatches.hasNext()) {
@@ -202,7 +202,12 @@ public abstract class DeltaLakeMetastore implements IDeltaLakeMetastore {
                 try (CloseableIterator<Row> scanFileRows = scanFileBatch.getRows()) {
                     while (scanFileRows.hasNext()) {
                         Row scanFileRow = scanFileRows.next();
+<<<<<<< HEAD
                         Map<String, String> partitionValueMap = InternalScanFileUtils.getPartitionValues(scanFileRow);
+=======
+                        Map<String, String> partitionValueMap =
+                                ScanFileUtils.toLogicalPartitionValues(scanFileRow, rowContext);
+>>>>>>> 1a8cccc2580... [Enhancement][RB-1306] Add bounded-cost scan budget and histogram support for Delta Lake ANALYZE (#74469)
                         List<String> partitionValues =
                                 partitionColumnNames.stream().map(partitionValueMap::get).collect(
                                         Collectors.toList());
