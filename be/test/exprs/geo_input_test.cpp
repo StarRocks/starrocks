@@ -66,51 +66,51 @@ template <LogicalType Type>
 void check_unwrap(const GeoColumnDescriptor& desc) {
     {
         ColumnPtr plain = two_rows(desc);
-        auto input = geo_input<Type>(plain);
+        auto input = geo_viewer<Type>(plain);
         ASSERT_TRUE(input.ok()) << input.status();
-        EXPECT_FALSE(input->constant);
-        EXPECT_EQ(desc, input->data->descriptor());
+        EXPECT_FALSE(input->is_constant());
+        EXPECT_EQ(desc, input->column()->descriptor());
         EXPECT_FALSE(input->is_null(0));
-        EXPECT_EQ(point(), input->wkb(0).to_string());
-        EXPECT_EQ(empty_collection(), input->wkb(1).to_string());
+        EXPECT_EQ(point(), input->value(0).to_string());
+        EXPECT_EQ(empty_collection(), input->value(1).to_string());
     }
     {
         auto data = GeoColumn::create(desc);
         data->append_wkb(Slice(point()));
         ColumnPtr constant = ConstColumn::create(std::move(data), 3);
-        auto input = geo_input<Type>(constant);
+        auto input = geo_viewer<Type>(constant);
         ASSERT_TRUE(input.ok()) << input.status();
-        EXPECT_TRUE(input->constant);
+        EXPECT_TRUE(input->is_constant());
         EXPECT_FALSE(input->is_null(2));
-        EXPECT_EQ(point(), input->wkb(2).to_string());
+        EXPECT_EQ(point(), input->value(2).to_string());
     }
     {
         auto nulls = NullColumn::create(2, 0);
         nulls->get_data()[1] = 1;
         ColumnPtr nullable = NullableColumn::create(two_rows(desc), std::move(nulls));
-        auto input = geo_input<Type>(nullable);
+        auto input = geo_viewer<Type>(nullable);
         ASSERT_TRUE(input.ok()) << input.status();
         EXPECT_FALSE(input->is_null(0));
         EXPECT_TRUE(input->is_null(1));
-        EXPECT_EQ(point(), input->wkb(0).to_string());
+        EXPECT_EQ(point(), input->value(0).to_string());
     }
 }
 
-TEST(GeoInputTest, UnwrapsPlainConstAndNullableColumns) {
+TEST(GeoViewerTest, UnwrapsPlainConstAndNullableColumns) {
     check_unwrap<TYPE_GEOGRAPHY>(geography_descriptor());
     check_unwrap<TYPE_GEOMETRY>(geometry_descriptor());
 }
 
-TEST(GeoInputTest, RejectsDescriptorsOutsideTheKernelBoundary) {
+TEST(GeoViewerTest, RejectsDescriptorsOutsideTheKernelBoundary) {
     auto planar_geography = geography_descriptor();
     planar_geography.type.edge_algorithm = GEO_EDGE_ALGORITHM_PLANAR;
-    auto geography = geo_input<TYPE_GEOGRAPHY>(two_rows(planar_geography));
+    auto geography = geo_viewer<TYPE_GEOGRAPHY>(two_rows(planar_geography));
     ASSERT_FALSE(geography.ok());
     EXPECT_TRUE(geography.status().is_not_supported());
 
     auto mismatched_srid = geometry_descriptor();
     mismatched_srid.type.srid = 4326;
-    auto geometry = geo_input<TYPE_GEOMETRY>(two_rows(mismatched_srid));
+    auto geometry = geo_viewer<TYPE_GEOMETRY>(two_rows(mismatched_srid));
     ASSERT_FALSE(geometry.ok());
     EXPECT_TRUE(geometry.status().is_not_supported());
 
@@ -121,8 +121,8 @@ TEST(GeoInputTest, RejectsDescriptorsOutsideTheKernelBoundary) {
     EXPECT_TRUE(check_geo_boundary<TYPE_GEOMETRY>(*two_rows(geography_descriptor())).is_not_supported());
 }
 
-// The three kernels below used to unwrap their GEO argument by hand; they now go through geo_input.
-TEST(GeoInputTest, SridReadsDescriptorForEveryNonNullRow) {
+// The kernels below used to unwrap their GEO argument by hand; they now go through geo_viewer.
+TEST(GeoViewerTest, SridReadsDescriptorForEveryNonNullRow) {
     auto nulls = NullColumn::create(2, 0);
     nulls->get_data()[1] = 1;
     ColumnPtr nullable = NullableColumn::create(two_rows(geometry_descriptor()), std::move(nulls));
@@ -141,7 +141,7 @@ TEST(GeoInputTest, SridReadsDescriptorForEveryNonNullRow) {
     EXPECT_EQ(4, constant.value()->size());
 }
 
-TEST(GeoInputTest, AsTextKeepsNullsAndConstness) {
+TEST(GeoViewerTest, AsTextKeepsNullsAndConstness) {
     auto nulls = NullColumn::create(2, 0);
     nulls->get_data()[1] = 1;
     ColumnPtr nullable = NullableColumn::create(two_rows(geography_descriptor()), std::move(nulls));
@@ -159,7 +159,7 @@ TEST(GeoInputTest, AsTextKeepsNullsAndConstness) {
     EXPECT_TRUE(rejected.status().is_not_supported());
 }
 
-TEST(GeoInputTest, H3KeepsItsOwnDescriptorError) {
+TEST(GeoViewerTest, H3KeepsItsOwnDescriptorError) {
     auto planar_geography = geography_descriptor();
     planar_geography.type.edge_algorithm = GEO_EDGE_ALGORITHM_PLANAR;
     ColumnPtr resolution = ColumnHelper::create_const_column<TYPE_INT>(5, 2);

@@ -99,18 +99,18 @@ Status h3_array_size_check(int64_t count) {
     return Status::OK();
 }
 
-// Same unwrapping and descriptor check as the native GEO kernels; only the error text is H3's own.
+// Same reader and descriptor check as the native GEO kernels; only the error text is H3's own.
 // h3_parse_geo checks each row's own WKB dimension.
-StatusOr<GeoInput> h3_geo_input(const ColumnPtr& column) {
-    auto input = geo_input<TYPE_GEOGRAPHY>(column);
+StatusOr<ColumnViewer<TYPE_GEOGRAPHY>> h3_geo_input(const ColumnPtr& column) {
+    auto input = geo_viewer<TYPE_GEOGRAPHY>(column);
     if (!input.ok()) {
         return Status::NotSupported("H3 requires CRS84 GEOGRAPHY with spherical edges");
     }
     return input;
 }
 
-StatusOr<WkbGeometry> h3_parse_geo(const GeoInput& input, size_t row, bool polygon) {
-    const Slice wkb = input.wkb(row);
+StatusOr<WkbGeometry> h3_parse_geo(const ColumnViewer<TYPE_GEOGRAPHY>& input, size_t row, bool polygon) {
+    const Slice wkb = input.value(row);
     ASSIGN_OR_RETURN(const auto info, inspect_geo_wkb(wkb));
     if (info.dimension != GEO_DIMENSION_XY ||
         (polygon ? (info.geometry_type != 3 && info.geometry_type != 6) : info.geometry_type != 1)) {
@@ -170,13 +170,14 @@ struct H3PreparedGeo {
     std::optional<WkbGeometry> geometry;
 };
 
-StatusOr<const WkbGeometry*> h3_geometry(const GeoInput& input, size_t row, bool polygon, const H3PreparedGeo* prepared,
-                                         std::optional<WkbGeometry>* local, WkbGeometry* varying) {
+StatusOr<const WkbGeometry*> h3_geometry(const ColumnViewer<TYPE_GEOGRAPHY>& input, size_t row, bool polygon,
+                                         const H3PreparedGeo* prepared, std::optional<WkbGeometry>* local,
+                                         WkbGeometry* varying) {
     if (prepared != nullptr && prepared->constant) {
         RETURN_IF_ERROR(prepared->parse_status);
         return &prepared->geometry.value();
     }
-    if (input.constant) {
+    if (input.is_constant()) {
         if (!local->has_value()) {
             ASSIGN_OR_RETURN(auto parsed, h3_parse_geo(input, row, polygon));
             local->emplace(std::move(parsed));
@@ -307,7 +308,7 @@ StatusOr<ColumnPtr> GeoFunctions::h3_from_geo(FunctionContext*, const Columns& c
         }
         const int resolution = resolutions.value(row);
         RETURN_IF_ERROR(validate_h3_resolution(resolution));
-        ASSIGN_OR_RETURN(const H3Point point, h3_decode_point(input.wkb(row)));
+        ASSIGN_OR_RETURN(const H3Point point, h3_decode_point(input.value(row)));
         if (point.empty) {
             result.append_null();
             continue;

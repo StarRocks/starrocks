@@ -15,12 +15,11 @@
 #pragma once
 
 #include "column/column.h"
-#include "column/const_column.h"
+#include "column/column_viewer.h"
 #include "column/geo_column.h"
-#include "column/nullable_column.h"
+#include "common/logging.h"
 #include "common/status.h"
 #include "common/statusor.h"
-#include "gutil/casts.h"
 #include "types/geo_srid.h"
 #include "types/logical_type.h"
 
@@ -52,28 +51,16 @@ Status check_geo_boundary(const GeoColumn& column) {
     return Status::OK();
 }
 
-// A GEO argument with its const and nullable wrappers removed. `data` keeps the descriptor; rows of a
-// constant input all read row 0.
-struct GeoInput {
-    const GeoColumn* data;
-    const NullableColumn* nullable;
-    bool constant;
-
-    size_t index(size_t row) const { return constant ? 0 : row; }
-    bool is_null(size_t row) const { return nullable != nullptr && nullable->is_null(index(row)); }
-    Slice wkb(size_t row) const { return data->get_wkb(index(row)); }
-};
-
-// The caller must handle only_null() columns first: their data column is not a GeoColumn.
+// Reads a GEO argument through ColumnViewer and checks its descriptor: value(row) is the row's WKB,
+// column()->descriptor() is the descriptor, and is_constant() tells whether every row reads row 0.
+// The caller must handle only_null() columns first: ColumnViewer replaces them with a GeoColumn that
+// has no descriptor, which would fail the check.
 template <LogicalType Type>
-StatusOr<GeoInput> geo_input(const ColumnPtr& column) {
+StatusOr<ColumnViewer<Type>> geo_viewer(const ColumnPtr& column) {
     DCHECK(!column->only_null());
-    const bool constant = column->is_constant();
-    const Column* source = constant ? down_cast<const ConstColumn*>(column.get())->data_column().get() : column.get();
-    const auto* nullable = source->is_nullable() ? down_cast<const NullableColumn*>(source) : nullptr;
-    const auto* geo = down_cast<const GeoColumn*>(nullable ? nullable->data_column().get() : source);
-    RETURN_IF_ERROR(check_geo_boundary<Type>(*geo));
-    return GeoInput{geo, nullable, constant};
+    ColumnViewer<Type> viewer(column);
+    RETURN_IF_ERROR(check_geo_boundary<Type>(*viewer.column()));
+    return viewer;
 }
 
 } // namespace starrocks
