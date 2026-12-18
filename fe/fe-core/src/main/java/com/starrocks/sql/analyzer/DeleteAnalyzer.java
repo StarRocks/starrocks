@@ -318,8 +318,10 @@ public class DeleteAnalyzer {
 
         Relation relation = new TableRelation(tableName);
         if (deleteStatement.getUsingRelations() != null) {
-            for (Relation r : deleteStatement.getUsingRelations()) {
-                relation = new JoinRelation(null, relation, r, null, false);
+            List<Relation> usingRelations = deleteStatement.getUsingRelations();
+            for (int i = 0; i < usingRelations.size(); i++) {
+                relation = new JoinRelation(null, relation, usingRelations.get(i), null,
+                        deleteStatement.isLateralUsingRelation(i));
             }
         }
         SelectRelation selectRelation =
