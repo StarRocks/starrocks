@@ -14,14 +14,17 @@
 
 package com.starrocks.sql.analyzer;
 
+import com.starrocks.catalog.Column;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
+import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.FeConstants;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.ColumnDef;
 import com.starrocks.sql.ast.CreateDbStmt;
 import com.starrocks.sql.ast.CreateTableAsSelectStmt;
@@ -35,6 +38,9 @@ import com.starrocks.sql.optimizer.statistics.CachedStatisticStorage;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.StatisticStorage;
 import com.starrocks.statistic.StatsConstants;
+import com.starrocks.type.GeoType;
+import com.starrocks.type.GeoTypeDescriptor;
+import com.starrocks.type.IntegerType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
 import com.starrocks.type.StringType;
@@ -50,6 +56,10 @@ import java.util.List;
 import java.util.Map;
 
 import static com.starrocks.sql.optimizer.statistics.CachedStatisticStorageTest.DEFAULT_CREATE_TABLE_TEMPLATE;
+import static com.starrocks.type.GeoTypeDescriptor.EdgeAlgorithm.PLANAR;
+import static com.starrocks.type.GeoTypeDescriptor.EdgeAlgorithm.SPHERICAL;
+import static com.starrocks.type.GeoTypeDescriptor.LogicalType.GEOGRAPHY;
+import static com.starrocks.type.GeoTypeDescriptor.LogicalType.GEOMETRY;
 
 public class CTASAnalyzerTest {
     private static ConnectContext connectContext;
@@ -559,6 +569,128 @@ public class CTASAnalyzerTest {
         Assertions.assertEquals(1, stmt.getCreateTableStmt().getColumnDefs().size());
         assertVarcharLength(stmt.getCreateTableStmt().getColumnDefs().get(0).getTypeDef(), 10);
     }
+
+    @Test
+    void testNativeGeoCtasRejectsGeometryWithoutDescriptor() throws Exception {
+        boolean gate = Config.enable_experimental_geo_table;
+        Config.enable_experimental_geo_table = true;
+        try {
+            starRocksAssert.withTable("CREATE TABLE ctas_legacy_geo (id INT NOT NULL, shape INT) "
+                    + "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')");
+            Column shape = starRocksAssert.getTable("ctas", "ctas_legacy_geo").getColumn("shape");
+            ScalarType legacy = new ScalarType(PrimitiveType.GEOMETRY);
+            // Model catalog metadata written before GEOMETRY required a descriptor.
+            shape.setType(legacy);
+            try {
+                CreateTableAsSelectStmt stmt = (CreateTableAsSelectStmt) UtFrameUtils.parseStmtWithNewParserNotIncludeAnalyzer(
+                        "CREATE TABLE ctas_legacy_rejected AS SELECT id, shape FROM ctas_legacy_geo", connectContext);
+                SemanticException error = Assertions.assertThrows(SemanticException.class,
+                        () -> Analyzer.analyze(stmt, connectContext));
+                Assertions.assertEquals("Unsupported data type: GEOMETRY", error.getDetailMsg());
+                Assertions.assertSame(legacy, stmt.getQueryStatement().getQueryRelation()
+                        .getRelationFields().getAllFields().get(1).getType());
+            } finally {
+                shape.setType(IntegerType.INT);
+            }
+        } finally {
+            Config.enable_experimental_geo_table = gate;
+            starRocksAssert.dropTable("ctas_legacy_geo");
+        }
+    }
+
+    @Test
+    void testNativeGeoCtasCopiesDescriptors() throws Exception {
+        boolean gate = Config.enable_experimental_geo_table;
+        Config.enable_experimental_geo_table = true;
+        try {
+            starRocksAssert.withTable("CREATE TABLE ctas_geo_source (id INT NOT NULL, g GEOGRAPHY NULL, "
+                    + "p GEOMETRY('EPSG:3857') NULL, z GEOMETRY('EPSG:03857') NULL, loc GEOMETRY('LOCAL:CITY') NULL) "
+                    + "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')");
+            Table table = starRocksAssert.getTable("ctas", "ctas_geo_source");
+            // Model a non-nullable query field without extending native GEO CREATE TABLE.
+            table.getColumn("g").setIsAllowNull(false);
+            CreateTableAsSelectStmt stmt = (CreateTableAsSelectStmt) UtFrameUtils.parseStmtWithNewParser(
+                    "CREATE TABLE ctas_geo_copy (id, location, shape, padded, custom, tag) DUPLICATE KEY(id) "
+                            + "DISTRIBUTED BY HASH(id) BUCKETS 1 "
+                            + "AS SELECT id, g AS place, p, z, loc, 42 AS tag FROM ctas_geo_source WHERE id < 0",
+                    connectContext);
+            Assertions.assertFalse(stmt.getQueryStatement().getQueryRelation()
+                    .getRelationFields().getAllFields().get(1).isNullable());
+            Assertions.assertEquals(KeysType.DUP_KEYS, stmt.getCreateTableStmt().getKeysDesc().getKeysType());
+            Assertions.assertEquals(List.of("id"), stmt.getCreateTableStmt().getKeysDesc().getKeysColumnNames());
+            List<ColumnDef> columnDefs = stmt.getCreateTableStmt().getColumnDefs();
+            List<Column> columns = stmt.getCreateTableStmt().getColumns();
+            Assertions.assertEquals(List.of("id", "location", "shape", "padded", "custom", "tag"),
+                    columns.stream().map(Column::getName).toList());
+            Assertions.assertEquals(IntegerType.INT, columns.get(0).getType());
+            Column tag = columns.get(5);
+            Assertions.assertEquals(IntegerType.TINYINT, tag.getType());
+            Assertions.assertFalse(tag.isKey());
+            Assertions.assertEquals(AggregateType.NONE, tag.getAggregationType());
+            List<GeoTypeDescriptor> descriptors = List.of(
+                    new GeoTypeDescriptor(GEOGRAPHY, SPHERICAL, "OGC:CRS84", 4326),
+                    new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:3857", 3857),
+                    new GeoTypeDescriptor(GEOMETRY, PLANAR, "EPSG:03857", 3857),
+                    new GeoTypeDescriptor(GEOMETRY, PLANAR, "LOCAL:CITY", null));
+            for (int i = 1; i <= descriptors.size(); i++) {
+                GeoType target = Assertions.assertInstanceOf(GeoType.class, columns.get(i).getType());
+                Assertions.assertEquals(descriptors.get(i - 1), target.getGeoDescriptor());
+                Assertions.assertEquals(table.getBaseSchema().get(i).getType(), target);
+                Assertions.assertTrue(columns.get(i).isAllowNull());
+                Assertions.assertFalse(columnDefs.get(i).isExplicitSqlType());
+            }
+        } finally {
+            Config.enable_experimental_geo_table = gate;
+            starRocksAssert.dropTable("ctas_geo_source");
+        }
+    }
+
+    @Test
+    void testNativeGeoCtasConstructorsAndTypedNull() throws Exception {
+        boolean gate = Config.enable_experimental_geo_table;
+        Config.enable_experimental_geo_table = true;
+        try {
+            CreateTableAsSelectStmt stmt = (CreateTableAsSelectStmt) UtFrameUtils.parseStmtWithNewParser(
+                    "CREATE TABLE ctas_geo_expr AS SELECT 1 AS id, ST_GeogFromText('POINT (1 2)') AS wg, "
+                            + "ST_GeomFromWKB(X'0101000000000000000000F03F0000000000000040','EPSG:03857') AS wp, "
+                            + "CAST(NULL AS GEOGRAPHY) AS ng, CAST(NULL AS GEOMETRY('LOCAL:CITY')) AS np",
+                    connectContext);
+            List<Column> columns = stmt.getCreateTableStmt().getColumns();
+            Assertions.assertEquals(List.of("id"), stmt.getCreateTableStmt().getKeysDesc().getKeysColumnNames());
+            Assertions.assertInstanceOf(RandomDistributionDesc.class, stmt.getCreateTableStmt().getDistributionDesc());
+            Assertions.assertEquals(List.of(GeoType.createGeographyType("OGC:CRS84"),
+                            GeoType.createGeometryType("EPSG:03857"), GeoType.createGeographyType("OGC:CRS84"),
+                            GeoType.createGeometryType("LOCAL:CITY")),
+                    columns.subList(1, columns.size()).stream().map(Column::getType).toList());
+            Assertions.assertTrue(columns.subList(1, columns.size()).stream().allMatch(Column::isAllowNull));
+        } finally {
+            Config.enable_experimental_geo_table = gate;
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "false | AS SELECT 1 AS id, CAST(NULL AS GEOGRAPHY) AS g | Unsupported data type: GEOGRAPHY",
+            "true | AS SELECT 1 AS id, [CAST(NULL AS GEOGRAPHY)] AS g | Unsupported data type: array<GEOGRAPHY>",
+            "true | AS SELECT CAST(NULL AS GEOGRAPHY) AS g, 1 AS id | Data type of first column cannot be GEOGRAPHY",
+            "true | AS SELECT CAST(NULL AS GEOGRAPHY) AS g | Data type of first column cannot be GEOGRAPHY",
+            "true | PRIMARY KEY(id) DISTRIBUTED BY HASH(id) AS SELECT 1 AS id, CAST(NULL AS GEOGRAPHY) AS g "
+                    + "| Native GEO columns require a DUPLICATE KEY table",
+            "true | ORDER BY(g) AS SELECT 1 AS id, CAST(NULL AS GEOGRAPHY) AS g | Sort key column[g]",
+            "true | PARTITION BY (g) AS SELECT 1 AS id, CAST(NULL AS GEOGRAPHY) AS g | Invalid partition column 'g'"
+    })
+    void testNativeGeoCtasRejectsUnsupportedDefinitions(boolean gate, String select, String message) {
+        boolean previous = Config.enable_experimental_geo_table;
+        Config.enable_experimental_geo_table = gate;
+        try {
+            Exception exception = Assertions.assertThrows(AnalysisException.class,
+                    () -> UtFrameUtils.parseStmtWithNewParser("CREATE TABLE ctas_geo_rejected " + select, connectContext));
+            Assertions.assertTrue(exception.getMessage().contains(message), exception.getMessage());
+        } finally {
+            Config.enable_experimental_geo_table = previous;
+        }
+    }
+
 
     private static void assertVarcharLength(TypeDef typeDef, int expectedLength) {
         ScalarType scalarType = (ScalarType) typeDef.getType();

@@ -259,3 +259,17 @@ TaskRun の状態が `SUCCESS` のときに新しいテーブルをクエリし�
 ```SQL
 SELECT * FROM order_statistics;
 ```
+
+### 実験的なネイティブ GEO カラム
+
+分離された shared-nothing または shared-data のテストクラスターで、FE の起動前に [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) を `true` に設定します。ネイティブ GEO CTAS は、永続的な内部 OLAP `DUPLICATE KEY` テーブルの NULL 許容なスカラー値カラムとして `GEOGRAPHY` と `GEOMETRY` をサポートします。先頭にはサポート対象のキーカラムを指定します。GEO カラムはキー、パーティション、分散には使用できません。
+
+```sql
+CREATE TABLE places
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ('replication_num' = '1')
+AS SELECT 1 AS id,
+          ST_GeogFromText('POINT (1 2)') AS location,
+          ST_GeomFromText('POINT (3 4)', 'EPSG:3857') AS shape;
+```

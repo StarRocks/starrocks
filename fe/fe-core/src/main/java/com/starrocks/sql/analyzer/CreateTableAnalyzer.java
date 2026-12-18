@@ -93,6 +93,14 @@ public class CreateTableAnalyzer {
     private static final Logger LOG = LoggerFactory.getLogger(CreateTableAnalyzer.class);
 
     public static void analyze(CreateTableStmt statement, ConnectContext context) {
+        analyze(statement, context, false);
+    }
+
+    static void analyzeForCtas(CreateTableStmt statement, ConnectContext context) {
+        analyze(statement, context, true);
+    }
+
+    private static void analyze(CreateTableStmt statement, ConnectContext context, boolean fromCtas) {
         TableRef tableRef = statement.getTableRef();
         if (tableRef == null) {
             throw new SemanticException("Table reference cannot be null");
@@ -138,7 +146,7 @@ public class CreateTableAnalyzer {
         analyzePartitionDesc(statement);
         analyzeDistributionDesc(statement);
         analyzeSortKeys(statement); // analyzeSortKeys must be called after analyzeDistributionDesc
-        analyzeColumnRef(statement, catalogName);
+        analyzeColumnRef(statement, catalogName, fromCtas);
 
         if (statement.isHasGeneratedColumn()) {
             analyzeGeneratedColumn(statement, context);
@@ -266,7 +274,7 @@ public class CreateTableAnalyzer {
         }
     }
 
-    private static void analyzeColumnRef(CreateTableStmt statement, String catalogName) {
+    private static void analyzeColumnRef(CreateTableStmt statement, String catalogName, boolean fromCtas) {
         String engineName = statement.getEngineName();
         boolean isPaimon = engineName.equalsIgnoreCase(Table.TableType.PAIMON.name());
         KeysDesc keysDesc = statement.getKeysDesc();
@@ -295,7 +303,7 @@ public class CreateTableAnalyzer {
                     }
                 }
                 boolean allowNativeGeo = Config.enable_experimental_geo_table
-                        && columnDef.isExplicitSqlType();
+                        && (columnDef.isExplicitSqlType() || (fromCtas && columnDef.getType() instanceof GeoType));
                 if (allowNativeGeo && columnDef.getType() instanceof GeoType) {
                     validateNativeGeoColumn(statement, catalogName, columnDef);
                 }
