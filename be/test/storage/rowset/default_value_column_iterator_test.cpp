@@ -14,18 +14,11 @@
 
 #include "storage/rowset/default_value_column_iterator.h"
 
-<<<<<<< HEAD
-#include "column/column_helper.h"
-=======
-#include "base/utility/defer_op.h"
 #include "column/array_column.h"
 #include "column/column_access_path.h"
 #include "column/column_helper.h"
-#include "column/geo_column.h"
 #include "column/map_column.h"
 #include "column/nullable_column.h"
-#include "common/config_rowset_fwd.h"
->>>>>>> 0552fb8 ([BugFix] Give ARRAY/MAP columns missing from a segment the same placeholder shape as stored ones (#86519))
 #include "exprs/cast_expr.h"
 #include "gtest/gtest.h"
 #include "runtime/decimalv3.h"

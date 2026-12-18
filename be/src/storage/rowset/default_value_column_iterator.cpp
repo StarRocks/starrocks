@@ -42,6 +42,8 @@
 #include "column/column_access_path.h"
 #include "column/datum.h"
 #include "column/datum_convert.h"
+#include "column/map_column.h"
+#include "column/nullable_column.h"
 #include "storage/range.h"
 #include "storage/types.h"
 #include "types/array_type_info.h"
