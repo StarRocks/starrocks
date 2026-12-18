@@ -944,6 +944,44 @@ FE 发布 Paimon 原生快照后，数据才对读取可见。空输入的 INSER
    SELECT count(*) FROM <table_name> LIMIT 10;
    ```
 
+### 查询 Paimon 向量索引
+
+StarRocks 支持使用 Paimon 的 Lumina 向量全局索引加速单表向量 Top-N 查询。
+
+#### 使用条件
+
+- **表属性**：Paimon 无主键表（Append-Only），且开启 `'data-evolution.enabled' = 'true'` 和 `'row-tracking.enabled' = 'true'`，查询目标位于 `main` 分支。
+- **列类型**：向量列必须为非空的 `ARRAY<FLOAT>`，且数组元素不能为空。
+- **索引覆盖**：查询快照（或带分区过滤时命中的分区）需被 `lumina` 向量索引完整覆盖，索引类型为 `bruteforce` 或 `diskann`（`rawf32` 编码、不含 tag 扩展），且距离度量和向量维度与查询一致。
+- **查询语法**：查询向量需为常量，包含显式 `LIMIT`，并按以下方式排序：
+  - `APPROX_L2_DISTANCE(...) ASC`
+  - `APPROX_COSINE_SIMILARITY(...) DESC`
+  - `APPROX_INNER_PRODUCT(...) DESC`
+
+#### 查询示例
+
+```SQL
+SELECT id, APPROX_L2_DISTANCE(embedding, CAST([1, 2, 3, 4] AS ARRAY<FLOAT>)) AS distance
+FROM documents
+ORDER BY distance
+LIMIT 10;
+```
+
+#### 配合过滤条件查询
+
+支持在 `WHERE` 子句中对**分区列**或**已有完整 BTree 全局索引的列**添加过滤条件，支持比较运算、`IN`、`IS [NOT] NULL` 以及它们的 `AND` 组合：
+
+- 分区过滤会先裁剪目标分区；
+- BTree 索引过滤会先缩小候选行范围，再执行向量检索；
+- 如果包含其他不支持的过滤条件，查询会自动退回普通扫描执行。
+
+#### 执行模式与回退
+
+通过会话变量 `paimon_global_index_mode` 控制执行行为：
+
+- `auto`（默认）：索引不可用或遇到可恢复错误时，自动回退到同一快照的普通扫描；
+- `distributed`：强制使用分布式索引查询，失败时直接返回错误。
+
 ### 查看计划扫描的数据量
 
 该功能自 v4.2.1 起支持。
