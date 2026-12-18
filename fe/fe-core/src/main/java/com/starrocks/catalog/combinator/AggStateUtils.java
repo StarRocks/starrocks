@@ -253,7 +253,7 @@ public class AggStateUtils {
             // e.g. sum_merge(<a DOUBLE column>): the argument is not an agg_state value.
             throw new SemanticException(String.format(
                     "%s requires an agg_state argument, such as the result of %s%s(...), but got %s",
-                    functionName, getAggFuncNameOfCombinator(functionName), FunctionSet.STATE_SUFFIX,
+                    functionName, getAggFuncNameOfCombinator(functionName), FunctionSet.AGG_STATE_SUFFIX,
                     arg0Type.toSql()), pos);
         }
         AggStateDesc aggStateDesc = arg0Type.getAggStateDesc();
