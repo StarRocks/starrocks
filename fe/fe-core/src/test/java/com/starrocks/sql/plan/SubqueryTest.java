@@ -230,7 +230,8 @@ public class SubqueryTest extends PlanTestBase {
                 "WHERE ( (\"1969-12-09 14:18:03\") IN (\n" +
                 "          SELECT t2.v8 FROM t2 WHERE (t1.v5) = (t2.v9))\n" +
                 "    ) IS NULL\n";
-        Assertions.assertThrows(SemanticException.class, () -> getFragmentPlan(sql));
+        // a constant on the left of an IN subquery used as a value is planned like a column
+        assertContains(getFragmentPlan(sql), "countRows");
     }
 
     @Test

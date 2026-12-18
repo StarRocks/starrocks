@@ -1711,6 +1711,32 @@ INSTANTIATE_TEST_SUITE_P(JsonKeysTest, JsonKeysTestFixture,
 
 // clang-format on
 
+// A JSON argument that is NULL for the whole chunk arrives as an only-null const column, whose data column is no
+// JsonColumn, e.g. a CASE that folds to NULL on one fragment.
+TEST(JsonKeysOnlyNullTest, only_null_json_argument) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+    ASSERT_OK(JsonFunctions::native_json_path_prepare(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
+    DeferOp close([&] {
+        ASSERT_OK(
+                JsonFunctions::native_json_path_close(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
+    });
+
+    Columns with_path{ColumnHelper::create_const_null_column(3),
+                      ColumnHelper::create_const_column<TYPE_VARCHAR>("$.k1", 3)};
+    ASSIGN_OR_ABORT(auto result, JsonFunctions::json_keys(ctx.get(), with_path));
+    ASSERT_EQ(3, result->size());
+    for (size_t i = 0; i < result->size(); i++) {
+        EXPECT_TRUE(result->is_null(i));
+    }
+
+    Columns without_path{ColumnHelper::create_const_null_column(2)};
+    ASSIGN_OR_ABORT(result, JsonFunctions::json_keys(ctx.get(), without_path));
+    ASSERT_EQ(2, result->size());
+    for (size_t i = 0; i < result->size(); i++) {
+        EXPECT_TRUE(result->is_null(i));
+    }
+}
+
 // 1: JSON Input
 // 2. Path
 // 3. get_json_int execpted result

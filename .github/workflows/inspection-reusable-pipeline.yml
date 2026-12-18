@@ -52,6 +52,10 @@ on:
       IS_ARM:
         type: string
         default: "false"
+      MULTI_FE:
+        description: "Deploy a second FE, an OBSERVER, for the SQL-tester's @multi_fe cases"
+        type: string
+        default: "false"
 
     outputs:
       CONF_FILE:
@@ -94,6 +98,9 @@ jobs:
   deploy:
     runs-on: [self-hosted, normal]
     name: DEPLOY SR
+    env:
+      # ci-tool's elastic-cluster.sh and deploy-cluster.sh read it (lib/multi_fe.sh)
+      MULTI_FE: ${{ inputs.MULTI_FE }}
     outputs:
       fe: ${{steps.deploy_sr.outputs.fe}}
       be: ${{steps.deploy_sr.outputs.be}}
@@ -121,6 +128,7 @@ jobs:
           echo "##### Package(BE): ${BE_OUTPUT_TAR}" >> $GITHUB_STEP_SUMMARY
           echo "##### Package(FE): ${FE_OUTPUT_TAR}" >> $GITHUB_STEP_SUMMARY
           echo "##### System Test Mode: ${SYSTEM_TEST_MODE}" >> $GITHUB_STEP_SUMMARY
+          echo "##### Multi-FE: ${MULTI_FE}" >> $GITHUB_STEP_SUMMARY
           [[ "${IS_ARM}" == "true" ]] && arm_arg="--arm"
           ./bin/deploy-cluster.sh -c ${CLUSTER_NAME} --with-coverage ${arm_arg}
 

@@ -70,6 +70,19 @@ StatusOr<ColumnPtr> UtilityFunctions::sleep(FunctionContext* context, const Colu
 
     auto size = columns[0]->size();
     ColumnBuilder<TYPE_BOOLEAN> result(size);
+
+    // enable_sleep_function=false: return the same result at once, without sleeping.
+    if (!context->state()->query_options().enable_sleep_function) {
+        for (int row = 0; row < size; ++row) {
+            if (data_column.is_null(row)) {
+                result.append_null();
+            } else {
+                result.append(true);
+            }
+        }
+        return result.build(ColumnHelper::is_all_const(columns));
+    }
+
     auto& cancelled = context->state()->cancelled_ref();
     for (int row = 0; row < size; ++row) {
         if (data_column.is_null(row)) {

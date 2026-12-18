@@ -362,7 +362,7 @@ public class StatementPlanner {
                     if (Config.enable_experimental_external_table_preparse
                             && locker != null && (!locker.isEmpty() || locker.mayReachExternalTablePolicy())) {
                         new QueryAnalyzer(session).analyzeExternalTablesOnly(statement);
-                    } else if (statement instanceof DeleteStmt) {
+                    } else if (statement instanceof UpdateStmt || statement instanceof DeleteStmt) {
                         new QueryAnalyzer(session).preResolvePaimonWriteTarget(statement);
                     }
                 }
