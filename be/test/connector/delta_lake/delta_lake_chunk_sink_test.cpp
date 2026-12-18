@@ -29,6 +29,7 @@
 #include "formats/utils.h"
 #include "runtime/runtime_state.h"
 #include "types/date_value.h"
+#include "types/timestamp_value.h"
 
 namespace starrocks::connector {
 namespace {
@@ -62,8 +63,10 @@ protected:
                                                   const std::vector<TypeDescriptor>& partition_types,
                                                   std::map<std::string, TypeDescriptor> stats_column_types) {
         auto location_provider = std::make_shared<LocationProvider>(kRoot, "query", 0, 0, "parquet");
-        auto writer_ctx = std::make_shared<BufferPartitionChunkWriterContext>(BufferPartitionChunkWriterContext{
-                {std::make_shared<MockFileWriterFactory>(), location_provider, 100, partition_columns.empty()}});
+        auto factory = std::make_shared<MockFileWriterFactory>();
+        _factory = factory.get();
+        auto writer_ctx = std::make_shared<BufferPartitionChunkWriterContext>(
+                BufferPartitionChunkWriterContext{{factory, location_provider, 100, partition_columns.empty()}});
         return std::make_unique<DeltaLakeChunkSink>(
                 partition_columns, ColumnSlotIdEvaluator::from_types(partition_types),
                 std::make_unique<BufferPartitionChunkWriterFactory>(writer_ctx), &_runtime_state,
@@ -82,6 +85,7 @@ protected:
 
     static constexpr const char* kRoot = "/data/warehouse/t1";
     RuntimeState _runtime_state;
+    MockFileWriterFactory* _factory = nullptr;
 };
 
 TEST_F(DeltaLakeChunkSinkTest, EscapePathName) {
@@ -115,6 +119,92 @@ TEST_F(DeltaLakeChunkSinkTest, PartitionValue) {
     EXPECT_FALSE(empty_value.has_value());
 
     EXPECT_FALSE(text(TypeDescriptor(TYPE_DOUBLE), Datum(1.5)).ok());
+}
+
+TEST_F(DeltaLakeChunkSinkTest, PartitionValueOfNarrowAndWideTypes) {
+    auto text = [](const TypeDescriptor& type, const Datum& datum) {
+        return DeltaLakeSinkUtils::partition_value(type, single_value_column(type, datum), 0);
+    };
+    ASSIGN_OR_ABORT(auto tinyint_value, text(TypeDescriptor(TYPE_TINYINT), Datum(int8_t(-7))));
+    EXPECT_EQ("-7", tinyint_value.value());
+    ASSIGN_OR_ABORT(auto smallint_value, text(TypeDescriptor(TYPE_SMALLINT), Datum(int16_t(300))));
+    EXPECT_EQ("300", smallint_value.value());
+    ASSIGN_OR_ABORT(auto bigint_value, text(TypeDescriptor(TYPE_BIGINT), Datum(int64_t(9000000000L))));
+    EXPECT_EQ("9000000000", bigint_value.value());
+    ASSIGN_OR_ABORT(auto false_value, text(TypeDescriptor(TYPE_BOOLEAN), Datum(uint8_t(0))));
+    EXPECT_EQ("false", false_value.value());
+    ASSIGN_OR_ABORT(auto datetime_value,
+                    text(TypeDescriptor(TYPE_DATETIME), Datum(TimestampValue::create(2024, 3, 4, 5, 6, 7))));
+    EXPECT_EQ("2024-03-04 05:06:07", datetime_value.value());
+    ASSIGN_OR_ABORT(auto decimal32_value,
+                    text(TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 9, 2), Datum(int32_t(-105))));
+    EXPECT_EQ("-1.05", decimal32_value.value());
+    ASSIGN_OR_ABORT(auto decimal128_value,
+                    text(TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL128, 38, 2), Datum(int128_t(-5))));
+    EXPECT_EQ("-0.05", decimal128_value.value());
+    // A value past 64 bits keeps its high half.
+    ASSIGN_OR_ABORT(auto wide_value, text(TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL128, 38, 0),
+                                          Datum((int128_t(1) << 64) + 5)));
+    EXPECT_EQ("18446744073709551621", wide_value.value());
+}
+
+TEST_F(DeltaLakeChunkSinkTest, AddSendsRowsToThePartitionWriter) {
+    // The mock factory fails the file create, which proves where each chunk was routed.
+    auto chunk_of = [](const std::vector<std::optional<std::string>>& values) {
+        auto column = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
+        for (const auto& value : values) {
+            if (value.has_value()) {
+                column->append_datum(Datum(Slice(*value)));
+            } else {
+                column->append_nulls(1);
+            }
+        }
+        auto chunk = std::make_shared<Chunk>();
+        chunk->append_column(std::move(column), 0);
+        return chunk;
+    };
+    auto fail_create = [this](std::vector<std::string>* paths) {
+        EXPECT_CALL(*_factory, create(testing::_))
+                .WillRepeatedly([paths](const std::string& path) -> StatusOr<formats::WriterAndStream> {
+                    paths->push_back(path);
+                    return Status::InternalError("no writer in the test");
+                });
+    };
+
+    // Unpartitioned: the chunk goes to the root directory writer.
+    {
+        auto sink = make_sink({}, {}, {});
+        std::vector<std::string> paths;
+        fail_create(&paths);
+        EXPECT_FALSE(sink->add(chunk_of({std::string("a")})).ok());
+        EXPECT_EQ(1, paths.size());
+    }
+    // An empty chunk of a partitioned table writes nothing.
+    {
+        auto sink = make_sink({"k"}, {TYPE_VARCHAR_DESC}, {});
+        std::vector<std::string> paths;
+        fail_create(&paths);
+        EXPECT_OK(sink->add(chunk_of({})));
+        EXPECT_TRUE(paths.empty());
+    }
+    // One partition in the whole chunk: one writer, in that partition's directory.
+    {
+        auto sink = make_sink({"k"}, {TYPE_VARCHAR_DESC}, {});
+        std::vector<std::string> paths;
+        fail_create(&paths);
+        EXPECT_FALSE(sink->add(chunk_of({std::string("x"), std::string("x")})).ok());
+        ASSERT_EQ(1, paths.size());
+        EXPECT_NE(std::string::npos, paths[0].find("/k=x/"));
+    }
+    // NULL and 'null' in one chunk are split into their own partitions, in directory order.
+    {
+        auto sink = make_sink({"k"}, {TYPE_VARCHAR_DESC}, {});
+        std::vector<std::string> paths;
+        fail_create(&paths);
+        EXPECT_FALSE(sink->add(chunk_of({std::nullopt, std::string("null")})).ok());
+        ASSERT_FALSE(paths.empty());
+        EXPECT_NE(std::string::npos, paths[0].find("/k=__HIVE_DEFAULT_PARTITION__/"));
+    }
 }
 
 TEST_F(DeltaLakeChunkSinkTest, StatsBound) {
