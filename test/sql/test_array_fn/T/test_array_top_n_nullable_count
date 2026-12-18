@@ -1,0 +1,10 @@
+-- name: test_array_top_n_nullable_count
+create table t_top_n (
+    k int NULL,
+    n int NULL,
+    a array<int> NOT NULL
+) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num' = '1');
+insert into t_top_n values (1, 2, [3, 1, 2]), (2, NULL, [5, 4]), (3, 1, [7, 9]);
+select k, array_top_n([3, 1, 2], n) from t_top_n order by k;
+select k, array_top_n(a, n) from t_top_n order by k;
+select k, array_top_n(a, 2) from t_top_n order by k;
