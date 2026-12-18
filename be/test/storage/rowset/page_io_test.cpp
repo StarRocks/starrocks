@@ -17,9 +17,13 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <new>
 #include <set>
+#include <string>
+#include <string_view>
 
 #include "base/compression/block_compression.h"
+#include "base/string/faststring.h"
 #include "base/testutil/assert.h"
 #include "base/utility/defer_op.h"
 #include "cache/datacache.h"
@@ -30,10 +34,53 @@
 #include "fs/bundle_file.h"
 #include "fs/fs_memory.h"
 #include "io/seekable_input_stream.h"
+#include "runtime/current_thread.h"
 #include "storage/rowset/binary_plain_page.h"
 #include "storage/rowset/bitshuffle_page.h"
 
 namespace starrocks {
+
+namespace {
+
+class FailingPageCodec final : public BlockCompressionCodec {
+public:
+    explicit FailingPageCodec(CompressionTypePB type) : BlockCompressionCodec(type) {}
+
+    Status compress(const Slice&, Slice* output, bool, size_t, faststring*, raw::RawString*,
+                    const BlockCompressionOptions&) const override {
+        // Pooled codecs set the compressed length before copying into the page buffer.
+        output->size = 42;
+        throw std::bad_alloc();
+    }
+
+    Status decompress(const Slice&, Slice*) const override { return Status::NotSupported("unused"); }
+    size_t max_compressed_len(size_t len) const override { return len; }
+};
+
+} // namespace
+
+TEST(PageIOCompressionTest, allocation_failure_clears_output_and_returns_error) {
+    const std::string input(1024, 'x');
+    for (auto type : {LZ4_FRAME, SNAPPY}) {
+        FailingPageCodec codec(type);
+        faststring output;
+        output.append("old", 3);
+        auto st = PageIO::compress_page_body(&codec, 0.1, {Slice(input)}, &output);
+        EXPECT_EQ(TStatusCode::MEM_ALLOC_FAILED, st.code());
+        EXPECT_NE(std::string_view::npos, st.message().find("input_bytes=1024"));
+        EXPECT_NE(std::string_view::npos, st.message().find("output_slice_bytes=42"));
+        EXPECT_EQ(0, output.size());
+    }
+}
+
+TEST(PageIOCompressionTest, preserves_enclosing_memory_limit_handler) {
+    FailingPageCodec codec(LZ4_FRAME);
+    faststring output;
+    output.append("old", 3);
+    SCOPED_SET_CATCHED(true);
+    EXPECT_THROW((void)PageIO::compress_page_body(&codec, 0.1, {Slice("input")}, &output), std::bad_alloc);
+    EXPECT_EQ(0, output.size());
+}
 
 #if defined(USE_STAROS) && !defined(BUILD_FORMAT_LIB)
 TEST(PageIODropLocalCacheDataTest, test_guard_conditions) {

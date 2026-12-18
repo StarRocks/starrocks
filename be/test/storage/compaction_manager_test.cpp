@@ -21,11 +21,17 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <random>
+#include <thread>
 
 #include "base/testutil/assert.h"
+#include "base/testutil/scoped_updater.h"
+#include "base/testutil/sync_point.h"
+#include "base/utility/defer_op.h"
 #include "common/config_compaction_fwd.h"
 #include "common/config_storage_fwd.h"
+#include "common/config_thread_fwd.h"
 #include "fs/fs_util.h"
 #include "runtime/mem_pool.h"
 #include "storage/compaction.h"
@@ -34,6 +40,7 @@
 #include "storage/compaction_utils.h"
 #include "storage/default_compaction_policy.h"
 #include "storage/storage_engine.h"
+#include "storage/storage_metrics.h"
 #include "storage/tablet.h"
 #include "storage/tablet_updates.h"
 
@@ -265,6 +272,73 @@ public:
     MockTablet() : Tablet(DUP_KEYS) {}
     MOCK_METHOD(std::shared_ptr<CompactionTask>, create_compaction_task, (), (override));
 };
+
+TEST_F(CompactionManagerTest, allocation_failure_runs_failure_callback_and_unregisters_task) {
+    class FailedTask final : public CompactionTask {
+    public:
+        FailedTask() : CompactionTask(HORIZONTAL_COMPACTION) {}
+        Status run_impl() override { return Status::MemoryAllocFailed("page compression"); }
+    };
+    auto tablet = std::make_shared<Tablet>(DUP_KEYS);
+    auto meta = std::make_shared<TabletMeta>();
+    meta->set_tablet_id(12345);
+    tablet->set_tablet_meta(meta);
+    tablet->set_data_dir(_engine->get_stores()[0]);
+    FailedTask task;
+    task.set_tablet(tablet);
+    task.set_compaction_type(CUMULATIVE_COMPACTION);
+    auto& failures = StorageMetrics::instance()->cumulative_compaction_request_failed;
+    const auto before = failures.value();
+
+    task.start();
+
+    EXPECT_EQ(COMPACTION_FAILED, task.compaction_task_state());
+    EXPECT_EQ(TStatusCode::MEM_ALLOC_FAILED, tablet->last_cumu_compaction_failure_status());
+    EXPECT_GT(tablet->last_cumu_compaction_failure_time(), 0);
+    EXPECT_EQ(before + 1, failures.value());
+    EXPECT_FALSE(_engine->compaction_manager()->has_running_task(tablet));
+}
+
+TEST_F(CompactionManagerTest, releases_disk_slot_on_exception_cancellation_and_rejection) {
+    ScopedUpdater catch_exceptions(config::enable_threadpool_catch_task_exception, true);
+    auto tablet = std::make_shared<MockTablet>();
+    auto meta = std::make_shared<TabletMeta>();
+    meta->set_tablet_id(12345);
+    tablet->set_tablet_meta(meta);
+    auto* dir = _engine->get_stores()[0];
+    tablet->set_data_dir(dir);
+    EXPECT_CALL(*tablet, create_compaction_task()).WillOnce(testing::Throw(std::bad_alloc()));
+
+    auto* manager = _engine->compaction_manager();
+    manager->init_max_task_num(1);
+    manager->schedule();
+    manager->submit_compaction_task({tablet, BASE_COMPACTION});
+    manager->TEST_get_compaction_thread_pool()->wait();
+    EXPECT_EQ(0, manager->running_base_tasks_num_for_dir(dir));
+
+    // Cancel before the worker runs, as in a pool shutdown with queued tasks.
+    auto* sync = SyncPoint::GetInstance();
+    sync->SetCallBack("ThreadPool::do_submit:replace_task", [caller = std::this_thread::get_id()](void* arg) {
+        if (std::this_thread::get_id() == caller) {
+            auto& task = *static_cast<std::shared_ptr<Runnable>*>(arg);
+            task->cancel();
+            task = std::make_shared<CancellableRunnable>([] {}, [] {});
+        }
+    });
+    sync->EnableProcessing();
+    DeferOp clear([&] {
+        sync->DisableProcessing();
+        sync->ClearCallBack("ThreadPool::do_submit:replace_task");
+    });
+    manager->submit_compaction_task({tablet, CUMULATIVE_COMPACTION});
+    manager->TEST_get_compaction_thread_pool()->wait();
+    EXPECT_EQ(0, manager->running_cumulative_tasks_num_for_dir(dir));
+
+    // A rejected submission has no worker to release its slot.
+    manager->stop();
+    manager->submit_compaction_task({tablet, CUMULATIVE_COMPACTION});
+    EXPECT_EQ(0, manager->running_cumulative_tasks_num_for_dir(dir));
+}
 
 TEST_F(CompactionManagerTest, test_update_task_num) {
     std::vector<CompactionCandidate> candidates;
