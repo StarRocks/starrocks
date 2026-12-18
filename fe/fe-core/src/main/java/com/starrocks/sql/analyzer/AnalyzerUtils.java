@@ -1906,11 +1906,6 @@ public class AnalyzerUtils {
     // For double and float types, since they may be selected as key columns,
     // the key column must be an exact value, so we unified into a default decimal type.
     public static Type transformTableColumnType(Type srcType, boolean convertDouble, boolean preferStringForVarchar) {
-        // A native GEO type carries its semantic descriptor (CRS, edges). Rebuilding it from the primitive type
-        // would drop the descriptor, so keep it as it is.
-        if (srcType instanceof GeoType) {
-            return srcType;
-        }
         Type newType = srcType;
         if (srcType.isScalarType()) {
             if (PrimitiveType.VARCHAR == srcType.getPrimitiveType() ||
@@ -1941,6 +1936,10 @@ public class AnalyzerUtils {
                     PrimitiveType.DECIMAL32 == srcType.getPrimitiveType()) {
                 newType = TypeFactory.createDecimalV3Type(srcType.getPrimitiveType(),
                         srcType.getPrecision(), srcType.getDecimalDigits());
+            } else if (srcType instanceof GeoType) {
+                // A native GEO type carries its semantic descriptor (CRS, edges). Rebuilding it from the
+                // primitive type would drop the descriptor, so keep it as it is.
+                newType = srcType;
             } else {
                 newType = TypeFactory.createType(srcType.getPrimitiveType());
             }
