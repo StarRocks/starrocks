@@ -55,6 +55,7 @@ import com.starrocks.analysis.Subquery;
 import com.starrocks.analysis.TableName;
 import com.starrocks.analysis.VarBinaryLiteral;
 import com.starrocks.catalog.Function;
+import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.Type;
 import com.starrocks.common.FeConstants;
 import com.starrocks.qe.GlobalVariable;
@@ -451,6 +452,15 @@ public class ScalarOperatorToExpr {
             Expr callExpr;
             if (!FeConstants.runningUnitTest && SPMFunctions.isSPMFunctions(call)) {
                 throw UnsupportedException.unsupportedException("spm function only used in create baseline stmt");
+            }
+            // trim/ltrim/rtrim(str, remove_str): the BE reads remove_str once when it prepares the function and
+            // fails the query if it is not constant. Checked here rather than in the analyzer because a column of a
+            // derived table or CTE that projects a constant is only replaced by that constant during planning.
+            if ((fnName.equalsIgnoreCase(FunctionSet.TRIM) || fnName.equalsIgnoreCase(FunctionSet.LTRIM) ||
+                    fnName.equalsIgnoreCase(FunctionSet.RTRIM)) && call.getChildren().size() == 2 &&
+                    !call.getChild(1).isConstant()) {
+                throw new SemanticException(String.format("The second parameter of %s must be a constant string",
+                        fnName.toLowerCase()));
             }
             switch (fnName.toLowerCase()) {
                 /*
