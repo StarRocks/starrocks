@@ -37,6 +37,15 @@
 #include <sstream>
 #include <string>
 
+<<<<<<< HEAD
+=======
+#include "base/path/filesystem_util.h"
+#include "base/path/path_util.h"
+#include "base/testutil/sync_point.h"
+#include "base/time/time.h"
+#include "common/config_http_fwd.h"
+#include "common/system/master_info.h"
+>>>>>>> 0e8e7f4 ([BugFix] Fix BE crash in DownloadAction::handle_normal when is_directory fails (#87381))
 #include "fs/fs.h"
 #include "fs/fs_util.h"
 #include "http/http_channel.h"
@@ -86,11 +95,13 @@ void DownloadAction::handle_normal(HttpRequest* req, const std::string& file_par
         LOG(WARNING) << "Download method:" << to_method_desc(req->method()) << " " << file_param << " error:" << status;
         return;
     }
+    TEST_SYNC_POINT("DownloadAction::handle_normal:before_is_directory");
     auto is_dir = fs::is_directory(file_param);
     if (!is_dir.ok()) {
         HttpChannel::send_reply(req, is_dir.status().message());
         LOG(WARNING) << "Download method:" << to_method_desc(req->method()) << " " << file_param
                      << " error:" << is_dir.status();
+        return;
     }
     if (*is_dir) {
         do_dir_response(file_param, req);
