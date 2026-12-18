@@ -560,7 +560,6 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -2470,6 +2469,7 @@ public class AstBuilder extends StarRocksBaseVisitor<ParseNode> {
         TableName targetTableName = qualifiedNameToTableName(qualifiedName);
         List<ColumnAssignment> assignments = visit(context.assignmentList().assignment(), ColumnAssignment.class);
         List<Relation> fromRelations = null;
+        List<Boolean> fromRelationLaterals = null;
         if (context.fromClause() instanceof StarRocksParser.DualContext) {
             ValuesRelation valuesRelation = ValuesRelation.newDualRelation(createPos(context.fromClause()));
             fromRelations = Lists.newArrayList(valuesRelation);
@@ -2477,10 +2477,12 @@ public class AstBuilder extends StarRocksBaseVisitor<ParseNode> {
             StarRocksParser.FromContext fromContext = (StarRocksParser.FromContext) context.fromClause();
             if (fromContext.relations() != null) {
                 fromRelations = visit(fromContext.relations().relation(), Relation.class);
+                fromRelationLaterals = lateralFlags(fromContext.relations());
             }
         }
         Expr where = context.where != null ? (Expr) visit(context.where) : null;
-        UpdateStmt ret = new UpdateStmt(targetTableName, assignments, fromRelations, where, ctes, createPos(context));
+        UpdateStmt ret = new UpdateStmt(targetTableName, assignments, fromRelations, fromRelationLaterals, where,
+                ctes, createPos(context));
         if (context.explainDesc() != null) {
             ret.setIsExplain(true, getExplainType(context.explainDesc()));
             if (StatementBase.ExplainLevel.ANALYZE.equals(ret.getExplainLevel())) {
@@ -2504,9 +2506,11 @@ public class AstBuilder extends StarRocksBaseVisitor<ParseNode> {
             partitionNames = (PartitionNames) visit(context.partitionNames());
         }
         List<Relation> usingRelations = context.using != null ? visit(context.using.relation(), Relation.class) : null;
+        List<Boolean> usingRelationLaterals = context.using != null ? lateralFlags(context.using) : null;
         Expr where = context.where != null ? (Expr) visit(context.where) : null;
         DeleteStmt ret =
-                new DeleteStmt(targetTableName, partitionNames, usingRelations, where, ctes, createPos(context));
+                new DeleteStmt(targetTableName, partitionNames, usingRelations, usingRelationLaterals, where, ctes,
+                        createPos(context));
         if (context.explainDesc() != null) {
             ret.setIsExplain(true, getExplainType(context.explainDesc()));
             if (StatementBase.ExplainLevel.ANALYZE.equals(ret.getExplainLevel())) {
@@ -5781,6 +5785,32 @@ public class AstBuilder extends StarRocksBaseVisitor<ParseNode> {
         return selectHints;
     }
 
+    // FROM a, b, LATERAL c: a cross join for each comma, lateral when LATERAL follows the comma
+    private Relation relationsToJoinRelation(StarRocksParser.RelationsContext context) {
+        List<StarRocksParser.RelationContext> relationContexts = context.relation();
+        Relation relation = (Relation) visit(relationContexts.get(0));
+        for (int i = 1; i < relationContexts.size(); i++) {
+            StarRocksParser.RelationContext relationContext = relationContexts.get(i);
+            relation = new JoinRelation(null, relation, (Relation) visit(relationContext), null,
+                    isLateralRelation(context, relationContext));
+        }
+        return relation;
+    }
+
+    // for each relation of FROM a, b, LATERAL c, whether LATERAL comes before it
+    private static List<Boolean> lateralFlags(StarRocksParser.RelationsContext context) {
+        return context.relation().stream()
+                .map(relationContext -> isLateralRelation(context, relationContext))
+                .collect(Collectors.toList());
+    }
+
+    private static boolean isLateralRelation(StarRocksParser.RelationsContext context,
+                                             StarRocksParser.RelationContext relationContext) {
+        ParseTree previous = context.getChild(context.children.indexOf(relationContext) - 1);
+        return previous instanceof TerminalNode &&
+                ((TerminalNode) previous).getSymbol().getType() == StarRocksLexer.LATERAL;
+    }
+
     @Override
     public ParseNode visitQuerySpecification(StarRocksParser.QuerySpecificationContext context) {
         Relation from = null;
@@ -5795,14 +5825,7 @@ public class AstBuilder extends StarRocksBaseVisitor<ParseNode> {
         } else {
             StarRocksParser.FromContext fromContext = (StarRocksParser.FromContext) context.fromClause();
             if (fromContext.relations() != null) {
-                List<Relation> relations = visit(fromContext.relations().relation(), Relation.class);
-                Iterator<Relation> iterator = relations.iterator();
-                Relation relation = iterator.next();
-                while (iterator.hasNext()) {
-                    Relation next = iterator.next();
-                    relation = new JoinRelation(null, relation, next, null, false);
-                }
-                from = relation;
+                from = relationsToJoinRelation(fromContext.relations());
             }
 
             if (fromContext.pivotClause() != null) {
@@ -6082,17 +6105,7 @@ public class AstBuilder extends StarRocksBaseVisitor<ParseNode> {
 
     @Override
     public ParseNode visitParenthesizedRelation(StarRocksParser.ParenthesizedRelationContext context) {
-        if (context.relations().relation().size() == 1) {
-            return visit(context.relations().relation().get(0));
-        } else {
-            List<Relation> relations = visit(context.relations().relation(), Relation.class);
-            Iterator<Relation> iterator = relations.iterator();
-            Relation relation = iterator.next();
-            while (iterator.hasNext()) {
-                relation = new JoinRelation(null, relation, iterator.next(), null, false);
-            }
-            return relation;
-        }
+        return relationsToJoinRelation(context.relations());
     }
 
     @Override

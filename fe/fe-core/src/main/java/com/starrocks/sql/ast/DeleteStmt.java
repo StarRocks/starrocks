@@ -47,6 +47,8 @@ public class DeleteStmt extends DmlStmt {
     private final TableName tblName;
     private final PartitionNames partitionNames;
     private final List<Relation> usingRelations;
+    // for each of usingRelations, whether LATERAL comes before it: USING a, LATERAL b
+    private final List<Boolean> usingRelationLaterals;
     private final Expr wherePredicate;
     private final List<CTERelation> commonTableExpressions;
 
@@ -71,7 +73,14 @@ public class DeleteStmt extends DmlStmt {
 
     public DeleteStmt(TableName tableName, PartitionNames partitionNames, List<Relation> usingRelations,
                       Expr wherePredicate, List<CTERelation> commonTableExpressions, NodePosition pos) {
+        this(tableName, partitionNames, usingRelations, null, wherePredicate, commonTableExpressions, pos);
+    }
+
+    public DeleteStmt(TableName tableName, PartitionNames partitionNames, List<Relation> usingRelations,
+                      List<Boolean> usingRelationLaterals, Expr wherePredicate,
+                      List<CTERelation> commonTableExpressions, NodePosition pos) {
         super(pos);
+        this.usingRelationLaterals = usingRelationLaterals;
         this.tblName = tableName;
         this.partitionNames = partitionNames;
         this.usingRelations = usingRelations;
@@ -110,6 +119,10 @@ public class DeleteStmt extends DmlStmt {
 
     public List<Relation> getUsingRelations() {
         return usingRelations;
+    }
+
+    public boolean isLateralUsingRelation(int index) {
+        return usingRelationLaterals != null && usingRelationLaterals.get(index);
     }
 
     public List<Predicate> getDeleteConditions() {
