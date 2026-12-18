@@ -63,6 +63,7 @@ import com.starrocks.sql.optimizer.transformer.SqlToScalarOperatorTranslator;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.spm.SPMFunctions;
+import com.starrocks.thrift.TFunctionBinaryType;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.BooleanType;
 import com.starrocks.type.DateType;
@@ -71,6 +72,7 @@ import com.starrocks.type.FloatType;
 import com.starrocks.type.GeoType;
 import com.starrocks.type.GeoTypeDescriptor;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.MapType;
 import com.starrocks.type.NullType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
@@ -332,6 +334,23 @@ public class FunctionAnalyzer {
         }
     }
 
+    private static boolean containsMetricType(Type type) {
+        if (type.isOnlyMetricType()) {
+            return true;
+        }
+        if (type.isArrayType()) {
+            return containsMetricType(((ArrayType) type).getItemType());
+        }
+        if (type.isMapType()) {
+            MapType mapType = (MapType) type;
+            return containsMetricType(mapType.getKeyType()) || containsMetricType(mapType.getValueType());
+        }
+        if (type.isStructType()) {
+            return ((StructType) type).getFields().stream().anyMatch(field -> containsMetricType(field.getType()));
+        }
+        return false;
+    }
+
     private static void analyzeBuiltinAggFunction(FunctionCallExpr functionCallExpr) {
         String fnName = functionCallExpr.getFunctionName();
         FunctionParams fnParams = functionCallExpr.getParams();
@@ -341,6 +360,11 @@ public class FunctionAnalyzer {
     private static void analyzeBuiltinAggFunction(String fnName,
                                                   FunctionParams fnParams,
                                                   FunctionCallExpr functionCallExpr) {
+        if (FunctionSet.FUSED_MULTI_DISTINCT_FUNCTIONS.contains(fnName)) {
+            throw new SemanticException(fnName + " is an internal function and cannot be called directly",
+                    functionCallExpr.getPos());
+        }
+
         if (fnParams.isStar() && !fnName.equals(FunctionSet.COUNT)) {
             throw new SemanticException("'*' can only be used in conjunction with COUNT: " + ExprToSql.toSql(functionCallExpr),
                     functionCallExpr.getPos());
@@ -353,6 +377,17 @@ public class FunctionAnalyzer {
         }
 
         if (fnParams.isDistinct()) {
+            if (fnName.equals(FunctionSet.ARRAY_AGG) &&
+                    functionCallExpr.getFn().getBinaryType() == TFunctionBinaryType.BUILTIN) {
+                Type valueType = functionCallExpr.getChild(0).getType();
+                // ARRAY_AGG retains its input type. Metric columns lack native DISTINCT equality and cannot
+                // be deduplicated through grouping. COUNT's bitmap/HLL rewrites remain valid.
+                if (containsMetricType(valueType)) {
+                    throw new SemanticException("DISTINCT ARRAY_AGG is not supported for " +
+                            valueType.toSql().toUpperCase(Locale.ROOT) + " type: " + ExprToSql.toSql(functionCallExpr),
+                            functionCallExpr.getPos());
+                }
+            }
             for (Expr child : functionCallExpr.getChildren()) {
                 Type type = child.getType();
                 // PERCENTILE has no distinct rewrite and would reach the BE's binary distinct path;

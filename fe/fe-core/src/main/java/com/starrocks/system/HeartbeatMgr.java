@@ -50,6 +50,7 @@ import com.starrocks.common.util.Util;
 import com.starrocks.encryption.KeyMgr;
 import com.starrocks.http.rest.ActionStatus;
 import com.starrocks.http.rest.BootstrapFinishAction.BootstrapResult;
+import com.starrocks.memory.ProcessMemoryStats;
 import com.starrocks.monitor.jvm.JvmStats;
 import com.starrocks.persist.HbPackage;
 import com.starrocks.rpc.ThriftConnectionPool;
@@ -465,6 +466,7 @@ public class HeartbeatMgr extends LeaderDaemon {
                             Version.STARROCKS_VERSION + "-" + Version.STARROCKS_COMMIT_HASH,
                             JvmStats.getJvmHeapUsedPercent(), MachineInfo.getInstance().getCpuCores(),
                             MachineInfo.getInstance().getMacAddress());
+                    response.setHeapMemoryRatio(ProcessMemoryStats.getInstance().getHeapMemoryUsedPercent());
                     response.setRebuildsLakeIndexPayload(true);
                     return response;
                 } else {
@@ -491,6 +493,7 @@ public class HeartbeatMgr extends LeaderDaemon {
                             result.getRpcPort(), result.getReplayedJournal(), System.currentTimeMillis(),
                             result.getFeStartTime(), result.getFeVersion(), result.getHeapUsedPercent(),
                             result.getCpuCores(), result.getMacAddress());
+                    response.setHeapMemoryRatio(result.getHeapMemoryRatio());
                     response.setRebuildsLakeIndexPayload(result.rebuildsLakeIndexPayload());
                     return response;
                 }

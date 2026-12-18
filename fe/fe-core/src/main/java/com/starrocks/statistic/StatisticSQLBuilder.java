@@ -225,7 +225,8 @@ public class StatisticSQLBuilder {
                         partitionIds.stream().map(String::valueOf).collect(Collectors.joining(", ")) + ")";
         String columnPredicate = CollectionUtils.isEmpty(columns) ? "" :
                 " AND `column_name` in (" +
-                        columns.stream().map(Strings::quote).collect(Collectors.joining(",")) + ")";
+                        storedColumnNames(columns, false).stream().map(Strings::quote)
+                                .collect(Collectors.joining(",")) + ")";
         context.put("predicate", tablePredicate + partitionPredicate + columnPredicate);
 
         return build(context, QUERY_PARTITION_STATISTIC_TEMPLATE);
@@ -277,7 +278,8 @@ public class StatisticSQLBuilder {
             StringBuilder predicateBuilder = new StringBuilder();
             predicateBuilder.append("table_id = ").append(tableId);
             predicateBuilder.append(" and column_name in (")
-                    .append(names.stream().map(c -> "\"" + c + "\"").collect(Collectors.joining(", ")))
+                    .append(storedColumnNames(names, false).stream().map(c -> "\"" + c + "\"")
+                            .collect(Collectors.joining(", ")))
                     .append(")");
             if (partitionIds != null && !partitionIds.isEmpty()) {
                 predicateBuilder.append(" and partition_id in (")
@@ -347,6 +349,28 @@ public class StatisticSQLBuilder {
                 + " and column_name in (" + quotedInList(columnNames) + ")) dedup_t"
                 + " WHERE rn = 1"
                 + " ORDER BY column_name, partition_name"
+                + " LIMIT " + limit;
+    }
+
+    // buildQueryExternalPartitionSummarySQL with the partitions of an identity partition column merged per value:
+    // one row per value, in the same shape, the value standing in for the partition name and for its bounds. A
+    // partition's value is its min; one holding only NULLs (whose bounds ANALYZE writes as '') is the NULL group, so
+    // an empty string stays a value of its own.
+    public static String buildQueryExternalGroupedPartitionSummarySQL(String tableUUID, String columnName,
+                                                                      long limit) {
+        // the value comes back once: it is the entry's key and both of its bounds
+        return "SELECT v, column_name, sum(row_count), sum(null_count), cast(hll_union_agg(ndv) as bigint)"
+                + " FROM (SELECT column_name, row_count, null_count, ndv,"
+                + " if(row_count > null_count, min, NULL) AS v"
+                + " FROM (SELECT *, row_number() over ("
+                + " partition by partition_name, column_name order by update_time desc) as rn"
+                + " FROM " + EXTERNAL_FULL_STATISTICS_TABLE_NAME
+                + " WHERE " + buildTableUUIDInPredicate(tableUUID)
+                + " and column_name in (" + quotedInList(List.of(columnName)) + ")) dedup_t"
+                // a partition analyzed with no rows is no value of the column
+                + " WHERE rn = 1 and row_count > 0) value_t"
+                + " GROUP BY v, column_name"
+                + " ORDER BY v"
                 + " LIMIT " + limit;
     }
 
@@ -557,7 +581,8 @@ public class StatisticSQLBuilder {
 
         if (!columnNames.isEmpty()) {
             predicateList.add("column_name in (" + Joiner.on(", ")
-                    .join(columnNames.stream().map(c -> "'" + c + "'").collect(Collectors.toList())) + ")");
+                    .join(storedColumnNames(columnNames, true).stream().map(c -> "'" + c + "'")
+                            .collect(Collectors.toList())) + ")");
         }
 
         context.put("predicate", Joiner.on(" and ").join(predicateList));
@@ -584,7 +609,14 @@ public class StatisticSQLBuilder {
     public static String buildDropHistogramSQL(Long tableId, List<String> columnNames) {
         return "delete from " + StatsConstants.HISTOGRAM_STATISTICS_TABLE_NAME + " where table_id = "
                 + tableId + " and column_name in (" + Joiner.on(", ")
-                .join(columnNames.stream().map(c -> "'" + c + "'").collect(Collectors.toList())) + ")";
+                .join(storedColumnNames(columnNames, true).stream().map(c -> "'" + c + "'")
+                        .collect(Collectors.toList())) + ")";
+    }
+
+    // The distinct names as they are stored, see StatisticUtils.toStoredName.
+    private static List<String> storedColumnNames(List<String> names, boolean histogram) {
+        return names.stream().map(name -> StatisticUtils.toStoredName(name, histogram)).distinct()
+                .collect(Collectors.toList());
     }
 
     public static String buildDropHistogramSQL(List<Long> tableIds) {

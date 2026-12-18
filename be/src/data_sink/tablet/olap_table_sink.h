@@ -130,8 +130,8 @@ private:
     // through when the row omits the column (see _omittable_slots).
     Status _prepare_flexible_validation();
     // Flexible partial update: reads the set-id of every row of `chunk` into _row_column_sets, and the
-    // columns of the sets not seen before into _cset_covers. Must run before _validate_data, which unwraps
-    // the "__cset__" column.
+    // columns of the sets not seen before into _cset_covers, and sets _flexible_chunk_slots. Must run before
+    // _validate_data, which unwraps the "__cset__" column and checks only the slots of _flexible_chunk_slots.
     Status _resolve_flexible_column_sets(Chunk* chunk);
 
     template <LogicalType LT>
@@ -145,6 +145,11 @@ private:
     // When compute buckect hash, we should use real string for char column.
     // So we need to pad char column after compute buckect hash.
     void _padding_char_column(Chunk* chunk);
+    // Flexible partial update: sets `slots`, per output slot, to 1 for the slots that rows of the chunk last passed
+    // to _resolve_flexible_column_sets need: _flexible_always_slots and those that the rows' sets declare. The rows
+    // are indexes[from, from + size), or rows [from, from + size) when `indexes` is null.
+    void _flexible_slots_of_rows(const uint32_t* indexes, uint32_t from, uint32_t size,
+                                 std::vector<uint8_t>* slots) const;
 
     void _print_varchar_error_msg(RuntimeState* state, const Slice& str, SlotDescriptor* desc, Chunk* chunk,
                                   int32_t row_index);
@@ -230,12 +235,24 @@ private:
     // with a NULL that the tablet writers never apply. Per output slot, 1 when such a NULL must not fail
     // the row: a NOT NULL column other than a key, "__op" and "__cset__". Empty for other loads.
     std::vector<uint8_t> _omittable_slots;
+    // Per output slot, 1 for a key column. Empty for other loads.
+    std::vector<uint8_t> _flexible_key_slots;
+    // Per output slot, 1 for a slot that every chunk sent to the tablet writers holds whatever its rows declare: a
+    // key column, "__op" and "__cset__". Empty for other loads.
+    std::vector<uint8_t> _flexible_always_slots;
+    // Per output slot, 1 for a slot that the chunk being sent holds: an always slot or one that some row of the
+    // chunk declares. Only these slots are validated, and each node channel sends of them those that its own rows
+    // need (PTabletWriterAddChunkRequest.flexible_column_subset). Empty for other loads.
+    std::vector<uint8_t> _flexible_chunk_slots;
     SlotId _cset_slot_id = -1;
     // Per set-id, per output slot: 1 when the set names the slot's column. Grown as new sets show up.
     std::vector<uint8_t> _cset_covers;
     size_t _num_resolved_csets = 0;
     // The set-id of every row of the chunk being validated.
     std::vector<uint16_t> _row_column_sets;
+    // Scratch of _flexible_slots_of_rows(): per set-id, 1 for a set it has seen, and the sets it has seen.
+    mutable std::vector<uint8_t> _flexible_seen_sets;
+    mutable std::vector<uint16_t> _flexible_seen_set_ids;
 
     // this is tuple descriptor of destination OLAP table
     TupleDescriptor* _output_tuple_desc = nullptr;
@@ -260,6 +277,9 @@ private:
     // every lake tablet writer this sink opens. Unset when the table has none.
     bool _has_flat_json_config = false;
     FlatJsonConfigPB _flat_json_config;
+    // The destination table's enable_tablet_write_log property (TOlapTableSink.enable_tablet_write_log),
+    // forwarded to every lake tablet writer this sink opens.
+    bool _enable_tablet_write_log = false;
     bool _enable_lake_per_partition_coordinator_txn_log = false;
 
     TKeysType::type _keys_type;

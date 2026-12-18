@@ -36,9 +36,6 @@ set enable_global_late_materialization_cost_based = false;
 set cbo_enable_low_cardinality_optimize = false;
 -- result:
 -- !result
-set low_cardinality_optimize_v2 = false;
--- result:
--- !result
 with c1 as (select k1, v1, v2 from lm_t order by k1 limit 5),
      c2 as (select count(*) as n from lm_t),
      c3 as (select y.k1 as k, count(*) as cnt, max(x.v9) as m from lm_t x

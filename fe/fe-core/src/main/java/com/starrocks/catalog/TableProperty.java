@@ -305,6 +305,9 @@ public class TableProperty implements Writable, GsonPostProcessable {
 
     private boolean enableLoadProfile = false;
 
+    // Not serialized: rebuilt from the raw map, see gsonPostProcess().
+    private boolean enableTabletWriteLog = false;
+
     // Per-table override for OlapTableSink.getOpenPartitions().
     // INVALID (default) means use the partition-type aware default plus global Config fallback.
     // 0 opens all partitions; positive N opens the latest N partitions.
@@ -450,6 +453,7 @@ public class TableProperty implements Writable, GsonPostProcessable {
         this.enableStatisticCollectOnFirstLoad = other.enableStatisticCollectOnFirstLoad;
         this.enableStatisticCollectOnFirstLoadSet = other.enableStatisticCollectOnFirstLoadSet;
         this.enableStatisticAutoCollect = other.enableStatisticAutoCollect;
+        this.enableTabletWriteLog = other.enableTabletWriteLog;
         this.tableQueryTimeout = other.tableQueryTimeout;
         this.cloudNativeFastSchemaEvolutionV2 = other.cloudNativeFastSchemaEvolutionV2;
     }
@@ -544,6 +548,7 @@ public class TableProperty implements Writable, GsonPostProcessable {
                 buildDataCacheEnable();
                 buildLoadInitialOpenPartitionNumber();
                 buildTabletReshardTargetSize();
+                buildEnableTabletWriteLog();
                 break;
             case OperationType.OP_MODIFY_TABLE_CONSTRAINT_PROPERTY:
                 buildConstraint();
@@ -596,9 +601,7 @@ public class TableProperty implements Writable, GsonPostProcessable {
 
     public TableProperty buildFlatJsonConfig() {
         if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ENABLE) ||
-                properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR) ||
-                properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR) ||
-                properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX)) {
+                PropertyAnalyzer.containsFlatJsonTuningProperty(properties)) {
             boolean enableFlatJson = PropertyAnalyzer.analyzeFlatJsonEnabled(properties);
             // Read with get(), not analyzerDoubleProp/analyzeIntProp: those remove() the keys, and this
             // runs on every image load (gsonPostProcess), so the factors would be lost on the next
@@ -633,6 +636,10 @@ public class TableProperty implements Writable, GsonPostProcessable {
                 }
                 flatJsonConfig = new FlatJsonConfig(enableFlatJson, flatJsonNullFactor,
                         flatJsonSparsityFactory, flatJsonColumnMax);
+                String zeroNullSlots = properties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS);
+                if (zeroNullSlots != null) {
+                    flatJsonConfig.setZeroNullSlots(Boolean.parseBoolean(zeroNullSlots));
+                }
                 String version = properties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_VERSION);
                 if (version != null) {
                     flatJsonConfig.setVersion(Long.parseLong(version));
@@ -1344,6 +1351,10 @@ public class TableProperty implements Writable, GsonPostProcessable {
         return enableStatisticAutoCollect;
     }
 
+    public boolean enableTabletWriteLog() {
+        return enableTabletWriteLog;
+    }
+
     public boolean isSetEnableStatisticCollectOnFirstLoad() {
         // Older versions persisted "false" only when the user explicitly disabled this table property,
         // but also wrote the default "true" on table creation. Preserve explicit false while avoiding
@@ -1509,6 +1520,12 @@ public class TableProperty implements Writable, GsonPostProcessable {
         return this;
     }
 
+    public TableProperty buildEnableTabletWriteLog() {
+        enableTabletWriteLog = Boolean.parseBoolean(
+                properties.getOrDefault(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG, "false"));
+        return this;
+    }
+
     public TableProperty buildEnableStatisticAutoCollect() {
         enableStatisticAutoCollect = Boolean.parseBoolean(
                 properties.getOrDefault(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_AUTO_COLLECT, "true"));
@@ -1605,6 +1622,9 @@ public class TableProperty implements Writable, GsonPostProcessable {
         // map entry but drops unknown fields, so a serialized value would be lost on roll-forward while the map
         // still lists the property. Rebuilding also drops the empty value an older FE stores when it replays a clear.
         buildTabletReshardTargetSize();
+        // Rebuilt from the raw map rather than serialized, for the reason buildEnableStatisticAutoCollect() is: an
+        // older FE that checkpoints after a rollback keeps the map entry but drops unknown fields.
+        buildEnableTabletWriteLog();
         // NOTE: new properties should not be built here, just add SerializedName to the field.
     }
 }

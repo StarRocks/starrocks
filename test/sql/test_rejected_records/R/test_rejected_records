@@ -330,10 +330,10 @@ shell: python3 -c 'import pyarrow as pa, pyarrow.parquet as pq; tbl = pa.table({
 0
 0
 -- !result
-shell: ossutil64 mkdir oss://${oss_bucket}/test_rejected_records/${uuid0} >/dev/null 2>&1 || true; ossutil64 cp --force /tmp/rej_parquet_${uuid0}.parquet oss://${oss_bucket}/test_rejected_records/${uuid0}/rej.parquet >/dev/null 2>&1; echo 0
+shell: ${storage_cli} mkdir ${storage_root}/test_rejected_records/${uuid0} >/dev/null 2>&1 || true; ${storage_cli} cp --force /tmp/rej_parquet_${uuid0}.parquet ${storage_root}/test_rejected_records/${uuid0}/rej.parquet >/dev/null 2>&1; echo 0
 -- result:
 0
-0
+
 -- !result
 set log_rejected_record_num = -1;
 -- result:
@@ -341,7 +341,7 @@ set log_rejected_record_num = -1;
 set insert_max_filter_ratio = 1.0;
 -- result:
 -- !result
-insert into t select cast(id as int), cast(val as int), name from files("path" = "oss://${oss_bucket}/test_rejected_records/${uuid0}/rej.parquet", "fs.oss.endpoint" = "${oss_endpoint}", "fs.oss.accessKeyId" = "${oss_ak}", "fs.oss.accessKeySecret" = "${oss_sk}", "format" = "parquet");
+insert into t select cast(id as int), cast(val as int), name from files("path" = "${storage_root}/test_rejected_records/${uuid0}/rej.parquet", ${storage_props}, "format" = "parquet");
 -- result:
 -- !result
 select * from t order by id;
@@ -368,10 +368,10 @@ shell: { ${mysql_cmd} -Ne "show backends"; ${mysql_cmd} -Ne "show compute nodes"
 0
 0
 -- !result
-shell: rm -f /tmp/rej_parquet_${uuid0}.parquet; ossutil64 rm -rf oss://${oss_bucket}/test_rejected_records/${uuid0}/ >/dev/null 2>&1 || true; echo 0
+shell: rm -f /tmp/rej_parquet_${uuid0}.parquet; ${storage_cli} rm -rf ${storage_root}/test_rejected_records/${uuid0}/ >/dev/null 2>&1 || true; echo 0
 -- result:
 0
-0
+
 -- !result
 drop database db_${uuid0};
 -- result:
@@ -398,10 +398,10 @@ shell: python3 -c 'import pyarrow as pa, pyarrow.orc as po; tbl = pa.table({"id"
 0
 0
 -- !result
-shell: ossutil64 mkdir oss://${oss_bucket}/test_rejected_records/${uuid0} >/dev/null 2>&1 || true; ossutil64 cp --force /tmp/rej_orc_${uuid0}.orc oss://${oss_bucket}/test_rejected_records/${uuid0}/rej.orc >/dev/null 2>&1; echo 0
+shell: ${storage_cli} mkdir ${storage_root}/test_rejected_records/${uuid0} >/dev/null 2>&1 || true; ${storage_cli} cp --force /tmp/rej_orc_${uuid0}.orc ${storage_root}/test_rejected_records/${uuid0}/rej.orc >/dev/null 2>&1; echo 0
 -- result:
 0
-0
+
 -- !result
 set log_rejected_record_num = -1;
 -- result:
@@ -409,7 +409,7 @@ set log_rejected_record_num = -1;
 set insert_max_filter_ratio = 1.0;
 -- result:
 -- !result
-insert into t select cast(id as int), cast(val as int), name from files("path" = "oss://${oss_bucket}/test_rejected_records/${uuid0}/rej.orc", "fs.oss.endpoint" = "${oss_endpoint}", "fs.oss.accessKeyId" = "${oss_ak}", "fs.oss.accessKeySecret" = "${oss_sk}", "format" = "orc");
+insert into t select cast(id as int), cast(val as int), name from files("path" = "${storage_root}/test_rejected_records/${uuid0}/rej.orc", ${storage_props}, "format" = "orc");
 -- result:
 -- !result
 select * from t order by id;
@@ -436,10 +436,10 @@ shell: { ${mysql_cmd} -Ne "show backends"; ${mysql_cmd} -Ne "show compute nodes"
 0
 0
 -- !result
-shell: rm -f /tmp/rej_orc_${uuid0}.orc; ossutil64 rm -rf oss://${oss_bucket}/test_rejected_records/${uuid0}/ >/dev/null 2>&1 || true; echo 0
+shell: rm -f /tmp/rej_orc_${uuid0}.orc; ${storage_cli} rm -rf ${storage_root}/test_rejected_records/${uuid0}/ >/dev/null 2>&1 || true; echo 0
 -- result:
 0
-0
+
 -- !result
 drop database db_${uuid0};
 -- result:
@@ -878,10 +878,10 @@ shell: { ${mysql_cmd} -Ne "show backends"; ${mysql_cmd} -Ne "show compute nodes"
 0
 0
 -- !result
-shell: printf '1,10\n2,bad\n3,30' > /tmp/rej_files_${uuid0}.csv; ossutil64 mkdir oss://${oss_bucket}/test_rejected_records/${uuid0} >/dev/null 2>&1 || true; ossutil64 cp --force /tmp/rej_files_${uuid0}.csv oss://${oss_bucket}/test_rejected_records/${uuid0}/rej.csv >/dev/null 2>&1; echo 0
+shell: printf '1,10\n2,bad\n3,30' > /tmp/rej_files_${uuid0}.csv; ${storage_cli} mkdir ${storage_root}/test_rejected_records/${uuid0} >/dev/null 2>&1 || true; ${storage_cli} cp --force /tmp/rej_files_${uuid0}.csv ${storage_root}/test_rejected_records/${uuid0}/rej.csv >/dev/null 2>&1; echo 0
 -- result:
 0
-0
+
 -- !result
 set log_rejected_record_num = -1;
 -- result:
@@ -889,7 +889,7 @@ set log_rejected_record_num = -1;
 set insert_max_filter_ratio = 1.0;
 -- result:
 -- !result
-insert into t select cast($1 as int), cast($2 as int) from files("path" = "oss://${oss_bucket}/test_rejected_records/${uuid0}/rej.csv", "fs.oss.endpoint" = "${oss_endpoint}", "fs.oss.accessKeyId" = "${oss_ak}", "fs.oss.accessKeySecret" = "${oss_sk}", "format" = "csv", "csv.column_separator" = ",", "csv.row_delimiter" = "\n");
+insert into t select cast($1 as int), cast($2 as int) from files("path" = "${storage_root}/test_rejected_records/${uuid0}/rej.csv", ${storage_props}, "format" = "csv", "csv.column_separator" = ",", "csv.row_delimiter" = "\n");
 -- result:
 -- !result
 select * from t order by id;
@@ -916,10 +916,10 @@ shell: { ${mysql_cmd} -Ne "show backends"; ${mysql_cmd} -Ne "show compute nodes"
 0
 0
 -- !result
-shell: rm -f /tmp/rej_files_${uuid0}.csv; ossutil64 rm -rf oss://${oss_bucket}/test_rejected_records/${uuid0}/ >/dev/null 2>&1 || true; echo 0
+shell: rm -f /tmp/rej_files_${uuid0}.csv; ${storage_cli} rm -rf ${storage_root}/test_rejected_records/${uuid0}/ >/dev/null 2>&1 || true; echo 0
 -- result:
 0
-0
+
 -- !result
 drop database db_${uuid0};
 -- result:

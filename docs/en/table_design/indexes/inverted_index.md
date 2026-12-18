@@ -177,6 +177,8 @@ For a nullable indexed column, rows whose value is `NULL` are not returned by `N
     Empty set (0.02 sec)
     ```
 
+- For a built-in inverted index (`imp_lib` = `builtin`) with `parser` = `english`, `_` in a `MATCH` keyword matches exactly one character. The English parser keeps only letters and digits in a word, so a word never contains `_`. For example, `MATCH "c_che"` matches the words `cache` and `c4che`. With the other parsers, `_` matches only the character `_` itself.
+
 - If English or multilingual tokenization is used to construct the full-text inverted index, uppercase English words are converted to lowercase when the full-text inverted index is actually stored. Therefore, during queries, keywords need to be lowercase instead of uppercase to utilize the full-text inverted index to locate data rows.
 
     ```SQL

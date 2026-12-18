@@ -37,6 +37,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <new>
 #include <set>
 #include <string_view>
 #include <utility>
@@ -225,9 +226,71 @@ StatusOr<TPaimonOverwriteMode::type> resolve_overwrite_mode(const TPaimonTableSi
     return Status::InvalidArgument("Unknown Paimon overwrite mode");
 }
 
-StatusOr<TPaimonOverwriteMode::type> validate_contract(const TPaimonTableSink& sink) {
-    if (!sink.__isset.writer_protocol_version || sink.writer_protocol_version != 1) {
-        return Status::NotSupported("Paimon writer protocol must be 1; upgrade FE and BE together");
+StatusOr<TPaimonDmlType::type> resolve_dml_type(const TPaimonTableSink& sink) {
+    if (!sink.__isset.dml_type) {
+        return TPaimonDmlType::INSERT;
+    }
+    const auto& names = _TPaimonDmlType_VALUES_TO_NAMES;
+    if (names.find(sink.dml_type) == names.end()) {
+        return Status::InvalidArgument("Unknown Paimon DML type");
+    }
+    return sink.dml_type;
+}
+
+paimon::RecordBatch::RowKind to_native_row_kind(TPaimonDmlType::type dml_type) {
+    switch (dml_type) {
+    case TPaimonDmlType::INSERT:
+        return paimon::RecordBatch::RowKind::INSERT;
+    case TPaimonDmlType::DELETE:
+        return paimon::RecordBatch::RowKind::DELETE;
+    case TPaimonDmlType::UPDATE:
+        return paimon::RecordBatch::RowKind::UPDATE_AFTER;
+    }
+    return paimon::RecordBatch::RowKind::INSERT;
+}
+
+std::string_view dml_type_name(TPaimonDmlType::type dml_type) {
+    switch (dml_type) {
+    case TPaimonDmlType::INSERT:
+        return "INSERT";
+    case TPaimonDmlType::DELETE:
+        return "DELETE";
+    case TPaimonDmlType::UPDATE:
+        return "UPDATE";
+    }
+    return "INSERT";
+}
+
+std::string trim_ascii(std::string_view text) {
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) {
+        text.remove_suffix(1);
+    }
+    return std::string(text);
+}
+
+bool is_option_enabled(const std::map<std::string, std::string>& options, const std::string& key) {
+    auto it = options.find(key);
+    if (it == options.end()) {
+        return false;
+    }
+    std::string normalized = trim_ascii(it->second);
+    std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return normalized == "true";
+}
+
+struct ValidatedContract {
+    TPaimonOverwriteMode::type write_mode;
+    TPaimonDmlType::type dml_type;
+};
+
+StatusOr<ValidatedContract> validate_contract(const TPaimonTableSink& sink) {
+    if (!sink.__isset.writer_protocol_version ||
+        (sink.writer_protocol_version != 1 && sink.writer_protocol_version != 2 && sink.writer_protocol_version != 3)) {
+        return Status::NotSupported("Paimon writer protocol must be 1, 2, or 3; upgrade FE and BE together");
     }
     if (!sink.__isset.location || sink.location.empty() || !sink.__isset.table_identity ||
         sink.table_identity.empty() || !sink.__isset.schema_id || sink.schema_id < 0 || !sink.__isset.schema_json ||
@@ -241,6 +304,28 @@ StatusOr<TPaimonOverwriteMode::type> validate_contract(const TPaimonTableSink& s
         return Status::InvalidArgument("Paimon sink is missing its operation/commit identity");
     }
     ASSIGN_OR_RETURN(auto write_mode, resolve_overwrite_mode(sink));
+    ASSIGN_OR_RETURN(auto dml_type, resolve_dml_type(sink));
+    if (dml_type == TPaimonDmlType::DELETE && sink.writer_protocol_version < 2) {
+        return Status::NotSupported("Paimon DELETE requires writer protocol >= 2; upgrade FE and BE together");
+    }
+    if (dml_type == TPaimonDmlType::UPDATE && sink.writer_protocol_version < 3) {
+        return Status::NotSupported("Paimon UPDATE requires writer protocol >= 3; upgrade FE and BE together");
+    }
+    if (sink.writer_protocol_version >= 2 && !sink.__isset.dml_type) {
+        return Status::InvalidArgument("Paimon writer protocol >= 2 requires explicit dml_type");
+    }
+    if (dml_type != TPaimonDmlType::INSERT) {
+        const auto op = dml_type_name(dml_type);
+        if (sink.primary_key_columns.empty()) {
+            return Status::NotSupported(fmt::format("Paimon {} requires a primary-key table", op));
+        }
+        if (write_mode != TPaimonOverwriteMode::APPEND) {
+            return Status::InvalidArgument(fmt::format("Paimon {} requires APPEND write mode", op));
+        }
+        if (sink.__isset.static_partition && !sink.static_partition.empty()) {
+            return Status::InvalidArgument(fmt::format("Paimon {} does not support static partition target", op));
+        }
+    }
     if (sink.bucket_count == 0 || sink.bucket_count < -1 ||
         (!sink.primary_key_columns.empty() && sink.bucket_count <= 0)) {
         return Status::NotSupported("Paimon writes require fixed PK buckets or fixed/unaware append buckets");
@@ -256,7 +341,7 @@ StatusOr<TPaimonOverwriteMode::type> validate_contract(const TPaimonTableSink& s
             return Status::NotSupported("Paimon cross-partition primary-key writes are not supported");
         }
     }
-    return write_mode;
+    return ValidatedContract{write_mode, dml_type};
 }
 
 // SDK Arrow erases CHAR/VARCHAR/BINARY length. Reattach those bounds from the already-validated
@@ -369,6 +454,21 @@ StatusOr<CheckedSchema> check_current_schema(const TPaimonTableSink& sink,
             return Status::NotSupported("Paimon native writes do not support file indexes");
         }
     }
+    if (sink.__isset.dml_type && sink.dml_type == TPaimonDmlType::DELETE) {
+        if (is_option_enabled(native_options, "ignore-delete")) {
+            return Status::NotSupported("Paimon DELETE is not supported when table option 'ignore-delete' is true");
+        }
+    }
+    if (sink.__isset.dml_type && sink.dml_type == TPaimonDmlType::UPDATE) {
+        if (is_option_enabled(native_options, "deletion-vectors.enabled")) {
+            return Status::NotSupported(
+                    "Paimon UPDATE is not supported when table option 'deletion-vectors.enabled' is true");
+        }
+        auto rowkind_field = native_options.find("rowkind.field");
+        if (rowkind_field != native_options.end() && !trim_ascii(rowkind_field->second).empty()) {
+            return Status::NotSupported("Paimon UPDATE is not supported when table option 'rowkind.field' is set");
+        }
+    }
     // GetJsonSchema() reserializes Arrow types and loses native string/binary lengths.
     // Compare the complete immutable native schema file instead; the ID comes from LatestSchema.
     std::string json;
@@ -410,6 +510,39 @@ StatusOr<CheckedSchema> check_current_schema(const TPaimonTableSink& sink,
     return CheckedSchema{std::move(native), std::move(expected)};
 }
 
+Status validate_lossless_roundtrip_field(std::string_view operation, std::string_view role, std::string_view col_name,
+                                         const std::shared_ptr<arrow::Field>& field) {
+    if (field == nullptr || field->type() == nullptr) {
+        return Status::InvalidArgument(fmt::format("Missing Paimon {} field '{}'", role, col_name));
+    }
+    const auto& type = *field->type();
+    if (type.id() == arrow::Type::TIMESTAMP) {
+        const auto& ts = static_cast<const arrow::TimestampType&>(type);
+        if (!ts.timezone().empty()) {
+            return Status::NotSupported(
+                    fmt::format("Paimon row-level {} does not support {} column '{}' of type TIMESTAMP_LTZ", operation,
+                                role, col_name));
+        }
+        if (ts.unit() == arrow::TimeUnit::NANO) {
+            return Status::NotSupported(
+                    fmt::format("Paimon row-level {} does not support {} column '{}' with nanosecond precision",
+                                operation, role, col_name));
+        }
+    } else if (type.id() == arrow::Type::LIST) {
+        const auto& list = static_cast<const arrow::ListType&>(type);
+        return validate_lossless_roundtrip_field(operation, role, col_name, list.value_field());
+    } else if (type.id() == arrow::Type::MAP) {
+        const auto& map = static_cast<const arrow::MapType&>(type);
+        RETURN_IF_ERROR(validate_lossless_roundtrip_field(operation, role, col_name, map.key_field()));
+        return validate_lossless_roundtrip_field(operation, role, col_name, map.item_field());
+    } else if (type.id() == arrow::Type::STRUCT) {
+        for (const auto& child : type.fields()) {
+            RETURN_IF_ERROR(validate_lossless_roundtrip_field(operation, role, col_name, child));
+        }
+    }
+    return Status::OK();
+}
+
 StatusOr<FrozenSchema> load_frozen_schema(const TPaimonTableSink& sink, const std::shared_ptr<paimon::FileSystem>& fs) {
     ASSIGN_OR_RETURN(auto checked, check_current_schema(sink, fs));
     const auto& expected = checked.json;
@@ -442,6 +575,31 @@ StatusOr<FrozenSchema> load_frozen_schema(const TPaimonTableSink& sink, const st
             break;
         default:
             return Status::NotSupported("Pinned Paimon SDK supports only boolean/integer/string/date partitions");
+        }
+    }
+    if (sink.__isset.dml_type && sink.dml_type == TPaimonDmlType::DELETE) {
+        for (const auto& pk : sink.primary_key_columns) {
+            RETURN_IF_ERROR(
+                    validate_lossless_roundtrip_field("DELETE", "primary key", pk, result_schema->GetFieldByName(pk)));
+        }
+        const auto& native_options = checked.native->Options();
+        auto seq_it = native_options.find("sequence.field");
+        if (seq_it != native_options.end() && !seq_it->second.empty()) {
+            std::string_view remaining = seq_it->second;
+            while (!remaining.empty()) {
+                const auto comma = remaining.find(',');
+                auto token = comma == std::string_view::npos ? remaining : remaining.substr(0, comma);
+                remaining = comma == std::string_view::npos ? std::string_view{} : remaining.substr(comma + 1);
+                std::string trimmed = trim_ascii(token);
+                if (!trimmed.empty()) {
+                    RETURN_IF_ERROR(validate_lossless_roundtrip_field("DELETE", "sequence.field", trimmed,
+                                                                      result_schema->GetFieldByName(trimmed)));
+                }
+            }
+        }
+    } else if (sink.__isset.dml_type && sink.dml_type == TPaimonDmlType::UPDATE) {
+        for (const auto& field : result_schema->fields()) {
+            RETURN_IF_ERROR(validate_lossless_roundtrip_field("UPDATE", "table", field->name(), field));
         }
     }
     return FrozenSchema{std::move(checked.native), std::move(result_schema)};
@@ -682,71 +840,87 @@ StatusOr<paimon::FieldType> bucket_native_type(const std::shared_ptr<arrow::Data
 
 class NativeBucketCalculator final : public PaimonBucketCalculator {
 public:
-    Status init(const std::string& configuration, const TypeDescriptor& keys, MemTracker* tracker) {
-        rapidjson::Document config;
-        config.Parse<rapidjson::kParseIterativeFlag>(configuration.data(), configuration.size());
-        if (config.HasParseError() || !config.IsObject() || !config.HasMember("version") ||
-            !config["version"].IsInt() || config["version"].GetInt() != 1 || !config.HasMember("bucket_count") ||
-            !config["bucket_count"].IsInt() || config["bucket_count"].GetInt() <= 0 || !config.HasMember("is_pk") ||
-            !config["is_pk"].IsBool() || !config.HasMember("fields") || !config["fields"].IsArray() ||
-            !config.HasMember("algorithm") || !config["algorithm"].IsString() || !config.HasMember("time_zone") ||
-            !config["time_zone"].IsString() || !config.HasMember("memory_limit") ||
-            !config["memory_limit"].IsString()) {
-            return Status::InvalidArgument("Invalid Paimon bucket function configuration");
-        }
-        count = config["bucket_count"].GetInt();
-        const auto& fields = config["fields"];
-        if (keys.type != TYPE_STRUCT || fields.Size() > 4096 ||
-            (fields.Size() > 0 && fields.Size() != keys.children.size())) {
-            return Status::InvalidArgument("Paimon bucket key arity mismatch");
-        }
-        std::map<std::string, std::string> limits{{"memory", config["memory_limit"].GetString()}};
-        ASSIGN_OR_RETURN(auto limit, positive_option(limits, "memory", 256L << 20, 4L << 30));
-        auto budget = std::make_shared<WriteMemoryBudget>(limit);
-        pool = std::make_shared<WriteNativePool>(tracker, budget);
-        arrow_pool = std::make_unique<WriteArrowPool>(tracker, budget);
-        arrow::FieldVector arrow_fields;
-        for (size_t i = 0; i < fields.Size(); ++i) {
-            const auto& field = fields[i];
-            if (!field.IsObject() || !field.HasMember("name") || !field["name"].IsString() || !field.HasMember("type"))
-                return Status::InvalidArgument("Invalid Paimon bucket field");
-            ASSIGN_OR_RETURN(auto converted, bucket_field(field["name"].GetString(), field["type"]));
-            arrow_fields.push_back(std::move(converted));
-            types.push_back(keys.children[i]);
-        }
-        schema = arrow::schema(std::move(arrow_fields));
-        zone = config["time_zone"].GetString();
-        auto algorithm = std::string(config["algorithm"].GetString());
-        std::transform(algorithm.begin(), algorithm.end(), algorithm.begin(),
-                       [](unsigned char c) { return std::tolower(c); });
-        bool pk = config["is_pk"].GetBool();
-        if (algorithm == "default") {
-            ASSIGN_OR_RETURN(calculator, native_result(paimon::BucketIdCalculator::Create(pk, count, pool),
-                                                       "create bucket calculator"));
-        } else if (algorithm == "mod") {
-            if (schema->num_fields() != 1) return Status::InvalidArgument("MOD bucket function requires one key");
-            ASSIGN_OR_RETURN(auto type, bucket_native_type(schema->field(0)->type()));
-            ASSIGN_OR_RETURN(calculator, native_result(paimon::BucketIdCalculator::CreateMod(pk, count, type, pool),
-                                                       "create MOD calculator"));
-        } else if (algorithm == "hive") {
-            std::vector<paimon::HiveFieldInfo> info;
-            for (const auto& field : schema->fields()) {
-                ASSIGN_OR_RETURN(auto type, bucket_native_type(field->type()));
-                if (field->type()->id() == arrow::Type::DECIMAL128) {
-                    auto decimal = std::static_pointer_cast<arrow::Decimal128Type>(field->type());
-                    info.emplace_back(type, decimal->precision(), decimal->scale());
-                } else
-                    info.emplace_back(type);
+    Status init(const std::string& configuration, const TypeDescriptor& keys, MemTracker* tracker) override {
+        try {
+            calculator.reset();
+            schema.reset();
+            types.clear();
+            zone.clear();
+            count = 0;
+            rapidjson::Document config;
+            config.Parse<rapidjson::kParseIterativeFlag>(configuration.data(), configuration.size());
+            if (config.HasParseError() || !config.IsObject() || !config.HasMember("version") ||
+                !config["version"].IsInt() || config["version"].GetInt() != 1 || !config.HasMember("bucket_count") ||
+                !config["bucket_count"].IsInt() || config["bucket_count"].GetInt() <= 0 || !config.HasMember("is_pk") ||
+                !config["is_pk"].IsBool() || !config.HasMember("fields") || !config["fields"].IsArray() ||
+                !config.HasMember("algorithm") || !config["algorithm"].IsString() || !config.HasMember("time_zone") ||
+                !config["time_zone"].IsString() || !config.HasMember("memory_limit") ||
+                !config["memory_limit"].IsString()) {
+                return Status::InvalidArgument("Invalid Paimon bucket function configuration");
             }
-            ASSIGN_OR_RETURN(calculator, native_result(paimon::BucketIdCalculator::CreateHive(pk, count, info, pool),
-                                                       "create HIVE calculator"));
-        } else
-            return Status::NotSupported("Unsupported Paimon bucket algorithm");
-        return Status::OK();
+            count = config["bucket_count"].GetInt();
+            const auto& fields = config["fields"];
+            if (keys.type != TYPE_STRUCT || fields.Size() > 4096 ||
+                (fields.Size() > 0 && fields.Size() != keys.children.size())) {
+                return Status::InvalidArgument("Paimon bucket key arity mismatch");
+            }
+            std::map<std::string, std::string> limits{{"memory", config["memory_limit"].GetString()}};
+            ASSIGN_OR_RETURN(auto limit, positive_option(limits, "memory", 256L << 20, 4L << 30));
+            auto budget = std::make_shared<WriteMemoryBudget>(limit);
+            pool = std::make_shared<WriteNativePool>(tracker, budget);
+            arrow_pool = std::make_unique<WriteArrowPool>(tracker, budget);
+            arrow::FieldVector arrow_fields;
+            for (size_t i = 0; i < fields.Size(); ++i) {
+                const auto& field = fields[i];
+                if (!field.IsObject() || !field.HasMember("name") || !field["name"].IsString() ||
+                    !field.HasMember("type"))
+                    return Status::InvalidArgument("Invalid Paimon bucket field");
+                ASSIGN_OR_RETURN(auto converted, bucket_field(field["name"].GetString(), field["type"]));
+                arrow_fields.push_back(std::move(converted));
+                types.push_back(keys.children[i]);
+            }
+            schema = arrow::schema(std::move(arrow_fields));
+            zone = config["time_zone"].GetString();
+            auto algorithm = std::string(config["algorithm"].GetString());
+            std::transform(algorithm.begin(), algorithm.end(), algorithm.begin(),
+                           [](unsigned char c) { return std::tolower(c); });
+            bool pk = config["is_pk"].GetBool();
+            if (algorithm == "default") {
+                ASSIGN_OR_RETURN(calculator, native_result(paimon::BucketIdCalculator::Create(pk, count, pool),
+                                                           "create bucket calculator"));
+            } else if (algorithm == "mod") {
+                if (schema->num_fields() != 1) return Status::InvalidArgument("MOD bucket function requires one key");
+                ASSIGN_OR_RETURN(auto type, bucket_native_type(schema->field(0)->type()));
+                ASSIGN_OR_RETURN(calculator, native_result(paimon::BucketIdCalculator::CreateMod(pk, count, type, pool),
+                                                           "create MOD calculator"));
+            } else if (algorithm == "hive") {
+                std::vector<paimon::HiveFieldInfo> info;
+                for (const auto& field : schema->fields()) {
+                    ASSIGN_OR_RETURN(auto type, bucket_native_type(field->type()));
+                    if (field->type()->id() == arrow::Type::DECIMAL128) {
+                        auto decimal = std::static_pointer_cast<arrow::Decimal128Type>(field->type());
+                        info.emplace_back(type, decimal->precision(), decimal->scale());
+                    } else
+                        info.emplace_back(type);
+                }
+                ASSIGN_OR_RETURN(calculator,
+                                 native_result(paimon::BucketIdCalculator::CreateHive(pk, count, info, pool),
+                                               "create HIVE calculator"));
+            } else
+                return Status::NotSupported("Unsupported Paimon bucket algorithm");
+            return Status::OK();
+        } catch (const std::bad_alloc&) {
+            return Status::MemoryLimitExceeded("Paimon bucket initialization allocation failed");
+        } catch (const std::exception&) {
+            return Status::InvalidArgument("Paimon bucket initialization failed");
+        }
     }
 
     StatusOr<ColumnPtr> calculate(const ColumnPtr& keys) override {
         try {
+            if (calculator == nullptr) {
+                return Status::InvalidArgument("Paimon bucket calculator is not initialized");
+            }
             const Column* input = keys.get();
             bool constant = input->is_constant();
             while (input->is_constant()) input = down_cast<const ConstColumn*>(input)->data_column().get();
@@ -793,17 +967,8 @@ private:
 };
 } // namespace
 
-extern "C" StatusOr<std::unique_ptr<PaimonBucketCalculator>> starrocks_paimon_bucket_calculator_v1(
-        const std::string& config, const TypeDescriptor& keys, MemTracker* tracker) {
-    try {
-        auto result = std::make_unique<NativeBucketCalculator>();
-        RETURN_IF_ERROR(result->init(config, keys, tracker));
-        return std::unique_ptr<PaimonBucketCalculator>(std::move(result));
-    } catch (const std::bad_alloc&) {
-        return Status::MemoryLimitExceeded("Paimon bucket initialization allocation failed");
-    } catch (const std::exception&) {
-        return Status::InvalidArgument("Paimon bucket initialization failed");
-    }
+extern "C" PaimonBucketCalculator* starrocks_paimon_bucket_calculator_v1() {
+    return new (std::nothrow) NativeBucketCalculator();
 }
 
 namespace connector {
@@ -831,7 +996,9 @@ public:
             return Status::InvalidArgument(
                     "Paimon sink requires runtime, bounded executor, profile and memory manager");
         }
-        ASSIGN_OR_RETURN(write_mode, validate_contract(context->sink));
+        ASSIGN_OR_RETURN(auto contract, validate_contract(context->sink));
+        write_mode = contract.write_mode;
+        dml_type = contract.dml_type;
         if (context->output_exprs.size() != context->sink.column_names.size()) {
             return Status::InvalidArgument("Paimon sink output must contain every native field in schema order");
         }
@@ -842,7 +1009,9 @@ public:
                                 kExpectedPaimonCommitSerializerVersion, commit_version));
         }
         this->profile = profile;
-        profile->add_info_string("PaimonWriter", "native-cpp/protocol-1; FE publishes snapshots");
+        profile->add_info_string("PaimonWriter", fmt::format("native-cpp/protocol-{}; FE publishes snapshots",
+                                                             context->sink.writer_protocol_version));
+        profile->add_info_string("PaimonDmlType", _TPaimonDmlType_VALUES_TO_NAMES.at(dml_type));
         profile->add_info_string("PaimonWriteOnly", "true (operation-local; existing files are never compacted)");
         profile->add_info_string("PaimonCommitPhase", "WRITING");
         write_time = ADD_TIMER(profile, "WriteFileTime");
@@ -1017,6 +1186,10 @@ public:
             RETURN_IF_ERROR(arrow_status(arrow::ExportRecordBatch(*grouped_batch, &array)));
             paimon::RecordBatchBuilder builder(&array); // Takes ownership of the C export.
             builder.SetPartition(group.first).SetBucket(group.second);
+            if (dml_type != TPaimonDmlType::INSERT) {
+                std::vector<paimon::RecordBatch::RowKind> row_kinds(count, to_native_row_kind(dml_type));
+                builder.SetRowKinds(row_kinds);
+            }
             ASSIGN_OR_RETURN(auto native_batch, native_result(builder.Finish(), "build full-row batch"));
             RETURN_IF_ERROR(native_status(writer->Write(std::move(native_batch)), "write full-row batch"));
             COUNTER_UPDATE(batches_counter, 1);
@@ -1188,6 +1361,7 @@ public:
     std::shared_ptr<PaimonChunkSinkContext> context;
     int32_t driver_id;
     TPaimonOverwriteMode::type write_mode = TPaimonOverwriteMode::APPEND;
+    TPaimonDmlType::type dml_type = TPaimonDmlType::INSERT;
     ObjectPool expr_pool;
     std::vector<ExprContext*> exprs;
     std::shared_ptr<FileSystem> fs; // Own credential-configured SR filesystem for every borrowed SDK use.

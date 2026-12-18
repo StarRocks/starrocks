@@ -1,7 +1,4 @@
 -- name: test_clone_for_gin @native
-set low_cardinality_optimize_v2 = false;
--- result:
--- !result
 set cbo_enable_low_cardinality_optimize = false;
 -- result:
 -- !result
@@ -161,9 +158,9 @@ SELECT * FROM t_gin_var WHERE v1 MATCH "abc";
 SET enable_gin_filter = false;
 -- result:
 -- !result
-function: assert_query_error_contains('SELECT * FROM t_gin_var WHERE v1 MATCH "abc"', 'Match can only used as a pushdown predicate on column with GIN in a single query')
+SELECT * FROM t_gin_var WHERE v1 MATCH "abc";
 -- result:
-None
+1	abc bcd
 -- !result
 SET enable_gin_filter = true;
 -- result:
@@ -291,9 +288,6 @@ DROP TABLE duplicate_table_demo_datatype_not_replicated_all_varchar;
 -- result:
 -- !result
 -- name: test_gin_like_underscore_wildcard @native
-set low_cardinality_optimize_v2 = false;
--- result:
--- !result
 set cbo_enable_low_cardinality_optimize = false;
 -- result:
 -- !result
@@ -413,9 +407,6 @@ DROP TABLE t_gin_or_prune_${uuid0};
 -- result:
 -- !result
 -- name: test_gin_prune_primary_key_table @native
-set low_cardinality_optimize_v2 = false;
--- result:
--- !result
 set cbo_enable_low_cardinality_optimize = false;
 -- result:
 -- !result

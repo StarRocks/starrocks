@@ -1,37 +1,39 @@
 -- name: test_orc_tinyint_aarch64
-
 create database db_${uuid0};
+-- result:
+-- !result
 use db_${uuid0};
-
-shell: ossutil64 mkdir oss://${oss_bucket}/test_files/orc_format/${uuid0} >/dev/null || echo "exit 0" >/dev/null
-
-shell: ossutil64 cp --force ./sql/test_files/orc_format/tinyint.orc oss://${oss_bucket}/test_files/orc_format/${uuid0}/ | grep -Pv "(average|elapsed)"
+-- result:
+-- !result
+shell: ${storage_cli} mkdir ${storage_root}/test_files/orc_format/${uuid0} > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 247. OK num: 1(upload 1 files).
 -- !result
+shell: ${storage_cli} cp --force ./sql/test_files/orc_format/tinyint.orc ${storage_root}/test_files/orc_format/${uuid0}/ > /dev/null
+-- result:
+0
 
+-- !result
 select * from files(
-    "path" = "oss://${oss_bucket}/test_files/orc_format/${uuid0}/*",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+    "path" = "${storage_root}/test_files/orc_format/${uuid0}/*",
+    ${storage_props},
     "format" = "orc");
 -- result:
 -128
 -- !result
-
 create table t1 as select * from files(
-    "path" = "oss://${oss_bucket}/test_files/orc_format/${uuid0}/*",
-    "fs.oss.endpoint" = "${oss_endpoint}",
-    "fs.oss.accessKeyId" = "${oss_ak}",
-    "fs.oss.accessKeySecret" = "${oss_sk}",
+    "path" = "${storage_root}/test_files/orc_format/${uuid0}/*",
+    ${storage_props},
     "format" = "orc");
-
+-- result:
+-- !result
 desc t1;
 -- result:
 k1	tinyint	YES	true	None	
 -- !result
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/orc_format/${uuid0}/ > /dev/null
+-- result:
+0
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_files/orc_format/${uuid0}/ > /dev/null
+-- !result

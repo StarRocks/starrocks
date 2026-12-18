@@ -87,7 +87,8 @@ public class SelectAnalyzer {
         analyzeWhere(whereClause, analyzeState, sourceScope);
 
         List<Expr> outputExpressions =
-                analyzeSelect(selectList, fromRelation, analyzeState, sourceScope);
+                analyzeSelect(selectList, fromRelation, analyzeState, sourceScope, groupByClause != null
+                        && groupByClause.getGroupingType() == GroupByClause.GroupingType.GROUP_BY_ALL);
         Scope outputScope = analyzeState.getOutputScope();
 
         List<Expr> groupByExpressions = new ArrayList<>(
@@ -197,16 +198,14 @@ public class SelectAnalyzer {
              * ORDER BY  expressions should only be resolvable against output scope,
              * group by expressions and aggregation expressions.
              */
-            List<FunctionCallExpr> aggregationsInOrderBy = Lists.newArrayList();
-            TreeNode.collect(orderByExpressions, ExprUtils.isAggregatePredicate(), aggregationsInOrderBy);
+            List<FunctionCallExpr> aggregationsInOrderBy = AggregateCollector.collect(orderByExpressions);
 
             /*
              * Prohibit the use of aggregate sorting for non-aggregated query,
              * To prevent the generation of incorrect data during non-scalar aggregation (at least 1 row in no-scalar agg)
              * eg. select 1 from t0 order by sum(v)
              */
-            List<FunctionCallExpr> aggregationsInOutput = Lists.newArrayList();
-            TreeNode.collect(sourceExpressions, ExprUtils.isAggregatePredicate(), aggregationsInOutput);
+            List<FunctionCallExpr> aggregationsInOutput = AggregateCollector.collect(sourceExpressions);
             if (!AnalyzerUtils.isAggregate(aggregationsInOutput, groupByExpressions) &&
                     !aggregationsInOrderBy.isEmpty()) {
                 throw new SemanticException(
@@ -229,7 +228,8 @@ public class SelectAnalyzer {
         analyzeState.setLimit(analyzeLimit(limitElement, analyzeState, sourceScope));
     }
 
-    private List<Expr> analyzeSelect(SelectList selectList, Relation fromRelation, AnalyzeState analyzeState, Scope scope) {
+    private List<Expr> analyzeSelect(SelectList selectList, Relation fromRelation, AnalyzeState analyzeState, Scope scope,
+                                     boolean groupByAll) {
         ImmutableList.Builder<Expr> outputExpressionBuilder = ImmutableList.builder();
         ImmutableList.Builder<Field> outputFields = ImmutableList.builder();
         List<Integer> outputExprInOrderByScope = new ArrayList<>();
@@ -296,6 +296,17 @@ public class SelectAnalyzer {
                 }
                 for (Field field : fields) {
                     int fieldIndex = scope.getRelationFields().indexOf(field);
+                    // Under GROUP BY ALL the star columns become the grouping keys, and HAVING / ORDER BY name
+                    // them as SlotRefs. Give them that form here, so that they are grouped, filtered and sorted on
+                    // exactly as when the columns are listed one by one.
+                    SlotRef column = groupByAll ? starColumnAsSlotRef(field, fieldIndex, scope) : null;
+                    if (column != null) {
+                        analyzeExpression(column, analyzeState, scope);
+                        outputExpressionBuilder.add(column);
+                        outputFields.add(field);
+                        outputExprInOrderByScope.add(outputFields.build().size() - 1);
+                        continue;
+                    }
                     /*
                      * Generate a special "SlotRef" as FieldReference,
                      * which represents a reference to the expression in the source scope.
@@ -306,8 +317,8 @@ public class SelectAnalyzer {
                             new FieldReference(fieldIndex, item.getTblName() == null ? null : item.getTblName().toString());
                     analyzeExpression(fieldReference, analyzeState, scope);
                     outputExpressionBuilder.add(fieldReference);
+                    outputFields.add(field);
                 }
-                outputFields.addAll(fields);
 
             } else {
                 String name;
@@ -529,6 +540,25 @@ public class SelectAnalyzer {
         return orderByElements;
     }
 
+    // The column of SELECT * at fieldIndex as a SlotRef, or null when no qualified name resolves to that same field
+    // (an unnamed or ambiguous column), in which case the column stays a FieldReference.
+    private SlotRef starColumnAsSlotRef(Field field, int fieldIndex, Scope scope) {
+        if (field.getName() == null || field.getRelationAlias() == null) {
+            return null;
+        }
+        SlotRef slotRef = new SlotRef(field.getRelationAlias(), field.getName());
+        try {
+            Optional<ResolvedField> resolved = scope.tryResolveField(slotRef);
+            if (resolved.isPresent() && resolved.get().getScope() == scope
+                    && resolved.get().getRelationFieldIndex() == fieldIndex) {
+                return slotRef;
+            }
+        } catch (SemanticException e) {
+            // an ambiguous name
+        }
+        return null;
+    }
+
     private void analyzeWindowFunctions(AnalyzeState analyzeState, List<Expr> outputExpressions,
                                         List<Expr> orderByExpressions) {
         List<AnalyticExpr> outputWindowFunctions = new ArrayList<>();
@@ -604,8 +634,7 @@ public class SelectAnalyzer {
 
     private List<FunctionCallExpr> analyzeAggregations(AnalyzeState analyzeState, Scope sourceScope,
                                                        List<Expr> outputAndOrderByExpressions) {
-        List<FunctionCallExpr> aggregations = Lists.newArrayList();
-        TreeNode.collect(outputAndOrderByExpressions, ExprUtils.isAggregatePredicate()::apply, aggregations);
+        List<FunctionCallExpr> aggregations = AggregateCollector.collect(outputAndOrderByExpressions);
         aggregations.forEach(e -> analyzeExpression(e, analyzeState, sourceScope));
 
         for (FunctionCallExpr agg : aggregations) {
@@ -710,7 +739,7 @@ public class SelectAnalyzer {
                                 addGroupByAllExpression(argument, groupByExpressions, analyzeState, sourceScope);
                             }
                         } else {
-                            addGroupByAllExpression(outputExpr, groupByExpressions, analyzeState, sourceScope);
+                            addGroupByAllKeys(outputExpr, groupByExpressions, analyzeState, sourceScope);
                         }
                     }
                 } else {
@@ -755,6 +784,27 @@ public class SelectAnalyzer {
                     ((SlotRef) outputExpr).setNullable(true);
                 }
             }
+        }
+    }
+
+    // A window function is evaluated after the grouping, so it is not a grouping key of GROUP BY ALL itself; what it
+    // reads is: its arguments, PARTITION BY and ORDER BY, as for "SELECT row_number() OVER (ORDER BY a) ... GROUP BY a".
+    private void addGroupByAllKeys(Expr expression, List<Expr> groupByExpressions,
+                                   AnalyzeState analyzeState, Scope sourceScope) {
+        if (!expression.contains(AnalyticExpr.class)) {
+            addGroupByAllExpression(expression, groupByExpressions, analyzeState, sourceScope);
+            return;
+        }
+        List<Expr> inputs = new ArrayList<>();
+        if (expression instanceof AnalyticExpr analyticExpr) {
+            inputs.addAll(analyticExpr.getFnCall().getChildren());
+            inputs.addAll(analyticExpr.getPartitionExprs());
+            analyticExpr.getOrderByElements().forEach(e -> inputs.add(e.getExpr()));
+        } else {
+            inputs.addAll(expression.getChildren());
+        }
+        for (Expr input : inputs) {
+            addGroupByAllKeys(input, groupByExpressions, analyzeState, sourceScope);
         }
     }
 

@@ -36,10 +36,10 @@ class StorageConfigTest(unittest.TestCase):
             endpoint="http://oss.example.com/", region="cn-test",
         )
         self.assertEqual("oss://ci-bucket", cfg.root)
-        self.assertEqual("ossutil64", cfg.cli)
-        self.assertEqual("AK", cfg.catalog_props["aws.s3.access_key"])
-        self.assertEqual("SK", cfg.catalog_props["aws.s3.secret_key"])
-        self.assertEqual("http://oss.example.com/", cfg.catalog_props["aws.s3.endpoint"])
+        self.assertTrue(cfg.cli.endswith(os.path.join("bin", "storage-cli")))
+        self.assertIn('"aws.s3.access_key" = "AK"', cfg.sql_props)
+        self.assertIn('"aws.s3.secret_key" = "SK"', cfg.sql_props)
+        self.assertIn('"aws.s3.endpoint" = "http://oss.example.com/"', cfg.sql_props)
 
     def test_s3_emits_s3_credentials(self):
         cfg = storage_config.resolve(
@@ -49,11 +49,11 @@ class StorageConfigTest(unittest.TestCase):
         self.assertEqual("s3://b", cfg.root)
         self.assertNotEqual("ossutil64", cfg.cli)
         self.assertTrue(cfg.cli.endswith(os.path.join("bin", "storage-cli")))
-        self.assertEqual("AK", cfg.catalog_props["aws.s3.access_key"])
-        self.assertEqual("SK", cfg.catalog_props["aws.s3.secret_key"])
-        self.assertEqual("http://s3:9000", cfg.catalog_props["aws.s3.endpoint"])
-        self.assertEqual("us-east-1", cfg.catalog_props["aws.s3.region"])
-        self.assertNotIn("aws.s3.enable_path_style_access", cfg.catalog_props)
+        self.assertIn('"aws.s3.access_key" = "AK"', cfg.sql_props)
+        self.assertIn('"aws.s3.secret_key" = "SK"', cfg.sql_props)
+        self.assertIn('"aws.s3.endpoint" = "http://s3:9000"', cfg.sql_props)
+        self.assertIn('"aws.s3.region" = "us-east-1"', cfg.sql_props)
+        self.assertNotIn("aws.s3.enable_path_style_access", cfg.sql_props)
 
     def test_minio_enables_path_style_by_default(self):
         cfg = storage_config.resolve(
@@ -61,24 +61,29 @@ class StorageConfigTest(unittest.TestCase):
             endpoint="http://127.0.0.1:39000",
         )
         self.assertEqual("s3://b", cfg.root)
-        self.assertEqual("true", cfg.catalog_props["aws.s3.enable_path_style_access"])
+        self.assertIn('"aws.s3.enable_path_style_access" = "true"', cfg.sql_props)
 
     def test_path_style_can_be_overridden(self):
         cfg = storage_config.resolve(
             backend="minio", bucket="b", access_key="AK", secret_key="SK",
             endpoint="http://127.0.0.1:39000", path_style="false",
         )
-        self.assertNotIn("aws.s3.enable_path_style_access", cfg.catalog_props)
+        self.assertNotIn("aws.s3.enable_path_style_access", cfg.sql_props)
 
     def test_local_uses_file_root_and_no_credentials(self):
         cfg = storage_config.resolve(backend="local")
         self.assertEqual(storage_config.DEFAULT_LOCAL_ROOT, cfg.root)
-        self.assertEqual({}, cfg.catalog_props)
+        self.assertEqual('"aws.s3.use_instance_profile" = "false"', cfg.sql_props)
         self.assertTrue(cfg.cli.endswith(os.path.join("bin", "storage-cli")))
 
     def test_root_override_wins(self):
         cfg = storage_config.resolve(backend="minio", bucket="b", root_override="s3://other/prefix/")
         self.assertEqual("s3://other/prefix", cfg.root)
+
+    def test_root_with_shell_metacharacters_is_rejected(self):
+        for bad in ("file:///tmp/my storage", "file:///tmp/a;b", "file:///tmp/a b/c"):
+            with self.assertRaises(ValueError):
+                storage_config.resolve(backend="local", root_override=bad)
 
     def test_env_carries_backend_and_credentials(self):
         cfg = storage_config.resolve(
@@ -90,6 +95,20 @@ class StorageConfigTest(unittest.TestCase):
         self.assertEqual("AK", cfg.env["STORAGE_ACCESS_KEY"])
         self.assertEqual("SK", cfg.env["STORAGE_SECRET_KEY"])
         self.assertEqual("http://127.0.0.1:39000", cfg.env["STORAGE_ENDPOINT"])
+
+    def test_sql_props_is_a_comma_separated_list(self):
+        cfg = storage_config.resolve(
+            backend="minio", bucket="b", access_key="AK", secret_key="SK",
+            endpoint="http://127.0.0.1:39000",
+        )
+        self.assertIn('"aws.s3.access_key" = "AK"', cfg.sql_props)
+        self.assertIn('"aws.s3.access_key" = "AK", "aws.s3.secret_key" = "SK"', cfg.sql_props)
+        self.assertIn('"aws.s3.enable_path_style_access" = "true"', cfg.sql_props)
+
+    def test_local_sql_props_is_never_empty(self):
+        cfg = storage_config.resolve(backend="local")
+        self.assertTrue(cfg.sql_props)
+        self.assertIn("use_instance_profile", cfg.sql_props)
 
     def test_shim_path_is_shell_quoted(self):
         with mock.patch.object(storage_config, "_shim_path", return_value="/tmp/a b/storage-cli"):

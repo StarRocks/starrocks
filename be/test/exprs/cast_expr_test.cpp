@@ -17,12 +17,17 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstring>
 #include <limits>
+#include <optional>
+#include <vector>
 
 #include "base/string/slice.h"
+#include "base/types/int128.h"
 #include "butil/time.h"
 #include "column/array_column.h"
+#include "column/chunk.h"
 #include "column/column_viewer.h"
 #include "column/const_column.h"
 #include "column/fixed_length_column.h"
@@ -34,12 +39,15 @@
 #include "column/variant_encoder.h"
 #include "column/variant_path_parser.h"
 #include "column/vectorized_fwd.h"
+#include "common/object_pool.h"
+#include "exprs/column_ref.h"
 #include "exprs/exprs_test_helper.h"
 #include "exprs/mock_vectorized_expr.h"
 #include "gen_cpp/Exprs_types.h"
 #include "gen_cpp/Types_types.h"
 #include "runtime/runtime_state.h"
 #include "testutil/column_test_helper.h"
+#include "types/constexpr.h"
 #include "types/date_value.h"
 #include "types/datetime_value.h"
 #include "types/datum.h"
@@ -682,6 +690,87 @@ TEST_F(VectorizedCastExprTest, intCastString) {
         // error cast
         ASSERT_EQ(nullptr, Int64Column::dynamic_pointer_cast(ptr));
     }
+}
+
+// Casts `values` to VARCHAR through a ColumnRef, so each row can hold a different value.
+template <LogicalType LT>
+static void check_int_cast_to_string(const std::vector<RunTimeCppType<LT>>& values) {
+    ObjectPool pool;
+    TypeDescriptor from(LT);
+    auto* ref = pool.add(new ColumnRef(from, 0));
+    Expr* expr = VectorizedCastExprFactory::from_type(from, TypeDescriptor::create_varchar_type(65533), ref, &pool);
+    ASSERT_NE(nullptr, expr);
+
+    auto input = RunTimeColumnType<LT>::create();
+    for (auto v : values) {
+        input->append(v);
+    }
+    Chunk chunk;
+    chunk.append_column(std::move(input), 0);
+
+    auto result = expr->evaluate_checked(nullptr, &chunk);
+    ASSERT_TRUE(result.ok()) << result.status();
+    ASSERT_TRUE(result.value()->is_binary());
+    const auto* binary = down_cast<const BinaryColumn*>(result.value().get());
+    ASSERT_EQ(values.size(), binary->size());
+    for (size_t i = 0; i < values.size(); ++i) {
+        if constexpr (LT == TYPE_LARGEINT) {
+            ASSERT_EQ(int128_to_string(values[i]), binary->get_slice(i).to_string()) << "row " << i;
+        } else {
+            // std::to_string promotes int8_t/uint8_t to int, so it prints them as numbers.
+            ASSERT_EQ(std::to_string(values[i]), binary->get_slice(i).to_string()) << "row " << i;
+        }
+    }
+    // The bytes reserved for the longest values are given back when the values are short.
+    const auto& bytes = const_cast<BinaryColumn*>(binary)->get_bytes();
+    ASSERT_LE(bytes.capacity(), bytes.size() + bytes.size() / 2);
+}
+
+template <LogicalType LT>
+static void check_int_cast_to_string_extremes() {
+    using T = RunTimeCppType<LT>;
+    constexpr T lo = std::numeric_limits<T>::min();
+    constexpr T hi = std::numeric_limits<T>::max();
+    // Mixed lengths in one column, including the longest value at both ends.
+    check_int_cast_to_string<LT>({lo, 0, hi, static_cast<T>(-1), static_cast<T>(7), lo, hi});
+    // Every row at the longest length fills the bytes reserved for the column exactly.
+    check_int_cast_to_string<LT>(std::vector<T>(4096, lo));
+    // Every row far shorter than the longest length.
+    check_int_cast_to_string<LT>(std::vector<T>(4096, 0));
+    check_int_cast_to_string<LT>({});
+}
+
+TEST_F(VectorizedCastExprTest, intCastStringExtremes) {
+    check_int_cast_to_string<TYPE_BOOLEAN>({0, 1, 1, 0});
+    check_int_cast_to_string_extremes<TYPE_TINYINT>();
+    check_int_cast_to_string_extremes<TYPE_SMALLINT>();
+    check_int_cast_to_string_extremes<TYPE_INT>();
+    check_int_cast_to_string_extremes<TYPE_BIGINT>();
+    check_int_cast_to_string_extremes<TYPE_LARGEINT>();
+
+    // LARGEINT formats values in the int64 range and wider ones differently: check both sides of
+    // that boundary, against literals as well as int128_to_string.
+    constexpr int128_t i64_min = std::numeric_limits<int64_t>::min();
+    constexpr int128_t i64_max = std::numeric_limits<int64_t>::max();
+    check_int_cast_to_string<TYPE_LARGEINT>({i64_min - 1, i64_min, i64_min + 1, i64_max - 1, i64_max, i64_max + 1});
+
+    ObjectPool pool;
+    TypeDescriptor from(TYPE_LARGEINT);
+    auto* ref = pool.add(new ColumnRef(from, 0));
+    Expr* expr = VectorizedCastExprFactory::from_type(from, TypeDescriptor::create_varchar_type(65533), ref, &pool);
+    ASSERT_NE(nullptr, expr);
+    auto input = Int128Column::create();
+    input->append(MIN_INT128);
+    input->append(MAX_INT128);
+    input->append(i64_max + 1);
+    Chunk chunk;
+    chunk.append_column(std::move(input), 0);
+    auto result = expr->evaluate_checked(nullptr, &chunk);
+    ASSERT_TRUE(result.ok()) << result.status();
+    const auto* binary = down_cast<const BinaryColumn*>(result.value().get());
+    ASSERT_EQ("-170141183460469231731687303715884105728", binary->get_slice(0).to_string());
+    ASSERT_EQ("170141183460469231731687303715884105727", binary->get_slice(1).to_string());
+    ASSERT_EQ("9223372036854775808", binary->get_slice(2).to_string());
 }
 
 TEST_F(VectorizedCastExprTest, bigintCastCharTruncate) {
@@ -1958,6 +2047,62 @@ TEST_F(VectorizedCastExprTest, bigintToTime) {
     }
 }
 
+// Casts each value to TIME, one by one: the seconds, or nullopt for NULL.
+template <LogicalType FromType>
+static std::vector<std::optional<double>> cast_to_time(TExprNode expr_node, TPrimitiveType::type from_type,
+                                                       const std::vector<RunTimeCppType<FromType>>& values) {
+    expr_node.child_type = from_type;
+    expr_node.type = gen_type_desc(TPrimitiveType::TIME);
+    std::vector<std::optional<double>> result;
+    for (const auto& value : values) {
+        std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(expr_node));
+        MockVectorizedExpr<FromType> col(expr_node, 1, value);
+        expr->_children.push_back(&col);
+        ColumnPtr ptr = expr->evaluate(nullptr, nullptr);
+        ColumnViewer<TYPE_TIME> viewer(ptr);
+        if (viewer.is_null(0)) {
+            result.emplace_back(std::nullopt);
+        } else {
+            result.emplace_back(viewer.value(0));
+        }
+        expr->_children.clear();
+    }
+    return result;
+}
+
+TEST_F(VectorizedCastExprTest, negativeBigintToTime) {
+    // -21:21:02, -00:00:10, and -00:00:60, whose seconds are not valid
+    auto result = cast_to_time<TYPE_BIGINT>(expr_node, TPrimitiveType::BIGINT, {-212102, -10, -60});
+    std::vector<std::optional<double>> expected{-76862, -10, std::nullopt};
+    ASSERT_EQ(expected, result);
+}
+
+TEST_F(VectorizedCastExprTest, doubleToTime) {
+    // A fraction of a second is dropped. A NaN, an infinity or a number out of the range of int64_t is not a time.
+    auto result = cast_to_time<TYPE_DOUBLE>(
+            expr_node, TPrimitiveType::DOUBLE,
+            {212102.9, -212102.9, std::nan(""), std::numeric_limits<double>::infinity(), 1e30, -1e30});
+    std::vector<std::optional<double>> expected{76862, -76862, std::nullopt, std::nullopt, std::nullopt, std::nullopt};
+    ASSERT_EQ(expected, result);
+}
+
+TEST_F(VectorizedCastExprTest, largeintToTime) {
+    // Out of the range of int64_t: not a time
+    auto result = cast_to_time<TYPE_LARGEINT>(expr_node, TPrimitiveType::LARGEINT,
+                                              {int128_t(-212102), int128_t(1) << 100, -(int128_t(1) << 100)});
+    std::vector<std::optional<double>> expected{-76862, std::nullopt, std::nullopt};
+    ASSERT_EQ(expected, result);
+}
+
+TEST_F(VectorizedCastExprTest, negativeTimeRoundTrip) {
+    // TIME -> BIGINT -> TIME keeps a negative time
+    for (double time : {-76862.0, -10.0, -3020399.0}) {
+        auto literal = timestamp::time_to_literal(time);
+        auto result = cast_to_time<TYPE_BIGINT>(expr_node, TPrimitiveType::BIGINT, {static_cast<int64_t>(literal)});
+        ASSERT_EQ(std::optional<double>(time), result[0]) << time;
+    }
+}
+
 TEST_F(VectorizedCastExprTest, dateToTime) {
     expr_node.child_type = TPrimitiveType::DATE;
     expr_node.type = gen_type_desc(TPrimitiveType::TIME);
@@ -2019,6 +2164,28 @@ TEST_F(VectorizedCastExprTest, timeToInt) {
 
         ASSERT_EQ(212102, d->immutable_data()[0]);
         ASSERT_EQ(212102, d->immutable_data()[1]);
+    }
+}
+
+TEST_F(VectorizedCastExprTest, negativeTimeToInt) {
+    expr_node.child_type = TPrimitiveType::TIME;
+    expr_node.type = gen_type_desc(TPrimitiveType::INT);
+
+    std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(expr_node));
+    expr_node.type = gen_type_desc(expr_node.child_type);
+    // -21:21:02
+    MockVectorizedExpr<TYPE_TIME> col1(expr_node, 2, -76862);
+    expr->_children.push_back(&col1);
+
+    {
+        ColumnPtr ptr = expr->evaluate(nullptr, nullptr);
+
+        // right cast
+        auto d = ColumnHelper::cast_to<TYPE_INT>(ptr);
+        ASSERT_EQ(2, d->size());
+
+        ASSERT_EQ(-212102, d->immutable_data()[0]);
+        ASSERT_EQ(-212102, d->immutable_data()[1]);
     }
 }
 
@@ -4191,6 +4358,41 @@ TEST_F(VectorizedCastExprTest, variant_array_to_wide_struct_uses_bounded_resolut
     for (size_t field_idx = 2; field_idx < kFields; field_idx++) {
         EXPECT_TRUE(elements->field_column_raw_ptr(field_idx)->is_null(0));
     }
+}
+
+// A float-to-integer cast compiled by JIT compared with the integer max rounded to floating point (2^n), so
+// exactly 2^n was not marked NULL and wrapped to the integer min. The JIT and interpreted casts must agree: NULL for
+// 2^n and for NaN, the value itself below 2^n.
+TEST_F(VectorizedCastExprTest, floatToIntegerOverflowBoundWithJit) {
+    auto check = [&](TPrimitiveType::type from, TPrimitiveType::type to, auto input, bool expect_null) {
+        expr_node.child_type = from;
+        expr_node.type = gen_type_desc(to);
+        // as the FE marks it: an overflowing cast is NULL, and JIT only keeps the null flag of a nullable expression
+        expr_node.__set_is_nullable(true);
+        std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(expr_node));
+        expr_node.__set_is_nullable(false);
+        expr_node.type = gen_type_desc(expr_node.child_type);
+        constexpr LogicalType FromType = std::is_same_v<decltype(input), float> ? TYPE_FLOAT : TYPE_DOUBLE;
+        MockVectorizedExpr<FromType> col(expr_node, 4, input);
+        expr->_children.push_back(&col);
+        ColumnPtr ptr = expr->evaluate(nullptr, nullptr);
+        ExprsTestHelper::verify_with_jit(ptr, expr.get(), &runtime_state, [&](ColumnPtr const& ptr) {
+            ASSERT_EQ(4, ptr->size());
+            for (size_t i = 0; i < ptr->size(); ++i) {
+                ASSERT_EQ(expect_null, ptr->is_null(i)) << "from " << from << " to " << to << " row " << i;
+            }
+        });
+    };
+
+    // 2^63 = (double) BIGINT max, 2^31 = (double) INT max: both out of range
+    check(TPrimitiveType::DOUBLE, TPrimitiveType::BIGINT, 9223372036854775808.0, true);
+    check(TPrimitiveType::DOUBLE, TPrimitiveType::INT, 2147483648.0, true);
+    check(TPrimitiveType::FLOAT, TPrimitiveType::INT, 2147483648.0f, true);
+    check(TPrimitiveType::DOUBLE, TPrimitiveType::BIGINT, std::numeric_limits<double>::quiet_NaN(), true);
+    // the largest values below the bound and the lower bound itself fit
+    check(TPrimitiveType::DOUBLE, TPrimitiveType::BIGINT, 9223372036854774784.0, false);
+    check(TPrimitiveType::DOUBLE, TPrimitiveType::BIGINT, -9223372036854775808.0, false);
+    check(TPrimitiveType::DOUBLE, TPrimitiveType::INT, 2147483647.0, false);
 }
 
 } // namespace starrocks

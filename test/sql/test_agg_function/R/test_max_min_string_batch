@@ -1,0 +1,182 @@
+-- name: test_max_min_string_batch
+create database test_max_min_string_batch_${uuid0};
+-- result:
+-- !result
+use test_max_min_string_batch_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t (
+  k int NOT NULL,
+  g int NOT NULL,
+  s varchar(64) NOT NULL,
+  sn varchar(64),
+  c char(10) NOT NULL,
+  n int
+)
+DUPLICATE KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 3
+PROPERTIES ('replication_num' = '1');
+-- result:
+-- !result
+INSERT INTO t SELECT g, g % 7, concat('v', lpad(cast((g * 7919) % 20011 as string), 6, '0')), if(g % 5 = 0, NULL, concat('n', g % 1000)), concat('c', g % 13), if(g % 11 = 0, NULL, (g * 31) % 10007) FROM table(generate_series(1, 20000)) s(g);
+-- result:
+-- !result
+INSERT INTO t VALUES (20001, 0, '', NULL, '', NULL), (20002, 1, 'zzzzzz', 'zzz', 'zz', 20000), (20003, 2, 'A', 'A', 'A', -1);
+-- result:
+-- !result
+select max(s), min(s), max(sn), min(sn), max(c), min(c) from t;
+-- result:
+zzzzzz		zzz	A	zz	
+-- !result
+select max(s), min(s), max(sn), min(sn) from t where k > 20000;
+-- result:
+zzzzzz		zzz	A
+-- !result
+select g, max(s), min(s), max(sn), min(sn), max(c), min(c) from t group by g order by g;
+-- result:
+0	v020005		n999	n1	c9	
+1	zzzzzz	v000004	zzz	n1	zz	c0
+2	v020006	A	n999	A	c9	A
+3	v020010	v000005	n999	n1	c9	c0
+4	v020007	v000002	n999	n1	c9	c0
+5	v020004	v000006	n999	n1	c9	c0
+6	v020008	v000003	n999	n1	c9	c0
+-- !result
+select max('const'), min('const'), max(concat('x', 'y')) from t;
+-- result:
+const	const	xy
+-- !result
+select g, max('const'), min(cast(g as string)) from t group by g order by g;
+-- result:
+0	const	0
+1	const	1
+2	const	2
+3	const	3
+4	const	4
+5	const	5
+6	const	6
+-- !result
+select max(s) filter (where g = 3), min(sn) filter (where k % 2 = 0) from t;
+-- result:
+v020010	n102
+-- !result
+select g, max(s) filter (where k % 3 = 0), min(c) filter (where k > 100) from t group by g order by g;
+-- result:
+0	v019972	
+1	v020009	c0
+2	v020006	A
+3	v020003	c0
+4	v020000	c0
+5	v019997	c0
+6	v019994	c0
+-- !result
+select max(s), min(s) from t where sn is null;
+-- result:
+v020010	
+-- !result
+select max(sn), min(sn) from t where k % 5 = 0;
+-- result:
+None	None
+-- !result
+select k, max(s) over (partition by g order by k rows between 2 preceding and current row) as m from t where k <= 12 order by k;
+-- result:
+1	v007919
+2	v015838
+3	v003746
+4	v011665
+5	v019584
+6	v007492
+7	v015411
+8	v007919
+9	v015838
+10	v019157
+11	v011665
+12	v019584
+-- !result
+select k, min(sn) over (partition by g) as m from t where k <= 12 order by k;
+-- result:
+1	n1
+2	n2
+3	n3
+4	n11
+5	n12
+6	n6
+7	n7
+8	n1
+9	n2
+10	n3
+11	n11
+12	n12
+-- !result
+select g, max(s), min(s) from (select g, s from t where k <= 5) x group by g order by g;
+-- result:
+1	v007919	v007919
+2	v015838	v015838
+3	v003746	v003746
+4	v011665	v011665
+5	v019584	v019584
+-- !result
+select max_by(s, k), min_by(s, k), max_by(sn, n), min_by(sn, n), max_by(k, n), min_by(c, n) from t;
+-- result:
+A	v007919	zzz	A	20002	A
+-- !result
+select g, max_by(s, n), min_by(s, n), max_by(k, n), min_by(n, k) from t group by g order by g;
+-- result:
+0	v007317	v015591	19691	217
+1	zzzzzz	v016440	20002	31
+2	v004595	A	14849	62
+3	v013080	v013399	18077	93
+4	v014248	v001873	1614	124
+5	v010358	v010677	13235	155
+6	v018843	v019162	16463	186
+-- !result
+select max_by(s, c7) is not null, min_by(s, cn), max_by(k, cn) from (select s, k, 7 c7, cast(NULL as int) cn from t) x;
+-- result:
+1	None	None
+-- !result
+select g, max_by(s, cn), min_by(k, c1) is not null from (select g, s, k, 1 c1, cast(NULL as int) cn from t) x group by g order by g;
+-- result:
+0	None	1
+1	None	1
+2	None	1
+3	None	1
+4	None	1
+5	None	1
+6	None	1
+-- !result
+select max_by(s, if(g = 3, n, NULL)), min_by(k, if(k % 2 = 0, n, NULL)) from t;
+-- result:
+v013080	18400
+-- !result
+select g, max_by(s, if(k % 3 = 0, n, NULL)), min_by(sn, if(k > 100, k, NULL)) from t group by g order by g;
+-- result:
+0	v019692	None
+1	v008485	n106
+2	v016970	n107
+3	v005444	n101
+4	v014248	n102
+5	v002722	n103
+6	v011207	n104
+-- !result
+select max_by(s, n), min_by(s, n) from t where n is null;
+-- result:
+None	None
+-- !result
+select k, max_by(s, n) over (partition by g order by k rows between 2 preceding and current row) as m from t where k <= 12 order by k;
+-- result:
+1	v007919
+2	v015838
+3	v003746
+4	v011665
+5	v019584
+6	v007492
+7	v015411
+8	v003319
+9	v011238
+10	v019157
+11	v011665
+12	v014984
+-- !result
+drop database test_max_min_string_batch_${uuid0};
+-- result:
+-- !result

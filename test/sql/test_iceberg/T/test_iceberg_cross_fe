@@ -6,13 +6,7 @@
 -- setup (the catalog is journaled metadata) and never before a read that checks a change.
 
 -- name: test_iceberg_insert_visible_on_other_fe @multi_fe
-create external catalog iceberg_xfe_ins_${uuid0} PROPERTIES ("type"="iceberg",
-    "iceberg.catalog.type"="hive",
-    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_xfe_ins_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 create database iceberg_xfe_ins_${uuid0}.db_${uuid0};
 set catalog iceberg_xfe_ins_${uuid0};
 use db_${uuid0};
@@ -30,13 +24,7 @@ drop database iceberg_xfe_ins_${uuid0}.db_${uuid0};
 drop catalog iceberg_xfe_ins_${uuid0};
 
 -- name: test_iceberg_truncate_visible_on_other_fe @multi_fe
-create external catalog iceberg_xfe_trunc_${uuid0} PROPERTIES ("type"="iceberg",
-    "iceberg.catalog.type"="hive",
-    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_xfe_trunc_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 create database iceberg_xfe_trunc_${uuid0}.db_${uuid0};
 set catalog iceberg_xfe_trunc_${uuid0};
 use db_${uuid0};
@@ -52,13 +40,7 @@ drop database iceberg_xfe_trunc_${uuid0}.db_${uuid0};
 drop catalog iceberg_xfe_trunc_${uuid0};
 
 -- name: test_iceberg_metadata_delete_visible_on_other_fe @multi_fe
-create external catalog iceberg_xfe_del_${uuid0} PROPERTIES ("type"="iceberg",
-    "iceberg.catalog.type"="hive",
-    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_xfe_del_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 create database iceberg_xfe_del_${uuid0}.db_${uuid0};
 set catalog iceberg_xfe_del_${uuid0};
 use db_${uuid0};
@@ -75,13 +57,7 @@ drop database iceberg_xfe_del_${uuid0}.db_${uuid0};
 drop catalog iceberg_xfe_del_${uuid0};
 
 -- name: test_iceberg_add_column_visible_on_other_fe @multi_fe
-create external catalog iceberg_xfe_col_${uuid0} PROPERTIES ("type"="iceberg",
-    "iceberg.catalog.type"="hive",
-    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_xfe_col_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 create database iceberg_xfe_col_${uuid0}.db_${uuid0};
 set catalog iceberg_xfe_col_${uuid0};
 use db_${uuid0};
@@ -97,13 +73,7 @@ drop database iceberg_xfe_col_${uuid0}.db_${uuid0};
 drop catalog iceberg_xfe_col_${uuid0};
 
 -- name: test_iceberg_rollback_visible_on_other_fe @multi_fe
-create external catalog iceberg_xfe_rb_${uuid0} PROPERTIES ("type"="iceberg",
-    "iceberg.catalog.type"="hive",
-    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_xfe_rb_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 create database iceberg_xfe_rb_${uuid0}.db_${uuid0};
 set catalog iceberg_xfe_rb_${uuid0};
 use db_${uuid0};
@@ -121,13 +91,7 @@ drop database iceberg_xfe_rb_${uuid0}.db_${uuid0};
 drop catalog iceberg_xfe_rb_${uuid0};
 
 -- name: test_iceberg_create_tag_visible_on_other_fe @multi_fe
-create external catalog iceberg_xfe_tag_${uuid0} PROPERTIES ("type"="iceberg",
-    "iceberg.catalog.type"="hive",
-    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_xfe_tag_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 create database iceberg_xfe_tag_${uuid0}.db_${uuid0};
 set catalog iceberg_xfe_tag_${uuid0};
 use db_${uuid0};
@@ -143,13 +107,7 @@ drop database iceberg_xfe_tag_${uuid0}.db_${uuid0};
 drop catalog iceberg_xfe_tag_${uuid0};
 
 -- name: test_iceberg_drop_visible_on_other_fe @multi_fe
-create external catalog iceberg_xfe_drop_${uuid0} PROPERTIES ("type"="iceberg",
-    "iceberg.catalog.type"="hive",
-    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_xfe_drop_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 create database iceberg_xfe_drop_${uuid0}.db_${uuid0};
 set catalog iceberg_xfe_drop_${uuid0};
 use db_${uuid0};

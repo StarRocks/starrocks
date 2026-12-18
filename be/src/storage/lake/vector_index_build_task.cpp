@@ -19,6 +19,8 @@
 #include <algorithm>
 #include <set>
 
+#include "base/testutil/sync_point.h"
+#include "base/utility/defer_op.h"
 #include "column/chunk.h"
 #include "column/chunk_factory.h"
 #include "fs/fs_factory.h"
@@ -26,6 +28,7 @@
 #include "platform/key_cache.h"
 #include "storage/index/vector/vector_index_builder.h"
 #include "storage/index/vector/vector_index_builder_factory.h"
+#include "storage/index/vector/vector_index_file_footer.h"
 #include "storage/index/vector/vector_index_file_writer.h"
 #include "storage/lake/filenames.h"
 #include "storage/lake/tablet_manager.h"
@@ -39,6 +42,38 @@ namespace starrocks::lake {
 
 static constexpr int kDefaultMaxRowsetsPerBatch = 5;
 static constexpr int kReadBatchSize = 4096;
+
+// A .vi counts as built only if it ends with a footer that matches its size, or is the mark of an empty index. One
+// without a footer is built again: above the watermark it is either cut short by a process that died while writing it
+// on a file system that shows a file from the moment it is opened, or written by an earlier version just before an
+// upgrade; rebuilding the latter costs little and leaves no truncated .vi in place (StarRocksTest#12734).
+static bool vector_index_file_built(const std::string& vi_path) {
+    auto fs = FileSystemFactory::CreateSharedFromString(vi_path);
+    if (!fs.ok()) return false;
+    auto file = (*fs)->new_random_access_file(vi_path);
+    if (!file.ok()) return false;
+    auto size = (*file)->get_size();
+    if (!size.ok()) return false;
+    auto state = check_vector_index_file(file->get(), *size);
+    LOG_IF(WARNING, !state.ok()) << "VectorIndexBuildTask: failed to check " << vi_path << ": " << state.status();
+    return state.ok() && (*state == VectorIndexFileState::kComplete || *state == VectorIndexFileState::kEmptyMark);
+}
+
+// Removes what a failed build left at `vi_path`. Nothing is committed on an object store; a file system that shows a
+// file from the moment it is opened (HDFS, local disk) keeps the `written` bytes. Removed only while the file is still
+// that one: split children share a segment's .vi, so a sibling may have committed a complete index there meanwhile,
+// and a complete index is longer than a partial one. A sibling that commits between the check and the delete only
+// costs a rebuild: the failed build's watermark did not advance, so its next cycle builds the .vi again.
+static void remove_unfinished_vector_index(const std::string& vi_path, uint64_t written) {
+    auto fs = FileSystemFactory::CreateSharedFromString(vi_path);
+    if (!fs.ok()) return;
+    TEST_SYNC_POINT("VectorIndexBuildTask::remove_unfinished_vector_index");
+    auto size = (*fs)->get_file_size(vi_path);
+    if (!size.ok() || *size != written) return;
+    auto st = (*fs)->delete_file(vi_path);
+    LOG_IF(WARNING, !st.ok() && !st.is_not_found())
+            << "VectorIndexBuildTask: failed to remove unfinished .vi " << vi_path << ": " << st;
+}
 
 VectorIndexBuildTask::VectorIndexBuildTask(TabletManager* tablet_mgr) : _tablet_mgr(tablet_mgr) {}
 
@@ -143,10 +178,10 @@ Status VectorIndexBuildTask::prepare(const BuildVectorIndexRequest& request) {
             const int64_t vi_tablet_id = resolve_segment_vector_index_uid(segment_meta);
             std::vector<int64_t> index_ids;
             for (int64_t idx_id : segment_meta.vector_index_ids()) {
-                // Skip indexes whose .vi file already exists (partial retry recovery).
+                // Skip indexes whose .vi file is already built (partial retry recovery).
                 std::string vi_name = gen_vector_index_filename(seg_name, vi_tablet_id, idx_id);
                 std::string vi_path = _tablet_mgr->segment_location(_tablet_id, vi_name);
-                if (fs::path_exist(vi_path)) {
+                if (vector_index_file_built(vi_path)) {
                     LOG(INFO) << "VectorIndexBuildTask: tablet=" << _tablet_id
                               << " skip existing .vi file: " << vi_name;
                     continue;
@@ -343,9 +378,21 @@ Status VectorIndexBuildTask::build_segment(int64_t tablet_id, const SegmentFileI
         ASSIGN_OR_RETURN(auto builder_type,
                          VectorIndexBuilderFactory::get_index_builder_type_from_config(tablet_index));
 
+        [[maybe_unused]] bool built = false;
+        // Every byte of the index reached the writer: if only the commit failed, what it committed is a whole index.
+        [[maybe_unused]] bool data_written = false;
 #ifdef WITH_TENANN
-        ASSIGN_OR_RETURN(auto wfile, fs::new_writable_file(vi_path));
+        // Truncate: a rebuild may find the incomplete .vi of an earlier interrupted build.
+        WritableFileOptions wopts;
+        wopts.mode = FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE;
+        ASSIGN_OR_RETURN(auto wfile, fs::new_writable_file(wopts, vi_path));
         auto file_writer = std::make_unique<VectorIndexFileWriter>(std::move(wfile));
+        // A failed build aborts its .vi and removes what is left of it. Declared between the writer and
+        // the builder: it runs after the builder is gone and before the writer is.
+        DeferOp discard_unfinished_vi([&] {
+            if (built || data_written) return;
+            remove_unfinished_vector_index(vi_path, file_writer->abort());
+        });
         ASSIGN_OR_RETURN(auto builder,
                          VectorIndexBuilderFactory::create_index_builder(tablet_index, vi_path, builder_type, true,
                                                                          _omp_threads, file_writer.get()));
@@ -371,7 +418,11 @@ Status VectorIndexBuildTask::build_segment(int64_t tablet_id, const SegmentFileI
         }
 
         RETURN_IF_ERROR(builder->flush());
+#ifdef WITH_TENANN
+        data_written = file_writer->status().ok();
+#endif
         RETURN_IF_ERROR(builder->close());
+        built = true;
     }
 
     return Status::OK();

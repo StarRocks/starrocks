@@ -334,4 +334,41 @@ StatusOr<ProtobufChunkMeta> build_protobuf_chunk_meta(const RecordDescriptor& re
     return std::move(chunk_meta);
 }
 
+StatusOr<ProtobufChunkMeta> build_protobuf_chunk_meta(const std::unordered_map<SlotId, TypeDescriptor>& slot_types,
+                                                      const ChunkPB& chunk_pb) {
+    const int num_columns = chunk_pb.is_nulls_size();
+    if (UNLIKELY(num_columns == 0 || chunk_pb.slot_id_map_size() != 2 * num_columns)) {
+        return Status::InternalError(fmt::format("chunk meta has {} columns but {} slot map entries", num_columns,
+                                                 chunk_pb.slot_id_map_size()));
+    }
+    ProtobufChunkMeta chunk_meta;
+    chunk_meta.types.resize(num_columns);
+    chunk_meta.is_nulls.resize(num_columns);
+    chunk_meta.is_consts.resize(num_columns, false);
+    std::vector<uint8_t> mapped(num_columns, 0);
+    for (int i = 0; i < chunk_pb.slot_id_map_size(); i += 2) {
+        const SlotId slot_id = chunk_pb.slot_id_map(i);
+        const int index = chunk_pb.slot_id_map(i + 1);
+        if (UNLIKELY(index < 0 || index >= num_columns || mapped[index])) {
+            return Status::InternalError(
+                    fmt::format("chunk meta maps slot {} to column {} of {} columns, or twice to one column", slot_id,
+                                index, num_columns));
+        }
+        auto it = slot_types.find(slot_id);
+        if (UNLIKELY(it == slot_types.end())) {
+            return Status::InternalError(fmt::format("chunk meta has slot {}, which the load does not have", slot_id));
+        }
+        mapped[index] = 1;
+        chunk_meta.slot_id_to_index[slot_id] = index;
+        chunk_meta.types[index] = it->second;
+    }
+    if (UNLIKELY(chunk_meta.slot_id_to_index.size() != static_cast<size_t>(num_columns))) {
+        return Status::InternalError("chunk meta maps one slot to two columns");
+    }
+    for (int i = 0; i < num_columns; ++i) {
+        chunk_meta.is_nulls[i] = chunk_pb.is_nulls(i);
+    }
+    return std::move(chunk_meta);
+}
+
 } // namespace starrocks::serde

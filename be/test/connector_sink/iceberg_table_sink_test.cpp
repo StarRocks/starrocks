@@ -863,7 +863,7 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta_update) {
     ASSERT_NE(row_delta_provider, nullptr);
     auto* row_delta_ctx = row_delta_provider->_ctx.get();
     ASSERT_NE(row_delta_ctx, nullptr);
-    EXPECT_EQ(row_delta_ctx->op_code_index, -1);
+    EXPECT_EQ(row_delta_ctx->op_code_slot_id, -1);
 
     EXPECT_EQ(row_delta_ctx->delete_sink_ctx->output_exprs.size(), 3);
     EXPECT_EQ(row_delta_ctx->delete_sink_ctx->column_slot_map.size(), 3);
@@ -1054,7 +1054,7 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta_update_complex_type
 //   - the row-delta dispatch branch in decompose_to_pipeline
 //   - IcebergConnector::create_sink_provider()
 //   - the bulk of create_row_delta_sink_context() (delete sub-context, data
-//     sub-context, override_tuple_desc, op_code_index, and the unpartitioned
+//     sub-context, override_tuple_desc, op_code_slot_id, and the unpartitioned
 //     branch)
 //   - IcebergRowDeltaSinkProvider::create_sink() success path, which in
 //     turn drives IcebergDeleteSinkProvider and IcebergChunkSinkProvider
@@ -1119,11 +1119,22 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta) {
     iceberg_table_sink.__set_target_max_file_size(128LL * 1024 * 1024);
     data_sink.__set_iceberg_table_sink(iceberg_table_sink);
 
+    // The FE can assign an input slot ID distinct from the sink tuple's slot ID.
+    constexpr int32_t input_op_code_slot_id = 19;
     std::vector<TExpr> exprs = {make_slot_ref_expr(0, TYPE_VARCHAR_DESC), make_slot_ref_expr(1, TYPE_BIGINT_DESC),
-                                make_slot_ref_expr(2, TYPE_INT_DESC), make_slot_ref_expr(3, TYPE_TINYINT_DESC)};
+                                make_slot_ref_expr(2, TYPE_INT_DESC),
+                                make_slot_ref_expr(input_op_code_slot_id, TYPE_TINYINT_DESC)};
+
+    pipeline::OpFactories prev_operators{std::make_shared<pipeline::EmptySetOperatorFactory>(11, 11)};
+    auto invalid_exprs = exprs;
+    invalid_exprs.back() = make_slot_ref_expr(input_op_code_slot_id);
+    IcebergTableSink invalid_sink(&_pool, invalid_exprs);
+    const auto status =
+            decompose_iceberg_table_sink_to_pipeline(invalid_sink, prev_operators, data_sink, context.get());
+    ASSERT_FALSE(status.ok());
+    EXPECT_THAT(std::string(status.message()), testing::HasSubstr("row delta op column expression must be TINYINT"));
 
     IcebergTableSink sink(&_pool, exprs);
-    pipeline::OpFactories prev_operators{std::make_shared<pipeline::EmptySetOperatorFactory>(11, 11)};
 
     EXPECT_OK(decompose_iceberg_table_sink_to_pipeline(sink, prev_operators, data_sink, context.get()));
 
@@ -1138,7 +1149,7 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta) {
     ASSERT_NE(row_delta_ctx, nullptr);
     ASSERT_NE(row_delta_ctx->delete_sink_ctx, nullptr);
     ASSERT_NE(row_delta_ctx->data_sink_ctx, nullptr);
-    EXPECT_EQ(row_delta_ctx->op_code_index, 3);
+    EXPECT_EQ(row_delta_ctx->op_code_slot_id, input_op_code_slot_id);
 
     // delete sub-context: tagged "delete", carries the full output_exprs (one
     // per slot) so IcebergDeleteSinkProvider's strict 1:1 DCHECK holds, and
@@ -1151,6 +1162,8 @@ TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta) {
     EXPECT_EQ(row_delta_ctx->delete_sink_ctx->column_slot_map.size(), 3);
     EXPECT_TRUE(row_delta_ctx->delete_sink_ctx->column_slot_map.count("_file") == 1);
     EXPECT_TRUE(row_delta_ctx->delete_sink_ctx->column_slot_map.count("_pos") == 1);
+    EXPECT_EQ(row_delta_ctx->delete_sink_ctx->column_slot_map.count("c1"), 1);
+    EXPECT_EQ(row_delta_ctx->delete_sink_ctx->column_slot_map.count("op_code"), 0);
 
     // data sub-context: tagged "data", path resolves to data_location when set,
     // and override_tuple_desc has only data columns (op_code excluded).

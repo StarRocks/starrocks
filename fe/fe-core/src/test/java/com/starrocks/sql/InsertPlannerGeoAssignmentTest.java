@@ -21,6 +21,7 @@ import com.starrocks.type.ArrayType;
 import com.starrocks.type.GeoType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.MapType;
+import com.starrocks.type.NullType;
 import com.starrocks.type.StructType;
 import com.starrocks.type.Type;
 import com.starrocks.type.VarbinaryType;
@@ -89,6 +90,18 @@ public class InsertPlannerGeoAssignmentTest {
         assertThrows(SemanticException.class, () -> assign(target, source));
     }
 
+    @Test
+    public void testRejectUntypedNullForNonNullableGeoColumn() {
+        for (Type target : List.of(GeoType.createGeographyType("OGC:CRS84"), geometry("EPSG:3857"))) {
+            Column column = new Column("payload", target, false);
+            SemanticException error = assertThrows(SemanticException.class,
+                    () -> InsertPlanner.checkGeoAssignment(NullType.NULL, column));
+            assertEquals("Cannot assign NULL_TYPE to column 'payload' of type " + target.toSql() +
+                    " in INSERT: native geo assignments require identical types (including geo descriptors). " +
+                    "Use ST_AsText/ST_AsBinary for VARCHAR/VARBINARY targets", error.getDetailMsg());
+        }
+    }
+
     @ParameterizedTest
     @MethodSource("identities")
     public void testGeoIdentity(Type source, Type target) {
@@ -98,8 +111,9 @@ public class InsertPlannerGeoAssignmentTest {
     }
 
     @Test
-    public void testRejectDifferentGeoDescriptors() {
-        assertThrows(SemanticException.class, () -> assign(geometry("EPSG:3857"), geometry("EPSG:4326")));
+    public void testGeoAssignmentUsesCanonicalCrs() {
+        assertDoesNotThrow(() -> assign(geometry("EpSg:3857"), geometry("EPSG:3857")));
+        assertThrows(SemanticException.class, () -> assign(geometry("EPSG:3857"), geometry("EPSG:03857")));
         assertThrows(SemanticException.class, () ->
                 assign(new ArrayType(geometry("EPSG:3857")), new ArrayType(geometry("EPSG:4326"))));
     }

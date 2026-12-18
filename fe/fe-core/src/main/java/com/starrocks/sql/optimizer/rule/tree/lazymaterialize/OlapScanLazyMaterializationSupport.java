@@ -94,6 +94,19 @@ public class OlapScanLazyMaterializationSupport implements LazyMaterializationSu
     }
 
     @Override
+    public ColumnRefSet nonFetchableColumns(PhysicalScanOperator scanOperator) {
+        // A virtual column (_tablet_id_, _rowset_id_, ...) is produced by the scan itself; the lookup reads by
+        // row id from the tablet schema, which has no such column.
+        ColumnRefSet columns = new ColumnRefSet();
+        scanOperator.getColRefToColumnMetaMap().forEach((ref, column) -> {
+            if (column.isVirtual()) {
+                columns.union(ref);
+            }
+        });
+        return columns;
+    }
+
+    @Override
     public List<ColumnRefOperator> addRowIdColumns(PhysicalScanOperator scanOperator,
                                                    ColumnRefFactory columnRefFactory) {
         ColumnRefOperator sourceIdColumnRef = null;
