@@ -2462,7 +2462,7 @@ public class AggregateTest extends PlanTestBase {
                 "  |  \n" +
                 "  1:Project\n" +
                 "  |  <slot 11> : 14: cast + rand()\n" +
-                "  |  <slot 12> : 14: cast + rand() + 1.0\n" +
+                "  |  <slot 12> : (14: cast + rand()) + 1.0\n" +
                 "  |  common expressions:\n" +
                 "  |  <slot 14> : CAST(2: t1b AS DOUBLE)");
         sql =

@@ -1325,7 +1325,7 @@ public class TrinoQueryTest extends TrinoTestBase {
         assertPlanContains(sql, "<slot 2> : floor(random() * 100.0)");
 
         sql = "select rand(10, 100);";
-        assertPlanContains(sql, "floor(random() * 90.0 + 10.0)");
+        assertPlanContains(sql, "floor((random() * 90.0) + 10.0)");
 
         sql = "select random();";
         assertPlanContains(sql, "<slot 2> : random()");
@@ -1334,7 +1334,7 @@ public class TrinoQueryTest extends TrinoTestBase {
         assertPlanContains(sql, "<slot 2> : floor(random() * 100.0)");
 
         sql = "select rand(10, 100);";
-        assertPlanContains(sql, "<slot 2> : floor(random() * 90.0 + 10.0)");
+        assertPlanContains(sql, "<slot 2> : floor((random() * 90.0) + 10.0)");
     }
 
     @Test
