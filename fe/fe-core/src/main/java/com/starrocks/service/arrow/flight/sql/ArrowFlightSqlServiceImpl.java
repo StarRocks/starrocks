@@ -79,19 +79,27 @@ import org.apache.arrow.vector.ipc.message.MessageSerializer;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
+import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.util.Collections;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+<<<<<<< HEAD
+=======
+import java.util.function.Function;
+import javax.net.ssl.SSLException;
+>>>>>>> db15cd8 ([BugFix] Retry a forwarded Arrow Flight SQL request on a new client when the peer FE cannot be reached (#84879))
 
 public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseable {
     private static final Logger LOG = LogManager.getLogger(ArrowFlightSqlServiceImpl.class);
@@ -680,14 +688,57 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
         } catch (Exception e) {
             LOG.warn("[ARROW] Failed to get stream from {}:{}, retrying with new client", host, port, e);
 
+<<<<<<< HEAD
             clientCache.invalidate(key);
             FlightClient freshClient = getOrCreateClient(key, host, port);
+=======
+            removeFailedClient(clientKey(host, port, peerIsFe), client);
+            FlightClient freshClient = getOrCreateClient(host, port, peerIsFe);
+>>>>>>> db15cd8 ([BugFix] Retry a forwarded Arrow Flight SQL request on a new client when the peer FE cannot be reached (#84879))
             if (bearerToken != null) {
                 CredentialCallOption authOption = new CredentialCallOption(new BearerCredentialWriter(bearerToken));
                 return freshClient.getStream(ticket, authOption);
             }
             return freshClient.getStream(ticket);
         }
+    }
+
+    /**
+     * Run a call on the cached client of a remote FE. If no connection to the FE could be established, replace the
+     * cached client and run the call once more. The channel of the cached client connects again by itself, but only
+     * after a backoff, and calls on it fail until then. A new client connects at once.
+     *
+     * <p>Only connection failures are retried. The request never reached the FE then, so the retry cannot execute a
+     * statement twice.
+     */
+    private <T> T callRemoteFEWithRetry(String feHost, int fePort, Function<FlightClient, T> call) throws Exception {
+        String nodeKey = clientKey(feHost, fePort, true);
+        FlightClient client = getOrCreateClient(feHost, fePort, true);
+        try {
+            return call.apply(client);
+        } catch (Exception e) {
+            if (!isConnectFailure(e)) {
+                throw e;
+            }
+            LOG.warn("[ARROW] Failed to connect to remote FE {}:{}, retrying with new client", feHost, fePort, e);
+
+            removeFailedClient(nodeKey, client);
+            return call.apply(getOrCreateClient(feHost, fePort, true));
+        }
+    }
+
+    /**
+     * Remove a client from the cache after a call on it failed. The entry is removed only while it still holds that
+     * client, so that concurrent callers share one replacement instead of closing each other's.
+     */
+    private void removeFailedClient(String key, FlightClient client) {
+        clientCache.asMap().remove(key, client);
+    }
+
+    private static boolean isConnectFailure(Throwable e) {
+        return ExceptionUtils.getThrowableList(e).stream().anyMatch(t -> t instanceof ConnectException
+                || t instanceof NoRouteToHostException
+                || t instanceof UnknownHostException);
     }
 
     private void getStreamResultFromFE(String token, String queryId, ServerStreamListener listener) {
@@ -724,11 +775,14 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
         String nodeKey = feHost + ":" + fePort;
 
         try {
+<<<<<<< HEAD
             FlightClient client = getOrCreateClient(nodeKey, feHost, fePort);
+=======
+>>>>>>> db15cd8 ([BugFix] Retry a forwarded Arrow Flight SQL request on a new client when the peer FE cannot be reached (#84879))
             FlightDescriptor descriptor = FlightDescriptor.command(Any.pack(command).toByteArray());
             CredentialCallOption authOption = new CredentialCallOption(new BearerCredentialWriter(token));
 
-            FlightInfo remoteInfo = client.getInfo(descriptor, authOption);
+            FlightInfo remoteInfo = callRemoteFEWithRetry(feHost, fePort, client -> client.getInfo(descriptor, authOption));
             LOG.info("[ARROW] Forwarded getFlightInfo to remote FE {}:{}", feHost, fePort);
             return remoteInfo;
 
@@ -767,14 +821,20 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
         String nodeKey = feHost + ":" + fePort;
 
         try {
+<<<<<<< HEAD
             FlightClient client = getOrCreateClient(nodeKey, feHost, fePort);
+=======
+>>>>>>> db15cd8 ([BugFix] Retry a forwarded Arrow Flight SQL request on a new client when the peer FE cannot be reached (#84879))
             CredentialCallOption authOption = new CredentialCallOption(new BearerCredentialWriter(token));
 
             Action action = new Action(actionType, Any.pack(request).toByteArray());
 
-            Iterator<Result> results = client.doAction(action, authOption);
-            while (results.hasNext()) {
-                listener.onNext(results.next());
+            // doAction() reports a connection failure when its iterator is read, not when it is called, so read the
+            // results inside the retried call.
+            List<Result> results = callRemoteFEWithRetry(feHost, fePort,
+                    client -> Lists.newArrayList(client.doAction(action, authOption)));
+            for (Result result : results) {
+                listener.onNext(result);
             }
             listener.onCompleted();
 
@@ -806,10 +866,14 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
         String nodeKey = feHost + ":" + fePort;
 
         try {
+<<<<<<< HEAD
             FlightClient client = getOrCreateClient(nodeKey, feHost, fePort);
+=======
+>>>>>>> db15cd8 ([BugFix] Retry a forwarded Arrow Flight SQL request on a new client when the peer FE cannot be reached (#84879))
             CredentialCallOption authOption = new CredentialCallOption(new BearerCredentialWriter(token));
 
-            SetSessionOptionsResult result = client.setSessionOptions(request, authOption);
+            SetSessionOptionsResult result = callRemoteFEWithRetry(feHost, fePort,
+                    client -> client.setSessionOptions(request, authOption));
             listener.onNext(result);
             listener.onCompleted();
 
@@ -840,10 +904,14 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
         String nodeKey = feHost + ":" + fePort;
 
         try {
+<<<<<<< HEAD
             FlightClient client = getOrCreateClient(nodeKey, feHost, fePort);
+=======
+>>>>>>> db15cd8 ([BugFix] Retry a forwarded Arrow Flight SQL request on a new client when the peer FE cannot be reached (#84879))
             CredentialCallOption authOption = new CredentialCallOption(new BearerCredentialWriter(token));
 
-            CloseSessionResult result = client.closeSession(new CloseSessionRequest(), authOption);
+            CloseSessionResult result = callRemoteFEWithRetry(feHost, fePort,
+                    client -> client.closeSession(new CloseSessionRequest(), authOption));
             listener.onNext(result);
             listener.onCompleted();
 
