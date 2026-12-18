@@ -1,0 +1,15 @@
+-- name: test_native_geo_catalog_replay @multi_fe
+CREATE DATABASE geo_replay_${uuid0};
+USE geo_replay_${uuid0};
+
+CREATE VIEW v_geo AS
+SELECT ST_GeogFromText('POINT (1 2)') AS g,
+       ST_GeomFromText('POINT (1 2)', 'EPSG:03857') AS p;
+
+DESC v_geo;
+other_fe: sync;
+other_fe: DESC v_geo;
+
+CLEANUP {
+    DROP DATABASE IF EXISTS default_catalog.geo_replay_${uuid0} FORCE;
+} END CLEANUP
