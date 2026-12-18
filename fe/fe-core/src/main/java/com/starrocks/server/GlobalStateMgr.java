@@ -2285,6 +2285,8 @@ public class GlobalStateMgr {
     }
 
     private void postLoadImage() {
+        // Legacy image migration; see removeStaleTableBindings for when this hook can be removed.
+        storageVolumeMgr.removeStaleTableBindings(localMetastore, recycleBin.getAllTableIds());
         onReloadTables();
         processMvRelatedMeta();
     }
