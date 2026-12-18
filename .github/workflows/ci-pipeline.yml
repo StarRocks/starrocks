@@ -945,6 +945,9 @@ jobs:
       build_be_output_tar: ${{ steps.run_build.outputs.BE_OUTPUT_TAR }}
       build_fe_output_tar: ${{ steps.run_build.outputs.FE_OUTPUT_TAR }}
       base_version: ${{ steps.run_build.outputs.BASE_VERSION }}
+      # Set when BASE_VERSION is an inspection commit older than the PR's fork point;
+      # SQL-Tester then applies the PR's diff onto BASE_VERSION (see "Checkout PR").
+      pr_fork_point: ${{ steps.run_build.outputs.PR_FORK_POINT }}
       is_self_build: ${{ steps.run_build.outputs.is_self_build }}
       test_pr: ${{ needs.basic-checker.outputs.TEST_PR }}
       sys_test_need: ${{ steps.run_build.outputs.sys_test_need }}
@@ -967,6 +970,13 @@ jobs:
           echo "${labels}"
           if [[ "${labels}" =~ sync ]]; then
             echo "IS_SYNC=true" >> $GITHUB_OUTPUT
+          fi
+          # A PR that changes neither FE nor BE deploys the inspection packages of an
+          # earlier base branch commit and runs its cases on that commit (ci-tool
+          # find_inspection_base). A case relying on a fix merged after that commit
+          # then fails; the force-build label opts the PR out and compiles from source.
+          if grep -qx 'force-build' <<< "${labels}"; then
+            echo "FORCE_BUILD=true" >> $GITHUB_OUTPUT
           fi
 
       - name: Download BE Path Filter Artifact
@@ -1019,9 +1029,11 @@ jobs:
         env:
           package: ${{ env.package }}
           pr_pom_change: ${{ steps.parsing-fe-path-filter.outputs.pom_filter }}
-          pr_be_change: ${{ steps.parsing-be-path-filter.outputs.src_filter }}
-          pr_fe_change: ${{ steps.parsing-fe-path-filter.outputs.src_filter }}
+          pr_be_change: ${{ steps.check-sync.outputs.FORCE_BUILD || steps.parsing-be-path-filter.outputs.src_filter }}
+          pr_fe_change: ${{ steps.check-sync.outputs.FORCE_BUILD || steps.parsing-fe-path-filter.outputs.src_filter }}
           pr_test_change: ${{ needs.test-checker.outputs.test_change }}
+          # SQL-Tester below applies the PR's diff when BUILD hands it a PR_FORK_POINT.
+          SQL_TESTER_APPLIES_PR_DIFF: 'true'
         run: |
           if [[ "${sys_test_need}" == "" ]]; then
             if [[ "${{ env.pr_pom_change}}" == 'true' || "${{ env.pr_be_change}}" == 'true' || "${{ env.pr_fe_change}}" == 'true' || "${{ env.pr_test_change }}" == 'true' ]]; then
@@ -1227,6 +1239,7 @@ jobs:
       FE_NODE: ${{ needs.deploy.outputs.fe }}
       BE_NODE: ${{ needs.deploy.outputs.be }}
       BASE_VERSION: ${{ needs.build.outputs.base_version }}
+      PR_FORK_POINT: ${{ needs.build.outputs.pr_fork_point }}
     outputs:
       MYSQL_ECI_ID: ${{ steps.run_case.outputs.MYSQL_ECI_ID }}
       MYSQL_ECI_IP: ${{ steps.run_case.outputs.MYSQL_ECI_IP }}
@@ -1267,9 +1280,20 @@ jobs:
           git reset "${BASE_VERSION}" --hard;
           BRANCH_NAME="${BRANCH}-${PR_NUMBER}";
           git fetch origin pull/${PR_NUMBER}/head:${BRANCH_NAME};
-          git checkout $BRANCH_NAME;
-          git checkout -b merge_pr;
-          git merge --squash --no-edit ${BRANCH} || (echo "::error::Merge conflict, please check." && exit -1);
+          if [[ -n "${PR_FORK_POINT}" ]]; then
+            # BUILD deployed the inspection packages of BASE_VERSION, a commit older
+            # than the point the PR forked from, and found no PR file changed in
+            # between. Merging the PR head would bring in every case up to the fork
+            # point; apply only the PR's own changes, so the cases match the binaries.
+            echo "Applying the PR's changes since ${PR_FORK_POINT} onto ${BASE_VERSION}";
+            git checkout -b merge_pr;
+            git diff --binary "${PR_FORK_POINT}" "${BRANCH_NAME}" > "${RUNNER_TEMP}/pr.diff" || (echo "::error::Cannot diff the PR against its fork point ${PR_FORK_POINT}." && exit 1);
+            git apply --index "${RUNNER_TEMP}/pr.diff" || (echo "::error::The PR's changes do not apply onto ${BASE_VERSION}; add the force-build label and rerun." && exit 1);
+          else
+            git checkout $BRANCH_NAME;
+            git checkout -b merge_pr;
+            git merge --squash --no-edit ${BRANCH} || (echo "::error::Merge conflict, please check." && exit -1);
+          fi
 
       - name: Run Case (${{ needs.deploy.outputs.fe }})
         id: run_case
