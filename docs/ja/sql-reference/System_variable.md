@@ -870,6 +870,13 @@ StarRocks は 2 種類の RF を提供します：ローカル RF とグロー�
 * **デフォルト**: false
 * **導入バージョン**: v3.2.3
 
+### enable_sleep_function
+
+* **スコープ**: Session、Global
+* **説明**: `sleep()` が実際にスリープするかどうか。`false` に設定すると、`sleep(n)` はスリープせずに通常の結果（`true`、引数が `NULL` の場合は `NULL`）をすぐに返します。`WHERE` 句の `sleep()` は行ごとに実行され、クエリ全体の間スキャンスレッドを占有します。アプリケーション経由で注入された SQL がすべての BE のスキャンスレッドを停滞させるのを防ぐため、管理者は `SET GLOBAL enable_sleep_function = false` を実行できます。他のグローバル変数と同様に、新しい値は現在のセッションと新しいセッションにのみ適用されます。既存の接続（アプリケーションの接続プール内の接続など）にも適用するには、[REFRESH CONNECTIONS](sql-statements/cluster-management/config_vars/REFRESH_CONNECTIONS.md) を実行します。すでに実行中のステートメントには影響しません。
+* **デフォルト**: `true`
+* **データ型**: boolean
+
 ### enable_sort_aggregate
 
 * **説明**: ソートされたストリーミングを有効にするかどうかを指定します。`true` はソートされたストリーミングが有効で、データストリーム内のデータをソートします。
