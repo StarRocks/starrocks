@@ -41,6 +41,10 @@ import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.system.ComputeNode;
 import com.starrocks.system.SystemInfoService;
 import com.starrocks.thrift.TUniqueId;
+import io.grpc.ManagedChannel;
+import io.grpc.netty.GrpcSslContexts;
+import io.grpc.netty.NettyChannelBuilder;
+import io.netty.handler.ssl.SslContextBuilder;
 import org.apache.arrow.flight.Action;
 import org.apache.arrow.flight.CallStatus;
 import org.apache.arrow.flight.CloseSessionRequest;
@@ -50,6 +54,7 @@ import org.apache.arrow.flight.FlightClient;
 import org.apache.arrow.flight.FlightConstants;
 import org.apache.arrow.flight.FlightDescriptor;
 import org.apache.arrow.flight.FlightEndpoint;
+import org.apache.arrow.flight.FlightGrpcUtils;
 import org.apache.arrow.flight.FlightInfo;
 import org.apache.arrow.flight.FlightStream;
 import org.apache.arrow.flight.Location;
@@ -89,6 +94,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import javax.net.ssl.SSLException;
 
 public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseable {
     private static final Logger LOG = LogManager.getLogger(ArrowFlightSqlServiceImpl.class);
@@ -640,6 +646,7 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
         }
     }
 
+<<<<<<< HEAD
     private FlightClient getOrCreateClient(String key, String host, int port) throws Exception {
         return clientCache.get(key, () -> {
             Location location = Location.forGrpcInsecure(host, port);
@@ -650,6 +657,68 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
     private FlightStream getStreamWithRetry(FlightClient client, Ticket ticket,
                                             String key, String host, int port,
                                             String bearerToken) throws Exception {
+=======
+    @VisibleForTesting
+    FlightClient getOrCreateClient(String host, int port, boolean peerIsFe) throws Exception {
+        return clientCache.get(clientKey(host, port, peerIsFe), () -> createClient(host, port, peerIsFe));
+    }
+
+    // TLS covers the Arrow Flight servers of the FEs. The one of a BE is plaintext.
+    private boolean usesTls(boolean peerIsFe) {
+        return peerIsFe && tlsConfig != null;
+    }
+
+    // A client over TLS and a plaintext one never share a key, so the client made for one kind of node is not used for
+    // the other, also when a ticket names an FE where a BE is expected or the other way around
+    @VisibleForTesting
+    String clientKey(String host, int port, boolean peerIsFe) {
+        return (usesTls(peerIsFe) ? "tls:" : "") + host + ":" + port;
+    }
+
+    @VisibleForTesting
+    FlightClient createClient(String host, int port, boolean peerIsFe) throws SSLException {
+        return newClient(rootAllocator, host, port, usesTls(peerIsFe) ? tlsConfig : null);
+    }
+
+    /**
+     * Opens a connection to the Arrow Flight server of another node, plaintext if tls is null and over TLS otherwise.
+     * Over TLS, the server's certificate is verified against the CA certificates, or the default trust store of the JVM
+     * if there are none, and if client authentication is required this FE presents its own certificate.
+     */
+    static FlightClient newClient(BufferAllocator allocator, String host, int port, ArrowFlightSqlTlsConfig tls)
+            throws SSLException {
+        // FlightClient.Builder resolves the host once and pins the channel to that IP, so a node that came back
+        // on a new IP stayed unreachable through its cached client. A channel built from the host name lets gRPC
+        // resolve it again when it reconnects. Message limits match what FlightClient.Builder sets.
+        NettyChannelBuilder channelBuilder = NettyChannelBuilder.forAddress(host, port)
+                .maxInboundMessageSize(Integer.MAX_VALUE)
+                .maxInboundMetadataSize(Integer.MAX_VALUE);
+        if (tls == null) {
+            channelBuilder.usePlaintext();
+        } else {
+            channelBuilder.useTransportSecurity();
+            SslContextBuilder sslBuilder = GrpcSslContexts.forClient();
+            if (tls.getCaCertPem() != null) {
+                sslBuilder.trustManager(new ByteArrayInputStream(tls.getCaCertPem()));
+            }
+            if (tls.isRequireClientAuth()) {
+                sslBuilder.keyManager(new ByteArrayInputStream(tls.getCertPem()),
+                        new ByteArrayInputStream(tls.getKeyPem()));
+            }
+            channelBuilder.sslContext(sslBuilder.build());
+        }
+        ManagedChannel channel = channelBuilder.build();
+        try {
+            return FlightGrpcUtils.createFlightClient(allocator, channel);
+        } catch (RuntimeException | Error e) {
+            channel.shutdownNow();
+            throw e;
+        }
+    }
+
+    private FlightStream getStreamWithRetry(FlightClient client, Ticket ticket, String host, int port,
+                                            String bearerToken, boolean peerIsFe) throws Exception {
+>>>>>>> 16366d9 ([BugFix] Let cached Arrow Flight clients resolve a moved node's host again (#80077))
         try {
             if (bearerToken != null) {
                 CredentialCallOption authOption = new CredentialCallOption(new BearerCredentialWriter(bearerToken));
