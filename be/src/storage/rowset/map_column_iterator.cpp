@@ -275,7 +275,7 @@ StatusOr<std::vector<std::pair<int64_t, int64_t>>> MapColumnIterator::get_io_ran
     MapColumn* map_column = nullptr;
     MapColumn::MutablePtr scratch;
     if (dst == nullptr) {
-        // MapColumn requires nullable keys and values.
+        // MapColumn requires nullable keys and values; only the offsets are filled here.
         scratch = MapColumn::create(NullableColumn::create(UInt8Column::create(), NullColumn::create()),
                                     NullableColumn::create(UInt8Column::create(), NullColumn::create()),
                                     UInt32Column::create());
