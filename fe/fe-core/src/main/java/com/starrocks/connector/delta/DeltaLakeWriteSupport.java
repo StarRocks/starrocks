@@ -44,7 +44,7 @@ public final class DeltaLakeWriteSupport {
     // s3.amazonaws.com, s3.<region>.amazonaws.com, s3-<region>.amazonaws.com and their FIPS and dual-stack forms,
     // and the amazonaws.com.cn partition. S3 Express (s3express-...) and VPC endpoint names do not match.
     private static final Pattern AWS_ENDPOINT = Pattern.compile(
-            "s3(-fips)?(\\.dualstack)?((\\.|-)[a-z]{2}(-[a-z]+)+-\\d+)?\\.amazonaws\\.com(\\.cn)?");
+            "s3(-fips)?(\\.dualstack)?([.-][a-z]{2}[a-z-]*-\\d+)?\\.amazonaws\\.com(\\.cn)?");
 
     private DeltaLakeWriteSupport() {
     }

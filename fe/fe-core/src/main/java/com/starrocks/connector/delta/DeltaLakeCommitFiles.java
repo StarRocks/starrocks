@@ -39,9 +39,10 @@ import org.apache.logging.log4j.Logger;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.temporal.ChronoUnit;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -191,8 +192,8 @@ public final class DeltaLakeCommitFiles {
 
     // "yyyy-MM-dd HH:mm:ss[.ffffff]", a wall clock that is read as is (TIMESTAMP_NTZ), as microseconds since the epoch.
     private static long micros(String text) {
-        LocalDateTime time = LocalDateTime.parse(text.trim().replace(' ', 'T'));
-        return ChronoUnit.MICROS.between(LocalDateTime.of(1970, 1, 1, 0, 0), time);
+        Instant instant = LocalDateTime.parse(text.trim().replace(' ', 'T')).toInstant(ZoneOffset.UTC);
+        return Math.addExact(Math.multiplyExact(instant.getEpochSecond(), 1_000_000L), instant.getNano() / 1_000);
     }
 
     /**
