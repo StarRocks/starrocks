@@ -53,20 +53,30 @@ set enable_profile = true;
 set enable_async_profile = false;
 select count(*) from t0;
 [UC]qid_mine=select last_query_id();
-other_fe: select get_query_profile('${qid_mine}') like '%Summary%';
+-- the case's FE kept it, so a miss on the other FE below is the cross-FE lookup's
+select get_query_profile('${qid_mine}') like '%Summary%';
+LOOP {
+  PROPERTY: {"timeout": 30, "interval": 1, "desc": "read the profile of the case's FE query on the other FE"}
+  other_fe: result=select get_query_profile('${qid_mine}') like '%Summary%';
+  CHECK: int(${result}[-1][0]) == 1
+} END LOOP
 -- a query id no FE knows
 select get_query_profile('00000000-0000-0000-0000-000000000000') = '';
 drop database db_${uuid0} force;
 
 -- name: test_mv_refresh_profile
--- A materialized view refresh keeps no profile unless the MV property session.enable_profile (or the FE config
--- enable_mv_refresh_collect_profile, off by default) turns it on. The refresh answers its query id.
+-- A materialized view refresh keeps a profile when the MV property session.enable_profile turns it on, and none
+-- when it turns it off. The refresh answers its query id. Without the property the refresh follows the FE config
+-- enable_mv_refresh_collect_profile and the global enable_profile / big_query_profile_threshold, which a shared
+-- cluster may have changed, so the case sets both MV properties.
 create database db_${uuid0};
 use db_${uuid0};
 create table t0(v1 int, v2 int) duplicate key(v1) distributed by hash(v1) buckets 3 properties("replication_num" = "1");
 insert into t0 values (1, 1), (2, 2), (3, 3);
-create materialized view mv0 refresh deferred manual as select v1, sum(v2) as s from t0 group by v1;
-[UC]qid_default=refresh materialized view mv0 with sync mode;
+create materialized view mv0 refresh deferred manual
+properties ("session.enable_profile" = "false", "session.big_query_profile_threshold" = "0")
+as select v1, sum(v2) as s from t0 group by v1;
+[UC]qid_off=refresh materialized view mv0 with sync mode;
 alter materialized view mv0 set ("session.enable_profile" = "true");
 insert into t0 values (4, 4);
 [UC]qid_profile=refresh materialized view mv0 with sync mode;
@@ -77,5 +87,5 @@ LOOP {
   CHECK: int(${result}[-1][0]) == 1
 } END LOOP
 -- read after the other profile arrived, so an asynchronously built one would be here by now
-select get_query_profile('${qid_default}') = '';
+select get_query_profile('${qid_off}') = '';
 drop database db_${uuid0} force;

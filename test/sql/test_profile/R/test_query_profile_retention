@@ -115,10 +115,16 @@ select count(*) from t0;
 3
 -- !result
 [UC]qid_mine=select last_query_id();
-other_fe: select get_query_profile('${qid_mine}') like '%Summary%';
+select get_query_profile('${qid_mine}') like '%Summary%';
 -- result:
 1
 -- !result
+LOOP {
+  PROPERTY: {"timeout": 30, "interval": 1, "desc": "read the profile of the case's FE query on the other FE"}
+  other_fe: result=select get_query_profile('${qid_mine}') like '%Summary%';
+  CHECK: int(${result}[-1][0]) == 1
+} END LOOP
+
 select get_query_profile('00000000-0000-0000-0000-000000000000') = '';
 -- result:
 1
@@ -139,10 +145,12 @@ create table t0(v1 int, v2 int) duplicate key(v1) distributed by hash(v1) bucket
 insert into t0 values (1, 1), (2, 2), (3, 3);
 -- result:
 -- !result
-create materialized view mv0 refresh deferred manual as select v1, sum(v2) as s from t0 group by v1;
+create materialized view mv0 refresh deferred manual
+properties ("session.enable_profile" = "false", "session.big_query_profile_threshold" = "0")
+as select v1, sum(v2) as s from t0 group by v1;
 -- result:
 -- !result
-[UC]qid_default=refresh materialized view mv0 with sync mode;
+[UC]qid_off=refresh materialized view mv0 with sync mode;
 alter materialized view mv0 set ("session.enable_profile" = "true");
 -- result:
 -- !result
@@ -163,7 +171,7 @@ LOOP {
   CHECK: int(${result}[-1][0]) == 1
 } END LOOP
 
-select get_query_profile('${qid_default}') = '';
+select get_query_profile('${qid_off}') = '';
 -- result:
 1
 -- !result
