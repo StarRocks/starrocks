@@ -808,11 +808,7 @@ v4.1.0 コンテナイメージにおけるロード順序の不安定な問題�
 
 - **新しいマルチテナントデータ管理**
 
-<<<<<<< HEAD
-  共有データクラスターは、範囲ベースのデータ分散およびタブレットの自動分割・マージをサポートするようになりました。タブレットは、スキーマ変更、SQL変更、またはデータの再取り込みを必要とせず、サイズが過大になったりホットスポットになった場合に自動的に分割できます。この機能により、使いやすさが大幅に向上し、マルチテナントワークロードにおけるデータスキューおよびホットスポットの問題に直接対処できます。[#65199](https://github.com/StarRocks/starrocks/pull/65199) [#66342](https://github.com/StarRocks/starrocks/pull/66342) [#67056](https://github.com/StarRocks/starrocks/pull/67056) [#67386](https://github.com/StarRocks/starrocks/pull/67386) [#68342](https://github.com/StarRocks/starrocks/pull/68342) [#68569](https://github.com/StarRocks/starrocks/pull/68569) [#66743](https://github.com/StarRocks/starrocks/pull/66743) [#67441](https://github.com/StarRocks/starrocks/pull/67441) [#68497](https://github.com/StarRocks/starrocks/pull/68497) [#68591](https://github.com/StarRocks/starrocks/pull/68591) [#66672](https://github.com/StarRocks/starrocks/pull/66672) [#69155](https://github.com/StarRocks/starrocks/pull/69155)
-=======
   共有データクラスターは、**オプトイン**の範囲ベースのデータ分散とタブレットの自動分割をサポートするようになりました。有効化すると（`enable_range_distribution = true`、デフォルトは `false`）、設定されたサイズしきい値（`tablet_reshard_target_size`、デフォルト 10 GB）を超えるタブレットは、スキーマ変更、SQL変更、またはデータ再取り込みを必要とせずに自動的に分割されます。タブレットのマージ機能も実装されており、別の設定フラグ（`tablet_reshard_enable_tablet_merge`、デフォルトは `false`）の背後で提供されます。デフォルト有効化への展開は今後のリリースで進めていきます。この機能は、マルチテナントワークロードにおけるデータスキューとホットスポットの問題に直接対処することで、使いやすさを大幅に向上させます。[#65199](https://github.com/StarRocks/starrocks/pull/65199) [#66342](https://github.com/StarRocks/starrocks/pull/66342) [#67056](https://github.com/StarRocks/starrocks/pull/67056) [#67386](https://github.com/StarRocks/starrocks/pull/67386) [#68342](https://github.com/StarRocks/starrocks/pull/68342) [#68569](https://github.com/StarRocks/starrocks/pull/68569) [#66743](https://github.com/StarRocks/starrocks/pull/66743) [#67441](https://github.com/StarRocks/starrocks/pull/67441) [#68497](https://github.com/StarRocks/starrocks/pull/68497) [#68591](https://github.com/StarRocks/starrocks/pull/68591) [#66672](https://github.com/StarRocks/starrocks/pull/66672) [#69155](https://github.com/StarRocks/starrocks/pull/69155)
->>>>>>> adabc34 ([Doc] Clarify multi-tenant data management opt-in and merge config flag (release-4.1 notes) (#72358))
 
 - **大容量タブレットサポート（フェーズ1）**
 
