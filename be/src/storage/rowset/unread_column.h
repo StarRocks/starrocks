@@ -55,9 +55,9 @@ inline MapAccess map_access(const ColumnAccessPath* path) {
 // Appends |count| rows to |part|, a part of a column that is not read.
 inline void append_unread_rows(ColumnPtr& part, size_t count) {
     if (part->is_constant()) {
-        part->as_mutable_raw_ptr()->append_default(count);
+        part->append_default(count);
     } else {
-        part->as_mutable_raw_ptr()->append_default(1);
+        part->append_default(1);
         part = ConstColumn::create(part, count);
     }
 }

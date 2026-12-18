@@ -88,31 +88,13 @@ Status MapColumnIterator::next_batch(size_t* n, Column* dst) {
     if (_access_keys) {
         RETURN_IF_ERROR(_keys->next_batch(&num_to_read, map_column->keys_column().get()));
     } else {
-<<<<<<< HEAD
-        if (!map_column->keys_column()->is_constant()) {
-            map_column->keys_column()->append_default(1);
-            map_column->keys_column() = ConstColumn::create(map_column->keys_column(), num_to_read);
-        } else {
-            map_column->keys_column()->append_default(num_to_read);
-        }
-=======
         append_unread_rows(map_column->keys_column(), num_to_read);
->>>>>>> 0552fb8 ([BugFix] Give ARRAY/MAP columns missing from a segment the same placeholder shape as stored ones (#86519))
     }
 
     if (_access_values) {
         RETURN_IF_ERROR(_values->next_batch(&num_to_read, map_column->values_column().get()));
     } else {
-<<<<<<< HEAD
-        if (!map_column->values_column()->is_constant()) {
-            map_column->values_column()->append_default(1);
-            map_column->values_column() = ConstColumn::create(map_column->values_column(), num_to_read);
-        } else {
-            map_column->values_column()->append_default(num_to_read);
-        }
-=======
         append_unread_rows(map_column->values_column(), num_to_read);
->>>>>>> 0552fb8 ([BugFix] Give ARRAY/MAP columns missing from a segment the same placeholder shape as stored ones (#86519))
     }
 
     return Status::OK();
@@ -147,31 +129,13 @@ Status MapColumnIterator::next_batch(const SparseRange<>& range, Column* dst) {
     if (_access_keys) {
         RETURN_IF_ERROR(_keys->next_batch(element_read_range, map_column->keys_column().get()));
     } else {
-<<<<<<< HEAD
-        if (!map_column->keys_column()->is_constant()) {
-            map_column->keys_column()->append_default(1);
-            map_column->keys_column() = ConstColumn::create(map_column->keys_column(), read_rows);
-        } else {
-            map_column->keys_column()->append_default(read_rows);
-        }
-=======
         append_unread_rows(map_column->keys_column(), read_rows);
->>>>>>> 0552fb8 ([BugFix] Give ARRAY/MAP columns missing from a segment the same placeholder shape as stored ones (#86519))
     }
 
     if (_access_values) {
         RETURN_IF_ERROR(_values->next_batch(element_read_range, map_column->values_column().get()));
     } else {
-<<<<<<< HEAD
-        if (!map_column->values_column()->is_constant()) {
-            map_column->values_column()->append_default(1);
-            map_column->values_column() = ConstColumn::create(map_column->values_column(), read_rows);
-        } else {
-            map_column->values_column()->append_default(read_rows);
-        }
-=======
         append_unread_rows(map_column->values_column(), read_rows);
->>>>>>> 0552fb8 ([BugFix] Give ARRAY/MAP columns missing from a segment the same placeholder shape as stored ones (#86519))
     }
 
     return Status::OK();
@@ -226,29 +190,11 @@ Status MapColumnIterator::fetch_values_by_rowid(const rowid_t* rowids, size_t si
     }
 
     if (!_access_keys) {
-<<<<<<< HEAD
-        if (!map_column->keys_column()->is_constant()) {
-            map_column->keys_column()->append_default(1);
-            map_column->keys_column() = ConstColumn::create(map_column->keys_column(), offset - start);
-        } else {
-            map_column->keys_column()->append_default(offset - start);
-        }
-    }
-
-    if (!_access_values) {
-        if (!map_column->values_column()->is_constant()) {
-            map_column->values_column()->append_default(1);
-            map_column->values_column() = ConstColumn::create(map_column->values_column(), offset - start);
-        } else {
-            map_column->values_column()->append_default(offset - start);
-        }
-=======
         append_unread_rows(map_column->keys_column(), offset - start);
     }
 
     if (!_access_values) {
         append_unread_rows(map_column->values_column(), offset - start);
->>>>>>> 0552fb8 ([BugFix] Give ARRAY/MAP columns missing from a segment the same placeholder shape as stored ones (#86519))
     }
 
     return Status::OK();

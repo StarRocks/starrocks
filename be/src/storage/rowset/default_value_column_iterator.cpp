@@ -34,7 +34,10 @@
 
 #include "storage/rowset/default_value_column_iterator.h"
 
+#include "column/array_column.h"
 #include "column/column.h"
+#include "column/map_column.h"
+#include "column/nullable_column.h"
 #include "storage/range.h"
 #include "storage/types.h"
 #include "util/mem_util.hpp"
@@ -43,8 +46,6 @@ namespace starrocks {
 
 Status DefaultValueColumnIterator::init(const ColumnIteratorOptions& opts) {
     _opts = opts;
-<<<<<<< HEAD
-=======
 
     if (_type_info->type() == TYPE_ARRAY) {
         _reads_part_of_value = reads_array_offsets_only(_path);
@@ -53,7 +54,6 @@ Status DefaultValueColumnIterator::init(const ColumnIteratorOptions& opts) {
         _reads_part_of_value = !_map_access.values;
     }
 
->>>>>>> 0552fb8 ([BugFix] Give ARRAY/MAP columns missing from a segment the same placeholder shape as stored ones (#86519))
     // be consistent with segment v1
     // if _has_default_value, we should create default column iterator for this column, and
     // "NULL" is a special default value which means the default value is null.
@@ -105,46 +105,33 @@ Status DefaultValueColumnIterator::init(const ColumnIteratorOptions& opts) {
     return Status::OK();
 }
 
-static void append_repeated_offsets(UInt32Column* offsets, size_t n, size_t row_size) {
-    uint32_t offset = offsets->get_data().back();
-    for (size_t i = 0; i < n; ++i) {
-        offset += static_cast<uint32_t>(row_size);
-        offsets->append(offset);
-    }
-}
-
 // Appends |n| rows of the default value to an ARRAY or MAP column the path reads only part of: the part it
-// does not read is filled as ArrayColumnIterator and MapColumnIterator fill it.
+// does not read is filled as ArrayColumnIterator and MapColumnIterator fill it. ARRAY and MAP columns have no
+// default value on this branch, so every row is NULL and holds no element.
 void DefaultValueColumnIterator::_append_part_of_value(size_t n, Column* dst) {
+    DCHECK(_is_default_value_null);
     Column* data = dst;
     if (dst->is_nullable()) {
         auto* nullable = down_cast<NullableColumn*>(dst);
-        uint8_t is_null = _is_default_value_null ? 1 : 0;
-        nullable->null_column_raw_ptr()->append_value_multiple_times(&is_null, n);
-        nullable->set_has_null(_is_default_value_null);
-        data = nullable->data_column_raw_ptr();
+        uint8_t is_null = 1;
+        nullable->null_column()->append_value_multiple_times(&is_null, n);
+        nullable->set_has_null(true);
+        data = nullable->data_column().get();
     }
-    const auto* datum = _is_default_value_null ? nullptr : reinterpret_cast<const Datum*>(_mem_value);
 
     if (_type_info->type() == TYPE_ARRAY) {
         auto* array = down_cast<ArrayColumn*>(data);
-        size_t row_size = datum == nullptr ? 0 : datum->get<DatumArray>().size();
-        append_repeated_offsets(array->offsets_column_raw_ptr(), n, row_size);
-        append_unread_rows(array->elements_column(), n * row_size);
+        uint32_t end = array->offsets_column()->get_data().back();
+        array->offsets_column()->append_value_multiple_times(&end, n);
+        append_unread_rows(array->elements_column(), 0);
     } else {
         auto* map = down_cast<MapColumn*>(data);
-        size_t row_size = datum == nullptr ? 0 : datum->get<DatumMap>().size();
-        append_repeated_offsets(map->offsets_column_raw_ptr(), n, row_size);
-        if (_map_access.keys) {
-            for (size_t i = 0; datum != nullptr && i < n; ++i) {
-                for (const auto& entry : datum->get<DatumMap>()) {
-                    map->keys_column_raw_ptr()->append_datum(convert2Datum(entry.first));
-                }
-            }
-        } else {
-            append_unread_rows(map->keys_column(), n * row_size);
+        uint32_t end = map->offsets_column()->get_data().back();
+        map->offsets_column()->append_value_multiple_times(&end, n);
+        if (!_map_access.keys) {
+            append_unread_rows(map->keys_column(), 0);
         }
-        append_unread_rows(map->values_column(), n * row_size);
+        append_unread_rows(map->values_column(), 0);
     }
 }
 

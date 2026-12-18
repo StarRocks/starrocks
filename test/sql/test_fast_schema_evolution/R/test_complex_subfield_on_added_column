@@ -11,7 +11,7 @@ use test_complex_subfield_added_column_${uuid0};
 create table t (c varchar(32) not null, id int not null, v varchar(32))
 primary key(c, id)
 distributed by hash(c) buckets 1
-properties("replication_num" = "1", "cloud_native_fast_schema_evolution_v2" = "true");
+properties("replication_num" = "1");
 -- result:
 -- !result
 insert into t select 'c1', generate_series, 'a' from table(generate_series(1, 5000));
