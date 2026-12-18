@@ -728,6 +728,31 @@ public class CTASAnalyzerTest {
         }
     }
 
+    @Test
+    public void testFailedReanalysisPreservesInferredAggregation() throws Exception {
+        ConnectContext ctx = starRocksAssert.getCtx();
+        String table = "ctas_reanalysis_existing_table";
+        String create = "CREATE TABLE " + table;
+        String options = " DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')";
+        CreateTableAsSelectStmt stmt = (CreateTableAsSelectStmt) UtFrameUtils.parseStmtWithNewParser(
+                create + options + " AS SELECT 1 AS id, 42 AS tag", ctx);
+        List<ColumnDef> original = List.copyOf(stmt.getCreateTableStmt().getColumnDefs());
+        Assertions.assertEquals(AggregateType.NONE, original.get(1).getAggregateType());
+
+        starRocksAssert.withTable(create + " (id INT, tag INT)" + options);
+        try {
+            SemanticException error = Assertions.assertThrows(SemanticException.class, () -> Analyzer.analyze(stmt, ctx));
+            Assertions.assertTrue(error.getDetailMsg().contains("already exists"), error::getMessage);
+            List<ColumnDef> definitions = stmt.getCreateTableStmt().getColumnDefs();
+            Assertions.assertEquals(2, definitions.size());
+            Assertions.assertSame(original.get(0), definitions.get(0));
+            Assertions.assertSame(original.get(1), definitions.get(1));
+            Assertions.assertEquals(AggregateType.NONE, definitions.get(1).getAggregateType());
+        } finally {
+            starRocksAssert.dropTable(table);
+        }
+    }
+
     private static void assertCtasColumn(ColumnDef definition, Column column, String name, String type, boolean key,
                                          boolean nullable, AggregateType aggregate) {
         Assertions.assertEquals(name, definition.getName());
