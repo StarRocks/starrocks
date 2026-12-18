@@ -1176,6 +1176,9 @@ public class IcebergScanNodeTest {
         Deencapsulation.setField(scanNode, "scanRangeSource", mockSource);
         Deencapsulation.setField(scanNode, "reachLimit", true);
 
+        // Verify getScanRangeLocations returns empty when reachLimit is set
+        Assertions.assertTrue(scanNode.getScanRangeLocations(0).isEmpty());
+
         scanNode.prepareRetry();
 
         Assertions.assertFalse((boolean) Deencapsulation.getField(scanNode, "reachLimit"),

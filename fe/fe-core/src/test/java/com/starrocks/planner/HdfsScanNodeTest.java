@@ -21,6 +21,7 @@ import com.starrocks.credential.CloudConfigurationFactory;
 import com.starrocks.server.GlobalStateMgr;
 import mockit.Expectations;
 import mockit.Mocked;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.HashMap;
@@ -46,5 +47,6 @@ public class HdfsScanNodeTest {
         desc.setTable(table);
         HdfsScanNode scanNode = new HdfsScanNode(new PlanNodeId(0), desc, "XXX");
         scanNode.setReachLimit();
+        Assertions.assertTrue(scanNode.getScanRangeLocations(0).isEmpty());
     }
 }
