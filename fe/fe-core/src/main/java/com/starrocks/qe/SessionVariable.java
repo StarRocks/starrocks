@@ -712,6 +712,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_EXCHANGE_PERF = "enable_exchange_perf";
     public static final String ENABLE_EXCHANGE_SINK_BUFFER_FLUSH =
             "enable_exchange_sink_buffer_flush";
+    public static final String ENABLE_SLEEP_FUNCTION = "enable_sleep_function";
 
     public static final String SINGLE_NODE_EXEC_PLAN = "single_node_exec_plan";
 
@@ -2261,6 +2262,11 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     // threshold is the BE config exchange_sink_buffer_flush_threshold_bytes.
     @VariableMgr.VarAttr(name = ENABLE_EXCHANGE_SINK_BUFFER_FLUSH)
     private boolean enableExchangeSinkBufferFlush = true;
+
+    // When false, sleep() returns at once without sleeping. Lets an admin (SET GLOBAL) take away a function that a
+    // per-row predicate can use to hold every scan thread of a BE.
+    @VariableMgr.VarAttr(name = ENABLE_SLEEP_FUNCTION)
+    private boolean enableSleepFunction = true;
 
     @VariableMgr.VarAttr(name = ENABLE_EXCHANGE_PERF, flag = VariableMgr.INVISIBLE)
     private boolean enableExchangePerf = false;
@@ -5714,6 +5720,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.enableExchangeSinkBufferFlush = enable;
     }
 
+    public boolean isEnableSleepFunction() {
+        return enableSleepFunction;
+    }
+
+    public void setEnableSleepFunction(boolean enable) {
+        this.enableSleepFunction = enable;
+    }
+
     public boolean isEnableExchangePerf() {
         return enableExchangePerf;
     }
@@ -7358,6 +7372,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         tResult.setEnable_collect_table_level_scan_stats(enableCollectTableLevelScanStats);
         tResult.setEnable_pipeline_level_shuffle(enablePipelineLevelShuffle);
         tResult.setEnable_exchange_sink_buffer_flush(enableExchangeSinkBufferFlush);
+        tResult.setEnable_sleep_function(enableSleepFunction);
         tResult.setExchange_hash_function_version(exchangeHashFunctionVersion);
         tResult.setEnable_hyperscan_vec(enableHyperscanVec);
         tResult.setJit_level(jitLevel);

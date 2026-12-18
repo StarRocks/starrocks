@@ -335,4 +335,32 @@ public class EliminateConstantValueTest extends PlanTestBase {
                 "  |  join op: CROSS JOIN\n" +
                 "  |  colocate: false, reason: ");
     }
+
+    // An uncorrelated scalar subquery is computed once: a non-deterministic value stays on the single-row side of the
+    // join and is referenced by slot, instead of being inlined into a per-row scan predicate or projection.
+    @Test
+    public void testNonDeterministicSingleValueNotInlined() throws Exception {
+        String plan = getFragmentPlan("select * from t0 where v1 = 1 or (select sleep(3)) is not null");
+        assertContains(plan, "other join predicates: (1: v1 = 1) OR (5: sleep IS NOT NULL)");
+        assertContains(plan, "<slot 5> : sleep(3)");
+
+        plan = getFragmentPlan("select * from t0 where v1 = 1 or (select rand()) > 0.5");
+        assertContains(plan, "other join predicates: (1: v1 = 1) OR (5: rand > 0.5)");
+        assertContains(plan, "<slot 5> : rand()");
+
+        plan = getFragmentPlan("select t0.v1, t.c from t0 join (select uuid() as c) t on true");
+        assertContains(plan, "join op: CROSS JOIN");
+        assertContains(plan, "<slot 5> : uuid()");
+
+        plan = getFragmentPlan("select t0.v1, t.c from t0 join (select sleep(1) + 1 as c) t on true");
+        assertContains(plan, "join op: CROSS JOIN");
+        assertContains(plan, "<slot 5> : CAST(sleep(1) AS SMALLINT) + 1");
+    }
+
+    @Test
+    public void testDeterministicSingleValueStillInlined() throws Exception {
+        String plan = getFragmentPlan("select * from t0 where v1 = 1 or (select abs(-3)) > v2");
+        assertContains(plan, "PREDICATES: (1: v1 = 1) OR (2: v2 < CAST(abs(-3) AS BIGINT))");
+        assertNotContains(plan, "NESTLOOP JOIN");
+    }
 }
