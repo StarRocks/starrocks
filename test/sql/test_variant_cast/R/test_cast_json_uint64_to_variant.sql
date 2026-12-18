@@ -193,13 +193,13 @@ select k, label,
 1	int64_max_minus_1	9223372036854775806	9223372036854775806
 2	int64_max	9223372036854775807	9223372036854775807
 3	small	42	42
-4	pow63	-9223372036854775808	-9223372036854775808
-5	int64_max_plus_2	-9223372036854775807	-9223372036854775807
-6	pow63_plus_2048	-9223372036854773760	-9223372036854773760
-7	uint64_max_minus_5	-6	-6
-8	uint64_max_minus_1	-2	-2
-9	uint64_max	-1	-1
-10	uint64_max_plus_1	-9223372036854775808	-9223372036854775808
+4	pow63	None	None
+5	int64_max_plus_2	None	None
+6	pow63_plus_2048	None	None
+7	uint64_max_minus_5	None	None
+8	uint64_max_minus_1	None	None
+9	uint64_max	None	None
+10	uint64_max_plus_1	None	None
 11	int64_min	-9223372036854775808	-9223372036854775808
 -- !result
 create table t2_${uuid0} (k int, j json) duplicate key(k)
