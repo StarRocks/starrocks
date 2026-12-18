@@ -271,6 +271,12 @@ public final class PartitionAnalyzedRows {
         if (constraints == null) {
             return Double.NaN;
         }
+        // sorted, a partition counts the numeric points inside its [min, max] by binary search (see share)
+        for (Constraint constraint : constraints) {
+            if (constraint.points != null) {
+                Arrays.sort(constraint.points);
+            }
+        }
 
         // every handled column needs a summary of the right kind, over the same partitions
         Map<String, ConnectorPartitionSummary> summaries = new java.util.HashMap<>();
@@ -313,12 +319,14 @@ public final class PartitionAnalyzedRows {
             }
         }
 
-        // every point is looked up in every partition: bound the work of a long IN list over many partitions
+        // every partition looks up the points: bound the work of a long IN list over many partitions. A string point
+        // is compared with every partition, the sorted numeric points are searched (two binary searches per partition).
         long work = 0;
         for (Constraint constraint : constraints) {
-            int points = constraint.isString ? constraint.stringPoints == null ? 0 : constraint.stringPoints.length
-                    : constraint.points == null ? 0 : constraint.points.length;
-            work += (long) points * summaries.get(constraint.column).size();
+            long perPartition = constraint.isString
+                    ? constraint.stringPoints == null ? 0 : constraint.stringPoints.length
+                    : constraint.points == null ? 0 : 2 * (64 - Long.numberOfLeadingZeros(constraint.points.length));
+            work += perPartition * summaries.get(constraint.column).size();
         }
         if (work > MAX_POINT_PARTITION_COMPARISONS) {
             return Double.NaN;
@@ -399,9 +407,10 @@ public final class PartitionAnalyzedRows {
         return true;
     }
 
+    // Planning-time bound on matching IN points against partitions (tens of milliseconds)
+    private static final long MAX_POINT_PARTITION_COMPARISONS = 20_000_000L;
     // A double tells integers apart up to 2^53, and ANALYZE keeps a character column's min / max cut to a prefix:
     // past either, a value would match partitions it is not in, or miss the one it is in.
-    private static final long MAX_POINT_PARTITION_COMPARISONS = 20_000_000L;
     private static final double EXACT_DOUBLE_LIMIT = 9007199254740992.0;
     // see StatisticsCollectJob#getMinMaxFunction
     private static final int STRING_STATS_PREFIX_LENGTH = 200;
@@ -503,13 +512,9 @@ public final class PartitionAnalyzedRows {
         double max = summary.max(i);
         boolean known = !Double.isNaN(min) && !Double.isNaN(max);
         if (constraint.points != null) {
-            int inside = 0;
-            for (double point : constraint.points) {
-                if (!known || (point >= min && point <= max)) {
-                    inside++;
-                }
-            }
-            return Math.min(1.0, inside / distinct);
+            int inside = known ? firstAbove(constraint.points, max) - firstNotBelow(constraint.points, min)
+                    : constraint.points.length;
+            return Math.min(1.0, Math.max(0, inside) / distinct);
         }
         if (!known) {
             return 1.0;
@@ -528,6 +533,36 @@ public final class PartitionAnalyzedRows {
             return Math.min(1.0, 1.0 / distinct);
         }
         return Math.min(1.0, width / (max - min));
+    }
+
+    // In ascending points: the index of the first point >= value (points.length when none is)
+    private static int firstNotBelow(double[] points, double value) {
+        int lo = 0;
+        int hi = points.length;
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (points[mid] < value) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    // In ascending points: the index of the first point > value (points.length when none is)
+    private static int firstAbove(double[] points, double value) {
+        int lo = 0;
+        int hi = points.length;
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (points[mid] <= value) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
     }
 
     // Each string point lies in some analyzed partition's [min, max]: a point in none may live in a partition

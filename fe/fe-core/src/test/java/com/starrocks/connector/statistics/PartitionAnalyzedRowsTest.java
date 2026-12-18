@@ -177,6 +177,48 @@ public class PartitionAnalyzedRowsTest {
     }
 
     @Test
+    public void testLongInListOverManyPartitions() {
+        // one identity partition per tenant: 120,000 partitions, tenant t holds t % 7 + 1 rows
+        int n = 120_000;
+        long[] rows = new long[n];
+        double[] ndv = new double[n];
+        double[] bounds = new double[n];
+        long total = 0;
+        for (int t = 0; t < n; t++) {
+            rows[t] = t % 7 + 1;
+            ndv[t] = 1;
+            bounds[t] = t;
+            total += rows[t];
+        }
+        ConnectorPartitionSummary summary = new ConnectorPartitionSummary(rows, new long[n], ndv, bounds,
+                bounds.clone(), null, null, 9);
+        Map<String, ConnectorTableColumnStats> stats = byColumn("tenant_id", stats(summary, total));
+        // 181 points in descending order: a point per partition compared with every partition would be over budget
+        List<ScalarOperator> points = new ArrayList<>();
+        points.add(TENANT);
+        long expected = 0;
+        for (int i = 180; i >= 0; i--) {
+            long tenant = i * 613L;
+            points.add(ConstantOperator.createBigint(tenant));
+            expected += tenant % 7 + 1;
+        }
+        ScalarOperator in = new InPredicateOperator(false, points);
+        assertEquals(expected, est(List.of(in), stats, Map.of()), 0.5);
+    }
+
+    @Test
+    public void testSeveralPointsInOnePartition() {
+        // partitions [0, 9] and [10, 19], 10 distinct values each
+        ConnectorPartitionSummary summary = new ConnectorPartitionSummary(new long[] {100, 200}, new long[2],
+                new double[] {10, 10}, new double[] {0, 10}, new double[] {9, 19}, null, null, 9);
+        Map<String, ConnectorTableColumnStats> stats = byColumn("tenant_id", stats(summary, 300));
+        ScalarOperator in = new InPredicateOperator(false, TENANT, ConstantOperator.createBigint(15),
+                ConstantOperator.createBigint(3), ConstantOperator.createBigint(12), ConstantOperator.createBigint(9));
+        // two of the first partition's 10 values, two of the second's
+        assertEquals(100 * 0.2 + 200 * 0.2, est(List.of(in), stats, Map.of()), 0.5);
+    }
+
+    @Test
     public void testTwoPartitionColumns() {
         // [tenant_id, day]: tenant 50 on days 0 and 1, tenant 7 on day 1
         long[] rows = {300, 500, 40};

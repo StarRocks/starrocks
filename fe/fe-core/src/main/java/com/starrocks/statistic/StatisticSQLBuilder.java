@@ -350,6 +350,28 @@ public class StatisticSQLBuilder {
                 + " LIMIT " + limit;
     }
 
+    // buildQueryExternalPartitionSummarySQL with the partitions of an identity partition column merged per value:
+    // one row per value, in the same shape, the value standing in for the partition name and for its bounds. A
+    // partition's value is its min; one holding only NULLs (whose bounds ANALYZE writes as '') is the NULL group, so
+    // an empty string stays a value of its own.
+    public static String buildQueryExternalGroupedPartitionSummarySQL(String tableUUID, String columnName,
+                                                                      long limit) {
+        // the value comes back once: it is the entry's key and both of its bounds
+        return "SELECT v, column_name, sum(row_count), sum(null_count), cast(hll_union_agg(ndv) as bigint)"
+                + " FROM (SELECT column_name, row_count, null_count, ndv,"
+                + " if(row_count > null_count, min, NULL) AS v"
+                + " FROM (SELECT *, row_number() over ("
+                + " partition by partition_name, column_name order by update_time desc) as rn"
+                + " FROM " + EXTERNAL_FULL_STATISTICS_TABLE_NAME
+                + " WHERE " + buildTableUUIDInPredicate(tableUUID)
+                + " and column_name in (" + quotedInList(List.of(columnName)) + ")) dedup_t"
+                // a partition analyzed with no rows is no value of the column
+                + " WHERE rn = 1 and row_count > 0) value_t"
+                + " GROUP BY v, column_name"
+                + " ORDER BY v"
+                + " LIMIT " + limit;
+    }
+
     // external_column_statistics / external_histogram_statistics store table_uuid hashed
     // (StatisticUtils.hashTableUuidForPkStorage) to keep the PRIMARY KEY within BE's
     // primary_key_limit_size. Matching on both the hashed and the raw value keeps historical

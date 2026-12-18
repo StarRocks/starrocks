@@ -129,6 +129,24 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 在发送计划片段之前应用于 BRPC TalkTimeoutController 的超时（毫秒）。`BackendServiceClient.sendPlanFragmentAsync` 在调用后端 `execPlanFragmentAsync` 之前设置此值。它控制 BRPC 在从连接池借用空闲连接以及执行发送时将等待多长时间；如果超过，RPC 将失败并可能触发该方法的重试逻辑。在争用情况下，将此值设置得更低以快速失败，或提高它以容忍瞬时池耗尽或慢速网络。请谨慎：非常大的值可能会延迟故障检测并阻塞请求线程。
 - 引入版本: v3.3.11, v3.4.1, v3.5.0
 
+### `connector_partition_summary_max_partitions`
+
+- 默认值: 200000
+- 类型: Long
+- 单位: -
+- 是否可变: Yes
+- 描述: 外部表一个列最多保留多少个已分析分区的逐分区统计信息（每个分区的行数、NULL 数、NDV 和取值范围）。FE 将其放在统计信息缓存中，用于估算分区过滤条件选中的行数。每个分区每列约占 48 字节。已分析分区数超过该值的列，估算回退到整表统计信息。适用于不能按分区列取值合并的表，能合并的表见 `connector_partition_summary_mergeable_max_partitions`。`0` 表示关闭逐分区统计信息。修改后对之后加载的统计信息生效。
+- 引入版本: v26.4
+
+### `connector_partition_summary_mergeable_max_partitions`
+
+- 默认值: 20000
+- 类型: Long
+- 单位: -
+- 是否可变: Yes
+- 描述: 与 `connector_partition_summary_max_partitions` 含义相同，适用于能把某个分区列的逐分区统计信息按该列取值合并的表（Iceberg 表的 identity 分区列）。超过该值时，这类列按取值各保留一条记录，同一取值的所有分区（例如一个租户在多个日期上的分区）合并为一条，因此对该列的过滤条件仍按已分析的行数估算，上限也可以比其他表更低，节省 FE 内存和规划时间。合并在后台加载统计信息时进行。取值数超过该值的列，或其他分区列上的过滤条件，回退到整表统计信息。`0` 表示关闭这类表的逐分区统计信息。修改后对之后加载的统计信息生效。
+- 引入版本: v26.4
+
 ### `connector_row_size_estimate_bytes`
 
 - 默认值: 256
