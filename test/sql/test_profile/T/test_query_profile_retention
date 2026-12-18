@@ -51,9 +51,15 @@ select get_query_profile('${qid_other}') like '%Summary%';
 -- a query on the case's FE, its profile read on the other FE
 set enable_profile = true;
 set enable_async_profile = false;
+-- a custom query id names the statement's profile whatever query id it is stored under
+set custom_query_id = 'cq_${uuid0}';
 select count(*) from t0;
 [UC]qid_mine=select last_query_id();
--- the case's FE kept it, so a miss on the other FE below is the cross-FE lookup's
+set custom_query_id = '';
+-- the case's FE kept a profile for the statement, under the query id last_query_id() reports;
+-- so a miss on the other FE below is the cross-FE lookup's
+select get_query_profile('cq_${uuid0}') like '%Summary%';
+select get_query_profile('cq_${uuid0}') like '%${qid_mine}%';
 select get_query_profile('${qid_mine}') like '%Summary%';
 LOOP {
   PROPERTY: {"timeout": 30, "interval": 1, "desc": "read the profile of the case's FE query on the other FE"}

@@ -110,11 +110,25 @@ set enable_profile = true;
 set enable_async_profile = false;
 -- result:
 -- !result
+set custom_query_id = 'cq_${uuid0}';
+-- result:
+-- !result
 select count(*) from t0;
 -- result:
 3
 -- !result
 [UC]qid_mine=select last_query_id();
+set custom_query_id = '';
+-- result:
+-- !result
+select get_query_profile('cq_${uuid0}') like '%Summary%';
+-- result:
+1
+-- !result
+select get_query_profile('cq_${uuid0}') like '%${qid_mine}%';
+-- result:
+1
+-- !result
 select get_query_profile('${qid_mine}') like '%Summary%';
 -- result:
 1
