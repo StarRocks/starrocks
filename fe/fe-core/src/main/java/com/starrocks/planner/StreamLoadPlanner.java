@@ -164,8 +164,11 @@ public class StreamLoadPlanner {
         // Flexible partial update: planned as asked or the load fails, never silently planned as a plain partial
         // update. StreamLoadScanNode reads the same StreamLoadInfo flag.
         boolean flexible = Load.resolveFlexiblePartialUpdate(destTable, streamLoadInfo.isFlexiblePartialUpdate(),
-                streamLoadInfo.getMergeConditionStr(), streamLoadInfo.getColumnExprDescs());
-        if (streamLoadInfo.isPartialUpdate()) {
+                streamLoadInfo.getMergeConditionStr(), streamLoadInfo.getColumnExprDescs(),
+                streamLoadInfo.getWhereExpr());
+        if (flexible) {
+            destColumns = Load.getFlexiblePartialUpdateColumns(destTable, streamLoadInfo.getColumnExprDescs());
+        } else if (streamLoadInfo.isPartialUpdate()) {
             destColumns = Load.getPartialUpateColumns(destTable, streamLoadInfo.getColumnExprDescs(),
                     missAutoIncrementColumn);
         } else {

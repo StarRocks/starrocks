@@ -33,8 +33,12 @@ import org.apache.commons.lang3.StringUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static com.starrocks.server.WarehouseManager.DEFAULT_WAREHOUSE_ID;
 import static org.hamcrest.CoreMatchers.containsString;
@@ -3488,7 +3492,7 @@ public class AggregateTest extends PlanTestBase {
             // '1' is the aggregated value, so it is not re-appended to the merge phase args --
             // only the remaining constant args ('2' and the separator) are carried over.
             assertContains(plan, "  2:AGGREGATE (merge finalize)\n" +
-                    "  |  output: group_concat(4: group_concat, '2', ',')\n" +
+                    "  |  output: group_concat(DISTINCT 4: group_concat, '2', ',')\n" +
                     "  |  group by: 1: v1\n" +
                     "  |  \n" +
                     "  1:AGGREGATE (update serialize)\n" +
@@ -3511,6 +3515,28 @@ public class AggregateTest extends PlanTestBase {
                     "  0:OlapScanNode");
         } finally {
             FeConstants.runningUnitTest = false;
+        }
+    }
+
+    @Test
+    public void testSplitTopNAggWithOffset() throws Exception {
+        boolean old = connectContext.getSessionVariable().isEnableSplitTopNAgg();
+        connectContext.getSessionVariable().setEnableSplitTopNAgg(true);
+        try {
+            // The inner top-N picks the first limit + offset groups, the outer top-N skips offset of them.
+            String plan = getFragmentPlan("select v1, count(distinct v2), count(*) from t0 "
+                    + "group by v1 order by 1, 2 limit 5 offset 10");
+            assertContains(plan, "equal join conjunct");
+            Assertions.assertEquals(1, StringUtils.countMatches(plan, "offset: 10"), plan);
+            assertContains(plan, "limit: 15");
+
+            // limit + offset over enable_split_topn_agg_limit: not split
+            plan = getFragmentPlan("select v1, count(distinct v2), count(*) from t0 "
+                    + "group by v1 order by 1, 2 limit 5 offset 9999");
+            assertNotContains(plan, "equal join conjunct");
+            assertContains(plan, "offset: 9999");
+        } finally {
+            connectContext.getSessionVariable().setEnableSplitTopNAgg(old);
         }
     }
 
@@ -3817,6 +3843,59 @@ public class AggregateTest extends PlanTestBase {
         } finally {
             sv.setEnableRuntimeAdaptiveDop(oldAdaptive);
             sv.setEnableSpill(oldSpill);
+        }
+    }
+
+    @Test
+    public void testLocalAggLimitIsNotAppliedBeforeHaving() throws Exception {
+        // The HAVING predicate is evaluated by the global aggregation, so a local aggregation that stops
+        // after LIMIT groups may hand over only groups that HAVING then filters out
+        int stage = connectContext.getSessionVariable().getNewPlannerAggStage();
+        boolean eliminateAgg = connectContext.getSessionVariable().isEnableEliminateAgg();
+        connectContext.getSessionVariable().setNewPlanerAggStage(2);
+        connectContext.getSessionVariable().setEnableEliminateAgg(true);
+        try {
+            // max(v1) grouped by v1 is eliminated, so the aggregation is a plain GROUP BY with a HAVING
+            String plan = getFragmentPlan("select v1 from t0 group by v1 having max(v1) = 2 limit 1");
+            assertContains(plan, "having: 1: v1 = 2");
+            assertContains(plan, "1:AGGREGATE (update serialize)\n" +
+                    "  |  STREAMING\n" +
+                    "  |  group by: 1: v1\n" +
+                    "  |  \n");
+            // without a HAVING the local aggregation still stops early
+            plan = getFragmentPlan("select v1 from t0 group by v1 limit 1");
+            assertContains(plan, "1:AGGREGATE (update serialize)\n" +
+                    "  |  STREAMING\n" +
+                    "  |  group by: 1: v1\n" +
+                    "  |  limit: 1");
+        } finally {
+            connectContext.getSessionVariable().setNewPlanerAggStage(stage);
+            connectContext.getSessionVariable().setEnableEliminateAgg(eliminateAgg);
+        }
+    }
+
+    @Test
+    public void testWideAggregateKeepsOneCallPerColumn() throws Exception {
+        int width = 200;
+        String columns = IntStream.range(0, width).mapToObj(i -> ", c" + i + " bigint").collect(Collectors.joining());
+        starRocksAssert.withTable("CREATE TABLE t_wide_sum (k int NOT NULL" + columns + ") " +
+                "DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        try {
+            List<String> items = new ArrayList<>();
+            for (int i = 0; i < width; i++) {
+                items.add(switch (i % 3) {
+                    case 0 -> "sum(c" + i + ")";
+                    case 1 -> "SUM(C" + i + ") + 1";
+                    default -> "sum(c" + i + ") * sum(C" + i + ")";
+                });
+            }
+            String plan = getFragmentPlan("select k, " + String.join(", ", items) + ", sum(C0) + sum(c" + (width - 1) +
+                    ") from t_wide_sum group by k having sum(C3) > 0 order by sum(c7), max(C5)");
+            String expectedOutput = IntStream.range(0, width).mapToObj(i -> "sum(" + (i + 2) + ": c" + i + ")")
+                    .collect(Collectors.joining(", ")) + ", max(7: c5)";
+            assertContains(plan, "output: " + expectedOutput + "\n");
+        } finally {
+            starRocksAssert.dropTable("t_wide_sum");
         }
     }
 }

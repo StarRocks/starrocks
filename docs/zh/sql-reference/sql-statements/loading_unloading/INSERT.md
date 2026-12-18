@@ -48,7 +48,7 @@ products: [oss, enterprise, cloud, anywhere]
 | BY NAME     | 系统根据列名匹配相同名称的列。**不可同时指定 `column_name` 和 `BY NAME`。**如果未指定 `BY NAME`，则目标列的对应关系与列名无关，但与其顺序一一对应。|
 | PROPERTIES  | INSERT 作业的属性Properties of the INSERT job. 每个属性必须为一对键值。关于支持的属性，参考 [PROPERTIES](#properties)。 |
 | expression  | 表达式，用以为对应列赋值。                                   |
-| DEFAULT     | 为对应列赋予默认值。                                         |
+| DEFAULT     | 为对应列赋予默认值。 向 StarRocks 原生表执行 `INSERT ... VALUES` 时，如果可空列的默认值为 `NULL` 或未指定默认值，`DEFAULT` 会插入 SQL `NULL`。 |
 | query       | 查询语句，查询的结果会导入至目标表中。查询语句支持任意 StarRocks 支持的 SQL 查询语法。 |
 | FILES()       | 表函数 [FILES()](../../sql-functions/table-functions/files.md)。您可以通过该函数将数据导出至远端存储。更多信息，请参考 [使用 INSERT INTO FILES() 导出数据](../../../unloading/unload_using_insert_into_files.md). |
 
@@ -116,6 +116,19 @@ SELECT * FROM source_wiki_edit;
 - Dynamic Overwrite 支持混合表达式分区。
 
 ## 示例
+
+### 写入原生 GEO 列（实验性）
+
+向[实验性原生 GEO 表](../table_bucket_part_index/CREATE_TABLE.md)写入数据时，请使用显式 WKT 或 WKB 构造函数。`GEOMETRY` 值的 CRS 必须与目标列匹配，比较时忽略 ASCII 字母大小写，但保留前导零的区别。不支持从字符串或二进制值隐式转换为 GEO 类型，也不支持两种 GEO 类型之间的隐式转换。
+
+此示例中的 `location GEOGRAPHY` 和 `shape GEOMETRY('EPSG:03857')` 列均可为空。无论是否显式声明 `DEFAULT NULL`，`DEFAULT` 都写入 SQL `NULL`。
+
+```sql
+INSERT INTO locations (id, location, shape)
+VALUES (1, ST_GeogFromText('POINT (1 2)'),
+           ST_GeomFromText('POINT (1000 2000)', 'EpSg:03857'));
+INSERT INTO locations (id, location, shape) VALUES (2, DEFAULT, DEFAULT);
+```
 
 ### 示例一：一般用法
 

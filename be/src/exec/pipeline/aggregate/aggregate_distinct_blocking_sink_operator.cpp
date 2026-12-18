@@ -15,6 +15,7 @@
 #include "aggregate_distinct_blocking_sink_operator.h"
 
 #include "base/concurrency/race_detect.h"
+#include "common/config_exec_flow_fwd.h"
 #include "runtime/current_thread.h"
 
 namespace starrocks::pipeline {
@@ -29,6 +30,12 @@ Status AggregateDistinctBlockingSinkOperator::prepare_local_state(RuntimeState* 
     RETURN_IF_ERROR(Operator::prepare_local_state(state));
     RETURN_IF_ERROR(_aggregator->prepare(state, _unique_metrics.get()));
     RETURN_IF_ERROR(_aggregator->open(state));
+    // A HAVING predicate or a LIMIT is applied when the result is read, so those keep the drain at the end.
+    _output_new_keys = _may_output_new_keys && config::enable_distinct_agg_output_new_keys &&
+                       _aggregator->limit() == -1 && _aggregator->conjunct_ctxs().empty();
+    if (_output_new_keys) {
+        _unique_metrics->add_info_string("OutputNewKeys", "true");
+    }
     return Status::OK();
 }
 
@@ -56,8 +63,8 @@ Status AggregateDistinctBlockingSinkOperator::set_finishing(RuntimeState* state)
 
     COUNTER_SET(_aggregator->hash_table_size(), (int64_t)_aggregator->hash_set_variant().size());
 
-    // If hash set is empty, we don't need to return value
-    if (_aggregator->hash_set_variant().size() == 0) {
+    // If hash set is empty, we don't need to return value. With _output_new_keys every key has been output already.
+    if (_output_new_keys || _aggregator->hash_set_variant().size() == 0) {
         _aggregator->set_ht_eos();
     }
 
@@ -75,7 +82,10 @@ Status AggregateDistinctBlockingSinkOperator::push_chunk(RuntimeState* state, co
     DCHECK_LE(chunk->num_rows(), state->chunk_size());
     {
         SCOPED_TIMER(_aggregator->agg_compute_timer());
-        bool limit_with_no_agg = _aggregator->limit() != -1;
+        // A HAVING predicate (the aggregator's conjuncts) is only evaluated when the result is read, so the keys
+        // collected first may all be filtered out there: stopping after LIMIT keys is only right without one,
+        // as AggregateBlockingSinkOperator already checks
+        bool limit_with_no_agg = _aggregator->limit() != -1 && _aggregator->conjunct_ctxs().empty();
         auto size = _aggregator->hash_set_variant().size();
         if (limit_with_no_agg) {
             if (size >= _aggregator->limit() || (_aggregator->params()->enable_pipeline_share_limit &&
@@ -85,6 +95,19 @@ Status AggregateDistinctBlockingSinkOperator::push_chunk(RuntimeState* state, co
             }
         }
         RETURN_IF_ERROR(_aggregator->evaluate_groupby_exprs(chunk.get()));
+        if (_output_new_keys) {
+            // Read before output_new_distinct_keys(): it may filter the input's own key column in place.
+            const size_t num_rows = chunk->num_rows();
+            TRY_CATCH_BAD_ALLOC(_aggregator->build_hash_set_with_new_keys(num_rows));
+            ChunkPtr res;
+            RETURN_IF_ERROR(_aggregator->output_new_distinct_keys(&res));
+            if (!res->is_empty()) {
+                _aggregator->offer_chunk_to_buffer(res);
+            }
+            TRY_CATCH_BAD_ALLOC(_aggregator->try_convert_to_two_level_set());
+            _aggregator->update_num_input_rows(num_rows);
+            return Status::OK();
+        }
         TRY_CATCH_BAD_ALLOC(_aggregator->build_hash_set(chunk->num_rows()));
         if (limit_with_no_agg && _aggregator->params()->enable_pipeline_share_limit) {
             _shared_limit_countdown.fetch_sub(_aggregator->hash_set_variant().size() - size, std::memory_order_relaxed);

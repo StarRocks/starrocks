@@ -6,12 +6,12 @@
 --         assert check_hit_materialized_view matches the MV.
 -- Scope: AggregateJoinPushDownRule / MaterializationContext.prune (external
 --        table id-vs-equals comparison).
--- Catalog: built via create_iceberg_catalog helper; backend type comes from
---          ${iceberg_sql_test_catalog_type} in sr.conf. CI stays on hive;
---          local devs can flip it to hadoop without editing the test.
+-- Catalog: a hive-backed Iceberg catalog; create_catalog adds the storage
+--          credentials. Local devs without an HMS can replace the properties
+--          with an explicit hadoop catalog and a ${storage_root} warehouse.
 -- Related: https://github.com/StarRocks/starrocks/issues/71849
 
-function: create_iceberg_catalog("iceberg_mv_${uuid0}", "${iceberg_sql_test_catalog_type}")
+function: create_catalog("iceberg_mv_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 
 create database iceberg_mv_${uuid0}.ice_db_${uuid0};
 

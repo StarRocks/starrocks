@@ -320,6 +320,16 @@ public class CatalogConnectorMetadata implements ConnectorMetadata, DelegatingCo
     }
 
     @Override
+    public boolean supportsRefreshTableByName() {
+        return normal.supportsRefreshTableByName();
+    }
+
+    @Override
+    public boolean refreshTableByName(String dbName, String tableName) {
+        return normal.refreshTableByName(dbName, tableName);
+    }
+
+    @Override
     public boolean dbExists(ConnectContext context, String dbName) {
         ConnectorMetadata metadata = metadataOfDb(dbName);
         return metadata.dbExists(context, dbName);

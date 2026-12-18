@@ -75,9 +75,13 @@ protected:
 // null. A primary key tablet takes the delete vectors at that version from |base_metadata| instead of
 // reading that version back from storage: for the old segments a write deletes rows from, and to rebuild
 // an index that is cold.
+// |enable_tablet_write_log| is the table's enable_tablet_write_log property from the publish request: a primary
+// key tablet records the index sstables the publish flushes in be_tablet_write_log even when
+// config::enable_tablet_write_log is off.
 std::unique_ptr<TxnLogApplier> new_txn_log_applier(const Tablet& tablet, MutableTabletMetadataPtr metadata,
                                                    int64_t new_version, bool rebuild_pindex,
                                                    bool skip_write_tablet_metadata,
-                                                   TabletMetadataPtr base_metadata = nullptr);
+                                                   TabletMetadataPtr base_metadata = nullptr,
+                                                   bool enable_tablet_write_log = false);
 
 } // namespace starrocks::lake

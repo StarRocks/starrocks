@@ -1,5 +1,4 @@
 -- name: test_clone_for_gin @native
-set low_cardinality_optimize_v2 = false;
 set cbo_enable_low_cardinality_optimize = false;
 CREATE TABLE `t_clone_for_gin` (
   `id1` bigint(20) NOT NULL COMMENT "",
@@ -89,7 +88,7 @@ PROPERTIES (
 INSERT INTO t_gin_var VALUES (1, "abc bcd");
 SELECT * FROM t_gin_var WHERE v1 MATCH "abc";
 SET enable_gin_filter = false;
-function: assert_query_error_contains('SELECT * FROM t_gin_var WHERE v1 MATCH "abc"', 'Match can only used as a pushdown predicate on column with GIN in a single query')
+SELECT * FROM t_gin_var WHERE v1 MATCH "abc";
 SET enable_gin_filter = true;
 SELECT * FROM t_gin_var WHERE v1 MATCH "abc";
 DROP TABLE t_gin_var;
@@ -152,7 +151,6 @@ DROP VIEW test_view;
 DROP TABLE duplicate_table_demo_datatype_not_replicated_all_varchar;
 
 -- name: test_gin_like_underscore_wildcard @native
-set low_cardinality_optimize_v2 = false;
 set cbo_enable_low_cardinality_optimize = false;
 CREATE TABLE `t_gin_like_underscore` (
   `id1` bigint(20) NOT NULL COMMENT "",
@@ -215,7 +213,6 @@ select id from t_gin_or_prune_${uuid0} where v like '%red%' order by id;
 DROP TABLE t_gin_or_prune_${uuid0};
 
 -- name: test_gin_prune_primary_key_table @native
-set low_cardinality_optimize_v2 = false;
 set cbo_enable_low_cardinality_optimize = false;
 CREATE TABLE `t_gin_prune_pk_${uuid0}` (
   `id` bigint NOT NULL,

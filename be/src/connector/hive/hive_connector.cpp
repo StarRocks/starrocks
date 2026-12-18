@@ -615,6 +615,15 @@ void HiveDataSource::_init_tuples_and_slots(RuntimeState* state) {
     if (!_scan_range.delete_files.empty()) {
         _scanner_ctx.format_scan_context.options.use_min_max_opt = false;
     }
+
+    // The count and min/max short circuits answer from file metadata without running the scanner, so only the
+    // conjuncts applied per scan range in _init_partition_values()/_init_extended_values() take effect. A conjunct
+    // left for the scanner (e.g. one over two Iceberg identity partition columns, p1 + p2 = 3) would be dropped
+    // and every kept file counted whole, so read the rows instead.
+    if (!_scanner_ctx.format_scan_context.conjuncts.scanner_ctxs.empty()) {
+        _scanner_ctx.format_scan_context.options.use_count_opt = false;
+        _scanner_ctx.format_scan_context.options.use_min_max_opt = false;
+    }
 }
 
 Status HiveDataSource::_decompose_conjunct_ctxs(RuntimeState* state) {
@@ -705,6 +714,15 @@ void HiveDataSource::_init_counter(RuntimeState* state) {
     // triggered on-demand (suggests active/lazy classification misprediction).
     _scanner_ctx.profile.parquet_lazy_full_trigger_count_counter =
             ADD_COUNTER(_runtime_profile, "ParquetLazyFullTriggerCount", TUnit::UNIT);
+
+    // Row counts of VARIANT columns by read path: the typed-only fast path, a fast path that found fallback values, and
+    // reads that include the metadata and the base payload.
+    _scanner_ctx.profile.parquet_variant_typed_only_rows_counter =
+            ADD_COUNTER(_runtime_profile, "ParquetVariantTypedOnlyRows", TUnit::UNIT);
+    _scanner_ctx.profile.parquet_variant_fast_path_fallback_rows_counter =
+            ADD_COUNTER(_runtime_profile, "ParquetVariantFastPathFallbackRows", TUnit::UNIT);
+    _scanner_ctx.profile.parquet_variant_base_payload_rows_counter =
+            ADD_COUNTER(_runtime_profile, "ParquetVariantBasePayloadRows", TUnit::UNIT);
     _scanner_ctx.profile.scan_ranges_counter = ADD_COUNTER(_runtime_profile, "ScanRanges", TUnit::UNIT);
     _scanner_ctx.profile.scan_ranges_size = ADD_COUNTER(_runtime_profile, "ScanRangesSize", TUnit::BYTES);
     _scan_ranges_pruned_by_partition_value_counter =

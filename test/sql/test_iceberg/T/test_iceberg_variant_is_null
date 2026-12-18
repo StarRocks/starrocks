@@ -2,7 +2,7 @@
 -- `v IS [NOT] NULL` on a shredded VARIANT column reads only the outer null mask (metadata column).
 -- Every query runs twice: with subfield pruning (null-mask-only read) and without it (full read).
 
-function: create_iceberg_catalog("iceberg_variant_is_null_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_is_null/${uuid0}/warehouse/"})
+function: create_catalog("iceberg_variant_is_null_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_is_null/${uuid0}/warehouse/"})
 
 shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_variant_is_null/${uuid0}/warehouse/db_${uuid0} > /dev/null
 

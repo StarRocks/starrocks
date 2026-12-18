@@ -926,6 +926,9 @@ StatusOr<ColumnPtr> JsonFunctions::_full_json_length(FunctionContext* context, c
 }
 
 StatusOr<ColumnPtr> JsonFunctions::json_keys(FunctionContext* context, const Columns& columns) {
+    // An all-NULL argument is a const column whose data column is no JsonColumn, so it must not reach the
+    // is_flat_json() probe below
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     if (columns.size() < 2) {
         return _json_keys_without_path(context, columns);
     }

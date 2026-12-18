@@ -143,6 +143,7 @@ Status OlapTableSink::init(const TDataSink& t_sink, RuntimeState* state) {
         flat_json_config.to_pb(&_flat_json_config);
         _has_flat_json_config = true;
     }
+    _enable_tablet_write_log = table_sink.__isset.enable_tablet_write_log && table_sink.enable_tablet_write_log;
     _enable_lake_per_partition_coordinator_txn_log = table_sink.enable_lake_per_partition_coordinator_txn_log;
     _keys_type = table_sink.keys_type;
     if (table_sink.__isset.null_expr_in_auto_increment) {
@@ -1283,14 +1284,18 @@ Status OlapTableSink::_prepare_flexible_validation() {
     }
     const auto& slots = _output_tuple_desc->slots();
     _omittable_slots.assign(slots.size(), 0);
+    _flexible_key_slots.assign(slots.size(), 0);
+    _flexible_always_slots.assign(slots.size(), 0);
     _cset_slot_id = -1;
     for (size_t i = 0; i < slots.size(); ++i) {
         const SlotDescriptor* slot = slots[i];
         const std::string_view name = slot->col_name();
+        const bool is_key = key_columns.count(std::string(strip_shadow_column_prefix(name))) > 0;
+        _flexible_key_slots[i] = is_key ? 1 : 0;
+        _flexible_always_slots[i] = is_key || name == LOAD_CSET_COLUMN || name == "__op";
         if (name == LOAD_CSET_COLUMN) {
             _cset_slot_id = slot->id();
-        } else if (name != "__op" && !slot->is_nullable() &&
-                   key_columns.count(std::string(strip_shadow_column_prefix(name))) == 0) {
+        } else if (name != "__op" && !slot->is_nullable() && !is_key) {
             _omittable_slots[i] = 1;
         }
     }
@@ -1351,7 +1356,32 @@ Status OlapTableSink::_resolve_flexible_column_sets(Chunk* chunk) {
         }
         _row_column_sets[r] = static_cast<uint16_t>(set_id);
     }
+    _flexible_slots_of_rows(nullptr, 0, num_rows, &_flexible_chunk_slots);
     return Status::OK();
+}
+
+void OlapTableSink::_flexible_slots_of_rows(const uint32_t* indexes, uint32_t from, uint32_t size,
+                                            std::vector<uint8_t>* slots) const {
+    const size_t num_slots = _output_tuple_desc->slots().size();
+    *slots = _flexible_always_slots;
+    _flexible_seen_sets.resize(_num_resolved_csets, 0);
+    _flexible_seen_set_ids.clear();
+    for (uint32_t i = 0; i < size; ++i) {
+        const uint32_t row = indexes != nullptr ? indexes[from + i] : from + i;
+        const uint16_t set_id = _row_column_sets[row];
+        if (_flexible_seen_sets[set_id]) {
+            continue;
+        }
+        _flexible_seen_sets[set_id] = 1;
+        _flexible_seen_set_ids.push_back(set_id);
+        const uint8_t* covers = _cset_covers.data() + set_id * num_slots;
+        for (size_t s = 0; s < num_slots; ++s) {
+            (*slots)[s] |= covers[s];
+        }
+    }
+    for (const uint16_t set_id : _flexible_seen_set_ids) {
+        _flexible_seen_sets[set_id] = 0;
+    }
 }
 
 void OlapTableSink::_print_varchar_error_msg(RuntimeState* state, const Slice& str, SlotDescriptor* desc, Chunk* chunk,
@@ -1429,7 +1459,13 @@ void OlapTableSink::_validate_decimal(RuntimeState* state, Chunk* chunk, Column*
 /// TODO: recursively validate columns for nested columns, including array, map, struct
 void OlapTableSink::_validate_data(RuntimeState* state, Chunk* chunk) {
     size_t num_rows = chunk->num_rows();
+    const size_t num_slots = _output_tuple_desc->slots().size();
     for (int i = 0; i < _output_tuple_desc->slots().size(); ++i) {
+        // Flexible partial update: no row of the chunk declares the slot's column, so every cell is a placeholder
+        // that no node channel sends (see _flexible_chunk_slots), and none of the checks below applies to it.
+        if (_flexible_partial_update && !_flexible_chunk_slots.empty() && !_flexible_chunk_slots[i]) {
+            continue;
+        }
         SlotDescriptor* desc = _output_tuple_desc->slots()[i];
         auto& column_ptr = chunk->get_column_by_slot_id(desc->id());
 
@@ -1492,7 +1528,6 @@ void OlapTableSink::_validate_data(RuntimeState* state, Chunk* chunk) {
                 // gets its default). Only a NULL the row names fails it. The unwrap below leaves the type's
                 // default value in the placeholder's cell.
                 const bool omittable = _flexible_partial_update && _omittable_slots[i];
-                const size_t num_slots = _output_tuple_desc->slots().size();
                 NullData& nulls = nullable->null_column_data();
                 for (size_t j = 0; j < num_rows; ++j) {
                     if (nulls[j] && _validate_selection[j] != VALID_SEL_FAILED) {
@@ -1526,6 +1561,45 @@ void OlapTableSink::_validate_data(RuntimeState* state, Chunk* chunk) {
                     // for this column, there are some null values in the row
                     // and we should skip checking of those null values.
                     _validate_selection[j] = VALID_SEL_OK_AND_NULL;
+                }
+            }
+        }
+
+        if (_flexible_partial_update) {
+            if (_flexible_key_slots[i]) {
+                // A row without its key cannot be applied. A key taken from the JSON key of its name is NULL when the
+                // row omits that key, which fails above. A key a columns mapping computes is in the row's set only when
+                // the row carries every key the mapping reads; otherwise its value, computed from the placeholders of
+                // the missing keys, would route the row to some other key.
+                for (size_t j = 0; j < num_rows; ++j) {
+                    if (_validate_selection[j] != VALID_SEL_FAILED &&
+                        !_cset_covers[_row_column_sets[j] * num_slots + i]) {
+                        _validate_selection[j] = VALID_SEL_FAILED;
+                        std::stringstream ss;
+                        ss << "No value for key column '" << desc->col_name()
+                           << "': the row lacks a key that its columns mapping reads";
+#if BE_TEST
+                        LOG(INFO) << ss.str();
+#else
+                        if (!state->has_reached_max_error_msg_num()) {
+                            LoadPathStateHelper::append_error_msg_to_file(state, chunk->debug_row(j), ss.str());
+                        }
+#endif
+                        if (state->enable_log_rejected_record()) {
+                            LoadPathStateHelper::append_rejected_record_to_file(state, chunk->rebuild_csv_row(j, ","),
+                                                                                ss.str(), "");
+                        }
+                    }
+                }
+            } else {
+                // The tablet writers never apply a cell of a column the row's set leaves out, so no check below applies
+                // to it either. For a column taken from a JSON key it is the NULL placeholder, skipped above; for a
+                // column a columns mapping computes it is the value computed from the placeholders of the keys the row
+                // omits, which may not fit the column.
+                for (size_t j = 0; j < num_rows; ++j) {
+                    if (_validate_selection[j] == VALID_SEL_OK && !_cset_covers[_row_column_sets[j] * num_slots + i]) {
+                        _validate_selection[j] = VALID_SEL_OK_AND_NULL;
+                    }
                 }
             }
         }
@@ -1639,8 +1713,14 @@ void pad_char_values(const Offsets& offset, const Bytes& bytes, uint32_t len, si
 
 void OlapTableSink::_padding_char_column(Chunk* chunk) {
     size_t num_rows = chunk->num_rows();
-    for (auto desc : _output_tuple_desc->slots()) {
-        if (desc->type().type == TYPE_CHAR) {
+    // Flexible partial update: a CHAR column that no row of the chunk declares holds only the placeholders of
+    // the rows that omit it, which no node channel sends (see _flexible_chunk_slots), so it needs no padding.
+    // Padding allocates num_rows * len bytes for every such column of a wide table.
+    const bool all_slots = !_flexible_partial_update || _flexible_chunk_slots.empty();
+    const auto& slots = _output_tuple_desc->slots();
+    for (size_t slot_index = 0; slot_index < slots.size(); ++slot_index) {
+        SlotDescriptor* desc = slots[slot_index];
+        if (desc->type().type == TYPE_CHAR && (all_slots || _flexible_chunk_slots[slot_index])) {
             Column* column = chunk->get_column_raw_ptr_by_slot_id(desc->id());
             Column* data_column = ColumnHelper::get_data_column(column);
             auto* binary = down_cast<BinaryColumn*>(data_column);

@@ -117,9 +117,10 @@ public final class ConnectorPartitionSummary {
         if (mins != null) {
             bytes += (long) mins.length * 16;
         } else {
+            // a merged entry's min and max are one string (ConnectorPartitionSummaryLoader#buildColumn)
             for (int i = 0; i < stringMins.length; i++) {
                 bytes += 80 + (stringMins[i] == null ? 0 : stringMins[i].length() * 2L)
-                        + (stringMaxs[i] == null ? 0 : stringMaxs[i].length() * 2L);
+                        + (stringMaxs[i] == null || stringMaxs[i] == stringMins[i] ? 0 : stringMaxs[i].length() * 2L);
             }
         }
         return bytes;

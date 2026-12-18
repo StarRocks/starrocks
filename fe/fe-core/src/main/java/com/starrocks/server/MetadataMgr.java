@@ -760,6 +760,8 @@ public class MetadataMgr {
                 }
             }
         }
+        // Histograms keep the counts of the rows the collection read: the scan statistics policy scales them once, to
+        // the row count it chooses for the scan.
         return statistics.setStatsSource(Statistics.StatsSource.ANALYZE).build();
     }
 
@@ -934,6 +936,21 @@ public class MetadataMgr {
     public void invalidateCachedTable(String catalogName, String dbName, String tableName) {
         Optional<ConnectorMetadata> connectorMetadata = getOptionalMetadata(catalogName);
         connectorMetadata.ifPresent(metadata -> metadata.invalidateCachedTable(dbName, tableName));
+    }
+
+    /**
+     * See {@link ConnectorMetadata#supportsRefreshTableByName}.
+     */
+    public boolean supportsRefreshTableByName(String catalogName) {
+        return getOptionalMetadata(catalogName).map(ConnectorMetadata::supportsRefreshTableByName).orElse(false);
+    }
+
+    /**
+     * See {@link ConnectorMetadata#refreshTableByName}.
+     */
+    public boolean refreshTableByName(String catalogName, String dbName, String tableName) {
+        return getOptionalMetadata(catalogName)
+                .map(metadata -> metadata.refreshTableByName(dbName, tableName)).orElse(false);
     }
 
     public void finishSink(String catalogName, String dbName, String tableName,

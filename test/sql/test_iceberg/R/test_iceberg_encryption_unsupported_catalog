@@ -1,5 +1,5 @@
 -- name: test_iceberg_encryption_unsupported_catalog
-function: create_iceberg_catalog("iceberg_enc_unsupported_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_encryption_unsupported_catalog/${uuid0}/warehouse/"})
+function: create_catalog("iceberg_enc_unsupported_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_encryption_unsupported_catalog/${uuid0}/warehouse/"})
 -- result:
 None
 -- !result

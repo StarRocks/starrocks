@@ -93,7 +93,7 @@ struct ParquetWriterOptions : FileWriterOptions {
     std::string time_zone = TimezoneUtils::default_time_zone;
     bool use_legacy_decimal_encoding = false;
     bool use_int96_timestamp_encoding = false;
-    // Report FileStatistics::column_statistics_by_name. For table formats whose files carry no field ids.
+    // Fill FileStatistics::column_statistics_by_name, for formats without field ids.
     bool collect_column_statistics_by_name = false;
     ::parquet::ParquetVersion::type version = ::parquet::ParquetVersion::PARQUET_2_6;
     ::parquet::ParquetDataPageVersion data_page_version = ::parquet::ParquetDataPageVersion::V1;
@@ -151,10 +151,9 @@ private:
             const std::vector<std::string>& file_column_names, const std::vector<TypeDescriptor>& type_descs,
             const std::vector<FileColumnId>& file_column_ids, const std::vector<bool>& nullable);
 
-    static FileStatistics _statistics(const ::parquet::FileMetaData* meta_data, bool has_field_id);
+    static FileColumnStatistics _column_statistics(const ::parquet::FileMetaData* meta_data, int col_idx);
 
-    static std::map<std::string, FileColumnStatistics> _statistics_by_column_name(
-            const ::parquet::FileMetaData* meta_data);
+    static FileStatistics _statistics(const ::parquet::FileMetaData* meta_data, bool has_field_id, bool by_name);
 
     Status _flush_row_group();
 
@@ -163,7 +162,7 @@ private:
 
     const std::string _location;
     std::shared_ptr<arrow::io::OutputStream> _output_stream;
-    ArrowMemoryPool _memory_pool;
+    std::shared_ptr<ArrowMemoryPool> _memory_pool = std::make_shared<ArrowMemoryPool>();
     const std::vector<std::string> _column_names;
     const std::vector<TypeDescriptor> _type_descs;
     std::vector<std::unique_ptr<ColumnEvaluator>> _column_evaluators;

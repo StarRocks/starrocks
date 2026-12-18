@@ -278,6 +278,11 @@ struct TOlapTableSink {
     // update different column subsets. The plan carries a hidden "__cset__" SMALLINT slot (the per-row
     // column-set id) immediately before the "__op" slot, so "__op" stays the last column.
     300: optional bool flexible_partial_update
+
+    // Shared-data only: the destination table's enable_tablet_write_log property. The CN writers
+    // record their writes in be_tablet_write_log even when the CN's enable_tablet_write_log config
+    // is off.
+    302: optional bool enable_tablet_write_log
 }
 
 struct TSchemaTableSink {
@@ -385,6 +390,12 @@ enum TPaimonOverwriteMode {
     DYNAMIC = 3
 }
 
+enum TPaimonDmlType {
+    INSERT = 0,
+    DELETE = 1,
+    UPDATE = 2
+}
+
 // Frozen write contract. Native schema JSON retains field ids, nested nullability and
 // timestamp precision that cannot be reconstructed from the scan tuple alone.
 struct TPaimonTableSink {
@@ -412,6 +423,7 @@ struct TPaimonTableSink {
     21: optional i32 routing_bucket_slot_id
     22: optional bool bucket_routed
     23: optional TPaimonOverwriteMode write_mode
+    24: optional TPaimonDmlType dml_type
 }
 
 // Extension point for TDataSink. DO NOT MODIFY: do not add fields here, and do

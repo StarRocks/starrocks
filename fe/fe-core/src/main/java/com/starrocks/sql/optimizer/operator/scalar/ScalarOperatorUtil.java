@@ -23,6 +23,7 @@ import com.starrocks.catalog.FunctionSet;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.rewrite.AggregateDistinctUtils;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.InvalidType;
@@ -44,17 +45,14 @@ import static com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter.DEFAULT
 
 public class ScalarOperatorUtil {
     public static CallOperator buildMultiCountDistinct(CallOperator oldFunctionCall) {
-        Function searchDesc = new Function(new FunctionName(FunctionSet.MULTI_DISTINCT_COUNT),
-                oldFunctionCall.getFunction().getArgs(), InvalidType.INVALID, false);
-        Function fn = GlobalStateMgr.getCurrentState().getFunction(searchDesc, IS_NONSTRICT_SUPERTYPE_OF);
-        if (fn == null) {
+        CallOperator distinct = AggregateDistinctUtils.buildMultiCountDistinct(oldFunctionCall);
+        if (distinct == null) {
             return null;
         }
 
         ScalarOperatorRewriter scalarOpRewriter = new ScalarOperatorRewriter();
         return (CallOperator) scalarOpRewriter.rewrite(
-                new CallOperator(FunctionSet.MULTI_DISTINCT_COUNT, fn.getReturnType(), oldFunctionCall.getChildren(),
-                        fn),
+                distinct,
                 DEFAULT_TYPE_CAST_RULE);
     }
 

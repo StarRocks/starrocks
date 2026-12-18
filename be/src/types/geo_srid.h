@@ -16,12 +16,14 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace starrocks {
 
 // Numeric SRID associated with OGC:CRS84 in native GEO descriptors.
 inline constexpr int32_t kCrs84Srid = 4326;
+std::string canonicalize_geo_crs(std::string crs);
 std::optional<int32_t> derive_geo_srid(std::string_view crs);
 
 } // namespace starrocks

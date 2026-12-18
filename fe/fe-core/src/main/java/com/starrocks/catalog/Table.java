@@ -1003,6 +1003,19 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
         return getPartitionSourceColumnNames();
     }
 
+    /**
+     * The partition columns whose per-partition ANALYZE statistics can be merged per value of the column when the
+     * table has more analyzed partitions than the FE keeps one by one (see
+     * {@link com.starrocks.connector.statistics.ConnectorPartitionSummaryLoader#maxPartitions}). A merged entry holds
+     * all the partitions of one value of the column, not one partition, so a column qualifies when its values are the
+     * partition values (an identity partition column) and the table can tell what was written since ANALYZE without
+     * the names of the analyzed partitions. None by default: such a table keeps the higher limit and, over it, plans
+     * from the whole-table statistics.
+     */
+    public Set<String> getPartitionSummaryMergeableColumnNames() {
+        return Set.of();
+    }
+
     public List<String> getPartitionColumnNames() {
         return Lists.newArrayList();
     }
@@ -1013,6 +1026,14 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
 
     public boolean supportInsert() {
         return false;
+    }
+
+    /**
+     * How INSERT planning and execution treat this table. A table class that INSERT treats specially overrides it;
+     * empty by default.
+     */
+    public Set<TableWriteTrait> getWriteTraits() {
+        return Collections.emptySet();
     }
 
     public boolean isTemporal() {

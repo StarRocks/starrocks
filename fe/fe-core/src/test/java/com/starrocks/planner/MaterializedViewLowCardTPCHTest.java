@@ -45,7 +45,6 @@ public class MaterializedViewLowCardTPCHTest extends MaterializedViewTestBase {
         setTableStatistics(t7, 6000000 * scale);
 
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
     }
 
     @Test

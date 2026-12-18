@@ -49,7 +49,6 @@ public class JsonPathRewriteTest extends PlanTestBase {
 
         FeConstants.USE_MOCK_DICT_MANAGER = true;
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
     }
 
     @ParameterizedTest
@@ -57,7 +56,6 @@ public class JsonPathRewriteTest extends PlanTestBase {
     public void testExtendPredicateParameterized(String sql, String expectedPlanFragment, String expectedColumnPath)
             throws Exception {
         connectContext.getSessionVariable().setEnableJSONV2DictOpt(false);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(false);
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(false);
         connectContext.getSessionVariable().setQueryTimeoutS(10000);
         String plan = getFragmentPlan(sql);
@@ -250,7 +248,6 @@ public class JsonPathRewriteTest extends PlanTestBase {
     @MethodSource("globalDictRewriteCases")
     public void testGlobalDictRewrite(String sql, String expectedPlanFragment) throws Exception {
         connectContext.getSessionVariable().setEnableJSONV2DictOpt(true);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
         String verbosePlan = getFragmentPlan(sql);
         assertContains(verbosePlan, expectedPlanFragment);
@@ -361,7 +358,6 @@ public class JsonPathRewriteTest extends PlanTestBase {
     public void testCharCastOfJsonPathWithGlobalDict(String sql) throws Exception {
         connectContext.getSessionVariable().setEnableJSONV2Rewrite(true);
         connectContext.getSessionVariable().setEnableJSONV2DictOpt(true);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
         String plan = getFragmentPlan(sql);
         assertContains(plan, "c2.f30", "DictDecode(");
@@ -398,7 +394,6 @@ public class JsonPathRewriteTest extends PlanTestBase {
     public void testCharCastOfJsonPathInStructWithGlobalDict(String sql, String encodedStructType) throws Exception {
         connectContext.getSessionVariable().setEnableJSONV2Rewrite(true);
         connectContext.getSessionVariable().setEnableJSONV2DictOpt(true);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
         connectContext.getSessionVariable().setEnableStructLowCardinalityOptimize(true);
         String plan = getVerboseExplain(sql);
@@ -474,7 +469,6 @@ public class JsonPathRewriteTest extends PlanTestBase {
     public void testJsonPathRewriteWithRenamedJsonColumn() throws Exception {
         connectContext.getSessionVariable().setEnableJSONV2Rewrite(true);
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(false);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(false);
 
         starRocksAssert.withTable(
                 "create table json_rename (\n" +
@@ -505,7 +499,6 @@ public class JsonPathRewriteTest extends PlanTestBase {
     public void testCaseCollidingJsonSubfieldsFallBack() throws Exception {
         connectContext.getSessionVariable().setEnableJSONV2Rewrite(true);
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(false);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(false);
 
         starRocksAssert.withTable(
                 "create table json_case_collision (\n" +
@@ -622,7 +615,6 @@ public class JsonPathRewriteTest extends PlanTestBase {
     public void testCrossScanSamePathDifferentTypes() throws Exception {
         connectContext.getSessionVariable().setEnableJSONV2Rewrite(true);
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(false);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(false);
         starRocksAssert.withTable(
                 "create table json_cross_scan (k int, j json) properties('replication_num'='1')");
         try {
@@ -635,7 +627,6 @@ public class JsonPathRewriteTest extends PlanTestBase {
         } finally {
             starRocksAssert.dropTable("json_cross_scan");
             connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
-            connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
         }
     }
 
@@ -647,7 +638,6 @@ public class JsonPathRewriteTest extends PlanTestBase {
     public void testInlinedCteSamePathDifferentTypes() throws Exception {
         connectContext.getSessionVariable().setEnableJSONV2Rewrite(true);
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(false);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(false);
         boolean cteReuse = connectContext.getSessionVariable().isCboCteReuse();
         connectContext.getSessionVariable().setCboCteReuse(false);
         starRocksAssert.withTable(
@@ -663,7 +653,6 @@ public class JsonPathRewriteTest extends PlanTestBase {
             starRocksAssert.dropTable("json_cte_scan");
             connectContext.getSessionVariable().setCboCteReuse(cteReuse);
             connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
-            connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
         }
     }
 
@@ -685,7 +674,6 @@ public class JsonPathRewriteTest extends PlanTestBase {
     public void testSkipRewriteWhenSubfieldNameCollidesWithRealColumn() throws Exception {
         connectContext.getSessionVariable().setEnableJSONV2Rewrite(true);
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(false);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(false);
         starRocksAssert.withTable(
                 "create table json_name_collision (k int, j json, `j.a` varchar(20)) "
                         + "properties('replication_num'='1')");
@@ -707,7 +695,6 @@ public class JsonPathRewriteTest extends PlanTestBase {
         } finally {
             starRocksAssert.dropTable("json_name_collision");
             connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
-            connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
         }
     }
 
@@ -727,7 +714,6 @@ public class JsonPathRewriteTest extends PlanTestBase {
     public void testSkipRewriteWhenCollidingColumnIsOnlyOnTheScanTable() throws Exception {
         connectContext.getSessionVariable().setEnableJSONV2Rewrite(true);
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(false);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(false);
         starRocksAssert.withTable("CREATE TABLE json_mv_collision_base (\n" +
                 "  id INT,\n" +
                 "  user_object JSON,\n" +
@@ -749,7 +735,6 @@ public class JsonPathRewriteTest extends PlanTestBase {
             starRocksAssert.dropMaterializedView("json_mv_collision");
             starRocksAssert.dropTable("json_mv_collision_base");
             connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
-            connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
         }
     }
 
@@ -771,7 +756,6 @@ public class JsonPathRewriteTest extends PlanTestBase {
     public void testMixedTypeAccessDeclinesOnlyTheConflictingPath() throws Exception {
         connectContext.getSessionVariable().setEnableJSONV2Rewrite(true);
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(false);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(false);
         starRocksAssert.withTable("CREATE TABLE json_mixed_type (k INT, j JSON) DUPLICATE KEY(k)"
                 + " DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES (\"replication_num\" = \"1\");");
         try {
@@ -806,7 +790,6 @@ public class JsonPathRewriteTest extends PlanTestBase {
         } finally {
             starRocksAssert.dropTable("json_mixed_type");
             connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
-            connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
         }
     }
 

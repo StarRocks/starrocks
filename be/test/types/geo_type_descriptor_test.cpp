@@ -25,6 +25,8 @@
 #include <limits>
 #include <type_traits>
 
+#include "types/geo_srid.h"
+
 namespace starrocks {
 namespace {
 
@@ -114,6 +116,26 @@ TEST(GeoTypeDescriptorTest, WireOrdinalsRemainStable) {
     EXPECT_EQ(3, GeoTypeDescPB::kCrsFieldNumber);
     EXPECT_EQ(4, GeoTypeDescPB::kSridFieldNumber);
     EXPECT_EQ(1, GeoColumnDescPB::kTypeFieldNumber);
+}
+
+TEST(GeoTypeDescriptorTest, CanonicalCrsRoundTrips) {
+    const auto geometry = [](const char* crs, std::optional<int32_t> srid) {
+        return GeoColumnDescriptor{{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, crs, srid}};
+    };
+    const auto epsg = geometry("EPSG:3857", 3857);
+    const auto padded = geometry("EPSG:03857", 3857);
+    const auto epsg4326 = geometry("EPSG:4326", 4326);
+    const auto crs84 = geometry("OGC:CRS84", 4326);
+    const auto custom = geometry("LOCAL:CITY", std::nullopt);
+    for (const auto& descriptor : {epsg, padded, epsg4326, crs84, custom}) {
+        SCOPED_TRACE(descriptor.type.crs);
+        EXPECT_EQ(descriptor.type.srid, derive_geo_srid(descriptor.type.crs));
+        check_round_trip(descriptor.type);
+        check_round_trip(descriptor);
+        EXPECT_TRUE(is_geo_compute_compatible(descriptor, descriptor));
+    }
+    EXPECT_FALSE(is_geo_compute_compatible(epsg, padded));
+    EXPECT_FALSE(is_geo_compute_compatible(epsg4326, crs84));
 }
 
 TEST(GeoTypeDescriptorTest, AlgorithmsRemainDistinctForCompatibility) {

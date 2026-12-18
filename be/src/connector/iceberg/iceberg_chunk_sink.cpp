@@ -53,25 +53,8 @@ void IcebergChunkSink::callback_on_commit(const CommitResult& result) {
             _state->update_num_rows_load_sink(result.file_result.file_statistics.record_count);
         }
 
-        TIcebergColumnStats iceberg_column_stats;
-        if (result.file_result.file_statistics.column_sizes.has_value()) {
-            iceberg_column_stats.__set_column_sizes(result.file_result.file_statistics.column_sizes.value());
-        }
-        if (result.file_result.file_statistics.value_counts.has_value()) {
-            iceberg_column_stats.__set_value_counts(result.file_result.file_statistics.value_counts.value());
-        }
-        if (result.file_result.file_statistics.null_value_counts.has_value()) {
-            iceberg_column_stats.__set_null_value_counts(result.file_result.file_statistics.null_value_counts.value());
-        }
-        if (result.file_result.file_statistics.lower_bounds.has_value()) {
-            iceberg_column_stats.__set_lower_bounds(result.file_result.file_statistics.lower_bounds.value());
-        }
-        if (result.file_result.file_statistics.upper_bounds.has_value()) {
-            iceberg_column_stats.__set_upper_bounds(result.file_result.file_statistics.upper_bounds.value());
-        }
-
         TIcebergDataFile iceberg_data_file;
-        iceberg_data_file.__set_column_stats(iceberg_column_stats);
+        iceberg_data_file.__set_column_stats(IcebergUtils::column_stats(result.file_result.file_statistics));
         iceberg_data_file.__set_partition_path(PathUtils::get_parent_path(result.file_result.location));
         iceberg_data_file.__set_path(result.file_result.location);
         iceberg_data_file.__set_format(result.file_result.format);

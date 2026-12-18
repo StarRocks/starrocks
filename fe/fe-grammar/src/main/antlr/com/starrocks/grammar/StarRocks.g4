@@ -1168,7 +1168,7 @@ optimizeClause
      ;
 
 addColumnClause
-    : ADD COLUMN columnDesc (FIRST | AFTER identifier)? ((TO | IN) rollupName=identifier)? properties?
+    : ADD COLUMN ifNotExists columnDesc (FIRST | AFTER identifier)? ((TO | IN) rollupName=identifier)? properties?
     ;
 
 addPartitionColumnClause
@@ -1176,7 +1176,7 @@ addPartitionColumnClause
     ;
 
 addColumnsClause
-    : ADD COLUMN '(' columnDesc (',' columnDesc)* ')' ((TO | IN) rollupName=identifier)? properties?
+    : ADD COLUMN ifNotExists '(' columnDesc (',' columnDesc)* ')' ((TO | IN) rollupName=identifier)? properties?
     ;
 
 dropColumnClause
@@ -2849,10 +2849,12 @@ primaryExpression
     : userVariable                                                                        #userVariableExpression
     | systemVariable                                                                      #systemVariableExpression
     | DICTIONARY_GET '(' expressionList ')'                                               #dictionaryGetExpr
+    // literalExpression comes before functionCall: INTERVAL is a non-reserved word, so `INTERVAL (1) DAY` also
+    // parses as a call to a function named interval with DAY as the column alias; prefer the interval literal
+    | literalExpression                                                                   #literal
     | functionCall                                                                        #functionCallExpression
     | '{' FN functionCall '}'                                                             #odbcFunctionCallExpression
     | primaryExpression COLLATE (identifier | string)                                     #collate
-    | literalExpression                                                                   #literal
     | columnReference                                                                     #columnRef
     | base = primaryExpression (DOT_IDENTIFIER | '.' fieldName = identifier )             #dereference
     | primaryExpression DOUBLE_COLON type                                                 #typeCast

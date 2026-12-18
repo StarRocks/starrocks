@@ -281,11 +281,19 @@ TEST_F(IcebergDeleteSinkTest, callback_on_commit_with_delete_file) {
     result_obj.referenced_data_file = "s3://test-bucket/test-table/data/data_file.parquet";
 
     // Set column statistics
-    result_obj.file_result.file_statistics.column_sizes = {{1, 1000}, {2, 2000}};
-    result_obj.file_result.file_statistics.value_counts = {{1, 100}, {2, 100}};
-    result_obj.file_result.file_statistics.null_value_counts = {{1, 0}, {2, 10}};
-    result_obj.file_result.file_statistics.lower_bounds = {{1, "min_val"}, {2, "min_val2"}};
-    result_obj.file_result.file_statistics.upper_bounds = {{1, "max_val"}, {2, "max_val2"}};
+    result_obj.file_result.file_statistics.column_statistics_by_id =
+            std::map<int32_t, formats::FileColumnStatistics>{{1,
+                                                              {.column_size = 1000,
+                                                               .value_count = 100,
+                                                               .null_count = 0,
+                                                               .min_value = "min_val",
+                                                               .max_value = "max_val"}},
+                                                             {2,
+                                                              {.column_size = 2000,
+                                                               .value_count = 100,
+                                                               .null_count = 10,
+                                                               .min_value = "min_val2",
+                                                               .max_value = "max_val2"}}};
 
     // Get the runtime state before the callback to check sink commit info
     auto runtime_state = _runtime_state;
@@ -381,8 +389,8 @@ TEST_F(IcebergDeleteSinkTest, callback_on_commit_partial_stats) {
     result_obj.file_result.file_statistics.record_count = 50;
     result_obj.file_result.file_statistics.file_size = 512 * 1024;
     // Only set some statistics, not all
-    result_obj.file_result.file_statistics.value_counts = std::map<int, int64_t>{{1, 50}};
-    result_obj.file_result.file_statistics.null_value_counts = std::map<int, int64_t>{{1, 5}};
+    result_obj.file_result.file_statistics.column_statistics_by_id =
+            std::map<int32_t, formats::FileColumnStatistics>{{1, {.value_count = 50, .null_count = 5}}};
     // Lower and upper bounds not set
 
     // Get the runtime state before the callback to check sink commit info

@@ -20,11 +20,14 @@ import com.starrocks.alter.reshard.presplit.LoadKind;
 import com.starrocks.alter.reshard.presplit.PreSplitProfile;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.authorization.PrivilegeType;
+import com.starrocks.catalog.BlackHoleTable;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableFunctionTable;
+import com.starrocks.catalog.TableWriteTrait;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.InternalErrorCode;
@@ -1036,7 +1039,7 @@ public class StmtExecutorTest {
                 "INSERT INTO t0 SELECT 1 WHERE FALSE", SqlModeHelper.MODE_DEFAULT);
         StmtExecutor executor = new StmtExecutor(ctx, stmt);
 
-        Table targetTable = new Table(Table.TableType.HIVE);
+        Table targetTable = tableWithTraits(Table.TableType.HIVE, HiveTable.WRITE_TRAITS);
         new MockUp<InsertStmt>() {
             @Mock
             public Table getTargetTable() {
@@ -1112,7 +1115,7 @@ public class StmtExecutorTest {
 
         // A blackhole table skips FE transaction begin/commit entirely, keeping the harness on the
         // shared load-counters tail where the 1265 warning is recorded.
-        Table targetTable = new Table(Table.TableType.BLACKHOLE);
+        Table targetTable = tableWithTraits(Table.TableType.BLACKHOLE, BlackHoleTable.WRITE_TRAITS);
         new MockUp<InsertStmt>() {
             @Mock
             public Table getTargetTable() {
@@ -1202,7 +1205,7 @@ public class StmtExecutorTest {
                 "INSERT INTO t0 SELECT 1", SqlModeHelper.MODE_DEFAULT);
         StmtExecutor executor = new StmtExecutor(ctx, stmt);
 
-        Table targetTable = new Table(Table.TableType.TABLE_FUNCTION);
+        Table targetTable = tableWithTraits(Table.TableType.TABLE_FUNCTION, TableFunctionTable.WRITE_TRAITS);
         new MockUp<InsertStmt>() {
             @Mock
             public Table getTargetTable() {
@@ -3300,7 +3303,7 @@ public class StmtExecutorTest {
         InsertStmt stmt = (InsertStmt) SqlParser.parseSingleStatement(
                 "INSERT INTO t0 SELECT 1", SqlModeHelper.MODE_DEFAULT);
         StmtExecutor executor = new StmtExecutor(ctx, stmt);
-        Table targetTable = new Table(Table.TableType.BLACKHOLE);
+        Table targetTable = tableWithTraits(Table.TableType.BLACKHOLE, BlackHoleTable.WRITE_TRAITS);
         new MockUp<InsertStmt>() {
             @Mock
             public Table getTargetTable() {
@@ -3418,5 +3421,15 @@ public class StmtExecutorTest {
         Assertions.assertEquals(1, DML_ATTEMPTS.get());
         Assertions.assertEquals(1, PLAN_COUNT.get());
         Assertions.assertTrue(ctx.getState().isError());
+    }
+
+    // A bare table of the given type that INSERT treats like the table class whose write traits it carries.
+    private static Table tableWithTraits(Table.TableType type, Set<TableWriteTrait> traits) {
+        return new Table(type) {
+            @Override
+            public Set<TableWriteTrait> getWriteTraits() {
+                return traits;
+            }
+        };
     }
 }

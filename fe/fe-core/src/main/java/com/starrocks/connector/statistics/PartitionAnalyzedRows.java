@@ -75,6 +75,8 @@ public final class PartitionAnalyzedRows {
         final boolean isString;
         // a DATE holds its day as seconds, so consecutive partitions are a day apart
         boolean isDate;
+        // a DATE or DATETIME: its values are spread over time rather than skewed, see selectionRank
+        boolean isTime;
         // whole numbers are at least 1 apart; other values can sit arbitrarily close
         boolean isIntegral;
         // range
@@ -160,6 +162,7 @@ public final class PartitionAnalyzedRows {
             boolean isString = ref.getType().getPrimitiveType().isCharFamily();
             Constraint constraint = new Constraint(ref.getName().toLowerCase(Locale.ROOT), isString);
             constraint.isDate = ref.getType().isDate();
+            constraint.isTime = ref.getType().isDateType();
             constraint.isIntegral = ref.getType().isIntegerType();
             if (type == BinaryType.EQ) {
                 return withPoints(constraint, List.of(c)) ? constraint : null;
@@ -199,6 +202,7 @@ public final class PartitionAnalyzedRows {
             Constraint constraint = new Constraint(ref.getName().toLowerCase(Locale.ROOT),
                     ref.getType().getPrimitiveType().isCharFamily());
             constraint.isDate = ref.getType().isDate();
+            constraint.isTime = ref.getType().isDateType();
             constraint.isIntegral = ref.getType().isIntegerType();
             return !constants.isEmpty() && withPoints(constraint, constants) ? constraint : null;
         }
@@ -283,12 +287,25 @@ public final class PartitionAnalyzedRows {
         if (constraints == null) {
             return PartitionRowsEstimate.declined(DeclineReason.NOT_APPLICABLE);
         }
+        // sorted, a partition counts the numeric points inside its [min, max] by binary search (see share)
+        for (Constraint constraint : constraints) {
+            if (constraint.points != null) {
+                Arrays.sort(constraint.points);
+            }
+        }
         Map<String, ConnectorPartitionSummary> summaries = usableSummaries(constraints, stats, scanRowCount);
         if (summaries.isEmpty()) {
             return PartitionRowsEstimate.declined(DeclineReason.NO_PARTITION_SUMMARY);
         }
         constraints = constraints.stream().filter(constraint -> summaries.containsKey(constraint.column))
                 .collect(Collectors.toList());
+        // A partition with non-NULL values but no min / max (not collected, or not parsed) cannot be told to match or
+        // not; counting it whole would count rows the conjuncts may remove.
+        for (Constraint constraint : constraints) {
+            if (missesBounds(constraint, summaries.get(constraint.column))) {
+                return PartitionRowsEstimate.declined(DeclineReason.NO_PARTITION_SUMMARY);
+            }
+        }
         ConnectorPartitionSummary reference = summaries.get(constraints.get(0).column);
         Set<String> covered = new TreeSet<>(summaries.keySet());
         // the conjuncts themselves, in predicate order: only those on the columns used are in the row count
@@ -297,12 +314,14 @@ public final class PartitionAnalyzedRows {
         applied.sort(Comparator.comparingInt(conjunct -> indexOf(conjuncts, conjunct)));
         TableChangesSince changes = changesSince.apply(covered);
 
-        // every point is looked up in every partition: bound the work of a long IN list over many partitions
+        // every partition looks up the points: bound the work of a long IN list over many partitions. A string point
+        // is compared with every partition, the sorted numeric points are searched (two binary searches per partition).
         long work = 0;
         for (Constraint constraint : constraints) {
-            int points = constraint.isString ? constraint.stringPoints == null ? 0 : constraint.stringPoints.length
-                    : constraint.points == null ? 0 : constraint.points.length;
-            work += (long) points * summaries.get(constraint.column).size();
+            long perPartition = constraint.isString
+                    ? constraint.stringPoints == null ? 0 : constraint.stringPoints.length
+                    : constraint.points == null ? 0 : 2 * (64 - Long.numberOfLeadingZeros(constraint.points.length));
+            work += perPartition * summaries.get(constraint.column).size();
         }
         if (work > MAX_POINT_PARTITION_COMPARISONS) {
             return PartitionRowsEstimate.declined(DeclineReason.OVER_BUDGET);
@@ -390,12 +409,54 @@ public final class PartitionAnalyzedRows {
                     group.put(column, summary);
                 }
             });
-            if (group.size() > best.size() || (group.size() == best.size() && !best.isEmpty()
-                    && reference.size() > best.values().iterator().next().size())) {
+            if (isBetterGroup(group, best, constraints)) {
                 best = group;
             }
         }
         return best;
+    }
+
+    // More columns first. Between two summaries merged each on its own values (a tenant and a date, see
+    // ConnectorPartitionSummaryLoader#loadGrouped), the one that counts the rows of the values a predicate selects on
+    // a non-time column: that is where rows are skewed, while a time range is left to the table's spread. An equality
+    // or IN names those values ahead of a range (a date kept as an integer is a range too). Then the one with more
+    // entries.
+    private static boolean isBetterGroup(Map<String, ConnectorPartitionSummary> group,
+                                         Map<String, ConnectorPartitionSummary> best, List<Constraint> constraints) {
+        if (group.size() != best.size()) {
+            return group.size() > best.size();
+        }
+        if (best.isEmpty()) {
+            return false;
+        }
+        int groupRank = selectionRank(group, constraints);
+        int bestRank = selectionRank(best, constraints);
+        if (groupRank != bestRank) {
+            return groupRank > bestRank;
+        }
+        return group.values().iterator().next().size() > best.values().iterator().next().size();
+    }
+
+    // whether a group holds summaries merged per value: their entries are values, not partitions, and carry no
+    // partition name hashes
+    private static boolean isMerged(Map<String, ConnectorPartitionSummary> group) {
+        return group.values().stream().allMatch(summary -> summary.getPartitionNameHashes() == null);
+    }
+
+    // For a group merged per value: 2 for an equality or IN on a non-time column, 1 for a range on one, 0 for a time
+    // column only. 0 for a group of partitions, which keeps the order between those and makes one sort key for all
+    // the groups.
+    private static int selectionRank(Map<String, ConnectorPartitionSummary> group, List<Constraint> constraints) {
+        if (!isMerged(group)) {
+            return 0;
+        }
+        int rank = 0;
+        for (Constraint constraint : constraints) {
+            if (group.containsKey(constraint.column) && !constraint.isTime) {
+                rank = Math.max(rank, constraint.points != null || constraint.stringPoints != null ? 2 : 1);
+            }
+        }
+        return rank;
     }
 
     private static int indexOf(List<ScalarOperator> conjuncts, ScalarOperator conjunct) {
@@ -444,9 +505,10 @@ public final class PartitionAnalyzedRows {
         return true;
     }
 
+    // Planning-time bound on matching IN points against partitions (tens of milliseconds)
+    private static final long MAX_POINT_PARTITION_COMPARISONS = 20_000_000L;
     // A double tells integers apart up to 2^53, and ANALYZE keeps a character column's min / max cut to a prefix:
     // past either, a value would match partitions it is not in, or miss the one it is in.
-    private static final long MAX_POINT_PARTITION_COMPARISONS = 20_000_000L;
     private static final double EXACT_DOUBLE_LIMIT = 9007199254740992.0;
     // see StatisticsCollectJob#getMinMaxFunction
     private static final int STRING_STATS_PREFIX_LENGTH = 200;
@@ -515,6 +577,21 @@ public final class PartitionAnalyzedRows {
         return merged;
     }
 
+    private static boolean missesBounds(Constraint constraint, ConnectorPartitionSummary summary) {
+        for (int i = 0; i < summary.size(); i++) {
+            if (summary.rowCount(i) <= summary.nullCount(i)) {
+                continue;
+            }
+            boolean missing = constraint.isString
+                    ? summary.stringMin(i) == null || summary.stringMax(i) == null
+                    : Double.isNaN(summary.min(i)) || Double.isNaN(summary.max(i));
+            if (missing) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // The share of partition i's non-null rows that satisfy the constraint.
     private static double share(Constraint constraint, ConnectorPartitionSummary summary, int i) {
         double distinct = Math.max(1, summary.distinctCount(i));
@@ -533,13 +610,9 @@ public final class PartitionAnalyzedRows {
         double max = summary.max(i);
         boolean known = !Double.isNaN(min) && !Double.isNaN(max);
         if (constraint.points != null) {
-            int inside = 0;
-            for (double point : constraint.points) {
-                if (!known || (point >= min && point <= max)) {
-                    inside++;
-                }
-            }
-            return Math.min(1.0, inside / distinct);
+            int inside = known ? firstAbove(constraint.points, max) - firstNotBelow(constraint.points, min)
+                    : constraint.points.length;
+            return Math.min(1.0, Math.max(0, inside) / distinct);
         }
         if (!known) {
             return 1.0;
@@ -558,6 +631,36 @@ public final class PartitionAnalyzedRows {
             return Math.min(1.0, 1.0 / distinct);
         }
         return Math.min(1.0, width / (max - min));
+    }
+
+    // In ascending points: the index of the first point >= value (points.length when none is)
+    private static int firstNotBelow(double[] points, double value) {
+        int lo = 0;
+        int hi = points.length;
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (points[mid] < value) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    // In ascending points: the index of the first point > value (points.length when none is)
+    private static int firstAbove(double[] points, double value) {
+        int lo = 0;
+        int hi = points.length;
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (points[mid] <= value) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
     }
 
     // Each string point lies in some analyzed partition's [min, max]: a point in none may live in a partition

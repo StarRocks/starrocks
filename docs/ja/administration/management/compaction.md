@@ -25,9 +25,9 @@ StarRocks の各データロード操作は、新しいバージョンのデー�
 
 通常、各データファイルは Compaction スコアに 1 を寄与します。例えば、あるパーティションに 1 つのタブレットと最初のロード操作から生成された 10 個のデータファイルがある場合、そのパーティションの Max Compaction スコアは 10 です。タブレット内のトランザクションによって生成されたすべてのデータファイルは Rowset としてグループ化されます。
 
-スコア計算中、タブレットの Rowset はサイズごとにグループ化され、ファイル数が最も多いグループがタブレットの Compaction スコアを決定します。
+スコア計算中、タブレットの Rowset はサイズごとにグループ化され、ファイル数が最も多いグループがタブレットの Compaction スコアを決定します。主キーテーブル以外のテーブルでは、デフォルトの size-tiered 戦略（CN パラメータ `enable_size_tiered_compaction_strategy` が `true`）の場合、このグループのスコアが CN パラメータ `min_cumulative_compaction_num_singleton_deltas` と `size_tiered_level_multiple` の小さい方（デフォルトはどちらも 5、最小 2）に達したときにだけ、自動 compaction がこのグループをマージします。それまでタブレットの Compaction スコアは 0 です。
 
-例えば、あるタブレットが 7 回のロード操作を受け、Rowset のサイズが 100 MB, 100 MB, 100 MB, 10 MB, 10 MB, 10 MB, 10 MB であるとします。計算中、システムは 3 つの 100 MB Rowset を 1 つのグループにし、4 つの 10 MB Rowset を別のグループにします。Compaction スコアはファイル数が多いグループに基づいて計算されます。この場合、2 番目のグループがより大きな compaction スコアを持ちます。compaction はスコアの高いグループを優先するため、最初の compaction 後の Rowset の分布は 100 MB, 100 MB, 100 MB, 40 MB となります。
+例えば、あるタブレットが 8 回のロード操作を受け、Rowset のサイズが 100 MB, 100 MB, 100 MB, 10 MB, 10 MB, 10 MB, 10 MB, 10 MB であるとします。計算中、システムは 3 つの 100 MB Rowset を 1 つのグループにし、5 つの 10 MB Rowset を別のグループにします。2 番目のグループのファイル数が多いため、タブレットの Compaction スコアは 5 です。パーティションが compaction の対象に選ばれると、このグループがマージされ、Rowset の分布は 100 MB, 100 MB, 100 MB, 50 MB になります。10 MB の Rowset が 4 つしかない場合は、どちらのグループのスコアも 5 に達しないため、次のロードで Rowset が追加されるまでタブレットの Compaction スコアは 0 です。
 
 ## Compaction ワークフロー
 

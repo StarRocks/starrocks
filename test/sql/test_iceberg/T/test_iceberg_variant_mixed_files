@@ -1,7 +1,7 @@
 -- name: test_iceberg_variant_mixed_files
 -- One table holding shredded files (Spark and Iceberg Java API) and unshredded files must answer like an
 -- all-unshredded table. Files: be/test/formats/parquet/test_data/variant_spark/ (see README.md there).
-function: create_iceberg_catalog("iceberg_variant_mixed_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_mixed_files/${uuid0}/warehouse/"})
+function: create_catalog("iceberg_variant_mixed_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_mixed_files/${uuid0}/warehouse/"})
 shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_variant_mixed_files/${uuid0}/warehouse/db > /dev/null
 shell: ${storage_cli} cp -r ../be/test/formats/parquet/test_data/variant_spark/ ${storage_root}/test_iceberg_variant_mixed_files/${uuid0}/data/ --include "*.parquet" > /dev/null
 
@@ -42,7 +42,7 @@ shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_variant_mixed_files/${
 -- The shredded layout of `$.a` differs in every file (int8, int64 above 2^53, double, array<int16>, string,
 -- object, unshredded), and `b`/`c` come and go or change type. Sorting and grouping merge chunks of different
 -- files, whose shredded columns must be reconciled without losing rows or values.
-function: create_iceberg_catalog("iceberg_variant_evo_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/warehouse/"})
+function: create_catalog("iceberg_variant_evo_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/warehouse/"})
 shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/warehouse/db > /dev/null
 shell: ${storage_cli} cp -r ../be/test/formats/parquet/test_data/variant_spark/ ${storage_root}/test_iceberg_variant_schema_evolution/${uuid0}/data/ --include "evo_*.parquet" > /dev/null
 
@@ -123,7 +123,7 @@ shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_variant_schema_evoluti
 -- prune_rowgroups.parquet: ids 0-2999 sorted, 6 row groups, pages of 100 rows; v = {n: id, s: 's'+6 digits,
 -- m: id unless id % 10 = 0, g: id / 1000}. Predicates on shredded paths, which may skip row groups by their
 -- statistics, must still return every matching row.
-function: create_iceberg_catalog("iceberg_variant_prune_${uuid0}", {"iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_shredded_pruning/${uuid0}/warehouse/"})
+function: create_catalog("iceberg_variant_prune_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_variant_shredded_pruning/${uuid0}/warehouse/"})
 shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_variant_shredded_pruning/${uuid0}/warehouse/db > /dev/null
 shell: ${storage_cli} cp ../be/test/formats/parquet/test_data/variant_spark/prune_rowgroups.parquet ${storage_root}/test_iceberg_variant_shredded_pruning/${uuid0}/data/prune_rowgroups.parquet > /dev/null
 shell: ${storage_cli} cp ../be/test/formats/parquet/test_data/variant_spark/prune_int16.parquet ${storage_root}/test_iceberg_variant_shredded_pruning/${uuid0}/data/prune_int16.parquet > /dev/null
