@@ -1112,7 +1112,7 @@ StatusOr<MutableColumnPtr> create_geography_result(FunctionContext* context) {
     }
     GeoColumnDescriptor descriptor{type.geo_type.value()};
     auto data = GeoColumn::create(std::move(descriptor));
-    RETURN_IF_ERROR(check_geography_boundary(*data));
+    RETURN_IF_ERROR(check_geo_boundary<TYPE_GEOGRAPHY>(*data));
     return NullableColumn::create(std::move(data), NullColumn::create());
 }
 
@@ -1123,7 +1123,7 @@ StatusOr<MutableColumnPtr> create_geometry_result(FunctionContext* context) {
     }
     GeoColumnDescriptor descriptor{type.geo_type.value()};
     auto data = GeoColumn::create(std::move(descriptor));
-    RETURN_IF_ERROR(check_geometry_boundary(*data));
+    RETURN_IF_ERROR(check_geo_boundary<TYPE_GEOMETRY>(*data));
     return NullableColumn::create(std::move(data), NullColumn::create());
 }
 
@@ -1488,11 +1488,7 @@ StatusOr<MutableColumnPtr> create_centroid_result(FunctionContext* context) {
     }
     GeoColumnDescriptor descriptor{type.geo_type.value()};
     auto data = GeoColumn::create(std::move(descriptor));
-    if constexpr (Type == TYPE_GEOGRAPHY) {
-        RETURN_IF_ERROR(check_geography_boundary(*data));
-    } else {
-        RETURN_IF_ERROR(check_geometry_boundary(*data));
-    }
+    RETURN_IF_ERROR(check_geo_boundary<Type>(*data));
     return NullableColumn::create(std::move(data), NullColumn::create());
 }
 

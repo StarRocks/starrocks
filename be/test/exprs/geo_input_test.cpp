@@ -113,6 +113,12 @@ TEST(GeoInputTest, RejectsDescriptorsOutsideTheKernelBoundary) {
     auto geometry = geo_input<TYPE_GEOMETRY>(two_rows(mismatched_srid));
     ASSERT_FALSE(geometry.ok());
     EXPECT_TRUE(geometry.status().is_not_supported());
+
+    // The column's own logical type must match the checked type.
+    EXPECT_TRUE(check_geo_boundary<TYPE_GEOGRAPHY>(*two_rows(geography_descriptor())).ok());
+    EXPECT_TRUE(check_geo_boundary<TYPE_GEOMETRY>(*two_rows(geometry_descriptor())).ok());
+    EXPECT_TRUE(check_geo_boundary<TYPE_GEOGRAPHY>(*two_rows(geometry_descriptor())).is_not_supported());
+    EXPECT_TRUE(check_geo_boundary<TYPE_GEOMETRY>(*two_rows(geography_descriptor())).is_not_supported());
 }
 
 // The three kernels below used to unwrap their GEO argument by hand; they now go through geo_input.
