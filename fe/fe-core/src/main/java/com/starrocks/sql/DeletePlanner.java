@@ -46,7 +46,9 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.DeleteStmt;
 import com.starrocks.sql.ast.QueryRelation;
+import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.sql.ast.TableRef;
+import com.starrocks.sql.ast.TableRelation;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.Optimizer;
@@ -108,8 +110,11 @@ public class DeletePlanner {
             // Extract predicate from logical plan. A metadata delete commits to the main branch. The first filter is
             // the predicate on the target only when the target is the only relation: with USING or WITH it can be a
             // join condition or a filter inside a CTE.
+            // Nor is it when a row access policy narrowed the rows the target is read with: the target is then the
+            // policy's subquery (SecurityPolicyRewriteRule), whose filter a metadata delete would drop.
             boolean singleRelation = deleteStatement.getUsingRelations() == null
-                    && deleteStatement.getCommonTableExpressions() == null;
+                    && deleteStatement.getCommonTableExpressions() == null
+                    && query instanceof SelectRelation select && select.getRelation() instanceof TableRelation;
             ScalarOperator predicate = singleRelation && deleteStatement.getTargetBranch() == null
                     ? extractPredicateFromOptExpression(logicalPlan.getRoot()) : null;
             if (predicate != null && connectorMetadata.isPresent()) {
