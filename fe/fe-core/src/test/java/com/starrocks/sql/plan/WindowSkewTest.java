@@ -259,7 +259,7 @@ class WindowSkewTest extends PlanTestBase {
                         "  |  window: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW\n" +
                         "  |  cardinality: 300\n" +
                         "  |  column statistics: \n" +
-                        "  |  * p-->[1.0, 1.0, 0.0, NaN, NaN] MCV: [[1:300]] ESTIMATE\n" +
+                        "  |  * p-->[1.0, 1.0, 0.0, NaN, 1.0] MCV: [[1:300]] ESTIMATE\n" +
                         "  |  * s-->[-Infinity, Infinity, 0.0, 1.0, 1.0] UNKNOWN\n" +
                         "  |  * x-->[-Infinity, Infinity, 0.0, 1.0, 1.0] UNKNOWN\n" +
                         "  |  * sum(3: x)-->[-Infinity, Infinity, 0.0, 1.0, 1.0] UNKNOWN");

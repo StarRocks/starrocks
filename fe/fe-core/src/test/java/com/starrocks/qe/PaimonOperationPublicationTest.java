@@ -549,6 +549,7 @@ public class PaimonOperationPublicationTest {
         for (long loadedRows : List.of(1L, 0L)) {
             PaimonTable capturedTarget = mock(PaimonTable.class);
             when(capturedTarget.isPaimonTable()).thenReturn(true);
+            when(capturedTarget.getWriteTraits()).thenReturn(PaimonTable.WRITE_TRAITS);
             UpdateStmt updateStmt = (UpdateStmt) SqlParser.parseSingleStatement(
                     "update p.db.t set v = 10 where id = 1", 0);
             updateStmt.setTable(capturedTarget);
