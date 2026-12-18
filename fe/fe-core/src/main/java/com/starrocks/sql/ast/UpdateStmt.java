@@ -27,6 +27,8 @@ public class UpdateStmt extends DmlStmt {
     private TableRef tableRef;
     private final List<ColumnAssignment> assignments;
     private final List<Relation> fromRelations;
+    // for each of fromRelations, whether LATERAL comes before it: FROM a, LATERAL b
+    private final List<Boolean> fromRelationLaterals;
     private final Expr wherePredicate;
     private final List<CTERelation> commonTableExpressions;
     private final Set<String> assignmentColumns;
@@ -43,7 +45,14 @@ public class UpdateStmt extends DmlStmt {
 
     public UpdateStmt(TableRef tableRef, List<ColumnAssignment> assignments, List<Relation> fromRelations,
                       Expr wherePredicate, List<CTERelation> commonTableExpressions, NodePosition pos) {
+        this(tableRef, assignments, fromRelations, null, wherePredicate, commonTableExpressions, pos);
+    }
+
+    public UpdateStmt(TableRef tableRef, List<ColumnAssignment> assignments, List<Relation> fromRelations,
+                      List<Boolean> fromRelationLaterals, Expr wherePredicate, List<CTERelation> commonTableExpressions,
+                      NodePosition pos) {
         super(pos);
+        this.fromRelationLaterals = fromRelationLaterals;
         this.tableRef = tableRef;
         this.assignments = assignments;
         this.fromRelations = fromRelations;
@@ -84,6 +93,10 @@ public class UpdateStmt extends DmlStmt {
 
     public List<Relation> getFromRelations() {
         return fromRelations;
+    }
+
+    public boolean isLateralFromRelation(int index) {
+        return fromRelationLaterals != null && fromRelationLaterals.get(index);
     }
 
     public Expr getWherePredicate() {
