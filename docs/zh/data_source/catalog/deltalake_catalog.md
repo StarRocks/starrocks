@@ -930,6 +930,12 @@ SELECT id, payload, event_date FROM default_catalog.olap_db.events_stage;
 
 StarRocks 为每个分区写入一个形如 `col=value/` 的目录。字符串分区列中的空字符串会被存储为 null，与 Delta Spark 一致。如果语句没有写入任何行，则不会产生提交。
 
+### 写入设置
+
+- 会话变量 `connector_sink_compression_codec` 设置 Parquet 数据文件的压缩算法。如果未设置或设置为 `uncompressed`，StarRocks 写入 Snappy 压缩的文件，与 Delta Spark 一致。
+- 会话变量 `connector_sink_target_max_file_size` 设置每个数据文件的目标最大大小。如果该值不大于 `0`，目标大小为 1 GB。
+- `DATETIME` 值按原样写入 `TIMESTAMP_NTZ` 列，不做时区转换。
+
 ### 限制
 
 - 仅支持追加写入，且语句不能读取被写入的表：提交是盲追加（blind append）。读取目标表的语句（例如 `INSERT INTO t SELECT * FROM t`）会失败。
@@ -945,6 +951,7 @@ StarRocks 为每个分区写入一个形如 `col=value/` 的目录。字符串�
   - `TIMESTAMP`（带时区）列。仅支持写入 `TIMESTAMP_NTZ` 列。
   - Liquid Clustering。
   - `CHECK` 约束、`NOT NULL` 列、生成列或标识列。
+  - `CHAR(n)` 或 `VARCHAR(n)` 列，Delta Spark 写入时会校验其声明的长度。
   - 已启用 Deletion Vector（`delta.enableDeletionVectors = true`）。
   - 已启用 Change Data Feed（`delta.enableChangeDataFeed = true`）。
   - 分区列类型为 `FLOAT`、`DOUBLE`、`BINARY`，或不属于字符串、布尔、整数、decimal、日期和 `TIMESTAMP_NTZ` 的其他类型。
@@ -974,7 +981,7 @@ StarRocks 将一条语句写入的文件作为一个 Delta 版本提交。如果
 | ---- | ---------------- |
 | 提交成功。 | 返回成功，并使当前 FE 上该表的快照缓存失效。 |
 | 语句在提交前失败或被取消，或提交因冲突、达到重试上限或其他错误而失败，且没有无法确定结果的写日志尝试。 | 删除该语句写入的数据文件。报错信息为 `Delta Lake commit failed, the data files were deleted and the statement can be rerun: ...`。您可以重新执行该语句。 |
-| 某次写入日志条目的尝试结束时结果未知（例如响应丢失）。 | 保留数据文件。报错信息为 `Delta Lake commit outcome unknown: the rows may have been written; check the table before rerunning the statement. The data files were kept (...)`。重新执行语句前，请先查询该表，以避免产生重复数据。未成功提交的文件之后可由 `VACUUM` 清理。 |
+| 某次写入日志条目的尝试结束时结果未知（例如响应丢失），或日志条目写入后提交失败。 | 保留数据文件。报错信息为 `Delta Lake commit outcome unknown: the rows may have been written; check the table before rerunning the statement. The data files were kept (...)`。重新执行语句前，请先查询该表，以避免产生重复数据。未成功提交的文件之后可由 `VACUUM` 清理。 |
 
 提交开始后，取消语句不会中断提交。
 
