@@ -20,13 +20,7 @@
 
 #include <thread>
 
-<<<<<<< HEAD
-=======
-#include "base/random/random.h"
-#include "base/testutil/assert.h"
-#include "base/time/time.h"
 #include "column/column_builder.h"
->>>>>>> 3327f5a ([BugFix] Keep sleep() out of scan predicates and add enable_sleep_function (#87379))
 #include "column/column_helper.h"
 #include "column/column_viewer.h"
 #include "common/statusor.h"
