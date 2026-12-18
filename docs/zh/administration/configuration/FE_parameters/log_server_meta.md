@@ -1207,7 +1207,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Boolean
 - 单位: -
 - 是否可变: Yes
-- 描述: 启用 FE 内存跟踪器子系统。当 `memory_tracker_enable` 设置为 `true` 时，`MemoryUsageTracker` 定期扫描注册的元数据模块，更新内存中的 `MemoryUsageTracker.MEMORY_USAGE` map，记录总计，并使 `MetricRepo` 在指标输出中暴露内存使用和对象计数 gauge。使用 `memory_tracker_interval_seconds` 控制采样间隔。启用此功能有助于监控和调试内存消耗，但会引入 CPU 和 I/O 开销以及额外的指标基数。
+- 描述: 是否启用 FE 内存跟踪器。启用后，FE 定期统计各模块的对象数量，并将对象数量和 JVM 内存使用情况写入日志。FE 可通过 `starrocks_fe_object_count` 导出对象数量，通过 `starrocks_fe_memory_usage` 导出已缓存的内存估算值。
 - 引入版本: v3.2.4
 
 ### `memory_tracker_interval_seconds`
@@ -1216,7 +1216,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Int
 - 单位: 秒
 - 是否可变: Yes
-- 描述: FE `MemoryUsageTracker` 守护程序轮询和记录 FE 进程和已注册 `MemoryTrackable` 模块内存使用情况的间隔（秒）。当 `memory_tracker_enable` 设置为 `true` 时，跟踪器以此频率运行，更新 `MEMORY_USAGE`，并记录聚合的 JVM 和跟踪模块使用情况。
+- 描述: 当 `memory_tracker_enable` 为 `true` 时，FE 内存跟踪器定期统计对象数量并记录 JVM 内存使用情况的时间间隔，单位为秒。该参数不控制各模块内存占用的估算频率。
 - 引入版本: v3.2.4
 
 ### `mysql_nio_backlog_num`

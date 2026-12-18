@@ -1208,7 +1208,7 @@ This topic introduces the following types of FE configurations:
 - Type: Boolean
 - Unit: -
 - Is mutable: Yes
-- Description: Enables the FE memory tracker subsystem. When `memory_tracker_enable` is set to `true`, `MemoryUsageTracker` periodically scans registered metadata modules, updates the in-memory `MemoryUsageTracker.MEMORY_USAGE` map, logs totals, and causes `MetricRepo` to expose memory usage and object-count gauges in metrics output. Use `memory_tracker_interval_seconds` to control the sampling interval. Enabling this feature helps monitoring and debugging memory consumption but introduces CPU and I/O overhead and additional metric cardinality.
+- Description: Enables periodic sampling of object counts in FE modules and logging of these counts and JVM memory usage. When enabled, the FE can export `starrocks_fe_object_count` and any cached memory estimates as `starrocks_fe_memory_usage`.
 - Introduced in: v3.2.4
 
 ### `memory_tracker_interval_seconds`
@@ -1217,7 +1217,7 @@ This topic introduces the following types of FE configurations:
 - Type: Int
 - Unit: Seconds
 - Is mutable: Yes
-- Description: Interval in seconds for the FE `MemoryUsageTracker` daemon to poll and record memory usage of the FE process and registered `MemoryTrackable` modules. When `memory_tracker_enable` is set to `true`, the tracker runs on this cadence, updates `MEMORY_USAGE`, and logs aggregated JVM and tracked-module usage.
+- Description: Interval in seconds at which the FE memory tracker samples object counts and logs JVM memory usage when `memory_tracker_enable` is `true`. This setting does not control when the FE estimates memory usage for each module.
 - Introduced in: v3.2.4
 
 ### `mysql_nio_backlog_num`

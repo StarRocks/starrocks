@@ -1190,7 +1190,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Boolean
 - 単位：-
 - 変更可能：Yes
-- 説明：FE メモリートラッカーサブシステムを有効にします。`memory_tracker_enable` が `true` に設定されている場合、`MemoryUsageTracker` は定期的に登録されたメタデータモジュールをスキャンし、メモリ内の `MemoryUsageTracker.MEMORY_USAGE` マップを更新し、合計をログに記録し、`MetricRepo` がメモリー使用量とオブジェクト数ゲージをメトリック出力に公開するようにします。サンプリング間隔を制御するには `memory_tracker_interval_seconds` を使用します。この機能を有効にすると、メモリー消費の監視とデバッグに役立ちますが、CPU と I/O のオーバーヘッド、および追加のメトリックカーディナリティが発生します。
+- 説明：FE のメモリトラッカーを有効にするかどうかを指定します。有効にすると、FE は各モジュールのオブジェクト数を定期的に集計し、オブジェクト数と JVM のメモリ使用量をログに記録します。オブジェクト数は `starrocks_fe_object_count` として、キャッシュされたメモリ使用量の推定値は `starrocks_fe_memory_usage` として出力できます。
 - 導入時期：v3.2.4
 
 ### `memory_tracker_interval_seconds`
@@ -1199,7 +1199,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Int
 - 単位：Seconds
 - 変更可能：Yes
-- 説明：FE の `MemoryUsageTracker` デーモンが FE プロセスと登録された `MemoryTrackable` モジュールのメモリ使用量をポーリングして記録する間隔 (秒単位)。`memory_tracker_enable` が `true` に設定されている場合、トラッカーはこの周期で実行され、`MEMORY_USAGE` を更新し、集計された JVM および追跡対象モジュールの使用状況をログに記録します。
+- 説明：`memory_tracker_enable` が `true` の場合に、FE のメモリトラッカーがオブジェクト数を集計し、JVM のメモリ使用量をログに記録する間隔（秒）です。この設定は各モジュールのメモリ使用量の推定頻度には影響しません。
 - 導入時期：v3.2.4
 
 ### `mysql_nio_backlog_num`
