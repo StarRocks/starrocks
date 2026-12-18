@@ -664,6 +664,15 @@ public final class SqlToScalarOperatorTranslator {
                 throw new SemanticException("multi-column IN predicate is only supported for subquery expressions");
 
             }
+            // like the single-column IN: a subquery on the left side would be translated without a plan builder
+            // and failed with a NullPointerException
+            List<Expr> lhsSubQueries = Lists.newArrayList();
+            for (int i = 0; i < node.getNumberOfColumns(); ++i) {
+                node.getChild(i).collect(Subquery.class, lhsSubQueries);
+            }
+            if (!lhsSubQueries.isEmpty()) {
+                throw new SemanticException("Subquery in left-side child of in-predicate is not supported");
+            }
             QueryStatement queryStatement = ((Subquery) node.getChild(node.getNumberOfColumns())).getQueryStatement();
             LogicalPlan subqueryPlan = getSubqueryPlan(queryStatement);
             List<ColumnRefOperator> leftCorrelationColumns = Lists.newArrayList();
