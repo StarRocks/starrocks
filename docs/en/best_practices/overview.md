@@ -2,6 +2,8 @@
 sidebar_position: 1
 sidebar_label: "Overview"
 keywords: ['S3 API', 'reduce cost', 'efficiency', 'efficient', 'performance']
+description: "These best practices are written by experienced database engineers."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # Best Practices
@@ -10,11 +12,12 @@ These best practices are written by experienced database engineers. Designing fo
 
 ## General table design
 
-Three guides covering:
+Four guides covering:
 
 - [Partitioning](./partitioning.md)
 - [Clustering](./table_clustering.md)
 - [Bucketing](./bucketing.md)
+- [Shared-data table design best practices for v4.1 and later](./table_design_v41.md)
 
 Learn about:
 

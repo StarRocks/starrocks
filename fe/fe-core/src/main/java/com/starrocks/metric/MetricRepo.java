@@ -37,13 +37,17 @@ package com.starrocks.metric;
 import com.codahale.metrics.Histogram;
 import com.codahale.metrics.MetricRegistry;
 import com.codahale.metrics.SlidingTimeWindowArrayReservoir;
+import com.github.benmanes.caffeine.cache.LoadingCache;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.starrocks.alter.AlterJobMgr;
 import com.starrocks.alter.AlterJobV2;
+import com.starrocks.alter.AlterMetricRegistry;
 import com.starrocks.alter.reshard.TabletReshardJob;
 import com.starrocks.alter.reshard.TabletReshardJobMgr;
+import com.starrocks.authorization.ranger.RangerAccessController;
 import com.starrocks.backup.AbstractJob;
 import com.starrocks.backup.BackupJob;
 import com.starrocks.backup.RestoreJob;
@@ -58,10 +62,13 @@ import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.ThreadPoolManager;
+import com.starrocks.common.ThriftServer;
+import com.starrocks.common.Version;
 import com.starrocks.common.util.KafkaUtil;
 import com.starrocks.common.util.NetUtils;
 import com.starrocks.http.HttpMetricRegistry;
 import com.starrocks.http.rest.MetricsAction;
+import com.starrocks.journal.JournalType;
 import com.starrocks.lake.StarOSAgent;
 import com.starrocks.load.EtlJobType;
 import com.starrocks.load.batchwrite.MergeCommitMetricRegistry;
@@ -72,6 +79,7 @@ import com.starrocks.load.routineload.KafkaRoutineLoadJob;
 import com.starrocks.load.routineload.RoutineLoadJob;
 import com.starrocks.load.routineload.RoutineLoadMgr;
 import com.starrocks.memory.MemoryUsageTracker;
+import com.starrocks.memory.ProcessMemoryStats;
 import com.starrocks.metric.Metric.MetricType;
 import com.starrocks.metric.Metric.MetricUnit;
 import com.starrocks.monitor.jvm.JvmStatCollector;
@@ -84,9 +92,13 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.service.ExecuteEnv;
+import com.starrocks.sql.optimizer.statistics.CacheDictManager;
+import com.starrocks.sql.optimizer.statistics.CachedStatisticStorage;
+import com.starrocks.sql.optimizer.statistics.IDictManager;
 import com.starrocks.staros.StarMgrServer;
 import com.starrocks.system.Backend;
 import com.starrocks.system.ComputeNode;
+import com.starrocks.system.Frontend;
 import com.starrocks.system.SystemInfoService;
 import com.starrocks.transaction.DatabaseTransactionMgr;
 import com.starrocks.transaction.TransactionMetricRegistry;
@@ -104,6 +116,8 @@ import java.util.SortedMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import javax.management.Attribute;
 import javax.management.AttributeList;
@@ -118,9 +132,18 @@ public final class MetricRepo {
 
     public static volatile boolean hasInit = false;
     public static final SystemMetrics SYSTEM_METRICS = new SystemMetrics();
+    // Read once at the start of every scrape, in updateMetrics(), so that the bytes and the ratio of one
+    // scrape come from the same reading: heap_actual_size_bytes with heap_memory_ratio, and
+    // process_memory_bytes with process_memory_ratio.
+    private static volatile ProcessMemoryStats.Usage heapUsage = ProcessMemoryStats.getInstance().getHeapUsage();
+    private static volatile ProcessMemoryStats.Usage processUsage = ProcessMemoryStats.getInstance().getProcessUsage();
 
     public static final String TABLET_NUM = "tablet_num";
     public static final String TABLET_MAX_COMPACTION_SCORE = "tablet_max_compaction_score";
+    public static final String HEAP_ACTUAL_SIZE_BYTES = "heap_actual_size_bytes";
+    public static final String HEAP_MEMORY_RATIO = "heap_memory_ratio";
+    public static final String PROCESS_MEMORY_BYTES = "process_memory_bytes";
+    public static final String PROCESS_MEMORY_RATIO = "process_memory_ratio";
     private static final String ICEBERG_TIME_TRAVEL_QUERY_TOTAL_METRIC_NAME = "iceberg_time_travel_query_total";
     private static final String ICEBERG_TIME_TRAVEL_QUERY_TOTAL_METRIC_DESC = "total iceberg time travel query";
     private static final String PLAN_ADVISOR_GUIDE_GENERATED_TOTAL_METRIC_NAME = "plan_advisor_guide_generated_total";
@@ -133,6 +156,10 @@ public final class MetricRepo {
             "plan_advisor_optimization_duration_ms_total";
     private static final String PLAN_ADVISOR_OPTIMIZATION_DURATION_MS_TOTAL_METRIC_DESC =
             "total execution time saved by plan advisor in milliseconds";
+
+    private static final String SPM_BASELINE_COUNT_METRIC_NAME = "spm_baseline_count";
+    private static final String SPM_REWRITE_TOTAL_METRIC_NAME = "spm_rewrite_total";
+    private static final String SPM_CAPTURE_CANDIDATE_TOTAL_METRIC_NAME = "spm_capture_candidate_total";
 
     public static LongCounterMetric COUNTER_REQUEST_ALL;
     public static LongCounterMetric COUNTER_QUERY_ALL;
@@ -152,10 +179,30 @@ public final class MetricRepo {
     public static LongCounterMetric COUNTER_QUERY_ANALYSIS_ERR;
     public static LongCounterMetric COUNTER_QUERY_INTERNAL_ERR;
 
-    public static final MetricWithLabelGroup<LongCounterMetric> COUNTER_ICEBERG_TIME_TRAVEL_QUERY_TOTAL_BY_TYPE =
-            new MetricWithLabelGroup<>("time_travel_type",
-                    () -> new LongCounterMetric(ICEBERG_TIME_TRAVEL_QUERY_TOTAL_METRIC_NAME, MetricUnit.REQUESTS,
-                            ICEBERG_TIME_TRAVEL_QUERY_TOTAL_METRIC_DESC));
+    public static final MetricWithLabelGroup<LongCounterMetric> COUNTER_SPM_REWRITE_TOTAL =
+            new MetricWithLabelGroup<>("result",
+                    () -> new LongCounterMetric(SPM_REWRITE_TOTAL_METRIC_NAME, MetricUnit.REQUESTS,
+                            "total SPM rewrite attempts by result"));
+    public static final MetricWithLabelGroup<LongCounterMetric> COUNTER_MV_GLOBAL_QUERY_REWRITE =
+            new MetricWithLabelGroup<>("state",
+                    () -> new LongCounterMetric("mv_global_query_rewrite_queries_total", MetricUnit.REQUESTS,
+                            "queries by materialized view rewrite outcome (HIT/NO_HIT/DISABLED)"));
+    public static final MetricWithLabelGroup<LongCounterMetric> COUNTER_MV_GLOBAL_REFRESH_JOBS =
+            new MetricWithLabelGroup<>("warehouse_name",
+                    () -> new LongCounterMetric("mv_global_refresh_jobs_total", MetricUnit.REQUESTS,
+                            "total materialized view refresh jobs across all materialized views by warehouse"));
+    public static final MetricWithLabelGroup<LongCounterMetric> COUNTER_MV_GLOBAL_REFRESH_SUCCESS_JOBS =
+            new MetricWithLabelGroup<>("warehouse_name",
+                    () -> new LongCounterMetric("mv_global_refresh_success_jobs_total", MetricUnit.REQUESTS,
+                            "total successful materialized view refresh jobs by warehouse"));
+    public static final MetricWithLabelGroup<LongCounterMetric> COUNTER_MV_GLOBAL_REFRESH_FAILED_JOBS =
+            new MetricWithLabelGroup<>("warehouse_name",
+                    () -> new LongCounterMetric("mv_global_refresh_failed_jobs_total", MetricUnit.REQUESTS,
+                            "total failed materialized view refresh jobs by warehouse"));
+    public static final MetricWithLabelGroup<LongCounterMetric> COUNTER_SPM_CAPTURE_CANDIDATE_TOTAL =
+            new MetricWithLabelGroup<>("result",
+                    () -> new LongCounterMetric(SPM_CAPTURE_CANDIDATE_TOTAL_METRIC_NAME, MetricUnit.REQUESTS,
+                            "total SPM auto-capture candidate processing results"));
     public static final MetricWithLabelGroup<LongCounterMetric> COUNTER_PLAN_ADVISOR_GUIDE_GENERATED_TOTAL =
             new MetricWithLabelGroup<>("operator_type",
                     () -> new LongCounterMetric(PLAN_ADVISOR_GUIDE_GENERATED_TOTAL_METRIC_NAME, MetricUnit.REQUESTS,
@@ -164,6 +211,11 @@ public final class MetricRepo {
             new MetricWithLabelGroup<>("operator_type",
                     () -> new LongCounterMetric(PLAN_ADVISOR_GUIDE_APPLIED_TOTAL_METRIC_NAME, MetricUnit.REQUESTS,
                             PLAN_ADVISOR_GUIDE_APPLIED_TOTAL_METRIC_DESC));
+
+    public static final MetricWithLabelGroup<LongCounterMetric> COUNTER_ICEBERG_TIME_TRAVEL_QUERY_TOTAL_BY_TYPE =
+            new MetricWithLabelGroup<>("time_travel_type",
+                    () -> new LongCounterMetric(ICEBERG_TIME_TRAVEL_QUERY_TOTAL_METRIC_NAME, MetricUnit.REQUESTS,
+                            ICEBERG_TIME_TRAVEL_QUERY_TOTAL_METRIC_DESC));
 
     // Per-catalog-type query counters
     public static final MetricWithLabelGroup<LongCounterMetric> COUNTER_CATALOG_QUERY_TOTAL =
@@ -200,6 +252,42 @@ public final class MetricRepo {
             new MetricWithLabelGroup<>("catalog_type",
                     () -> new LongCounterMetric("catalog_slow_query", MetricUnit.REQUESTS,
                             "total slow query by catalog type"));
+
+    // Authentication observability: HTTP Bearer does a full authentication on every request, so
+    // these track auth volume and failures. Two independent labels rather than one flattened value:
+    // `channel` is which way the credential came in (mysql / http / arrow_flight / thrift_load /
+    // thrift_gateway) and `kind` is how it had to be read (mysql_handshake / plain_password /
+    // bearer_token). Keeping them apart is what lets an alert sum by one dimension - "is HTTP
+    // failing or is it Arrow Flight" and "is Bearer healthy overall" are different questions.
+    public static final MetricWithLabelGroup<LongCounterMetric> COUNTER_AUTH_SUCCESS =
+            new MetricWithLabelGroup<>("channel", "kind",
+                    () -> new LongCounterMetric("authentication_success_total", MetricUnit.REQUESTS,
+                            "total successful authentications by access channel and credential kind"));
+    public static final MetricWithLabelGroup<LongCounterMetric> COUNTER_AUTH_FAILURE =
+            new MetricWithLabelGroup<>("channel", "kind",
+                    () -> new LongCounterMetric("authentication_failure_total", MetricUnit.REQUESTS,
+                            "total failed authentications by access channel and credential kind"));
+    // Failure detail lives in its own metric, not as a third label on the counters above: a reason
+    // only exists for a failure, and folding it in would leave every success carrying an empty one.
+    // This is also the only place the reason is visible - the HTTP response deliberately says
+    // nothing beyond "invalid_token".
+    public static final MetricWithLabelGroup<LongCounterMetric> COUNTER_AUTH_FAILURE_REASON =
+            new MetricWithLabelGroup<>("reason",
+                    () -> new LongCounterMetric("authentication_failure_reason_total", MetricUnit.REQUESTS,
+                            "total failed authentications by failure reason"));
+    // JWKS health, taken at the HTTP fetch itself (JwkMgr's resource retriever): one sample and one
+    // increment per fetch, whatever triggered it - a cache miss, a background refresh-ahead, an
+    // unknown kid, a retry. Not derived from the Nimbus refresh events on purpose: a background
+    // refresh raises both the caching layer's RefreshCompleted and the scheduler's
+    // ScheduledRefreshCompleted, and an outage answered from stale keys raises OutageEvent and
+    // RefreshCompleted together, so counting events either double-counts or calls a failed fetch a
+    // success.
+    public static final MetricWithLabelGroup<LongCounterMetric> COUNTER_JWKS_REFRESH =
+            new MetricWithLabelGroup<>("result",
+                    () -> new LongCounterMetric("jwks_refresh_total", MetricUnit.REQUESTS,
+                            "total JWKS fetches from the identity provider by result"));
+    public static final Histogram HISTO_JWKS_FETCH_LATENCY_MS =
+            METRIC_REGISTER.histogram(MetricRegistry.name("jwks_fetch_latency_ms"));
 
     public static final MetricWithLabelGroup<LongCounterMetric> COUNTER_QUERY_QUEUE_CATEGORY_SLOT_PENDING =
             new MetricWithLabelGroup<>("category",
@@ -248,6 +336,14 @@ public final class MetricRepo {
             new LongCounterMetric("publish_version_daemon_loop_total",
                     MetricUnit.OPERATIONS, "counter of publish version daemon loop runs");
 
+    public static final LongCounterMetric COUNTER_LAKE_PUBLISH_BATCH_RETRY =
+            new LongCounterMetric("lake_publish_batch_retry_total", MetricUnit.OPERATIONS,
+                    "counter of lake publish batches whose first txn was already sent by an earlier attempt");
+
+    public static final LongCounterMetric SYNC_STATS_LOAD_BUDGET_EXHAUSTED_TOTAL =
+            new LongCounterMetric("sync_stats_load_budget_exhausted_total", Metric.MetricUnit.OPERATIONS,
+                    "Times we have exhausted the budget");
+
     /**
      * Histogram tracking the lock held time (in milliseconds) when slow locks are detected.
      * Updated when lock hold time exceeds the slow_lock_threshold_ms configuration.
@@ -279,6 +375,8 @@ public final class MetricRepo {
     public static LongCounterMetric COUNTER_SQL_BLOCK_HIT_COUNT;
 
     public static LongCounterMetric COUNTER_UNFINISHED_BACKUP_JOB;
+    public static LongCounterMetric COUNTER_BACKUP_SNAPSHOT_CLEAN_SUCCESS;
+    public static LongCounterMetric COUNTER_BACKUP_SNAPSHOT_CLEAN_FAILED;
     public static LongCounterMetric COUNTER_UNFINISHED_RESTORE_JOB;
 
     public static LongCounterMetric COUNTER_LOAD_ADD;
@@ -286,16 +384,27 @@ public final class MetricRepo {
     public static LongCounterMetric COUNTER_EDIT_LOG_WRITE;
     public static LongCounterMetric COUNTER_EDIT_LOG_READ;
     public static LongCounterMetric COUNTER_EDIT_LOG_SIZE_BYTES;
+    private static final Map<JournalType, RetainedJournalState> RETAINED_JOURNAL_STATES = Map.of(
+            JournalType.FE_META, new RetainedJournalState(),
+            JournalType.STAR_MGR, new RetainedJournalState());
     public static LongCounterMetric COUNTER_IMAGE_WRITE;
     public static LongCounterMetric COUNTER_IMAGE_PUSH;
     public static LeaderAwareCounterMetricLong COUNTER_TXN_REJECT;
     public static LeaderAwareCounterMetricLong COUNTER_TXN_BEGIN;
     public static LeaderAwareCounterMetricLong COUNTER_TXN_FAILED;
     public static LeaderAwareCounterMetricLong COUNTER_TXN_SUCCESS;
+    public static LeaderAwareCounterMetricLong COUNTER_LAKE_COMPACTION_SUCCESS;
+    public static LeaderAwareCounterMetricLong COUNTER_LAKE_COMPACTION_PARTIAL_SUCCESS;
+    public static LeaderAwareCounterMetricLong COUNTER_LAKE_COMPACTION_FAILED;
+    public static LeaderAwareGaugeMetric<Long> GAUGE_LAKE_COMPACTION_RUNNING;
+    public static LeaderAwareGaugeMetric<Long> GAUGE_LAKE_COMPACTION_RUNNING_TASKS;
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_ROWS;
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_RECEIVED_BYTES;
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_ERROR_ROWS;
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_PAUSED;
+    public static LongCounterMetric COUNTER_ROUTINE_LOAD_COORDINATED_ROUNDS;
+    public static LongCounterMetric COUNTER_ROUTINE_LOAD_CLASSIC_ROUNDS;
+    public static LongCounterMetric COUNTER_ROUTINE_LOAD_ROUND_BACKOFFS;
     public static LongCounterMetric COUNTER_SHORTCIRCUIT_QUERY;
     public static LongCounterMetric COUNTER_SHORTCIRCUIT_RPC;
     public static LongCounterMetric COUNTER_BACKEND_SERVICE_RPC;
@@ -314,6 +423,48 @@ public final class MetricRepo {
     public static LongCounterMetric COUNTER_TABLET_RESHARD_MERGE_JOB_FINISHED;
     public static LongCounterMetric COUNTER_TABLET_RESHARD_SPLIT_JOB_ABORTED;
     public static LongCounterMetric COUNTER_TABLET_RESHARD_MERGE_JOB_ABORTED;
+    // A reshard publish is retried until it succeeds (its transaction is already committed, so there is
+    // no rollback path), which means a deterministic failure never shows up as an aborted job. This
+    // counter is the only signal that a reshard job is stuck retrying, so alert on its rate.
+    public static LongCounterMetric COUNTER_TABLET_RESHARD_PUBLISH_FAILED;
+    public static LongCounterMetric COUNTER_TABLET_RESHARD_MERGE_CANDIDATE_BLOCKED;
+
+    // Sample-Based Tablet Pre-Split metrics. The coordinator wires the eligibility-skip,
+    // post-submit hard-cap, load-abort counters and the two wait-time histograms. The
+    // sampler/tier/boundaries counters are wired by the production PreSplitPipeline
+    // implementation that ships with the load-integration commits.
+    public static LongCounterMetric COUNTER_TABLET_PRE_SPLIT_POST_SUBMIT_HARD_CAP;
+    public static LongCounterMetric COUNTER_TABLET_PRE_SPLIT_LOAD_ABORT;
+    public static LongCounterMetric COUNTER_TABLET_PRE_SPLIT_SAMPLER_INVOCATIONS;
+    public static LongCounterMetric COUNTER_TABLET_PRE_SPLIT_PARTITIONS_CAPPED;
+    public static LongCounterMetric COUNTER_TABLET_PRE_SPLIT_PARTITIONS_TOTAL;
+    public static final MetricWithLabelGroup<LongCounterMetric> COUNTER_TABLET_PRE_SPLIT_PRE_CREATE =
+            new MetricWithLabelGroup<>("result",
+                    () -> new LongCounterMetric("tablet_pre_split_pre_create",
+                            MetricUnit.REQUESTS,
+                            "total multi-partition pre-create attempts by result "
+                                    + "(succeeded|failed|already_exists)"));
+    public static final MetricWithLabelGroup<LongCounterMetric> COUNTER_TABLET_PRE_SPLIT_SAMPLER_FAILED =
+            new MetricWithLabelGroup<>("reason",
+                    () -> new LongCounterMetric("tablet_pre_split_sampler_failed",
+                            MetricUnit.REQUESTS, "total sampler failures by reason"));
+    public static final MetricWithLabelGroup<LongCounterMetric> COUNTER_TABLET_PRE_SPLIT_TIER_USED =
+            new MetricWithLabelGroup<>("tier",
+                    () -> new LongCounterMetric("tablet_pre_split_tier_used",
+                            MetricUnit.REQUESTS, "total Sample-Based Tablet Pre-Split invocations by tier"));
+    public static final MetricWithLabelGroup<LongCounterMetric> COUNTER_TABLET_PRE_SPLIT_ELIGIBILITY_SKIPPED =
+            new MetricWithLabelGroup<>("reason",
+                    () -> new LongCounterMetric("tablet_pre_split_eligibility_skipped",
+                            MetricUnit.REQUESTS, "total eligibility-gate skips by reason"));
+    public static final MetricWithLabelGroup<LongCounterMetric> COUNTER_TABLET_PRE_SPLIT_DATA_TIER_FILE_SELECTION =
+            new MetricWithLabelGroup<>("mode",
+                    () -> new LongCounterMetric("tablet_pre_split_data_tier_file_selection",
+                            MetricUnit.REQUESTS,
+                            "total data-tier FILES samples by how their scanned files were chosen"));
+    public static Histogram HISTO_TABLET_PRE_SPLIT_PRE_SUBMIT_WAIT_MS;
+    public static Histogram HISTO_TABLET_PRE_SPLIT_POST_SUBMIT_WAIT_MS;
+    public static Histogram HISTO_TABLET_PRE_SPLIT_BOUNDARIES_PLANNED;
+    public static Histogram HISTO_TABLET_PRE_SPLIT_DATA_TIER_SCANNED_BYTES_PERCENT;
 
     public static Histogram HISTO_QUERY_LATENCY;
 
@@ -337,6 +488,16 @@ public final class MetricRepo {
     public static Histogram HISTO_SHORTCIRCUIT_RPC_LATENCY;
     public static Histogram HISTO_DEPLOY_PLAN_FRAGMENTS_LATENCY;
     public static Histogram HISTO_TABLET_RESHARD_JOB_DURATION;
+    public static LeaderAwareGaugeMetricLong GAUGE_LAKE_COMPACTION_SCORE_AT_TRIGGER;
+
+    // Compaction score (rounded to the nearest integer) of the most recent compaction trigger.
+    // Updated by CompactionScheduler when a new job lands in runningCompactions; exposed
+    // read-only via the gauge above.
+    private static final AtomicLong LATEST_COMPACTION_SCORE_AT_TRIGGER = new AtomicLong(0);
+
+    public static void recordCompactionScoreAtTrigger(long score) {
+        LATEST_COMPACTION_SCORE_AT_TRIGGER.set(score);
+    }
 
     // following metrics will be updated by metric calculator
     public static GaugeMetricImpl<Double> GAUGE_QUERY_PER_SECOND;
@@ -375,10 +536,15 @@ public final class MetricRepo {
     public static GaugeMetricImpl<Double> GAUGE_QUERY_LATENCY_P95;
     public static GaugeMetricImpl<Double> GAUGE_QUERY_LATENCY_P99;
     public static GaugeMetricImpl<Double> GAUGE_QUERY_LATENCY_P999;
+    public static LeaderAwareGaugeMetricLong GAUGE_SPM_BASELINE_COUNT;
+    public static LeaderAwareGaugeMetricLong GAUGE_MAX_JOURNAL_REPLAY_LAG;
+    public static LeaderAwareGaugeMetricLong GAUGE_GTID_TIMESTAMP_AHEAD_OF_CLOCK_MS;
     public static LeaderAwareGaugeMetric<Long> GAUGE_MAX_TABLET_COMPACTION_SCORE;
     public static GaugeMetricImpl<Long> GAUGE_STACKED_JOURNAL_NUM;
 
     public static GaugeMetricImpl<Long> GAUGE_ENCRYPTION_KEY_NUM;
+
+    public static GaugeMetric<Long> GAUGE_LOW_CARDINALITY_DICT_CACHE_BYTES;
 
     public static List<LeaderAwareGaugeMetric<Long>> GAUGE_ROUTINE_LOAD_LAGS;
 
@@ -393,6 +559,11 @@ public final class MetricRepo {
 
     // Currently, we use gauge for safe mode metrics, since we do not have unTyped metrics till now
     public static GaugeMetricImpl<Integer> GAUGE_SAFE_MODE;
+    public static GaugeMetric<Long> GAUGE_THRIFT_SERVER_ACCEPTOR_STALL_MS;
+    public static LongCounterMetric COUNTER_THRIFT_SERVER_REJECTED_CONNECTIONS;
+    public static LongCounterMetric COUNTER_THRIFT_SERVER_EXPIRED_CONNECTIONS;
+    public static Histogram HISTO_THRIFT_SERVER_QUEUE_WAIT_MS;
+    public static LongCounterMetric COUNTER_THRIFT_CLIENT_RETRIES;
 
     private static final ScheduledThreadPoolExecutor METRIC_TIMER =
             ThreadPoolManager.newDaemonScheduledThreadPool(1, "Metric-Timer-Pool", true);
@@ -419,7 +590,40 @@ public final class MetricRepo {
         GAUGE_MEMORY_USAGE_STATS = new ArrayList<>();
         GAUGE_OBJECT_COUNT_STATS = new ArrayList<>();
 
+        GAUGE_THRIFT_SERVER_ACCEPTOR_STALL_MS = new GaugeMetric<>(
+                "thrift_server_acceptor_stall_ms", MetricUnit.MILLISECONDS,
+                "milliseconds since the thrift accept loop last made progress") {
+            @Override
+            public Long getValue() {
+                return ThriftServer.getAcceptorStallTimeMs();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(GAUGE_THRIFT_SERVER_ACCEPTOR_STALL_MS);
+
+        COUNTER_THRIFT_SERVER_REJECTED_CONNECTIONS = new LongCounterMetric(
+                "thrift_server_rejected_connections_total", MetricUnit.REQUESTS,
+                "total connections the thrift server closed because its worker pool was saturated");
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_THRIFT_SERVER_REJECTED_CONNECTIONS);
+
+        COUNTER_THRIFT_SERVER_EXPIRED_CONNECTIONS = new LongCounterMetric(
+                "thrift_server_expired_connections_total", MetricUnit.REQUESTS,
+                "total connections the thrift server closed unserved because they waited in the pending "
+                        + "queue longer than thrift_server_queue_timeout_ms");
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_THRIFT_SERVER_EXPIRED_CONNECTIONS);
+
+        COUNTER_THRIFT_CLIENT_RETRIES = new LongCounterMetric(
+                "thrift_client_retries_total", MetricUnit.REQUESTS,
+                "total requests FE thrift rpc calls resent on a reopened connection after the previous one broke");
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_THRIFT_CLIENT_RETRIES);
+
         // 1. gauge
+        // build info
+        GaugeMetricImpl<Long> buildInfo = new GaugeMetricImpl<>("build_info",
+                MetricUnit.NOUNIT, "StarRocks FE build information", 1L);
+        buildInfo.addLabel(new MetricLabel("version", Version.STARROCKS_VERSION))
+                .addLabel(new MetricLabel("commit_hash", Version.STARROCKS_COMMIT_HASH));
+        STARROCKS_METRIC_REGISTER.addMetric(buildInfo);
+
         // load jobs
         LoadMgr loadManger = GlobalStateMgr.getCurrentState().getLoadMgr();
         for (EtlJobType jobType : EtlJobType.values()) {
@@ -518,6 +722,54 @@ public final class MetricRepo {
         };
         STARROCKS_METRIC_REGISTER.addMetric(maxJournalId);
 
+        // metadata freshness of this node. Reported by every node, and unlike max_journal_replay_lag
+        // below it is visible on the lagging node itself; it keeps growing while a single journal entry
+        // is stuck in the applier, which is precisely when the node is serving frozen metadata.
+        GaugeMetric<Long> metaReplayLagSecond = (GaugeMetric<Long>) new GaugeMetric<Long>(
+                "meta_replay_lag_second", MetricUnit.SECONDS,
+                "seconds by which the metadata replayed by this frontend lags behind the leader's clock") {
+            @Override
+            public Long getValue() {
+                return GlobalStateMgr.getCurrentState().getMetaReplayLagSecond();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(metaReplayLagSecond);
+
+        // journal replay lag of the slowest follower/observer.
+        // Leader-only: it is the only node that knows both the write frontier and, via heartbeat,
+        // every other node's replayed journal id.
+        GAUGE_MAX_JOURNAL_REPLAY_LAG = new LeaderAwareGaugeMetricLong(
+                "max_journal_replay_lag", MetricUnit.NOUNIT,
+                "max number of journals any alive follower/observer is behind the leader") {
+            @Override
+            public Long getValueLeader() {
+                return getMaxJournalReplayLag();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(GAUGE_MAX_JOURNAL_REPLAY_LAG);
+
+        GAUGE_GTID_TIMESTAMP_AHEAD_OF_CLOCK_MS = new LeaderAwareGaugeMetricLong(
+                "gtid_timestamp_ahead_of_clock_ms", MetricUnit.MILLISECONDS,
+                "gtid generator lastTimestamp minus the local wall clock, floored at 0; " +
+                "positive means the generator is ahead") {
+            @Override
+            public Long getValueLeader() {
+                return GlobalStateMgr.getCurrentState().getGtidGenerator().getTimestampAheadOfClockMs();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(GAUGE_GTID_TIMESTAMP_AHEAD_OF_CLOCK_MS);
+
+        GAUGE_SPM_BASELINE_COUNT = new LeaderAwareGaugeMetricLong(
+                SPM_BASELINE_COUNT_METRIC_NAME,
+                MetricUnit.NOUNIT,
+                "current number of global SPM baselines") {
+            @Override
+            public Long getValueLeader() {
+                return GlobalStateMgr.getCurrentState().getSqlPlanStorage().getBaselineCount();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(GAUGE_SPM_BASELINE_COUNT);
+
         // meta log total count
         GaugeMetric<Long> metaLogCount = new GaugeMetric<Long>(
                 "meta_log_count", MetricUnit.NOUNIT, "meta log total count") {
@@ -528,6 +780,53 @@ public final class MetricRepo {
             }
         };
         STARROCKS_METRIC_REGISTER.addMetric(metaLogCount);
+
+        GaugeMetric<Long> snapshotLastSuccessTime = new GaugeMetric<Long>(
+                "cluster_snapshot_last_finished_time", MetricUnit.NOUNIT,
+                "epoch millis of the last finished automated cluster snapshot, 0 if none") {
+            @Override
+            public Long getValue() {
+                return GlobalStateMgr.getCurrentState().getClusterSnapshotMgr().getLastSuccessTimeMs();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(snapshotLastSuccessTime);
+
+        GaugeMetric<Long> snapshotConsecutiveFailures = new GaugeMetric<Long>(
+                "cluster_snapshot_consecutive_failures", MetricUnit.NOUNIT,
+                "consecutive failed automated cluster snapshot jobs since the last success") {
+            @Override
+            public Long getValue() {
+                return (long) GlobalStateMgr.getCurrentState().getClusterSnapshotMgr().getConsecutiveFailureCount();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(snapshotConsecutiveFailures);
+
+        GaugeMetric<Long> recycleBinPartitionNum = new GaugeMetric<Long>(
+                "recycle_bin_partition_num", MetricUnit.NOUNIT, "number of partitions in the catalog recycle bin") {
+            @Override
+            public Long getValue() {
+                return (long) GlobalStateMgr.getCurrentState().getRecycleBin().getRecyclePartitionNum();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(recycleBinPartitionNum);
+
+        GaugeMetric<Long> recycleBinTableNum = new GaugeMetric<Long>(
+                "recycle_bin_table_num", MetricUnit.NOUNIT, "number of tables in the catalog recycle bin") {
+            @Override
+            public Long getValue() {
+                return (long) GlobalStateMgr.getCurrentState().getRecycleBin().getRecycleTableNum();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(recycleBinTableNum);
+
+        GaugeMetric<Long> recycleBinDatabaseNum = new GaugeMetric<Long>(
+                "recycle_bin_database_num", MetricUnit.NOUNIT, "number of databases in the catalog recycle bin") {
+            @Override
+            public Long getValue() {
+                return (long) GlobalStateMgr.getCurrentState().getRecycleBin().getRecycleDatabaseNum();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(recycleBinDatabaseNum);
 
         // routine load jobs
         for (RoutineLoadJob.JobState state : RoutineLoadJob.JobState.values()) {
@@ -621,6 +920,29 @@ public final class MetricRepo {
                 "encryption_key_num", MetricUnit.NOUNIT, "number of encryption keys in key manager");
         GAUGE_ENCRYPTION_KEY_NUM.setValue(0L);
         STARROCKS_METRIC_REGISTER.addMetric(GAUGE_ENCRYPTION_KEY_NUM);
+
+        // Per-FE dict cache size, so not leader-aware.
+        GAUGE_LOW_CARDINALITY_DICT_CACHE_BYTES = new GaugeMetric<Long>("low_cardinality_dict_cache_bytes", MetricUnit.BYTES,
+                "total bytes of cached dictionary data in the low-cardinality global dictionary cache") {
+            @Override
+            public Long getValue() {
+                IDictManager dictManager = IDictManager.getInstance();
+                if (dictManager instanceof CacheDictManager) {
+                    return ((CacheDictManager) dictManager).getCacheWeightedBytes();
+                }
+                return 0L;
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(GAUGE_LOW_CARDINALITY_DICT_CACHE_BYTES);
+
+        // Per-FE: each FE initializes Ranger audit in its own process.
+        STARROCKS_METRIC_REGISTER.addMetric(new GaugeMetric<Long>("ranger_audit_init_failed", MetricUnit.NOUNIT,
+                "1 if this FE failed to initialize Ranger audit and writes no Ranger audit event, otherwise 0") {
+            @Override
+            public Long getValue() {
+                return RangerAccessController.isAuditInitFailed() ? 1L : 0L;
+            }
+        });
 
         GAUGE_QUERY_LATENCY_MEAN =
                 new GaugeMetricImpl<>("query_latency", MetricUnit.MILLISECONDS, "mean of query latency");
@@ -767,6 +1089,9 @@ public final class MetricRepo {
         COUNTER_EDIT_LOG_SIZE_BYTES =
                 new LongCounterMetric("edit_log_size_bytes", MetricUnit.BYTES, "size of edit log");
         STARROCKS_METRIC_REGISTER.addMetric(COUNTER_EDIT_LOG_SIZE_BYTES);
+        for (JournalType journalType : JournalType.values()) {
+            registerEditLogRetainedMetrics(journalType);
+        }
         COUNTER_IMAGE_WRITE = new LongCounterMetric("image_write", MetricUnit.OPERATIONS, "counter of image generated");
         STARROCKS_METRIC_REGISTER.addMetric(COUNTER_IMAGE_WRITE);
         COUNTER_IMAGE_PUSH = new LongCounterMetric("image_push", MetricUnit.OPERATIONS,
@@ -816,7 +1141,40 @@ public final class MetricRepo {
         COUNTER_TXN_FAILED =
                 new LeaderAwareCounterMetricLong("txn_failed", MetricUnit.REQUESTS, "counter of failed transactions");
         STARROCKS_METRIC_REGISTER.addMetric(COUNTER_TXN_FAILED);
+        COUNTER_LAKE_COMPACTION_SUCCESS =
+                new LeaderAwareCounterMetricLong("lake_compaction_success", MetricUnit.REQUESTS,
+                        "counter of successful lake compaction jobs");
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_LAKE_COMPACTION_SUCCESS);
+        COUNTER_LAKE_COMPACTION_PARTIAL_SUCCESS =
+                new LeaderAwareCounterMetricLong("lake_compaction_partial_success", MetricUnit.REQUESTS,
+                        "counter of partially successful lake compaction jobs");
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_LAKE_COMPACTION_PARTIAL_SUCCESS);
+        COUNTER_LAKE_COMPACTION_FAILED =
+                new LeaderAwareCounterMetricLong("lake_compaction_failed", MetricUnit.REQUESTS,
+                        "counter of failed lake compaction jobs");
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_LAKE_COMPACTION_FAILED);
+        GAUGE_LAKE_COMPACTION_RUNNING = new LeaderAwareGaugeMetricLong("lake_compaction_running", MetricUnit.NOUNIT,
+                "number of currently running lake compaction jobs") {
+            @Override
+            public Long getValueLeader() {
+                return (long) GlobalStateMgr.getCurrentState().getCompactionMgr().getRunningCompactionCount();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(GAUGE_LAKE_COMPACTION_RUNNING);
+        // Distinct from lake_compaction_running (which counts jobs, one per partition): this
+        // counts the running tablet-level compaction tasks summed across all running jobs — the
+        // same unit bounded by Config.lake_compaction_max_tasks.
+        GAUGE_LAKE_COMPACTION_RUNNING_TASKS = new LeaderAwareGaugeMetricLong(
+                "lake_compaction_running_tasks", MetricUnit.NOUNIT,
+                "number of running lake compaction tablet-level tasks across all running jobs") {
+            @Override
+            public Long getValueLeader() {
+                return (long) GlobalStateMgr.getCurrentState().getCompactionMgr().getRunningCompactionTaskCount();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(GAUGE_LAKE_COMPACTION_RUNNING_TASKS);
         STARROCKS_METRIC_REGISTER.addMetric(COUNTER_PUBLISH_VERSION_DAEMON_LOOP);
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_LAKE_PUBLISH_BATCH_RETRY);
         COUNTER_ROUTINE_LOAD_ROWS =
                 new LongCounterMetric("routine_load_rows", MetricUnit.ROWS, "total rows of routine load");
         STARROCKS_METRIC_REGISTER.addMetric(COUNTER_ROUTINE_LOAD_ROWS);
@@ -826,10 +1184,28 @@ public final class MetricRepo {
         COUNTER_ROUTINE_LOAD_ERROR_ROWS = new LongCounterMetric("routine_load_error_rows", MetricUnit.ROWS,
                 "total error rows of routine load");
         STARROCKS_METRIC_REGISTER.addMetric(COUNTER_ROUTINE_LOAD_ERROR_ROWS);
+        // the rounds of routine load jobs by the way they ran; their rate is the cluster's round frequency
+        COUNTER_ROUTINE_LOAD_COORDINATED_ROUNDS = new LongCounterMetric("routine_load_rounds", MetricUnit.REQUESTS,
+                "total rounds of routine load jobs by the way they ran");
+        COUNTER_ROUTINE_LOAD_COORDINATED_ROUNDS.addLabel(new MetricLabel("execution_path", "coordinated"));
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_ROUTINE_LOAD_COORDINATED_ROUNDS);
+        COUNTER_ROUTINE_LOAD_CLASSIC_ROUNDS = new LongCounterMetric("routine_load_rounds", MetricUnit.REQUESTS,
+                "total rounds of routine load jobs by the way they ran");
+        COUNTER_ROUTINE_LOAD_CLASSIC_ROUNDS.addLabel(new MetricLabel("execution_path", "classic"));
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_ROUTINE_LOAD_CLASSIC_ROUNDS);
+        COUNTER_ROUTINE_LOAD_ROUND_BACKOFFS = new LongCounterMetric("routine_load_round_backoffs",
+                MetricUnit.REQUESTS, "total failed rounds of coordinated routine load jobs that retry after a backoff");
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_ROUTINE_LOAD_ROUND_BACKOFFS);
 
         COUNTER_UNFINISHED_BACKUP_JOB = new LongCounterMetric("unfinished_backup_job", MetricUnit.REQUESTS,
                 "current unfinished backup job");
         STARROCKS_METRIC_REGISTER.addMetric(COUNTER_UNFINISHED_BACKUP_JOB);
+        COUNTER_BACKUP_SNAPSHOT_CLEAN_SUCCESS = new LongCounterMetric("backup_snapshot_clean_success",
+                MetricUnit.REQUESTS, "total backup snapshots deleted by ttl cleanup or DROP SNAPSHOT");
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_BACKUP_SNAPSHOT_CLEAN_SUCCESS);
+        COUNTER_BACKUP_SNAPSHOT_CLEAN_FAILED = new LongCounterMetric("backup_snapshot_clean_failed",
+                MetricUnit.REQUESTS, "total failed attempts to delete a backup snapshot");
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_BACKUP_SNAPSHOT_CLEAN_FAILED);
         COUNTER_UNFINISHED_RESTORE_JOB = new LongCounterMetric("unfinished_restore_job", MetricUnit.REQUESTS,
                 "current unfinished restore job");
         STARROCKS_METRIC_REGISTER.addMetric(COUNTER_UNFINISHED_RESTORE_JOB);
@@ -889,6 +1265,44 @@ public final class MetricRepo {
         COUNTER_TABLET_RESHARD_MERGE_JOB_ABORTED.addLabel(new MetricLabel("type", "merge"));
         STARROCKS_METRIC_REGISTER.addMetric(COUNTER_TABLET_RESHARD_MERGE_JOB_ABORTED);
 
+        COUNTER_TABLET_RESHARD_PUBLISH_FAILED = new LongCounterMetric("tablet_reshard_publish_failed",
+                MetricUnit.REQUESTS, "total tablet reshard publish attempts that failed and will be retried");
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_TABLET_RESHARD_PUBLISH_FAILED);
+
+        COUNTER_TABLET_RESHARD_MERGE_CANDIDATE_BLOCKED = new LongCounterMetric(
+                "tablet_reshard_merge_candidate_blocked", MetricUnit.NOUNIT,
+                "cumulative count of tablet-exclusion events from merge planning (monitor the rate of "
+                        + "increase, not the raw value); a tablet is excluded because it still holds "
+                        + "merge-blocking shared data files, or has not yet been proven free of them");
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_TABLET_RESHARD_MERGE_CANDIDATE_BLOCKED);
+
+        COUNTER_TABLET_PRE_SPLIT_POST_SUBMIT_HARD_CAP = new LongCounterMetric(
+                "tablet_pre_split_post_submit_hard_cap", MetricUnit.REQUESTS,
+                "total Sample-Based Tablet Pre-Split post-submit hard-cap events (load transaction aborted)");
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_TABLET_PRE_SPLIT_POST_SUBMIT_HARD_CAP);
+
+        COUNTER_TABLET_PRE_SPLIT_LOAD_ABORT = new LongCounterMetric(
+                "tablet_pre_split_load_abort", MetricUnit.REQUESTS,
+                "total load transactions aborted because of Sample-Based Tablet Pre-Split");
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_TABLET_PRE_SPLIT_LOAD_ABORT);
+
+        COUNTER_TABLET_PRE_SPLIT_SAMPLER_INVOCATIONS = new LongCounterMetric(
+                "tablet_pre_split_sampler_invocations", MetricUnit.REQUESTS,
+                "total sampler invocations driven by Sample-Based Tablet Pre-Split");
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_TABLET_PRE_SPLIT_SAMPLER_INVOCATIONS);
+
+        COUNTER_TABLET_PRE_SPLIT_PARTITIONS_CAPPED = new LongCounterMetric(
+                "tablet_pre_split_partitions_capped", MetricUnit.REQUESTS,
+                "total predicted partitions dropped by the Sample-Based Tablet Pre-Split per-load cap "
+                        + "(tablet_pre_split_max_partitions_per_load)");
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_TABLET_PRE_SPLIT_PARTITIONS_CAPPED);
+
+        COUNTER_TABLET_PRE_SPLIT_PARTITIONS_TOTAL = new LongCounterMetric(
+                "tablet_pre_split_partitions_total", MetricUnit.REQUESTS,
+                "total target partitions counted by the Sample-Based Tablet Pre-Split "
+                        + "multi-partition coordinator (one increment per PartitionSamples entry)");
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_TABLET_PRE_SPLIT_PARTITIONS_TOTAL);
+
         // 3. histogram
         HISTO_QUERY_LATENCY = METRIC_REGISTER.histogram(MetricRegistry.name("query", "latency", "ms"));
         HISTO_EDIT_LOG_WRITE_LATENCY =
@@ -900,16 +1314,53 @@ public final class MetricRepo {
         HISTO_JOURNAL_WRITE_BYTES =
                 METRIC_REGISTER.histogram(MetricRegistry.name("journal", "write", "bytes"));
         HISTO_SHORTCIRCUIT_RPC_LATENCY = METRIC_REGISTER.histogram(MetricRegistry.name("shortcircuit", "latency", "ms"));
+        // How long connections sat in the thrift server pending queue before a worker reached them,
+        // sampled whether the connection was then served or dropped as expired. This is the leading
+        // indicator of thrift saturation: it rises while the pool is still keeping up, well before
+        // rejections start.
+        HISTO_THRIFT_SERVER_QUEUE_WAIT_MS = METRIC_REGISTER.histogram(
+                MetricRegistry.name("thrift_server", "queue_wait", "ms"));
         HISTO_DEPLOY_PLAN_FRAGMENTS_LATENCY = METRIC_REGISTER.histogram(
                 MetricRegistry.name("deploy_plan_fragments", "latency", "ms"));
         HISTO_TABLET_RESHARD_JOB_DURATION = METRIC_REGISTER.histogram(
                 MetricRegistry.name("tablet_reshard_job", "duration", "ms"));
+        HISTO_TABLET_PRE_SPLIT_PRE_SUBMIT_WAIT_MS = METRIC_REGISTER.histogram(
+                MetricRegistry.name("tablet_pre_split", "pre_submit_wait", "ms"));
+        HISTO_TABLET_PRE_SPLIT_POST_SUBMIT_WAIT_MS = METRIC_REGISTER.histogram(
+                MetricRegistry.name("tablet_pre_split", "post_submit_wait", "ms"));
+        HISTO_TABLET_PRE_SPLIT_BOUNDARIES_PLANNED = METRIC_REGISTER.histogram(
+                MetricRegistry.name("tablet_pre_split", "boundaries_planned"));
+        HISTO_TABLET_PRE_SPLIT_DATA_TIER_SCANNED_BYTES_PERCENT = METRIC_REGISTER.histogram(
+                MetricRegistry.name("tablet_pre_split", "data_tier_scanned_bytes", "percent"));
+        // Compaction score (rounded to the nearest integer) of the most recent partition that
+        // triggered a lake compaction. The trigger picks partitions by *max* tablet score, so we
+        // expose the max (not the average) — keeps the metric aligned with the scheduler's
+        // selection criterion. Sub-integer precision is not needed for this metric.
+        GAUGE_LAKE_COMPACTION_SCORE_AT_TRIGGER = new LeaderAwareGaugeMetricLong(
+                "lake_compaction_score_at_trigger", MetricUnit.NOUNIT,
+                "compaction score of the most recent compaction trigger; max score across the partition's tablets") {
+            @Override
+            public Long getValueLeader() {
+                return LATEST_COMPACTION_SCORE_AT_TRIGGER.get();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(GAUGE_LAKE_COMPACTION_SCORE_AT_TRIGGER);
+
+        STARROCKS_METRIC_REGISTER.addMetric(SYNC_STATS_LOAD_BUDGET_EXHAUSTED_TOTAL);
 
         // init system metrics
         initSystemMetrics();
 
+        // init process memory metrics
+        initProcessMemoryMetrics();
+
         // init clone metrics
         initCloneMetrics();
+
+        // init statistics cache metrics
+        if (Config.enable_statistic_cache_metrics) {
+            initStatisticsCacheMetrics();
+        }
 
         updateMetrics();
         hasInit = true;
@@ -917,6 +1368,88 @@ public final class MetricRepo {
         if (Config.enable_metric_calculator) {
             METRIC_TIMER.scheduleAtFixedRate(METRIC_CALCULATOR, 0, 15 * 1000L, TimeUnit.MILLISECONDS);
         }
+    }
+
+    /**
+     * Max number of journals that any alive follower/observer still has to replay to catch up
+     * with the leader.
+     *
+     * The leader's own journal id is the write frontier; every other node's replayed journal id
+     * arrives with its heartbeat (see Frontend#handleHbResponse). Dead nodes are skipped, because
+     * their reported id is frozen at the last successful heartbeat: counting them would pin this
+     * gauge at an ever growing value that says nothing about replay speed, and liveness is already
+     * reported separately through SHOW FRONTENDS.
+     *
+     * Returns 0 when no other node is alive, and never returns a negative value.
+     */
+    @VisibleForTesting
+    static long getMaxJournalReplayLag() {
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        long leaderJournalId = globalStateMgr.getMaxJournalId();
+        long maxLag = 0;
+        for (Frontend fe : globalStateMgr.getNodeMgr().getOtherFrontends()) {
+            if (!fe.isAlive()) {
+                continue;
+            }
+            maxLag = Math.max(maxLag, leaderJournalId - fe.getReplayedJournalId());
+        }
+        return maxLag;
+    }
+
+    private static void initStatisticsCacheMetrics() {
+        final var storage = GlobalStateMgr.getCurrentState().getStatisticStorage();
+        if (storage instanceof CachedStatisticStorage cachedStatisticStorage) {
+            for (var nameCachePair : cachedStatisticStorage.getNamedCacheMap().entrySet()) {
+                final var cacheName = nameCachePair.getKey();
+                final var cache = nameCachePair.getValue();
+                addStatisticsCacheCounter(cacheName, cache, "statistics_cache_hit_count",
+                        "Cumulative number of statistics cache hits", c -> c.stats().hitCount());
+                addStatisticsCacheCounter(cacheName, cache, "statistics_cache_miss_count",
+                        "Cumulative number of statistics cache misses", c -> c.stats().missCount());
+                addStatisticsCacheCounter(cacheName, cache, "statistics_cache_eviction_count",
+                        "Cumulative number of statistics cache evictions", c -> c.stats().evictionCount());
+                addStatisticsCacheCounter(cacheName, cache, "statistics_cache_load_success_count",
+                        "Cumulative number of successful statistics cache loads",
+                        c -> c.stats().loadSuccessCount());
+                addStatisticsCacheCounter(cacheName, cache, "statistics_cache_load_failure_count",
+                        "Cumulative number of failed statistics cache loads",
+                        c -> c.stats().loadFailureCount());
+                // Current cache occupancy — a point-in-time value, so it stays a GAUGE.
+                addStatisticsCacheGauge(cacheName, cache, "statistics_cache_entries",
+                        "Number of entries currently held in the statistics cache",
+                        LoadingCache::estimatedSize);
+            }
+        }
+
+    }
+
+    private static void addStatisticsCacheGauge(String cacheName, LoadingCache<?, ?> cache, String metricName, String description,
+                                                Function<LoadingCache<?, ?>, Long> cacheMetricFun) {
+        final var gauge = new GaugeMetric<>(metricName, MetricUnit.NOUNIT, description) {
+            @Override
+            public Long getValue() {
+                return cache == null ? 0L : cacheMetricFun.apply(cache);
+            }
+        };
+        gauge.addLabel(new MetricLabel("cache", cacheName));
+        STARROCKS_METRIC_REGISTER.addMetric(gauge);
+    }
+
+    private static void addStatisticsCacheCounter(String cacheName, LoadingCache<?, ?> cache, String metricName,
+                                                  String description, Function<LoadingCache<?, ?>, Long> cacheMetricFun) {
+        final var counter = new CounterMetric<Long>(metricName, MetricUnit.NOUNIT, description) {
+            @Override
+            public void increase(Long delta) {
+                // No-op: the value is pulled on demand from Caffeine's cumulative stats
+            }
+
+            @Override
+            public Long getValue() {
+                return cache == null ? 0L : cacheMetricFun.apply(cache);
+            }
+        };
+        counter.addLabel(new MetricLabel("cache", cacheName));
+        STARROCKS_METRIC_REGISTER.addMetric(counter);
     }
 
     private static void initSystemMetrics() {
@@ -963,6 +1496,55 @@ public final class MetricRepo {
         };
         tpcOutSegs.addLabel(new MetricLabel("name", "tcp_out_segs"));
         STARROCKS_METRIC_REGISTER.addMetric(tpcOutSegs);
+    }
+
+    private static void initProcessMemoryMetrics() {
+        // What the old generation holds once the garbage in it is gone, as opposed to jvm_old_size_bytes,
+        // which is its usage at the moment of the scrape. Shown for diagnosis only.
+        GaugeMetric<Long> heapActualSize = new GaugeMetric<Long>(
+                HEAP_ACTUAL_SIZE_BYTES, MetricUnit.BYTES,
+                "bytes the old generation still held when the last GC that collected it ended") {
+            @Override
+            public Long getValue() {
+                return heapUsage.getUsedBytes();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(heapActualSize);
+
+        // heap_actual_size_bytes over the maximum heap size. A percentage between 0 and 100 rather than a
+        // fraction: information_schema.fe_metrics keeps only the integer part of a value.
+        GaugeMetric<Double> heapMemoryRatio = new GaugeMetric<Double>(
+                HEAP_MEMORY_RATIO, MetricUnit.PERCENT,
+                "heap_actual_size_bytes as a percentage of the maximum heap size") {
+            @Override
+            public Double getValue() {
+                return heapUsage.getUsedPercent();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(heapMemoryRatio);
+
+        // The whole process: its resident set size, by itself and against the memory it may use, which is
+        // the limit of its cgroup or else the physical memory. This covers what the two heap metrics can
+        // not see, the memory outside the heap.
+        GaugeMetric<Long> processMemoryBytes = new GaugeMetric<Long>(
+                PROCESS_MEMORY_BYTES, MetricUnit.BYTES,
+                "resident set size of the FE process") {
+            @Override
+            public Long getValue() {
+                return processUsage.getUsedBytes();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(processMemoryBytes);
+
+        GaugeMetric<Double> processMemoryRatio = new GaugeMetric<Double>(
+                PROCESS_MEMORY_RATIO, MetricUnit.PERCENT,
+                "resident set size of the FE process as a percentage of its memory limit") {
+            @Override
+            public Double getValue() {
+                return processUsage.getUsedPercent();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(processMemoryRatio);
     }
 
     private static void initCloneMetrics() {
@@ -1038,6 +1620,98 @@ public final class MetricRepo {
                 stat.counterCloneTaskIntraNodeCopyDurationMs);
         cloneTaskIntraNodeCopyDurationMs.addLabel(new MetricLabel("type", BalanceStat.INTRA_NODE));
         STARROCKS_METRIC_REGISTER.addMetric(cloneTaskIntraNodeCopyDurationMs);
+    }
+
+    private static void registerEditLogRetainedMetrics(JournalType journalType) {
+        RetainedJournalState state = RETAINED_JOURNAL_STATES.get(journalType);
+        Metric<Long> count = new LeaderAwareGaugeMetricLong(
+                "edit_log_retained", MetricUnit.OPERATIONS, "number of retained edit logs") {
+            @Override
+            public Long getValueLeader() {
+                return state.getCount();
+            }
+        };
+        count.addLabel(new MetricLabel("journal", journalType.getMetricLabel()));
+        STARROCKS_METRIC_REGISTER.addMetric(count);
+
+        Metric<Long> bytes = new LeaderAwareGaugeMetricLong(
+                "edit_log_retained_bytes_estimate", MetricUnit.BYTES, "estimated retained edit log bytes") {
+            @Override
+            public Long getValueLeader() {
+                return state.getEstimatedBytes();
+            }
+        };
+        bytes.addLabel(new MetricLabel("journal", journalType.getMetricLabel()));
+        STARROCKS_METRIC_REGISTER.addMetric(bytes);
+    }
+
+    public static void initializeEditLogRetained(
+            JournalType journalType, long minJournalId, long maxJournalId) {
+        RETAINED_JOURNAL_STATES.get(journalType).initialize(minJournalId, maxJournalId);
+    }
+
+    public static void recordEditLogBatch(
+            JournalType journalType, long lastJournalId, long count, long bytes) {
+        RETAINED_JOURNAL_STATES.get(journalType).record(lastJournalId, count, bytes);
+    }
+
+    public static void updateEditLogRetainedMinJournalId(JournalType journalType, long minJournalId) {
+        RETAINED_JOURNAL_STATES.get(journalType).updateMinJournalId(minJournalId);
+    }
+
+    public static long getEditLogRetainedCount(JournalType journalType) {
+        return RETAINED_JOURNAL_STATES.get(journalType).getCount();
+    }
+
+    public static long getEditLogRetainedBytesEstimate(JournalType journalType) {
+        return RETAINED_JOURNAL_STATES.get(journalType).getEstimatedBytes();
+    }
+
+    private static final class RetainedJournalState {
+        private long minJournalId = -1L;
+        private long maxJournalId = -1L;
+        private long observedCount;
+        private long observedBytes;
+
+        private synchronized void initialize(long minJournalId, long maxJournalId) {
+            this.minJournalId = minJournalId;
+            this.maxJournalId = maxJournalId;
+            observedCount = 0L;
+            observedBytes = 0L;
+        }
+
+        private synchronized void record(long lastJournalId, long count, long bytes) {
+            if (count <= 0L) {
+                return;
+            }
+            if (minJournalId < 0L) {
+                minJournalId = lastJournalId - count + 1L;
+            }
+            maxJournalId = Math.max(maxJournalId, lastJournalId);
+            observedCount += count;
+            observedBytes += bytes;
+        }
+
+        private synchronized void updateMinJournalId(long minJournalId) {
+            this.minJournalId = minJournalId;
+        }
+
+        private synchronized long getCount() {
+            return minJournalId < 0L || maxJournalId < minJournalId
+                    ? 0L : maxJournalId - minJournalId + 1L;
+        }
+
+        private synchronized long getEstimatedBytes() {
+            long count = getCount();
+            if (count == 0L) {
+                return 0L;
+            }
+            if (observedCount == 0L) {
+                return -1L;
+            }
+            double estimate = (double) count * observedBytes / observedCount;
+            return estimate >= Long.MAX_VALUE ? Long.MAX_VALUE : Math.round(estimate);
+        }
     }
 
     // to generate the metrics related to tablets of each backend
@@ -1292,6 +1966,13 @@ public final class MetricRepo {
             MaterializedViewMetricsRegistry.collectMaterializedViewMetrics(visitor, requestParams.isMinifyMVMetrics());
         }
 
+        // global MV count: low-cardinality, always emitted (not gated by the per-MV metrics auth above)
+        MaterializedViewMetricsRegistry.collectGlobalMvCount(visitor);
+        // global MV refresh gauges: low-cardinality, always emitted (not gated by the per-MV metrics auth above)
+        MaterializedViewMetricsRegistry.collectGlobalGauges(visitor);
+        // global MV refresh duration histogram: low-cardinality, always emitted (not gated like per-MV histograms)
+        MaterializedViewMetricsRegistry.collectGlobalDurationHistograms(visitor);
+
         // histogram
         SortedMap<String, Histogram> histograms = METRIC_REGISTER.getHistograms();
         for (Map.Entry<String, Histogram> entry : histograms.entrySet()) {
@@ -1320,7 +2001,6 @@ public final class MetricRepo {
         // collect http metrics
         HttpMetricRegistry.getInstance().visit(visitor);
 
-
         // collect connection metrics
         collectConnectionMetrics(visitor, requestParams.isCollectUserConnMetrics());
 
@@ -1338,6 +2018,8 @@ public final class MetricRepo {
 
         TransactionMetricRegistry.getInstance().report(visitor);
 
+        AlterMetricRegistry.getInstance().report(visitor);
+
         // node info
         visitor.getNodeInfo();
         return visitor.build();
@@ -1346,6 +2028,8 @@ public final class MetricRepo {
     // update some metrics to make a ready to be visited
     private static void updateMetrics() {
         SYSTEM_METRICS.update();
+        heapUsage = ProcessMemoryStats.getInstance().getHeapUsage();
+        processUsage = ProcessMemoryStats.getInstance().getProcessUsage();
     }
 
     // collect table-level metrics
@@ -1528,6 +2212,18 @@ public final class MetricRepo {
             };
             txnNum.addLabel(new MetricLabel("db", db.getFullName()));
             visitor.visit(txnNum);
+
+            LeaderAwareGaugeMetric<Long> maxCommittedPendingPublish = new LeaderAwareGaugeMetricLong(
+                    "txn_max_committed_pending_publish_ms", MetricUnit.MILLISECONDS,
+                    "max time in milliseconds that a transaction has been sitting in committed status "
+                            + "pending publish to visible") {
+                @Override
+                public Long getValueLeader() {
+                    return mgr.getMaxCommittedTxnPendingPublishMs(System.currentTimeMillis());
+                }
+            };
+            maxCommittedPendingPublish.addLabel(new MetricLabel("db", db.getFullName()));
+            visitor.visit(maxCommittedPendingPublish);
         }
     }
 

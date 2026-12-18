@@ -325,9 +325,18 @@ private:
 
     // Create new thread.
     //
-    // REQUIRES: caller has incremented '_num_threads_pending_start' ahead of this call.
+    // REQUIRES: caller has incremented '_num_threads_pending_start' ahead of this call, and gives that slot back
+    // with release_pending_threads_unlocked() when no thread starts: when this returns an error, and when it
+    // throws, which it does only if describing a failure runs out of memory.
     // NOTE: For performance reasons, _lock should not be held.
     Status create_thread();
+
+    // Gives back 'count' slots of '_num_threads_pending_start' for threads that will not start. Wakes shutdown()
+    // when that leaves the pool without threads: it waits for exactly that, and when the last running thread has
+    // already exited, nobody else would wake it.
+    //
+    // REQUIRES: _lock is held.
+    void release_pending_threads_unlocked(int count);
 
     // Aborts if the current thread is a member of this thread pool.
     void check_not_pool_thread_unlocked();
@@ -349,6 +358,12 @@ private:
     // Protected by '_lock'.
     Status _pool_status;
 
+    // The error _pool_status takes on shutdown, built with the pool: a Status allocates, and shutdown() must get
+    // through when memory has run out.
+    //
+    // Protected by '_lock'.
+    Status _shutdown_status;
+
     // Synchronizes many of the members of the pool and all of its
     // condition variables.
     mutable std::mutex _lock;
@@ -368,7 +383,8 @@ private:
 
     // Number of threads which are in the process of starting.
     // When these threads start, they will decrement this counter and
-    // accordingly increment '_num_threads'.
+    // accordingly increment '_num_threads'. A thread that does not start
+    // gives its slot back through release_pending_threads_unlocked().
     //
     // Protected by _lock.
     int _num_threads_pending_start{0};
@@ -466,14 +482,26 @@ public:
     // on their completion before returning.
     void shutdown();
 
-    // Waits until all the tasks submitted via this token are completed.
-    void wait();
-
-    // Waits for all submissions using this token are complete, or until 'delta'
-    // time elapses.
+    // Blocks until the token is idle: no task submitted through it is queued or running. That always happens, so
+    // the wait itself cannot fail.
     //
-    // Returns true if all submissions are complete, false otherwise.
-    [[nodiscard]] bool wait_for(const MonoDelta& delta);
+    // The status says whether every task submitted through the token ran: Aborted if a shutdown of the pool or of
+    // this token discarded queued tasks without running them, OK otherwise. That is a fact about the token's past,
+    // so every later call returns it too. A caller that only needs the tasks to be gone, such as a destructor, may
+    // ignore it. A non-OK status allocates, which only happens after such a shutdown.
+    Status wait();
+
+    // What wait_for() found.
+    struct [[nodiscard]] WaitResult {
+        // Whether the token became idle before the time ran out.
+        bool idle = false;
+        // What wait() would return. Always OK while the token is not idle: until then a task may still be running,
+        // and it may use what a caller would release on an error.
+        Status status;
+    };
+
+    // Like wait(), but gives up once 'delta' time elapses.
+    WaitResult wait_for(const MonoDelta& delta);
 
 private:
     // All possible token states. Legal state transitions:
@@ -547,6 +575,14 @@ private:
     // Number of worker threads currently executing tasks belonging to this
     // token.
     int _active_threads{0};
+
+    // Number of queued tasks that a shutdown of the pool or of this token discarded without running them.
+    // Updated in the same critical section that quiesces the token, so it is final when a wait ends.
+    int64_t _num_dropped_tasks{0};
+
+    // Whether ThreadPool::new_token() added this token to its pool's set. Set under the pool lock before the token is
+    // handed out; a token that failed to register is destroyed without being removed from the set.
+    bool _registered{false};
 };
 // A class use to limit the number of tasks submitted to the thread pool.
 class ConcurrencyLimitedThreadPoolToken {

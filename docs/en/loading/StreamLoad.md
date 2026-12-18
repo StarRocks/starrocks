@@ -1,6 +1,9 @@
 ---
+sidebar_position: 30
 displayed_sidebar: docs
 keywords: ['Stream Load']
+description: "How to load data from a local file system into StarRocks using Stream Load or the curl command, supporting CSV, JSON, Parquet, and ORC formats."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # Load data from a local file system
@@ -14,7 +17,7 @@ StarRocks provides two methods of loading data from a local file system:
 
 Each of these options has its own advantages:
 
-- Stream Load supports CSV and JSON file formats. This method is recommended if you want to load data from a small number of files whose individual sizes do not exceed 10 GB.
+- Stream Load supports CSV, JSON, and Arrow (IPC streaming format) file formats. This method is recommended if you want to load data from a small number of files whose individual sizes do not exceed 10 GB.
 - Broker Load supports Parquet, ORC, CSV, and JSON file formats (JSON file format is supported from v3.2.3 onwards). This method is recommended if you want to load data from a large number of files whose individual sizes exceed 10 GB, or if the files are stored in a network attached storage (NAS) device. **Using Broker Load to load data from a local file system is supported from v2.5 onwards.**
 
 For CSV data, take note of the following points:
@@ -22,9 +25,14 @@ For CSV data, take note of the following points:
 - You can use a UTF-8 string, such as a comma (,), tab, or pipe (|), whose length does not exceed 50 bytes as a text delimiter.
 - Null values are denoted by using `\N`. For example, a data file consists of three columns, and a record from that data file holds data in the first and third columns but no data in the second column. In this situation, you need to use `\N` in the second column to denote a null value. This means the record must be compiled as `a,\N,b` instead of `a,,b`. `a,,b` denotes that the second column of the record holds an empty string.
 
-Stream Load and Broker Load both support data transformation at data loading and supports data changes made by UPSERT and DELETE operations during data loading. For more information, see [Transform data at loading](../loading/Etl_in_loading.md) and [Change data through loading](../loading/Load_to_Primary_Key_tables.md).
+Stream Load and Broker Load both support data transformation at data loading and supports data changes made by UPSERT and DELETE operations during data loading. For more information, see [Transform data at loading](./Etl_in_loading.md) and [Change data through loading](./Load_to_Primary_Key_tables.md).
 
 ## Before you begin
+
+:::tip
+Stream Load accepts a Bearer token as well as a username and password, if a JWT or OAuth 2.0 [security integration](../administration/user_privs/authentication/security_integration.md) is configured: send `-H "Authorization: Bearer <token>"` instead of `-u <username>:<password>`. The token must still be valid when the load commits, so use one with enough lifetime for a long load. See [Where each authentication method works](../administration/user_privs/authentication/authentication.mdx#where-each-authentication-method-works).
+:::
+
 
 ### Check privileges
 
@@ -32,7 +40,7 @@ Stream Load and Broker Load both support data transformation at data loading and
 
 #### Check network configuration
 
-Make sure that the machine on which the data you want to load resides can access the FE and BE nodes of the StarRocks cluster via the [`http_port`](../administration/management/FE_configuration.md#http_port) (default: `8030`) and [`be_http_port`](../administration/management/BE_configuration.md#be_http_port) (default: `8040`) , respectively.
+Make sure that the machine on which the data you want to load resides can access the FE and BE nodes of the StarRocks cluster via the [`http_port`](../administration/configuration/FE_parameters/FE_parameters.md#http_port) (default: `8030`) and [`be_http_port`](../administration/configuration/BE_parameters/BE_parameters.md#be_http_port) (default: `8040`) , respectively.
 
 ## Loading from a local file system via Stream Load
 
@@ -312,6 +320,7 @@ Merge Commit supports both synchronous and asynchronous modes. Each mode has adv
 
 - Merge Commit only supports merging **homogeneous** loading requests into a single database and table. "Homogeneous" indicates that the Stream Load parameters are identical, including: common parameters, JSON format parameters, CSV format parameters, `opt_properties`, and Merge Commit parameters.
 - For loading CSV-formatted data, you must ensure that each row ends with a line separator. `skip_header` is not supported.
+- The Arrow format is not supported. From v4.2.1 onwards, a request in this format that enables Merge Commit is rejected.
 - The server automatically generates labels for transactions. They will be ignored if specified.
 - Merge Commit merges multiple loading requests into a single transaction. If one request contains data quality issues, all requests in the transaction will fail.
 
@@ -331,7 +340,7 @@ Stream Load does not allow you to cancel a load job. If a load job times out or 
 
 This section describes some system parameters that you need to configure if you choose the loading method Stream Load. These parameter configurations take effect on all Stream Load jobs.
 
-- `streaming_load_max_mb`: the maximum size of each data file you want to load. The default maximum size is 10 GB. For more information, see [Configure BE or CN dynamic parameters](../administration/management/BE_configuration.md).
+- `streaming_load_max_mb`: the maximum size of each data file you want to load. The default maximum size is 10 GB. For more information, see [Configure BE or CN dynamic parameters](../administration/configuration/BE_parameters/BE_parameters.md).
   
   We recommend that you do not load more than 10 GB of data at a time. If the size of a data file exceeds 10 GB, we recommend that you split the data file into small files that each are less than 10 GB in size and then load these files one by one. If you cannot split a data file greater than 10 GB, you can increase the value of this parameter based on the file size.
 
@@ -347,7 +356,7 @@ This section describes some system parameters that you need to configure if you 
 
   :::
 
-- `stream_load_default_timeout_second`: the timeout period of each load job. The default timeout period is 600 seconds. For more information, see [Configure FE dynamic parameters](../administration/management/FE_configuration.md#configure-fe-dynamic-parameters).
+- `stream_load_default_timeout_second`: the timeout period of each load job. The default timeout period is 600 seconds. For more information, see [Configure FE dynamic parameters](../administration/configuration/FE_parameters/FE_parameters.md#configure-fe-dynamic-parameters).
   
   If many of the load jobs that you create time out, you can increase the value of this parameter based on the calculation result that you obtain from the following formula:
 

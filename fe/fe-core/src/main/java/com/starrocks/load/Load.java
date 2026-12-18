@@ -34,25 +34,33 @@
 
 package com.starrocks.load;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Predicate;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
+import com.starrocks.alter.AlterJobV2;
+import com.starrocks.alter.LakeTableSchemaChangeJob;
 import com.starrocks.alter.SchemaChangeHandler;
 import com.starrocks.authentication.AuthenticationMgr;
 import com.starrocks.authorization.PrivilegeBuiltinConstants;
 import com.starrocks.catalog.Column;
+import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.FunctionSet;
+import com.starrocks.catalog.Index;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.catalog.UserIdentity;
 import com.starrocks.common.AnalysisException;
+import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorReport;
 import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.load.loadv2.JobState;
+import com.starrocks.load.routineload.RoutineLoadMetadata;
 import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.SlotDescriptor;
 import com.starrocks.planner.TupleDescriptor;
@@ -62,12 +70,16 @@ import com.starrocks.sql.analyzer.AnalyzeState;
 import com.starrocks.sql.analyzer.AstToSQLBuilder;
 import com.starrocks.sql.analyzer.ExpressionAnalyzer;
 import com.starrocks.sql.analyzer.Field;
+import com.starrocks.sql.analyzer.IndexAnalyzer;
 import com.starrocks.sql.analyzer.RelationFields;
 import com.starrocks.sql.analyzer.RelationId;
+import com.starrocks.sql.analyzer.ResolvedAIFunctionDetector;
 import com.starrocks.sql.analyzer.Scope;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.DataDescription;
 import com.starrocks.sql.ast.ImportColumnDesc;
+import com.starrocks.sql.ast.ImportMetadataStmt;
+import com.starrocks.sql.ast.IndexDef;
 import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.expression.BinaryPredicate;
 import com.starrocks.sql.ast.expression.BinaryType;
@@ -91,7 +103,11 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.thrift.TBrokerScanRangeParams;
 import com.starrocks.thrift.TFileFormatType;
 import com.starrocks.thrift.TOpType;
+import com.starrocks.thrift.TRoutineLoadMetaColumn;
+import com.starrocks.type.ArrayType;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.MapType;
+import com.starrocks.type.StructType;
 import com.starrocks.type.Type;
 import com.starrocks.type.VarcharType;
 import org.apache.logging.log4j.LogManager;
@@ -116,6 +132,12 @@ public class Load {
     public static final String VERSION = "v1";
 
     public static final String LOAD_OP_COLUMN = "__op";
+    // Flexible partial update: the hidden per-row column-set id. A SMALLINT whose value indexes the load's
+    // column-set dictionary (RowsetTxnMetaPB.distinct_column_sets on the BE), so that each row updates only the
+    // columns it declares. Placed immediately before "__op", which stays the last column. Present only in a
+    // flexible plan.
+    public static final String LOAD_CSET_COLUMN = "__cset__";
+
     // load job meta
     private LoadErrorHub.Param loadErrorHubParam = new LoadErrorHub.Param();
 
@@ -305,7 +327,7 @@ public class Load {
                                    List<String> columnsFromPath, boolean isLoadJson) throws StarRocksException {
         initColumns(tbl, columnExprs, columnToHadoopFunction, exprsByName, descriptorTable,
                 srcTupleDesc, slotDescByName, params, needInitSlotAndAnalyzeExprs, useVectorizedLoad,
-                columnsFromPath, isLoadJson, false);
+                columnsFromPath, isLoadJson, false, null, null);
     }
 
     public static void initColumns(Table tbl, List<ImportColumnDesc> columnExprs,
@@ -314,7 +336,37 @@ public class Load {
                                    Map<String, SlotDescriptor> slotDescByName, TBrokerScanRangeParams params,
                                    boolean needInitSlotAndAnalyzeExprs, boolean useVectorizedLoad,
                                    List<String> columnsFromPath, boolean isLoadJson,
-                                   boolean partialUpdate) throws StarRocksException {
+                                   boolean partialUpdate, String routineLoadSourceType) throws StarRocksException {
+        initColumns(tbl, columnExprs, columnToHadoopFunction, exprsByName, descriptorTable,
+                srcTupleDesc, slotDescByName, params, needInitSlotAndAnalyzeExprs, useVectorizedLoad,
+                columnsFromPath, isLoadJson, partialUpdate, routineLoadSourceType, null);
+    }
+
+    // `metadata` carries the routine-load INCLUDE METADATA clause; each alias is appended as a hidden
+    // source column, typed from the metadata kind and filled by the BE scanner from the message.
+    public static void initColumns(Table tbl, List<ImportColumnDesc> columnExprs,
+                                   Map<String, Pair<String, List<String>>> columnToHadoopFunction,
+                                   Map<String, Expr> exprsByName, DescriptorTable descriptorTable, TupleDescriptor srcTupleDesc,
+                                   Map<String, SlotDescriptor> slotDescByName, TBrokerScanRangeParams params,
+                                   boolean needInitSlotAndAnalyzeExprs, boolean useVectorizedLoad,
+                                   List<String> columnsFromPath, boolean isLoadJson,
+                                   boolean partialUpdate, String routineLoadSourceType,
+                                   ImportMetadataStmt metadata) throws StarRocksException {
+        initColumns(tbl, columnExprs, columnToHadoopFunction, exprsByName, descriptorTable,
+                srcTupleDesc, slotDescByName, params, needInitSlotAndAnalyzeExprs, useVectorizedLoad,
+                columnsFromPath, isLoadJson, partialUpdate, false, routineLoadSourceType, metadata);
+    }
+
+    // `flexible`: the load is a flexible partial update (see checkFlexiblePartialUpdate), so the source tuple
+    // also carries the hidden per-row column-set id LOAD_CSET_COLUMN.
+    public static void initColumns(Table tbl, List<ImportColumnDesc> columnExprs,
+                                   Map<String, Pair<String, List<String>>> columnToHadoopFunction,
+                                   Map<String, Expr> exprsByName, DescriptorTable descriptorTable, TupleDescriptor srcTupleDesc,
+                                   Map<String, SlotDescriptor> slotDescByName, TBrokerScanRangeParams params,
+                                   boolean needInitSlotAndAnalyzeExprs, boolean useVectorizedLoad,
+                                   List<String> columnsFromPath, boolean isLoadJson,
+                                   boolean partialUpdate, boolean flexible, String routineLoadSourceType,
+                                   ImportMetadataStmt metadata) throws StarRocksException {
         // check mapping column exist in schema
         // !! all column mappings are in columnExprs !!
         Set<String> importColumnNames = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
@@ -341,6 +393,13 @@ public class Load {
                 for (SlotRef slot : slots) {
                     mappingColumnRef.add(slot.getColumnName());
                 }
+                // replace_value is rewritten to read the column it computes (transformHadoopFunctionExpr), which its
+                // SlotRefs do not show. A flexible partial update keeps a mapped column a source field only when a
+                // mapping reads it, so the column is counted as read.
+                if (flexible && expr instanceof FunctionCallExpr
+                        && ((FunctionCallExpr) expr).getFunctionName().equalsIgnoreCase(FunctionSet.REPLACE_VALUE)) {
+                    mappingColumnRef.add(columnName);
+                }
             }
 
             if (mappingColumnNames.contains(columnName)) {
@@ -365,13 +424,38 @@ public class Load {
         }
 
         // We make a copy of the columnExprs so that our subsequent changes
-        // to the columnExprs will not affect the original columnExprs.
-        List<ImportColumnDesc> copiedColumnExprs = Lists.newArrayList(columnExprs);
+        // to the columnExprs will not affect the original columnExprs. Routine load mutates the mapping
+        // list in place (appends metadata-alias columns, __op reset), so it needs a deep copy; otherwise
+        // SHOW CREATE ROUTINE LOAD -- which renders the job's shared ImportColumnDesc/Expr objects --
+        // would display the mutated list instead of the user's original COLUMNS text.
+        List<ImportColumnDesc> copiedColumnExprs = routineLoadSourceType != null
+                ? RoutineLoadMetadata.deepCopyColumnDescs(columnExprs) : Lists.newArrayList(columnExprs);
 
         // If user does not specify the file field names, generate it by using base schema of table.
         // So that the following process can be unified
         boolean specifyFileFieldNames = copiedColumnExprs.stream().anyMatch(p -> p.isColumn());
-        if (!specifyFileFieldNames) {
+        // The columns of the table as a flexible partial update takes them: those of the base schema. getColumn also
+        // finds a virtual column (_tablet_id_), and a field of such a name is a temporary source field, read only when
+        // a mapping reads it.
+        Map<String, Column> flexibleBaseColumns = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
+        if (flexible) {
+            // A flexible partial update takes every column of the table from the JSON key of its name, as the table
+            // spells it, whatever the columns list names: the list only adds mappings and the source fields they read
+            // that are not columns of the table. So a plain entry for a table column is dropped, and the column is read
+            // under the table's name like the others. A column a mapping computes is a source field only when a mapping
+            // reads it, so a key named after it alone is not read.
+            tbl.getBaseSchema().forEach(column -> flexibleBaseColumns.put(column.getName(), column));
+            copiedColumnExprs.removeIf(
+                    desc -> desc.isColumn() && flexibleBaseColumns.containsKey(desc.getColumnName()));
+            for (Column column : tbl.getBaseSchema()) {
+                String name = column.getName();
+                if (column.isGeneratedColumn() || column.isAutoIncrement()
+                        || (mappingColumnNames.contains(name) && !mappingColumnRef.contains(name))) {
+                    continue;
+                }
+                copiedColumnExprs.add(new ImportColumnDesc(name));
+            }
+        } else if (!specifyFileFieldNames) {
             List<Column> columns = tbl.getBaseSchema();
             for (Column column : columns) {
                 if (!column.isGeneratedColumn() && !column.isAutoIncrement()) {
@@ -417,6 +501,33 @@ public class Load {
                 copiedColumnExprs.add(new ImportColumnDesc(Load.LOAD_OP_COLUMN,
                         isLoadJson ? null : new IntLiteral(TOpType.UPSERT.getValue())));
             }
+        }
+
+        // Build the metadata bindings from the INCLUDE METADATA clause (routine load only): each alias is
+        // a hidden bare source column the BE scanner fills from the message metadata, appended last so it
+        // sits after the jsonpath-covered columns. metaByName keys by alias for the typing/emit below.
+        List<RoutineLoadMetadata.StreamMetaBinding> metaBindings = Lists.newArrayList();
+        Map<String, RoutineLoadMetadata.StreamMetaBinding> metaByName =
+                Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
+        if (routineLoadSourceType != null && metadata != null) {
+            metaBindings = RoutineLoadMetadata.bindingsFromMetadata(metadata, routineLoadSourceType);
+            for (RoutineLoadMetadata.StreamMetaBinding b : metaBindings) {
+                // An alias equal to a destination-table column would be typed from the table (not as
+                // metadata) below; reject it here, where the table is available (CREATE/ALTER validation
+                // runs without the table).
+                if (tbl != null && tbl.getColumn(b.hiddenName) != null) {
+                    throw new DdlException("INCLUDE METADATA alias '" + b.hiddenName
+                            + "' collides with a column of table " + tbl.getName());
+                }
+                metaByName.put(b.hiddenName, b);
+                copiedColumnExprs.add(new ImportColumnDesc(b.hiddenName));
+            }
+        }
+        // Flexible partial update: declare the hidden per-row column-set id as a source field, like "__op".
+        // The json scanner does not read it from the data; it fills it with the id of the set of columns
+        // present in each row. The destination slot of the same name maps to it.
+        if (flexible) {
+            copiedColumnExprs.add(new ImportColumnDesc(Load.LOAD_CSET_COLUMN, null));
         }
 
         // generate a map for checking easily
@@ -523,13 +634,24 @@ public class Load {
             }
         }
 
+        // Hidden source-metadata columns have a fixed type assigned below; exclude them from expr-driven
+        // type inference (replaceSrcSlotDescType) so a MAP/INT/BIGINT metadata slot keeps its type.
+        for (ImportColumnDesc importColumnDesc : copiedColumnExprs) {
+            if (importColumnDesc.isColumn() && metaByName.containsKey(importColumnDesc.getColumnName())) {
+                varcharColumns.add(importColumnDesc.getColumnName());
+            }
+        }
+
+        Set<String> flexibleUnwritableColumns = flexible ? getFlexibleUnwritableColumns(tbl, columnExprs)
+                : Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
+
         // init slot desc add expr map, also transform hadoop functions
         // if use vectorized load, set src slot desc type with starrocks schema if source column is in starrocks table
         // else set varchar firstly, and try to set specific type later after expr analyzed.
         for (ImportColumnDesc importColumnDesc : copiedColumnExprs) {
             // make column name case match with real column name
             String columnName = importColumnDesc.getColumnName();
-            Column tblColumn = tbl.getColumn(columnName);
+            Column tblColumn = flexible ? flexibleBaseColumns.get(columnName) : tbl.getColumn(columnName);
             String realColName = (tblColumn == null ? columnName : tblColumn.getName());
             if (importColumnDesc.getExpr() != null) {
                 Expr expr = transformHadoopFunctionExpr(tbl, realColName, importColumnDesc.getExpr());
@@ -538,8 +660,11 @@ public class Load {
                 SlotDescriptor slotDesc = descriptorTable.addSlotDescriptor(srcTupleDesc);
                 if (useVectorizedLoad) {
                     if (tblColumn != null) {
-                        if (pathColumns.contains(columnName) || exprArgsColumns.contains(columnName)) {
-                            // columns from path or columns in expr args should be parsed as varchar type
+                        if (pathColumns.contains(columnName) || exprArgsColumns.contains(columnName)
+                                || flexibleUnwritableColumns.contains(columnName)) {
+                            // columns from path or columns in expr args should be parsed as varchar type.
+                            // So is a column a flexible partial update cannot write: no destination copies this
+                            // slot, it only lets the json scanner see the key and reject the row that names it.
                             slotDesc.setType(VarcharType.VARCHAR);
                             slotDesc.setColumn(new Column(columnName, VarcharType.VARCHAR));
                             varcharColumns.add(columnName);
@@ -557,6 +682,20 @@ public class Load {
                         // columns:__op,pk,col1,col2 equals to columns:srccol0,srccol1,srccol2,srccol3,__op=srccol0,pk=srccol1,col1=srccol2,col2=srccol3
                         slotDesc.setType(IntegerType.TINYINT);
                         slotDesc.setColumn(new Column(columnName, IntegerType.TINYINT));
+                        slotDesc.setIsMaterialized(true);
+                    } else if (metaByName.containsKey(columnName)) {
+                        // Hidden source-metadata column (from the INCLUDE METADATA clause). Fix the type
+                        // (INT/BIGINT/VARCHAR/MAP) here, before expression analysis, so element_at() over a
+                        // HEADERS alias sees a MAP child.
+                        Type metaType = metaByName.get(columnName).type;
+                        slotDesc.setType(metaType);
+                        slotDesc.setColumn(new Column(columnName, metaType));
+                        slotDesc.setIsMaterialized(true);
+                    } else if (flexible && columnName.equals(Load.LOAD_CSET_COLUMN)) {
+                        // The hidden per-row column-set id of a flexible partial update, filled by the json
+                        // scanner.
+                        slotDesc.setType(IntegerType.SMALLINT);
+                        slotDesc.setColumn(new Column(columnName, IntegerType.SMALLINT));
                         slotDesc.setIsMaterialized(true);
                     } else {
                         slotDesc.setType(VarcharType.VARCHAR);
@@ -581,6 +720,20 @@ public class Load {
                 slotDescByName.put(columnName, slotDesc);
             }
         }
+
+        // Emit a TRoutineLoadMetaColumn for each hidden metadata slot so the BE scanner fills it from the
+        // message metadata by slot id (never by name, so payload fields are not shadowed).
+        for (RoutineLoadMetadata.StreamMetaBinding b : metaBindings) {
+            SlotDescriptor metaSlot = slotDescByName.get(b.hiddenName);
+            if (metaSlot == null) {
+                continue;
+            }
+            TRoutineLoadMetaColumn metaDesc = new TRoutineLoadMetaColumn();
+            metaDesc.setSlot_id(metaSlot.getId().asInt());
+            metaDesc.setKind(RoutineLoadMetadata.toTStreamSourceMetaKind(b.kind));
+            params.addToStream_source_meta_columns(metaDesc);
+        }
+
         /*
          * The extension column of the materialized view is added to the expression evaluation of load
          * To avoid nested expressions. eg : column(a, tmp_c, c = expr(tmp_c)) ,
@@ -654,7 +807,401 @@ public class Load {
 
         // 3. reanalyze all exprs using new type in vectorized load or using varchar in old load
         analyzeMappingExprs(tbl, descriptorTable, srcTupleDesc, exprsByName, mvDefineExpr, slotDescByName, useVectorizedLoad);
+        if (flexible) {
+            settleFlexibleSourceSlots(params, slotDescByName, exprsByName, flexibleBaseColumns,
+                    flexibleUnwritableColumns);
+        }
         LOG.debug("after init column, exprMap: {}", exprsByName);
+    }
+
+    /**
+     * Settles the source slots of a flexible partial update once the mappings are analyzed. The slots were chosen and
+     * typed from the expressions as written, and the analysis may simplify a reference away (if(false, src, 7) to 7).
+     * The JSON scanner matches a key against the exact name of a slot, and rejects a row that carries the key of a
+     * materialized slot that no destination takes: that is how a row naming a column the load cannot write is refused.
+     * So:
+     * <ul>
+     * <li>a temporary field, a field of the columns parameter that is no column of the table, keeps the name the
+     * parameter declares it with. A mapping binds it case-insensitively, and replaceSrcSlotDescType renames the slot
+     * after the reference when it adds a cast (SRC + 1 for the field src), after which the scanner would look for the
+     * key SRC. It is materialized only when an analyzed expression still reads it;</li>
+     * <li>the source of a column a mapping computes is materialized only when an analyzed expression still reads it
+     * (c3=if(false, c3, 7)): nothing copies it into the column;</li>
+     * <li>a column written from its key that no analyzed expression reads is read as the table types it, as a column
+     * no mapping names. A reference had it read as text, which re-parses a JSON string as JSON.</li>
+     * </ul>
+     * A column the load cannot write keeps its slot, so that the scanner rejects a row that carries its key.
+     */
+    private static void settleFlexibleSourceSlots(TBrokerScanRangeParams params,
+                                                  Map<String, SlotDescriptor> slotDescByName,
+                                                  Map<String, Expr> exprsByName, Map<String, Column> baseColumns,
+                                                  Set<String> unwritableColumns) {
+        // The analysis rebuilds each SlotRef with the id of the slot it reads (ScalarOperatorToExpr).
+        Set<Integer> readSlotIds = Sets.newHashSet();
+        for (Expr expr : exprsByName.values()) {
+            List<SlotRef> slotRefs = Lists.newArrayList();
+            expr.collect(SlotRef.class, slotRefs);
+            for (SlotRef slotRef : slotRefs) {
+                if (slotRef.getDesc() != null) {
+                    readSlotIds.add(slotRef.getSlotId().asInt());
+                }
+            }
+        }
+        Set<Integer> srcSlotIds = params.isSetSrc_slot_ids() ? Sets.newHashSet(params.getSrc_slot_ids())
+                : Sets.newHashSet();
+        for (Map.Entry<String, SlotDescriptor> entry : slotDescByName.entrySet()) {
+            String name = entry.getKey();
+            SlotDescriptor slot = entry.getValue();
+            // Lambda arguments are no source slots of the scan; __op and __cset__ keep theirs.
+            if (!srcSlotIds.contains(slot.getId().asInt())
+                    || LOAD_OP_COLUMN.equalsIgnoreCase(name) || LOAD_CSET_COLUMN.equalsIgnoreCase(name)) {
+                continue;
+            }
+            boolean read = readSlotIds.contains(slot.getId().asInt());
+            Column column = baseColumns.get(name);
+            if (column == null) {
+                slot.setColumn(new Column(name, slot.getType()));
+                if (!read) {
+                    slot.setIsMaterialized(false);
+                }
+            } else if (!read && !unwritableColumns.contains(name)) {
+                if (exprsByName.containsKey(column.getName())) {
+                    slot.setIsMaterialized(false);
+                } else if (!slot.getType().equals(column.getType())) {
+                    slot.setType(column.getType());
+                    slot.setColumn(new Column(name, column.getType()));
+                }
+            }
+        }
+    }
+
+    /**
+     * Reject a flexible partial update (each row updates only the columns present in it) that cannot be applied
+     * correctly. A shape that slips through would not fail: the load would report success and leave some column
+     * of some row silently unapplied, or overwritten with NULL. Rejects:
+     * <ul>
+     * <li>a table that is not a shared-data primary key table: only the shared-data primary key apply
+     * understands the per-row column sets;</li>
+     * <li>a range-distributed table: a split child applies a shared segment at an offset of its tablet range,
+     * which the per-row column sets are not addressed by;</li>
+     * <li>merge_condition: there is no flexible-aware conditional apply;</li>
+     * <li>in `columns`, the name {@link #LOAD_CSET_COLUMN}, a mapping that writes or reads a column no flexible row
+     * can write, and a mapping with a lambda argument named like a source field (see
+     * {@link #checkFlexibleColumnsParameter});</li>
+     * <li>`where`: the filter runs in the scanner, before the current values are read, so it sees the NULL
+     * placeholder of a column the row omits and would drop the row's update;</li>
+     * <li>a table with a generated column: a column computed from others is in no row's column set and would
+     * never be applied;</li>
+     * <li>a table with an auto-increment column;</li>
+     * <li>a table that a schema change is rewriting a column of: the shadow column is filled through a mapping,
+     * so it is in no row's column set;</li>
+     * <li>a table that a schema change is adding a vector index to: see {@link #checkNoVectorIndexBeingAdded};</li>
+     * <li>a table with a column named {@link #LOAD_CSET_COLUMN}, which the plan addresses by name;</li>
+     * <li>a table with a vector index column that has no valid default vector, unless {@link #LOAD_OP_COLUMN} is
+     * the constant delete: a row may omit it, and a new key would then get an empty vector, which the vector index
+     * rejects at publish.</li>
+     * </ul>
+     * <p>A table whose sort key (ORDER BY) holds value columns is accepted. The BE orders the rows of a segment by
+     * their sort key before the publish fills in the columns a row omits, so a row that omitted a sort key
+     * column would be placed by its NULL placeholder and leave the segment out of order for its short key
+     * index. The BE therefore fails the load when an upsert row omits a sort key column; a delete row needs
+     * only the primary key.
+     */
+    public static void checkFlexiblePartialUpdate(Table tbl, String mergeCondition,
+                                                  List<ImportColumnDesc> columnExprDescs, Expr whereExpr)
+            throws DdlException {
+        if (!tbl.isCloudNativeTableOrMaterializedView() || !(tbl instanceof OlapTable)
+                || ((OlapTable) tbl).getKeysType() != KeysType.PRIMARY_KEYS) {
+            throw new DdlException("Flexible partial update is only supported on shared-data primary key tables");
+        }
+        OlapTable olapTable = (OlapTable) tbl;
+        if (olapTable.isRangeDistribution()) {
+            throw new DdlException("Flexible partial update is not supported on range-distributed tables");
+        }
+        if (mergeCondition != null && !mergeCondition.isEmpty()) {
+            throw new DdlException("Flexible partial update combined with merge_condition is not supported");
+        }
+        if (columnExprDescs != null) {
+            checkFlexibleColumnsParameter(olapTable, columnExprDescs);
+        }
+        if (whereExpr != null) {
+            throw new DdlException("Flexible partial update does not support the where parameter: it runs before"
+                    + " the current values are read, so a row that omits a column it names would lose its update");
+        }
+        if (olapTable.hasGeneratedColumn()) {
+            throw new DdlException("Flexible partial update is not supported on a table with a generated column");
+        }
+        // A schema change that rewrites a column installs a shadow column, which a load fills through a mapping from
+        // the origin column, so no row's column set names it: the shadow index would keep the old value of a column
+        // a row updates, and the update would be lost when the schema change finishes.
+        for (Column col : olapTable.getFullSchema()) {
+            if (col.isShadowColumn()) {
+                throw new DdlException("Flexible partial update is not supported while a schema change is rewriting"
+                        + " column '" + Column.removeNamePrefix(col.getName()) + "'. Retry after the schema change"
+                        + " finishes");
+            }
+        }
+        if (olapTable.getState() == OlapTable.OlapTableState.SCHEMA_CHANGE) {
+            checkNoVectorIndexBeingAdded(olapTable, GlobalStateMgr.getCurrentState().getSchemaChangeHandler()
+                    .getUnfinishedAlterJobV2ByTableId(olapTable.getId()));
+        }
+        // Scan the schema rather than calling getColumn(name): names are case-insensitive (Table.nameToColumn).
+        for (Column col : olapTable.getBaseSchema()) {
+            if (col.isAutoIncrement()) {
+                throw new DdlException(
+                        "Flexible partial update is not supported on a table with an auto-increment column");
+            }
+            if (LOAD_CSET_COLUMN.equalsIgnoreCase(col.getName())) {
+                throw new DdlException("Flexible partial update is not supported on a table with a column named "
+                        + LOAD_CSET_COLUMN + " (the name is used for the hidden per-row column-set column)");
+            }
+        }
+        // getPartialUpateColumns runs this check on the columns header of a plain partial update. A flexible row
+        // may omit any column but the keys, so here every row has to be taken as carrying only the keys. As there,
+        // a load whose __op is the constant delete writes no rows, so it cannot leave a new key without a vector.
+        if (columnExprDescs == null || !isConstantDeleteLoad(columnExprDescs)) {
+            List<String> keyColumns = new ArrayList<>();
+            for (Column col : olapTable.getBaseSchema()) {
+                if (col.isKey()) {
+                    keyColumns.add(col.getName());
+                }
+            }
+            Optional<String> vectorIndexError =
+                    IndexAnalyzer.findPartialUpdateVectorIndexError(olapTable, keyColumns);
+            if (vectorIndexError.isPresent()) {
+                throw new DdlException("Flexible partial update is not supported on a table with a vector index"
+                        + " column that has no valid default vector, because any row may omit the column. Give the"
+                        + " column a default vector the index accepts, or use a plain partial update whose columns"
+                        + " include it. Detail: " + vectorIndexError.get());
+            }
+        }
+    }
+
+    /**
+     * The `columns` parameter of a flexible partial update declares source fields and mappings. It does not limit the
+     * columns a row updates: a column it does not name is still taken from the JSON key of its own name
+     * ({@link #initColumns}), and a mapped column is updated by a row that carries every source field its expression
+     * reads (see TBrokerScanRangeParams.flexible_dest_sid_to_src_sids). Rejects:
+     * <ul>
+     * <li>the name of the hidden per-row column-set column, declared or read by a mapping: no row carries it, so a
+     * mapping that reads it would never be applied;</li>
+     * <li>a mapping of a name that is neither a column of the base schema nor {@link #LOAD_OP_COLUMN}. initColumns
+     * accepts any name getColumn finds, a virtual column (_tablet_id_) too, but no destination takes such a mapping,
+     * and the fields it reads would only make the scan reject the rows that carry them;</li>
+     * <li>a mapping that writes a column with a vector index, which a flexible row cannot write;</li>
+     * <li>a mapping that reads a column a flexible row cannot write ({@link #getFlexibleUnwritableColumns}): the key
+     * of such a column in a row names a column the load cannot write, so it is no source of a mapping either;</li>
+     * <li>a mapping with a lambda argument named like a source field: a table column, a field of the parameter,
+     * {@link #LOAD_OP_COLUMN} or {@link #LOAD_CSET_COLUMN}. Such an argument is given the slot of that field
+     * (resolveSlotRef), so the mapped column would be taken for reading the field and updated only by the rows that
+     * carry it.</li>
+     * </ul>
+     */
+    private static void checkFlexibleColumnsParameter(OlapTable table, List<ImportColumnDesc> columnExprDescs)
+            throws DdlException {
+        Set<String> vectorIndexColumns = getVectorIndexColumns(table);
+        Set<String> unwritableColumns = getFlexibleUnwritableColumns(table, columnExprDescs);
+        Set<String> baseColumnNames = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
+        table.getBaseSchema().forEach(column -> baseColumnNames.add(column.getName()));
+        Set<String> sourceFieldNames = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
+        sourceFieldNames.addAll(baseColumnNames);
+        sourceFieldNames.add(LOAD_OP_COLUMN);
+        sourceFieldNames.add(LOAD_CSET_COLUMN);
+        for (ImportColumnDesc desc : columnExprDescs) {
+            if (desc.isColumn()) {
+                sourceFieldNames.add(desc.getColumnName());
+            }
+        }
+        for (ImportColumnDesc desc : columnExprDescs) {
+            String name = desc.getColumnName();
+            if (LOAD_CSET_COLUMN.equalsIgnoreCase(name)) {
+                throw new DdlException("Flexible partial update does not take " + LOAD_CSET_COLUMN + " in the columns"
+                        + " parameter: the name is used for the hidden per-row column-set column");
+            }
+            if (desc.isColumn()) {
+                continue;
+            }
+            if (!baseColumnNames.contains(name) && !LOAD_OP_COLUMN.equalsIgnoreCase(name)) {
+                throw new DdlException("Flexible partial update cannot take the mapping of '" + name + "': it is not a"
+                        + " column of the table");
+            }
+            if (vectorIndexColumns.contains(name)) {
+                throw new DdlException("Flexible partial update cannot write column '" + name + "' through a columns"
+                        + " mapping: a column with a vector index cannot be written by a flexible partial update");
+            }
+            List<LambdaArgument> lambdaArguments = Lists.newArrayList();
+            desc.getExpr().collect(LambdaArgument.class, lambdaArguments);
+            for (LambdaArgument argument : lambdaArguments) {
+                if (sourceFieldNames.contains(argument.getName())) {
+                    throw new DdlException("Flexible partial update cannot take the mapping of column '" + name
+                            + "': its lambda parameter '" + argument.getName() + "' has the name of a table column or"
+                            + " of a field in the columns parameter, so only the rows that carry that field would"
+                            + " update the column. Rename the lambda parameter");
+                }
+            }
+            List<SlotRef> slotRefs = Lists.newArrayList();
+            desc.getExpr().collect(SlotRef.class, slotRefs);
+            for (SlotRef slotRef : slotRefs) {
+                String field = slotRef.getColumnName();
+                if (field == null) {
+                    continue;
+                }
+                if (LOAD_CSET_COLUMN.equalsIgnoreCase(field)) {
+                    throw new DdlException("Flexible partial update does not take " + LOAD_CSET_COLUMN + " in the columns"
+                            + " parameter: the name is used for the hidden per-row column-set column");
+                }
+                if (unwritableColumns.contains(field)) {
+                    throw new DdlException("Flexible partial update cannot read column '" + field + "' in the mapping of"
+                            + " column '" + name + "': a flexible row cannot write that column (a column with a vector"
+                            + " index, or an HLL, BITMAP or PERCENTILE column that no mapping computes), so its key"
+                            + " cannot be a source of a mapping either");
+                }
+            }
+        }
+    }
+
+    /**
+     * A schema change that adds a vector index puts it on the shadow tablets at once and on the table only when it
+     * finishes. A load also writes to those tablets, which validate every vector, while its plan still takes the column
+     * for a plain array: a row that omits the column would fail the load on its empty placeholder.
+     */
+    @VisibleForTesting
+    static void checkNoVectorIndexBeingAdded(OlapTable table, List<AlterJobV2> unfinishedJobs) throws DdlException {
+        Set<ColumnId> indexedColumns = table.getIndexes().stream()
+                .filter(index -> index.getIndexType() == IndexDef.IndexType.VECTOR)
+                .flatMap(index -> index.getColumns().stream())
+                .collect(Collectors.toSet());
+        for (AlterJobV2 job : unfinishedJobs) {
+            if (!(job instanceof LakeTableSchemaChangeJob)) {
+                continue;
+            }
+            List<Index> indexesAfterChange = ((LakeTableSchemaChangeJob) job).getIndexesAfterChange();
+            if (indexesAfterChange == null) {
+                continue;
+            }
+            for (Index index : indexesAfterChange) {
+                if (index.getIndexType() == IndexDef.IndexType.VECTOR
+                        && !indexedColumns.containsAll(index.getColumns())) {
+                    throw new DdlException("Flexible partial update is not supported while vector index '"
+                            + index.getIndexName() + "' is being added. Retry after the schema change finishes");
+                }
+            }
+        }
+    }
+
+    /**
+     * The columns a flexible partial update cannot write:
+     * <ul>
+     * <li>a column that holds HLL, BITMAP or PERCENTILE values, also inside an ARRAY, MAP or STRUCT, unless a
+     * `columns` mapping computes it: such a value is built by a function of a mapping, and the scanner cannot cast a
+     * JSON value to all of them;</li>
+     * <li>a column with a vector index: the segment writer requires a valid vector in every row it writes, while a
+     * row that omits the column carries an empty placeholder until the publish supplies its current value. A mapping
+     * cannot write it either ({@link #checkFlexibleColumnsParameter}).</li>
+     * </ul>
+     * They stay out of the destination, so they keep their current value and a new key takes their default.
+     * {@link #initColumns} still gives them a source slot, read as text, so that the json scanner rejects a row that
+     * names one instead of ignoring the key and reporting success.
+     */
+    private static Set<String> getFlexibleUnwritableColumns(Table tbl, List<ImportColumnDesc> columnExprDescs) {
+        Set<String> mapped = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
+        if (columnExprDescs != null) {
+            for (ImportColumnDesc desc : columnExprDescs) {
+                if (!desc.isColumn()) {
+                    mapped.add(desc.getColumnName());
+                }
+            }
+        }
+        Set<String> unwritable = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
+        for (Column column : tbl.getBaseSchema()) {
+            if (containsMetricType(column.getType()) && !mapped.contains(column.getName())) {
+                unwritable.add(column.getName());
+            }
+        }
+        unwritable.addAll(getVectorIndexColumns(tbl));
+        return unwritable;
+    }
+
+    private static Set<String> getVectorIndexColumns(Table tbl) {
+        Set<String> columns = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
+        if (tbl instanceof OlapTable) {
+            Map<ColumnId, Column> idToColumn = tbl.getIdToColumn();
+            for (Index index : ((OlapTable) tbl).getIndexes()) {
+                if (index.getIndexType() != IndexDef.IndexType.VECTOR) {
+                    continue;
+                }
+                for (ColumnId columnId : index.getColumns()) {
+                    Column column = idToColumn.get(columnId);
+                    if (column != null) {
+                        columns.add(column.getName());
+                    }
+                }
+            }
+        }
+        return columns;
+    }
+
+    private static boolean containsMetricType(Type type) {
+        if (type.isArrayType()) {
+            return containsMetricType(((ArrayType) type).getItemType());
+        }
+        if (type.isMapType()) {
+            MapType mapType = (MapType) type;
+            return containsMetricType(mapType.getKeyType()) || containsMetricType(mapType.getValueType());
+        }
+        if (type.isStructType()) {
+            return ((StructType) type).getFields().stream().anyMatch(field -> containsMetricType(field.getType()));
+        }
+        return type.isOnlyMetricType();
+    }
+
+    /**
+     * The destination columns of a flexible partial update: every base column but those of
+     * {@link #getFlexibleUnwritableColumns}, whatever the `columns` parameter lists. Which of them a row updates is
+     * decided by the keys of that row.
+     */
+    public static List<Column> getFlexiblePartialUpdateColumns(Table tbl, List<ImportColumnDesc> columnExprDescs) {
+        Set<String> unwritable = getFlexibleUnwritableColumns(tbl, columnExprDescs);
+        return tbl.getBaseSchema().stream().filter(column -> !unwritable.contains(column.getName()))
+                .collect(Collectors.toList());
+    }
+
+    public static List<Column> getFlexiblePartialUpdateColumns(Table tbl) {
+        return getFlexiblePartialUpdateColumns(tbl, null);
+    }
+
+    /**
+     * Decide whether a load that asks for a flexible partial update (partial_update_mode=flexible_row) is
+     * planned as one. It either is, or the load fails: the flexible bit is never dropped
+     * silently, because the same load planned as a plain partial update would overwrite the columns a row omits
+     * with NULL. Requires {@code Config.enable_flexible_partial_update}.
+     *
+     * @return true when the plan must carry the hidden {@link #LOAD_CSET_COLUMN} column
+     */
+    public static boolean resolveFlexiblePartialUpdate(Table tbl, boolean flexibleRequested, String mergeCondition,
+                                                       List<ImportColumnDesc> columnExprDescs, Expr whereExpr)
+            throws DdlException {
+        if (!flexibleRequested) {
+            return false;
+        }
+        if (!Config.enable_flexible_partial_update) {
+            throw new DdlException("Flexible partial update (partial_update_mode=flexible_row) requires "
+                    + "enable_flexible_partial_update to be enabled on the FE and the BE");
+        }
+        checkFlexiblePartialUpdate(tbl, mergeCondition, columnExprDescs, whereExpr);
+        return true;
+    }
+
+    private static boolean isConstantDeleteLoad(List<ImportColumnDesc> columnExprs) {
+        for (ImportColumnDesc desc : columnExprs) {
+            if (LOAD_OP_COLUMN.equalsIgnoreCase(desc.getColumnName())) {
+                Expr expr = desc.getExpr();
+                return (expr instanceof StringLiteral
+                        && "delete".equalsIgnoreCase(((StringLiteral) expr).getStringValue()))
+                        || (expr instanceof IntLiteral && ((IntLiteral) expr).getValue() == TOpType.DELETE.getValue());
+            }
+        }
+        return false;
     }
 
     public static List<Column> getPartialUpateColumns(Table tbl, List<ImportColumnDesc> columnExprs,
@@ -694,6 +1241,15 @@ public class Load {
                             }
                         }
                     }
+                }
+            }
+            // Every load planner (stream, broker, routine, merge commit) builds its partial update columns here.
+            // A load whose __op is the constant delete writes no rows, so it cannot leave a new key without a vector.
+            if (!isConstantDeleteLoad(columnExprs)) {
+                Optional<String> vectorIndexError = IndexAnalyzer.findPartialUpdateVectorIndexError(olaptable,
+                        ret.stream().map(Column::getName).collect(Collectors.toList()));
+                if (vectorIndexError.isPresent()) {
+                    throw new DdlException(vectorIndexError.get());
                 }
             }
         }
@@ -851,9 +1407,13 @@ public class Load {
                         e.getDetailMsg(), entry.getKey());
             }
 
+            rejectAIExpression(expr);
+
             // check if contain aggregation
+            // collectAll (not collect): collect() stops at the first match and does not descend, so it
+            // would miss a function nested inside another, e.g. an aggregate in from_unixtime(sum(x)).
             List<FunctionCallExpr> funcs = Lists.newArrayList();
-            expr.collect(FunctionCallExpr.class, funcs);
+            expr.collectAll((Predicate<Expr>) e -> e instanceof FunctionCallExpr, funcs);
             for (FunctionCallExpr fn : funcs) {
                 if (fn.isAggregateFunction()) {
                     throw new StarRocksException("Don't support aggregation function in load expression");
@@ -888,9 +1448,13 @@ public class Load {
 
             expr = ExprUtils.analyzeAndCastFold(expr);
 
+            rejectAIExpression(expr);
+
             // check if contain aggregation
+            // collectAll (not collect): collect() stops at the first match and does not descend, so it
+            // would miss a function nested inside another, e.g. an aggregate in from_unixtime(sum(x)).
             List<FunctionCallExpr> funcs = Lists.newArrayList();
-            expr.collect(FunctionCallExpr.class, funcs);
+            expr.collectAll((Predicate<Expr>) e -> e instanceof FunctionCallExpr, funcs);
             for (FunctionCallExpr fn : funcs) {
                 if (fn.isAggregateFunction()) {
                     throw new StarRocksException("Don't support aggregation function in load expression");
@@ -900,9 +1464,10 @@ public class Load {
         }
 
         for (Map.Entry<String, Expr> entry : mvDefineExpr.entrySet()) {
+            Expr definition = ExprUtils.rewriteStructFieldSlotRefs(entry.getValue());
             ExprSubstitutionMap smap = new ExprSubstitutionMap();
             List<SlotRef> slots = Lists.newArrayList();
-            entry.getValue().collect(SlotRef.class, slots);
+            definition.collect(SlotRef.class, slots);
             for (SlotRef slot : slots) {
                 SlotDescriptor slotDesc = slotDescByName.get(slot.getColumnName());
                 if (slotDesc != null) {
@@ -920,10 +1485,17 @@ public class Load {
                             AstToSQLBuilder.toSQL(entry.getValue()), entry.getKey());
                 }
             }
-            Expr expr = ExprSubstitutionVisitor.rewrite(entry.getValue(), smap);
+            Expr expr = ExprSubstitutionVisitor.rewrite(definition, smap);
             expr = ExprUtils.analyzeAndCastFold(expr);
 
+            rejectAIExpression(expr);
             exprsByName.put(entry.getKey(), expr);
+        }
+    }
+
+    public static void rejectAIExpression(Expr expression) throws StarRocksException {
+        if (ResolvedAIFunctionDetector.contains(expression)) {
+            throw new StarRocksException("AI functions are not supported in LOAD expressions");
         }
     }
 
@@ -1165,6 +1737,8 @@ public class Load {
                 return TFileFormatType.FORMAT_JSON;
             } else if (fileFormat.toLowerCase().equals("avro")) {
                 return TFileFormatType.FORMAT_AVRO;
+            } else if (fileFormat.toLowerCase().equals("arrow")) {
+                return TFileFormatType.FORMAT_ARROW;
             }
             // Attention: The compression type of csv format is from the suffix of filename.
         }
@@ -1174,6 +1748,8 @@ public class Load {
             return TFileFormatType.FORMAT_PARQUET;
         } else if (lowerCasePath.endsWith(".orc")) {
             return TFileFormatType.FORMAT_ORC;
+        } else if (lowerCasePath.endsWith(".arrow") || lowerCasePath.endsWith(".ipc")) {
+            return TFileFormatType.FORMAT_ARROW;
         } else if (lowerCasePath.endsWith(".gz")) {
             return TFileFormatType.FORMAT_CSV_GZ;
         } else if (lowerCasePath.endsWith(".bz2")) {

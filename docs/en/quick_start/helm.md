@@ -1,12 +1,13 @@
 ---
+sidebar_position: 70
 displayed_sidebar: docs
-description: Use Helm to deploy StarRocks
+description: "Quick start guide for deploying StarRocks on Kubernetes using Helm."
 toc_max_heading_level: 2
+products: [oss]
 ---
 
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
-import OperatorPrereqs from '../_assets/deployment/_OperatorPrereqs.mdx'
 import DDL from '../_assets/quick-start/_DDL.mdx'
 import Clients from '../_assets/quick-start/_clientsAllin1.mdx'
 import SQL from '../_assets/quick-start/_SQL.mdx'
@@ -46,7 +47,28 @@ There is a lot of information in this document, and it is presented with step-by
 
 ## Prerequisites
 
-<OperatorPrereqs />
+---
+---
+### Kubernetes environment
+
+The Kubernetes environment used while writing this guide consists of three nodes with four vCPUs, and 16GB RAM each (GCP `e2-standard-4` machines). The Kubernetes cluster was deployed with this `gcloud` command:
+
+:::tip
+This command is for your reference, if you are using AWS, Azure, or any other Kubernetes provider you will need to modify this for your environment. In Google Cloud you will need to specify your own project and an appropriate location.
+:::
+
+```bash
+gcloud container --project enterprise-demo-422514 \
+  clusters create ee-docs \
+  --location=southamerica-west1-b \
+  --machine-type e2-standard-4 --disk-size 80 --num-nodes 3
+```
+
+### Helm
+
+Helm is a package manager for Kubernetes that simplifies the deployment and management of applications. In this lab you will use Helm to deploy the CelerData Enterprise Edition Kubernetes operator and the sample StarRocks cluster.
+
+[Install helm](https://helm.sh/docs/intro/quickstart/)
 
 ### SQL client
 
@@ -54,7 +76,7 @@ You can use the SQL client provided in the Kubernetes environment, or use one on
 
 ### curl
 
-`curl` is used to issue the data load job to StarRocks, and to download the datasets. Check to see if you have it installed by running `curl` or `curl.exe` at your OS prompt. If curl is not installed, [get curl here](https://curl.se/dlwiz/?type=bin).
+`curl` is used to issue the data load job to StarRocks, and to download the datasets. Check to see if you have it installed by running `curl` or `curl.exe` at your OS prompt. If curl is not installed, [get curl here](https://curl.se/).
 
 ---
 

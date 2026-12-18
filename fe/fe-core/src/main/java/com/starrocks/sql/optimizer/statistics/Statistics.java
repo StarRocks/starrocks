@@ -21,10 +21,12 @@ import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -32,6 +34,24 @@ import java.util.Set;
 import static java.lang.Double.NaN;
 
 public class Statistics {
+    public enum StatsSource {
+        NONE,
+        TABLE_METADATA,
+        // The row count from table metadata, the value distribution (NDV, histogram, average size) of the columns that
+        // have ANALYZE statistics from ANALYZE (see ScanStatsCombiner). Kept between TABLE_METADATA and ANALYZE: the
+        // order ranks how strong a source is (see JDBCPushDownRuleUtils).
+        TABLE_METADATA_WITH_ANALYZE,
+        ANALYZE,
+        // ANALYZE statistics whose row count already applies the scan's partition-column conjuncts, from the
+        // per-partition ANALYZE rows (see PartitionAnalyzedRows)
+        ANALYZE_PARTITIONS;
+
+        // Whether the row count comes from table metadata, which counts the files or partitions planned for the scan.
+        public boolean isTableMetadataRowCount() {
+            return this == TABLE_METADATA || this == TABLE_METADATA_WITH_ANALYZE;
+        }
+    }
+
     private final double outputRowCount;
     private final Map<ColumnRefOperator, ColumnStatistic> columnStatistics;
     // This flag set true if get table row count from GlobalStateMgr LE 1
@@ -39,8 +59,38 @@ public class Statistics {
     // this causes the table row count stored in FE to be inaccurate.
     private final boolean tableRowCountMayInaccurate;
     private final Collection<ColumnRefOperator> shadowColumns;
+    private final StatsSource statsSource;
+    // The conjuncts of the scan predicate the row count already includes, as reported by the source that computed
+    // the statistics; null when the source does not report them (see ScanAppliedConjuncts).
+    private final List<ScalarOperator> appliedConjuncts;
+    // The applied conjuncts whose selectivity the row count includes as an estimate rather than exactly: a partition
+    // conjunct that keeps some partitions only in part, counted by the share of their range it covers. Never null.
+    private final List<ScalarOperator> estimatedConjuncts;
+    public enum RowCountGranularity {
+        TABLE, MANIFEST, PARTITION
+    }
+
+    private final RowCountGranularity rowCountGranularity;
 
     private final Map<Set<ColumnRefOperator>, MultiColumnCombinedStats> multiColumnCombinedStats;
+
+    // The NDVs the source read for the table version scanned (an Iceberg Puffin sketch of the snapshot, the identity
+    // partition values of the counted files), by column, whether or not the column's statistics carry them, with the
+    // time each was computed at: a merge with ANALYZE statistics takes whichever NDV is newer. Never null.
+    private final Map<ColumnRefOperator, VersionNdv> versionDistinctValues;
+
+    /**
+     * An NDV read for the table version scanned, and when it was computed (epoch millis): {@link #EXACT} when it
+     * counts the very rows scanned (identity partition values of the counted files), so it is never older than
+     * statistics collected for the whole table.
+     */
+    public record VersionNdv(double ndv, long computedAtMillis) {
+        public static final long EXACT = Long.MAX_VALUE;
+
+        public static VersionNdv exact(double ndv) {
+            return new VersionNdv(ndv, EXACT);
+        }
+    }
 
     private static double clampOutputRowCount(double outputRowCount) {
         // Due to the influence of the default filter coefficient,
@@ -58,19 +108,34 @@ public class Statistics {
         this.columnStatistics = Collections.unmodifiableMap(builder.columnStatistics);
         this.tableRowCountMayInaccurate = builder.tableRowCountMayInaccurate;
         this.shadowColumns = Collections.unmodifiableCollection(builder.shadowColumns);
+        this.statsSource = builder.statsSource;
+        this.appliedConjuncts = builder.appliedConjuncts;
+        this.estimatedConjuncts = builder.estimatedConjuncts;
+        this.rowCountGranularity = builder.rowCountGranularity;
         this.multiColumnCombinedStats = Collections.unmodifiableMap(builder.multiColumnCombinedStats);
+        this.versionDistinctValues = Collections.unmodifiableMap(builder.versionDistinctValues);
     }
 
     private Statistics(double outputRowCount,
                        Map<ColumnRefOperator, ColumnStatistic> columnStatistics,
                        boolean tableRowCountMayInaccurate,
                        Collection<ColumnRefOperator> shadowColumns,
-                       Map<Set<ColumnRefOperator>, MultiColumnCombinedStats> multiColumnCombinedStats) {
+                       StatsSource statsSource,
+                       List<ScalarOperator> appliedConjuncts,
+                       List<ScalarOperator> estimatedConjuncts,
+                       RowCountGranularity rowCountGranularity,
+                       Map<Set<ColumnRefOperator>, MultiColumnCombinedStats> multiColumnCombinedStats,
+                       Map<ColumnRefOperator, VersionNdv> versionDistinctValues) {
         this.outputRowCount = outputRowCount;
         this.columnStatistics = Collections.unmodifiableMap(columnStatistics);
         this.tableRowCountMayInaccurate = tableRowCountMayInaccurate;
         this.shadowColumns = Collections.unmodifiableCollection(shadowColumns);
+        this.statsSource = statsSource;
+        this.appliedConjuncts = appliedConjuncts;
+        this.estimatedConjuncts = estimatedConjuncts;
+        this.rowCountGranularity = rowCountGranularity;
         this.multiColumnCombinedStats = Collections.unmodifiableMap(multiColumnCombinedStats);
+        this.versionDistinctValues = versionDistinctValues;
     }
 
     public double getOutputRowCount() {
@@ -82,7 +147,9 @@ public class Statistics {
         if (Double.compare(this.outputRowCount, clamped) == 0) {
             return this;
         }
-        return new Statistics(clamped, columnStatistics, tableRowCountMayInaccurate, shadowColumns, multiColumnCombinedStats);
+        return new Statistics(clamped, columnStatistics, tableRowCountMayInaccurate, shadowColumns, statsSource,
+                appliedConjuncts, estimatedConjuncts, rowCountGranularity, multiColumnCombinedStats,
+                versionDistinctValues);
     }
 
     public double getOutputSize(ColumnRefSet outputColumns) {
@@ -151,6 +218,50 @@ public class Statistics {
 
     public boolean isTableRowCountMayInaccurate() {
         return this.tableRowCountMayInaccurate;
+    }
+
+    public StatsSource getStatsSource() {
+        return statsSource;
+    }
+
+    /**
+     * The conjuncts of the scan predicate the row count already includes, as reported by the source that computed
+     * the statistics, or null when it does not report them.
+     */
+    public List<ScalarOperator> getAppliedConjuncts() {
+        return appliedConjuncts;
+    }
+
+    /**
+     * Whether the source that computed these statistics reported the applied conjuncts. A source that reports none
+     * reports an empty list: that is not the same as not reporting at all, where the connector's resolver still
+     * derives them (see ScanAppliedConjuncts).
+     */
+    public boolean hasReportedAppliedConjuncts() {
+        return appliedConjuncts != null;
+    }
+
+    /**
+     * The applied conjuncts whose selectivity the row count includes as an estimate (a partition conjunct matching
+     * some partitions only in part) rather than exactly; empty when none.
+     */
+    public List<ScalarOperator> getEstimatedConjuncts() {
+        return estimatedConjuncts;
+    }
+
+    public RowCountGranularity getRowCountGranularity() {
+        return rowCountGranularity;
+    }
+
+    /**
+     * The NDVs read for the table version scanned, by column (see the field); empty when the source read none.
+     */
+    public Map<ColumnRefOperator, VersionNdv> getVersionDistinctValues() {
+        return versionDistinctValues;
+    }
+
+    public boolean isPartitionGranularRowCount() {
+        return rowCountGranularity == RowCountGranularity.PARTITION;
     }
 
     public ColumnRefSet getUsedColumns() {
@@ -226,7 +337,12 @@ public class Statistics {
                 other.columnStatistics,
                 other.tableRowCountMayInaccurate,
                 other.shadowColumns,
-                other.multiColumnCombinedStats);
+                other.statsSource,
+                other.appliedConjuncts,
+                other.estimatedConjuncts,
+                other.rowCountGranularity,
+                other.multiColumnCombinedStats,
+                other.versionDistinctValues);
     }
 
     public static Builder builder() {
@@ -240,7 +356,12 @@ public class Statistics {
         // columns not used to compute costs
         // which is used by mv rewrite to make the cost accurate
         private Collection<ColumnRefOperator> shadowColumns;
+        private StatsSource statsSource = StatsSource.NONE;
+        private List<ScalarOperator> appliedConjuncts;
+        private List<ScalarOperator> estimatedConjuncts = List.of();
+        private RowCountGranularity rowCountGranularity;
         private final Map<Set<ColumnRefOperator>, MultiColumnCombinedStats> multiColumnCombinedStats;
+        private Map<ColumnRefOperator, VersionNdv> versionDistinctValues = Map.of();
 
 
         public Builder() {
@@ -249,18 +370,28 @@ public class Statistics {
 
         private Builder(double outputRowCount, Map<ColumnRefOperator, ColumnStatistic> columnStatistics,
                         boolean tableRowCountMayInaccurate, Collection<ColumnRefOperator> shadowColumns,
-                        Map<Set<ColumnRefOperator>, MultiColumnCombinedStats> multiColumnCombinedStats) {
+                        StatsSource statsSource, List<ScalarOperator> appliedConjuncts,
+                        List<ScalarOperator> estimatedConjuncts,
+                        RowCountGranularity rowCountGranularity,
+                        Map<Set<ColumnRefOperator>, MultiColumnCombinedStats> multiColumnCombinedStats,
+                        Map<ColumnRefOperator, VersionNdv> versionDistinctValues) {
             this.outputRowCount = outputRowCount;
             this.columnStatistics = new HashMap<>(columnStatistics);
             this.tableRowCountMayInaccurate = tableRowCountMayInaccurate;
             this.shadowColumns = shadowColumns;
+            this.statsSource = statsSource;
+            this.appliedConjuncts = appliedConjuncts;
+            this.estimatedConjuncts = estimatedConjuncts;
+            this.rowCountGranularity = rowCountGranularity;
             this.multiColumnCombinedStats = (multiColumnCombinedStats == null || multiColumnCombinedStats.isEmpty()) ?
                     new HashMap<>() : new HashMap<>(multiColumnCombinedStats);
+            this.versionDistinctValues = versionDistinctValues;
         }
 
         private Builder(double outputRowCount, Map<ColumnRefOperator, ColumnStatistic> columnStatistics,
                         boolean tableRowCountMayInaccurate) {
-            this(outputRowCount, columnStatistics, tableRowCountMayInaccurate, Lists.newArrayList(), new HashMap<>());
+            this(outputRowCount, columnStatistics, tableRowCountMayInaccurate, Lists.newArrayList(),
+                    StatsSource.NONE, null, List.of(), RowCountGranularity.TABLE, new HashMap<>(), Map.of());
         }
 
         public Builder setOutputRowCount(double outputRowCount) {
@@ -317,6 +448,33 @@ public class Statistics {
 
         public Builder setShadowColumns(Collection<ColumnRefOperator> shadowColumns) {
             this.shadowColumns = shadowColumns;
+            return this;
+        }
+
+        public Builder setStatsSource(StatsSource statsSource) {
+            this.statsSource = statsSource;
+            return this;
+        }
+
+        public Builder setAppliedConjuncts(List<ScalarOperator> appliedConjuncts) {
+            this.appliedConjuncts = appliedConjuncts == null ? null : List.copyOf(appliedConjuncts);
+            return this;
+        }
+
+        /** The applied conjuncts (see {@link #setAppliedConjuncts}) the row count includes only as an estimate. */
+        public Builder setEstimatedConjuncts(List<ScalarOperator> estimatedConjuncts) {
+            this.estimatedConjuncts = estimatedConjuncts == null ? List.of() : List.copyOf(estimatedConjuncts);
+            return this;
+        }
+
+        /** The NDVs read for the table version scanned, by column; see {@link #getVersionDistinctValues}. */
+        public Builder setVersionDistinctValues(Map<ColumnRefOperator, VersionNdv> versionDistinctValues) {
+            this.versionDistinctValues = versionDistinctValues == null ? Map.of() : Map.copyOf(versionDistinctValues);
+            return this;
+        }
+
+        public Builder setRowCountGranularity(RowCountGranularity granularity) {
+            this.rowCountGranularity = granularity;
             return this;
         }
 

@@ -41,9 +41,9 @@
 #include "base/concurrency/countdown_latch.h"
 #include "common/compiler_util.h"
 #include "common/status.h"
-#include "exec/pipeline/pipeline_fwd.h"
+#include "common/thread/priority_thread_pool.hpp"
+#include "exec_primitive/pipeline/pipeline_fwd.h"
 #include "gen_cpp/internal_service.pb.h"
-#include "util/priority_thread_pool.hpp"
 
 namespace brpc {
 class Controller;
@@ -52,13 +52,24 @@ class Controller;
 namespace starrocks {
 
 class TExecPlanFragmentParams;
+class BatchWriteMgr;
 class ExecEnv;
+
+namespace orchestration {
+class OrchestrationEnv;
+}
 
 template <typename T>
 class PInternalServiceImplBase : public T {
 public:
-    PInternalServiceImplBase(ExecEnv* exec_env);
+    PInternalServiceImplBase(ExecEnv* exec_env, orchestration::OrchestrationEnv* orchestration_env,
+                             BatchWriteMgr* batch_write_mgr);
     ~PInternalServiceImplBase() override;
+
+    // Override to intercept the call so that we can account the request and response payload sizes
+    void CallMethod(const ::google::protobuf::MethodDescriptor* method, ::google::protobuf::RpcController* controller,
+                    const ::google::protobuf::Message* request, ::google::protobuf::Message* response,
+                    ::google::protobuf::Closure* done) override;
 
     void transmit_data(::google::protobuf::RpcController* controller, const ::starrocks::PTransmitDataParams* request,
                        ::starrocks::PTransmitDataResult* response, ::google::protobuf::Closure* done) override;
@@ -252,6 +263,8 @@ private:
 
 protected:
     ExecEnv* _exec_env;
+    orchestration::OrchestrationEnv* _orchestration_env;
+    BatchWriteMgr* _batch_write_mgr;
 };
 
 } // namespace starrocks

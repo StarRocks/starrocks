@@ -20,7 +20,6 @@
 #include "common/config_compaction_fwd.h"
 #include "common/config_primary_key_fwd.h"
 #include "runtime/current_thread.h"
-#include "runtime/starrocks_metrics.h"
 #include "storage/compaction_task_factory.h"
 
 namespace starrocks {
@@ -166,8 +165,7 @@ Status DefaultCumulativeBaseCompactionPolicy::_pick_rowsets_to_cumulative_compac
                 continue;
             }
         }
-        // meet already compaction rowset
-        if (!rowset->rowset_meta()->is_singleton_delta()) {
+        if (!rowset->rowset_meta()->is_singleton_delta() && !rowset->rowset_meta()->is_segments_overlapping()) {
             // 6-5,<4,3>|2-1 -> <4,3>
             if (_fit_compaction_condition(transient_rowsets, compaction_score)) {
                 *input_rowsets = transient_rowsets;

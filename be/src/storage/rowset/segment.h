@@ -34,23 +34,24 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
 
+#include "base/concurrency/once.h"
+#include "cache/mem_cache/page_handle.h"
 #include "common/statusor.h"
 #include "fs/fs.h"
 #include "gen_cpp/olap_file.pb.h"
 #include "gen_cpp/segment.pb.h"
 #include "gutil/macros.h"
+#include "storage/base/short_key_index.h"
 #include "storage/delta_column_group.h"
 #include "storage/index/inverted/inverted_index_iterator.h"
 #include "storage/options.h"
-#include "storage/rowset/page_handle.h"
 #include "storage/rowset/page_pointer.h"
-#include "storage/short_key_index.h"
 #include "storage/tablet_schema.h"
-#include "util/once.h"
 
 namespace starrocks {
 
@@ -63,6 +64,7 @@ class IndexReadOptions;
 class Schema;
 class SegmentIterator;
 class SegmentReadOptions;
+struct OlapReaderStatistics;
 
 class BitmapIndexIterator;
 class ColumnReader;
@@ -103,14 +105,23 @@ public:
 
     ~Segment();
 
+    // If |stats| is not null and this call reads the footer, the read is added to it.
     Status open(size_t* footer_length_hint, const FooterPointerPB* partial_rowset_footer,
-                const LakeIOOptions& lake_io_opts);
+                const LakeIOOptions& lake_io_opts, OlapReaderStatistics* stats = nullptr);
 
     // may return EndOfFile
     StatusOr<ChunkIteratorPtr> new_iterator(const Schema& schema, const SegmentReadOptions& read_options);
+    StatusOr<ChunkIteratorPtr> new_reusable_iterator(const Schema& iterator_schema, const Schema& output_schema,
+                                                     const SegmentReadOptions& read_options,
+                                                     ChunkIteratorPtr* reusable_slot);
 
+    // Opens the `.cols` file |idx| of |dcg|. The result is not cached, so every caller reads the
+    // footer again: |lake_io_opts| decides whether that read fills the local data cache, and the
+    // read is added to |stats| when it is not null.
     StatusOr<std::shared_ptr<Segment>> new_dcg_segment(const DeltaColumnGroup& dcg, uint32_t idx,
-                                                       const TabletSchemaCSPtr& read_tablet_schema);
+                                                       const TabletSchemaCSPtr& read_tablet_schema,
+                                                       const LakeIOOptions& lake_io_opts = {},
+                                                       OlapReaderStatistics* stats = nullptr);
 
     uint64_t id() const { return _segment_id; }
 
@@ -185,6 +196,11 @@ public:
 
     FileSystem* file_system() const { return _fs.get(); }
 
+    // Use this instead of file_system() whenever the FileSystem must outlive this Segment.
+    // The .vi reader is stored inside the tenann index cache entry, which is not bound to
+    // the Segment/SegmentIterator that loaded it, so a raw FileSystem* would dangle there.
+    const std::shared_ptr<FileSystem>& shared_file_system() const { return _fs; }
+
     const TabletSchema& tablet_schema() const { return *_tablet_schema; }
 
     const TabletSchemaCSPtr tablet_schema_share_ptr() { return _tablet_schema.schema(); }
@@ -193,7 +209,15 @@ public:
 
     const FileInfo& file_info() const { return _segment_file_info; }
 
+    // Open a file handle over this segment's data file with encryption + bundling applied. Anything
+    // that reads segment data directly must use this; a raw new_random_access_file misreads bundled
+    // or encrypted segments.
+    StatusOr<std::unique_ptr<RandomAccessFile>> new_segment_read_file(const LakeIOOptions& lake_io_opts = {});
+
     uint32_t num_rows() const { return _num_rows; }
+
+    // The short key index page, as the footer gives it. Set when the segment is opened.
+    const PagePointer& short_key_index_page() const { return _short_key_index_page; }
 
     // True when the segment footer explicitly marks no .vi file for this segment
     // (e.g. the writer's vector index build threshold was not met). The
@@ -203,8 +227,11 @@ public:
 
     // Load and decode short key index.
     // May be called multiple times, subsequent calls will no op.
-    Status load_index(const LakeIOOptions& lake_io_opts = {});
+    // If |stats| is not null, the read of the index page is added to it; only the call that loads counts.
+    Status load_index(const LakeIOOptions& lake_io_opts = {}, OlapReaderStatistics* stats = nullptr);
     bool has_loaded_index() const;
+    // True only after a successful footer open; a metadata cache entry may still be opening.
+    bool has_opened() const { return invoked(_open_once); }
 
     Status new_inverted_index_iterator(uint32_t cid, InvertedIndexIterator** iter, const SegmentReadOptions& opts,
                                        const IndexReadOptions& index_opt);
@@ -220,10 +247,16 @@ public:
     // read short_key_index, for data check, just used in unit test now
     Status get_short_key_index(std::vector<std::string>* sk_index_values);
 
-    // for cloud native tablet metadata cache.
-    // after the segment is inserted into metadata cache, various indexes will be loaded later when used,
-    // so the segment size in the cache needs to be updated when indexes are loading.
+    // Update the cloud-native segment cache charge. For share-nothing rowsets,
+    // mark the segment dirty when its memory usage may have changed.
     void update_cache_size();
+
+    // A column reader of this segment, sub-column readers included, calls this when its mem_usage()
+    // changes by |delta| bytes after the segment took it, e.g. when it loads an index. mem_usage() adds
+    // up these reports instead of walking every column reader on each call.
+    void add_column_reader_mem_usage(int64_t delta) {
+        _column_readers_mem_usage.fetch_add(delta, std::memory_order_relaxed);
+    }
 
     bool is_default_column(const TabletColumn& column) { return !_column_readers.contains(column.unique_id()); }
 
@@ -243,9 +276,15 @@ public:
     // for ut test
     void set_num_rows(uint32_t num_rows) { _num_rows = num_rows; }
 
+    bool consume_lazy_mem_update() { return _lazy_mem_update.exchange(false, std::memory_order_acq_rel); }
+
 #ifdef BE_TEST
     static void toggle_batch_update_cache_mode(bool enabled) { _s_allow_batch_update_mode = enabled; }
 #endif
+
+    // Whether the segment-level zone maps exclude the whole segment for |read_options|.pred_tree_for_zone_map: the
+    // test new_iterator() applies before it reads anything. It reads only the footer, which an open segment holds.
+    bool pruned_by_segment_zone_map(const SegmentReadOptions& read_options);
 
 private:
     friend struct SegmentZoneMapPruner;
@@ -277,7 +316,7 @@ private:
         TabletSchemaCSPtr _schema;
     };
 
-    Status _load_index(const LakeIOOptions& lake_io_opts);
+    Status _load_index(const LakeIOOptions& lake_io_opts, OlapReaderStatistics* stats);
 
     void _reset();
 
@@ -295,13 +334,14 @@ private:
 
     // open segment file and read the minimum amount of necessary information (footer)
     Status _open(size_t* footer_length_hint, const FooterPointerPB* partial_rowset_footer,
-                 const LakeIOOptions& lake_io_opts);
+                 const LakeIOOptions& lake_io_opts, OlapReaderStatistics* stats);
     Status _create_column_readers(SegmentFooterPB* footer);
 
     Status _check_column_unique_id_uniqueness(SegmentFooterPB* footer,
                                               std::unordered_map<uint32_t, uint32_t>& column_id_to_footer_ordinal);
 
     StatusOr<ChunkIteratorPtr> _new_iterator(const Schema& schema, const SegmentReadOptions& read_options);
+    Status _prune_by_segment_zone_map(const SegmentReadOptions& read_options);
 
     bool _use_segment_zone_map_filter(const SegmentReadOptions& read_options);
 
@@ -323,6 +363,10 @@ private:
     // This means that this segment has no data for that column, which may be added
     // after this segment is generated.
     std::map<int32_t, std::unique_ptr<ColumnReader>> _column_readers;
+    // Sum of mem_usage() over _column_readers: each reader is added when the segment takes it, and
+    // add_column_reader_mem_usage() applies every later change. Signed, because a reader the segment
+    // never took (only unit tests create one) still reports its changes here.
+    std::atomic<int64_t> _column_readers_mem_usage{0};
 
     // used to guarantee that short key index will be loaded at most once in a thread-safe way
     OnceFlag _load_index_once;
@@ -330,6 +374,10 @@ private:
     PageHandle _sk_index_handle;
     // short key index decoder
     std::unique_ptr<ShortKeyIndexDecoder> _sk_index_decoder;
+
+    // Published size of the loaded short key index. Memory samplers must not inspect
+    // its handle or decoder while another reader is still loading it.
+    std::atomic<size_t> _loaded_key_index_mem_usage{0};
 
     std::unique_ptr<FileEncryptionInfo> _encryption_info;
 
@@ -340,6 +388,9 @@ private:
     lake::TabletManager* _tablet_manager = nullptr;
     // used to guarantee that segment will be opened at most once in a thread-safe way
     OnceFlag _open_once;
+
+    // for share nothing, set to true after update_cache_size() is called
+    std::atomic<bool> _lazy_mem_update{false};
 #ifdef BE_TEST
     static bool _s_allow_batch_update_mode;
 #endif

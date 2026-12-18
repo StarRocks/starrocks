@@ -33,13 +33,17 @@ import com.starrocks.warehouse.cngroup.ComputeResource;
 import mockit.Expectations;
 import mockit.Mock;
 import mockit.MockUp;
+import org.apache.commons.lang3.reflect.FieldUtils;
+import org.apache.commons.lang3.reflect.MethodUtils;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadPoolExecutor;
 
 import static com.starrocks.load.streamload.StreamLoadHttpHeader.HTTP_BATCH_WRITE_INTERVAL_MS;
 import static com.starrocks.load.streamload.StreamLoadHttpHeader.HTTP_BATCH_WRITE_PARALLEL;
@@ -496,4 +500,91 @@ public class BatchWriteMgrTest extends BatchWriteTestBase {
         assertEquals(TStatusCode.INVALID_ARGUMENT, result2.getStatus().getStatus_code());
         assertTrue(result2.getStatus().getError_msgs().get(0).contains("does not match"));
     }
+
+    @Test
+    public void testOnStoppedClearsLeaderSessionStateAndShutsDownPools() throws Exception {
+        // mergeCommitJobs holds in-flight merge-commit jobs created on this leader; after
+        // demotion the next leader picks fresh coordinator backends per table. The owned
+        // threadPoolExecutor and coordinatorBackendAssigner are shut down so their worker
+        // threads exit promptly during the drain, and start() rebuilds them on re-election.
+        @SuppressWarnings("unchecked")
+        Map<BatchWriteId, MergeCommitJob> jobs = (Map<BatchWriteId, MergeCommitJob>)
+                FieldUtils.readField(batchWriteMgr, "mergeCommitJobs", true);
+        // Seed two jobs through the public API so onStopped() actually walks the map and
+        // calls coordinatorBackendAssigner.unregisterBatchWrite for each entry.
+        StreamLoadKvParams params1 = new StreamLoadKvParams(new HashMap<>() {
+            {
+                put(HTTP_BATCH_WRITE_INTERVAL_MS, "1000");
+                put(HTTP_BATCH_WRITE_PARALLEL, "1");
+            }
+        });
+        StreamLoadKvParams params2 = new StreamLoadKvParams(new HashMap<>() {
+            {
+                put(HTTP_BATCH_WRITE_INTERVAL_MS, "10000");
+                put(HTTP_BATCH_WRITE_PARALLEL, "1");
+            }
+        });
+        assertTrue(batchWriteMgr.requestCoordinatorBackends(tableId1, params1, UserIdentity.ROOT).isOk());
+        assertTrue(batchWriteMgr.requestCoordinatorBackends(tableId2, params2, UserIdentity.ROOT).isOk());
+        assertEquals(2, jobs.size(), "precondition: two merge-commit jobs registered");
+
+        java.util.concurrent.ThreadPoolExecutor poolBeforeStop =
+                (java.util.concurrent.ThreadPoolExecutor) FieldUtils.readField(
+                        batchWriteMgr, "threadPoolExecutor", true);
+
+        MethodUtils.invokeMethod(batchWriteMgr, true, "onStopped");
+
+        assertTrue(jobs.isEmpty(), "mergeCommitJobs must be cleared on demotion");
+        assertTrue(poolBeforeStop.isShutdown(),
+                "threadPoolExecutor must be shut down on demotion so workers can exit");
+
+        // A subsequent start() must rebuild the pool so the daemon is reusable.
+        batchWriteMgr.start();
+        java.util.concurrent.ThreadPoolExecutor poolAfterRestart =
+                (java.util.concurrent.ThreadPoolExecutor) FieldUtils.readField(
+                        batchWriteMgr, "threadPoolExecutor", true);
+        assertFalse(poolAfterRestart.isShutdown(),
+                "threadPoolExecutor must be rebuilt on re-election");
+    }
+
+    @Test
+    public void testOnStoppedSwallowsAssignerStopFailure() throws Exception {
+        // The per-handler try/catch around coordinatorBackendAssigner.stop() must absorb
+        // any failure so the rest of the drain (mergeCommitJobs clear and threadPoolExecutor
+        // shutdown) still runs.
+        CoordinatorBackendAssigner throwingAssigner = new CoordinatorBackendAssigner() {
+            @Override
+            public void start() {
+            }
+
+            @Override
+            public void stop() {
+                throw new RuntimeException("simulated assigner stop failure");
+            }
+
+            @Override
+            public void registerBatchWrite(long id, ComputeResource computeResource, TableId tableId, int expectParallel) {
+            }
+
+            @Override
+            public void unregisterBatchWrite(long id) {
+            }
+
+            @Override
+            public Optional<List<ComputeNode>> getBackends(long id) {
+                return Optional.empty();
+            }
+        };
+        FieldUtils.writeField(batchWriteMgr, "coordinatorBackendAssigner", throwingAssigner, true);
+
+        ThreadPoolExecutor poolBeforeStop = (ThreadPoolExecutor)
+                FieldUtils.readField(batchWriteMgr, "threadPoolExecutor", true);
+
+        // Should not throw despite assigner.stop() throwing.
+        MethodUtils.invokeMethod(batchWriteMgr, true, "onStopped");
+
+        assertTrue(poolBeforeStop.isShutdown(),
+                "threadPoolExecutor must still be shut down even when assigner.stop() throws");
+    }
+
 }

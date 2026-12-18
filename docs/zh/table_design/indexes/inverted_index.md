@@ -1,7 +1,9 @@
 ---
 displayed_sidebar: docs
+description: "How to create and use full-text inverted indexes in StarRocks to accelerate text keyword searches by indexing individual words."
 toc_max_heading_level: 4
 sidebar_position: 50
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 import Beta from '../../_assets/commonMarkdown/_beta.mdx'
@@ -28,7 +30,7 @@ StarRocks 将其底层数据存储在按列组织的数据文件中。每个数�
 
 ### 创建全文倒排索引
 
-在创建全文倒排索引之前，需要启用 FE 配置项 `enable_experimental_gin`。
+在 v4.2.0 中，创建全文倒排索引之前，需要启用 FE 配置项 `enable_experimental_gin`。自 v4.2.1 起，该配置项已移除，无需此步骤。
 
 ```sql
 ADMIN SET FRONTEND CONFIG ("enable_experimental_gin" = "true");
@@ -104,6 +106,9 @@ ALTER TABLE t DROP index idx;
 - `<col_name> (NOT) MATCH_ALL 'keyword1, keyword2'`
 
 其中，keyword 必须为字符串字面量，不支持表达式。
+
+对于可为空的索引列，值为 `NULL` 的行不会出现在 `NOT MATCH`、`NOT MATCH_ANY` 和 `NOT MATCH_ALL` 的查询结果中。
+
 1. 创建一个表并插入几行测试数据。
 
       ```SQL
@@ -157,7 +162,7 @@ ALTER TABLE t DROP index idx;
   
 **注意：**
 
-- 在查询过程中，`MATCH`可以使用 `%` 进行模糊匹配，格式为 `%keyword%`。但关键词必须包含单词的一部分。例如，如果关键词是 <code>starrocks&nbsp;</code>，则无法匹配单词 `starrocks`，因为它包含空格。
+- 在查询过程中，`MATCH`可以使用 `%` 进行模糊匹配，格式为 `%keyword%`。但关键词必须包含单词的一部分。例如，如果关键词是 `starrocks `，则无法匹配单词 `starrocks`，因为它包含空格。
 
     ```SQL
     MySQL [example_db]> SELECT * FROM t WHERE t.value MATCH "star%";
@@ -172,6 +177,8 @@ ALTER TABLE t DROP index idx;
     MySQL [example_db]> SELECT * FROM t WHERE t.value MATCH "starrocks ";
     Empty set (0.02 sec)
     ```
+
+- 对于内置实现（`imp_lib` = `builtin`）且 `parser` 为 `english` 的倒排索引，`MATCH` 关键词中的 `_` 匹配任意单个字符。英文分词后的词只包含字母和数字，不会含有 `_`。例如，`MATCH "c_che"` 可以匹配 `cache` 和 `c4che`。使用其他分词器时，`_` 只匹配字符 `_` 本身。
 
 - 如果使用英文或多语言分词构建全文倒排索引，存储时会将大写英文单词转换为小写。因此，在使用`MATCH`查询时，关键词需要是小写而不是大写，以利用全文倒排索引定位数据行。
 
@@ -401,4 +408,38 @@ DISTRIBUTED BY HASH(`id1`);
 
 ```SQL
 CREATE INDEX idx_gram ON t (v) USING GIN('parser' = 'english', 'imp_lib' = 'builtin', 'dict_gram_num' = '3');
+```
+
+### lower_case
+
+`lower_case` 参数仅适用于使用英文分词（`"parser" = "english"`）的 builtin 倒排索引实现。该参数控制在构建索引以及匹配查询时是否将英文 token 归一化为小写。
+
+#### 参数详情
+
+| 参数 | 默认值 | 有效值 | 描述 |
+|------|-------|-------|------|
+| `lower_case` | `true` | `true`、`false` | 是否将英文 token 归一化为小写。仅在 `"imp_lib" = "builtin"` 且 `"parser" = "english"` 时有效。 |
+
+- `true`（默认）：在构建索引和匹配查询关键词时都会将大写英文字母转换为小写，因此匹配不区分大小写。这与原有行为保持一致。
+- `false`：在构建索引和匹配时都保留大小写，因此匹配区分大小写。当需要区分仅大小写不同的词（如 `Apple`、`apple`、`APPLE`）时使用。
+
+#### 示例
+
+创建一个区分大小写的 builtin 英文倒排索引：
+
+```SQL
+CREATE TABLE `t_case` (
+    `id1` bigint(20) NOT NULL COMMENT "",
+    `value` varchar(255) NOT NULL COMMENT "",
+    INDEX gin_cs (`value`) USING GIN (
+        "parser" = "english",
+        "imp_lib" = "builtin",
+        "lower_case" = "false"
+    ) COMMENT 'case-sensitive builtin english index'
+)
+DUPLICATE KEY(`id1`)
+DISTRIBUTED BY HASH(`id1`)
+PROPERTIES (
+    "replicated_storage" = "false"
+);
 ```

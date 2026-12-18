@@ -131,7 +131,7 @@ public class AnalyzeShowTest {
         String sql = "SHOW AUTHENTICATION;";
         ShowAuthenticationStmt stmt = (ShowAuthenticationStmt) analyzeSuccess(sql);
         Assertions.assertFalse(stmt.isAll());
-        Assertions.assertEquals("root", stmt.getUser().getUser());
+        Assertions.assertNull(stmt.getUser());
 
         sql = "SHOW ALL AUTHENTICATION;";
         stmt = (ShowAuthenticationStmt) analyzeSuccess(sql);
@@ -140,6 +140,7 @@ public class AnalyzeShowTest {
 
         sql = "SHOW AUTHENTICATION FOR xx";
         analyzeFail(sql, "cannot find user 'xx'@'%'!");
+        analyzeFail(sql, "it can view its own authentication information with SHOW AUTHENTICATION without FOR");
 
         ConnectContext context = AnalyzeTestUtil.getConnectContext();
         CreateUserStmt createUserStmt = (CreateUserStmt) UtFrameUtils.parseStmtWithNewParser(
@@ -184,5 +185,28 @@ public class AnalyzeShowTest {
                 "`test`.`t0` ORDER BY `PartitionId` ASC LIMIT 10\"");
         Assertions.assertEquals(" LIMIT 10",
                 AstToStringBuilder.toString(showPartitionsStmt.getLimitElement()));
+    }
+
+    @Test
+    public void testShowCreateFunctionResolvesDatabase() {
+        analyzeSuccess("show create function some_fn(int)");
+        analyzeSuccess("show create function test.some_fn(int, varchar(32))");
+    }
+
+    @Test
+    public void testShowCreateGlobalFunction() {
+        analyzeSuccess("show create global function my_global_fn(int)");
+        analyzeSuccess("show create global function my_global_fn(varchar(12), string)");
+    }
+
+    @Test
+    public void testShowCreateFunctionRejectsInvalidArgSize() {
+        analyzeFail("show create function test.some_fn(varchar(0))",
+                "Varchar size must be > 0: 0");
+    }
+
+    @Test
+    public void testShowCreateGlobalFunctionRejectsDbQualifier() {
+        analyzeFail("show create global function some_db.my_global_fn(int)");
     }
 }

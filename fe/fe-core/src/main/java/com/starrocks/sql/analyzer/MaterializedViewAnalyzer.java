@@ -44,6 +44,7 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.catalog.PartitionType;
+import com.starrocks.catalog.SqlFunction;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.common.Config;
@@ -60,11 +61,13 @@ import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.sql.analyzer.mv.IVMAnalyzer;
+import com.starrocks.sql.analyzer.mv.IvmTrialRewriter;
 import com.starrocks.sql.analyzer.mv.MVBaseTablePartitionHandlers;
 import com.starrocks.sql.analyzer.mv.MVPartitionCheckContext;
 import com.starrocks.sql.analyzer.mv.RowIdStrategy;
 import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.AlterMaterializedViewStmt;
+import com.starrocks.sql.ast.AstTraverser;
 import com.starrocks.sql.ast.AstVisitorExtendInterface;
 import com.starrocks.sql.ast.CancelRefreshMaterializedViewStmt;
 import com.starrocks.sql.ast.ColWithComment;
@@ -78,6 +81,7 @@ import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.OrderByElement;
 import com.starrocks.sql.ast.PartitionRangeDesc;
 import com.starrocks.sql.ast.QualifiedName;
+import com.starrocks.sql.ast.QueryRelation;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.RandomDistributionDesc;
 import com.starrocks.sql.ast.RangeDistributionDesc;
@@ -86,15 +90,19 @@ import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.sql.ast.SetOperationRelation;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.TableRef;
+import com.starrocks.sql.ast.TableRelation;
 import com.starrocks.sql.ast.ViewRelation;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprSubstitutionMap;
 import com.starrocks.sql.ast.expression.ExprSubstitutionVisitor;
 import com.starrocks.sql.ast.expression.ExprToSql;
 import com.starrocks.sql.ast.expression.ExprUtils;
+import com.starrocks.sql.ast.expression.FieldReference;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.IntLiteral;
+import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.SlotRef;
+import com.starrocks.sql.ast.expression.Subquery;
 import com.starrocks.sql.ast.expression.TimestampArithmeticExpr;
 import com.starrocks.sql.ast.expression.TypeDef;
 import com.starrocks.sql.common.PListCell;
@@ -134,8 +142,11 @@ import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -146,6 +157,7 @@ import static com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter.DEFAULT
 
 public class MaterializedViewAnalyzer {
     private static final Logger LOG = LogManager.getLogger(MaterializedViewAnalyzer.class);
+    private static final ThreadLocal<Boolean> REANALYZING_EXISTING_MV = ThreadLocal.withInitial(() -> false);
 
     private static final Set<JDBCTable.ProtocolType> SUPPORTED_JDBC_PARTITION_TYPE =
             ImmutableSet.of(JDBCTable.ProtocolType.MYSQL, JDBCTable.ProtocolType.MARIADB);
@@ -167,6 +179,24 @@ public class MaterializedViewAnalyzer {
 
     public static void analyze(StatementBase stmt, ConnectContext session) {
         new MaterializedViewAnalyzerVisitor().visit(stmt, session);
+    }
+
+    /** Runs {@code analysis} as the re-analysis of an existing mv's reconstructed DDL (ALTER ... ACTIVE). */
+    public static void reanalyzeExistingMv(Runnable analysis) {
+        boolean previous = REANALYZING_EXISTING_MV.get();
+        REANALYZING_EXISTING_MV.set(true);
+        try {
+            analysis.run();
+        } finally {
+            REANALYZING_EXISTING_MV.set(previous);
+        }
+    }
+
+    public static void validateGeoOutputColumn(Type type, String columnName) {
+        if (type.isGeoType() || type.hasNestedGeoType()) {
+            throw new SemanticException(
+                    "GEOGRAPHY/GEOMETRY types are not supported as materialized view columns: column '%s'", columnName);
+        }
     }
 
     public static Set<BaseTableInfo> getBaseTableInfos(QueryStatement queryStatement) {
@@ -288,15 +318,67 @@ public class MaterializedViewAnalyzer {
         return col;
     }
 
-    /** Move/prepend {@code __ROW_ID__} to the head of the sort-keys list. */
-    private static List<String> prependRowIdToKeys(List<String> existing) {
-        List<String> result = Lists.newArrayList(IvmOpUtils.COLUMN_ROW_ID);
-        if (existing != null) {
-            existing.stream()
-                    .filter(k -> !IvmOpUtils.COLUMN_ROW_ID.equalsIgnoreCase(k))
-                    .forEach(result::add);
+    /**
+     * How an mv's key columns relate to its sort key. A duplicate-key mv has no row identity of its own, so
+     * its key columns ARE its sort key and both lists are equal; an incremental mv is keyed by
+     * {@code __ROW_ID__}, so the two can differ.
+     */
+    private record MvKeyLayout(List<String> keyColumns, List<String> sortKeyColumns) {
+        static MvKeyLayout merged(List<String> columns) {
+            List<String> shared = columns == null ? Lists.newArrayList() : columns;
+            return new MvKeyLayout(shared, shared);
         }
-        return result;
+
+        boolean isSortKeyIndependent() {
+            return !keyColumns.equals(sortKeyColumns);
+        }
+    }
+
+    private static MvKeyLayout resolveMvKeyLayout(CreateMaterializedViewStatement statement,
+                                                  ConnectContext context) {
+        checkIvmSortKeySupported(statement, context);
+        if (statement.getRowIdStrategy() == null) {
+            // A duplicate-key mv's key columns ARE its sort key; an empty list is chosen from the columns
+            // once they exist.
+            return MvKeyLayout.merged(statement.getSortKeys());
+        }
+        // An incremental mv is keyed by __ROW_ID__ alone, whichever row-id strategy produced it. An ORDER BY
+        // is then a sort key of its own; without one the mv sorts by that key column.
+        List<String> rowIdKey = Lists.newArrayList(IvmOpUtils.COLUMN_ROW_ID);
+        return CollectionUtils.isEmpty(statement.getOrderByElements())
+                ? MvKeyLayout.merged(rowIdKey)
+                : new MvKeyLayout(rowIdKey, statement.getSortKeys());
+    }
+
+    /**
+     * A range-distributed table derives its tablet boundaries from its sort key, which the storage engine
+     * requires to equal the primary key -- and an incremental mv's primary key is the derived
+     * {@code __ROW_ID__}, a column the user cannot name. An {@code ORDER BY} there could therefore only be
+     * reinterpreted, so it is rejected. A duplicate-key mv is exempt, as it is for CREATE TABLE.
+     */
+    private static void checkIvmSortKeySupported(CreateMaterializedViewStatement statement,
+                                                ConnectContext context) {
+        if (statement.getRowIdStrategy() == null || CollectionUtils.isEmpty(statement.getOrderByElements())) {
+            return;
+        }
+        // Only for a range distribution this CREATE selects: RANGE has no SQL syntax, so an explicit desc
+        // means a reconstructed DDL, and rejecting one would leave an existing mv unable to reactivate.
+        if (statement.getDistributionDesc() == null && AnalyzerUtils.isEnableMvRangeDistribution(context)) {
+            throw new SemanticException("ORDER BY is not supported on a range-distributed incremental "
+                    + "materialized view. Add DISTRIBUTED BY HASH(...) to sort by the ORDER BY columns, "
+                    + "or remove ORDER BY.");
+        }
+    }
+
+    /**
+     * Whether an incremental mv ends up range-distributed: RANGE has no SQL syntax, so it is either
+     * selected for an omitted clause or injected by internal DDL reconstruction.
+     */
+    private static boolean usesRangeDistribution(CreateMaterializedViewStatement statement,
+                                                 boolean enableMvRangeDistribution) {
+        DistributionDesc distributionDesc = statement.getDistributionDesc();
+        return distributionDesc instanceof RangeDistributionDesc
+                || (distributionDesc == null && enableMvRangeDistribution);
     }
 
     static class MaterializedViewAnalyzerVisitor implements AstVisitorExtendInterface<Void, ConnectContext> {
@@ -306,6 +388,22 @@ public class MaterializedViewAnalyzer {
             HOUR,
             MINUTE,
             SECOND
+        }
+
+        private static void rejectCurrentTimeFunction(CreateMaterializedViewStatement statement) {
+            // Rejecting a re-analysis would leave an mv created before this check unable to reactivate.
+            if (REANALYZING_EXISTING_MV.get()) {
+                return;
+            }
+            Optional<FunctionCallExpr> timeFunction =
+                    AnalyzerUtils.findCurrentTimeFunction(statement.getQueryStatement());
+            if (timeFunction.isEmpty()) {
+                return;
+            }
+            throw new SemanticException(String.format("Incremental refresh does not support %s in the materialized "
+                    + "view definition: rows already in the materialized view are not re-evaluated as time passes. "
+                    + "Use refresh_mode = 'pct', or keep a time window with the partition_retention_condition "
+                    + "property", ExprToSql.toSql(timeFunction.get())), timeFunction.get().getPos());
         }
 
         @Override
@@ -370,6 +468,9 @@ public class MaterializedViewAnalyzer {
                     statement.getQueryStopIndex()));
 
             MaterializedView.RefreshMode refreshMode = IVMAnalyzer.getRefreshMode(statement);
+            if (refreshMode.isIncremental()) {
+                rejectCurrentTimeFunction(statement);
+            }
             if (refreshMode.isIncrementalOrAuto()) {
                 IVMAnalyzer ivmAnalyzer = new IVMAnalyzer(context, statement, statement.getQueryStatement());
                 Optional<IVMAnalyzer.IVMAnalyzeResult> ivmAnalyzeResult = ivmAnalyzer.rewrite(refreshMode);
@@ -378,14 +479,19 @@ public class MaterializedViewAnalyzer {
                     queryStatement = result.queryStatement();
                     // re-analyze again
                     Analyzer.analyze(queryStatement, context);
-                    statement.setIvmViewDef(AstToSQLBuilder.buildSimple(queryStatement));
                     statement.setQueryStatement(queryStatement);
                     // All incremental MVs are PK tables; the row-id strategy decides how __ROW_ID__ is sourced.
                     statement.setKeysType(KeysType.PRIMARY_KEYS);
                     statement.setRowIdStrategy(result.rowIdStrategy());
                     statement.setCurrentRefreshMode(result.currentRefreshMode());
                 } else {
-                    // if not ivm, set query statement directly
+                    // AUTO mode swallows the IVM SemanticException and falls back to PCT, but the trial may
+                    // have prepended __ROW_ID__ to the query in place before bailing. Re-parse the pre-trial
+                    // SQL so the PCT MV is built from the original query, not the half-rewritten one.
+                    queryStatement = (QueryStatement) SqlParser.parse(statement.getInlineViewDef(),
+                            context.getSessionVariable()).get(0);
+                    Analyzer.analyze(queryStatement, context);
+                    statement.setQueryStatement(queryStatement);
                     statement.setCurrentRefreshMode(MaterializedView.RefreshMode.PCT);
                 }
             } else {
@@ -422,14 +528,9 @@ public class MaterializedViewAnalyzer {
 
             // set the columns into createMaterializedViewStatement
             List<ColWithComment> colWithComments = statement.getColWithComments();
-            List<String> keyCols = statement.getSortKeys();
-            if (statement.getRowIdStrategy() == RowIdStrategy.AUTO_INCREMENT) {
-                // AUTO_INCREMENT __ROW_ID__ is the PK; force it to be the leading sort key.
-                keyCols = prependRowIdToKeys(keyCols);
-                statement.setSortKeys(keyCols);
-            }
+            MvKeyLayout keyLayout = resolveMvKeyLayout(statement, context);
             List<Pair<Column, Integer>> mvColumnPairs = genMaterializedViewColumns(statement.getKeysType(),
-                    statement.getRowIdStrategy(), queryStatement, colWithComments, keyCols);
+                    statement.getRowIdStrategy(), queryStatement, colWithComments, keyLayout);
             List<Column> mvColumns = mvColumnPairs.stream().map(pair -> pair.first).collect(Collectors.toList());
             statement.setMvColumnItems(mvColumns);
 
@@ -461,17 +562,21 @@ public class MaterializedViewAnalyzer {
                 // check partition expression all in column list and
                 // write the expr into partitionExpDesc if partition expression exists
                 checkExpInColumn(statement);
-                // replace partition by expr with resolved partition by expr
+                // replace partition by expr with resolved partition by expr; outputColumnPositions gets the positions
+                // of the partition columns that are generated partition columns of the ref base table by definition
+                Set<Integer> outputColumnPositions = Sets.newHashSet();
                 Map<Integer, Expr> changedPartitionByExprs = getBaseTableExprToGeneratedColumnMap(context,
-                        aliasTableMap, statement.getPartitionByExprs(), statement.getQueryStatement());
+                        aliasTableMap, statement, columnExprMap, outputColumnPositions);
                 // check partition expression is supported
-                checkPartitionColumnExprs(statement, columnExprMap, changedPartitionByExprs, aliasTableMap, context);
+                checkPartitionColumnExprs(statement, columnExprMap, changedPartitionByExprs, outputColumnPositions,
+                        aliasTableMap, context);
                 // check whether partition expression functions are allowed if it exists
                 checkPartitionExpPatterns(statement);
+                // check window function can be used in partitioned mv; must run before the table names in
+                // partition exprs are replaced with the base table's, which may differ in case from the query's
+                checkWindowFunctions(statement);
                 // check partition column must be base table's partition column
                 checkPartitionColumnWithBaseTable(statement, changedPartitionByExprs, aliasTableMap);
-                // check window function can be used in partitioned mv
-                checkWindowFunctions(statement);
                 // determine mv partition 's type: list or range
                 checkMVPartitionInfoType(statement, aliasTableMap);
                 // deduce generate partition infos for list partition expressions
@@ -481,6 +586,11 @@ public class MaterializedViewAnalyzer {
             }
             // check and analyze distribution
             checkDistribution(context, statement, aliasTableMap);
+            // The trial target must observe the final target schema and normalized distribution.
+            // AUTO retains its existing fallback contract and does not run CREATE-time trial compilation.
+            if (refreshMode.isIncremental()) {
+                IvmTrialRewriter.runTrial(context, statement, queryStatement);
+            }
             return null;
         }
 
@@ -577,6 +687,26 @@ public class MaterializedViewAnalyzer {
         }
 
         /**
+         * The column list of a new incremental mv may name only the user query's columns, leaving the hidden ones
+         * the IVM rewrite added to their generated names.
+         */
+        private static List<ColWithComment> withIvmInternalColumns(List<ColWithComment> colWithComments,
+                                                                   List<String> columnNames) {
+            long queryColumnCount = columnNames.stream().filter(name -> !IvmOpUtils.isIvmInternalColumn(name)).count();
+            if (colWithComments.size() != queryColumnCount) {
+                return colWithComments;
+            }
+            List<ColWithComment> fullList = Lists.newArrayList();
+            int next = 0;
+            for (String columnName : columnNames) {
+                fullList.add(IvmOpUtils.isIvmInternalColumn(columnName)
+                        ? new ColWithComment(columnName, null, NodePosition.ZERO)
+                        : colWithComments.get(next++));
+            }
+            return fullList;
+        }
+
+        /**
          * NOTE: order or column names of the defined query may be changed when generating.
          *
          * @return : Generate materialized view's columns and corresponding output expression index pair
@@ -586,7 +716,7 @@ public class MaterializedViewAnalyzer {
                                                                        RowIdStrategy rowIdStrategy,
                                                                        QueryStatement queryStatement,
                                                                        List<ColWithComment> colWithComments,
-                                                                       List<String> keyCols) {
+                                                                       MvKeyLayout keyLayout) {
             // note: PRIMARY_KEYS uses REPLACE aggregate type for now
             AggregateType aggregateType = keysType == KeysType.DUP_KEYS ?
                     AggregateType.NONE : AggregateType.REPLACE;
@@ -596,20 +726,54 @@ public class MaterializedViewAnalyzer {
             Scope queryScope = queryStatement.getQueryRelation().getScope();
             List<Field> relationFields = queryScope.getRelationFields().getAllFields();
             if (colWithComments != null) {
+                if (rowIdStrategy != null) {
+                    colWithComments = withIvmInternalColumns(colWithComments, columnNames);
+                }
                 if (colWithComments.size() != relationFields.size()) {
                     ErrorReport.reportSemanticException(ErrorCode.ERR_VIEW_WRONG_LIST);
                 }
-                for (ColWithComment colWithComment : colWithComments) {
-                    FeNameFormat.checkColumnName(colWithComment.getColName());
+                for (int i = 0; i < colWithComments.size(); ++i) {
+                    String colName = colWithComments.get(i).getColName();
+                    // An IVM MV's column list includes the internal columns this analyzer generated
+                    // (__ROW_ID__, __AGG_STATE_*), whose names may hold characters a user-typed name
+                    // may not -- e.g. __AGG_STATE_count(*). Exempt only a name identical to the one
+                    // generated for that position, so a user-authored name is still checked.
+                    if (rowIdStrategy != null && IvmOpUtils.isIvmInternalColumn(colName)
+                            && colName.equals(columnNames.get(i))) {
+                        continue;
+                    }
+                    FeNameFormat.checkVirtualColumnNameNotUsed(colName);
+                    // An existing mv's DDL lists the names it was created with, including generated ones such as
+                    // count(*) that the shared-nothing column name format rejects.
+                    if (!REANALYZING_EXISTING_MV.get()) {
+                        FeNameFormat.checkColumnName(colName);
+                    }
                 }
             }
             List<Column> mvColumns = Lists.newArrayList();
             for (int i = 0; i < relationFields.size(); ++i) {
-                Type type = AnalyzerUtils.transformTableColumnType(relationFields.get(i).getType(), false);
+                Type outputType = relationFields.get(i).getType();
                 String colName = columnNames.get(i);
                 boolean colNullable = relationFields.get(i).isNullable();
                 if (colWithComments != null) {
                     colName = colWithComments.get(i).getColName();
+                }
+                validateGeoOutputColumn(outputType, colName);
+                Type type = AnalyzerUtils.transformTableColumnType(outputType, false);
+                // A materialized view is stored as a native OLAP table. VARIANT (and complex types that
+                // nest it) has no native storage write path, so a generated MV column carrying VARIANT
+                // would abort the BE on refresh (the storage LogicalType dispatch hits its default
+                // LOG(FATAL) for TYPE_VARIANT) -- exactly the case ColumnDefAnalyzer rejects for CREATE
+                // TABLE. The MV column path does not go through ColumnDefAnalyzer, so reject it here too.
+                if (type.containsVariant()) {
+                    throw new SemanticException(
+                            "VARIANT is not supported as a column type for materialized views: column '" +
+                                    colName + "'");
+                }
+                // FILE (external file reference) has no native storage either.
+                if (type.containsFile()) {
+                    throw new SemanticException(
+                            "FILE is not supported as a column type for materialized views: column '" + colName + "'");
                 }
                 Column column = new Column(colName, type, colNullable);
                 if (IvmOpUtils.COLUMN_ROW_ID.equalsIgnoreCase(colName)) {
@@ -630,23 +794,23 @@ public class MaterializedViewAnalyzer {
                 mvColumns.add(column);
             }
 
-            // Append the storage-filled __ROW_ID__. Final position is decided by the reorder step
-            // below (caller has already put __ROW_ID__ at the head of keyCols).
+            // Append the storage-filled __ROW_ID__. Final position is decided by the reorder step below.
             // QUERY_COMPUTED MVs already have __ROW_ID__ from the loop above (IVMAnalyzer adds it).
             if (rowIdStrategy == RowIdStrategy.AUTO_INCREMENT) {
                 mvColumns.add(createAutoIncrementRowIdColumn());
             }
 
             // set duplicate key, when sort key is set, it is dup key col.
-            if (CollectionUtils.isEmpty(keyCols)) {
-                keyCols = chooseSortKeysByDefault(mvColumns);
+            List<String> sortKeyColumns = keyLayout.sortKeyColumns();
+            if (CollectionUtils.isEmpty(sortKeyColumns)) {
+                sortKeyColumns = chooseSortKeysByDefault(mvColumns);
             }
 
-            if (keyCols.isEmpty()) {
+            if (sortKeyColumns.isEmpty()) {
                 throw new SemanticException("Sort key of materialized view is empty");
             }
 
-            if (keyCols.size() > mvColumns.size()) {
+            if (sortKeyColumns.size() > mvColumns.size()) {
                 throw new SemanticException("The number of sort key should be less than the number of columns.");
             }
 
@@ -661,18 +825,26 @@ public class MaterializedViewAnalyzer {
                 }
             }
 
+            // Key columns must lead the schema, so an independent sort key is validated but keeps its query
+            // position; the index meta refers to those columns by position instead.
+            List<String> keyColumns = keyLayout.isSortKeyIndependent()
+                    ? keyLayout.keyColumns() : sortKeyColumns;
+            if (keyLayout.isSortKeyIndependent()) {
+                Set<String> seenSortKeys = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
+                for (String columnName : sortKeyColumns) {
+                    checkSortKeyColumn(columnMap, columnName);
+                    if (!seenSortKeys.add(columnName)) {
+                        throw new SemanticException("Duplicate sort key column " + columnName
+                                + " is not allowed.");
+                    }
+                }
+            }
+
             List<Pair<Column, Integer>> reorderedColumns = new ArrayList<>();
             Set<String> usedColumns = new LinkedHashSet<>();
-            for (String columnName : keyCols) {
-                Pair<Column, Integer> columnPair = columnMap.get(columnName);
-                if (columnPair == null || columnPair.first == null) {
-                    throw new SemanticException("Sort key not exists: " + columnName);
-                }
+            for (String columnName : keyColumns) {
+                Pair<Column, Integer> columnPair = checkSortKeyColumn(columnMap, columnName);
                 Column keyColumn = columnPair.first;
-                Type keyColType = keyColumn.getType();
-                if (!keyColType.canBeMVKey()) {
-                    throw new SemanticException("Type %s cannot be sort key: %s", keyColType, columnName);
-                }
                 keyColumn.setIsKey(true);
                 keyColumn.setAggregationType(null, true);
 
@@ -687,6 +859,19 @@ public class MaterializedViewAnalyzer {
                 }
             }
             return reorderedColumns;
+        }
+
+        private static Pair<Column, Integer> checkSortKeyColumn(Map<String, Pair<Column, Integer>> columnMap,
+                                                               String columnName) {
+            Pair<Column, Integer> columnPair = columnMap.get(columnName);
+            if (columnPair == null || columnPair.first == null) {
+                throw new SemanticException("Sort key not exists: " + columnName);
+            }
+            Type keyColType = columnPair.first.getType();
+            if (!keyColType.canBeMVKey()) {
+                throw new SemanticException("Type %s cannot be sort key: %s", keyColType, columnName);
+            }
+            return columnPair;
         }
 
         private List<Index> genMaterializedViewIndexes(CreateMaterializedViewStatement statement) {
@@ -793,6 +978,7 @@ public class MaterializedViewAnalyzer {
         private void checkPartitionColumnExprs(CreateMaterializedViewStatement statement,
                                                Map<Column, Expr> columnExprMap,
                                                Map<Integer, Expr> changedPartitionByExprs,
+                                               Set<Integer> outputColumnPositions,
                                                Map<TableName, Table> aliasTableMap,
                                                ConnectContext connectContext) throws SemanticException {
             List<Expr> partitionByExprs = statement.getPartitionByExprs();
@@ -855,7 +1041,14 @@ public class MaterializedViewAnalyzer {
                     }
                     refTablePartitionExprs.add(partitionRefTableExpr);
                 } else {
-                    if (partitionColumnExpr instanceof FunctionCallExpr || partitionColumnExpr instanceof SlotRef) {
+                    if (outputColumnPositions.contains(i)) {
+                        // e.g. partition by dt_hour with date_trunc('hour', dt) AS dt_hour, where the ref base table is
+                        // partitioned by date_trunc('hour', dt): the output column is that generated partition column by
+                        // its definition, so refer to the generated column directly, one to one and without any
+                        // transform. A partition column replaced by a generated column by its name, e.g. k of k + 1 AS k
+                        // with a generated column AS (k), is checked by its definition below.
+                        refTablePartitionExprs.add(changedPartitionByExprs.get(i).clone());
+                    } else if (partitionColumnExpr instanceof FunctionCallExpr || partitionColumnExpr instanceof SlotRef) {
                         // e.g. partition by date_trunc('day',ss) or time_slice(dt, interval 1 day) or partition by ss
                         refTablePartitionExprs.add(partitionColumnExpr);
                     } else {
@@ -943,11 +1136,24 @@ public class MaterializedViewAnalyzer {
             }
         }
 
+        /**
+         * If the ref base table is partitioned by generated columns, e.g. PARTITION BY (id, date_trunc('hour', dt)),
+         * returns the mv's partition exprs that refer to one of its generated partition columns, by their position:
+         * - a partition function written over the base table's columns, e.g. date_trunc('hour', dt), is replaced
+         *   by the generated column it is;
+         * - an output column of the mv whose definition is the expression of a generated partition column, e.g.
+         *   dt_hour of date_trunc('hour', dt) AS dt_hour, refers to that generated column one to one where the query
+         *   allows it (see getOutputColumnMappings); its position is added to {@code outputColumnPositions}.
+         * Any other partition expr is checked as before.
+         */
         private Map<Integer, Expr> getBaseTableExprToGeneratedColumnMap(ConnectContext session,
                                                                         Map<TableName, Table> tableNameTableMap,
-                                                                        List<Expr> partitionByExprs,
-                                                                        QueryStatement queryStatement) {
+                                                                        CreateMaterializedViewStatement statement,
+                                                                        Map<Column, Expr> columnExprMap,
+                                                                        Set<Integer> outputColumnPositions) {
             Map<Integer, Expr> changedPartitionByExprs = new HashMap<>();
+            List<Expr> partitionByExprs = statement.getPartitionByExprs();
+            QueryStatement queryStatement = statement.getQueryStatement();
             if (CollectionUtils.isEmpty(partitionByExprs)) {
                 return changedPartitionByExprs;
             }
@@ -988,20 +1194,138 @@ public class MaterializedViewAnalyzer {
                     generatedExprToColumnRef.put(generatedColumnExpression, gcSlotRef);
                 }
             }
+            // output columns of the mv that are generated partition columns by their definitions, by position
+            Map<Integer, SlotRef> outputColumnMappings = getOutputColumnMappings(session, scope, tableNameTableMap,
+                    statement, refBaseTable, columnExprMap);
+            // the partition columns of the base table that the other partition exprs refer to
+            Set<String> referredColumns = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+            boolean refersToOneColumnTwice = false;
             for (int i = 0; i < partitionByExprs.size(); i++) {
-                Expr expr = partitionByExprs.get(i);
-                try {
-                    Expr newExpr = substituteExprByGeneratedColumn(session, scope, expr, generatedExprToColumnRef);
-                    // record the ith partition expr and its resolved expr
-                    if (!expr.equals(newExpr)) {
-                        changedPartitionByExprs.put(i, newExpr);
-                    }
-                } catch (Exception e) {
-                    throw new SemanticException("Please check the partition expression %s, " +
-                            "it should refer base table's partition column directly", ExprToSql.toSql(expr));
+                if (!outputColumnMappings.containsKey(i)) {
+                    refersToOneColumnTwice |= !substituteByGeneratedColumn(session, scope, partitionByExprs, i,
+                            generatedExprToColumnRef, changedPartitionByExprs, referredColumns);
+                }
+            }
+            // Two partition columns of one partition column of the base table get one partition value for two positions,
+            // e.g. dt and date_trunc('hour', created_at) both of the generated column dt AS date_trunc('hour', created_at),
+            // or two output columns of one definition. The output columns are mapped all or none: one of them left to
+            // the substitution by name could be bound to another column of its name, e.g. b to a generated column AS (b).
+            for (SlotRef generatedColumn : outputColumnMappings.values()) {
+                refersToOneColumnTwice |= !referredColumns.add(generatedColumn.getColumnName());
+            }
+            for (Map.Entry<Integer, SlotRef> mapping : outputColumnMappings.entrySet()) {
+                if (!refersToOneColumnTwice) {
+                    changedPartitionByExprs.put(mapping.getKey(), mapping.getValue());
+                    outputColumnPositions.add(mapping.getKey());
+                } else {
+                    substituteByGeneratedColumn(session, scope, partitionByExprs, mapping.getKey(),
+                            generatedExprToColumnRef, changedPartitionByExprs, referredColumns);
                 }
             }
             return changedPartitionByExprs;
+        }
+
+        /**
+         * Replaces the ith partition expr by the generated column whose expression it is, if any, and records the
+         * partition column of the base table that it refers to. Returns false if another partition expr has referred
+         * to that column already.
+         */
+        private boolean substituteByGeneratedColumn(ConnectContext session,
+                                                    Scope scope,
+                                                    List<Expr> partitionByExprs,
+                                                    int i,
+                                                    Map<Expr, Expr> generatedExprToColumnRef,
+                                                    Map<Integer, Expr> changedPartitionByExprs,
+                                                    Set<String> referredColumns) {
+            Expr expr = partitionByExprs.get(i);
+            Expr newExpr;
+            try {
+                newExpr = substituteExprByGeneratedColumn(session, scope, expr, generatedExprToColumnRef);
+            } catch (Exception e) {
+                throw new SemanticException("Please check the partition expression %s, " +
+                        "it should refer base table's partition column directly", ExprToSql.toSql(expr));
+            }
+            // record the ith partition expr and its resolved expr
+            if (!expr.equals(newExpr)) {
+                changedPartitionByExprs.put(i, newExpr);
+            }
+            return !(newExpr instanceof SlotRef) || referredColumns.add(((SlotRef) newExpr).getColumnName());
+        }
+
+        /**
+         * Returns, by position, the generated partition columns of the ref base table that partition columns of the mv
+         * are by their definitions. An output column, which may be an alias, is judged by its definition rather than by
+         * its name, which need not be a column of the base table. Such an mv is refreshed partition by partition from
+         * the ref base table, and the creation of the mv resolves its partition columns again by their names through
+         * the query, so there are none unless:
+         * - the query is one SELECT that reads the ref base table alone (see getRefBaseTableRelation);
+         * - a column list, if any, keeps the query's names of the partition columns;
+         * - the column of every other partition expr, a partition function such as date_trunc('day', dt) included,
+         *   refers directly to the base column of its name, which is what the creation resolves it to; e.g. dt of
+         *   created_at AS dt would be resolved to the base column dt. A column of a star counts as well (see
+         *   refersToBaseColumnOfItsName).
+         * A generated column that an output of the query is named like is not mapped either: the creation would
+         * resolve it to that output. With no mapping, all partition columns are left to the existing checks.
+         * The existing checks also require each partition expr to refer to one column, the first one to find the ref
+         * base table and each one again in checkPartitionColumnExprs. So only a definition over one column of the
+         * base table, e.g. date_trunc('hour', created_at) or mod(project_id, 16), gets an mv created; one over two
+         * columns such as mod(k, divisor) is rejected even where it is a generated partition column.
+         */
+        private Map<Integer, SlotRef> getOutputColumnMappings(ConnectContext session,
+                                                              Scope scope,
+                                                              Map<TableName, Table> tableNameTableMap,
+                                                              CreateMaterializedViewStatement statement,
+                                                              OlapTable refBaseTable,
+                                                              Map<Column, Expr> columnExprMap) {
+            QueryStatement queryStatement = statement.getQueryStatement();
+            TableRelation tableRelation = getRefBaseTableRelation(queryStatement, refBaseTable);
+            if (tableRelation == null) {
+                return Map.of();
+            }
+            List<Column> partitionColumns = statement.getPartitionColumns();
+            List<String> outputNames = queryStatement.getQueryRelation().getColumnOutputNames();
+            boolean hasColumnList = CollectionUtils.isNotEmpty(statement.getColWithComments());
+            List<Expr> partitionByExprs = statement.getPartitionByExprs();
+            Map<Integer, SlotRef> mappings = new TreeMap<>();
+            for (int i = 0; i < partitionByExprs.size(); i++) {
+                Column mvColumn = partitionColumns.get(i);
+                Expr outputExpr = columnExprMap.get(mvColumn);
+                if (hasColumnList && !keepsQueryOutputName(queryStatement, mvColumn, outputExpr)) {
+                    return Map.of();
+                }
+                SlotRef generatedColumn = partitionByExprs.get(i) instanceof SlotRef
+                        ? getGeneratedPartitionColumnOfOutput(session, scope, tableNameTableMap, refBaseTable, outputExpr,
+                                tableRelation)
+                        : null;
+                if (generatedColumn != null
+                        && outputNames.stream().noneMatch(generatedColumn.getColumnName()::equalsIgnoreCase)) {
+                    mappings.put(i, generatedColumn);
+                } else if (!refersToBaseColumnOfItsName(queryStatement, mvColumn, outputExpr)) {
+                    return Map.of();
+                }
+            }
+            return mappings;
+        }
+
+        /**
+         * Whether an output of the query refers directly to the base column named like the mv column. A column that a
+         * star expands to is a FieldReference to its position among the fields of the FROM relation, which the existing
+         * checks of the partition columns resolve through the query, by that position among the outputs: another output
+         * where the star follows others. It is resolved the same way here, so that it counts only where they take it
+         * for the base column of its name too.
+         */
+        private static boolean refersToBaseColumnOfItsName(QueryStatement queryStatement, Column mvColumn,
+                                                           Expr outputExpr) {
+            Expr column = outputExpr;
+            if (outputExpr instanceof FieldReference) {
+                try {
+                    column = MVPartitionSlotRefResolver.resolveExpr(outputExpr, queryStatement);
+                } catch (Exception e) {
+                    LOG.debug("Cannot resolve materialized view column {} to its base table", mvColumn.getName(), e);
+                    return false;
+                }
+            }
+            return column instanceof SlotRef && ((SlotRef) column).getColumnName().equalsIgnoreCase(mvColumn.getName());
         }
 
         private Expr substituteExprByGeneratedColumn(ConnectContext session,
@@ -1010,6 +1334,173 @@ public class MaterializedViewAnalyzer {
                                                      Map<Expr, Expr> generatedExprToColumnRef) {
             ExpressionAnalyzer.analyzeExpression(expr, new AnalyzeState(), scope, session);
             return adjustWhereExprIfNeeded(generatedExprToColumnRef, expr, scope, session);
+        }
+
+        /**
+         * Returns the generated partition column of {@code refBaseTable} whose expression is the definition of an
+         * output column of the mv over the base table's columns, analyzed in {@code scope}, or null if there is none.
+         */
+        private SlotRef getGeneratedPartitionColumnOfOutput(ConnectContext session,
+                                                            Scope scope,
+                                                            Map<TableName, Table> tableNameTableMap,
+                                                            OlapTable refBaseTable,
+                                                            Expr outputExpr,
+                                                            TableRelation tableRelation) {
+            if (outputExpr == null) {
+                return null;
+            }
+            Expr definition;
+            try {
+                // An output expression refers to the columns of its FROM relation; resolving it from the select
+                // list would take a column named like an output alias for that alias.
+                definition = MVPartitionSlotRefResolver.resolveExpr(outputExpr, tableRelation);
+            } catch (Exception e) {
+                LOG.debug("Cannot resolve materialized view output {} to its base tables",
+                        ExprToSql.toSql(outputExpr), e);
+                return null;
+            }
+            // a generated partition column is a function of the base table's columns
+            if (!(definition instanceof FunctionCallExpr)) {
+                return null;
+            }
+            List<SlotRef> slotRefs = ExprUtils.collectAllSlotRefs(definition);
+            if (slotRefs.isEmpty()) {
+                return null;
+            }
+            for (SlotRef slotRef : slotRefs) {
+                if (slotRef.getTblNameWithoutAnalyzed() == null) {
+                    return null;
+                }
+                Table table = getPartitionByExprRefBaseTable(session, tableNameTableMap, slotRef);
+                if (table == null || table.getId() != refBaseTable.getId()) {
+                    return null;
+                }
+                // the resolved expression is a copy: resolve its columns by name in the ref base table's scope
+                slotRef.setTblName(null);
+            }
+            try {
+                ExpressionAnalyzer.analyzeExpression(definition, new AnalyzeState(), scope, session);
+                // The load that computes the generated column and the refresh that computes the output must get the
+                // same value, so the value may depend on nothing but the row.
+                if (!isSessionIndependent(definition)) {
+                    return null;
+                }
+                for (Column column : refBaseTable.getPartitionColumns()) {
+                    Expr generatedColumnExpr = column.getGeneratedColumnExpr(refBaseTable.getIdToColumn());
+                    if (generatedColumnExpr == null) {
+                        continue;
+                    }
+                    ExpressionAnalyzer.analyzeExpression(generatedColumnExpr, new AnalyzeState(), scope, session);
+                    if (!generatedColumnExpr.equals(definition) || !hasSameLiterals(generatedColumnExpr, definition)) {
+                        continue;
+                    }
+                    SlotRef generatedColumn = new SlotRef(null, column.getName());
+                    ExpressionAnalyzer.analyzeExpression(generatedColumn, new AnalyzeState(), scope, session);
+                    return generatedColumn;
+                }
+            } catch (Exception e) {
+                LOG.debug("Cannot match materialized view output {} with the generated partition columns of {}",
+                        ExprToSql.toSql(outputExpr), refBaseTable.getName(), e);
+            }
+            return null;
+        }
+
+        /**
+         * Whether the mv column of an output keeps the query's name of that output, which no other output has.
+         */
+        private static boolean keepsQueryOutputName(QueryStatement queryStatement, Column mvColumn, Expr outputExpr) {
+            QueryRelation queryRelation = queryStatement.getQueryRelation();
+            List<Expr> outputExprs = queryRelation.getOutputExpression();
+            List<String> outputNames = queryRelation.getColumnOutputNames();
+            for (int i = 0; i < outputExprs.size() && i < outputNames.size(); i++) {
+                if (outputExprs.get(i) == outputExpr) {
+                    String name = outputNames.get(i);
+                    return name.equalsIgnoreCase(mvColumn.getName())
+                            && outputNames.stream().filter(name::equalsIgnoreCase).count() == 1;
+                }
+            }
+            return false;
+        }
+
+        /**
+         * Returns the FROM relation of the query if the query is one SELECT that reads the ref base table alone, with
+         * no CTE, subquery, window function, grouping sets or LIMIT, where the rows that the mv gets from one partition
+         * of the ref base table depend on no rows of the others; returns null for any other query. The table may name
+         * no partitions, tablets or replicas either: the refresh by partition replaces them with its own partitions.
+         */
+        private static TableRelation getRefBaseTableRelation(QueryStatement queryStatement, OlapTable refBaseTable) {
+            if (!(queryStatement.getQueryRelation() instanceof SelectRelation)) {
+                return null;
+            }
+            SelectRelation selectRelation = (SelectRelation) queryStatement.getQueryRelation();
+            if (!(selectRelation.getRelation() instanceof TableRelation)) {
+                return null;
+            }
+            TableRelation tableRelation = (TableRelation) selectRelation.getRelation();
+            Table table = tableRelation.getTable();
+            if (table == null || table.getId() != refBaseTable.getId() || tableRelation.hasTableHints()
+                    || selectRelation.hasWithClause() || selectRelation.hasAnalyticInfo() || selectRelation.hasLimit()
+                    || CollectionUtils.isNotEmpty(selectRelation.getGroupingSetsList())) {
+                return null;
+            }
+            boolean[] hasSubquery = {false};
+            try {
+                new AstTraverser<Void, Void>() {
+                    @Override
+                    public Void visitSubqueryExpr(Subquery node, Void context) {
+                        hasSubquery[0] = true;
+                        return null;
+                    }
+                }.visit(queryStatement, null);
+            } catch (Exception e) {
+                LOG.debug("Cannot check the query of the materialized view for subqueries", e);
+                return null;
+            }
+            return hasSubquery[0] ? null : tableRelation;
+        }
+
+        /**
+         * Whether the literals of two equal expressions are of one class and one value. Expr.equals compares an
+         * IntLiteral with a LargeIntLiteral by the long value of the latter, which drops its high bits: it takes
+         * mod(k, 18446744073709551632) for mod(k, 16).
+         */
+        private static boolean hasSameLiterals(Expr expr, Expr other) {
+            if (expr instanceof LiteralExpr || other instanceof LiteralExpr) {
+                return expr.getClass() == other.getClass()
+                        && Objects.equals(((LiteralExpr) expr).getStringValue(), ((LiteralExpr) other).getStringValue());
+            }
+            if (expr.getChildren().size() != other.getChildren().size()) {
+                return false;
+            }
+            for (int i = 0; i < expr.getChildren().size(); i++) {
+                if (!hasSameLiterals(expr.getChild(i), other.getChild(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /**
+         * Whether the analyzed {@code expr} is made of columns, literals and calls of the built-in date_trunc and mod
+         * only, whose values depend on nothing but the row. Other expressions may depend on the session or on the time
+         * of the execution: from_unixtime on the time zone of the session, a CAST of a TIME to DATETIME on the current
+         * date, and a user-defined function, which a call named date_trunc binds to when no built-in one takes its
+         * arguments, on whatever its body does.
+         */
+        private static boolean isSessionIndependent(Expr expr) {
+            if (expr instanceof FunctionCallExpr) {
+                String functionName = ((FunctionCallExpr) expr).getFunctionName();
+                Function function = ((FunctionCallExpr) expr).getFn();
+                // a user-defined function is named with its database, a built-in one without
+                if (function == null || function instanceof SqlFunction || function.getFunctionName().getDb() != null
+                        || (!FunctionSet.DATE_TRUNC.equalsIgnoreCase(functionName)
+                                && !FunctionSet.MOD.equalsIgnoreCase(functionName))) {
+                    return false;
+                }
+            } else if (!(expr instanceof SlotRef) && !(expr instanceof LiteralExpr)) {
+                return false;
+            }
+            return expr.getChildren().stream().allMatch(MaterializedViewAnalyzerVisitor::isSessionIndependent);
         }
 
         private void checkPartitionColumnWithBaseTable(CreateMaterializedViewStatement statement,
@@ -1107,7 +1598,6 @@ public class MaterializedViewAnalyzer {
                             "must be base table partition column", partitionRefTableExpr.getPos());
                 }
                 Column refPartitionCol = refPartitionColOpt.get();
-                Type partitionExprType = refPartitionCol.getType();
                 // To olap table, determine mv's partition by its ref base table's partition column type:
                 // - if the partition column is string type && no use `str2date`, use list partition.
                 // - otherwise use range partition as before.
@@ -1335,32 +1825,38 @@ public class MaterializedViewAnalyzer {
 
             }
 
-            boolean enableRangeDistribution = Config.enable_range_distribution;
-            if (connectContext != null && connectContext.getSessionVariable().isEnableRangeDistribution()) {
-                enableRangeDistribution = true;
-            }
+            boolean enableMvRangeDistribution = AnalyzerUtils.isEnableMvRangeDistribution(connectContext);
 
-            if (enableRangeDistribution) {
+            if (KeysType.PRIMARY_KEYS.equals(statement.getKeysType())) {
+                // Incremental/AUTO primary-key MVs keep an internally injected RANGE descriptor, and an
+                // omitted clause selects RANGE when the range default applies to materialized views.
+                // Explicit HASH/RANDOM, or an omitted clause with that default off, is normalized to HASH
+                // over every target key column while preserving an explicitly requested bucket count.
+                distributionDesc = checkDistributionForPrimaryKey(statement, enableMvRangeDistribution);
+                if (distributionDesc == null && enableMvRangeDistribution) {
+                    // Still null, so the normalization above did not apply: this is a non-incremental
+                    // primary-key MV, which takes the same omitted-clause default as any other MV.
+                    distributionDesc = new RangeDistributionDesc();
+                    statement.setDistributionDesc(distributionDesc);
+                }
+            } else if (enableMvRangeDistribution) {
+                // An explicit clause is left as written: only an incremental MV normalizes one,
+                // because only its refresh depends on locating rows by primary key.
                 if (distributionDesc == null) {
-                    // If no distribution specified, use range distribution
                     distributionDesc = new RangeDistributionDesc();
                     statement.setDistributionDesc(distributionDesc);
                 }
             } else {
-                // If the key type is primary key, the distribution must be hash distribution.
-                if  (KeysType.PRIMARY_KEYS.equals(statement.getKeysType())) {
-                    distributionDesc = checkDistributionForPrimaryKey(statement);
-                } else {
-                    // for non primary key tables, if user not specify distribution, we use hash distribution
-                    if (distributionDesc == null) {
-                        if (connectContext.getSessionVariable().isAllowDefaultPartition()) {
-                            distributionDesc = new HashDistributionDesc(0,
-                                    Lists.newArrayList(mvColumnItems.get(0).getName()));
-                        } else {
-                            distributionDesc = new RandomDistributionDesc();
-                        }
-                        statement.setDistributionDesc(distributionDesc);
+                // Range distribution is not this MV's default, so fall back to the previous one:
+                // RANDOM, or HASH over the first column when allow_default_partition asks for it.
+                if (distributionDesc == null) {
+                    if (connectContext.getSessionVariable().isAllowDefaultPartition()) {
+                        distributionDesc = new HashDistributionDesc(0,
+                                Lists.newArrayList(mvColumnItems.get(0).getName()));
+                    } else {
+                        distributionDesc = new RandomDistributionDesc();
                     }
+                    statement.setDistributionDesc(distributionDesc);
                 }
             }
 
@@ -1373,13 +1869,21 @@ public class MaterializedViewAnalyzer {
             DistributionDescAnalyzer.analyze(distributionDesc, columnSet);
         }
 
-        private DistributionDesc checkDistributionForPrimaryKey(CreateMaterializedViewStatement statement) {
+        private DistributionDesc checkDistributionForPrimaryKey(CreateMaterializedViewStatement statement,
+                                                                  boolean enableMvRangeDistribution) {
             DistributionDesc distributionDesc = statement.getDistributionDesc();
             boolean isGeneratedByIncrementalMV = statement.getCurrentRefreshMode().isIncrementalOrAuto();
             if (!isGeneratedByIncrementalMV) {
                 return distributionDesc;
             }
-            // if the mv is primary key, we use hash distribution with all key columns.
+            // RANGE must not be normalized back to HASH.
+            if (usesRangeDistribution(statement, enableMvRangeDistribution)) {
+                RangeDistributionDesc result = new RangeDistributionDesc();
+                statement.setDistributionDesc(result);
+                return result;
+            }
+            // Incremental refresh locates rows by primary key, and hashing on every key column is
+            // what keeps a given key on exactly one tablet.
             List<String> keyColNames = statement.getMvColumnItems()
                     .stream()
                     .filter(col -> col.isKey())
@@ -1388,20 +1892,38 @@ public class MaterializedViewAnalyzer {
             int numBuckets = 0;
             if (distributionDesc != null) {
                 numBuckets = distributionDesc.getBuckets();
-                if (distributionDesc instanceof RandomDistributionDesc) {
-                    LOG.warn("Check distribution for primary key mv, ignore random distribution, " +
-                            "use hash distribution with key columns: {}",
-                            Joiner.on(",").join(keyColNames));
-                } else if (distributionDesc instanceof HashDistributionDesc) {
-                    HashDistributionDesc hashDistributionDesc = (HashDistributionDesc) distributionDesc;
-                    List<String> distColumns = hashDistributionDesc.getDistributionColumnNames();
-                    LOG.warn("Check distribution for primary key mv, ignore defined dist columns: {}, key columns: {}",
-                            Joiner.on(",").join(distColumns), Joiner.on(",").join(keyColNames));
+                String replaced = describeReplacedDistribution(distributionDesc, keyColNames);
+                if (replaced != null) {
+                    LOG.warn("Incremental materialized view {}: {} is ignored, the view is distributed by HASH({}) " +
+                                    "so that incremental refresh can locate rows by primary key. " +
+                                    "The bucket number is unchanged.",
+                            statement.getTblName(), replaced, Joiner.on(", ").join(keyColNames));
                 }
             }
             HashDistributionDesc result = new HashDistributionDesc(numBuckets, keyColNames);
             statement.setDistributionDesc(result);
             return result;
+        }
+
+        /**
+         * The distribution clause as written, rendered for a message, or null when the normalization
+         * above keeps it as written.
+         */
+        @VisibleForTesting
+        static String describeReplacedDistribution(DistributionDesc distributionDesc, List<String> keyColNames) {
+            if (distributionDesc instanceof RandomDistributionDesc) {
+                return "DISTRIBUTED BY RANDOM";
+            }
+            if (!(distributionDesc instanceof HashDistributionDesc)) {
+                return null;
+            }
+            List<String> distColumns = ((HashDistributionDesc) distributionDesc).getDistributionColumnNames();
+            if (distColumns.size() == keyColNames.size()
+                    && IntStream.range(0, distColumns.size())
+                    .allMatch(i -> distColumns.get(i).equalsIgnoreCase(keyColNames.get(i)))) {
+                return null;
+            }
+            return "DISTRIBUTED BY HASH(" + Joiner.on(", ").join(distColumns) + ")";
         }
 
         private Short autoInferReplicationNum(Map<TableName, Table> tableNameTableMap) {
@@ -1610,13 +2132,11 @@ public class MaterializedViewAnalyzer {
 
     private static @NotNull Column getPartitionColumn(List<Column> columns, SlotRef slotRef) {
         Column mvPartitionColumn = null;
-        int columnId = 0;
         for (Column column : columns) {
             if (slotRef.getColumnName().equalsIgnoreCase(column.getName())) {
                 mvPartitionColumn = column;
                 break;
             }
-            columnId++;
         }
         if (mvPartitionColumn == null) {
             throw new SemanticException("Materialized view partition exp column:"
@@ -1756,13 +2276,11 @@ public class MaterializedViewAnalyzer {
      */
     public static void tryToResolveRefToMVColumns(List<Column> columns, SlotRef slotRef, TableName mvTableName) {
         Column mvPartitionColumn = null;
-        int columnId = 0;
         for (Column column : columns) {
             if (slotRef.getColumnName().equalsIgnoreCase(column.getName())) {
                 mvPartitionColumn = column;
                 break;
             }
-            columnId++;
         }
         if (mvPartitionColumn == null) {
             LOG.warn("Materialized view partition exp column:" + slotRef.getColumnName() + " is not found in query statement");

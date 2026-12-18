@@ -14,194 +14,188 @@
 
 package com.starrocks.connector.iceberg.cost;
 
-import com.google.common.annotations.VisibleForTesting;
-import com.google.common.collect.HashMultimap;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.common.tvr.TvrVersionRange;
-import com.starrocks.connector.GetRemoteFilesParams;
-import com.starrocks.connector.PredicateSearchKey;
-import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.statistics.ConnectorNdvEstimator;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import org.apache.iceberg.BlobMetadata;
 import org.apache.iceberg.DataFile;
-import org.apache.iceberg.FileScanTask;
-import org.apache.iceberg.PartitionData;
+import org.apache.iceberg.DataOperations;
 import org.apache.iceberg.PartitionField;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.StatisticsFile;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.puffin.StandardBlobTypes;
 import org.apache.iceberg.types.Comparators;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
-import org.apache.iceberg.util.SnapshotUtil;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.function.ToLongFunction;
 import java.util.stream.Collectors;
 
-import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.Iterables.getOnlyElement;
-import static com.google.common.collect.Streams.stream;
 import static com.starrocks.connector.ColumnTypeConverter.fromIcebergType;
-import static java.util.function.Function.identity;
-import static java.util.stream.Collectors.toMap;
 
 public class IcebergStatisticProvider {
     private static final Logger LOG = LogManager.getLogger(IcebergStatisticProvider.class);
     public static final String NDV_PROP = "ndv";
-
-    // table uuid -> <partition column id -> partition column values>
-    private final Map<String, HashMultimap<Integer, Object>> uuidToPartitionFieldIdToValues = new HashMap<>();
-    private final Map<PredicateSearchKey, IcebergFileStats> icebergFileStatistics = new HashMap<>();
-    private final Map<PredicateSearchKey, Set<String>> scannedFiles = new HashMap<>();
+    // How far the row count may move from the analyzed snapshot before its Puffin NDV is too stale to use.
+    static final double PUFFIN_NDV_MAX_ROW_DRIFT = 0.1;
 
     public IcebergStatisticProvider() {
     }
 
-    @VisibleForTesting
-    void putIcebergFileStats(PredicateSearchKey key, IcebergFileStats fileStats) {
-        icebergFileStatistics.put(key, fileStats);
-    }
-
-    public Statistics getCardinalityStats(
-            Map<ColumnRefOperator, Column> colRefToColumnMetaMap, List<FileScanTask> fileScanTasks) {
+    // Build row-count-only statistics from a pre-computed cardinality (e.g. manifest-pruned row count),
+    // without enumerating DataFiles. Column statistics are left UNKNOWN here; NDV estimation is handled
+    // separately by the column-statistics path.
+    public Statistics buildRowCountStatistics(
+            Map<ColumnRefOperator, Column> colRefToColumnMetaMap, long rowCount) {
         Statistics.Builder statisticsBuilder = Statistics.builder();
-        long cardinality = 0;
-        Set<String> currentFiles = new HashSet<>();
-        for (FileScanTask scanTask : fileScanTasks) {
-            DataFile dataFile = scanTask.file();
-            String filePath = dataFile.path().toString();
-            if (currentFiles.contains(filePath)) {
-                continue;
-            }
-
-            currentFiles.add(filePath);
-            cardinality += dataFile.recordCount();
-        }
-
-        statisticsBuilder.setOutputRowCount(cardinality);
+        statisticsBuilder.setOutputRowCount(Math.max(rowCount, 1));
         statisticsBuilder.addColumnStatistics(buildUnknownColumnStatistics(colRefToColumnMetaMap.keySet()));
+        statisticsBuilder.setStatsSource(Statistics.StatsSource.TABLE_METADATA);
         return statisticsBuilder.build();
     }
 
-    public Statistics getTableStatistics(IcebergTable icebergTable,
-                                         Map<ColumnRefOperator, Column> colRefToColumnMetaMap,
-                                         OptimizerContext session,
-                                         GetRemoteFilesParams params) {
-        Table nativeTable = icebergTable.getNativeTable();
-        Statistics.Builder statisticsBuilder = Statistics.builder();
-        String uuid = icebergTable.getUUID();
-        TvrVersionRange version = params.getTableVersionRange();
-        if (version.end().isPresent()) {
-            Set<Integer> primitiveColumnsFieldIds = nativeTable.schema().columns().stream()
-                    .filter(column -> column.type().isPrimitiveType())
-                    .map(Types.NestedField::fieldId).collect(Collectors.toSet());
-            Map<Integer, Long> colIdToNdvs = new HashMap<>();
-            if (session != null && session.getSessionVariable().enableReadIcebergPuffinNdv()) {
-                colIdToNdvs = readNumDistinctValues(icebergTable, primitiveColumnsFieldIds, version);
-                if (uuidToPartitionFieldIdToValues.containsKey(uuid) && !uuidToPartitionFieldIdToValues.get(uuid).isEmpty()) {
-                    HashMultimap<Integer, Object> partitionFieldIdToValue = uuidToPartitionFieldIdToValues.get(uuid);
-                    Map<Integer, Long> partitionSourceIdToNdv = new HashMap<>();
-                    for (PartitionField partitionField : nativeTable.spec().fields()) {
-                        int sourceId = partitionField.sourceId();
-                        int fieldId = partitionField.fieldId();
-                        if (partitionFieldIdToValue.containsKey(fieldId)) {
-                            partitionSourceIdToNdv.put(sourceId, (long) partitionFieldIdToValue.get(fieldId).size());
-                        }
-                    }
-                    colIdToNdvs.putAll(partitionSourceIdToNdv);
-                }
-            }
+    /**
+     * Column statistics of a scan from the aggregate of its data files' metrics (see {@link #accumulate}), with the
+     * Puffin NDVs that still describe the queried snapshot when the session reads them. The aggregate is built by the
+     * caller for one scan and dropped with it: nothing here keeps files or statistics across scans.
+     */
+    public Map<ColumnRefOperator, ColumnStatistic> buildFileLevelColumnStatistics(
+            IcebergTable icebergTable, Map<ColumnRefOperator, Column> colRefToColumnMetaMap, OptimizerContext session,
+            TvrVersionRange version, IcebergFileStats icebergFileStats) {
+        return buildFileLevelColumnStatistics(icebergTable, colRefToColumnMetaMap, session, version, icebergFileStats,
+                Map.of());
+    }
 
-            PredicateSearchKey key = PredicateSearchKey.of(icebergTable.getCatalogDBName(),
-                    icebergTable.getCatalogTableName(), params);
-            IcebergFileStats icebergFileStats;
-            if (!icebergFileStatistics.containsKey(key)) {
-                icebergFileStats = new IcebergFileStats(1);
-            } else {
-                icebergFileStats = icebergFileStatistics.get(key);
-            }
+    /**
+     * @param identityPartitionNdv the distinct identity partition values of the counted files, by source column id:
+     *                             the NDV of that column when Puffin NDVs are read
+     */
+    public Map<ColumnRefOperator, ColumnStatistic> buildFileLevelColumnStatistics(
+            IcebergTable icebergTable, Map<ColumnRefOperator, Column> colRefToColumnMetaMap, OptimizerContext session,
+            TvrVersionRange version, IcebergFileStats icebergFileStats, Map<Integer, Long> identityPartitionNdv) {
+        return buildFileLevelColumnStatistics(icebergTable, colRefToColumnMetaMap, session, version, icebergFileStats,
+                identityPartitionNdv, null);
+    }
 
-            statisticsBuilder.setOutputRowCount(icebergFileStats.getRecordCount());
-            statisticsBuilder.addColumnStatistics(buildColumnStatistics(
-                    nativeTable, colRefToColumnMetaMap, icebergFileStats, colIdToNdvs));
-        } else {
-            // empty table
-            statisticsBuilder.setOutputRowCount(1);
-            statisticsBuilder.addColumnStatistics(buildUnknownColumnStatistics(colRefToColumnMetaMap.keySet()));
+    /**
+     * @param puffinNdv the fresh Puffin NDVs of the version, by column id, when the caller has already read them; null
+     *                  to read them here
+     */
+    public Map<ColumnRefOperator, ColumnStatistic> buildFileLevelColumnStatistics(
+            IcebergTable icebergTable, Map<ColumnRefOperator, Column> colRefToColumnMetaMap, OptimizerContext session,
+            TvrVersionRange version, IcebergFileStats icebergFileStats, Map<Integer, Long> identityPartitionNdv,
+            Map<Integer, PuffinNdv> puffinNdv) {
+        if (icebergFileStats == null) {
+            return buildUnknownColumnStatistics(colRefToColumnMetaMap.keySet());
         }
-        return statisticsBuilder.build();
+        // The read schema of the queried snapshot: a renamed column must not pick up another column's statistics.
+        Schema readSchema = icebergTable.getReadSchema();
+        Map<Integer, Long> colIdToNdvs = new HashMap<>();
+        if (session != null && session.getSessionVariable().enableReadIcebergPuffinNdv()) {
+            if (puffinNdv != null) {
+                for (Map.Entry<Integer, PuffinNdv> entry : puffinNdv.entrySet()) {
+                    colIdToNdvs.put(entry.getKey(), entry.getValue().ndv());
+                }
+            } else {
+                Set<Integer> primitiveColumnsFieldIds = readSchema.columns().stream()
+                        .filter(column -> column.type().isPrimitiveType())
+                        .map(Types.NestedField::fieldId).collect(Collectors.toSet());
+                colIdToNdvs = readFreshNumDistinctValues(icebergTable.getNativeTable(), primitiveColumnsFieldIds,
+                        version);
+            }
+            colIdToNdvs.putAll(identityPartitionNdv);
+        }
+        return buildColumnStatistics(readSchema, colRefToColumnMetaMap, icebergFileStats, colIdToNdvs);
+    }
+
+    /**
+     * The NDVs read for the version scanned, by column, whether or not the columns' statistics carry them (see
+     * {@link Statistics#getVersionDistinctValues}): the identity partition values of the counted files, exact for the
+     * scan, else the Puffin NDV of the snapshot with the time it was computed at. Capped at {@code rows}.
+     */
+    public static Map<ColumnRefOperator, Statistics.VersionNdv> versionDistinctValues(
+            IcebergTable table, Map<ColumnRefOperator, Column> columns, Map<Integer, PuffinNdv> puffinNdv,
+            Map<Integer, Long> identityNdv, long rows) {
+        if (puffinNdv.isEmpty() && identityNdv.isEmpty()) {
+            return Map.of();
+        }
+        Schema readSchema = table.getReadSchema() == null ? table.getNativeTable().schema() : table.getReadSchema();
+        Map<ColumnRefOperator, Statistics.VersionNdv> ndvs = new HashMap<>();
+        columns.forEach((ref, column) -> {
+            Types.NestedField field = readSchema.findField(column.getName());
+            if (field == null) {
+                return;
+            }
+            Long identity = identityNdv.get(field.fieldId());
+            PuffinNdv puffin = puffinNdv.get(field.fieldId());
+            if (identity != null) {
+                ndvs.put(ref, Statistics.VersionNdv.exact(Math.max(Math.min(identity, rows), 1)));
+            } else if (puffin != null) {
+                ndvs.put(ref, new Statistics.VersionNdv(Math.max(Math.min(puffin.ndv(), rows), 1),
+                        puffin.computedAtMillis()));
+            }
+        });
+        return ndvs;
+    }
+
+    /**
+     * The fresh Puffin NDVs (see {@link #readFreshNumDistinctValues}) of the primitive columns among {@code columns},
+     * by column id; empty when the session does not read them.
+     */
+    public static Map<Integer, PuffinNdv> readFreshPuffinNdvs(IcebergTable table,
+                                                             Map<ColumnRefOperator, Column> columns,
+                                                             OptimizerContext session, TvrVersionRange version) {
+        if (columns.isEmpty() || session == null || !session.getSessionVariable().enableReadIcebergPuffinNdv()) {
+            return Map.of();
+        }
+        Schema readSchema = table.getReadSchema() == null ? table.getNativeTable().schema() : table.getReadSchema();
+        Set<Integer> fieldIds = columns.values().stream()
+                .map(column -> readSchema.findField(column.getName()))
+                .filter(field -> field != null && field.type().isPrimitiveType())
+                .map(Types.NestedField::fieldId)
+                .collect(Collectors.toSet());
+        return readFreshPuffinNdvs(table.getNativeTable(), fieldIds, version);
     }
 
     public Map<ColumnRefOperator, ColumnStatistic> buildUnknownColumnStatistics(Set<ColumnRefOperator> columns) {
         return columns.stream().collect(Collectors.toMap(column -> column, column -> ColumnStatistic.unknown()));
     }
 
-    public void updateIcebergFileStats(IcebergTable icebergTable, FileScanTask fileScanTask,
+    /**
+     * Adds one live data file to the aggregated statistics of a scan, starting them when {@code stats} is null, and
+     * returns them. Only the aggregate is kept, never the file: the caller streams the files of the scan through it.
+     *
+     * @param deletedRows rows of the file its deletion vector deletes, 0 when there is none
+     */
+    public IcebergFileStats accumulate(IcebergFileStats stats, DataFile dataFile, List<PartitionField> partitionFields,
                                        Map<Integer, Type.PrimitiveType> idToTypeMapping,
-                                       List<Types.NestedField> nonPartitionPrimitiveColumns,
-                                       PredicateSearchKey key) {
-        String uuid = icebergTable.getUUID();
-
-        Table nativeTable = icebergTable.getNativeTable();
-        List<PartitionField> partitionFields = nativeTable.spec().fields();
-
-        DataFile dataFile = fileScanTask.file();
-
-        // ignore this data file.
+                                       List<Types.NestedField> nonPartitionPrimitiveColumns, long deletedRows) {
+        // an empty data file says nothing about the values
         if (dataFile.recordCount() == 0) {
-            return;
+            return stats;
         }
-
-        Set<String> files = scannedFiles.computeIfAbsent(key, ignored -> new HashSet<>());
-        if (files.contains(dataFile.path().toString())) {
-            return;
-        }
-
-        files.add(dataFile.path().toString());
-
-        PartitionData partitionData = (PartitionData) fileScanTask.file().partition();
-        for (int i = 0; i < partitionData.size(); i++) {
-            Types.NestedField nestedField;
-            try {
-                nestedField = partitionData.getPartitionType().fields().get(i);
-            } catch (Exception e) {
-                LOG.error("Can not find partition field");
-                continue;
-            }
-            if (nestedField == null) {
-                LOG.error("Can not find partition field");
-                continue;
-            }
-
-            int fieldId = nestedField.fieldId();
-            Object partitionValue = partitionData.get(i);
-            if (partitionValue == null) {
-                LOG.error("Can not find partition value");
-                continue;
-            }
-
-            HashMultimap<Integer, Object> idToValues = uuidToPartitionFieldIdToValues.computeIfAbsent(
-                    uuid, (ignored) -> HashMultimap.create());
-            idToValues.put(fieldId, partitionValue);
-        }
-
-        IcebergFileStats icebergFileStats;
-        if (!icebergFileStatistics.containsKey(key)) {
-            icebergFileStats = new IcebergFileStats(idToTypeMapping,
+        if (stats == null) {
+            stats = new IcebergFileStats(idToTypeMapping,
                     nonPartitionPrimitiveColumns,
                     dataFile.recordCount(),
                     dataFile.fileSizeInBytes(),
@@ -209,26 +203,26 @@ public class IcebergStatisticProvider {
                     IcebergFileStats.toMap(idToTypeMapping, dataFile.upperBounds()),
                     dataFile.nullValueCounts(),
                     dataFile.columnSizes());
-            icebergFileStatistics.put(key, icebergFileStats);
         } else {
-            icebergFileStats = icebergFileStatistics.get(key);
-            icebergFileStats.incrementFileCount();
-            icebergFileStats.incrementRecordCount(dataFile.recordCount());
-            icebergFileStats.incrementSize(dataFile.fileSizeInBytes());
-            updateSummaryMin(icebergFileStats, partitionFields, IcebergFileStats.toMap(idToTypeMapping,
+            stats.incrementFileCount();
+            stats.incrementRecordCount(dataFile.recordCount());
+            stats.incrementSize(dataFile.fileSizeInBytes());
+            updateSummaryMin(stats, partitionFields, IcebergFileStats.toMap(idToTypeMapping,
                     dataFile.lowerBounds()), dataFile.nullValueCounts(), dataFile.recordCount());
-            updateSummaryMax(icebergFileStats, partitionFields, IcebergFileStats.toMap(idToTypeMapping,
+            updateSummaryMax(stats, partitionFields, IcebergFileStats.toMap(idToTypeMapping,
                     dataFile.upperBounds()), dataFile.nullValueCounts(), dataFile.recordCount());
-            icebergFileStats.updateNullCount(dataFile.nullValueCounts());
-            updateColumnSizes(icebergFileStats, dataFile.columnSizes(), dataFile.recordCount());
+            stats.updateNullCount(dataFile.nullValueCounts());
+            updateColumnSizes(stats, dataFile.columnSizes(), dataFile.recordCount());
         }
+        stats.incrementDeletionVectorRowCount(deletedRows);
+        return stats;
     }
 
     private Map<ColumnRefOperator, ColumnStatistic> buildColumnStatistics(
-            Table nativeTable, Map<ColumnRefOperator, Column> colRefToColumnMetaMap,
+            Schema readSchema, Map<ColumnRefOperator, Column> colRefToColumnMetaMap,
             IcebergFileStats icebergFileStats, Map<Integer, Long> colIdToNdv) {
         Map<ColumnRefOperator, ColumnStatistic> columnStatistics = new HashMap<>();
-        List<Types.NestedField> columns = nativeTable.schema().columns();
+        List<Types.NestedField> columns = readSchema.columns();
         Map<Integer, String> idToColumnNames = columns.stream().
                 filter(column -> !fromIcebergType(column.type()).isUnknown())
                 .collect(Collectors.toMap(Types.NestedField::fieldId, Types.NestedField::name));
@@ -306,14 +300,83 @@ public class IcebergStatisticProvider {
 
         Long ndv = colIdToNdv.get(fieldId);
         if (ndv != null) {
-            builder.setDistinctValuesCount(Math.max(Math.min(ndv, icebergStats.getRecordCount()), 1));
+            builder.setDistinctValuesCount(Math.max(Math.min(ndv, icebergStats.getLiveRecordCount()), 1));
             builder.setType(ColumnStatistic.StatisticType.ESTIMATE);
         } else {
-            builder.setDistinctValuesCount(1);
-            builder.setType(ColumnStatistic.StatisticType.UNKNOWN);
+            double estimatedNdv = estimateNdvFallback(fieldId, icebergStats);
+            builder.setDistinctValuesCount(estimatedNdv);
+            builder.setType(ColumnStatistic.StatisticType.ESTIMATE);
         }
 
         return builder.build();
+    }
+
+    // Estimate NDV when Puffin stats are unavailable.
+    // Delegates to ConnectorNdvEstimator which implements the same three-tier strategy
+    // (range → size → type-fraction) in a connector-agnostic way.
+    private double estimateNdvFallback(Integer fieldId, IcebergFileStats icebergStats) {
+        ConnectorNdvEstimator.TypeCategory category = toTypeCategory(fieldId, icebergStats);
+        Optional<Double> minVal = icebergStats.getMinValue(fieldId);
+        Optional<Double> maxVal = icebergStats.getMaxValue(fieldId);
+        double minDouble = minVal.orElse(Double.NaN);
+        double maxDouble = maxVal.orElse(Double.NaN);
+
+        Map<Integer, Long> columnSizes = icebergStats.getColumnSizes();
+        long colSizeBytes = (columnSizes != null && columnSizes.containsKey(fieldId))
+                ? columnSizes.get(fieldId) : -1L;
+        long colSizeRcnt = icebergStats.getColumnSizeRecordCount(fieldId);
+
+        int typeWidthHint = icebergTypeWidthBytes(fieldId, icebergStats);
+        return ConnectorNdvEstimator.estimate(
+                category, minDouble, maxDouble, colSizeBytes, colSizeRcnt,
+                icebergStats.getLiveRecordCount(), typeWidthHint);
+    }
+
+    /**
+     * Returns the physical storage width (bytes) of an Iceberg primitive type for use as a
+     * Tier-2 size-NDV hint.  Preserves the 4-byte vs 8-byte distinction that was in the
+     * original per-type estimator before the shared-utility refactor.
+     */
+    private static int icebergTypeWidthBytes(Integer fieldId, IcebergFileStats icebergStats) {
+        Map<Integer, Type.PrimitiveType> typeMapping = icebergStats.getIdToTypeMapping();
+        if (typeMapping == null) {
+            return 0;
+        }
+        Type.PrimitiveType type = typeMapping.get(fieldId);
+        if (type instanceof Types.BooleanType) {
+            return 1;
+        } else if (type instanceof Types.LongType || type instanceof Types.DoubleType
+                || type instanceof Types.TimestampType || type instanceof Types.TimeType) {
+            return 8;
+        } else if (type instanceof Types.IntegerType || type instanceof Types.FloatType
+                || type instanceof Types.DateType) {
+            return 4;
+        }
+        return 0; // STRING/BINARY/other: let the category default (4) apply
+    }
+
+    private static ConnectorNdvEstimator.TypeCategory toTypeCategory(Integer fieldId, IcebergFileStats icebergStats) {
+        Map<Integer, Type.PrimitiveType> typeMapping = icebergStats.getIdToTypeMapping();
+        if (typeMapping == null) {
+            return ConnectorNdvEstimator.TypeCategory.OTHER;
+        }
+        Type.PrimitiveType type = typeMapping.get(fieldId);
+        if (type instanceof Types.BooleanType) {
+            return ConnectorNdvEstimator.TypeCategory.BOOLEAN;
+        } else if (type instanceof Types.IntegerType || type instanceof Types.LongType) {
+            return ConnectorNdvEstimator.TypeCategory.INTEGER_LIKE;
+        } else if (type instanceof Types.FloatType || type instanceof Types.DoubleType) {
+            return ConnectorNdvEstimator.TypeCategory.FLOAT_LIKE;
+        } else if (type instanceof Types.DateType) {
+            // IcebergFileStats converts epoch-days → epoch-seconds (×86400)
+            return ConnectorNdvEstimator.TypeCategory.DATE_IN_EPOCH_SECONDS;
+        } else if (type instanceof Types.TimestampType) {
+            // IcebergFileStats converts epoch-µs → epoch-seconds (÷1_000_000)
+            return ConnectorNdvEstimator.TypeCategory.TIMESTAMP_IN_EPOCH_MICROS;
+        } else if (type instanceof Types.StringType || type instanceof Types.BinaryType) {
+            return ConnectorNdvEstimator.TypeCategory.STRING_LIKE;
+        }
+        return ConnectorNdvEstimator.TypeCategory.OTHER;
     }
 
     public void updateColumnSizes(IcebergFileStats icebergFileStats, Map<Integer, Long> addedColumnSizes,
@@ -369,16 +432,17 @@ public class IcebergStatisticProvider {
             return;
         }
 
+        Set<Integer> corruptedStats = icebergFileStats.getCorruptedStats(current);
         for (PartitionField field : partitionFields) {
             int id = field.sourceId();
-            if (icebergFileStats.getCorruptedStats().contains(id)) {
+            if (corruptedStats.contains(id)) {
                 continue;
             }
 
             Object newValue = newStats.get(id);
             if (newValue == null) {
                 current.remove(id);
-                icebergFileStats.getCorruptedStats().add(id);
+                corruptedStats.add(id);
                 continue;
             }
 
@@ -392,58 +456,117 @@ public class IcebergStatisticProvider {
         }
     }
 
-    public static Map<Integer, Long> readNumDistinctValues(IcebergTable icebergTable, Set<Integer> columnIds,
-                                                           TvrVersionRange version) {
-        Map<Integer, Long> colIdToNdv = new HashMap<>();
-        Set<Integer> remainingColumnIds = new HashSet<>(columnIds);
+    // The Puffin NDVs that still describe the queried snapshot. An NDV is fresh when the snapshot it was computed
+    // on (the blob's source snapshot) is the queried one, or an ancestor the data has barely moved from since: every
+    // snapshot in between only appended rows or rewrote files (compaction keeps the rows), and total-records moved by
+    // at most PUFFIN_NDV_MAX_ROW_DRIFT. An overwrite or a delete in between, or a missing total-records summary,
+    // makes older NDVs stale. A blob a writer carried over to a newer statistics file (e.g. Trino keeps the blobs of
+    // unchanged columns across OPTIMIZE) is judged by its own source snapshot; if that snapshot has expired, the
+    // statistics file's snapshot stands in for it.
+    public static Map<Integer, Long> readFreshNumDistinctValues(Table table, Set<Integer> columnIds, TvrVersionRange version) {
+        Map<Integer, Long> ndvs = new HashMap<>();
+        readFreshPuffinNdvs(table, columnIds, version).forEach((id, puffin) -> ndvs.put(id, puffin.ndv()));
+        return ndvs;
+    }
 
-        if (version == null || version.isEmpty()) {
-            return colIdToNdv;
+    /**
+     * A Puffin NDV, with the commit time of the snapshot it was computed on (the blob's source snapshot), or
+     * {@link #UNKNOWN_TIME} when that snapshot is no longer in the metadata: never newer than an ANALYZE.
+     */
+    public record PuffinNdv(long ndv, long computedAtMillis) {
+        public static final long UNKNOWN_TIME = Long.MIN_VALUE;
+    }
+
+    /** {@link #readFreshNumDistinctValues}, with the time each NDV was computed at. */
+    public static Map<Integer, PuffinNdv> readFreshPuffinNdvs(Table table, Set<Integer> columnIds,
+                                                             TvrVersionRange version) {
+        if (version == null || version.isEmpty() || table.statisticsFiles().isEmpty()) {
+            return new HashMap<>();
         }
-
-        getLatestStatsFile(icebergTable.getNativeTable(), version).ifPresent(statisticsFile -> {
-            Map<Integer, BlobMetadata> colIdToBlobMeta = statisticsFile.blobMetadata().stream()
-                    .filter(blobMetadata -> blobMetadata.type().equals(StandardBlobTypes.APACHE_DATASKETCHES_THETA_V1))
-                    .filter(blobMetadata -> blobMetadata.fields().size() == 1)
-                    .filter(blobMetadata -> remainingColumnIds.contains(getOnlyElement(blobMetadata.fields())))
-                    .collect(toImmutableMap(blobMetadata -> getOnlyElement(blobMetadata.fields()), identity()));
-
-            for (Map.Entry<Integer, BlobMetadata> entry : colIdToBlobMeta.entrySet()) {
-                int colId = entry.getKey();
-                BlobMetadata blobMetadata = entry.getValue();
-                String ndv = blobMetadata.properties().get(NDV_PROP);
-                remainingColumnIds.remove(colId);
-                if (ndv != null) {
-                    colIdToNdv.put(colId, Long.parseLong(ndv));
-                }
+        Snapshot queried = table.snapshot(version.to().getVersion());
+        if (queried == null) {
+            return new HashMap<>();
+        }
+        // Snapshots the queried data has barely moved from, nearest first.
+        Set<Long> freshSnapshotIds = new LinkedHashSet<>();
+        for (Snapshot snapshot = queried; snapshot != null && withinRowDrift(snapshot, queried); ) {
+            freshSnapshotIds.add(snapshot.snapshotId());
+            if (!DataOperations.APPEND.equals(snapshot.operation())
+                    && !DataOperations.REPLACE.equals(snapshot.operation())) {
+                break;
             }
-        });
+            Long parentId = snapshot.parentId();
+            snapshot = parentId == null ? null : table.snapshot(parentId);
+        }
+        Map<Long, StatisticsFile> snapshotIdToStatsFile = new HashMap<>();
+        for (StatisticsFile statisticsFile : table.statisticsFiles()) {
+            snapshotIdToStatsFile.put(statisticsFile.snapshotId(), statisticsFile);
+        }
+        for (Long snapshotId : freshSnapshotIds) {
+            StatisticsFile statisticsFile = snapshotIdToStatsFile.get(snapshotId);
+            if (statisticsFile != null) {
+                // A blob whose source snapshot is gone (expired, or by a concurrent refresh) has no known time:
+                // the statistics file's snapshot does not tell when the sketch was computed.
+                return readNumDistinctValues(statisticsFile, columnIds,
+                        blob -> freshSnapshotIds.contains(blob.sourceSnapshotId())
+                                || table.snapshot(blob.sourceSnapshotId()) == null,
+                        blob -> {
+                            Snapshot source = table.snapshot(blob.sourceSnapshotId());
+                            return source != null ? source.timestampMillis() : PuffinNdv.UNKNOWN_TIME;
+                        });
+            }
+        }
+        return new HashMap<>();
+    }
 
+    private static Map<Integer, PuffinNdv> readNumDistinctValues(StatisticsFile statisticsFile, Set<Integer> columnIds,
+                                                                 Predicate<BlobMetadata> blobFilter,
+                                                                 ToLongFunction<BlobMetadata> computedAtMillis) {
+        Map<Integer, PuffinNdv> colIdToNdv = new HashMap<>();
+        for (BlobMetadata blobMetadata : statisticsFile.blobMetadata()) {
+            if (!blobMetadata.type().equals(StandardBlobTypes.APACHE_DATASKETCHES_THETA_V1)
+                    || blobMetadata.fields().size() != 1
+                    || !columnIds.contains(getOnlyElement(blobMetadata.fields()))
+                    || !blobFilter.test(blobMetadata)) {
+                continue;
+            }
+            String ndv = blobMetadata.properties().get(NDV_PROP);
+            if (ndv == null) {
+                continue;
+            }
+            try {
+                colIdToNdv.put(getOnlyElement(blobMetadata.fields()),
+                        new PuffinNdv(Long.parseLong(ndv), computedAtMillis.applyAsLong(blobMetadata)));
+            } catch (NumberFormatException e) {
+                // a malformed property must not fail the query; the column falls back to the estimate
+                LOG.warn("Ignore malformed puffin ndv {} of field {} in {}", ndv, blobMetadata.fields(),
+                        statisticsFile.path());
+            }
+        }
         return colIdToNdv;
     }
 
-    public static Optional<StatisticsFile> getLatestStatsFile(Table table, TvrVersionRange version) {
-        if (table.statisticsFiles().isEmpty()) {
-            return Optional.empty();
+    private static boolean withinRowDrift(Snapshot analyzed, Snapshot queried) {
+        if (analyzed.snapshotId() == queried.snapshotId()) {
+            return true;
         }
-
-        Map<Long, StatisticsFile> snapshotIdToStatsFile = table.statisticsFiles().stream()
-                .collect(toMap(
-                        StatisticsFile::snapshotId,
-                        identity(),
-                        (colId, sf) -> {
-                            throw new StarRocksConnectorException("Unexpected duplicate statistics files %s, %s", colId, sf);
-                        }));
-
-        return stream(lookupSnapshots(table, version))
-                .map(snapshotIdToStatsFile::get)
-                .filter(Objects::nonNull)
-                .findFirst();
+        Long analyzedRows = totalRecords(analyzed);
+        Long queriedRows = totalRecords(queried);
+        if (analyzedRows == null || queriedRows == null) {
+            return false;
+        }
+        return Math.abs(queriedRows - analyzedRows) <= PUFFIN_NDV_MAX_ROW_DRIFT * Math.max(analyzedRows, 1);
     }
 
-    private static Iterable<Long> lookupSnapshots(Table icebergTable, TvrVersionRange version) {
-        return SnapshotUtil.ancestorIdsBetween(version.to().getVersion(), version.from().getVersion(), (Long snapshotId) -> {
-            return icebergTable.snapshot(snapshotId);
-        });
+    private static Long totalRecords(Snapshot snapshot) {
+        String value = snapshot.summary() == null ? null : snapshot.summary().get(SnapshotSummary.TOTAL_RECORDS_PROP);
+        if (value == null) {
+            return null;
+        }
+        try {
+            return Long.parseLong(value);
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 }

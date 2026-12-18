@@ -15,15 +15,17 @@
 set(IO_TEST_FILES
     ../base/cxa_throw_wrap.cpp
     array_input_stream_test.cpp
+    compressed_input_stream_test.cpp
     fd_input_stream_test.cpp
     fd_output_stream_test.cpp
-    io_instrumentation_test.cpp
+    io_profiler_test.cpp
+    s3_output_stream_part_test.cpp
     seekable_input_stream_test.cpp
     io_error_test.cpp
 )
 
 set(IO_TEST_LINK_LIBS
-    IOCore
+    IO
     Common
     Base
     Gutil

@@ -15,22 +15,34 @@
 package com.starrocks.sql.parser;
 
 import com.google.common.collect.Lists;
+import com.google.common.collect.Sets;
+import com.starrocks.catalog.Column;
 import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
+import com.starrocks.common.util.LogUtil;
 import com.starrocks.connector.parser.trino.TrinoParserUtils;
 import com.starrocks.connector.trino.TrinoParserUnsupportedException;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.GlobalVariable;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.analyzer.SemanticException;
+import com.starrocks.sql.analyzer.TypeDefAnalyzer;
 import com.starrocks.sql.ast.ImportColumnsStmt;
 import com.starrocks.sql.ast.OriginStatement;
 import com.starrocks.sql.ast.PrepareStmt;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.TypeDef;
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.common.UnsupportedException;
+import com.starrocks.type.ArrayType;
+import com.starrocks.type.MapType;
+import com.starrocks.type.ScalarType;
+import com.starrocks.type.StructField;
+import com.starrocks.type.StructType;
+import com.starrocks.type.Type;
 import io.trino.sql.parser.StatementSplitter;
 import org.antlr.v4.runtime.CharStreams;
 import org.antlr.v4.runtime.CommonTokenStream;
@@ -44,13 +56,17 @@ import org.antlr.v4.runtime.misc.ParseCancellationException;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static com.starrocks.sql.common.UnsupportedException.unsupportedException;
+import static com.starrocks.sql.parser.AstBuilderUtils.createPos;
+import static com.starrocks.sql.parser.AstBuilderUtils.getIdentifier;
 
 public class SqlParser {
     private static final Logger LOG = LogManager.getLogger(SqlParser.class);
@@ -70,7 +86,7 @@ public class SqlParser {
                 return parseWithStarRocksDialect(sql, sessionVariable);
             }
         } catch (OutOfMemoryError e) {
-            LOG.warn("parser out of memory, sql is:" + sql);
+            LOG.warn("parser out of memory, sql is:" + LogUtil.desensitizeText(sql));
             throw e;
         }
     }
@@ -98,12 +114,14 @@ public class SqlParser {
         } catch (ParsingException e) {
             // In Trino parser AstBuilder, it could throw ParsingException for unexpected exception,
             // use StarRocks parser to parse now.
-            LOG.warn("Trino parse sql [{}] error, cause by {}", sql, e);
+            LOG.warn("Trino parse sql [{}] error, cause by {}", LogUtil.desensitizeText(sql),
+                    LogUtil.desensitizeToString(e));
             return rollbackStarRocksDialect(sql, sessionVariable, e);
         } catch (io.trino.sql.parser.ParsingException e) {
             // This sql does not use Trino syntax，use StarRocks parser to parse now.
             if (sql.toLowerCase().contains("select")) {
-                LOG.warn("Trino parse sql [{}] error, cause by {}", sql, e);
+                LOG.warn("Trino parse sql [{}] error, cause by {}", LogUtil.desensitizeText(sql),
+                        LogUtil.desensitizeToString(e));
             }
             return rollbackStarRocksDialect(sql, sessionVariable, e);
         } catch (TrinoParserUnsupportedException e) {
@@ -113,7 +131,8 @@ public class SqlParser {
         } catch (UnsupportedException e) {
             // For unsupported statement, it can not be parsed by trino or StarRocks parser, both parser
             // can not support it now, we just throw the exception here to give user more information
-            LOG.warn("Sql [{}] are not supported by trino parser, cause by {}", sql, e);
+            LOG.warn("Sql [{}] are not supported by trino parser, cause by {}", LogUtil.desensitizeText(sql),
+                    LogUtil.desensitizeToString(e));
             throw e;
         }
         if (statements.isEmpty() || statements.stream().anyMatch(Objects::isNull)) {
@@ -138,7 +157,8 @@ public class SqlParser {
         try {
             return parseWithStarRocksDialect(sql, sessionVariable);
         } catch (Exception starRocksException) {
-            LOG.warn("StarRocks parse sql [{}] error, cause by {}", sql, starRocksException);
+            LOG.warn("StarRocks parse sql [{}] error, cause by {}", LogUtil.desensitizeText(sql),
+                    LogUtil.desensitizeToString(starRocksException));
             if (trinoException instanceof UnsupportedException) {
                 throw unsupportedException(String.format("Trino parser parse sql error: [%s], " +
                         "and StarRocks parser also can not parse: [%s]", trinoException, starRocksException));
@@ -254,6 +274,69 @@ public class SqlParser {
         return (ImportColumnsStmt) GlobalStateMgr.getCurrentState().getSqlParser().astBuilderFactory
                 .create(sqlMode, GlobalVariable.enableTableNameCaseInsensitive, new IdentityHashMap<>())
                 .visit(importColumnsContext);
+    }
+
+    public static List<Column> parseFilesSchema(String schemaStr) {
+        SessionVariable sv = ConnectContext.get() != null
+                ? ConnectContext.get().getSessionVariable()
+                : new SessionVariable();
+        com.starrocks.sql.parser.StarRocksParser.FilesSchemaContext ctx =
+                (com.starrocks.sql.parser.StarRocksParser.FilesSchemaContext)
+                        invokeParser(schemaStr, sv,
+                                com.starrocks.sql.parser.StarRocksParser::filesSchema).first;
+
+        List<Column> cols = new ArrayList<>(ctx.filesSchemaColumn().size());
+        Set<String> seenNames = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
+        for (com.starrocks.sql.parser.StarRocksParser.FilesSchemaColumnContext colCtx
+                : ctx.filesSchemaColumn()) {
+            String name = getIdentifier(colCtx.identifier()).getValue();
+            if (!seenNames.add(name)) {
+                throw new ParsingException(
+                        "duplicate column in 'schema': " + name,
+                        createPos(colCtx.identifier()));
+            }
+            Type type;
+            try {
+                type = TypeParser.getType(colCtx.type());
+                // Mirror ColumnDefAnalyzer: bare CHAR/VARCHAR (no explicit length) defaults to length 1.
+                if (type.isScalarType()) {
+                    ScalarType st = (ScalarType) type;
+                    if (st.getPrimitiveType().isStringType() && st.getLength() <= 0) {
+                        st.setLength(1);
+                    }
+                }
+                TypeDefAnalyzer.analyze(new TypeDef(type, createPos(colCtx.type())));
+            } catch (SemanticException | IllegalArgumentException e) {
+                throw new ParsingException(
+                        String.format("invalid type for column '%s' in 'schema': %s", name, e.getMessage()),
+                        createPos(colCtx.type()));
+            }
+            rejectMetricTypes(type, name, createPos(colCtx.type()));
+            cols.add(new Column(name, type, /*isNullable=*/ true));
+        }
+        return cols;
+    }
+
+    private static void rejectMetricTypes(Type type, String columnName, NodePosition pos) {
+        if (type.isHllType() || type.isBitmapType() || type.isPercentile()) {
+            throw new ParsingException(
+                    String.format(
+                            "type %s is not supported in 'schema' for column '%s': "
+                                    + "HLL/BITMAP/PERCENTILE have no representation in Parquet/ORC/Avro/CSV",
+                            type.toSql(), columnName),
+                    pos);
+        }
+        if (type instanceof ArrayType) {
+            rejectMetricTypes(((ArrayType) type).getItemType(), columnName, pos);
+        } else if (type instanceof MapType) {
+            MapType mt = (MapType) type;
+            rejectMetricTypes(mt.getKeyType(), columnName, pos);
+            rejectMetricTypes(mt.getValueType(), columnName, pos);
+        } else if (type instanceof StructType) {
+            for (StructField f : ((StructType) type).getFields()) {
+                rejectMetricTypes(f.getType(), columnName, pos);
+            }
+        }
     }
 
     private static Pair<ParserRuleContext, com.starrocks.sql.parser.StarRocksParser> invokeParser(

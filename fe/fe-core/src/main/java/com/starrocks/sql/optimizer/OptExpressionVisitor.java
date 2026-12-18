@@ -39,6 +39,10 @@ public abstract class OptExpressionVisitor<R, C> {
         return visit(optExpression, context);
     }
 
+    public R visitLogicalAIProject(OptExpression optExpression, C context) {
+        return visit(optExpression, context);
+    }
+
     public R visitLogicalFilter(OptExpression optExpression, C context) {
         return visit(optExpression, context);
     }
@@ -166,11 +170,19 @@ public abstract class OptExpressionVisitor<R, C> {
         return visitPhysicalScan(optExpression, context);
     }
 
-    public R visitPhysicalIcebergMetadataScan(OptExpression optExpression, C context) {
+    public R visitPhysicalMetadataScan(OptExpression optExpression, C context) {
         return visitPhysicalScan(optExpression, context);
     }
 
     public R visitPhysicalKuduScan(OptExpression optExpression, C context) {
+        return visitPhysicalScan(optExpression, context);
+    }
+
+    public R visitPhysicalFlussScan(OptExpression optExpression, C context) {
+        return visitPhysicalScan(optExpression, context);
+    }
+
+    public R visitPhysicalLanceScan(OptExpression optExpression, C context) {
         return visitPhysicalScan(optExpression, context);
     }
 
@@ -203,6 +215,10 @@ public abstract class OptExpressionVisitor<R, C> {
     }
 
     public R visitPhysicalProject(OptExpression optExpression, C context) {
+        return visit(optExpression, context);
+    }
+
+    public R visitPhysicalAIProject(OptExpression optExpression, C context) {
         return visit(optExpression, context);
     }
 

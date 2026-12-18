@@ -21,6 +21,7 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Table;
 import com.starrocks.common.CloseableLock;
+import com.starrocks.common.util.UUIDUtil;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -111,6 +112,39 @@ public class TemporaryTableMgr {
                 sessionId.toString(), databaseId, tableName, tableId);
     }
 
+    /**
+     * Registers a temporary table that this FE loads from an image or replays from the journal, under the session
+     * that created it. Only the thread that loads an image or replays the journal calls it, and while an FE is not
+     * the leader no other thread adds or drops its temporary tables, so the steps below need not be atomic.
+     *
+     * <p>Unlike {@link #addTemporaryTable}, it accepts a second table of the same name in the session. Versions that
+     * registered the tables of an image under random sessions could write one: a leader that had loaded a table
+     * from its image did not find it under the session, so the session could create another table of that name.
+     * The session keeps the newer table, which has the larger id, as that leader did. The older one goes under a
+     * new random session, which no FE reports as alive, so the cleaner on the leader drops it.
+     */
+    public void addLoadedTemporaryTable(UUID sessionId, long databaseId, String tableName, long tableId) {
+        TemporaryTableTable tables = tablesMap.get(sessionId);
+        Long registeredId = tables == null ? null : tables.getTableId(databaseId, tableName);
+        if (registeredId == null) {
+            addTemporaryTable(sessionId, databaseId, tableName, tableId);
+            return;
+        }
+        if (registeredId == tableId) {
+            return;
+        }
+        long olderId = Math.min(registeredId, tableId);
+        if (olderId == registeredId) {
+            tables.removeTable(databaseId, tableName);
+            addTemporaryTable(sessionId, databaseId, tableName, tableId);
+        }
+        UUID orphanSessionId = UUIDUtil.genUUID();
+        addTemporaryTable(orphanSessionId, databaseId, tableName, olderId);
+        LOG.warn("session[{}] has two temporary tables named [{}] in db id[{}]; it keeps table id[{}], and table "
+                + "id[{}] goes to session[{}] for the cleaner to drop",
+                sessionId, tableName, databaseId, Math.max(registeredId, tableId), olderId, orphanSessionId);
+    }
+
     public Long getTable(UUID sessionId, long databaseId, String tableName) {
         if (!tablesMap.containsKey(sessionId)) {
             return null;
@@ -133,6 +167,20 @@ public class TemporaryTableMgr {
         tables.removeTable(databaseId, tableName);
         LOG.info("drop temporary table, session[{}], db id[{}], table name[{}]",
                 sessionId.toString(), databaseId, tableName);
+    }
+
+    /**
+     * Drops the registration of the temporary table {@code tableId}, which a replayed journal drops, if the session
+     * still registers it under the name: it can register a newer table of that name instead, see
+     * {@link #addLoadedTemporaryTable}. Called by the thread that replays the journal, like that method.
+     */
+    public void dropTemporaryTable(UUID sessionId, long databaseId, String tableName, long tableId) {
+        // One read of the entry: the cleaner of a leader that is demoting can still remove it meanwhile.
+        TemporaryTableTable tables = tablesMap.get(sessionId);
+        Long registeredId = tables == null ? null : tables.getTableId(databaseId, tableName);
+        if (registeredId != null && registeredId == tableId) {
+            dropTemporaryTable(sessionId, databaseId, tableName);
+        }
     }
 
     public void dropTemporaryTables(UUID sessionId, long databaseId) {

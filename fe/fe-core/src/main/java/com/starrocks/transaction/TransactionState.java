@@ -37,6 +37,8 @@ package com.starrocks.transaction;
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
+import com.google.common.base.Throwables;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
@@ -54,6 +56,7 @@ import com.starrocks.common.TraceManager;
 import com.starrocks.common.io.Writable;
 import com.starrocks.common.util.DebugUtil;
 import com.starrocks.metric.MetricRepo;
+import com.starrocks.persist.gson.GsonPostProcessable;
 import com.starrocks.persist.gson.GsonPreProcessable;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
@@ -73,7 +76,10 @@ import org.apache.logging.log4j.Logger;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -86,7 +92,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 import javax.annotation.Nullable;
 import javax.validation.constraints.NotNull;
 
-public class TransactionState implements Writable, GsonPreProcessable {
+public class TransactionState implements Writable, GsonPreProcessable, GsonPostProcessable {
     private static final Logger LOG = LogManager.getLogger(TransactionState.class);
 
     // compare the TransactionState by txn id, desc
@@ -100,23 +106,31 @@ public class TransactionState implements Writable, GsonPreProcessable {
     public static final TxnStateComparator TXN_ID_COMPARATOR = new TxnStateComparator();
 
     public enum LoadJobSourceType {
-        FRONTEND(1),                    // old dpp load, mini load, insert stmt(not streaming type) use this type
-        BACKEND_STREAMING(2),           // streaming load use this type
-        INSERT_STREAMING(3),            // insert stmt (streaming type) use this type
-        ROUTINE_LOAD_TASK(4),           // routine load task use this type
-        BATCH_LOAD_JOB(5),              // load job v2 for broker load
-        DELETE(6),                     // synchronization delete job use this type
-        LAKE_COMPACTION(7),            // compaction of LakeTable
-        FRONTEND_STREAMING(8),          // FE streaming load use this type
-        MV_REFRESH(9),                  // Refresh MV
-        REPLICATION(10),                // Replication
-        BYPASS_WRITE(11),               // Bypass BE, and write data file directly
-        MULTI_STATEMENT_STREAMING(12);  // multi statement streaming load
+        // The second argument marks whether the source type is a loading transaction, which is used to decide
+        // combined txn log support. When adding a new type, set it explicitly so the classification is not missed.
+        // NOTE: if a new type is a *system/internal* txn (not a user data write), also add it to
+        // TransactionState.NON_USER_WRITE_SOURCE_TYPES (see isUserWriteSource()) so it does not advance
+        // a partition's lastUpdateTime.
+        FRONTEND(1, false),                    // old dpp load, mini load, insert stmt(not streaming type) use this type
+        BACKEND_STREAMING(2, true),            // streaming load use this type
+        INSERT_STREAMING(3, true),             // insert stmt (streaming type) use this type
+        ROUTINE_LOAD_TASK(4, true),            // routine load task use this type
+        BATCH_LOAD_JOB(5, true),               // load job v2 for broker load
+        DELETE(6, false),                      // synchronization delete job use this type
+        LAKE_COMPACTION(7, false),             // compaction of LakeTable
+        FRONTEND_STREAMING(8, true),           // FE streaming load use this type
+        MV_REFRESH(9, false),                  // Refresh MV
+        REPLICATION(10, false),                // Replication
+        BYPASS_WRITE(11, false),               // Bypass BE, and write data file directly
+        MULTI_STATEMENT_STREAMING(12, false),  // multi statement streaming load
+        SHADOW_REWRITE(13, false);             // shadow-index rewrite phase of a range-dist key schema change
 
         private final int flag;
+        private final boolean loadingTransaction;
 
-        LoadJobSourceType(int flag) {
+        LoadJobSourceType(int flag, boolean loadingTransaction) {
             this.flag = flag;
+            this.loadingTransaction = loadingTransaction;
         }
 
         public int value() {
@@ -133,6 +147,17 @@ public class TransactionState implements Writable, GsonPreProcessable {
         public int getFlag() {
             return flag;
         }
+
+        public boolean isLoadingTransaction() {
+            return loadingTransaction;
+        }
+    }
+
+    public enum TxnPrepareMode {
+        // PREPARED is only an in-memory transition inside a one-phase commit.
+        INTERNAL_ONE_PHASE,
+        // PREPARED is an explicit, persisted transaction state controlled by the client.
+        EXPLICIT_TWO_PHASE
     }
 
     public enum TxnSourceType {
@@ -175,6 +200,10 @@ public class TransactionState implements Writable, GsonPreProcessable {
         // be multiple backends on the same physical node, so the ip is not unique
         // among backends, but backend id is unique.
         private long backendId = -1;
+        // The process of the coordinator backend, a random id that the backend draws at startup. Only set if
+        // sourceType is BE and the backend sends it. It tells the transactions that a process left behind when it
+        // restarted. Not persisted, like backendId.
+        private TUniqueId processUid;
 
         public TxnCoordinator() {
         }
@@ -190,8 +219,13 @@ public class TransactionState implements Writable, GsonPreProcessable {
         }
 
         public static TxnCoordinator fromBackend(String ip, long backendId) {
+            return fromBackend(ip, backendId, null);
+        }
+
+        public static TxnCoordinator fromBackend(String ip, long backendId, TUniqueId processUid) {
             TxnCoordinator coordinator = new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.BE, ip);
             coordinator.backendId = backendId;
+            coordinator.processUid = processUid;
             return coordinator;
         }
 
@@ -199,11 +233,43 @@ public class TransactionState implements Writable, GsonPreProcessable {
             return backendId;
         }
 
+        public TUniqueId getProcessUid() {
+            return processUid;
+        }
+
         @Override
         public String toString() {
             return sourceType.toString() + ": " + ip;
         }
     }
+
+    // The persisted form of a load id. A TUniqueId cannot be persisted as is: it is a Thrift struct whose fields
+    // carry no @SerializedName, so GSON writes it as {} and reads it back as 0-0.
+    private static class LoadId {
+        @SerializedName("hi")
+        private long hi;
+        @SerializedName("lo")
+        private long lo;
+
+        LoadId(long hi, long lo) {
+            this.hi = hi;
+            this.lo = lo;
+        }
+
+        TUniqueId toThrift() {
+            return new TUniqueId(hi, lo);
+        }
+
+        // A load id read from the {} that FEs persisted before LoadId existed. No load generates 0-0.
+        boolean isLost() {
+            return hi == 0 && lo == 0;
+        }
+    }
+
+    // Transaction source types that are NOT a user data write (compaction / replication / shadow-rewrite):
+    // they bump the visible version but must NOT advance a partition's lastUpdateTime. See isUserWriteSource().
+    private static final EnumSet<LoadJobSourceType> NON_USER_WRITE_SOURCE_TYPES =
+            EnumSet.of(LoadJobSourceType.LAKE_COMPACTION, LoadJobSourceType.REPLICATION, LoadJobSourceType.SHADOW_REWRITE);
 
     @SerializedName("dd")
     private long dbId;
@@ -235,6 +301,11 @@ public class TransactionState implements Writable, GsonPreProcessable {
     private long finishTime;
     @SerializedName("rs")
     private String reason = "";
+
+    // Temporary diagnostics shown while a transaction is still running. This field is deliberately
+    // neither persisted nor copied by the COW constructor, so a successful state transition cannot
+    // retain a stale retry message.
+    private String temporaryReason = "";
     @SerializedName("gtid")
     private long globalTransactionId;
 
@@ -264,15 +335,34 @@ public class TransactionState implements Writable, GsonPreProcessable {
     @SerializedName("ctl")
     private boolean useCombinedTxnLog;
 
-    @SerializedName("loadIds")
-    private List<TUniqueId> loadIds;
+    // Admin-issued "no-op publish" flag. Set by ADMIN SKIP COMMITTED TRANSACTION
+    // when a COMMITTED txn is stuck in publish. When true, PublishVersionDaemon
+    // propagates this flag into the publish RPC's TxnInfoPB.no_op_publish so BE
+    // bypasses txn-log loading and apply for this txn; the publish still writes a
+    // new tablet metadata file (so partition visible version advances) but it
+    // carries no data contribution from this txn.
+    @SerializedName("nop")
+    private boolean isNoOpPublish = false;
+
+    @SerializedName("npr")
+    private String noOpPublishReason = "";
+
+    // The load id of every statement of an explicit transaction (BEGIN ... COMMIT). On a shared-data table each
+    // statement writes its own txn logs, named after its load id, so the FE that publishes the transaction after
+    // a restart or a leader change needs them from the journal. FEs before LoadId wrote them under "loadIds" as
+    // {}; those read back as lost load ids, and the BE fails the publish instead of applying no statement.
+    @SerializedName(value = "lids", alternate = {"loadIds"})
+    private List<LoadId> loadIds;
 
     private final CountDownLatch latch;
 
     // these states need not be serialized
     private final Map<Long, PublishVersionTask> publishVersionTasks; // Only for OlapTable
     private boolean hasSendTask;
+    // Start of the latest publish attempt, see updateSendTaskTime().
     private long publishVersionTime = -1;
+    // When the first publish request carrying this txn went out, see recordPublishRequestSentTime().
+    private long publishRequestSentTime = -1;
     private long publishVersionFinishTime = -1;
     // The time when canTxnFinish() first returns true. -1 means unset.
     private volatile long readyToFinishTime = -1;
@@ -329,6 +419,10 @@ public class TransactionState implements Writable, GsonPreProcessable {
     @SerializedName("pto")
     private long preparedTimeoutMs = DEFAULT_PREPARED_TIMEOUT_MS;
 
+    // This mode is not persisted because INTERNAL_ONE_PHASE PREPARED state is not written to the edit log,
+    // while a recovered PREPARED state is always an explicit two-phase transaction.
+    private TxnPrepareMode txnPrepareMode = TxnPrepareMode.EXPLICIT_TWO_PHASE;
+
     // optional
     @SerializedName("ta")
     private TxnCommitAttachment txnCommitAttachment;
@@ -351,6 +445,12 @@ public class TransactionState implements Writable, GsonPreProcessable {
     // no need to persist.
     private String errMsg = "";
 
+    // Tablets that the commit skipped because their physical partition no longer existed, reported under the
+    // TXN_ROWS_DROPPED marker only once the transaction is committed, see TxnStateLogUtils.
+    // table id -> (physical partition id -> tablet ids). Not persisted, the report is best effort.
+    // Tablets the FE could not resolve at all are kept under table id -1 and physical partition id -1.
+    private Map<Long, Map<Long, List<Long>>> ignoredTablets = Maps.newHashMap();
+
     private long lastErrTimeMs = 0;
 
     // used for PublishDaemon to check whether this txn can be published
@@ -365,6 +465,31 @@ public class TransactionState implements Writable, GsonPreProcessable {
     // Therefore, a snapshot of this information is maintained here.
     private Map<Long, ConcurrentMap<String, TOlapTablePartition>> tableToPartitionNameToTPartition = Maps.newConcurrentMap();
     private ConcurrentMap<Long, TTabletLocation> tabletIdToTTabletLocation = Maps.newConcurrentMap();
+    // Multi-node write (TOlapTableSink.enable_multi_node_write): per TABLE, how many compute nodes
+    // the planner resolved for one of its tablets. Absent -- or 1, OlapTableSink.NO_MULTI_NODE_WRITE
+    // -- means one node per tablet, the behaviour that existed before that feature.
+    //
+    // A partition that automatic partitioning creates DURING the load is not in the plan, so its
+    // tablets get their node lists from FrontendServiceImpl.buildCreatePartitionResponse instead of
+    // from OlapTableSink.createLocation. This is how the plan's decision reaches that path, so a
+    // runtime-created partition spreads the same way the planned ones did. A sub-partition that
+    // automatic bucketing adds during the load (FrontendServiceImpl.updateImmutablePartitionInternal)
+    // reads it the same way.
+    //
+    // Keyed by table id, like tableToPartitionNameToTPartition above, because the decision is
+    // per table and one transaction can carry several: a multi-table Broker Load builds one
+    // LoadLoadingTask per table, all on this txn id, and plans every one of them before any runs.
+    // Every input is per table -- isFileBundling(), canUseColocateMVIndex(), and the estimated size
+    // the width is derived from (LoadPlanner.setEstimatedWriteBytes, that table's own file bytes).
+    // A single scalar here would let an eligible table's width decide an ineligible table's sink,
+    // whichever order they happened to be planned in.
+    //
+    // Written only when that table's sink also set enable_multi_node_write, and that ordering is the
+    // point: without the flag BE reads a tablet's node list as a REPLICA set and writes every row to
+    // every node in it. A width > 1 for a table therefore always means the flag went out with it.
+    //
+    // Not persisted, like tabletIdToTTabletLocation: it describes the statement in flight.
+    private final ConcurrentMap<Long, Integer> tableToMultiNodeWriteWidth = Maps.newConcurrentMap();
 
     private Map<Long, List<String>> tableToCreatedPartitionNames = Maps.newHashMap();
     private AtomicBoolean isCreatePartitionFailed = new AtomicBoolean(false);
@@ -501,11 +626,14 @@ public class TransactionState implements Writable, GsonPreProcessable {
         this.tabletCommitInfos = txnState.tabletCommitInfos;
         this.unknownReplicas = txnState.unknownReplicas;
         this.useCombinedTxnLog = txnState.useCombinedTxnLog;
+        this.isNoOpPublish = txnState.isNoOpPublish;
+        this.noOpPublishReason = txnState.noOpPublishReason;
         this.loadIds = txnState.loadIds;
         this.latch = txnState.latch;
         this.publishVersionTasks = txnState.publishVersionTasks;
         this.hasSendTask = txnState.hasSendTask;
         this.publishVersionTime = txnState.publishVersionTime;
+        this.publishRequestSentTime = txnState.publishRequestSentTime;
         this.publishVersionFinishTime = txnState.publishVersionFinishTime;
         this.writeEndTimeMs = txnState.writeEndTimeMs;
         this.writeDurationMs = txnState.writeDurationMs;
@@ -514,17 +642,20 @@ public class TransactionState implements Writable, GsonPreProcessable {
         this.callbackIdList = txnState.callbackIdList;
         this.timeoutMs = txnState.timeoutMs;
         this.preparedTimeoutMs = txnState.preparedTimeoutMs;
+        this.txnPrepareMode = txnState.txnPrepareMode;
         this.txnCommitAttachment = txnState.txnCommitAttachment;
         this.warehouseId = txnState.warehouseId;
         this.computeResource = txnState.computeResource;
         this.loadedTblPartitionIndexes = txnState.loadedTblPartitionIndexes;
         this.errMsg = txnState.errMsg;
+        this.ignoredTablets = Maps.newHashMap(txnState.getIgnoredTablets());
         this.lastErrTimeMs = txnState.lastErrTimeMs;
         this.finishChecker = txnState.finishChecker;
         this.txnSpan = txnState.txnSpan;
         this.traceParent = txnState.traceParent;
         this.tableToPartitionNameToTPartition = txnState.tableToPartitionNameToTPartition;
         this.tabletIdToTTabletLocation = txnState.tabletIdToTTabletLocation;
+        this.tableToMultiNodeWriteWidth.putAll(txnState.tableToMultiNodeWriteWidth);
         this.tableToCreatedPartitionNames = txnState.tableToCreatedPartitionNames;
         this.isCreatePartitionFailed = txnState.isCreatePartitionFailed;
         this.txnLock = txnState.txnLock;
@@ -632,9 +763,17 @@ public class TransactionState implements Writable, GsonPreProcessable {
         this.publishVersionTasks.put(backendId, task);
     }
 
+    // A lake publish sets it right before a request goes out, once per partition, so it leaves publishVersionTime,
+    // the start of the attempt stamped by updateSendTaskTime(), alone.
     public void setHasSendTask(boolean hasSendTask) {
         this.hasSendTask = hasSendTask;
-        this.publishVersionTime = System.currentTimeMillis();
+    }
+
+    // Called when a publish request carrying this txn goes out; only the first call records the time.
+    public void recordPublishRequestSentTime() {
+        if (publishRequestSentTime == -1) {
+            publishRequestSentTime = System.currentTimeMillis();
+        }
     }
 
     public void updateSendTaskTime() {
@@ -643,6 +782,10 @@ public class TransactionState implements Writable, GsonPreProcessable {
 
     public void updatePublishTaskFinishTime() {
         this.publishVersionFinishTime = System.currentTimeMillis();
+    }
+
+    public long getPublishRequestSentTime() {
+        return publishRequestSentTime;
     }
 
     public long getPublishVersionTime() {
@@ -714,7 +857,7 @@ public class TransactionState implements Writable, GsonPreProcessable {
     }
 
     public String getReason() {
-        return reason;
+        return Strings.isNullOrEmpty(temporaryReason) ? reason : temporaryReason;
     }
 
     public TxnCommitAttachment getTxnCommitAttachment() {
@@ -731,6 +874,19 @@ public class TransactionState implements Writable, GsonPreProcessable {
 
     public long getTimeoutMs() {
         return timeoutMs;
+    }
+
+    public long getTimeoutDeadlineMs() {
+        if (transactionStatus == TransactionStatus.PREPARE) {
+            return prepareTime + timeoutMs;
+        }
+        if (transactionStatus == TransactionStatus.PREPARED) {
+            if (txnPrepareMode == TxnPrepareMode.INTERNAL_ONE_PHASE) {
+                return prepareTime + timeoutMs;
+            }
+            return preparedTime + getPreparedTimeoutMs();
+        }
+        return Long.MAX_VALUE;
     }
 
     public long getWarehouseId() {
@@ -779,40 +935,117 @@ public class TransactionState implements Writable, GsonPreProcessable {
         }
     }
 
-    public void beforeStateTransform(TransactionStatus transactionStatus)
+    /**
+     * Calls the before method of each callback of this transaction for the status it is changing to, and returns the
+     * callbacks whose before method returned. A change to COMMITTED or ABORTED ends on these objects, through
+     * {@link #afterStateTransform(List, TransactionStatus, String)} or {@link #abandonStateTransform}, rather than on
+     * what the registry holds by then: a callback can leave the registry while the status changes, as a routine load
+     * job stopped by another thread does. When a before method of such a change throws, the callbacks prepared before
+     * it are told that the change is abandoned.
+     */
+    public List<TxnStateChangeCallback> beforeStateTransform(TransactionStatus transactionStatus)
             throws TransactionException {
-        for (Long callbackId : getCallbackId()) {
-            // callback will pass to afterStateTransform since it may be deleted from
-            // GlobalTransactionMgr between beforeStateTransform and afterStateTransform
-            TxnStateChangeCallback callback = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
-                    .getCallbackFactory().getCallback(callbackId);
-            // before status changed
-            if (callback != null) {
-                switch (transactionStatus) {
-                    case ABORTED:
-                        callback.beforeAborted(this);
-                        break;
-                    case COMMITTED:
-                        callback.beforeCommitted(this);
-                        break;
-                    case PREPARED:
-                        callback.beforePrepared(this);
-                        break;
-                    default:
-                        break;
+        List<TxnStateChangeCallback> preparedCallbacks = new ArrayList<>();
+        boolean allPrepared = false;
+        try {
+            for (Long callbackId : getCallbackId()) {
+                TxnStateChangeCallback callback = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
+                        .getCallbackFactory().getCallback(callbackId);
+                // before status changed
+                if (callback != null) {
+                    switch (transactionStatus) {
+                        case ABORTED:
+                            callback.beforeAborted(this);
+                            break;
+                        case COMMITTED:
+                            callback.beforeCommitted(this);
+                            break;
+                        case PREPARED:
+                            callback.beforePrepared(this);
+                            break;
+                        default:
+                            break;
+                    }
+                    preparedCallbacks.add(callback);
+                } else if (callbackId > 0) {
+                    if (Objects.requireNonNull(transactionStatus) == TransactionStatus.COMMITTED
+                            && this.sourceType != LoadJobSourceType.BACKEND_STREAMING) {
+                        // BACKEND_STREAMING allows callback to be null
+                        // Maybe listener has been deleted. The txn need to be aborted later.
+                        throw new TransactionException(
+                                "Failed to commit txn when callback " + callbackId + "could not be found");
+                    }
                 }
-            } else if (callbackId > 0) {
-                if (Objects.requireNonNull(transactionStatus) == TransactionStatus.COMMITTED
-                        && this.sourceType != LoadJobSourceType.BACKEND_STREAMING) {
-                    // BACKEND_STREAMING allows callback to be null
-                    // Maybe listener has been deleted. The txn need to be aborted later.
-                    throw new TransactionException(
-                            "Failed to commit txn when callback " + callbackId + "could not be found");
+            }
+            allPrepared = true;
+        } finally {
+            if (!allPrepared && !preparedCallbacks.isEmpty()
+                    && (transactionStatus == TransactionStatus.COMMITTED
+                    || transactionStatus == TransactionStatus.ABORTED)) {
+                abandonStateTransform(preparedCallbacks, transactionStatus);
+            }
+        }
+        return preparedCallbacks;
+    }
+
+    /**
+     * Ends a change to COMMITTED or ABORTED on the callbacks that {@link #beforeStateTransform} returned for it. A
+     * callback still registered gets its after method. One that left the registry or was replaced in it meanwhile gets
+     * onStateTransformAbandoned instead: its after method would act on an object no longer in use, while what its
+     * before method kept must still be released. A callback that was registered only after beforeStateTransform looked
+     * for it, as a stream load task can be while its transaction is rolled back, gets its after method, as it did
+     * when the callbacks were looked up by id. A failing callback does not keep the later ones from being called; the
+     * first failure is thrown once all of them ran.
+     */
+    public void afterStateTransform(List<TxnStateChangeCallback> callbacks, TransactionStatus transactionStatus,
+                                    String txnStatusChangeReason) throws StarRocksException {
+        TxnStateCallbackFactory registry = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
+                .getCallbackFactory();
+        List<TxnStateChangeCallback> notifiedCallbacks = new ArrayList<>();
+        Set<Long> preparedCallbackIds = Sets.newHashSet();
+        for (TxnStateChangeCallback callback : callbacks) {
+            preparedCallbackIds.add(callback.getId());
+            if (registry.getCallback(callback.getId()) == callback) {
+                notifiedCallbacks.add(callback);
+            } else {
+                LOG.info("callback {} left the registry while transaction {} changed to {}",
+                        callback.getId(), transactionId, transactionStatus);
+                notifyAbandoned(callback, transactionStatus);
+            }
+        }
+        for (Long callbackId : getCallbackId()) {
+            if (!preparedCallbackIds.contains(callbackId)) {
+                TxnStateChangeCallback lateCallback = registry.getCallback(callbackId);
+                if (lateCallback != null) {
+                    notifiedCallbacks.add(lateCallback);
                 }
             }
         }
+        Throwable firstFailure = null;
+        for (TxnStateChangeCallback callback : notifiedCallbacks) {
+            try {
+                if (transactionStatus == TransactionStatus.COMMITTED) {
+                    callback.afterCommitted(this);
+                } else if (transactionStatus == TransactionStatus.ABORTED) {
+                    callback.afterAborted(this, txnStatusChangeReason);
+                }
+            } catch (Throwable t) {
+                if (firstFailure == null) {
+                    firstFailure = t;
+                } else if (t != firstFailure) {
+                    firstFailure.addSuppressed(t);
+                }
+            }
+        }
+        if (firstFailure != null) {
+            Throwables.throwIfInstanceOf(firstFailure, StarRocksException.class);
+            Throwables.throwIfUnchecked(firstFailure);
+            throw new IllegalStateException(firstFailure);
+        }
     }
 
+    // Calls the after method of each callback registered now: for PREPARED, where no callback keeps anything from its
+    // before method, and for VISIBLE, which has no before step.
     public void afterStateTransform(TransactionStatus transactionStatus, boolean txnOperated,
                                     String txnStatusChangeReason)
             throws StarRocksException {
@@ -840,6 +1073,29 @@ public class TransactionState implements Writable, GsonPreProcessable {
                         break;
                 }
             }
+        }
+    }
+
+    /**
+     * Ends a change to COMMITTED or ABORTED that {@link #beforeStateTransform} started and that will not reach
+     * {@link #afterStateTransform(List, TransactionStatus, String)}, so the callbacks it returned can release what they
+     * kept for their after methods. Callers run this in a finally block, so it does not throw: a failing callback must
+     * not hide the error that stopped the change.
+     */
+    public void abandonStateTransform(List<TxnStateChangeCallback> callbacks, TransactionStatus transactionStatus) {
+        LOG.warn("transaction {} did not reach {} after its callbacks were prepared for it",
+                transactionId, transactionStatus);
+        for (TxnStateChangeCallback callback : callbacks) {
+            notifyAbandoned(callback, transactionStatus);
+        }
+    }
+
+    private void notifyAbandoned(TxnStateChangeCallback callback, TransactionStatus transactionStatus) {
+        try {
+            callback.onStateTransformAbandoned(this, transactionStatus);
+        } catch (Throwable t) {
+            LOG.warn("callback {} failed to abandon the change of transaction {} to {}",
+                    callback.getId(), transactionId, transactionStatus, t);
         }
     }
 
@@ -878,8 +1134,14 @@ public class TransactionState implements Writable, GsonPreProcessable {
     }
 
     public void setPreparedTimeAndTimeout(long preparedTime, long preparedTimeoutMs) {
+        setPreparedTimeAndTimeout(preparedTime, preparedTimeoutMs, TxnPrepareMode.EXPLICIT_TWO_PHASE);
+    }
+
+    public void setPreparedTimeAndTimeout(
+            long preparedTime, long preparedTimeoutMs, TxnPrepareMode txnPrepareMode) {
         this.preparedTime = preparedTime;
         this.preparedTimeoutMs = preparedTimeoutMs;
+        this.txnPrepareMode = Objects.requireNonNull(txnPrepareMode, "txnPrepareMode is null");
     }
 
     public long getPreparedTime() {
@@ -887,8 +1149,8 @@ public class TransactionState implements Writable, GsonPreProcessable {
     }
 
     public long getPreparedTimeoutMs() {
-        return preparedTimeoutMs == DEFAULT_PREPARED_TIMEOUT_MS ?
-            Config.prepared_transaction_default_timeout_second * 1000L : preparedTimeoutMs;
+        return preparedTimeoutMs > 0 ?
+                preparedTimeoutMs : Config.prepared_transaction_default_timeout_second * 1000L;
     }
 
     public void setCommitTime(long commitTime) {
@@ -901,6 +1163,15 @@ public class TransactionState implements Writable, GsonPreProcessable {
 
     public void setReason(String reason) {
         this.reason = Strings.nullToEmpty(reason);
+        this.temporaryReason = "";
+    }
+
+    public void setTemporaryReason(String reason) {
+        this.temporaryReason = Strings.nullToEmpty(reason);
+    }
+
+    public void clearTemporaryReason() {
+        this.temporaryReason = "";
     }
 
     public Set<Long> getErrorReplicas() {
@@ -949,6 +1220,29 @@ public class TransactionState implements Writable, GsonPreProcessable {
                 && ((InsertTxnCommitAttachment) txnCommitAttachment).getIsVersionOverwrite();
     }
 
+    // Whether this INSERT was planned as a plain insert on the assumption that no transaction had
+    // ever committed to its target partitions; the commit must verify that assumption still holds.
+    public boolean requiresEmptyPartitions() {
+        return txnCommitAttachment instanceof InsertTxnCommitAttachment
+                && ((InsertTxnCommitAttachment) txnCommitAttachment).getRequireEmptyPartitions();
+    }
+
+    public boolean isShadowRewrite() {
+        return sourceType == LoadJobSourceType.SHADOW_REWRITE;
+    }
+
+    // The watershed txn id that a shadow-rewrite txn's converted op_schema_change log is keyed by.
+    public long getShadowRewriteWatershedTxnId() {
+        return txnCommitAttachment instanceof InsertTxnCommitAttachment
+                ? ((InsertTxnCommitAttachment) txnCommitAttachment).getShadowRewriteWatershedTxnId() : 0;
+    }
+
+    // The alter version a shadow-rewrite txn's rewritten data is anchored at.
+    public long getShadowRewriteAlterVersion() {
+        return txnCommitAttachment instanceof InsertTxnCommitAttachment
+                ? ((InsertTxnCommitAttachment) txnCommitAttachment).getShadowRewriteAlterVersion() : 0;
+    }
+
     // return true if txn is in final status and label is expired
     public boolean isExpired(long currentMillis) {
         return transactionStatus.isFinalStatus() && (currentMillis - finishTime) / 1000 > Config.label_keep_max_second;
@@ -956,15 +1250,8 @@ public class TransactionState implements Writable, GsonPreProcessable {
 
     // return true if txn is running but timeout
     public boolean isTimeout(long currentMillis) {
-        if (transactionStatus == TransactionStatus.PREPARE) {
-            return currentMillis - prepareTime > timeoutMs;
-        }
-        if (transactionStatus == TransactionStatus.PREPARED) {
-            long timeout = preparedTimeoutMs > 0 ?
-                    preparedTimeoutMs : Config.prepared_transaction_default_timeout_second * 1000L;
-            return (currentMillis - preparedTime) > timeout;
-        }
-        return false;
+        long timeoutDeadlineMs = getTimeoutDeadlineMs();
+        return timeoutDeadlineMs != Long.MAX_VALUE && currentMillis > timeoutDeadlineMs;
     }
 
     /**
@@ -975,6 +1262,35 @@ public class TransactionState implements Writable, GsonPreProcessable {
         Map<Long, List<Long>> loadedPartitionIndexes = loadedTblPartitionIndexes.computeIfAbsent(
                 tableId, k -> Maps.newHashMap());
         loadedPartitionIndexes.putIfAbsent(physicalPartitionId, indexIds);
+    }
+
+    /**
+     * Remember the tablets of the given table that the commit skipped because their physical partition no longer
+     * exists, so that they can be reported once the transaction is committed. Table id -1 holds the tablets
+     * the FE could not resolve to any table, under physical partition id -1.
+     *
+     * @param ignoredTabletsByPartition physical partition id -> tablet ids, empty when nothing was skipped
+     */
+    public void setIgnoredTablets(long tableId, Map<Long, ? extends Collection<Long>> ignoredTabletsByPartition) {
+        if (ignoredTabletsByPartition.isEmpty()) {
+            getIgnoredTablets().remove(tableId);
+            return;
+        }
+        Map<Long, List<Long>> tabletIdsByPartition = Maps.newHashMap();
+        ignoredTabletsByPartition.forEach((physicalPartitionId, tabletIds) ->
+                tabletIdsByPartition.put(physicalPartitionId, Lists.newArrayList(tabletIds)));
+        getIgnoredTablets().put(tableId, tabletIdsByPartition);
+    }
+
+    /**
+     * @return table id -> (physical partition id -> tablet ids) skipped by the commit
+     */
+    public Map<Long, Map<Long, List<Long>>> getIgnoredTablets() {
+        if (ignoredTablets == null) {
+            // not persisted, so absent from a state read back from the image or the journal
+            ignoredTablets = Maps.newHashMap();
+        }
+        return ignoredTablets;
     }
 
     public void addPartitionLoadedIndexes(long tableId, long physicalPartitionId, List<Long> indexIds) {
@@ -1028,6 +1344,39 @@ public class TransactionState implements Writable, GsonPreProcessable {
         }
     }
 
+    // Raw materialized-index id snapshot recorded at OlapTableSink planning time
+    // for (tableId, physicalPartitionId); null if not recorded.
+    public List<Long> getPartitionLoadedIndexIdsWithoutLock(long tableId, long physicalPartitionId) {
+        Map<Long, List<Long>> loadedPartitionIndexes = loadedTblPartitionIndexes.get(tableId);
+        if (loadedPartitionIndexes == null) {
+            return null;
+        }
+        return loadedPartitionIndexes.get(physicalPartitionId);
+    }
+
+    /**
+     * Get the physical partitions of the given table that this transaction may write to.
+     * <p>
+     * The returned set is filled in before any data is written to those partitions: the tablet sink
+     * registers its target partitions when the sink is built ({@link com.starrocks.planner.OlapTableSink}),
+     * and partitions opened later at runtime are registered by the FE before their location is handed
+     * back to the BE. A BE can only write to a partition present in the sink parameter, so this set is a
+     * superset of the partitions this transaction can touch. Callers rely on that contract to detect
+     * ingestion that is concurrent with a partition replacement.
+     *
+     * @return physical partition ids, empty if this transaction has not registered any partition yet
+     */
+    public Set<Long> getLoadedPhysicalPartitionIds(long tableId) {
+        readLock();
+        try {
+            Map<Long, List<Long>> loadedPartitionIndexes = loadedTblPartitionIndexes.get(tableId);
+            return loadedPartitionIndexes == null ? Collections.emptySet()
+                    : ImmutableSet.copyOf(loadedPartitionIndexes.keySet());
+        } finally {
+            readUnlock();
+        }
+    }
+
     @Override
     public String toString() {
         StringBuilder sb = new StringBuilder("TransactionState. ");
@@ -1036,7 +1385,7 @@ public class TransactionState implements Writable, GsonPreProcessable {
         sb.append(", db id: ").append(dbId);
         sb.append(", table id list: ").append(StringUtils.join(tableIdList, ","));
         sb.append(", load id list: ").append(loadIds != null ?
-                loadIds.stream().map(DebugUtil::printId).collect(java.util.stream.Collectors.joining(",")) : "null");
+                getLoadIds().stream().map(DebugUtil::printId).collect(java.util.stream.Collectors.joining(",")) : "null");
         sb.append(", callback id: ").append(getCallbackId());
         sb.append(", coordinator: ").append(txnCoordinator.toString());
         sb.append(", transaction status: ").append(transactionStatus);
@@ -1059,6 +1408,9 @@ public class TransactionState implements Writable, GsonPreProcessable {
         if (publishVersionTime != -1 && publishVersionFinishTime != -1) {
             if (publishVersionTime > commitTime) {
                 sb.append(", wait for publish cost: ").append(publishVersionTime - commitTime).append("ms");
+            }
+            if (publishRequestSentTime > commitTime) {
+                sb.append(", first publish request after: ").append(publishRequestSentTime - commitTime).append("ms");
             }
             if (publishVersionFinishTime > publishVersionTime) {
                 sb.append(", publish rpc cost: ").append(publishVersionFinishTime - publishVersionTime).append("ms");
@@ -1132,6 +1484,14 @@ public class TransactionState implements Writable, GsonPreProcessable {
         return sourceType;
     }
 
+    public boolean isUserWriteSource() {
+        return !NON_USER_WRITE_SOURCE_TYPES.contains(sourceType);
+    }
+
+    public boolean isFromLakeCompaction() {
+        return sourceType == LoadJobSourceType.LAKE_COMPACTION;
+    }
+
     public TransactionType getTransactionType() {
         return sourceType == LoadJobSourceType.REPLICATION ? TransactionType.TXN_REPLICATION
                 : TransactionType.TXN_NORMAL;
@@ -1139,6 +1499,44 @@ public class TransactionState implements Writable, GsonPreProcessable {
 
     public Map<Long, PublishVersionTask> getPublishVersionTasks() {
         return publishVersionTasks;
+    }
+
+    /**
+     * Merge the first-load per-tablet stats each BE reported through its publish task into the
+     * partition commit infos.
+     * <p>
+     * Must be called while holding this transaction's write lock, immediately before the state is
+     * snapshotted. That makes the finishing thread the only writer of
+     * {@link PartitionCommitInfo#getTabletStats()}: the thrift finishTask handlers only ever write to
+     * their own {@link PublishVersionTask}, so nothing mutates the commit infos while they are being
+     * copied. Doing it the other way round - handler threads writing the commit infos directly - is
+     * what threw ConcurrentModificationException out of PublishVersionDaemon in issue #77595.
+     * <p>
+     * Idempotent, so a transaction whose finish is retried simply re-applies the same stats.
+     */
+    public void applyPublishTaskTabletStats() {
+        // TODO(stephen): support insert into multiple tables in a transaction
+        if (sourceType != LoadJobSourceType.INSERT_STREAMING || idToTableCommitInfos.size() != 1 ||
+                publishVersionTasks.isEmpty()) {
+            return;
+        }
+        TableCommitInfo tableCommitInfo = idToTableCommitInfos.values().iterator().next();
+        if (tableCommitInfo == null) {
+            return;
+        }
+        for (PublishVersionTask task : publishVersionTasks.values()) {
+            // An unfinished task has not published its stats yet; reading them would be a torn read
+            // of a report still in flight. Its stats land on the next finish attempt, if any.
+            if (!task.isFinished()) {
+                continue;
+            }
+            task.getFirstLoadTabletStats().forEach((partitionId, tabletStats) -> {
+                PartitionCommitInfo commitInfo = tableCommitInfo.getPartitionCommitInfo(partitionId);
+                if (commitInfo != null) {
+                    commitInfo.putAllTabletStats(tabletStats);
+                }
+            });
+        }
     }
 
     public void clearAfterPublished() {
@@ -1329,6 +1727,19 @@ public class TransactionState implements Writable, GsonPreProcessable {
         return useCombinedTxnLog;
     }
 
+    public boolean isNoOpPublish() {
+        return isNoOpPublish;
+    }
+
+    public String getNoOpPublishReason() {
+        return noOpPublishReason;
+    }
+
+    public void markAsNoOpPublish(String reason) {
+        this.isNoOpPublish = true;
+        this.noOpPublishReason = reason == null ? "" : reason;
+    }
+
     public ConcurrentMap<String, TOlapTablePartition> getPartitionNameToTPartition(long tableId) {
         writeLock();
         try {
@@ -1340,6 +1751,14 @@ public class TransactionState implements Writable, GsonPreProcessable {
 
     public ConcurrentMap<Long, TTabletLocation> getTabletIdToTTabletLocation() {
         return tabletIdToTTabletLocation;
+    }
+
+    public int getMultiNodeWriteWidth(long tableId) {
+        return tableToMultiNodeWriteWidth.getOrDefault(tableId, 1);
+    }
+
+    public void setMultiNodeWriteWidth(long tableId, int multiNodeWriteWidth) {
+        tableToMultiNodeWriteWidth.put(tableId, multiNodeWriteWidth);
     }
 
     public List<String> getCreatedPartitionNames(long tableId) {
@@ -1375,14 +1794,26 @@ public class TransactionState implements Writable, GsonPreProcessable {
     }
 
     public void addLoadId(TUniqueId loadId) {
+        // The loads of a multi-statement stream load carry no load id: they write the txn logs of single-statement
+        // loads.
+        if (loadId == null) {
+            return;
+        }
         if (this.loadIds == null) {
             this.loadIds = new ArrayList<>();
         }
-        this.loadIds.add(loadId);
+        this.loadIds.add(new LoadId(loadId.getHi(), loadId.getLo()));
     }
 
     public List<TUniqueId> getLoadIds() {
-        return loadIds;
+        if (loadIds == null) {
+            return null;
+        }
+        return loadIds.stream().map(LoadId::toThrift).collect(java.util.stream.Collectors.toList());
+    }
+
+    public boolean hasLostLoadIds() {
+        return loadIds != null && loadIds.stream().anyMatch(LoadId::isLost);
     }
 
     @Override
@@ -1390,6 +1821,23 @@ public class TransactionState implements Writable, GsonPreProcessable {
         //For compatibility, if the implicit transaction can be rolled back, duplicates will be removed in getCallbackId.
         if (callbackId == -1 && !callbackIdList.isEmpty()) {
             callbackId = callbackIdList.get(0);
+        }
+    }
+
+    @Override
+    public void gsonPostProcess() throws IOException {
+        if (loadIds != null) {
+            // FEs before LoadId also persisted the null load ids of a multi-statement stream load.
+            loadIds.removeIf(Objects::isNull);
+            if (loadIds.isEmpty()) {
+                loadIds = null;
+            }
+        }
+        if (transactionStatus == TransactionStatus.COMMITTED && hasLostLoadIds()
+                && !GlobalStateMgr.isCheckpointThread()) {
+            LOG.warn("Transaction {} was committed by an FE that persisted the load ids of its statements as 0, so"
+                    + " its txn logs cannot be found and its publish fails. ADMIN SKIP COMMITTED TRANSACTION {}"
+                    + " unblocks the partitions it writes, without its data.", transactionId, transactionId);
         }
     }
 }

@@ -15,24 +15,30 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "base/string/slice.h"
 #include "base/testutil/assert.h"
+#include "column/chunk_factory.h"
+#include "exec/exec_env.h"
 #include "fs/fs_memory.h"
 #include "gen_cpp/segment.pb.h"
 #include "roaring/roaring.hh"
-#include "runtime/exec_env.h"
 #include "runtime/mem_tracker.h"
 #include "storage/index/inverted/builtin/builtin_inverted_index_iterator.h"
 #include "storage/index/inverted/builtin/builtin_inverted_reader.h"
 #include "storage/index/inverted/builtin/builtin_inverted_writer.h"
 #include "storage/index/inverted/builtin/builtin_simple_analyzer.h"
 #include "storage/index/inverted/inverted_index_common.h"
+#include "storage/index/inverted/inverted_index_option.h"
 #include "storage/rowset/bitmap_index_reader.h"
+#include "storage/rowset/options.h"
 #include "storage/tablet_index.h"
 #include "storage/types.h"
+#include "storage_primitive/column_predicate.h"
+#include "storage_primitive/column_predicate_factory.h"
 
 namespace starrocks {
 
@@ -248,6 +254,54 @@ TEST_F(BuiltinInvertedIndexTest, test_english_parser_queries) {
     delete iter;
 }
 
+TEST_F(BuiltinInvertedIndexTest, test_prefix_bounds_between_dictionary_pages) {
+    // Fill the first page with one term so that "charge" starts the next page.
+    // Both "charg" (lower bound of charg%) and "b" (upper bound of a%) fall in the gap.
+    std::string first_term(PageBuilderOptions().data_page_size, 'a');
+    std::vector<Slice> values{Slice(first_term), Slice("charge"), Slice("charging"), Slice("order")};
+    auto index = std::make_shared<TabletIndex>();
+    index->add_index_properties(INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_ENGLISH);
+    index->add_index_properties(INVERTED_INDEX_DICT_GRAM_NUM_KEY, "3");
+    const auto file_name = kTestDir + "/prefix_bounds";
+    ColumnMetaPB meta;
+    {
+        ASSIGN_OR_ABORT(auto file, _fs->new_writable_file(file_name));
+        std::unique_ptr<InvertedWriter> writer;
+        ASSERT_OK(BuiltinInvertedWriter::create(get_type_info(TYPE_VARCHAR), index.get(), &writer));
+        ASSERT_OK(writer->init());
+        writer->add_values(values.data(), values.size());
+        ASSERT_OK(writer->finish(file.get(), &meta));
+        ASSERT_OK(file->close());
+    }
+
+    auto builtin_meta = meta.indexes(0).builtin_inverted_index();
+    ASSERT_FALSE(builtin_meta.bitmap_index().dict_column().value_index_meta().is_root_data_page());
+    ASSIGN_OR_ABORT(auto file, _fs->new_random_access_file(file_name));
+    _opts.read_file = file.get();
+    _opts.segment_rows = values.size();
+    std::unique_ptr<InvertedReader> reader;
+    ASSERT_OK(BuiltinInvertedReader::create(index, TYPE_VARCHAR, &reader));
+    ASSERT_OK(reader->load(_opts, &builtin_meta));
+    InvertedIndexIterator* raw_iter = nullptr;
+    ASSERT_OK(reader->new_iterator(index, &raw_iter, _opts));
+    std::unique_ptr<InvertedIndexIterator> iter(raw_iter);
+
+    auto check = [&](Slice query, const roaring::Roaring& expected,
+                     InvertedIndexQueryType type = InvertedIndexQueryType::MATCH_WILDCARD_QUERY) {
+        roaring::Roaring rows;
+        ASSERT_OK(iter->read_from_inverted_index("c0", &query, type, &rows));
+        EXPECT_EQ(expected, rows) << query.to_string();
+    };
+    check("charg%", roaring::Roaring::bitmapOf(2, 1, 2));
+    check("charg%%", roaring::Roaring::bitmapOf(2, 1, 2));
+    check("charg", {}, InvertedIndexQueryType::EQUAL_QUERY);
+    check("charge", roaring::Roaring::bitmapOf(1, 1), InvertedIndexQueryType::EQUAL_QUERY);
+    check("a%", roaring::Roaring::bitmapOf(1, 0));
+    check("b%", {});
+    check("ord%", roaring::Roaring::bitmapOf(1, 3));
+    check("z%", {});
+}
+
 // Test MATCH_ANY and MATCH_ALL semantics for english parser, with and without wildcard tokens.
 TEST_F(BuiltinInvertedIndexTest, test_english_parser_match_any_all_queries) {
     // Values:
@@ -369,6 +423,104 @@ TEST_F(BuiltinInvertedIndexTest, test_get_next_prefix) {
 
     // Empty prefix
     ASSERT_EQ("", get_next_prefix(Slice("")));
+}
+
+// On an english index '_' in a wildcard pattern matches exactly one character; elsewhere it is itself.
+TEST_F(BuiltinInvertedIndexTest, test_single_char_wildcard_query) {
+    std::vector<std::unique_ptr<RandomAccessFile>> files;
+    auto open_index = [&](const std::string& parser, int gram_num, const std::vector<std::string>& values,
+                          const std::string& name, InvertedIndexIterator** iter,
+                          std::unique_ptr<InvertedReader>* reader) {
+        std::vector<Slice> slices;
+        for (const auto& v : values) {
+            slices.emplace_back(v.data(), v.size());
+        }
+        TabletIndex tablet_index;
+        tablet_index.add_index_properties(INVERTED_INDEX_PARSER_KEY, parser);
+        if (gram_num > 0) {
+            tablet_index.add_index_properties(INVERTED_INDEX_DICT_GRAM_NUM_KEY, std::to_string(gram_num));
+        }
+        TypeInfoPtr type_info = get_type_info(TYPE_VARCHAR);
+        std::string file_name = kTestDir + "/" + name;
+        ColumnMetaPB meta;
+        {
+            ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(file_name));
+            std::unique_ptr<InvertedWriter> writer;
+            ASSERT_OK(BuiltinInvertedWriter::create(type_info, &tablet_index, &writer));
+            ASSERT_OK(writer->init());
+            writer->add_values(slices.data(), slices.size());
+            writer->add_nulls(0);
+            ASSERT_OK(writer->finish(wfile.get(), &meta));
+            ASSERT_TRUE(wfile->close().ok());
+        }
+        ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(file_name));
+        files.emplace_back(std::move(rfile));
+        _opts.read_file = files.back().get();
+        _opts.segment_rows = slices.size();
+        auto tablet_index_sp = std::make_shared<TabletIndex>(tablet_index);
+        ASSERT_OK(BuiltinInvertedReader::create(tablet_index_sp, TYPE_VARCHAR, reader));
+        BuiltinInvertedIndexPB builtin_meta_copy = meta.indexes(0).builtin_inverted_index();
+        ASSERT_OK((*reader)->load(_opts, &builtin_meta_copy));
+        ASSERT_OK((*reader)->new_iterator(tablet_index_sp, iter, _opts));
+    };
+    auto rows = [](InvertedIndexIterator* iter, const char* pattern) {
+        roaring::Roaring bitmap;
+        Slice query(pattern);
+        CHECK(iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY, &bitmap).ok());
+        return bitmap;
+    };
+
+    // Without an ngram dictionary every term in range is matched; with one, the literal fragments narrow the terms
+    // first. Each pattern runs twice to read the fragment terms cached by the first run.
+    for (int gram_num : {0, 2}) {
+        SCOPED_TRACE(gram_num);
+        // Rows: 0 "cache hit", 1 "caache", 2 "cche", 3 "c4che miss", 4 "niche cache", 5 "nocache".
+        InvertedIndexIterator* iter = nullptr;
+        std::unique_ptr<InvertedReader> reader;
+        open_index(INVERTED_INDEX_PARSER_ENGLISH, gram_num,
+                   {"cache hit", "caache", "cche", "c4che miss", "niche cache", "nocache"},
+                   "single_char_english_" + std::to_string(gram_num), &iter, &reader);
+        ASSERT_NE(nullptr, iter);
+        EXPECT_EQ(roaring::Roaring({0, 3, 4}), rows(iter, "c_che"));
+        EXPECT_EQ(roaring::Roaring({1}), rows(iter, "c__che"));
+        EXPECT_EQ(roaring::Roaring({0, 1, 2, 3, 4, 5}), rows(iter, "%che"));
+        EXPECT_EQ(roaring::Roaring({0, 1, 4, 5}), rows(iter, "%_ache"));
+        EXPECT_EQ(roaring::Roaring({0, 4}), rows(iter, "_ache"));
+        EXPECT_EQ(roaring::Roaring({0}), rows(iter, "%i_"));
+        EXPECT_EQ(roaring::Roaring({2}), rows(iter, "c_he"));
+        EXPECT_EQ(roaring::Roaring({0, 4}), rows(iter, "_a_he"));
+        EXPECT_TRUE(rows(iter, "c_hit").isEmpty());
+        EXPECT_TRUE(rows(iter, "_xyz").isEmpty());
+        // Again, now from the fragment terms cached by the iterator.
+        EXPECT_EQ(roaring::Roaring({0, 3, 4}), rows(iter, "c_che"));
+        EXPECT_EQ(roaring::Roaring({0, 1, 4, 5}), rows(iter, "%_ache"));
+        EXPECT_TRUE(rows(iter, "_xyz").isEmpty());
+        delete iter;
+    }
+    for (int gram_num : {0, 2}) {
+        SCOPED_TRACE(gram_num);
+        // No value holds a token, so the dictionary has no terms: a '_' pattern finds no row and no error.
+        InvertedIndexIterator* iter = nullptr;
+        std::unique_ptr<InvertedReader> reader;
+        open_index(INVERTED_INDEX_PARSER_ENGLISH, gram_num, {"", "!!", "- -"},
+                   "single_char_empty_dict_" + std::to_string(gram_num), &iter, &reader);
+        ASSERT_NE(nullptr, iter);
+        EXPECT_TRUE(rows(iter, "_").isEmpty());
+        EXPECT_TRUE(rows(iter, "%_").isEmpty());
+        EXPECT_TRUE(rows(iter, "a_c").isEmpty());
+        delete iter;
+    }
+    {
+        // Untokenized values may hold '_': it matches only itself.
+        InvertedIndexIterator* iter = nullptr;
+        std::unique_ptr<InvertedReader> reader;
+        open_index(INVERTED_INDEX_PARSER_NONE, 0, {"a_b", "axb", "a_bc"}, "single_char_none", &iter, &reader);
+        ASSERT_NE(nullptr, iter);
+        EXPECT_EQ(roaring::Roaring({0}), rows(iter, "a_b"));
+        EXPECT_EQ(roaring::Roaring({0, 2}), rows(iter, "a_b%"));
+        EXPECT_TRUE(rows(iter, "a_").isEmpty());
+        delete iter;
+    }
 }
 
 // Test wildcard query with various prefixes to verify range calculation and truncation
@@ -657,11 +809,67 @@ TEST_F(BuiltinInvertedIndexTest, test_iterator_unsupported_ops) {
     ASSERT_OK(reader->new_iterator(tablet_index_sp, &iter, _opts));
 
     roaring::Roaring bitmap;
-    ASSERT_TRUE(iter->read_null("c0", &bitmap).is_internal_error());
+    ASSERT_OK(iter->read_null("c0", &bitmap));
+    ASSERT_TRUE(bitmap.isEmpty());
 
     Slice query("test");
     ASSERT_TRUE(iter->read_from_inverted_index("c0", &query, static_cast<InvertedIndexQueryType>(-1), &bitmap)
                         .is_invalid_argument());
+
+    delete iter;
+}
+
+// Test BuiltinInvertedIndexIterator::read_null returns exactly the NULL rowids.
+TEST_F(BuiltinInvertedIndexTest, test_iterator_read_null) {
+    TabletIndex tablet_index;
+    tablet_index.add_index_properties(INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_NONE);
+    TypeInfoPtr type_info = get_type_info(TYPE_VARCHAR);
+
+    std::string file_name = kTestDir + "/read_null";
+    ColumnMetaPB meta;
+    {
+        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(file_name));
+        std::unique_ptr<InvertedWriter> writer;
+        ASSERT_OK(BuiltinInvertedWriter::create(type_info, &tablet_index, &writer));
+        ASSERT_OK(writer->init());
+
+        // Interleave values and NULLs so NULL rows land at rowids 2 and 4:
+        //   rowid 0,1 -> "apple","banana"; rowid 2 -> NULL; rowid 3 -> "cherry"; rowid 4 -> NULL.
+        std::vector<std::string> head = {"apple", "banana"};
+        std::vector<Slice> head_slices;
+        for (auto& v : head) {
+            head_slices.emplace_back(v.data(), v.size());
+        }
+        writer->add_values(head_slices.data(), head_slices.size());
+        writer->add_nulls(1);
+        std::string tail = "cherry";
+        Slice tail_slice(tail.data(), tail.size());
+        writer->add_values(&tail_slice, 1);
+        writer->add_nulls(1);
+        ASSERT_OK(writer->finish(wfile.get(), &meta));
+        ASSERT_TRUE(wfile->close().ok());
+    }
+
+    ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(file_name));
+    _opts.read_file = rfile.get();
+    _opts.segment_rows = 5;
+    auto tablet_index_sp = std::make_shared<TabletIndex>(tablet_index);
+    std::unique_ptr<InvertedReader> reader;
+    ASSERT_OK(BuiltinInvertedReader::create(tablet_index_sp, TYPE_VARCHAR, &reader));
+    BuiltinInvertedIndexPB builtin_meta_copy = meta.indexes(0).builtin_inverted_index();
+    ASSERT_OK(reader->load(_opts, &builtin_meta_copy));
+
+    InvertedIndexIterator* iter = nullptr;
+    ASSERT_OK(reader->new_iterator(tablet_index_sp, &iter, _opts));
+
+    roaring::Roaring bitmap;
+    ASSERT_OK(iter->read_null("c0", &bitmap));
+    ASSERT_EQ(2, bitmap.cardinality());
+    ASSERT_TRUE(bitmap.contains(2));
+    ASSERT_TRUE(bitmap.contains(4));
+    ASSERT_FALSE(bitmap.contains(0));
+    ASSERT_FALSE(bitmap.contains(1));
+    ASSERT_FALSE(bitmap.contains(3));
 
     delete iter;
 }
@@ -906,7 +1114,7 @@ TEST_F(BuiltinInvertedIndexTest, test_complex_wildcard_query) {
 // Verify that BuiltinInvertedReader correctly tracks memory via the builtin_inverted_index_mem_tracker.
 // The tracker balance should be zero after the reader is destroyed.
 TEST_F(BuiltinInvertedIndexTest, test_mem_tracker_balance) {
-    auto* tracker = GlobalEnv::GetInstance()->builtin_inverted_index_mem_tracker();
+    auto* tracker = RuntimeEnv::GetInstance()->builtin_inverted_index_mem_tracker();
     int64_t baseline = tracker != nullptr ? tracker->consumption() : 0;
 
     std::vector<std::string> values = {"alpha", "beta", "gamma"};
@@ -968,7 +1176,7 @@ TEST_F(BuiltinInvertedIndexTest, test_mem_tracker_balance) {
 
 // Verify that load failure does not cause a tracker imbalance.
 TEST_F(BuiltinInvertedIndexTest, test_mem_tracker_balance_on_load_failure) {
-    auto* tracker = GlobalEnv::GetInstance()->builtin_inverted_index_mem_tracker();
+    auto* tracker = RuntimeEnv::GetInstance()->builtin_inverted_index_mem_tracker();
     int64_t baseline = tracker != nullptr ? tracker->consumption() : 0;
 
     {
@@ -992,7 +1200,7 @@ TEST_F(BuiltinInvertedIndexTest, test_mem_tracker_balance_on_load_failure) {
 // does not cause a tracker imbalance. This covers the error path in load() where
 // _bitmap_index->load() fails and _bitmap_index is reset.
 TEST_F(BuiltinInvertedIndexTest, test_mem_tracker_balance_on_bitmap_load_failure) {
-    auto* tracker = GlobalEnv::GetInstance()->builtin_inverted_index_mem_tracker();
+    auto* tracker = RuntimeEnv::GetInstance()->builtin_inverted_index_mem_tracker();
     int64_t baseline = tracker != nullptr ? tracker->consumption() : 0;
 
     {
@@ -1087,7 +1295,7 @@ TEST_F(BuiltinInvertedIndexTest, test_mem_usage_before_and_after_load) {
 // Verify that multiple BuiltinInvertedReaders cumulatively track their memory,
 // and that the tracker returns to baseline after all readers are destroyed.
 TEST_F(BuiltinInvertedIndexTest, test_mem_tracker_multiple_readers) {
-    auto* tracker = GlobalEnv::GetInstance()->builtin_inverted_index_mem_tracker();
+    auto* tracker = RuntimeEnv::GetInstance()->builtin_inverted_index_mem_tracker();
     int64_t baseline = tracker != nullptr ? tracker->consumption() : 0;
 
     std::vector<std::string> values = {"x", "y", "z"};
@@ -1164,7 +1372,7 @@ TEST_F(BuiltinInvertedIndexTest, test_mem_tracker_multiple_readers) {
 
 // Verify memory tracking works correctly with the English parser path (tokenized index).
 TEST_F(BuiltinInvertedIndexTest, test_mem_tracker_english_parser) {
-    auto* tracker = GlobalEnv::GetInstance()->builtin_inverted_index_mem_tracker();
+    auto* tracker = RuntimeEnv::GetInstance()->builtin_inverted_index_mem_tracker();
     int64_t baseline = tracker != nullptr ? tracker->consumption() : 0;
 
     std::vector<std::string> values = {"hello world", "foo bar baz"};
@@ -1239,6 +1447,158 @@ TEST_F(BuiltinInvertedIndexTest, test_simple_analyzer) {
 
     analyzer2.tokenize(nullptr, 0, tokens);
     ASSERT_TRUE(tokens.empty());
+}
+
+TEST_F(BuiltinInvertedIndexTest, test_is_builtin_inverted_index) {
+    {
+        TabletIndex tablet_index;
+        ASSERT_FALSE(is_builtin_inverted_index(tablet_index));
+    }
+    {
+        TabletIndex tablet_index;
+        tablet_index.add_common_properties(INVERTED_IMP_KEY, TYPE_CLUCENE);
+        ASSERT_FALSE(is_builtin_inverted_index(tablet_index));
+    }
+    {
+        TabletIndex tablet_index;
+        tablet_index.add_common_properties(INVERTED_IMP_KEY, TYPE_BUILTIN);
+        ASSERT_TRUE(is_builtin_inverted_index(tablet_index));
+    }
+    {
+        TabletIndex tablet_index;
+        tablet_index.add_common_properties(INVERTED_IMP_KEY, "invalid");
+        ASSERT_FALSE(is_builtin_inverted_index(tablet_index));
+    }
+}
+
+// Seeks `pred` from all rows and expects the rows `pred->evaluate()` keeps on the column data.
+static void expect_seek_keeps_evaluated_rows(const ColumnPredicate& pred, const Column& column,
+                                             InvertedIndexIterator* iter) {
+    SCOPED_TRACE(pred.debug_string());
+    const size_t num_rows = column.size();
+    std::vector<uint8_t> selection(num_rows);
+    ASSERT_OK(pred.evaluate(&column, selection.data(), 0, num_rows));
+    roaring::Roaring expected;
+    for (uint32_t i = 0; i < num_rows; i++) {
+        if (selection[i]) {
+            expected.add(i);
+        }
+    }
+    roaring::Roaring got;
+    got.addRange(0, num_rows);
+    ASSERT_OK(pred.seek_inverted_index("c0", iter, &got));
+    EXPECT_EQ(expected, got) << "expected " << expected.toString() << ", got " << got.toString();
+}
+
+// Answers equal queries and NULL lookups on an INT column straight from its data.
+class Int32ColumnInvertedIndexIterator final : public InvertedIndexIterator {
+public:
+    explicit Int32ColumnInvertedIndexIterator(const Column* column) : _column(column) {}
+
+    Status read_from_inverted_index(std::string_view column_name, const void* query_value,
+                                    InvertedIndexQueryType query_type, roaring::Roaring* bit_map) override {
+        if (query_type != InvertedIndexQueryType::EQUAL_QUERY) {
+            return Status::NotSupported("only equal queries");
+        }
+        const int32_t value = *static_cast<const int32_t*>(query_value);
+        for (uint32_t i = 0; i < _column->size(); i++) {
+            if (!_column->is_null(i) && _column->get(i).get_int32() == value) {
+                bit_map->add(i);
+            }
+        }
+        return Status::OK();
+    }
+
+    Status read_null(std::string_view column_name, roaring::Roaring* bit_map) override {
+        for (uint32_t i = 0; i < _column->size(); i++) {
+            if (_column->is_null(i)) {
+                bit_map->add(i);
+            }
+        }
+        return Status::OK();
+    }
+
+    bool is_untokenized() const override { return true; }
+
+private:
+    const Column* _column;
+};
+
+// `<>` and NOT IN answered by a parser=none index must keep what the predicate keeps on the column data: the
+// predicate is dropped from the scan after the seek, so a NULL row left in the bitmap would be returned.
+TEST_F(BuiltinInvertedIndexTest, test_ne_and_not_in_seek_drop_null_rows) {
+    const std::vector<std::optional<std::string>> rows = {"x", std::nullopt, "y", "z", std::nullopt, "x"};
+
+    TabletIndex tablet_index;
+    tablet_index.add_index_properties(INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_NONE);
+    TypeInfoPtr type_info = get_type_info(TYPE_VARCHAR);
+    std::string file_name = kTestDir + "/ne_not_in_nulls";
+    ColumnMetaPB meta;
+    auto column = ChunkFactory::column_from_field_type(TYPE_VARCHAR, true);
+    {
+        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(file_name));
+        std::unique_ptr<InvertedWriter> writer;
+        ASSERT_OK(BuiltinInvertedWriter::create(type_info, &tablet_index, &writer));
+        ASSERT_OK(writer->init());
+        for (const auto& row : rows) {
+            if (row.has_value()) {
+                Slice value(*row);
+                writer->add_values(&value, 1);
+                column->append_datum(Datum(value));
+            } else {
+                writer->add_nulls(1);
+                column->append_nulls(1);
+            }
+        }
+        ASSERT_OK(writer->finish(wfile.get(), &meta));
+        ASSERT_TRUE(wfile->close().ok());
+    }
+
+    ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(file_name));
+    _opts.read_file = rfile.get();
+    _opts.segment_rows = rows.size();
+    auto tablet_index_sp = std::make_shared<TabletIndex>(tablet_index);
+    std::unique_ptr<InvertedReader> reader;
+    ASSERT_OK(BuiltinInvertedReader::create(tablet_index_sp, TYPE_VARCHAR, &reader));
+    BuiltinInvertedIndexPB builtin_meta_copy = meta.indexes(0).builtin_inverted_index();
+    ASSERT_OK(reader->load(_opts, &builtin_meta_copy));
+    InvertedIndexIterator* iter = nullptr;
+    ASSERT_OK(reader->new_iterator(tablet_index_sp, &iter, _opts));
+    std::unique_ptr<InvertedIndexIterator> iter_guard(iter);
+
+    std::vector<std::unique_ptr<ColumnPredicate>> preds;
+    preds.emplace_back(new_column_ne_predicate(type_info, 0, Slice("x")));
+    preds.emplace_back(new_column_ne_predicate(type_info, 0, Slice("nope")));
+    preds.emplace_back(new_column_not_in_predicate(type_info, 0, {"x", "y"}));
+    preds.emplace_back(new_column_not_in_predicate(type_info, 0, {"nope"}));
+    for (const auto& pred : preds) {
+        expect_seek_keeps_evaluated_rows(*pred, *column, iter);
+    }
+}
+
+// The same for the predicates of non-string columns (ColumnNePredicate / ColumnNotInPredicate). No on-disk
+// inverted index takes such a column, so the seek reads an iterator backed by the column data.
+TEST_F(BuiltinInvertedIndexTest, test_numeric_ne_and_not_in_seek_drop_null_rows) {
+    const std::vector<std::optional<int32_t>> rows = {1, std::nullopt, 2, 3, std::nullopt, 1};
+    auto column = ChunkFactory::column_from_field_type(TYPE_INT, true);
+    for (const auto& row : rows) {
+        if (row.has_value()) {
+            column->append_datum(Datum(*row));
+        } else {
+            column->append_nulls(1);
+        }
+    }
+    Int32ColumnInvertedIndexIterator iter(column.get());
+
+    TypeInfoPtr type_info = get_type_info(TYPE_INT);
+    std::vector<std::unique_ptr<ColumnPredicate>> preds;
+    preds.emplace_back(new_column_ne_predicate(type_info, 0, Slice("1")));
+    preds.emplace_back(new_column_ne_predicate(type_info, 0, Slice("9")));
+    preds.emplace_back(new_column_not_in_predicate(type_info, 0, {"1", "2"}));
+    preds.emplace_back(new_column_not_in_predicate(type_info, 0, {"9"}));
+    for (const auto& pred : preds) {
+        expect_seek_keeps_evaluated_rows(*pred, *column, &iter);
+    }
 }
 
 } // namespace starrocks

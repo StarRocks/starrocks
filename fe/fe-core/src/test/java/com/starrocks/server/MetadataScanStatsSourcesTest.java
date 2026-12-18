@@ -1,0 +1,58 @@
+// Copyright 2021-present StarRocks, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+package com.starrocks.server;
+
+import com.starrocks.connector.CatalogConnectorMetadata;
+import com.starrocks.connector.ConnectorMetadata;
+import com.starrocks.connector.informationschema.InformationSchemaMetadata;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsWork;
+import org.junit.jupiter.api.Test;
+
+import java.time.LocalDateTime;
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+public class MetadataScanStatsSourcesTest {
+    @Test
+    public void testParseUpdateTimeOfCachedStatistics() {
+        assertEquals(LocalDateTime.of(2026, 12, 6, 16, 59, 20),
+                MetadataScanStatsSources.parseUpdateTime("2026-12-06 16:59:20"));
+        assertEquals(LocalDateTime.of(2026, 12, 6, 16, 59, 20, 500_000_000),
+                MetadataScanStatsSources.parseUpdateTime("2026-12-06 16:59:20.5"));
+        // statistics without a time, or one that is not a datetime, give no time to compare snapshots with
+        assertNull(MetadataScanStatsSources.parseUpdateTime(null));
+        assertNull(MetadataScanStatsSources.parseUpdateTime(""));
+        assertNull(MetadataScanStatsSources.parseUpdateTime("not a time"));
+    }
+    @Test
+    public void testPartitionSourceThroughCatalogMetadata() {
+        ConnectorMetadata connector = mock(ConnectorMetadata.class);
+        MetadataMgr manager = mock(MetadataMgr.class);
+        ScanStatsRequest request = mock(ScanStatsRequest.class);
+        ScanStatsPlan plan = new ScanStatsPlan(null, new ScanStatsWork(0, 10, false), null, deadline -> null);
+        when(request.catalogName()).thenReturn("catalog");
+        when(connector.planFileStatistics(request)).thenReturn(plan);
+        when(manager.getOptionalMetadata("catalog")).thenReturn(Optional.of(new CatalogConnectorMetadata(
+                connector, new InformationSchemaMetadata("catalog"), null)));
+        assertSame(plan, new MetadataScanStatsSources(manager).fileMetadata(request));
+    }
+
+}

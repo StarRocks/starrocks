@@ -99,6 +99,7 @@ import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.fs.HdfsUtil;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.persist.ColocatePersistInfo;
+import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.analyzer.SemanticException;
@@ -207,6 +208,10 @@ public class RestoreJob extends AbstractJob {
 
     // store some remote table ids that is skipped to restore, eg: mv is active in local db
     protected Set<Long> skipRestoreRemoteTableIds = Sets.newHashSet();
+
+    // catalog name -> the catalog of that name before this job replaced it, or null if there was none.
+    // Only catalogs this job has touched are here, so cancelling rolls back exactly these.
+    private Map<String, Catalog> catalogsBeforeRestore = Maps.newLinkedHashMap();
 
     private MvRestoreContext mvRestoreContext;
 
@@ -511,18 +516,29 @@ public class RestoreJob extends AbstractJob {
     private void checkAndPrepareMeta() {
         MetricRepo.COUNTER_UNFINISHED_RESTORE_JOB.increase(1L);
         if (backupMeta != null && !backupMeta.getCatalogs().isEmpty()) {
-            // short cut for external catalog restore
-            try {
-                for (Catalog catalog : backupMeta.getCatalogs()) {
-                    globalStateMgr.getCatalogMgr().createCatalogForRestore(catalog);
+            // short cut for external catalog restore.
+            // Hold the job lock, so that cancel() rolls back either none or all of the catalogs replaced here.
+            synchronized (this) {
+                if (isDone()) {
+                    return;
                 }
-            } catch (DdlException e) {
-                status = new Status(ErrCode.COMMON_ERROR,
-                        "Failed to restore external catalog, errmsg: " + e.getMessage());
-                return;
-            }
+                CatalogMgr catalogMgr = globalStateMgr.getCatalogMgr();
+                try {
+                    for (Catalog catalog : backupMeta.getCatalogs()) {
+                        String catalogName = catalog.getName();
+                        if (!catalogsBeforeRestore.containsKey(catalogName)) {
+                            catalogsBeforeRestore.put(catalogName, catalogMgr.getCatalogByName(catalogName));
+                        }
+                        catalogMgr.createCatalogForRestore(catalog);
+                    }
+                } catch (DdlException e) {
+                    status = new Status(ErrCode.COMMON_ERROR,
+                            "Failed to restore external catalog, errmsg: " + e.getMessage());
+                    return;
+                }
 
-            persistStateChange(RestoreJobState.COMMITTING);
+                persistStateChange(RestoreJobState.COMMITTING);
+            }
             return;
         }
 
@@ -1168,13 +1184,26 @@ public class RestoreJob extends AbstractJob {
 
     protected void addRestoredFunctions(Database db) {
         List<Function> functions = backupMeta.getFunctions();
-        for (Function fn : functions) {
-            try {
-                db.addFunction(fn, true, false);
-            } catch (StarRocksException e) {
-                status = new Status(ErrCode.COMMON_ERROR, "Add Function: " + fn.signatureString() +
-                        " failed when restore");
+        // Hold the db write lock across the name read and the journal writes so a concurrent
+        // ALTER DATABASE RENAME cannot slip between getFullName() and addFunction(); otherwise a
+        // follower could replay the rename before an OP_ADD_FUNCTION_V2 that still names the old db.
+        Locker locker = new Locker();
+        locker.lockDatabase(db.getId(), LockType.WRITE);
+        try {
+            for (Function function : functions) {
+                try {
+                    // Rewrite the function's db to the restore target so a renamed restore (RESTORE ... AS
+                    // <new_db>) works on followers, which replay OP_ADD_FUNCTION_V2 and route the function
+                    // by Database.replayCreateFunctionLog -> getDb(functionName.getDb()).
+                    function.getFunctionName().setDb(db.getFullName());
+                    db.addFunction(function, true, false);
+                } catch (StarRocksException e) {
+                    status = new Status(ErrCode.COMMON_ERROR, "Add Function: " + function.signatureString() +
+                            " failed when restore");
+                }
             }
+        } finally {
+            locker.unLockDatabase(db.getId(), LockType.WRITE);
         }
     }
 
@@ -1197,6 +1226,9 @@ public class RestoreJob extends AbstractJob {
                     status = new Status(ErrCode.COMMON_ERROR, "Table " + tbl.getName()
                             + " already exist in db: " + db.getOriginName());
                     return;
+                }
+                if (tbl instanceof OlapTable olapTable) {
+                    olapTable.analyzeRollupIndexMetasBestEffort();
                 }
             }
         } finally {
@@ -1295,6 +1327,7 @@ public class RestoreJob extends AbstractJob {
     protected void createReplicas(OlapTable localTbl, Partition restorePart) {
         Set<ColumnId> bfColumns = localTbl.getBfColumnIds();
         double bfFpp = localTbl.getBfFpp();
+        Set<ColumnId> zstdCompressionColumns = localTbl.getZstdCompressionColumnIds();
         for (PhysicalPartition physicalPartition : restorePart.getSubPartitions()) {
             for (MaterializedIndex restoredIdx : physicalPartition.getLatestMaterializedIndices(IndexExtState.VISIBLE)) {
                 MaterializedIndexMeta indexMeta = localTbl.getIndexMetaByMetaId(restoredIdx.getMetaId());
@@ -1311,6 +1344,7 @@ public class RestoreJob extends AbstractJob {
                         .addColumns(indexMeta.getSchema())
                         .setBloomFilterColumnNames(bfColumns)
                         .setBloomFilterFpp(bfFpp)
+                        .setZstdCompressionColumns(zstdCompressionColumns, localTbl.getZstdCompressionPageSizes())
                         .setIndexes(localTbl.getCopiedIndexes())
                         .setPrimaryKeyEncodingType(localTbl.getPrimaryKeyEncodingType())
                         .build().toTabletSchema();
@@ -1532,6 +1566,9 @@ public class RestoreJob extends AbstractJob {
             // restored tables
             for (Table restoreTbl : restoredTbls) {
                 db.registerTableUnlocked(restoreTbl);
+                if (restoreTbl instanceof OlapTable olapTable) {
+                    olapTable.analyzeRollupIndexMetasBestEffort();
+                }
                 // modify tablet inverted index
                 for (Partition restorePart : restoreTbl.getPartitions()) {
                     modifyInvertedIndex((OlapTable) restoreTbl, restorePart);
@@ -1907,8 +1944,14 @@ public class RestoreJob extends AbstractJob {
             finishedTime = System.currentTimeMillis();
             persistStateChange(RestoreJobState.FINISHED);
 
-            locker.lockDatabase(db.getId(), LockType.READ);
+            // WRITE (not READ): the post-restore actions below structurally mutate metadata in this db --
+            // doAfterRestore rewrites MV baseTableInfos/version maps and the failure branch calls
+            // mv.dropPartition (mutating the plain idToPartition/nameToPartition maps). A shared READ lets
+            // concurrent planners observe a torn map, so the whole walk must hold the exclusive db lock.
+            locker.lockDatabase(db.getId(), LockType.WRITE);
             try {
+                // mvs already rebuilt in this walk: a base table also rebuilds its related mvs
+                Set<MvId> rebuiltMvs = Sets.newHashSet();
                 for (BackupTableInfo tblInfo : jobInfo.tables.values()) {
                     Table tbl = globalStateMgr.getLocalMetastore()
                             .getTable(db.getFullName(), jobInfo.getAliasByOriginNameIfSet(tblInfo.name));
@@ -1944,28 +1987,25 @@ public class RestoreJob extends AbstractJob {
                     if (tbl instanceof OlapTable) {
                         OlapTable olapTable = (OlapTable) tbl;
                         try {
-                            olapTable.doAfterRestore(mvRestoreContext);
+                            olapTable.doAfterRestore(mvRestoreContext, rebuiltMvs);
                         } catch (Exception e) {
                             LOG.warn(String.format("rebuild olap table %s failed: ", olapTable.getName()), e);
 
-                            // for mv, set mv to inactive state and drop all partitions to avoid metadata corruption.
-                            // it's safe for mv since users can refresh mv after restore to rebuild mv's data.
+                            // for mv, set mv to inactive state so it is not used before users refresh it.
+                            // Do not drop its partitions here: the drop would not be written to the edit log, so the
+                            // recycle bin erases the tablets on BE while a restarted FE replays the partitions back
+                            // with replicas that no longer exist.
                             if (olapTable.isMaterializedView()) {
-                                LOG.warn("drop materialized view {} partitions because doAfterRestore failed",
+                                LOG.warn("set materialized view {} inactive because doAfterRestore failed",
                                         olapTable.getName());
                                 try {
                                     MaterializedView mv = (MaterializedView) olapTable;
                                     mv.setInactiveAndReason(MaterializedViewExceptions
                                             .inactiveReasonForMetadataTableRestoreCorrupted(mv.getName()));
                                     // clear version map so can be refreshed later
-                                    mv.getRefreshScheme().getAsyncRefreshContext().clearVisibleVersionMap();
-                                    // drop all partitions
-                                    Set<String> partitionNames = mv.getPartitionNames();
-                                    for (String partitionName : partitionNames) {
-                                        mv.dropPartition(dbId, partitionName, false);
-                                    }
+                                    mv.resetVisibleVersionMap();
                                 } catch (Exception mvException) {
-                                    LOG.warn("failed to drop partitions of materialized view {}",
+                                    LOG.warn("failed to set materialized view {} inactive",
                                             olapTable.getName(), mvException);
                                 }
                             }
@@ -1976,7 +2016,7 @@ public class RestoreJob extends AbstractJob {
                 LOG.warn("Do post actions after restore success failed: ", e);
                 throw e;
             } finally {
-                locker.unLockDatabase(db.getId(), LockType.READ);
+                locker.unLockDatabase(db.getId(), LockType.WRITE);
             }
         }
 
@@ -2162,10 +2202,9 @@ public class RestoreJob extends AbstractJob {
             }
         }
 
-        if (backupMeta != null && !backupMeta.getCatalogs().isEmpty()) {
-            for (Catalog catalog : backupMeta.getCatalogs()) {
-                globalStateMgr.getCatalogMgr().dropCatalogForRestore(catalog, isReplay);
-            }
+        // CatalogMgr journals each catalog change by itself, so a replayed cancel has no catalog to roll back
+        if (!isReplay) {
+            rollbackRestoredCatalogs();
         }
 
         for (ColocatePersistInfo colocatePersistInfo : colocatePersistInfos) {
@@ -2193,6 +2232,24 @@ public class RestoreJob extends AbstractJob {
         WarehouseIdleChecker.updateJobLastFinishTime(WarehouseManager.DEFAULT_WAREHOUSE_ID,
                 "RestoreJob: jobId[" + jobId + "] label[" + label + "]");
         LOG.info("finished to cancel restore job. is replay: {}. {}", isReplay, this);
+    }
+
+    private synchronized void rollbackRestoredCatalogs() {
+        CatalogMgr catalogMgr = globalStateMgr.getCatalogMgr();
+        for (Map.Entry<String, Catalog> entry : catalogsBeforeRestore.entrySet()) {
+            String catalogName = entry.getKey();
+            Catalog previous = entry.getValue();
+            try {
+                catalogMgr.dropCatalogForRestore(catalogName);
+                if (previous != null) {
+                    catalogMgr.createCatalog(previous.getType(), catalogName, previous.getComment(), previous.getConfig());
+                }
+                LOG.info("rolled back catalog {} when cancelling restore job {}", catalogName, label);
+            } catch (Exception e) {
+                LOG.warn("failed to roll back catalog {} when cancelling restore job {}", catalogName, label, e);
+            }
+        }
+        catalogsBeforeRestore.clear();
     }
 
     private void setTableStateToNormal(Database db) {

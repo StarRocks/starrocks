@@ -17,6 +17,7 @@ package com.starrocks.sql.optimizer.rule.transformation.materialization;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
+import com.starrocks.catalog.BaseTableInfo;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.MaterializedView;
@@ -24,6 +25,7 @@ import com.starrocks.catalog.MvId;
 import com.starrocks.catalog.MvPlanContext;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.mv.MVPlanValidationResult;
 import com.starrocks.common.Pair;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
@@ -59,6 +61,7 @@ import com.starrocks.sql.optimizer.task.TaskContext;
 import com.starrocks.sql.optimizer.transformer.LogicalPlan;
 import com.starrocks.sql.optimizer.transformer.RelationTransformer;
 import com.starrocks.sql.plan.ExecPlan;
+import com.starrocks.sql.plan.PlanTestBase;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Invocation;
 import mockit.Mock;
@@ -75,6 +78,7 @@ import java.util.List;
 import java.util.PriorityQueue;
 import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import static com.starrocks.planner.MaterializedViewTestBase.getRefBaseTablePartitionColumn;
@@ -769,7 +773,97 @@ public class MvRewritePreprocessorTest extends MVTestBase {
             MaterializedView mv = getMv(DB_NAME, mvName);
             CachingMvPlanContextBuilder.getInstance().evictMaterializedViewCache(mv);
             String status = mv.getQueryRewriteStatus();
-            Assertions.assertTrue(status.equalsIgnoreCase("UNKNOWN: MV plan is not in cache, valid check is unknown"));
+            Assertions.assertEquals("UNKNOWN", status);
+        });
+    }
+
+    /**
+     * An mv whose plan is already cached as invalid (non-SPJG) must be rejected without resolving its base
+     * tables: for external catalogs each base table lookup is a remote call, and
+     * resolving them for every related mv on every query can exhaust the planner timeout.
+     */
+    @Test
+    public void testCachedInvalidPlanSkipsBaseTableResolution() {
+        // deferred: no refresh task run in the background, it would resolve t1 while the mock below counts
+        String sql = "create materialized view invalid_plan_mv distributed by random refresh deferred manual " +
+                "as select count(distinct cnt) from (select count(v1) as cnt from t1 group by k1) t";
+        starRocksAssert.withMaterializedView(sql, (obj) -> {
+            String mvName = (String) obj;
+            MaterializedView mv = getMv(DB_NAME, mvName);
+            long timeoutMs = connectContext.getSessionVariable().getOptimizerExecuteTimeout();
+
+            // make sure the (invalid) mv plan is fully loaded into the plan cache
+            List<MvPlanContext> planContexts = CachingMvPlanContextBuilder.getInstance()
+                    .getOrLoadPlanContext(mv, timeoutMs);
+            Assertions.assertNotNull(planContexts);
+            Assertions.assertFalse(planContexts.isEmpty());
+            Assertions.assertTrue(planContexts.stream().noneMatch(MvPlanContext::isValidMvPlan));
+
+            // non-empty query tables, so the extra-tables check would run (and resolve t1) without the fast path
+            Pair<MvRewritePreprocessor, OptExpression> result = buildMvProcessor("select * from t1");
+            Set<Table> queryTables = MvUtils.getAllTables(result.second).stream().collect(Collectors.toSet());
+            Assertions.assertFalse(queryTables.isEmpty());
+
+            // JMockit reverts MockUps created inside a test method automatically when the test ends.
+            // The mock is JVM-wide, so only count calls made by this thread, not by background daemons.
+            Thread testThread = Thread.currentThread();
+            AtomicInteger getTableCheckedCalls = new AtomicInteger();
+            new MockUp<MvUtils>() {
+                @Mock
+                public Table getTableChecked(Invocation invocation, BaseTableInfo baseTableInfo) {
+                    if (Thread.currentThread() == testThread) {
+                        getTableCheckedCalls.incrementAndGet();
+                    }
+                    return invocation.proceed(baseTableInfo);
+                }
+            };
+            MVPlanValidationResult validation = MvRewritePreprocessor.isMVValidToRewriteQuery(connectContext, mv,
+                    queryTables, false, false, timeoutMs);
+            Assertions.assertTrue(validation.getStatus().isInvalid());
+            Assertions.assertTrue(validation.getReason().startsWith("no valid plan:"), validation.getReason());
+            Assertions.assertEquals(0, getTableCheckedCalls.get(),
+                    "base tables must not be resolved for an mv whose cached plan is invalid");
+        });
+    }
+
+    @Test
+    public void testGetPlanContextIfLoaded() {
+        String sql = "create materialized view plan_if_loaded_mv distributed by random " +
+                "as select k1, count(v1) as cnt from t1 group by k1";
+        starRocksAssert.withMaterializedView(sql, (obj) -> {
+            String mvName = (String) obj;
+            MaterializedView mv = getMv(DB_NAME, mvName);
+            long timeoutMs = connectContext.getSessionVariable().getOptimizerExecuteTimeout();
+            CachingMvPlanContextBuilder builder = CachingMvPlanContextBuilder.getInstance();
+
+            // wait for any load triggered by mv creation to finish, then evict so the cache is empty
+            builder.getOrLoadPlanContext(mv, timeoutMs);
+            builder.evictMaterializedViewCache(mv);
+            Assertions.assertFalse(builder.contains(mv));
+
+            // not cached: returns empty and, unlike getPlanContextIfPresent, never triggers an async load
+            // the mock delegates to the real method, so leaving it active for the rest of the test is harmless
+            AtomicInteger asyncLoadTriggers = new AtomicInteger();
+            new MockUp<CachingMvPlanContextBuilder>() {
+                @Mock
+                public void triggerLoadMVPlanCacheAsync(Invocation invocation, MaterializedView materializedView) {
+                    asyncLoadTriggers.incrementAndGet();
+                    invocation.proceed(materializedView);
+                }
+            };
+            List<MvPlanContext> notLoaded = builder.getPlanContextIfLoaded(mv);
+            Assertions.assertNotNull(notLoaded);
+            Assertions.assertTrue(notLoaded.isEmpty());
+            Assertions.assertEquals(0, asyncLoadTriggers.get());
+            Assertions.assertFalse(builder.contains(mv));
+
+            // loaded: returns the cached plan contexts
+            List<MvPlanContext> loaded = builder.getOrLoadPlanContext(mv, timeoutMs);
+            Assertions.assertNotNull(loaded);
+            Assertions.assertFalse(loaded.isEmpty());
+            List<MvPlanContext> peeked = builder.getPlanContextIfLoaded(mv);
+            Assertions.assertEquals(loaded.size(), peeked.size());
+            Assertions.assertTrue(peeked.stream().allMatch(MvPlanContext::isValidMvPlan));
         });
     }
 
@@ -788,9 +882,6 @@ public class MvRewritePreprocessorTest extends MVTestBase {
             final String query = "select k1, v1, v2 from t1 where k1 > 10";
             final Pair<MvRewritePreprocessor, OptExpression> result = buildMvProcessor(query);
             final MvRewritePreprocessor preprocessor = result.first;
-            final Table t1 = getTable(DB_NAME, "t1");
-            final OptExpression logicalTree = result.second;
-            final Set<Table> queryTables = ImmutableSet.of(t1);
 
             // correlation with different levels and same other params
             {
@@ -1665,6 +1756,112 @@ public class MvRewritePreprocessorTest extends MVTestBase {
                     int expectedOrder = Long.compare(id1, id2);
                     Assertions.assertEquals(expectedOrder, compareResult);
                 });
+    }
+
+    @Test
+    public void testRewriteRejectedForIncrementalMv() throws Exception {
+        starRocksAssert.withMaterializedView("create materialized view test_rewrite_imv distributed by random " +
+                        "as select v1, sum(v3) as total from t0 group by v1",
+                (obj) -> {
+                    MaterializedView mv = getMv(DB_NAME, "test_rewrite_imv");
+                    // IVMAnalyzer rejects INCREMENTAL on non-Iceberg, so set the property directly.
+                    mv.getTableProperty().setMvRefreshMode("incremental");
+                    MVPlanValidationResult result = MvRewritePreprocessor.isMVValidToRewriteQuery(
+                            connectContext, mv, ImmutableSet.of(), true, false,
+                            connectContext.getSessionVariable().getOptimizerExecuteTimeout());
+                    Assertions.assertEquals(MVPlanValidationResult.Status.INVALID, result.getStatus());
+                    Assertions.assertEquals(MVPlanValidationResult.Reason.UNSUPPORTED_DEFINITION,
+                            result.getReasonCode());
+                    Assertions.assertTrue(result.getReason().contains("refresh_mode=INCREMENTAL"),
+                            "expected reason to mention INCREMENTAL, got: " + result.getReason());
+                });
+    }
+
+    @Test
+    public void testRewriteRejectedForAutoMv() throws Exception {
+        starRocksAssert.withMaterializedView("create materialized view test_rewrite_auto distributed by random " +
+                        "as select v1, sum(v3) as total from t0 group by v1",
+                (obj) -> {
+                    MaterializedView mv = getMv(DB_NAME, "test_rewrite_auto");
+                    mv.getTableProperty().setMvRefreshMode("auto");
+                    MVPlanValidationResult result = MvRewritePreprocessor.isMVValidToRewriteQuery(
+                            connectContext, mv, ImmutableSet.of(), true, false,
+                            connectContext.getSessionVariable().getOptimizerExecuteTimeout());
+                    Assertions.assertEquals(MVPlanValidationResult.Status.INVALID, result.getStatus());
+                    Assertions.assertEquals(MVPlanValidationResult.Reason.UNSUPPORTED_DEFINITION,
+                            result.getReasonCode());
+                    Assertions.assertTrue(result.getReason().contains("refresh_mode=AUTO"),
+                            "expected reason to mention AUTO, got: " + result.getReason());
+                });
+    }
+
+    @Test
+    public void testValidationReasonInactive() throws Exception {
+        starRocksAssert.withMaterializedView("create materialized view test_reason_inactive distributed by random " +
+                        "as select v1, sum(v3) as total from t0 group by v1",
+                (obj) -> {
+                    MaterializedView mv = getMv(DB_NAME, "test_reason_inactive");
+                    mv.setInactiveAndReason("manually set inactive");
+                    MVPlanValidationResult result = MvRewritePreprocessor.isMVValidToRewriteQuery(
+                            connectContext, mv, ImmutableSet.of(), true, false,
+                            connectContext.getSessionVariable().getOptimizerExecuteTimeout());
+                    Assertions.assertEquals(MVPlanValidationResult.Status.INVALID, result.getStatus());
+                    Assertions.assertEquals(MVPlanValidationResult.Reason.MV_INACTIVE, result.getReasonCode());
+                });
+    }
+
+    @Test
+    public void testValidationReasonQueryRewriteDisabled() throws Exception {
+        starRocksAssert.withMaterializedView("create materialized view test_reason_disabled distributed by random " +
+                        "properties('enable_query_rewrite'='false') " +
+                        "as select v1, sum(v3) as total from t0 group by v1",
+                (obj) -> {
+                    MaterializedView mv = getMv(DB_NAME, "test_reason_disabled");
+                    MVPlanValidationResult result = MvRewritePreprocessor.isMVValidToRewriteQuery(
+                            connectContext, mv, ImmutableSet.of(), true, false,
+                            connectContext.getSessionVariable().getOptimizerExecuteTimeout());
+                    Assertions.assertEquals(MVPlanValidationResult.Status.INVALID, result.getStatus());
+                    Assertions.assertEquals(MVPlanValidationResult.Reason.QUERY_REWRITE_DISABLED,
+                            result.getReasonCode());
+                });
+    }
+
+    @Test
+    public void testValidationReasonOk() throws Exception {
+        starRocksAssert.withMaterializedView("create materialized view test_reason_ok distributed by random " +
+                        "as select v1, sum(v3) as total from t0 group by v1",
+                (obj) -> {
+                    MaterializedView mv = getMv(DB_NAME, "test_reason_ok");
+                    MVPlanValidationResult result = MvRewritePreprocessor.isMVValidToRewriteQuery(
+                            connectContext, mv, ImmutableSet.of(), true, false,
+                            connectContext.getSessionVariable().getOptimizerExecuteTimeout());
+                    Assertions.assertEquals(MVPlanValidationResult.Status.VALID, result.getStatus());
+                    Assertions.assertEquals(MVPlanValidationResult.Reason.OK, result.getReasonCode());
+                });
+    }
+
+    @Test
+    public void testValidationReasonUnknownWhenPlanNotCached() throws Exception {
+        starRocksAssert.withMaterializedView("create materialized view test_reason_unknown distributed by random " +
+                        "as select v1, sum(v3) as total from t0 group by v1",
+                (obj) -> {
+                    MaterializedView mv = getMv(DB_NAME, "test_reason_unknown");
+                    CachingMvPlanContextBuilder.getInstance().evictMaterializedViewCache(mv);
+                    MVPlanValidationResult result = MvRewritePreprocessor.isMVValidToRewriteQuery(
+                            connectContext, mv, ImmutableSet.of(), false, true,
+                            connectContext.getSessionVariable().getOptimizerExecuteTimeout());
+                    Assertions.assertEquals(MVPlanValidationResult.Status.UNKNOWN, result.getStatus());
+                    Assertions.assertEquals(MVPlanValidationResult.Reason.UNKNOWN, result.getReasonCode());
+                });
+    }
+
+    @Test
+    public void testQueryRewriteStillFiresAfterReasonRefactor() throws Exception {
+        createAndRefreshMv("create materialized view test_rewrite_guard distributed by random " +
+                "as select v1, sum(v3) as total from t0 group by v1");
+        String plan = getFragmentPlan("select v1, sum(v3) from t0 group by v1");
+        PlanTestBase.assertContains(plan, "test_rewrite_guard");
+        dropMv(DB_NAME, "test_rewrite_guard");
     }
 
     @Test

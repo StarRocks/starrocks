@@ -22,25 +22,34 @@ import com.starrocks.catalog.ListPartitionInfo;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionInfo;
+import com.starrocks.catalog.Table;
+import com.starrocks.mv.pct.BaseToMVPartitionMapping;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.scheduler.mv.pct.MVPCTRefreshProcessor;
 import com.starrocks.scheduler.mv.pct.PCTRefreshScope;
 import com.starrocks.scheduler.persist.MVTaskRunExtraMessage;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.RefreshMaterializedViewStatement;
+import com.starrocks.sql.common.ListPartitionDiffer;
 import com.starrocks.sql.common.PListCell;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.rewrite.ScalarOperatorFunctions;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MVTestBase;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.sql.plan.PlanTestBase;
 import com.starrocks.thrift.TExplainLevel;
+import com.starrocks.utframe.LockProbe;
 import com.starrocks.utframe.UtFrameUtils;
+import mockit.Invocation;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.MethodOrderer.MethodName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
 
-import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
+import java.time.LocalDate;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -272,6 +281,49 @@ public class PCTRefreshListPartitionOlapTest extends MVTestBase {
                                 Assertions.assertEquals(1, partitions.size());
                             }
                         });
+        });
+    }
+
+    /**
+     * Collecting the base tables' partition cells reaches the connector for an external base table, so it must
+     * not run inside the mv's read lock -- that lock is taken on the mv alone and only protects the mv's own
+     * partition cells. Pinned on the property (never collected while any FE metadata lock is held) rather than
+     * on where the call sits in the source, so it keeps holding if the code moves. An OLAP base table is enough
+     * to pin it: the lock never covered the base tables either way.
+     */
+    @Test
+    public void testBaseTablePartitionsAreCollectedBeforeTakingTheLock() {
+        LockProbe probe = LockProbe.onAnyThread();
+        new MockUp<ListPartitionDiffer>() {
+            @Mock
+            public Map<Table, BaseToMVPartitionMapping> syncBaseTablePartitionInfos(Invocation invocation) {
+                probe.record("syncBaseTablePartitionInfos");
+                return invocation.proceed();
+            }
+        };
+
+        Database testDb = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+        starRocksAssert.withTable(T2, () -> {
+            starRocksAssert.withMaterializedView("create materialized view mv1\n" +
+                            "partition by province \n" +
+                            "distributed by random \n" +
+                            "REFRESH DEFERRED MANUAL \n" +
+                            "as select dt, province, sum(age) from t2 group by dt, province;",
+                    (obj) -> {
+                        String mvName = (String) obj;
+                        MaterializedView materializedView =
+                                ((MaterializedView) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                                        .getTable(testDb.getFullName(), mvName));
+                        Task task = TaskBuilder.buildMvTask(materializedView, testDb.getFullName());
+                        TaskRun taskRun = TaskRunBuilder.newBuilder(task).build();
+
+                        String insertSql = "insert into t2 partition(p1) values(1, 1, '2021-12-01', 'beijing');";
+                        Assertions.assertNotNull(getExecPlanAfterInsert(taskRun, insertSql));
+
+                        probe.assertReachedOutsideTheLock("syncBaseTablePartitionInfos",
+                                "collecting base table partitions goes through the connector for an external base " +
+                                        "table and must not run under the mv's lock");
+                    });
         });
     }
 
@@ -1098,7 +1150,7 @@ public class PCTRefreshListPartitionOlapTest extends MVTestBase {
                         Assertions.assertNull(mvTaskRunContext.getNextPartitionValues());
                         MVTaskRunExtraMessage message = mvTaskRunContext.status.getMvTaskRunExtraMessage();
                         Assertions.assertEquals("p2", message.getMvPartitionsToRefreshString());
-                        Assertions.assertEquals(Map.of("s2", "p2"), message.getPlanBuilderMessage());
+                        Assertions.assertEquals(Map.of("test.s2", "p2"), message.getPlanBuilderMessage());
                         assertRefreshScopeMatchesExtraMessage(mvTaskRunContext, message);
                         ExecPlan execPlan = mvTaskRunContext.getExecPlan();
                         Assertions.assertNotEquals(null, execPlan);
@@ -1338,7 +1390,38 @@ public class PCTRefreshListPartitionOlapTest extends MVTestBase {
             addListPartition(tableName, "p4", "guangdong", "2024-01-02");
         }
     }
+    /**
+     * Add the two partitions the retention tests expect to stay inside a one-month window: one for
+     * today, one for the oldest retained day.
+     *
+     * <p>The window boundary is {@code current_date() - interval 1 month}, which the planner
+     * re-evaluates on every statement, while these partitions keep whatever date they were created
+     * with. Anchoring the older partition exactly on today's boundary therefore breaks whenever the
+     * calendar day rolls over between creating it and planning the final query: it drops out of the
+     * window, the MV no longer covers the query, and the plan grows a UNION against the base table.
+     *
+     * <p>So anchor it on <em>tomorrow's</em> boundary instead, which is still inside today's. Add
+     * the day <em>before</em> subtracting the month, not after: month arithmetic clamps to the end
+     * of the shorter month, so the two orders disagree on every month end that is followed by a
+     * longer month. On 2026-09-30, {@code minusMonths(1).plusDays(1)} gives 2026-08-31 while the
+     * post-rollover boundary is 2026-09-01 -- still outside, and still flaky.
+     */
+    private void addRetainedPartitions(String tableName) {
+        addRetainedPartitions(tableName, LocalDate.now());
+    }
+
+    private void addRetainedPartitions(String tableName, LocalDate fixtureDate) {
+        addListPartition(tableName, "p5", "guangdong", fixtureDate.toString(), true);
+        addListPartition(tableName, "p6", "guangdong",
+                fixtureDate.plusDays(1).minusMonths(1).toString(), true);
+    }
+
     private void testMVRefreshWithTTLCondition(String tableName) {
+        testMVRefreshWithTTLCondition(tableName, null, null, null, null);
+    }
+
+    private void testMVRefreshWithTTLCondition(String tableName, LocalDate fixtureDate, LocalDate queryDate,
+                                              String expectedLowerBound, CalendarDateInput dateInput) {
         withTablePartitions(tableName);
         String mvCreateDdl = String.format("create materialized view test_mv1\n" +
                 "partition by (dt) \n" +
@@ -1353,7 +1436,11 @@ public class PCTRefreshListPartitionOlapTest extends MVTestBase {
                     String query = String.format("select * from %s ", tableName);
                     {
                         // all partitions are expired, no need to create partitions for mv
+                        int dateReads = dateInput == null ? 0 : dateInput.reads;
                         MVPCTRefreshProcessor processor = refreshMV("test", mv);
+                        if (dateInput != null) {
+                            dateInput.assertReadSince(dateReads, true);
+                        }
                         Assertions.assertEquals(0, mv.getVisiblePartitions().size());
                         Assertions.assertTrue(processor.getNextTaskRun() == null);
                         ExecPlan execPlan = processor.getMvContext().getExecPlan();
@@ -1366,11 +1453,11 @@ public class PCTRefreshListPartitionOlapTest extends MVTestBase {
 
                     {
                         // add new partitions
-                        LocalDateTime now = LocalDateTime.now();
-                        addListPartition(tableName, "p5", "guangdong",
-                                now.format(DateTimeFormatter.ofPattern("yyyy-MM-dd")), true);
-                        addListPartition(tableName, "p6", "guangdong",
-                                now.minusMonths(1).format(DateTimeFormatter.ofPattern("yyyy-MM-dd")), true);
+                        if (fixtureDate == null) {
+                            addRetainedPartitions(tableName);
+                        } else {
+                            addRetainedPartitions(tableName, fixtureDate);
+                        }
                         String plan = getFragmentPlan(query);
                         PlanTestBase.assertContains(plan, String.format("TABLE: %s\n" +
                                 "     PREAGGREGATION: ON\n" +
@@ -1402,7 +1489,19 @@ public class PCTRefreshListPartitionOlapTest extends MVTestBase {
 
                     }
 
+                    int dateReads = dateInput == null ? 0 : dateInput.reads;
                     refreshMV("test", mv);
+                    if (dateInput != null) {
+                        dateInput.assertReadSince(dateReads, true);
+                        Assertions.assertEquals(2, mv.getVisiblePartitions().size());
+                        Set<String> retainedDates = mv.getListPartitionItems().getPartitions().stream()
+                                .flatMap(cell -> ((PListCell) cell.cell()).getPartitionItems().stream())
+                                .map(values -> values.get(0))
+                                .collect(Collectors.toSet());
+                        Assertions.assertEquals(ImmutableSet.of(fixtureDate.toString(), expectedLowerBound), retainedDates);
+                        // The query-only rollover must not execute a second refresh.
+                        dateInput.setDate(queryDate);
+                    }
                     {
                         String plan = getFragmentPlan(query);
                         PlanTestBase.assertContains(plan, ":UNION");
@@ -1416,11 +1515,97 @@ public class PCTRefreshListPartitionOlapTest extends MVTestBase {
                     {
                         String query2 = String.format("select * from %s where dt >= current_date() - interval 1 month ",
                                 tableName);
+                        dateReads = dateInput == null ? 0 : dateInput.reads;
+                        String plan = getFragmentPlan(query2);
+                        if (dateInput != null) {
+                            dateInput.assertReadSince(dateReads, false);
+                        }
+                        PlanTestBase.assertNotContains(plan, ":UNION");
+                        PlanTestBase.assertContains(plan, "     TABLE: test_mv1\n");
+                    }
+                    if (dateInput != null) {
+                        // This explicit calendar bound is independent of the fixture's month arithmetic.
+                        String query2 = String.format("select * from %s where dt >= DATE '%s'",
+                                tableName, expectedLowerBound);
                         String plan = getFragmentPlan(query2);
                         PlanTestBase.assertNotContains(plan, ":UNION");
                         PlanTestBase.assertContains(plan, "     TABLE: test_mv1\n");
                     }
                 });
+    }
+
+    private static class CalendarDateInput extends MockUp<ScalarOperatorFunctions> {
+        private final Thread testThread = Thread.currentThread();
+        private final ThreadLocal<LocalDate> date = new ThreadLocal<>();
+        private int reads;
+        private ConnectContext lastContext;
+
+        private void setDate(LocalDate value) {
+            date.set(value);
+        }
+
+        @Mock
+        public ConstantOperator curDate(Invocation invocation) {
+            if (Thread.currentThread() != testThread) {
+                return invocation.proceed();
+            }
+            LocalDate value = date.get();
+            if (value == null) {
+                return invocation.proceed();
+            }
+            reads++;
+            lastContext = ConnectContext.get();
+            return ConstantOperator.createDateOrNull(value.atStartOfDay());
+        }
+
+        private void assertReadSince(int previousReads, boolean isRefresh) {
+            Assertions.assertTrue(reads > previousReads,
+                    "current_date must consume " + date.get() + " during " + (isRefresh ? "refresh" : "query"));
+            Assertions.assertNotNull(lastContext);
+            if (isRefresh) {
+                Assertions.assertNotSame(connectContext, lastContext, "refresh must use its own TaskRun context");
+            } else {
+                Assertions.assertSame(connectContext, lastContext, "query must use the test connection context");
+            }
+        }
+    }
+
+    private void testMVRefreshWithTTLConditionCalendarBoundary(String tableDdl) {
+        String[][] boundaries = {
+                {"2026-09-15", "2026-09-16", "2026-08-16"},
+                {"2026-09-30", "2026-10-01", "2026-09-01"},
+                {"2028-02-29", "2028-03-01", "2028-02-01"}
+        };
+        ConnectContext previousContext = ConnectContext.get();
+        CalendarDateInput dateInput = new CalendarDateInput();
+        try {
+            for (String[] boundary : boundaries) {
+                LocalDate fixtureDate = LocalDate.parse(boundary[0]);
+                LocalDate queryDate = LocalDate.parse(boundary[1]);
+                for (boolean refreshAfterRollover : new boolean[] {true, false}) {
+                    dateInput.setDate(refreshAfterRollover ? queryDate : fixtureDate);
+                    starRocksAssert.withTable(tableDdl, obj -> testMVRefreshWithTTLCondition(
+                            (String) obj, fixtureDate, queryDate, boundary[2], dateInput));
+                }
+            }
+        } finally {
+            dateInput.date.remove();
+            if (previousContext == null) {
+                ConnectContext.remove();
+            } else {
+                previousContext.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @Test
+    public void testMVRefreshWithTTLConditionCalendarBoundaryTT1() {
+        testMVRefreshWithTTLConditionCalendarBoundary(TT1);
+    }
+
+    @Test
+    public void testMVRefreshWithTTLConditionCalendarBoundaryTT2() {
+        testMVRefreshWithTTLConditionCalendarBoundary(TT2);
     }
 
     @Test
@@ -1472,11 +1657,7 @@ public class PCTRefreshListPartitionOlapTest extends MVTestBase {
 
                     {
                         // add new partitions
-                        LocalDateTime now = LocalDateTime.now();
-                        addListPartition(tableName, "p5", "guangdong",
-                                now.format(DateTimeFormatter.ofPattern("yyyy-MM-dd")), true);
-                        addListPartition(tableName, "p6", "guangdong",
-                                now.minusMonths(1).format(DateTimeFormatter.ofPattern("yyyy-MM-dd")), true);
+                        addRetainedPartitions(tableName);
                         String plan = getFragmentPlan(query);
                         PlanTestBase.assertContains(plan, ":UNION");
                         PlanTestBase.assertContains(plan, String.format("TABLE: %s\n" +
@@ -1705,7 +1886,6 @@ public class PCTRefreshListPartitionOlapTest extends MVTestBase {
         // refresh with force
         Map<String, String> props = taskRun.getProperties();
         props.put(TaskRun.FORCE, "true");
-        String result = "";
         // explain with refresh
         {
             ExecuteOption executeOption = new ExecuteOption(taskRun.getTask());
@@ -1723,7 +1903,7 @@ public class PCTRefreshListPartitionOlapTest extends MVTestBase {
 
             // after refresh, still can refresh with force
             execPlan = getMVRefreshExecPlan(taskRun, true);
-            result = execPlan.getExplainString(TExplainLevel.NORMAL);
+            execPlan.getExplainString(TExplainLevel.NORMAL);
             PlanTestBase.assertContains(plan, "     TABLE: list_t1\n" +
                     "     PREAGGREGATION: ON\n" +
                     "     partitions=2/2");
@@ -1733,7 +1913,7 @@ public class PCTRefreshListPartitionOlapTest extends MVTestBase {
 
             // after refresh, still can refresh with force
             execPlan = getMVRefreshExecPlan(taskRun, true);
-            result = execPlan.getExplainString(TExplainLevel.NORMAL);
+            execPlan.getExplainString(TExplainLevel.NORMAL);
             PlanTestBase.assertContains(plan, "     TABLE: list_t1\n" +
                     "     PREAGGREGATION: ON\n" +
                     "     partitions=2/2");
@@ -1785,7 +1965,6 @@ public class PCTRefreshListPartitionOlapTest extends MVTestBase {
             Assertions.assertTrue(plan.contains("PLAN NOT AVAILABLE"));
         }
 
-        String result = "";
         // explain with partial refresh
         {
             ExecuteOption executeOption = new ExecuteOption(taskRun.getTask());
@@ -1805,7 +1984,7 @@ public class PCTRefreshListPartitionOlapTest extends MVTestBase {
 
             // after refresh, still can refresh with force
             execPlan = getMVRefreshExecPlan(taskRun, true);
-            result = execPlan.getExplainString(TExplainLevel.NORMAL);
+            execPlan.getExplainString(TExplainLevel.NORMAL);
             PlanTestBase.assertContains(plan, "     TABLE: list_t1\n" +
                     "     PREAGGREGATION: ON\n" +
                     "     partitions=1/2");
@@ -1815,11 +1994,47 @@ public class PCTRefreshListPartitionOlapTest extends MVTestBase {
 
             // after refresh, still can refresh with force
             execPlan = getMVRefreshExecPlan(taskRun, true);
-            result = execPlan.getExplainString(TExplainLevel.NORMAL);
+            execPlan.getExplainString(TExplainLevel.NORMAL);
             PlanTestBase.assertContains(plan, "     TABLE: list_t1\n" +
                     "     PREAGGREGATION: ON\n" +
                     "     partitions=1/2");
             Assertions.assertNotNull(execPlan);
         }
+    }
+
+    /**
+     * A list-partitioned mv maps 1:1 onto its base partitions, so a dropped base partition takes the mv partition
+     * that held its rows with it and leaves nothing to recompute.
+     */
+    @Test
+    public void testDropBaseListPartitionDropsMvPartitionWithoutRefresh() {
+        Database testDb = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+        starRocksAssert.withTable(T2, () -> {
+            starRocksAssert.withMaterializedView("create materialized view mv1\n" +
+                            "partition by province \n" +
+                            "distributed by random \n" +
+                            "REFRESH DEFERRED MANUAL \n" +
+                            "as select dt, province, sum(age) from t2 group by dt, province;",
+                    (obj) -> {
+                        String mvName = (String) obj;
+                        MaterializedView materializedView =
+                                ((MaterializedView) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                                        .getTable(testDb.getFullName(), mvName));
+                        Task task = TaskBuilder.buildMvTask(materializedView, testDb.getFullName());
+                        TaskRun taskRun = TaskRunBuilder.newBuilder(task).build();
+
+                        getExecPlanAfterInsert(taskRun,
+                                "insert into t2 partition(p1) values(1, 1, '2021-12-01', 'beijing');");
+                        getExecPlanAfterInsert(taskRun,
+                                "insert into t2 partition(p2) values(2, 2, '2021-12-01', 'guangdong');");
+                        Assertions.assertEquals(2, materializedView.getVisiblePartitionNames().size());
+
+                        sql("ALTER TABLE t2 DROP PARTITION p1");
+                        ExecPlan execPlan = getExecPlan(taskRun);
+
+                        Assertions.assertEquals(1, materializedView.getVisiblePartitionNames().size());
+                        Assertions.assertNull(execPlan);
+                    });
+        });
     }
 }

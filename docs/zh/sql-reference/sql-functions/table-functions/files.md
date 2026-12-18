@@ -1,6 +1,8 @@
 ---
 displayed_sidebar: docs
+description: "定义远端存储中的数据文件，用于数据导入和导出。"
 toc_max_heading_level: 5
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # `FILES`
@@ -110,7 +112,10 @@ FILES( data_location , [data_format] [, schema_detect ] [, StorageCredentialPara
 
   :::note
 
-  要通过 `file://` 协议访问 NFS 中的文件，您需要将 NAS 设备挂载为 NFS，并放置在每个 BE 或 CN 节点的相同目录下。
+  要通过 `file://` 协议访问 NFS(NAS)，请将同一 NAS 设备作为 NFS 挂载到需要访问该路径的节点上的相同目录下：
+
+  - 对于读写操作，需要挂载到每个 FE 节点以及每个 BE 或 CN 节点。FE 节点会列举文件并推断文件 Schema，BE/CN 节点会读取数据。
+  - 对于仅写操作，需要挂载到每个 BE 或 CN 节点。
 
   :::
 
@@ -135,6 +140,18 @@ Parquet 格式示例：
 "parquet.use_legacy_encoding" = "true",   -- 仅用于导出
 "parquet.version" = "2.6"                 -- 仅用于导出
 ```
+
+在读取 Parquet 文件时（例如使用 `FILES()` 或 Broker Load），StarRocks 会根据 Parquet TIMESTAMP 逻辑类型的 `isAdjustedToUTC` 属性将其映射为 DATETIME：
+
+- **即时语义**：如果 `isAdjustedToUTC` 为 `true`，该值标识时间轴上一个已归一化为 UTC 的时刻。StarRocks 会将其转换为当前会话时区下的本地时间。
+- **本地语义**：如果 `isAdjustedToUTC` 为 `false`，该值是一个不带时区的本地时间。StarRocks 按原样返回该值，不受会话时区影响。
+- 旧版 INT96 物理类型不携带 `isAdjustedToUTC` 属性。无论该 INT96 时间戳是顶层列还是嵌套在 STRUCT、ARRAY 或 MAP 中，StarRocks 都将其视为已归一化为 UTC 的时刻，并转换为会话时区下的本地时间。
+
+:::note
+
+**行为变更**：在早期版本中，StarRocks 在读取本地语义（`isAdjustedToUTC` 为 `false`）的时间戳时会按会话时区偏移量进行平移。当前版本会按写入的原值返回。如果会话时区不是 UTC，同一文件返回的值将与早期版本不同（当前行为符合 Parquet 规范）。
+
+:::
 
 ###### `parquet.use_legacy_encoding`
 
@@ -367,13 +384,14 @@ StarRocks 目前支持使用简单身份验证访问 HDFS，使用基于 IAM 用
 
 | 参数                           | 是否必需 | 描述                                                      |
 | --------------------------- | -------- | ------------------------------------------------------------ |
+| `aws.s3.use_aws_sdk_default_behavior` | 否 | 是否使用 AWS SDK 默认的认证凭证。有效值：`true` 和 `false` (默认)。 |
 | `aws.s3.use_instance_profile` | 是      | 指定是否启用凭证方法实例配置文件和假设角色。有效值：`true` 和 `false`。默认值：`false`。 |
 | `aws.s3.iam_role_arn`         | 否       | 在您的 AWS S3 存储桶上具有权限的 IAM 角色的 ARN。如果您选择假设角色作为访问 AWS S3 的凭证方法，您必须指定此参数。 |
-| `aws.s3.region`               | 是      | 您的 AWS S3 存储桶所在的区域。示例：`us-west-1`。 |
+| `aws.s3.region`               | 否      | 您的 AWS S3 存储桶所在的区域。示例：`us-west-1`。如果不指定该参数，则使用 `us-east-1`。 |
 | `aws.s3.access_key`           | 否       | 您的 IAM 用户的访问密钥。如果您选择 IAM 用户作为访问 AWS S3 的凭证方法，您必须指定此参数。 |
 | `aws.s3.secret_key`           | 否       | 您的 IAM 用户的密钥。如果您选择 IAM 用户作为访问 AWS S3 的凭证方法，您必须指定此参数。 |
 
-有关如何选择访问 AWS S3 的身份验证方法以及如何在 AWS IAM 控制台中配置访问控制策略的信息，请参见 [访问 AWS S3 的身份验证参数](../../../integrations/authenticate_to_aws_resources.md#authentication-parameters-for-accessing-aws-s3)。
+有关如何选择访问 AWS S3 的身份验证方法以及如何在 AWS IAM 控制台中配置访问控制策略的信息，请参见 [访问 AWS S3 的身份验证参数](../../../integrations/csp_auth/authenticate_to_aws_resources.md#authentication-parameters-for-accessing-aws-s3)。
 
 ###### AWS STS 区域终端节点
 
@@ -641,6 +659,105 @@ StarRocks 目前支持使用简单身份验证访问 HDFS，使用基于 IAM 用
 ```
 
 假设数据文件 **file1** 存储在格式为 `/geo/country=US/city=LA/` 的路径下。您可以将 `columns_from_path` 参数指定为 `"columns_from_path" = "country, city"`，以提取文件路径中的地理信息作为返回列的值。有关进一步说明，请参见示例 4。
+
+#### `schema`
+
+从 v4.1.2 开始，`FILES()` 支持显式的 `schema` 参数，允许您显式声明要读取的列及其 StarRocks 类型，跳过 BE 端的自动 Schema 推断。
+
+```SQL
+"schema" = "col_name TYPE[, col_name TYPE ...]"
+```
+
+当设置了 `schema` 时，`FILES()` 仅按声明的类型读取声明的列，自动 Schema 检测（基于采样的类型推断）将被跳过。这使得当不同批次的底层文件结构发生不同演进时，查询行为保持可预测。
+
+##### 支持的类型
+
+`schema` 内部支持所有 StarRocks 标量类型与复杂类型（`ARRAY`、`MAP`、`STRUCT`），但**不**支持 StarRocks 专有的聚合类型（`HLL`、`BITMAP`、`PERCENTILE`）—— 这些类型在 Parquet/ORC/Avro/CSV 中没有对应表示，无论出现在顶层还是嵌套于 `ARRAY` / `MAP` value / `STRUCT` 子字段中都会被拒绝。对于 `STRUCT`，您可以只声明部分子字段；未声明的子字段在投影时会被忽略。
+
+部分嵌套声明示例：
+
+```SQL
+"schema" = "request_data STRUCT<device_data STRUCT<platform VARCHAR(64)>, now BIGINT>"
+```
+
+##### Schema 字符串中禁止的 Token
+
+以下 Token 会被拒绝并触发验证错误：
+
+- `NULL` / `NOT NULL`
+- `DEFAULT`
+- `COMMENT`
+- `KEY`（以及相关的键类型描述符）
+- `AUTO_INCREMENT`
+- 字符集描述符（例如 `CHARACTER SET`）
+- 聚合描述符（例如 `SUM`、`REPLACE`）
+- 生成列子句（`AS (...)`）
+
+非法示例：
+
+```SQL
+"schema" = "id BIGINT NOT NULL, dt DATE DEFAULT '2026-01-01'"
+```
+
+##### 各格式的列匹配语义
+
+- **Parquet / ORC / Avro**：`schema` 中的列按**名称**与文件中的列匹配，且匹配**区分大小写**。例如，`schema` 中的 `UserId` 不会匹配文件中的 `userid`。
+- **CSV**：`schema` 中的列按**位置**匹配。`schema` 中的列名仅作为 CSV 文件中对应序号列的别名。`schema` 的第一项对应 CSV 的第一列，第二项对应第二列，以此类推。
+
+##### 互斥约束
+
+`schema` 不能与任何自动检测相关的参数一起使用。将以下参数与 `schema` 同时使用是验证错误：
+
+- `auto_detect_sample_files`
+- `auto_detect_sample_rows`
+- `auto_detect_types`
+
+##### 与其他属性和语句的交互
+
+- **`fill_mismatch_column_with`**：`schema` 声明的列在某些文件中缺失时，遵循现有的 `fill_mismatch_column_with` 行为 —— `none` 使查询失败，`null` 为缺失列填充 `NULL`。
+- **`columns_from_path`**：从路径中提取的列会**追加**在 `schema` 列之后。如果 `columns_from_path` 的列名与 `schema` 中的列名冲突，查询会因验证错误而失败。
+- **`list_files_only = true`**：当 `list_files_only` 为 `true` 时，`schema` 会被**静默忽略**（此时仅返回文件元数据）。
+- **`DESC FILES(..., "schema" = ...)`**：被显式拒绝。请使用不带 `schema` 的 `DESC FILES(...)` 来查看推断出的文件 Schema。
+- **`INSERT INTO FILES(..., "schema" = ...)`（卸载）**：被显式拒绝。`schema` 仅是读路径参数。
+- **INSERT 下推交互**：
+  - 当设置了 `schema` 时，FE 配置 `files_enable_insert_push_down_column_type`（别名 `files_enable_insert_push_down_schema`）会被**静默跳过**，因为用户声明的类型已经确定了列类型。
+  - 将 `schema` 与 INSERT 属性 `enable_push_down_schema = true` 组合使用是验证错误。
+
+##### 示例
+
+Parquet 按名称匹配：
+
+```sql
+SELECT user_id, event_time
+FROM FILES(
+  "path" = "s3://bucket/path/*.parquet",
+  "format" = "parquet",
+  "schema" = "user_id BIGINT, event_time DATETIME"
+);
+```
+
+CSV 按位置匹配（名称 `a` 和 `b` 作为 CSV 第一、第二列的别名）：
+
+```sql
+SELECT *
+FROM FILES(
+  "path" = "s3://bucket/path/*.csv",
+  "format" = "csv",
+  "csv.column_separator" = ",",
+  "schema" = "a BIGINT, b VARCHAR(64)"
+);
+```
+
+部分嵌套声明（仅投影 `request_data` 的两个子字段）：
+
+```sql
+SELECT request_data.device_data.platform, request_data.now
+FROM FILES(
+  "path" = "s3://bucket/path/*.parquet",
+  "format" = "parquet",
+  "schema" = "request_data STRUCT<device_data STRUCT<platform VARCHAR(64)>, now BIGINT>"
+);
+```
 
 #### `list_files_only`
 
@@ -945,6 +1062,8 @@ unload_data_param ::=
     "partition_by" = "<column_name> [, ...]",
     "single" = { "true" | "false" } ,
     "target_max_file_size" = "<int>",
+    "file_name_prefix" = "<file_name_prefix>",
+    "allow_overwrite" = { "true" | "false" },
     "csv.column_separator" = "<column_separator>",
     "csv.row_delimiter" = "<row_delimiter>",
     "csv.include_header" = { "true" | "false" },
@@ -958,11 +1077,17 @@ unload_data_param ::=
 | `partition_by`     | No           | 用于将数据文件分区到不同存储路径的列列表。多个列用逗号（,）分隔。`FILES()` 提取指定列的键/值信息，并将数据文件存储在具有提取键/值对的存储路径下。有关进一步说明，请参见示例 7。 |
 | `single`           | No           | 是否将数据导出到单个文件。有效值：<ul><li>`true`：数据存储在单个数据文件中。</li><li>`false`（默认）：如果导出数据量超过 512 MB，数据将存储在多个文件中。</li></ul>                  |
 | `target_max_file_size` | No           | 要导出的批次中每个文件的最大大小（此值仅为系统尽力达成的目标，不代表实际结果）。单位：字节。默认值：1073741824（1 GB）。当要导出的数据大小超过此值时，数据将被分割成多个文件，并且每个文件的大小不会显著超过此值。引入于 v3.2.7。 |
+| `file_name_prefix` | No           | 导出文件的文件名前缀。默认情况下，文件名以查询 ID 开头。如果指定此参数，`path` 指定的目录（如果指定了 `partition_by`，则为每个分区目录）中的文件在 `single` 为 `true` 时命名为 `<file_name_prefix><n>.<扩展名>`，否则命名为 `<file_name_prefix><instance>_<driver>_<n>.<扩展名>`。只能包含字母、数字、下划线（`_`）、连字符（`-`）和英文句点（`.`）。指定此参数时，`path` 中的目录不能包含 `*`、`?`、`[`、`]`、`{`、`}`、`\` 或连续的斜杠（`//`），`partition_by` 的列名不能包含 `/`。如果这些目录中已存在文件名以该前缀开头的文件，导出会在写入任何数据之前失败，除非 `allow_overwrite` 为 `true`。对于 `file://` 路径，只有导出写入的文件已存在时才会失败。如果另一个 `path` 相同且前缀重叠的导出正在运行，导出也会失败。 |
+| `allow_overwrite`  | No           | 导出是否可以替换与其写入的文件同名的已有文件。文件名以 `file_name_prefix` 开头、但本次导出不会写入的文件会保留。有效值：`true` 和 `false`（默认）。仅当同时指定了 `file_name_prefix` 时才能设置为 `true`。如果为 `false`，FE 节点会在导出开始前列举目标目录（`file://` 路径除外），因此需要有列举 `path` 的权限。 |
 | `csv.column_separator` | No       | CSV 格式导出文件中使用的列分隔符。默认值：`\t`。仅在 `format` 为 `csv` 时生效。                           |
 | `csv.row_delimiter` | No          | CSV 格式导出文件中使用的行分隔符。默认值：`\n`。仅在 `format` 为 `csv` 时生效。                          |
 | `csv.include_header` | No         | 是否在 CSV 格式导出文件的首行输出列名。有效值：`true`、`false`（默认）。仅在 `format` 为 `csv` 时生效。 |
 | `csv.enclose`      | No           | CSV 格式导出文件中用于包裹每个字段值的字符。指定该参数后，所有非 NULL 字段值将被该字符包裹，字段值内出现的 enclose/escape 字符将使用 `csv.escape` 字符进行转义。NULL 值输出为 `\N`，不进行包裹。类型：单字节 ASCII 字符。多字符或多字节（非 ASCII）的值会被语义层拒绝。默认值：`NONE`（禁用）。仅在 `format` 为 `csv` 时生效。 |
 | `csv.escape`       | No           | 用于转义 enclose 字符和 escape 字符自身的字符。类型：单字节 ASCII 字符。多字符或多字节（非 ASCII）的值会被语义层拒绝。默认值：`NONE`。常见组合：<ul><li>`"csv.enclose"="\""`, `"csv.escape"="\""`：RFC 4180 风格（双引号重复）。</li><li>`"csv.enclose"="\""`, `"csv.escape"="\\"`：反斜杠转义风格。</li></ul>**注意**<br />将 RFC 4180 双引号重复格式的输出（即 `escape` 与 `enclose` 相同）重新导入到 StarRocks 时，读端只需设置 `csv.enclose`，不要设置 `csv.escape`。StarRocks 的 CSV reader 通过其 ENCLOSE 状态原生处理双引号重复。 |
+
+:::product oss enterprise
+关于 `file_name_prefix` 和 `allow_overwrite` 如何命名和替换导出文件，请参阅[自定义导出文件名](../../../unloading/unload_using_insert_into_files.md#自定义导出文件名)。
+:::
 
 ## 示例
 

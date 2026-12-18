@@ -21,7 +21,9 @@
 #include <utility>
 
 #include "base/testutil/assert.h"
+#include "column/chunk_factory.h"
 #include "common/thread/threadpool.h"
+#include "gutil/walltime.h"
 #include "storage/chunk_helper.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_options.h"
@@ -33,6 +35,7 @@
 #include "storage/tablet_manager.h"
 #include "storage/tablet_updates.h"
 #include "storage/update_manager.h"
+#include "testutil/exprs_test_helper.h"
 #include "types/datum.h"
 
 namespace starrocks {
@@ -69,13 +72,13 @@ public:
         TColumn k1;
         k1.column_name = "pk";
         k1.__set_is_key(true);
-        k1.column_type.type = TPrimitiveType::BIGINT;
+        k1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         request.tablet_schema.columns.push_back(k1);
 
         TColumn k2;
         k2.column_name = "v1";
         k2.__set_is_key(false);
-        k2.column_type.type = TPrimitiveType::BIGINT;
+        k2.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         request.tablet_schema.columns.push_back(k2);
 
         auto st = StorageEngine::instance()->create_tablet(request);
@@ -124,12 +127,12 @@ public:
         auto schema = ChunkHelper::convert_schema(tablet->tablet_schema());
         for (size_t i = 0; i < segments.size(); i++) {
             auto& segment = segments[i];
-            auto chunk = ChunkHelper::new_chunk(schema, segment.size());
-            auto cols = chunk->mutable_columns();
+            auto chunk = ChunkFactory::new_chunk(schema, segment.size());
+            auto cols = chunk->columns();
             for (auto& row : segment) {
                 CHECK(cols.size() == row.size());
                 for (size_t j = 0; j < row.size(); j++) {
-                    cols[j]->append_datum(row[j]);
+                    cols[j]->as_mutable_ptr()->append_datum(row[j]);
                 }
             }
             CHECK_OK(writer->flush_chunk(*chunk));

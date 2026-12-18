@@ -46,11 +46,17 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.zip.Adler32;
 
 public class MysqlTable extends Table {
+    public static final Set<TableWriteTrait> WRITE_TRAITS = Collections.unmodifiableSet(EnumSet.of(
+            TableWriteTrait.PIPELINE_SINK));
+
     private static final Logger LOG = LogManager.getLogger(MysqlTable.class);
 
     private static final String ODBC_CATALOG_RESOURCE = "odbc_catalog_resource";
@@ -228,6 +234,18 @@ public class MysqlTable extends Table {
         return Math.abs((int) adler32.getValue());
     }
 
+    /**
+     * Not a lock target, although it lives in an internal database. The data is in MySQL, and nothing writes to
+     * a published MysqlTable: its fields are only set while it is constructed, ALTER TABLE rejects it, and the
+     * ODBC resource it may name is read afresh by every getter rather than cached on the object. Planning does
+     * not reach MySQL either. So the reference a query resolves is already a consistent snapshot, and it does
+     * not drag the other tables of the statement into a whole-phase lock.
+     */
+    @Override
+    public boolean isMetaLockTarget() {
+        return false;
+    }
+
     @Override
     public boolean isSupported() {
         return true;
@@ -241,5 +259,10 @@ public class MysqlTable extends Table {
     @Override
     public boolean isTemporal() {
         return true;
+    }
+
+    @Override
+    public Set<TableWriteTrait> getWriteTraits() {
+        return WRITE_TRAITS;
     }
 }

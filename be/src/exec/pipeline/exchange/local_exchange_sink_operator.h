@@ -17,7 +17,7 @@
 #include <utility>
 
 #include "exec/pipeline/exchange/local_exchange.h"
-#include "exec/pipeline/operator_factory.h"
+#include "exec_primitive/pipeline/operator_factory.h"
 
 namespace starrocks::pipeline {
 class LocalExchangeSinkOperator final : public Operator {
@@ -48,7 +48,7 @@ public:
 
     Status push_chunk(RuntimeState* state, const ChunkPtr& chunk) override;
 
-    void update_exec_stats(RuntimeState* state) override {}
+    OperatorExecStatsSnapshot exec_stats_snapshot() const override { return OperatorExecStatsSnapshot::ignored(); }
 
     std::string get_name() const override;
 

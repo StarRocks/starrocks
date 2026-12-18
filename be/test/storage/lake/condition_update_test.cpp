@@ -15,10 +15,13 @@
 #include <gtest/gtest.h>
 
 #include <random>
+#include <string_view>
 
+#include "base/debug/trace.h"
 #include "base/testutil/assert.h"
 #include "base/testutil/id_generator.h"
 #include "column/chunk.h"
+#include "column/chunk_factory.h"
 #include "column/datum_tuple.h"
 #include "column/fixed_length_column.h"
 #include "column/schema.h"
@@ -74,7 +77,7 @@ public:
 
     void TearDown() override {
         // check primary index cache's ref
-        EXPECT_TRUE(_update_mgr->TEST_check_primary_index_cache_ref(_tablet_metadata->id(), 1));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_primary_index_cache_ref(_tablet_metadata->id(), 1));
         remove_test_dir_or_die();
     }
 
@@ -112,7 +115,7 @@ public:
         auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), metadata, *_schema);
         CHECK_OK(reader->prepare());
         CHECK_OK(reader->open(TabletReaderParams()));
-        auto chunk = ChunkHelper::new_chunk(*_schema, 128);
+        auto chunk = ChunkFactory::new_chunk(*_schema, 128);
         int64_t ret = 0;
         while (true) {
             auto st = reader->get_next(chunk.get());
@@ -329,11 +332,9 @@ TEST_P(ConditionUpdateTest, test_condition_update_in_memtable) {
 // 3. Verify final state matches expected merge results based on max(c1) logic
 TEST_P(ConditionUpdateTest, test_condition_update_parallel) {
     // Configure test environment for parallel execution
-    ConfigResetGuard<bool> guard(&config::enable_pk_index_parallel_execution, true);
-    ConfigResetGuard<bool> guard2(&config::enable_pk_index_parallel_compaction, true);
-    ConfigResetGuard<int64_t> guard3(&config::pk_index_parallel_execution_min_rows, 4096);
-    ConfigResetGuard<int64_t> guard4(&config::pk_index_eager_build_threshold_bytes, 1);
-    ConfigResetGuard<bool> guard5(&config::ignore_merge_condition_inside_same_transaction, true);
+    ConfigResetGuard<int64_t> guard(&config::pk_index_parallel_execution_min_rows, 4096);
+    ConfigResetGuard<int64_t> guard2(&config::pk_index_eager_build_threshold_bytes, 1);
+    ConfigResetGuard<bool> guard3(&config::ignore_merge_condition_inside_same_transaction, true);
     ConfigResetGuard<int64_t> guard6(&config::lake_publish_version_slow_log_ms, 0);
     // Force small write buffer to ensure SST files are generated (required for parallel path)
     ConfigResetGuard<int64_t> guard7(&config::write_buffer_size, 1);
@@ -429,8 +430,6 @@ TEST_P(ConditionUpdateTest, test_condition_update_parallel) {
 // Scenario mirrors test_condition_update but the compare phase runs on the
 // pk_index_execution_thread_pool; results must be identical to the serial path.
 TEST_P(ConditionUpdateTest, test_condition_update_no_sst_parallel) {
-    ConfigResetGuard<bool> guard(&config::enable_pk_index_parallel_execution, true);
-
     auto chunk0 = generate_data(kChunkSize, 0, 3, 4);
     auto indexes = std::vector<uint32_t>(kChunkSize);
     for (int i = 0; i < kChunkSize; i++) {
@@ -498,8 +497,6 @@ TEST_P(ConditionUpdateTest, test_condition_update_no_sst_parallel) {
 // compare task to the shared pool, and the final index.upsert is applied per segment
 // after the barrier.
 TEST_P(ConditionUpdateTest, test_condition_update_no_sst_parallel_multi_segment) {
-    ConfigResetGuard<bool> guard(&config::enable_pk_index_parallel_execution, true);
-
     auto chunk0 = generate_data(kChunkSize, 0, 3, 4);
     auto indexes = std::vector<uint32_t>(kChunkSize);
     for (int i = 0; i < kChunkSize; i++) {
@@ -557,8 +554,6 @@ TEST_P(ConditionUpdateTest, test_condition_update_no_sst_parallel_multi_segment)
 // so index.get() returns -1 for every row and the per-chunk task skips the condition-column
 // reads. Serial merge then upserts the whole chunk as a single winner range.
 TEST_P(ConditionUpdateTest, test_condition_update_no_sst_parallel_all_new_keys) {
-    ConfigResetGuard<bool> guard(&config::enable_pk_index_parallel_execution, true);
-
     auto indexes = std::vector<uint32_t>(kChunkSize);
     for (int i = 0; i < kChunkSize; i++) {
         indexes[i] = i;
@@ -614,6 +609,185 @@ TEST_P(ConditionUpdateTest, test_condition_update_no_sst_parallel_all_new_keys) 
                   }
                   return (c0 * 7 == c1) && (c0 * 8 == c2);
               }));
+}
+
+// Stresses the per-chunk compact path of the phase-2 parallel index.upsert in
+// `_do_update_with_condition`: every other row in the condition update is a loser
+// (existing c1 wins) and every other row is a winner (new c1 wins). With a 50/50
+// alternating pattern the compare phase emits the maximum number of winner ranges
+// per chunk (run-length 1), which is the worst case for the per-range slot scheme
+// the PR replaced. The expected merged state mixes baseline rows and update rows
+// row-by-row.
+TEST_P(ConditionUpdateTest, test_condition_update_no_sst_parallel_fragmented_winners) {
+    const int64_t chunk_size = 5 * 4096; // 20K rows, multiple per-segment chunks
+    ConfigResetGuard<int64_t> guard(&config::pk_index_parallel_execution_min_rows, 4096);
+
+    auto baseline = generate_data(chunk_size, 0, 3, 4); // baseline c1=k*3, c2=k*4
+    auto indexes = std::vector<uint32_t>(chunk_size);
+    for (int i = 0; i < chunk_size; i++) {
+        indexes[i] = i;
+    }
+
+    auto version = 1;
+    auto tablet_id = _tablet_metadata->id();
+    {
+        auto txn_id = next_id();
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(tablet_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .build());
+        ASSERT_OK(delta_writer->open());
+        ASSERT_OK(delta_writer->write(baseline, indexes.data(), indexes.size()));
+        ASSERT_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+        ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
+        version++;
+    }
+
+    // Build an alternating chunk: even rows have c1=k*2 (loser, < baseline c1=k*3),
+    // odd rows have c1=k*4 (winner, > baseline). c2 in update is k*9.
+    Chunk alt;
+    {
+        std::vector<int> v0(chunk_size);
+        std::vector<int> v1(chunk_size);
+        std::vector<int> v2(chunk_size);
+        std::vector<std::string> key_col_str(chunk_size);
+        std::vector<Slice> key_col(chunk_size);
+        for (int i = 0; i < chunk_size; i++) {
+            v0[i] = i;
+            key_col_str[i] = std::to_string(v0[i]);
+            key_col[i] = Slice(key_col_str[i]);
+            v1[i] = (i % 2 == 0) ? v0[i] * 2 : v0[i] * 4;
+            v2[i] = v0[i] * 9;
+        }
+        auto c0 = BinaryColumn::create();
+        auto c1 = Int32Column::create();
+        auto c2 = Int32Column::create();
+        c0->append_strings(key_col.data(), key_col.size());
+        c1->append_numbers(v1.data(), v1.size() * sizeof(int));
+        c2->append_numbers(v2.data(), v2.size() * sizeof(int));
+        alt = Chunk({std::move(c0), std::move(c1), std::move(c2)}, _schema);
+    }
+
+    {
+        auto txn_id = next_id();
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(tablet_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_merge_condition("c1")
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .build());
+        ASSERT_OK(delta_writer->open());
+        ASSERT_OK(delta_writer->write(alt, indexes.data(), indexes.size()));
+        ASSERT_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+        ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
+        version++;
+    }
+
+    // Even rows: baseline wins, c1=k*3, c2=k*4.
+    // Odd rows: update wins, c1=k*4, c2=k*9.
+    // k=0 is a special case (every multiplier collapses to 0); both winner and loser produce
+    // c1=0, c2=0, so accept either combination there.
+    ASSERT_EQ(chunk_size, check(version, [](int c0, int c1, int c2) {
+                  if (c0 == 0) {
+                      return c1 == 0 && c2 == 0;
+                  }
+                  if (c0 % 2 == 0) {
+                      return c1 == c0 * 3 && c2 == c0 * 4;
+                  }
+                  return c1 == c0 * 4 && c2 == c0 * 9;
+              }));
+}
+
+// Trace stores counters keyed by `const char*` (pointer comparison), and the literal we
+// pass here may not share an address with the one inside primary_key_manager.cpp across
+// translation units. Match by string value so the lookup is robust against the compiler's
+// string-pooling decisions.
+static int64_t find_trace_metric(const std::map<const char*, int64_t>& metrics, std::string_view name) {
+    for (const auto& [k, v] : metrics) {
+        if (k != nullptr && name == k) {
+            return v;
+        }
+    }
+    return 0;
+}
+
+// Guards the trace-propagation fix for the non-SST parallel compare phase. With >1
+// per-segment chunk every chunk's compare task runs on pk_index_execution_thread_pool, and
+// `process_condition_update_count` is incremented only inside that worker task. Without
+// re-adopting the publish thread's trace in the worker, the counter would land on the
+// worker's (absent) trace and be lost; asserting it is visible in the adopted trace proves
+// the counters are propagated back.
+TEST_P(ConditionUpdateTest, test_condition_update_no_sst_trace_propagation) {
+    const int64_t chunk_size = 2 * 4096; // >1 per-segment chunk so the compare runs on the pool
+    ConfigResetGuard<int64_t> guard(&config::pk_index_parallel_execution_min_rows, 4096);
+
+    auto baseline = generate_data(chunk_size, 0, 3, 4); // baseline c1=k*3, c2=k*4
+    auto indexes = std::vector<uint32_t>(chunk_size);
+    for (int i = 0; i < chunk_size; i++) {
+        indexes[i] = i;
+    }
+
+    auto version = 1;
+    auto tablet_id = _tablet_metadata->id();
+    {
+        auto txn_id = next_id();
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(tablet_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .build());
+        ASSERT_OK(delta_writer->open());
+        ASSERT_OK(delta_writer->write(baseline, indexes.data(), indexes.size()));
+        ASSERT_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+        ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
+        version++;
+    }
+
+    // Condition update with c1 as the merge column: c1=k*4 > baseline k*3, so the new row
+    // wins on every key. Keys fully overlap the baseline so the compare path actually reads
+    // old condition values (not the all-new fast path).
+    auto update = generate_data(chunk_size, 0, 4, 5);
+    scoped_refptr<Trace> trace(new Trace);
+    {
+        ADOPT_TRACE(trace.get());
+        auto txn_id = next_id();
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(tablet_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_merge_condition("c1")
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .build());
+        ASSERT_OK(delta_writer->open());
+        ASSERT_OK(delta_writer->write(update, indexes.data(), indexes.size()));
+        ASSERT_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+        ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
+        version++;
+    }
+
+    ASSERT_EQ(chunk_size, check(version, [](int c0, int c1, int c2) { return c1 == c0 * 4 && c2 == c0 * 5; }));
+
+    // process_condition_update_count is incremented once per chunk inside the worker task;
+    // with >1 chunk and trace propagation working it must be visible here.
+    auto metrics = trace->metrics()->Get();
+    int64_t worker_cnt = find_trace_metric(metrics, "process_condition_update_count");
+    ASSERT_GT(worker_cnt, 0) << "worker-thread trace counters were not propagated to the publish trace";
 }
 
 INSTANTIATE_TEST_SUITE_P(ConditionUpdateTest, ConditionUpdateTest, ::testing::Values(PrimaryKeyParam{true}));

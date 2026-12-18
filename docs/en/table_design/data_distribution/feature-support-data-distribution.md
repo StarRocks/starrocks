@@ -2,6 +2,8 @@
 displayed_sidebar: docs
 sidebar_label: "Feature Support"
 sidebar_position: 50
+description: "Reference for partitioning and bucketing feature support in StarRocks, including expression partitioning, list partitioning, random bucketing, and colocate..."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # Feature Support: Data Distribution
@@ -58,7 +60,7 @@ This document outlines the partitioning and bucketing features supported by Star
 </table>
 
 :::note
-From v4.1 onwards, the maximum size of a tablet is changed to 100 GB.
+From v4.1 onwards, shared-data clusters support large-capacity tablets. Keep each tablet at no more than 50 GB. See [Shared-data table design best practices for v4.1 and later](../../best_practices/table_design_v41.md).
 :::
 
 ## Partitioning

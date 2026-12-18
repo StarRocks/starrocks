@@ -14,47 +14,27 @@
 
 package com.starrocks.statistic;
 
-import com.google.common.base.Joiner;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.qe.ConnectContext;
-import com.starrocks.server.GlobalStateMgr;
-import com.starrocks.sql.ast.ColumnDef;
-import com.starrocks.thrift.TStatisticData;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.type.Type;
-import org.apache.velocity.VelocityContext;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
-import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.stream.Collectors;
-
-import static com.starrocks.statistic.StatsConstants.EXTERNAL_HISTOGRAM_STATISTICS_TABLE_NAME;
 
 public class ExternalHistogramStatisticsCollectJob extends StatisticsCollectJob {
-    private static final String COLLECT_HISTOGRAM_STATISTIC_TEMPLATE =
-            "SELECT '$tableUUID', '$columnNameStr', '$catalogName', '$dbName', '$tableName'," +
-                    " histogram(`column_key`, cast($bucketNum as int), cast($sampleRatio as double)), " +
-                    " $mcv," +
-                    " NOW()" +
-                    " FROM (SELECT $columnName as column_key FROM `$catalogName`.`$dbName`.`$tableName`" +
-                    " where rand() <= $sampleRatio" +
-                    " and $columnName is not null $MCVExclude" +
-                    " ORDER BY $columnName LIMIT $totalRows) t";
-
-    private static final String COLLECT_MCV_STATISTIC_TEMPLATE =
-            "select cast(version as INT), " +
-                    "cast(column_key as varchar), cast(column_value as varchar) from (" +
-                    "select " + StatsConstants.STATISTIC_EXTERNAL_HISTOGRAM_VERSION + " as version, " +
-                    "$columnName as column_key, " +
-                    "count($columnName) as column_value " +
-                    "from `$catalogName`.`$dbName`.`$tableName` where $columnName is not null " +
-                    "group by $columnName " +
-                    "order by column_value desc limit $topN ) t";
+    private static final Logger LOG = LogManager.getLogger(ExternalHistogramStatisticsCollectJob.class);
 
     private final String catalogName;
+
+    // Columns whose histogram row actually reached storage. Null until collect() has run; a job that
+    // tolerated a failed column collected fewer columns than it declared, and only these may be recorded
+    // as having a histogram (see StatisticExecutor#collectStatistics).
+    private List<String> collectedColumns = null;
 
     public ExternalHistogramStatisticsCollectJob(String catalogName, Database db, Table table, List<String> columnNames,
                                                  List<Type> columnTypes, StatsConstants.AnalyzeType type,
@@ -74,97 +54,67 @@ public class ExternalHistogramStatisticsCollectJob extends StatisticsCollectJob 
         return "ExternalHistogram";
     }
 
+    // A uniform file pick under a scan cap misses a value living in a few big files among many small ones; on Iceberg
+    // the scan can pick a size-aware weighted sample instead (IcebergMetadata#pickWeightedSampleTasks), and the
+    // queries weight each row by IcebergTable.SAMPLE_WEIGHT. The weighted pick needs a files cap; without one the scan
+    // takes the uniform pick, so the queries stay unweighted too.
+    boolean isWeightedSample() {
+        return table.isIcebergTable()
+                && !"false".equalsIgnoreCase(
+                        properties == null ? null : properties.get(StatsConstants.EXTERNAL_HISTOGRAM_WEIGHTED_SAMPLE))
+                && ExternalFullStatisticsCollectJob.resolveScanCap(properties,
+                        StatsConstants.EXTERNAL_ANALYZE_SCAN_FILES_CAP, Config.connector_table_analyze_scan_files_cap,
+                        -1) > 0;
+    }
+
     @Override
     public void collect(ConnectContext context, AnalyzeStatus analyzeStatus) throws Exception {
-        context.getSessionVariable().setNewPlanerAggStage(1);
+        SessionVariable sessionVariable = context.getSessionVariable();
+        sessionVariable.setNewPlanerAggStage(1);
 
-        double sampleRatio = Double.parseDouble(properties.get(StatsConstants.HISTOGRAM_SAMPLE_RATIO));
-        long bucketNum = Long.parseLong(properties.get(StatsConstants.HISTOGRAM_BUCKET_NUM));
-        long mcvSize = Long.parseLong(properties.get(StatsConstants.HISTOGRAM_MCV_SIZE));
+        // The MCV query reads the whole table and the histogram query reads every file to sample from it. Bound
+        // both with the scan caps column statistics collection uses (PROPERTIES over the global Config), read back
+        // by the scan node of a statistics connection. Under a cap the stored counts are those of the rows read:
+        // the read side uses only their shares, scaled to the row count of the statistics that hold the histogram.
+        long savedScanBytesCap = sessionVariable.getExternalStatsScanBytesCap();
+        long savedScanFilesCap = sessionVariable.getExternalStatsScanFilesCap();
+        long savedScanRowsCap = sessionVariable.getExternalStatsScanRowsCap();
+        boolean savedScanWeighted = sessionVariable.isExternalStatsScanWeighted();
+        boolean weighted = isWeightedSample();
+        long jobId = analyzeStatus.getId();
+        long scanBytesCap = ExternalFullStatisticsCollectJob.resolveScanCap(properties,
+                StatsConstants.EXTERNAL_ANALYZE_SCAN_BYTES_CAP, Config.connector_table_analyze_scan_bytes_cap, jobId);
+        long scanFilesCap = ExternalFullStatisticsCollectJob.resolveScanCap(properties,
+                StatsConstants.EXTERNAL_ANALYZE_SCAN_FILES_CAP, Config.connector_table_analyze_scan_files_cap, jobId);
+        long scanRowsCap = ExternalFullStatisticsCollectJob.resolveScanCap(properties,
+                StatsConstants.EXTERNAL_ANALYZE_SCAN_ROWS_CAP, Config.connector_table_analyze_scan_rows_cap, jobId);
+        LOG.info("[ExternalStats] histogram scan budget | jobId={} catalog={} db={} table={} bytesCap={} filesCap={} " +
+                        "rowsCap={} weighted={}", jobId, catalogName, db.getOriginName(), table.getName(), scanBytesCap,
+                scanFilesCap, scanRowsCap, weighted);
 
-        long finishedSQLNum = 0;
-        long totalCollectSQL = columnNames.size();
-
-        for (int i = 0; i < columnNames.size(); i++) {
-            String columnName = columnNames.get(i);
-            Type columnType = columnTypes.get(i);
-            String sql = buildCollectMCV(db, table, mcvSize, columnName);
-            StatisticExecutor statisticExecutor = new StatisticExecutor();
-            List<TStatisticData> mcv = statisticExecutor.queryMCV(context, sql);
-
-            Map<String, String> mostCommonValues = new HashMap<>();
-            for (TStatisticData tStatisticData : mcv) {
-                mostCommonValues.put(tStatisticData.columnName, tStatisticData.histogram);
-            }
-
-            sql = buildCollectHistogram(db, table, sampleRatio, bucketNum, mostCommonValues, columnName, columnType);
-            collectStatisticSync(sql, context, analyzeStatus);
-
-            finishedSQLNum++;
-            analyzeStatus.setProgress(finishedSQLNum * 100 / totalCollectSQL);
-            GlobalStateMgr.getCurrentState().getAnalyzeMgr().addAnalyzeStatus(analyzeStatus);
+        HistogramCollector collector =
+                new HistogramCollector(new ExternalHistogramTraits(this, new HistogramCollectParams(properties)));
+        try {
+            sessionVariable.setExternalStatsScanBytesCap(scanBytesCap);
+            sessionVariable.setExternalStatsScanFilesCap(scanFilesCap);
+            sessionVariable.setExternalStatsScanRowsCap(scanRowsCap);
+            sessionVariable.setExternalStatsScanWeighted(weighted);
+            collector.collect(context, analyzeStatus);
+        } finally {
+            sessionVariable.setExternalStatsScanBytesCap(savedScanBytesCap);
+            sessionVariable.setExternalStatsScanFilesCap(savedScanFilesCap);
+            sessionVariable.setExternalStatsScanRowsCap(savedScanRowsCap);
+            sessionVariable.setExternalStatsScanWeighted(savedScanWeighted);
+            collectedColumns = List.copyOf(collector.collectedColumns());
         }
     }
 
-    private String buildCollectMCV(Database database, Table table, Long topN, String columnName) {
-        VelocityContext context = new VelocityContext();
-        context.put("columnName", StatisticUtils.quoting(table, columnName));
-        context.put("catalogName", catalogName);
-        context.put("dbName", database.getOriginName());
-        context.put("tableName", table.getName());
-        context.put("topN", topN);
-
-        return build(context, COLLECT_MCV_STATISTIC_TEMPLATE);
-    }
-
-    private String buildCollectHistogram(Database database, Table table, double sampleRatio,
-                                         Long bucketNum, Map<String, String> mostCommonValues, String columnName,
-                                         Type columnType) {
-        List<String> targetColumnNames = StatisticUtils.buildStatsColumnDef(EXTERNAL_HISTOGRAM_STATISTICS_TABLE_NAME).stream()
-                .map(ColumnDef::getName)
-                .collect(Collectors.toList());
-        String columnNames = "(" + String.join(", ", targetColumnNames) + ")";
-        StringBuilder builder = new StringBuilder("INSERT INTO ").append(EXTERNAL_HISTOGRAM_STATISTICS_TABLE_NAME)
-                .append(columnNames).append(" ");
-
-        String quoteColumName = StatisticUtils.quoting(table, columnName);
-
-        VelocityContext context = new VelocityContext();
-        context.put("tableUUID", table.getUUID());
-        context.put("columnName", quoteColumName);
-        context.put("columnNameStr", columnName);
-        context.put("catalogName", catalogName);
-        context.put("dbName", database.getOriginName());
-        context.put("tableName", table.getName());
-
-        context.put("bucketNum", bucketNum);
-        context.put("sampleRatio", sampleRatio);
-        context.put("totalRows", Config.histogram_max_sample_row_count);
-
-        List<String> mcvList = new ArrayList<>();
-        for (Map.Entry<String, String> entry : mostCommonValues.entrySet()) {
-            mcvList.add("[\"" + entry.getKey() + "\",\"" + entry.getValue() + "\"]");
-        }
-
-        if (mostCommonValues.isEmpty()) {
-            context.put("mcv", "NULL");
-        } else {
-            context.put("mcv", "'[" + Joiner.on(",").join(mcvList) + "]'");
-        }
-
-        if (!mostCommonValues.isEmpty()) {
-            if (columnType.getPrimitiveType().isDateType() || columnType.getPrimitiveType().isCharFamily()) {
-                context.put("MCVExclude", " and " + quoteColumName + " not in (\"" +
-                        Joiner.on("\",\"").join(mostCommonValues.keySet()) + "\")");
-            } else {
-                context.put("MCVExclude", " and " + quoteColumName + " not in (" +
-                        Joiner.on(",").join(mostCommonValues.keySet()) + ")");
-            }
-        } else {
-            context.put("MCVExclude", "");
-        }
-
-        builder.append(build(context, COLLECT_HISTOGRAM_STATISTIC_TEMPLATE));
-        return builder.toString();
+    /**
+     * The columns this job actually produced a histogram for, which is every declared column unless a
+     * column's collection failed and was tolerated (see {@link HistogramCollectTraits#toleratesColumnFailure}).
+     * Recording a histogram for a column that has none would leave metadata pointing at nothing.
+     */
+    public List<String> getCollectedColumns() {
+        return collectedColumns == null ? columnNames : collectedColumns;
     }
 }

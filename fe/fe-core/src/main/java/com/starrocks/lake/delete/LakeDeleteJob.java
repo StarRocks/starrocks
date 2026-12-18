@@ -79,22 +79,23 @@ public class LakeDeleteJob extends DeleteJob {
     private static final Logger LOG = LogManager.getLogger(LakeDeleteJob.class);
 
     /**
-     * Schema key identifying the table schema. The delete predicate is generated
-     * based on this schema. This key is used for fast schema evolution v2 during
-     * delete operation, allowing the backend to update tablet metadata schema 
-     * during transaction publishing if needed.
+     * Schema id of each index (index meta id -> schema id), taken when the delete predicate is validated. For fast
+     * schema evolution v2 the backend moves a tablet to the schema in its delete request when the transaction is
+     * published, so a tablet must only receive the schema of its own index: a synchronous materialized view has
+     * columns the base table does not have, and they become unreadable under the base table's schema.
      */
-    private final TableSchemaKeyPB schemaKey;
+    private final Map<Long, Long> indexMetaIdToSchemaId;
     private final ComputeResource computeResource;
 
-    private Map<Long, List<Long>> beToTablets;
+    // compute node id -> schema id of the tablet's index -> tablet ids
+    private final Map<Long, Map<Long, List<Long>>> beToSchemaIdToTablets;
 
-    public LakeDeleteJob(long id, long transactionId, String label, TableSchemaKeyPB schemaKey,
+    public LakeDeleteJob(long id, long transactionId, String label, Map<Long, Long> indexMetaIdToSchemaId,
                          MultiDeleteInfo deleteInfo, ComputeResource computeResource) {
         super(id, transactionId, label, deleteInfo);
-        this.schemaKey = schemaKey;
+        this.indexMetaIdToSchemaId = indexMetaIdToSchemaId;
         this.computeResource = computeResource;
-        beToTablets = Maps.newHashMap();
+        beToSchemaIdToTablets = Maps.newHashMap();
     }
 
     @Override
@@ -119,13 +120,20 @@ public class LakeDeleteJob extends DeleteJob {
                     List<Long> indexIds = Lists.newArrayList();
                     for (MaterializedIndex index : physicalPartition.getLatestMaterializedIndices(IndexExtState.VISIBLE)) {
                         indexIds.add(index.getId());
+                        // The predicate was validated against the indexes in the snapshot, do not write it to another.
+                        Long schemaId = indexMetaIdToSchemaId.get(index.getMetaId());
+                        if (schemaId == null) {
+                            throw new DdlException("Index " + index.getMetaId() + " of table " + table.getName()
+                                    + " was added after the delete started, please retry");
+                        }
                         for (Tablet tablet : index.getTablets()) {
                             ComputeNode computeNode = warehouseManager.getComputeNodeAssignedToTablet(computeResource,
                                     tablet.getId());
                             if (computeNode == null) {
                                 throw new NoAliveBackendException("no alive backend");
                             }
-                            beToTablets.computeIfAbsent(computeNode.getId(), k -> Lists.newArrayList()).add(tablet.getId());
+                            beToSchemaIdToTablets.computeIfAbsent(computeNode.getId(), k -> Maps.newHashMap())
+                                    .computeIfAbsent(schemaId, k -> Lists.newArrayList()).add(tablet.getId());
                         }
                     }
 
@@ -147,24 +155,31 @@ public class LakeDeleteJob extends DeleteJob {
 
         // send delete data request to BE
         try {
-            List<Future<DeleteDataResponse>> responseList = Lists.newArrayListWithCapacity(
-                    beToTablets.size());
+            List<Future<DeleteDataResponse>> responseList = Lists.newArrayList();
             SystemInfoService systemInfoService = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
-            for (Map.Entry<Long, List<Long>> entry : beToTablets.entrySet()) {
+            for (Map.Entry<Long, Map<Long, List<Long>>> entry : beToSchemaIdToTablets.entrySet()) {
                 // TODO: need to refactor after be split into cn + dn
                 ComputeNode backend = systemInfoService.getBackendOrComputeNode(entry.getKey());
                 if (backend == null) {
                     throw new DdlException("Backend or computeNode" + entry.getKey() + " has been dropped");
                 }
-                DeleteDataRequest request = new DeleteDataRequest();
-                request.tabletIds = entry.getValue();
-                request.txnId = getTransactionId();
-                request.deletePredicate = deletePredicate;
-                request.setSchemaKey(schemaKey);
-
                 LakeService lakeService = BrpcProxy.getLakeService(backend.getHost(), backend.getBrpcPort());
-                Future<DeleteDataResponse> responseFuture = lakeService.deleteData(request);
-                responseList.add(responseFuture);
+                // A request carries one schema key, so a node gets one request per index it has tablets of.
+                for (Map.Entry<Long, List<Long>> schemaEntry : entry.getValue().entrySet()) {
+                    TableSchemaKeyPB schemaKey = new TableSchemaKeyPB();
+                    schemaKey.setDbId(db.getId());
+                    schemaKey.setTableId(table.getId());
+                    schemaKey.setSchemaId(schemaEntry.getKey());
+
+                    DeleteDataRequest request = new DeleteDataRequest();
+                    request.tabletIds = schemaEntry.getValue();
+                    request.txnId = getTransactionId();
+                    request.deletePredicate = deletePredicate;
+                    request.setSchemaKey(schemaKey);
+
+                    Future<DeleteDataResponse> responseFuture = lakeService.deleteData(request);
+                    responseList.add(responseFuture);
+                }
             }
 
             for (Future<DeleteDataResponse> responseFuture : responseList) {
@@ -231,7 +246,10 @@ public class LakeDeleteJob extends DeleteJob {
 
     @Override
     public long getTimeoutMs() {
-        long totalTablets = beToTablets.values().stream().flatMap(List::stream).count();
+        long totalTablets = beToSchemaIdToTablets.values().stream()
+                .flatMap(schemaIdToTablets -> schemaIdToTablets.values().stream())
+                .mapToLong(List::size)
+                .sum();
         // timeout is between 30 seconds to 5 min
         long timeout = Math.max(totalTablets * Config.tablet_delete_timeout_second * 1000L, 30000L);
         return Math.min(timeout, Config.load_straggler_wait_second * 1000L);
@@ -252,10 +270,12 @@ public class LakeDeleteJob extends DeleteJob {
     @Override
     protected List<TabletCommitInfo> getTabletCommitInfos() {
         List<TabletCommitInfo> tabletCommitInfos = Lists.newArrayList();
-        for (Map.Entry<Long, List<Long>> entry : beToTablets.entrySet()) {
+        for (Map.Entry<Long, Map<Long, List<Long>>> entry : beToSchemaIdToTablets.entrySet()) {
             long backendId = entry.getKey();
-            for (long tabletId : entry.getValue()) {
-                tabletCommitInfos.add(new TabletCommitInfo(tabletId, backendId));
+            for (List<Long> tabletIds : entry.getValue().values()) {
+                for (long tabletId : tabletIds) {
+                    tabletCommitInfos.add(new TabletCommitInfo(tabletId, backendId));
+                }
             }
         }
         return tabletCommitInfos;

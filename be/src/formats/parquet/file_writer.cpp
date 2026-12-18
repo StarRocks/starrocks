@@ -32,13 +32,13 @@
 #include "column/chunk.h"
 #include "column/vectorized_fwd.h"
 #include "common/runtime_profile.h"
+#include "common/thread/priority_thread_pool.hpp"
 #include "exprs/expr.h"
 #include "exprs/expr_context.h"
 #include "formats/parquet/utils.h"
 #include "fs/fs.h"
 #include "runtime/runtime_state.h"
 #include "types/logical_type.h"
-#include "util/priority_thread_pool.hpp"
 
 namespace starrocks::parquet {
 
@@ -108,16 +108,51 @@ arrow::Status ParquetOutputStream::Close() {
     return arrow::Status::OK();
 }
 
-AsyncParquetOutputStream::AsyncParquetOutputStream(io::AsyncFlushOutputStream* stream) : _stream(stream) {
+namespace {
+
+// Keeps the writer's ArrowMemoryPool alive until all zero-copy slices backed by `inner`
+// have completed asynchronous I/O in AsyncFlushOutputStream, even if ParquetFileWriter
+// is destroyed immediately after close().
+class PoolPinningBuffer final : public arrow::Buffer {
+public:
+    PoolPinningBuffer(std::shared_ptr<arrow::Buffer> inner, std::shared_ptr<arrow::MemoryPool> pool)
+            : arrow::Buffer(inner->data(), inner->size()), _pool(std::move(pool)), _inner(std::move(inner)) {
+        capacity_ = _inner->capacity();
+    }
+
+    ~PoolPinningBuffer() override { _inner.reset(); }
+
+private:
+    std::shared_ptr<arrow::MemoryPool> _pool;
+    std::shared_ptr<arrow::Buffer> _inner;
+};
+
+} // namespace
+
+AsyncParquetOutputStream::AsyncParquetOutputStream(formats::AsyncFlushOutputStream* stream,
+                                                   std::shared_ptr<arrow::MemoryPool> memory_pool)
+        : _stream(stream), _memory_pool(std::move(memory_pool)) {
     set_mode(arrow::io::FileMode::WRITE);
 }
 
 arrow::Status AsyncParquetOutputStream::Write(const std::shared_ptr<arrow::Buffer>& data) {
-    arrow::Status st = Write(data->data(), data->size());
-    if (!st.ok()) {
-        LOG(WARNING) << "Failed to write data to output stream, err msg: " << st.message();
+    if (_is_closed) {
+        return arrow::Status::IOError("The output stream is closed but there are still inputs");
     }
-    return st;
+    if (data == nullptr || data->size() == 0) {
+        return arrow::Status::OK();
+    }
+    if (data->size() < formats::AsyncFlushOutputStream::BUFFER_MAX_SIZE) {
+        return Write(data->data(), data->size());
+    }
+    std::shared_ptr<arrow::Buffer> pinned =
+            (_memory_pool != nullptr) ? std::make_shared<PoolPinningBuffer>(data, _memory_pool) : data;
+    auto status = _stream->write(pinned);
+    if (!status.ok()) {
+        LOG(WARNING) << "Failed to write data to output stream, err msg: " << status.message();
+        return arrow::Status::IOError(status.message());
+    }
+    return arrow::Status::OK();
 }
 
 arrow::Status AsyncParquetOutputStream::Write(const void* data, int64_t nbytes) {
@@ -304,7 +339,8 @@ arrow::Result<::parquet::schema::NodePtr> ParquetBuildHelper::make_schema_node(c
         }
         return ::parquet::schema::PrimitiveNode::Make(
                 name, rep_type,
-                ::parquet::LogicalType::Timestamp(false, ::parquet::LogicalType::TimeUnit::unit::MICROS),
+                ::parquet::LogicalType::Timestamp(file_column_id.is_adjusted_to_utc,
+                                                  ::parquet::LogicalType::TimeUnit::unit::MICROS),
                 ::parquet::Type::INT64, -1, file_column_id.field_id);
     }
     case TYPE_DECIMAL32:

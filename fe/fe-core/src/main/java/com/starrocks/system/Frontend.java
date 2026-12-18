@@ -40,6 +40,9 @@ import com.starrocks.common.Config;
 import com.starrocks.common.io.JsonWriter;
 import com.starrocks.ha.BDBHA;
 import com.starrocks.ha.FrontendNodeType;
+import com.starrocks.memory.ProcessMemoryStats;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.proto.FrontendPB;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.staros.StarMgrServer;
@@ -77,7 +80,13 @@ public class Frontend extends JsonWriter {
     private int heartbeatRetryTimes = 0;
 
     private float heapUsedPercent;
+    // The heap_memory_ratio metric the FE reported in its latest successful heartbeat; unknown until then. Not
+    // persisted: the leader learns it from its own heartbeats.
+    private double heapMemoryRatio = ProcessMemoryStats.UNKNOWN;
     private int cpuCores;
+    // Reported by the FE's latest successful heartbeat; see FrontendHbResponse. Not persisted: every leader learns
+    // it from its own heartbeats.
+    private boolean rebuildsLakeIndexPayload = false;
 
     public Frontend() {
     }
@@ -149,6 +158,10 @@ public class Frontend extends JsonWriter {
         return heapUsedPercent;
     }
 
+    public double getHeapMemoryRatio() {
+        return heapMemoryRatio;
+    }
+
     public void updateHost(String host) {
         this.host = host;
     }
@@ -179,6 +192,10 @@ public class Frontend extends JsonWriter {
         return cpuCores;
     }
 
+    public boolean rebuildsLakeIndexPayload() {
+        return rebuildsLakeIndexPayload;
+    }
+
     /**
      * handle Frontend's heartbeat response.
      */
@@ -196,9 +213,13 @@ public class Frontend extends JsonWriter {
             heartbeatErrMsg = "";
             heartbeatRetryTimes = 0;
             heapUsedPercent = hbResponse.getHeapUsedPercent();
+            heapMemoryRatio = hbResponse.getHeapMemoryRatio();
             cpuCores = hbResponse.getCpuCores();
             macAddress = hbResponse.getMacAddress();
+            rebuildsLakeIndexPayload = hbResponse.rebuildsLakeIndexPayload();
         } else {
+            // The FE may be restarting on another version; assume nothing until it answers again.
+            rebuildsLakeIndexPayload = false;
             if (this.heartbeatRetryTimes < Config.heartbeat_retry_times) {
                 this.heartbeatRetryTimes++;
             } else {
@@ -289,5 +310,46 @@ public class Frontend extends JsonWriter {
         sb.append("name: ").append(nodeName).append(", role: ").append(role.name());
         sb.append(", ").append(host).append(":").append(editLogPort);
         return sb.toString();
+    }
+
+
+    // ---- image v3 -------------------------------------------------------------------------------
+
+    public FrontendPB toProto() {
+        FrontendPB.Builder builder = FrontendPB.newBuilder()
+                .setEditLogPort(editLogPort)
+                .setFid(fid);
+        if (role != null) {
+            builder.setRole(ProtoEnums.toProto(role, FrontendPB.Role.class));
+        }
+        if (nodeName != null) {
+            builder.setNodeName(nodeName);
+        }
+        if (host != null) {
+            builder.setHost(host);
+        }
+        if (macAddress != null) {
+            builder.setMacAddress(macAddress);
+        }
+        return builder.build();
+    }
+
+    public static Frontend fromProto(FrontendPB pb) {
+        Frontend fe = new Frontend();
+        fe.nodeName = pb.getNodeName();
+        fe.host = pb.getHost();
+        if (pb.hasRole()) {
+            fe.role = ProtoEnums.fromProto(pb.getRole(), pb.getRoleValue(), FrontendNodeType.class, FrontendNodeType.UNKNOWN);
+        }
+        if (pb.hasEditLogPort()) {
+            fe.editLogPort = pb.getEditLogPort();
+        }
+        if (pb.hasFid()) {
+            fe.fid = pb.getFid();
+        }
+        if (pb.hasMacAddress()) {
+            fe.macAddress = pb.getMacAddress();
+        }
+        return fe;
     }
 }

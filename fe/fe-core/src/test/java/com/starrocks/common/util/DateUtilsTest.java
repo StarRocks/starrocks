@@ -38,11 +38,48 @@ import com.starrocks.sql.optimizer.Utils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.time.DateTimeException;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 
 public class DateUtilsTest {
+
+    @Test
+    public void testParseNanosecondFractionsTruncatesToMicroseconds() {
+        String[][] cases = {
+                {"1", "100000"}, {"123456", "123456"},
+                {"2638326", "263832"}, {"26383261", "263832"},
+                {"263832618", "263832"}, {"263832000", "263832"},
+                {"999999999", "999999"}, {"000000999", "000000"}
+        };
+        for (String date : new String[] {"2026-11-18", "26-11-18"}) {
+            for (String separator : new String[] {" ", "T"}) {
+                for (String[] testCase : cases) {
+                    String input = date + separator + "23:59:59." + testCase[0];
+                    LocalDateTime expected = LocalDateTime.of(2026, 11, 18, 23, 59, 59,
+                            Integer.parseInt(testCase[1]) * 1000);
+                    Assertions.assertEquals(expected, DateUtils.parseStrictDateTime(input), input);
+                    Assertions.assertEquals("2026-11-18 23:59:59." + testCase[1],
+                            expected.format(DateUtils.DATE_TIME_MS_FORMATTER_UNIX));
+                }
+            }
+        }
+        // The BE also truncates ten or more fraction digits.
+        Assertions.assertEquals(LocalDateTime.of(2026, 11, 18, 23, 59, 59, 123456000),
+                DateUtils.parseStrictDateTime("2026-11-18 23:59:59.1234567890"));
+        Assertions.assertThrows(DateTimeParseException.class,
+                () -> DateUtils.parseStrictDateTime("2026-11-18 23:59:59.123456xyz"));
+        Assertions.assertThrows(DateTimeParseException.class,
+                () -> DateUtils.parseStrictDateTime("2026-11-18 24:00:00.123456789"));
+    }
+
+    @Test
+    public void testCustomFractionFormatKeepsFollowingField() {
+        DateTimeFormatter formatter = DateUtils.unixDatetimeFormatter("%Y-%m-%d %H:%i%f%s", false);
+        Assertions.assertEquals(LocalDateTime.of(2026, 11, 18, 18, 17, 0, 263832000),
+                DateUtils.parseStringWithDefaultHSM("2026-11-18 18:1726383200", formatter));
+    }
 
     @Test
     public void testParseDatTimeString() {
@@ -87,6 +124,107 @@ public class DateUtilsTest {
 
         } catch (Exception e) {
             Assertions.fail();
+        }
+    }
+
+    @Test
+    public void testParseStrictDateTimeUnpaddedTime() {
+        LocalDateTime midnight = LocalDateTime.of(2026, 9, 27, 0, 0, 0);
+        Assertions.assertEquals(midnight, DateUtils.parseStrictDateTime("2026-9-27 0:0:0"));
+        Assertions.assertEquals(midnight, DateUtils.parseStrictDateTime("2026-09-27 00:00:00"));
+        Assertions.assertEquals(LocalDateTime.of(2026, 9, 27, 1, 2, 3),
+                DateUtils.parseStrictDateTime("2026-9-27 1:2:3"));
+        Assertions.assertThrows(DateTimeException.class,
+                () -> DateUtils.parseStrictDateTime("2026-9-27 24:0:0"));
+    }
+
+    // Expected values come from the BE cast (date::from_string_to_datetime); null means the FE must not fold.
+    @Test
+    public void testParseStrictDateTimeLikeBE() {
+        String[][] cases = {
+                // ISO fast path and the generic MySQL-compatible parser
+                {"2026-11-18", "2026-11-18T00:00"},
+                {"2026-11-18 12:00:00", "2026-11-18T12:00"},
+                {"2026-11-18T12:00:00.123", "2026-11-18T12:00:00.123"},
+                {"2026-11-18 12:00:00.", "2026-11-18T12:00"},
+                {"2026-11-18 12:00", "2026-11-18T12:00"},
+                {"2026-11-18 12", "2026-11-18T12:00"},
+                {"2026-11-18T", "2026-11-18T00:00"},
+                {"2026-9-27T0:0:0", "2026-09-27T00:00"},
+                {"  2026-11-18 12:00:00\t", "2026-11-18T12:00"},
+                {"2026-11-18   12:00:00", "2026-11-18T12:00"},
+                // any punctuation separates fields
+                {"2026/11/18 12:00:00", "2026-11-18T12:00"},
+                {"2026.11.18", "2026-11-18T00:00"},
+                {"2026--11--18", "2026-11-18T00:00"},
+                // two-digit years (00-69 -> 20xx, 70-99 -> 19xx) and other year lengths
+                {"26-11-18 12:00:00", "2026-11-18T12:00"},
+                {"70-01-01", "1970-01-01T00:00"},
+                {"69-12-31", "2069-12-31T00:00"},
+                {"026-11-18", "0026-11-18T00:00"},
+                {"1-1-1", "0001-01-01T00:00"},
+                // digits only
+                {"20261118", "2026-11-18T00:00"},
+                {"20261118120000", "2026-11-18T12:00"},
+                {"20261118T120000", "2026-11-18T12:00"},
+                {"20261118120000.5", "2026-11-18T12:00:00.500"},
+                {"261118", "2026-11-18T00:00"},
+                {"261118120000", "2026-11-18T12:00"},
+                {"11111", "2011-11-01T00:00"},
+                // range checks; the BE treats year 0 as a non-leap year
+                {"2024-02-29", "2024-02-29T00:00"},
+                {"0000-01-01", "0000-01-01T00:00"},
+                {"9999-12-31 23:59:59.999999", "9999-12-31T23:59:59.999999"},
+                {"0000-02-29", null},
+                {"2026-02-29", null},
+                {"2026-11-31", null},
+                {"2026-13-01", null},
+                {"10000-01-01", null},
+                {"2026-11-18 24:00:00", null},
+                {"20261118240000", null},
+                {"2026-11-18 23:60:00", null},
+                {"2026111812", null},
+                {"20261118T12", null},
+                {"20261118 120000", null},
+                {"2026-11-18 12 :00:00", null},
+                {"2026 -11-18", null},
+                {"abc", null},
+                // the BE casts these to NULL: only 'T' or spaces may follow the date
+                {"2026-11-18abc", null},
+                {"2026-11-18X12:00:00", null},
+                {"2026-11-18--12::00::00", null},
+                // the BE ignores the rest of these strings; the FE does not fold them
+                {"2026-11-18 12:00:00abc", null},
+                {"2026-11-18 12:00:00Zabc", null},
+                {"2026-11-18 12:00:00.123abc", null},
+                {"2026-11-18 12:00:00 .123", null},
+                {"2026-11-18 12:00:00-08:00", null},
+                {"202611181200001", null},
+                // the BE reads UTF-8 bytes, so a non-ASCII separator is never a field separator
+                {"2026年11月18", null},
+                {"2026－11－18 12:00:00", null},
+        };
+        for (String[] testCase : cases) {
+            if (testCase[1] == null) {
+                Assertions.assertThrows(DateTimeParseException.class,
+                        () -> DateUtils.parseStrictDateTime(testCase[0]), testCase[0]);
+            } else {
+                Assertions.assertEquals(LocalDateTime.parse(testCase[1]), DateUtils.parseStrictDateTime(testCase[0]),
+                        testCase[0]);
+            }
+        }
+    }
+
+    @Test
+    public void testIsDateWithBadTimeSeparatorLikeBE() {
+        for (String str : new String[] {"2026-11-18abc", "2026-11-18X12:00:00", "2026-11-18--12::00::00",
+                "2026-11-18-", "2026-11-18.123", "  2026-11-18X  "}) {
+            Assertions.assertTrue(DateUtils.isDateWithBadTimeSeparatorLikeBE(str), str);
+        }
+        for (String str : new String[] {"2026-11-18", "2026-11-18 ", "2026-11-18T", "2026-11-18 12:00:00",
+                "2026-11-18T12:00:00", "2026-11-18\t12:00:00", "2026-11-31X", "2026/11/18 12:00:00",
+                "26-11-18X", "20261118120000", "2026-11-18é", "2026年11月18", "2026－11－18X", "abc", ""}) {
+            Assertions.assertFalse(DateUtils.isDateWithBadTimeSeparatorLikeBE(str), str);
         }
     }
 

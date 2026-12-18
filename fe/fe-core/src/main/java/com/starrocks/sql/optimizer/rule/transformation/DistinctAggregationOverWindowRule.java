@@ -22,6 +22,8 @@ import com.google.common.collect.Maps;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.sql.ast.JoinOperator;
 import com.starrocks.sql.ast.expression.AnalyticWindow;
+import com.starrocks.sql.common.ErrorType;
+import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptExpressionVisitor;
 import com.starrocks.sql.optimizer.OptimizerContext;
@@ -201,6 +203,20 @@ public class DistinctAggregationOverWindowRule implements TreeRewriteRule {
                 return handleDistinctAggOverFramedWindow(optExpression, context);
             } else {
                 return Optional.empty();
+            }
+        }
+
+        // The fused_multi_distinct rewrite handles one DISTINCT argument, and it cannot be skipped: the BE does not
+        // evaluate DISTINCT for count / sum / avg over a window, so the window would silently count every row. A
+        // DISTINCT aggregation with several arguments that reaches it is rejected instead (RB-1128). OVER () and
+        // OVER (PARTITION BY ...) windows on their own are rewritten to an aggregation + join, which handles them.
+        private static void checkSingleArgDistinctAgg(Map<ColumnRefOperator, CallOperator> distinctAggCalls) {
+            for (CallOperator call : distinctAggCalls.values()) {
+                if (call.getChildren().size() != 1) {
+                    throw new StarRocksPlannerException(ErrorType.USER_ERROR,
+                            "%s(DISTINCT ...) with more than one argument is not supported in this window",
+                            call.getFnName());
+                }
             }
         }
 
@@ -386,9 +402,11 @@ public class DistinctAggregationOverWindowRule implements TreeRewriteRule {
             if (distinctAggCalls.isEmpty()) {
                 return Optional.empty();
             }
+            checkSingleArgDistinctAgg(distinctAggCalls);
             Map<ScalarOperator, ColumnRefOperator> pushDownDistinctArgs = Maps.newHashMap();
             for (CallOperator call : distinctAggCalls.values()) {
-                Preconditions.checkArgument(call.getChildren().size() == 1);
+                Preconditions.checkArgument(call.getChildren().size() == 1,
+                        "distinct aggregation over window must have one argument: %s", call);
                 ScalarOperator arg = call.getChild(0);
                 if (arg.isColumnRef()) {
                     continue;
@@ -410,7 +428,12 @@ public class DistinctAggregationOverWindowRule implements TreeRewriteRule {
                                 .orElseGet(() -> child.getRowOutputInfo().getColumnRefMap().entrySet()
                                         .stream().collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getKey)));
 
-                pushDownDistinctArgs.forEach((k, v) -> childColRefMap.put(v, k));
+                // The arguments read the output of the child, but its projection is evaluated over the input of the
+                // child; when the child has a projection, express them in its input first
+                ReplaceColumnRefRewriter childOutputRewriter = child.getOp().getProjection() == null ? null :
+                        new ReplaceColumnRefRewriter(Maps.newHashMap(childColRefMap));
+                pushDownDistinctArgs.forEach((k, v) -> childColRefMap.put(v,
+                        childOutputRewriter == null ? k : childOutputRewriter.rewrite(k)));
                 child.getOp().setProjection(new Projection(childColRefMap));
             }
 
@@ -428,7 +451,6 @@ public class DistinctAggregationOverWindowRule implements TreeRewriteRule {
                 }
             }
             analyticCalls.putAll(aggCalls);
-            Optional<LogicalWindowOperator> optNewWindowOp = Optional.empty();
 
             if (analyticCalls.isEmpty()) {
                 return Optional.empty();
@@ -677,13 +699,12 @@ public class DistinctAggregationOverWindowRule implements TreeRewriteRule {
                     windowOp.getWindowCall().entrySet().stream().collect(Collectors.groupingBy(this::classifyWindowCall,
                             Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue)));
 
-            Map<ColumnRefOperator, CallOperator> analyticCalls = windowCallGroups.getOrDefault(0, Maps.newHashMap());
             Map<ColumnRefOperator, CallOperator> distinctAggCalls = windowCallGroups.getOrDefault(1, Maps.newHashMap());
-            Map<ColumnRefOperator, CallOperator> aggCalls = windowCallGroups.getOrDefault(2, Maps.newHashMap());
 
             if (distinctAggCalls.isEmpty()) {
                 return Optional.empty();
             }
+            checkSingleArgDistinctAgg(distinctAggCalls);
 
             List<ColumnRefOperator> groupBy = Lists.newArrayList();
             Optional.ofNullable(windowOp.getPartitionExpressions())

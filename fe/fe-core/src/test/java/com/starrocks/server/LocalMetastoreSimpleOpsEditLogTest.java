@@ -33,6 +33,7 @@ import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.RandomDistributionInfo;
 import com.starrocks.catalog.RangePartitionInfo;
+import com.starrocks.catalog.RecyclePartitionInfo;
 import com.starrocks.catalog.Replica;
 import com.starrocks.catalog.SinglePartitionInfo;
 import com.starrocks.catalog.Table;
@@ -111,6 +112,9 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static com.starrocks.common.util.PropertyAnalyzer.PROPERTIES_STORAGE_VOLUME;
@@ -414,6 +418,176 @@ public class LocalMetastoreSimpleOpsEditLogTest {
         Table replayedTable = followerMetastore.getDb(DB_NAME).getTable(tableName);
         Assertions.assertNotNull(replayedTable);
         Assertions.assertEquals(table.getId(), replayedTable.getId());
+    }
+
+    // onReload reaches external systems for an MV with external base tables (twice per base table, and
+    // recursively through a hierarchical MV's whole dependency chain), so it must not run under the
+    // database's write lock: on a replaying follower the connector caches are cold, so those are real remote
+    // calls and every query against that database used to wait for them.
+    @Test
+    public void testReplayCreateTableRunsOnReloadOutsideDbLock() throws Exception {
+        AtomicReference<Boolean> lockHeldDuringReload = new AtomicReference<>();
+        new MockUp<OlapTable>() {
+            @Mock
+            public void onReload() {
+                lockHeldDuringReload.set(isDatabaseLocked(DB_ID));
+            }
+        };
+
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(DB_NAME);
+        String tableName = "test_replay_create_table_onreload_lock";
+        OlapTable table = createOlapTable(GlobalStateMgr.getCurrentState().getNextId(), tableName);
+
+        LocalMetastore followerMetastore = new LocalMetastore(
+                GlobalStateMgr.getCurrentState(), new CatalogRecycleBin(),
+                new com.starrocks.catalog.ColocateTableIndex());
+        followerMetastore.unprotectCreateDb(new Database(db.getId(), db.getFullName()));
+        followerMetastore.replayCreateTable(new CreateTableInfo(db.getFullName(), table, null));
+
+        Assertions.assertEquals(Boolean.FALSE, lockHeldDuringReload.get(),
+                "onReload must run after the database write lock is released");
+        Assertions.assertNotNull(followerMetastore.getDb(DB_NAME).getTable(tableName));
+    }
+
+    private static boolean isDatabaseLocked(long dbId) {
+        return GlobalStateMgr.getCurrentState().getLockManager().dumpLockManager().stream()
+                .anyMatch(lockInfo -> lockInfo.getRid() == dbId && !lockInfo.getOwners().isEmpty());
+    }
+
+    // Pins the ordering the lock-scope reasoning rests on: the table is registered inside the lock and
+    // reloaded only after it is released, so the worst a concurrent reader can observe is a just-registered
+    // table whose derived state is not rebuilt yet -- never a table that is missing after the entry replayed.
+    @Test
+    public void testReplayCreateTableRegistersTableBeforeReloadingIt() throws Exception {
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(DB_NAME);
+        String tableName = "test_replay_create_table_register_order";
+        OlapTable table = createOlapTable(GlobalStateMgr.getCurrentState().getNextId(), tableName);
+
+        LocalMetastore followerMetastore = new LocalMetastore(
+                GlobalStateMgr.getCurrentState(), new CatalogRecycleBin(),
+                new com.starrocks.catalog.ColocateTableIndex());
+        followerMetastore.unprotectCreateDb(new Database(db.getId(), db.getFullName()));
+
+        AtomicReference<Boolean> visibleDuringReload = new AtomicReference<>();
+        new MockUp<OlapTable>() {
+            @Mock
+            public void onReload() {
+                visibleDuringReload.set(followerMetastore.getDb(DB_NAME).getTable(tableName) != null);
+            }
+        };
+
+        followerMetastore.replayCreateTable(new CreateTableInfo(db.getFullName(), table, null));
+
+        Assertions.assertEquals(Boolean.TRUE, visibleDuringReload.get(),
+                "the table must already be registered by the time onReload runs");
+    }
+
+    // Moving onReload out of the lock must not turn a reload failure into a leaked database write lock, and
+    // the failure must still propagate so that replay aborts instead of silently skipping the journal entry.
+    @Test
+    public void testReplayCreateTableRethrowsReloadFailureWithoutLeakingDbLock() throws Exception {
+        // Positive control for isDatabaseLocked: without it the "lock is not held" assertions here and in
+        // testReplayCreateTableRunsOnReloadOutsideDbLock would also pass if the helper never detected a lock.
+        Locker probe = new Locker();
+        probe.lockDatabase(DB_ID, LockType.WRITE);
+        try {
+            Assertions.assertTrue(isDatabaseLocked(DB_ID));
+        } finally {
+            probe.unLockDatabase(DB_ID, LockType.WRITE);
+        }
+        Assertions.assertFalse(isDatabaseLocked(DB_ID));
+
+        new MockUp<OlapTable>() {
+            @Mock
+            public void onReload() {
+                throw new IllegalStateException("mocked reload failure");
+            }
+        };
+
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(DB_NAME);
+        String tableName = "test_replay_create_table_reload_failure";
+        OlapTable table = createOlapTable(GlobalStateMgr.getCurrentState().getNextId(), tableName);
+
+        LocalMetastore followerMetastore = new LocalMetastore(
+                GlobalStateMgr.getCurrentState(), new CatalogRecycleBin(),
+                new com.starrocks.catalog.ColocateTableIndex());
+        followerMetastore.unprotectCreateDb(new Database(db.getId(), db.getFullName()));
+
+        IllegalStateException e = Assertions.assertThrows(IllegalStateException.class,
+                () -> followerMetastore.replayCreateTable(new CreateTableInfo(db.getFullName(), table, null)));
+        Assertions.assertEquals("mocked reload failure", e.getMessage());
+        Assertions.assertFalse(isDatabaseLocked(DB_ID),
+                "the database write lock must be released even when onReload fails");
+    }
+
+    // The temporary-table registration is the only other mutation of shared state in this method, so it must
+    // have stayed inside the lock instead of being dragged out together with onReload.
+    @Test
+    public void testReplayCreateTemporaryTableRegistersItInsideTheLock() throws Exception {
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(DB_NAME);
+        String tableName = "test_replay_create_temp_table";
+        OlapTable table = createOlapTable(GlobalStateMgr.getCurrentState().getNextId(), tableName);
+        UUID sessionId = UUID.randomUUID();
+        table.setSessionId(sessionId);
+
+        LocalMetastore followerMetastore = new LocalMetastore(
+                GlobalStateMgr.getCurrentState(), new CatalogRecycleBin(),
+                new com.starrocks.catalog.ColocateTableIndex());
+        followerMetastore.unprotectCreateDb(new Database(db.getId(), db.getFullName()));
+
+        TemporaryTableMgr temporaryTableMgr = GlobalStateMgr.getCurrentState().getTemporaryTableMgr();
+        AtomicReference<Long> registeredDuringReload = new AtomicReference<>();
+        new MockUp<OlapTable>() {
+            @Mock
+            public void onReload() {
+                registeredDuringReload.set(temporaryTableMgr.getTable(sessionId, DB_ID, tableName));
+            }
+        };
+
+        followerMetastore.replayCreateTable(new CreateTableInfo(db.getFullName(), table, null));
+
+        Assertions.assertEquals(Long.valueOf(table.getId()), registeredDuringReload.get(),
+                "the temporary table must be registered before the database lock is released");
+        Assertions.assertEquals(Long.valueOf(table.getId()),
+                temporaryTableMgr.getTable(sessionId, DB_ID, tableName));
+    }
+
+    // A version that registered the temporary tables of an image under random sessions could journal a second table
+    // of one name in a session while the first still existed: its leader had loaded the first one from an image and
+    // did not find it under the session. Replaying that must not stop the FE. The session keeps the newer table, as
+    // that leader did, and replaying the drop of the older one leaves the newer one registered.
+    @Test
+    public void testReplayCreateTemporaryTableOfANameTheSessionHas() throws Exception {
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(DB_NAME);
+        String tableName = "test_replay_temp_table_same_name";
+        UUID sessionId = UUID.randomUUID();
+        OlapTable older = createOlapTable(GlobalStateMgr.getCurrentState().getNextId(), tableName);
+        older.setSessionId(sessionId);
+        OlapTable newer = createOlapTable(GlobalStateMgr.getCurrentState().getNextId(), tableName);
+        newer.setSessionId(sessionId);
+
+        LocalMetastore followerMetastore = new LocalMetastore(
+                GlobalStateMgr.getCurrentState(), new CatalogRecycleBin(),
+                new com.starrocks.catalog.ColocateTableIndex());
+        followerMetastore.unprotectCreateDb(new Database(db.getId(), db.getFullName()));
+        followerMetastore.replayCreateTable(new CreateTableInfo(db.getFullName(), older, null));
+        followerMetastore.replayCreateTable(new CreateTableInfo(db.getFullName(), newer, null));
+
+        TemporaryTableMgr temporaryTableMgr = GlobalStateMgr.getCurrentState().getTemporaryTableMgr();
+        Assertions.assertEquals(Long.valueOf(newer.getId()), temporaryTableMgr.getTable(sessionId, DB_ID, tableName));
+        // The older table is kept under a session of its own, which no FE reports as alive, for the cleaner to drop.
+        UUID olderSessionId = temporaryTableMgr.getAllTemporaryTables(Set.of(DB_ID)).get(DB_ID, older.getId());
+        Assertions.assertNotNull(olderSessionId);
+        Assertions.assertNotEquals(sessionId, olderSessionId);
+
+        Database followerDb = followerMetastore.getDb(DB_NAME);
+        followerMetastore.replayDropTable(followerDb, older.getId(), false);
+        Assertions.assertEquals(Long.valueOf(newer.getId()), temporaryTableMgr.getTable(sessionId, DB_ID, tableName));
+        followerMetastore.replayDropTable(followerDb, newer.getId(), false);
+        Assertions.assertNull(temporaryTableMgr.getTable(sessionId, DB_ID, tableName));
+
+        temporaryTableMgr.removeTemporaryTables(sessionId);
+        temporaryTableMgr.removeTemporaryTables(olderSessionId);
     }
 
     @Test
@@ -1272,6 +1446,55 @@ public class LocalMetastoreSimpleOpsEditLogTest {
     }
 
     @Test
+    public void testForceDropPartitionWithRetention() throws Exception {
+        // 1. Create table with partition
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(DB_NAME);
+        OlapTable table = createRangePartitionedOlapTable(TABLE_ID, TABLE_NAME);
+        db.registerTableUnlocked(table);
+
+        // 2. Force drop the partition, keeping its tablets for a retention period
+        List<String> partitionNames = List.of("p1");
+        DropPartitionClause clause = new DropPartitionClause(false, partitionNames, false, true, NodePosition.ZERO);
+        clause.setResolvedPartitionNames(partitionNames);
+        long retentionPeriod = 600L;
+        LocalMetastore metastore = GlobalStateMgr.getCurrentState().getLocalMetastore();
+        metastore.dropPartition(db, table, clause, retentionPeriod);
+
+        // 3. Verify master state - partition is gone from the table, kept non-recoverable in the recycle bin
+        Assertions.assertNull(table.getPartition(PARTITION_ID));
+        CatalogRecycleBin recycleBin = GlobalStateMgr.getCurrentState().getRecycleBin();
+        RecyclePartitionInfo recycled = recycleBin.getRecyclePartitionInfo(PARTITION_ID);
+        Assertions.assertNotNull(recycled);
+        Assertions.assertFalse(recycled.isRecoverable());
+        Assertions.assertEquals(retentionPeriod, recycled.getRetentionPeriod());
+
+        // 4. The journal carries the retention period
+        DropPartitionsInfo replayInfo = (DropPartitionsInfo) UtFrameUtils.PseudoJournalReplayer
+                .replayNextJournal(OperationType.OP_DROP_PARTITIONS);
+        Assertions.assertTrue(replayInfo.isForceDrop());
+        Assertions.assertEquals(retentionPeriod, replayInfo.getRetentionPeriod());
+
+        // 5. Test follower replay
+        LocalMetastore followerMetastore = new LocalMetastore(GlobalStateMgr.getCurrentState(),
+                new CatalogRecycleBin(), null);
+        Database followerDb = new Database(DB_ID, DB_NAME);
+        followerMetastore.unprotectCreateDb(followerDb);
+        OlapTable followerTable = createRangePartitionedOlapTable(TABLE_ID, TABLE_NAME);
+        followerDb.registerTableUnlocked(followerTable);
+        // OlapTable.dropPartition uses GlobalStateMgr's recycle bin, so clear the master's entry first
+        recycleBin.removePartitionFromRecycleBin(PARTITION_ID);
+
+        followerMetastore.replayDropPartitions(replayInfo);
+
+        // 6. Verify follower state
+        Assertions.assertNull(followerTable.getPartition(PARTITION_ID));
+        recycled = recycleBin.getRecyclePartitionInfo(PARTITION_ID);
+        Assertions.assertNotNull(recycled);
+        Assertions.assertFalse(recycled.isRecoverable());
+        Assertions.assertEquals(retentionPeriod, recycled.getRetentionPeriod());
+    }
+
+    @Test
     public void testDropPartitionEditLogException() throws Exception {
         // 1. Create table with partition
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(DB_NAME);
@@ -1899,7 +2122,6 @@ public class LocalMetastoreSimpleOpsEditLogTest {
         // For unpartitioned table, partition name should be the same as table name
         Partition partition = table.getPartition(TABLE_NAME);
         PhysicalPartition physicalPartition = partition.getDefaultPhysicalPartition();
-        long initialVersion = physicalPartition.getVisibleVersion();
 
         // 2. Create AdminSetPartitionVersionStmt
         // For unpartitioned table, partition name should be the same as table name
@@ -1941,7 +2163,6 @@ public class LocalMetastoreSimpleOpsEditLogTest {
         // For unpartitioned table, partition name should be the same as table name
         Partition followerPartition = followerTable.getPartition(TABLE_NAME);
         PhysicalPartition followerPhysicalPartition = followerPartition.getDefaultPhysicalPartition();
-        long followerInitialVersion = followerPhysicalPartition.getVisibleVersion();
 
         // Use MetaRecoveryDaemon to replay
         // Temporarily set followerMetastore to GlobalStateMgr so recoverPartitionVersion can find the database and table
@@ -2030,7 +2251,6 @@ public class LocalMetastoreSimpleOpsEditLogTest {
         // 3. Verify master state - partition should be changed to HDD if lock was acquired
         // Note: The method uses tryLock, so it may not always succeed.
         // If lock was acquired and EditLog succeeded, the storage medium should be HDD
-        TStorageMedium actualMedium = partitionInfo.getDataProperty(partition.getId()).getStorageMedium();
 
         Assertions.assertTrue(storageMediumMap.containsKey(PARTITION_ID));
         Assertions.assertEquals(TStorageMedium.HDD, storageMediumMap.get(PARTITION_ID));
@@ -2097,5 +2317,43 @@ public class LocalMetastoreSimpleOpsEditLogTest {
         // 4. Verify storage medium remains unchanged after exception
         // The method catches exceptions internally, so the partition should remain as SSD
         Assertions.assertEquals(TStorageMedium.SSD, partitionInfo.getDataProperty(partition.getId()).getStorageMedium());
+    }
+
+    @Test
+    public void testGetPartitionIdToStorageMediumMapTryLockTimeout() throws Exception {
+        // 1. Create table with an SSD partition whose cooldown already expired, so phase 2 of
+        //    getPartitionIdToStorageMediumMap tries to take the per-table WRITE lock.
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(DB_NAME);
+        OlapTable table = createOlapTable(TABLE_ID, TABLE_NAME);
+        db.registerTableUnlocked(table);
+
+        Partition partition = table.getPartition(PARTITION_ID);
+        PartitionInfo partitionInfo = table.getPartitionInfo();
+        com.starrocks.catalog.DataProperty expiredSSDProperty = new com.starrocks.catalog.DataProperty(
+                TStorageMedium.SSD, System.currentTimeMillis() - 1000); // Expired
+        partitionInfo.setDataProperty(partition.getId(), expiredSSDProperty);
+
+        TabletMeta tabletMeta = new TabletMeta(DB_ID, TABLE_ID, PARTITION_ID, INDEX_ID, TStorageMedium.SSD);
+        GlobalStateMgr.getCurrentState().getTabletInvertedIndex().addTablet(TABLET_ID, tabletMeta);
+
+        // 2. Make the phase-2 per-table try lock fail (as if it timed out). Phase 1 uses the
+        //    blocking lockTableWithIntensiveDbLock, which is left untouched so candidates are still
+        //    collected; only the phase-2 tryLock is forced to return false.
+        new MockUp<Locker>() {
+            @Mock
+            public boolean tryLockTableWithIntensiveDbLock(Long dbId, Long tableId, LockType lockType,
+                                                           long timeout, TimeUnit unit) {
+                return false;
+            }
+        };
+
+        // 3. Execute getPartitionIdToStorageMediumMap - phase 2 cannot acquire the lock, so the
+        //    expired partition is skipped: it is neither added to the map nor changed to HDD.
+        LocalMetastore metastore = GlobalStateMgr.getCurrentState().getLocalMetastore();
+        Map<Long, TStorageMedium> storageMediumMap = metastore.getPartitionIdToStorageMediumMap();
+
+        Assertions.assertFalse(storageMediumMap.containsKey(PARTITION_ID));
+        Assertions.assertEquals(TStorageMedium.SSD,
+                partitionInfo.getDataProperty(partition.getId()).getStorageMedium());
     }
 }

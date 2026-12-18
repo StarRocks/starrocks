@@ -1,5 +1,7 @@
 ---
 displayed_sidebar: docs
+products: [oss, enterprise, anywhere]
+description: "Views the last BACKUP task in a specified database."
 ---
 
 # SHOW BACKUP

@@ -19,12 +19,13 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "base/statusor.h"
 
 namespace starrocks {
-void base64_encode(const std::string& in, std::string* out);
+void base64_encode(std::string_view in, std::string* out);
 
 // Utility method to decode base64 encoded strings.  Also not extremely
 // performant.
@@ -32,7 +33,8 @@ void base64_encode(const std::string& in, std::string* out);
 bool base64_decode(const std::string& in, std::string* out);
 
 // refers to https://stackoverflow.com/questions/154536/encode-decode-urls-in-c
-std::string url_encode(const std::string& decoded);
+// Returns InternalError if the underlying libcurl call returns NULL (OOM).
+StatusOr<std::string> url_encode(const std::string& decoded);
 
 // Utility method to decode a string that was URL-encoded. Returns
 // true unless the string could not be correctly decoded.

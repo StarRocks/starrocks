@@ -1,5 +1,7 @@
 ---
 displayed_sidebar: docs
+products: [oss, enterprise, anywhere]
+description: "Deletes a repository."
 ---
 
 # DROP REPOSITORY

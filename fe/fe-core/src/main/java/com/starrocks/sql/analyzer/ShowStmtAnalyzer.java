@@ -51,6 +51,7 @@ import com.starrocks.sql.ast.ShowAnalyzeStatusStmt;
 import com.starrocks.sql.ast.ShowBasicStatsMetaStmt;
 import com.starrocks.sql.ast.ShowColumnStmt;
 import com.starrocks.sql.ast.ShowCreateExternalCatalogStmt;
+import com.starrocks.sql.ast.ShowCreateFunctionStmt;
 import com.starrocks.sql.ast.ShowCreateRoutineLoadStmt;
 import com.starrocks.sql.ast.ShowCreateTableStmt;
 import com.starrocks.sql.ast.ShowDataDistributionStmt;
@@ -83,9 +84,12 @@ import com.starrocks.sql.ast.expression.CompoundPredicate;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprCastFunction;
 import com.starrocks.sql.ast.expression.ExprToSql;
+import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.LikePredicate;
+import com.starrocks.sql.ast.expression.LimitElement;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
+import com.starrocks.sql.ast.expression.UserVariableExpr;
 import com.starrocks.sql.ast.spm.ShowBaselinePlanStmt;
 import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.type.DateType;
@@ -112,9 +116,33 @@ public class ShowStmtAnalyzer {
         private static final Logger LOGGER = LoggerFactory.getLogger(ShowStmtAnalyzerVisitor.class);
 
         public void analyze(ShowStmt statement, ConnectContext session) {
+            analyzeShowLimit(statement, session);
             analyzeShowPredicateClause(statement, session);
             analyzeShowPredicate(statement);
             visit(statement, session);
+        }
+
+        // The LIMIT / OFFSET of a SHOW is read through LimitElement.getLimit() / getOffset(). A user variable there
+        // used to reach the executor unanalyzed and fail with a bare IllegalStateException ("Unknown error")
+        // (RB-1074). Analyze it like SelectAnalyzer.analyzeLimit does, which fills in its value, and check that the
+        // value is an integer; the parsed LimitElement is left as it is.
+        private static void analyzeShowLimit(ShowStmt statement, ConnectContext session) {
+            LimitElement limitElement = statement.getLimitElement();
+            if (limitElement == null) {
+                return;
+            }
+            analyzeLimitUserVariable(limitElement.getLimitExpr(), "LIMIT", session);
+            analyzeLimitUserVariable(limitElement.getOffsetExpr(), "OFFSET", session);
+        }
+
+        private static void analyzeLimitUserVariable(Expr expr, String clause, ConnectContext session) {
+            if (!(expr instanceof UserVariableExpr)) {
+                return;
+            }
+            ExpressionAnalyzer.analyzeExpressionIgnoreSlot(expr, session);
+            if (!(((UserVariableExpr) expr).getValue() instanceof IntLiteral)) {
+                throw new SemanticException("%s clause %s must be number", clause, ExprToSql.toMySql(expr));
+            }
         }
 
         @Override
@@ -185,6 +213,16 @@ public class ShowStmtAnalyzer {
             if (node.getExpr() != null) {
                 ErrorReport.reportSemanticException(ERR_UNSUPPORTED_SQL_PATTERN);
             }
+            return null;
+        }
+
+        @Override
+        public Void visitShowCreateFunctionStatement(ShowCreateFunctionStmt node, ConnectContext context) {
+            String defaultDb = node.isGlobalFunction()
+                    ? FunctionRefAnalyzer.GLOBAL_UDF_DB
+                    : context.getDatabase();
+            FunctionRefAnalyzer.analyzeFunctionRef(node.getFunctionRef(), defaultDb);
+            FunctionRefAnalyzer.analyzeArgsDef(node.getArgsDef());
             return null;
         }
 
@@ -362,6 +400,11 @@ public class ShowStmtAnalyzer {
         }
 
         private void descTableFunctionTable(DescribeStmt node, ConnectContext context) {
+            Map<String, String> tfProps = node.getTableFunctionProperties();
+            if (tfProps.containsKey(TableFunctionTable.PROPERTY_SCHEMA)) {
+                throw new SemanticException(
+                        "'schema' is not supported in DESC FILES; remove it and rely on schema inference");
+            }
             Table table = null;
             try {
                 table = new TableFunctionTable(node.getTableFunctionProperties());
@@ -447,7 +490,10 @@ public class ShowStmtAnalyzer {
                     // show base table schema only
                     String procString = "/dbs/" + db.getId() + "/" + table.getId() + "/" + TableProcDir.INDEX_SCHEMA
                             + "/";
-                    if (table.getType() == Table.TableType.OLAP) {
+                    // Cloud-native (lake) tables must also address the base index by its meta id:
+                    // IndexInfoProcDir.lookup() now resolves cloud-native tables per index meta id,
+                    // so passing table.getId() here would yield an empty schema for DESC <lake_table>.
+                    if (table.isOlapOrCloudNativeTable()) {
                         procString += ((OlapTable) table).getBaseIndexMetaId();
                     } else {
                         procString += table.getId();

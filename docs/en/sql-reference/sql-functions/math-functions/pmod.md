@@ -1,5 +1,7 @@
 ---
 displayed_sidebar: docs
+description: "Returns the positive remainder of dividend divided bydivisor."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # pmod

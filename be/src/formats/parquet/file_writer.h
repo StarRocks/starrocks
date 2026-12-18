@@ -26,6 +26,7 @@
 #include <parquet/api/writer.h>
 #include <parquet/arrow/reader.h>
 #include <parquet/arrow/writer.h>
+#include <parquet/encryption/encryption.h>
 #include <parquet/exception.h>
 #include <parquet/file_writer.h>
 #include <parquet/platform.h>
@@ -50,13 +51,13 @@
 #include "common/runtime_profile.h"
 #include "common/status.h"
 #include "common/statusor.h"
+#include "common/thread/priority_thread_pool.hpp"
+#include "formats/io/async_flush_output_stream.h"
 #include "formats/parquet/chunk_writer.h"
 #include "fs/fs_fwd.h"
 #include "gen_cpp/Types_types.h"
-#include "io/async_flush_output_stream.h"
 #include "runtime/runtime_fwd.h"
 #include "types/type_descriptor.h"
-#include "util/priority_thread_pool.hpp"
 
 namespace parquet {
 class FileMetaData;
@@ -71,6 +72,7 @@ namespace starrocks::parquet {
 
 struct FileColumnId {
     int32_t field_id = -1;
+    bool is_adjusted_to_utc = false;
     std::vector<FileColumnId> children;
 };
 
@@ -104,9 +106,12 @@ private:
 
 class AsyncParquetOutputStream : public arrow::io::OutputStream {
 public:
-    AsyncParquetOutputStream(io::AsyncFlushOutputStream* stream);
+    AsyncParquetOutputStream(formats::AsyncFlushOutputStream* stream,
+                             std::shared_ptr<arrow::MemoryPool> memory_pool = nullptr);
 
     ~AsyncParquetOutputStream() override = default;
+
+    void set_memory_pool(std::shared_ptr<arrow::MemoryPool> memory_pool) { _memory_pool = std::move(memory_pool); }
 
     arrow::Status Write(const void* data, int64_t nbytes) override;
 
@@ -119,7 +124,8 @@ public:
     bool closed() const override { return _is_closed; };
 
 private:
-    io::AsyncFlushOutputStream* _stream;
+    formats::AsyncFlushOutputStream* _stream;
+    std::shared_ptr<arrow::MemoryPool> _memory_pool;
     bool _is_closed = false;
 };
 

@@ -81,6 +81,7 @@ set(SRC_FILES
     ${GEN_CPP_DIR}/data.pb.cc
     ${GEN_CPP_DIR}/descriptors.pb.cc
     ${GEN_CPP_DIR}/encryption.pb.cc
+    ${GEN_CPP_DIR}/failpoint.pb.cc
     ${GEN_CPP_DIR}/internal_service.pb.cc
     ${GEN_CPP_DIR}/types.pb.cc
     ${GEN_CPP_DIR}/snapshot.pb.cc
@@ -106,6 +107,7 @@ set(SRC_FILES
 ADD_BE_LIB(StarRocksGen ${SRC_FILES})
 add_dependencies(StarRocksGen be_proto_codegen be_thrift_codegen)
 set_target_properties(StarRocksGen PROPERTIES CXX_CLANG_TIDY "")
+target_link_libraries(Common PRIVATE StarRocksGen)
 
 # Setting these files as code-generated lets make clean and incremental builds work
 # correctly

@@ -1,0 +1,71 @@
+-- name: test_select_partition_key_form
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t_range (d date not null, k int null) duplicate key(d)
+partition by range (d) (
+    partition p2024_01 values [('2024-01-01'), ('2024-02-01')),
+    partition p2024_02 values [('2024-02-01'), ('2024-03-01'))
+) distributed by hash(k) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t_range values ('2024-01-15', 1), ('2024-01-20', 2), ('2024-02-15', 3);
+-- result:
+-- !result
+create table t_list (k int null, v int null) duplicate key(k)
+partition by list (k) (partition p1 values in ("1", "2"), partition p2 values in ("3"))
+distributed by hash(k) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t_list values (1, 10), (3, 30);
+-- result:
+-- !result
+create table t_plain (k int null) duplicate key(k) distributed by hash(k) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t_plain values (1), (2), (3);
+-- result:
+-- !result
+select count(*) from t_range partition (p2024_01);
+-- result:
+2
+-- !result
+select count(*) from t_list partition (p1);
+-- result:
+1
+-- !result
+select count(*) from t_range where d = '2024-01-15';
+-- result:
+1
+-- !result
+select count(*) from t_range partition (d = '2024-01-15');
+-- result:
+E: (1064, "PARTITION (column = value) is not supported when reading table 't_range'; specify partition names, as in PARTITION (p1), or filter the rows with WHERE")
+-- !result
+select count(*) from t_range partition (no_such_col = 1);
+-- result:
+E: (1064, "PARTITION (column = value) is not supported when reading table 't_range'; specify partition names, as in PARTITION (p1), or filter the rows with WHERE")
+-- !result
+select count(*) from t_range partition (d = '1999-01-01');
+-- result:
+E: (1064, "PARTITION (column = value) is not supported when reading table 't_range'; specify partition names, as in PARTITION (p1), or filter the rows with WHERE")
+-- !result
+select count(*) from t_range partition (k = 'notanint');
+-- result:
+E: (1064, "PARTITION (column = value) is not supported when reading table 't_range'; specify partition names, as in PARTITION (p1), or filter the rows with WHERE")
+-- !result
+select count(*) from t_list partition (k = 1);
+-- result:
+E: (1064, "PARTITION (column = value) is not supported when reading table 't_list'; specify partition names, as in PARTITION (p1), or filter the rows with WHERE")
+-- !result
+select count(*) from t_plain partition (k = 1);
+-- result:
+E: (1064, "PARTITION (column = value) is not supported when reading table 't_plain'; specify partition names, as in PARTITION (p1), or filter the rows with WHERE")
+-- !result
+select count(*) from t_plain p join t_list partition (k = 1) l on p.k = l.k;
+-- result:
+E: (1064, "PARTITION (column = value) is not supported when reading table 't_list'; specify partition names, as in PARTITION (p1), or filter the rows with WHERE")
+-- !result

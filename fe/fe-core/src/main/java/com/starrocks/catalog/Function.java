@@ -39,10 +39,28 @@ import com.google.common.base.Objects;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
+import com.google.gson.Gson;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.common.Pair;
 import com.starrocks.common.io.Writable;
+import com.starrocks.common.util.CredentialMask;
+import com.starrocks.common.util.PrintableMap;
+import com.starrocks.connector.hadoop.HadoopExt;
 import com.starrocks.credential.CloudConfiguration;
+import com.starrocks.credential.CloudConfigurationFactory;
+import com.starrocks.credential.CloudType;
+import com.starrocks.persist.gson.GsonPostProcessable;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.image.ProtoKinds;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.CloudConfigurationPB;
+import com.starrocks.persist.proto.FunctionCorePB;
+import com.starrocks.persist.proto.FunctionPB;
+import com.starrocks.persist.proto.HdfsURIPB;
+import com.starrocks.persist.proto.StringListPB;
+import com.starrocks.sql.ast.CreateFunctionStmt;
 import com.starrocks.sql.ast.HdfsURI;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.common.TypeManager;
@@ -53,11 +71,15 @@ import com.starrocks.thrift.TTypeDesc;
 import com.starrocks.type.AggStateDesc;
 import com.starrocks.type.InvalidType;
 import com.starrocks.type.Type;
+import com.starrocks.type.TypeProtoConverter;
 import com.starrocks.type.TypeSerializer;
 import org.apache.commons.lang.ArrayUtils;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -68,7 +90,10 @@ import java.util.stream.Collectors;
 /**
  * Base class for all functions.
  */
-public class Function implements Writable {
+public class Function implements Writable, GsonPostProcessable {
+    private static final Logger LOG = LogManager.getLogger(Function.class);
+    private static final String MASKED_LOCATION = "***";
+
     // Enum for how to compare function signatures.
     // For decimal types, the type in the function can be a wildcard, i.e. decimal(*,*).
     // The wildcard can *only* exist as function type, the caller will always be a
@@ -161,8 +186,20 @@ public class Function implements Writable {
 
     private boolean isMetaFunction = false;
 
+    // The old cloud_configuration JSON contained only {}, because CloudConfiguration's fields are
+    // excluded by Gson. Keep it only to identify functions persisted by the old format.
     @SerializedName(value = "cloud_configuration")
+    private CloudConfiguration legacyCloudConfiguration;
+
+    @SerializedName(value = "cloud_configuration_properties")
+    private Map<String, String> cloudConfigurationProperties;
+
     private CloudConfiguration cloudConfiguration;
+
+    // Input format passed to the BE ("arrow" for vectorized UDFs; null = the default per-row path).
+    // See TFunction.input_type and CreateFunctionStmt.INPUT_TYPE.
+    @SerializedName(value = "inputType")
+    private String inputType;
 
     // Only used for serialization
     protected Function() {
@@ -230,6 +267,7 @@ public class Function implements Writable {
         retType = other.retType;
         argTypes = Arrays.copyOf(other.argTypes, other.argTypes.length);
         argNames = other.argNames;
+        defaultArgExprs = other.defaultArgExprs;
         hasVarArgs = other.hasVarArgs;
         userVisible = other.userVisible;
         location = other.location;
@@ -241,6 +279,196 @@ public class Function implements Writable {
         isNullable = other.isNullable;
         isMetaFunction = other.isMetaFunction;
         aggStateDesc = other.aggStateDesc;
+        inputType = other.inputType;
+        legacyCloudConfiguration = other.legacyCloudConfiguration;
+        cloudConfigurationProperties = other.cloudConfigurationProperties == null ? null
+                : new HashMap<>(other.cloudConfigurationProperties);
+        cloudConfiguration = other.cloudConfiguration;
+    }
+
+    /**
+     * Image v3 form: the base-class fields go into the core message, the concrete class fills its variant.
+     */
+    public FunctionPB toProto() {
+        FunctionPB.Builder builder = FunctionPB.newBuilder().setCore(toCoreProto());
+        fillProtoVariant(builder);
+        return builder.build();
+    }
+
+    /** Sets the kind and the variant message of the concrete class. Only the persistable subclasses override it. */
+    protected void fillProtoVariant(FunctionPB.Builder builder) {
+        throw new IllegalStateException("function class " + getClass().getName() + " cannot be persisted");
+    }
+
+    public static Function fromProto(FunctionPB pb) {
+        ProtoKinds.checkKnown(pb.getKind(), pb.getKindValue());
+        Function function;
+        switch (pb.getKind()) {
+            case SCALAR: {
+                ScalarFunction scalarFunction = new ScalarFunction();
+                if (pb.hasScalar()) {
+                    scalarFunction.fillFromVariantProto(pb.getScalar());
+                } else {
+                    LOG.warn("Missing scalar function payload in image");
+                }
+                function = scalarFunction;
+                break;
+            }
+            case AGGREGATE: {
+                AggregateFunction aggregateFunction = new AggregateFunction();
+                if (pb.hasAggregate()) {
+                    aggregateFunction.fillFromVariantProto(pb.getAggregate());
+                } else {
+                    LOG.warn("Missing aggregate function payload in image");
+                }
+                function = aggregateFunction;
+                break;
+            }
+            case TABLE: {
+                TableFunction tableFunction = new TableFunction();
+                if (pb.hasTable()) {
+                    tableFunction.fillFromVariantProto(pb.getTable());
+                } else {
+                    LOG.warn("Missing table function payload in image");
+                }
+                function = tableFunction;
+                break;
+            }
+            case SQL:
+                if (pb.hasSql()) {
+                    function = SqlFunction.fromVariantProto(pb.getSql());
+                } else {
+                    LOG.warn("Missing SQL function payload in image");
+                    function = new SqlFunction(null, null, null, null, null);
+                }
+                break;
+            default:
+                throw ProtoKinds.unknown(pb.getKind(), pb.getKindValue());
+        }
+        if (pb.hasCore()) {
+            function.fillFromCoreProto(pb.getCore());
+        } else {
+            LOG.warn("Missing core for {} function in image", pb.getKind());
+        }
+        return function;
+    }
+
+    private FunctionCorePB toCoreProto() {
+        FunctionCorePB.Builder builder = FunctionCorePB.newBuilder()
+                .setFid(functionId)
+                .setHasVarArgs(hasVarArgs)
+                .setUserVisible(userVisible);
+        if (name != null) {
+            builder.setName(name.toProto());
+        }
+        if (retType != null) {
+            builder.setRetType(TypeProtoConverter.toProto(retType));
+        }
+        if (argTypes != null) {
+            for (Type argType : argTypes) {
+                if (argType != null) {
+                    builder.addArgTypes(TypeProtoConverter.toProto(argType));
+                }
+            }
+        }
+        if (argNames != null) {
+            StringListPB.Builder names = StringListPB.newBuilder();
+            for (String argName : argNames) {
+                if (argName != null) {
+                    names.addValues(argName);
+                }
+            }
+            builder.setArgNames(names);
+        }
+        if (binaryType != null) {
+            builder.setBinaryType(ProtoEnums.toProto(binaryType, FunctionCorePB.BinaryType.class));
+        }
+        if (location != null) {
+            HdfsURIPB.Builder uri = HdfsURIPB.newBuilder();
+            if (location.getLocation() != null) {
+                uri.setLocation(location.getLocation());
+            }
+            builder.setLocation(uri);
+        }
+        if (checksum != null) {
+            builder.setChecksum(checksum);
+        }
+        if (aggStateDesc != null) {
+            builder.setAggStateDesc(TypeProtoConverter.toProto(aggStateDesc));
+        }
+        if (legacyCloudConfiguration != null) {
+            builder.setCloudConfiguration(CloudConfigurationPB.getDefaultInstance());
+        }
+        if (cloudConfigurationProperties != null) {
+            builder.setCloudConfigurationProperties(ProtoMaps.toStringMapProto(cloudConfigurationProperties));
+        }
+        if (inputType != null) {
+            builder.setInputType(inputType);
+        }
+        return builder.build();
+    }
+
+    private void fillFromCoreProto(FunctionCorePB pb) {
+        functionId = pb.getFid();
+        if (pb.hasName()) {
+            name = FunctionName.fromProto(pb.getName());
+        } else {
+            LOG.warn("Missing name for image function {}", functionId);
+        }
+        if (pb.hasRetType()) {
+            retType = TypeProtoConverter.fromProto(pb.getRetType());
+        } else {
+            LOG.warn("Missing return type for image function {}", name);
+        }
+        argTypes = new Type[pb.getArgTypesCount()];
+        for (int i = 0; i < argTypes.length; i++) {
+            argTypes[i] = TypeProtoConverter.fromProto(pb.getArgTypes(i));
+        }
+        if (pb.hasArgNames()) {
+            List<String> names = pb.getArgNames().getValuesList();
+            if (names.isEmpty() || names.size() == argTypes.length) {
+                argNames = names.toArray(new String[0]);
+            } else {
+                LOG.warn("Ignoring {} argument names for image function {} with {} argument types",
+                        names.size(), name, argTypes.length);
+            }
+        }
+        if (pb.hasHasVarArgs()) {
+            hasVarArgs = pb.getHasVarArgs();
+        }
+        if (pb.hasUserVisible()) {
+            userVisible = pb.getUserVisible();
+        }
+        if (pb.hasBinaryType()) {
+            binaryType = ProtoEnums.fromProto(pb.getBinaryType(), pb.getBinaryTypeValue(), TFunctionBinaryType.class, binaryType);
+        }
+        if (pb.hasLocation()) {
+            location = new HdfsURI(pb.getLocation().getLocation());
+        }
+        if (pb.hasChecksum()) {
+            checksum = pb.getChecksum();
+        }
+        if (pb.hasAggStateDesc()) {
+            aggStateDesc = TypeProtoConverter.fromProto(pb.getAggStateDesc());
+        }
+        if (pb.hasCloudConfiguration()) {
+            legacyCloudConfiguration = new CloudConfiguration();
+        }
+        if (pb.hasCloudConfigurationProperties()) {
+            cloudConfigurationProperties = ProtoMaps.fromStringMapProto(pb.getCloudConfigurationProperties());
+        }
+        if (pb.hasInputType()) {
+            inputType = pb.getInputType();
+        }
+        gsonPostProcess();
+    }
+
+    public void setInputType(String inputType) {
+        this.inputType = inputType;
+    }
+
+    public String getInputType() {
+        return inputType;
     }
 
     public FunctionName getFunctionName() {
@@ -290,6 +518,33 @@ public class Function implements Writable {
 
     public void setCloudConfiguration(CloudConfiguration cloudConfiguration) {
         this.cloudConfiguration = cloudConfiguration;
+        if (cloudConfiguration == null) {
+            cloudConfigurationProperties = null;
+            return;
+        }
+        TCloudConfiguration thrift = new TCloudConfiguration();
+        cloudConfiguration.toThrift(thrift);
+        cloudConfigurationProperties = new HashMap<>(thrift.getCloud_properties());
+        // This is derived from the other properties and can contain credentials in a second form.
+        cloudConfigurationProperties.remove(HadoopExt.HADOOP_CLOUD_CONFIGURATION_STRING);
+    }
+
+    @Override
+    public void gsonPostProcess() {
+        if (cloudConfigurationProperties != null) {
+            cloudConfiguration = null;
+            try {
+                CloudConfiguration restored =
+                        CloudConfigurationFactory.buildCloudConfigurationForStorage(cloudConfigurationProperties);
+                if (restored != null && restored.getCloudType() != CloudType.DEFAULT) {
+                    cloudConfiguration = restored;
+                    return;
+                }
+            } catch (RuntimeException e) {
+                // A malformed function must not prevent the FE from loading its image or edit log.
+            }
+            LOG.warn("Cannot restore cloud configuration for UDF {}; recreate the function before using it", name);
+        }
     }
 
     public TFunctionBinaryType getBinaryType() {
@@ -298,6 +553,10 @@ public class Function implements Writable {
 
     public void setBinaryType(TFunctionBinaryType type) {
         binaryType = type;
+    }
+
+    public boolean isAI() {
+        return binaryType == TFunctionBinaryType.AI;
     }
 
     public void setArgNames(List<String> names) {
@@ -309,6 +568,10 @@ public class Function implements Writable {
 
     public void setDefaultNamedArgs(Vector<Pair<String, Expr>> defaultArgExprs) {
         this.defaultArgExprs = defaultArgExprs;
+    }
+
+    public Vector<Pair<String, Expr>> getDefaultNamedArgs() {
+        return defaultArgExprs;
     }
 
     public List<Expr> getLastDefaultsFromN(int n) {
@@ -497,6 +760,12 @@ public class Function implements Writable {
                 if (this.getDefaultNamedExpr(this.argNames[i]) == null) {
                     return false;
                 }
+            }
+        }
+        // Every supplied name must belong to this overload, even when its other parameters have defaults.
+        for (int i = start; i < mask.length; i++) {
+            if (!mask[i]) {
+                return false;
             }
         }
         return true;
@@ -756,6 +1025,16 @@ public class Function implements Writable {
     }
 
     public TFunction toThrift() {
+        if (cloudConfiguration == null) {
+            if (legacyCloudConfiguration != null) {
+                throw new IllegalStateException("UDF cloud configuration was saved in an unsupported format; "
+                        + "recreate the function");
+            }
+            if (cloudConfigurationProperties != null) {
+                throw new IllegalStateException("UDF cloud configuration could not be restored from persisted properties; "
+                        + "recreate the function");
+            }
+        }
         TFunction fn = new TFunction();
         fn.setName(name.toThrift());
         fn.setBinary_type(binaryType);
@@ -783,6 +1062,9 @@ public class Function implements Writable {
         if (aggStateDesc != null) {
             fn.setAgg_state_desc(TypeSerializer.toThrift(aggStateDesc));
         }
+        if (inputType != null) {
+            fn.setInput_type(inputType);
+        }
         fn.setCould_apply_dict_optimize(couldApplyDictOptimize);
         return fn;
     }
@@ -790,6 +1072,47 @@ public class Function implements Writable {
     // Child classes must override this function.
     public String toSql(boolean ifNotExists) {
         return "";
+    }
+
+    protected void appendCreateHeader(StringBuilder sb, String functionTypeKeyword, boolean ifNotExists) {
+        boolean isGlobal = getFunctionName().isGlobalFunction();
+        sb.append("CREATE ");
+        if (isGlobal) {
+            sb.append("GLOBAL ");
+        }
+        if (functionTypeKeyword != null && !functionTypeKeyword.isEmpty()) {
+            sb.append(functionTypeKeyword).append(" ");
+        }
+        sb.append("FUNCTION ");
+        if (ifNotExists) {
+            sb.append("IF NOT EXISTS ");
+        }
+        if (!isGlobal) {
+            sb.append(dbName()).append(".");
+        }
+    }
+
+    protected static void appendPropertiesBlock(StringBuilder sb, Map<String, String> props) {
+        if (props == null || props.isEmpty()) {
+            return;
+        }
+        sb.append("PROPERTIES (\n")
+                .append(new PrintableMap<>(props, "=", true, true, true))
+                .append("\n)\n");
+    }
+
+    protected static String binaryTypeToPropertyValue(TFunctionBinaryType type) {
+        if (type == null) {
+            return null;
+        }
+        switch (type) {
+            case SRJAR:
+                return CreateFunctionStmt.TYPE_STARROCKS_JAR;
+            case PYTHON:
+                return CreateFunctionStmt.TYPE_STARROCKS_PYTHON;
+            default:
+                return null;
+        }
     }
 
     public static Function getFunction(List<Function> fns, Function desc, CompareMode mode) {
@@ -887,7 +1210,35 @@ public class Function implements Writable {
         return "";
     }
 
+    public String getProperties(boolean hideLocation) {
+        if (!hideLocation) {
+            return getProperties();
+        }
+
+        String properties = getProperties();
+        if (properties == null || properties.isEmpty()) {
+            return properties;
+        }
+
+        try {
+            JsonObject propertyObject = JsonParser.parseString(properties).getAsJsonObject();
+            if (propertyObject.has(CreateFunctionStmt.FILE_KEY)) {
+                propertyObject.addProperty(CreateFunctionStmt.FILE_KEY, CredentialMask.SHORT);
+            }
+            if (propertyObject.has("object_file")) {
+                propertyObject.addProperty("object_file", CredentialMask.SHORT);
+            }
+            return new Gson().toJson(propertyObject);
+        } catch (RuntimeException e) {
+            return properties;
+        }
+    }
+
     public List<Comparable> getInfo(boolean isVerbose) {
+        return getInfo(isVerbose, false);
+    }
+
+    public List<Comparable> getInfo(boolean isVerbose, boolean hideLocation) {
         List<Comparable> row = Lists.newArrayList();
         if (isVerbose) {
             // signature
@@ -912,12 +1263,11 @@ public class Function implements Writable {
                 row.add("SQL");
                 row.add("NULL");
             } else {
-                TableFunction tableFunc = (TableFunction) this;
                 row.add("Table");
                 row.add("NULL");
             }
             // property
-            row.add(getProperties());
+            row.add(getProperties(hideLocation));
         } else {
             row.add(functionName());
         }

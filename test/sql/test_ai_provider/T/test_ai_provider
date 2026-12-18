@@ -1,0 +1,13 @@
+-- name: test_ai_provider
+fixture_suffix=SELECT '${uuid0}';
+CREATE AI PROVIDER ai_embedding_${uuid0} TYPE embedding COMMENT 'test embedding provider'
+PROPERTIES ("endpoint" = "https://api.openai.com/v1/embeddings", "model" = "text-embedding-3-small", "dimensions" = "1536", "api_key" = "sk-test");
+CREATE AI PROVIDER IF NOT EXISTS ai_embedding_${uuid0} TYPE embedding
+PROPERTIES ("endpoint" = "https://api.openai.com/v1/embeddings", "model" = "must-not-replace");
+CREATE AI PROVIDER ai_embedding_${uuid0} TYPE embedding
+PROPERTIES ("endpoint" = "https://api.openai.com/v1/embeddings", "model" = "text-embedding-3-small");
+SHOW AI PROVIDERS LIKE 'ai_embedding_${uuid0}';
+DESC AI PROVIDER ai_embedding_${uuid0};
+CLEANUP {
+    DROP AI PROVIDER IF EXISTS ai_embedding_${fixture_suffix};
+} END CLEANUP

@@ -15,14 +15,18 @@
 package com.starrocks.sql.analyzer;
 
 import com.google.common.collect.Sets;
+import com.starrocks.catalog.Database;
 import com.starrocks.catalog.InternalCatalog;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
+import com.starrocks.common.util.concurrent.lock.AutoCloseableLock;
+import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.lake.LakeMaterializedView;
 import com.starrocks.lake.LakeTable;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.StatementBase;
@@ -31,7 +35,10 @@ import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.optimizer.operator.ColumnFilterConverter;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.type.ArrayType;
+import com.starrocks.type.GeoType;
 import com.starrocks.type.ScalarType;
+import com.starrocks.type.Type;
 import com.starrocks.type.TypeFactory;
 import com.starrocks.type.VarcharType;
 import com.starrocks.utframe.StarRocksAssert;
@@ -86,7 +93,7 @@ public class AnalyzerUtilsTest {
                         "\"replication_num\" = \"1\"\n" +
                         ");")
                 .withView("CREATE VIEW relation_view AS SELECT k1 FROM relation_src;")
-                .withMaterializedView("CREATE MATERIALIZED VIEW mv1 REFRESH ASYNC AS " +
+                .withMaterializedView("CREATE MATERIALIZED VIEW mv1 REFRESH ON_CHANGE AS " +
                         "SELECT * FROM bill_detail;");
     }
 
@@ -119,12 +126,76 @@ public class AnalyzerUtilsTest {
     }
 
     @Test
+    public void testTransformVarcharPreferStringFalseKeepsDeclaredLength() {
+        ScalarType narrow = TypeFactory.createVarcharType(64);
+        ScalarType result = (ScalarType) AnalyzerUtils.transformTableColumnType(narrow, true, false);
+        Assertions.assertEquals(64, result.getLength());
+    }
+
+    @Test
+    public void testTransformVarcharPreferStringTrueWidensToMax() {
+        ScalarType narrow = TypeFactory.createVarcharType(64);
+        ScalarType result = (ScalarType) AnalyzerUtils.transformTableColumnType(narrow, true, true);
+        Assertions.assertEquals(TypeFactory.getOlapMaxVarcharLength(), result.getLength());
+    }
+
+    @Test
+    public void testTransformUnboundedVarcharWidensRegardlessOfPreferString() {
+        ScalarType unbounded = TypeFactory.createVarcharType(-1);
+        ScalarType keepLen = (ScalarType) AnalyzerUtils.transformTableColumnType(unbounded, true, false);
+        Assertions.assertEquals(TypeFactory.getOlapMaxVarcharLength(), keepLen.getLength());
+        ScalarType preferStr = (ScalarType) AnalyzerUtils.transformTableColumnType(unbounded, true, true);
+        Assertions.assertEquals(TypeFactory.getOlapMaxVarcharLength(), preferStr.getLength());
+    }
+
+    @Test
+    public void testTransformTwoArgOverloadFollowsConfigFlag() {
+        ScalarType narrow = TypeFactory.createVarcharType(64);
+        boolean saved = Config.transform_type_prefer_string_for_varchar;
+        try {
+            Config.transform_type_prefer_string_for_varchar = true;
+            ScalarType widened = (ScalarType) AnalyzerUtils.transformTableColumnType(narrow, true);
+            Assertions.assertEquals(TypeFactory.getOlapMaxVarcharLength(), widened.getLength());
+
+            Config.transform_type_prefer_string_for_varchar = false;
+            ScalarType preserved = (ScalarType) AnalyzerUtils.transformTableColumnType(narrow, true);
+            Assertions.assertEquals(64, preserved.getLength());
+        } finally {
+            Config.transform_type_prefer_string_for_varchar = saved;
+        }
+    }
+
+    @Test
+    public void testTransformKeepsNativeGeoDescriptor() {
+        GeoType geometry = GeoType.createGeometryType("EPSG:03857");
+        Assertions.assertSame(geometry, AnalyzerUtils.transformTableColumnType(geometry, true, false));
+        GeoType geography = GeoType.createGeographyType("OGC:CRS84");
+        Assertions.assertSame(geography, AnalyzerUtils.transformTableColumnType(geography, false, true));
+    }
+
+    @Test
+    public void testTransformKeepsNestedNativeGeoDescriptor() {
+        GeoType geometry = GeoType.createGeometryType("LOCAL:CITY");
+        Type transformed = AnalyzerUtils.transformTableColumnType(new ArrayType(geometry), true, false);
+        Assertions.assertSame(geometry, ((ArrayType) transformed).getItemType());
+    }
+
+    /** The planner copies under the tables' read lock; copying without it trips snapshot_copy_without_lock. */
+    private static void copyOlapTableUnderReadLock(StatementBase stmt, String tableName, Set<OlapTable> tables) {
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+        long tableId = starRocksAssert.getTable("test", tableName).getId();
+        try (AutoCloseableLock ignored = new AutoCloseableLock(db.getId(), tableId, LockType.READ)) {
+            AnalyzerUtils.copyOlapTable(stmt, tables);
+        }
+    }
+
+    @Test
     public void testCopyOlapTable() throws Exception {
         {
             String sql = "select count(*) from bill_detail;";
             StatementBase stmt = UtFrameUtils.parseStmtWithNewParser(sql, starRocksAssert.getCtx());
             Set<OlapTable> tables = Sets.newHashSet();
-            AnalyzerUtils.copyOlapTable(stmt, tables);
+            copyOlapTableUnderReadLock(stmt, "bill_detail", tables);
             Assertions.assertEquals(1, tables.size());
             Assertions.assertInstanceOf(LakeTable.class, tables.iterator().next());
             Assertions.assertSame(starRocksAssert.getTable("test", "bill_detail"), tables.iterator().next());
@@ -135,7 +206,7 @@ public class AnalyzerUtilsTest {
             String sql = "select count(*) from mv1;";
             StatementBase stmt = UtFrameUtils.parseStmtWithNewParser(sql, starRocksAssert.getCtx());
             Set<OlapTable> tables = Sets.newHashSet();
-            AnalyzerUtils.copyOlapTable(stmt, tables);
+            copyOlapTableUnderReadLock(stmt, "mv1", tables);
             Assertions.assertEquals(1, tables.size());
             Assertions.assertInstanceOf(LakeMaterializedView.class, tables.iterator().next());
             Assertions.assertSame(starRocksAssert.getTable("test", "mv1"), tables.iterator().next());

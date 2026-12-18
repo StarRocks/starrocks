@@ -1,12 +1,7 @@
--- name: test_ivm_with_iceberg_complex @slow
-create external catalog mv_iceberg_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+-- name: test_ivm_with_iceberg_complex
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
 set catalog mv_iceberg_${uuid0};
 -- result:
@@ -136,7 +131,7 @@ REFRESH MATERIALIZED VIEW test_mv1 WITH SYNC MODE;
 -- !result
 function: print_hit_materialized_view("SELECT t1.dt, t1.col1, t2.col1, t3.col1, t4.col1, t5.col1, sum(t1.col2) as col12, sum(t2.col2) as col22, sum(t3.col2) as col32, sum(t4.col2) as col42, sum(t5.col2) as col52 from mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t1 join mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t2 on t1.dt = t2.dt join mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t3 on t1.dt = t3.dt join mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t4 on t1.dt = t4.dt join mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t5 on t1.dt = t5.dt group by t1.dt, t1.col1, t2.col1, t3.col1, t4.col1, t5.col1;", "test_mv1")
 -- result:
-True
+False
 -- !result
 SELECT COUNT(*) FROM test_mv1;
 -- result:
@@ -164,7 +159,7 @@ insert into mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t1 values
 -- !result
 function: print_hit_materialized_view("SELECT t1.dt, t1.col1, t2.col1, t3.col1, t4.col1, t5.col1, sum(t1.col2) as col12, sum(t2.col2) as col22, sum(t3.col2) as col32, sum(t4.col2) as col42, sum(t5.col2) as col52 from mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t1 join mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t2 on t1.dt = t2.dt join mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t3 on t1.dt = t3.dt join mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t4 on t1.dt = t4.dt join mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t5 on t1.dt = t5.dt group by t1.dt, t1.col1, t2.col1, t3.col1, t4.col1, t5.col1;", "test_mv1")
 -- result:
-True
+False
 -- !result
 SELECT COUNT(*) FROM test_mv1;
 -- result:
@@ -200,7 +195,7 @@ REFRESH MATERIALIZED VIEW test_mv1 WITH SYNC MODE;
 -- !result
 function: print_hit_materialized_view("SELECT t1.dt, t1.col1, t2.col1, t3.col1, t4.col1, t5.col1, sum(t1.col2) as col12, sum(t2.col2) as col22, sum(t3.col2) as col32, sum(t4.col2) as col42, sum(t5.col2) as col52 from mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t1 join mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t2 on t1.dt = t2.dt join mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t3 on t1.dt = t3.dt join mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t4 on t1.dt = t4.dt join mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t5 on t1.dt = t5.dt group by t1.dt, t1.col1, t2.col1, t3.col1, t4.col1, t5.col1;", "test_mv1")
 -- result:
-True
+False
 -- !result
 SELECT COUNT(*) FROM test_mv1;
 -- result:
@@ -240,7 +235,7 @@ REFRESH MATERIALIZED VIEW test_mv1 WITH SYNC MODE;
 -- !result
 function: print_hit_materialized_view("SELECT t1.dt, t1.col1, t2.col1, t3.col1, t4.col1, t5.col1, sum(t1.col2) as col12, sum(t2.col2) as col22, sum(t3.col2) as col32, sum(t4.col2) as col42, sum(t5.col2) as col52 from mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t1 join mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t2 on t1.dt = t2.dt join mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t3 on t1.dt = t3.dt join mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t4 on t1.dt = t4.dt join mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t5 on t1.dt = t5.dt group by t1.dt, t1.col1, t2.col1, t3.col1, t4.col1, t5.col1;", "test_mv1")
 -- result:
-True
+False
 -- !result
 SELECT COUNT(*) FROM test_mv1;
 -- result:
@@ -288,7 +283,7 @@ REFRESH MATERIALIZED VIEW test_mv1 WITH SYNC MODE;
 -- !result
 function: print_hit_materialized_view("SELECT t1.dt, t1.col1, t2.col1, t3.col1, t4.col1, t5.col1, sum(t1.col2) as col12, sum(t2.col2) as col22, sum(t3.col2) as col32, sum(t4.col2) as col42, sum(t5.col2) as col52 from mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t1 join mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t2 on t1.dt = t2.dt join mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t3 on t1.dt = t3.dt join mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t4 on t1.dt = t4.dt join mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t5 on t1.dt = t5.dt group by t1.dt, t1.col1, t2.col1, t3.col1, t4.col1, t5.col1;", "test_mv1")
 -- result:
-True
+False
 -- !result
 SELECT COUNT(*) FROM test_mv1;
 -- result:
@@ -346,7 +341,7 @@ SELECT COUNT(*) FROM test_mv1;
 -- !result
 SELECT * FROM test_mv1 ORDER BY dt, col11, col17, col18 limit 5;
 -- result:
-None	None	None	None	None	None	5	0
+None	None	None	None	None	None	0	0
 2023-12-01	a	14007	1077.4615384615386	1	2000	13	3
 2023-12-01	b	4000	2000.0	2000	2000	2	1
 2023-12-01	c	4000	2000.0	2000	2000	2	1
@@ -366,7 +361,7 @@ SELECT COUNT(*) FROM test_mv1;
 -- !result
 SELECT * FROM test_mv1 ORDER BY dt, col11, col17, col18 limit 5;
 -- result:
-None	None	None	None	None	None	5	0
+None	None	None	None	None	None	0	0
 2023-12-01	a	16007	1143.357142857143	1	2000	14	3
 2023-12-01	b	4000	2000.0	2000	2000	2	1
 2023-12-01	c	4000	2000.0	2000	2000	2	1
@@ -394,7 +389,7 @@ SELECT COUNT(*) FROM test_mv1;
 -- !result
 SELECT * FROM test_mv1 ORDER BY dt, col11, col17, col18 limit 5;
 -- result:
-None	None	None	None	None	None	5	0
+None	None	None	None	None	None	0	0
 2023-12-01	a	16007	1143.357142857143	1	2000	14	3
 2023-12-01	b	4000	2000.0	2000	2000	2	1
 2023-12-01	c	4000	2000.0	2000	2000	2	1
@@ -430,7 +425,7 @@ SELECT COUNT(*) FROM test_mv1;
 -- !result
 SELECT * FROM test_mv1 ORDER BY dt, col11, col17, col18 limit 5;
 -- result:
-None	None	None	None	None	None	5	0
+None	None	None	None	None	None	0	0
 2023-12-01	a	16007	1143.357142857143	1	2000	14	3
 2023-12-01	b	4000	2000.0	2000	2000	2	1
 2023-12-01	c	4000	2000.0	2000	2000	2	1
@@ -474,7 +469,7 @@ SELECT COUNT(*) FROM test_mv1;
 -- !result
 SELECT * FROM test_mv1 ORDER BY dt, col11, col17, col18 limit 5;
 -- result:
-None	None	None	None	None	None	5	0
+None	None	None	None	None	None	0	0
 None	a	2000	2000.0	2000	2000	1	1
 2023-12-01	a	16007	1143.357142857143	1	2000	14	3
 2023-12-01	b	4000	2000.0	2000	2000	2	1

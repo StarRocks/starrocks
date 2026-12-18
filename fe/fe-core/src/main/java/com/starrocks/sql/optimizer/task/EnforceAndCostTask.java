@@ -312,7 +312,9 @@ public class EnforceAndCostTask extends OptimizerTask implements Cloneable {
         if (sv.getBroadcastRowCountLimit() <= 0) {
             return false;
         }
-        int beNum = Math.max(1, ctx.getAliveBackendNumber());
+        // The number of nodes a broadcast would copy the right table to, counted like the broadcast cost in CostModel.
+        int beNum = Math.max(1, ctx.isUseWarehouseExecNodes() ?
+                ctx.getQueryExecNodeNumber() : ctx.getAliveBackendNumber());
         Statistics leftChildStats = groupExpression.getInputs().get(curChildIndex - 1).getStatistics();
         Statistics rightChildStats = groupExpression.getInputs().get(curChildIndex).getStatistics();
         if (leftChildStats == null || rightChildStats == null) {
@@ -348,10 +350,22 @@ public class EnforceAndCostTask extends OptimizerTask implements Cloneable {
         setSatisfiedPropertyWithCost(outputProperty, childrenOutputProperties);
         PhysicalPropertySet requiredProperty = context.getRequiredProperty();
         recordPlanEnumInfo(groupExpression, outputProperty, childrenOutputProperties);
+        // Whether a property is satisfied is not a pure function: HashDistributionSpec.isSatisfy() asks
+        // ColocateTableIndex whether the colocate group is stable, and ColocateTableBalancer flips that
+        // state concurrently with planning. Decide once here and hand the answer to enforceProperty(),
+        // otherwise a flip between the two questions leaves enforceProperty() with nothing to enforce
+        // and it returns null. Deciding once also keeps the plan on the safe side of the race: whatever
+        // this thread observed first is what the whole decision is built on.
+        boolean satisfyOrderProperty =
+                outputProperty.getSortProperty().isSatisfy(requiredProperty.getSortProperty());
+        boolean satisfyDistributionProperty =
+                outputProperty.getDistributionProperty().isSatisfy(requiredProperty.getDistributionProperty());
         // Enforce property if outputProperty doesn't satisfy context requiredProperty
-        if (!outputProperty.isSatisfy(requiredProperty)) {
+        if (!satisfyOrderProperty || !satisfyDistributionProperty) {
             // Enforce the property to meet the required property
-            PhysicalPropertySet enforcedProperty = enforceProperty(outputProperty, requiredProperty);
+            PhysicalPropertySet enforcedProperty =
+                    enforceProperty(outputProperty, requiredProperty, satisfyOrderProperty, satisfyDistributionProperty,
+                            childrenOutputProperties);
 
             // enforcedProperty is superset of requiredProperty
             if (!enforcedProperty.equals(requiredProperty)) {
@@ -419,7 +433,7 @@ public class EnforceAndCostTask extends OptimizerTask implements Cloneable {
                 return false;
             }
 
-            if (sv.isEnableLocalShuffleAgg() &&
+            if (sv.isEnableLocalShuffleAgg() && !sv.isEnableQueryCache() &&
                     GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().isSingleBackendAndComputeNode()) {
                 return true;
             }
@@ -468,13 +482,15 @@ public class EnforceAndCostTask extends OptimizerTask implements Cloneable {
         setPropertyWithCost(groupExpression, requiredProperty, requiredProperty, childrenOutputProperties);
     }
 
+    // satisfyOrderProperty/satisfyDistributionProperty are decided by the caller and passed in on
+    // purpose: re-asking here could give a different answer (see recordCostsAndEnforce) and leave
+    // every branch below unmatched. The caller only calls this when at least one of them is false,
+    // so the branches are exhaustive and the result is never null.
     private PhysicalPropertySet enforceProperty(PhysicalPropertySet outputProperty,
-                                                PhysicalPropertySet requiredProperty) {
-        boolean satisfyOrderProperty =
-                outputProperty.getSortProperty().isSatisfy(requiredProperty.getSortProperty());
-        boolean satisfyDistributionProperty =
-                outputProperty.getDistributionProperty().isSatisfy(requiredProperty.getDistributionProperty());
-
+                                                PhysicalPropertySet requiredProperty,
+                                                boolean satisfyOrderProperty,
+                                                boolean satisfyDistributionProperty,
+                                                List<PhysicalPropertySet> childrenOutputProperties) {
         PhysicalPropertySet enforcedProperty = null;
         if (!satisfyDistributionProperty && satisfyOrderProperty) {
             if (requiredProperty.getSortProperty().isEmpty()) {
@@ -495,6 +511,9 @@ public class EnforceAndCostTask extends OptimizerTask implements Cloneable {
                                 outputProperty.getCteProperty());
                 groupExpression.getGroup().replaceBestExpressionProperty(outputProperty, newProperty,
                         groupExpression.getCost(outputProperty));
+                // The enforcers below take newProperty as their child property, so the plan enumeration
+                // (cbo_use_nth_exec_plan) must also know that this group expression provides it (RB-1237)
+                recordPlanEnumInfo(groupExpression, newProperty, childrenOutputProperties);
                 enforcedProperty = enforceSortAndDistribute(newProperty, requiredProperty);
             }
         } else if (satisfyDistributionProperty && !satisfyOrderProperty) {

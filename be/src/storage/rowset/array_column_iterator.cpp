@@ -14,11 +14,12 @@
 
 #include "storage/rowset/array_column_iterator.h"
 
+#include "base/testutil/sync_point.h"
 #include "column/array_column.h"
 #include "column/column_access_path.h"
-#include "column/const_column.h"
 #include "column/nullable_column.h"
 #include "storage/rowset/scalar_column_iterator.h"
+#include "storage/rowset/unread_column.h"
 
 namespace starrocks {
 
@@ -38,10 +39,7 @@ Status ArrayColumnIterator::init(const ColumnIteratorOptions& opts) {
     RETURN_IF_ERROR(_array_size_iterator->init(opts));
     RETURN_IF_ERROR(_element_iterator->init(opts));
 
-    // only offset
-    if (_path != nullptr && _path->children().size() == 1 && _path->children()[0]->is_offset()) {
-        _access_values = false;
-    }
+    _access_values = !reads_array_offsets_only(_path);
 
     if (opts.check_dict_encoding) {
         _is_string_element = true;
@@ -93,6 +91,7 @@ Status ArrayColumnIterator::next_batch_null_offsets(size_t* n, UInt32Column* off
 }
 
 Status ArrayColumnIterator::next_batch(size_t* n, Column* dst) {
+    TEST_SYNC_POINT_CALLBACK("ArrayColumnIterator::next_batch:size", n);
     auto [array_column, nulls] = unpack_array_column(dst);
     size_t num_to_read = 0;
     RETURN_IF_ERROR(next_batch_null_offsets(n, array_column->offsets_column_raw_ptr(), nulls, &num_to_read));
@@ -105,12 +104,7 @@ Status ArrayColumnIterator::next_batch(size_t* n, Column* dst) {
     if (_access_values) {
         RETURN_IF_ERROR(_element_iterator->next_batch(&num_to_read, array_column->elements_column_raw_ptr()));
     } else {
-        if (!array_column->elements_column()->is_constant()) {
-            array_column->elements_column_raw_ptr()->append_default(1);
-            array_column->elements_column() = ConstColumn::create(array_column->elements_column(), num_to_read);
-        } else {
-            array_column->elements_column_raw_ptr()->append_default(num_to_read);
-        }
+        append_unread_rows(array_column->elements_column(), num_to_read);
     }
 
     return Status::OK();
@@ -166,6 +160,7 @@ Status ArrayColumnIterator::next_batch_null_offsets(const SparseRange<>& range, 
 }
 
 Status ArrayColumnIterator::next_batch(const SparseRange<>& range, Column* dst) {
+    TEST_SYNC_POINT_CALLBACK("ArrayColumnIterator::next_batch:sparse", const_cast<SparseRange<>*>(&range));
     auto [array_column, null_column] = unpack_array_column(dst);
     CHECK((_null_iterator == nullptr && null_column == nullptr) ||
           (_null_iterator != nullptr && null_column != nullptr));
@@ -184,12 +179,7 @@ Status ArrayColumnIterator::next_batch(const SparseRange<>& range, Column* dst) 
         DCHECK(element_read_range.empty() || (element_read_range.begin() == _element_iterator->get_current_ordinal()));
         RETURN_IF_ERROR(_element_iterator->next_batch(element_read_range, array_column->elements_column_raw_ptr()));
     } else {
-        if (!array_column->elements_column()->is_constant()) {
-            array_column->elements_column_raw_ptr()->append_default(1);
-            array_column->elements_column() = ConstColumn::create(array_column->elements_column(), read_rows);
-        } else {
-            array_column->elements_column_raw_ptr()->append_default(read_rows);
-        }
+        append_unread_rows(array_column->elements_column(), read_rows);
     }
 
     return Status::OK();
@@ -229,20 +219,11 @@ Status ArrayColumnIterator::fetch_values_by_rowid(const rowid_t* rowids, size_t 
             RETURN_IF_ERROR(_element_iterator->next_batch(&size_to_read, array_column->elements_column_raw_ptr()));
         }
     } else {
-        if (!array_column->elements_column()->is_constant()) {
-            array_column->elements_column_raw_ptr()->append_default(1);
-            array_column->elements_column() = ConstColumn::create(array_column->elements_column());
-        }
-
         size_t size_to_read = 0;
         for (size_t i = 0; i < size; ++i) {
-            RETURN_IF_ERROR(_array_size_iterator->seek_to_ordinal_and_calc_element_ordinal(rowids[i]));
-            size_t element_ordinal = _array_size_iterator->element_ordinal();
-            RETURN_IF_ERROR(_element_iterator->seek_to_ordinal(element_ordinal));
             size_to_read += array_size.get_data()[i];
         }
-
-        array_column->elements_column_raw_ptr()->append_default(size_to_read);
+        append_unread_rows(array_column->elements_column(), size_to_read);
     }
 
     return Status::OK();

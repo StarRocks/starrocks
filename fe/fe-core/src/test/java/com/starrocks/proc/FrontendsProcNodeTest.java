@@ -14,11 +14,18 @@
 
 package com.starrocks.proc;
 
+import com.google.common.collect.Lists;
+import com.starrocks.common.Pair;
 import com.starrocks.common.proc.FrontendsProcNode;
 import com.starrocks.ha.FrontendNodeType;
+import com.starrocks.ha.HAProtocol;
+import com.starrocks.memory.ProcessMemoryStats;
+import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.NodeMgr;
 import com.starrocks.system.Frontend;
+import com.starrocks.system.FrontendHbResponse;
 import mockit.Expectations;
-import mockit.Injectable;
+import mockit.Mocked;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -26,41 +33,21 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.List;
 
 public class FrontendsProcNodeTest {
 
-    @Injectable
-    InetSocketAddress socketAddr1;
-    @Injectable
-    InetAddress addr1;
+    private InetSocketAddress socketAddr1;
 
-    private void mockAddress() {
-        new Expectations() {
-            {
-                socketAddr1.getAddress();
-                result = addr1;
-            }
-        };
-        new Expectations() {
-            {
-                socketAddr1.getPort();
-                result = 1000;
-            }
-        };
-        new Expectations() {
-            {
-                addr1.getHostAddress();
-                result = "127.0.0.1";
-            }
-        };
-        new Expectations() {
-            {
-                addr1.getHostName();
-                result = "sandbox";
-            }
-        };
+    // Build a real address instead of mocking InetAddress: JDK 19+ makes InetAddress a sealed
+    // class, which JMockit 1.x cannot redefine. An address created with an explicit host name
+    // returns that name from getHostName() without a reverse lookup, and getHostAddress()
+    // returns the literal IP, which is all isJoin() needs.
+    private void mockAddress() throws UnknownHostException {
+        InetAddress addr1 = InetAddress.getByAddress("sandbox", new byte[] {127, 0, 0, 1});
+        socketAddr1 = new InetSocketAddress(addr1, 1000);
     }
 
     @Test
@@ -69,7 +56,8 @@ public class FrontendsProcNodeTest {
             SecurityException,
             IllegalAccessException,
             IllegalArgumentException,
-            InvocationTargetException {
+            InvocationTargetException,
+            UnknownHostException {
         mockAddress();
         List<InetSocketAddress> list = new ArrayList<InetSocketAddress>();
         list.add(socketAddr1);
@@ -111,5 +99,84 @@ public class FrontendsProcNodeTest {
     @Test
     public void testIPTitle() {
         Assertions.assertTrue(FrontendsProcNode.TITLE_NAMES.get(2).equals("IP"));
+    }
+
+    @Test
+    public void testHeapMemoryRatio(@Mocked GlobalStateMgr globalStateMgr, @Mocked NodeMgr nodeMgr,
+                                    @Mocked HAProtocol haProtocol) {
+        // The column goes last, so what reads the columns before it by position keeps working.
+        int column = FrontendsProcNode.TITLE_NAMES.size() - 1;
+        Assertions.assertEquals("HeapMemoryRatio", FrontendsProcNode.TITLE_NAMES.get(column));
+
+        Frontend reporting = aliveFrontend("reporting", "192.168.1.1", 37.5);
+        // An FE from before the value does not report it.
+        Frontend older = aliveFrontend("older", "192.168.1.2", ProcessMemoryStats.UNKNOWN);
+        // The value an FE reported before it died says nothing about it now.
+        Frontend dead = aliveFrontend("dead", "192.168.1.3", 37.5);
+        dead.setAlive(false);
+
+        List<List<String>> infos = frontendsInfo(globalStateMgr, nodeMgr, haProtocol, true, reporting, older, dead);
+
+        Assertions.assertEquals(3, infos.size());
+        for (List<String> info : infos) {
+            Assertions.assertEquals(FrontendsProcNode.TITLE_NAMES.size(), info.size());
+        }
+        Assertions.assertEquals("37.50 %", infos.get(0).get(column));
+        Assertions.assertEquals("NULL", infos.get(1).get(column));
+        Assertions.assertEquals("NULL", infos.get(2).get(column));
+    }
+
+    @Test
+    public void testHeapMemoryRatioOnNonLeader(@Mocked GlobalStateMgr globalStateMgr, @Mocked NodeMgr nodeMgr,
+                                               @Mocked HAProtocol haProtocol) {
+        int column = FrontendsProcNode.TITLE_NAMES.size() - 1;
+        // An FE that was the leader still holds what its heartbeats read before it stepped down. SHOW PROC
+        // '/frontends' runs on the FE it is sent to, and must not show those values as current.
+        Frontend self = aliveFrontend("self", "192.168.1.1", 37.5);
+        Frontend other = aliveFrontend("other", "192.168.1.2", 12.34);
+
+        List<List<String>> infos = frontendsInfo(globalStateMgr, nodeMgr, haProtocol, false, self, other);
+
+        Assertions.assertEquals(2, infos.size());
+        Assertions.assertEquals("NULL", infos.get(0).get(column));
+        Assertions.assertEquals("NULL", infos.get(1).get(column));
+    }
+
+    private static List<List<String>> frontendsInfo(GlobalStateMgr globalStateMgr, NodeMgr nodeMgr, HAProtocol haProtocol,
+                                                    boolean isLeader, Frontend... frontends) {
+        new Expectations() {
+            {
+                globalStateMgr.isLeader();
+                result = isLeader;
+                globalStateMgr.getHaProtocol();
+                result = haProtocol;
+                haProtocol.getElectableNodes(true);
+                result = new ArrayList<InetSocketAddress>();
+                haProtocol.getObserverNodes();
+                result = new ArrayList<InetSocketAddress>();
+                globalStateMgr.getNodeMgr();
+                result = nodeMgr;
+                nodeMgr.getHelperNodes();
+                result = new ArrayList<Pair<String, Integer>>();
+                nodeMgr.getFrontends(null);
+                result = Lists.newArrayList(frontends);
+                nodeMgr.getSelfNode();
+                result = Pair.create("192.168.1.9", 9010);
+            }
+        };
+
+        List<List<String>> infos = new ArrayList<>();
+        FrontendsProcNode.getFrontendsInfo(globalStateMgr, infos);
+        return infos;
+    }
+
+    private static Frontend aliveFrontend(String name, String host, double heapMemoryRatio) {
+        Frontend fe = new Frontend(FrontendNodeType.FOLLOWER, name, host, 9010);
+        FrontendHbResponse hbResponse = new FrontendHbResponse(name, 9030, 9020, 1L, System.currentTimeMillis(), 1L,
+                "version", 0.0f, 1, "");
+        hbResponse.setHeapMemoryRatio(heapMemoryRatio);
+        fe.handleHbResponse(hbResponse, true);
+        Assertions.assertTrue(fe.isAlive());
+        return fe;
     }
 }

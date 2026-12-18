@@ -61,6 +61,12 @@ public class JDBCTable extends Table {
     // Used for Oracle datetime predicate pushdown to determine TO_DATE/TO_TIMESTAMP wrapping.
     private transient Map<String, Integer> originalJdbcColumnTypes;
 
+    // Transient: marker for {@link com.starrocks.connector.jdbc.JDBCMetadata#getTableComment}
+    // dedup. Once REMARKS has been fetched for this cached instance, further calls return the
+    // already-stored comment without another remote round-trip. Reset when the cache entry is
+    // evicted or refreshTable creates a new JDBCTable.
+    private transient boolean commentFetched;
+
     public JDBCTable() {
         super(TableType.JDBC);
     }
@@ -142,11 +148,10 @@ public class JDBCTable extends Table {
         return uri != null && (uri.startsWith("jdbc:mysql") || uri.startsWith("jdbc:mariadb"));
     }
 
+    // Does not fill the field in: a resource table is shared by every query and planned without the meta lock
+    // (see isMetaLockTarget), so a getter reached from planning must not write to it.
     public Map<String, Integer> getOriginalJdbcColumnTypes() {
-        if (originalJdbcColumnTypes == null) {
-            originalJdbcColumnTypes = new HashMap<>();
-        }
-        return originalJdbcColumnTypes;
+        return originalJdbcColumnTypes == null ? Map.of() : originalJdbcColumnTypes;
     }
 
     public void setOriginalJdbcColumnTypes(Map<String, Integer> originalJdbcColumnTypes) {
@@ -155,6 +160,14 @@ public class JDBCTable extends Table {
         } else {
             this.originalJdbcColumnTypes = new HashMap<>(originalJdbcColumnTypes);
         }
+    }
+
+    public boolean isCommentFetched() {
+        return commentFetched;
+    }
+
+    public void setCommentFetched(boolean commentFetched) {
+        this.commentFetched = commentFetched;
     }
 
     public boolean isQueryTable() {
@@ -334,9 +347,17 @@ public class JDBCTable extends Table {
                 if (delimiterIndex > 0) {
                     String urlPrefix = uri.substring(0, delimiterIndex);
                     String urlSuffix = uri.substring(delimiterIndex + 1);
-                    tJDBCTable.setJdbc_url(urlPrefix + "/" + dbName + "?" + urlSuffix);
+                    if (urlPrefix.endsWith("/")) {
+                        tJDBCTable.setJdbc_url(urlPrefix + dbName + "?" + urlSuffix);
+                    } else {
+                        tJDBCTable.setJdbc_url(urlPrefix + "/" + dbName + "?" + urlSuffix);
+                    }
                 } else {
-                    tJDBCTable.setJdbc_url(uri + "/" + dbName);
+                    if (uri.endsWith("/")) {
+                        tJDBCTable.setJdbc_url(uri + dbName);
+                    } else {
+                        tJDBCTable.setJdbc_url(uri + "/" + dbName);
+                    }
                 }
             }
             tJDBCTable.setJdbc_table(jdbcTable);
@@ -348,6 +369,18 @@ public class JDBCTable extends Table {
                 fullSchema.size(), 0, getName(), "");
         tTableDescriptor.setJdbcTable(tJDBCTable);
         return tTableDescriptor;
+    }
+
+    /**
+     * Not a lock target, also when it lives in an internal database (ENGINE=JDBC from a resource; a JDBC catalog
+     * table is not one anyway). Nothing writes to a published JDBCTable: its fields are only set while it is
+     * constructed, ALTER TABLE rejects it, the resource is read afresh by name rather than cached, and the
+     * pushdown rules that rewrite a table do so on their own copy ({@link #JDBCTable(JDBCTable)}). Planning does
+     * not open a JDBC connection either. So the reference a query resolves is already a consistent snapshot.
+     */
+    @Override
+    public boolean isMetaLockTarget() {
+        return false;
     }
 
     @Override

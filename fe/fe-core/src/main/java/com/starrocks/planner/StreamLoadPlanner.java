@@ -161,7 +161,14 @@ public class StreamLoadPlanner {
         List<Pair<Integer, ColumnDict>> globalDicts = Lists.newArrayList();
         List<Column> destColumns;
         List<Boolean> missAutoIncrementColumn = Lists.newArrayList();
-        if (streamLoadInfo.isPartialUpdate()) {
+        // Flexible partial update: planned as asked or the load fails, never silently planned as a plain partial
+        // update. StreamLoadScanNode reads the same StreamLoadInfo flag.
+        boolean flexible = Load.resolveFlexiblePartialUpdate(destTable, streamLoadInfo.isFlexiblePartialUpdate(),
+                streamLoadInfo.getMergeConditionStr(), streamLoadInfo.getColumnExprDescs(),
+                streamLoadInfo.getWhereExpr());
+        if (flexible) {
+            destColumns = Load.getFlexiblePartialUpdateColumns(destTable, streamLoadInfo.getColumnExprDescs());
+        } else if (streamLoadInfo.isPartialUpdate()) {
             destColumns = Load.getPartialUpateColumns(destTable, streamLoadInfo.getColumnExprDescs(),
                     missAutoIncrementColumn);
         } else {
@@ -184,6 +191,13 @@ public class StreamLoadPlanner {
             }
         }
         if (isPrimaryKey) {
+            if (flexible) {
+                // The per-row column-set id, immediately before "__op" so that "__op" stays the last column.
+                SlotDescriptor csetSlot = descTable.addSlotDescriptor(tupleDesc);
+                csetSlot.setIsMaterialized(true);
+                csetSlot.setColumn(new Column(Load.LOAD_CSET_COLUMN, IntegerType.SMALLINT));
+                csetSlot.setIsNullable(false);
+            }
             // add op type column
             SlotDescriptor slotDesc = descTable.addSlotDescriptor(tupleDesc);
             slotDesc.setIsMaterialized(true);
@@ -214,6 +228,7 @@ public class StreamLoadPlanner {
         OlapTableSink olapTableSink = new OlapTableSink(destTable, tupleDesc, partitionIds, writeQuorum,
                 destTable.enableReplicatedStorage(), scanNode.nullExprInAutoIncrement(),
                 enableAutomaticPartition, computeResource);
+        olapTableSink.setIsStreamingLoad(true);
         if (missAutoIncrementColumn.size() == 1 && missAutoIncrementColumn.get(0) == Boolean.TRUE) {
             olapTableSink.setMissAutoIncrementColumn();
         }
@@ -224,6 +239,7 @@ public class StreamLoadPlanner {
         Load.checkMergeCondition(streamLoadInfo.getMergeConditionStr(), destTable, destColumns,
                 olapTableSink.missAutoIncrementColumn());
         olapTableSink.setPartialUpdateMode(streamLoadInfo.getPartialUpdateMode());
+        olapTableSink.setFlexiblePartialUpdate(flexible);
         olapTableSink.complete(streamLoadInfo.getMergeConditionStr());
 
         // for stream load, we only need one fragment, ScanNode -> DataSink.

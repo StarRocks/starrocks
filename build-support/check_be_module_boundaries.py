@@ -33,20 +33,29 @@ INTERNAL_INCLUDE_PREFIXES = {
     "column",
     "common",
     "connector",
+    "compute_env",
+    "data_workflows",
     "exec",
     "exprs",
+    "exprs_ext",
     "formats",
     "fs",
+    "fs_ext",
     "gen_cpp",
     "geo",
     "gutil",
     "http",
     "io",
+    "module",
+    "platform",
+    "orchestration",
     "runtime",
+    "schema_scanner",
     "script",
     "serde",
     "service",
     "storage",
+    "storage_primitive",
     "testutil",
     "tools",
     "types",
@@ -73,8 +82,12 @@ DEFAULT_CHANGED_FULL_CHECK_PATHS = {
     "build-support/render_be_agents.py",
     "build-support/runtime_state_header_include_allowlist.txt",
 }
-EXEC_ENV_INCLUDE_PATTERN = re.compile(r'#include\s*[<"]runtime/exec_env\.h[>"]')
+EXEC_ENV_INCLUDE_PATTERN = re.compile(r'#include\s*[<"]exec/exec_env\.h[>"]')
 EXEC_ENV_SINGLETON_PATTERN = re.compile(r"\bExecEnv::GetInstance\s*\(")
+SERVICE_LAYERING_REMEDIATION = (
+    "Keep Service as the shared service layer and ServiceBE as the BE-specific top layer; move the dependency upward "
+    "or include generated RPC/proto types directly."
+)
 
 
 @dataclass(frozen=True)
@@ -208,10 +221,10 @@ def parse_cmake_state(repo_root: Path) -> CMakeState:
                 target_name = tokens[0]
                 link_tokens = _expand_tokens([token for token in tokens[1:] if token not in LINK_SCOPE_KEYWORDS], variables)
                 if "be/test/" in cmake_path.as_posix():
-                    raw_test_links[target_name] = link_tokens
+                    raw_test_links.setdefault(target_name, []).extend(link_tokens)
                     target_definition_paths.setdefault(target_name, definition_path)
                 else:
-                    raw_target_links[target_name] = link_tokens
+                    raw_target_links.setdefault(target_name, []).extend(link_tokens)
 
     known_targets = set(target_sources)
     target_links = {target: [token for token in links if _is_internal_link_token(token, known_targets)] for target, links in raw_target_links.items()}
@@ -303,6 +316,42 @@ def apply_baseline(violations: Violations, baseline: dict[str, set[tuple[str, st
     )
 
 
+def check_service_layering(repo_root: Path) -> list[Violation]:
+    violations: list[Violation] = []
+    src_root = repo_root / "be/src"
+    if not src_root.exists():
+        return violations
+    for file_path in sorted(path for path in src_root.rglob("*") if path.is_file() and path.suffix in CODE_EXTENSIONS):
+        rel_path = file_path.relative_to(repo_root).as_posix()
+        in_service = rel_path.startswith("be/src/service/")
+        in_service_be = rel_path.startswith("be/src/service/service_be/")
+        for include_path in _parse_all_includes(file_path):
+            if in_service and not in_service_be and (
+                include_path.startswith("service/service_be/") or include_path.startswith("service_be/")
+            ):
+                violations.append(
+                    Violation(
+                        module="service",
+                        path=rel_path,
+                        edge=include_path,
+                        detail="shared Service code must not include ServiceBE",
+                        remediation=SERVICE_LAYERING_REMEDIATION,
+                    )
+                )
+                continue
+            if not in_service and (include_path.startswith("service/") or include_path.startswith("service_be/")):
+                violations.append(
+                    Violation(
+                        module="service",
+                        path=rel_path,
+                        edge=include_path,
+                        detail="non-service production code must not include top-level Service headers",
+                        remediation=SERVICE_LAYERING_REMEDIATION,
+                    )
+                )
+    return violations
+
+
 def collect_owned_files(module: ModuleSpec, cmake_state: CMakeState, repo_root: Path | None) -> set[str]:
     if repo_root is None:
         return set()
@@ -391,7 +440,7 @@ def check_includes_for_module(
 
 def check_target_links_for_module(module: ModuleSpec, cmake_state: CMakeState) -> list[Violation]:
     violations: list[Violation] = []
-    allowed_edges = set(module.allowed_target_deps)
+    allowed_edges = set(module.allowed_target_deps) | set(module.owned_targets)
     for target_name in module.owned_targets:
         for dep in cmake_state.target_links.get(target_name, []):
             if dep not in allowed_edges:
@@ -561,17 +610,19 @@ def _companion_headers(repo_root: Path, source_path: Path) -> set[str]:
     return companions
 
 
-def _parse_internal_includes(path: Path) -> list[str]:
+def _parse_all_includes(path: Path) -> list[str]:
     includes: list[str] = []
     pattern = re.compile(r'^\s*#include\s*[<"]([^">]+)[">]')
     for line in path.read_text().splitlines():
         match = pattern.match(line)
         if match is None:
             continue
-        include_path = match.group(1)
-        if _is_internal_include(include_path):
-            includes.append(include_path)
+        includes.append(match.group(1))
     return includes
+
+
+def _parse_internal_includes(path: Path) -> list[str]:
+    return [include_path for include_path in _parse_all_includes(path) if _is_internal_include(include_path)]
 
 
 def _is_internal_include(include_path: str) -> bool:
@@ -705,6 +756,8 @@ def main(argv: list[str] | None = None) -> int:
 
     violations = collect_violations(repo_root, manifest, cmake_state, selected_modules=selected_modules)
     violations = apply_baseline(violations, baseline)
+    violations.include_violations.extend(check_service_layering(repo_root))
+    violations.include_violations.sort(key=lambda item: (item.module, item.path, item.edge))
     if not violations.is_empty():
         _print_violations(violations)
         return 1

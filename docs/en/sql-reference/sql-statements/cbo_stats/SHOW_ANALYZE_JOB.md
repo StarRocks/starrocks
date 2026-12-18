@@ -1,5 +1,7 @@
 ---
 displayed_sidebar: docs
+description: "SHOW ANALYZE JOB views the information and status of custom collection tasks."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # SHOW ANALYZE JOB
@@ -35,7 +37,7 @@ You can filter results by using the WHERE clause. The statement returns the foll
 
 ```SQL
 -- View all the custom collection tasks.
-SHOW ANALYZE JOB
+SHOW ANALYZE JOB;
 
 -- View custom collection tasks of database `test`.
 SHOW ANALYZE JOB where `database` = 'test';

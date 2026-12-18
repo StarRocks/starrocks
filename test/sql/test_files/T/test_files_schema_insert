@@ -1,0 +1,33 @@
+-- name: test_files_schema_insert
+
+create database db_${uuid0};
+use db_${uuid0};
+
+create table t_sink (a BIGINT, b VARCHAR(64))
+distributed by hash(a) buckets 1 properties("replication_num" = "1");
+
+shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/basic_type.parquet ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null
+
+-- INSERT SELECT with explicit schema (k2 INT -> target BIGINT)
+insert into t_sink
+select k2, k7 from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    "format" = "parquet",
+    ${storage_props},
+    "schema" = "k2 INT, k7 VARCHAR(64)");
+
+select count(*), min(a), max(a) from t_sink;
+
+-- CTAS with explicit schema
+create table ctas_target
+distributed by hash(k2) buckets 1 properties("replication_num" = "1")
+as select * from files(
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
+    "format" = "parquet",
+    ${storage_props},
+    "schema" = "k2 BIGINT, k7 VARCHAR(64)");
+
+desc ctas_target;
+select count(*) from ctas_target;
+
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null

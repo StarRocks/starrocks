@@ -14,21 +14,25 @@
 
 #include "rowset_column_update_state.h"
 
+#include <algorithm>
+
 #include "base/phmap/phmap.h"
 #include "base/time/time.h"
 #include "base/utility/defer_op.h"
+#include "column/chunk_factory.h"
+#include "column/chunk_schema_helper.h"
+#include "column/serde/column_array_serde.h"
 #include "common/config_compaction_fwd.h"
-#include "common/config_exec_fwd.h"
 #include "common/config_primary_key_fwd.h"
+#include "common/stack_util.h"
 #include "common/tracer.h"
 #include "fs/fs_factory.h"
 #include "fs/fs_util.h"
 #include "gutil/strings/substitute.h"
 #include "runtime/current_thread.h"
-#include "serde/column_array_serde.h"
 #include "storage/chunk_helper.h"
 #include "storage/delta_column_group.h"
-#include "storage/primary_key_encoder.h"
+#include "storage/pk_vector_chunk_size.h"
 #include "storage/rowset/column_iterator.h"
 #include "storage/rowset/default_value_column_iterator.h"
 #include "storage/rowset/rowset.h"
@@ -38,7 +42,7 @@
 #include "storage/tablet.h"
 #include "storage/tablet_meta_manager.h"
 #include "storage/update_manager.h"
-#include "util/stack_util.h"
+#include "storage_primitive/primary_key_encoder.h"
 
 namespace starrocks {
 
@@ -113,7 +117,7 @@ Status RowsetColumnUpdateState::_load_upserts(Rowset* rowset, MemTracker* update
     }
 
     ChunkPtr chunk_shared_ptr;
-    TRY_CATCH_BAD_ALLOC(chunk_shared_ptr = ChunkHelper::new_chunk(pkey_schema, DEFAULT_CHUNK_SIZE));
+    TRY_CATCH_BAD_ALLOC(chunk_shared_ptr = ChunkFactory::new_chunk(pkey_schema, get_pk_vector_chunk_size()));
 
     // alloc first BatchPKsPtr
     auto header_ptr = std::make_shared<BatchPKs>();
@@ -123,14 +127,15 @@ Status RowsetColumnUpdateState::_load_upserts(Rowset* rowset, MemTracker* update
         header_ptr->offsets.push_back(header_ptr->upserts->size());
         auto chunk = chunk_shared_ptr.get();
         auto col = pk_column->clone();
-        ASSIGN_OR_RETURN(auto itr, rowset->get_update_file_iterator(pkey_schema, idx, &stats));
+        ASSIGN_OR_RETURN(auto itr,
+                         rowset->get_update_file_iterator(pkey_schema, idx, &stats, get_pk_vector_chunk_size()));
         DeferOp iter_defer([&]() {
             if (itr != nullptr) {
                 itr->close();
             }
         });
         if (itr != nullptr) {
-            TRY_CATCH_BAD_ALLOC(col->reserve(DEFAULT_CHUNK_SIZE));
+            TRY_CATCH_BAD_ALLOC(col->reserve(get_pk_vector_chunk_size()));
             while (true) {
                 chunk->reset();
                 auto st = itr->get_next(chunk);
@@ -213,9 +218,10 @@ Status RowsetColumnUpdateState::_prepare_partial_update_states(Tablet* tablet, R
 
     for (uint32_t idx = start_idx; idx < end_idx; idx++) {
         _upserts[idx]->split_src_rss_rowids(idx, _partial_update_states[idx].src_rss_rowids);
-        // build `rss_rowid_to_update_rowid`
+        // build `rss_rowid_to_update_rowid`; non-lake update files are read in full, so
+        // physical == logical and the segment base is 0.
         _partial_update_states[idx].read_version = read_version;
-        TRY_CATCH_BAD_ALLOC(_partial_update_states[idx].build_rss_rowid_to_update_rowid());
+        TRY_CATCH_BAD_ALLOC(_partial_update_states[idx].build_rss_rowid_to_update_rowid(/*base=*/0));
         _partial_update_states[idx].inited = true;
     }
     int64_t t_end = MonotonicMillis();
@@ -240,8 +246,9 @@ Status RowsetColumnUpdateState::_resolve_conflict(Tablet* tablet, uint32_t rowse
         TRY_CATCH_BAD_ALLOC({
             _partial_update_states[idx].src_rss_rowids.clear();
             _upserts[idx]->split_src_rss_rowids(idx, _partial_update_states[idx].src_rss_rowids);
-            // rebuild rss_rowid_to_update_rowid
-            _partial_update_states[idx].build_rss_rowid_to_update_rowid();
+            // rebuild rss_rowid_to_update_rowid; non-lake path reads update files in full,
+            // so physical == logical and the segment base is 0.
+            _partial_update_states[idx].build_rss_rowid_to_update_rowid(/*base=*/0);
         });
     }
     int64_t t_end = MonotonicMillis();
@@ -307,11 +314,15 @@ Status RowsetColumnUpdateState::_finalize_partial_update_state(Tablet* tablet, R
     return Status::OK();
 }
 
-int64_t RowsetColumnUpdateState::calc_upt_memory_usage_per_row(Rowset* rowset) {
+int64_t RowsetColumnUpdateState::calc_upt_memory_usage_per_row(int64_t total_update_row_size, int64_t num_rows_upt) {
     // `num_rows_upt` could be zero after upgrade from old version,
     // then we will return zero and no limit.
-    if ((rowset->num_rows_upt()) <= 0) return 0;
-    return rowset->total_update_row_size() / rowset->num_rows_upt();
+    if (num_rows_upt <= 0) return 0;
+    return total_update_row_size / num_rows_upt;
+}
+
+int64_t RowsetColumnUpdateState::calc_upt_memory_usage_per_row(Rowset* rowset) {
+    return calc_upt_memory_usage_per_row(rowset->total_update_row_size(), rowset->num_rows_upt());
 }
 
 // Read chunk from source segment file and call `update_func` to update it.
@@ -341,13 +352,32 @@ static Status read_from_source_segment_and_update(
     seg_options.version = version;
     // not use delvec loader
     seg_options.dcg_loader = std::make_shared<LocalDeltaColumnGroupLoader>(tablet->data_dir()->get_meta());
-    seg_options.chunk_size = config::vector_chunk_size;
+    seg_options.chunk_size = get_pk_vector_chunk_size();
     ASSIGN_OR_RETURN(auto seg_iter, (*segment)->new_iterator(schema, seg_options));
     ChunkUniquePtr source_chunk_ptr;
     ChunkUniquePtr tmp_chunk_ptr;
-    TRY_CATCH_BAD_ALLOC(source_chunk_ptr = ChunkHelper::new_chunk(schema, config::vector_chunk_size));
-    TRY_CATCH_BAD_ALLOC(tmp_chunk_ptr = ChunkHelper::new_chunk(schema, config::vector_chunk_size));
+    TRY_CATCH_BAD_ALLOC(source_chunk_ptr = ChunkFactory::new_chunk(schema, seg_options.chunk_size));
+    TRY_CATCH_BAD_ALLOC(tmp_chunk_ptr = ChunkFactory::new_chunk(schema, seg_options.chunk_size));
     uint32_t start_rowid = 0;
+    // Accumulated rather than re-measured: bytes_usage() is O(1) for a binary column but walks every
+    // element of an object-backed one -- JSON, BITMAP, HLL -- so asking the whole accumulator after each
+    // batch would cost O(rows^2 / pk_vector_chunk_size) on those schemas. Appending adds exactly the
+    // batch's bytes, so a running total is exact, not an estimate.
+    int64_t source_chunk_bytes = 0;
+    auto emit_container = [&](bool print_log) {
+        // Because we will handle columns group by group (define by config::vertical_compaction_max_columns_per_group),
+        // so use `upt_memory_usage_per_row` to estimate source chunk future memory cost will be overvalued.
+        // But it's better to be overvalued than undervalued.
+        StreamChunkContainer container = {
+                .chunk_ptr = source_chunk_ptr.get(),
+                .start_rowid = start_rowid,
+                .end_rowid = start_rowid + static_cast<uint32_t>(source_chunk_ptr->num_rows())};
+        RETURN_IF_ERROR(update_func(container, print_log, upt_memory_usage_per_row));
+        start_rowid += static_cast<uint32_t>(source_chunk_ptr->num_rows());
+        source_chunk_ptr->reset();
+        source_chunk_bytes = 0;
+        return Status::OK();
+    };
     while (true) {
         tmp_chunk_ptr->reset();
         auto st = seg_iter->get_next(tmp_chunk_ptr.get());
@@ -356,32 +386,43 @@ static Status read_from_source_segment_and_update(
         } else if (!st.ok()) {
             return st;
         } else {
-            source_chunk_ptr->append(*tmp_chunk_ptr);
+            // Batches are sized in rows, so a segment of wide rows can hand back more than a column
+            // can address in a single get_next(). Check before appending from it: appending reads
+            // the source offsets, and reading wrapped offsets is what throws or silently copies
+            // from the wrong address.
+            RETURN_IF_ERROR(ChunkHelper::reject_if_over_capacity(*tmp_chunk_ptr,
+                                                                 "column mode partial update source segment read batch",
+                                                                 tablet->tablet_id(), rowset->txn_id()));
             // Avoid too many memory usage and Column overflow, we will limit source chunk's size.
-            if (source_chunk_ptr->num_rows() >= INT32_MAX ||
-                (int64_t)source_chunk_ptr->num_rows() * upt_memory_usage_per_row >
-                        config::partial_update_memory_limit_per_worker) {
-                // Because we will handle columns group by group (define by config::vertical_compaction_max_columns_per_group),
-                // so use `upt_memory_usage_per_row` to estimate source chunk future memory cost will be overvalued.
-                // But it's better to be overvalued than undervalued.
-                StreamChunkContainer container = {
-                        .chunk_ptr = source_chunk_ptr.get(),
-                        .start_rowid = start_rowid,
-                        .end_rowid = start_rowid + static_cast<uint32_t>(source_chunk_ptr->num_rows())};
-                RETURN_IF_ERROR(update_func(container, true /*print log*/, upt_memory_usage_per_row));
-                start_rowid += static_cast<uint32_t>(source_chunk_ptr->num_rows());
-                source_chunk_ptr->reset();
+            // Decide before copying rather than after. The check used to run once the batch was
+            // already in, so a batch of wide rows was resident twice -- itself and its copy in the
+            // accumulator -- before anything could give, and the budget could only be honoured a
+            // whole batch late.
+            // `upt_memory_usage_per_row` covers only the half update_rows() is about to merge in:
+            // it is the per-row size of the .upt, which holds the new values of the rows this
+            // transaction updates, while the accumulator holds the old values of every row in the
+            // segment. Sizing the accumulator by that alone made the bound collapse whenever the
+            // update shrinks values or touches few rows -- and vanish entirely for a rowset with no
+            // recorded num_rows_upt, where the estimate is 0. Add what it actually holds.
+            const int64_t batch_bytes = (int64_t)tmp_chunk_ptr->bytes_usage();
+            const int64_t rows_after = (int64_t)source_chunk_ptr->num_rows() + (int64_t)tmp_chunk_ptr->num_rows();
+            if (!source_chunk_ptr->is_empty() &&
+                (rows_after >= INT32_MAX || source_chunk_bytes + batch_bytes + rows_after * upt_memory_usage_per_row >
+                                                    config::partial_update_memory_limit_per_worker)) {
+                RETURN_IF_ERROR(emit_container(true /*print log*/));
             }
+            // A batch that is over the budget on its own still goes in whole -- splitting it is not
+            // worth the complexity here, and the capacity check below is what stops it if it is
+            // also more than a column can address.
+            source_chunk_ptr->append(*tmp_chunk_ptr);
+            source_chunk_bytes += batch_bytes;
+            RETURN_IF_ERROR(ChunkHelper::reject_if_over_capacity(*source_chunk_ptr,
+                                                                 "column mode partial update source chunk",
+                                                                 tablet->tablet_id(), rowset->txn_id()));
         }
     }
     if (!source_chunk_ptr->is_empty()) {
-        StreamChunkContainer container = {
-                .chunk_ptr = source_chunk_ptr.get(),
-                .start_rowid = start_rowid,
-                .end_rowid = start_rowid + static_cast<uint32_t>(source_chunk_ptr->num_rows())};
-        RETURN_IF_ERROR(update_func(container, false /*print log*/, upt_memory_usage_per_row));
-        start_rowid += static_cast<uint32_t>(source_chunk_ptr->num_rows());
-        source_chunk_ptr->reset();
+        RETURN_IF_ERROR(emit_container(false /*print log*/));
     }
     return Status::OK();
 }
@@ -398,6 +439,10 @@ StatusOr<std::unique_ptr<SegmentWriter>> RowsetColumnUpdateState::_prepare_delta
     WritableFileOptions opts{.sync_on_close = true};
     ASSIGN_OR_RETURN(auto wfile, fs->new_writable_file(opts, path));
     SegmentWriterOptions writer_options;
+    // Deliberately no segment_file_mark: a mark would make standalone (CLucene) inverted
+    // indexes collide with the base segment's (same rowset id + segment id), so the
+    // SegmentWriter skips them for .cols files. Footer-inlined (builtin) inverted indexes
+    // are still written and served to readers through the DCG segment.
     auto segment_writer =
             std::make_unique<SegmentWriter>(std::move(wfile), rowsetid_segid.segment_id, tschema, writer_options);
     RETURN_IF_ERROR(segment_writer->init(false));
@@ -457,14 +502,20 @@ Status RowsetColumnUpdateState::_update_source_chunk_by_upt(const UptidToRowidPa
         const uint32_t upt_id = each.first;
         // 1. get chunk from upt file
         ChunkUniquePtr upt_chunk;
-        TRY_CATCH_BAD_ALLOC(upt_chunk = ChunkHelper::new_chunk(partial_schema, DEFAULT_CHUNK_SIZE));
-        ASSIGN_OR_RETURN(auto update_iterator, rowset->get_update_file_iterator(partial_schema, upt_id, stats));
+        TRY_CATCH_BAD_ALLOC(upt_chunk = ChunkFactory::new_chunk(partial_schema, get_pk_vector_chunk_size()));
+        ASSIGN_OR_RETURN(auto update_iterator,
+                         rowset->get_update_file_iterator(partial_schema, upt_id, stats, get_pk_vector_chunk_size()));
         DeferOp iter_defer([&]() {
             if (update_iterator != nullptr) {
                 update_iterator->close();
             }
         });
         RETURN_IF_ERROR(read_chunk_from_update_file(update_iterator, upt_chunk));
+        // A whole .upt file lands in one chunk, because the upt rowids below index into it, so
+        // unlike the source read it cannot be split. Check before append_selective() reads its
+        // offsets.
+        RETURN_IF_ERROR(ChunkHelper::reject_if_over_capacity(*upt_chunk, "column mode partial update upt file chunk",
+                                                             _tablet_id, rowset->txn_id()));
         const size_t upt_chunk_size = upt_chunk->memory_usage();
         tracker->consume(upt_chunk_size);
         DeferOp tracker_defer([&]() { tracker->release(upt_chunk_size); });
@@ -475,11 +526,16 @@ Status RowsetColumnUpdateState::_update_source_chunk_by_upt(const UptidToRowidPa
         split_rowid_pairs(each.second, &sorted_source_rowids, &unsorted_upt_rowids, &container);
         DCHECK(sorted_source_rowids.size() == unsorted_upt_rowids.size());
         // fetch upt rows from upt_chunk
-        auto tmp_chunk = ChunkHelper::new_chunk(partial_schema, unsorted_upt_rowids.size());
+        auto tmp_chunk = ChunkFactory::new_chunk(partial_schema, unsorted_upt_rowids.size());
         TRY_CATCH_BAD_ALLOC(
                 tmp_chunk->append_selective(*upt_chunk, unsorted_upt_rowids.data(), 0, unsorted_upt_rowids.size()));
         // update source chunk use upt rows
         RETURN_IF_EXCEPTION(container.chunk_ptr->update_rows(*tmp_chunk, sorted_source_rowids.data()));
+        // The merge writes values wider than the ones it replaces, so the result can be over the
+        // limit even though both inputs were under it. The container is also reused by the next
+        // .upt file in this loop, which reads its offsets again.
+        RETURN_IF_ERROR(ChunkHelper::reject_if_over_capacity(
+                *container.chunk_ptr, "column mode partial update merged source chunk", _tablet_id, rowset->txn_id()));
     }
     return Status::OK();
 }
@@ -493,6 +549,10 @@ StatusOr<std::unique_ptr<SegmentWriter>> RowsetColumnUpdateState::_prepare_segme
     WritableFileOptions opts{.sync_on_close = true};
     ASSIGN_OR_RETURN(auto wfile, fs->new_writable_file(opts, path));
     SegmentWriterOptions writer_options;
+    // These are full-row segments appended to the rowset, so give the writer a real file
+    // mark: standalone (CLucene) inverted indexes land at the path readers derive from
+    // (rowset path, rowset id, segment id). Mirrors RowsetUpdateState's segment rewrite.
+    writer_options.segment_file_mark = {rowset->rowset_path(), rowset->rowset_id().to_string()};
     auto segment_writer = std::make_unique<SegmentWriter>(std::move(wfile), segment_id, tablet_schema, writer_options);
     RETURN_IF_ERROR(segment_writer->init());
     return std::move(segment_writer);
@@ -546,7 +606,6 @@ Status RowsetColumnUpdateState::_fill_default_columns(const TabletSchemaCSPtr& t
 Status RowsetColumnUpdateState::_update_primary_index(const TabletSchemaCSPtr& tablet_schema, Tablet* tablet,
                                                       const EditVersion& edit_version, uint32_t rowset_id,
                                                       std::map<int, ChunkUniquePtr>& segid_to_chunk,
-                                                      int64_t insert_row_cnt, PersistentIndexMetaPB& index_meta,
                                                       vector<std::pair<uint32_t, DelVectorPtr>>& delvecs,
                                                       PrimaryIndex& index) {
     // 1. build pk column
@@ -559,7 +618,6 @@ Status RowsetColumnUpdateState::_update_primary_index(const TabletSchemaCSPtr& t
 
     // 2. update pk index
     PrimaryIndex::DeletesMap new_deletes;
-    RETURN_IF_ERROR(index.prepare(edit_version, insert_row_cnt));
     for (const auto& each_chunk : segid_to_chunk) {
         new_deletes[rowset_id + each_chunk.first] = {};
         MutableColumnPtr pk_column;
@@ -569,7 +627,6 @@ Status RowsetColumnUpdateState::_update_primary_index(const TabletSchemaCSPtr& t
                                   PrimaryKeyEncodingType::PK_ENCODING_TYPE_V1);
         RETURN_IF_ERROR(index.upsert(rowset_id + each_chunk.first, 0, *pk_column, &new_deletes));
     }
-    RETURN_IF_ERROR(index.commit(&index_meta));
     for (auto& new_delete : new_deletes) {
         // record delvec
         auto delvec = std::make_shared<DelVector>();
@@ -586,6 +643,7 @@ Status RowsetColumnUpdateState::_update_rowset_meta(const RowsetSegmentStat& sta
     rowset->rowset_meta()->set_total_disk_size(stat.total_data_size + stat.total_index_size);
     rowset->rowset_meta()->set_data_disk_size(stat.total_data_size);
     rowset->rowset_meta()->set_index_disk_size(stat.total_index_size);
+    rowset->rowset_meta()->set_standalone_index_size(stat.total_standalone_index_size);
     rowset->rowset_meta()->set_empty(stat.num_rows_written == 0);
     rowset->rowset_meta()->set_num_segments(stat.num_segment);
     if (stat.num_segment <= 1) {
@@ -596,14 +654,13 @@ Status RowsetColumnUpdateState::_update_rowset_meta(const RowsetSegmentStat& sta
 }
 
 static void padding_char_columns(const Schema& schema, const TabletSchemaCSPtr& tschema, Chunk* chunk) {
-    auto char_field_indexes = ChunkHelper::get_char_field_indexes(schema);
+    auto char_field_indexes = ChunkSchemaHelper::get_char_field_indexes(schema);
     ChunkHelper::padding_char_columns(char_field_indexes, schema, tschema, chunk);
 }
 
 // handle new rows, generate segment files and update primary index
 Status RowsetColumnUpdateState::_insert_new_rows(const TabletSchemaCSPtr& tablet_schema, Tablet* tablet,
                                                  const EditVersion& edit_version, Rowset* rowset, uint32_t rowset_id,
-                                                 PersistentIndexMetaPB& index_meta,
                                                  vector<std::pair<uint32_t, DelVectorPtr>>& delvecs,
                                                  PrimaryIndex& index) {
     int segid = 0;
@@ -616,15 +673,16 @@ Status RowsetColumnUpdateState::_insert_new_rows(const TabletSchemaCSPtr& tablet
     Schema partial_schema = ChunkHelper::convert_schema(tablet_schema, read_update_column_ids.second);
     for (int upt_id = 0; upt_id < _partial_update_states.size(); upt_id++) {
         if (_partial_update_states[upt_id].insert_rowids.size() > 0) {
-            ASSIGN_OR_RETURN(auto update_iterator, rowset->get_update_file_iterator(partial_schema, upt_id, &stats));
+            ASSIGN_OR_RETURN(auto update_iterator, rowset->get_update_file_iterator(partial_schema, upt_id, &stats,
+                                                                                    get_pk_vector_chunk_size()));
             DeferOp iter_defer([&]() {
                 if (update_iterator != nullptr) {
                     update_iterator->close();
                 }
             });
             // 1. generate segment file
-            auto chunk_ptr = ChunkHelper::new_chunk(schema, _partial_update_states[upt_id].insert_rowids.size());
-            ChunkUniquePtr partial_chunk_ptr = ChunkHelper::new_chunk(partial_schema, DEFAULT_CHUNK_SIZE);
+            auto chunk_ptr = ChunkFactory::new_chunk(schema, _partial_update_states[upt_id].insert_rowids.size());
+            ChunkUniquePtr partial_chunk_ptr = ChunkFactory::new_chunk(partial_schema, get_pk_vector_chunk_size());
             ASSIGN_OR_RETURN(auto writer, _prepare_segment_writer(rowset, tablet_schema, segid));
             RETURN_IF_ERROR(read_chunk_from_update_file(update_iterator, partial_chunk_ptr));
             for (uint32_t column_id : read_update_column_ids.second) {
@@ -642,8 +700,12 @@ Status RowsetColumnUpdateState::_insert_new_rows(const TabletSchemaCSPtr& tablet
             RETURN_IF_ERROR(writer->finalize(&segment_file_size, &index_size, &footer_position));
             // update statistic
             stat.num_segment++;
-            stat.total_data_size += static_cast<int64_t>(segment_file_size) - static_cast<int64_t>(index_size);
+            // index_size also counts standalone index files (vector index .vi) that are not in
+            // the segment file; subtract only the embedded part to get column data bytes.
+            const uint64_t embedded_index_size = index_size - std::min(writer->standalone_index_size(), index_size);
+            stat.total_data_size += static_cast<int64_t>(segment_file_size) - static_cast<int64_t>(embedded_index_size);
             stat.total_index_size += index_size;
+            stat.total_standalone_index_size += static_cast<int64_t>(index_size - embedded_index_size);
             stat.num_rows_written += static_cast<int64_t>(chunk_ptr->num_rows());
             stat.total_row_size += static_cast<int64_t>(chunk_ptr->bytes_usage());
             segid_to_chunk[segid] = std::move(chunk_ptr);
@@ -652,8 +714,8 @@ Status RowsetColumnUpdateState::_insert_new_rows(const TabletSchemaCSPtr& tablet
     }
     if (stat.num_segment > 0) {
         // 2. update pk index
-        RETURN_IF_ERROR(_update_primary_index(tablet_schema, tablet, edit_version, rowset_id, segid_to_chunk,
-                                              stat.num_rows_written, index_meta, delvecs, index));
+        RETURN_IF_ERROR(
+                _update_primary_index(tablet_schema, tablet, edit_version, rowset_id, segid_to_chunk, delvecs, index));
         // 3. update meta, add segment to rowset
         RETURN_IF_ERROR(_update_rowset_meta(stat, rowset));
     }
@@ -804,6 +866,11 @@ Status RowsetColumnUpdateState::finalize(Tablet* tablet, Rowset* rowset, uint32_
                         RETURN_IF_ERROR(_update_source_chunk_by_upt(each.second, partial_schema, rowset, &stats,
                                                                     tracker, container));
                         padding_char_columns(partial_schema, partial_tschema, container.chunk_ptr);
+                        // Padding grows CHAR values to their declared length, so it can carry a
+                        // container that was under the limit at the end of the merge over it.
+                        RETURN_IF_ERROR(ChunkHelper::reject_if_over_capacity(
+                                *container.chunk_ptr, "column mode partial update padded source chunk",
+                                tablet->tablet_id(), rowset->txn_id()));
                         RETURN_IF_ERROR(delta_column_group_writer->append_chunk(*container.chunk_ptr));
                         return Status::OK();
                     }));
@@ -832,14 +899,19 @@ Status RowsetColumnUpdateState::finalize(Tablet* tablet, Rowset* rowset, uint32_
     }
     cost_str << " [generate delta column group] " << watch.elapsed_time();
     watch.reset();
-    // 5. generate segment file for insert data
+    // 5. generate segment file for insert data, then commit the primary index at the new version.
+    // Commit even when no row is inserted (COLUMN_UPDATE_MODE, or every key already exists): otherwise the
+    // persistent index meta stays at the previous version, and the next load from disk sees a version behind
+    // the applied version and rebuilds the whole index.
+    const EditVersion new_version(latest_applied_version.major_number() + 1, 0);
+    RETURN_IF_ERROR(index.prepare(new_version, insert_rows));
     if (txn_meta.partial_update_mode() == PartialUpdateMode::COLUMN_UPSERT_MODE) {
         // ignore insert missing rows if partial_update_mode == COLUMN_UPDATE_MODE
-        RETURN_IF_ERROR(_insert_new_rows(tschema, tablet, EditVersion(latest_applied_version.major_number() + 1, 0),
-                                         rowset, rowset_id, index_meta, delvecs, index));
+        RETURN_IF_ERROR(_insert_new_rows(tschema, tablet, new_version, rowset, rowset_id, delvecs, index));
         cost_str << " [insert missing rows] " << watch.elapsed_time();
         watch.reset();
     }
+    RETURN_IF_ERROR(index.commit(&index_meta));
     cost_str << strings::Substitute(" total_do_update_time(ms):$0 total_finalize_dcg_time(ms):$1 ",
                                     total_do_update_time, total_finalize_dcg_time);
     cost_str << strings::Substitute(

@@ -15,30 +15,25 @@
 #include "exprs/arrow_function_call.h"
 
 #include <memory>
-#include <mutex>
 
-#include "base/phmap/phmap.h"
+#include "base/format.h"
 #include "column/chunk.h"
 #include "column/column.h"
 #include "column/column_helper.h"
 #include "column/vectorized_fwd.h"
-#include "common/constexpr.h"
 #include "exprs/expr_context.h"
 #include "exprs/function_context.h"
+#include "exprs/udf/java/jni_arrow_func_call_stub.h"
+#include "exprs/udf/python/callstub.h"
 #include "gen_cpp/Types_types.h"
+#include "platform/user_function_cache.h"
 #include "runtime/current_thread.h"
-#include "runtime/user_function_cache.h"
-#include "udf/python/callstub.h"
+#include "runtime/java/java_runtime.h"
 
 namespace starrocks {
 
-using InnerStateMap = phmap::parallel_flat_hash_map<int32_t, std::unique_ptr<UDFCallStub>, phmap::Hash<int32_t>,
-                                                    phmap::EqualTo<int32_t>, phmap::Allocator<int32_t>,
-                                                    NUM_LOCK_SHARD_LOG, std::mutex>;
-
 struct ArrowCallStubCtx {
-    InnerStateMap inner_states;
-    std::mutex inner_states_lock;
+    DriverUDFCallStubPools stubs;
 };
 
 ArrowFunctionCallExpr::ArrowFunctionCallExpr(const TExprNode& node) : Expr(node) {}
@@ -51,19 +46,10 @@ StatusOr<ColumnPtr> ArrowFunctionCallExpr::evaluate_checked(ExprContext* context
         columns[i] = ColumnHelper::unfold_const_column(_children[i]->type(), num_rows, columns[i]);
     }
 
-    // get call stub
-    int32_t driver_id = CurrentThread::current().get_driver_id();
     FunctionContext* function_context = context->fn_context(_fn_context_index);
-    UDFCallStub* stub = nullptr;
-    _call_stub_ctx->inner_states.lazy_emplace_l(
-            driver_id, [&](auto& value) { stub = value.get(); },
-            [&](auto build) {
-                auto value = _build_stub(driver_id, function_context);
-                stub = value.get();
-                build(driver_id, std::move(value));
-            });
-
-    return stub->evaluate(columns, num_rows);
+    return _call_stub_ctx->stubs.evaluate(
+            CurrentThread::current().get_driver_id(),
+            [&](int32_t driver_id) { return _build_stub(driver_id, function_context); }, columns, num_rows);
 }
 
 Status ArrowFunctionCallExpr::prepare(RuntimeState* state, ExprContext* context) {
@@ -89,6 +75,10 @@ Status ArrowFunctionCallExpr::prepare(RuntimeState* state, ExprContext* context)
 Status ArrowFunctionCallExpr::open(RuntimeState* state, ExprContext* context,
                                    FunctionContext::FunctionStateScope scope) {
     RETURN_IF_ERROR(Expr::open(state, context, scope));
+    // Arrow-input Java UDFs run their evaluate() in the JVM; make sure the JVM is up.
+    if (_fn.binary_type == TFunctionBinaryType::SRJAR) {
+        RETURN_IF_ERROR(detect_java_runtime());
+    }
     FunctionContext* fn_ctx = context->fn_context(_fn_context_index);
     Columns const_columns;
     if (scope == FunctionContext::FRAGMENT_LOCAL) {
@@ -104,7 +94,14 @@ Status ArrowFunctionCallExpr::open(RuntimeState* state, ExprContext* context,
         UserFunctionCache::FunctionCacheDesc desc(_fn.fid, _fn.hdfs_location, _fn.checksum, _fn.binary_type,
                                                   _fn.cloud_configuration);
         if (_fn.hdfs_location != "inline") {
-            RETURN_IF_ERROR(function_cache->get_libpath(desc, &_lib_path));
+            if (_fn.binary_type == TFunctionBinaryType::PYTHON && !_fn.service_url.empty()) {
+                // External-worker mode: don't download the zip on the BE (the remote worker can't
+                // see BE-local paths). Hand the original location (e.g. an http(s) URL) to the
+                // worker, which downloads and zipimports it itself.
+                _lib_path = _fn.hdfs_location;
+            } else {
+                RETURN_IF_ERROR(function_cache->get_libpath(desc, &_lib_path));
+            }
         } else {
             _lib_path = "inline";
         }
@@ -124,6 +121,9 @@ bool ArrowFunctionCallExpr::is_constant() const {
 
 std::unique_ptr<UDFCallStub> ArrowFunctionCallExpr::_build_stub(int32_t driver_id, FunctionContext* context) {
     auto binary_type = _fn.binary_type;
+    if (binary_type == TFunctionBinaryType::SRJAR) {
+        return create_jni_arrow_call_stub(context, _runtime_state, _lib_path, _fn.scalar_fn.symbol);
+    }
     if (binary_type == TFunctionBinaryType::PYTHON) {
         PyFunctionDescriptor py_func_desc;
         py_func_desc.symbol = _fn.scalar_fn.symbol;
@@ -132,6 +132,8 @@ std::unique_ptr<UDFCallStub> ArrowFunctionCallExpr::_build_stub(int32_t driver_i
         py_func_desc.input_types = context->get_arg_types();
         py_func_desc.return_type = context->get_return_type();
         py_func_desc.content = _fn.content;
+        py_func_desc.service_url = _fn.service_url;
+        py_func_desc.checksum = _fn.checksum;
         py_func_desc.driver_id = driver_id;
         return build_py_call_stub(context, py_func_desc);
     }

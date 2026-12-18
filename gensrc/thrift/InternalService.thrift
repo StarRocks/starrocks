@@ -238,6 +238,7 @@ struct TQueryOptions {
 
   60: optional i32 query_delivery_timeout;
 
+  // Deprecated: BE query debug trace support was removed. Keep field 61 for wire compatibility.
   61: optional bool enable_query_debug_trace;
 
   62: optional Types.TCompressionType load_transmission_compression_type;
@@ -364,6 +365,7 @@ struct TQueryOptions {
   171: optional bool enable_parquet_reader_page_index;
   
   180: optional bool lower_upper_support_utf8;
+  181: optional bool ngram_search_support_utf8;
 
   190: optional i64 column_view_concat_rows_limit;
   191: optional i64 column_view_concat_bytes_limit;
@@ -390,6 +392,48 @@ struct TQueryOptions {
   215: optional string http_request_host_allowlist_regexp = "";
   216: optional bool http_request_allow_private_in_allowlist = false;
   217: optional bool enable_cache_udaf = false;
+
+  // Pre-built JSON anchor of the streaming source for a routine-load
+  // task fragment (e.g. {"format":"kafka","topic":"t","partitions":[0,1],
+  // "begin_offsets":[10,20]}). When set, BE writes it to the
+  // _statistics_.rejected_records.source_info column instead of the
+  // hardcoded "stream-load-pipe" filename. Optional and unused for
+  // non-routine-load query paths.
+  218: optional string routine_load_source_info;
+
+  // ---- TopN runtime-filter back-pressure tuning (lake/connector self-enabled path) ----
+  // Max concurrent IO tasks a scan may submit while a TopN runtime filter is still pending.
+  // Caps read-ahead so concurrent readers cannot overshoot the (non-concurrency-aware) row
+  // budget before the filter arrives. Full DOP resumes once the filter lands. <=0 disables
+  // the clamp (legacy overshoot behavior). Default 1.
+  219: optional i32 topn_filter_back_pressure_io_tasks = 1;
+  // Master switch for scans (both shared-nothing olap and shared-data lake/connector) to
+  // self-enable TopN back-pressure even when the FE-side topn_filter_back_pressure_mode is 0.
+  // Default true.
+  220: optional bool enable_topn_filter_back_pressure = true;
+  // Back-pressure throttle window parameters used by the lake/connector self-enabled path
+  // (the FE-driven olap path keeps using the per-scan-node thrift values). Defaults match the
+  // tuned values: finer, exponentially-backing-off throttle quanta.
+  221: optional i32 topn_back_pressure_max_rounds = 8;
+  222: optional i64 topn_back_pressure_num_rows = 1024;
+  223: optional i64 topn_back_pressure_throttle_time_ms = 8;
+  224: optional i64 topn_back_pressure_throttle_time_upper_bound_ms = 100;
+
+  // The lake prepared-physical-split scan treats an oversized tablet as a long-tail straggler (and splits
+  // it even when the scan-range count already reaches pipeline_dop) once its rows exceed this ratio times
+  // the per-driver ideal share. Only affects enable_lake_prepared_physical_split_scan. Default 1.5.
+  225: optional double lake_tablet_internal_parallel_skew_split_ratio = 1.5;
+
+  // Maximum number of elements in an array produced by an array function. The query fails once an
+  // array exceeds it. Only array_agg enforces it so far. <=0 disables the limit. Default 0.
+  226: optional i64 max_array_length = 0;
+
+  // Whether an exchange sink bounds the memory of the partial chunks it buffers while shuffling
+  // (BE config exchange_sink_buffer_flush_threshold_bytes is the threshold).
+  227: optional bool enable_exchange_sink_buffer_flush = true;
+
+  // When false, sleep() returns at once without sleeping (session variable enable_sleep_function).
+  228: optional bool enable_sleep_function = true;
 }
 
 // A scan range plus the parameters needed to execute that scan.
@@ -574,6 +618,26 @@ struct TExecPlanFragmentResult {
   // short circuit optimization on `select limit`
   // scan nodes that don't need any scan ranges.
   2: optional list<i32> closed_scan_nodes;
+
+  // Runtime filters that have arrived at the scan nodes of this request, complete, summarized so the FE can skip
+  // the files they rule out before it builds their scan ranges.
+  3: optional list<TScanRuntimeFilterSummary> runtime_filter_summaries;
+}
+
+// The min/max of a complete runtime filter probed by a scan: of an integer, DATE or DATETIME slot in min_value and
+// max_value, in the encoding of an INT_LITERAL TExprMinMaxValue (integers as is, a date as days and a datetime as
+// microseconds since the Unix epoch); of a VARCHAR slot in min_string_value and max_string_value, the bytes.
+struct TScanRuntimeFilterSummary {
+  1: optional i32 node_id
+  2: optional i32 filter_id
+  3: optional i32 slot_id
+  4: optional bool has_null
+  // the filter passes no non-null value
+  5: optional bool empty
+  6: optional i64 min_value
+  7: optional i64 max_value
+  8: optional binary min_string_value
+  9: optional binary max_string_value
 }
 
 struct TExecBatchPlanFragmentsParams {

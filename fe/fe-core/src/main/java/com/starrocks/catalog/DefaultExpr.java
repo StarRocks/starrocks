@@ -18,6 +18,7 @@ import com.google.common.collect.Lists;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.persist.gson.GsonPostProcessable;
 import com.starrocks.persist.gson.GsonPreProcessable;
+import com.starrocks.persist.proto.DefaultExprPB;
 import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.sql.ast.expression.ArrayExpr;
 import com.starrocks.sql.ast.expression.CastExpr;
@@ -46,12 +47,20 @@ public class DefaultExpr implements GsonPreProcessable, GsonPostProcessable {
     @SerializedName("expr")
     private String expr;
 
-    private final boolean hasArguments;
+    // StarRocks Gson skips fields without @SerializedName (see HiddenAnnotationExclusionStrategy).
+    // Without persistence this flag flipped to false after FE restart / edit-log replay, which made
+    // isEmptyDefaultTimeFunction misclassify "current_timestamp(N)" as the empty form and silently
+    // dropped its precision argument.
+    @SerializedName("hasArguments")
+    private boolean hasArguments;
 
     @SerializedName("serializedExpr")
     private String serializedExpr;
 
     private Expr exprObject;
+
+    private DefaultExpr() {
+    }
 
     public DefaultExpr(String expr, boolean hasArguments) {
         this.expr = expr;
@@ -99,6 +108,28 @@ public class DefaultExpr implements GsonPreProcessable, GsonPostProcessable {
 
     @Override
     public void gsonPostProcess() throws IOException {
+        restoreExprObject();
+        // Backfill hasArguments for columns persisted before the @SerializedName annotation existed:
+        // the field deserialized to the primitive default false. The argument list is observable from
+        // the expr string itself - a valid time-function default with a non-empty paren means args.
+        if (!hasArguments && isTimeFunctionWithArguments(expr)) {
+            hasArguments = true;
+        }
+    }
+
+    // Whether expr is a valid time function default with an argument, such as now(6). The parser marks the arguments
+    // only of the CURRENT_TIMESTAMP(n) syntax, so a default written as an expression, such as now(6) or
+    // (current_timestamp(6)), has them in its text only until gsonPostProcess reads them back.
+    public static boolean isTimeFunctionWithArguments(String expr) {
+        if (expr == null) {
+            return false;
+        }
+        String trimmed = expr.trim();
+        return isValidDefaultTimeFunction(trimmed) && !trimmed.endsWith("()");
+    }
+
+    /** Re-parses the persisted SQL into the expression object. Shared by the GSON hook and {@link #fromProto}. */
+    private void restoreExprObject() {
         if (serializedExpr != null && !serializedExpr.isEmpty()) {
             try {
                 exprObject = SqlParser.parseSqlToExpr(serializedExpr, SqlModeHelper.MODE_DEFAULT);
@@ -106,6 +137,34 @@ public class DefaultExpr implements GsonPreProcessable, GsonPostProcessable {
                 LOG.warn("Failed to restore expr object from SQL: {}", serializedExpr, e);
             }
         }
+    }
+
+    public DefaultExprPB toProto() {
+        DefaultExprPB.Builder builder = DefaultExprPB.newBuilder().setHasArguments(hasArguments);
+        if (expr != null) {
+            builder.setExpr(expr);
+        }
+        // Same rule as gsonPreProcess: the live expression object wins over the SQL it was loaded from.
+        String sql = exprObject != null ? ExprToSql.toSql(exprObject) : serializedExpr;
+        if (sql != null) {
+            builder.setSerializedExpr(sql);
+        }
+        return builder.build();
+    }
+
+    public static DefaultExpr fromProto(DefaultExprPB pb) {
+        DefaultExpr defaultExpr = new DefaultExpr();
+        if (pb.hasExpr()) {
+            defaultExpr.expr = pb.getExpr();
+        }
+        if (pb.hasHasArguments()) {
+            defaultExpr.hasArguments = pb.getHasArguments();
+        }
+        if (pb.hasSerializedExpr()) {
+            defaultExpr.serializedExpr = pb.getSerializedExpr();
+        }
+        defaultExpr.restoreExprObject();
+        return defaultExpr;
     }
 
     public static boolean isValidDefaultFunction(String expr) {

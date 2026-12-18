@@ -17,9 +17,15 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <limits>
+#include <type_traits>
+#include <vector>
 
+#include "column/chunk_factory.h"
 #include "column/column.h"
 #include "column/column_helper.h"
 #include "common/util/debug_util.h"
@@ -98,7 +104,7 @@ public:
         ASSERT_EQ(data_num, page_decoder.count());
 
         // check values
-        auto column = ChunkHelper::column_from_field_type(Type, false);
+        auto column = ChunkFactory::column_from_field_type(Type, false);
         size_t decode_size = data_num;
         status = page_decoder.next_batch(&decode_size, column.get());
         ASSERT_TRUE(status.ok());
@@ -135,7 +141,7 @@ public:
 
         ASSERT_TRUE(page_decoder.seek_to_position_in_page(0).ok());
         ASSERT_EQ(0, page_decoder.current_index());
-        column = ChunkHelper::column_from_field_type(Type, false);
+        column = ChunkFactory::column_from_field_type(Type, false);
         SparseRange<> read_range;
         read_range.add(Range<>(0, 2));
         read_range.add(Range<>(4, 7));
@@ -147,6 +153,74 @@ public:
         ASSERT_EQ(data[4], column->get(2).get<CppType>());
         ASSERT_EQ(data[5], column->get(3).get<CppType>());
         ASSERT_EQ(data[6], column->get(4).get<CppType>());
+    }
+
+    // Encodes |values| of a FLOAT or DOUBLE column into one data page and the dictionary page. Checks that the
+    // dictionary holds |expected_dict_size| entries, and that every value, the first value and the last value
+    // read back with the bits they were written with.
+    template <LogicalType Type>
+    void test_float_bits_round_trip(const std::vector<StorageCppType<Type>>& values, size_t expected_dict_size) {
+        using CppType = StorageCppType<Type>;
+        static_assert(std::is_floating_point_v<CppType>);
+        using Bits = std::conditional_t<sizeof(CppType) == sizeof(uint32_t), uint32_t, uint64_t>;
+
+        PageBuilderOptions options;
+        options.data_page_size = 1024 * 1024;
+        options.dict_page_size = 1024 * 1024;
+        DictPageBuilder<Type> page_builder(options);
+        const auto num_values = static_cast<uint32_t>(values.size());
+        ASSERT_EQ(num_values, page_builder.add(reinterpret_cast<const uint8_t*>(values.data()), num_values));
+        OwnedSlice data_slice = page_builder.finish()->build();
+        ASSERT_TRUE(page_builder.all_dict_encoded());
+
+        CppType first_value;
+        ASSERT_TRUE(page_builder.get_first_value(&first_value).ok());
+        ASSERT_EQ(std::bit_cast<Bits>(values.front()), std::bit_cast<Bits>(first_value));
+        CppType last_value;
+        ASSERT_TRUE(page_builder.get_last_value(&last_value).ok());
+        ASSERT_EQ(std::bit_cast<Bits>(values.back()), std::bit_cast<Bits>(last_value));
+
+        OwnedSlice dict_slice = page_builder.get_dictionary_page()->build();
+        Slice encoded_dict = dict_slice.slice();
+        PageFooterPB dict_footer;
+        dict_footer.set_type(DATA_PAGE);
+        dict_footer.mutable_data_page_footer()->set_nullmap_size(0);
+        std::unique_ptr<std::vector<uint8_t>> dict_page = nullptr;
+        ASSERT_TRUE(StoragePageDecoder::decode_page(&dict_footer, 0, BIT_SHUFFLE, &dict_page, &encoded_dict).ok());
+        auto dict_page_decoder = std::make_unique<BitShufflePageDecoder<Type>>(encoded_dict);
+        ASSERT_TRUE(dict_page_decoder->init().ok());
+        ASSERT_EQ(expected_dict_size, dict_page_decoder->count());
+
+        Slice encoded_data = data_slice.slice();
+        PageFooterPB data_footer;
+        data_footer.set_type(DATA_PAGE);
+        data_footer.mutable_data_page_footer()->set_nullmap_size(0);
+        std::unique_ptr<std::vector<uint8_t>> data_page = nullptr;
+        ASSERT_TRUE(StoragePageDecoder::decode_page(&data_footer, 0, DICT_ENCODING, &data_page, &encoded_data).ok());
+        DictPageDecoder<Type> page_decoder(encoded_data);
+        page_decoder.set_dict_decoder(dict_page_decoder.get());
+        ASSERT_TRUE(page_decoder.init().ok());
+        ASSERT_EQ(DICT_ENCODING, page_decoder.encoding_type());
+
+        auto column = ChunkFactory::column_from_field_type(Type, false);
+        size_t decode_size = values.size();
+        ASSERT_TRUE(page_decoder.next_batch(&decode_size, column.get()).ok());
+        ASSERT_EQ(values.size(), decode_size);
+        const auto decoded = GetStorageContainer<Type>::get_data(column);
+        for (size_t i = 0; i < decode_size; i++) {
+            ASSERT_EQ(std::bit_cast<Bits>(values[i]), std::bit_cast<Bits>(decoded[i])) << "row " << i;
+        }
+    }
+
+    // A column of |num_rows| rows that cycles through |cycle|.
+    template <typename T>
+    static std::vector<T> repeat_cycle(const std::vector<T>& cycle, size_t num_rows) {
+        std::vector<T> values;
+        values.reserve(num_rows);
+        for (size_t i = 0; i < num_rows; i++) {
+            values.push_back(cycle[i % cycle.size()]);
+        }
+        return values;
     }
 };
 
@@ -263,6 +337,43 @@ TEST_F(DictPageTest, TestSameValueWithDouble) {
     test_encode_decode_page_template<TYPE_DOUBLE>(doubles_expand.get(), size, size * 2);
 }
 
+// +0.0 and -0.0 are equal under IEEE-754 but are two values: each takes a dictionary entry of its own and reads
+// back with its own sign. Before the dictionary compared keys by their bits, the zero that came second took the
+// entry of the first one.
+TEST_F(DictPageTest, TestDoubleSignedZeroPositiveFirst) {
+    // first value +0.0, last value -0.0
+    test_float_bits_round_trip<TYPE_DOUBLE>(repeat_cycle<double>({0.0, 1.5, -0.0}, 999), 3);
+}
+
+TEST_F(DictPageTest, TestDoubleSignedZeroNegativeFirst) {
+    // first value -0.0, last value +0.0
+    test_float_bits_round_trip<TYPE_DOUBLE>(repeat_cycle<double>({-0.0, 1.5, 0.0}, 999), 3);
+}
+
+// NaN != NaN under IEEE-754, but the copies of one NaN are one value: they share a dictionary entry, while NaNs
+// of the other sign or with a payload take entries of their own. Every NaN reads back with its own bits.
+TEST_F(DictPageTest, TestDoubleNaN) {
+    const double quiet_nan = std::numeric_limits<double>::quiet_NaN();
+    const double negative_nan = std::bit_cast<double>(std::bit_cast<uint64_t>(quiet_nan) | (uint64_t{1} << 63));
+    const double payload_nan = std::bit_cast<double>(std::bit_cast<uint64_t>(quiet_nan) | uint64_t{0x123});
+    ASSERT_TRUE(std::isnan(negative_nan));
+    ASSERT_TRUE(std::isnan(payload_nan));
+    // 6 bit patterns: quiet_nan, 2.5, negative_nan, payload_nan, -0.0, +0.0
+    test_float_bits_round_trip<TYPE_DOUBLE>(
+            repeat_cycle<double>({quiet_nan, 2.5, negative_nan, quiet_nan, payload_nan, -0.0, 0.0}, 1000), 6);
+}
+
+TEST_F(DictPageTest, TestFloatSignedZeroAndNaN) {
+    const float quiet_nan = std::numeric_limits<float>::quiet_NaN();
+    const float negative_nan = std::bit_cast<float>(std::bit_cast<uint32_t>(quiet_nan) | (uint32_t{1} << 31));
+    ASSERT_TRUE(std::isnan(negative_nan));
+    test_float_bits_round_trip<TYPE_FLOAT>(repeat_cycle<float>({0.0f, 1.5f, -0.0f}, 999), 3);
+    test_float_bits_round_trip<TYPE_FLOAT>(repeat_cycle<float>({-0.0f, 1.5f, 0.0f}, 999), 3);
+    // 4 bit patterns: quiet_nan, -0.0f, negative_nan, +0.0f
+    test_float_bits_round_trip<TYPE_FLOAT>(repeat_cycle<float>({quiet_nan, -0.0f, negative_nan, 0.0f, quiet_nan}, 1000),
+                                           4);
+}
+
 TEST_F(DictPageTest, TestSmallDataSizeWithInt16_t) {
     int lower = std::numeric_limits<int16_t>::min();
     int upper = std::numeric_limits<int16_t>::max();
@@ -373,7 +484,7 @@ TEST_F(DictPageTest, TestLargeDataSize) {
         page_decoder.set_dict_decoder(dict_page_decoder.get());
 
         // check values
-        auto column = ChunkHelper::column_from_field_type(TYPE_BIGINT, false);
+        auto column = ChunkFactory::column_from_field_type(TYPE_BIGINT, false);
         size_t page_start_id = page_start_ids[i];
         size_t page_size = page_start_ids[i + 1] - page_start_id;
         size_t decode_size = page_size;

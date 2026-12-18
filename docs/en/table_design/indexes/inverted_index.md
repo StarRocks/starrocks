@@ -2,6 +2,8 @@
 displayed_sidebar: docs
 toc_max_heading_level: 4
 sidebar_position: 50
+description: "How to create and use full-text inverted indexes in StarRocks (from v3.3) to accelerate text keyword searches and LIKE queries by indexing individual words."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 import Beta from '../../_assets/commonMarkdown/_beta.mdx'
@@ -28,7 +30,7 @@ During full-text searches, StarRocks can locate index entries containing the sea
 
 ### Create full-text inverted index
 
-Before creating a full-text inverted index, you need to enable FE configuration item `enable_experimental_gin`.
+In v4.2.0, you must enable the FE configuration item `enable_experimental_gin` before you create a full-text inverted index. From v4.2.1 onwards, this configuration item is removed and this step is not needed.
 
 ```sql
 ADMIN SET FRONTEND CONFIG ("enable_experimental_gin" = "true");
@@ -104,6 +106,9 @@ When a full-text inverted index column is enabled with tokenization (`parser` = 
 - `<col_name> (NOT) MATCH_ALL 'keyword1, keyword2'`
 
 Here, keyword must be a string literal; expressions are not supported.
+
+For a nullable indexed column, rows whose value is `NULL` are not returned by `NOT MATCH`, `NOT MATCH_ANY`, or `NOT MATCH_ALL`.
+
 1. Create a table and insert a few rows of test data.
 
       ```SQL
@@ -156,7 +161,7 @@ Here, keyword must be a string literal; expressions are not supported.
     ```
 **Notes:**
 
-- During queries, keywords can be matched fuzzily using `%`, in the format of `%keyword%`. However, the keyword must contain a part of a word. For example, if the keyword is <code>starrocks&nbsp;</code>, it cannot match the word `starrocks` because it contains spaces.
+- During queries, keywords can be matched fuzzily using `%`, in the format of `%keyword%`. However, the keyword must contain a part of a word. For example, if the keyword is `starrocks `, it cannot match the word `starrocks` because it contains spaces.
 
     ```SQL
     MySQL [example_db]> SELECT * FROM t WHERE t.value MATCH "star%";
@@ -171,6 +176,8 @@ Here, keyword must be a string literal; expressions are not supported.
     MySQL [example_db]> SELECT * FROM t WHERE t.value MATCH "starrocks ";
     Empty set (0.02 sec)
     ```
+
+- For a built-in inverted index (`imp_lib` = `builtin`) with `parser` = `english`, `_` in a `MATCH` keyword matches exactly one character. The English parser keeps only letters and digits in a word, so a word never contains `_`. For example, `MATCH "c_che"` matches the words `cache` and `c4che`. With the other parsers, `_` matches only the character `_` itself.
 
 - If English or multilingual tokenization is used to construct the full-text inverted index, uppercase English words are converted to lowercase when the full-text inverted index is actually stored. Therefore, during queries, keywords need to be lowercase instead of uppercase to utilize the full-text inverted index to locate data rows.
 
@@ -400,4 +407,38 @@ You can also specify `dict_gram_num` when adding a built-in inverted index after
 
 ```SQL
 CREATE INDEX idx_gram ON t (v) USING GIN('parser' = 'english', 'imp_lib' = 'builtin', 'dict_gram_num' = '3');
+```
+
+### lower_case
+
+The `lower_case` parameter is available exclusively for the **built-in** inverted index implementation with English tokenization (`"parser" = "english"`). It controls whether English tokens are normalized to lowercase when the index is built and when queries are matched against it.
+
+#### Parameter details
+
+| Parameter | Default | Valid values | Description |
+|-----------|---------|--------------|-------------|
+| `lower_case` | `true` | `true`, `false` | Whether to normalize English tokens to lowercase. Only valid with `"imp_lib" = "builtin"` and `"parser" = "english"`. |
+
+- `true` (default): Uppercase English letters are converted to lowercase both when the index is built and when query keywords are matched, so matching is case-insensitive. This preserves the existing behavior.
+- `false`: Case is preserved during both indexing and matching, so matching is case-sensitive. Use this when you need to distinguish words that differ only in case, such as `Apple`, `apple`, and `APPLE`.
+
+#### Example
+
+Create a built-in English inverted index with case-sensitive matching:
+
+```SQL
+CREATE TABLE `t_case` (
+    `id1` bigint(20) NOT NULL COMMENT "",
+    `value` varchar(255) NOT NULL COMMENT "",
+    INDEX gin_cs (`value`) USING GIN (
+        "parser" = "english",
+        "imp_lib" = "builtin",
+        "lower_case" = "false"
+    ) COMMENT 'case-sensitive builtin english index'
+)
+DUPLICATE KEY(`id1`)
+DISTRIBUTED BY HASH(`id1`)
+PROPERTIES (
+    "replicated_storage" = "false"
+);
 ```

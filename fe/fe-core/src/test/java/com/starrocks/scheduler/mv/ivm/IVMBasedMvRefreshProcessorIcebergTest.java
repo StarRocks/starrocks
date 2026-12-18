@@ -15,37 +15,77 @@
 package com.starrocks.scheduler.mv.ivm;
 
 import com.google.common.collect.ImmutableList;
+import com.starrocks.authorization.AccessControlProvider;
+import com.starrocks.authorization.AccessController;
+import com.starrocks.authorization.AllowAllAccessController;
 import com.starrocks.catalog.BaseTableInfo;
+import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.MaterializedView;
+import com.starrocks.catalog.MvId;
+import com.starrocks.catalog.MvRefreshArbiter;
+import com.starrocks.catalog.MvUpdateInfo;
+import com.starrocks.catalog.mv.MVTimelinessArbiter;
 import com.starrocks.common.AnalysisException;
+import com.starrocks.common.MaterializedViewExceptions;
 import com.starrocks.common.tvr.TvrDeltaStats;
 import com.starrocks.common.tvr.TvrTableDelta;
 import com.starrocks.common.tvr.TvrTableDeltaTrait;
 import com.starrocks.common.tvr.TvrTableSnapshot;
+import com.starrocks.common.tvr.TvrVersion;
 import com.starrocks.common.tvr.TvrVersionRange;
+import com.starrocks.connector.ConnectorPartitionTraits;
+import com.starrocks.connector.MVPartitionCellBuilder;
 import com.starrocks.connector.iceberg.MockIcebergMetadata;
+import com.starrocks.connector.partitiontraits.IcebergPartitionTraits;
 import com.starrocks.load.loadv2.IVMInsertLoadTxnCallback;
+import com.starrocks.mv.pct.BaseToMVPartitionMapping;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.scheduler.MVTaskRunProcessor;
 import com.starrocks.scheduler.MvTaskRunContext;
 import com.starrocks.scheduler.TaskRun;
 import com.starrocks.scheduler.mv.MVRefreshProcessor;
 import com.starrocks.scheduler.mv.hybrid.MVHybridRefreshProcessor;
+import com.starrocks.scheduler.mv.pct.MVPCTRefreshPartitioner;
 import com.starrocks.scheduler.mv.pct.MVPCTRefreshProcessor;
+import com.starrocks.scheduler.mv.pct.PCTPartitionTopology;
+import com.starrocks.scheduler.mv.pct.PCTRefreshScope;
+import com.starrocks.scheduler.mv.pct.PCTTableSnapshotInfo;
 import com.starrocks.scheduler.persist.MVTaskRunExtraMessage;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.MetadataMgr;
+import com.starrocks.sql.StatementPlanner;
+import com.starrocks.sql.analyzer.Authorizer;
+import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.KeysType;
+import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.common.PCellSortedSet;
+import com.starrocks.sql.common.PCellWithName;
+import com.starrocks.sql.common.PListCell;
+import com.starrocks.sql.optimizer.rule.transformation.materialization.MvUtils;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.sql.plan.PlanTestBase;
 import com.starrocks.thrift.TExplainLevel;
+import com.starrocks.transaction.TransactionState;
+import mockit.Invocation;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.MethodOrderer.MethodName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 @TestMethodOrder(MethodName.class)
 public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase {
@@ -59,17 +99,217 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
     }
 
     @Test
+    public void testExternalAuthorizationDoesNotReplanInternalIvmRefresh() throws Exception {
+        String ddl = "CREATE MATERIALIZED VIEW `test`.`test_mv1` " +
+                "REFRESH DEFERRED MANUAL\n" +
+                "PROPERTIES ('refresh_mode' = 'incremental')\n" +
+                "AS SELECT id, count(*) AS row_count " +
+                "FROM `iceberg0`.`unpartitioned_db`.`t0` GROUP BY id";
+        starRocksAssert.withMaterializedView(ddl);
+        MaterializedView mv = getMv("test_mv1");
+        seedTvrBaselineAtVersionZero(mv);
+
+        String catalog = MockIcebergMetadata.MOCKED_ICEBERG_CATALOG_NAME;
+        AccessControlProvider provider = Authorizer.getInstance();
+        AccessController previousController =
+                provider.catalogToAccessControl.put(catalog, new AllowAllAccessController());
+        try {
+            TaskRun taskRun = buildMVTaskRun(mv, "test");
+            ExecPlan execPlan = getMVRefreshExecPlan(taskRun);
+            String plan = execPlan.getExplainString(TExplainLevel.NORMAL);
+            PlanTestBase.assertContains(plan, "state_union", "TABLE: test_mv1");
+            Assertions.assertFalse(taskRun.getRunCtx().isBypassAuthorizerCheck());
+        } finally {
+            if (previousController == null) {
+                provider.catalogToAccessControl.remove(catalog);
+            } else {
+                provider.catalogToAccessControl.put(catalog, previousController);
+            }
+            starRocksAssert.dropMaterializedView("test_mv1");
+        }
+    }
+
+    @Test
+    public void testIvmRefreshIsPlannedWithoutAuthorizationBypass() throws Exception {
+        String ddl = "CREATE MATERIALIZED VIEW `test`.`test_mv1` " +
+                "REFRESH DEFERRED MANUAL\n" +
+                "PROPERTIES ('refresh_mode' = 'incremental')\n" +
+                "AS SELECT id, count(*) AS row_count " +
+                "FROM `iceberg0`.`unpartitioned_db`.`t0` GROUP BY id";
+        starRocksAssert.withMaterializedView(ddl);
+        MaterializedView mv = getMv("test_mv1");
+        seedTvrBaselineAtVersionZero(mv);
+
+        AtomicBoolean bypassDuringPlanning = new AtomicBoolean();
+        AtomicReference<ConnectContext> plannerContext = new AtomicReference<>();
+        new MockUp<StatementPlanner>() {
+            @Mock
+            public ExecPlan plan(StatementBase ignoredStmt, ConnectContext ctx) {
+                bypassDuringPlanning.set(ctx.isBypassAuthorizerCheck());
+                plannerContext.set(ctx);
+                throw new RuntimeException("mock planner failure");
+            }
+        };
+
+        try {
+            TaskRun taskRun = buildMVTaskRun(mv, "test");
+            Assertions.assertThrows(RuntimeException.class, () -> getMVRefreshExecPlan(taskRun));
+            Assertions.assertFalse(bypassDuringPlanning.get());
+            Assertions.assertSame(taskRun.getRunCtx(), plannerContext.get());
+        } finally {
+            starRocksAssert.dropMaterializedView("test_mv1");
+        }
+    }
+
+    @Test
     public void testIVMWithScan() throws Exception {
         doTestWith3Runs("SELECT id, data, date  FROM `iceberg0`.`unpartitioned_db`.`t0` as a;",
                 plan -> {
                     PlanTestBase.assertContains(plan.getExplainString(TExplainLevel.NORMAL),
                             "TABLE: unpartitioned_db.t0\n" +
-                                    "     TABLE VERSION: Delta@[MIN,1]");
+                                    "     TABLE VERSION: Delta@[0,1]");
                 },
                 plan -> {
                     PlanTestBase.assertContains(plan.getExplainString(TExplainLevel.NORMAL),
                             "TABLE: unpartitioned_db.t0\n" +
                                     "     TABLE VERSION: Delta@[1,2]");
+                }
+        );
+    }
+
+    @Test
+    public void testIVMWithGroupByNoAggregate() throws Exception {
+        // Guards the row-id fix: GROUP BY-only refresh used to fail TypeChecker on the
+        // __ROW_ID__ merge join (BIGINT vs VARCHAR). The row id is the encoded key, and with
+        // no aggregate state to merge the refresh does not join the MV.
+        doTestWith3RunsNoCheckRewrite("SELECT id FROM `iceberg0`.`unpartitioned_db`.`t0` as a GROUP BY id;",
+                plan -> {
+                    PlanTestBase.assertContains(plan.getExplainString(TExplainLevel.NORMAL),
+                            "TABLE: unpartitioned_db.t0\n" +
+                                    "     TABLE VERSION: Delta@[0,1]");
+                },
+                plan -> {
+                    String planStr = plan.getExplainString(TExplainLevel.NORMAL);
+                    PlanTestBase.assertContains(planStr, "TABLE: test_mv1");
+                    PlanTestBase.assertContains(planStr, "from_binary");
+                    PlanTestBase.assertNotContains(planStr, "__ROW_ID__ = ");
+                }
+        );
+    }
+
+    @Test
+    public void testIVMWithSelectDistinctNoAggregate() throws Exception {
+        // Statement-level SELECT DISTINCT used to pick AUTO_INCREMENT and crash refresh
+        // TypeChecker on the __ROW_ID__ merge join (BIGINT vs VARCHAR). The row id is the encoded
+        // key, and with no aggregate state to merge the refresh does not join the MV.
+        doTestWith3RunsNoCheckRewrite("SELECT DISTINCT id FROM `iceberg0`.`unpartitioned_db`.`t0` as a;",
+                plan -> {
+                    PlanTestBase.assertContains(plan.getExplainString(TExplainLevel.NORMAL),
+                            "TABLE: unpartitioned_db.t0\n" +
+                                    "     TABLE VERSION: Delta@[0,1]");
+                },
+                plan -> {
+                    String planStr = plan.getExplainString(TExplainLevel.NORMAL);
+                    PlanTestBase.assertContains(planStr, "TABLE: test_mv1");
+                    PlanTestBase.assertContains(planStr, "from_binary");
+                    PlanTestBase.assertNotContains(planStr, "__ROW_ID__ = ");
+                }
+        );
+    }
+
+    @Test
+    public void testIVMWithSelectDistinctOverJoin() throws Exception {
+        // DISTINCT over a join normalizes to GROUP BY a.id, b.data and rides the same __ROW_ID__
+        // merge path — covers the join scope.
+        doTestWith3RunsNoCheckRewrite(
+                "SELECT DISTINCT a.id, b.data FROM `iceberg0`.`unpartitioned_db`.`t0` a " +
+                        "INNER JOIN `iceberg0`.`partitioned_db`.`t1` b ON a.id = b.id;",
+                plan -> {
+                    String planStr = plan.getExplainString(TExplainLevel.NORMAL);
+                    PlanTestBase.assertContains(planStr, "TABLE: test_mv1");
+                    PlanTestBase.assertContains(planStr, "from_binary");
+                },
+                plan -> {
+                    String planStr = plan.getExplainString(TExplainLevel.NORMAL);
+                    PlanTestBase.assertContains(planStr, "TABLE: test_mv1");
+                    PlanTestBase.assertContains(planStr, "from_binary");
+                }
+        );
+    }
+
+    @Test
+    public void testIVMWithSelectDistinctConstantOutput() throws Exception {
+        // Constant outputs are dropped from the group keys, so __ROW_ID__ encodes only id — the
+        // constant must not leak into the row-id encoding.
+        doTestWith3RunsNoCheckRewrite("SELECT DISTINCT 1, id FROM `iceberg0`.`unpartitioned_db`.`t0` as a;",
+                plan -> {
+                    String planStr = plan.getExplainString(TExplainLevel.NORMAL);
+                    PlanTestBase.assertContains(planStr, "TABLE: test_mv1");
+                    PlanTestBase.assertContains(planStr, "from_binary");
+                },
+                plan -> {
+                    String planStr = plan.getExplainString(TExplainLevel.NORMAL);
+                    PlanTestBase.assertContains(planStr, "TABLE: test_mv1");
+                    PlanTestBase.assertContains(planStr, "from_binary");
+                }
+        );
+    }
+
+    @Test
+    public void testIVMWithSelectDistinctDuplicateKeys() throws Exception {
+        // Duplicate DISTINCT keys are deduped to match the refresh aggregate's grouping; otherwise
+        // the encoded __ROW_ID__ would differ from the merge join key and probe the wrong rows.
+        doTestWith3RunsNoCheckRewrite(
+                "SELECT DISTINCT id AS a, id AS b FROM `iceberg0`.`unpartitioned_db`.`t0`;",
+                plan -> {
+                    String planStr = plan.getExplainString(TExplainLevel.NORMAL);
+                    PlanTestBase.assertContains(planStr, "TABLE: test_mv1");
+                    PlanTestBase.assertContains(planStr, "from_binary");
+                },
+                plan -> {
+                    String planStr = plan.getExplainString(TExplainLevel.NORMAL);
+                    PlanTestBase.assertContains(planStr, "TABLE: test_mv1");
+                    PlanTestBase.assertContains(planStr, "from_binary");
+                }
+        );
+    }
+
+    @Test
+    public void testIVMWithGroupByAllConstantKey() throws Exception {
+        // GROUP BY 1 is a positional ordinal; after __ROW_ID__ is prepended as output column 1 it must
+        // still resolve to the constant output column (one global group), not to __ROW_ID__ -- else the
+        // merge re-encodes the row id and splits the group across snapshots.
+        doTestWith3RunsNoCheckRewrite(
+                "SELECT 1, count(data) FROM `iceberg0`.`unpartitioned_db`.`t0` GROUP BY 1;",
+                plan -> {
+                    String planStr = plan.getExplainString(TExplainLevel.NORMAL);
+                    PlanTestBase.assertContains(planStr, "TABLE: test_mv1");
+                    PlanTestBase.assertContains(planStr, "from_binary");
+                },
+                plan -> {
+                    String planStr = plan.getExplainString(TExplainLevel.NORMAL);
+                    PlanTestBase.assertContains(planStr, "TABLE: test_mv1");
+                    PlanTestBase.assertContains(planStr, "from_binary");
+                }
+        );
+    }
+
+    @Test
+    public void testIVMWithGroupByOrdinalColumn() throws Exception {
+        // A positional GROUP BY ordinal pointing at a real column must resolve to that column after
+        // __ROW_ID__ is prepended (ordinal shifted past it), so the aggregate groups by id -- not by
+        // __ROW_ID__, which would re-encode the row id and split each group across refreshes.
+        doTestWith3RunsNoCheckRewrite(
+                "SELECT id, count(data) FROM `iceberg0`.`unpartitioned_db`.`t0` GROUP BY 1;",
+                plan -> {
+                    String planStr = plan.getExplainString(TExplainLevel.NORMAL);
+                    PlanTestBase.assertContains(planStr, "TABLE: test_mv1");
+                    PlanTestBase.assertContains(planStr, "from_binary");
+                },
+                plan -> {
+                    String planStr = plan.getExplainString(TExplainLevel.NORMAL);
+                    PlanTestBase.assertContains(planStr, "TABLE: test_mv1");
+                    PlanTestBase.assertContains(planStr, "from_binary");
                 }
         );
     }
@@ -82,7 +322,7 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
                             "     TABLE: unpartitioned_db.t0\n" +
                                     "     PREDICATES: 1: id > 10\n" +
                                     "     MIN/MAX PREDICATES: 1: id > 10\n" +
-                                    "     TABLE VERSION: Delta@[MIN,1]");
+                                    "     TABLE VERSION: Delta@[0,1]");
                 },
                 plan -> {
                     PlanTestBase.assertContains(plan.getExplainString(TExplainLevel.NORMAL),
@@ -104,7 +344,7 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
                     // First run: should have delta scan and snapshot/delta scans via UNION
                     PlanTestBase.assertContains(planStr, "TABLE: unpartitioned_db.t0");
                     PlanTestBase.assertContains(planStr, "TABLE: partitioned_db.t1");
-                    PlanTestBase.assertContains(planStr, "TABLE VERSION: Delta@[MIN,1]");
+                    PlanTestBase.assertContains(planStr, "TABLE VERSION: Delta@[0,1]");
                     PlanTestBase.assertContains(planStr, "UNION");
                 },
                 plan -> {
@@ -129,7 +369,7 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
                     // First run: 3-table join with delta scans
                     PlanTestBase.assertContains(planStr, "TABLE: unpartitioned_db.t0");
                     PlanTestBase.assertContains(planStr, "TABLE: partitioned_db.t1");
-                    PlanTestBase.assertContains(planStr, "TABLE VERSION: Delta@[MIN,1]");
+                    PlanTestBase.assertContains(planStr, "TABLE VERSION: Delta@[0,1]");
                     PlanTestBase.assertContains(planStr, "UNION");
                 },
                 plan -> {
@@ -150,7 +390,7 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
                     PlanTestBase.assertContains(plan.getExplainString(TExplainLevel.COSTS),
                             "  0:IcebergScanNode\n" +
                                     "     TABLE: partitioned_db.t1\n" +
-                                    "     TABLE VERSION: Delta@[MIN,1]");
+                                    "     TABLE VERSION: Delta@[0,1]");
                 },
                 plan -> {
                     PlanTestBase.assertContains(plan.getExplainString(TExplainLevel.COSTS),
@@ -159,26 +399,6 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
                                     "     TABLE VERSION: Delta@[1,2]");
                 }
         );
-    }
-
-    @Test
-    public void testPartitionedIVMWithScanWithDisableIcebergIdentityColumnOptimize() throws Exception {
-        connectContext.getSessionVariable().setEnableIcebergIdentityColumnOptimize(false);
-        doTestWith3Runs("SELECT id, data, date FROM `iceberg0`.`partitioned_db`.`t1` as a;",
-                plan -> {
-                    PlanTestBase.assertContains(plan.getExplainString(TExplainLevel.COSTS),
-                            "  0:IcebergScanNode\n" +
-                                    "     TABLE: partitioned_db.t1\n" +
-                                    "     TABLE VERSION: Delta@[MIN,1]");
-                },
-                plan -> {
-                    PlanTestBase.assertContains(plan.getExplainString(TExplainLevel.COSTS),
-                            "  0:IcebergScanNode\n" +
-                                    "     TABLE: partitioned_db.t1\n" +
-                                    "     TABLE VERSION: Delta@[1,2]");
-                }
-        );
-        connectContext.getSessionVariable().setEnableIcebergIdentityColumnOptimize(true);
     }
 
     @Test
@@ -190,11 +410,11 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
                     PlanTestBase.assertContains(plan.getExplainString(TExplainLevel.NORMAL),
                             "  3:IcebergScanNode\n" +
                                     "     TABLE: unpartitioned_db.t0\n" +
-                                    "     TABLE VERSION: Delta@[MIN,1]");
+                                    "     TABLE VERSION: Delta@[0,1]");
                     PlanTestBase.assertContains(plan.getExplainString(TExplainLevel.NORMAL),
                             "  0:IcebergScanNode\n" +
                                     "     TABLE: partitioned_db.t1\n" +
-                                    "     TABLE VERSION: Delta@[MIN,1]");
+                                    "     TABLE VERSION: Delta@[0,1]");
                 },
                 plan -> {
                     PlanTestBase.assertContains(plan.getExplainString(TExplainLevel.NORMAL),
@@ -218,7 +438,7 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
                     PlanTestBase.assertContains(plan.getExplainString(TExplainLevel.NORMAL),
                             "  0:IcebergScanNode\n" +
                                     "     TABLE: partitioned_db.t1\n" +
-                                    "     TABLE VERSION: Delta@[MIN,1]");
+                                    "     TABLE VERSION: Delta@[0,1]");
                     PlanTestBase.assertContains(plan.getExplainString(TExplainLevel.NORMAL),
                             "  7:HASH JOIN\n" +
                                     "  |  join op: RIGHT OUTER JOIN (BUCKET_SHUFFLE)\n" +
@@ -240,6 +460,37 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
                                     "  |  equal join conjunct: 9: __ROW_ID__ = 17: from_binary");
                 }
         );
+    }
+
+    @Test
+    public void testAggregateIVMOfATransparentMvReadsItsOwnState() throws Exception {
+        // An incremental refresh of an aggregate MV reads its own hidden state columns back. With
+        // transparent_mv_rewrite_mode = 'true' that scan must not be rewritten, whether the timeliness check succeeds
+        // or fails: the MV's defined query outputs none of those columns.
+        starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW `test`.`test_mv1` " +
+                "REFRESH DEFERRED MANUAL\n" +
+                "PROPERTIES (\n" +
+                "\"refresh_mode\" = \"incremental\",\n" +
+                "\"transparent_mv_rewrite_mode\" = \"true\"" +
+                ")\n" +
+                "AS SELECT date, sum(id), approx_count_distinct(data) " +
+                "FROM `iceberg0`.`partitioned_db`.`t1` as a group by date;");
+        MaterializedView mv = getMv("test_mv1");
+        seedTvrBaselineAtVersionZero(mv);
+        Assertions.assertNotNull(getIVMRefreshedExecPlan(mv));
+        advanceTableVersionTo(2);
+        new MockUp<MvRefreshArbiter>() {
+            @Mock
+            public MvUpdateInfo getMVTimelinessUpdateInfo(MaterializedView ignored,
+                                                          MVTimelinessArbiter.QueryRewriteParams params) {
+                throw new NullPointerException("partition dropped mid-check");
+            }
+        };
+        ExecPlan execPlan = getIVMRefreshedExecPlan(mv);
+        Assertions.assertNotNull(execPlan);
+        String plan = execPlan.getExplainString(TExplainLevel.NORMAL);
+        PlanTestBase.assertContains(plan, "TABLE: test_mv1");
+        PlanTestBase.assertContains(plan, "__ROW_ID__");
     }
 
     @Test
@@ -321,11 +572,11 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
                     PlanTestBase.assertContains(plan.getExplainString(TExplainLevel.NORMAL),
                             "  3:IcebergScanNode\n" +
                                     "     TABLE: unpartitioned_db.t0\n" +
-                                    "     TABLE VERSION: Delta@[MIN,1]");
+                                    "     TABLE VERSION: Delta@[0,1]");
                     PlanTestBase.assertContains(plan.getExplainString(TExplainLevel.NORMAL),
                             "  0:IcebergScanNode\n" +
                                     "     TABLE: partitioned_db.t1\n" +
-                                    "     TABLE VERSION: Delta@[MIN,1]");
+                                    "     TABLE VERSION: Delta@[0,1]");
                 },
                 plan -> {
                     PlanTestBase.assertContains(plan.getExplainString(TExplainLevel.NORMAL),
@@ -346,7 +597,7 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
         Assertions.assertThrowsExactly(AnalysisException.class, () -> {
             String query = "SELECT a.id * 2 + 1, b.data FROM `iceberg0`.`unpartitioned_db`.`t0` a full join " +
                     "`iceberg0`.`partitioned_db`.`t1` b on a.id=b.id where a.id > 10;";
-            MaterializedView mv = createMaterializedViewWithRefreshMode(query, "incremental");
+            createMaterializedViewWithRefreshMode(query, "incremental");
         });
     }
 
@@ -356,7 +607,7 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
             String query = "SELECT a.id * 2 + 1, b.data FROM " +
                     " (select id, count(*) from `iceberg0`.`unpartitioned_db`.`t0` group by id) a inner join " +
                     "`iceberg0`.`partitioned_db`.`t1` b on a.id=b.id where a.id > 10;";
-            MaterializedView mv = createMaterializedViewWithRefreshMode(query, "incremental");
+            createMaterializedViewWithRefreshMode(query, "incremental");
         });
     }
 
@@ -365,19 +616,19 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
         Assertions.assertThrowsExactly(AnalysisException.class, () -> {
             String query = "SELECT id, data, date FROM `iceberg0`.`partitioned_db`.`t1` as a " +
                     " UNION SELECT id, data, date FROM `iceberg0`.`unpartitioned_db`.`t0` as b;";
-            MaterializedView mv = createMaterializedViewWithRefreshMode(query, "incremental");
+            createMaterializedViewWithRefreshMode(query, "incremental");
         });
 
         Assertions.assertThrowsExactly(AnalysisException.class, () -> {
             String query = "SELECT id, data, date FROM `iceberg0`.`partitioned_db`.`t1` as a " +
                     " MINUS SELECT id, data, date FROM `iceberg0`.`unpartitioned_db`.`t0` as b;";
-            MaterializedView mv = createMaterializedViewWithRefreshMode(query, "incremental");
+            createMaterializedViewWithRefreshMode(query, "incremental");
         });
 
         Assertions.assertThrowsExactly(AnalysisException.class, () -> {
             String query = "SELECT id, data, date FROM `iceberg0`.`partitioned_db`.`t1` as a " +
                     " EXCEPT SELECT id, data, date FROM `iceberg0`.`unpartitioned_db`.`t0` as b;";
-            MaterializedView mv = createMaterializedViewWithRefreshMode(query, "incremental");
+            createMaterializedViewWithRefreshMode(query, "incremental");
         });
     }
 
@@ -385,7 +636,7 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
     public void testIncrementalRefreshWithWindowOperator() {
         Assertions.assertThrowsExactly(AnalysisException.class, () -> {
             String query = "SELECT id, count(data) over (partition by date)  FROM `iceberg0`.`unpartitioned_db`.`t0` as a;";
-            MaterializedView mv = createMaterializedViewWithRefreshMode(query, "incremental");
+            createMaterializedViewWithRefreshMode(query, "incremental");
         });
     }
 
@@ -393,7 +644,7 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
     public void testIncrementalRefreshWithOrderOperator() {
         Assertions.assertThrowsExactly(AnalysisException.class, () -> {
             String query = "SELECT id, count(data) FROM `iceberg0`.`unpartitioned_db`.`t0` as a group by id order by id;";
-            MaterializedView mv = createMaterializedViewWithRefreshMode(query, "incremental");
+            createMaterializedViewWithRefreshMode(query, "incremental");
         });
     }
 
@@ -471,6 +722,24 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
                     (MVHybridRefreshProcessor) mvTaskRunProcessor.getMVRefreshProcessor();
             Assertions.assertTrue(hybridBasedRefreshProcessor.getCurrentProcessor() instanceof MVIVMRefreshProcessor);
         }
+    }
+
+    @Test
+    public void testFirstFullRefreshOfAggregateIvmMvRebuildsRewrittenInsert() throws Exception {
+        // First refresh (no TVR baseline) of an aggregate IVM MV full-rebuilds through the
+        // hybrid -> PCT path, whose INSERT must use the re-derived rewritten query (the hidden
+        // __ROW_ID__/__AGG_STATE columns it adds), not the user query. Without the re-derive the
+        // positional INSERT mismatches the MV schema ("target column count doesn't match select").
+        // The other IVM tests seed a TVR baseline (skipping this path), so this is the only cover.
+        String query = "SELECT data, count(id) AS cnt FROM `iceberg0`.`unpartitioned_db`.`t0` GROUP BY data;";
+        MaterializedView mv = createMaterializedViewWithRefreshMode(query, "incremental");
+        advanceTableVersionTo(2);
+        MVTaskRunProcessor proc = getMVTaskRunProcessor(mv);
+        Assertions.assertTrue(proc.getMVRefreshProcessor() instanceof MVHybridRefreshProcessor);
+        Assertions.assertTrue(
+                ((MVHybridRefreshProcessor) proc.getMVRefreshProcessor()).getCurrentProcessor()
+                        instanceof MVPCTRefreshProcessor,
+                "first refresh with no baseline must full-rebuild via the PCT path");
     }
 
     @Test
@@ -768,6 +1037,7 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
         MaterializedView mv = createMaterializedViewWithRefreshMode(query, "incremental",
                 "`date`", Map.of("partition_refresh_number", "1"));
         Assertions.assertEquals(MaterializedView.RefreshMode.INCREMENTAL, mv.getCurrentRefreshMode());
+        seedTvrBaselineAtVersionZero(mv);
 
         advanceTableVersionTo(2);
         MVTaskRunProcessor mvTaskRunProcessor = getMVTaskRunProcessor(mv);
@@ -841,6 +1111,37 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
     }
 
     @Test
+    public void testInterruptedAutoFallbackIsTakenOverByPct() throws Exception {
+        String query = "SELECT id, data, date FROM `iceberg0`.`partitioned_db`.`t1`";
+        MaterializedView mv = createMaterializedViewWithRefreshMode(query, "auto",
+                "`date`", Map.of("partition_refresh_number", "1"));
+        advanceTableVersionTo(2);
+        runRemainingBatches(getMVTaskRunProcessor(mv).getMVRefreshProcessor());
+        Assertions.assertEquals(2L, tvrBaselineVersion(mv));
+
+        MockIcebergMetadata mockIcebergMetadata =
+                (MockIcebergMetadata) connectContext.getGlobalStateMgr().getMetadataMgr()
+                        .getOptionalMetadata(MockIcebergMetadata.MOCKED_ICEBERG_CATALOG_NAME).get();
+        mockIcebergMetadata.updatePartitions("partitioned_db", "t1",
+                ImmutableList.of("date=2020-01-02", "date=2020-01-03"));
+        advanceTableVersionTo(3);
+        mockListTableDeltaTraitsThrows("Starting snapshot (exclusive) 2 is not a parent ancestor of end snapshot 3");
+        MVRefreshProcessor interrupted = getMVTaskRunProcessor(mv).getMVRefreshProcessor();
+        Assertions.assertTrue(((MVHybridRefreshProcessor) interrupted).getCurrentProcessor()
+                instanceof MVPCTRefreshProcessor);
+        Assertions.assertNotNull(nextBatchOf(interrupted), "the fallback must stop with a batch still to run");
+
+        mockListTableDeltaTraits(ImmutableList.of(
+                TvrTableDeltaTrait.ofMonotonic(TvrTableDelta.of(2L, 3L), TvrDeltaStats.EMPTY)));
+        MVRefreshProcessor takeover = getMVTaskRunProcessor(mv).getMVRefreshProcessor();
+        Assertions.assertTrue(((MVHybridRefreshProcessor) takeover).getCurrentProcessor()
+                        instanceof MVPCTRefreshProcessor,
+                "a job that stopped after writing must be rebuilt, not resumed from a baseline its data moved past");
+        runRemainingBatches(takeover);
+        Assertions.assertEquals(3L, tvrBaselineVersion(mv));
+    }
+
+    @Test
     public void testIVMAggregatePlanContainsStateUnionAndMvScan() throws Exception {
         doTestWith3Runs("SELECT date, sum(id), approx_count_distinct(data) " +
                         "FROM `iceberg0`.`partitioned_db`.`t1` as a group by date;",
@@ -848,7 +1149,7 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
                     String planStr = plan.getExplainString(TExplainLevel.NORMAL);
                     // Verify incremental scan
                     PlanTestBase.assertContains(planStr,
-                            "TABLE VERSION: Delta@[MIN,1]");
+                            "TABLE VERSION: Delta@[0,1]");
                     // Verify LEFT/RIGHT OUTER JOIN with __ROW_ID__
                     PlanTestBase.assertContains(planStr, "HASH JOIN");
                     PlanTestBase.assertContains(planStr, "equal join conjunct:");
@@ -907,7 +1208,7 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
                         "FROM `iceberg0`.`partitioned_db`.`t1` as a group by date, id;",
                 plan -> {
                     String planStr = plan.getExplainString(TExplainLevel.NORMAL);
-                    PlanTestBase.assertContains(planStr, "TABLE VERSION: Delta@[MIN,1]");
+                    PlanTestBase.assertContains(planStr, "TABLE VERSION: Delta@[0,1]");
                     PlanTestBase.assertContains(planStr, "HASH JOIN");
                     PlanTestBase.assertContains(planStr, "state_union");
                     PlanTestBase.assertContains(planStr, "TABLE: test_mv1");
@@ -951,6 +1252,280 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
         Assertions.assertTrue(pinned instanceof TvrTableSnapshot, "pinned range should be a TvrTableSnapshot");
         Assertions.assertEquals(2L, pinned.to().getVersion(),
                 "pinned snapshot should match the PCT-synced version (2)");
+    }
+
+    /**
+     * A pinned PCT batch must enumerate the ref base table's partitions AS OF the frozen snapshot:
+     * {@code MVPartitionCellBuilder} honours its {@code pinnedVersionRange} argument for external
+     * tables, and both partition differs feed it from {@code PartitionDiffer#pinnedRangeFor}.
+     */
+    @Test
+    public void testPinnedRangeReachesPartitionEnumeration() throws Exception {
+        List<TvrVersionRange> pinnedArgsForExternalTables = new ArrayList<>();
+        new MockUp<MVPartitionCellBuilder>() {
+            @Mock
+            public BaseToMVPartitionMapping getPartitionKeyRange(Invocation invocation,
+                                                                 com.starrocks.catalog.Table table,
+                                                                 Column partitionColumn,
+                                                                 Expr partitionExpr,
+                                                                 TvrVersionRange pinnedVersionRange)
+                    throws AnalysisException {
+                if (!table.isNativeTableOrMaterializedView()) {
+                    pinnedArgsForExternalTables.add(pinnedVersionRange);
+                }
+                return invocation.proceed();
+            }
+
+            @Mock
+            public BaseToMVPartitionMapping getPartitionCells(Invocation invocation,
+                                                              com.starrocks.catalog.Table table,
+                                                              List<Column> partitionColumns,
+                                                              TvrVersionRange pinnedVersionRange)
+                    throws AnalysisException {
+                if (!table.isNativeTableOrMaterializedView()) {
+                    pinnedArgsForExternalTables.add(pinnedVersionRange);
+                }
+                return invocation.proceed();
+            }
+        };
+
+        String query = "SELECT id, data, date FROM `iceberg0`.`partitioned_db`.`t1`";
+        MaterializedView mv = createMaterializedViewWithRefreshMode(query, "auto",
+                "`date`", Map.of("partition_refresh_number", "1"));
+
+        advanceTableVersionTo(2);
+        mockListTableDeltaTraits();
+
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(mv.getDbId());
+        TaskRun taskRun = withMVRefreshTaskRun(db.getFullName(), mv);
+        MVTaskRunProcessor mvTaskRunProcessor = getMVTaskRunProcessor(taskRun);
+
+        MvTaskRunContext mvTaskRunContext = mvTaskRunProcessor.getMvTaskRunContext();
+        Assertions.assertFalse(mvTaskRunContext.getRefreshRuntimeState().getPinnedTvrMap().isEmpty(),
+                "precondition: the run must have taken the pinned fallback path");
+        Assertions.assertFalse(pinnedArgsForExternalTables.isEmpty(),
+                "precondition: partition enumeration must have run for the iceberg base table");
+
+        Assertions.assertTrue(pinnedArgsForExternalTables.stream().anyMatch(Objects::nonNull),
+                String.format("pinned snapshot never reached partition enumeration: all %d call(s) got null, "
+                                + "so partitions were enumerated from live while the scan reads the frozen snapshot",
+                        pinnedArgsForExternalTables.size()));
+    }
+
+    /**
+     * The refresh scope and its partition predicate are derived from the partition topology, while the
+     * scan reads the frozen snapshot. Publishing the topology first would derive the scope from a state
+     * older than the snapshot, so a partition created in between is inside the snapshot yet outside the
+     * scope: its rows are never materialized even though the baseline advances past them. This ordering
+     * is shared by every base-table type, so exercising it once here covers the cloud-native path too.
+     */
+    @Test
+    public void testSnapshotIsFrozenBeforePartitionTopologyIsPublished() throws Exception {
+        List<String> order = new ArrayList<>();
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public TvrTableSnapshot acquireTvrSnapshot(Invocation invocation, String dbName,
+                                                      com.starrocks.catalog.Table table, MvId mvId) {
+                TvrTableSnapshot snapshot = invocation.proceed();
+                order.add("freeze");
+                return snapshot;
+            }
+        };
+        new MockUp<MVPCTRefreshPartitioner>() {
+            @Mock
+            public void publishTopology(Invocation invocation, PCTPartitionTopology topology) {
+                order.add("publishTopology");
+                invocation.proceed();
+            }
+        };
+
+        String query = "SELECT id, data, date FROM `iceberg0`.`partitioned_db`.`t1`";
+        MaterializedView mv = createMaterializedViewWithRefreshMode(query, "auto",
+                "`date`", Map.of("partition_refresh_number", "1"));
+
+        advanceTableVersionTo(2);
+        mockListTableDeltaTraits();
+
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(mv.getDbId());
+        TaskRun taskRun = withMVRefreshTaskRun(db.getFullName(), mv);
+        getMVTaskRunProcessor(taskRun);
+
+        Assertions.assertTrue(order.contains("freeze") && order.contains("publishTopology"),
+                "precondition: both the freeze and the topology publish must have run, got: " + order);
+        // Compare the last of each: the hybrid processor's IVM attempt runs the same sync path and
+        // freezes before it bails out, so the earlier pair belongs to a run whose plan was discarded.
+        Assertions.assertTrue(order.lastIndexOf("freeze") < order.lastIndexOf("publishTopology"),
+                "the snapshot must be frozen before the topology the plan uses is published, got: " + order);
+    }
+
+    /**
+     * Enumerating as of the frozen snapshot must materialise into the MV's partition set: a partition
+     * the snapshot holds but live no longer reports still gets an MV partition to receive its rows.
+     * Whether that partition then enters the refresh scope is asserted separately by
+     * {@link #testPartitionOnlyInPinnedSnapshotEntersRefreshScope}.
+     */
+    @Test
+    public void testPartitionOnlyInPinnedSnapshotGetsAnMvPartition() throws Exception {
+        String pinnedOnlyPartition = "p19990101";
+        new MockUp<MVPartitionCellBuilder>() {
+            @Mock
+            public BaseToMVPartitionMapping getPartitionCells(Invocation invocation,
+                                                             com.starrocks.catalog.Table table,
+                                                             List<Column> partitionColumns,
+                                                             TvrVersionRange pinnedVersionRange)
+                    throws AnalysisException {
+                BaseToMVPartitionMapping liveView = invocation.proceed();
+                if (table.isNativeTableOrMaterializedView() || pinnedVersionRange == null) {
+                    return liveView;
+                }
+                List<PCellWithName> asOfPinned = new ArrayList<>(liveView.cells().getPartitions());
+                asOfPinned.add(PCellWithName.of(pinnedOnlyPartition, new PListCell("1999-01-01")));
+                return BaseToMVPartitionMapping.of(PCellSortedSet.of(asOfPinned));
+            }
+        };
+
+        String query = "SELECT id, data, date FROM `iceberg0`.`partitioned_db`.`t1`";
+        MaterializedView mv = createMaterializedViewWithRefreshMode(query, "auto",
+                "`date`", Map.of("partition_refresh_number", "-1"));
+
+        advanceTableVersionTo(2);
+        mockListTableDeltaTraits();
+
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(mv.getDbId());
+        TaskRun taskRun = withMVRefreshTaskRun(db.getFullName(), mv);
+        MVTaskRunProcessor mvTaskRunProcessor = getMVTaskRunProcessor(taskRun);
+
+        MvTaskRunContext mvTaskRunContext = mvTaskRunProcessor.getMvTaskRunContext();
+        Assertions.assertFalse(mvTaskRunContext.getRefreshRuntimeState().getPinnedTvrMap().isEmpty(),
+                "precondition: the run must have taken the pinned fallback path");
+
+        Set<String> mvPartitions = getMv("test_mv1").getVisiblePartitionNames();
+        Assertions.assertTrue(mvPartitions.contains(pinnedOnlyPartition),
+                String.format("partition '%s' exists at the pinned snapshot but the MV has no partition "
+                                + "for it, so partitions were enumerated from live: %s",
+                        pinnedOnlyPartition, mvPartitions));
+    }
+
+    /**
+     * A pinned run must also decide WHICH partitions to refresh from the frozen snapshot: enumerating from
+     * the pin but scoping from live leaves a partition that only the pin holds with an MV partition and no
+     * batch to fill it, while the last batch still promotes the baseline past that snapshot.
+     */
+    @Test
+    public void testPartitionOnlyInPinnedSnapshotEntersRefreshScope() throws Exception {
+        String droppedFromLive = "date=2020-01-04";
+        String mvPartitionOfDropped = "p20200104";
+        new MockUp<IcebergPartitionTraits>() {
+            @Mock
+            public List<String> getPartitionNames(Invocation invocation) {
+                List<String> names = new ArrayList<>(invocation.<List<String>>proceed());
+                ConnectorPartitionTraits traits = invocation.getInvokedInstance();
+                if (traits.getPinnedVersionRange() == null) {
+                    names.remove(droppedFromLive);
+                }
+                return names;
+            }
+        };
+
+        String query = "SELECT id, data, date FROM `iceberg0`.`partitioned_db`.`t1`";
+        MaterializedView mv = createMaterializedViewWithRefreshMode(query, "auto",
+                "`date`", Map.of("partition_refresh_number", "-1"));
+
+        advanceTableVersionTo(2);
+        mockListTableDeltaTraits();
+
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(mv.getDbId());
+        TaskRun taskRun = withMVRefreshTaskRun(db.getFullName(), mv);
+        MVTaskRunProcessor mvTaskRunProcessor = getMVTaskRunProcessor(taskRun);
+
+        MvTaskRunContext mvTaskRunContext = mvTaskRunProcessor.getMvTaskRunContext();
+        Assertions.assertFalse(mvTaskRunContext.getRefreshRuntimeState().getPinnedTvrMap().isEmpty(),
+                "precondition: the run must have taken the pinned fallback path");
+        Assertions.assertTrue(getMv("test_mv1").getVisiblePartitionNames().contains(mvPartitionOfDropped),
+                "precondition: pin-aware enumeration must have created the MV partition");
+        PCTRefreshScope refreshScope = mvTaskRunContext.getRefreshScope();
+        Assertions.assertNotNull(refreshScope, "precondition: the run must have computed a refresh scope");
+
+        Set<String> mvPartitionsToRefresh = refreshScope.getMvPartitionsToRefresh().getPartitionNames();
+        Assertions.assertTrue(mvPartitionsToRefresh.contains(mvPartitionOfDropped),
+                String.format("base partition '%s' exists at the pinned snapshot the scan reads but no batch "
+                                + "refreshes its MV partition '%s', so the scope was built from live: %s",
+                        droppedFromLive, mvPartitionOfDropped, mvPartitionsToRefresh));
+    }
+
+    /**
+     * The sync loop re-collects the base-table copy on every retry, but the snapshot must be frozen
+     * once and reused: re-acquiring per iteration would move the frozen point the scan reads and would
+     * leak a bookmark reference per retry.
+     */
+    @Test
+    public void testSnapshotIsFrozenOnceAcrossSyncRetries() throws Exception {
+        AtomicInteger driftChecks = new AtomicInteger();
+        AtomicInteger freezes = new AtomicInteger();
+        new MockUp<PCTTableSnapshotInfo>() {
+            @Mock
+            public boolean hasBaseTableChanged(Invocation invocation, MaterializedView mv) {
+                // Report drift for the first two checks so the sync loop runs three iterations.
+                return driftChecks.incrementAndGet() <= 2;
+            }
+        };
+        new MockUp<MaterializedView.AsyncRefreshContext>() {
+            @Mock
+            public void replaceTempBaseTableInfoTvrDeltaMap(Invocation invocation, String ownerStartTaskRunId,
+                                                           Map<BaseTableInfo, TvrVersionRange> tvrMap) {
+                freezes.incrementAndGet();
+                invocation.proceed();
+            }
+        };
+
+        String query = "SELECT id, data, date FROM `iceberg0`.`partitioned_db`.`t1`";
+        MaterializedView mv = createMaterializedViewWithRefreshMode(query, "auto",
+                "`date`", Map.of("partition_refresh_number", "1"));
+
+        advanceTableVersionTo(2);
+        mockListTableDeltaTraits();
+
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(mv.getDbId());
+        TaskRun taskRun = withMVRefreshTaskRun(db.getFullName(), mv);
+        getMVTaskRunProcessor(taskRun);
+
+        Assertions.assertTrue(driftChecks.get() > 1,
+                "precondition: the sync loop must have retried, drift checks: " + driftChecks.get());
+        Assertions.assertEquals(1, freezes.get(),
+                "the snapshot must be frozen exactly once no matter how often the sync loop retries");
+    }
+
+    /**
+     * The temp TVR map is dual-purpose: an in-flight IVM execution stages its own delta there under the
+     * same owner. Hydrating it on the IVM path would let a failed attempt's staged delta be retried as
+     * a PCT pin, so the freeze must stay a no-op there.
+     */
+    @Test
+    public void testIvmPathNeverHydratesPinnedRanges() throws Exception {
+        String query = "SELECT id, data, date FROM `iceberg0`.`partitioned_db`.`t1`";
+        MaterializedView mv = createMaterializedViewWithRefreshMode(query, "incremental",
+                "`date`", Map.of());
+        seedTvrBaselineAtVersionZero(mv);
+
+        advanceTableVersionTo(2);
+        MVTaskRunProcessor mvTaskRunProcessor = getMVTaskRunProcessor(mv);
+        MVRefreshProcessor processor = mvTaskRunProcessor.getMVRefreshProcessor();
+        Assertions.assertTrue(processor instanceof MVIVMRefreshProcessor,
+                "precondition: this must be the pure IVM path, got: " + processor.getClass().getSimpleName());
+
+        // Leave the temp map behind exactly as a failed IVM execution would, owner included.
+        MvTaskRunContext mvTaskRunContext = mvTaskRunProcessor.getMvTaskRunContext();
+        String owner = mvTaskRunContext.getStatus().getStartTaskRunId();
+        MaterializedView.AsyncRefreshContext asyncCtx = getMv("test_mv1").getRefreshScheme().getAsyncRefreshContext();
+        asyncCtx.replaceTempBaseTableInfoTvrDeltaMap(owner,
+                Map.copyOf(asyncCtx.getBaseTableInfoTvrVersionRangeMap()));
+        mvTaskRunContext.getRefreshRuntimeState().getPinnedTvrMap().clear();
+
+        processor.freezeSnapshotBeforePartitionAlign();
+
+        Assertions.assertTrue(mvTaskRunContext.getRefreshRuntimeState().getPinnedTvrMap().isEmpty(),
+                "the IVM path must not hydrate pinned ranges from its own staged temp delta, got: "
+                        + mvTaskRunContext.getRefreshRuntimeState().getPinnedTvrMap());
     }
 
     /**
@@ -1122,6 +1697,64 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
     }
 
     /**
+     * Only the first batch of a pinned job freezes; every later batch reaches its pin by hydrating the
+     * persisted temp map, because {@code MVRefreshRuntimeState.reset()} empties the runtime map at the
+     * start of each task run. That hydration has to land before the batch aligns partitions, or the
+     * batch enumerates from live while its scan reads the frozen snapshot.
+     *
+     * <p>Not covered by {@code testSubsequentBatchScanPlanUsesFrozenSnapshotNotLive}: the scan side is
+     * satisfied by any hydration before plan building, so only this asserts the ordering against alignment.
+     */
+    @Test
+    public void testSubsequentBatchEnumeratesWithHydratedPin() throws Exception {
+        List<TvrVersionRange> pinnedArgs = new ArrayList<>();
+        new MockUp<MVPartitionCellBuilder>() {
+            @Mock
+            public BaseToMVPartitionMapping getPartitionCells(Invocation invocation,
+                                                             com.starrocks.catalog.Table table,
+                                                             List<Column> partitionColumns,
+                                                             TvrVersionRange pinnedVersionRange)
+                    throws AnalysisException {
+                if (!table.isNativeTableOrMaterializedView()) {
+                    pinnedArgs.add(pinnedVersionRange);
+                }
+                return invocation.proceed();
+            }
+        };
+
+        String query = "SELECT id, data, date FROM `iceberg0`.`partitioned_db`.`t1`";
+        MaterializedView mv = createMaterializedViewWithRefreshMode(query, "auto",
+                "`date`", Map.of("partition_refresh_number", "1"));
+
+        advanceTableVersionTo(2);
+        mockListTableDeltaTraits();
+
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(mv.getDbId());
+        TaskRun batch1 = withMVRefreshTaskRun(db.getFullName(), mv);
+        MVTaskRunProcessor batch1Proc = getMVTaskRunProcessor(batch1);
+        MVHybridRefreshProcessor hybrid =
+                (MVHybridRefreshProcessor) batch1Proc.getMVRefreshProcessor();
+        MVPCTRefreshProcessor pctProc = (MVPCTRefreshProcessor) hybrid.getCurrentProcessor();
+        TaskRun batch2 = pctProc.getNextTaskRun();
+        Assertions.assertNotNull(batch2, "precondition: the pinned job must have generated a second batch");
+
+        // Batch 1 freezes; drop what it recorded so the assertion below is about batch 2 alone.
+        pinnedArgs.clear();
+        initAndExecuteTaskRun(batch2);
+
+        MvTaskRunContext batch2Ctx = getMVTaskRunProcessor(batch2).getMvTaskRunContext();
+        Assertions.assertFalse(batch2Ctx.getRefreshRuntimeState().getPinnedTvrMap().isEmpty(),
+                "precondition: batch 2 must have recognised itself as a pinned batch");
+        Assertions.assertFalse(pinnedArgs.isEmpty(),
+                "precondition: batch 2 must have enumerated the iceberg base table's partitions");
+
+        Assertions.assertTrue(pinnedArgs.stream().anyMatch(Objects::nonNull),
+                String.format("batch 2 enumerated partitions before hydrating its pin: all %d call(s) got null, "
+                                + "so it aligned against live while its scan reads the frozen snapshot",
+                        pinnedArgs.size()));
+    }
+
+    /**
      * Verify the dual of merge isolation: pure PCT multi-batch runs (refresh_mode="pct", not
      * going through Hybrid) must NOT carry PINNED_REFRESH_JOB_ID on the next-batch task run.
      * Only pinned batches should be marked non-mergeable across jobs; pure PCT batches must
@@ -1241,7 +1874,8 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
         // Build a callback + capture owner A via beforeCommitted.
         IVMInsertLoadTxnCallback callback =
                 new IVMInsertLoadTxnCallback(mv.getMvId().getDbId(), mv.getId());
-        callback.beforeCommitted(null);
+        TransactionState txnState = insertTxnState();
+        callback.beforeCommitted(txnState);
 
         // Simulate a newer job taking over ownership between beforeCommitted and afterCommitted.
         String ownerB = "jobB-" + com.starrocks.common.util.UUIDUtil.genUUID();
@@ -1250,7 +1884,7 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
 
         // afterCommitted must detect the owner change and skip clearTempBaseTableInfoTvrDeltaState
         // so the newer job's pending state survives.
-        callback.afterCommitted(null);
+        callback.afterCommitted(txnState);
 
         MaterializedView afterMv = getMv("test_mv1");
         MaterializedView.AsyncRefreshContext ctxAfter = afterMv.getRefreshScheme().getAsyncRefreshContext();
@@ -1289,5 +1923,307 @@ public class IVMBasedMvRefreshProcessorIcebergTest extends MVIVMIcebergTestBase 
         Long snapshotId = pinnedSnapshotIdMap.values().iterator().next();
         Assertions.assertEquals(2L, snapshotId.longValue(),
                 "pinnedSnapshotIdMap value should match the PCT-synced snapshot id");
+    }
+
+    /**
+     * Verify the TVR version range consumed per base table is recorded on the task run's extra
+     * message so it is visible via information_schema.task_runs.EXTRA_MESSAGE.
+     */
+    @Test
+    public void testImvSourceVersionRangeRecordedOnExtraMessage() throws Exception {
+        String query = "SELECT id, data, date FROM `iceberg0`.`unpartitioned_db`.`t0` as a;";
+        MaterializedView mv = createMaterializedViewWithRefreshMode(query, "incremental");
+        seedTvrBaselineAtVersionZero(mv);
+        // Synthetic version: no Iceberg snapshot with this id exists on the mock native table,
+        // so commit-time resolution must degrade to an empty per-table map.
+        advanceTableVersionTo(999999L);
+        mockListTableDeltaTraits(ImmutableList.of(
+                TvrTableDeltaTrait.ofMonotonic(
+                        TvrTableDelta.of(TvrVersion.of(0L), TvrVersion.of(999999L)),
+                        TvrDeltaStats.EMPTY)));
+
+        MVTaskRunProcessor processor = getMVTaskRunProcessor(mv);
+        Assertions.assertInstanceOf(MVIVMRefreshProcessor.class, processor.getMVRefreshProcessor());
+
+        MVTaskRunExtraMessage extraMessage =
+                processor.getMvTaskRunContext().getStatus().getMvTaskRunExtraMessage();
+        Map<String, Map<String, String>> versionRanges = extraMessage.getImvSourceVersionRange();
+        Assertions.assertEquals(Map.of("start", "0", "end", "999999"),
+                versionRanges.get("iceberg0.unpartitioned_db.t0"),
+                "imvSourceVersionRange should record the consumed TVR range, got: " + versionRanges);
+        Assertions.assertTrue(extraMessage.toString().contains("\"imvSourceVersionRange\""),
+                "extra message JSON should contain imvSourceVersionRange: " + extraMessage);
+
+        Map<String, String> timestampRange =
+                extraMessage.getImvSourceTimestampRange().get("iceberg0.unpartitioned_db.t0");
+        Assertions.assertNotNull(timestampRange,
+                "imvSourceTimestampRange should have an entry per staged base table");
+        Assertions.assertTrue(timestampRange.isEmpty(),
+                "unresolvable snapshot ids should degrade to an empty map, got: " + timestampRange);
+    }
+
+    /**
+     * A run skipped because no base table changed must still record the window: every delta is a
+     * point range, which is the evidence that the bookmark had caught up with the base table head.
+     */
+    @Test
+    public void testImvSourceVersionRangeRecordedOnSkippedRun() throws Exception {
+        String query = "SELECT id, data, date FROM `iceberg0`.`unpartitioned_db`.`t0` as a;";
+        MaterializedView mv = createMaterializedViewWithRefreshMode(query, "incremental");
+        seedTvrBaselineAtVersionZero(mv);
+        // Live version equal to the seeded baseline, so the delta is (0, 0] and the run is skipped.
+        advanceTableVersionTo(0L);
+
+        MVTaskRunProcessor processor = getMVTaskRunProcessor(mv);
+        Assertions.assertInstanceOf(MVIVMRefreshProcessor.class, processor.getMVRefreshProcessor());
+
+        MVTaskRunExtraMessage extraMessage =
+                processor.getMvTaskRunContext().getStatus().getMvTaskRunExtraMessage();
+        Assertions.assertEquals(Map.of("start", "0", "end", "0"),
+                extraMessage.getImvSourceVersionRange().get("iceberg0.unpartitioned_db.t0"),
+                "a skipped run should record start == end, got: "
+                        + extraMessage.getImvSourceVersionRange());
+    }
+
+    /**
+     * When IVM planning fails after the TVR deltas were staged and the hybrid processor falls
+     * back to PCT, the task run must not keep source ranges from the abandoned IVM attempt.
+     */
+    @Test
+    public void testImvSourceRangesNotRecordedOnPctFallback() throws Exception {
+        String query = "SELECT id, data, date FROM `iceberg0`.`unpartitioned_db`.`t0` as a;";
+        MaterializedView mv = createMaterializedViewWithRefreshMode(query, "auto");
+        seedTvrBaselineAtVersionZero(mv);
+        advanceTableVersionTo(2);
+        mockListTableDeltaTraits(ImmutableList.of(
+                TvrTableDeltaTrait.ofMonotonic(
+                        TvrTableDelta.of(TvrVersion.of(0L), TvrVersion.of(2L)),
+                        TvrDeltaStats.EMPTY)));
+        // Fail IVM plan generation after the TVR deltas were staged; the PCT fallback
+        // builds its plan from getTaskDefinition() and is unaffected.
+        new MockUp<MaterializedView>() {
+            @Mock
+            public String getIVMTaskDefinition(String selectSql) {
+                throw new SemanticException("injected IVM plan failure");
+            }
+        };
+
+        MVTaskRunProcessor processor = getMVTaskRunProcessor(mv);
+        Assertions.assertInstanceOf(MVHybridRefreshProcessor.class, processor.getMVRefreshProcessor());
+        MVHybridRefreshProcessor hybrid = (MVHybridRefreshProcessor) processor.getMVRefreshProcessor();
+        Assertions.assertInstanceOf(MVPCTRefreshProcessor.class, hybrid.getCurrentProcessor());
+
+        MVTaskRunExtraMessage extraMessage =
+                processor.getMvTaskRunContext().getStatus().getMvTaskRunExtraMessage();
+        Assertions.assertTrue(extraMessage.getImvSourceVersionRange().isEmpty(),
+                "PCT fallback must not keep IVM source ranges, got: "
+                        + extraMessage.getImvSourceVersionRange());
+        Assertions.assertTrue(extraMessage.getImvSourceTimestampRange().isEmpty(),
+                "PCT fallback must not keep IVM source timestamps, got: "
+                        + extraMessage.getImvSourceTimestampRange());
+    }
+
+    /**
+     * Verify commit times of the consumed snapshot range are recorded as imvSourceTimestampRange
+     * when the source snapshots are resolvable on the native Iceberg table.
+     */
+    @Test
+    public void testImvSourceTimestampRangeRecordedOnExtraMessage() throws Exception {
+        String query = "SELECT id, data, date FROM `iceberg0`.`partitioned_db`.`t1`";
+        MaterializedView mv = createMaterializedViewWithRefreshMode(query, "incremental", "`date`", null);
+
+        MockIcebergMetadata mockIcebergMetadata =
+                (MockIcebergMetadata) connectContext.getGlobalStateMgr().getMetadataMgr()
+                        .getOptionalMetadata(MockIcebergMetadata.MOCKED_ICEBERG_CATALOG_NAME).get();
+        org.apache.iceberg.Table nativeTable = ((IcebergTable) MvUtils.getTableWithIdentifier(
+                mv.getBaseTableInfos().get(0)).get()).getNativeTable();
+        // Two real Iceberg commits so both range endpoints have resolvable commit times.
+        mockIcebergMetadata.addRowsToPartition("partitioned_db", "t1", 10, "date=2020-01-02");
+        long startSnapshotId = nativeTable.currentSnapshot().snapshotId();
+        mockIcebergMetadata.addRowsToPartition("partitioned_db", "t1", 10, "date=2020-01-03");
+        long endSnapshotId = nativeTable.currentSnapshot().snapshotId();
+
+        Map<BaseTableInfo, TvrVersionRange> tvrMap = mv.getRefreshScheme().getAsyncRefreshContext()
+                .getBaseTableInfoTvrVersionRangeMap();
+        for (BaseTableInfo info : mv.getBaseTableInfos()) {
+            tvrMap.put(info, TvrTableSnapshot.of(startSnapshotId));
+        }
+        advanceTableVersionTo(endSnapshotId);
+        mockListTableDeltaTraits(ImmutableList.of(
+                TvrTableDeltaTrait.ofMonotonic(
+                        TvrTableDelta.of(TvrVersion.of(startSnapshotId), TvrVersion.of(endSnapshotId)),
+                        TvrDeltaStats.EMPTY)));
+
+        MVTaskRunProcessor processor = getMVTaskRunProcessor(mv);
+        Assertions.assertInstanceOf(MVIVMRefreshProcessor.class, processor.getMVRefreshProcessor());
+
+        MVTaskRunExtraMessage extraMessage =
+                processor.getMvTaskRunContext().getStatus().getMvTaskRunExtraMessage();
+        String tableKey = "iceberg0.partitioned_db.t1";
+        Assertions.assertEquals(
+                Map.of("start", String.valueOf(startSnapshotId), "end", String.valueOf(endSnapshotId)),
+                extraMessage.getImvSourceVersionRange().get(tableKey),
+                "got: " + extraMessage.getImvSourceVersionRange());
+        Assertions.assertEquals(
+                Map.of("start", String.valueOf(nativeTable.snapshot(startSnapshotId).timestampMillis()),
+                        "end", String.valueOf(nativeTable.snapshot(endSnapshotId).timestampMillis())),
+                extraMessage.getImvSourceTimestampRange().get(tableKey),
+                "got: " + extraMessage.getImvSourceTimestampRange());
+    }
+
+    @Test
+    public void testIncrementalFirstRefreshRoutesToHybridForPctBaseline() throws Exception {
+        // Empty TVR baseline: factory must route to hybrid so PCT establishes the baseline.
+        String query = "SELECT id, data, date FROM `iceberg0`.`unpartitioned_db`.`t0` as a;";
+        MaterializedView mv = createMaterializedViewWithRefreshMode(query, "incremental");
+        Assertions.assertEquals(MaterializedView.RefreshMode.INCREMENTAL, mv.getCurrentRefreshMode());
+        Assertions.assertTrue(
+                mv.getRefreshScheme().getAsyncRefreshContext().getBaseTableInfoTvrVersionRangeMap().isEmpty());
+
+        MVTaskRunProcessor mvTaskRunProcessor = getMVTaskRunProcessor(mv);
+        Assertions.assertInstanceOf(MVHybridRefreshProcessor.class, mvTaskRunProcessor.getMVRefreshProcessor());
+    }
+
+    @Test
+    public void testIncrementalSubsequentRefreshUsesPureIvm() throws Exception {
+        // All base tables have a baseline: factory must route to pure IVM (no fallback).
+        String query = "SELECT id, data, date FROM `iceberg0`.`unpartitioned_db`.`t0` as a;";
+        MaterializedView mv = createMaterializedViewWithRefreshMode(query, "incremental");
+        Assertions.assertEquals(MaterializedView.RefreshMode.INCREMENTAL, mv.getCurrentRefreshMode());
+        seedTvrBaselineAtVersionZero(mv);
+
+        MVTaskRunProcessor mvTaskRunProcessor = getMVTaskRunProcessor(mv);
+        Assertions.assertInstanceOf(MVIVMRefreshProcessor.class, mvTaskRunProcessor.getMVRefreshProcessor());
+    }
+
+    @Test
+    public void testIncrementalRefreshRoutesToHybridWhenAnyBaseTableMissingBaseline() throws Exception {
+        // Map non-empty but current BaseTableInfo has no entry (e.g. after a metadata repair
+        // that rewrote keys without updating baseTableInfoTvrVersionRangeMap). Factory must
+        // still route to hybrid so PCT can rebuild the missing baseline.
+        String query = "SELECT id, data, date FROM `iceberg0`.`unpartitioned_db`.`t0` as a;";
+        MaterializedView mv = createMaterializedViewWithRefreshMode(query, "incremental");
+        Assertions.assertEquals(MaterializedView.RefreshMode.INCREMENTAL, mv.getCurrentRefreshMode());
+
+        Map<BaseTableInfo, TvrVersionRange> tvrMap = mv.getRefreshScheme().getAsyncRefreshContext()
+                .getBaseTableInfoTvrVersionRangeMap();
+        BaseTableInfo current = mv.getBaseTableInfos().get(0);
+        BaseTableInfo stale = new BaseTableInfo(current.getCatalogName(), current.getDbName(),
+                current.getTableName(), "stale-table-identifier");
+        tvrMap.put(stale, TvrTableSnapshot.of(0L));
+
+        MVTaskRunProcessor mvTaskRunProcessor = getMVTaskRunProcessor(mv);
+        Assertions.assertInstanceOf(MVHybridRefreshProcessor.class, mvTaskRunProcessor.getMVRefreshProcessor());
+    }
+
+    @Test
+    public void testIncrementalRefreshSurfacesPartitionShapeChangeWhenNoDeltaTraits() throws Exception {
+        String query = "SELECT id, data, date FROM `iceberg0`.`unpartitioned_db`.`t0` as a;";
+        MaterializedView mv = createMaterializedViewWithRefreshMode(query, "incremental");
+        seedTvrBaselineAtVersionZero(mv);
+        advanceTableVersionTo(1);
+        mockListTableDeltaTraits(ImmutableList.of());
+
+        Throwable thrown = Assertions.assertThrows(Throwable.class, () -> getIVMRefreshedExecPlan(mv));
+        String chain = collectMessages(thrown);
+        Assertions.assertTrue(chain.contains("no tvr delta traits"),
+                "expected 'no tvr delta traits' in chain, got: " + chain);
+        Assertions.assertTrue(chain.contains("Drop and recreate"),
+                "expected drop-and-recreate guidance in chain, got: " + chain);
+    }
+
+    @Test
+    public void testIncrementalRefreshSurfacesPartitionShapeChangeWhenLineageBroken() throws Exception {
+        String query = "SELECT id, data, date FROM `iceberg0`.`unpartitioned_db`.`t0` as a;";
+        MaterializedView mv = createMaterializedViewWithRefreshMode(query, "incremental");
+        seedTvrBaselineAtVersionZero(mv);
+        advanceTableVersionTo(1);
+        mockListTableDeltaTraitsThrowsConnector(
+                "Starting snapshot (exclusive) 0 is not a parent ancestor of end snapshot 1");
+
+        Throwable thrown = Assertions.assertThrows(Throwable.class, () -> getIVMRefreshedExecPlan(mv));
+        String chain = collectMessages(thrown);
+        Assertions.assertTrue(chain.contains("snapshot ancestry broken"),
+                "expected 'snapshot ancestry broken' in chain, got: " + chain);
+        Assertions.assertTrue(chain.contains("Drop and recreate"),
+                "expected drop-and-recreate guidance in chain, got: " + chain);
+        Assertions.assertTrue(chain.contains("is not a parent ancestor"),
+                "expected original connector reason preserved in chain, got: " + chain);
+    }
+
+    private static String collectMessages(Throwable t) {
+        StringBuilder sb = new StringBuilder();
+        Throwable cur = t;
+        while (cur != null) {
+            sb.append(cur.getMessage()).append('\n');
+            if (cur.getCause() == cur) {
+                break;
+            }
+            cur = cur.getCause();
+        }
+        return sb.toString();
+    }
+
+    private static TaskRun nextBatchOf(MVRefreshProcessor executed) {
+        if (executed instanceof MVHybridRefreshProcessor hybrid) {
+            return hybrid.getCurrentProcessor().getNextTaskRun();
+        }
+        return executed.getNextTaskRun();
+    }
+
+    private static void runRemainingBatches(MVRefreshProcessor firstBatch) throws Exception {
+        for (TaskRun batch = nextBatchOf(firstBatch); batch != null;
+                batch = nextBatchOf(getMVTaskRunProcessor(batch).getMVRefreshProcessor())) {
+            initAndExecuteTaskRun(batch);
+        }
+    }
+
+    private static long tvrBaselineVersion(MaterializedView mv) {
+        Map<BaseTableInfo, TvrVersionRange> baseline =
+                mv.getRefreshScheme().getAsyncRefreshContext().getBaseTableInfoTvrVersionRangeMap();
+        Assertions.assertEquals(1, baseline.size(), "baseline: " + baseline);
+        return baseline.values().iterator().next().to().getVersion();
+    }
+
+    @Test
+    public void testIncrementalRefreshSurfacesPartitionShapeChangeOnNonAppendOnly() throws Exception {
+        String query = "SELECT id, data, date FROM `iceberg0`.`unpartitioned_db`.`t0` as a;";
+        MaterializedView mv = createMaterializedViewWithRefreshMode(query, "incremental");
+        seedTvrBaselineAtVersionZero(mv);
+        advanceTableVersionTo(1);
+        mockListTableDeltaTraits(ImmutableList.of(
+                TvrTableDeltaTrait.ofRetractable(
+                        TvrTableDelta.of(0L, 1L), TvrDeltaStats.EMPTY)));
+
+        Throwable thrown = Assertions.assertThrows(Throwable.class, () -> getIVMRefreshedExecPlan(mv));
+        String chain = collectMessages(thrown);
+        Assertions.assertTrue(chain.contains("non-append-only"),
+                "expected 'non-append-only' in chain, got: " + chain);
+        Assertions.assertTrue(chain.contains("Drop and recreate"),
+                "expected drop-and-recreate guidance in chain, got: " + chain);
+        String dbName = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(mv.getDbId()).getFullName();
+        Assertions.assertTrue(chain.contains("REFRESH MATERIALIZED VIEW `" + dbName + "`.`" + mv.getName() + "` FORCE"),
+                "expected the hint to name the view with its database, got: " + chain);
+    }
+
+    @Test
+    public void testIncrementalRefreshPropagatesNonAncestryConnectorError() throws Exception {
+        String query = "SELECT id, data, date FROM `iceberg0`.`unpartitioned_db`.`t0` as a;";
+        MaterializedView mv = createMaterializedViewWithRefreshMode(query, "incremental");
+        seedTvrBaselineAtVersionZero(mv);
+        advanceTableVersionTo(1);
+        String unrelatedConnectorMessage = "transient connector failure: io error reading manifest list";
+        mockListTableDeltaTraitsThrowsConnector(unrelatedConnectorMessage);
+
+        Throwable thrown = Assertions.assertThrows(Throwable.class, () -> getIVMRefreshedExecPlan(mv));
+        String chain = collectMessages(thrown);
+        Assertions.assertTrue(chain.contains(unrelatedConnectorMessage),
+                "expected original connector message preserved in chain, got: " + chain);
+        Assertions.assertFalse(chain.contains("Drop and recreate"),
+                "drop-and-recreate hint must not apply to non-ancestry connector failures, got: " + chain);
+        Assertions.assertFalse(chain.contains("snapshot ancestry broken"),
+                "ancestry-broken framing must not apply to non-ancestry connector failures, got: " + chain);
+        Assertions.assertFalse(chain.contains(MaterializedViewExceptions.FE_NON_APPEND_ONLY_MARKER),
+                "non-append-only breaking framing must not apply to non-ancestry connector failures, got: " + chain);
     }
 }

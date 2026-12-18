@@ -15,10 +15,24 @@
 set(LIBRARY_OUTPUT_PATH "${BUILD_DIR}/src/common")
 
 set(COMMON_FILES
+  bloom_filter.cpp
+  block_split_bloom_filter.cpp
+  bthread_timer.cpp
+  brpc/brpc_connection_load.cpp
+  brpc/brpc_stub_cache.cpp
+  brpc/internal_service_recoverable_stub.cpp
+  brpc/lake_service_recoverable_stub.cpp
   brpc_helper.cpp
   configbase.cpp
+  config_update_registry.cpp
   config.cpp
+  crash_watchdog.cpp
+  flexible_partial_update.cpp
+  glog_init.cpp
+  greplog.cpp
   memory/column_allocator.cpp
+  metrics/process_metrics_registry.cpp
+  metrics/thread_pool_metric_group.cpp
   runtime_profile.cpp
   stack_util.cpp
   system/backend_options.cpp
@@ -32,12 +46,15 @@ set(COMMON_FILES
   thread/thread.cpp
   thread/threadpool.cpp
   s3_uri.cpp
+  storage_define.cpp
   process_exit.cpp
   util/bthreads/executor.cpp
   util/debug_util.cpp
   util/misc.cpp
   util/stack_trace_mutex.cpp
   util/table_metrics.cpp
+  util/thrift_client_cache.cpp
+  util/thrift_key_redaction.cpp
   util/thrift_client.cpp
   util/thrift_server.cpp
   util/thrift_util.cpp
@@ -45,13 +62,28 @@ set(COMMON_FILES
 )
 
 if (APPLE)
-    list(APPEND COMMON_FILES tracer_mac_shim.cpp)
+    list(APPEND COMMON_FILES
+        tracer_mac_shim.cpp
+        system/cpu_info_darwin.cpp
+    )
+elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(APPEND COMMON_FILES
+        tracer.cpp
+        system/cpu_info_linux.cpp
+    )
 else()
-    list(APPEND COMMON_FILES tracer.cpp)
+    message(FATAL_ERROR "CpuInfo supports only Linux and Darwin")
 endif()
 
 if ("${CMAKE_BUILD_TARGET_ARCH}" STREQUAL "x86" OR "${CMAKE_BUILD_TARGET_ARCH}" STREQUAL "x86_64")
-    list(APPEND COMMON_FILES util/minidump.cpp)
+    list(APPEND COMMON_FILES
+        util/minidump.cpp
+        system/cpu_info_x86.cpp
+    )
+elseif ("${CMAKE_BUILD_TARGET_ARCH}" STREQUAL "aarch64")
+    list(APPEND COMMON_FILES system/cpu_info_arm64.cpp)
+else()
+    message(FATAL_ERROR "CpuInfo supports only x86 and aarch64")
 endif()
 
 ADD_BE_LIB(Common

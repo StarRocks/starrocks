@@ -30,7 +30,7 @@ namespace starrocks::lake {
 
 class TabletManager;
 
-void vacuum(TabletManager* tablet_mgr, const VacuumRequest& request, VacuumResponse* response);
+void vacuum(TabletManager* tablet_mgr, const VacuumRequest& request, VacuumResponse* response, int64_t deadline_ms = 0);
 
 // REQUIRES:
 //  - tablet_mgr != NULL
@@ -39,6 +39,9 @@ void vacuum(TabletManager* tablet_mgr, const VacuumRequest& request, VacuumRespo
 void delete_tablets(TabletManager* tablet_mgr, const DeleteTabletRequest& request, DeleteTabletResponse* response);
 
 void delete_txn_log(TabletManager* tablet_mgr, const DeleteTxnLogRequest& request, DeleteTxnLogResponse* response);
+
+// Deleted paths may use another tablet's root as an anchor. Also evict the owning tablet's cache key.
+void erase_tablet_metadata_from_metacache(TabletManager* tablet_mgr, const std::vector<std::string>& metafiles);
 
 // Batch delete files.
 // REQUIRE: All files in |paths| have the same file system scheme.
@@ -64,6 +67,22 @@ StatusOr<int64_t> garbage_file_check(std::string_view root_location);
 Status vacuum_txn_log(std::string_view root_location, int64_t min_active_txn_id, int64_t* vacuumed_files,
                       int64_t* vacuumed_file_size);
 
+// Reclaim expired load_spill files under |root_location|.
+//
+// Two layouts coexist and are scanned at distinct paths:
+//   - Active flat layout `<root>/load_spill_txns/<txn_id_hex>_..._<seq>`: always scanned.
+//     A file is reclaimable iff its parsed leading hex txn_id < |min_active_txn_id|.
+//     Subdirectories under load_spill_txns/ are unexpected and only logged, never deleted.
+//   - Legacy `<root>/load_spill/<load_id_uuid>/`: scanned only when |cleanup_legacy_load_spill|
+//     is true; in that case the entire subtree is reclaimed in one shot. When false the tree
+//     is skipped (a throttled INFO is logged). See implementation for the safety argument.
+//
+// |*deleted_files|, if non-null, is incremented by the number of flat-layout files reclaimed,
+// plus 1 logical unit when the legacy subtree was recursively reclaimed (the recursive delete
+// does not surface a per-file count).
+Status vacuum_load_spill(std::string_view root_location, int64_t min_active_txn_id, bool cleanup_legacy_load_spill,
+                         int64_t* deleted_files = nullptr);
+
 StatusOr<std::pair<std::list<std::string>, std::list<std::string>>> list_meta_files(
         FileSystem* fs, const std::string& metadata_root_location);
 
@@ -75,7 +94,14 @@ StatusOr<std::map<std::string, DirEntry>> find_orphan_data_files(FileSystem* fs,
 
 Status do_delete_files(FileSystem* fs, const std::vector<std::string>& paths);
 
-// drop tablet data cache, starts from `version`
-Status drop_tablet_cache(TabletManager* tablet_mgr, int64_t tablet_id, int64_t version);
+// The number of metadata versions of one tablet that drop_tablet_cache() walks at most.
+inline constexpr int64_t kDropTabletCacheMaxWalkVersions = 16;
+
+// Drops the local cache of the data files referenced by the metadata of |tablet_id|. The walk starts at |version| and
+// follows prev_garbage_version through at most kDropTabletCacheMaxWalkVersions versions. Dropping the cache is best
+// effort and reads nothing from storage: the walk uses only the metadata already in the metadata cache and stops at the
+// first version that is not there, and only the files whose size is recorded are dropped. The cache of the other files
+// is left to the cache's own eviction.
+void drop_tablet_cache(TabletManager* tablet_mgr, int64_t tablet_id, int64_t version);
 
 } // namespace starrocks::lake

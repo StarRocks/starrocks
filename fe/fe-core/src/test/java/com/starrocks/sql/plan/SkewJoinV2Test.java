@@ -300,6 +300,41 @@ public class SkewJoinV2Test extends PlanTestBase {
     }
 
     @Test
+    public void testSkewJoinV2KeepsDerivedDictExprs() throws Exception {
+        boolean oldMockDictManager = FeConstants.USE_MOCK_DICT_MANAGER;
+        boolean oldLowCardinality = connectContext.getSessionVariable().isEnableLowCardinalityOptimize();
+        try {
+            FeConstants.USE_MOCK_DICT_MANAGER = true;
+            connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
+
+            // t1.u is a DERIVED dict (upper over S_ADDRESS) defined below the shuffle that the skew
+            // rewrite replaces with split produce/consume; the fragments above must still receive its
+            // global dict expr, otherwise BE cannot build the dictionary to decode u.
+            String sql = "select ifnull(t1.u, 'x') v, s2.S_ADDRESS from " +
+                    "(select distinct upper(S_ADDRESS) u, S_SUPPKEY k from supplier) t1 " +
+                    "join[skew|t1.k(1,2)] supplier s2 on t1.k = s2.S_SUPPKEY";
+            String plan = getVerboseExplain(sql);
+            // the top fragment evaluates ifnull() as a DictMapping over the derived dict 21 ...
+            assertContains(plan, "18 <-> DictDecode([21: upper, INT, true], [ifnull[(<place-holder>, 'x')");
+            // ... so it must carry 21's global dict expr (it arrives through the split consumers)
+            assertContains(plan, "  RESULT SINK\n" +
+                    "\n" +
+                    "  Global Dict Exprs:\n" +
+                    "    21: DictDefine(19: S_ADDRESS, [upper(<place-holder>)])\n" +
+                    "\n" +
+                    "  13:Decode");
+            // and the split-producing fragment keeps the exprs of the fragment it was built from
+            assertContains(plan, "  Split expr: [1: S_SUPPKEY, INT, false] IN (1, 2)\n" +
+                    "\n" +
+                    "  Global Dict Exprs:\n" +
+                    "    21: DictDefine(19: S_ADDRESS, [upper(<place-holder>)])");
+        } finally {
+            FeConstants.USE_MOCK_DICT_MANAGER = oldMockDictManager;
+            connectContext.getSessionVariable().setEnableLowCardinalityOptimize(oldLowCardinality);
+        }
+    }
+
+    @Test
     public void testSkewJoinV2WithComplexPredicate1() throws Exception {
         String sql = "select v2, v5 from t0 join[skew|t0.v1(1,2)] t1 on abs(v1) = abs(v4) ";
         String sqlPlan = getVerboseExplain(sql);
@@ -882,5 +917,26 @@ public class SkewJoinV2Test extends PlanTestBase {
                 "  |  child exprs:\n" +
                 "  |      [1: c_key, INT, false] | [13: c_key, INT, true]\n" +
                 "  |      [1: c_key, INT, false] | [13: c_key, INT, true]");
+    }
+
+    // The rows with a NULL key bypass the join, so they must leave the NULL branch as the join would emit them: the
+    // join projection and predicate read the right side as NULLs instead of columns the branch does not have.
+    @Test
+    public void testSkewJoinV2NullSkewLeftJoinKeepsJoinProjectionAndPredicate() throws Exception {
+        String sql = "select v2, ifnull(v5, 0) from t0 left join[skew|t0.v1(null)] t1 on v1 = v4";
+        String plan = getFragmentPlan(sql);
+        assertContains(plan, "  |----7:Project\n" +
+                "  |    |  <slot 2> : 2: v2\n" +
+                "  |    |  <slot 7> : ifnull(NULL, 0)\n" +
+                "  |    |  \n" +
+                "  |    6:EXCHANGE");
+
+        sql = "select v2 from t0 left join[skew|t0.v1(null)] t1 on v1 = v4 where coalesce(v5, v2) > 3";
+        plan = getFragmentPlan(sql);
+        assertContains(plan, "other predicates: coalesce(5: v5, 2: v2) > 3");
+        assertContains(plan, "  |    7:SELECT\n" +
+                "  |    |  predicates: coalesce(NULL, 2: v2) > 3\n" +
+                "  |    |  \n" +
+                "  |    6:EXCHANGE");
     }
 }

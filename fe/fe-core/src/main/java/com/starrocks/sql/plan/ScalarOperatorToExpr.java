@@ -17,6 +17,7 @@ package com.starrocks.sql.plan;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.TableName;
 import com.starrocks.common.FeConstants;
 import com.starrocks.planner.SlotDescriptor;
@@ -131,8 +132,7 @@ public class ScalarOperatorToExpr {
         private final Map<ColumnRefOperator, ScalarOperator> projectOperatorMap;
 
         public FormatterContext(Map<ColumnRefOperator, Expr> variableToSlotRef) {
-            this.colRefToExpr = variableToSlotRef;
-            this.projectOperatorMap = new HashMap<>();
+            this(variableToSlotRef, new HashMap<>());
         }
 
         public FormatterContext(Map<ColumnRefOperator, Expr> variableToSlotRef,
@@ -419,7 +419,8 @@ public class ScalarOperatorToExpr {
             if (predicate.isRegexp()) {
                 expr = new LikePredicate(LikePredicate.Operator.REGEXP, child1, child2);
             } else {
-                expr = new LikePredicate(LikePredicate.Operator.LIKE, child1, child2);
+                expr = new LikePredicate(LikePredicate.Operator.LIKE, child1, child2,
+                        com.starrocks.sql.parser.NodePosition.ZERO, predicate.hasExplicitEscape());
             }
 
             expr.setType(BooleanType.BOOLEAN);
@@ -430,7 +431,7 @@ public class ScalarOperatorToExpr {
         public Expr visitMatchExprOperator(MatchExprOperator operator, FormatterContext context) {
             Expr child1 = buildExpr.build(operator.getChild(0), context);
             Expr child2 = buildExpr.build(operator.getChild(1), context);
-            return new MatchExpr(operator.getMatchOperator(), child1, child2);
+            return new MatchExpr(operator.getMatchOperator(), child1, child2, operator.getGinProperties());
         }
 
         @Override
@@ -439,6 +440,15 @@ public class ScalarOperatorToExpr {
             Expr callExpr;
             if (!FeConstants.runningUnitTest && SPMFunctions.isSPMFunctions(call)) {
                 throw UnsupportedException.unsupportedException("spm function only used in create baseline stmt");
+            }
+            // trim/ltrim/rtrim(str, remove_str): the BE reads remove_str once when it prepares the function and
+            // fails the query if it is not constant. Checked here rather than in the analyzer because a column of a
+            // derived table or CTE that projects a constant is only replaced by that constant during planning.
+            if ((fnName.equalsIgnoreCase(FunctionSet.TRIM) || fnName.equalsIgnoreCase(FunctionSet.LTRIM) ||
+                    fnName.equalsIgnoreCase(FunctionSet.RTRIM)) && call.getChildren().size() == 2 &&
+                    !call.getChild(1).isConstant()) {
+                throw new SemanticException(String.format("The second parameter of %s must be a constant string",
+                        fnName.toLowerCase()));
             }
             switch (fnName.toLowerCase()) {
                 /*
@@ -554,7 +564,17 @@ public class ScalarOperatorToExpr {
                     callExpr.setIgnoreNulls(call.getIgnoreNulls());
                     break;
                 default:
-                    List<Expr> arg = call.getChildren().stream()
+                    Preconditions.checkNotNull(call.getFunction());
+                    List<ScalarOperator> semanticChildren = call.getChildren();
+                    if (call.getFunction().isAI()) {
+                        Preconditions.checkState(!call.getFunction().hasVarArgs(),
+                                "AI functions must have fixed semantic arity");
+                        int semanticArity = call.getFunction().getNumArgs();
+                        Preconditions.checkState(call.getChildren().size() == semanticArity + 1,
+                                "AI call must contain exactly one optimizer-only occurrence child");
+                        semanticChildren = call.getChildren().subList(0, semanticArity);
+                    }
+                    List<Expr> arg = semanticChildren.stream()
                             .map(expr -> buildExpr.build(expr, context))
                             .collect(Collectors.toList());
                     if (call.isCountStar()) {
@@ -562,7 +582,6 @@ public class ScalarOperatorToExpr {
                     } else {
                         callExpr = new FunctionCallExpr(call.getFnName(), new FunctionParams(call.isDistinct(), arg));
                     }
-                    Preconditions.checkNotNull(call.getFunction());
                     ((FunctionCallExpr) callExpr).setFn(call.getFunction());
                     callExpr.setIgnoreNulls(call.getIgnoreNulls());
                     break;

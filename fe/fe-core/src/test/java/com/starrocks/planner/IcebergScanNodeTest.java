@@ -10,6 +10,7 @@ import com.starrocks.connector.CatalogConnectorMetadata;
 import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.ConnectorMgr;
 import com.starrocks.connector.ConnectorTblMetaInfoMgr;
+import com.starrocks.connector.GetRemoteFilesParams;
 import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.connector.exception.StarRocksConnectorException;
@@ -27,6 +28,7 @@ import com.starrocks.connector.iceberg.IcebergMetadata.RewriteData;
 import com.starrocks.connector.iceberg.IcebergRemoteFileInfo;
 import com.starrocks.connector.iceberg.IcebergRewriteData;
 import com.starrocks.connector.iceberg.IcebergRewriteDataJob;
+import com.starrocks.connector.iceberg.IcebergRewriteFileSelector;
 import com.starrocks.connector.iceberg.IcebergTableMORParams;
 import com.starrocks.connector.iceberg.IcebergTableOperation;
 import com.starrocks.credential.CloudConfiguration;
@@ -279,7 +281,7 @@ public class IcebergScanNodeTest {
             @Mocked PartitionSpec mockSpec) {
 
         new Expectations() {{
-            mockSource.getSourceFileScanOutputs(anyInt, anyLong, anyBoolean);
+            mockSource.getSourceFileScanOutputs(anyInt, (IcebergRewriteFileSelector) any);
             result = Collections.singletonList(mockTask);
             minTimes = 0;
             result = Collections.emptyList();
@@ -303,11 +305,11 @@ public class IcebergScanNodeTest {
         }};
 
         IcebergRewriteData rewriteData = new IcebergRewriteData();
-        rewriteData.setSource(mockSource);
+        rewriteData.addSource(mockSource);
         rewriteData.setBatchSize(10 * 1024);
         rewriteData.setMaxScanRangeLength(5);
 
-        rewriteData.buildNewScanNodeRange(10512L, false);
+        rewriteData.buildNewScanNodeRange(IcebergRewriteFileSelector.withDefaults(false, 10512L));
 
         Assertions.assertTrue(rewriteData.hasMoreTaskGroup(), "task group should exist");
         List<RemoteFileInfo> group = rewriteData.nextTaskGroup();
@@ -548,6 +550,10 @@ public class IcebergScanNodeTest {
 
         Assertions.assertTrue(sinkExtra.getScannedDataFiles().contains(df));
         Assertions.assertTrue(sinkExtra.getAppliedDeleteFiles().contains(del));
+
+        Assertions.assertNull(sinkExtra.getBaseSnapshotId());
+        sinkExtra.setBaseSnapshotId(42L);
+        Assertions.assertEquals(42L, sinkExtra.getBaseSnapshotId());
     }
 
     @Test
@@ -600,6 +606,198 @@ public class IcebergScanNodeTest {
         Assertions.assertTrue(info2.isIs_rewrite());
     }
 
+    private IcebergMetadata.IcebergSinkExtra runFillRewriteFiles(boolean rewriteAll, boolean hasPartitionFilter,
+                                                                 Set<DeleteFile> posDeletes,
+                                                                 Set<DeleteFile> eqDeletes,
+                                                                 Set<DataFile> scannedDataFiles) throws Exception {
+        IcebergRewriteStmt rewriteStmt = Mockito.mock(IcebergRewriteStmt.class);
+        Mockito.when(rewriteStmt.rewriteAll()).thenReturn(rewriteAll);
+        Mockito.when(rewriteStmt.hasPartitionFilter()).thenReturn(hasPartitionFilter);
+
+        IcebergScanNode scanNode = Mockito.mock(IcebergScanNode.class);
+        Mockito.when(scanNode.getPlanNodeName()).thenReturn("IcebergScanNode");
+        Mockito.when(scanNode.getPosAppliedDeleteFiles()).thenReturn(posDeletes);
+        Mockito.when(scanNode.getEqualAppliedDeleteFiles()).thenReturn(eqDeletes);
+        Mockito.when(scanNode.getScannedDataFiles()).thenReturn(scannedDataFiles);
+
+        PlanFragment fragment = Mockito.mock(PlanFragment.class);
+        Mockito.when(fragment.collectScanNodes()).thenReturn(Map.of(new PlanNodeId(0), scanNode));
+        ExecPlan execPlan = Mockito.mock(ExecPlan.class);
+        Mockito.when(execPlan.getFragments()).thenReturn(new ArrayList<>(List.of(fragment)));
+
+        StmtExecutor executor = new StmtExecutor(new ConnectContext(), Mockito.mock(StatementBase.class));
+        return executor.fillRewriteFiles(rewriteStmt, execPlan, new ArrayList<>(),
+                new IcebergMetadata.IcebergSinkExtra());
+    }
+
+    private DeleteFile mockDeleteFile(String referencedDataFile) {
+        DeleteFile deleteFile = Mockito.mock(DeleteFile.class);
+        Mockito.when(deleteFile.referencedDataFile()).thenReturn(referencedDataFile);
+        return deleteFile;
+    }
+
+    private DataFile mockDataFileAt(String location) {
+        DataFile dataFile = Mockito.mock(DataFile.class);
+        Mockito.when(dataFile.location()).thenReturn(location);
+        return dataFile;
+    }
+
+    @Test
+    public void testFillRewriteFilesOnlyRemovesFileScopedPosDeletesOfRewrittenFiles() throws Exception {
+        DataFile rewritten = mockDataFileAt("oss://bucket/db/tbl/data/rewritten.parquet");
+        // Names the data file this rewrite removes -> dangling afterwards, safe to drop.
+        DeleteFile fileScopedOnRewritten = mockDeleteFile("oss://bucket/db/tbl/data/rewritten.parquet");
+        // Names a data file left untouched -> still needed.
+        DeleteFile fileScopedOnUntouched = mockDeleteFile("oss://bucket/db/tbl/data/untouched.parquet");
+        // Partition scoped: may apply to data files this rewrite did not read.
+        DeleteFile partitionScoped = mockDeleteFile(null);
+
+        IcebergMetadata.IcebergSinkExtra extra = runFillRewriteFiles(false, true,
+                Set.of(fileScopedOnRewritten, fileScopedOnUntouched, partitionScoped),
+                Set.of(), Set.of(rewritten));
+
+        Assertions.assertEquals(Set.of(fileScopedOnRewritten), extra.getAppliedDeleteFiles());
+        Assertions.assertEquals(Set.of(rewritten), extra.getScannedDataFiles());
+    }
+
+    @Test
+    public void testFillRewriteFilesRemovesAllPosDeletesOnWholeTableRewrite() throws Exception {
+        DataFile rewritten = mockDataFileAt("oss://bucket/db/tbl/data/rewritten.parquet");
+        DeleteFile fileScoped = mockDeleteFile("oss://bucket/db/tbl/data/rewritten.parquet");
+        // Partition scoped, but a whole-table rewrite leaves no untouched data file it could still apply to.
+        DeleteFile partitionScoped = mockDeleteFile(null);
+
+        IcebergMetadata.IcebergSinkExtra extra = runFillRewriteFiles(true, false,
+                Set.of(fileScoped, partitionScoped), Set.of(), Set.of(rewritten));
+
+        Assertions.assertEquals(Set.of(fileScoped, partitionScoped), extra.getAppliedDeleteFiles());
+    }
+
+    @Test
+    public void testFillRewriteFilesKeepsEqualityDeletesWhenScopedByFilter() throws Exception {
+        DataFile rewritten = mockDataFileAt("oss://bucket/db/tbl/data/rewritten.parquet");
+        DeleteFile eqDelete = mockDeleteFile(null);
+
+        // rewrite_all with a WHERE clause covers only the files that survived pruning, so an equality delete
+        // it applied may still apply to data files left untouched: dropping it would resurrect deleted rows.
+        IcebergMetadata.IcebergSinkExtra scoped = runFillRewriteFiles(true, true,
+                Set.of(), Set.of(eqDelete), Set.of(rewritten));
+        Assertions.assertTrue(scoped.getAppliedDeleteFiles().isEmpty());
+
+        // A whole-table rewrite reads every data file, so its equality deletes are all dangling.
+        IcebergMetadata.IcebergSinkExtra wholeTable = runFillRewriteFiles(true, false,
+                Set.of(), Set.of(eqDelete), Set.of(rewritten));
+        Assertions.assertEquals(Set.of(eqDelete), wholeTable.getAppliedDeleteFiles());
+    }
+
+    @Test
+    public void testExtractBaseSnapshotIdFromExecPlan() {
+        IcebergTable target = Mockito.mock(IcebergTable.class);
+        Mockito.when(target.getId()).thenReturn(42L);
+
+        IcebergScanNode scanNode = Mockito.mock(IcebergScanNode.class);
+        Mockito.when(scanNode.getIcebergTable()).thenReturn(target);
+        Mockito.when(scanNode.getBaseSnapshotId()).thenReturn(Optional.of(777L));
+
+        ExecPlan execPlan = Mockito.mock(ExecPlan.class);
+        Mockito.when(execPlan.getScanNodes()).thenReturn(new ArrayList<>(List.of(scanNode)));
+
+        Assertions.assertEquals(777L,
+                com.starrocks.sql.IcebergPlannerUtils.extractBaseSnapshotId(execPlan, target));
+
+        // Empty plan -> null.
+        ExecPlan empty = Mockito.mock(ExecPlan.class);
+        Mockito.when(empty.getScanNodes()).thenReturn(new ArrayList<>());
+        Assertions.assertNull(
+                com.starrocks.sql.IcebergPlannerUtils.extractBaseSnapshotId(empty, target));
+
+        // Scan over the target but with no plan-time snapshot -> null.
+        IcebergScanNode noSnap = Mockito.mock(IcebergScanNode.class);
+        Mockito.when(noSnap.getIcebergTable()).thenReturn(target);
+        Mockito.when(noSnap.getBaseSnapshotId()).thenReturn(Optional.empty());
+        ExecPlan planNoSnap = Mockito.mock(ExecPlan.class);
+        Mockito.when(planNoSnap.getScanNodes()).thenReturn(new ArrayList<>(List.of(noSnap)));
+        Assertions.assertNull(
+                com.starrocks.sql.IcebergPlannerUtils.extractBaseSnapshotId(planNoSnap, target));
+    }
+
+    @Test
+    public void testBuildIcebergFilterExprSkipsNonTargetIcebergScans() {
+        // Symmetric to testExtractBaseSnapshotIdSkipsNonTargetIcebergScans: same fix
+        // applies to buildIcebergFilterExpr, which previously picked the first
+        // IcebergScanNode regardless of which table it scanned. With a non-target
+        // source scan listed first, the helper must still consult only the target's
+        // scan. Verified two ways:
+        //   (1) the result is null because the target's predicate is null
+        //       (legacy code would have produced a non-null filter from the source's
+        //       predicate);
+        //   (2) Mockito.verify confirms the source's predicate getter is never called.
+        IcebergTable target = Mockito.mock(IcebergTable.class);
+        Mockito.when(target.getId()).thenReturn(100L);
+        Table nativeTable = Mockito.mock(Table.class);
+        Schema nativeSchema = Mockito.mock(Schema.class);
+        Mockito.when(target.getNativeTable()).thenReturn(nativeTable);
+        Mockito.when(nativeTable.schema()).thenReturn(nativeSchema);
+
+        IcebergTable source = Mockito.mock(IcebergTable.class);
+        Mockito.when(source.getId()).thenReturn(200L);
+
+        IcebergScanNode sourceScan = Mockito.mock(IcebergScanNode.class);
+        Mockito.when(sourceScan.getIcebergTable()).thenReturn(source);
+
+        IcebergScanNode targetScan = Mockito.mock(IcebergScanNode.class);
+        Mockito.when(targetScan.getIcebergTable()).thenReturn(target);
+        Mockito.when(targetScan.getIcebergJobPlanningPredicate()).thenReturn(null);
+
+        ExecPlan execPlan = Mockito.mock(ExecPlan.class);
+        Mockito.when(execPlan.getScanNodes())
+                .thenReturn(new ArrayList<>(List.of(sourceScan, targetScan)));
+
+        Assertions.assertNull(
+                com.starrocks.sql.IcebergPlannerUtils.buildIcebergFilterExpr(execPlan, target));
+        Mockito.verify(targetScan).getIcebergJobPlanningPredicate();
+        Mockito.verify(sourceScan, Mockito.never()).getIcebergJobPlanningPredicate();
+    }
+
+    @Test
+    public void testExtractBaseSnapshotIdSkipsNonTargetIcebergScans() {
+        // Simulates `UPDATE target SET ... WHERE id IN (SELECT id FROM source_iceberg)`:
+        // the plan contains two IcebergScanNodes (target + source). The helper must
+        // return the TARGET's plan-time snapshot id, not the source's — passing the
+        // source snapshot id into RowDelta.validateFromSnapshot would either be rejected
+        // by Iceberg (snapshot missing from target's history) or validate against an
+        // unrelated window.
+        IcebergTable target = Mockito.mock(IcebergTable.class);
+        Mockito.when(target.getId()).thenReturn(100L);
+        IcebergTable source = Mockito.mock(IcebergTable.class);
+        Mockito.when(source.getId()).thenReturn(200L);
+
+        // Source scan appears FIRST in the plan — the legacy "first IcebergScan wins"
+        // logic would have returned 999L, the wrong snapshot id.
+        IcebergScanNode sourceScan = Mockito.mock(IcebergScanNode.class);
+        Mockito.when(sourceScan.getIcebergTable()).thenReturn(source);
+        Mockito.when(sourceScan.getBaseSnapshotId()).thenReturn(Optional.of(999L));
+
+        IcebergScanNode targetScan = Mockito.mock(IcebergScanNode.class);
+        Mockito.when(targetScan.getIcebergTable()).thenReturn(target);
+        Mockito.when(targetScan.getBaseSnapshotId()).thenReturn(Optional.of(123L));
+
+        ExecPlan execPlan = Mockito.mock(ExecPlan.class);
+        Mockito.when(execPlan.getScanNodes())
+                .thenReturn(new ArrayList<>(List.of(sourceScan, targetScan)));
+
+        Assertions.assertEquals(123L,
+                com.starrocks.sql.IcebergPlannerUtils.extractBaseSnapshotId(execPlan, target));
+
+        // No scan matches the target (e.g. target is referenced only by the sink, not by
+        // any scan) -> null.
+        ExecPlan onlySource = Mockito.mock(ExecPlan.class);
+        Mockito.when(onlySource.getScanNodes())
+                .thenReturn(new ArrayList<>(List.of(sourceScan)));
+        Assertions.assertNull(
+                com.starrocks.sql.IcebergPlannerUtils.extractBaseSnapshotId(onlySource, target));
+    }
+
     @Test
     public void testGetSourceFileScanOutputsMixedScenarios() {
         // --- Mock DeleteFile ---
@@ -621,7 +819,8 @@ public class IcebergScanNodeTest {
         // --- Mock FileScanTask ---
         FileScanTask fileScanTask = Mockito.mock(FileScanTask.class);
         Mockito.when(fileScanTask.file()).thenReturn(dataFile);
-        Mockito.when(fileScanTask.deletes()).thenReturn(List.of(posDeleteFile, eqDeleteFile));
+        // Two partition-scoped position deletes must still pick the data file once, not once per delete.
+        Mockito.when(fileScanTask.deletes()).thenReturn(List.of(posDeleteFile, posDeleteFile, eqDeleteFile));
 
         // --- Mock IcebergRemoteFileInfo ---
         IcebergRemoteFileInfo icebergRemoteFileInfo = Mockito.mock(IcebergRemoteFileInfo.class);
@@ -662,9 +861,8 @@ public class IcebergScanNodeTest {
 
         List<FileScanTask> result = source.getSourceFileScanOutputs(
                 10, // maxSize
-                100L, // threshold - dataFile is 500, so it's too big
-                false // allFiles == false
-        );
+                // threshold - dataFile is 500, so it's too big
+                IcebergRewriteFileSelector.withDefaults(false, 100L));
 
         Assertions.assertEquals(1, result.size());
         Assertions.assertSame(fileScanTask, result.get(0));
@@ -841,20 +1039,22 @@ public class IcebergScanNodeTest {
         };
         new MockUp<IcebergRewriteData>() {
             @Mock
-            public void buildNewScanNodeRange(long fileSizeThreshold, boolean allFiles) {
+            public void buildNewScanNodeRange(IcebergRewriteFileSelector selector) {
                 return;
             }
         };
 
         new MockUp<IcebergRewriteStmt>() {
             @Mock
-            public void $init(InsertStmt base, boolean rewriteAll, boolean writeRowLineage) {
+            public void $init(InsertStmt base, boolean rewriteAll, boolean writeRowLineage, boolean hasPartitionFilter) {
                 //do nothing
             }
         };
 
         IcebergRewriteDataJob job = new IcebergRewriteDataJob(
-                "insert into t select * from t", false, 0L, 10L, 1L, false, context, alter);
+                "insert into t select * from t", "insert into t select * from t", false,
+                IcebergRewriteFileSelector.withDefaults(false, 0L), 10L, 1L, false,
+                context, alter);
 
         job.prepare();
         Deencapsulation.setField(job, "execPlan", execPlan);
@@ -924,7 +1124,7 @@ public class IcebergScanNodeTest {
         };
         new mockit.MockUp<IcebergRewriteStmt>() {
             @mockit.Mock
-            public void $init(InsertStmt base, boolean rewriteAll, boolean writeRowLineage) { /* no-op */ }
+            public void $init(InsertStmt base, boolean rewriteAll, boolean writeRowLineage, boolean hasPartitionFilter) { /* no-op */ }
         };
 
         StmtExecutor executor = Mockito.mock(StmtExecutor.class);
@@ -946,7 +1146,8 @@ public class IcebergScanNodeTest {
         };
 
         IcebergRewriteDataJob job = new IcebergRewriteDataJob(
-                "insert into t select 1", false, 0L, 10L, 1L, false, context, alter);
+                "insert into t select 1", "insert into t select 1", false,
+                IcebergRewriteFileSelector.withDefaults(false, 0L), 10L, 1L, false, context, alter);
 
         Deencapsulation.setField(job, "rewriteStmt", rewriteStmt);
         Deencapsulation.setField(job, "parsedStmt", parsedInsert);
@@ -1635,5 +1836,69 @@ public class IcebergScanNodeTest {
         AwsCloudCredential credential = awsConfig.getAwsCloudCredential();
         Assertions.assertEquals("AKIA_SINK_WRAPPED", credential.getAccessKey());
         Assertions.assertEquals("secret_sink_wrapped", credential.getSecretKey());
+    }
+
+    @Test
+    public void testSetupScanRangeLocationsPassesColumnNames(@Mocked GlobalStateMgr globalStateMgr,
+                                                               @Mocked MetadataMgr metadataMgr,
+                                                               @Mocked IcebergTable table,
+                                                               @Mocked Table nativeTable) throws Exception {
+        final GetRemoteFilesParams[] capturedParams = new GetRemoteFilesParams[1];
+        Schema nativeSchema = new Schema(
+                Types.NestedField.optional(1, "event_ts", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "src_ip4", Types.IntegerType.get()));
+
+        new Expectations() {{
+            table.getCatalogName(); result = "iceberg_catalog"; minTimes = 0;
+            table.getCatalogDBName(); result = "test_db"; minTimes = 0;
+            table.getCatalogTableName(); result = "test_tbl"; minTimes = 0;
+            table.getNativeTable(); result = nativeTable; minTimes = 0;
+            nativeTable.schema(); result = nativeSchema; minTimes = 0;
+            // setupScanRangeLocations filters required column names against the read schema (the
+            // targeted snapshot's schema for time travel, the current schema otherwise).
+            table.getReadSchema(); result = nativeSchema; minTimes = 0;
+            globalStateMgr.getMetadataMgr(); result = metadataMgr; minTimes = 0;
+            metadataMgr.getRemoteFiles((com.starrocks.catalog.Table) any, (GetRemoteFilesParams) any);
+            result = new mockit.Delegate() {
+                List<RemoteFileInfo> getRemoteFiles(com.starrocks.catalog.Table tbl,
+                                                     GetRemoteFilesParams params) {
+                    capturedParams[0] = params;
+                    return Collections.emptyList();
+                }
+            };
+            minTimes = 0;
+        }};
+
+        TupleDescriptor desc = new TupleDescriptor(new TupleId(0));
+        desc.setTable(table);
+
+        SlotDescriptor slot1 = new SlotDescriptor(new SlotId(1), "event_ts", IntegerType.INT, true);
+        slot1.setColumn(new Column("event_ts", IntegerType.INT));
+        slot1.setIsMaterialized(true);
+        SlotDescriptor slot2 = new SlotDescriptor(new SlotId(2), "src_ip4", IntegerType.INT, true);
+        slot2.setColumn(new Column("src_ip4", IntegerType.INT));
+        slot2.setIsMaterialized(true);
+        SlotDescriptor hiddenSlot = new SlotDescriptor(new SlotId(3), IcebergTable.FILE_PATH, IntegerType.INT, true);
+        hiddenSlot.setColumn(new Column(IcebergTable.FILE_PATH, IntegerType.INT));
+        hiddenSlot.setIsMaterialized(true);
+        desc.addSlot(slot1);
+        desc.addSlot(slot2);
+        desc.addSlot(hiddenSlot);
+
+        IcebergScanNode scanNode = new IcebergScanNode(
+                new PlanNodeId(0), desc, "IcebergScanNode",
+                IcebergTableMORParams.EMPTY, IcebergMORParams.DATA_FILE_WITHOUT_EQ_DELETE, null);
+
+        scanNode.setTvrVersionRange(TvrTableSnapshot.of(Optional.of(12345L)));
+        scanNode.setScanOptimizeOption(new ScanOptimizeOption());
+
+        scanNode.setupScanRangeLocations(false);
+
+        Assertions.assertNotNull(capturedParams[0], "params should have been captured");
+        List<String> fieldNames = capturedParams[0].getFieldNames();
+        Assertions.assertNotNull(fieldNames, "fieldNames should not be null");
+        Assertions.assertEquals(2, fieldNames.size());
+        Assertions.assertEquals("event_ts", fieldNames.get(0));
+        Assertions.assertEquals("src_ip4", fieldNames.get(1));
     }
 }

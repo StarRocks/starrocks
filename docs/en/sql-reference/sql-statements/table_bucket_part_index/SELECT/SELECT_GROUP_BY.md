@@ -1,6 +1,8 @@
 ---
 displayed_sidebar: docs
 sidebar_label: "GROUP BY"
+description: "The GROUP BY clause is often used with aggregate functions."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # GROUP BY

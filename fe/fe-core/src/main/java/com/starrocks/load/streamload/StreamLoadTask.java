@@ -14,6 +14,7 @@
 
 package com.starrocks.load.streamload;
 
+import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.gson.Gson;
@@ -28,6 +29,7 @@ import com.starrocks.common.MetaNotFoundException;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.Status;
 import com.starrocks.common.Version;
+import com.starrocks.common.util.CompressionUtils;
 import com.starrocks.common.util.DebugUtil;
 import com.starrocks.common.util.LoadPriority;
 import com.starrocks.common.util.LogBuilder;
@@ -185,6 +187,11 @@ public class StreamLoadTask extends AbstractStreamLoadTask {
     private long planTimeMs;
     @SerializedName(value = "receiveDataTimeMs")
     private long receiveDataTimeMs;
+    // Bytes the backends received from the client (the request body of a stream load, the bytes consumed from the
+    // source of a routine load task), shown as SCAN_BYTES. A backend-driven load reports it with its commit, an
+    // FE-coordinated one in the load counters of its fragments; -1 when unknown.
+    @SerializedName(value = "receivedBytes")
+    private long receivedBytes = -1;
 
     // used for sync stream load and routine load
     private boolean isSyncStreamLoad = false;
@@ -299,8 +306,9 @@ public class StreamLoadTask extends AbstractStreamLoadTask {
         return endTimeMs();
     }
 
-    public void beginTxnFromBackend(TUniqueId requestId, String clientIp, long backendId, TransactionResult resp) {
-        beginTxn(0, 1, requestId, TxnCoordinator.fromBackend(clientIp, backendId), resp);
+    public void beginTxnFromBackend(TUniqueId requestId, String clientIp, long backendId, TUniqueId processUid,
+                                    TransactionResult resp) {
+        beginTxn(0, 1, requestId, TxnCoordinator.fromBackend(clientIp, backendId, processUid), resp);
     }
 
     @Override
@@ -923,13 +931,38 @@ public class StreamLoadTask extends AbstractStreamLoadTask {
         if (table == null) {
             getTable();
         }
+        // The compute nodes record rejected rows only when the plan's query options carry log_rejected_record_num,
+        // and the coordinator builds those options from this task's session (SessionVariable#toThrift). A request
+        // that sets it, 0 included, wins; one that does not keeps the session's value, which a new session takes from
+        // the global one.
+        if (streamLoadInfo.isLogRejectedRecordNumSet()) {
+            context.getSessionVariable().setLogRejectedRecordNum(streamLoadInfo.getLogRejectedRecordNum());
+        }
+        // The request's timezone is the session time zone of the load: the coordinator takes the query globals' time
+        // zone, which the compute nodes evaluate from_unixtime() and now() in, from this task's session (JobSpec), and
+        // the planner computes DEFAULT CURRENT_TIMESTAMP in it. A request that does not set timezone keeps the
+        // session's, which a new session takes from the global time_zone. JobSpec cannot parse the CST alias that the
+        // request may use, so pass the zone it stands for.
+        if (streamLoadParams.getTimezone().isPresent()) {
+            String timezone = streamLoadInfo.getTimezone();
+            context.getSessionVariable().setTimeZone(TimeUtils.TIME_ZONE_ALIAS_MAP.getOrDefault(timezone, timezone));
+        }
         LoadPlanner loadPlanner = new LoadPlanner(id, loadId, txnId, dbId, dbName, table,
                 streamLoadInfo.isStrictMode(), streamLoadInfo.getTimezone(), streamLoadInfo.isPartialUpdate(),
                 context, null, streamLoadInfo.getLoadMemLimit(), streamLoadInfo.getExecMemLimit(),
                 streamLoadInfo.getNegative(), channelNum, streamLoadInfo.getColumnExprDescs(), streamLoadInfo, label,
                 streamLoadInfo.getTimeout());
+        // The coordinator takes the transmission compression of the plan from this task's session
+        // (SessionVariable#toThrift), not from the request. A request that does not set it, or names a compression the
+        // load cannot send its data with, keeps the session's value, which a new session takes from the global one.
+        streamLoadParams.getTransmissionCompressionType()
+                .filter(CompressionUtils::isSupportedLoadTransmissionCompression)
+                .ifPresent(compressionType ->
+                        context.getSessionVariable().setLoadTransmissionCompressionType(compressionType));
 
-        loadPlanner.plan();
+        // Unlike the other load paths, a transaction stream load reaches the planner holding no table lock, so let the
+        // planner take it: a schema change committing mid-plan would split the load's slots from its sink schema.
+        loadPlanner.planUnderTableLock();
 
         coord = getCoordinatorFactory().createStreamLoadScheduler(loadPlanner);
 
@@ -979,24 +1012,38 @@ public class StreamLoadTask extends AbstractStreamLoadTask {
             }
             if (coord.join(waitSecond)) {
                 Status status = coord.getExecStatus();
+                // Record where the rejected rows are logged before any check below fails the load, also when
+                // every row was rejected: information_schema.load_tracking_logs reads them through this URL.
+                this.trackingUrl = coord.getTrackingUrl();
                 Map<String, String> loadCounters = coord.getLoadCounters();
                 if (loadCounters == null || loadCounters.get(LoadEtlTask.DPP_NORMAL_ALL) == null) {
-                    throw new LoadException(ERR_NO_ROWS_IMPORTED.formatErrorMsg());
+                    // A load that was cancelled never reports its counters, so reaching this without an
+                    // OK status means the load stopped for a reason the user needs to see. Reporting
+                    // "no rows imported" here would hide it behind what looks like a data problem.
+                    throw new LoadException(status.ok() ? ERR_NO_ROWS_IMPORTED.formatErrorMsg() : status.getErrorMsg());
                 }
                 this.numRowsNormal = Long.parseLong(loadCounters.get(LoadEtlTask.DPP_NORMAL_ALL));
                 this.numRowsAbnormal = Long.parseLong(loadCounters.get(LoadEtlTask.DPP_ABNORMAL_ALL));
                 this.numRowsUnselected = Long.parseLong(loadCounters.get(LoadJob.UNSELECTED_ROWS));
                 this.numLoadBytesTotal = Long.parseLong(loadCounters.get(LoadJob.LOADED_BYTES));
+                String receivedBytesCounter = loadCounters.get(LoadJob.RECEIVED_BYTES);
+                if (receivedBytesCounter != null) {
+                    this.receivedBytes = Long.parseLong(receivedBytesCounter);
+                }
 
                 if (numRowsNormal == 0) {
-                    throw new LoadException(ERR_NO_ROWS_IMPORTED.formatErrorMsg());
+                    String msg = status.ok() ? ERR_NO_ROWS_IMPORTED.formatErrorMsg() : status.getErrorMsg();
+                    // Point to the rejected rows, as the error of a load over the max filter ratio does.
+                    if (!Strings.isNullOrEmpty(trackingUrl)) {
+                        msg += ", tracking_url: " + trackingUrl;
+                    }
+                    throw new LoadException(msg);
                 }
 
                 if (coord.isEnableLoadProfile()) {
                     collectProfile(false);
                 }
 
-                this.trackingUrl = coord.getTrackingUrl();
                 if (!status.ok()) {
                     throw new LoadException(status.getErrorMsg());
                 }
@@ -1088,6 +1135,7 @@ public class StreamLoadTask extends AbstractStreamLoadTask {
                 beforeLoadTimeMs, startLoadingTimeMs, startPreparingTimeMs, finishPreparingTimeMs,
                 endTimeMs, numRowsNormal, numRowsAbnormal, numRowsUnselected, numLoadBytesTotal,
                 trackingUrl);
+        txnCommitAttachment.setReceivedBytes(receivedBytes);
         GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().prepareTransaction(
                 dbId, txnId, preparedTimeoutMs, commitInfos, failInfos, txnCommitAttachment, timeoutMs);
     }
@@ -1261,6 +1309,7 @@ public class StreamLoadTask extends AbstractStreamLoadTask {
                 this.numRowsAbnormal = manualLoadTxnCommitAttachment.getFilteredRows();
                 this.numRowsUnselected = manualLoadTxnCommitAttachment.getUnselectedRows();
                 this.numLoadBytesTotal = manualLoadTxnCommitAttachment.getLoadedBytes();
+                this.receivedBytes = manualLoadTxnCommitAttachment.getReceivedBytes();
                 this.trackingUrl = manualLoadTxnCommitAttachment.getErrorLogUrl();
                 this.beginTxnTimeMs = manualLoadTxnCommitAttachment.getBeginTxnTime();
                 this.receiveDataTimeMs = manualLoadTxnCommitAttachment.getReceiveDataTime();
@@ -1271,6 +1320,7 @@ public class StreamLoadTask extends AbstractStreamLoadTask {
                 this.numRowsAbnormal = rlTaskTxnCommitAttachment.getFilteredRows();
                 this.numRowsUnselected = rlTaskTxnCommitAttachment.getUnselectedRows();
                 this.numLoadBytesTotal = rlTaskTxnCommitAttachment.getLoadedBytes();
+                this.receivedBytes = rlTaskTxnCommitAttachment.getReceivedBytes();
                 this.trackingUrl = rlTaskTxnCommitAttachment.getErrorLogUrl();
             }
         }
@@ -1396,6 +1446,50 @@ public class StreamLoadTask extends AbstractStreamLoadTask {
     }
 
     /**
+     * Mark this sub-task COMMITED (or FINISHED when the transaction is already visible)
+     * after the parent multi-statement transaction committed successfully.
+     * Sub-tasks of a multi-statement transaction are not registered as transaction state
+     * callbacks (the explicit transaction carries no callback id), so
+     * afterCommitted/afterVisible are never invoked on them; the parent task drives their
+     * terminal state instead. Without this, display outlets that delegate to sub-tasks
+     * (information_schema.loads, SHOW STREAM LOAD) would show PREPARING forever.
+     * A COMMITED sub-task may be upgraded to FINISHED by a later call with visible=true
+     * (the transaction became visible after the commit returned).
+     */
+    public void markCommittedByParent(boolean visible, long finishTimeMs) {
+        boolean becameVisible = false;
+        writeLock();
+        try {
+            if (state == State.CANCELLED || state == State.FINISHED) {
+                return;
+            }
+            State finalState = visible ? State.FINISHED : State.COMMITED;
+            if (state == finalState) {
+                return;
+            }
+            for (int i = 0; i < channelNum; i++) {
+                this.channels.set(i, finalState);
+            }
+            this.state = finalState;
+            if (this.commitTimeMs <= 0) {
+                this.commitTimeMs = finishTimeMs;
+            }
+            this.isCommitting = false;
+            if (visible) {
+                this.endTimeMs = finishTimeMs;
+                gcObject();
+                becameVisible = true;
+            }
+        } finally {
+            writeUnlock();
+            QeProcessorImpl.INSTANCE.unregisterQuery(loadId);
+        }
+        if (becameVisible) {
+            WarehouseIdleChecker.updateJobLastFinishTime(warehouseId, "StreamLoad: label[" + label + "]");
+        }
+    }
+
+    /**
      * Cancel the coordinator and set task state to CANCELLED without aborting the transaction.
      * This is used for sub-tasks in multi-statement transactions where the parent task
      * manages the transaction lifecycle.
@@ -1423,20 +1517,32 @@ public class StreamLoadTask extends AbstractStreamLoadTask {
     }
 
     private void replayTxnAttachment(TransactionState txnState) {
-        if (txnState.getTxnCommitAttachment() == null) {
+        TxnCommitAttachment txnCommitAttachment = txnState.getTxnCommitAttachment();
+        if (txnCommitAttachment == null) {
             return;
         }
-        StreamLoadTxnCommitAttachment attachment = (StreamLoadTxnCommitAttachment) txnState.getTxnCommitAttachment();
-        this.trackingUrl = attachment.getTrackingURL();
-        this.beforeLoadTimeMs = attachment.getBeforeLoadTimeMs();
-        this.startLoadingTimeMs = attachment.getStartLoadingTimeMs();
-        this.startPreparingTimeMs = attachment.getStartPreparingTimeMs();
-        this.finishPreparingTimeMs = attachment.getFinishPreparingTimeMs();
-        this.endTimeMs = attachment.getEndTimeMs();
-        this.numRowsNormal = attachment.getNumRowsNormal();
-        this.numRowsAbnormal = attachment.getNumRowsAbnormal();
-        this.numRowsUnselected = attachment.getNumRowsUnselected();
-        this.numLoadBytesTotal = attachment.getNumLoadBytesTotal();
+        if (txnCommitAttachment instanceof StreamLoadTxnCommitAttachment) {
+            StreamLoadTxnCommitAttachment attachment = (StreamLoadTxnCommitAttachment) txnCommitAttachment;
+            this.trackingUrl = attachment.getTrackingURL();
+            this.beforeLoadTimeMs = attachment.getBeforeLoadTimeMs();
+            this.startLoadingTimeMs = attachment.getStartLoadingTimeMs();
+            this.startPreparingTimeMs = attachment.getStartPreparingTimeMs();
+            this.finishPreparingTimeMs = attachment.getFinishPreparingTimeMs();
+            this.endTimeMs = attachment.getEndTimeMs();
+            this.numRowsNormal = attachment.getNumRowsNormal();
+            this.numRowsAbnormal = attachment.getNumRowsAbnormal();
+            this.numRowsUnselected = attachment.getNumRowsUnselected();
+            this.numLoadBytesTotal = attachment.getNumLoadBytesTotal();
+            this.receivedBytes = attachment.getReceivedBytes();
+            return;
+        }
+        if (txnCommitAttachment instanceof ManualLoadTxnCommitAttachment
+                || txnCommitAttachment instanceof RLTaskTxnCommitAttachment) {
+            setLoadState(txnCommitAttachment, txnState.getReason());
+            return;
+        }
+        LOG.warn("ignore unsupported txn commit attachment {} while replaying stream load task {}",
+                txnCommitAttachment.getClass().getName(), label);
     }
 
     public OlapTable getTable() throws MetaNotFoundException {
@@ -1495,6 +1601,10 @@ public class StreamLoadTask extends AbstractStreamLoadTask {
 
     public long getDBId() {
         return dbId;
+    }
+
+    public long getTableId() {
+        return tableId;
     }
 
     @Override
@@ -1566,6 +1676,14 @@ public class StreamLoadTask extends AbstractStreamLoadTask {
     // for sync stream load
     public void setCoordinator(Coordinator coord) {
         this.coord = coord;
+    }
+
+    // A backend-driven load starts loading once it has its plan. A transaction stream load may ask for the plan
+    // more than once, so keep the first time.
+    public void markLoadingStarted() {
+        if (startLoadingTimeMs <= 0) {
+            startLoadingTimeMs = System.currentTimeMillis();
+        }
     }
 
     public String getStringByType() {
@@ -1719,15 +1837,37 @@ public class StreamLoadTask extends AbstractStreamLoadTask {
             }
             info.setPriority(LoadPriority.NORMAL);
 
+            // Each row read from the source is loaded, filtered or unselected, so the three add up to the rows
+            // scanned (NumberTotalRows in the stream load response). They stay -1 until the load reports them.
+            if (numRowsNormal >= 0 && numRowsAbnormal >= 0 && numRowsUnselected >= 0) {
+                info.setNum_scan_rows(numRowsNormal + numRowsAbnormal + numRowsUnselected);
+            }
             info.setNum_sink_rows(numRowsNormal);
             info.setNum_filtered_rows(numRowsAbnormal);
             info.setNum_unselected_rows(numRowsUnselected);
-            info.setNum_scan_bytes(numLoadBytesTotal);
+            // The bytes the backends received, like the bytes a broker load reads from its files. A load whose
+            // backends do not report them (an older version) keeps the bytes its sink wrote.
+            info.setNum_scan_bytes(receivedBytes >= 0 ? receivedBytes : numLoadBytesTotal);
 
             info.setCreate_time(TimeUtils.longToTimeString(createTimeMs));
             info.setLoad_start_time(TimeUtils.longToTimeString(startLoadingTimeMs));
             info.setLoad_commit_time(TimeUtils.longToTimeString(commitTimeMs));
             info.setLoad_finish_time(TimeUtils.longToTimeString(endTimeMs));
+            // New BE prefers these UTC epoch-ms fields and converts to the session
+            // zone on materialization, so the rendered column value matches whatever
+            // zone the querying session is in.
+            if (createTimeMs > 0) {
+                info.setCreate_time_ms(createTimeMs);
+            }
+            if (startLoadingTimeMs > 0) {
+                info.setLoad_start_time_ms(startLoadingTimeMs);
+            }
+            if (commitTimeMs > 0) {
+                info.setLoad_commit_time_ms(commitTimeMs);
+            }
+            if (endTimeMs > 0) {
+                info.setLoad_finish_time_ms(endTimeMs);
+            }
 
             info.setType(getStringByType());
 

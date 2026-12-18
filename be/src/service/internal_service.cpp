@@ -42,6 +42,7 @@
 #include <shared_mutex>
 #include <sstream>
 #include <utility>
+#include <vector>
 
 #include "base/brpc/brpc.h"
 #include "base/concurrency/stopwatch.hpp"
@@ -51,43 +52,51 @@
 #include "base/uid_util.h"
 #include "brpc/errno.pb.h"
 #include "cache/datacache.h"
+#include "cache/disk_cache/block_cache.h"
+#include "column/arrow/record_batch_converter.h"
 #include "common/compiler_util.h"
 #include "common/config_exec_flow_fwd.h"
 #include "common/config_ingest_fwd.h"
+#include "common/constexpr.h"
 #include "common/process_exit.h"
 #include "common/status.h"
 #include "common/util/thrift_util.h"
-#include "exec/file_scanner/file_scanner.h"
+#include "compute_env/compute_env.h"
+#include "compute_env/data_stream/data_stream_mgr.h"
+#include "compute_env/dictionary_cache/dictionary_cache_manager.h"
+#include "compute_env/result/buffer_control_block.h"
+#include "compute_env/result/result_buffer_mgr.h"
+#include "compute_env/workgroup/pipeline_executor_set.h"
+#include "compute_env/workgroup/work_group.h"
+#include "connector/file/scanner/file_scanner.h"
+#include "data_workflows/load/batch_write/batch_write_mgr.h"
+#include "exec/exec_env.h"
+#include "exec/lookup_stream_mgr.h"
 #include "exec/pipeline/fragment_context.h"
-#include "exec/pipeline/fragment_executor.h"
+#include "exec/pipeline/fragment_context_cancel.h"
 #include "exec/pipeline/lookup_request.h"
-#include "exec/pipeline/pipeline_driver_executor.h"
 #include "exec/pipeline/query_context.h"
+#include "exec/runtime/fragment_context_manager.h"
+#include "exec/runtime/query_context_manager.h"
 #include "exec/short_circuit.h"
-#include "exec/workgroup/work_group.h"
+#include "exec_primitive/pipeline/primitives/driver_executor.h"
 #include "gen_cpp/AgentService_types.h"
 #include "gen_cpp/BackendService.h"
 #include "gen_cpp/InternalService_types.h"
 #include "gutil/strings/substitute.h"
-#include "runtime/batch_write/batch_write_mgr.h"
-#include "runtime/buffer_control_block.h"
+#include "orchestration/fragment_executor.h"
+#include "orchestration/fragment_mgr.h"
+#include "orchestration/orchestration_env.h"
+#include "orchestration/routine_load_task_executor.h"
+#include "orchestration/runtime_filter_worker.h"
 #include "runtime/closure_guard.h"
-#include "runtime/command_executor.h"
-#include "runtime/data_stream_mgr.h"
 #include "runtime/descriptors.h"
-#include "runtime/exec_env.h"
-#include "runtime/fragment_mgr.h"
-#include "runtime/load_channel_mgr.h"
-#include "runtime/lookup_stream_mgr.h"
-#include "runtime/result_buffer_mgr.h"
-#include "runtime/routine_load/routine_load_task_executor.h"
-#include "runtime/runtime_filter_worker.h"
-#include "storage/dictionary_cache_manager.h"
+#include "runtime/time_guard.h"
+#include "script/command_executor.h"
+#include "service/service_metrics.h"
 #include "storage/storage_engine.h"
 #include "storage/txn_manager.h"
 #include "types/type_descriptor.h"
-#include "util/arrow/row_batch.h"
-#include "util/time_guard.h"
 
 namespace starrocks {
 
@@ -97,11 +106,70 @@ using PromiseStatusSharedPtr = std::shared_ptr<PromiseStatus>;
 static Status reject_legacy_stream_pipeline(const TExecPlanFragmentParams& params);
 static Status reject_legacy_stream_pipeline(const TExecBatchPlanFragmentsParams& params);
 
+namespace {
+
+class RpcResponseBytesClosure : public google::protobuf::Closure {
+public:
+    RpcResponseBytesClosure(IntCounter* counter, brpc::Controller* cntl, const google::protobuf::Message* response,
+                            google::protobuf::Closure* done)
+            : _counter(counter), _cntl(cntl), _response(response), _done(done) {}
+    ~RpcResponseBytesClosure() override = default;
+
+    void Run() override {
+        std::unique_ptr<RpcResponseBytesClosure> self_guard(this);
+        int64_t bytes = _response != nullptr ? static_cast<int64_t>(_response->ByteSizeLong()) : 0;
+        if (_cntl != nullptr) {
+            bytes += static_cast<int64_t>(_cntl->response_attachment().size());
+        }
+        _counter->increment(bytes);
+        if (_done != nullptr) {
+            _done->Run();
+        }
+    }
+
+private:
+    IntCounter* _counter;
+    brpc::Controller* _cntl;
+    const google::protobuf::Message* _response;
+    google::protobuf::Closure* _done;
+};
+
+} // namespace
+
 template <typename T>
-PInternalServiceImplBase<T>::PInternalServiceImplBase(ExecEnv* exec_env) : _exec_env(exec_env) {}
+PInternalServiceImplBase<T>::PInternalServiceImplBase(ExecEnv* exec_env,
+                                                      orchestration::OrchestrationEnv* orchestration_env,
+                                                      BatchWriteMgr* batch_write_mgr)
+        : _exec_env(exec_env), _orchestration_env(orchestration_env), _batch_write_mgr(batch_write_mgr) {}
 
 template <typename T>
 PInternalServiceImplBase<T>::~PInternalServiceImplBase() = default;
+
+template <typename T>
+void PInternalServiceImplBase<T>::CallMethod(const google::protobuf::MethodDescriptor* method,
+                                             google::protobuf::RpcController* controller,
+                                             const google::protobuf::Message* request,
+                                             google::protobuf::Message* response, google::protobuf::Closure* done) {
+    auto* metrics = ServiceMetrics::instance()->internal_service_rpc_metrics(method);
+    if (metrics == nullptr) {
+        T::CallMethod(method, controller, request, response, done);
+        return;
+    }
+
+    auto* cntl = static_cast<brpc::Controller*>(controller);
+    int64_t request_bytes = request != nullptr ? static_cast<int64_t>(request->ByteSizeLong()) : 0;
+    if (cntl != nullptr) {
+        request_bytes += static_cast<int64_t>(cntl->request_attachment().size());
+    }
+    metrics->request_bytes.increment(request_bytes);
+
+    // bRPC passes a non-null `done` for every successful method call. `done` is null only when
+    // 1. the method doesn't exist; 2. a handler is called directly in the process without network.
+    if (done != nullptr) {
+        done = new RpcResponseBytesClosure(&metrics->response_bytes, cntl, response, done);
+    }
+    T::CallMethod(method, controller, request, response, done);
+}
 
 template <typename T>
 void PInternalServiceImplBase<T>::transmit_data(google::protobuf::RpcController* cntl_base,
@@ -120,7 +188,7 @@ void PInternalServiceImplBase<T>::transmit_chunk(google::protobuf::RpcController
                                                  const PTransmitChunkParams* request, PTransmitChunkResult* response,
                                                  google::protobuf::Closure* done) {
     auto task = [=]() { this->_transmit_chunk(cntl_base, request, response, done); };
-    if (!_exec_env->query_rpc_pool()->try_offer(std::move(task))) {
+    if (!_exec_env->execution_services().query_rpc_pool->try_offer(std::move(task))) {
         ClosureGuard closure_guard(done);
         Status::ServiceUnavailable("submit transmit_chunk task failed").to_protobuf(response->mutable_status());
     }
@@ -241,7 +309,7 @@ void PInternalServiceImplBase<T>::transmit_chunk_via_http(google::protobuf::RpcC
         }
         this->_transmit_chunk(cntl_base, params.get(), response, done);
     };
-    if (!_exec_env->query_rpc_pool()->try_offer(std::move(task))) {
+    if (!_exec_env->execution_services().query_rpc_pool->try_offer(std::move(task))) {
         ClosureGuard closure_guard(done);
         Status::ServiceUnavailable("submit transmit_chunk_via_http task failed")
                 .to_protobuf(response->mutable_status());
@@ -254,7 +322,7 @@ void PInternalServiceImplBase<T>::transmit_runtime_filter(google::protobuf::RpcC
                                                           PTransmitRuntimeFilterResult* response,
                                                           google::protobuf::Closure* done) {
     auto task = [=]() { this->_transmit_runtime_filter(cntl_base, request, response, done); };
-    if (!_exec_env->query_rpc_pool()->try_offer(std::move(task))) {
+    if (!_exec_env->execution_services().query_rpc_pool->try_offer(std::move(task))) {
         ClosureGuard closure_guard(done);
         Status::ServiceUnavailable("submit transmit_runtime_filter task failed")
                 .to_protobuf(response->mutable_status());
@@ -269,7 +337,11 @@ void PInternalServiceImplBase<T>::_transmit_runtime_filter(google::protobuf::Rpc
               << " query_id = " << print_id(request->query_id()) << ", is_partial = " << request->is_partial()
               << ", filter_id = " << request->filter_id() << ", is_pipeline = " << request->is_pipeline();
     ClosureGuard closure_guard(done);
-    _exec_env->runtime_filter_worker()->receive_runtime_filter(*request);
+    if (_orchestration_env == nullptr || _orchestration_env->runtime_filter_worker() == nullptr) {
+        Status::InternalError("runtime filter worker is not initialized").to_protobuf(response->mutable_status());
+        return;
+    }
+    _orchestration_env->runtime_filter_worker()->receive_runtime_filter(*request);
     Status st;
     st.to_protobuf(response->mutable_status());
 }
@@ -289,7 +361,7 @@ void PInternalServiceImplBase<T>::exec_plan_fragment(google::protobuf::RpcContro
                                                      PExecPlanFragmentResult* response,
                                                      google::protobuf::Closure* done) {
     auto task = [=]() { this->_exec_plan_fragment(cntl_base, request, response, done); };
-    if (!_exec_env->query_rpc_pool()->try_offer(std::move(task))) {
+    if (!_exec_env->execution_services().query_rpc_pool->try_offer(std::move(task))) {
         ClosureGuard closure_guard(done);
         Status::ServiceUnavailable("submit exec_plan_fragment task failed").to_protobuf(response->mutable_status());
     }
@@ -321,7 +393,7 @@ void PInternalServiceImplBase<T>::exec_batch_plan_fragments(google::protobuf::Rp
                                                             PExecBatchPlanFragmentsResult* response,
                                                             google::protobuf::Closure* done) {
     auto task = [=]() { this->_exec_batch_plan_fragments(cntl_base, request, response, done); };
-    if (!_exec_env->pipeline_prepare_pool()->try_offer(std::move(task))) {
+    if (!_exec_env->execution_services().pipeline_prepare_pool->try_offer(std::move(task))) {
         ClosureGuard closure_guard(done);
         Status::ServiceUnavailable("submit exec_batch_plan_fragments failed").to_protobuf(response->mutable_status());
     }
@@ -381,7 +453,7 @@ void PInternalServiceImplBase<T>::_exec_batch_plan_fragments(google::protobuf::R
     SignalTimerGuard guard(config::pipeline_prepare_timeout_guard_ms);
 
     // prepare query context and desc table first
-    pipeline::FragmentExecutor fragment_executor;
+    orchestration::FragmentExecutor fragment_executor;
     Status status = fragment_executor.prepare_global_state(_exec_env, common_request);
     if (!status.ok()) {
         status.to_protobuf(response->mutable_status());
@@ -392,13 +464,17 @@ void PInternalServiceImplBase<T>::_exec_batch_plan_fragments(google::protobuf::R
     std::vector<PromiseStatusSharedPtr> promise_statuses;
     std::vector<std::shared_future<Status>> prepare_futures;
     // must use shared_ptr to avoid uaf
-    std::shared_ptr<std::vector<pipeline::FragmentExecutor>> fragment_executors =
-            std::make_shared<std::vector<pipeline::FragmentExecutor>>(unique_requests.size());
+    std::shared_ptr<std::vector<orchestration::FragmentExecutor>> fragment_executors =
+            std::make_shared<std::vector<orchestration::FragmentExecutor>>(unique_requests.size());
     size_t failed_idx = unique_requests.size();
     bool submitted = true;
+    auto* routine_load_task_executor =
+            _orchestration_env != nullptr ? _orchestration_env->routine_load_task_executor() : nullptr;
     for (int i = 0; i < unique_requests.size(); ++i) {
+        fragment_executors->at(i).set_batch_write_mgr(_batch_write_mgr);
+        fragment_executors->at(i).set_routine_load_task_executor(routine_load_task_executor);
         PromiseStatusSharedPtr ms = std::make_shared<PromiseStatus>();
-        submitted = _exec_env->pipeline_prepare_pool()->try_offer(
+        submitted = _exec_env->execution_services().pipeline_prepare_pool->try_offer(
                 [ms, i, fragment_executors, t_batch_requests, exec_env = _exec_env] {
                     auto& unique_requests = t_batch_requests->unique_param_per_instance;
                     auto& req = unique_requests[i];
@@ -460,9 +536,9 @@ void PInternalServiceImplBase<T>::_exec_batch_plan_fragments(google::protobuf::R
     }
 
     // prepare_global_state is success when reach here, so we must count down once
-    pipeline::QueryContext* query_context = _exec_env->query_context_mgr()->get(common_request.params.query_id).get();
+    auto query_context = _exec_env->query_context_mgr()->get(common_request.params.query_id);
     if (query_context != nullptr) {
-        query_context->count_down_fragments();
+        query_context->count_down_fragment();
     }
 
     status.to_protobuf(response->mutable_status());
@@ -535,6 +611,20 @@ static void copy_result_from_thrift_to_protobuf(const TExecPlanFragmentResult& t
             p_response->add_closed_scan_nodes(v);
         }
     }
+    if (t_response.__isset.runtime_filter_summaries) {
+        for (const auto& t : t_response.runtime_filter_summaries) {
+            auto* p = p_response->add_runtime_filter_summaries();
+            p->set_node_id(t.node_id);
+            p->set_filter_id(t.filter_id);
+            p->set_slot_id(t.slot_id);
+            p->set_has_null(t.has_null);
+            p->set_empty(t.empty);
+            if (t.__isset.min_value) p->set_min_value(t.min_value);
+            if (t.__isset.max_value) p->set_max_value(t.max_value);
+            if (t.__isset.min_string_value) p->set_min_string_value(t.min_string_value);
+            if (t.__isset.max_string_value) p->set_max_string_value(t.max_string_value);
+        }
+    }
 }
 
 static Status reject_legacy_stream_pipeline(const TExecPlanFragmentParams& params) {
@@ -581,7 +671,8 @@ Status PInternalServiceImplBase<T>::_exec_plan_fragment(brpc::Controller* cntl, 
     // incremental scan ranges deployment.
     if (!t_request.__isset.fragment) {
         TExecPlanFragmentResult t_result;
-        Status code = pipeline::FragmentExecutor::append_incremental_scan_ranges(_exec_env, t_request, &t_result);
+        Status code = orchestration::FragmentExecutor::append_incremental_scan_ranges(_exec_env, std::move(t_request),
+                                                                                      &t_result);
         copy_result_from_thrift_to_protobuf(t_result, response);
         return code;
     }
@@ -621,7 +712,10 @@ Status PInternalServiceImplBase<T>::_exec_plan_fragment_by_pipeline(const TExecP
     SCOPED_SET_TRACE_INFO({}, t_common_param.params.query_id, t_unique_request.params.fragment_instance_id);
     SCOPED_SET_MODULE_TYPE(ThreadModuleType::QUERY);
     DUMP_TRACE_IF_TIMEOUT(config::pipeline_prepare_timeout_guard_ms);
-    pipeline::FragmentExecutor fragment_executor;
+    orchestration::FragmentExecutor fragment_executor(_batch_write_mgr);
+    if (_orchestration_env != nullptr) {
+        fragment_executor.set_routine_load_task_executor(_orchestration_env->routine_load_task_executor());
+    }
     auto status = fragment_executor.prepare(_exec_env, t_common_param, t_unique_request);
     if (status.ok()) {
         return fragment_executor.execute(_exec_env);
@@ -632,7 +726,9 @@ Status PInternalServiceImplBase<T>::_exec_plan_fragment_by_pipeline(const TExecP
 
 template <typename T>
 Status PInternalServiceImplBase<T>::_exec_plan_fragment_by_non_pipeline(const TExecPlanFragmentParams& t_request) {
-    return _exec_env->fragment_mgr()->exec_plan_fragment(t_request);
+    DCHECK(_orchestration_env != nullptr);
+    DCHECK(_orchestration_env->fragment_mgr() != nullptr);
+    return _orchestration_env->fragment_mgr()->exec_plan_fragment(t_request);
 }
 
 inline std::string cancel_reason_to_string(::starrocks::PPlanFragmentCancelReason reason) {
@@ -666,7 +762,7 @@ void PInternalServiceImplBase<T>::cancel_plan_fragment(google::protobuf::RpcCont
                                                        PCancelPlanFragmentResult* result,
                                                        google::protobuf::Closure* done) {
     auto task = [=]() { this->_cancel_plan_fragment(cntl_base, request, result, done); };
-    if (!_exec_env->query_rpc_pool()->try_offer(std::move(task))) {
+    if (!_exec_env->execution_services().query_rpc_pool->try_offer(std::move(task))) {
         ClosureGuard closure_guard(done);
         Status::ServiceUnavailable("submit cancel_plan_fragment task failed").to_protobuf(result->mutable_status());
     }
@@ -734,14 +830,18 @@ void PInternalServiceImplBase<T>::_cancel_plan_fragment(google::protobuf::RpcCon
                         "FragmentContext already destroyed: query_id=$0, fragment_instance_id=$1", print_id(query_id),
                         print_id(tid));
             } else {
-                fragment_ctx->cancel(Status::Cancelled(reason_string), true);
+                pipeline::cancel_fragment_context(fragment_ctx.get(), Status::Cancelled(reason_string), true);
             }
         }
     } else {
         if (request->has_cancel_reason()) {
-            st = _exec_env->fragment_mgr()->cancel(tid, request->cancel_reason());
+            DCHECK(_orchestration_env != nullptr);
+            DCHECK(_orchestration_env->fragment_mgr() != nullptr);
+            st = _orchestration_env->fragment_mgr()->cancel(tid, request->cancel_reason());
         } else {
-            st = _exec_env->fragment_mgr()->cancel(tid);
+            DCHECK(_orchestration_env != nullptr);
+            DCHECK(_orchestration_env->fragment_mgr() != nullptr);
+            st = _orchestration_env->fragment_mgr()->cancel(tid);
         }
         if (!st.ok()) {
             LOG(WARNING) << "cancel plan fragment failed, errmsg=" << st.message();
@@ -755,7 +855,7 @@ void PInternalServiceImplBase<T>::fetch_data(google::protobuf::RpcController* cn
                                              const PFetchDataRequest* request, PFetchDataResult* result,
                                              google::protobuf::Closure* done) {
     auto task = [=]() { this->_fetch_data(cntl_base, request, result, done); };
-    if (!_exec_env->query_rpc_pool()->try_offer(std::move(task))) {
+    if (!_exec_env->execution_services().query_rpc_pool->try_offer(std::move(task))) {
         ClosureGuard closure_guard(done);
         Status::ServiceUnavailable("submit fetch_data task failed").to_protobuf(result->mutable_status());
     }
@@ -775,7 +875,7 @@ void PInternalServiceImplBase<T>::fetch_datacache(google::protobuf::RpcControlle
                                                   const PFetchDataCacheRequest* request,
                                                   PFetchDataCacheResponse* response, google::protobuf::Closure* done) {
     auto task = [=]() { this->_fetch_datacache(cntl_base, request, response, done); };
-    if (!_exec_env->datacache_rpc_pool()->try_offer(std::move(task))) {
+    if (!_exec_env->execution_services().datacache_rpc_pool->try_offer(std::move(task))) {
         ClosureGuard closure_guard(done);
         Status::ServiceUnavailable("submit fetch_data task failed").to_protobuf(response->mutable_status());
     }
@@ -878,10 +978,10 @@ void PInternalServiceImplBase<T>::get_info(google::protobuf::RpcController* cont
         this->_get_info_impl(request, response, done, timeout_ms);
     };
 
-    auto st = _exec_env->load_rpc_pool()->submit_func(std::move(task));
+    auto st = _exec_env->execution_services().load_rpc_pool->submit_func(std::move(task));
     if (!st.ok()) {
         LOG(WARNING) << "get kafka info: " << st << " ,timeout: " << timeout_ms
-                     << ", thread pool size: " << _exec_env->load_rpc_pool()->num_threads();
+                     << ", thread pool size: " << _exec_env->execution_services().load_rpc_pool->num_threads();
         ClosureGuard closure_guard(done);
         Status::ServiceUnavailable(
                 fmt::format("too busy to get kafka info, please check the kafka broker status, timeout ms: {}",
@@ -893,6 +993,8 @@ void PInternalServiceImplBase<T>::get_info(google::protobuf::RpcController* cont
 template <typename T>
 void PInternalServiceImplBase<T>::_get_info_impl(const PProxyRequest* request, PProxyResult* response,
                                                  google::protobuf::Closure* done, int timeout_ms) {
+    // Destroy the guard first: an evicted consumer's broker close must not hold up the RPC response.
+    std::vector<std::shared_ptr<DataConsumer>> evicted_consumers;
     ClosureGuard closure_guard(done);
 #ifdef __APPLE__
     Status::NotSupported("get_info is not supported on MacOS").to_protobuf(response->mutable_status());
@@ -910,10 +1012,13 @@ void PInternalServiceImplBase<T>::_get_info_impl(const PProxyRequest* request, P
     std::string group_id;
     MonotonicStopWatch watch;
     watch.start();
+    DCHECK(_orchestration_env != nullptr);
+    auto* routine_load_task_executor = _orchestration_env->routine_load_task_executor();
+    DCHECK(routine_load_task_executor != nullptr);
     if (request->has_kafka_meta_request()) {
         std::vector<int32_t> partition_ids;
-        st = _exec_env->routine_load_task_executor()->get_kafka_partition_meta(request->kafka_meta_request(),
-                                                                               &partition_ids, timeout_ms, &group_id);
+        st = routine_load_task_executor->get_kafka_partition_meta(request->kafka_meta_request(), &partition_ids,
+                                                                  timeout_ms, &group_id, &evicted_consumers);
         if (st.ok()) {
             PKafkaMetaProxyResult* kafka_result = response->mutable_kafka_meta_result();
             for (int32_t id : partition_ids) {
@@ -923,8 +1028,9 @@ void PInternalServiceImplBase<T>::_get_info_impl(const PProxyRequest* request, P
     } else if (request->has_kafka_offset_request()) {
         std::vector<int64_t> beginning_offsets;
         std::vector<int64_t> latest_offsets;
-        st = _exec_env->routine_load_task_executor()->get_kafka_partition_offset(
-                request->kafka_offset_request(), &beginning_offsets, &latest_offsets, timeout_ms, &group_id);
+        st = routine_load_task_executor->get_kafka_partition_offset(request->kafka_offset_request(), &beginning_offsets,
+                                                                    &latest_offsets, timeout_ms, &group_id,
+                                                                    &evicted_consumers);
         if (st.ok()) {
             auto result = response->mutable_kafka_offset_result();
             for (int i = 0; i < beginning_offsets.size(); i++) {
@@ -933,6 +1039,9 @@ void PInternalServiceImplBase<T>::_get_info_impl(const PProxyRequest* request, P
                 result->add_latest_offsets(latest_offsets[i]);
             }
         }
+    } else if (request->has_kafka_commit_offset_request()) {
+        st = routine_load_task_executor->commit_kafka_offsets(request->kafka_commit_offset_request(), timeout_ms,
+                                                              &group_id, &evicted_consumers);
     } else if (request->has_kafka_offset_batch_request()) {
         for (const auto& offset_req : request->kafka_offset_batch_request().requests()) {
             std::vector<int64_t> beginning_offsets;
@@ -944,8 +1053,8 @@ void PInternalServiceImplBase<T>::_get_info_impl(const PProxyRequest* request, P
                 break;
             }
 
-            st = _exec_env->routine_load_task_executor()->get_kafka_partition_offset(
-                    offset_req, &beginning_offsets, &latest_offsets, left_ms, &group_id);
+            st = routine_load_task_executor->get_kafka_partition_offset(offset_req, &beginning_offsets, &latest_offsets,
+                                                                        left_ms, &group_id, &evicted_consumers);
             auto offset_result = response->mutable_kafka_offset_batch_result()->add_results();
             if (st.ok()) {
                 for (int i = 0; i < beginning_offsets.size(); i++) {
@@ -978,10 +1087,10 @@ void PInternalServiceImplBase<T>::get_pulsar_info(google::protobuf::RpcControlle
         this->_get_pulsar_info_impl(request, response, done, timeout_ms);
     };
 
-    auto st = _exec_env->load_rpc_pool()->submit_func(std::move(task));
+    auto st = _exec_env->execution_services().load_rpc_pool->submit_func(std::move(task));
     if (!st.ok()) {
         LOG(WARNING) << "get pulsar info: " << st << " ,timeout: " << timeout_ms
-                     << ", thread pool size: " << _exec_env->load_rpc_pool()->num_threads();
+                     << ", thread pool size: " << _exec_env->execution_services().load_rpc_pool->num_threads();
         ClosureGuard closure_guard(done);
         Status::ServiceUnavailable(fmt::format("too busy to get pulsar info, please check the pulsar status, "
                                                "timeout ms: {}",
@@ -994,6 +1103,8 @@ template <typename T>
 void PInternalServiceImplBase<T>::_get_pulsar_info_impl(const PPulsarProxyRequest* request,
                                                         PPulsarProxyResult* response, google::protobuf::Closure* done,
                                                         int timeout_ms) {
+    // The RPC owns request/response only until the guard runs; consumers own their broker state independently.
+    std::vector<std::shared_ptr<DataConsumer>> evicted_consumers;
     ClosureGuard closure_guard(done);
 #ifdef __APPLE__
     Status::NotSupported("get_pulsar_info is not supported on MacOS").to_protobuf(response->mutable_status());
@@ -1003,10 +1114,14 @@ void PInternalServiceImplBase<T>::_get_pulsar_info_impl(const PPulsarProxyReques
         return;
     }
 
+    DCHECK(_orchestration_env != nullptr);
+    auto* routine_load_task_executor = _orchestration_env->routine_load_task_executor();
+    DCHECK(routine_load_task_executor != nullptr);
+
     if (request->has_pulsar_meta_request()) {
         std::vector<std::string> partitions;
-        Status st = _exec_env->routine_load_task_executor()->get_pulsar_partition_meta(request->pulsar_meta_request(),
-                                                                                       &partitions);
+        Status st = routine_load_task_executor->get_pulsar_partition_meta(request->pulsar_meta_request(), &partitions,
+                                                                          &evicted_consumers);
         if (st.ok()) {
             PPulsarMetaProxyResult* pulsar_result = response->mutable_pulsar_meta_result();
             for (const std::string& p : partitions) {
@@ -1018,8 +1133,8 @@ void PInternalServiceImplBase<T>::_get_pulsar_info_impl(const PPulsarProxyReques
     }
     if (request->has_pulsar_backlog_request()) {
         std::vector<int64_t> backlog_nums;
-        Status st = _exec_env->routine_load_task_executor()->get_pulsar_partition_backlog(
-                request->pulsar_backlog_request(), &backlog_nums);
+        Status st = routine_load_task_executor->get_pulsar_partition_backlog(request->pulsar_backlog_request(),
+                                                                             &backlog_nums, &evicted_consumers);
         if (st.ok()) {
             auto result = response->mutable_pulsar_backlog_result();
             for (int i = 0; i < backlog_nums.size(); i++) {
@@ -1033,8 +1148,8 @@ void PInternalServiceImplBase<T>::_get_pulsar_info_impl(const PPulsarProxyReques
     if (request->has_pulsar_backlog_batch_request()) {
         for (const auto& backlog_req : request->pulsar_backlog_batch_request().requests()) {
             std::vector<int64_t> backlog_nums;
-            Status st =
-                    _exec_env->routine_load_task_executor()->get_pulsar_partition_backlog(backlog_req, &backlog_nums);
+            Status st = routine_load_task_executor->get_pulsar_partition_backlog(backlog_req, &backlog_nums,
+                                                                                 &evicted_consumers);
             auto backlog_result = response->mutable_pulsar_backlog_batch_result()->add_results();
             if (st.ok()) {
                 for (int i = 0; i < backlog_nums.size(); i++) {
@@ -1058,10 +1173,10 @@ void PInternalServiceImplBase<T>::get_file_schema(google::protobuf::RpcControlle
                                                   google::protobuf::Closure* done) {
     auto task = [=]() { this->_get_file_schema(controller, request, response, done); };
 
-    auto st = _exec_env->load_rpc_pool()->submit_func(std::move(task));
+    auto st = _exec_env->execution_services().load_rpc_pool->submit_func(std::move(task));
     if (!st.ok()) {
         LOG(WARNING) << "get file schema: " << st
-                     << ", thread pool size: " << _exec_env->load_rpc_pool()->num_threads();
+                     << ", thread pool size: " << _exec_env->execution_services().load_rpc_pool->num_threads();
         ClosureGuard closure_guard(done);
         Status::ServiceUnavailable("too busy to get file schema").to_protobuf(response->mutable_status());
     }
@@ -1074,9 +1189,10 @@ void PInternalServiceImplBase<T>::process_dictionary_cache(google::protobuf::Rpc
                                                            google::protobuf::Closure* done) {
     ClosureGuard closure_guard(done);
     PProcessDictionaryCacheRequestType request_type = request->type();
+    auto* dictionary_cache_manager = _exec_env->compute_env()->dictionary_cache_manager();
     switch (request_type) {
     case PProcessDictionaryCacheRequestType::BEGIN: {
-        auto st = StorageEngine::instance()->dictionary_cache_manager()->begin(request);
+        auto st = dictionary_cache_manager->begin(request);
         if (!st.ok()) {
             LOG(WARNING) << st.message();
             Status::InternalError(st.message()).to_protobuf(response->mutable_status());
@@ -1086,7 +1202,7 @@ void PInternalServiceImplBase<T>::process_dictionary_cache(google::protobuf::Rpc
         break;
     }
     case PProcessDictionaryCacheRequestType::REFRESH: {
-        auto st = StorageEngine::instance()->dictionary_cache_manager()->refresh(request);
+        auto st = dictionary_cache_manager->refresh(request);
         if (!st.ok()) {
             LOG(WARNING) << st.message();
             Status::InternalError(st.message()).to_protobuf(response->mutable_status());
@@ -1096,7 +1212,7 @@ void PInternalServiceImplBase<T>::process_dictionary_cache(google::protobuf::Rpc
         break;
     }
     case PProcessDictionaryCacheRequestType::COMMIT: {
-        auto st = StorageEngine::instance()->dictionary_cache_manager()->commit(request);
+        auto st = dictionary_cache_manager->commit(request);
         if (!st.ok()) {
             LOG(WARNING) << st.message();
             Status::InternalError(st.message()).to_protobuf(response->mutable_status());
@@ -1106,12 +1222,12 @@ void PInternalServiceImplBase<T>::process_dictionary_cache(google::protobuf::Rpc
         break;
     }
     case PProcessDictionaryCacheRequestType::CLEAR: {
-        StorageEngine::instance()->dictionary_cache_manager()->clear(request->dict_id(), request->is_cancel());
+        dictionary_cache_manager->clear(request->dict_id(), request->is_cancel());
         Status::OK().to_protobuf(response->mutable_status());
         break;
     }
     case PProcessDictionaryCacheRequestType::STATISTIC: {
-        StorageEngine::instance()->dictionary_cache_manager()->get_info(request->dict_id(), *response);
+        dictionary_cache_manager->get_info(request->dict_id(), *response);
         Status::OK().to_protobuf(response->mutable_status());
         break;
     }
@@ -1276,7 +1392,7 @@ void PInternalServiceImplBase<T>::update_fail_point_status(google::protobuf::Rpc
                 .to_protobuf(response->mutable_status());
         return;
     }
-    fp->setMode(request->trigger_mode());
+    fp->setMode(starrocks::failpoint::trigger_mode_from_request(*request));
     Status::OK().to_protobuf(response->mutable_status());
 #else
     Status::NotSupported("FailPoint is not supported, need re-compile BE with ENABLE_FAULT_INJECTION")
@@ -1322,7 +1438,7 @@ void PInternalServiceImplBase<T>::exec_short_circuit(google::protobuf::RpcContro
                                                      google::protobuf::Closure* done) {
     ClosureGuard closure_guard(done);
 
-    StarRocksMetrics::instance()->short_circuit_request_total.increment(1);
+    ServiceMetrics::instance()->short_circuit_request_total.increment(1);
     MonotonicStopWatch watch;
     watch.start();
 
@@ -1335,7 +1451,7 @@ void PInternalServiceImplBase<T>::exec_short_circuit(google::protobuf::RpcContro
     auto st = _exec_short_circuit(cntl, request, response);
     st.to_protobuf(response->mutable_status());
     uint64_t elapsed_time_ns = watch.elapsed_time();
-    StarRocksMetrics::instance()->short_circuit_request_duration_us.increment(elapsed_time_ns / 1000);
+    ServiceMetrics::instance()->short_circuit_request_duration_us.increment(elapsed_time_ns / 1000);
 }
 
 template <typename T>
@@ -1344,7 +1460,11 @@ void PInternalServiceImplBase<T>::stream_load(google::protobuf::RpcController* c
                                               google::protobuf::Closure* done) {
     ClosureGuard closure_guard(done);
     auto* cntl = static_cast<brpc::Controller*>(cntl_base);
-    _exec_env->batch_write_mgr()->receive_stream_load_rpc(_exec_env, cntl, request, response);
+    if (_batch_write_mgr == nullptr) {
+        response->set_json_result(R"({"Status":"Fail","Message":"Batch write manager is unavailable"})");
+        return;
+    }
+    _batch_write_mgr->receive_stream_load_rpc(cntl, request, response);
 }
 
 template <typename T>
@@ -1353,7 +1473,11 @@ void PInternalServiceImplBase<T>::update_transaction_state(google::protobuf::Rpc
                                                            PUpdateTransactionStateResponse* response,
                                                            google::protobuf::Closure* done) {
     ClosureGuard closure_guard(done);
-    _exec_env->batch_write_mgr()->update_transaction_state(request, response);
+    if (_batch_write_mgr == nullptr) {
+        Status::ServiceUnavailable("Batch write manager is unavailable").to_protobuf(response->add_results());
+        return;
+    }
+    _batch_write_mgr->update_transaction_state(request, response);
 }
 
 template <typename T>

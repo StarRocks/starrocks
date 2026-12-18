@@ -35,6 +35,7 @@ import java.text.DateFormat;
 import java.text.SimpleDateFormat;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -46,6 +47,7 @@ import java.util.UUID;
 
 import static com.starrocks.utils.NativeMethodHelper.getAddrs;
 import static com.starrocks.utils.NativeMethodHelper.getColumnLogicalType;
+import static com.starrocks.utils.NativeMethodHelper.getStructFieldAddrs;
 import static com.starrocks.utils.NativeMethodHelper.resize;
 import static com.starrocks.utils.NativeMethodHelper.resizeStringData;
 
@@ -57,6 +59,7 @@ public class UDFHelper {
     public static final int TYPE_FLOAT = 10;
     public static final int TYPE_DOUBLE = 11;
     public static final int TYPE_VARCHAR = 17;
+    public static final int TYPE_STRUCT = 18;
     public static final int TYPE_ARRAY = 19;
     public static final int TYPE_MAP = 20;
     public static final int TYPE_BOOLEAN = 24;
@@ -85,8 +88,16 @@ public class UDFHelper {
             put(TYPE_DECIMAL64, BigDecimal.class);
             put(TYPE_DECIMAL128, BigDecimal.class);
             put(TYPE_DECIMAL256, BigDecimal.class);
+            put(TYPE_DATE, LocalDate.class);
+            put(TYPE_DATETIME, LocalDateTime.class);
         }
     };
+
+    // StarRocks DateValue stores the int32 Julian-day. DateValue '1970-01-01' -> 2440588.
+    private static final int UNIX_EPOCH_JULIAN = 2440588;
+    // StarRocks TimestampValue packs (julian_days << 40) | microseconds_of_day.
+    private static final int TIMESTAMP_BITS = 40;
+    private static final long TIMESTAMP_MICROS_OF_DAY_MASK = (1L << TIMESTAMP_BITS) - 1L;
 
     private static final byte[] emptyBytes = new byte[0];
 
@@ -314,6 +325,64 @@ public class UDFHelper {
             }
         }
         getStringBoxedResult(numRows, results, columnAddr);
+    }
+
+    // Decode StarRocks DateValue (int32 Julian day) into a LocalDate.
+    private static LocalDate localDateFromJulian(int julian) {
+        return LocalDate.ofEpochDay((long) julian - UNIX_EPOCH_JULIAN);
+    }
+
+    // Encode a LocalDate as StarRocks DateValue (int32 Julian day).
+    private static int julianFromLocalDate(LocalDate ld) {
+        return (int) (ld.toEpochDay() + UNIX_EPOCH_JULIAN);
+    }
+
+    // Decode StarRocks TimestampValue (packed int64) into a LocalDateTime.
+    // Layout: high 24 bits = Julian day, low 40 bits = microseconds-of-day.
+    public static LocalDateTime localDateTimeFromPackedTimestamp(long packed) {
+        long julian = packed >>> TIMESTAMP_BITS;
+        long microsOfDay = packed & TIMESTAMP_MICROS_OF_DAY_MASK;
+        return LocalDateTime.of(LocalDate.ofEpochDay(julian - UNIX_EPOCH_JULIAN),
+                LocalTime.ofNanoOfDay(microsOfDay * 1000L));
+    }
+
+    // Encode a LocalDateTime as StarRocks TimestampValue (packed int64).
+    public static long packedTimestampFromLocalDateTime(LocalDateTime ldt) {
+        long julian = ldt.toLocalDate().toEpochDay() + UNIX_EPOCH_JULIAN;
+        long microsOfDay = ldt.toLocalTime().toNanoOfDay() / 1000L;
+        return (julian << TIMESTAMP_BITS) | microsOfDay;
+    }
+
+    // Output batch: write LocalDate[] into a TYPE_DATE column as int32 Julian days.
+    private static void getLocalDateBoxedResult(int numRows, LocalDate[] column, long columnAddr) {
+        byte[] nulls = new byte[numRows];
+        int[] dataArr = new int[numRows];
+        for (int i = 0; i < numRows; i++) {
+            if (column[i] == null) {
+                nulls[i] = 1;
+            } else {
+                dataArr[i] = julianFromLocalDate(column[i]);
+            }
+        }
+        final long[] addrs = getAddrs(columnAddr);
+        Platform.copyMemory(nulls, Platform.BYTE_ARRAY_OFFSET, null, addrs[0], numRows);
+        Platform.copyMemory(dataArr, Platform.INT_ARRAY_OFFSET, null, addrs[1], numRows * 4L);
+    }
+
+    // Output batch: write LocalDateTime[] into a TYPE_DATETIME column as packed int64.
+    private static void getLocalDateTimeBoxedResult(int numRows, LocalDateTime[] column, long columnAddr) {
+        byte[] nulls = new byte[numRows];
+        long[] dataArr = new long[numRows];
+        for (int i = 0; i < numRows; i++) {
+            if (column[i] == null) {
+                nulls[i] = 1;
+            } else {
+                dataArr[i] = packedTimestampFromLocalDateTime(column[i]);
+            }
+        }
+        final long[] addrs = getAddrs(columnAddr);
+        Platform.copyMemory(nulls, Platform.BYTE_ARRAY_OFFSET, null, addrs[0], numRows);
+        Platform.copyMemory(dataArr, Platform.LONG_ARRAY_OFFSET, null, addrs[1], numRows * 8L);
     }
 
     public static void getStringDecimalResult(int numRows, BigDecimal[] column, long columnAddr) {
@@ -704,6 +773,14 @@ public class UDFHelper {
                 getBigIntBoxedResult(numRows, (Long[]) boxedResult, columnAddr);
                 break;
             }
+            case TYPE_DATE: {
+                getLocalDateBoxedResult(numRows, (LocalDate[]) boxedResult, columnAddr);
+                break;
+            }
+            case TYPE_DATETIME: {
+                getLocalDateTimeBoxedResult(numRows, (LocalDateTime[]) boxedResult, columnAddr);
+                break;
+            }
             case TYPE_TIME: {
                 getDoubleTimeResult(numRows, (Time[]) boxedResult, columnAddr);
                 break;
@@ -813,6 +890,20 @@ public class UDFHelper {
                     return createBoxedStringArray(numRows, null, buffer[0], buffer[1]);
                 } else {
                     return createBoxedStringArray(numRows, buffer[0], buffer[1], buffer[2]);
+                }
+            }
+            case TYPE_DATE: {
+                if (!nullable) {
+                    return createBoxedLocalDateArray(numRows, null, buffer[0]);
+                } else {
+                    return createBoxedLocalDateArray(numRows, buffer[0], buffer[1]);
+                }
+            }
+            case TYPE_DATETIME: {
+                if (!nullable) {
+                    return createBoxedLocalDateTimeArray(numRows, null, buffer[0]);
+                } else {
+                    return createBoxedLocalDateTimeArray(numRows, buffer[0], buffer[1]);
                 }
             }
             default:
@@ -946,6 +1037,46 @@ public class UDFHelper {
             }
             return res;
         }
+    }
+
+    // Read a TYPE_DATE column (int32 Julian-day per row) into a LocalDate[].
+    public static Object[] createBoxedLocalDateArray(int numRows, ByteBuffer nullBuffer, ByteBuffer dataBuffer) {
+        int[] dataArr = new int[numRows];
+        dataBuffer.order(ByteOrder.LITTLE_ENDIAN).asIntBuffer().get(dataArr);
+        LocalDate[] res = new LocalDate[numRows];
+        if (nullBuffer != null) {
+            byte[] nullArr = getNullData(nullBuffer, numRows);
+            for (int i = 0; i < numRows; i++) {
+                if (nullArr[i] == 0) {
+                    res[i] = localDateFromJulian(dataArr[i]);
+                }
+            }
+        } else {
+            for (int i = 0; i < numRows; i++) {
+                res[i] = localDateFromJulian(dataArr[i]);
+            }
+        }
+        return res;
+    }
+
+    // Read a TYPE_DATETIME column (packed int64 per row) into a LocalDateTime[].
+    public static Object[] createBoxedLocalDateTimeArray(int numRows, ByteBuffer nullBuffer, ByteBuffer dataBuffer) {
+        long[] dataArr = new long[numRows];
+        dataBuffer.order(ByteOrder.LITTLE_ENDIAN).asLongBuffer().get(dataArr);
+        LocalDateTime[] res = new LocalDateTime[numRows];
+        if (nullBuffer != null) {
+            byte[] nullArr = getNullData(nullBuffer, numRows);
+            for (int i = 0; i < numRows; i++) {
+                if (nullArr[i] == 0) {
+                    res[i] = localDateTimeFromPackedTimestamp(dataArr[i]);
+                }
+            }
+        } else {
+            for (int i = 0; i < numRows; i++) {
+                res[i] = localDateTimeFromPackedTimestamp(dataArr[i]);
+            }
+        }
+        return res;
     }
 
     public static Object[] createBoxedDoubleArray(int numRows, ByteBuffer nullBuffer, ByteBuffer dataBuffer) {
@@ -1213,17 +1344,78 @@ public class UDFHelper {
         }
     }
 
-    public static Object[] batchCreateDirectBuffer(long data, int[] offsets, int size) throws Exception {
-        Class<?> directByteBufferClass = Class.forName("java.nio.DirectByteBuffer");
-        Constructor<?> constructor = directByteBufferClass.getDeclaredConstructor(long.class, int.class);
-        constructor.setAccessible(true);
+    static final class DirectByteBufferFactory {
+        private final Constructor<?> constructor;
+        private final boolean longCapacity;
 
+        // Makes it executable on any JDK
+        DirectByteBufferFactory(Constructor<?> constructor, boolean longCapacity) {
+            this.constructor = constructor;
+            this.longCapacity = longCapacity;
+        }
+
+        // Resolve the DirectByteBuffer constructor, probing the legacy (long, int) signature
+        // first and falling back to the JDK 21+ (long, long) signature (JDK-8303083). The
+        // capacity type of the resolved constructor determines how newBuffer boxes it.
+        static DirectByteBufferFactory resolve() {
+            Class<?> directByteBufferClass;
+            try {
+                directByteBufferClass = Class.forName("java.nio.DirectByteBuffer");
+            } catch (ClassNotFoundException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+            Constructor<?> constructor = getConstructorOrNull(directByteBufferClass, int.class);
+            boolean longCapacity = constructor == null;
+            if (longCapacity) {
+                // JDK 21+
+                constructor = getConstructorOrNull(directByteBufferClass, long.class);
+            }
+            if (constructor == null) {
+                throw new ExceptionInInitializerError("no compatible java.nio.DirectByteBuffer constructor");
+            }
+            try {
+                constructor.setAccessible(true);
+            } catch (RuntimeException e) {
+                // InaccessibleObjectException since JDK 9. Later calls only see "Could not initialize class",
+                // with this message as the cause, so name the fix here.
+                throw new ExceptionInInitializerError("Java UDAF merge needs "
+                        + "--add-opens=java.base/java.nio=ALL-UNNAMED in the BE JVM options (JAVA_OPTS in be.conf): "
+                        + e.getMessage());
+            }
+            return new DirectByteBufferFactory(constructor, longCapacity);
+        }
+
+        static Constructor<?> getConstructorOrNull(Class<?> clazz, Class<?> capacityType) {
+            try {
+                return clazz.getDeclaredConstructor(long.class, capacityType);
+            } catch (NoSuchMethodException e) {
+                return null;
+            }
+        }
+
+        boolean usesLongCapacity() {
+            return longCapacity;
+        }
+
+        Object newBuffer(long address, int capacity) throws ReflectiveOperationException {
+            // Box the capacity to match the resolved constructor's second parameter type.
+            Object capacityArg = longCapacity ? (Object) (long) capacity : (Object) capacity;
+            return constructor.newInstance(address, capacityArg);
+        }
+    }
+
+    // Lazy load
+    private static final class DirectByteBufferFactoryHolder {
+        static final DirectByteBufferFactory INSTANCE = DirectByteBufferFactory.resolve();
+    }
+
+    public static Object[] batchCreateDirectBuffer(long data, int[] offsets, int size) throws Exception {
+        DirectByteBufferFactory factory = DirectByteBufferFactoryHolder.INSTANCE;
         Object[] res = new Object[size];
-        int nums = 0;
         for (int i = 0; i < size; i++) {
             long address = data + offsets[i];
             int length = offsets[i + 1] - offsets[i];
-            res[nums++] = constructor.newInstance(address, length);
+            res[i] = factory.newBuffer(address, length);
         }
         return res;
     }
@@ -1304,5 +1496,236 @@ public class UDFHelper {
             res.add(entry.getValue());
         }
         return res;
+    }
+
+    // ----- STRUCT / nested type support ------------------------------------
+    //
+    // STRUCT params/returns are bound to a Java record class declared by the UDF
+    // author. Each SQL field maps positionally to a record component; null at
+    // either the row level (parent NullableColumn) or the field level is honored
+    // independently, mirroring StarRocks' StructColumn layout.
+    //
+    // Per-row record <-> per-field conversion goes through RecordCodec, which
+    // generates direct accessor / canonical-constructor calls once per record
+    // class (falling back to cached reflection if generation is not possible).
+    //
+    // STRUCT can appear at any position in the type tree (top-level, inside
+    // ARRAY, inside MAP, inside another STRUCT). The BE builds a UdfTypeDesc tree
+    // mirroring the SQL TypeDescriptor and passes it to the unified writeResult
+    // entry point; the recursion happens entirely on the Java side from there.
+
+    /**
+     * Materialize a STRUCT input column into an array of record instances.
+     *
+     * Used by the BE-side input boxing path which still drives the column-tree
+     * recursion in C++ (for direct ByteBuffer access to native column data) and
+     * hands assembled per-field Object[]s in here.
+     *
+     * @param numRows     number of rows in the column
+     * @param nullBuffer  per-row null bitmap (1 byte per row, 1 = null) for the parent
+     *                    NullableColumn; null when the parent column is non-nullable
+     * @param recordClass the formal Java record class declared in the UDF signature
+     * @param fieldArrays one element per STRUCT field, each of which is an Object[]
+     *                    of length numRows holding the already-boxed values for that
+     *                    field column
+     */
+    public static Object[] createBoxedStructArray(int numRows, ByteBuffer nullBuffer,
+                                                  Class<?> recordClass, Object[] fieldArrays) {
+        byte[] nulls = (nullBuffer != null) ? getNullData(nullBuffer, numRows) : null;
+        return RecordCodec.of(recordClass).build(numRows, nulls, fieldArrays);
+    }
+
+    /**
+     * Unified output writer. Recursively drains a UDF result jobject (records,
+     * lists, maps, scalars) into a native column tree using the SQL type info
+     * encoded in {@link UdfTypeDesc}. The BE constructs the UdfTypeDesc once per
+     * UDF return type and just calls this single entry point per query batch.
+     *
+     * Dispatch:
+     *   - STRUCT: extract record components for each field, write parent null
+     *     bitmap, recurse into each field column.
+     *   - ARRAY: write parent null bitmap + offsets, resize element column,
+     *     flatten into Object[] of element values, recurse into element column.
+     *   - MAP: similarly for keys + values columns.
+     *   - DECIMAL: getDecimalResultFromBoxedArray with precision/scale.
+     *   - other scalar: getResultFromBoxedArray.
+     *
+     * @param numRows    number of rows
+     * @param boxed      UDF result (Object[] of records / lists / maps / boxed scalars)
+     * @param columnAddr address of the outer NullableColumn for this slot
+     * @param desc       SQL type descriptor for this slot
+     */
+    public static void writeResult(int numRows, Object boxed, long columnAddr, UdfTypeDesc desc) {
+        switch (desc.logicalType) {
+            case TYPE_STRUCT:
+                writeStructResult(numRows, (Object[]) boxed, columnAddr, desc);
+                return;
+            case TYPE_ARRAY:
+                writeArrayResult(numRows, (Object[]) boxed, columnAddr, desc);
+                return;
+            case TYPE_MAP:
+                writeMapResult(numRows, (Object[]) boxed, columnAddr, desc);
+                return;
+            case TYPE_DECIMAL32:
+            case TYPE_DECIMAL64:
+            case TYPE_DECIMAL128:
+            case TYPE_DECIMAL256:
+                // The BE-managed error_if_overflow flag is not reachable from here; the BE
+                // call site that invoked writeResult sets it by calling the explicit
+                // getDecimalResultFromBoxedArray for the top-level slot. Inner DECIMAL
+                // elements always report errors on overflow (collection writers can't
+                // null individual elements without breaking offsets), matching the
+                // pre-refactor writeElementsByType behavior.
+                getDecimalResultFromBoxedArray(desc.logicalType, desc.precision, desc.scale, numRows, boxed,
+                        columnAddr, /*errorIfOverflow=*/true);
+                return;
+            default:
+                getResultFromBoxedArray(desc.logicalType, numRows, boxed, columnAddr);
+        }
+    }
+
+    // STRUCT result drain: write the parent null bitmap, then recurse into each
+    // subfield column with the per-field component values.
+    private static void writeStructResult(int numRows, Object[] boxed, long columnAddr, UdfTypeDesc desc) {
+        int numFields = desc.children.length;
+
+        byte[] nulls = new byte[numRows];
+        for (int r = 0; r < numRows; r++) {
+            if (boxed == null || boxed[r] == null) {
+                nulls[r] = 1;
+            }
+        }
+        long[] parentAddrs = getAddrs(columnAddr);
+        Platform.copyMemory(nulls, Platform.BYTE_ARRAY_OFFSET, null, parentAddrs[0], numRows);
+
+        if (numRows == 0) {
+            return;
+        }
+
+        // Lazily resolve component accessors off the first non-null instance.
+        Class<?> recordClass = null;
+        for (int r = 0; r < numRows; r++) {
+            if (boxed[r] != null) {
+                recordClass = boxed[r].getClass();
+                break;
+            }
+        }
+
+        // Each subfield column in StarRocks is itself a NullableColumn; resize them so
+        // the recursive writers find addresses lined up with the values they emit.
+        long[] fieldAddrs = getStructFieldAddrs(columnAddr);
+        for (int f = 0; f < numFields; f++) {
+            resize(fieldAddrs[f], numRows);
+        }
+
+        if (recordClass == null) {
+            // All-null parent column: still resize so downstream readers see the right shape.
+            for (int f = 0; f < numFields; f++) {
+                Object[] empty = (Object[]) Array.newInstance(
+                        clazzs.getOrDefault(desc.children[f].logicalType, Object.class), numRows);
+                writeResult(numRows, empty, fieldAddrs[f], desc.children[f]);
+            }
+            return;
+        }
+        Object[][] perField = new Object[numFields][];
+        for (int f = 0; f < numFields; f++) {
+            Class<?> elemClass = clazzs.getOrDefault(desc.children[f].logicalType, Object.class);
+            perField[f] = (Object[]) Array.newInstance(elemClass, numRows);
+        }
+        RecordCodec.of(recordClass).drain(numRows, boxed, perField);
+
+        for (int f = 0; f < numFields; f++) {
+            writeResult(numRows, perField[f], fieldAddrs[f], desc.children[f]);
+        }
+    }
+
+    // ARRAY result drain: write parent null bitmap + offsets, resize the inner
+    // element column to the total flattened length, then recurse with the flat
+    // element array.
+    private static void writeArrayResult(int numRows, Object[] boxed, long columnAddr, UdfTypeDesc desc) {
+        byte[] nulls = new byte[numRows];
+        int[] offsets = new int[numRows];
+        int total = 0;
+        for (int i = 0; i < numRows; i++) {
+            Object v = (boxed != null) ? boxed[i] : null;
+            if (v == null) {
+                nulls[i] = 1;
+            } else {
+                total += ((List<?>) v).size();
+            }
+            offsets[i] = total;
+        }
+        long[] addrs = getAddrs(columnAddr);
+        Platform.copyMemory(nulls, Platform.BYTE_ARRAY_OFFSET, null, addrs[0], numRows);
+        Platform.copyMemory(offsets, Platform.INT_ARRAY_OFFSET, null, addrs[1] + 4, numRows * 4L);
+
+        long elementAddr = addrs[2];
+        resize(elementAddr, total);
+
+        UdfTypeDesc elemDesc = desc.children[0];
+        Class<?> elemClass = clazzs.getOrDefault(elemDesc.logicalType, Object.class);
+        Object[] flat = (Object[]) Array.newInstance(elemClass, total);
+        int pos = 0;
+        if (boxed != null) {
+            for (int i = 0; i < numRows; i++) {
+                Object v = boxed[i];
+                if (v == null) {
+                    continue;
+                }
+                for (Object o : (List<?>) v) {
+                    flat[pos++] = o;
+                }
+            }
+        }
+        writeResult(total, flat, elementAddr, elemDesc);
+    }
+
+    // MAP result drain: write parent null bitmap + offsets, resize key + value
+    // columns, then recurse into each.
+    private static void writeMapResult(int numRows, Object[] boxed, long columnAddr, UdfTypeDesc desc) {
+        byte[] nulls = new byte[numRows];
+        int[] offsets = new int[numRows];
+        int total = 0;
+        for (int i = 0; i < numRows; i++) {
+            Object v = (boxed != null) ? boxed[i] : null;
+            if (v == null) {
+                nulls[i] = 1;
+            } else {
+                total += ((Map<?, ?>) v).size();
+            }
+            offsets[i] = total;
+        }
+        long[] addrs = getAddrs(columnAddr);
+        Platform.copyMemory(nulls, Platform.BYTE_ARRAY_OFFSET, null, addrs[0], numRows);
+        Platform.copyMemory(offsets, Platform.INT_ARRAY_OFFSET, null, addrs[1] + 4, numRows * 4L);
+
+        long keyAddr = addrs[2];
+        long valueAddr = addrs[3];
+        resize(keyAddr, total);
+        resize(valueAddr, total);
+
+        UdfTypeDesc keyDesc = desc.children[0];
+        UdfTypeDesc valDesc = desc.children[1];
+        Class<?> keyClass = clazzs.getOrDefault(keyDesc.logicalType, Object.class);
+        Class<?> valClass = clazzs.getOrDefault(valDesc.logicalType, Object.class);
+        Object[] keys = (Object[]) Array.newInstance(keyClass, total);
+        Object[] values = (Object[]) Array.newInstance(valClass, total);
+
+        int pos = 0;
+        if (boxed != null) {
+            for (int i = 0; i < numRows; i++) {
+                Object v = boxed[i];
+                if (v == null) {
+                    continue;
+                }
+                for (Map.Entry<?, ?> e : ((Map<?, ?>) v).entrySet()) {
+                    keys[pos] = e.getKey();
+                    values[pos] = e.getValue();
+                    pos++;
+                }
+            }
+        }
+        writeResult(total, keys, keyAddr, keyDesc);
+        writeResult(total, values, valueAddr, valDesc);
     }
 }

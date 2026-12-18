@@ -38,6 +38,11 @@ jobs:
           ref: ${{ github.event.pull_request.head.ref }}
           fetch-depth: 0
           token: ${{ secrets.PAT }}
+          # actions/checkout now refuses fork PR checkout under pull_request_target
+          # by default (v7 GA 2026-06-18, backported to all majors 2026-07-16).
+          # This workflow intentionally checks out fork code with a write token
+          # solely to run clang-format and push the fix back, so opt back in.
+          allow-unsafe-pr-checkout: true
 
       - name: Set up base branch reference
         env:
@@ -166,7 +171,7 @@ jobs:
           git config --global user.name "wanpengfei-git";
           git config --global user.email "wanpengfei91@163.com";
           git add -u
-          git commit -m "style: auto-fix clang-format issues"
+          git commit -s -m "style: auto-fix clang-format issues"
 
           if git push https://x-access-token:${PAT}@github.com/${HEAD_REPO}.git HEAD:${HEAD_REF}; then
             echo "Formatting fixes pushed successfully."
@@ -174,6 +179,9 @@ jobs:
             git reset HEAD~1
             echo "::error::Auto-push failed. Files that need formatting:"
             git diff --name-only
+            echo "::group::Full clang-format diff (apply locally with 'git apply' to fix)"
+            git --no-pager diff
+            echo "::endgroup::"
             if [ "${HEAD_REPO}" != "${{ github.repository }}" ]; then
               echo "::error::This is a fork PR. Please enable 'Allow edits from maintainers' on your PR."
             else

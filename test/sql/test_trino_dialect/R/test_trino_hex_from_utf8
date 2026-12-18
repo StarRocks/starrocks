@@ -1,0 +1,53 @@
+-- name: testTrinoHexFromUtf8
+set sql_dialect='trino';
+-- result:
+-- !result
+select 0x3F, 0X3f, 0x_3_F, -0x8000000000000000;
+-- result:
+63	63	63	-9223372036854775808
+-- !result
+select to_hex(to_utf8(from_utf8(X'61C0AFE28241EDA080F49080808081', 0x3F)));
+-- result:
+613F3F413F3F3F3F
+-- !result
+select from_utf8(X'61FF62', ''), from_utf8(X'61FF62', '?');
+-- result:
+ab	a?b
+-- !result
+select to_hex(to_utf8(from_utf8(X'FF', 128512))), to_hex(to_utf8(from_utf8(X'FF', 0)));
+-- result:
+F09F9880	00
+-- !result
+select from_utf8(cast(null as varbinary), 1114112), from_utf8(X'FF', cast(null as varchar));
+-- result:
+None	None
+-- !result
+select id, concat('[', from_utf8(bytes, replacement), ']') from (values (1, X'61FF', '?'), (2, X'E282', ''), (3, X'FF', cast(null as varchar))) t(id, bytes, replacement) order by id;
+-- result:
+1	[a?]
+2	[]
+3	None
+-- !result
+select from_utf8(to_utf8(replace(max_by(v, k), 'x', 'y')), 0x3F) from (values ('ax', 1), ('bx', 2)) t(v, k);
+-- result:
+by
+-- !result
+
+select group_id, from_utf8(to_utf8(replace(replace(replace(max_by(user_agent, log_timestamp), chr(10), ' '), chr(13), ' '), '"', '')), 0x3F) AS user_agent
+from (values
+    (1, 'old', timestamp '2026-11-13 01:00:00'),
+    (1, concat('a', chr(10), 'b', chr(13), '"c"'), timestamp '2026-11-13 02:00:00'),
+    (2, 'stale', timestamp '2026-11-13 01:00:00'),
+    (2, concat('"x"', chr(13), chr(10), 'y'), timestamp '2026-11-13 03:00:00'),
+    (3, cast(null as varchar), timestamp '2026-11-13 01:00:00'),
+    (3, cast(null as varchar), timestamp '2026-11-13 02:00:00'),
+    (4, 'ignored', cast(null as timestamp)),
+    (4, '"valid"', timestamp '2026-11-13 01:00:00')) t(group_id, user_agent, log_timestamp)
+group by group_id
+order by group_id;
+-- result:
+1	a b c
+2	x  y
+3	None
+4	valid
+-- !result

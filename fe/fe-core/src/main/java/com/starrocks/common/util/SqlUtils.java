@@ -31,6 +31,7 @@ import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.InformationFunction;
 import com.starrocks.sql.ast.expression.VariableExpr;
 import com.starrocks.statistic.StatsConstants;
+import com.starrocks.type.SqlStringEscaper;
 import org.apache.commons.lang3.StringUtils;
 
 public class SqlUtils {
@@ -53,6 +54,24 @@ public class SqlUtils {
         }
         sb.append('`');
         return sb.toString();
+    }
+
+    /**
+     * Escape a value so it can be safely embedded as the body of a single-quoted SQL string literal.
+     *
+     * <p>The StarRocks lexer decodes both backslash escape sequences ({@code \'}) and doubled quotes
+     * ({@code ''}) inside string literals (see {@code StarRocksLex.g4} SINGLE_QUOTED_TEXT and
+     * {@code AstBuilderUtils.decodeStringLiteral}). Doubling single quotes alone (e.g.
+     * {@code StringEscapeUtils.escapeSql}) is therefore insufficient: a value carrying a backslash can
+     * neutralize the doubling and re-open the literal, enabling SQL injection. Escape backslashes first,
+     * then single quotes.
+     *
+     * <p>This returns only the escaped body; callers must wrap it in single quotes, e.g.
+     * {@code "'" + escapeSqlString(value) + "'"}. For SQL identifiers (db/table/column names) use
+     * {@link #getIdentSql(String)} instead.
+     */
+    public static String escapeSqlString(String value) {
+        return SqlStringEscaper.escapeSingleQuoted(value);
     }
 
     /**

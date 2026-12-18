@@ -25,6 +25,8 @@ class BloomFilter;
 
 class VectorizedFunctionCallExpr final : public Expr {
 public:
+    bool returns_random_value() const override { return _is_random_generator; }
+
     explicit VectorizedFunctionCallExpr(const TExprNode& node);
 
     ~VectorizedFunctionCallExpr() override = default;
@@ -55,13 +57,14 @@ protected:
     StatusOr<ColumnPtr> evaluate_checked(ExprContext* context, Chunk* ptr) override;
 
 private:
-    const FunctionDescriptor* _get_function_by_fid(const TFunction& fn);
+    const FunctionDescriptor* _get_function_by_fid(const TFunction& fn, const std::vector<TypeDescriptor>& arg_types);
     const FunctionDescriptor* _get_function(const TFunction& fn, const std::vector<TypeDescriptor>& arg_types,
                                             const TypeDescriptor& result_type, std::vector<bool> arg_nullables);
 
     const FunctionDescriptor* _fn_desc{nullptr};
 
     bool _is_returning_random_value = false;
+    bool _is_random_generator = false;
 
     // only set when it's a agg state combinator function to track its lifecycle be with the expr
     StateCombinatorPtr _agg_state_func = nullptr;

@@ -3,15 +3,13 @@
 create database db_${uuid0};
 use db_${uuid0};
 
-shell: ossutil64 mkdir oss://${oss_bucket}/test_files/parquet_format/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_files/parquet_format/${uuid0} > /dev/null
 
 -- prepare parquet file: k2 varchar, k1 int
 insert into files(
-    "path" = "s3://${oss_bucket}/test_files/parquet_format/${uuid0}/",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/",
     "format" = "parquet",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}")
+    ${storage_props})
 select "abc" as k2, 1 as k1;
 -- result:
 -- !result
@@ -26,11 +24,9 @@ create table t1 (k1 varchar(10), k3 int);
 insert into t1 by name
 properties ("enable_push_down_schema" = "true")
 select k3 from files(
-    "path" = "s3://${oss_bucket}/test_files/parquet_format/${uuid0}/*",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}",
+    ${storage_props},
     "fill_mismatch_column_with" = "null");
 -- result:
 -- !result
@@ -50,11 +46,9 @@ truncate table t1;
 insert into t1 by name
 properties ("enable_push_down_schema" = "true")
 select * from files(
-    "path" = "s3://${oss_bucket}/test_files/parquet_format/${uuid0}/*",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}",
+    ${storage_props},
     "fill_mismatch_column_with" = "null");
 -- result:
 -- !result
@@ -73,11 +67,9 @@ truncate table t1;
 insert into t1 by name
 properties ("enable_push_down_schema" = "true")
 select k1, k3 from files(
-    "path" = "s3://${oss_bucket}/test_files/parquet_format/${uuid0}/*",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}",
+    ${storage_props},
     "fill_mismatch_column_with" = "null");
 -- result:
 -- !result
@@ -95,11 +87,9 @@ truncate table t1;
 insert into t1 by name
 properties ("enable_push_down_schema" = "true")
 select k1 as k3 from files(
-    "path" = "s3://${oss_bucket}/test_files/parquet_format/${uuid0}/*",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}");
+    ${storage_props});
 -- result:
 -- !result
 
@@ -118,11 +108,9 @@ truncate table t1;
 insert into t1 by name
 properties ("enable_push_down_schema" = "true")
 select cast(k1 as varchar(10)) as k1, k3 from files(
-    "path" = "s3://${oss_bucket}/test_files/parquet_format/${uuid0}/*",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}",
+    ${storage_props},
     "fill_mismatch_column_with" = "null");
 -- result:
 -- !result
@@ -141,11 +129,9 @@ truncate table t1;
 insert into t1 (k1, k3)
 properties ("enable_push_down_schema" = "true")
 select k2, k1 from files(
-    "path" = "s3://${oss_bucket}/test_files/parquet_format/${uuid0}/*",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}");
+    ${storage_props});
 -- result:
 -- !result
 
@@ -164,11 +150,9 @@ truncate table t1;
 insert into t1
 properties ("enable_push_down_schema" = "true")
 select * from files(
-    "path" = "s3://${oss_bucket}/test_files/parquet_format/${uuid0}/*",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}");
+    ${storage_props});
 -- result:
 -- !result
 
@@ -191,11 +175,9 @@ create table t2 (k1 varchar(10));
 insert into t2
 properties ("enable_push_down_schema" = "true")
 select * from files(
-    "path" = "s3://${oss_bucket}/test_files/parquet_format/${uuid0}/*",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}");
+    ${storage_props});
 -- result:
 -- !result
 
@@ -208,13 +190,11 @@ abc
 insert into t1
 properties ("enable_push_down_schema" = "tru")
 select * from files(
-    "path" = "s3://${oss_bucket}/test_files/parquet_format/${uuid0}/*",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/*",
     "format" = "parquet",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}");
+    ${storage_props});
 -- result:
 [REGEX].*Invalid enable_push_down_schema: 'tru'. Expected values should be 'true' or 'false'.*
 -- !result
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_files/parquet_format/${uuid0}/ > /dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ > /dev/null

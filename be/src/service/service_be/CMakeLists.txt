@@ -19,11 +19,15 @@ set(EXECUTABLE_OUTPUT_PATH "${BUILD_DIR}/src/service_be")
 
 set(SERVICE_BE_FILES
     backend_service.cpp
+    config_update_hooks.cpp
+    http_auth_response.cpp
     http_service.cpp
     internal_service.cpp
     starrocks_be.cpp
+    start_failure.cpp
     arrow_flight_sql_service.cpp
     arrow_flight_auth_server_middleware.cpp
+    arrow_flight_call_header_utils.cpp
 )
 
 if (NOT APPLE)

@@ -16,13 +16,13 @@
 
 #include <glog/logging.h>
 
+#include <optional>
 #include <ostream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
-#include "exec/hdfs_scanner/hdfs_scanner.h"
 #include "formats/parquet/group_reader.h"
 #include "formats/parquet/metadata.h"
 #include "gen_cpp/Descriptors_types.h"
@@ -48,7 +48,7 @@ public:
             : _file_metadata(file_metadata), _case_sensitive(case_sensitive) {}
     virtual ~MetaHelper() = default;
 
-    virtual void prepare_read_columns(const std::vector<HdfsScannerContext::ColumnInfo>& materialized_columns,
+    virtual void prepare_read_columns(const std::vector<FormatColumnInfo>& materialized_columns,
                                       const std::vector<ColumnAccessPathPtr>* column_access_paths,
                                       std::vector<GroupReaderParam::Column>& read_cols,
                                       std::unordered_set<std::string>& existed_column_names) const = 0;
@@ -72,17 +72,28 @@ protected:
 
 class ParquetMetaHelper : public MetaHelper {
 public:
-    ParquetMetaHelper(const FileMetaData* file_metadata, bool case_sensitive)
-            : MetaHelper(file_metadata, case_sensitive) {}
+    // `lake_schema` is the Iceberg schema of a file without field ids (nullptr otherwise): a column the file does
+    // not store under its current name is looked up under the older names that the table's name mapping keeps.
+    ParquetMetaHelper(const FileMetaData* file_metadata, bool case_sensitive,
+                      const TIcebergSchema* lake_schema = nullptr)
+            : MetaHelper(file_metadata, case_sensitive), _lake_schema(lake_schema) {}
     ~ParquetMetaHelper() override = default;
 
-    void prepare_read_columns(const std::vector<HdfsScannerContext::ColumnInfo>& materialized_columns,
+    void prepare_read_columns(const std::vector<FormatColumnInfo>& materialized_columns,
                               const std::vector<ColumnAccessPathPtr>* column_access_paths,
                               std::vector<GroupReaderParam::Column>& read_cols,
                               std::unordered_set<std::string>& existed_column_names) const override;
 
 private:
     bool _is_valid_type(const ParquetField* parquet_field, const TypeDescriptor* type_descriptor) const;
+    // Returns the file column index and the Iceberg field it was found for, or -1.
+    std::pair<int32_t, const TIcebergSchemaField*> _find_field_idx_by_mapped_names(
+            const FormatColumnInfo& materialized_column) const;
+
+    const std::vector<std::string>& _stored_top_level_names() const;
+
+    const TIcebergSchema* _lake_schema = nullptr;
+    mutable std::optional<std::vector<std::string>> _stored_names;
 };
 
 class LakeMetaHelper : public MetaHelper {
@@ -96,12 +107,14 @@ public:
 
     ~LakeMetaHelper() override = default;
 
-    void prepare_read_columns(const std::vector<HdfsScannerContext::ColumnInfo>& materialized_columns,
+    void prepare_read_columns(const std::vector<FormatColumnInfo>& materialized_columns,
                               const std::vector<ColumnAccessPathPtr>* column_access_paths,
                               std::vector<GroupReaderParam::Column>& read_cols,
                               std::unordered_set<std::string>& existed_column_names) const override;
 
 private:
+    friend class LakeMetaHelperTest;
+
     void _init_field_mapping();
     bool _is_valid_type(const ParquetField* parquet_field, const TIcebergSchemaField* field_schema,
                         const TypeDescriptor* type_descriptor) const;

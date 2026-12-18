@@ -27,12 +27,6 @@ JDK_NAME="OpenJDK17U-jdk_aarch64_linux_hotspot_17.0.13_11.tar.gz"
 JDK_SOURCE="jdk-17.0.13+11"
 JDK_MD5SUM="2e942562e2ffa7378c4948041911c3bb"
 
-# HYPERSCAN for aarch64, provided by huawei kunpeng.
-HYPERSCAN_DOWNLOAD="https://github.com/kunpengcompute/hyperscan/archive/refs/tags/v5.3.0.aarch64.tar.gz"
-HYPERSCAN_NAME="hyperscan-5.3.0.aarch64.tar.gz"
-HYPERSCAN_SOURCE="hyperscan-5.3.0.aarch64"
-HYPERSCAN_MD5SUM="ef337257bde6583242a739fab6fb161f"
-
 # jindosdk for Aliyun OSS
 JINDOSDK_DOWNLOAD="https://cdn-thirdparty.starrocks.com/jindosdk-4.6.8-linux-el7-aarch64.tar.gz"
 JINDOSDK_NAME="jindosdk-4.6.8-linux-el7-aarch64.tar.gz"
@@ -40,24 +34,31 @@ JINDOSDK_SOURCE="jindosdk-4.6.8-linux-el7-aarch64"
 JINDOSDK_MD5SUM="27a4e2cd9a403c6e21079a866287d88b"
 
 # tenann
-TENANN_DOWNLOAD="https://github.com/StarRocks/tenann/releases/download/v0.5.1-BETA/tenann-v0.5.1-BETA-arm64-nosve.tar.gz"
-TENANN_NAME="tenann-v0.5.1-BETA-arm64-nosve.tar.gz"
-TENANN_SOURCE="tenann-v0.5.1-BETA"
-TENANN_MD5SUM="fa35efc6066a5172a6ab73873b4ef31f"
+TENANN_DOWNLOAD="https://github.com/StarRocks/tenann/releases/download/v0.5.1-rc2/tenann-v0.5.1-rc2-nosve-arm64.tar.gz"
+TENANN_NAME="tenann-v0.5.1-rc2-nosve-arm64.tar.gz"
+TENANN_SOURCE="tenann-v0.5.1-rc2-nosve"
+TENANN_MD5SUM="6f3b7f3c8144f855edfd8a9abf04f82e"
 # uncomment this for SVE version for better performance on ARM servers with SVE support
-#TENANN_DOWNLOAD="https://github.com/StarRocks/tenann/releases/download/v0.5.1-BETA/tenann-v0.5.1-BETA-arm64.tar.gz"
-#TENANN_NAME="tenann-v0.5.1-BETA-arm64.tar.gz"
-#TENANN_SOURCE="tenann-v0.5.1-BETA"
-#TENANN_MD5SUM="03f5d4cf3512029d7acfb2cddeb49a69"
+#TENANN_DOWNLOAD="https://github.com/StarRocks/tenann/releases/download/v0.5.1-rc2/tenann-v0.5.1-rc2-arm64.tar.gz"
+#TENANN_NAME="tenann-v0.5.1-rc2-arm64.tar.gz"
+#TENANN_SOURCE="tenann-v0.5.1-rc2"
+#TENANN_MD5SUM="8b056305af24dab45ad21f6a037163b8"
 
 # starcache
-STARCACHE_DOWNLOAD="https://cdn-thirdparty.starrocks.com/starcache/v4.1-rc3/starcache-centos7_arm64.tar.gz"
+STARCACHE_DOWNLOAD="https://cdn-thirdparty.starrocks.com/starcache/v4.3-rc3/starcache-centos7_arm64.tar.gz"
 STARCACHE_NAME="starcache.tar.gz"
 STARCACHE_SOURCE="starcache"
-STARCACHE_MD5SUM="8360f05571a77a3745094689a63f5e83"
+STARCACHE_MD5SUM="b8e2eb3c3dbb557bfafc1133ed5fdfbf"
 
 # pprof
-PPROF_DOWNLOAD="https://github.com/StarRocks/pprof/releases/download/release%2F20260421/pprof-linux-arm64"
+PPROF_DOWNLOAD="https://github.com/StarRocks/pprof/releases/download/release%2F20261217/pprof-linux-arm64"
 PPROF_NAME="pprof"
 PPROF_SOURCE="pprof"
-PPROF_MD5SUM="68014e8daec9cabc8a605a7e2ffe7752"
+PPROF_MD5SUM="c2275e5707c459da2531debf183284d1"
+
+# Lance native SDK (independently built and tested).
+LANCE_DOWNLOAD="https://github.com/StarRocks/starrocks-thirdparties/releases/download/lance-ffi-0.1.2/lance-ffi-0.1.2-centos7-aarch64.tar.gz"
+LANCE_NAME="lance-ffi-0.1.2-centos7-aarch64.tar.gz"
+LANCE_SOURCE="lance-ffi-0.1.2-centos7-aarch64"
+LANCE_MD5SUM="73ba30f96353c04be46d3114336a3d44"
+LANCE_SHA256="a8cb6ba72d6db5f24cb61a21cabc2b70bc85e72b7736a5a59d977a2d96f86e14"

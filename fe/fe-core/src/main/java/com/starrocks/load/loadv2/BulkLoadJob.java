@@ -90,6 +90,10 @@ public abstract class BulkLoadJob extends LoadJob {
 
     // include broker desc and data desc
     protected BrokerFileGroupAggInfo fileGroupAggInfo = new BrokerFileGroupAggInfo();
+    // The ids of the target tables. Persisted because fileGroupAggInfo is rebuilt only for a pending job, and only
+    // on the leader.
+    @SerializedName("tids")
+    protected Set<Long> tableIds = Sets.newHashSet();
     protected List<TabletCommitInfo> commitInfos = Lists.newArrayList();
     protected List<TabletFailInfo> failInfos = Lists.newArrayList();
 
@@ -120,6 +124,22 @@ public abstract class BulkLoadJob extends LoadJob {
             sessionVariables.put(SessionVariable.SQL_MODE, Long.toString(var.getSqlMode()));
             sessionVariables.put(SessionVariable.LOAD_TRANSMISSION_COMPRESSION_TYPE,
                     var.getloadTransmissionCompressionType());
+            // Persist the per-session Sample-Based Tablet Pre-Split opt-out so a load submitted
+            // with `SET enable_tablet_pre_split = false` still honors that intent after FE failover.
+            sessionVariables.put(SessionVariable.ENABLE_TABLET_PRE_SPLIT,
+                    Boolean.toString(var.isEnableTabletPreSplit()));
+            // Same reason, for multi-node tablet write, and one more: a Broker Load is planned long
+            // after this statement returns, so the submitting session may have SET these to
+            // something else -- or be gone -- by then. LoadPlanner reads them back from here and
+            // hands them to the sink, so the load plans the session that was actually asked. The
+            // mode especially: it defaults to `auto`, so losing an explicit `off` is the opposite of
+            // the instruction, not merely an optimisation lost.
+            sessionVariables.put(SessionVariable.LAKE_MULTI_NODE_TABLET_WRITE_MODE,
+                    var.getLakeMultiNodeTabletWriteMode());
+            sessionVariables.put(SessionVariable.LAKE_MULTI_NODE_WRITE_MAX_NODES,
+                    Integer.toString(var.getLakeMultiNodeWriteMaxNodes()));
+            sessionVariables.put(SessionVariable.LAKE_MULTI_NODE_WRITE_BYTES_PER_NODE,
+                    Long.toString(var.getLakeMultiNodeWriteBytesPerNode()));
             sessionVariables.put(CURRENT_QUALIFIED_USER_KEY, ConnectContext.get().getQualifiedUser());
             sessionVariables.put(CURRENT_USER_IDENT_KEY, ConnectContext.get().getCurrentUserIdentity().toString());
         } else {
@@ -186,6 +206,7 @@ public abstract class BulkLoadJob extends LoadJob {
                 fileGroup.parse(db, dataDescription);
                 fileGroupAggInfo.addFileGroup(fileGroup);
             }
+            tableIds = fileGroupAggInfo.getAllTableIds();
         } finally {
             locker.unLockDatabase(db.getId(), LockType.READ);
         }
@@ -210,6 +231,16 @@ public abstract class BulkLoadJob extends LoadJob {
             }
         }
         return result;
+    }
+
+    @Override
+    public Set<Long> getTableIds() {
+        // Empty when the target tables are unknown, as for a finished job persisted by an older version.
+        return tableIds;
+    }
+
+    public static void setTableIds(BulkLoadJob bulkLoadJob, Set<Long> tableIds) {
+        bulkLoadJob.tableIds = tableIds;
     }
 
     @Override
@@ -275,6 +306,7 @@ public abstract class BulkLoadJob extends LoadJob {
     @Override
     public void onTaskFailed(long taskId, FailMsg failMsg, TaskAttachment attachment) {
         List<TabletFailInfo> lastFailInfos = null;
+        long attemptTxnId;
         writeLock();
         try {
             // check if job has been completed
@@ -286,8 +318,21 @@ public abstract class BulkLoadJob extends LoadJob {
                 return;
             }
 
+            // A task of an attempt that a retry has replaced says nothing about the current attempt. Aborting
+            // the current transaction for it would waste a retry, and cancel the job once retries run out.
+            if (!isTaskOfCurrentAttempt(taskId)) {
+                LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
+                        .add("task_id", taskId)
+                        .add("txn_id", transactionId)
+                        .add("error_msg", "ignore the failure of a task of a previous attempt: " + failMsg.getMsg())
+                        .build());
+                return;
+            }
+
             updateTabletFailInfos(attachment);
             lastFailInfos = Lists.newArrayList(failInfos);
+            // The abort below runs after the lock is released; abort the transaction of this task's attempt.
+            attemptTxnId = transactionId;
 
             boolean needRetry = isRetryable(failMsg);
             if (!needRetry) {
@@ -299,17 +344,47 @@ public abstract class BulkLoadJob extends LoadJob {
             writeUnlock();
         }
 
-        // For retryable failure, should abort the transaction and retry as soon as possible
+        // For retryable failure, should abort the transaction and retry as soon as possible.
+        // attemptTxnId == 0 (no transaction begun) means the broker pending task failed before BrokerLoadJob
+        // began its load transaction (the pre-split hook runs between the two); there is
+        // no GTM record to abort, so the GTM cannot fire afterAborted to drive the retry.
+        // Hand off to the subclass hook (passing taskId so the override can ignore stale
+        // callbacks from a prior attempt) so a retryable pending-task failure still
+        // triggers a retry attempt or terminal cancel if retries are exhausted.
+        if (attemptTxnId == 0L) {
+            LOG.debug("Loading task failed before transaction was begun — driving retry directly. " +
+                            "job_id: {}, task_id: {}, task fail message: {}",
+                    id, taskId, failMsg.getMsg());
+            retryWithoutTransaction(taskId, failMsg);
+            return;
+        }
         try {
             LOG.debug("Loading task with retryable failure try to abort transaction, " +
                             "job_id: {}, task_id: {}, txn_id: {}, task fail message: {}",
-                    id, taskId, transactionId, failMsg.getMsg());
+                    id, taskId, attemptTxnId, failMsg.getMsg());
             GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().abortTransaction(
-                    dbId, transactionId, failMsg.getMsg(), lastFailInfos);
+                    dbId, attemptTxnId, failMsg.getMsg(), lastFailInfos);
         } catch (StarRocksException e) {
             LOG.warn("Loading task failed to abort transaction, job_id: {}, task_id: {}, txn_id: {}, " +
-                    "task fail message: {}, abort exception:", id, taskId, transactionId, failMsg.getMsg(), e);
+                    "task fail message: {}, abort exception:", id, taskId, attemptTxnId, failMsg.getMsg(), e);
         }
+    }
+
+    /**
+     * Subclass hook invoked from {@link #onTaskFailed} when a retryable failure
+     * fires before {@link LoadJob#beginTxn()} has run, so the normal GTM
+     * abort → {@code afterAborted} retry cycle never starts. The default is a
+     * no-op (matches {@code SparkLoadJob}, which always begins its txn first).
+     * {@link BrokerLoadJob} overrides to clear in-flight task state, decrement
+     * the retry counter, and resubmit the pending task; without this hook a
+     * retryable broker-side failure would leave the load stuck in {@code PENDING}.
+     *
+     * <p>The {@code taskId} is the failing task's id. Overrides must verify
+     * under the job write lock that the id refers to the current attempt's
+     * pending task and that {@link #hasBegunTransaction()} is still false;
+     * stale callbacks from a prior attempt's tasks must be ignored.
+     */
+    protected void retryWithoutTransaction(long taskId, FailMsg failMsg) {
     }
 
     /**

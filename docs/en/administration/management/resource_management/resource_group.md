@@ -2,7 +2,10 @@
 displayed_sidebar: docs
 sidebar_position: 10
 keywords: ['resource groups', 'isolation']
+description: "How to use resource groups in StarRocks to isolate resources and run multiple workloads concurrently in a single cluster."
+products: [oss, enterprise, cloud, anywhere]
 ---
+
 
 # Resource group
 
@@ -37,47 +40,62 @@ Each resource group is a set of computing resources from a specific BE. You can 
 
 You can specify CPU and memory resource quotas for a resource group on a BE by using the following parameters:
 
-| Parameter                  | Description                                                    | Value Range                                                    | Default |
-| -------------------------- | -------------------------------------------------------------- | -------------------------------------------------------------- | ------- |
-| cpu_weight                 | The CPU scheduling weight of this resource group on a BE node. | (0, `avg_be_cpu_cores`] (takes effect when greater than 0)     | 0       |
-| exclusive_cpu_cores        | CPU hard isolation parameter for this resource group.          | (0, `min_be_cpu_cores - 1`] (takes effect when greater than 0) | 0       |
-| mem_limit                  | The percentage of memory available for queries by this resource group on the current BE node. | (0, 1] (required)               | -       |
-| mem_pool                   | Groups resource groups to share a memory limit.                | String                                                         | default_mem_pool |
-| spill_mem_limit_threshold  | Memory usage threshold that triggers spilling to disk.         | (0, 1]                                                         | 1.0     |
-| concurrency_limit          | Maximum number of concurrent queries in this resource group.   | Integer (takes effect when greater than 0)                     | 0       |
-| big_query_cpu_second_limit | Maximum CPU time (in seconds) for big query tasks on each BE node.   | Integer (takes effect when greater than 0)               | 0       |
-| big_query_scan_rows_limit  | Maximum number of rows big query tasks can scan on each BE node.   | Integer (takes effect when greater than 0)                 | 0       |
-| big_query_mem_limit        | Maximum memory big query tasks can use on each BE node.        | Integer (takes effect when greater than 0)                     | 0       |
+| Parameter                  | Description                                                                                                    | Value Range                                                    | Default          |
+|----------------------------|----------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------|------------------|
+| cpu_weight                 | The CPU scheduling weight of this resource group on a BE node.                                                 | (0, `avg_be_cpu_cores`] (takes effect when greater than 0)     | 0                |
+| cpu_weight_percent         | The CPU scheduling weight percentage of this resource group on a BE node. Supported from v4.1.                 | [0, 100] (takes effect when greater than 0)                    | 0                |
+| exclusive_cpu_cores        | CPU hard isolation parameter for this resource group.                                                          | (0, `min_be_cpu_cores - 1`] (takes effect when greater than 0) | 0                |
+| exclusive_cpu_percent      | CPU hard isolation percentage for this resource group. Supported from v4.1.                                    | [0, 100] (takes effect when greater than 0)                    | 0                |
+| mem_limit                  | The percentage of memory available for queries by this resource group on the current BE node.                  | (0, 1] (required)                                              | -                |
+| mem_pool                   | Groups resource groups to share a memory limit.                                                                | String                                                         | default_mem_pool |
+| spill_mem_limit_threshold  | Memory usage threshold that triggers spilling to disk.                                                         | (0, 1)                                                         | 1.0              |
+| concurrency_limit          | Maximum number of concurrent queries in this resource group.                                                   | Integer (takes effect when greater than 0)                     | 0                |
+| mem_used_pct_limit         | Memory usage percentage limit in this resource group. Requires `enable_group_level_query_queue` to be enabled. Only available when `enable_query_queue_v2` is `false`. | [0, 1] (takes effect when greater than 0)                      | 0                |
+| big_query_cpu_second_limit | Maximum CPU time (in seconds) for big query tasks on each BE node.                                             | Integer (takes effect when greater than 0)                     | 0                |
+| big_query_scan_rows_limit  | Maximum number of rows big query tasks can scan on each BE node.                                               | Integer (takes effect when greater than 0)                     | 0                |
+| big_query_mem_limit        | Maximum memory big query tasks can use on each BE node.                                                        | Integer (takes effect when greater than 0)                     | 0                |
 
 #### CPU resource parameters
 
-##### `cpu_weight`
+##### `cpu_weight` and `cpu_weight_percent`
 
-This parameter specifies the CPU scheduling weight of a resource group on a single BE node, determining the relative share of CPU time allocated to tasks from this group. Before v3.3.5, this was referred to as `cpu_core_limit`.
+These parameters specify the CPU scheduling weight of a resource group on a single BE node, determining the relative share of CPU time allocated to tasks from this group. Before v3.3.5, they were referred to as `cpu_core_limit`.
 
-Its value range is (0, `avg_be_cpu_cores`], where `avg_be_cpu_cores` is the average number of CPU cores across all BE nodes. The parameter is effective only when it is set to greater than 0. Either cpu_weight or exclusive_cpu_cores must be greater than 0, but not both.
+You can use one of the following parameters to set the CPU scheduling weight:
+
+- `cpu_weight`: Directly sets the CPU scheduling weight. Its value range is (0, `avg_be_cpu_cores`], where `avg_be_cpu_cores` is the average number of CPU cores across all BE nodes. The parameter is effective only when it is set to greater than 0.
+- `cpu_weight_percent`: Supported from v4.1. Sets the CPU scheduling weight as a percentage. Its value range is [0, 100]. The parameter is effective only when it is set to greater than 0.
+
+At runtime, each BE converts `cpu_weight_percent` to the actual `cpu_weight` based on the number of CPU cores on that BE (`be_cpu_cores`): `cpu_weight = max(1, be_cpu_cores * cpu_weight_percent / 100)`, where the division is rounded down.
+
+Only one of `cpu_weight`, `cpu_weight_percent`, `exclusive_cpu_cores`, and `exclusive_cpu_percent` can be greater than 0.
 
 > **NOTE**
 >
 > For example, suppose three resource groups, rg1, rg2, and rg3, have cpu_weight values of 2, 6, and 8, respectively. On a fully loaded BE node, these groups would receive 12.5%, 37.5%, and 50% of the CPU time. If the node is not fully loaded and rg1 and rg2 are under load while rg3 is idle, rg1 and rg2 would receive 25% and 75% of the CPU time, respectively.
 
-##### `exclusive_cpu_cores`
+##### `exclusive_cpu_cores` and `exclusive_cpu_percent`
 
-This parameter defines CPU hard hard limit for a resource group. It has two implications:
+These parameters define CPU hard isolation for a resource group. It has two implications:
 
-- **Exclusive**: Reserves `exclusive_cpu_cores` CPU cores exclusively for this resource group, making them unavailable to other groups, even when idle.
+- **Exclusive**: Reserves a specified number of CPU cores exclusively for this resource group, making them unavailable to other groups, even when idle.
 - **Quota**: Limits the resource group to only using these reserved CPU cores, preventing it from using available CPU resources from other groups.
 
-The value range is (0, `min_be_cpu_cores - 1`], where `min_be_cpu_cores` is the minimum number of CPU cores across all BE nodes. It takes effect only when greater than 0. Only one of `cpu_weight` or `exclusive_cpu_cores` can be set to greater than 0.
+You can use one of the following parameters to set CPU hard isolation:
 
-- Resource groups with `exclusive_cpu_cores` greater than 0 are called Exclusive resource groups, and the CPU cores allocated to them are called Exclusive Cores. Other groups are called Shared resource groups and run on Shared Cores.
-- The total number of `exclusive_cpu_cores` across all resource groups cannot exceed `min_be_cpu_cores - 1`. The upper limit is set to leave at least one Shared Core available.
+- `exclusive_cpu_cores`: Directly sets the number of reserved CPU cores. Its value range is (0, `min_be_cpu_cores - 1`]. The parameter is effective only when it is set to greater than 0.
+- `exclusive_cpu_percent`: Supported from v4.1. Sets the number of reserved CPU cores as a percentage. Its value range is [0, 100]. The parameter is effective only when it is set to greater than 0. If `min_be_cpu_cores * exclusive_cpu_percent / 100 < 1`, the system returns an error.
 
-The relationship between `exclusive_cpu_cores` and `cpu_weight`:
+At runtime, each BE converts `exclusive_cpu_percent` to the actual `exclusive_cpu_cores` based on the number of CPU cores on that BE (`be_cpu_cores`): `exclusive_cpu_cores = be_cpu_cores * exclusive_cpu_percent / 100`.
 
-Only one of `cpu_weight` or `exclusive_cpu_cores` can be active at a time. Exclusive resource groups operate on their own reserved Exclusive Cores without requiring a share of CPU time through `cpu_weight`.
+- Resource groups with `exclusive_cpu_cores` or `exclusive_cpu_percent` greater than 0 are called Exclusive Resource Groups, and the CPU cores allocated to them are called Exclusive Cores. Other groups are called Shared Resource Groups and run on Shared Cores.
+- The total number of `exclusive_cpu_cores` across all Exclusive Resource Groups cannot exceed `min_be_cpu_cores - 1`. If `exclusive_cpu_percent` is used, the system first converts it to CPU cores based on `min_be_cpu_cores * exclusive_cpu_percent / 100` and then calculates the total. The upper limit is set to leave at least one Shared Core available.
 
-You can configure whether Shared resource groups can borrow Exclusive Cores from Exclusive resource groups using the BE configuration `enable_resource_group_cpu_borrowing`. When set to `true` (default), Shared groups can borrow CPU resources when Exclusive groups are idle.
+The relationship between `exclusive_cpu_cores`, `exclusive_cpu_percent`, `cpu_weight`, and `cpu_weight_percent`:
+
+Only one of `cpu_weight`, `cpu_weight_percent`, `exclusive_cpu_cores`, and `exclusive_cpu_percent` can be active at a time. Exclusive Resource Groups operate on their own reserved Exclusive Cores without requiring a share of CPU time through `cpu_weight` or `cpu_weight_percent`.
+
+You can configure whether Shared Resource Groups can borrow Exclusive Cores from Exclusive Resource Groups using the BE configuration `enable_resource_group_cpu_borrowing`. When set to `true` (default), Shared Resouce Groups can borrow CPU resources when Exclusive Resouce Groups are idle.
 
 To modify this configuration dynamically, use the following command:
 
@@ -117,18 +135,24 @@ WITH (
 
 ##### `spill_mem_limit_threshold`
 
-Defines the memory usage threshold that triggers spilling to disk. The value range is (0,1], with the default being 1 (inactive). Introduced in v3.1.7.
+Defines the memory usage threshold that triggers spilling to disk. The value range is (0,1), with the default being 1 (inactive). Introduced in v3.1.7.
 
-- When automatic spilling is enabled (`spill_mode` set to `auto`), but resource groups are disabled, the system will spill intermediate results to disk when a query’s memory usage exceeds 80% of `query_mem_limit`.
+- When automatic spilling is enabled (`spill_mode` set to `auto`), but resource groups are disabled, the system will spill intermediate results to disk when a query’s memory usage exceeds 80% of its effective memory limit, which is the smaller of `query_mem_limit` (if it is set) and the memory limit that the query inherits from the BE. In versions earlier than v4.0.16 and v4.1.6, `query_mem_limit` is not taken into account, and the 80% is calculated based only on the memory limit inherited from the BE.
 - When resource groups are enabled, spilling will occur if:
   - The total memory usage of all queries in the group exceeds `current BE memory limit * mem_limit * spill_mem_limit_threshold`, or
-  - The memory usage of the current query exceeds 80% of `query_mem_limit`.
+  - The memory usage of the current query exceeds 80% of its effective memory limit, which is the smallest of `query_mem_limit` (if it is set), `big_query_mem_limit` (if it is set), and the memory limit of the resource group. In versions earlier than v4.0.16 and v4.1.6, only the memory limit of the resource group is taken into account.
 
 #### Query concurrency parameters
 
 ##### `concurrency_limit`
 
 Defines the maximum number of concurrent queries in the resource group to prevent system overload. Effective only when greater than 0, with a default value of 0.
+
+##### `mem_used_pct_limit`
+
+Defines the memory usage percentage limit in this resource group on a BE node above which the resource group is treated as overloaded. The value range is [0, 1]. Effective only when greater than 0, with a default value of 0.
+If the resource group uses a shared `mem_pool` (not `default_mem_pool`), the limit is evaluated against the pool-level memory usage and limit on that BE node.
+This parameter only takes effect for resource-group-level query queues, which additionally require the global session variable `enable_group_level_query_queue` to be set to `true`. It is only available when the FE configuration item `enable_query_queue_v2` is `false`.
 
 #### Big query resource parameters
 
@@ -162,22 +186,24 @@ There are two system-defined resource groups in each StarRocks instance: `defaul
 
 `default_wg` will be assigned to regular queries that are under the management of resource groups but don't match any classifier. The default resource limits of `default_wg` are as follows:
 
-- `cpu_weight`: The number of CPU cores of the BE.
+- `cpu_weight_percent`: 100, that is, the number of CPU cores of each BE. (If `default_wg` was created before v4.1, it keeps `cpu_weight` set to the average number of CPU cores of the BEs at creation time, even after an upgrade.)
 - `mem_limit`: 100%.
 - `concurrency_limit`: 0.
 - `big_query_cpu_second_limit`: 0.
 - `big_query_scan_rows_limit`: 0.
 - `big_query_mem_limit`: 0.
 - `spill_mem_limit_threshold`: 1.
+- `mem_used_pct_limit`: 0.
 
 ##### default_mv_wg
 
 `default_mv_wg` will be assigned to asynchronous materialized view refresh tasks if no resource group is allocated to the corresponding materialized view in the property `resource_group` during materialized view creation. The default resource limits of `default_mv_wg` are as follows:
 
-- `cpu_weight`: 1.
+- `cpu_weight_percent`: 1, which results in a CPU weight of 1 on BEs with fewer than 200 CPU cores. (If `default_mv_wg` was created before v4.1, it keeps `cpu_weight` set to 1.)
 - `mem_limit`: 80%.
 - `concurrency_limit`: 0.
 - `spill_mem_limit_threshold`: 80%.
+- `mem_used_pct_limit`: 0.
 
 ### classifier
 
@@ -189,9 +215,9 @@ Classifiers support the following conditions:
 - `role`: the role of the user.
 - `query_type`: the type of the query. `SELECT` and `INSERT` (from v2.5) are supported. When INSERT INTO or BROKER LOAD tasks hit a resource group with `query_type` as `insert`, the BE node reserves the specified CPU resources for the tasks.
 - `source_ip`: the CIDR block from which the query is initiated.
-- `db`: the database which the query accesses. It can be specified by strings separated by commas `,`.
-- `plan_cpu_cost_range`: The estimated CPU cost range of the query. The format is `(DOUBLE, DOUBLE]`. The default value is NULL, indicating no such restriction. The `PlanCpuCost` column in `fe.audit.log` represents the system's estimate of the CPU cost for the query. This parameter is supported from v3.1.4 onwards.
-- `plan_mem_cost_range`: The system-estimated memory cost range of a query. The format is `(DOUBLE, DOUBLE]`. The default value is NULL, indicating no such restriction. The `PlanMemCost` column in `fe.audit.log` represents the system's estimate of the memory cost for the query. This parameter is supported from v3.1.4 onwards.
+- `db`: the database which the query accesses. It can be specified by strings separated by commas `,`. A classifier with `db` matches a query only when it includes all the databases that the query accesses.
+- `plan_cpu_cost_range`: The estimated CPU cost range of the query. The format is `[DOUBLE, DOUBLE)`. The default value is NULL, indicating no such restriction. The `PlanCpuCost` column in `fe.audit.log` represents the system's estimate of the CPU cost for the query. This parameter is supported from v3.1.4 onwards.
+- `plan_mem_cost_range`: The system-estimated memory cost range of a query. The format is `[DOUBLE, DOUBLE)`. The default value is NULL, indicating no such restriction. The `PlanMemCost` column in `fe.audit.log` represents the system's estimate of the memory cost for the query. This parameter is supported from v3.1.4 onwards.
 
 A classifier matches a query only when one or all conditions of the classifier match the information about the query. If multiple classifiers match a query, StarRocks calculates the degree of matching between the query and each classifier and identifies the classifier with the highest degree of matching.
 
@@ -203,9 +229,9 @@ StarRocks calculates the degree of matching between a query and a classifier by 
 
 - If the classifier has the same value of `user` as the query, the degree of matching of the classifier increases by 1.
 - If the classifier has the same value of `role` as the query, the degree of matching of the classifier increases by 1.
-- If the classifier has the same value of `query_type` as the query, the degree of matching of the classifier increases by 1 plus the number obtained from the following calculation: 1/Number of `query_type` fields in the classifier.
-- If the classifier has the same value of `source_ip` as the query, the degree of matching of the classifier increases by 1 plus the number obtained from the following calculation: (32 - `cidr_prefix`)/64.
-- If the classifier has the same value of `db` as the query, the degree of matching of the classifier increases by 10.
+- If the classifier has the same value of `query_type` as the query, the degree of matching of the classifier increases by 1 plus the number obtained from the following calculation: 0.1/Number of `query_type` fields in the classifier.
+- If the classifier has the same value of `source_ip` as the query, the degree of matching of the classifier increases by 1 plus the number obtained from the following calculation: `cidr_prefix`/64.
+- If the classifier has the same value of `db` as the query, the degree of matching of the classifier increases by 10 multiplied by the number of databases specified in the classifier.
 - If the query's CPU cost falls within the `plan_cpu_cost_range`, the degree of matching of the classifier increases by 1.
 - If the query's memory cost falls within the `plan_mem_cost_range`, the degree of matching of the classifier increases by 1.
 
@@ -231,15 +257,6 @@ classifier B (user='Alice', source_ip = '192.168.1.0/24')
 -- Classifier C has fewer query types specified in it than Classifier D. Therefore, Classifier C has a higher degree of matching than Classifier D.
 classifier C (user='Alice', query_type in ('select'))
 classifier D (user='Alice', query_type in ('insert','select'))
-```
-
-If multiple classifiers have the same degree of matching, one of the classifiers will be randomly selected.
-
-```Plain
--- If a query simultaneously queries both db1 and db2 and the classifiers E and F have the 
--- highest degree of matching among the hit classifiers, one of E and F will be randomly selected.
-classifier E (db='db1')
-classifier F (db='db2')
 ```
 
 ## Isolate computing resources
@@ -332,15 +349,15 @@ Example:
 
 ```plain
 mysql> SHOW RESOURCE GROUPS ALL;
-+---------------+-------+------------+---------------------+-----------+----------------------------+---------------------------+---------------------+-------------------+---------------------------+----------------------------------------+
-| name          | id    | cpu_weight | exclusive_cpu_cores | mem_limit | big_query_cpu_second_limit | big_query_scan_rows_limit | big_query_mem_limit | concurrency_limit | spill_mem_limit_threshold | classifiers                            |
-+---------------+-------+------------+---------------------+-----------+----------------------------+---------------------------+---------------------+-------------------+---------------------------+----------------------------------------+
-| default_mv_wg | 3     | 1          | 0                   | 80.0%     | 0                          | 0                         | 0                   | null              | 80%                       | (id=0, weight=0.0)                     |
-| default_wg    | 2     | 1          | 0                   | 100.0%    | 0                          | 0                         | 0                   | null              | 100%                      | (id=0, weight=0.0)                     |
-| rge1          | 15015 | 0          | 6                   | 90.0%     | 0                          | 0                         | 0                   | null              | 100%                      | (id=15016, weight=1.0, user=rg1_user)  |
-| rgs1          | 15017 | 8          | 0                   | 90.0%     | 0                          | 0                         | 0                   | null              | 100%                      | (id=15018, weight=1.0, user=rgs1_user) |
-| rgs2          | 15019 | 8          | 0                   | 90.0%     | 0                          | 0                         | 0                   | null              | 100%                      | (id=15020, weight=1.0, user=rgs2_user) |
-+---------------+-------+------------+---------------------+-----------+----------------------------+---------------------------+---------------------+-------------------+---------------------------+----------------------------------------+
++---------------+-------+------------+---------------------+-----------+----------------------------+---------------------------+---------------------+-------------------+---------------------------+----------------------------------------+---------------------+
+| name          | id    | cpu_weight | exclusive_cpu_cores | mem_limit | big_query_cpu_second_limit | big_query_scan_rows_limit | big_query_mem_limit | concurrency_limit | spill_mem_limit_threshold | classifiers                            | mem_used_pct_limit  |
++---------------+-------+------------+---------------------+-----------+----------------------------+---------------------------+---------------------+-------------------+---------------------------+----------------------------------------+---------------------+
+| default_mv_wg | 3     | 1          | 0                   | 80.0%     | 0                          | 0                         | 0                   | null              | 80%                       | (id=0, weight=0.0)                     | null                |
+| default_wg    | 2     | 1          | 0                   | 100.0%    | 0                          | 0                         | 0                   | null              | 100%                      | (id=0, weight=0.0)                     | null                |
+| rge1          | 15015 | 0          | 6                   | 90.0%     | 0                          | 0                         | 0                   | null              | 100%                      | (id=15016, weight=1.0, user=rg1_user)  | null                |
+| rgs1          | 15017 | 8          | 0                   | 90.0%     | 0                          | 0                         | 0                   | null              | 100%                      | (id=15018, weight=1.0, user=rgs1_user) | null                |
+| rgs2          | 15019 | 8          | 0                   | 90.0%     | 0                          | 0                         | 0                   | null              | 100%                      | (id=15020, weight=1.0, user=rgs2_user) | null                |
++---------------+-------+------------+---------------------+-----------+----------------------------+---------------------------+---------------------+-------------------+---------------------------+----------------------------------------+---------------------+
 ```
 
 > **NOTE**
@@ -409,7 +426,7 @@ After a query has completed, you can view the resource group that the query matc
 
 ### Monitoring resource groups
 
-You can set up [monitoring and alerting](../monitoring/Monitor_and_Alert.md) for your resource groups.
+You can set up [monitoring and alerting](../monitoring/prometheus_grafana.md) for your resource groups.
 
 Resource group-related FE and BE metrics are as follows. All the metrics below have a `name` label indicating their corresponding resource group.
 

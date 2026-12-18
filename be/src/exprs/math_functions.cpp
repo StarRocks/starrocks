@@ -31,11 +31,47 @@
 #include "exprs/expr.h"
 #include "exprs/function_helper.h"
 #include "exprs/math_functions.h"
+#include "runtime/runtime_state.h"
+#include "types/datetime_value.h"
 
 namespace starrocks {
 
 static std::uniform_real_distribution<double> distribution(0.0, 1.0);
 static thread_local std::mt19937_64 generator{std::random_device{}()};
+
+namespace {
+
+int64_t iceberg_datetime_to_epoch_microseconds(const TimestampValue& timestamp) {
+    auto ts = timestamp.timestamp();
+    int64_t value = timestamp::to_julian(ts);
+    value *= SECS_PER_DAY;
+    value -= timestamp::UNIX_EPOCH_SECONDS;
+    value *= 1000000L;
+    value += timestamp::to_time(ts);
+    return value;
+}
+
+bool iceberg_timestamptz_to_epoch_microseconds(FunctionContext* context, const TimestampValue& timestamp,
+                                               int64_t* value) {
+    cctz::time_zone timezone = cctz::utc_time_zone();
+    if (context != nullptr && context->state() != nullptr) {
+        timezone = context->state()->timezone_obj();
+    }
+
+    int year, month, day, hour, minute, second, usec;
+    timestamp.to_timestamp(&year, &month, &day, &hour, &minute, &second, &usec);
+    DateTimeValue datetime(TIME_DATETIME, year, month, day, hour, minute, second, usec);
+
+    int64_t unix_second;
+    if (!datetime.unix_timestamp(&unix_second, timezone)) {
+        return false;
+    }
+
+    *value = unix_second * 1000000L + usec;
+    return true;
+}
+
+} // namespace
 
 // ==== basic check rules =========
 DEFINE_UNARY_FN_WITH_IMPL(NegativeCheck, value) {
@@ -326,6 +362,18 @@ DEFINE_MATH_BINARY_FN_WITH_NAN_CHECK(truncate, TYPE_DOUBLE, TYPE_INT, TYPE_DOUBL
 DEFINE_MATH_BINARY_FN(round_up_to, TYPE_DOUBLE, TYPE_INT, TYPE_DOUBLE);
 DEFINE_MATH_BINARY_WITH_OUTPUT_NAN_CHECK_FN_WITH_IMPL(atan2, TYPE_DOUBLE, TYPE_DOUBLE, TYPE_DOUBLE, std::atan2);
 
+// Iceberg truncate/bucket transforms use the second argument (truncate width /
+// number of buckets) directly as a modulo divisor. Iceberg requires it to be a
+// positive number; reject width <= 0 here so a width of 0 returns a normal error
+// instead of raising SIGFPE on the integer idiv.
+static Status check_iceberg_transform_width(int64_t width) {
+    if (width <= 0) {
+        return Status::InvalidArgument(
+                fmt::format("The width/num_buckets of iceberg transform must be greater than 0, but got: {}", width));
+    }
+    return Status::OK();
+}
+
 template <LogicalType Type>
 StatusOr<ColumnPtr> MathFunctions::iceberg_truncate_decimal(FunctionContext* context, const Columns& columns) {
     RETURN_IF_COLUMNS_ONLY_NULL(columns);
@@ -333,6 +381,7 @@ StatusOr<ColumnPtr> MathFunctions::iceberg_truncate_decimal(FunctionContext* con
     const int size = columns[0]->size();
     ColumnViewer<Type> viewer(columns[0]);
     int64_t width = ColumnViewer<TYPE_INT>(columns[1]).value(0);
+    RETURN_IF_ERROR(check_iceberg_transform_width(width));
 
     const int32_t original_scale = viewer.column()->scale();
     const int32_t original_precision = viewer.column()->precision();
@@ -374,6 +423,7 @@ StatusOr<ColumnPtr> MathFunctions::iceberg_truncate_int(FunctionContext* context
     const int size = columns[0]->size();
     ColumnViewer<Type> viewer(columns[0]);
     int64_t width = ColumnViewer<TYPE_INT>(columns[1]).value(0);
+    RETURN_IF_ERROR(check_iceberg_transform_width(width));
 
 #define haveDifferentSigns(x, y) (((x) ^ (y)) < 0)
     ColumnBuilder<Type> builder(size);
@@ -405,6 +455,7 @@ StatusOr<ColumnPtr> MathFunctions::iceberg_bucket_int(FunctionContext* context, 
     const int size = columns[0]->size();
     ColumnViewer<Type> viewer(columns[0]);
     int64_t width = ColumnViewer<TYPE_INT>(columns[1]).value(0);
+    RETURN_IF_ERROR(check_iceberg_transform_width(width));
 
     ColumnBuilder<TYPE_INT> builder(size);
     for (int i = 0; i < size; i++) {
@@ -429,6 +480,7 @@ StatusOr<ColumnPtr> MathFunctions::iceberg_bucket_string(FunctionContext* contex
     const int size = columns[0]->size();
     ColumnViewer<TYPE_VARCHAR> viewer(columns[0]);
     int64_t width = ColumnViewer<TYPE_INT>(columns[1]).value(0);
+    RETURN_IF_ERROR(check_iceberg_transform_width(width));
 
     ColumnBuilder<TYPE_INT> builder(size);
     for (int i = 0; i < size; i++) {
@@ -450,6 +502,7 @@ StatusOr<ColumnPtr> MathFunctions::iceberg_bucket_date(FunctionContext* context,
     const int size = columns[0]->size();
     ColumnViewer<TYPE_DATE> viewer(columns[0]);
     int64_t width = ColumnViewer<TYPE_INT>(columns[1]).value(0);
+    RETURN_IF_ERROR(check_iceberg_transform_width(width));
 
     ColumnBuilder<TYPE_INT> builder(size);
     for (int i = 0; i < size; i++) {
@@ -471,18 +524,14 @@ StatusOr<ColumnPtr> MathFunctions::iceberg_bucket_datetime(FunctionContext* cont
     const int size = columns[0]->size();
     ColumnViewer<TYPE_DATETIME> viewer(columns[0]);
     int64_t width = ColumnViewer<TYPE_INT>(columns[1]).value(0);
+    RETURN_IF_ERROR(check_iceberg_transform_width(width));
 
     ColumnBuilder<TYPE_INT> builder(size);
     for (int i = 0; i < size; i++) {
         if (viewer.is_null(i)) {
             builder.append_null();
         } else {
-            auto ts = viewer.value(i).timestamp();
-            int64_t val = timestamp::to_julian(ts);
-            val *= SECS_PER_DAY;
-            val -= timestamp::UNIX_EPOCH_SECONDS;
-            val *= 1000000L;
-            val += timestamp::to_time(ts);
+            int64_t val = iceberg_datetime_to_epoch_microseconds(viewer.value(i));
             int32_t hash;
             murmur_hash3_x86_32(&val, sizeof(int64_t), 0, &hash);
             builder.append(static_cast<int32_t>((hash & INT_MAX) % width));
@@ -491,6 +540,39 @@ StatusOr<ColumnPtr> MathFunctions::iceberg_bucket_datetime(FunctionContext* cont
     return builder.build(ColumnHelper::is_all_const(columns));
 }
 
+StatusOr<ColumnPtr> MathFunctions::iceberg_bucket_timestamptz_datetime(FunctionContext* context,
+                                                                       const Columns& columns) {
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
+
+    const int size = columns[0]->size();
+    ColumnViewer<TYPE_DATETIME> viewer(columns[0]);
+    int64_t width = ColumnViewer<TYPE_INT>(columns[1]).value(0);
+    RETURN_IF_ERROR(check_iceberg_transform_width(width));
+
+    ColumnBuilder<TYPE_INT> builder(size);
+    for (int i = 0; i < size; i++) {
+        if (viewer.is_null(i)) {
+            builder.append_null();
+        } else {
+            int64_t val;
+            if (!iceberg_timestamptz_to_epoch_microseconds(context, viewer.value(i), &val)) {
+                builder.append_null();
+                continue;
+            }
+            int32_t hash;
+            murmur_hash3_x86_32(&val, sizeof(int64_t), 0, &hash);
+            builder.append(static_cast<int32_t>((hash & INT_MAX) % width));
+        }
+    }
+    return builder.build(ColumnHelper::is_all_const(columns));
+}
+
+// GCC 14 cannot infer that bitLength / 8 + 1 <= sizeof(T), so it keeps the growth path of resize()
+// and reports a false -Wstringop-overflow on the vectorized std::reverse below.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wstringop-overflow"
+#endif
 template <typename T>
 vector<uint8_t> MathFunctions::int_to_byte_array(T value) {
     std::vector<uint8_t> byteArray(sizeof(value));
@@ -508,6 +590,9 @@ vector<uint8_t> MathFunctions::int_to_byte_array(T value) {
     std::reverse(byteArray.begin(), byteArray.end());
     return byteArray;
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 template vector<uint8_t> MathFunctions::int_to_byte_array<int32_t>(int32_t value);
 template vector<uint8_t> MathFunctions::int_to_byte_array<int64_t>(int64_t value);
@@ -520,6 +605,7 @@ StatusOr<ColumnPtr> MathFunctions::iceberg_bucket_decimal(FunctionContext* conte
     const int size = columns[0]->size();
     ColumnViewer<Type> viewer(columns[0]);
     int64_t width = ColumnViewer<TYPE_INT>(columns[1]).value(0);
+    RETURN_IF_ERROR(check_iceberg_transform_width(width));
 
     ColumnBuilder<TYPE_INT> builder(size);
     for (int i = 0; i < size; i++) {
@@ -935,7 +1021,7 @@ StatusOr<ColumnPtr> MathFunctions::conv_string(FunctionContext* context, const C
 }
 
 Status MathFunctions::rand_prepare(FunctionContext* context, FunctionContext::FunctionStateScope scope) {
-    if (scope == FunctionContext::THREAD_LOCAL) {
+    if (scope == FunctionContext::FRAGMENT_LOCAL) {
         if (context->get_num_args() == 1) {
             // This is a call to RandSeed, initialize the seed
             // TODO: should we support non-constant seed?
@@ -1174,12 +1260,18 @@ static inline float sum_squares_float(const float* data, size_t dim) {
     return sum;
 }
 
-template <bool isNorm>
-static inline void vector_cosine_similarity(const float* base_vec, size_t dim, const float* column_data,
-                                            size_t num_rows, float* out) {
+enum class VectorSimilarityAlgorithm {
+    kCosineSimilarity,
+    kNormalizedCosineSimilarity,
+    kInnerProduct,
+};
+
+template <VectorSimilarityAlgorithm algorithm>
+static inline void vector_similarity_fixed_query(const float* base_vec, size_t dim, const float* column_data,
+                                                 size_t num_rows, float* out) {
     float base_sum = 0.0f;
     float base_inv_norm = 0.0f;
-    if constexpr (!isNorm) {
+    if constexpr (algorithm == VectorSimilarityAlgorithm::kCosineSimilarity) {
         base_sum = sum_squares_float(base_vec, dim);
         if (base_sum == 0.0f) {
             for (size_t i = 0; i < num_rows; ++i) {
@@ -1207,25 +1299,23 @@ static inline void vector_cosine_similarity(const float* base_vec, size_t dim, c
             __m256 target_vec_data = _mm256_loadu_ps(target + j);
             __m256 mul_vec = _mm256_mul_ps(base_vec_data, target_vec_data);
             sum_vec = _mm256_add_ps(sum_vec, mul_vec);
-            if constexpr (!isNorm) {
+            if constexpr (algorithm == VectorSimilarityAlgorithm::kCosineSimilarity) {
                 __m256 target_mul_vec = _mm256_mul_ps(target_vec_data, target_vec_data);
                 target_sum_vec = _mm256_add_ps(target_sum_vec, target_mul_vec);
             }
         }
         sum += sum_m256(sum_vec);
-        if constexpr (!isNorm) {
+        if constexpr (algorithm == VectorSimilarityAlgorithm::kCosineSimilarity) {
             target_sum += sum_m256(target_sum_vec);
         }
 #endif
         for (; j < dim; ++j) {
             sum += base_vec[j] * target[j];
-            if constexpr (!isNorm) {
+            if constexpr (algorithm == VectorSimilarityAlgorithm::kCosineSimilarity) {
                 target_sum += target[j] * target[j];
             }
         }
-        if constexpr (isNorm) {
-            out[i] = sum;
-        } else {
+        if constexpr (algorithm == VectorSimilarityAlgorithm::kCosineSimilarity) {
             if (target_sum == 0.0f) {
                 out[i] = 0.0f;
             } else {
@@ -1236,12 +1326,14 @@ static inline void vector_cosine_similarity(const float* base_vec, size_t dim, c
                 out[i] = sum * base_inv_norm / std::sqrt(target_sum);
 #endif
             }
+        } else {
+            out[i] = sum;
         }
     }
 }
 
-template <bool isNorm>
-static inline void cosine_similarity_fixed_dim_float(const float* base_data, const float* target_data, size_t num_rows,
+template <VectorSimilarityAlgorithm algorithm>
+static inline void vector_similarity_fixed_dim_float(const float* base_data, const float* target_data, size_t num_rows,
                                                      size_t dim, float* out) {
     for (size_t i = 0; i < num_rows; ++i) {
         const float* base = base_data + i * dim;
@@ -1261,7 +1353,7 @@ static inline void cosine_similarity_fixed_dim_float(const float* base_data, con
             __m256 mul_vec = _mm256_mul_ps(base_data_vec, target_data_vec);
             sum_vec = _mm256_add_ps(sum_vec, mul_vec);
 
-            if constexpr (!isNorm) {
+            if constexpr (algorithm == VectorSimilarityAlgorithm::kCosineSimilarity) {
                 __m256 base_mul_vec = _mm256_mul_ps(base_data_vec, base_data_vec);
                 base_sum_vec = _mm256_add_ps(base_sum_vec, base_mul_vec);
                 __m256 target_mul_vec = _mm256_mul_ps(target_data_vec, target_data_vec);
@@ -1269,32 +1361,33 @@ static inline void cosine_similarity_fixed_dim_float(const float* base_data, con
             }
         }
         sum += sum_m256(sum_vec);
-        if constexpr (!isNorm) {
+        if constexpr (algorithm == VectorSimilarityAlgorithm::kCosineSimilarity) {
             base_sum += sum_m256(base_sum_vec);
             target_sum += sum_m256(target_sum_vec);
         }
 #endif
         for (; j < dim; ++j) {
             sum += base[j] * target[j];
-            if constexpr (!isNorm) {
+            if constexpr (algorithm == VectorSimilarityAlgorithm::kCosineSimilarity) {
                 base_sum += base[j] * base[j];
                 target_sum += target[j] * target[j];
             }
         }
-        if constexpr (isNorm) {
-            out[i] = sum;
-        } else {
+        if constexpr (algorithm == VectorSimilarityAlgorithm::kCosineSimilarity) {
             if (base_sum == 0.0f || target_sum == 0.0f) {
                 out[i] = 0.0f;
             } else {
                 out[i] = sum / (std::sqrt(base_sum) * std::sqrt(target_sum));
             }
+        } else {
+            out[i] = sum;
         }
     }
 }
 
-template <LogicalType TYPE, bool isNorm>
-StatusOr<ColumnPtr> MathFunctions::cosine_similarity(FunctionContext* context, const Columns& columns) {
+template <LogicalType TYPE, VectorSimilarityAlgorithm algorithm>
+static StatusOr<ColumnPtr> vector_similarity(FunctionContext* context, const Columns& columns,
+                                             const char* function_name) {
     DCHECK_EQ(columns.size(), 2);
 
     const Column* base = columns[0].get();
@@ -1302,14 +1395,12 @@ StatusOr<ColumnPtr> MathFunctions::cosine_similarity(FunctionContext* context, c
     size_t target_size = target->size();
     if (base->size() != target_size) {
         return Status::InvalidArgument(
-                fmt::format("cosine_similarity requires equal length arrays. base array size is {} and target "
-                            "array size is {}.",
-                            base->size(), target->size()));
+                fmt::format("{} requires equal length arrays. base array size is {} and target array size is {}.",
+                            function_name, base->size(), target->size()));
     }
     if (base->has_null() || target->has_null()) {
-        return Status::InvalidArgument(
-                fmt::format("cosine_similarity does not support null values. {} array has null value.",
-                            base->has_null() ? "base" : "target"));
+        return Status::InvalidArgument(fmt::format("{} does not support null values. {} array has null value.",
+                                                   function_name, base->has_null() ? "base" : "target"));
     }
 
     bool base_is_const = base->is_constant();
@@ -1360,7 +1451,7 @@ StatusOr<ColumnPtr> MathFunctions::cosine_similarity(FunctionContext* context, c
             down_cast<const ArrayColumn*>(target_arr_for_meta)->offsets().immutable_data().data();
 
     if (base_flat_meta->has_null() || target_flat_meta->has_null()) {
-        return Status::InvalidArgument("cosine_similarity does not support null values");
+        return Status::InvalidArgument(fmt::format("{} does not support null values", function_name));
     }
     if (base_flat_meta->is_nullable()) {
         base_flat_meta = down_cast<const NullableColumn*>(base_flat_meta)->data_column().get();
@@ -1395,13 +1486,13 @@ StatusOr<ColumnPtr> MathFunctions::cosine_similarity(FunctionContext* context, c
             uint32_t dim = base_offset_meta[1] - base_offset_meta[0];
             if (!offsets_equal_dim(target_offset, target_size, dim)) {
                 return Status::InvalidArgument(fmt::format(
-                        "cosine_similarity requires equal length arrays in each row. base array dimension size "
-                        "is {}, target array dimension size is {}.",
-                        dim, target_offset[1] - target_offset[0]));
+                        "{} requires equal length arrays in each row. base array dimension size is {}, target array "
+                        "dimension size is {}.",
+                        function_name, dim, target_offset[1] - target_offset[0]));
             }
             const float* base_vec = reinterpret_cast<const float*>(base_data_head);
             const float* target_data = reinterpret_cast<const float*>(target_data_head);
-            vector_cosine_similarity<isNorm>(base_vec, dim, target_data, target_size, result_data);
+            vector_similarity_fixed_query<algorithm>(base_vec, dim, target_data, target_size, result_data);
             return result;
         }
         // target is const (size-1), base has N rows.
@@ -1410,29 +1501,30 @@ StatusOr<ColumnPtr> MathFunctions::cosine_similarity(FunctionContext* context, c
             uint32_t dim = target_offset_meta[1] - target_offset_meta[0];
             if (!offsets_equal_dim(base_offset, target_size, dim)) {
                 return Status::InvalidArgument(fmt::format(
-                        "cosine_similarity requires equal length arrays in each row. base array dimension size "
-                        "is {}, target array dimension size is {}.",
-                        base_offset[1] - base_offset[0], dim));
+                        "{} requires equal length arrays in each row. base array dimension size is {}, target array "
+                        "dimension size is {}.",
+                        function_name, base_offset[1] - base_offset[0], dim));
             }
             const float* target_vec = reinterpret_cast<const float*>(target_data_head);
             const float* base_data = reinterpret_cast<const float*>(base_data_head);
-            vector_cosine_similarity<isNorm>(target_vec, dim, base_data, target_size, result_data);
+            vector_similarity_fixed_query<algorithm>(target_vec, dim, base_data, target_size, result_data);
             return result;
         }
         uint32_t dim = target_offset[1] - target_offset[0];
         if (offsets_equal_dim_two(base_offset, target_offset, target_size, dim)) {
             if (dim == 0) {
-                return Status::InvalidArgument("cosine_similarity requires non-empty arrays in each row");
+                return Status::InvalidArgument(fmt::format("{} requires non-empty arrays in each row", function_name));
             }
-            cosine_similarity_fixed_dim_float<isNorm>(reinterpret_cast<const float*>(base_data_head),
-                                                      reinterpret_cast<const float*>(target_data_head), target_size,
-                                                      dim, result_data);
+            vector_similarity_fixed_dim_float<algorithm>(reinterpret_cast<const float*>(base_data_head),
+                                                         reinterpret_cast<const float*>(target_data_head), target_size,
+                                                         dim, result_data);
             return result;
         }
         if (!offsets_equal_nonzero(base_offset, target_offset, target_size)) {
-            return Status::InvalidArgument(
-                    "cosine_similarity requires equal length arrays in each row. base array dimension size is "
-                    "inconsistent with target array dimension size");
+            return Status::InvalidArgument(fmt::format(
+                    "{} requires equal length arrays in each row. base array dimension size is inconsistent with "
+                    "target array dimension size",
+                    function_name));
         }
     }
 
@@ -1440,13 +1532,13 @@ StatusOr<ColumnPtr> MathFunctions::cosine_similarity(FunctionContext* context, c
         size_t t_dim_size = target_offset[i + 1] - target_offset[i];
         size_t b_dim_size = base_offset[i + 1] - base_offset[i];
         if (t_dim_size != b_dim_size) {
-            return Status::InvalidArgument(
-                    fmt::format("cosine_similarity requires equal length arrays in each row. base array dimension size "
-                                "is {}, target array dimension size is {}.",
-                                b_dim_size, t_dim_size));
+            return Status::InvalidArgument(fmt::format(
+                    "{} requires equal length arrays in each row. base array dimension size is {}, target array "
+                    "dimension size is {}.",
+                    function_name, b_dim_size, t_dim_size));
         }
         if (t_dim_size == 0) {
-            return Status::InvalidArgument("cosine_similarity requires non-empty arrays in each row");
+            return Status::InvalidArgument(fmt::format("{} requires non-empty arrays in each row", function_name));
         }
     }
 
@@ -1460,12 +1552,12 @@ StatusOr<ColumnPtr> MathFunctions::cosine_similarity(FunctionContext* context, c
         CppType result_value = 0;
         for (size_t j = 0; j < dim_size; j++) {
             sum += base_data[j] * target_data[j];
-            if constexpr (!isNorm) {
+            if constexpr (algorithm == VectorSimilarityAlgorithm::kCosineSimilarity) {
                 base_sum += base_data[j] * base_data[j];
                 target_sum += target_data[j] * target_data[j];
             }
         }
-        if constexpr (!isNorm) {
+        if constexpr (algorithm == VectorSimilarityAlgorithm::kCosineSimilarity) {
             if (base_sum == 0 || target_sum == 0) {
                 result_value = 0;
             } else {
@@ -1481,11 +1573,26 @@ StatusOr<ColumnPtr> MathFunctions::cosine_similarity(FunctionContext* context, c
     return result;
 }
 
+template <LogicalType TYPE, bool isNorm>
+StatusOr<ColumnPtr> MathFunctions::cosine_similarity(FunctionContext* context, const Columns& columns) {
+    if constexpr (isNorm) {
+        return vector_similarity<TYPE, VectorSimilarityAlgorithm::kNormalizedCosineSimilarity>(context, columns,
+                                                                                               "cosine_similarity");
+    }
+    return vector_similarity<TYPE, VectorSimilarityAlgorithm::kCosineSimilarity>(context, columns, "cosine_similarity");
+}
+
+template <LogicalType TYPE>
+StatusOr<ColumnPtr> MathFunctions::inner_product(FunctionContext* context, const Columns& columns) {
+    return vector_similarity<TYPE, VectorSimilarityAlgorithm::kInnerProduct>(context, columns, "inner_product");
+}
+
 // explicitly instantiate template function.
 template StatusOr<ColumnPtr> MathFunctions::cosine_similarity<TYPE_FLOAT, true>(FunctionContext* context,
                                                                                 const Columns& columns);
 template StatusOr<ColumnPtr> MathFunctions::cosine_similarity<TYPE_FLOAT, false>(FunctionContext* context,
                                                                                  const Columns& columns);
+template StatusOr<ColumnPtr> MathFunctions::inner_product<TYPE_FLOAT>(FunctionContext* context, const Columns& columns);
 
 template <LogicalType TYPE>
 StatusOr<ColumnPtr> MathFunctions::l2_distance(FunctionContext* context, const Columns& columns) {

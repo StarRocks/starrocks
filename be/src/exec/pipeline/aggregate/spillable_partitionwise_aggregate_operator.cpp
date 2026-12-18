@@ -15,8 +15,12 @@
 
 #include "exec/pipeline/aggregate/spillable_partitionwise_aggregate_operator.h"
 
+#include "compute_env/query/fragment_runtime_state.h"
+#include "compute_env/spill/mem_tracker_guard.h"
+#include "exec/pipeline/aggregate/spillable_aggregate_skew_compactor.h"
 #include "exec/pipeline/query_context.h"
-#include "runtime/runtime_state_helper.h"
+#include "exec/runtime_compat/runtime_state_helper.h"
+#include "runtime/current_thread.h"
 
 namespace starrocks::pipeline {
 
@@ -98,11 +102,6 @@ Status SpillablePartitionWiseAggregateSinkOperator::prepare(RuntimeState* state)
         _spill_strategy = spill::SpillStrategy::SPILL_ALL;
     }
 
-    if (state->enable_spill_partitionwise_agg_skew_elimination()) {
-        auto* agg_op_factory = dynamic_cast<AggregateBlockingSinkOperatorFactory*>(_agg_op->get_factory());
-        _agg_op->aggregator()->spiller()->options().opt_aggregator_params =
-                convert_to_aggregator_params(agg_op_factory->aggregator_factory()->t_node());
-    }
     _peak_revocable_mem_bytes = _unique_metrics->AddHighWaterMarkCounter(
             "PeakRevocableMemoryBytes", TUnit::BYTES, RuntimeProfile::Counter::create_strategy(TUnit::BYTES));
     _hash_table_spill_times = ADD_COUNTER(_unique_metrics.get(), "HashTableSpillTimes", TUnit::UNIT);
@@ -341,15 +340,19 @@ Status SpillablePartitionWiseAggregateSinkOperatorFactory::prepare(RuntimeState*
         _spill_options->mem_table_pool_size = state->spill_mem_table_num();
     }
     _spill_options->spill_type = spill::SpillFormaterType::SPILL_BY_COLUMN;
-    _spill_options->block_manager = state->query_ctx()->spill_manager()->block_manager();
+    _spill_options->block_manager = state->query_runtime_state()->query_spill_manager()->block_manager();
     _spill_options->name = "agg-blocking-spill";
     _spill_options->splittable = false;
     _spill_options->enable_block_compaction = state->spill_enable_compaction();
     _spill_options->plan_node_id = _plan_node_id;
     _spill_options->encode_level = state->spill_encode_level();
-    _spill_options->wg = state->fragment_ctx()->workgroup();
+    _spill_options->wg = state->fragment_runtime_state()->workgroup();
     _spill_options->enable_buffer_read = state->enable_spill_buffer_read();
     _spill_options->max_read_buffer_bytes = state->max_spill_read_buffer_bytes_per_driver();
+    if (state->enable_spill_partitionwise_agg_skew_elimination()) {
+        _spill_options->skew_chunk_compactor = make_spill_aggregate_skew_compactor(
+                convert_to_aggregator_params(_agg_op_factory->aggregator_factory()->t_node()));
+    }
 
     return Status::OK();
 }
@@ -411,6 +414,15 @@ bool SpillablePartitionWiseAggregateSourceOperator::has_output() const {
     }
     // if we processed all partitions, then no data to output
     if (_curr_partition_idx >= _partitions.size()) {
+        return false;
+    }
+
+    // the current partition is fully drained, but the restore task that read it has not retired yet.
+    // Report not-ready instead of letting pull_chunk switch partitions underneath a live task. The
+    // restore completion notifies the source observers, so this cannot stall. Keep it ahead of the
+    // check below: has_output_data() can still be true for a partition we are already done with.
+    if (_curr_partition_eos && _pw_agg->is_finished() && _curr_partition_reader &&
+        _curr_partition_reader->has_restore_task()) {
         return false;
     }
 
@@ -501,11 +513,11 @@ StatusOr<ChunkPtr> SpillablePartitionWiseAggregateSourceOperator::_pull_spilled_
     if (!_curr_partition_eos) {
         if (!_curr_partition_reader->has_restore_task()) {
             RETURN_IF_ERROR(_curr_partition_reader->trigger_restore(
-                    state, RESOURCE_TLS_MEMTRACER_GUARD(state, std::weak_ptr(_curr_partition_reader))));
+                    state, TRACKER_WITH_SPILLER_RES_GUARD(state, spiller, std::weak_ptr(_curr_partition_reader))));
         }
         if (_curr_partition_reader->has_output_data()) {
             auto maybe_chunk = _curr_partition_reader->restore(
-                    state, RESOURCE_TLS_MEMTRACER_GUARD(state, std::weak_ptr(_curr_partition_reader)));
+                    state, TRACKER_WITH_SPILLER_RES_GUARD(state, spiller, std::weak_ptr(_curr_partition_reader)));
             if (maybe_chunk.ok() && maybe_chunk.value() && !maybe_chunk.value()->is_empty()) {
                 DCHECK(_pw_agg->need_input() && !_pw_agg->is_finished());
                 RETURN_IF_ERROR(_pw_agg->push_chunk(state, maybe_chunk.value()));
@@ -524,8 +536,15 @@ StatusOr<ChunkPtr> SpillablePartitionWiseAggregateSourceOperator::_pull_spilled_
     } else {
         // the _pw_agg has processed all the data of the current partition, so we switch to next partition
         DCHECK(_curr_partition_eos && _pw_agg->is_finished());
-        DCHECK(!_curr_partition_reader->has_restore_task());
-        DCHECK(_curr_partition_reader->restore_finished());
+        // A restore task submitted before EOF can still be in flight: the task publishes its data and
+        // the operator reaches EOF before the task's completion runs, and it is that completion which
+        // drops _running_restore_tasks. Switching now would leave a live task reading a partition
+        // nobody consumes any more, and a late failure from it lands on the spiller-wide task status,
+        // failing the NEXT partition's restore. Wait it out -- the task has already finished its read
+        // at this point, and its completion notifies the source observers.
+        if (_curr_partition_reader->has_restore_task()) {
+            return nullptr;
+        }
         //switch to next partition
         ++_curr_partition_idx;
         _curr_partition_eos = false;

@@ -15,6 +15,7 @@
 
 package com.starrocks.connector;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Splitter;
@@ -86,6 +87,7 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -229,7 +231,8 @@ public class PartitionUtil {
                 return datetime;
             } else {
                 // 2007-01-01 10:35:00.123000 => 2007-01-01 10:35:00.123
-                return String.format("%04d-%02d-%02d %02d:%02d:%02d.%6d", dateLiteral.getYear(), dateLiteral.getMonth(),
+                // 2007-01-01 10:35:00.012000 => 2007-01-01 10:35:00.012
+                return String.format("%04d-%02d-%02d %02d:%02d:%02d.%06d", dateLiteral.getYear(), dateLiteral.getMonth(),
                         dateLiteral.getDay(), dateLiteral.getHour(), dateLiteral.getMinute(), dateLiteral.getSecond(),
                         dateLiteral.getMicrosecond()).replaceFirst("0{1,6}$", "");
             }
@@ -289,11 +292,13 @@ public class PartitionUtil {
     }
 
     // partition name such like p1=1/p2=__HIVE_DEFAULT_PARTITION__, this function will convert it to
-    // p1=1/p2=NULL
-    public static String normalizePartitionName(String partitionName, List<String> partitionColumnNames, String nullValue) {
+    // p1=1/p2=NULL. A connector may use more than one placeholder for NULL (e.g. Paimon uses both
+    // "__DEFAULT_PARTITION__" and "null"), so the caller passes all of them and any match is treated as NULL.
+    public static String normalizePartitionName(String partitionName, List<String> partitionColumnNames,
+                                                Collection<String> nullValues) {
         List<String> partitionValues = Lists.newArrayList(toPartitionValues(partitionName));
         for (int i = 0; i < partitionValues.size(); ++i) {
-            if (partitionValues.get(i).equals(nullValue)) {
+            if (nullValues.contains(partitionValues.get(i))) {
                 partitionValues.set(i, "NULL");
             }
         }
@@ -486,7 +491,7 @@ public class PartitionUtil {
                     sb.append("=");
                     String value = partitionField.transform().toHumanString(type,
                             getPartitionValue(partition, i, type.typeId().javaClass()));
-                    sb.append(value);
+                    sb.append(escapeIcebergPartitionValue(value));
                     sb.append("/");
                 }
             }
@@ -495,6 +500,18 @@ public class PartitionUtil {
             return sb.substring(0, sb.length() - 1);
         }
         return ICEBERG_DEFAULT_PARTITION;
+    }
+
+    // Partition names are split on '/' and each value is decoded with unescapePathName (see toPartitionValues),
+    // so a raw value containing '/' (e.g. a URL) breaks the split and a value containing '%XX' gets decoded.
+    // Only '%' and '/' are escaped: full Hive escapePathName would also escape ':' etc. and rename every
+    // timestamp partition, invalidating persisted external statistics and MV partition version maps.
+    @VisibleForTesting
+    static String escapeIcebergPartitionValue(String value) {
+        if (value == null || (value.indexOf('%') < 0 && value.indexOf('/') < 0)) {
+            return value;
+        }
+        return value.replace("%", "%25").replace("/", "%2F");
     }
 
     public static List<String> getIcebergPartitionValues(PartitionSpec spec,

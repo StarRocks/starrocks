@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "exec/pipeline/schedule/pipeline_timer.h"
+#include "compute_env/pipeline/pipeline_timer.h"
 
 #include <atomic>
 #include <chrono>
@@ -26,8 +26,12 @@
 
 #include "base/testutil/assert.h"
 #include "butil/time.h"
+#include "common/brpc/brpc_stub_cache.h"
+#include "compute_env/pipeline/pipeline_timer_context.h"
+#include "exec/runtime/pipeline_driver.h"
+#include "exec_primitive/pipeline/primitives/pipeline_observer.h"
 #include "gtest/gtest.h"
-#include "util/brpc_stub_cache.h"
+#include "runtime/runtime_state.h"
 
 namespace starrocks::pipeline {
 
@@ -70,6 +74,39 @@ public:
     std::atomic<bool> ran{false};
 };
 
+// Reaches PipelineDriver's protected default constructor and its protected global-RF-timer members
+// so a test can drive the destructor cleanup path without standing up a full fragment.
+class TimerTestPipelineDriver final : public PipelineDriver {
+public:
+    TimerTestPipelineDriver() = default;
+
+    void register_global_rf_timer(PipelineTimerContextPtr context, std::shared_ptr<PipelineTimerTask> task) {
+        _pipeline_timer_context = std::move(context);
+        _global_rf_timer = std::move(task);
+    }
+};
+
+class CountingObserver final : public PipelineObserver {
+public:
+    void source_trigger() override {
+        source_count.fetch_add(1, std::memory_order_acq_rel);
+        source_signal.release();
+    }
+    void sink_trigger() override {}
+    void cancel_trigger() override {}
+    void all_trigger() override {}
+    void runtime_filter_timeout_trigger() override {
+        runtime_filter_timeout_count.fetch_add(1, std::memory_order_acq_rel);
+        runtime_filter_timeout_signal.release();
+    }
+    std::string debug_string() const override { return "CountingObserver"; }
+
+    std::atomic<int> source_count{0};
+    std::atomic<int> runtime_filter_timeout_count{0};
+    std::counting_semaphore<> source_signal{0};
+    std::counting_semaphore<> runtime_filter_timeout_signal{0};
+};
+
 } // namespace
 
 PipelineTimer timer;
@@ -94,10 +131,10 @@ TEST_F(PipelineTimerTaskTest, runs_when_due_and_unschedule_after_done_does_not_b
         std::this_thread::yield();
     }
 
-    // task.unschedule drives waitUtilFinished only when rc == 1 (running).
+    // task.unschedule_and_join drives waitUtilFinished only when rc == 1 (running).
     // Either way, the call must not deadlock.
     auto start = std::chrono::steady_clock::now();
-    task->unschedule(&timer);
+    task->unschedule_and_join(&timer);
     auto elapsed = std::chrono::steady_clock::now() - start;
     EXPECT_LT(elapsed, std::chrono::seconds(5));
     EXPECT_TRUE(task->ran.load(std::memory_order_acquire));
@@ -117,7 +154,7 @@ TEST_F(PipelineTimerTaskTest, unschedule_pending_task_removes_without_wait) {
 }
 
 // When Run is in progress, unschedule reports TIMER_TASK_RUNNING and
-// PipelineTimerTask::unschedule blocks inside waitUtilFinished until Run returns.
+// PipelineTimerTask::unschedule_and_join blocks inside waitUtilFinished until Run returns.
 TEST_F(PipelineTimerTaskTest, wait_util_finished_blocks_until_run_returns) {
     auto task = std::make_shared<ProbeTask>();
     task->block_until_released = true;
@@ -155,8 +192,8 @@ TEST_F(PipelineTimerTaskTest, wait_util_finished_returns_immediately_when_alread
     ASSERT_OK(timer.schedule(task.get(), past_abstime()));
     task->run_enter.acquire();
 
-    // Drain post-Run state by asking unschedule to synchronize.
-    task->unschedule(&timer);
+    // Drain post-Run state by asking unschedule_and_join to synchronize.
+    task->unschedule_and_join(&timer);
 
     auto start = std::chrono::steady_clock::now();
     task->waitUtilFinished();
@@ -165,7 +202,7 @@ TEST_F(PipelineTimerTaskTest, wait_util_finished_returns_immediately_when_alread
 }
 
 // Dekker / lost-wakeup stress. Each iteration creates a fresh task, schedules it
-// with a past abstime and immediately calls PipelineTimerTask::unschedule. This
+// with a past abstime and immediately calls PipelineTimerTask::unschedule_and_join. This
 // races the waiter's store of _has_consumer against doRun()'s _finished store +
 // _has_consumer load. A regression on the memory ordering (or on mutex + CV
 // coordination) will manifest as a permanent hang here; the watchdog bounds
@@ -192,11 +229,11 @@ TEST_F(PipelineTimerTaskTest, dekker_synchronization_stress) {
     for (int i = 0; i < kIterations; ++i) {
         auto task = std::make_shared<ProbeTask>();
         ASSERT_OK(timer.schedule(task.get(), past_abstime()));
-        // unschedule drives the race: may see TIMER_TASK_REMOVED (we got there
+        // unschedule_and_join drives the race: may see TIMER_TASK_REMOVED (we got there
         // first), TIMER_TASK_RUNNING (bthread already popped it) or -1 (finished
         // before we looked). Only the "running" case exercises waitUtilFinished,
         // but all three must terminate quickly.
-        task->unschedule(&timer);
+        task->unschedule_and_join(&timer);
         completed.store(i + 1, std::memory_order_release);
     }
 
@@ -233,7 +270,7 @@ TEST_F(PipelineTimerTaskTest, batched_tasks_all_unblock_eventually) {
     waiters.reserve(kTasks);
     for (auto& t : tasks) {
         waiters.emplace_back([&, raw = t.get()] {
-            raw->unschedule(&timer);
+            raw->unschedule_and_join(&timer);
             finished.fetch_add(1, std::memory_order_acq_rel);
         });
     }
@@ -258,6 +295,71 @@ TEST_F(PipelineTimerTaskTest, batched_tasks_all_unblock_eventually) {
     }
     EXPECT_EQ(finished.load(std::memory_order_acquire), kTasks);
     EXPECT_TRUE(tasks[0]->ran.load(std::memory_order_acquire));
+}
+
+TEST_F(PipelineTimerTaskTest, pipeline_timer_context_submits_batched_rf_timeout_observers) {
+    RuntimeState state;
+    state.set_enable_event_scheduler(true);
+    PipelineTimerContext context(&timer);
+    CountingObserver observer1;
+    CountingObserver observer2;
+
+    context.add_rf_timeout_observer(&state, &observer1, 0);
+    context.add_rf_timeout_observer(&state, &observer2, 0);
+    ASSERT_OK(context.submit_rf_timeout_tasks());
+
+    observer1.source_signal.acquire();
+    observer2.source_signal.acquire();
+    EXPECT_EQ(observer1.source_count.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(observer2.source_count.load(std::memory_order_acquire), 1);
+
+    context.clear_rf_timeout_tasks();
+}
+
+// A queued or blocked driver abandoned when the driver executor is closed during shutdown is
+// destroyed without going through finalize(). The destructor must still unschedule the global
+// runtime-filter timer, otherwise the timer thread runs a task whose owning shared_ptr is gone and
+// doRun()'s shared_from_this() throws std::bad_weak_ptr.
+TEST_F(PipelineTimerTaskTest, pipeline_driver_destructor_unschedules_global_rf_timer) {
+    auto context = std::make_shared<PipelineTimerContext>(&timer);
+    auto task = std::make_shared<ProbeTask>();
+    ASSERT_OK(context->schedule(task.get(), future_abstime(3600)));
+    ASSERT_NE(0, task->tid());
+
+    auto driver = std::make_unique<TimerTestPipelineDriver>();
+    driver->register_global_rf_timer(context, task);
+
+    // Intentionally skip finalize().
+    driver.reset();
+
+    // The destructor must already have removed the task; a second unschedule finds nothing.
+    EXPECT_EQ(-1, timer.unschedule(task.get()));
+}
+
+// The destructor must block until an already-running global RF timer task returns, mirroring
+// finalize()'s unschedule_and_join, so the task is never freed while doRun() is still executing.
+TEST_F(PipelineTimerTaskTest, pipeline_driver_destructor_waits_for_running_global_rf_timer) {
+    auto context = std::make_shared<PipelineTimerContext>(&timer);
+    auto task = std::make_shared<ProbeTask>();
+    task->block_until_released = true;
+    ASSERT_OK(context->schedule(task.get(), past_abstime()));
+    task->run_enter.acquire();
+
+    auto driver = std::make_unique<TimerTestPipelineDriver>();
+    driver->register_global_rf_timer(context, task);
+
+    std::atomic<bool> destructor_returned{false};
+    std::thread destructor([driver = std::move(driver), &destructor_returned]() mutable {
+        driver.reset();
+        destructor_returned.store(true, std::memory_order_release);
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_FALSE(destructor_returned.load(std::memory_order_acquire));
+
+    task->run_gate.release();
+    destructor.join();
+    EXPECT_TRUE(destructor_returned.load(std::memory_order_acquire));
 }
 
 // LightTimerTask goes through a separate schedule/unschedule pair and lacks the

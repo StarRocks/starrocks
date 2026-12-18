@@ -58,6 +58,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Future;
+import java.util.stream.Collectors;
 
 public class LakeTableHelper {
     private static final Logger LOG = LogManager.getLogger(LakeTableHelper.class);
@@ -361,19 +362,12 @@ public class LakeTableHelper {
     }
 
     public static boolean supportCombinedTxnLog(TransactionState.LoadJobSourceType sourceType) {
-        return RunMode.isSharedDataMode() && Config.lake_use_combined_txn_log && isLoadingTransaction(sourceType);
-    }
-
-    private static boolean isLoadingTransaction(TransactionState.LoadJobSourceType sourceType) {
-        return sourceType == TransactionState.LoadJobSourceType.BACKEND_STREAMING ||
-                sourceType == TransactionState.LoadJobSourceType.ROUTINE_LOAD_TASK ||
-                sourceType == TransactionState.LoadJobSourceType.INSERT_STREAMING ||
-                sourceType == TransactionState.LoadJobSourceType.BATCH_LOAD_JOB;
+        return RunMode.isSharedDataMode() && Config.lake_use_combined_txn_log && sourceType.isLoadingTransaction();
     }
 
     // for now, only loading txn and compaction txn support combined txn log
     public static boolean isTransactionSupportCombinedTxnLog(TransactionState.LoadJobSourceType sourceType) {
-        return isLoadingTransaction(sourceType) || sourceType == TransactionState.LoadJobSourceType.LAKE_COMPACTION;
+        return sourceType.isLoadingTransaction() || sourceType == TransactionState.LoadJobSourceType.LAKE_COMPACTION;
     }
 
     // if one of the tables in tableIdList is LakeTable with file bundling, return true
@@ -412,6 +406,37 @@ public class LakeTableHelper {
         } catch (NumberFormatException e) {
             return Optional.empty();
         }
+    }
+
+    // Rollups created by old versions placed their tablets under the logical partition's directory instead of
+    // the physical partition's, and publishing such tablets with file bundling fails.
+    public static boolean checkLakeRollupAllowFileBundling(OlapTable table) {
+        return table.getPartitions().stream()
+                .flatMap(partition -> partition.getSubPartitions().stream())
+                .allMatch(physicalPartition -> {
+                    long physicalPartitionId = physicalPartition.getId();
+                    List<Long> shardIds = physicalPartition.getAllMaterializedIndices(MaterializedIndex.IndexExtState.ALL)
+                            .stream()
+                            .flatMap(index -> index.getTablets().stream())
+                            .map(tablet -> ((LakeTablet) tablet).getShardId())
+                            .collect(Collectors.toList());
+
+                    if (shardIds.isEmpty()) {
+                        return true;
+                    }
+                    List<ShardInfo> shardInfos = new ArrayList<>();
+                    try {
+                        shardInfos = GlobalStateMgr.getCurrentState().getStarOSAgent()
+                                .getShardInfo(shardIds, StarOSAgent.DEFAULT_WORKER_GROUP_ID);
+                    } catch (Exception e) {
+                        LOG.warn("checkLakeRollupAllowFileBundling got exception: {}", e.getMessage());
+                        return false;
+                    }
+                    return shardInfos.stream()
+                            .allMatch(shardInfo -> extractIdFromPath(shardInfo.getFilePath().getFullPath())
+                                    .map(id -> id == physicalPartitionId)
+                                    .orElse(false));
+                });
     }
 
     /**

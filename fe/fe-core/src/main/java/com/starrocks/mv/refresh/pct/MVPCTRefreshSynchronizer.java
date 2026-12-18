@@ -33,10 +33,12 @@ import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.scheduler.mv.BaseTableSnapshotInfo;
 import com.starrocks.scheduler.mv.MVRefreshProcessor;
+import com.starrocks.scheduler.mv.MVRefreshSchemaChecker;
 import com.starrocks.scheduler.mv.pct.PCTRefreshScope;
 import com.starrocks.scheduler.mv.pct.PCTTableSnapshotInfo;
 import com.starrocks.sql.analyzer.MaterializedViewAnalyzer;
 import com.starrocks.sql.common.DmlException;
+import com.starrocks.sql.common.MVInactiveException;
 import com.starrocks.sql.common.PCellSortedSet;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MvUtils;
 
@@ -123,6 +125,11 @@ public final class MVPCTRefreshSynchronizer {
         final Stopwatch stopwatch = Stopwatch.createStarted();
         processor.setSnapshotBaseTables(processor.collectBaseTableSnapshotInfos());
 
+        // Freeze first, align second: the partition topology published below drives the refresh scope
+        // and its partition predicate, so it has to be derived from a state no older than the frozen
+        // snapshot the scan will read.
+        processor.freezeSnapshotBeforePartitionAlign();
+
         if (!processor.getMvContext().isExplain() && processor.getMvRefreshParams().isNonTentativeForce()) {
             PCellSortedSet toRefreshPartitions = processor.getMvPctRefreshPartitioner().getMVPartitionsToRefreshByParams();
             if (toRefreshPartitions != null && !toRefreshPartitions.isEmpty()) {
@@ -181,6 +188,17 @@ public final class MVPCTRefreshSynchronizer {
                     processor.refreshExternalTable(baseTableCandidatePartitions);
                 } else {
                     processor.getLogger().info("Skip refreshExternalTable in pinned PCT mode");
+                }
+            }
+
+            // Pinned mode reads from a pinned snapshot — drift check is irrelevant there.
+            if (!processor.isPinnedMode()) {
+                MaterializedView mv = processor.getMv();
+                MVRefreshSchemaChecker.checkExternalBaseSchemaCompat(mv);
+                if (!mv.isActive()) {
+                    throw new MVInactiveException(String.format(
+                            "Materialized view: %s/%d is not active due to %s.",
+                            mv.getName(), mv.getId(), mv.getInactiveReason()));
                 }
             }
 

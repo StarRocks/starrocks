@@ -15,6 +15,7 @@
 package com.starrocks.connector.iceberg;
 
 import com.starrocks.common.Config;
+import com.starrocks.common.util.concurrent.lock.BlockingCallValidator;
 import com.starrocks.connector.Connector;
 import com.starrocks.connector.ConnectorContext;
 import com.starrocks.connector.ConnectorMetadata;
@@ -25,6 +26,7 @@ import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.glue.IcebergGlueCatalog;
 import com.starrocks.connector.iceberg.hadoop.IcebergHadoopCatalog;
 import com.starrocks.connector.iceberg.hive.IcebergHiveCatalog;
+import com.starrocks.connector.iceberg.io.IcebergFairPlanningExecutor;
 import com.starrocks.connector.iceberg.jdbc.IcebergJdbcCatalog;
 import com.starrocks.connector.iceberg.procedure.IcebergProcedureRegistry;
 import com.starrocks.connector.iceberg.procedure.RegisterTableProcedure;
@@ -33,7 +35,7 @@ import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.credential.CloudConfigurationFactory;
 import com.starrocks.server.GlobalStateMgr;
 import org.apache.hadoop.conf.Configuration;
-import org.apache.iceberg.util.ThreadPools;
+import org.apache.iceberg.SystemConfigs;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -43,7 +45,7 @@ import java.util.concurrent.ExecutorService;
 
 import static com.starrocks.connector.iceberg.IcebergCatalogProperties.ICEBERG_CATALOG_TYPE;
 import static com.starrocks.server.CatalogMgr.ResourceMappingCatalog.isResourceMappingCatalog;
-import static org.apache.iceberg.util.ThreadPools.newWorkerPool;
+import static org.apache.iceberg.util.ThreadPools.newExitingWorkerPool;
 
 public class IcebergConnector implements Connector {
     private static final Logger LOG = LogManager.getLogger(IcebergConnector.class);
@@ -52,7 +54,7 @@ public class IcebergConnector implements Connector {
     private final String catalogName;
     private IcebergCatalog icebergNativeCatalog;
     private ExecutorService icebergJobPlanningExecutor;
-    private ExecutorService refreshOtherFeExecutor;
+    private ExecutorService backgroundJobPlanningExecutor;
     private final IcebergCatalogProperties icebergCatalogProperties;
     private final ConnectorProperties connectorProperties;
     private final IcebergProcedureRegistry procedureRegistry;
@@ -95,7 +97,7 @@ public class IcebergConnector implements Connector {
         if (Config.enable_iceberg_custom_worker_thread) {
             LOG.info("Default iceberg worker thread number changed " + Config.iceberg_worker_num_threads);
             Properties props = System.getProperties();
-            props.setProperty(ThreadPools.WORKER_THREAD_POOL_SIZE_PROP,
+            props.setProperty(SystemConfigs.WORKER_THREAD_POOL_SIZE.propertyKey(),
                     String.valueOf(Config.iceberg_worker_num_threads));
         }
 
@@ -119,7 +121,7 @@ public class IcebergConnector implements Connector {
     @Override
     public ConnectorMetadata getMetadata() {
         return new IcebergMetadata(catalogName, hdfsEnvironment, getNativeCatalog(),
-                buildIcebergJobPlanningExecutor(), buildRefreshOtherFeExecutor(), icebergCatalogProperties,
+                buildIcebergJobPlanningExecutor(), icebergCatalogProperties,
                 connectorProperties, procedureRegistry, commitQueueManager);
     }
 
@@ -127,6 +129,11 @@ public class IcebergConnector implements Connector {
     // icebergNativeCatalog is lazy, mainly to prevent fe restart failure.
     public IcebergCatalog getNativeCatalog() {
         if (icebergNativeCatalog == null) {
+            // Inside the null check, not at the entry: this method is called on every getMetadata,
+            // and once the catalog exists it returns a field. Only the build contacts anything --
+            // REST does GET /v1/config, hive connects to HMS, glue builds an AWS client -- and it
+            // is deliberately lazy so an unreachable metastore cannot stop the FE from starting.
+            BlockingCallValidator.validateNotUnderLock("iceberg-catalog", catalogName);
             IcebergCatalog nativeCatalog = buildIcebergNativeCatalog();
 
             if (icebergCatalogProperties.isEnableIcebergMetadataCache() && !isResourceMappingCatalog(catalogName)) {
@@ -142,24 +149,19 @@ public class IcebergConnector implements Connector {
 
     private ExecutorService buildIcebergJobPlanningExecutor() {
         if (icebergJobPlanningExecutor == null) {
-            icebergJobPlanningExecutor = newWorkerPool(catalogName + "-sr-iceberg-worker-pool",
-                    icebergCatalogProperties.getIcebergJobPlanningThreadNum());
+            int threads = icebergCatalogProperties.getIcebergJobPlanningThreadNum();
+            // Queries share the planning threads in turn instead of in submission order.
+            icebergJobPlanningExecutor = new IcebergFairPlanningExecutor(
+                    newExitingWorkerPool(catalogName + "-sr-iceberg-worker-pool", threads), threads);
         }
 
         return icebergJobPlanningExecutor;
     }
 
-    public ExecutorService buildRefreshOtherFeExecutor() {
-        if (refreshOtherFeExecutor == null) {
-            refreshOtherFeExecutor = newWorkerPool(catalogName + "-refresh-others-fe-iceberg-metadata-cache",
-                    icebergCatalogProperties.getRefreshOtherFeIcebergCacheThreadNum());
-        }
-        return refreshOtherFeExecutor;
-    }
-
     private ExecutorService buildBackgroundJobPlanningExecutor() {
-        return newWorkerPool(catalogName + "-background-iceberg-worker-pool",
+        backgroundJobPlanningExecutor = newExitingWorkerPool(catalogName + "-background-iceberg-worker-pool",
                 icebergCatalogProperties.getBackgroundIcebergJobPlanningThreadNum());
+        return backgroundJobPlanningExecutor;
     }
 
     private void registerProcedures() {
@@ -169,16 +171,19 @@ public class IcebergConnector implements Connector {
     @Override
     public void shutdown() {
         GlobalStateMgr.getCurrentState().getConnectorTableMetadataProcessor()
-                .unRegisterCachingIcebergCatalog(catalogName);
+                .unRegisterCachingIcebergCatalog(catalogName, icebergNativeCatalog);
         if (icebergJobPlanningExecutor != null) {
             icebergJobPlanningExecutor.shutdown();
         }
-        if (refreshOtherFeExecutor != null) {
-            refreshOtherFeExecutor.shutdown();
+        if (backgroundJobPlanningExecutor != null) {
+            backgroundJobPlanningExecutor.shutdown();
         }
         if (commitQueueManager != null) {
             commitQueueManager.shutdownAll();
             LOG.info("IcebergCommitQueueManager shutdown for catalog {}", catalogName);
+        }
+        if (icebergNativeCatalog != null) {
+            icebergNativeCatalog.shutdown();
         }
     }
 

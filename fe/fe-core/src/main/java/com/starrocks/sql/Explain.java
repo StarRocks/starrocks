@@ -35,16 +35,17 @@ import com.starrocks.sql.optimizer.cost.feature.FeatureExtractor;
 import com.starrocks.sql.optimizer.cost.feature.PlanFeatures;
 import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.SortPhase;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalAIProjectOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalAssertOneRowOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalCTEAnchorOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalCTEConsumeOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalCTEProduceOperator;
-import com.starrocks.sql.optimizer.operator.physical.PhysicalConcatenateOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalDecodeOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalDistributionOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalEsScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalExceptOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalFilterOperator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalFlussScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHashAggregateOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHiveScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHudiScanOperator;
@@ -59,6 +60,7 @@ import com.starrocks.sql.optimizer.operator.physical.PhysicalNoCTEOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalRepeatOperator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalSchemaScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalSetOperation;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalSplitConsumeOperator;
@@ -192,6 +194,37 @@ public class Explain {
         }
 
         @Override
+        public OperatorStr visitPhysicalAIProject(OptExpression optExpression,
+                                                  OperatorPrinter.ExplainContext context) {
+            PhysicalAIProjectOperator aiProject = optExpression.getOp().cast();
+            String expressions = aiProject.getColumnRefMap().entrySet().stream()
+                    .map(entry -> EXPR_PRINTER.print(entry.getKey()) + " := " + EXPR_PRINTER.print(entry.getValue()))
+                    .collect(Collectors.joining(", "));
+            StringBuilder sb = new StringBuilder("- AI PROJECT [").append(expressions).append("]\n");
+            buildCommonProperty(sb, aiProject, context.step);
+            return new OperatorStr(sb.toString(), context.step, buildChildOperatorStr(optExpression, context.step));
+        }
+
+        // Scans without a dedicated printer. The default visitPhysicalScan goes back to visit(),
+        // which dispatches to the same scan again and recurses until the stack overflows.
+        @Override
+        public OperatorStr visitPhysicalScan(OptExpression optExpression, OperatorPrinter.ExplainContext context) {
+            PhysicalScanOperator scan = (PhysicalScanOperator) optExpression.getOp();
+            String scanName = scan.getOpType().name().replaceFirst("^PHYSICAL_", "").replace('_', '-');
+
+            StringBuilder sb = new StringBuilder("- ").append(scanName).append(" [")
+                    .append(scan.getTable().getName())
+                    .append("]")
+                    .append(buildOutputColumns(scan,
+                            "[" + scan.getOutputColumns().stream().map(EXPR_PRINTER::print)
+                                    .collect(Collectors.joining(", ")) + "]"))
+                    .append("\n");
+            buildCostEstimate(sb, optExpression, context.step);
+            buildCommonProperty(sb, scan, context.step);
+            return new OperatorStr(sb.toString(), context.step, Collections.emptyList());
+        }
+
+        @Override
         public OperatorStr visitPhysicalOlapScan(OptExpression optExpression, OperatorPrinter.ExplainContext context) {
             PhysicalOlapScanOperator scan = (PhysicalOlapScanOperator) optExpression.getOp();
 
@@ -262,6 +295,22 @@ public class Explain {
             PhysicalHudiScanOperator scan = (PhysicalHudiScanOperator) optExpression.getOp();
 
             StringBuilder sb = new StringBuilder("- Hudi-SCAN [")
+                    .append(scan.getTable().getCatalogTableName())
+                    .append("]")
+                    .append(buildOutputColumns(scan,
+                            "[" + scan.getOutputColumns().stream().map(EXPR_PRINTER::print)
+                                    .collect(Collectors.joining(", ")) + "]"))
+                    .append("\n");
+            buildCostEstimate(sb, optExpression, context.step);
+            buildCommonProperty(sb, scan, context.step);
+            return new OperatorStr(sb.toString(), context.step, Collections.emptyList());
+        }
+
+        @Override
+        public OperatorStr visitPhysicalFlussScan(OptExpression optExpression, OperatorPrinter.ExplainContext context) {
+            PhysicalFlussScanOperator scan = (PhysicalFlussScanOperator) optExpression.getOp();
+
+            StringBuilder sb = new StringBuilder("- Fluss-SCAN [")
                     .append(scan.getTable().getCatalogTableName())
                     .append("]")
                     .append(buildOutputColumns(scan,
@@ -593,7 +642,7 @@ public class Explain {
         @Override
         public OperatorStr visitPhysicalFilter(OptExpression optExpression, OperatorPrinter.ExplainContext context) {
             PhysicalFilterOperator filter = (PhysicalFilterOperator) optExpression.getOp();
-            return new OperatorStr("- PREDICATE [" + filter.getPredicate() + "]", context.step,
+            return new OperatorStr("- PREDICATE [" + EXPR_PRINTER.print(filter.getPredicate()) + "]", context.step,
                     buildChildOperatorStr(optExpression, context.step));
         }
 
@@ -702,7 +751,6 @@ public class Explain {
 
         @Override
         public OperatorStr visitPhysicalConcatenater(OptExpression optExpression, ExplainContext context) {
-            PhysicalConcatenateOperator op = (PhysicalConcatenateOperator) optExpression.getOp();
             StringBuilder sb = new StringBuilder();
             sb.append("- CONCATENATE\n");
             return new OperatorStr(sb.toString(), context.step,
@@ -725,6 +773,36 @@ public class Explain {
             sb.append("- SplitConsumer(cteId=").append(op.getSplitId()).append(")\n");
             return new OperatorStr(sb.toString(), context.step,
                     buildChildOperatorStr(optExpression, context.step));
+        }
+
+        // The defaults of these visitors end in visit(), which dispatches again and recurses forever.
+        @Override
+        public OperatorStr visitPhysicalRawValues(OptExpression optExpression, ExplainContext context) {
+            return visitUnhandled(optExpression, context);
+        }
+
+        @Override
+        public OperatorStr visitPhysicalFetch(OptExpression optExpression, ExplainContext context) {
+            return visitUnhandled(optExpression, context);
+        }
+
+        @Override
+        public OperatorStr visitPhysicalLookUp(OptExpression optExpression, ExplainContext context) {
+            return visitUnhandled(optExpression, context);
+        }
+
+        private OperatorStr visitUnhandled(OptExpression optExpression, ExplainContext context) {
+            PhysicalOperator op = (PhysicalOperator) optExpression.getOp();
+            StringBuilder sb = new StringBuilder("- ")
+                    .append(op.getOpType().name().replaceFirst("^PHYSICAL_", "").replace('_', '-'))
+                    .append(buildOutputColumns(op, ""))
+                    .append("\n");
+            // LookUp carries no statistics
+            if (optExpression.getStatistics() != null) {
+                buildCostEstimate(sb, optExpression, context.step);
+            }
+            buildCommonProperty(sb, op, context.step);
+            return new OperatorStr(sb.toString(), context.step, buildChildOperatorStr(optExpression, context.step));
         }
     }
 

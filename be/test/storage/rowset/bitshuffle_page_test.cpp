@@ -37,7 +37,10 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <vector>
 
+#include "base/logging.h"
+#include "column/chunk_factory.h"
 #include "column/column_helper.h"
 #include "column/datum_convert.h"
 #include "column/raw_data_visitor.h"
@@ -45,7 +48,6 @@
 #include "storage/rowset/options.h"
 #include "storage/rowset/page_decoder.h"
 #include "storage/rowset/storage_page_decoder.h"
-#include "util/logging.h"
 
 using starrocks::PageBuilderOptions;
 using starrocks::DataDecoder;
@@ -59,7 +61,7 @@ public:
 
     template <LogicalType type, class PageDecoderType>
     void copy_one(PageDecoderType* decoder, StorageCppType<type>* ret) {
-        auto column = ChunkHelper::column_from_field_type(type, true);
+        auto column = ChunkFactory::column_from_field_type(type, true);
         size_t n = 1;
         ASSERT_TRUE(decoder->next_batch(&n, column.get()).ok());
         ASSERT_EQ(1, n);
@@ -108,7 +110,7 @@ public:
                 FAIL() << "Fail at index " << i << " inserted=" << src[i] << " got=" << out;
             }
         }
-        auto column = ChunkHelper::column_from_field_type(Type, false);
+        auto column = ChunkFactory::column_from_field_type(Type, false);
 
         status = page_decoder.next_batch(&size, column.get());
         ASSERT_TRUE(status.ok());
@@ -134,7 +136,7 @@ public:
     template <LogicalType Type, class PageBuilderType, class PageDecoderType>
     void test_encode_decode_page_vectorized() {
         using CppType = StorageCppType<Type>;
-        auto src = ChunkHelper::column_from_field_type(Type, false);
+        auto src = ChunkFactory::column_from_field_type(Type, false);
         CppType value = 0;
         size_t count = 64 * 1024 / sizeof(CppType);
         src->reserve(count);
@@ -178,7 +180,7 @@ public:
                 src_value++;
             }
 
-            auto dst = ChunkHelper::column_from_field_type(Type, false);
+            auto dst = ChunkFactory::column_from_field_type(Type, false);
             dst->reserve(count);
             size_t size = count;
             status = page_decoder.next_batch(&size, dst.get());
@@ -199,7 +201,7 @@ public:
             ASSERT_TRUE(status.ok());
             ASSERT_EQ(0, page_decoder.current_index());
 
-            auto dst = ChunkHelper::column_from_field_type(Type, false);
+            auto dst = ChunkFactory::column_from_field_type(Type, false);
             size_t size = count / 2;
             dst->reserve(size);
             status = page_decoder.next_batch(&size, dst.get());
@@ -220,7 +222,7 @@ public:
             ASSERT_TRUE(status.ok());
             ASSERT_EQ(0, page_decoder.current_index());
 
-            auto dst = ChunkHelper::column_from_field_type(Type, false);
+            auto dst = ChunkFactory::column_from_field_type(Type, false);
             SparseRange<> read_range;
             read_range.add(Range<>(0, count / 3));
             read_range.add(Range<>(count / 2, (count * 2 / 3)));
@@ -499,6 +501,102 @@ TEST_F(BitShufflePageTest, TestReserveHead) {
             ints.get(), size);
 }
 
+// The buffer grows with the page instead of being reserved whole when the builder is created: values added one at a
+// time (as a dictionary code page adds them) and in uneven batches still fill exactly one page, and decode back.
+TEST_F(BitShufflePageTest, TestBufferGrowsToAFullPage) {
+    PageBuilderOptions options;
+    options.data_page_size = 64 * 1024;
+    BitshufflePageBuilder<TYPE_BIGINT> builder(options);
+    const size_t max_count = options.data_page_size / sizeof(int64_t);
+
+    std::vector<int64_t> values;
+    for (int64_t i = 0; !builder.is_page_full(); i++) {
+        int64_t v = i * 7919 - 13;
+        if (i % 3 == 0) {
+            ASSERT_EQ(1, builder.add_one(reinterpret_cast<const uint8_t*>(&v)));
+            values.push_back(v);
+        } else {
+            int64_t batch[5] = {v, v + 1, v + 2, v + 3, v + 4};
+            uint32_t added = builder.add(reinterpret_cast<const uint8_t*>(batch), 5);
+            values.insert(values.end(), batch, batch + added);
+        }
+    }
+    ASSERT_EQ(max_count, values.size());
+    ASSERT_EQ(max_count, builder.count());
+    int64_t extra = 1;
+    ASSERT_EQ(0, builder.add_one(reinterpret_cast<const uint8_t*>(&extra)));
+
+    OwnedSlice s = builder.finish()->build();
+    Slice encoded_data = s.slice();
+    starrocks::PageFooterPB footer;
+    footer.set_type(starrocks::DATA_PAGE);
+    footer.mutable_data_page_footer()->set_nullmap_size(0);
+    std::unique_ptr<std::vector<uint8_t>> page = nullptr;
+    ASSERT_TRUE(StoragePageDecoder::decode_page(&footer, 0, starrocks::BIT_SHUFFLE, &page, &encoded_data).ok());
+
+    BitShufflePageDecoder<TYPE_BIGINT> decoder(encoded_data);
+    ASSERT_TRUE(decoder.init().ok());
+    for (uint32_t i = 0; i < max_count; i++) {
+        int64_t out;
+        decoder.at_index(i, &out);
+        ASSERT_EQ(values[i], out) << "at index " << i;
+    }
+}
+
+// The buffer starts at 1 KB instead of a page and grows in whole groups of 8 values, so a page that ends at a count
+// that is not a multiple of 8, as the last page of a column writer does, is padded to 8 values in the buffer without
+// growing it. A group of 8 DECIMAL values is 96 bytes, not a power of two.
+TEST_F(BitShufflePageTest, TestBufferHasRoomForThePadding) {
+    PageBuilderOptions options;
+    options.data_page_size = 64 * 1024;
+    {
+        BitshufflePageBuilder<TYPE_BIGINT> builder(options);
+        ASSERT_EQ(size_t(1024), builder.buffer_capacity());
+
+        std::vector<int64_t> values(8002);
+        for (size_t i = 0; i < values.size(); i++) {
+            values[i] = static_cast<int64_t>(i) * 31 - 7;
+        }
+        ASSERT_EQ(4001, builder.add(reinterpret_cast<const uint8_t*>(values.data()), 4001));
+        ASSERT_EQ(4001, builder.add(reinterpret_cast<const uint8_t*>(values.data() + 4001), 4001));
+        const size_t capacity = builder.buffer_capacity();
+        ASSERT_GE(capacity, 8008 * sizeof(int64_t));
+        ASSERT_LE(capacity, options.data_page_size);
+
+        OwnedSlice s = builder.finish()->build();
+        ASSERT_EQ(capacity, builder.buffer_capacity());
+
+        Slice encoded_data = s.slice();
+        starrocks::PageFooterPB footer;
+        footer.set_type(starrocks::DATA_PAGE);
+        footer.mutable_data_page_footer()->set_nullmap_size(0);
+        std::unique_ptr<std::vector<uint8_t>> page = nullptr;
+        ASSERT_TRUE(StoragePageDecoder::decode_page(&footer, 0, starrocks::BIT_SHUFFLE, &page, &encoded_data).ok());
+        BitShufflePageDecoder<TYPE_BIGINT> decoder(encoded_data);
+        ASSERT_TRUE(decoder.init().ok());
+        ASSERT_EQ(values.size(), decoder.count());
+        for (uint32_t i = 0; i < values.size(); i++) {
+            int64_t out;
+            decoder.at_index(i, &out);
+            ASSERT_EQ(values[i], out) << "at index " << i;
+        }
+    }
+    {
+        BitshufflePageBuilder<TYPE_DECIMAL> builder(options);
+        const size_t capacity = builder.buffer_capacity();
+        ASSERT_EQ(size_t(0), capacity % (8 * sizeof(decimal12_t)));
+        // As many values as the first buffer holds, one short of its last group of 8.
+        const auto count = static_cast<uint32_t>(capacity / sizeof(decimal12_t) - 1);
+        std::vector<decimal12_t> decimals;
+        for (uint32_t i = 0; i < count; i++) {
+            decimals.emplace_back(i + 100, i);
+        }
+        ASSERT_EQ(count, builder.add(reinterpret_cast<const uint8_t*>(decimals.data()), count));
+        builder.finish();
+        ASSERT_EQ(capacity, builder.buffer_capacity());
+    }
+}
+
 TEST_F(BitShufflePageTest, TestDecodeVectorized) {
     test_encode_decode_page_vectorized<TYPE_TINYINT, BitshufflePageBuilder<TYPE_TINYINT>,
                                        BitShufflePageDecoder<TYPE_TINYINT>>();
@@ -507,6 +605,110 @@ TEST_F(BitShufflePageTest, TestDecodeVectorized) {
     test_encode_decode_page_vectorized<TYPE_INT, BitshufflePageBuilder<TYPE_INT>, BitShufflePageDecoder<TYPE_INT>>();
     test_encode_decode_page_vectorized<TYPE_BIGINT, BitshufflePageBuilder<TYPE_BIGINT>,
                                        BitShufflePageDecoder<TYPE_BIGINT>>();
+}
+
+// A corrupted or truncated bitshuffle page must be rejected by the page-load
+// pre-decoder with a clear error instead of driving out-of-bounds reads or
+// writes from sizes taken straight from the page bytes.
+// NOLINTNEXTLINE
+TEST_F(BitShufflePageTest, TestCorruptedPagePreDecodeRejected) {
+    const uint32_t size = 1000;
+    std::unique_ptr<int32_t[]> ints(new int32_t[size]);
+    for (int i = 0; i < size; i++) {
+        ints.get()[i] = i;
+    }
+
+    PageBuilderOptions options;
+    options.data_page_size = 256 * 1024;
+    BitshufflePageBuilder<TYPE_INT> page_builder(options);
+    ASSERT_EQ(size, page_builder.add(reinterpret_cast<const uint8_t*>(ints.get()), size));
+    OwnedSlice s = page_builder.finish()->build();
+    std::string good(s.slice().data, s.slice().size);
+
+    auto decode = [](std::string page_bytes, uint32_t footer_size = 0) {
+        Slice slice(page_bytes.data(), page_bytes.size());
+        std::unique_ptr<std::vector<uint8_t>> page;
+        starrocks::PageFooterPB footer;
+        footer.set_type(starrocks::DATA_PAGE);
+        footer.mutable_data_page_footer()->set_nullmap_size(0);
+        return StoragePageDecoder::decode_page(&footer, footer_size, starrocks::BIT_SHUFFLE, &page, &slice);
+    };
+
+    // Sanity: the untouched page decodes fine.
+    ASSERT_TRUE(decode(good).ok());
+
+    // Page smaller than the 16-byte bitshuffle header.
+    ASSERT_FALSE(decode(good.substr(0, BITSHUFFLE_PAGE_HEADER_SIZE - 1)).ok());
+
+    // Compressed size larger than the page (header bytes [4,8)).
+    {
+        std::string bad = good;
+        encode_fixed32_le(reinterpret_cast<uint8_t*>(bad.data()) + 4, good.size() + 100);
+        ASSERT_FALSE(decode(bad).ok());
+    }
+
+    // Compressed size smaller than the bitshuffle header itself.
+    {
+        std::string bad = good;
+        encode_fixed32_le(reinterpret_cast<uint8_t*>(bad.data()) + 4, BITSHUFFLE_PAGE_HEADER_SIZE - 8);
+        ASSERT_FALSE(decode(bad).ok());
+    }
+
+    // Padded element count that does not match num_elements (header bytes [8,12)).
+    {
+        std::string bad = good;
+        encode_fixed32_le(reinterpret_cast<uint8_t*>(bad.data()) + 8, 12345678);
+        ASSERT_FALSE(decode(bad).ok());
+    }
+
+    // num_elements = 0xffffffff with a padded count of 0: ALIGN_UP(0xffffffff,
+    // 8U) wraps to 0 with the 32-bit mask, so a full-width check is required to
+    // reject this instead of reconstructing a page that reports ~4.29e9 rows.
+    {
+        std::string bad = good;
+        encode_fixed32_le(reinterpret_cast<uint8_t*>(bad.data()) + 0, 0xffffffff);
+        encode_fixed32_le(reinterpret_cast<uint8_t*>(bad.data()) + 8, 0);
+        ASSERT_FALSE(decode(bad).ok());
+    }
+
+    // A page that declares elements but carries an empty compressed body
+    // (compressed_size == BITSHUFFLE_PAGE_HEADER_SIZE) must be rejected before
+    // the decompressor runs: decompress_lz4() takes no input length, so it
+    // would read the trailer as block framing. Only a genuinely empty page
+    // (padded count 0) is header-only.
+    {
+        std::string bad = good;
+        encode_fixed32_le(reinterpret_cast<uint8_t*>(bad.data()) + 0, 1);
+        encode_fixed32_le(reinterpret_cast<uint8_t*>(bad.data()) + 4, BITSHUFFLE_PAGE_HEADER_SIZE);
+        encode_fixed32_le(reinterpret_cast<uint8_t*>(bad.data()) + 8, 8);
+        ASSERT_FALSE(decode(bad).ok());
+    }
+
+    // An element size outside the supported set would drive an absurd
+    // allocation (e.g. 8 * 0xffffffff bytes) before any decode.
+    {
+        std::string bad = good;
+        encode_fixed32_le(reinterpret_cast<uint8_t*>(bad.data()) + 12, 0xffffffff);
+        ASSERT_FALSE(decode(bad).ok());
+    }
+
+    // Consistent but implausibly large element counts (decoded size far past
+    // what LZ4 could ever expand to) must be rejected before allocating.
+    {
+        std::string bad = good;
+        encode_fixed32_le(reinterpret_cast<uint8_t*>(bad.data()) + 0, 100000000);
+        encode_fixed32_le(reinterpret_cast<uint8_t*>(bad.data()) + 8, 100000000);
+        ASSERT_FALSE(decode(bad).ok());
+    }
+
+    // A trailer (nullmap/footer) claimed to be larger than the bytes actually
+    // present after the compressed body must be rejected, not copied.
+    ASSERT_FALSE(decode(good, /*footer_size=*/8).ok());
+
+    // Surplus bytes between the compressed body and the trailer must be
+    // rejected too: the input has to be consumed exactly, otherwise the
+    // cached page (whose footer is parsed from its end) is polluted.
+    ASSERT_FALSE(decode(good + std::string(3, 'x')).ok());
 }
 
 TEST_F(BitShufflePageTest, TestReadByRowids) {
@@ -537,17 +739,13 @@ TEST_F(BitShufflePageTest, TestReadByRowids) {
     st = page_decoder.init();
     ASSERT_TRUE(st.ok());
 
-    auto column = ChunkHelper::column_from_field_type(TYPE_INT, false);
+    auto column = ChunkFactory::column_from_field_type(TYPE_INT, false);
     rowid_t rowids[] = {0, 50, 99};
     size_t num_read = 3;
     st = page_decoder.read_by_rowids(0, rowids, &num_read, column.get());
     ASSERT_TRUE(st.ok());
     ASSERT_EQ(3, num_read);
-    ASSERT_EQ(3, column->size());
-
-    ASSERT_EQ(0, column->get(0).get_int32());
-    ASSERT_EQ(50, column->get(1).get_int32());
-    ASSERT_EQ(99, column->get(2).get_int32());
+    ASSERT_EQ("[0, 50, 99]", column->debug_string());
 }
 
 } // namespace starrocks

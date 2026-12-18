@@ -14,7 +14,13 @@
 
 package com.starrocks.sql.plan;
 
+import com.starrocks.common.Pair;
 import com.starrocks.planner.ScanNode;
+import com.starrocks.planner.SlotDescriptor;
+import com.starrocks.qe.SessionVariable;
+import com.starrocks.thrift.TExplainLevel;
+import com.starrocks.type.IntegerType;
+import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -31,6 +37,20 @@ public class HiveScanTest extends ConnectorPlanTestBase {
     public static void beforeClass() throws Exception {
         ConnectorPlanTestBase.doInit(newFolder(temp, "junit").toURI().toString());
         connectContext.changeCatalogDb("hive0.partitioned_db");
+    }
+
+    @Test
+    public void testStatsSourceInExplain() throws Exception {
+        // External (connector) scan nodes surface their StatsSource in `explain costs` / `explain verbose`.
+        // The mocked hive metadata does not tag a source, so it renders as NONE here; the point is that
+        // the line is emitted for the connector scan node.
+        String hiveSql = "select * from hive0.tpch.region";
+        String costPlan = getCostExplain(hiveSql);
+        assertContains(costPlan, "HdfsScanNode");
+        assertContains(costPlan, "stats source:");
+        assertContains(getVerboseExplain(hiveSql), "stats source:");
+        // OlapScanNode is intentionally excluded (its source is always ANALYZE and would churn plan
+        // tests); that exclusion is covered by the OlapScan-based plan suites such as ExplainTest.
     }
 
     @Test
@@ -148,6 +168,35 @@ public class HiveScanTest extends ConnectorPlanTestBase {
     }
 
     @Test
+    public void testCountPlaceholderSlotIsBigint() throws Exception {
+        // With one-stage aggregation the scan ships ___count___ through an exchange before the sum,
+        // so the receiver deserializes it by the scan slot type, which must match the BIGINT BE fills.
+        SessionVariable sv = connectContext.getSessionVariable();
+        int aggStage = sv.getNewPlannerAggStage();
+        sv.setEnableRewriteSimpleAggToHdfsScan(true);
+        sv.setNewPlanerAggStage(1);
+        try {
+            String[] sqlString = {
+                    "select count(*) from lineitem_par",
+                    "select count(*) from iceberg0.partitioned_db.t1",
+            };
+            for (String sql : sqlString) {
+                ExecPlan plan = getExecPlan(sql);
+                assertContains(plan.getExplainString(TExplainLevel.NORMAL), "___count___");
+                ScanNode scanNode = plan.getScanNodes().get(0);
+                SlotDescriptor countSlot = plan.getDescTbl().getTupleDesc(scanNode.getTupleIds().get(0))
+                        .getSlots().stream()
+                        .filter(slot -> slot.getColumn() != null && "___count___".equals(slot.getColumn().getName()))
+                        .findFirst().orElseThrow();
+                Assertions.assertEquals(IntegerType.BIGINT, countSlot.getType(), sql);
+            }
+        } finally {
+            sv.setNewPlanerAggStage(aggStage);
+            sv.setEnableRewriteSimpleAggToHdfsScan(false);
+        }
+    }
+
+    @Test
     public void testIcebergRewriteSimpleAggToHdfsScan() throws Exception {
         connectContext.getSessionVariable().setEnableRewriteSimpleAggToHdfsScan(true);
         // positive cases.
@@ -188,5 +237,25 @@ public class HiveScanTest extends ConnectorPlanTestBase {
             }
         }
         connectContext.getSessionVariable().setEnableRewriteSimpleAggToHdfsScan(false);
+    }
+
+    @Test
+    public void testTwoKeyRollupSkipsUnprunedPartitionedScan() throws Exception {
+        // PushDownAggregateGroupingSetsRule runs before external partition pruning; estimating an unpruned
+        // partitioned hive scan would read every partition's statistics, so the rule keeps main's plan unestimated
+        boolean previous = connectContext.getSessionVariable().isCboPushDownGroupingSet();
+        connectContext.getSessionVariable().setCboPushDownGroupingSet(true);
+        try {
+            Pair<ExecPlan, String> planAndTrace = UtFrameUtils.getFragmentPlanWithTrace(connectContext,
+                    "select l_returnflag, l_linestatus, count(*) from hive0.partitioned_db.lineitem_par " +
+                            "group by rollup(l_returnflag, l_linestatus)", "Optimizer").second;
+            String plan = planAndTrace.first.getExplainString(TExplainLevel.NORMAL);
+            assertNotContains(plan, "MultiCastDataSinks");
+            assertContains(plan, "repeat: repeat 2 lines");
+            Assertions.assertTrue(planAndTrace.second.contains(
+                    "scans a partitioned table before partition pruning"), planAndTrace.second);
+        } finally {
+            connectContext.getSessionVariable().setCboPushDownGroupingSet(previous);
+        }
     }
 }

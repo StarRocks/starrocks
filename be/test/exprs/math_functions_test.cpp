@@ -14,6 +14,7 @@
 
 #include "exprs/math_functions.h"
 
+#include <fmt/format.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
@@ -26,6 +27,9 @@
 #include "exprs/binary_functions.h"
 #include "exprs/mock_vectorized_expr.h"
 #include "exprs/time_functions.h"
+#include "gen_cpp/InternalService_types.h"
+#include "runtime/runtime_state.h"
+#include "testutil/column_test_helper.h"
 
 #define PI acos(-1)
 
@@ -996,10 +1000,7 @@ TEST_F(VecMathFunctionsTest, InfNanTest) {
     {
         Columns columns;
 
-        auto tc1 = DoubleColumn::create();
-        tc1->append(710.0);
-        tc1->append(2.47498282E8);
-        tc1->append(2.47498282E3);
+        auto tc1 = ColumnTestHelper::build_column<double>({710.0, 2.47498282E8, 2.47498282E3});
         columns.emplace_back(std::move(tc1));
 
         std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
@@ -1287,6 +1288,38 @@ TEST_F(VecMathFunctionsTest, AbsTest) {
     }
 }
 
+TEST_F(VecMathFunctionsTest, AbsDecimalNullableAllNullPreservesScale) {
+    constexpr int precision = 38;
+    constexpr int input_scale = 8;
+    constexpr int result_scale = 12;
+
+    auto data_column = DecimalV3Column<int128_t>::create(precision, input_scale);
+    data_column->append_default(2);
+
+    auto null_column = NullColumn::create();
+    null_column->append(1);
+    null_column->append(1);
+
+    Columns columns;
+    columns.emplace_back(NullableColumn::create(std::move(data_column), std::move(null_column)));
+
+    FunctionContext::TypeDesc return_type;
+    return_type.type = TYPE_DECIMAL128;
+    return_type.precision = precision;
+    return_type.scale = result_scale;
+    std::unique_ptr<FunctionContext> ctx(
+            FunctionContext::create_test_context(std::vector<FunctionContext::TypeDesc>(), return_type));
+
+    ColumnPtr result = MathFunctions::abs_decimal128(ctx.get(), columns).value();
+    ASSERT_TRUE(result->is_nullable());
+    ASSERT_EQ("[NULL, NULL]", result->debug_string());
+
+    auto result_data =
+            ColumnHelper::cast_to<TYPE_DECIMAL128>(FunctionHelper::get_data_column_of_nullable(result)).get();
+    EXPECT_EQ(precision, result_data->precision());
+    EXPECT_EQ(result_scale, result_data->scale());
+}
+
 TEST_F(VecMathFunctionsTest, CotTest) {
     {
         Columns columns;
@@ -1325,16 +1358,10 @@ TEST_F(VecMathFunctionsTest, CotTest) {
 TEST_F(VecMathFunctionsTest, Atan2Test) {
     {
         Columns columns;
-        auto tc1 = DoubleColumn::create();
-        tc1->append(0.1);
-        tc1->append(0.2);
-        tc1->append(0.3);
+        auto tc1 = ColumnTestHelper::build_column<double>({0.1, 0.2, 0.3});
         columns.emplace_back(std::move(tc1));
 
-        auto tc2 = DoubleColumn::create();
-        tc2->append(0.1);
-        tc2->append(0.2);
-        tc2->append(0.3);
+        auto tc2 = ColumnTestHelper::build_column<double>({0.1, 0.2, 0.3});
         columns.emplace_back(std::move(tc2));
 
         std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
@@ -1499,10 +1526,7 @@ TEST_F(VecMathFunctionsTest, OutputNanTest) {
         tc1->append(0.3);
         binary_columns.emplace_back(std::move(tc1));
 
-        auto tc2 = DoubleColumn::create();
-        tc2->append(0.8);
-        tc2->append(0.2);
-        tc2->append(0.3);
+        auto tc2 = ColumnTestHelper::build_column<double>({0.8, 0.2, 0.3});
         binary_columns.emplace_back(std::move(tc2));
 
         std::vector<bool> null_expect = {true, false, false};
@@ -1521,10 +1545,8 @@ TEST_F(VecMathFunctionsTest, IcbergTransTest) {
 
     {
         Columns columns;
-        auto col1 = Int32Column::create();
-        auto col2 = Int32Column::create();
-        col1->append(123);
-        col2->append(33);
+        auto col1 = ColumnTestHelper::build_column<int32_t>({123});
+        auto col2 = ColumnTestHelper::build_column<int32_t>({33});
         columns.emplace_back(std::move(col1));
         columns.emplace_back(std::move(col2));
 
@@ -1536,9 +1558,8 @@ TEST_F(VecMathFunctionsTest, IcbergTransTest) {
     }
     {
         Columns columns;
-        auto col1 = Int32Column::create();
+        auto col1 = ColumnTestHelper::build_column<int32_t>({123});
         auto col2 = Int32Column::create();
-        col1->append(123);
         auto col3 = NullableColumn::create(std::move(col1), NullColumn::create(col1->size(), DATUM_NOT_NULL));
         col3->append_nulls(1);
         col2->append(33);
@@ -1553,10 +1574,8 @@ TEST_F(VecMathFunctionsTest, IcbergTransTest) {
     }
     {
         Columns columns_const;
-        auto col1 = Int32Column::create();
-        auto col2 = Int32Column::create();
-        col1->append(123);
-        col2->append(15);
+        auto col1 = ColumnTestHelper::build_column<int32_t>({123});
+        auto col2 = ColumnTestHelper::build_column<int32_t>({15});
         auto const_col1 = ConstColumn::create(std::move(col1), 1);
         columns_const.emplace_back(std::move(const_col1));
         columns_const.emplace_back(std::move(col2));
@@ -1622,10 +1641,8 @@ TEST_F(VecMathFunctionsTest, IcbergTransTest) {
     }
     {
         Columns columns;
-        auto col1 = BinaryColumn::create();
-        auto col2 = Int32Column::create();
-        col1->append("我是");
-        col2->append(1);
+        auto col1 = ColumnTestHelper::build_column<Slice>({"我是"});
+        auto col2 = ColumnTestHelper::build_column<int32_t>({1});
         columns.emplace_back(std::move(col1));
         columns.emplace_back(std::move(col2));
 
@@ -1639,10 +1656,8 @@ TEST_F(VecMathFunctionsTest, IcbergTransTest) {
 
     {
         Columns columns;
-        auto col1 = Int32Column::create();
-        auto col2 = Int32Column::create();
-        col1->append(123);
-        col2->append(10);
+        auto col1 = ColumnTestHelper::build_column<int32_t>({123});
+        auto col2 = ColumnTestHelper::build_column<int32_t>({10});
         columns.emplace_back(std::move(col1));
         columns.emplace_back(std::move(col2));
 
@@ -1790,6 +1805,67 @@ TEST_F(VecMathFunctionsTest, IcbergTransTest) {
     }
 
     {
+        TQueryGlobals globals;
+        globals.__set_time_zone("UTC");
+        auto state = std::make_unique<RuntimeState>(globals);
+        std::unique_ptr<FunctionContext> ctx_with_state(FunctionContext::create_test_context());
+        ctx_with_state->set_runtime_state(state.get());
+
+        Columns columns_const;
+        auto col1 = TimestampColumn::create();
+        auto col2 = Int32Column::create();
+        col1->append(TimestampValue::create(2000, 1, 1, 12, 12, 12));
+        col2->append(10);
+        auto const_col1 = ConstColumn::create(std::move(col1), 1);
+        columns_const.emplace_back(std::move(const_col1));
+        columns_const.emplace_back(std::move(col2));
+
+        ColumnPtr result =
+                MathFunctions::iceberg_bucket_timestamptz_datetime(ctx_with_state.get(), columns_const).value();
+        ASSERT_TRUE(result->is_numeric());
+        ASSERT_FALSE(result->is_nullable());
+        auto v = ColumnHelper::as_column<Int32Column>(result);
+        ASSERT_EQ(0, v->get_data()[0]);
+    }
+
+    {
+        TQueryGlobals globals;
+        globals.__set_time_zone("Asia/Shanghai");
+        auto state = std::make_unique<RuntimeState>(globals);
+        std::unique_ptr<FunctionContext> ctx_with_state(FunctionContext::create_test_context());
+        ctx_with_state->set_runtime_state(state.get());
+
+        Columns columns_const;
+        auto col1 = TimestampColumn::create();
+        auto col2 = Int32Column::create();
+        col1->append(TimestampValue::create(1970, 1, 1, 1, 0, 0));
+        col2->append(10);
+        auto const_col1 = ConstColumn::create(std::move(col1), 1);
+        columns_const.emplace_back(std::move(const_col1));
+        columns_const.emplace_back(std::move(col2));
+
+        ColumnPtr result =
+                MathFunctions::iceberg_bucket_timestamptz_datetime(ctx_with_state.get(), columns_const).value();
+
+        Columns normalized_columns_const;
+        auto normalized_col1 = TimestampColumn::create();
+        auto normalized_col2 = Int32Column::create();
+        normalized_col1->append(TimestampValue::create(1969, 12, 31, 17, 0, 0));
+        normalized_col2->append(10);
+        auto normalized_const_col1 = ConstColumn::create(std::move(normalized_col1), 1);
+        normalized_columns_const.emplace_back(std::move(normalized_const_col1));
+        normalized_columns_const.emplace_back(std::move(normalized_col2));
+
+        std::unique_ptr<FunctionContext> utc_ctx(FunctionContext::create_test_context());
+        ColumnPtr expected = MathFunctions::iceberg_bucket_datetime(utc_ctx.get(), normalized_columns_const).value();
+
+        ASSERT_TRUE(result->is_numeric());
+        ASSERT_FALSE(result->is_nullable());
+        ASSERT_EQ(ColumnHelper::as_column<Int32Column>(expected)->get_data()[0],
+                  ColumnHelper::as_column<Int32Column>(result)->get_data()[0]);
+    }
+
+    {
         Columns columns_const;
         auto col1 = Decimal64Column::create();
         auto col2 = Int32Column::create();
@@ -1816,6 +1892,41 @@ TEST_F(VecMathFunctionsTest, IcbergTransTest) {
         columns_const.emplace_back(std::move(col2));
         auto result = MathFunctions::iceberg_truncate_int<TYPE_INT>(ctx.get(), columns_const);
         ASSERT_EQ(result.status().message(), "Truncate to integer failed, because the result is overflow.");
+    }
+}
+
+// Iceberg year/month ordinals are floor(units since epoch), i.e. calendar fields only.
+TEST_F(VecMathFunctionsTest, icebergYearMonthTransformBeforeEpoch) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+    struct Case {
+        int y, m, d;
+        int64_t year, month;
+    };
+    const std::vector<Case> cases = {
+            {1, 1, 1, -1969, -23628},   {999, 1, 1, -971, -11652}, {999, 12, 31, -971, -11641},
+            {1000, 1, 1, -970, -11640}, {1969, 1, 1, -1, -12},     {1969, 6, 15, -1, -7},
+            {1969, 11, 15, -1, -2},     {1969, 12, 15, -1, -1},    {1969, 12, 31, -1, -1},
+            {1970, 1, 1, 0, 0},         {1970, 6, 15, 0, 5},       {2026, 12, 31, 56, 683},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(fmt::format("{:04d}-{:02d}-{:02d}", c.y, c.m, c.d));
+        auto date_col = DateColumn::create();
+        date_col->append(DateValue::create(c.y, c.m, c.d));
+        Columns dates{std::move(date_col)};
+        auto ts_col = TimestampColumn::create();
+        ts_col->append(TimestampValue::create(c.y, c.m, c.d, 23, 59, 59, 999999));
+        Columns timestamps{std::move(ts_col)};
+
+        auto value = [](const StatusOr<ColumnPtr>& r) {
+            return ColumnHelper::as_column<Int64Column>(r.value())->get_data()[0];
+        };
+        EXPECT_EQ(c.year, value(TimeFunctions::iceberg_years_since_epoch_date(ctx.get(), dates)));
+        EXPECT_EQ(c.month, value(TimeFunctions::iceberg_months_since_epoch_date(ctx.get(), dates)));
+        EXPECT_EQ(c.year, value(TimeFunctions::iceberg_years_since_epoch_datetime(ctx.get(), timestamps)));
+        EXPECT_EQ(c.month, value(TimeFunctions::iceberg_months_since_epoch_datetime(ctx.get(), timestamps)));
+        EXPECT_EQ(c.year, value(TimeFunctions::iceberg_timestamptz_years_since_epoch_datetime(ctx.get(), timestamps)));
+        EXPECT_EQ(c.month,
+                  value(TimeFunctions::iceberg_timestamptz_months_since_epoch_datetime(ctx.get(), timestamps)));
     }
 }
 
@@ -1911,6 +2022,112 @@ TEST_F(VecMathFunctionsTest, cosineSimilarityNorm) {
     ASSERT_NEAR(res[1], 0.5f, 1e-5f);
 }
 
+TEST_F(VecMathFunctionsTest, innerProduct) {
+    auto base_col = build_float_array_column({{2, 3, -1}, {1, 2, 3}});
+    auto target_col = build_float_array_column({{4, -2, 5}, {2, 0, 1}});
+
+    Columns columns{base_col, target_col};
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+    auto result = MathFunctions::inner_product<TYPE_FLOAT>(ctx.get(), columns);
+    ASSERT_TRUE(result.ok());
+    auto* res = ColumnHelper::cast_to<TYPE_FLOAT>(result.value())->immutable_data().data();
+    ASSERT_FLOAT_EQ(res[0], -3.0f);
+    ASSERT_FLOAT_EQ(res[1], 5.0f);
+}
+
+TEST_F(VecMathFunctionsTest, innerProductConstColumns) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+
+    {
+        auto base = ConstColumn::create(build_float_array_column({{2, 3}}), 2);
+        auto target = build_float_array_column({{4, 5}, {1, -1}});
+        auto result = MathFunctions::inner_product<TYPE_FLOAT>(ctx.get(), {base, target});
+        ASSERT_TRUE(result.ok());
+        auto* data = ColumnHelper::cast_to<TYPE_FLOAT>(result.value())->immutable_data().data();
+        EXPECT_FLOAT_EQ(data[0], 23.0f);
+        EXPECT_FLOAT_EQ(data[1], -1.0f);
+    }
+
+    {
+        auto base = build_float_array_column({{4, 5}, {1, -1}});
+        auto target = ConstColumn::create(build_float_array_column({{2, 3}}), 2);
+        auto result = MathFunctions::inner_product<TYPE_FLOAT>(ctx.get(), {base, target});
+        ASSERT_TRUE(result.ok());
+        auto* data = ColumnHelper::cast_to<TYPE_FLOAT>(result.value())->immutable_data().data();
+        EXPECT_FLOAT_EQ(data[0], 23.0f);
+        EXPECT_FLOAT_EQ(data[1], -1.0f);
+    }
+}
+
+TEST_F(VecMathFunctionsTest, innerProductInvalidArguments) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+
+    {
+        auto base = build_float_array_column({{1, 2}});
+        auto target = build_float_array_column({{1, 2}, {3, 4}});
+        auto result = MathFunctions::inner_product<TYPE_FLOAT>(ctx.get(), {base, target});
+        ASSERT_FALSE(result.ok());
+        EXPECT_EQ(result.status().message(),
+                  "inner_product requires equal length arrays. base array size is 1 and target array size is 2.");
+    }
+
+    {
+        auto base = NullableColumn::create(build_float_array_column({{1}}), NullColumn::create(1, 1));
+        auto target = build_float_array_column({{1}});
+        auto result = MathFunctions::inner_product<TYPE_FLOAT>(ctx.get(), {base, target});
+        ASSERT_FALSE(result.ok());
+        EXPECT_EQ(result.status().message(), "inner_product does not support null values. base array has null value.");
+    }
+
+    {
+        auto elements = NullableColumn::create(FloatColumn::create(), NullColumn::create());
+        elements->append_nulls(1);
+        auto offsets = UInt32Column::create();
+        offsets->append(0);
+        offsets->append(1);
+        auto base = ArrayColumn::create(std::move(elements), std::move(offsets));
+        auto target = build_float_array_column({{1}});
+        auto result = MathFunctions::inner_product<TYPE_FLOAT>(ctx.get(), {base, target});
+        ASSERT_FALSE(result.ok());
+        EXPECT_EQ(result.status().message(), "inner_product does not support null values");
+    }
+
+    {
+        auto base = ConstColumn::create(build_float_array_column({{1, 2}}), 2);
+        auto target = build_float_array_column({{1, 2, 3}, {4, 5, 6}});
+        auto result = MathFunctions::inner_product<TYPE_FLOAT>(ctx.get(), {base, target});
+        ASSERT_FALSE(result.ok());
+        EXPECT_EQ(result.status().message(),
+                  "inner_product requires equal length arrays in each row. base array dimension size is 2, target "
+                  "array dimension size is 3.");
+    }
+
+    {
+        auto base = build_float_array_column({{1, 2, 3}, {4, 5, 6}});
+        auto target = ConstColumn::create(build_float_array_column({{1, 2}}), 2);
+        auto result = MathFunctions::inner_product<TYPE_FLOAT>(ctx.get(), {base, target});
+        ASSERT_FALSE(result.ok());
+        EXPECT_EQ(result.status().message(),
+                  "inner_product requires equal length arrays in each row. base array dimension size is 3, target "
+                  "array dimension size is 2.");
+    }
+}
+
+TEST_F(VecMathFunctionsTest, innerProductDiffersFromCosineForUnnormalizedVectors) {
+    auto base_col = build_float_array_column({{2, 0}});
+    auto target_col = build_float_array_column({{3, 0}});
+    Columns columns{base_col, target_col};
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+
+    auto inner_product = MathFunctions::inner_product<TYPE_FLOAT>(ctx.get(), columns);
+    ASSERT_TRUE(inner_product.ok());
+    auto cosine_similarity = MathFunctions::cosine_similarity<TYPE_FLOAT, false>(ctx.get(), columns);
+    ASSERT_TRUE(cosine_similarity.ok());
+
+    ASSERT_FLOAT_EQ(ColumnHelper::cast_to<TYPE_FLOAT>(inner_product.value())->get_data()[0], 6.0f);
+    ASSERT_FLOAT_EQ(ColumnHelper::cast_to<TYPE_FLOAT>(cosine_similarity.value())->get_data()[0], 1.0f);
+}
+
 // cosine_similarity: zero vector returns 0 (not NaN/inf)
 TEST_F(VecMathFunctionsTest, cosineSimilarityZeroVector) {
     auto base_col = build_float_array_column({{0, 0, 0}});
@@ -1950,6 +2167,36 @@ TEST_F(VecMathFunctionsTest, cosineSimilarityDimMismatch) {
     std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
     auto result = MathFunctions::cosine_similarity<TYPE_FLOAT, false>(ctx.get(), columns);
     ASSERT_FALSE(result.ok());
+}
+
+TEST_F(VecMathFunctionsTest, intToByteArray) {
+    using Bytes = std::vector<uint8_t>;
+    // Minimal two's-complement big-endian bytes, matching Java BigInteger.toByteArray().
+    ASSERT_EQ(Bytes({0x00}), MathFunctions::int_to_byte_array<int32_t>(0));
+    ASSERT_EQ(Bytes({0x01}), MathFunctions::int_to_byte_array<int32_t>(1));
+    ASSERT_EQ(Bytes({0xFF}), MathFunctions::int_to_byte_array<int32_t>(-1));
+    ASSERT_EQ(Bytes({0x7F}), MathFunctions::int_to_byte_array<int32_t>(127));
+    ASSERT_EQ(Bytes({0x00, 0x80}), MathFunctions::int_to_byte_array<int32_t>(128));
+    ASSERT_EQ(Bytes({0x80}), MathFunctions::int_to_byte_array<int32_t>(-128));
+    ASSERT_EQ(Bytes({0xFF, 0x7F}), MathFunctions::int_to_byte_array<int32_t>(-129));
+    ASSERT_EQ(Bytes({0x7F, 0xFF, 0xFF, 0xFF}),
+              MathFunctions::int_to_byte_array<int32_t>(std::numeric_limits<int32_t>::max()));
+    ASSERT_EQ(Bytes({0x80, 0x00, 0x00, 0x00}),
+              MathFunctions::int_to_byte_array<int32_t>(std::numeric_limits<int32_t>::min()));
+
+    ASSERT_EQ(Bytes({0xF9, 0xE3}), MathFunctions::int_to_byte_array<int64_t>(-1565));
+    ASSERT_EQ(Bytes({0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}),
+              MathFunctions::int_to_byte_array<int64_t>(std::numeric_limits<int64_t>::min()));
+    ASSERT_EQ(Bytes({0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}),
+              MathFunctions::int_to_byte_array<int64_t>(std::numeric_limits<int64_t>::max()));
+
+    ASSERT_EQ(Bytes({0x01, 0x00}), MathFunctions::int_to_byte_array<int128_t>(256));
+    Bytes int128_min(16, 0x00);
+    int128_min[0] = 0x80;
+    ASSERT_EQ(int128_min, MathFunctions::int_to_byte_array<int128_t>(std::numeric_limits<int128_t>::min()));
+    Bytes int128_max(16, 0xFF);
+    int128_max[0] = 0x7F;
+    ASSERT_EQ(int128_max, MathFunctions::int_to_byte_array<int128_t>(std::numeric_limits<int128_t>::max()));
 }
 
 } // namespace starrocks

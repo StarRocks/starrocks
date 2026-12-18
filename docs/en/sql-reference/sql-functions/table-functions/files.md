@@ -1,6 +1,8 @@
 ---
 displayed_sidebar: docs
 toc_max_heading_level: 5
+description: "Table function for defining data files in remote storage (HDFS, S3, GCS) for use in loading data into or unloading data from StarRocks."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # `FILES`
@@ -110,7 +112,10 @@ Wildcards can also be used to specify intermediate paths.
 
   :::note
 
-  To access the files in NFS via the `file://` protocol, you need to mount a NAS device as NFS under the same directory of each BE or CN node.
+  To access NFS(NAS) via the `file://` protocol, mount the same NAS device as NFS under the same directory on the nodes that need to access the path:
+
+  - For read/write operations, mount it on each FE node and each BE or CN node. FE nodes list the files and infer the file schema, and BE/CN nodes read the data.
+  - For write only operations, mount it on each BE or CN node.
 
   :::
 
@@ -135,6 +140,18 @@ Example of the Parquet format:
 "parquet.use_legacy_encoding" = "true",   -- for unloading only
 "parquet.version" = "2.6"                 -- for unloading only
 ```
+
+When reading Parquet files (for example, via `FILES()` or Broker Load), StarRocks maps the Parquet TIMESTAMP logical type to DATETIME according to the type's `isAdjustedToUTC` attribute:
+
+- **Instant Semantics**: If `isAdjustedToUTC` is `true`, the value identifies an instant on the timeline normalized to UTC. StarRocks converts it to the wall-clock reading in the current session time zone.
+- **Local Semantics**: If `isAdjustedToUTC` is `false`, the value is a wall-clock reading without a time zone. StarRocks returns it as written, regardless of the session time zone.
+- The legacy INT96 physical type carries no `isAdjustedToUTC` attribute. StarRocks treats an INT96 column as an instant normalized to UTC and converts it to the session time zone, whether the INT96 timestamp is a top-level column or nested inside a STRUCT, ARRAY, or MAP.
+
+:::note
+
+**Behavior change**: In earlier versions, StarRocks shifted timestamps with Local Semantics (`isAdjustedToUTC` = `false`) by the session time zone offset on read. Such values are now returned as written. If your session time zone is not UTC, the same file now returns different values than in earlier versions. The new values are correct per the Parquet specification.
+
+:::
 
 ###### `parquet.use_legacy_encoding`
 
@@ -367,13 +384,14 @@ The following table describes the parameters you need to configure in `StorageCr
 
 | Parameter                   | Required | Description                                                  |
 | --------------------------- | -------- | ------------------------------------------------------------ |
+| `aws.s3.use_aws_sdk_default_behavior` | No | Whether to use the default authentication credential of AWS SDK. Valid values: `true` and `false` (Default). |
 | `aws.s3.use_instance_profile` | Yes      | Specifies whether to enable the credential methods instance profile and assumed role. Valid values: `true` and `false`. Default value: `false`. |
 | `aws.s3.iam_role_arn`         | No       | The ARN of the IAM role that has privileges on your AWS S3 bucket. If you choose assumed role as the credential method for accessing AWS S3, you must specify this parameter. |
-| `aws.s3.region`               | Yes      | The region in which your AWS S3 bucket resides. Example: `us-west-1`. |
+| `aws.s3.region`               | No       | The region in which your AWS S3 bucket resides. Example: `us-west-1`. If you do not specify this parameter, `us-east-1` is used. |
 | `aws.s3.access_key`           | No       | The access key of your IAM user. If you choose IAM user as the credential method for accessing AWS S3, you must specify this parameter. |
 | `aws.s3.secret_key`           | No       | The secret key of your IAM user. If you choose IAM user as the credential method for accessing AWS S3, you must specify this parameter. |
 
-For information about how to choose an authentication method for accessing AWS S3 and how to configure an access control policy in AWS IAM Console, see [Authentication parameters for accessing AWS S3](../../../integrations/authenticate_to_aws_resources.md#authentication-parameters-for-accessing-aws-s3).
+For information about how to choose an authentication method for accessing AWS S3 and how to configure an access control policy in AWS IAM Console, see [Authentication parameters for accessing AWS S3](../../../integrations/csp_auth/authenticate_to_aws_resources.md#authentication-parameters-for-accessing-aws-s3).
 
 ###### AWS STS Regional endpoints
 
@@ -641,6 +659,105 @@ From v3.2 onwards, StarRocks can extract the value of a key/value pair from the 
 ```
 
 Suppose the data file **file1** is stored under a path in the format of `/geo/country=US/city=LA/`. You can specify the `columns_from_path` parameter as `"columns_from_path" = "country, city"` to extract the geographic information in the file path as the value of columns that are returned. For further instructions, see Example 4.
+
+#### `schema`
+
+From v4.1.2 onwards, `FILES()` supports an explicit `schema` parameter that lets you declare exactly which columns to read and their StarRocks types, bypassing BE-side schema inference.
+
+```SQL
+"schema" = "col_name TYPE[, col_name TYPE ...]"
+```
+
+When `schema` is set, `FILES()` reads only the declared columns with the declared types. Automatic schema detection (sampling-based inference) is skipped, which makes query behavior predictable when the underlying files evolve differently across batches.
+
+##### Supported types
+
+All StarRocks scalar and complex types (`ARRAY`, `MAP`, `STRUCT`) are supported inside `schema`, except StarRocks-only aggregate types (`HLL`, `BITMAP`, `PERCENTILE`), which have no representation in Parquet/ORC/Avro/CSV and are rejected at any depth (top level or inside `ARRAY` / `MAP` value / `STRUCT` field). For `STRUCT`, you may declare only a subset of subfields; undeclared subfields are ignored during projection.
+
+Example of a partial nested declaration:
+
+```SQL
+"schema" = "request_data STRUCT<device_data STRUCT<platform VARCHAR(64)>, now BIGINT>"
+```
+
+##### Forbidden tokens inside the schema string
+
+The following tokens are rejected and produce a validation error:
+
+- `NULL` / `NOT NULL`
+- `DEFAULT`
+- `COMMENT`
+- `KEY` (and related key-type descriptors)
+- `AUTO_INCREMENT`
+- Charset specifiers (for example `CHARACTER SET`)
+- Aggregation descriptors (for example `SUM`, `REPLACE`)
+- Generated-column clauses (`AS (...)`)
+
+Example (invalid):
+
+```SQL
+"schema" = "id BIGINT NOT NULL, dt DATE DEFAULT '2026-01-01'"
+```
+
+##### Column matching semantics per format
+
+- **Parquet / ORC / Avro**: schema columns are matched against file columns **by name**, and matching is **case-sensitive**. For example, `UserId` in `schema` does not match `userid` in the file.
+- **CSV**: schema columns are matched **by position**. The names in `schema` act only as aliases for the ordinal columns in the CSV file. The first schema item maps to the first CSV column, the second to the second, and so on.
+
+##### Mutual exclusions
+
+`schema` cannot be combined with any of the auto-detection parameters. Using any of the following together with `schema` is a validation error:
+
+- `auto_detect_sample_files`
+- `auto_detect_sample_rows`
+- `auto_detect_types`
+
+##### Interactions with other properties and statements
+
+- **`fill_mismatch_column_with`**: Declared columns that are missing from some files follow the existing `fill_mismatch_column_with` behavior — `none` fails the query, `null` fills `NULL` for the missing column.
+- **`columns_from_path`**: Path-extracted columns are appended **after** the `schema` columns. If a `columns_from_path` name collides with a name in `schema`, the query fails with a validation error.
+- **`list_files_only = true`**: `schema` is silently ignored when `list_files_only` is `true` (only file metadata is returned).
+- **`DESC FILES(..., "schema" = ...)`**: Explicitly rejected. Use `DESC FILES(...)` without `schema` to inspect the inferred file schema.
+- **`INSERT INTO FILES(..., "schema" = ...)` (unload)**: Explicitly rejected. `schema` is a read-path parameter only.
+- **INSERT push-down interactions**:
+  - The FE configuration `files_enable_insert_push_down_column_type` (alias `files_enable_insert_push_down_schema`) is **silently skipped** when `schema` is set, because the user-declared types already determine column types.
+  - Combining `schema` with the INSERT property `enable_push_down_schema = true` is a validation error.
+
+##### Examples
+
+Parquet matched by name:
+
+```sql
+SELECT user_id, event_time
+FROM FILES(
+  "path" = "s3://bucket/path/*.parquet",
+  "format" = "parquet",
+  "schema" = "user_id BIGINT, event_time DATETIME"
+);
+```
+
+CSV matched by position (the names `a` and `b` are aliases for the first and second CSV columns):
+
+```sql
+SELECT *
+FROM FILES(
+  "path" = "s3://bucket/path/*.csv",
+  "format" = "csv",
+  "csv.column_separator" = ",",
+  "schema" = "a BIGINT, b VARCHAR(64)"
+);
+```
+
+Partial nested declaration (only two subfields of `request_data` are projected):
+
+```sql
+SELECT request_data.device_data.platform, request_data.now
+FROM FILES(
+  "path" = "s3://bucket/path/*.parquet",
+  "format" = "parquet",
+  "schema" = "request_data STRUCT<device_data STRUCT<platform VARCHAR(64)>, now BIGINT>"
+);
+```
 
 #### `list_files_only`
 
@@ -946,6 +1063,8 @@ unload_data_param ::=
     "partition_by" = "<column_name> [, ...]",
     "single" = { "true" | "false" } ,
     "target_max_file_size" = "<int>",
+    "file_name_prefix" = "<file_name_prefix>",
+    "allow_overwrite" = { "true" | "false" },
     "csv.column_separator" = "<column_separator>",
     "csv.row_delimiter" = "<row_delimiter>",
     "csv.include_header" = { "true" | "false" },
@@ -959,11 +1078,17 @@ unload_data_param ::=
 | `partition_by`     | No           | The list of columns that are used to partition data files into different storage paths. Multiple columns are separated by commas (,). `FILES()` extracts the key/value information of the specified columns and stores the data files under the storage paths featured with the extracted key/value pair. For further instructions, see Example 7. |
 | `single`           | No           | Whether to unload the data into a single file. Valid values:<ul><li>`true`: The data is stored in a single data file.</li><li>`false` (Default): The data is stored in multiple files if the amount of data unloaded exceeds 512 MB.</li></ul>                  |
 | `target_max_file_size` | No           | The best-effort maximum size of each file in the batch to be unloaded. Unit: Bytes. Default value: 1073741824 (1 GB). When the size of data to be unloaded exceeds this value, the data will be divided into multiple files, and the size of each file will not significantly exceed this value. Introduced in v3.2.7. |
+| `file_name_prefix` | No           | The prefix of the names of the unloaded files. By default, the file names start with the query ID. If this item is specified, the files in the directory specified by `path` (or in each partition directory if `partition_by` is specified) are named `<file_name_prefix><n>.<extension>` if `single` is `true`, and `<file_name_prefix><instance>_<driver>_<n>.<extension>` otherwise. It can contain only letters, digits, underscores (`_`), hyphens (`-`), and periods (`.`). With this item, the directories in `path` cannot contain `*`, `?`, `[`, `]`, `{`, `}`, `\`, or consecutive slashes (`//`), and the names of the `partition_by` columns cannot contain `/`. If files whose names start with this prefix already exist in these directories, the unload fails before it writes any data, unless `allow_overwrite` is `true`. For a `file://` path, it fails only when a file that it writes already exists. It also fails while another unload with the same `path` and an overlapping prefix is running. |
+| `allow_overwrite`  | No           | Whether the unload can replace existing files that have the names it writes. Files whose names start with `file_name_prefix` but that the unload does not write are kept. Valid values: `true` and `false` (Default). It can be specified as `true` only together with `file_name_prefix`. If it is `false`, the FE node lists the target directories before the unload starts, so it needs permission to list `path`, except for a `file://` path. |
 | `csv.column_separator` | No       | The column separator used in CSV-format output files. Default value: `\t`. Only applicable when `format` is `csv`.                       |
 | `csv.row_delimiter` | No          | The row delimiter used in CSV-format output files. Default value: `\n`. Only applicable when `format` is `csv`.                          |
 | `csv.include_header` | No         | Whether to include column names as the first row of CSV-format output files. Valid values: `true`, `false` (default). Only applicable when `format` is `csv`. |
 | `csv.enclose`      | No           | The character used to enclose each field value in CSV-format output files. When specified, all non-NULL fields are wrapped with this character, and occurrences of the enclose/escape characters within field values are escaped using the `csv.escape` character. NULL values are output as `\N` without enclosing. Type: single-byte ASCII character. Multi-character or multi-byte (non-ASCII) values are rejected with a semantic error. Default: `NONE` (disabled). Only applicable when `format` is `csv`. |
 | `csv.escape`       | No           | The character used to escape the enclose character and the escape character itself within field values. Type: single-byte ASCII character. Multi-character or multi-byte (non-ASCII) values are rejected with a semantic error. Default: `NONE`. Common combinations:<ul><li>`"csv.enclose"="\""`, `"csv.escape"="\""`: RFC 4180 style (doubled quotes).</li><li>`"csv.enclose"="\""`, `"csv.escape"="\\"`: backslash escape style.</li></ul>**NOTE**<br />When re-importing RFC 4180 doubled-quote output (where `escape` equals `enclose`) back into StarRocks, set only `csv.enclose` without `csv.escape` on the read side. StarRocks' CSV reader natively handles doubled quotes via its ENCLOSE state. |
+
+:::product oss enterprise
+For how `file_name_prefix` and `allow_overwrite` name and replace the unloaded files, see [Name the unloaded files](../../../unloading/unload_using_insert_into_files.md#name-the-unloaded-files).
+:::
 
 ## Examples
 

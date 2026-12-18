@@ -29,6 +29,7 @@ import com.starrocks.common.util.ProfileManager;
 import com.starrocks.common.util.ProfilingExecPlan;
 import com.starrocks.common.util.RuntimeProfile;
 import com.starrocks.common.util.concurrent.MarkedCountDownLatch;
+import com.starrocks.connector.paimon.PaimonSinkExtra;
 import com.starrocks.datacache.DataCacheSelectMetrics;
 import com.starrocks.datacache.LoadDataCacheMetrics;
 import com.starrocks.load.loadv2.LoadJob;
@@ -38,6 +39,7 @@ import com.starrocks.qe.scheduler.dag.FragmentInstanceExecState;
 import com.starrocks.qe.scheduler.dag.JobSpec;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.task.LoadEtlTask;
+import com.starrocks.thrift.TKafkaScanRangeReport;
 import com.starrocks.thrift.TLoadDataCacheMetrics;
 import com.starrocks.thrift.TReportExecStatusParams;
 import com.starrocks.thrift.TSinkCommitInfo;
@@ -86,6 +88,7 @@ public class QueryRuntimeProfile {
     private static final Long MARKED_COUNT_DOWN_VALUE = -1L;
 
     public static final String LOAD_CHANNEL_PROFILE_NAME = "LoadChannel";
+    public static final String PER_TABLE_SCAN_STATS_PROFILE_NAME = "PerTableScanStats";
 
     private final JobSpec jobSpec;
 
@@ -125,6 +128,8 @@ public class QueryRuntimeProfile {
     private final Map<String, String> loadCounters = Maps.newHashMap();
     private String trackingUrl = "";
     private final Set<String> rejectedRecordPaths = Sets.newHashSet();
+    // what the Kafka scan ranges of a routine load round consumed, merged over the instances; null for other loads
+    private TKafkaScanRangeReport kafkaScanRangeReport;
 
     // ------------------------------------------------------------------------------------
     // Fields for export.
@@ -137,6 +142,7 @@ public class QueryRuntimeProfile {
     // Fields for external table sink
     // ------------------------------------------------------------------------------------
     private final List<TSinkCommitInfo> sinkCommitInfos = Lists.newCopyOnWriteArrayList();
+    private PaimonSinkExtra paimonOperation;
 
     // Fields for datacache
     private final DataCacheSelectMetrics dataCacheSelectMetrics = new DataCacheSelectMetrics();
@@ -191,6 +197,10 @@ public class QueryRuntimeProfile {
         return new ArrayList<>(rejectedRecordPaths);
     }
 
+    public TKafkaScanRangeReport getKafkaScanRangeReport() {
+        return kafkaScanRangeReport;
+    }
+
     public List<TTabletCommitInfo> getCommitInfos() {
         return commitInfos;
     }
@@ -201,6 +211,22 @@ public class QueryRuntimeProfile {
 
     public List<TSinkCommitInfo> getSinkCommitInfos() {
         return sinkCommitInfos;
+    }
+
+    public synchronized void initPaimonSink(PaimonSinkExtra operation, Map<TUniqueId, Integer> sinkInstanceDops) {
+        Preconditions.checkState(paimonOperation == null, "Paimon sink producers were already initialized");
+        operation.initCommitValidator(sinkInstanceDops, queryProfile);
+        paimonOperation = operation;
+    }
+
+    public synchronized boolean hasPaimonSink() {
+        return paimonOperation != null;
+    }
+
+    public synchronized void recordPaimonReportFailure() {
+        if (paimonOperation != null) {
+            paimonOperation.getCommitValidator().recordAggregationFailure();
+        }
     }
 
     public List<String> getExportFiles() {
@@ -286,8 +312,13 @@ public class QueryRuntimeProfile {
         boolean res = false;
         try {
             res = profileDoneSignal.await(timeout, unit);
-        } catch (InterruptedException e) { // NOSONAR
-            LOG.warn("profile signal await error", e);
+        } catch (InterruptedException e) {
+            // Preserve the interrupt instead of swallowing it, so callers (e.g. DefaultCoordinator.join,
+            // which re-loops until the full query/load timeout) can observe it and stop waiting promptly.
+            // This lets a leader-demotion shutdownNow() interrupt actually drain the loading/export pool
+            // task rather than leaving it blocked on the running query for up to the load timeout.
+            Thread.currentThread().interrupt();
+            LOG.warn("profile signal await interrupted", e);
         }
 
         return res;
@@ -371,33 +402,77 @@ public class QueryRuntimeProfile {
         return dataCacheSelectMetrics;
     }
 
-    public void updateLoadInformation(FragmentInstanceExecState execState, TReportExecStatusParams params) {
+    /**
+     * Prepare load updates without mutating the profile. The caller must execute the whole nonempty batch
+     * under the coordinator lock. Keeping each field check with its update avoids a separate presence check
+     * that could miss newly supported fields.
+     */
+    public List<Runnable> buildLoadInformationUpdates(FragmentInstanceExecState execState, TReportExecStatusParams params) {
+        List<Runnable> updates = new ArrayList<>();
+        boolean paimonSink = hasPaimonSink();
+        if (paimonSink && params.isSetSink_commit_infos()) {
+            // Retain the abort payload even if a later load update fails.
+            updates.add(() -> sinkCommitInfos.addAll(params.getSink_commit_infos()));
+        }
         if (params.isSetDelta_urls()) {
-            deltaUrls.addAll(params.getDelta_urls());
+            updates.add(() -> deltaUrls.addAll(params.getDelta_urls()));
         }
         if (params.isSetLoad_counters()) {
-            updateLoadCounters(params.getLoad_counters());
+            updates.add(() -> updateLoadCounters(params.getLoad_counters()));
         }
         if (params.isSetTracking_url()) {
-            trackingUrl = params.tracking_url;
+            updates.add(() -> trackingUrl = params.tracking_url);
         }
         if (params.isSetExport_files()) {
-            exportFiles.addAll(params.getExport_files());
+            updates.add(() -> exportFiles.addAll(params.getExport_files()));
         }
         if (params.isSetCommitInfos()) {
-            commitInfos.addAll(params.getCommitInfos());
+            updates.add(() -> commitInfos.addAll(params.getCommitInfos()));
         }
         if (params.isSetFailInfos()) {
-            failInfos.addAll(params.getFailInfos());
+            updates.add(() -> failInfos.addAll(params.getFailInfos()));
         }
         if (params.isSetRejected_record_path()) {
-            rejectedRecordPaths.add(execState.getAddress().getHostname() + ":" + params.getRejected_record_path());
+            updates.add(() -> rejectedRecordPaths.add(
+                    execState.getAddress().getHostname() + ":" + params.getRejected_record_path()));
         }
-        if (params.isSetSink_commit_infos()) {
-            sinkCommitInfos.addAll(params.getSink_commit_infos());
+        if (!paimonSink && params.isSetSink_commit_infos()) {
+            updates.add(() -> sinkCommitInfos.addAll(params.getSink_commit_infos()));
         }
         if (params.isSetLoad_datacache_metrics()) {
-            updateDataCacheSelectMetrics(params.backend_id, params.load_datacache_metrics);
+            updates.add(() -> updateDataCacheSelectMetrics(params.backend_id, params.load_datacache_metrics));
+        }
+        if (params.isSetKafka_scan_range_report()) {
+            updates.add(() -> mergeKafkaScanRangeReport(params.getKafka_scan_range_report()));
+        }
+        if (paimonSink) {
+            // A sink instance must report its producers even when no commit payload was received.
+            updates.add(() -> paimonOperation.getCommitValidator().validateReport(execState.getInstanceId(), params));
+        }
+        return updates;
+    }
+
+    // A Kafka partition is consumed by only one instance of a round, so the offsets of the instances never overlap.
+    private void mergeKafkaScanRangeReport(TKafkaScanRangeReport report) {
+        if (kafkaScanRangeReport == null) {
+            kafkaScanRangeReport = new TKafkaScanRangeReport();
+            kafkaScanRangeReport.setPartition_cmt_offset(Maps.newHashMap());
+            kafkaScanRangeReport.setPartition_cmt_offset_timestamp(Maps.newHashMap());
+            kafkaScanRangeReport.setReceived_bytes(0);
+            kafkaScanRangeReport.setReceived_rows(0);
+        }
+        if (report.isSetPartition_cmt_offset()) {
+            kafkaScanRangeReport.getPartition_cmt_offset().putAll(report.getPartition_cmt_offset());
+        }
+        if (report.isSetPartition_cmt_offset_timestamp()) {
+            kafkaScanRangeReport.getPartition_cmt_offset_timestamp().putAll(report.getPartition_cmt_offset_timestamp());
+        }
+        kafkaScanRangeReport.setReceived_bytes(kafkaScanRangeReport.getReceived_bytes() + report.getReceived_bytes());
+        kafkaScanRangeReport.setReceived_rows(kafkaScanRangeReport.getReceived_rows() + report.getReceived_rows());
+        // the round reached the end only if every instance did
+        if (report.isSetReached_end()) {
+            kafkaScanRangeReport.setReached_end(report.isReached_end()
+                    && (!kafkaScanRangeReport.isSetReached_end() || kafkaScanRangeReport.isReached_end()));
         }
     }
 
@@ -414,9 +489,16 @@ public class QueryRuntimeProfile {
         newQueryProfile.copyAllInfoStringsFrom(queryProfile, null);
         newQueryProfile.copyAllCountersFrom(queryProfile);
 
+        // Build a per-(table, host) scan summary from the un-merged fragment profiles
+        // before the isomorphic merge collapses host-level information.
+        Optional<RuntimeProfile> perTableScanStats = buildScanStatsByTableAndHost();
+
+        // QueryPeakMemoryUsage, QueryCumulativeCpuTime and QuerySpillBytes are query-level values of one BE,
+        // attached to every fragment instance report of that BE. Take the max per BE, then sum over BEs;
+        // summing over instances would count each BE once per instance.
         Map<String, Long> peakMemoryEachBE = Maps.newHashMap();
-        long sumQueryCumulativeCpuTime = 0;
-        long sumQuerySpillBytes = 0;
+        Map<String, Long> cpuTimeEachBE = Maps.newHashMap();
+        Map<String, Long> spillBytesEachBE = Maps.newHashMap();
         long maxQueryPeakMemoryUsage = 0;
         long maxQueryExecutionWallTime = 0;
 
@@ -447,16 +529,16 @@ public class QueryRuntimeProfile {
                 }
 
                 // Get query level peak memory usage, cpu cost, wall time
+                String beAddress = instanceProfile.getInfoString("Address");
                 Counter toBeRemove = instanceProfile.getCounter(ProfileKeyDictionary.QUERY_CUMULATIVE_CPU_TIME);
                 if (toBeRemove != null) {
-                    sumQueryCumulativeCpuTime += toBeRemove.getValue();
+                    cpuTimeEachBE.merge(beAddress, toBeRemove.getValue(), Long::max);
                 }
                 instanceProfile.removeCounter(ProfileKeyDictionary.QUERY_CUMULATIVE_CPU_TIME);
 
                 toBeRemove = instanceProfile.getCounter("QueryPeakMemoryUsage");
                 if (toBeRemove != null) {
                     maxQueryPeakMemoryUsage = Math.max(maxQueryPeakMemoryUsage, toBeRemove.getValue());
-                    String beAddress = instanceProfile.getInfoString("Address");
                     peakMemoryEachBE.merge(beAddress, toBeRemove.getValue(), Long::max);
                 }
                 instanceProfile.removeCounter("QueryPeakMemoryUsage");
@@ -469,7 +551,7 @@ public class QueryRuntimeProfile {
 
                 toBeRemove = instanceProfile.getCounter(ProfileKeyDictionary.QUERY_SPILL_BYTES);
                 if (toBeRemove != null) {
-                    sumQuerySpillBytes += toBeRemove.getValue();
+                    spillBytesEachBE.merge(beAddress, toBeRemove.getValue(), Long::max);
                 }
                 instanceProfile.removeCounter(ProfileKeyDictionary.QUERY_SPILL_BYTES);
             }
@@ -558,8 +640,9 @@ public class QueryRuntimeProfile {
                     }
 
                     Counter operatorTotalTime = commonMetrics.getMaxCounter(ProfileKeyDictionary.OPERATOR_TOTAL_TIME);
-                    Preconditions.checkNotNull(operatorTotalTime);
-                    queryCumulativeOperatorTime += operatorTotalTime.getValue();
+                    if (operatorTotalTime != null) {
+                        queryCumulativeOperatorTime += operatorTotalTime.getValue();
+                    }
 
                     Counter scanTime = uniqueMetrics.getMaxCounter(ProfileKeyDictionary.SCAN_TIME);
                     if (scanTime != null) {
@@ -597,7 +680,7 @@ public class QueryRuntimeProfile {
 
         Counter queryCumulativeCpuTime =
                 newQueryProfile.addCounter(ProfileKeyDictionary.QUERY_CUMULATIVE_CPU_TIME, TUnit.TIME_NS, null);
-        queryCumulativeCpuTime.setValue(sumQueryCumulativeCpuTime);
+        queryCumulativeCpuTime.setValue(cpuTimeEachBE.values().stream().reduce(0L, Long::sum));
         Counter queryPeakMemoryUsage =
                 newQueryProfile.addCounter(ProfileKeyDictionary.QUERY_PEAK_MEMORY_USAGE_PER_NODE, TUnit.BYTES, null);
         queryPeakMemoryUsage.setValue(maxQueryPeakMemoryUsage);
@@ -608,7 +691,7 @@ public class QueryRuntimeProfile {
                 newQueryProfile.addCounter(ProfileKeyDictionary.QUERY_EXECUTION_WALL_TIME, TUnit.TIME_NS, null);
         queryExecutionWallTime.setValue(maxQueryExecutionWallTime);
         Counter querySpillBytes = newQueryProfile.addCounter(ProfileKeyDictionary.QUERY_SPILL_BYTES, TUnit.BYTES, null);
-        querySpillBytes.setValue(sumQuerySpillBytes);
+        querySpillBytes.setValue(spillBytesEachBE.values().stream().reduce(0L, Long::sum));
 
         if (execPlan != null) {
             newQueryProfile.addInfoString(ProfileKeyDictionary.TOPOLOGY, execPlan.getProfilingPlan().toTopologyJson());
@@ -620,7 +703,107 @@ public class QueryRuntimeProfile {
         Optional<RuntimeProfile> mergedLoadChannelProfile = mergeLoadChannelProfile();
         mergedLoadChannelProfile.ifPresent(newQueryProfile::addChild);
 
+        perTableScanStats.ifPresent(newQueryProfile::addChild);
+
         return newQueryProfile;
+    }
+
+    // Aggregate scan rows/bytes per (qualified table, host) by walking the original instance-level
+    // profile tree. Each scan operator's UniqueMetrics carries "Table" (and, when emitted by the BE,
+    // "Database") InfoStrings, and each instance profile carries an "Address" InfoString. The
+    // database is included in the key so that same-named tables in different databases (e.g.
+    // db1.orders vs db2.orders) are not collapsed into a single bucket.
+    Optional<RuntimeProfile> buildScanStatsByTableAndHost() {
+        // qualifiedTable -> host -> [rowsRead, bytesRead, rawRowsRead]
+        Map<String, Map<String, long[]>> tableHostStats = Maps.newTreeMap();
+
+        for (RuntimeProfile fragmentProfile : fragmentProfiles) {
+            for (Pair<RuntimeProfile, Boolean> instancePair : fragmentProfile.getChildList()) {
+                RuntimeProfile instanceProfile = instancePair.first;
+                String host = instanceProfile.getInfoString("Address");
+                if (host == null) {
+                    continue;
+                }
+                for (Pair<RuntimeProfile, Boolean> pipelinePair : instanceProfile.getChildList()) {
+                    RuntimeProfile pipelineProfile = pipelinePair.first;
+                    for (Pair<RuntimeProfile, Boolean> operatorPair : pipelineProfile.getChildList()) {
+                        RuntimeProfile operatorProfile = operatorPair.first;
+                        RuntimeProfile uniqueMetrics = operatorProfile.getChild("UniqueMetrics");
+                        if (uniqueMetrics == null) {
+                            continue;
+                        }
+                        String table = uniqueMetrics.getInfoString("Table");
+                        if (table == null) {
+                            continue;
+                        }
+                        String qualifiedTable = qualifyTableName(uniqueMetrics.getInfoString("Database"), table);
+                        long[] agg = tableHostStats
+                                .computeIfAbsent(qualifiedTable, k -> Maps.newTreeMap())
+                                .computeIfAbsent(host, k -> new long[3]);
+                        agg[0] += counterValueOrZero(uniqueMetrics, "RowsRead");
+                        agg[1] += counterValueOrZero(uniqueMetrics, "BytesRead");
+                        agg[2] += counterValueOrZero(uniqueMetrics, "RawRowsRead");
+                    }
+                }
+            }
+        }
+
+        if (tableHostStats.isEmpty()) {
+            return Optional.empty();
+        }
+
+        RuntimeProfile perTableProfile = new RuntimeProfile(PER_TABLE_SCAN_STATS_PROFILE_NAME);
+        long queryTotalRows = 0;
+        long queryTotalBytes = 0;
+        long queryTotalRawRows = 0;
+        for (Map.Entry<String, Map<String, long[]>> tableEntry : tableHostStats.entrySet()) {
+            String qualifiedTable = tableEntry.getKey();
+            Map<String, long[]> hostStats = tableEntry.getValue();
+            RuntimeProfile tableProfile = new RuntimeProfile("Table: " + qualifiedTable);
+            long tableRows = 0;
+            long tableBytes = 0;
+            long tableRawRows = 0;
+            for (Map.Entry<String, long[]> hostEntry : hostStats.entrySet()) {
+                String host = hostEntry.getKey();
+                long[] vals = hostEntry.getValue();
+                tableRows += vals[0];
+                tableBytes += vals[1];
+                tableRawRows += vals[2];
+
+                RuntimeProfile hostProfile = new RuntimeProfile("Host: " + host);
+                hostProfile.addCounter("ScanRows", TUnit.UNIT, null).setValue(vals[0]);
+                hostProfile.addCounter("ScanBytes", TUnit.BYTES, null).setValue(vals[1]);
+                hostProfile.addCounter("RawScanRows", TUnit.UNIT, null).setValue(vals[2]);
+                tableProfile.addChild(hostProfile);
+            }
+            tableProfile.addInfoString("HostNum", String.valueOf(hostStats.size()));
+            tableProfile.addCounter("ScanRows", TUnit.UNIT, null).setValue(tableRows);
+            tableProfile.addCounter("ScanBytes", TUnit.BYTES, null).setValue(tableBytes);
+            tableProfile.addCounter("RawScanRows", TUnit.UNIT, null).setValue(tableRawRows);
+            perTableProfile.addChild(tableProfile);
+
+            queryTotalRows += tableRows;
+            queryTotalBytes += tableBytes;
+            queryTotalRawRows += tableRawRows;
+        }
+        perTableProfile.addInfoString("TableNum", String.valueOf(tableHostStats.size()));
+        perTableProfile.addCounter("ScanRows", TUnit.UNIT, null).setValue(queryTotalRows);
+        perTableProfile.addCounter("ScanBytes", TUnit.BYTES, null).setValue(queryTotalBytes);
+        perTableProfile.addCounter("RawScanRows", TUnit.UNIT, null).setValue(queryTotalRawRows);
+
+        return Optional.of(perTableProfile);
+    }
+
+    private static String qualifyTableName(String database, String table) {
+        if (database == null || database.isEmpty()) {
+            return table;
+        }
+        return database + "." + table;
+    }
+
+    private static long counterValueOrZero(RuntimeProfile profile, String name) {
+        Counter counter = profile.getCounter(name);
+        return counter == null ? 0L : counter.getValue();
     }
 
     RuntimeProfile mergeNonPipelineProfile() {
@@ -742,6 +925,13 @@ public class QueryRuntimeProfile {
         this.loadCounters.put(LoadEtlTask.DPP_ABNORMAL_ALL, String.valueOf(numRowsAbnormal));
         this.loadCounters.put(LoadJob.UNSELECTED_ROWS, String.valueOf(numRowsUnselected));
         this.loadCounters.put(LoadJob.LOADED_BYTES, String.valueOf(numLoadBytesTotal));
+        // Only a load that reads stream load pipes reports the bytes it received, and an older backend never does, so
+        // the counter stays absent until some instance reports it.
+        if (loadCounters.containsKey(LoadJob.RECEIVED_BYTES) || newLoadCounters.containsKey(LoadJob.RECEIVED_BYTES)) {
+            long receivedBytes = getCounterLongValueOrDefault(loadCounters, LoadJob.RECEIVED_BYTES, 0L)
+                    + getCounterLongValueOrDefault(newLoadCounters, LoadJob.RECEIVED_BYTES, 0L);
+            this.loadCounters.put(LoadJob.RECEIVED_BYTES, String.valueOf(receivedBytes));
+        }
     }
 
     private long getCounterLongValueOrDefault(Map<String, String> counters, String key, long defaultValue) {

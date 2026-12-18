@@ -18,7 +18,7 @@ JDK_NAME="OpenJDK17U-jdk_aarch64_mac_hotspot_17.0.13_11.tar.gz"
 JDK_SOURCE="jdk-17.0.13+11"
 JDK_MD5SUM="03cca86e04125f01b1f3ac3bdd132305"
 
-# Keep Darwin source-package versions aligned with the historical build-mac flow.
+# Keep Darwin source-package versions aligned with the root macOS build flow.
 BOOST_DOWNLOAD="https://archives.boost.io/release/1.86.0/source/boost_1_86_0.tar.gz"
 BOOST_NAME="boost_1_86_0.tar.gz"
 BOOST_SOURCE="boost_1_86_0"
@@ -29,12 +29,7 @@ CURL_NAME="curl-8.16.0.tar.gz"
 CURL_SOURCE="curl-8.16.0"
 CURL_MD5SUM="3db9de72cc8f04166fa02d3173ac78bb"
 
-HYPERSCAN_DOWNLOAD="https://github.com/VectorCamp/vectorscan/archive/refs/tags/vectorscan/5.4.12.tar.gz"
-HYPERSCAN_NAME="vectorscan-5.4.12.tar.gz"
-HYPERSCAN_SOURCE="vectorscan-vectorscan-5.4.12"
-HYPERSCAN_MD5SUM="384eab5b23831993df96e5fa55f9951e"
-
-DARWIN_UNSUPPORTED_PACKAGES="starcache tenann pprof"
+DARWIN_UNSUPPORTED_PACKAGES="starcache tenann pprof paimon_cpp libnl kafel nsjail prometheus_cpp crc32c nlohmann_json google_cloud_cpp"
 
 darwin_is_unsupported_package() {
     local package_name

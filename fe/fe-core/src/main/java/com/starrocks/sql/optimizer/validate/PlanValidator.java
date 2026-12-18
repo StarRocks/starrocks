@@ -55,7 +55,10 @@ public final class PlanValidator {
 
     public void enableAllCheckers() {
         checkerList = ImmutableList.of(
+                DistinctAggregateValidator.getInstance(),
                 TypeChecker.getInstance(),
+                ConditionalTypeChecker.getInstance(),
+                ConstInPredicateChecker.getInstance(),
                 CTEUniqueChecker.getInstance(),
                 InputDependenciesChecker.getInstance(),
                 ColumnReuseChecker.getInstance());

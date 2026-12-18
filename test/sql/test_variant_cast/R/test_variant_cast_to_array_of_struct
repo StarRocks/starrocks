@@ -1,0 +1,47 @@
+-- name: test_variant_cast_to_array_of_struct
+SELECT CAST(CAST(PARSE_JSON('[{"a":1,"b":"x"},{"b":"y"}]') AS VARIANT) AS ARRAY<STRUCT<a INT, b STRING>>);
+-- result:
+[{"a":1,"b":"x"},{"a":null,"b":"y"}]
+-- !result
+SELECT CAST(CAST(PARSE_JSON('[1,{"a":1},null]') AS VARIANT) AS ARRAY<STRUCT<a INT>>);
+-- result:
+[null,{"a":1},null]
+-- !result
+SELECT CAST(CAST(PARSE_JSON('[{"a":{"x":"s"},"v":[{"p":1,"q":"r"}]}]') AS VARIANT) AS ARRAY<STRUCT<a STRUCT<x STRING>, v ARRAY<STRUCT<p INT, q STRING>>>>);
+-- result:
+[{"a":{"x":"s"},"v":[{"p":1,"q":"r"}]}]
+-- !result
+SELECT CAST(CAST(PARSE_JSON('{"a":1}') AS VARIANT) AS ARRAY<STRUCT<a INT>>) IS NULL;
+-- result:
+1
+-- !result
+SELECT CAST(CAST(PARSE_JSON('[]') AS VARIANT) AS ARRAY<STRUCT<a INT>>);
+-- result:
+[]
+-- !result
+SELECT CAST(CAST(PARSE_JSON('[{"c00":0, "c01":1, "c02":2, "c03":3, "c04":4, "c05":5, "c06":6, "c07":7, "c08":8, "c09":9, "c10":10, "c11":11, "c12":12, "c13":13, "c14":14, "c15":15, "c16":16, "c17":17, "c18":18, "c19":19, "c20":20, "c21":21, "c22":22, "c23":23, "c24":24, "c25":25, "c26":26, "c27":27, "c28":28, "c29":29, "c30":30, "c31":31, "c32":32, "c33":33, "c34":34, "c35":35}]') AS VARIANT) AS ARRAY<STRUCT<c00 INT, c01 INT, c02 INT, c03 INT, c04 INT, c05 INT, c06 INT, c07 INT, c08 INT, c09 INT, c10 INT, c11 INT, c12 INT, c13 INT, c14 INT, c15 INT, c16 INT, c17 INT, c18 INT, c19 INT, c20 INT, c21 INT, c22 INT, c23 INT, c24 INT, c25 INT, c26 INT, c27 INT, c28 INT, c29 INT, c30 INT, c31 INT, c32 INT, c33 INT, c34 INT, c35 INT>>);
+-- result:
+[{"c00":0,"c01":1,"c02":2,"c03":3,"c04":4,"c05":5,"c06":6,"c07":7,"c08":8,"c09":9,"c10":10,"c11":11,"c12":12,"c13":13,"c14":14,"c15":15,"c16":16,"c17":17,"c18":18,"c19":19,"c20":20,"c21":21,"c22":22,"c23":23,"c24":24,"c25":25,"c26":26,"c27":27,"c28":28,"c29":29,"c30":30,"c31":31,"c32":32,"c33":33,"c34":34,"c35":35}]
+-- !result
+create database test_variant_cast_to_array_of_struct_${uuid0};
+-- result:
+-- !result
+use test_variant_cast_to_array_of_struct_${uuid0};
+-- result:
+-- !result
+create table t_arr (id int, j json) duplicate key(id) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t_arr values (1, parse_json('[{"a":1,"b":"x"},{"a":2,"b":"y"}]')), (2, parse_json('[1,2]')), (3, parse_json('{"a":1}')), (4, null);
+-- result:
+-- !result
+[ORDER] SELECT id, CAST(CAST(j AS VARIANT) AS ARRAY<STRUCT<a INT, b STRING>>) AS arr FROM t_arr ORDER BY id;
+-- result:
+1	[{"a":1,"b":"x"},{"a":2,"b":"y"}]
+2	[null,null]
+3	None
+4	None
+-- !result
+drop database test_variant_cast_to_array_of_struct_${uuid0};
+-- result:
+-- !result

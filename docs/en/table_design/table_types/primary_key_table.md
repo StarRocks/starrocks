@@ -1,6 +1,8 @@
 ---
 displayed_sidebar: docs
 sidebar_position: 20
+description: "How to create and use Primary Key tables in StarRocks for real-time upsert and delete with strong consistency, supporting efficient ad-hoc queries on the..."
+products: [oss, enterprise, cloud, anywhere]
 ---
 # Primary Key table
 
@@ -17,7 +19,7 @@ The primary key of a Primary Key table has a UNIQUE constraint and NOT NULL cons
 - Since v3.0, the sort key of a Primary Key table is decoupled from the table's primary key, and the sort key can be specified separately. As such, table creation flexibility is improved.
 - Since v3.1, StarRocks shared-data clusters support creating Primary Key tables. 
   - Since v3.1.4, persistent indexes can be created and stored in **local disks**.
-  - Since v3.3.2, persistent indexes can be created and stored in **object storages**.
+  - Since v3.3.2, persistent indexes can be created and stored in **object storage**.
 
 :::
 
@@ -65,7 +67,7 @@ During data reading, the metadata is used to find which rowsets need to be read 
 
    ![pk4](../../_assets/table_design/pk4.png)
 
-- **Primary key index**: The primary key index stores the mapping between the data rows identified by those primary key values and the locations of those data rows. It is implemented as a HashMap, where the keys represent the encoded primary key values, and the values represent the locations of data rows（including `rowset_id`, `segment_id` and `rowid`）. Normarlly, the primary key index is only used during data writing to find the rowset and row in which each data row identified by a specific primary key value resides.
+- **Primary key index**: The primary key index stores the mapping between the data rows identified by those primary key values and the locations of those data rows. It is implemented as a HashMap, where the keys represent the encoded primary key values, and the values represent the locations of data rows (including `rowset_id`, `segment_id` and `rowid`). Normally, the primary key index is only used during data writing to find the rowset and row in which each data row identified by a specific primary key value resides.
 - **DelVector**: The DelVector stores the delete markers for each segment file (columnar file) in every rowset.
 - **Rowset**: The rowset is a logical concept and stores the dataset from a batch of data changes in a tablet.
 - **Segment**: The data in the rowset is actually segmented and stored in one or more segment files (columnar files). Each segment file contains column values and indexes information related to the columns.
@@ -157,6 +159,14 @@ If the disk is an SSD, it is recommended to set it to `true`. If the disk is an 
 
 Since v3.1.4, Primary Key tables created in StarRocks shared-data clusters support index persistence onto local disks. And from v3.3.2 onwards, StarRocks shared-data clusters further support index persistence onto object storage. You can enable this feature by setting the table property `persistent_index_type` to `CLOUD_NATIVE`.
 
+:::note
+
+In shared-data clusters, Primary Key tables now support only the cloud-native persistent index (`persistent_index_type = CLOUD_NATIVE`). Setting `persistent_index_type` to `LOCAL` is no longer supported when you create or alter a table. Existing tables that were created with a `LOCAL` (or in-memory) persistent index are automatically upgraded to the cloud-native persistent index.
+
+After upgrading a shared-data cluster that used `LOCAL`, you can reclaim disk space by manually removing any legacy `persistent/<tablet_id>` directories from the storage roots of the affected compute nodes.
+
+:::
+
 </TabItem>
 
 <TabItem value="example2" label="Fully in-memory primary key index">
@@ -198,14 +208,14 @@ During data loading, the data is stored after being sorted according to the sort
 
 :::info
 
-- If the sort key is specified, the Prefix index is built based on the sort key. If no sorti key is specified,the Prefix index are built based on the Primary Key.
+- If the sort key is specified, the Prefix index is built based on the sort key. If no sort key is specified, the Prefix index is built based on the Primary Key.
 - After table creation, you can use `ALTER TABLE ... ORDER BY ...` to change the sort key. Deleting the sort key is not supported, and modifying the data types of sort columns is not supported.
 
 :::
 
 ## What's more
 
-- To load data into the table created, you can refer to [Loading overview](../../loading/Loading_intro.md) to choose an appropriate load options.
+- To load data into the table created, you can refer to [Loading overview](../../loading/loading_introduction/loading_introduction.mdx) to choose an appropriate load options.
 - If you need to change data in the Primary Key table, you can refer to [change data through loading](../../loading/Load_to_Primary_Key_tables.md) or use DML ([INSERT](../../sql-reference/sql-statements/loading_unloading/INSERT.md), [UPDATE](../../sql-reference/sql-statements/table_bucket_part_index/UPDATE.md), and [DELETE](../../sql-reference/sql-statements/table_bucket_part_index/DELETE.md)).
 - If you want to further accelerate queries, you can refer to [Query Acceleration](../../using_starrocks/async_mv/Materialized_view.md).
 - If you need to modify the table schema, you can refer to [ALTER TABLE](../../sql-reference/sql-statements/Resource/ALTER_RESOURCE.md).

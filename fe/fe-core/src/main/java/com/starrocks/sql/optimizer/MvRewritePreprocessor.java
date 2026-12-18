@@ -361,9 +361,11 @@ public class MvRewritePreprocessor {
         // metadata race for different operations.
         // Ensure to re-optimize if the mv's version has changed after the optimization.
         long timeoutMsPerTry = timeoutMs <= 0 ? 1000 : timeoutMs;
+        // A synchronous MV shares its base table's physical partitions, and so its lock.
+        Pair<Long, Long> lockTarget = mv.getPartitionLockTarget();
         Locker locker = new Locker();
         // Add a timeout to avoid waiting too long for the lock in some cases to avoid affecting query latency.
-        if (!locker.tryLockTableWithIntensiveDbLock(mv.getDbId(), mv.getId(), LockType.READ,
+        if (!locker.tryLockTableWithIntensiveDbLock(lockTarget.first, lockTarget.second, LockType.READ,
                 timeoutMsPerTry, TimeUnit.MILLISECONDS)) {
             if (copyFailurePolicy == MvCopyFailurePolicy.FALLBACK_TO_LIVE_MV) {
                 logMVPrepare("Failed to lock mv {} for copying, use live mv to preserve transparent rewrite semantics",
@@ -379,7 +381,7 @@ public class MvRewritePreprocessor {
             mv.copyOnlyForQuery(copiedMV);
             return copiedMV;
         } finally {
-            locker.unLockTableWithIntensiveDbLock(mv.getDbId(), mv.getId(), LockType.READ);
+            locker.unLockTableWithIntensiveDbLock(lockTarget.first, lockTarget.second, LockType.READ);
         }
     }
 
@@ -520,19 +522,33 @@ public class MvRewritePreprocessor {
                                                                  long timeoutMs) {
         if (!mv.isActive())  {
             OptimizerTraceUtil.logMVRewriteFailReason(mv.getName(), "is not active");
-            return MVPlanValidationResult.invalid("MV is not active");
+            return MVPlanValidationResult.invalid(MVPlanValidationResult.Reason.MV_INACTIVE, "MV is not active");
+        }
+        if (mv.getRefreshMode().isIncrementalOrAuto()) {
+            String message = "query rewrite is not supported for refresh_mode=" + mv.getRefreshMode().name();
+            OptimizerTraceUtil.logMVRewriteFailReason(mv.getName(), message);
+            return MVPlanValidationResult.invalid(MVPlanValidationResult.Reason.UNSUPPORTED_DEFINITION, message);
         }
         if (!mv.isEnableRewrite()) {
             String message = PropertyAnalyzer.PROPERTY_MV_ENABLE_QUERY_REWRITE + "=" +
                     mv.getTableProperty().getMvQueryRewriteSwitch();
             OptimizerTraceUtil.logMVRewriteFailReason(mv.getName(), message);
-            return MVPlanValidationResult.invalid(message);
+            return MVPlanValidationResult.invalid(MVPlanValidationResult.Reason.QUERY_REWRITE_DISABLED, message);
+        }
+        // Fast path: if the mv plan is already loaded in the plan cache and known to be invalid (e.g. it
+        // contains non-SPJG operators), reject it before canMVRewriteIfMVHasExtraTables, which resolves
+        // every base table (including views) and can issue remote metadata calls for external catalogs.
+        final MVPlanValidationResult cachedPlanResult = checkPlanContexts(connectContext, mv,
+                CachingMvPlanContextBuilder.getInstance().getPlanContextIfLoaded(mv));
+        if (cachedPlanResult != null) {
+            return cachedPlanResult;
         }
         // if mv is a subset of query tables, it can be used for rewrite.
         if (CollectionUtils.isNotEmpty(queryTables) &&
                 !canMVRewriteIfMVHasExtraTables(connectContext, mv, queryTables)) {
             OptimizerTraceUtil.logMVRewriteFailReason(mv.getName(), "MV contains extra tables besides FK-PK");
-            return MVPlanValidationResult.invalid("MV contains extra tables besides FK-PK");
+            return MVPlanValidationResult.invalid(MVPlanValidationResult.Reason.UNSUPPORTED_DEFINITION,
+                    "MV contains extra tables besides FK-PK");
         }
         // if mv is in plan cache(avoid building plan), check whether it's valid
         final List<MvPlanContext> planContexts = force ?
@@ -542,19 +558,35 @@ public class MvRewritePreprocessor {
                         .getPlanContextIfPresent(mv, timeoutMs);
         // if mv is not in plan cache, we cannot determine whether it's valid
         if (isNoPlanAsInvalid && CollectionUtils.isEmpty(planContexts)) {
-            return MVPlanValidationResult.unknown("MV plan is not in cache, valid check is unknown");
+            return MVPlanValidationResult.unknown(MVPlanValidationResult.Reason.UNKNOWN,
+                    "MV plan is not in cache, valid check is unknown");
         }
-        if (CollectionUtils.isNotEmpty(planContexts) &&
-                planContexts.stream().noneMatch(MvPlanContext::isValidMvPlan)) {
-            logMVPrepare(connectContext, "MV {} has no valid plan from {} plan contexts",
-                    mv.getName(), planContexts.size());
-            String message = planContexts.stream()
-                    .map(MvPlanContext::getInvalidReason)
-                    .collect(Collectors.joining(";"));
-            OptimizerTraceUtil.logMVRewriteFailReason(mv.getName(), message);
-            return MVPlanValidationResult.invalid("no valid plan: " + message);
+        final MVPlanValidationResult planResult = checkPlanContexts(connectContext, mv, planContexts);
+        if (planResult != null) {
+            return planResult;
         }
         return MVPlanValidationResult.valid();
+    }
+
+    /**
+     * Return an invalid result if the given plan contexts are non-empty and none of them is a valid mv plan,
+     * otherwise null (meaning the plan contexts do not rule the mv out).
+     */
+    private static MVPlanValidationResult checkPlanContexts(ConnectContext connectContext,
+                                                            MaterializedView mv,
+                                                            List<MvPlanContext> planContexts) {
+        if (CollectionUtils.isEmpty(planContexts) ||
+                planContexts.stream().anyMatch(MvPlanContext::isValidMvPlan)) {
+            return null;
+        }
+        logMVPrepare(connectContext, "MV {} has no valid plan from {} plan contexts",
+                mv.getName(), planContexts.size());
+        String message = planContexts.stream()
+                .map(MvPlanContext::getInvalidReason)
+                .collect(Collectors.joining(";"));
+        OptimizerTraceUtil.logMVRewriteFailReason(mv.getName(), message);
+        return MVPlanValidationResult.invalid(MVPlanValidationResult.Reason.UNSUPPORTED_DEFINITION,
+                "no valid plan: " + message);
     }
 
     private List<MaterializedViewWrapper> chooseBestRelatedMVsByCorrelations(Set<Table> queryTables,
@@ -801,7 +833,7 @@ public class MvRewritePreprocessor {
         MaterializedView mv = mvWithPlanContext.getMV();
         MvPlanContext mvPlanContext = mvWithPlanContext.getMvPlanContext();
         PCellSortedSet partitionNamesToRefresh = mvUpdateInfo.getMVToRefreshPCells();
-        if (!checkMvPartitionNamesToRefresh(connectContext, mv, partitionNamesToRefresh, mvPlanContext)) {
+        if (!checkMvPartitionNamesToRefresh(tracers, connectContext, mv, partitionNamesToRefresh, mvPlanContext, timeoutMs)) {
             return;
         }
 
@@ -934,13 +966,23 @@ public class MvRewritePreprocessor {
                                                          MaterializedView mv,
                                                          PCellSortedSet partitionNamesToRefresh,
                                                          MvPlanContext mvPlanContext) {
+        return checkMvPartitionNamesToRefresh(Tracers.get(), context, mv, partitionNamesToRefresh, mvPlanContext,
+                getPrepareTimeoutMsPerMV(context, 1));
+    }
+
+    private static boolean checkMvPartitionNamesToRefresh(Tracers tracers,
+                                                          ConnectContext context,
+                                                          MaterializedView mv,
+                                                          PCellSortedSet partitionNamesToRefresh,
+                                                          MvPlanContext mvPlanContext,
+                                                          long timeoutMs) {
         if (mvPlanContext == null) {
-            logMVPrepare(context, "MV {} plan context is null", mv.getName());
+            logMVPrepare(tracers, context, mv, "MV {} plan context is null", mv.getName());
             return false;
         }
         OptExpression mvPlan = mvPlanContext.getLogicalPlan();
         if (mvPlan == null) {
-            logMVPrepare(context, "MV {} plan is null", mv.getName());
+            logMVPrepare(tracers, context, mv, "MV {} plan is null", mv.getName());
             return false;
         }
         PartitionInfo partitionInfo = mv.getPartitionInfo();
@@ -949,10 +991,28 @@ public class MvRewritePreprocessor {
                 traceOutdatedMVInfo(context, mv, partitionNamesToRefresh);
                 return false;
             }
-        } else if (!mv.getPartitionNames().isEmpty() && partitionNamesToRefresh.containsAllNames(mv.getPartitionNames())) {
-            // if the mv is partitioned, and all partitions need refresh, then it can not be a candidate
-            traceOutdatedMVInfo(context, mv, partitionNamesToRefresh);
-            return false;
+        } else {
+            // Async refresh can add or drop partitions before the MV metadata is copied for planning.
+            // Take one snapshot under the same table lock used by partition mutations.
+            Locker locker = new Locker();
+            if (!locker.tryLockTableWithIntensiveDbLock(mv.getDbId(), mv.getId(), LockType.READ,
+                    timeoutMs, TimeUnit.MILLISECONDS)) {
+                logMVPrepare(tracers, context, mv,
+                        "Failed to lock mv {} for checking partitions to refresh, skip this mv candidate",
+                        mv.getName());
+                return false;
+            }
+            Set<String> mvPartitionNames;
+            try {
+                mvPartitionNames = mv.getPartitionNames();
+            } finally {
+                locker.unLockTableWithIntensiveDbLock(mv.getDbId(), mv.getId(), LockType.READ);
+            }
+            if (!mvPartitionNames.isEmpty() && partitionNamesToRefresh.containsAllNames(mvPartitionNames)) {
+                // if the mv is partitioned, and all partitions need refresh, then it can not be a candidate
+                traceOutdatedMVInfo(context, mv, partitionNamesToRefresh);
+                return false;
+            }
         }
         return true;
     }
@@ -1154,7 +1214,7 @@ public class MvRewritePreprocessor {
                 selectPartitionIds.add(p.getId());
                 selectedPartitionNames.add(p.getName());
                 for (PhysicalPartition physicalPartition : p.getSubPartitions()) {
-                    MaterializedIndex materializedIndex = physicalPartition.getLatestIndex(mv.getBaseIndexMetaId());
+                    MaterializedIndex materializedIndex = physicalPartition.getQueryableIndex(mv.getBaseIndexMetaId());
                     selectTabletIds.addAll(materializedIndex.getTabletIdsInOrder());
                 }
             }

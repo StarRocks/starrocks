@@ -20,7 +20,7 @@ import com.starrocks.common.AlreadyExistsException;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.util.DateUtils;
-import com.starrocks.common.util.FrontendDaemon;
+import com.starrocks.common.util.LeaderDaemon;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
@@ -33,13 +33,14 @@ import org.apache.logging.log4j.Logger;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoUnit;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
-public class StatisticAutoCollector extends FrontendDaemon {
+public class StatisticAutoCollector extends LeaderDaemon {
     private static final Logger LOG = LogManager.getLogger(StatisticAutoCollector.class);
 
     private static final StatisticExecutor STATISTIC_EXECUTOR = new StatisticExecutor();
@@ -50,7 +51,7 @@ public class StatisticAutoCollector extends FrontendDaemon {
     }
 
     @Override
-    protected void runAfterCatalogReady() {
+    protected void runAfterLeaseValid() {
         // update interval
         if (getInterval() != Config.statistic_collect_interval_sec * 1000) {
             setInterval(Config.statistic_collect_interval_sec * 1000);
@@ -107,7 +108,7 @@ public class StatisticAutoCollector extends FrontendDaemon {
             allExternalAnalyzeJobs.sort((o1, o2) -> Long.compare(o2.getId(), o1.getId()));
             String jobIds = allExternalAnalyzeJobs.stream().map(j -> String.valueOf(j.getId()))
                     .collect(Collectors.joining(", "));
-            LOG.info("auto collect external statistic on analyze job[{}] start", jobIds);
+            LOG.info("[ExternalStats] auto collect start | jobIds={}", jobIds);
             for (ExternalAnalyzeJob externalAnalyzeJob : allExternalAnalyzeJobs) {
                 ConnectContext statsConnectCtx = StatisticUtils.buildConnectContext();
                 try (var scope = statsConnectCtx.bindScope()) {
@@ -116,7 +117,7 @@ public class StatisticAutoCollector extends FrontendDaemon {
                     externalAnalyzeJob.run(statsConnectCtx, STATISTIC_EXECUTOR, jobs);
                 }
             }
-            LOG.info("auto collect external statistic on analyze job[{}] end", jobIds);
+            LOG.info("[ExternalStats] auto collect end   | jobIds={}", jobIds);
         }
         return result;
     }
@@ -166,23 +167,30 @@ public class StatisticAutoCollector extends FrontendDaemon {
     }
 
     private static boolean checkoutAnalyzeTime(LocalTime now) {
-        try {
-            LocalTime start = LocalTime.parse(Config.statistic_auto_analyze_start_time, DateUtils.TIME_FORMATTER);
-            LocalTime end = LocalTime.parse(Config.statistic_auto_analyze_end_time, DateUtils.TIME_FORMATTER);
+        String startTimeStr = stripQuotes(Config.statistic_auto_analyze_start_time);
+        String endTimeStr = stripQuotes(Config.statistic_auto_analyze_end_time);
 
-            if (start.isAfter(end) && (now.isAfter(start) || now.isBefore(end))) {
-                return true;
-            } else if (now.isAfter(start) && now.isBefore(end)) {
-                return true;
-            } else {
-                return false;
+        try {
+            LocalTime start = LocalTime.parse(startTimeStr, DateUtils.TIME_FORMATTER);
+            LocalTime end = LocalTime.parse(endTimeStr, DateUtils.TIME_FORMATTER);
+
+            // The configured times have second precision and both ends are inclusive, so the default
+            // 00:00:00 - 23:59:59 covers the whole day, including the second 23:59:59.
+            LocalTime current = now.truncatedTo(ChronoUnit.SECONDS);
+            if (start.isAfter(end)) {
+                // The window crosses midnight, e.g. 20:00:00 - 06:00:00.
+                return !current.isBefore(start) || !current.isAfter(end);
             }
+            return !current.isBefore(start) && !current.isAfter(end);
         } catch (DateTimeParseException e) {
             LOG.warn("Parse analyze start/end time format fail : " + e.getMessage());
-
             // If the time format configuration is incorrect,
             // processing can be run at any time without affecting the normal process
             return true;
         }
+    }
+
+    private static String stripQuotes(String str) {
+        return str != null ? str.replaceAll("[\"']", "") : str;
     }
 }

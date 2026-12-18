@@ -1226,12 +1226,16 @@ public class MaterializedViewAggPushDownRewriteTest extends MaterializedViewTest
         String plan = getQueryPlan(query, TExplainLevel.NORMAL);
         System.out.println(plan);
         PlanTestBase.assertNotContains(plan, ": count AS BIGINT)");
-        PlanTestBase.assertContains(plan, "mv1",
-                "  2:AGGREGATE (update serialize)\n" +
-                        "  |  STREAMING\n" +
-                        "  |  output: sum(40: sum(l.LO_REVENUE + 1)), max(41: max(l.LO_REVENUE + 1)), " +
-                        "bitmap_union(43: bitmap_agg(l.LO_REVENUE + 1))\n" +
-                        "  |  group by: 57: cast, 39: LO_ORDERDATE");
+        PlanTestBase.assertContains(plan, "mv1");
+        // The order of the pushed-down agg functions follows HashMap iteration order, which differs between
+        // JDK 17 and JDK 19+ (HashMap.putAll pre-sizing changed), so check each function separately.
+        String pushDownAgg = plan.substring(plan.indexOf("  2:AGGREGATE (update serialize)"), plan.indexOf("  1:Project"));
+        PlanTestBase.assertContains(pushDownAgg,
+                "  |  STREAMING\n",
+                "sum(40: sum(l.LO_REVENUE + 1))",
+                "max(41: max(l.LO_REVENUE + 1))",
+                "bitmap_union(43: bitmap_agg(l.LO_REVENUE + 1))",
+                "  |  group by: 57: cast, 39: LO_ORDERDATE");
         starRocksAssert.dropMaterializedView("mv1");
     }
 
@@ -1372,5 +1376,23 @@ public class MaterializedViewAggPushDownRewriteTest extends MaterializedViewTest
                 "GROUP BY 1";
         String plan = getFragmentPlan(sql);
         PlanTestBase.assertContains(plan, "mv_hourly_events");
+    }
+
+    @Test
+    public void testAggPushDown_AvgDistinctIsNotSplitIntoSumAndCount() {
+        // RB-1191: the push-down rewrite splits avg into a non-distinct sum / count pair, so answering
+        // avg(DISTINCT x) from an MV that stores sum(x) and count(x) returned avg(x).
+        String mv = "CREATE MATERIALIZED VIEW mv0 REFRESH MANUAL as " +
+                "select LO_ORDERDATE, sum(LO_REVENUE) as s, count(LO_REVENUE) as c\n" +
+                "from lineorder l group by LO_ORDERDATE";
+        starRocksAssert.withMaterializedView(mv, () -> {
+            sql("select avg(LO_REVENUE) from lineorder l join dates d on l.LO_ORDERDATE = d.d_datekey")
+                    .contains("mv0");
+            sql("select avg(distinct LO_REVENUE) from lineorder l join dates d on l.LO_ORDERDATE = d.d_datekey")
+                    .notContain("mv0");
+            sql("select d.d_year, avg(distinct LO_REVENUE) from lineorder l join dates d " +
+                    "on l.LO_ORDERDATE = d.d_datekey group by d.d_year")
+                    .notContain("mv0");
+        });
     }
 }

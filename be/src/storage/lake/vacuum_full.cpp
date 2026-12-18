@@ -17,6 +17,7 @@
 #include <set>
 #include <string_view>
 
+#include "common/config_lake_fwd.h"
 #include "common/status.h"
 #include "fs/fs.h"
 #include "fs/fs_factory.h"
@@ -48,11 +49,7 @@ static Status vacuum_expired_tablet_metadata(TabletManager* tablet_mgr, std::str
     };
 
     auto metafile_delete_cb = [=](const std::vector<std::string>& files) {
-        auto cache = tablet_mgr->metacache();
-        DCHECK(cache != nullptr);
-        for (const auto& path : files) {
-            cache->erase(path);
-        }
+        erase_tablet_metadata_from_metacache(tablet_mgr, files);
     };
     AsyncFileDeleter metafile_deleter(INT64_MAX, metafile_delete_cb);
     std::vector<std::string> expired_metas;
@@ -107,6 +104,10 @@ static Status vacuum_expired_tablet_metadata(TabletManager* tablet_mgr, std::str
         if (need_clear) {
             LOG(INFO) << "Try delete for full vacuum: " << path;
             RETURN_IF_ERROR(metafile_deleter.delete_file(path));
+            for (const auto& metadata : metadatas) {
+                tablet_mgr->metacache()->erase(
+                        MetacacheKey::tablet_metadata(tablet_mgr->tablet_metadata_location(metadata->id(), version)));
+            }
             bundle_expired_metas.push_back(name);
         }
     }
@@ -213,6 +214,11 @@ Status vacuum_full_impl(TabletManager* tablet_mgr, const VacuumFullRequest& requ
 
     // 3. deleted txn log which have txn id < min_active_txn_id
     RETURN_IF_ERROR(vacuum_txn_log(root_loc, min_active_txn_id, &vacuumed_files, &vacuumed_file_size));
+
+    // 4. Reclaim load_spill entries whose txn_id < min_active_txn_id. Best-effort.
+    auto spill_st =
+            vacuum_load_spill(root_loc, min_active_txn_id, request.cleanup_legacy_load_spill(), &vacuumed_files);
+    LOG_IF(WARNING, !spill_st.ok()) << "Fail to vacuum load spill under " << root_loc << ": " << spill_st;
 
     response->set_vacuumed_files(vacuumed_files);
     response->set_vacuumed_file_size(vacuumed_file_size);

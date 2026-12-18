@@ -278,7 +278,8 @@ public class MetaService {
                 if (Files.exists(Path.of(realDir + "/" + filename))) {
                     LOG.info("image file : {} version: {} already exists, ignore", filename, imageFormatVersion);
                 } else {
-                    MetaHelper.downloadImageFile(url, DOWNLOAD_TIMEOUT_SECOND * 1000, versionStr, dir);
+                    MetaHelper.downloadImageFile(url, DOWNLOAD_TIMEOUT_SECOND * 1000, versionStr, dir,
+                            imageFormatVersion);
                 }
                 writeResponse(request, response);
             } catch (FileNotFoundException e) {
@@ -422,6 +423,13 @@ public class MetaService {
             return true;
         }
 
+        // Called by operators rather than by peer FEs, so the client-is-FE check is off. MetaBaseAction skips
+        // authentication, and needAdmin() only takes effect once needPassword() is on, so turn it on here.
+        @Override
+        public boolean needPassword() {
+            return true;
+        }
+
         @Override
         protected boolean needCheckClientIsFe() {
             return false;
@@ -464,6 +472,13 @@ public class MetaService {
             return true;
         }
 
+        // Called by operators rather than by peer FEs, so the client-is-FE check is off. MetaBaseAction skips
+        // authentication, and needAdmin() only takes effect once needPassword() is on, so turn it on here.
+        @Override
+        public boolean needPassword() {
+            return true;
+        }
+
         @Override
         protected boolean needCheckClientIsFe() {
             return false;
@@ -497,6 +512,13 @@ public class MetaService {
 
         @Override
         public boolean needAdmin() {
+            return true;
+        }
+
+        // Called by operators rather than by peer FEs, so the client-is-FE check is off. MetaBaseAction skips
+        // authentication, and needAdmin() only takes effect once needPassword() is on, so turn it on here.
+        @Override
+        public boolean needPassword() {
             return true;
         }
 

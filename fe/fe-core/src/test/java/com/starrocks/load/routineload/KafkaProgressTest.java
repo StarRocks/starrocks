@@ -28,10 +28,20 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
 public class KafkaProgressTest {
+
+    // the offsets of those of the given partitions that the progress has
+    @Test
+    public void testOffsetsOfSomePartitions() {
+        KafkaProgress progress = new KafkaProgress(Maps.newHashMap(Map.of(0, 10L, 1, 20L, 2, 30L)));
+        Assertions.assertEquals(Map.of(0, 10L, 2, 30L), progress.getPartitionIdToOffset(List.of(2, 0, 5)));
+        Assertions.assertEquals(Map.of(1, 20L), progress.getPartitionIdToOffset(Arrays.asList(1, null, 1)));
+        Assertions.assertEquals(Map.of(), progress.getPartitionIdToOffset(List.of()));
+    }
 
     @Test
     public void testConvertOffset() throws Exception {

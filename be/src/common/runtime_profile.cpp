@@ -825,11 +825,18 @@ void RuntimeProfile::to_thrift(std::vector<TRuntimeProfileNode>* nodes) {
         counter.__set_value(iter_counter->value());
         counter.__set_type(iter_counter->type());
         counter.__set_strategy(iter_counter->strategy());
-        if (iter_counter->_min_value.has_value()) {
-            counter.__set_min_value(iter_counter->_min_value.value());
+        std::optional<int64_t> min_value;
+        std::optional<int64_t> max_value;
+        {
+            std::lock_guard<std::mutex> l(_counter_lock);
+            min_value = iter_counter->_min_value;
+            max_value = iter_counter->_max_value;
         }
-        if (iter_counter->_max_value.has_value()) {
-            counter.__set_max_value(iter_counter->_max_value.value());
+        if (min_value.has_value()) {
+            counter.__set_min_value(min_value.value());
+        }
+        if (max_value.has_value()) {
+            counter.__set_max_value(max_value.value());
         }
         node.counters.push_back(counter);
     }
@@ -1066,8 +1073,9 @@ RuntimeProfile* RuntimeProfile::merge_isomorphic_profiles(ObjectPool* obj_pool, 
         size_t max_child_size = 0;
         RuntimeProfile* profile_with_full_child = nullptr;
         for (auto* profile : profiles) {
-            if (profile->num_children() > max_child_size) {
-                max_child_size = profile->_children.size();
+            const size_t child_size = profile->num_children();
+            if (child_size > max_child_size) {
+                max_child_size = child_size;
                 profile_with_full_child = profile;
             }
         }
@@ -1116,6 +1124,7 @@ RuntimeProfile::MergedInfo RuntimeProfile::merge_isomorphic_counters(std::vector
     int64_t merged_value = 0;
     int64_t min_value = std::numeric_limits<int64_t>::max();
     int64_t max_value = std::numeric_limits<int64_t>::min();
+    const bool saturating_sum = counters[0]->is_sum() && counters[0]->strategy().saturating_sum;
 
     for (auto& counter : counters) {
         if (counter->value() < min_value) {
@@ -1126,7 +1135,14 @@ RuntimeProfile::MergedInfo RuntimeProfile::merge_isomorphic_counters(std::vector
             max_value = counter->value();
         }
 
-        merged_value += counter->value();
+        if (saturating_sum) {
+            const int64_t value = counter->value();
+            if (__builtin_add_overflow(merged_value, value, &merged_value)) {
+                merged_value = value > 0 ? std::numeric_limits<int64_t>::max() : std::numeric_limits<int64_t>::min();
+            }
+        } else {
+            merged_value += counter->value();
+        }
     }
 
     if (counters[0]->is_avg()) {

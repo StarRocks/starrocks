@@ -15,292 +15,429 @@
 #include "storage/lake/tablet_merger.h"
 
 #include <bvar/bvar.h>
+#include <fmt/format.h>
+#include <google/protobuf/unknown_field_set.h>
 
 #include <algorithm>
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
+#include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
-#include "base/hash/crc32c.h"
+#include "base/failpoint/fail_point.h"
 #include "base/testutil/sync_point.h"
-#include "column/column_helper.h"
-#include "common/config_rowset_fwd.h"
-#include "fs/fs_factory.h"
-#include "fs/fs_util.h"
-#include "fs/key_cache.h"
-#include "storage/chunk_helper.h"
-#include "storage/del_vector.h"
-#include "storage/delta_column_group.h"
-#include "storage/lake/filenames.h"
+#include "base/uid_util.h"
+#include "common/logging.h"
 #include "storage/lake/meta_file.h"
+#include "storage/lake/primary_key_manager.h"
 #include "storage/lake/tablet_manager.h"
+#include "storage/lake/tablet_merge_admission.h"
 #include "storage/lake/tablet_range_helper.h"
 #include "storage/lake/tablet_reshard_helper.h"
-#include "storage/lake/update_manager.h"
-#include "storage/olap_common.h"
-#include "storage/options.h"
-#include "storage/rowset/column_iterator.h"
-#include "storage/rowset/segment.h"
-#include "storage/rowset/segment_iterator.h"
-#include "storage/rowset/segment_options.h"
-#include "storage/rowset/segment_writer.h"
-#include "storage/tablet_schema.h"
-
-namespace {
-
-bvar::Adder<int64_t> g_tablet_merge_dcg_rebuild_total("tablet_merge_dcg_rebuild_total");
-bvar::Adder<int64_t> g_tablet_merge_dcg_rebuild_fallback_not_supported_total(
-        "tablet_merge_dcg_rebuild_fallback_not_supported_total");
-
-} // namespace
+#include "storage/sstable/comparator.h"
+#include "storage/tablet_range.h"
 
 namespace starrocks::lake {
 
+DEFINE_FAIL_POINT(skip_lake_pk_index_merge_source_flush);
+DEFINE_FAIL_POINT(soak_pk_merge_force_index_rebuild);
+DEFINE_FAIL_POINT(tablet_merge_after_write_delvec);
+
 namespace {
 
-class TabletMergeContext {
+// Merge computations that drop every source index SST, so the merged tablet rebuilds its index from rowsets.
+bvar::Adder<int64_t> g_tablet_reshard_merge_index_rebuild_total("tablet_reshard_merge_index_rebuild_total");
+
+// PersistentIndexSstablePB::max_rss_rowid encodes (rssid << 32) | rowid.
+constexpr int kRssRowidHighShift = 32;
+constexpr uint64_t kRssRowidLowMask = 0xFFFFFFFFULL;
+
+uint32_t extract_rss_rowid_high(uint64_t encoded) {
+    return static_cast<uint32_t>(encoded >> kRssRowidHighShift);
+}
+
+uint64_t encode_rss_rowid(uint32_t rssid_high, uint64_t rowid_low) {
+    return (static_cast<uint64_t>(rssid_high) << kRssRowidHighShift) | (rowid_low & kRssRowidLowMask);
+}
+
+constexpr uint64_t kSourceRssidExclusiveLimit = uint64_t{std::numeric_limits<uint32_t>::max()} + 1;
+constexpr uint64_t kTargetRssidExclusiveLimit = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+// A primary-key index records its watermark (rssid << 32 | rowid) as a signed 64-bit value, so it covers RSSIDs below
+// 2^31 only.
+constexpr uint64_t kWatermarkRssidExclusiveLimit = uint64_t{1} << 31;
+
+// The RSSIDs a rowset occupies: [id, id + span), where span is its highest segment index plus one, or one for a
+// rowset without segments.
+uint64_t rowset_extent_end(const RowsetMetadataPB& rowset) {
+    return uint64_t{rowset.id()} + (rowset.segment_metas_size() == 0 ? 1 : uint64_t{get_max_segment_idx(rowset)} + 1);
+}
+
+// The replay point of a delete file: op_offset when present, else the containing rowset's highest segment index,
+// which is how the primary-key index replays a delete file without one.
+uint32_t effective_op_offset(const RowsetMetadataPB& rowset, const DelfileWithRowsetId& del) {
+    return del.has_op_offset() ? del.op_offset() : get_max_segment_idx(rowset);
+}
+
+bool uses_cloud_native_pk_index(const TabletMetadataPB& metadata) {
+    return is_primary_key(metadata) && metadata.enable_persistent_index() &&
+           metadata.persistent_index_type() == PersistentIndexTypePB::CLOUD_NATIVE;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Translation of one source's RSSIDs into the merged tablet. The RSSIDs a source can reference are grouped into
+// runs (overlapping or adjacent intervals are joined); the runs of all sources are packed one after another, so
+// every run moves by a single delta and runs of different sources never meet.
+// ---------------------------------------------------------------------------------------------------------------
+
+struct RssidRun {
+    uint64_t source_begin;
+    uint64_t source_end;
+    uint32_t target_begin;
+};
+
+class RssidProjection {
 public:
-    explicit TabletMergeContext(TabletMetadataPtr metadata) : _metadata(std::move(metadata)) {}
-
-    const TabletMetadataPtr& metadata() const { return _metadata; }
-    // Reseat the backing metadata pointer. Used by flush_persistent_index to
-    // substitute a spliced snapshot (same rowsets, sstable_meta updated to
-    // include freshly-flushed PK-index sstables).
-    void set_metadata(TabletMetadataPtr metadata) { _metadata = std::move(metadata); }
-
-    int64_t rssid_offset() const { return _rssid_offset; }
-    void set_rssid_offset(int64_t offset) { _rssid_offset = offset; }
-
-    // Maps an original rssid to the final output rssid.
-    // If the rssid was deduped, returns the canonical rssid from shared_rssid_map;
-    // otherwise applies the default offset mapping with overflow check.
-    StatusOr<uint32_t> map_rssid(uint32_t rssid) const {
-        auto it = _shared_rssid_map.find(rssid);
-        if (it != _shared_rssid_map.end()) {
-            return it->second;
+    Status build(std::vector<std::pair<uint64_t, uint64_t>> atoms, uint32_t target_begin) {
+        std::sort(atoms.begin(), atoms.end());
+        std::vector<std::pair<uint64_t, uint64_t>> merged;
+        for (const auto& [begin, end] : atoms) {
+            if (begin >= end || end > kSourceRssidExclusiveLimit) {
+                return Status::InvalidArgument("tablet merge source RSSID interval is outside the supported domain");
+            }
+            if (merged.empty() || begin > merged.back().second) {
+                merged.emplace_back(begin, end);
+            } else {
+                merged.back().second = std::max(merged.back().second, end);
+            }
         }
-        int64_t mapped = static_cast<int64_t>(rssid) + _rssid_offset;
-        if (mapped < 0 || mapped > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
-            return Status::InvalidArgument("Segment id overflow during tablet merge");
+        uint64_t cursor = target_begin;
+        for (const auto& [begin, end] : merged) {
+            const uint64_t length = end - begin;
+            if (cursor + length > kTargetRssidExclusiveLimit) {
+                return Status::InvalidArgument("tablet merge exhausts the supported rssid allocation domain");
+            }
+            _runs.push_back(RssidRun{begin, end, static_cast<uint32_t>(cursor)});
+            cursor += length;
         }
-        return static_cast<uint32_t>(mapped);
+        _target_end = static_cast<uint32_t>(cursor);
+        return Status::OK();
     }
 
-    bool has_shared_rssid_mapping() const { return !_shared_rssid_map.empty(); }
-
-    // Fills shared_rssid_map so that all rssids occupied by |rowset| map to
-    // the corresponding rssid in |canonical_rowset|.
-    void update_shared_rssid_map(const RowsetMetadataPB& rowset, const RowsetMetadataPB& canonical_rowset) {
-        uint32_t canonical_rssid = canonical_rowset.id();
-        _shared_rssid_map[rowset.id()] = canonical_rssid;
-        for (int seg_pos = 0; seg_pos < rowset.segments_size(); ++seg_pos) {
-            uint32_t rssid = get_rssid(rowset, seg_pos);
-            uint32_t seg_offset = rssid - rowset.id();
-            _shared_rssid_map[rssid] = canonical_rssid + seg_offset;
+    StatusOr<uint32_t> map(uint64_t source) const {
+        const RssidRun* run = find(source);
+        if (run == nullptr) {
+            return Status::Corruption(fmt::format("tablet merge RSSID {} is not planned", source));
         }
+        return static_cast<uint32_t>(run->target_begin + (source - run->source_begin));
     }
 
-    bool has_next_rowset() const { return _current_rowset_index < _metadata->rowsets_size(); }
-    const RowsetMetadataPB& current_rowset() const { return _metadata->rowsets(_current_rowset_index); }
-    void advance_rowset() { ++_current_rowset_index; }
+    // The delta every RSSID of this source moves by, when the source is a single run.
+    std::optional<int64_t> single_delta() const {
+        if (_runs.size() != 1) return std::nullopt;
+        return static_cast<int64_t>(_runs.front().target_begin) - static_cast<int64_t>(_runs.front().source_begin);
+    }
+
+    uint32_t target_end() const { return _target_end; }
+
+    // Whether this source references no RSSID at all.
+    bool empty() const { return _runs.empty(); }
+
+    // The lowest source RSSID this source references. Requires !empty().
+    uint64_t source_begin() const { return _runs.front().source_begin; }
+
+    // One past the highest source RSSID this source references.
+    uint64_t source_end() const { return _runs.empty() ? 0 : _runs.back().source_end; }
 
 private:
-    TabletMetadataPtr _metadata;
-    int64_t _rssid_offset = 0;
-    int _current_rowset_index = 0;
-    // Dedup-produced rssid remap table.
-    // key: original rssid in this child metadata
-    // value: canonical rowset's actual rssid in the final output
-    // rssid not in this map uses the default offset mapping.
-    std::unordered_map<uint32_t, uint32_t> _shared_rssid_map;
+    const RssidRun* find(uint64_t source) const {
+        auto iter = std::upper_bound(_runs.begin(), _runs.end(), source,
+                                     [](uint64_t value, const RssidRun& run) { return value < run.source_begin; });
+        if (iter == _runs.begin()) return nullptr;
+        --iter;
+        return source < iter->source_end ? &*iter : nullptr;
+    }
+
+    std::vector<RssidRun> _runs;
+    uint32_t _target_end = 1;
 };
 
-struct DelvecSourceRef {
-    const TabletMergeContext* ctx;
-    DelvecPagePB page;
-    std::string file_name;
-};
+// ---------------------------------------------------------------------------------------------------------------
+// Validation of each source on its own.
+// ---------------------------------------------------------------------------------------------------------------
 
-struct UnionPageInfo {
-    uint64_t offset;
-    uint64_t size;
-    uint32_t masked_crc32c;
-};
-
-struct TargetDelvecState {
-    std::optional<DelvecSourceRef> single_source;
-    std::unique_ptr<DelVector> merged;
-    std::map<std::pair<std::string, uint64_t>, uint64_t> seen_sources;
-};
-
-// Union |source| into |target|. If |target| is empty, it becomes a copy of |source|.
-void union_delvec(DelVector* target, DelVector& source, int64_t version) {
-    Roaring merged_bitmap;
-    if (target->roaring()) {
-        merged_bitmap = *target->roaring();
+Status validate_source_rssid_domain(const TabletMetadataPB& metadata) {
+    for (const auto& rowset : metadata.rowsets()) {
+        if (rowset_extent_end(rowset) > kSourceRssidExclusiveLimit) {
+            return Status::InvalidArgument("tablet merge source rowset extent exceeds the uint32 RSSID domain");
+        }
+        for (const auto& del : rowset.del_files()) {
+            if (uint64_t{del.origin_rowset_id()} + effective_op_offset(rowset, del) + 1 > kSourceRssidExclusiveLimit) {
+                return Status::InvalidArgument("tablet merge source delete span exceeds the uint32 RSSID domain");
+            }
+        }
     }
-    if (source.roaring()) {
-        merged_bitmap |= *source.roaring();
-    }
-    std::vector<uint32_t> all_dels;
-    for (auto it = merged_bitmap.begin(); it != merged_bitmap.end(); ++it) {
-        all_dels.push_back(*it);
-    }
-    target->init(version, all_dels.data(), all_dels.size());
-}
-
-int64_t compute_rssid_offset(const TabletMetadataPB& base_metadata, const TabletMetadataPB& append_metadata) {
-    uint32_t min_id = std::numeric_limits<uint32_t>::max();
-    for (const auto& rowset : append_metadata.rowsets()) {
-        min_id = std::min(min_id, rowset.id());
-    }
-    if (min_id == std::numeric_limits<uint32_t>::max()) {
-        return 0;
-    }
-    return static_cast<int64_t>(base_metadata.next_rowset_id()) - min_id;
-}
-
-bool is_duplicate_rowset(const RowsetMetadataPB& a, const RowsetMetadataPB& b) {
-    // Two predicates at the same version -> duplicate
-    if (a.has_delete_predicate() && b.has_delete_predicate()) {
-        return true;
-    }
-    // Has segments: compare first segment's file_name, bundle_file_offset, shared
-    if (a.segments_size() > 0 && b.segments_size() > 0) {
-        if (a.segments(0) != b.segments(0)) return false;
-        int64_t a_off = a.bundle_file_offsets_size() > 0 ? a.bundle_file_offsets(0) : 0;
-        int64_t b_off = b.bundle_file_offsets_size() > 0 ? b.bundle_file_offsets(0) : 0;
-        if (a_off != b_off) return false;
-        bool a_shared = a.shared_segments_size() > 0 && a.shared_segments(0);
-        bool b_shared = b.shared_segments_size() > 0 && b.shared_segments(0);
-        return a_shared && b_shared;
-    } else if (a.del_files_size() > 0 && b.del_files_size() > 0) {
-        // Delete-only: compare first del_file's name, shared
-        return a.del_files(0).name() == b.del_files(0).name() && a.del_files(0).shared() && b.del_files(0).shared();
-    }
-    return false;
-}
-
-Status add_rowset(TabletMergeContext& ctx, const RowsetMetadataPB& rowset, TabletMetadataPB* new_metadata) {
-    auto* new_rowset = new_metadata->add_rowsets();
-    new_rowset->CopyFrom(rowset);
-    // rssid mapping
-    ASSIGN_OR_RETURN(auto new_id, ctx.map_rssid(rowset.id()));
-    new_rowset->set_id(new_id);
-    if (rowset.has_max_compact_input_rowset_id()) {
-        ASSIGN_OR_RETURN(auto new_max_compact, ctx.map_rssid(rowset.max_compact_input_rowset_id()));
-        new_rowset->set_max_compact_input_rowset_id(new_max_compact);
-    }
-    for (auto& del : *new_rowset->mutable_del_files()) {
-        ASSIGN_OR_RETURN(auto new_origin, ctx.map_rssid(del.origin_rowset_id()));
-        del.set_origin_rowset_id(new_origin);
-    }
-    // range update
-    RETURN_IF_ERROR(tablet_reshard_helper::update_rowset_range(new_rowset, ctx.metadata()->range()));
-    // schema mapping
-    const auto& rowset_to_schema = ctx.metadata()->rowset_to_schema();
-    auto schema_it = rowset_to_schema.find(rowset.id());
-    if (schema_it != rowset_to_schema.end()) {
-        (*new_metadata->mutable_rowset_to_schema())[new_rowset->id()] = schema_it->second;
+    if (is_primary_key(metadata)) {
+        for (const auto& rowset : metadata.rowsets()) {
+            if (rowset.id() == 0) {
+                return Status::InvalidArgument(
+                        fmt::format("Writable primary-key tablet merge source tablet {} has invalid rowset {}",
+                                    metadata.id(), rowset.id()));
+            }
+        }
     }
     return Status::OK();
 }
 
-Status update_canonical(RowsetMetadataPB* canonical_rowset, const RowsetMetadataPB& duplicate_rowset) {
-    if (canonical_rowset->has_range() && duplicate_rowset.has_range()) {
-        ASSIGN_OR_RETURN(auto merged_range,
-                         tablet_reshard_helper::union_range(canonical_rowset->range(), duplicate_rowset.range()));
-        canonical_rowset->mutable_range()->CopyFrom(merged_range);
+// The replay span itself was checked against the RSSID domain by validate_source_rssid_domain.
+Status validate_del_coordinate(const RowsetMetadataPB& rowset, const DelfileWithRowsetId& del) {
+    if (del.origin_rowset_id() != rowset.id()) return Status::OK();
+    const uint32_t offset = effective_op_offset(rowset, del);
+    if (rowset.segment_metas_size() == 0) {
+        return offset == 0 ? Status::OK() : Status::Corruption("segmentless self-origin del offset is not zero");
     }
-    // Each merge input carries a proportional num_dels slice written by
-    // tablet_splitter.cpp / tablet_reshard_helper.cpp with num_dels <= num_rows.
-    // Summation therefore preserves that invariant on the canonical rowset, so no
-    // clamp is needed. Tablet merge is greenfield; there is no legacy state with
-    // the parent's full num_dels inherited by every child to guard against.
-    DCHECK_LE(canonical_rowset->num_dels(), canonical_rowset->num_rows());
-    DCHECK_LE(duplicate_rowset.num_dels(), duplicate_rowset.num_rows());
-    canonical_rowset->set_num_rows(canonical_rowset->num_rows() + duplicate_rowset.num_rows());
-    canonical_rowset->set_data_size(canonical_rowset->data_size() + duplicate_rowset.data_size());
-    canonical_rowset->set_num_dels(canonical_rowset->num_dels() + duplicate_rowset.num_dels());
+    return offset <= get_max_segment_idx(rowset)
+                   ? Status::OK()
+                   : Status::Corruption("self-origin del offset exceeds rowset replay span");
+}
+
+bool same_range(const TabletRange& a, const TabletRange& b) {
+    return a.lower_bound() == b.lower_bound() && a.upper_bound() == b.upper_bound() &&
+           (a.is_minimum() || a.lower_bound_included() == b.lower_bound_included()) &&
+           (a.is_maximum() || a.upper_bound_included() == b.upper_bound_included());
+}
+
+Status validate_source_rowset(const RowsetMetadataPB& rowset, const TabletMetadataPB& source) {
+    if (!tablet_reshard_helper::has_valid_uid(rowset)) {
+        return Status::Corruption("tablet merge source rowset has no valid uid");
+    }
+    if (rowset.num_rows() < 0 || rowset.data_size() < 0 || rowset.num_dels() < 0) {
+        return Status::Corruption("tablet merge source rowset has invalid statistics");
+    }
+    if (rowset.has_delete_predicate() &&
+        (rowset.segment_metas_size() != 0 || rowset.del_files_size() != 0 || rowset.num_rows() != 0 ||
+         rowset.data_size() != 0 || rowset.num_dels() != 0)) {
+        return Status::Corruption("tablet merge predicate rowset has a noncanonical payload");
+    }
+    if (!rowset.has_delete_predicate() && rowset.segment_metas_size() == 0 && rowset.del_files_size() == 0) {
+        return Status::Corruption("tablet merge source has an empty ordinary rowset");
+    }
+    TabletRange effective;
+    TabletRange parent;
+    const auto& range = tablet_reshard_helper::effective_old_tablet_local_range(rowset, source);
+    RETURN_IF_ERROR(TabletRangeHelper::validate_tablet_range(range));
+    RETURN_IF_ERROR(effective.from_proto(range));
+    RETURN_IF_ERROR(parent.from_proto(source.range()));
+    ASSIGN_OR_RETURN(auto intersection, effective.intersect(parent));
+    if (effective.is_empty() || !same_range(effective, intersection)) {
+        return Status::Corruption("tablet merge rowset range is empty or outside its source tablet");
+    }
+    for (int i = 0; i < rowset.segment_metas_size(); ++i) {
+        const auto& segment = rowset.segment_metas(i);
+        if (!segment.has_num_rows()) {
+            return Status::Corruption("tablet merge source segment has no explicit row count");
+        }
+        if (segment.num_rows() < 0 || segment.size() < 0) {
+            return Status::Corruption("tablet merge source segment has negative statistics");
+        }
+        if (!segment.has_segment_idx()) {
+            return Status::Corruption("tablet merge source segment has no explicit segment_idx");
+        }
+        if (i > 0 && segment.segment_idx() <= rowset.segment_metas(i - 1).segment_idx()) {
+            return Status::Corruption("tablet merge source segment indices are not strictly increasing");
+        }
+    }
+    for (const auto& del : rowset.del_files()) RETURN_IF_ERROR(validate_del_coordinate(rowset, del));
     return Status::OK();
 }
 
-Status merge_rowsets(std::vector<TabletMergeContext>& merge_contexts, TabletMetadataPB* new_metadata) {
-    int version_start_index = 0;
-    int64_t current_version = -1;
-
-    for (;;) {
-        // Find child with minimum (version, child_index).
-        // Forward iteration with strict < ensures the smallest child_index wins on ties.
-        int min_child_index = -1;
-        int64_t min_version = std::numeric_limits<int64_t>::max();
-        for (int i = 0; i < static_cast<int>(merge_contexts.size()); ++i) {
-            if (!merge_contexts[i].has_next_rowset()) continue;
-            int64_t version = merge_contexts[i].current_rowset().version();
-            if (version < min_version) {
-                min_version = version;
-                min_child_index = i;
-            }
-        }
-        if (min_child_index < 0) break;
-
-        const auto& rowset = merge_contexts[min_child_index].current_rowset();
-
-        // Version change: update version_start_index
-        if (rowset.version() != current_version) {
-            current_version = rowset.version();
-            version_start_index = new_metadata->rowsets_size();
-        }
-
-        // Check for duplicate in [version_start_index, end)
-        int canonical_index = -1;
-        for (int i = version_start_index; i < new_metadata->rowsets_size(); ++i) {
-            if (is_duplicate_rowset(rowset, new_metadata->rowsets(i))) {
-                canonical_index = i;
-                break;
-            }
-        }
-
-        if (canonical_index >= 0) {
-            // Duplicate: skip output
-            const auto& canonical = new_metadata->rowsets(canonical_index);
-            DCHECK(rowset.segments_size() == canonical.segments_size() &&
-                   rowset.del_files_size() == canonical.del_files_size())
-                    << "Shared rowset dedup hit but payload shape differs: segments(" << rowset.segments_size()
-                    << " vs " << canonical.segments_size() << "), del_files(" << rowset.del_files_size() << " vs "
-                    << canonical.del_files_size() << ")";
-            if (!rowset.has_delete_predicate()) {
-                merge_contexts[min_child_index].update_shared_rssid_map(rowset, canonical);
-                RETURN_IF_ERROR(update_canonical(new_metadata->mutable_rowsets(canonical_index), rowset));
-            }
-            // predicate: just skip
-        } else {
-            // First occurrence: output
-            RETURN_IF_ERROR(add_rowset(merge_contexts[min_child_index], rowset, new_metadata));
-        }
-
-        merge_contexts[min_child_index].advance_rowset();
+// The source ranges must be non-empty, pairwise disjoint and contiguous; the target range is their union.
+Status validate_merge_inputs(const std::vector<TabletMetadataPtr>& sources) {
+    std::vector<TabletRange> ranges(sources.size());
+    for (size_t i = 0; i < sources.size(); ++i) {
+        const auto& source = *sources[i];
+        RETURN_IF_ERROR(TabletRangeHelper::validate_tablet_range(source.range()));
+        RETURN_IF_ERROR(ranges[i].from_proto(source.range()));
+        if (ranges[i].is_empty()) return Status::Corruption("tablet merge source tablet range is empty");
+        for (const auto& rowset : source.rowsets()) RETURN_IF_ERROR(validate_source_rowset(rowset, source));
     }
-
+    std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) {
+        if (a.is_minimum() != b.is_minimum()) return a.is_minimum();
+        return a.lower_bound().compare(b.lower_bound()) < 0;
+    });
+    for (size_t i = 1; i < ranges.size(); ++i) {
+        const auto& left = ranges[i - 1];
+        const auto& right = ranges[i];
+        if (left.is_maximum() || right.is_minimum() || left.upper_bound() != right.lower_bound() ||
+            left.upper_bound_included() == right.lower_bound_included()) {
+            return Status::Corruption("tablet merge source ranges are not a nonoverlapping contiguous cover");
+        }
+    }
     return Status::OK();
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Physical segment declarations.
+// ---------------------------------------------------------------------------------------------------------------
+
+using PhysicalSlice = std::pair<std::string, int64_t>;
+
+PhysicalSlice physical_slice(const SegmentMetadataPB& segment) {
+    return {segment.filename(), segment.has_bundle_file_offset() ? segment.bundle_file_offset() : int64_t{0}};
+}
+
+// Everything that describes the bytes of a segment, without its position in a rowset or its ownership flag.
+std::string physical_base_key(const SegmentMetadataPB& segment) {
+    SegmentMetadataPB normalized(segment);
+    normalized.clear_segment_idx();
+    normalized.clear_shared();
+    return normalized.SerializeAsString();
+}
+
+Status validate_physical_segment_shape(const SegmentMetadataPB& segment) {
+    constexpr int64_t kSegmentFooterTrailerSize = 12;
+    if (!segment.has_filename() || segment.filename().empty()) {
+        return Status::Corruption("tablet merge segment has a missing or empty filename");
+    }
+    if (segment.has_bundle_file_offset() && segment.bundle_file_offset() < 0) {
+        return Status::Corruption(fmt::format("tablet merge segment {} has negative bundle_file_offset {}",
+                                              segment.filename(), segment.bundle_file_offset()));
+    }
+    if (segment.has_size() && segment.size() < 0) {
+        return Status::Corruption(
+                fmt::format("tablet merge segment {} has negative size {}", segment.filename(), segment.size()));
+    }
+    if (segment.has_bundle_file_offset() && !segment.has_size()) {
+        return Status::Corruption(fmt::format("tablet merge segment {} has bundle_file_offset {} but no size",
+                                              segment.filename(), segment.bundle_file_offset()));
+    }
+    if (segment.has_bundle_file_offset()) {
+        if (segment.size() < kSegmentFooterTrailerSize) {
+            return Status::Corruption(
+                    fmt::format("tablet merge bundled segment {} size {} is smaller than the {}-byte footer trailer",
+                                segment.filename(), segment.size(), kSegmentFooterTrailerSize));
+        }
+        const uint64_t bundle_end =
+                static_cast<uint64_t>(segment.bundle_file_offset()) + static_cast<uint64_t>(segment.size());
+        if (bundle_end > std::numeric_limits<int64_t>::max()) {
+            return Status::Corruption(
+                    fmt::format("tablet merge segment {} bundle_file_offset {} plus size {} exceeds int64 range",
+                                segment.filename(), segment.bundle_file_offset(), segment.size()));
+        }
+    }
+    return Status::OK();
+}
+
+// Segment indices are strictly increasing by now, so a slice listed twice in one rowset is listed under two indices.
+Status validate_physical_rowset_shape(const RowsetMetadataPB& rowset) {
+    std::optional<bool> bundled;
+    std::set<PhysicalSlice> slices;
+    for (int position = 0; position < rowset.segment_metas_size(); ++position) {
+        const auto& segment = rowset.segment_metas(position);
+        RETURN_IF_ERROR(validate_physical_segment_shape(segment));
+        if (!bundled.has_value()) {
+            bundled = segment.has_bundle_file_offset();
+        } else if (*bundled != segment.has_bundle_file_offset()) {
+            return Status::Corruption(
+                    fmt::format("tablet merge rowset {} mixes bundled and standalone segments", rowset.id()));
+        }
+        const auto slice = physical_slice(segment);
+        if (!slices.insert(slice).second) {
+            return Status::Corruption(fmt::format(
+                    "tablet merge rowset {} references physical segment slice {} at bundle offset {} from multiple "
+                    "segment indices",
+                    rowset.id(), slice.first, slice.second));
+        }
+    }
+    return Status::OK();
+}
+
+// Across every rowset of every source: one file is either bundled or standalone, the bundled slices of one file do
+// not overlap, and one slice is described the same way wherever it is declared. A slice declared twice by one
+// source is refused here; one declared by two sources is the admission check's to refuse.
+Status validate_physical_slices(const std::vector<TabletMetadataPtr>& sources) {
+    struct FileDeclaration {
+        bool bundled = false;
+        std::map<int64_t, int64_t> bundled_intervals;
+    };
+    struct SliceDeclaration {
+        const SegmentMetadataPB* segment;
+        int64_t tablet_id;
+    };
+    std::map<std::string, FileDeclaration> files;
+    std::map<PhysicalSlice, SliceDeclaration> slices;
+    for (const auto& source : sources) {
+        for (const auto& rowset : source->rowsets()) {
+            RETURN_IF_ERROR(validate_physical_rowset_shape(rowset));
+            for (const auto& segment : rowset.segment_metas()) {
+                auto [file, file_inserted] = files.try_emplace(
+                        segment.filename(), FileDeclaration{.bundled = segment.has_bundle_file_offset()});
+                if (!file_inserted && file->second.bundled != segment.has_bundle_file_offset()) {
+                    return Status::Corruption(
+                            fmt::format("tablet merge physical segment file {} mixes bundled and standalone forms",
+                                        segment.filename()));
+                }
+                if (segment.has_bundle_file_offset()) {
+                    const int64_t bundle_end =
+                            static_cast<int64_t>(static_cast<uint64_t>(segment.bundle_file_offset()) +
+                                                 static_cast<uint64_t>(segment.size()));
+                    file->second.bundled_intervals.try_emplace(segment.bundle_file_offset(), bundle_end);
+                }
+                const auto slice = physical_slice(segment);
+                auto [declared, inserted] = slices.try_emplace(slice, SliceDeclaration{&segment, source->id()});
+                if (inserted) continue;
+                if (physical_base_key(*declared->second.segment) != physical_base_key(segment)) {
+                    return Status::Corruption(fmt::format(
+                            "tablet merge physical segment slice {} at bundle offset {} has conflicting declarations",
+                            slice.first, slice.second));
+                }
+                // A rowset never lists a slice twice (checked above), so an earlier declaration by the same source
+                // comes from another of its rowsets.
+                if (declared->second.tablet_id == source->id()) {
+                    return Status::Corruption(fmt::format(
+                            "tablet merge source tablet {} declares physical segment slice {} at bundle offset {} in "
+                            "more than one rowset",
+                            source->id(), slice.first, slice.second));
+                }
+            }
+        }
+    }
+    for (const auto& [filename, declaration] : files) {
+        std::optional<std::pair<int64_t, int64_t>> previous;
+        for (const auto& [begin, end] : declaration.bundled_intervals) {
+            if (previous.has_value() && begin < previous->second) {
+                return Status::Corruption(fmt::format(
+                        "tablet merge physical segment file {} has overlapping bundled slices [{}, {}) and [{}, {})",
+                        filename, previous->first, previous->second, begin, end));
+            }
+            previous = std::pair{begin, end};
+        }
+    }
+    return Status::OK();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Sidecar declarations: DCG (.cols), IDG (.idx), delete vectors, primary-key index sstables.
+// ---------------------------------------------------------------------------------------------------------------
 
 Status validate_dcg_shape(const DeltaColumnGroupVerPB& dcg) {
-    // Required fields must be equal length
+    if (dcg.GetReflection()->GetUnknownFields(dcg).field_count() != 0) {
+        return Status::Corruption("DCG message has unknown fields that cannot be attributed to an entry");
+    }
     if (dcg.unique_column_ids_size() != dcg.column_files_size() || dcg.versions_size() != dcg.column_files_size()) {
         return Status::Corruption("DCG shape invalid: column_files/unique_column_ids/versions size mismatch");
     }
-    // Optional fields must not exceed column_files length
-    if (dcg.encryption_metas_size() > dcg.column_files_size() || dcg.shared_files_size() > dcg.column_files_size()) {
+    if (dcg.encryption_metas_size() > dcg.column_files_size() || dcg.shared_files_size() > dcg.column_files_size() ||
+        dcg.column_file_sizes_size() > dcg.column_files_size()) {
         return Status::Corruption("DCG shape invalid: optional fields exceed column_files size");
     }
-    // No duplicate column UIDs across entries
     std::unordered_set<uint32_t> all_cids;
-    for (int i = 0; i < dcg.unique_column_ids_size(); ++i) {
-        for (auto cid : dcg.unique_column_ids(i).column_ids()) {
+    for (const auto& unique_column_ids : dcg.unique_column_ids()) {
+        for (auto cid : unique_column_ids.column_ids()) {
             if (!all_cids.insert(cid).second) {
                 return Status::Corruption("DCG contains duplicate column UID across entries");
             }
@@ -310,87 +447,11 @@ Status validate_dcg_shape(const DeltaColumnGroupVerPB& dcg) {
 }
 
 void normalize_dcg_optional_fields(DeltaColumnGroupVerPB* dcg) {
-    while (dcg->encryption_metas_size() < dcg->column_files_size()) {
-        dcg->add_encryption_metas("");
-    }
-    while (dcg->shared_files_size() < dcg->column_files_size()) {
-        dcg->add_shared_files(false);
-    }
+    while (dcg->encryption_metas_size() < dcg->column_files_size()) dcg->add_encryption_metas("");
+    while (dcg->shared_files_size() < dcg->column_files_size()) dcg->add_shared_files(false);
+    // 0 means "size unknown": readers fall back to stat/HeadObject.
+    while (dcg->column_file_sizes_size() < dcg->column_files_size()) dcg->add_column_file_sizes(0);
 }
-
-Status verify_dcg_entry_consistency(const DeltaColumnGroupVerPB& existing, int j, const DeltaColumnGroupVerPB& incoming,
-                                    int i) {
-    // unique_column_ids
-    const auto& e_ids = existing.unique_column_ids(j);
-    const auto& i_ids = incoming.unique_column_ids(i);
-    if (e_ids.column_ids_size() != i_ids.column_ids_size()) {
-        return Status::Corruption("DCG same column_file but unique_column_ids differ");
-    }
-    for (int k = 0; k < e_ids.column_ids_size(); ++k) {
-        if (e_ids.column_ids(k) != i_ids.column_ids(k)) {
-            return Status::Corruption("DCG same column_file but unique_column_ids differ");
-        }
-    }
-    // versions
-    if (existing.versions(j) != incoming.versions(i)) {
-        return Status::Corruption("DCG same column_file but versions differ");
-    }
-    // encryption_metas (normalized)
-    if (existing.encryption_metas(j) != incoming.encryption_metas(i)) {
-        return Status::Corruption("DCG same column_file but encryption_metas differ");
-    }
-    // shared_files (normalized)
-    if (existing.shared_files(j) != incoming.shared_files(i)) {
-        return Status::Corruption("DCG same column_file but shared_files differ");
-    }
-    return Status::OK();
-}
-
-// ---------------------------------------------------------------------------
-// merge_dcg_meta: two-pass entry-level merge with per-target .cols rebuild.
-//
-// Pass 1 collects per-target "surviving" entries (after exact-dedup by .cols
-// filename) and per-target source-rowset references (the child rowsets that
-// reference target rssid T through get_rssid/map_rssid). Ranges are captured
-// from each source-child rowset BEFORE merge_rowsets() has widened shared
-// ranges via union_range, so a coverage gap between child ranges cannot be
-// masked by the merged rowset's convex hull.
-//
-// Pass 2 classifies each target's entries: columns claimed by only one entry
-// are non-conflicting and pass through unchanged; columns claimed by >= 2
-// entries trigger rebuild. Rebuild folds ALL columns of every conflicting
-// entry into a single new .cols file so the reader's first-entry-wins rule
-// never leaks stale values from a leftover entry that shares any column with
-// the rebuilt set.
-//
-// Per-target rebuild (rebuild_dcg_for_target_segment) implements Steps A-F of the
-// design: locate base segment via get_rssid scan, resolve merged schema,
-// compute row windows per source-child rowset using the existing range ->
-// SeekRange -> rowid-range pipeline, validate coverage, assemble rebuilt
-// chunk (donor file per column + updater-child window overrides), write a
-// new .cols file, install one entry into new_dcgs[T].
-
-struct DcgSurvivingEntry {
-    size_t child_index;
-    uint32_t original_segment_id;
-    int entry_index;
-    // Single-entry normalized copy of the source DCG entry (all 5 fields at
-    // index 0 of the resulting PB). Keeping entries in single-entry form keeps
-    // bookkeeping and downstream emission uniform.
-    DeltaColumnGroupVerPB single_entry;
-};
-
-struct DcgSourceRowsetReference {
-    size_t child_index;
-    const RowsetMetadataPB* rowset = nullptr;
-    int segment_position = 0;
-    const TabletRangePB* effective_range = nullptr; // rowset.range() else ctx tablet range; null = unbounded
-};
-
-struct DcgTargetWorkItem {
-    std::vector<DcgSurvivingEntry> entries;
-    std::vector<DcgSourceRowsetReference> source_refs;
-};
 
 DeltaColumnGroupVerPB make_single_entry_dcg(const DeltaColumnGroupVerPB& source, int entry_index) {
     DeltaColumnGroupVerPB out;
@@ -399,1010 +460,1170 @@ DeltaColumnGroupVerPB make_single_entry_dcg(const DeltaColumnGroupVerPB& source,
     out.add_versions(source.versions(entry_index));
     out.add_encryption_metas(source.encryption_metas(entry_index));
     out.add_shared_files(source.shared_files(entry_index));
+    out.add_column_file_sizes(source.column_file_sizes(entry_index));
     return out;
 }
 
-// Pass 1 — walk each child's dcg_meta and rowsets, dedup by filename across
-// children, and accumulate source-rowset refs per target T.
-Status dcg_pass1_collect_entries_and_sources(const std::vector<TabletMergeContext>& merge_contexts,
-                                             std::map<uint32_t, DcgTargetWorkItem>* work_by_target) {
-    // Track which .cols filenames we have already observed per target so that
-    // subsequent children with the same filename are deduped (and verified).
-    // Store size_t indexes into DcgTargetWorkItem::entries (NOT raw pointers),
-    // since push_back can reallocate the vector and invalidate pointers.
-    std::map<uint32_t, std::unordered_map<std::string, size_t>> seen_files_by_target;
+uint64_t idg_pack_key(int32_t col_uid, IndexType type) {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(col_uid)) << 32) | static_cast<uint32_t>(type);
+}
 
-    for (size_t child_index = 0; child_index < merge_contexts.size(); ++child_index) {
-        const auto& context = merge_contexts[child_index];
+// An entry is alive while some key it declares is not dropped. The read path loads the same set.
+bool idg_entry_has_active_key(const IndexDeltaGroupEntryPB& entry) {
+    std::unordered_set<uint64_t> dropped;
+    for (const auto& key : entry.dropped_keys()) dropped.insert(idg_pack_key(key.col_unique_id(), key.index_type()));
+    for (const auto& key : entry.keys()) {
+        if (!dropped.contains(idg_pack_key(key.col_unique_id(), key.index_type()))) return true;
+    }
+    return false;
+}
 
-        // (a) Accumulate source-rowset references from every rowset that
-        // references any target via get_rssid -> context.map_rssid.
-        for (const auto& rowset : context.metadata()->rowsets()) {
-            for (int segment_position = 0; segment_position < rowset.segments_size(); ++segment_position) {
-                uint32_t original_rssid = get_rssid(rowset, segment_position);
-                auto target_or = context.map_rssid(original_rssid);
-                if (!target_or.ok()) continue;
-                uint32_t target_rssid = *target_or;
-                DcgSourceRowsetReference source_reference;
-                source_reference.child_index = child_index;
-                source_reference.rowset = &rowset;
-                source_reference.segment_position = segment_position;
-                if (rowset.has_range()) {
-                    source_reference.effective_range = &rowset.range();
-                } else if (context.metadata()->has_range()) {
-                    source_reference.effective_range = &context.metadata()->range();
-                } else {
-                    source_reference.effective_range = nullptr; // unbounded: full segment
-                }
-                (*work_by_target)[target_rssid].source_refs.push_back(std::move(source_reference));
-            }
+Status validate_idg_entry_shape(const IndexDeltaGroupEntryPB& entry) {
+    if (!entry.has_index_file() || entry.index_file().empty()) {
+        return Status::Corruption("tablet merge IDG entry has a missing or empty filename");
+    }
+    if (entry.has_file_size() && entry.file_size() < 0) {
+        return Status::Corruption(fmt::format("tablet merge IDG file {} has a negative size", entry.index_file()));
+    }
+    std::unordered_set<uint64_t> declared_keys;
+    for (const auto& key : entry.keys()) {
+        if (!key.has_col_unique_id() || !key.has_index_type()) {
+            return Status::Corruption(
+                    fmt::format("tablet merge IDG file {} has an incomplete declared key", entry.index_file()));
         }
-
-        // (b) Walk dcg_meta: validate, normalize, split into single-entry
-        // records, dedup by .cols filename.
-        if (!context.metadata()->has_dcg_meta()) continue;
-        for (const auto& [segment_id, dcg_value] : context.metadata()->dcg_meta().dcgs()) {
-            ASSIGN_OR_RETURN(uint32_t target_rssid, context.map_rssid(segment_id));
-
-            DeltaColumnGroupVerPB normalized = dcg_value;
-            RETURN_IF_ERROR(validate_dcg_shape(normalized));
-            normalize_dcg_optional_fields(&normalized);
-
-            for (int entry_index = 0; entry_index < normalized.column_files_size(); ++entry_index) {
-                const std::string& file_name = normalized.column_files(entry_index);
-
-                auto& target_work = (*work_by_target)[target_rssid];
-                auto& seen_files = seen_files_by_target[target_rssid];
-                auto seen_iter = seen_files.find(file_name);
-                if (seen_iter != seen_files.end()) {
-                    // Exact dedup across children: verify entry-level consistency
-                    // against the previously stored entry. Index lookup is safe
-                    // even if the vector reallocated between insertions.
-                    RETURN_IF_ERROR(verify_dcg_entry_consistency(target_work.entries[seen_iter->second].single_entry, 0,
-                                                                 normalized, entry_index));
-                    continue;
-                }
-
-                DcgSurvivingEntry entry;
-                entry.child_index = child_index;
-                entry.original_segment_id = segment_id;
-                entry.entry_index = entry_index;
-                entry.single_entry = make_single_entry_dcg(normalized, entry_index);
-
-                const size_t new_entry_index = target_work.entries.size();
-                target_work.entries.push_back(std::move(entry));
-                seen_files[file_name] = new_entry_index;
-            }
+        if (!declared_keys.insert(idg_pack_key(key.col_unique_id(), key.index_type())).second) {
+            return Status::Corruption(
+                    fmt::format("tablet merge IDG file {} has a duplicate declared key", entry.index_file()));
+        }
+    }
+    for (const auto& key : entry.dropped_keys()) {
+        if (!key.has_col_unique_id() || !key.has_index_type()) {
+            return Status::Corruption(
+                    fmt::format("tablet merge IDG file {} has an incomplete dropped key", entry.index_file()));
         }
     }
     return Status::OK();
 }
 
-// For a merged rowset, find the segment position such that
-// get_rssid(rowset, position) == target. Returns -1 if not found.
-int find_segment_position_in_rowset(const RowsetMetadataPB& rowset, uint32_t target_rssid) {
-    for (int segment_position = 0; segment_position < rowset.segments_size(); ++segment_position) {
-        if (get_rssid(rowset, segment_position) == target_rssid) {
-            return segment_position;
+// One sidecar file is described the same way, and attached to the same segment bytes, wherever it is declared.
+class SidecarDeclarations {
+public:
+    Status add(std::string_view kind, const std::string& filename, const std::string& declaration,
+               const SegmentMetadataPB* segment) {
+        auto [iter, inserted] = _declarations.try_emplace(filename, Declaration{declaration, segment});
+        if (inserted) return Status::OK();
+        if (iter->second.segment != segment &&
+            physical_base_key(*iter->second.segment) != physical_base_key(*segment)) {
+            return Status::Corruption(
+                    fmt::format("tablet merge {} file {} is attached to a different physical base", kind, filename));
         }
-    }
-    return -1;
-}
-
-// Step A — locate the merged rowset + segment position that owns the target rssid.
-StatusOr<std::pair<const RowsetMetadataPB*, int>> locate_target_in_merged_metadata(const TabletMetadataPB& new_metadata,
-                                                                                   uint32_t target_rssid) {
-    for (const auto& rowset : new_metadata.rowsets()) {
-        int segment_position = find_segment_position_in_rowset(rowset, target_rssid);
-        if (segment_position >= 0) return std::make_pair(&rowset, segment_position);
-    }
-    return Status::InternalError(
-            fmt::format("DCG rebuild: target rssid {} not found in merged metadata", target_rssid));
-}
-
-// Step B — resolve the merged tablet schema PB for a given rowset.
-const TabletSchemaPB* resolve_rowset_schema_pb(const TabletMetadataPB& new_metadata, const RowsetMetadataPB& rowset) {
-    const auto& rowset_to_schema = new_metadata.rowset_to_schema();
-    const auto schema_id_iter = rowset_to_schema.find(rowset.id());
-    if (schema_id_iter != rowset_to_schema.end()) {
-        const auto& historical_schemas = new_metadata.historical_schemas();
-        auto schema_iter = historical_schemas.find(schema_id_iter->second);
-        if (schema_iter != historical_schemas.end()) return &schema_iter->second;
-    }
-    if (new_metadata.has_schema()) return &new_metadata.schema();
-    return nullptr;
-}
-
-struct DcgRowWindow {
-    size_t child_index;
-    Range<rowid_t> range;
-};
-
-// Step C — compute row windows in the target segment for every source-child
-// rowset that references it. Coverage over [0, num_rows_of_target) is validated.
-Status compute_row_windows_for_source_rowsets(TabletManager* tablet_manager, int64_t new_tablet_id,
-                                              const RowsetMetadataPB& target_rowset, int target_segment_position,
-                                              const TabletSchemaCSPtr& full_tablet_schema,
-                                              const std::vector<DcgSourceRowsetReference>& source_references,
-                                              std::vector<DcgRowWindow>* out_windows) {
-    // Open base segment for index lookups.
-    FileInfo base_segment_file_info;
-    base_segment_file_info.path =
-            tablet_manager->segment_location(new_tablet_id, target_rowset.segments(target_segment_position));
-    if (target_rowset.segment_size_size() > target_segment_position) {
-        base_segment_file_info.size = target_rowset.segment_size(target_segment_position);
-    }
-    if (target_rowset.bundle_file_offsets_size() > target_segment_position) {
-        base_segment_file_info.bundle_file_offset = target_rowset.bundle_file_offsets(target_segment_position);
-    }
-    if (target_rowset.segment_encryption_metas_size() > target_segment_position) {
-        base_segment_file_info.encryption_meta = target_rowset.segment_encryption_metas(target_segment_position);
-    }
-
-    ASSIGN_OR_RETURN(auto file_system, FileSystemFactory::CreateSharedFromString(base_segment_file_info.path));
-    ASSIGN_OR_RETURN(auto base_segment,
-                     Segment::open(file_system, base_segment_file_info, /*segment_id=*/0, full_tablet_schema,
-                                   /*footer_length_hint=*/nullptr, /*partial_rowset_footer=*/nullptr,
-                                   /*lake_io_opts=*/LakeIOOptions{}, tablet_manager));
-
-    const rowid_t num_rows_in_target = static_cast<rowid_t>(base_segment->num_rows());
-
-    out_windows->clear();
-    out_windows->reserve(source_references.size());
-
-    for (const auto& source_reference : source_references) {
-        Range<rowid_t> window{0, num_rows_in_target};
-        if (source_reference.effective_range != nullptr) {
-            ASSIGN_OR_RETURN(auto seek_range, TabletRangeHelper::create_seek_range_from(
-                                                      *source_reference.effective_range, full_tablet_schema,
-                                                      /*mem_pool=*/nullptr));
-            LakeIOOptions lake_io_options{.fill_data_cache = false};
-            ASSIGN_OR_RETURN(auto rowid_range_opt,
-                             segment_seek_range_to_rowid_range(base_segment, seek_range, lake_io_options));
-            if (!rowid_range_opt.has_value()) {
-                continue; // empty window
-            }
-            window = *rowid_range_opt;
-            // Clip to [0, num_rows_in_target)
-            window = Range<rowid_t>(std::max<rowid_t>(window.begin(), 0),
-                                    std::min<rowid_t>(window.end(), num_rows_in_target));
-            if (window.begin() >= window.end()) {
-                continue;
-            }
+        if (iter->second.declaration != declaration) {
+            return Status::Corruption(fmt::format(
+                    "tablet merge {} file {} has conflicting physical declarations (unique_column_ids/keys, version, "
+                    "size, encryption, presence, or unknown fields differ)",
+                    kind, filename));
         }
-        out_windows->push_back({source_reference.child_index, window});
-    }
-
-    if (out_windows->empty()) {
-        return Status::NotSupported(fmt::format(
-                "DCG rebuild: no valid row windows computed for target rssid (num_rows={})", num_rows_in_target));
-    }
-
-    // Dedup windows that belong to the SAME child AND have the same range
-    // (e.g., a child's shared rowset surfaced twice through different scans).
-    // Do NOT dedup windows from different children even if the range matches:
-    // those represent distinct authoritative updaters for the same rows and
-    // must surface as an overlap failure, not be silently collapsed.
-    std::sort(out_windows->begin(), out_windows->end(), [](const DcgRowWindow& left, const DcgRowWindow& right) {
-        if (left.range.begin() != right.range.begin()) return left.range.begin() < right.range.begin();
-        if (left.range.end() != right.range.end()) return left.range.end() < right.range.end();
-        return left.child_index < right.child_index;
-    });
-    std::vector<DcgRowWindow> deduped_windows;
-    deduped_windows.reserve(out_windows->size());
-    for (auto& window : *out_windows) {
-        if (!deduped_windows.empty() && deduped_windows.back().range.begin() == window.range.begin() &&
-            deduped_windows.back().range.end() == window.range.end() &&
-            deduped_windows.back().child_index == window.child_index) {
-            continue; // same child + same range: safe to collapse
-        }
-        deduped_windows.push_back(window);
-    }
-    *out_windows = std::move(deduped_windows);
-
-    // Coverage validation: windows must be contiguous and cover [0, num_rows_in_target).
-    if ((*out_windows)[0].range.begin() != 0) {
-        return Status::NotSupported(
-                fmt::format("DCG rebuild: row window coverage gap at the start (first.begin={}, expect 0)",
-                            (*out_windows)[0].range.begin()));
-    }
-    for (size_t index = 0; index + 1 < out_windows->size(); ++index) {
-        if ((*out_windows)[index].range.end() != (*out_windows)[index + 1].range.begin()) {
-            return Status::NotSupported(fmt::format("DCG rebuild: row window coverage gap or overlap ({}->{} vs {})",
-                                                    (*out_windows)[index].range.begin(),
-                                                    (*out_windows)[index].range.end(),
-                                                    (*out_windows)[index + 1].range.begin()));
-        }
-    }
-    if (out_windows->back().range.end() != num_rows_in_target) {
-        return Status::NotSupported(
-                fmt::format("DCG rebuild: row window coverage gap at the end (last.end={}, expect {})",
-                            out_windows->back().range.end(), num_rows_in_target));
-    }
-    return Status::OK();
-}
-
-// Helper: open a source .cols file as a Segment (projection = entry's
-// unique_column_ids restricted subset of the merged tablet schema).
-StatusOr<std::shared_ptr<Segment>> open_source_dcg_segment(TabletManager* tablet_manager, int64_t owner_tablet_id,
-                                                           const std::string& relative_path,
-                                                           const std::string& encryption_meta,
-                                                           const TabletSchemaCSPtr& entry_schema) {
-    FileInfo file_info;
-    file_info.path = tablet_manager->segment_location(owner_tablet_id, relative_path);
-    file_info.encryption_meta = encryption_meta;
-    ASSIGN_OR_RETURN(auto file_system, FileSystemFactory::CreateSharedFromString(file_info.path));
-    return Segment::open(file_system, file_info, /*segment_id=*/0, entry_schema, /*footer_length_hint=*/nullptr,
-                         /*partial_rowset_footer=*/nullptr, /*lake_io_opts=*/LakeIOOptions{}, tablet_manager);
-}
-
-// Helper: read [row_begin, row_end) rows of |column_unique_id| from |segment|,
-// previously opened with |entry_schema| which must contain that UID. The
-// column values are appended to |destination|.
-Status read_column_range_from_segment(const std::shared_ptr<Segment>& segment, const TabletSchemaCSPtr& entry_schema,
-                                      uint32_t column_unique_id, rowid_t row_begin, rowid_t row_end,
-                                      Column* destination) {
-    const int32_t column_index = entry_schema->field_index(static_cast<ColumnUID>(column_unique_id));
-    if (column_index < 0) {
-        return Status::Corruption(
-                fmt::format("DCG rebuild: source segment schema is missing column UID {}", column_unique_id));
-    }
-    const auto& tablet_column = entry_schema->column(column_index);
-    OlapReaderStatistics reader_statistics;
-
-    ASSIGN_OR_RETURN(auto column_iterator, segment->new_column_iterator(tablet_column, /*path=*/nullptr));
-
-    // Build a RandomAccessFile for the segment's file (required by
-    // ColumnIteratorOptions::read_file). Segment's new_iterator path is too
-    // heavy for a single-column read, so we build a dedicated handle here.
-    ASSIGN_OR_RETURN(auto file_system, FileSystemFactory::CreateSharedFromString(segment->file_info().path));
-    RandomAccessFileOptions random_access_file_options;
-    if (!segment->file_info().encryption_meta.empty()) {
-        ASSIGN_OR_RETURN(auto encryption_info,
-                         KeyCache::instance().unwrap_encryption_meta(segment->file_info().encryption_meta));
-        random_access_file_options.encryption_info = std::move(encryption_info);
-    }
-    ASSIGN_OR_RETURN(auto random_access_file, file_system->new_random_access_file_with_bundling(
-                                                      random_access_file_options, segment->file_info()));
-
-    ColumnIteratorOptions column_iterator_options;
-    column_iterator_options.read_file = random_access_file.get();
-    column_iterator_options.stats = &reader_statistics;
-    column_iterator_options.lake_io_opts = LakeIOOptions{.fill_data_cache = false};
-    column_iterator_options.chunk_size = std::max<int>(1, static_cast<int>(row_end - row_begin));
-    RETURN_IF_ERROR(column_iterator->init(column_iterator_options));
-    RETURN_IF_ERROR(column_iterator->seek_to_ordinal(row_begin));
-
-    size_t remaining_rows = row_end - row_begin;
-    while (remaining_rows > 0) {
-        size_t batch_size = remaining_rows;
-        RETURN_IF_ERROR(column_iterator->next_batch(&batch_size, destination));
-        if (batch_size == 0) {
-            return Status::InternalError("DCG rebuild: column iterator returned 0 rows before exhausting range");
-        }
-        remaining_rows -= batch_size;
-    }
-    return Status::OK();
-}
-
-// Per-target rebuild — Steps A-F.
-// Returns the single-entry PB describing the newly written .cols file.
-StatusOr<DeltaColumnGroupVerPB> rebuild_dcg_for_target_segment(
-        TabletManager* tablet_manager, const std::vector<TabletMergeContext>& merge_contexts, int64_t new_tablet_id,
-        int64_t new_version, int64_t txn_id, const TabletMetadataPB& new_metadata, uint32_t target_rssid,
-        const std::vector<uint32_t>& rebuild_columns, const std::vector<const DcgSurvivingEntry*>& conflicting_entries,
-        const std::vector<DcgSourceRowsetReference>& source_references) {
-    TEST_SYNC_POINT_CALLBACK("merge_dcg_meta:before_rebuild", &target_rssid);
-
-    // Step A — locate merged rowset + segment position for target rssid.
-    ASSIGN_OR_RETURN(auto located_pair, locate_target_in_merged_metadata(new_metadata, target_rssid));
-    const RowsetMetadataPB& target_rowset = *located_pair.first;
-    const int target_segment_position = located_pair.second;
-
-    // Step B — resolve full tablet schema + rebuild schema.
-    const TabletSchemaPB* schema_pb = resolve_rowset_schema_pb(new_metadata, target_rowset);
-    if (schema_pb == nullptr) {
-        return Status::NotSupported(
-                fmt::format("DCG rebuild: no tablet schema available for rowset {}", target_rowset.id()));
-    }
-    TabletSchemaCSPtr full_tablet_schema = TabletSchema::create(*schema_pb);
-    if (full_tablet_schema->sort_key_idxes().empty()) {
-        return Status::NotSupported("DCG rebuild: tablet schema has no sort key");
-    }
-    std::vector<ColumnUID> rebuild_unique_ids;
-    rebuild_unique_ids.reserve(rebuild_columns.size());
-    for (uint32_t unique_id : rebuild_columns) rebuild_unique_ids.push_back(static_cast<ColumnUID>(unique_id));
-    TabletSchemaCSPtr rebuild_schema = TabletSchema::create_with_uid(full_tablet_schema, rebuild_unique_ids);
-    // create_with_uid silently drops UIDs not found in the base schema. If the
-    // merged historical schema is missing any conflict UID, the rebuilt file
-    // would otherwise omit that column silently. Fail fast instead.
-    if (rebuild_schema->num_columns() != rebuild_columns.size()) {
-        return Status::NotSupported(fmt::format(
-                "DCG rebuild: merged tablet schema is missing one or more rebuild column UIDs (expected {} columns, "
-                "got {}); cannot safely rebuild .cols",
-                rebuild_columns.size(), rebuild_schema->num_columns()));
-    }
-
-    // Step C — compute row windows.
-    std::vector<DcgRowWindow> windows;
-    RETURN_IF_ERROR(compute_row_windows_for_source_rowsets(tablet_manager, new_tablet_id, target_rowset,
-                                                           target_segment_position, full_tablet_schema,
-                                                           source_references, &windows));
-    const rowid_t num_rows_in_target = windows.back().range.end();
-
-    // For each rebuild column, pick:
-    // - default donor: any conflicting entry that claims the UID (first found).
-    // - per-child overrides: the conflicting entry from the child that claims
-    //   the UID, to be used for rows in that child's owner window.
-    struct ColumnSourceInfo {
-        const DcgSurvivingEntry* default_donor = nullptr;
-        std::unordered_map<size_t, const DcgSurvivingEntry*> override_by_child_index;
-    };
-    std::unordered_map<uint32_t, ColumnSourceInfo> column_source_info_by_unique_id;
-    for (uint32_t unique_id : rebuild_columns) {
-        for (const DcgSurvivingEntry* entry : conflicting_entries) {
-            bool entry_claims_this_column = false;
-            for (auto claimed_unique_id : entry->single_entry.unique_column_ids(0).column_ids()) {
-                if (claimed_unique_id == unique_id) {
-                    entry_claims_this_column = true;
-                    break;
-                }
-            }
-            if (!entry_claims_this_column) continue;
-            auto& info = column_source_info_by_unique_id[unique_id];
-            if (info.default_donor == nullptr) info.default_donor = entry;
-            info.override_by_child_index[entry->child_index] = entry;
-        }
-        if (column_source_info_by_unique_id[unique_id].default_donor == nullptr) {
-            return Status::InternalError(fmt::format("DCG rebuild: no donor found for column UID {}", unique_id));
-        }
-    }
-
-    // Open each referenced source .cols segment (cached per entry address).
-    std::unordered_map<const DcgSurvivingEntry*, std::shared_ptr<Segment>> opened_source_segments;
-    std::unordered_map<const DcgSurvivingEntry*, TabletSchemaCSPtr> entry_schemas;
-
-    auto get_source_segment = [&](const DcgSurvivingEntry* entry) -> StatusOr<std::shared_ptr<Segment>> {
-        auto cache_iter = opened_source_segments.find(entry);
-        if (cache_iter != opened_source_segments.end()) return cache_iter->second;
-        std::vector<ColumnUID> entry_unique_ids;
-        for (auto column_id : entry->single_entry.unique_column_ids(0).column_ids()) {
-            entry_unique_ids.push_back(static_cast<ColumnUID>(column_id));
-        }
-        TabletSchemaCSPtr entry_schema = TabletSchema::create_with_uid(full_tablet_schema, entry_unique_ids);
-        int64_t owner_tablet_id = merge_contexts[entry->child_index].metadata()->id();
-        const std::string& file_name = entry->single_entry.column_files(0);
-        const std::string& encryption_meta = entry->single_entry.encryption_metas(0);
-        ASSIGN_OR_RETURN(auto segment, open_source_dcg_segment(tablet_manager, owner_tablet_id, file_name,
-                                                               encryption_meta, entry_schema));
-        entry_schemas[entry] = entry_schema;
-        opened_source_segments[entry] = segment;
-        return segment;
-    };
-
-    TEST_SYNC_POINT_CALLBACK("merge_dcg_meta:after_open_sources", &target_rssid);
-
-    // Step D — assemble columns IN rebuild_schema ORDER. TabletSchema::create_with_uid
-    // preserves the base schema's column order, which can differ from the
-    // insertion order of |rebuild_columns|. Chunk binds columns positionally,
-    // so we must iterate schema positions, not UID insertion order, to avoid
-    // writing column data into the wrong (UID, type) slot.
-    //
-    // Full-column materialization keeps this code path simple and correct;
-    // DCG files are already at segment size, so the peak is bounded by a
-    // single rebuilt column over the full segment. Row-batch streaming is a
-    // future optimization.
-    const size_t num_columns = rebuild_schema->num_columns();
-    Columns rebuilt_columns(num_columns);
-    std::vector<uint32_t> ordered_unique_ids;
-    ordered_unique_ids.reserve(num_columns);
-    for (size_t column_index = 0; column_index < num_columns; ++column_index) {
-        const auto& tablet_column = rebuild_schema->column(column_index);
-        const uint32_t unique_id = static_cast<uint32_t>(tablet_column.unique_id());
-        ordered_unique_ids.push_back(unique_id);
-
-        auto source_info_iter = column_source_info_by_unique_id.find(unique_id);
-        if (source_info_iter == column_source_info_by_unique_id.end()) {
-            return Status::InternalError(
-                    fmt::format("DCG rebuild: rebuild_schema has UID {} with no source", unique_id));
-        }
-        const auto& source_info = source_info_iter->second;
-
-        auto field = ChunkHelper::convert_field(column_index, tablet_column);
-        MutableColumnPtr output_column = ChunkHelper::column_from_field(field);
-        output_column->reserve(num_rows_in_target);
-
-        for (const auto& window : windows) {
-            const DcgSurvivingEntry* selected_source = nullptr;
-            auto override_iter = source_info.override_by_child_index.find(window.child_index);
-            selected_source = (override_iter != source_info.override_by_child_index.end()) ? override_iter->second
-                                                                                           : source_info.default_donor;
-            ASSIGN_OR_RETURN(auto source_segment, get_source_segment(selected_source));
-            RETURN_IF_ERROR(read_column_range_from_segment(source_segment, entry_schemas[selected_source], unique_id,
-                                                           window.range.begin(), window.range.end(),
-                                                           output_column.get()));
-        }
-
-        if (output_column->size() != static_cast<size_t>(num_rows_in_target)) {
-            return Status::InternalError(fmt::format("DCG rebuild: column UID {} size {} != num_rows {}", unique_id,
-                                                     output_column->size(), num_rows_in_target));
-        }
-        rebuilt_columns[column_index] = std::move(output_column);
-    }
-
-    // Step F — write new .cols file.
-    Schema output_schema = ChunkHelper::convert_schema(rebuild_schema);
-    auto output_chunk = std::make_shared<Chunk>(std::move(rebuilt_columns), std::make_shared<Schema>(output_schema));
-
-    const std::string new_file_basename = gen_cols_filename(txn_id);
-    const std::string new_file_path = tablet_manager->segment_location(new_tablet_id, new_file_basename);
-    WritableFileOptions writable_file_options{.sync_on_close = true, .mode = FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE};
-    SegmentWriterOptions segment_writer_options;
-    if (new_metadata.has_flat_json_config()) {
-        segment_writer_options.flat_json_config = std::make_shared<FlatJsonConfig>();
-        segment_writer_options.flat_json_config->update(new_metadata.flat_json_config());
-    }
-    if (config::enable_transparent_data_encryption) {
-        ASSIGN_OR_RETURN(auto encryption_meta_pair,
-                         KeyCache::instance().create_encryption_meta_pair_using_current_kek());
-        writable_file_options.encryption_info = encryption_meta_pair.info;
-        segment_writer_options.encryption_meta = std::move(encryption_meta_pair.encryption_meta);
-    }
-    ASSIGN_OR_RETURN(auto writable_file, fs::new_writable_file(writable_file_options, new_file_path));
-    auto segment_writer = std::make_unique<SegmentWriter>(std::move(writable_file), /*segment_id=*/0, rebuild_schema,
-                                                          segment_writer_options);
-    RETURN_IF_ERROR(segment_writer->init(false));
-    RETURN_IF_ERROR(segment_writer->append_chunk(*output_chunk));
-    uint64_t written_file_size = 0;
-    uint64_t written_index_size = 0;
-    uint64_t written_footer_position = 0;
-    RETURN_IF_ERROR(segment_writer->finalize(&written_file_size, &written_index_size, &written_footer_position));
-
-    TEST_SYNC_POINT_CALLBACK("merge_dcg_meta:after_write_cols", const_cast<std::string*>(&new_file_basename));
-
-    // Step E — build single-entry PB for the rebuilt file. Emit unique_column_ids
-    // in the SAME order as the written chunk's columns (rebuild_schema order).
-    // Mismatched order would cause reader schema binding to mismatch the physical
-    // column positions in the .cols segment.
-    DeltaColumnGroupVerPB rebuilt;
-    rebuilt.add_column_files(new_file_basename);
-    auto* unique_column_ids_pb = rebuilt.add_unique_column_ids();
-    for (uint32_t unique_id : ordered_unique_ids) unique_column_ids_pb->add_column_ids(unique_id);
-    rebuilt.add_versions(new_version);
-    rebuilt.add_encryption_metas(segment_writer->encryption_meta());
-    rebuilt.add_shared_files(false);
-    return rebuilt;
-}
-
-Status merge_dcg_meta(TabletManager* tablet_manager, const std::vector<TabletMergeContext>& merge_contexts,
-                      int64_t new_tablet_id, int64_t new_version, int64_t txn_id, TabletMetadataPB* new_metadata) {
-    std::map<uint32_t, DcgTargetWorkItem> work_by_target;
-    RETURN_IF_ERROR(dcg_pass1_collect_entries_and_sources(merge_contexts, &work_by_target));
-
-    auto* merged_dcgs = new_metadata->mutable_dcg_meta()->mutable_dcgs();
-
-    // Track full paths of rebuilt .cols files so we can best-effort clean them
-    // up if a later target's rebuild fails partway through. Downstream failures
-    // (merge_delvecs/merge_sstables/publish) still rely on standard orphan-file
-    // vacuum, which matches the pattern used by merge_delvec_files.
-    std::vector<std::string> rebuilt_file_paths;
-    auto cleanup_on_failure = [&]() {
-        for (const auto& path : rebuilt_file_paths) {
-            auto status = fs::delete_file(path);
-            LOG_IF(WARNING, !status.ok() && !status.is_not_found())
-                    << "failed to clean up partial DCG rebuild file " << path << ": " << status;
-        }
-        rebuilt_file_paths.clear();
-    };
-
-    for (auto& [target_rssid, target_work] : work_by_target) {
-        if (target_work.entries.empty()) continue;
-
-        // Build column UID -> entries index (stable indices, not pointers).
-        std::unordered_map<uint32_t, std::vector<size_t>> entry_indices_by_unique_id;
-        for (size_t entry_index = 0; entry_index < target_work.entries.size(); ++entry_index) {
-            for (auto unique_id : target_work.entries[entry_index].single_entry.unique_column_ids(0).column_ids()) {
-                entry_indices_by_unique_id[unique_id].push_back(entry_index);
-            }
-        }
-
-        // Identify conflicting entries: any entry claiming a UID shared with another entry.
-        std::vector<bool> entry_is_conflicting(target_work.entries.size(), false);
-        for (auto& [unique_id, entry_indices] : entry_indices_by_unique_id) {
-            if (entry_indices.size() > 1) {
-                for (size_t entry_index : entry_indices) entry_is_conflicting[entry_index] = true;
-            }
-        }
-
-        DeltaColumnGroupVerPB final_dcg;
-
-        // Emit non-conflicting entries unchanged.
-        for (size_t entry_index = 0; entry_index < target_work.entries.size(); ++entry_index) {
-            if (entry_is_conflicting[entry_index]) continue;
-            const auto& entry = target_work.entries[entry_index];
-            final_dcg.add_column_files(entry.single_entry.column_files(0));
-            final_dcg.add_unique_column_ids()->CopyFrom(entry.single_entry.unique_column_ids(0));
-            final_dcg.add_versions(entry.single_entry.versions(0));
-            final_dcg.add_encryption_metas(entry.single_entry.encryption_metas(0));
-            final_dcg.add_shared_files(entry.single_entry.shared_files(0));
-        }
-
-        bool any_entry_is_conflicting = false;
-        for (bool conflicting : entry_is_conflicting) any_entry_is_conflicting |= conflicting;
-
-        if (any_entry_is_conflicting) {
-            // Fold ALL columns of every conflicting entry into rebuild_columns
-            // so the reader's first-entry-wins rule can't leak stale values.
-            std::vector<uint32_t> rebuild_columns;
-            std::unordered_set<uint32_t> seen_rebuild_columns;
-            std::vector<const DcgSurvivingEntry*> conflicting_entries;
-            for (size_t entry_index = 0; entry_index < target_work.entries.size(); ++entry_index) {
-                if (!entry_is_conflicting[entry_index]) continue;
-                conflicting_entries.push_back(&target_work.entries[entry_index]);
-                for (auto unique_id : target_work.entries[entry_index].single_entry.unique_column_ids(0).column_ids()) {
-                    if (seen_rebuild_columns.insert(unique_id).second) {
-                        rebuild_columns.push_back(unique_id);
-                    }
-                }
-            }
-
-            StatusOr<DeltaColumnGroupVerPB> rebuilt_or_status = rebuild_dcg_for_target_segment(
-                    tablet_manager, merge_contexts, new_tablet_id, new_version, txn_id, *new_metadata, target_rssid,
-                    rebuild_columns, conflicting_entries, target_work.source_refs);
-            if (!rebuilt_or_status.ok()) {
-                if (rebuilt_or_status.status().is_not_supported()) {
-                    g_tablet_merge_dcg_rebuild_fallback_not_supported_total << 1;
-                }
-                cleanup_on_failure();
-                return rebuilt_or_status.status();
-            }
-            const auto& rebuilt_entry = *rebuilt_or_status;
-            rebuilt_file_paths.push_back(
-                    tablet_manager->segment_location(new_tablet_id, rebuilt_entry.column_files(0)));
-            final_dcg.add_column_files(rebuilt_entry.column_files(0));
-            final_dcg.add_unique_column_ids()->CopyFrom(rebuilt_entry.unique_column_ids(0));
-            final_dcg.add_versions(rebuilt_entry.versions(0));
-            final_dcg.add_encryption_metas(rebuilt_entry.encryption_metas(0));
-            final_dcg.add_shared_files(rebuilt_entry.shared_files(0));
-            g_tablet_merge_dcg_rebuild_total << 1;
-        }
-
-        if (final_dcg.column_files_size() == 0) continue;
-        auto shape_status = validate_dcg_shape(final_dcg);
-        if (!shape_status.ok()) {
-            cleanup_on_failure();
-            return shape_status;
-        }
-        (*merged_dcgs)[target_rssid] = std::move(final_dcg);
-    }
-
-    return Status::OK();
-}
-
-Status merge_delvecs(TabletManager* tablet_manager, const std::vector<TabletMergeContext>& merge_contexts,
-                     int64_t new_version, int64_t txn_id, TabletMetadataPB* new_metadata) {
-    // Phase 1: Collect unique delvec files across all children
-    std::vector<DelvecFileInfo> unique_delvec_files;
-    std::unordered_map<std::string, size_t> file_name_to_index;
-
-    for (const auto& ctx : merge_contexts) {
-        if (!ctx.metadata()->has_delvec_meta()) {
-            continue;
-        }
-        for (const auto& [ver, file] : ctx.metadata()->delvec_meta().version_to_file()) {
-            (void)ver;
-            auto [it, inserted] = file_name_to_index.emplace(file.name(), unique_delvec_files.size());
-            if (inserted) {
-                DelvecFileInfo file_info;
-                file_info.tablet_id = ctx.metadata()->id();
-                file_info.delvec_file = file;
-                unique_delvec_files.emplace_back(std::move(file_info));
-            } else {
-                // Consistency check: same file name must have same size, encryption_meta, shared
-                const auto& existing = unique_delvec_files[it->second].delvec_file;
-                if (existing.size() != file.size() || existing.encryption_meta() != file.encryption_meta() ||
-                    existing.shared() != file.shared()) {
-                    return Status::Corruption("Delvec file metadata mismatch for same file name");
-                }
-            }
-        }
-    }
-
-    if (unique_delvec_files.empty()) {
         return Status::OK();
     }
 
-    // Phase 2: Scan pages, build TargetDelvecState for each target rssid.
-    // File name is resolved inline via each child's version_to_file map.
-    std::map<uint32_t, TargetDelvecState> target_states;
+private:
+    struct Declaration {
+        std::string declaration;
+        const SegmentMetadataPB* segment;
+    };
+    std::map<std::string, Declaration> _declarations;
+};
 
-    for (const auto& ctx : merge_contexts) {
-        if (!ctx.metadata()->has_delvec_meta()) {
+bool delvec_file_metadata_matches(const FileMetaPB& left, const FileMetaPB& right) {
+    return left.has_size() == right.has_size() && (!left.has_size() || left.size() == right.size()) &&
+           left.has_shared() == right.has_shared() && (!left.has_shared() || left.shared() == right.shared());
+}
+
+StatusOr<uint32_t> effective_shared_rssid(const PersistentIndexSstablePB& sst) {
+    const int64_t effective = static_cast<int64_t>(sst.shared_rssid()) + sst.rssid_offset();
+    if (effective < 0 || effective > std::numeric_limits<uint32_t>::max()) {
+        return Status::Corruption(
+                fmt::format("Shared sstable {} effective rssid is out of uint32 range: shared_rssid={} "
+                            "rssid_offset={} effective={}",
+                            sst.filename(), sst.shared_rssid(), sst.rssid_offset(), effective));
+    }
+    return static_cast<uint32_t>(effective);
+}
+
+bool has_valid_modern_sstable_shared_version(const PersistentIndexSstablePB& sst) {
+    return sst.has_shared_version() && sst.shared_version() > 0;
+}
+
+Status validate_non_shared_legacy_sstable_form(const PersistentIndexSstablePB& sst) {
+    if (sst.has_shared_version() && sst.shared_version() > 0 && !sst.has_shared_rssid()) {
+        return Status::Corruption("non-shared legacy sstable has shared_version without shared_rssid");
+    }
+    if (sst.has_delvec() && sst.delvec().size() > 0) {
+        return Status::Corruption("non-shared sstable has delvec but no shared_rssid");
+    }
+    return Status::OK();
+}
+
+// The two forms a primary-key index sstable can take. Modern: shared_rssid and a positive shared_version, every
+// value read back is owned by shared_rssid + rssid_offset. Legacy: neither, and no embedded delete vector, every
+// value carries its own RSSID, shifted by rssid_offset. Anything in between is refused.
+Status validate_sstable_declaration(const PersistentIndexSstablePB& sst) {
+    if (!sst.has_filename() || sst.filename().empty()) {
+        return Status::Corruption("tablet merge source SST has a missing or empty filename");
+    }
+    if (sst.has_filesize() && sst.filesize() < 0) {
+        return Status::Corruption(fmt::format("tablet merge source SST {} has a negative size", sst.filename()));
+    }
+    if (sst.has_shared_rssid()) {
+        if (!has_valid_modern_sstable_shared_version(sst)) {
+            const std::string version = sst.has_shared_version() ? std::to_string(sst.shared_version()) : "missing";
+            return Status::Corruption(fmt::format(
+                    "tablet merge source SST {} has invalid shared_version {}; modern shared form requires a "
+                    "positive shared_version",
+                    sst.filename(), version));
+        }
+        auto effective = effective_shared_rssid(sst);
+        if (!effective.ok()) {
+            return Status::Corruption(fmt::format("tablet merge source SST {} has an invalid shared form: {}",
+                                                  sst.filename(), effective.status().message()));
+        }
+    } else {
+        auto legacy_status = validate_non_shared_legacy_sstable_form(sst);
+        if (!legacy_status.ok()) {
+            return Status::Corruption(fmt::format("tablet merge source SST {} has an invalid legacy form: {}",
+                                                  sst.filename(), legacy_status.message()));
+        }
+    }
+    if (sst.has_range()) {
+        if (!sst.range().has_start_key() || !sst.range().has_end_key()) {
+            return Status::Corruption(
+                    fmt::format("tablet merge source SST {} has an incomplete range", sst.filename()));
+        }
+        if (sstable::BytewiseComparator()->Compare(Slice(sst.range().start_key()), Slice(sst.range().end_key())) > 0) {
+            return Status::Corruption(fmt::format("tablet merge source SST {} has a reversed range", sst.filename()));
+        }
+    }
+    return Status::OK();
+}
+
+PersistentIndexSstablePB normalized_sstable_form(const PersistentIndexSstablePB& sst) {
+    PersistentIndexSstablePB normalized(sst);
+    normalized.clear_version();
+    normalized.clear_filename();
+    normalized.clear_filesize();
+    normalized.clear_max_rss_rowid();
+    normalized.clear_encryption_meta();
+    normalized.clear_shared();
+    normalized.clear_shared_rssid();
+    normalized.clear_shared_version();
+    normalized.clear_delvec();
+    normalized.clear_fileset_id();
+    normalized.clear_rssid_offset();
+    normalized.clear_generation_version();
+    return normalized;
+}
+
+// Each source's sstables must be well formed, and listed in non-decreasing watermark order inside the signed
+// domain: the source flush commits the index with exactly these checks, so they are made here, before anything is
+// written. Two declarations of one file name must describe the same file.
+Status validate_sstable_declarations(const std::vector<TabletMetadataPtr>& sources) {
+    std::map<std::string, const PersistentIndexSstablePB*> physical_sstables;
+    for (const auto& source : sources) {
+        uint64_t previous_watermark = 0;
+        for (const auto& sst : source->sstable_meta().sstables()) {
+            RETURN_IF_ERROR(validate_sstable_declaration(sst));
+            if (sst.max_rss_rowid() > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                return Status::InvalidArgument("tablet merge SST watermark exceeds the supported signed domain");
+            }
+            if (sst.max_rss_rowid() < previous_watermark) {
+                return Status::Corruption(
+                        fmt::format("tablet merge source tablet {} lists SST {} below the watermark of an earlier one",
+                                    source->id(), sst.filename()));
+            }
+            previous_watermark = sst.max_rss_rowid();
+            auto [iter, inserted] = physical_sstables.try_emplace(sst.filename(), &sst);
+            if (inserted) continue;
+            const auto& existing = *iter->second;
+            const bool size_matches = existing.has_filesize() == sst.has_filesize() &&
+                                      (!existing.has_filesize() || existing.filesize() == sst.filesize());
+            const bool encryption_matches =
+                    existing.has_encryption_meta() == sst.has_encryption_meta() &&
+                    (!existing.has_encryption_meta() || existing.encryption_meta() == sst.encryption_meta());
+            if (!size_matches || !encryption_matches) {
+                return Status::Corruption(
+                        fmt::format("tablet merge source SST {} has conflicting physical metadata", sst.filename()));
+            }
+            if (normalized_sstable_form(existing).SerializeAsString() !=
+                normalized_sstable_form(sst).SerializeAsString()) {
+                return Status::Corruption(
+                        fmt::format("tablet merge source SST {} has conflicting form or range", sst.filename()));
+            }
+        }
+    }
+    return Status::OK();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The merge plan: everything decided before the first write.
+// ---------------------------------------------------------------------------------------------------------------
+
+struct RowsetRef {
+    size_t source;
+    int rowset;
+};
+
+// A rowset of the merged tablet. A delete predicate published to the whole partition at one version reaches every
+// source as its own rowset; those copies are one rowset of the merged tablet, emitted from one of them.
+struct RowsetNode {
+    std::vector<RowsetRef> refs;
+    using OrderKey = std::tuple<int64_t, int, int64_t, int64_t, std::string, int64_t, int>;
+    OrderKey key;
+};
+
+// A delete-vector page of a source tablet.
+struct PageKey {
+    int64_t tablet_id;
+    std::string file;
+    uint64_t offset;
+
+    bool operator<(const PageKey& other) const {
+        return std::tie(tablet_id, file, offset) < std::tie(other.tablet_id, other.file, other.offset);
+    }
+};
+
+struct MergePlan {
+    std::vector<TabletMetadataPtr> sources; // in tablet id order
+    std::vector<RssidProjection> projections;
+    MutableTabletMetadataPtr target;
+    std::map<uint32_t, DelvecPageInfo> delvec_pages; // by target RSSID
+    // The pages carried sstables embed whose owner has no page in the merged tablet, other than the ones a live page
+    // already writes; each is copied once, as it is.
+    std::map<PageKey, DelvecPageInfo> pinned_pages;
+    // Where each source page written into the merged delete-vector file lies in it, live and pinned pages alike.
+    std::map<PageKey, uint64_t> page_offsets;
+    bool rebuild_index = false; // the merged tablet drops the source sstables and rebuilds its index
+};
+
+// Delete predicates of one version are the same delete published to every tablet of the partition, so their copies
+// must agree byte for byte and map to the same schema.
+StatusOr<std::vector<RowsetNode>> group_rowsets(const std::vector<TabletMetadataPtr>& sources) {
+    std::vector<RowsetNode> nodes;
+    std::map<int64_t, size_t> predicate_node_by_version;
+    for (size_t s = 0; s < sources.size(); ++s) {
+        const auto& source = *sources[s];
+        for (int r = 0; r < source.rowsets_size(); ++r) {
+            const auto& rowset = source.rowsets(r);
+            if (!rowset.has_delete_predicate()) {
+                nodes.push_back(RowsetNode{{RowsetRef{s, r}}, {}});
+                continue;
+            }
+            auto [iter, inserted] = predicate_node_by_version.try_emplace(rowset.version(), nodes.size());
+            if (inserted) {
+                nodes.push_back(RowsetNode{{RowsetRef{s, r}}, {}});
+                continue;
+            }
+            const auto& first_ref = nodes[iter->second].refs.front();
+            const auto& first_source = *sources[first_ref.source];
+            const auto& first = first_source.rowsets(first_ref.rowset);
+            auto schema_of = [](const TabletMetadataPB& metadata, uint32_t rowset_id) -> std::optional<int64_t> {
+                auto found = metadata.rowset_to_schema().find(rowset_id);
+                if (found == metadata.rowset_to_schema().end()) return std::nullopt;
+                return found->second;
+            };
+            if (schema_of(first_source, first.id()) != schema_of(source, rowset.id())) {
+                return Status::Corruption("tablet merge duplicate rowset schema mapping conflict");
+            }
+            if (first.delete_predicate().SerializeAsString() != rowset.delete_predicate().SerializeAsString()) {
+                return Status::Corruption("tablet merge duplicate delete-predicate declaration conflict");
+            }
+            nodes[iter->second].refs.push_back(RowsetRef{s, r});
+        }
+    }
+    for (auto& node : nodes) {
+        const auto& ref = node.refs.front();
+        const auto& source = *sources[ref.source];
+        const auto& rowset = source.rowsets(ref.rowset);
+        const auto& range = tablet_reshard_helper::effective_old_tablet_local_range(rowset, source);
+        // A merged delete predicate is identified by its version; a data rowset by its uid.
+        const bool predicate = rowset.has_delete_predicate();
+        node.key = RowsetNode::OrderKey{rowset.version(),
+                                        predicate ? 1 : 0,
+                                        predicate ? rowset.version() : rowset.uid().hi(),
+                                        predicate ? 0 : rowset.uid().lo(),
+                                        range.lower_bound().SerializeAsString(),
+                                        source.id(),
+                                        ref.rowset};
+    }
+    return nodes;
+}
+
+// The order of a lake tablet's rowsets array is its recency order: a delete predicate covers the rowsets before it,
+// and merge-on-read and index rebuild let a later rowset win. RowsetMetadataPB.version is not that order (a
+// compaction output keeps its first input's slot but carries the newest version, and a batch publish gives several
+// rowsets one version). So the merged order is a linear extension of every source's own array order; among rowsets
+// left unconstrained the smallest key goes first, version first. Sources that disagree have no linear extension.
+StatusOr<std::vector<size_t>> order_rowsets(const std::vector<TabletMetadataPtr>& sources,
+                                            const std::vector<RowsetNode>& nodes) {
+    std::vector<std::vector<int>> node_of(sources.size());
+    for (size_t s = 0; s < sources.size(); ++s) node_of[s].assign(sources[s]->rowsets_size(), -1);
+    for (size_t n = 0; n < nodes.size(); ++n) {
+        for (const auto& ref : nodes[n].refs) node_of[ref.source][ref.rowset] = static_cast<int>(n);
+    }
+    std::vector<std::vector<size_t>> successors(nodes.size());
+    for (size_t s = 0; s < sources.size(); ++s) {
+        // A source can visit one predicate node twice (DELETE, INSERT, DELETE in one batch publish). Its later
+        // position is the one that holds: that delete covers the first one's rows plus the write between them.
+        // Keeping only each node's last visit removes the false cycle and can create none.
+        const auto& walk = node_of[s];
+        std::unordered_map<int, size_t> last_visit;
+        for (size_t i = 0; i < walk.size(); ++i) last_visit[walk[i]] = i;
+        int previous = -1;
+        for (size_t i = 0; i < walk.size(); ++i) {
+            if (last_visit[walk[i]] != i) continue;
+            if (previous >= 0) successors[previous].push_back(walk[i]);
+            previous = walk[i];
+        }
+    }
+    std::vector<size_t> indegree(nodes.size(), 0);
+    for (auto& edges : successors) {
+        std::sort(edges.begin(), edges.end());
+        edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+        for (size_t next : edges) ++indegree[next];
+    }
+    std::set<std::pair<RowsetNode::OrderKey, size_t>> ready;
+    for (size_t n = 0; n < nodes.size(); ++n) {
+        if (indegree[n] == 0) ready.emplace(nodes[n].key, n);
+    }
+    std::vector<size_t> ordered;
+    ordered.reserve(nodes.size());
+    while (!ready.empty()) {
+        const size_t node = ready.begin()->second;
+        ready.erase(ready.begin());
+        ordered.push_back(node);
+        for (size_t next : successors[node]) {
+            if (--indegree[next] == 0) ready.emplace(nodes[next].key, next);
+        }
+    }
+    if (ordered.size() != nodes.size()) {
+        std::string witness;
+        for (size_t n = 0; n < nodes.size() && witness.empty(); ++n) {
+            if (indegree[n] == 0) continue;
+            const auto& ref = nodes[n].refs.front();
+            const auto& rowset = sources[ref.source]->rowsets(ref.rowset);
+            witness = fmt::format("rowset uid {}-{} at index {} of source tablet {}", rowset.uid().hi(),
+                                  rowset.uid().lo(), ref.rowset, sources[ref.source]->id());
+        }
+        return Status::Corruption(fmt::format(
+                "tablet merge source tablets disagree on rowset order: {} of {} rowsets unordered, first blocked {}",
+                nodes.size() - ordered.size(), nodes.size(), witness));
+    }
+    return ordered;
+}
+
+// The RSSIDs each source references, packed source by source in tablet id order. Runs of a source are packed
+// densely, except that a cloud-native primary-key source is one run from the lowest to the highest RSSID it
+// references: a legacy index sstable carries one rssid_offset for all its entries, so every RSSID those entries can
+// name must move by the same delta, including ones written to the sstable before and after the source's flush.
+Status allocate_rssids(MergePlan* plan, const std::vector<RowsetNode>& nodes) {
+    std::vector<std::vector<std::pair<uint64_t, uint64_t>>> atoms(plan->sources.size());
+    std::vector<std::vector<std::pair<uint64_t, uint64_t>>> extents(plan->sources.size());
+    for (const auto& node : nodes) {
+        // Only the emitted copy of a merged delete predicate needs an RSSID.
+        const auto& ref = node.refs.front();
+        const auto& rowset = plan->sources[ref.source]->rowsets(ref.rowset);
+        auto& source_atoms = atoms[ref.source];
+        source_atoms.emplace_back(rowset.id(), rowset_extent_end(rowset));
+        extents[ref.source].push_back(source_atoms.back());
+        if (rowset.has_max_compact_input_rowset_id()) {
+            source_atoms.emplace_back(rowset.max_compact_input_rowset_id(),
+                                      uint64_t{rowset.max_compact_input_rowset_id()} + 1);
+        }
+        for (const auto& del : rowset.del_files()) {
+            source_atoms.emplace_back(del.origin_rowset_id(),
+                                      uint64_t{del.origin_rowset_id()} + effective_op_offset(rowset, del) + 1);
+        }
+    }
+    for (size_t s = 0; s < plan->sources.size(); ++s) {
+        // Rowsets of one source never share an RSSID.
+        auto& source_extents = extents[s];
+        std::sort(source_extents.begin(), source_extents.end());
+        for (size_t i = 1; i < source_extents.size(); ++i) {
+            if (source_extents[i].first < source_extents[i - 1].second) {
+                return Status::Corruption("tablet merge emitted rowset extents overlap");
+            }
+        }
+        if (uses_cloud_native_pk_index(*plan->sources[s]) && !atoms[s].empty()) {
+            uint64_t begin = kSourceRssidExclusiveLimit;
+            uint64_t end = 0;
+            for (const auto& atom : atoms[s]) {
+                begin = std::min(begin, atom.first);
+                end = std::max(end, atom.second);
+            }
+            atoms[s].emplace_back(begin, end);
+        }
+    }
+    plan->projections.resize(plan->sources.size());
+    uint32_t cursor = 1;
+    for (size_t s = 0; s < plan->sources.size(); ++s) {
+        RETURN_IF_ERROR(plan->projections[s].build(std::move(atoms[s]), cursor));
+        cursor = plan->projections[s].target_end();
+    }
+    plan->target->set_next_rowset_id(cursor);
+    return Status::OK();
+}
+
+// Rowsets in merged order with their absolute coordinates translated. segment_idx and op_offset are relative to
+// their rowset and stay as they are, as does a missing op_offset. Each rowset keeps the range it covered in its
+// source; a merged delete predicate covers the union of its copies' ranges, so that a later split hands it to
+// every child whose range it covers.
+Status materialize_rowsets(MergePlan* plan, const std::vector<RowsetNode>& nodes, const std::vector<size_t>& order) {
+    auto* target = plan->target.get();
+    for (size_t n : order) {
+        const auto& node = nodes[n];
+        const auto& ref = node.refs.front();
+        const auto& source = *plan->sources[ref.source];
+        const auto& projection = plan->projections[ref.source];
+        RowsetMetadataPB output(source.rowsets(ref.rowset));
+        RETURN_IF_ERROR(tablet_reshard_helper::update_rowset_range(&output, source.range()));
+        for (size_t i = 1; i < node.refs.size(); ++i) {
+            const auto& other_source = *plan->sources[node.refs[i].source];
+            const auto& other = other_source.rowsets(node.refs[i].rowset);
+            ASSIGN_OR_RETURN(auto united,
+                             tablet_reshard_helper::union_range(
+                                     output.range(),
+                                     tablet_reshard_helper::effective_old_tablet_local_range(other, other_source)));
+            output.mutable_range()->CopyFrom(united);
+        }
+        const uint32_t source_id = output.id();
+        ASSIGN_OR_RETURN(auto target_id, projection.map(source_id));
+        output.set_id(target_id);
+        if (output.has_max_compact_input_rowset_id()) {
+            ASSIGN_OR_RETURN(auto recovery, projection.map(output.max_compact_input_rowset_id()));
+            output.set_max_compact_input_rowset_id(recovery);
+        }
+        for (auto& del : *output.mutable_del_files()) {
+            ASSIGN_OR_RETURN(auto origin, projection.map(del.origin_rowset_id()));
+            del.set_origin_rowset_id(origin);
+        }
+        auto schema = source.rowset_to_schema().find(source_id);
+        if (schema != source.rowset_to_schema().end()) {
+            (*target->mutable_rowset_to_schema())[target_id] = schema->second;
+        }
+        target->add_rowsets()->Swap(&output);
+    }
+    return Status::OK();
+}
+
+// The segments of the merged tablet by RSSID (pointing into the plan's source metadata), and for each source the
+// RSSID each of its segments now has.
+Status map_segments(const MergePlan& plan, std::map<uint32_t, const SegmentMetadataPB*>* target_segments,
+                    std::vector<std::map<uint32_t, uint32_t>>* source_to_target) {
+    source_to_target->assign(plan.sources.size(), {});
+    for (size_t s = 0; s < plan.sources.size(); ++s) {
+        for (const auto& rowset : plan.sources[s]->rowsets()) {
+            for (int i = 0; i < rowset.segment_metas_size(); ++i) {
+                const uint32_t source_rssid = get_rssid(rowset, i);
+                ASSIGN_OR_RETURN(auto target_rssid, plan.projections[s].map(source_rssid));
+                auto [iter, inserted] = target_segments->try_emplace(target_rssid, &rowset.segment_metas(i));
+                if (!inserted) {
+                    return Status::Corruption(
+                            fmt::format("tablet merge target RSSID {} has duplicate physical bases", target_rssid));
+                }
+                (*source_to_target)[s][source_rssid] = target_rssid;
+            }
+        }
+    }
+    return Status::OK();
+}
+
+// Test hook: drops the target of one projected sidecar key, so a test can show the closure check is what refuses
+// such a plan.
+bool omit_target_for_test(const char* sync_point) {
+    bool omit = false;
+    TEST_SYNC_POINT_CALLBACK(sync_point, &omit);
+    return omit;
+}
+
+// DCG entries move to their segment's new RSSID unchanged. A DCG on a segment its source no longer has is refused:
+// unlike an index or delete-vector entry, a column file overrides values, and nothing proves which segment it was
+// meant for.
+Status project_dcgs(MergePlan* plan, const std::vector<std::map<uint32_t, uint32_t>>& source_to_target,
+                    const std::map<uint32_t, const SegmentMetadataPB*>& target_segments,
+                    SidecarDeclarations* declarations) {
+    auto* dcgs = plan->target->mutable_dcg_meta()->mutable_dcgs();
+    for (size_t s = 0; s < plan->sources.size(); ++s) {
+        for (const auto& [source_rssid, source_dcg] : plan->sources[s]->dcg_meta().dcgs()) {
+            auto segment = source_to_target[s].find(source_rssid);
+            if (segment == source_to_target[s].end()) {
+                return Status::Corruption(
+                        fmt::format("tablet merge stale DCG RSSID {} has no live source segment", source_rssid));
+            }
+            auto target_segment = target_segments.find(segment->second);
+            if (omit_target_for_test("tablet_merge_test:force_dcg_target_omission") ||
+                target_segment == target_segments.end()) {
+                return Status::Corruption(
+                        fmt::format("tablet merge source-live DCG RSSID {} target was omitted", source_rssid));
+            }
+            DeltaColumnGroupVerPB normalized(source_dcg);
+            RETURN_IF_ERROR(validate_dcg_shape(normalized));
+            normalize_dcg_optional_fields(&normalized);
+            for (int i = 0; i < normalized.column_files_size(); ++i) {
+                if (normalized.column_files(i).empty()) {
+                    return Status::Corruption("tablet merge DCG entry has an empty filename");
+                }
+                if (normalized.column_file_sizes(i) < 0) {
+                    return Status::Corruption(
+                            fmt::format("tablet merge DCG file {} has a negative size", normalized.column_files(i)));
+                }
+                RETURN_IF_ERROR(declarations->add("DCG", normalized.column_files(i),
+                                                  make_single_entry_dcg(normalized, i).SerializeAsString(),
+                                                  target_segment->second));
+            }
+            (*dcgs)[segment->second] = std::move(normalized);
+        }
+    }
+    return Status::OK();
+}
+
+// IDG entries move to their segment's new RSSID. An entry on a segment its source no longer has is left out: its file
+// stays in the source's metadata, which the merge marks shared, so the shared-file cleanup reclaims it once the
+// source is dropped. An entry whose keys are all dropped is not installed, and its file is handed
+// to vacuum through orphan_files: vacuum deletes an orphan without looking at live entries, so a file may be
+// referenced by one live entry at most.
+Status project_idgs(MergePlan* plan, const std::vector<std::map<uint32_t, uint32_t>>& source_to_target,
+                    const std::map<uint32_t, const SegmentMetadataPB*>& target_segments,
+                    SidecarDeclarations* declarations) {
+    std::map<uint32_t, std::vector<IndexDeltaGroupEntryPB>> entries_by_target;
+    std::set<std::string> files;
+    for (size_t s = 0; s < plan->sources.size(); ++s) {
+        for (const auto& [source_rssid, source_idg] : plan->sources[s]->idg_meta().idgs()) {
+            auto segment = source_to_target[s].find(source_rssid);
+            if (segment == source_to_target[s].end()) continue;
+            auto target_segment = target_segments.find(segment->second);
+            if (omit_target_for_test("tablet_merge_test:force_idg_target_omission") ||
+                target_segment == target_segments.end()) {
+                return Status::Corruption(
+                        fmt::format("tablet merge source-live IDG RSSID {} target was omitted", source_rssid));
+            }
+            for (const auto& entry : source_idg.entries()) {
+                RETURN_IF_ERROR(validate_idg_entry_shape(entry));
+                IndexDeltaGroupEntryPB stable(entry);
+                stable.clear_dropped_keys();
+                stable.clear_shared_file();
+                RETURN_IF_ERROR(declarations->add("IDG", entry.index_file(), stable.SerializeAsString(),
+                                                  target_segment->second));
+                if (!files.insert(entry.index_file()).second) {
+                    return Status::Corruption(fmt::format(
+                            "tablet merge IDG file {} is referenced by more than one index entry", entry.index_file()));
+                }
+                entries_by_target[segment->second].push_back(entry);
+            }
+        }
+    }
+    if (entries_by_target.empty()) return Status::OK();
+    auto* idgs = plan->target->mutable_idg_meta()->mutable_idgs();
+    for (auto& [target_rssid, entries] : entries_by_target) {
+        std::stable_sort(entries.begin(), entries.end(),
+                         [](const auto& a, const auto& b) { return a.version() > b.version(); });
+        IndexDeltaGroupVerPB version;
+        for (auto& entry : entries) {
+            if (idg_entry_has_active_key(entry)) {
+                *version.add_entries() = std::move(entry);
+                continue;
+            }
+            auto* orphan = plan->target->add_orphan_files();
+            orphan->set_name(entry.index_file());
+            if (entry.has_file_size()) orphan->set_size(entry.file_size());
+            orphan->set_version(entry.version());
+        }
+        if (version.entries_size() > 0) (*idgs)[target_rssid] = std::move(version);
+    }
+    return Status::OK();
+}
+
+// Every live delete-vector page has exactly one target RSSID, so the merged file is the pages copied in target
+// RSSID order. Pages of segments a source no longer has are left out. Once every declaration is known to be
+// consistent, the checks the page writer makes before it creates its file are made too, so a refusal comes before
+// anything is written.
+Status plan_delvec_pages(MergePlan* plan, const std::vector<std::map<uint32_t, uint32_t>>& source_to_target) {
+    std::map<std::string, FileMetaPB> files;
+    for (size_t s = 0; s < plan->sources.size(); ++s) {
+        const auto& source = *plan->sources[s];
+        for (const auto& [source_rssid, page] : source.delvec_meta().delvecs()) {
+            auto segment = source_to_target[s].find(source_rssid);
+            if (segment == source_to_target[s].end()) continue;
+            if (omit_target_for_test("tablet_merge_test:force_delvec_target_omission")) {
+                return Status::Corruption(
+                        fmt::format("tablet merge source-live delvec RSSID {} target was omitted", source_rssid));
+            }
+            auto file = source.delvec_meta().version_to_file().find(page.version());
+            if (file == source.delvec_meta().version_to_file().end()) {
+                return Status::Corruption(
+                        fmt::format("tablet merge live delvec page has no file for version {}", page.version()));
+            }
+            const auto& declaration = file->second;
+            if (!declaration.has_name() || declaration.name().empty()) {
+                return Status::Corruption("tablet merge live delvec page has a missing or empty filename");
+            }
+            if (!declaration.encryption_meta().empty()) {
+                return Status::NotSupported(fmt::format(
+                        "encrypted delvec input is unsupported; delvec must be plaintext: {}", declaration.name()));
+            }
+            if (declaration.has_size()) {
+                if (declaration.size() < 0) {
+                    return Status::Corruption(
+                            fmt::format("tablet merge delvec file {} has a negative size", declaration.name()));
+                }
+                const uint64_t file_size = declaration.size();
+                if (page.offset() > file_size || page.size() > file_size - page.offset()) {
+                    return Status::Corruption(
+                            fmt::format("tablet merge delvec page exceeds file {} bounds", declaration.name()));
+                }
+            }
+            auto [known, inserted] = files.try_emplace(declaration.name(), declaration);
+            if (!inserted && !delvec_file_metadata_matches(known->second, declaration)) {
+                return Status::Corruption(fmt::format(
+                        "Delvec actual page source metadata mismatch for file {} during tablet merge preflight",
+                        declaration.name()));
+            }
+            plan->delvec_pages[segment->second] = DelvecPageInfo{source.id(), declaration, page};
+        }
+    }
+    constexpr uint64_t kInt64Max = std::numeric_limits<int64_t>::max();
+    std::map<std::tuple<int64_t, std::string, uint64_t>, uint64_t> sizes;
+    uint64_t total_size = 0;
+    for (const auto& [target_rssid, info] : plan->delvec_pages) {
+        (void)target_rssid;
+        const auto& page = info.page;
+        if (page.size() == 0) {
+            return Status::InvalidArgument("compacted delvec raw page size must be positive");
+        }
+        uint64_t page_end = 0;
+        if (page.offset() > kInt64Max || page.size() > kInt64Max ||
+            __builtin_add_overflow(page.offset(), page.size(), &page_end) || page_end > kInt64Max) {
+            return Status::InvalidArgument("compacted delvec raw page end is outside signed int64 domain");
+        }
+        auto [seen, first] = sizes.try_emplace({info.tablet_id, info.delvec_file.name(), page.offset()}, page.size());
+        if (!first && seen->second != page.size()) {
+            return Status::Corruption("compacted delvec duplicate page declarations disagree on size");
+        }
+        if (__builtin_add_overflow(total_size, page.size(), &total_size) || total_size > kInt64Max) {
+            return Status::InvalidArgument("compacted delvec output size is outside signed int64 domain");
+        }
+    }
+    return Status::OK();
+}
+
+// historical_schemas is the union over the sources, kept to the schemas some rowset still maps to plus the current
+// one.
+void merge_schemas(MergePlan* plan) {
+    auto* target = plan->target.get();
+    std::unordered_set<int64_t> referenced;
+    for (const auto& [rowset_id, schema_id] : target->rowset_to_schema()) referenced.insert(schema_id);
+    auto* schemas = target->mutable_historical_schemas();
+    schemas->clear();
+    for (const auto& source : plan->sources) {
+        for (const auto& [schema_id, schema] : source->historical_schemas()) {
+            // FE assigns schema ids, so one id is one schema; copies written by different BE versions may still
+            // differ in bytes. The lowest-id source's copy is kept.
+            if (referenced.contains(schema_id)) schemas->insert({schema_id, schema});
+        }
+    }
+    if (target->schema().has_id() && !schemas->contains(target->schema().id())) {
+        (*schemas)[target->schema().id()] = target->schema();
+    }
+}
+
+// A rowset is built in the merged tablet only if it was built in its own source, so the watermark is the lowest
+// over the sources; a source without one has built nothing and counts as 0.
+void merge_vector_index_built_version(MergePlan* plan) {
+    bool any = false;
+    int64_t lowest = std::numeric_limits<int64_t>::max();
+    for (const auto& source : plan->sources) {
+        any |= source->has_vector_index_built_version();
+        lowest = std::min(lowest, source->has_vector_index_built_version() ? source->vector_index_built_version() : 0);
+    }
+    if (any) {
+        plan->target->set_vector_index_built_version(lowest);
+    } else {
+        plan->target->clear_vector_index_built_version();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Primary-key index sstables.
+// ---------------------------------------------------------------------------------------------------------------
+
+// Why the merged tablet drops every source sstable and rebuilds its index instead; |filename| is empty when the reason
+// is the source as a whole.
+struct SstFallback {
+    std::string filename;
+    std::string reason;
+};
+
+// What the merge does with one source sstable: leave it out, or carry it with these coordinates of the merged tablet.
+// A carried modern sstable gets |owner| and, when it had a delete-vector page, the merged page of its owner, or a copy
+// of its own page when the owner has none in the merged tablet.
+struct ClassifiedSst {
+    const PersistentIndexSstablePB* sst;
+    bool left_out;
+    uint64_t max_rss_rowid;
+    std::optional<uint32_t> owner;
+    int32_t rssid_offset;
+    bool rehang_page;
+    std::optional<PageKey> copy_page;
+};
+
+struct ClassifiedSource {
+    std::vector<ClassifiedSst> ssts;
+    int left_out = 0;
+    int lowered = 0;
+    int reowned = 0;
+};
+
+// Sorts the sstables of source |s| by where their watermark lies against the RSSIDs the source references, [B, E),
+// or returns why the merged tablet must rebuild its index instead. An sstable inside [B, E) is carried by translating
+// its RSSIDs. One below B is left out: sstables are listed in non-decreasing watermark order, so those are the oldest,
+// and since a watermark is never below the rows its sstable points at and every live row of the source lies in
+// [B, E), each of their entries is a tombstone or names a row the source no longer has; with all of them left out, a
+// lookup that would have stopped at such an entry finds nothing, which reads the same as a tombstone. A source that
+// references no RSSID has no row, so all its sstables are left out. One at or above E is carried with its watermark
+// lowered to E - 1, translated, with every row of it covered: its entries that point at a live row lie in [B, E), the
+// others are never the latest entry of a key, and the source flush has put every live row of the source in its
+// sstables, so a cold load that skips the rows up to the lowered watermark misses none.
+//
+// Both rely on a modern sstable's owner not lying above its watermark, which every writer keeps; an sstable that
+// breaks it is a reason to rebuild. Index compaction resolves two entries of one key and one version by the watermarks
+// of their sstables, taking the tombstone when they are equal, so lowering must keep the carried sstables of a source
+// whose watermarks differ apart; when it would not, the index is rebuilt too.
+//
+// A carried modern sstable whose owner lies in [B, E) keeps it, translated, whether a live segment or a hole. One whose
+// owner lies outside gets owner 0, which no rowset of the merged tablet uses: the source has no segment at the owner,
+// so each of the sstable's entries other than tombstones is either never the latest entry of its key or masked by the
+// sstable's own delete-vector page, and only has to resolve to no row. The page is re-hung on the merged page of the
+// owner when there is one, a superset of it; otherwise it is copied as it is into the merged delete-vector file, so
+// the entries it masks stay masked.
+std::optional<SstFallback> classify_source_sstables(
+        const MergePlan& plan, size_t s, const google::protobuf::RepeatedPtrField<PersistentIndexSstablePB>& sstables,
+        ClassifiedSource* out) {
+    const auto& projection = plan.projections[s];
+    // The source flush could not record a watermark for such a source; a rebuild does not flush.
+    if (projection.source_end() > kWatermarkRssidExclusiveLimit) {
+        return SstFallback{"", "references RSSIDs beyond the index watermark domain"};
+    }
+    const auto delta = projection.single_delta();
+    for (const auto& sst : sstables) {
+        const bool has_page = sst.has_delvec() && sst.delvec().size() > 0;
+        const FileMetaPB* page_file = nullptr;
+        if (has_page) {
+            // Loading the sstable reads this page, so the source flush would fail on a page it cannot read, whether
+            // the sstable is carried or left out.
+            const auto& page = sst.delvec();
+            const auto& version_to_file = plan.sources[s]->delvec_meta().version_to_file();
+            auto file = version_to_file.find(page.version());
+            if (file == version_to_file.end() || file->second.name().empty()) {
+                return SstFallback{sst.filename(), "its delete vector page has no file"};
+            }
+            constexpr uint64_t kInt64Max = std::numeric_limits<int64_t>::max();
+            if (page.size() > kInt64Max || page.offset() > kInt64Max - page.size() ||
+                (file->second.has_size() &&
+                 (file->second.size() < 0 ||
+                  page.offset() + page.size() > static_cast<uint64_t>(file->second.size())))) {
+                return SstFallback{sst.filename(), "its delete vector page lies outside its file"};
+            }
+            page_file = &file->second;
+        }
+        const uint32_t high = extract_rss_rowid_high(sst.max_rss_rowid());
+        std::optional<uint32_t> owner;
+        if (sst.has_shared_rssid()) {
+            auto effective = effective_shared_rssid(sst);
+            if (!effective.ok()) return SstFallback{sst.filename(), "its owner is outside the RSSID domain"};
+            if (effective.value() > high) return SstFallback{sst.filename(), "its owner is above its watermark"};
+            owner = effective.value();
+        }
+        ClassifiedSst classified{.sst = &sst, .max_rss_rowid = sst.max_rss_rowid(), .rssid_offset = sst.rssid_offset()};
+        if (projection.empty() || high < projection.source_begin()) {
+            classified.left_out = true;
+            ++out->left_out;
+            out->ssts.push_back(classified);
             continue;
         }
-        for (const auto& [segment_id, page] : ctx.metadata()->delvec_meta().delvecs()) {
-            ASSIGN_OR_RETURN(uint32_t target, ctx.map_rssid(segment_id));
-
-            // Resolve file name from page version
-            auto file_it = ctx.metadata()->delvec_meta().version_to_file().find(page.version());
-            if (file_it == ctx.metadata()->delvec_meta().version_to_file().end()) {
-                return Status::InvalidArgument("Delvec file not found for page version");
-            }
-            const std::string& file_name = file_it->second.name();
-
-            auto& state = target_states[target];
-            auto source_key = std::make_pair(file_name, page.offset());
-
-            if (!state.single_source.has_value() && !state.merged) {
-                // Empty state: first encounter
-                state.single_source = DelvecSourceRef{&ctx, page, file_name};
-                state.seen_sources[source_key] = page.size();
-            } else if (state.single_source.has_value() && !state.merged) {
-                // single_source state
-                auto seen_it = state.seen_sources.find(source_key);
-                if (seen_it != state.seen_sources.end()) {
-                    // Dedup hit: same file_name + offset
-                    if (seen_it->second != page.size()) {
-                        return Status::Corruption("Delvec page size mismatch for same source");
-                    }
-                    // Skip (page-ref dedup)
-                    continue;
-                }
-                // Different source: load both and union
-                DelVector dv_prev;
-                {
-                    const auto& ref = *state.single_source;
-                    LakeIOOptions io_opts;
-                    RETURN_IF_ERROR(
-                            get_del_vec(tablet_manager, *ref.ctx->metadata(), ref.page, false, io_opts, &dv_prev));
-                }
-                DelVector dv_new;
-                {
-                    LakeIOOptions io_opts;
-                    RETURN_IF_ERROR(get_del_vec(tablet_manager, *ctx.metadata(), page, false, io_opts, &dv_new));
-                }
-                // Union
-                auto merged_dv = std::make_unique<DelVector>();
-                union_delvec(merged_dv.get(), dv_prev, new_version);
-                union_delvec(merged_dv.get(), dv_new, new_version);
-                state.merged = std::move(merged_dv);
-                state.single_source.reset();
-                state.seen_sources[source_key] = page.size();
+        if (!delta.has_value()) return SstFallback{sst.filename(), "the source is not a single translation run"};
+        if (high >= projection.source_end()) {
+            classified.max_rss_rowid =
+                    encode_rss_rowid(projection.map(projection.source_end() - 1).value(), kRssRowidLowMask);
+            ++out->lowered;
+        } else {
+            classified.max_rss_rowid = encode_rss_rowid(projection.map(high).value(), sst.max_rss_rowid());
+        }
+        if (owner.has_value()) {
+            auto target_owner = projection.map(*owner);
+            if (target_owner.ok()) {
+                classified.owner = target_owner.value();
             } else {
-                // merged state
-                auto seen_it = state.seen_sources.find(source_key);
-                if (seen_it != state.seen_sources.end()) {
-                    if (seen_it->second != page.size()) {
-                        return Status::Corruption("Delvec page size mismatch for same source in merged state");
-                    }
-                    // Skip (already merged)
-                    continue;
+                classified.owner = 0;
+                // Owner 0 was given by an earlier merge; keeping it is not counted.
+                if (*owner != 0) ++out->reowned;
+            }
+            classified.rssid_offset = 0;
+            if (has_page && plan.delvec_pages.contains(*classified.owner)) {
+                classified.rehang_page = true;
+            } else if (has_page) {
+                // The merged delete-vector file is written in plaintext and can only copy plaintext pages.
+                if (!page_file->encryption_meta().empty()) {
+                    return SstFallback{sst.filename(), "its delete vector page is in an encrypted file"};
                 }
-                // New source: load and union into merged
-                DelVector dv_new;
-                {
-                    LakeIOOptions io_opts;
-                    RETURN_IF_ERROR(get_del_vec(tablet_manager, *ctx.metadata(), page, false, io_opts, &dv_new));
-                }
-                union_delvec(state.merged.get(), dv_new, new_version);
-                state.seen_sources[source_key] = page.size();
+                classified.copy_page = PageKey{plan.sources[s]->id(), page_file->name(), sst.delvec().offset()};
+            }
+        } else {
+            const int64_t offset = static_cast<int64_t>(sst.rssid_offset()) + *delta;
+            if (offset < std::numeric_limits<int32_t>::min() || offset > std::numeric_limits<int32_t>::max()) {
+                return SstFallback{sst.filename(), "its translated rssid_offset exceeds int32"};
+            }
+            classified.rssid_offset = static_cast<int32_t>(offset);
+        }
+        out->ssts.push_back(classified);
+    }
+    // Translation and lowering never reorder watermarks, so two carried sstables made equal are next to each other.
+    const ClassifiedSst* previous = nullptr;
+    for (const auto& c : out->ssts) {
+        if (c.left_out) continue;
+        if (previous != nullptr && previous->sst->max_rss_rowid() < c.sst->max_rss_rowid() &&
+            previous->max_rss_rowid == c.max_rss_rowid) {
+            return SstFallback{c.sst->filename(),
+                               "lowering its watermark would tie it with an earlier SST of the source"};
+        }
+        previous = &c;
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> sstable_attribution_problem(const TabletMetadataPB& source,
+                                                       const PersistentIndexSstablePB& sst) {
+    if (!validate_sstable_declaration(sst).ok()) return "it is malformed";
+    if (sst.has_shared_rssid()) return "it is not the legacy form a flush writes";
+    if (auto status = check_sstable_range(source, sst); !status.ok()) return std::string(status.message());
+    return std::nullopt;
+}
+
+// Modern: every value belongs to shared_rssid + rssid_offset, which becomes the translated owner with no offset, or 0.
+// Legacy: every value carries its own RSSID, shifted by rssid_offset, so the offset absorbs the source's delta.
+// Either way the watermark moves with its RSSID, lowered first if it lay past the source's RSSIDs. A modern
+// sstable's embedded delete vector page is the owner's page as of when the sstable was written; the merged tablet's
+// page for the same segment is that page or a superset of it (a segment's delete vector only ever grows), so pointing
+// at the merged page loses no delete. Without a merged page for the owner, the sstable points at the copy of its own
+// page in the merged file. An sstable that had no page gets none.
+PersistentIndexSstablePB materialize_sstable(const MergePlan& plan, const ClassifiedSst& c) {
+    PersistentIndexSstablePB out(*c.sst);
+    out.set_max_rss_rowid(c.max_rss_rowid);
+    out.set_rssid_offset(c.rssid_offset);
+    if (c.owner.has_value()) {
+        out.set_shared_rssid(*c.owner);
+        if (c.rehang_page) {
+            out.mutable_delvec()->CopyFrom(plan.target->delvec_meta().delvecs().at(*c.owner));
+        } else if (c.copy_page.has_value()) {
+            const auto& source = c.sst->delvec();
+            const int64_t version = plan.target->version();
+            DelvecPagePB page;
+            page.set_version(version);
+            page.set_offset(plan.page_offsets.at(*c.copy_page));
+            page.set_size(source.size());
+            page.set_crc32c_gen_version(version);
+            // As for a live page, a source checksum is carried only when it was generated for the page's own version.
+            if (source.has_crc32c() && source.crc32c_gen_version() == source.version()) {
+                page.set_crc32c(source.crc32c());
+            }
+            out.mutable_delvec()->Swap(&page);
+        }
+    } else {
+        out.clear_delvec();
+    }
+    out.mutable_fileset_id()->CopyFrom(UniqueId::gen_uid().to_proto());
+    return out;
+}
+
+// An sstable the merged tablet does not carry is recorded once as its shared orphan. The sstables a source already had
+// are still referenced by the source's new metadata, so vacuum leaves them to the shared-file cleanup, which also
+// reclaims any sstable the merge's own flush wrote: nothing references those.
+void record_shared_sst_orphan(const PersistentIndexSstablePB& sst, TabletMetadataPB* target) {
+    auto* orphan = target->add_orphan_files();
+    orphan->set_name(sst.filename());
+    orphan->set_size(sst.filesize());
+    orphan->set_encryption_meta(sst.encryption_meta());
+    orphan->set_shared(true);
+    const int64_t generation = sst.generation_version();
+    orphan->set_version(generation > 0 && generation <= target->version() ? generation : 0);
+}
+
+// The fallback: no source sstable is carried over, and each one is recorded once as a shared orphan of the merged
+// tablet.
+void drop_source_sstables(const std::vector<TabletMetadataPtr>& sources, TabletMetadataPB* target) {
+    g_tablet_reshard_merge_index_rebuild_total << 1;
+    target->clear_sstable_meta();
+    for (const auto& source : sources) {
+        for (const auto& sst : source->sstable_meta().sstables()) record_shared_sst_orphan(sst, target);
+    }
+}
+
+// The INFO line of a merge that rebuilds the index: the sstable of which source, and why.
+std::string describe_index_rebuild(int64_t target_id, int64_t source_id, const SstFallback& fallback, bool flushed) {
+    const std::string sstable =
+            fallback.filename.empty() ? "" : fmt::format("{}SST {} of ", flushed ? "flushed " : "", fallback.filename);
+    return fmt::format("tablet merge into {} rebuilds the primary key index: {}source tablet {} {}", target_id, sstable,
+                       source_id, fallback.reason);
+}
+
+// Registers the pages the carried sstables copy, each once however many sstables embed it. A page a live segment
+// declares too is not registered: the merged file holds it already, and the sstables point at that copy. Every
+// declaration of a delvec file, live or embedded, must describe it the same way, and the declarations of one page must
+// agree on its size, so a conflict is a refusal before anything is written.
+Status pin_copied_pages(MergePlan* plan, const std::vector<ClassifiedSource>& classified) {
+    std::map<PageKey, const DelvecPageInfo*> live_pages;
+    std::map<std::string, const FileMetaPB*> files;
+    for (const auto& [target_rssid, info] : plan->delvec_pages) {
+        (void)target_rssid;
+        live_pages.try_emplace(PageKey{info.tablet_id, info.delvec_file.name(), info.page.offset()}, &info);
+        files.try_emplace(info.delvec_file.name(), &info.delvec_file);
+    }
+    for (size_t s = 0; s < classified.size(); ++s) {
+        const auto& version_to_file = plan->sources[s]->delvec_meta().version_to_file();
+        for (const auto& c : classified[s].ssts) {
+            if (!c.copy_page.has_value()) continue;
+            const auto& page = c.sst->delvec();
+            const FileMetaPB& file = version_to_file.at(page.version());
+            auto [known_file, new_file] = files.try_emplace(file.name(), &file);
+            if (!new_file && !delvec_file_metadata_matches(*known_file->second, file)) {
+                return Status::Corruption(fmt::format(
+                        "Delvec actual page source metadata mismatch for file {} during tablet merge preflight",
+                        file.name()));
+            }
+            const DelvecPageInfo* known = nullptr;
+            if (auto live = live_pages.find(*c.copy_page); live != live_pages.end()) {
+                known = live->second;
+            } else {
+                auto [pinned, inserted] = plan->pinned_pages.try_emplace(
+                        *c.copy_page, DelvecPageInfo{plan->sources[s]->id(), file, page});
+                if (inserted) continue;
+                known = &pinned->second;
+            }
+            if (known->page.size() != page.size()) {
+                return Status::Corruption("compacted delvec duplicate page declarations disagree on size");
             }
         }
     }
+    return Status::OK();
+}
 
-    // Phase 3: Serialize union results into union_buffer
-    std::string union_buffer;
-    std::map<uint32_t, UnionPageInfo> union_page_infos;
+// Everything the merge decides from metadata alone. A failure here is a refusal: nothing has been written.
+StatusOr<MergePlan> plan_merge(const std::vector<TabletMetadataPtr>& requested, const MergingTabletInfoPB& merging,
+                               int64_t new_version, const TxnInfoPB& txn_info) {
+    MergePlan plan;
+    plan.sources = requested;
+    std::stable_sort(plan.sources.begin(), plan.sources.end(),
+                     [](const auto& a, const auto& b) { return a->id() < b->id(); });
+    for (const auto& source : plan.sources) RETURN_IF_ERROR(validate_source_rssid_domain(*source));
 
-    for (auto& [target, state] : target_states) {
-        if (state.merged) {
-            std::string data = state.merged->save();
-            uint32_t masked_crc = crc32c::Mask(crc32c::Value(data.data(), data.size()));
-            union_page_infos[target] = {static_cast<uint64_t>(union_buffer.size()), static_cast<uint64_t>(data.size()),
-                                        masked_crc};
-            union_buffer.append(data);
-        }
+    // The merged tablet is a copy of a source with every data, garbage and per-tablet field cleared, so table-level
+    // settings and fields this code does not know about are carried over.
+    plan.target = std::make_shared<TabletMetadataPB>(*plan.sources.front());
+    auto* target = plan.target.get();
+    target->set_id(merging.new_tablet_id());
+    target->set_version(new_version);
+    target->set_commit_time(txn_info.commit_time());
+    target->set_gtid(txn_info.gtid());
+    target->clear_rowsets();
+    target->clear_delvec_meta();
+    target->clear_sstable_meta();
+    target->clear_dcg_meta();
+    target->clear_idg_meta();
+    target->clear_rowset_to_schema();
+    target->clear_compaction_inputs();
+    target->clear_orphan_files();
+    target->clear_prev_garbage_version();
+    target->set_cumulative_point(0);
+    merge_vector_index_built_version(&plan);
+
+    TabletRangePB range = plan.sources.front()->range();
+    for (size_t i = 1; i < plan.sources.size(); ++i) {
+        ASSIGN_OR_RETURN(range, tablet_reshard_helper::union_range(range, plan.sources[i]->range()));
     }
+    target->mutable_range()->CopyFrom(range);
 
-    // Phase 4: Write one file (old files concatenated + union_buffer appended)
-    FileMetaPB new_delvec_file;
+    RETURN_IF_ERROR(validate_merge_inputs(plan.sources));
+    RETURN_IF_ERROR(validate_physical_slices(plan.sources));
+    ASSIGN_OR_RETURN(auto nodes, group_rowsets(plan.sources));
+    RETURN_IF_ERROR(allocate_rssids(&plan, nodes));
+
+    std::map<uint32_t, const SegmentMetadataPB*> target_segments;
+    std::vector<std::map<uint32_t, uint32_t>> source_to_target;
+    RETURN_IF_ERROR(map_segments(plan, &target_segments, &source_to_target));
+    SidecarDeclarations declarations;
+    RETURN_IF_ERROR(project_dcgs(&plan, source_to_target, target_segments, &declarations));
+    RETURN_IF_ERROR(project_idgs(&plan, source_to_target, target_segments, &declarations));
+    if (is_primary_key(*target)) RETURN_IF_ERROR(plan_delvec_pages(&plan, source_to_target));
+    RETURN_IF_ERROR(validate_sstable_declarations(plan.sources));
+    // The admission check runs last, so the more specific checks above report first.
+    RETURN_IF_ERROR(admit_merge_sources(plan.sources));
+
+    ASSIGN_OR_RETURN(auto order, order_rowsets(plan.sources, nodes));
+    RETURN_IF_ERROR(materialize_rowsets(&plan, nodes, order));
+    merge_schemas(&plan);
+
+    if (uses_cloud_native_pk_index(*target)) {
+        std::vector<ClassifiedSource> classified(plan.sources.size());
+        for (size_t s = 0; s < plan.sources.size(); ++s) {
+            auto fallback =
+                    classify_source_sstables(plan, s, plan.sources[s]->sstable_meta().sstables(), &classified[s]);
+            if (fallback.has_value()) {
+                LOG(INFO) << describe_index_rebuild(target->id(), plan.sources[s]->id(), *fallback, /*flushed=*/false);
+                plan.rebuild_index = true;
+                break;
+            }
+        }
+        if (!plan.rebuild_index) RETURN_IF_ERROR(pin_copied_pages(&plan, classified));
+    }
+    return plan;
+}
+
+// Writes the merged delete-vector file: the live pages, then the pinned pages, and records where every source page
+// landed. Only live pages are keyed by segment in delvec_meta; a pinned page is reached through the sstables that
+// embed it. No page means no file and an empty delvec_meta.
+Status write_delvecs(TabletManager* tablet_manager, MergePlan* plan, int64_t txn_id) {
+    if (plan->delvec_pages.empty() && plan->pinned_pages.empty()) return Status::OK();
+    std::vector<DelvecOutputPage> pages;
+    std::vector<PageKey> keys;
+    pages.reserve(plan->delvec_pages.size() + plan->pinned_pages.size());
+    keys.reserve(plan->delvec_pages.size() + plan->pinned_pages.size());
+    for (const auto& [target_rssid, page] : plan->delvec_pages) {
+        (void)target_rssid;
+        pages.push_back(DelvecOutputPage{.raw_page = page});
+        keys.push_back(PageKey{page.tablet_id, page.delvec_file.name(), page.page.offset()});
+    }
+    for (const auto& [key, page] : plan->pinned_pages) {
+        pages.push_back(DelvecOutputPage{.raw_page = page});
+        keys.push_back(key);
+    }
+    FileMetaPB file;
     std::vector<uint64_t> offsets;
-    uint64_t union_base_offset = 0;
-    RETURN_IF_ERROR(merge_delvec_files(tablet_manager, unique_delvec_files, new_metadata->id(), txn_id,
-                                       &new_delvec_file, &offsets, Slice(union_buffer), &union_base_offset));
+    RETURN_IF_ERROR(write_compacted_delvec_pages(tablet_manager, pages, plan->target->id(), txn_id, &file, &offsets));
+    // Until the metadata below is published the file is an ordinary orphan, reclaimed by vacuum.
+    FAIL_POINT_TRIGGER_RETURN_ERROR(tablet_merge_after_write_delvec);
+    for (size_t k = 0; k < keys.size(); ++k) plan->page_offsets.try_emplace(keys[k], offsets[k]);
 
-    // Build base_offset_by_file_name
-    std::unordered_map<std::string, uint64_t> base_offset_by_file_name;
-    for (size_t i = 0; i < unique_delvec_files.size(); ++i) {
-        base_offset_by_file_name[unique_delvec_files[i].delvec_file.name()] = offsets[i];
-    }
-
-    TEST_SYNC_POINT_CALLBACK("merge_delvecs:before_apply_offsets", &base_offset_by_file_name);
-
-    // Phase 5: Build page entries in new_metadata
-    auto* delvec_meta = new_metadata->mutable_delvec_meta();
-    delvec_meta->Clear();
-
-    for (const auto& [target, state] : target_states) {
-        DelvecPagePB new_page;
-        new_page.set_version(new_version);
-        new_page.set_crc32c_gen_version(new_version);
-
-        if (state.single_source.has_value()) {
-            const auto& ref = *state.single_source;
-            auto base_it = base_offset_by_file_name.find(ref.file_name);
-            if (base_it == base_offset_by_file_name.end()) {
-                return Status::InvalidArgument("Delvec file not merged for page version");
-            }
-            new_page.set_offset(base_it->second + ref.page.offset());
-            new_page.set_size(ref.page.size());
-            // CRC decision: only reuse if old CRC is trustworthy
-            if (ref.page.has_crc32c() && ref.page.crc32c_gen_version() == ref.page.version()) {
-                new_page.set_crc32c(ref.page.crc32c());
-            }
-        } else if (state.merged) {
-            auto info_it = union_page_infos.find(target);
-            if (info_it == union_page_infos.end()) {
-                return Status::Corruption("Union page info not found for merged target");
-            }
-            new_page.set_offset(union_base_offset + info_it->second.offset);
-            new_page.set_size(info_it->second.size);
-            new_page.set_crc32c(info_it->second.masked_crc32c);
-        } else {
-            return Status::Corruption("Delvec target state has neither single_source nor merged");
+    const int64_t version = plan->target->version();
+    DelvecMetadataPB delvec_meta;
+    size_t i = 0;
+    for (const auto& [target_rssid, source] : plan->delvec_pages) {
+        DelvecPagePB page;
+        page.set_version(version);
+        page.set_crc32c_gen_version(version);
+        page.set_offset(offsets[i++]);
+        page.set_size(source.page.size());
+        // A source checksum is trusted only when it was generated for the page's own version; the read path checks
+        // a page exactly when the two agree, so carrying an untrusted one forward would turn it into a failure.
+        if (source.page.has_crc32c() && source.page.crc32c_gen_version() == source.page.version()) {
+            page.set_crc32c(source.page.crc32c());
         }
-
-        (*delvec_meta->mutable_delvecs())[target] = std::move(new_page);
+        (*delvec_meta.mutable_delvecs())[target_rssid] = std::move(page);
     }
-
-    (*delvec_meta->mutable_version_to_file())[new_version] = std::move(new_delvec_file);
+    file.clear_encryption_meta();
+    (*delvec_meta.mutable_version_to_file())[version] = std::move(file);
+    plan->target->mutable_delvec_meta()->Swap(&delvec_meta);
     return Status::OK();
 }
 
-Status merge_sstables(TabletManager* tablet_manager, std::vector<TabletMergeContext>& merge_contexts,
-                      TabletMetadataPB* new_metadata) {
-    auto* dest = new_metadata->mutable_sstable_meta()->mutable_sstables();
-    // key: filename -> index in dest, for shared dedup + consistency check
-    std::unordered_map<std::string, int> shared_dedup;
-
-    auto* update_manager = tablet_manager->update_mgr();
-    for (auto& ctx : merge_contexts) {
-        // Flush the tablet's PK-index memtable into sstables so that the
-        // inherited sstable_meta covers all live data of its rowsets. Covers
-        // the case where a child accumulated post-split DML that never
-        // reached shared storage before merge; see the symmetric call in
-        // split_tablet for the pre-split side of the invariant.
-        ASSIGN_OR_RETURN(auto flushed_metadata, update_manager->flush_pk_memtable(ctx.metadata()));
-        ctx.set_metadata(std::move(flushed_metadata));
-        if (!ctx.metadata()->has_sstable_meta()) continue;
-
-        for (const auto& sst : ctx.metadata()->sstable_meta().sstables()) {
-            // Dedup: only shared sstables can be duplicates
-            if (sst.shared()) {
-                auto [it, inserted] = shared_dedup.emplace(sst.filename(), dest->size());
-                if (!inserted) {
-                    // Dedup hit: check the fields that identify the physical file.
-                    // fileset_id is intentionally excluded: it is a grouping hint that
-                    // PersistentIndexSstableFileset::init may synthesize per-load when
-                    // the source sstable has no persisted id, so two ctxs sharing the
-                    // same legacy file can legitimately hold different ids. The merged
-                    // tablet re-derives grouping from whatever id the dedup keeps.
-                    const auto& existing = dest->Get(it->second);
-                    if (existing.filesize() != sst.filesize() || existing.encryption_meta() != sst.encryption_meta() ||
-                        existing.range().start_key() != sst.range().start_key() ||
-                        existing.range().end_key() != sst.range().end_key()) {
-                        return Status::Corruption("Shared sstable metadata mismatch for same filename");
-                    }
-                    continue; // skip duplicate
-                }
+// Flushes each source's primary-key memtable so its sstables cover all its rows (the merged tablet's cold load
+// skips rowsets below the last sstable's watermark), then carries the sstables over, leaving out the ones below their
+// source's RSSIDs, lowering the watermarks past them and giving owner 0 to the modern ones whose owner lies outside
+// them, or falls back to a rebuild. A fallback after the flush leaves the pages already copied into the merged
+// delete-vector file with nothing pointing at them, and when no live page uses that file, the next publish moves it
+// to the orphans.
+Status merge_sstables(TabletManager* tablet_manager, MergePlan* plan) {
+    auto* target = plan->target.get();
+    if (!uses_cloud_native_pk_index(*target)) return Status::OK();
+    if (plan->rebuild_index) {
+        drop_source_sstables(plan->sources, target);
+        return Status::OK();
+    }
+    FAIL_POINT_TRIGGER_EXECUTE(soak_pk_merge_force_index_rebuild, {
+        LOG(INFO) << describe_index_rebuild(target->id(), plan->sources.front()->id(),
+                                            SstFallback{"", "forced by soak_pk_merge_force_index_rebuild"},
+                                            /*flushed=*/false);
+        drop_source_sstables(plan->sources, target);
+        return Status::OK();
+    });
+    std::vector<TabletMetadataPtr> flushed = plan->sources;
+    for (auto& source : flushed) {
+        bool skip_source_flush = false;
+        FAIL_POINT_TRIGGER_EXECUTE(skip_lake_pk_index_merge_source_flush, { skip_source_flush = true; });
+        if (skip_source_flush) continue;
+        ASSIGN_OR_RETURN(source, tablet_manager->primary_key_mgr()->flush_pk_memtable(source, target->version()));
+    }
+    std::vector<ClassifiedSource> classified(flushed.size());
+    for (size_t s = 0; s < flushed.size(); ++s) {
+        std::set<std::string> existing;
+        for (const auto& sst : plan->sources[s]->sstable_meta().sstables()) existing.insert(sst.filename());
+        // Every sstable the flush returns is classified again, the ones the source already had included; only the ones
+        // the flush wrote must also be in the form a flush writes.
+        std::optional<SstFallback> fallback;
+        for (const auto& sst : flushed[s]->sstable_meta().sstables()) {
+            if (existing.contains(sst.filename())) continue;
+            if (auto problem = sstable_attribution_problem(*plan->sources[s], sst); problem.has_value()) {
+                fallback = SstFallback{sst.filename(), *problem};
+                break;
             }
-
-            // Projection: branch on has_shared_rssid, not on shared flag
-            auto* out = dest->Add();
-            out->CopyFrom(sst);
-
-            if (sst.has_shared_rssid()) {
-                // shared_rssid path: project rssid, clear offset, project delvec
-                ASSIGN_OR_RETURN(auto mapped_rssid, ctx.map_rssid(sst.shared_rssid()));
-                out->set_shared_rssid(mapped_rssid);
-                out->set_rssid_offset(0); // clear to avoid double-transform in read path
-
-                // max_rss_rowid: replace high part with mapped rssid
-                uint64_t low = sst.max_rss_rowid() & 0xffffffffULL;
-                out->set_max_rss_rowid((static_cast<uint64_t>(mapped_rssid) << 32) | low);
-
-                // delvec projection via new_metadata->delvec_meta()
-                if (sst.has_delvec() && sst.delvec().size() > 0) {
-                    auto dv_it = new_metadata->delvec_meta().delvecs().find(mapped_rssid);
-                    if (dv_it == new_metadata->delvec_meta().delvecs().end()) {
-                        return Status::Corruption("Delvec page not found for sstable after merge");
-                    }
-                    out->mutable_delvec()->CopyFrom(dv_it->second);
-                }
+        }
+        if (!fallback.has_value()) {
+            fallback = classify_source_sstables(*plan, s, flushed[s]->sstable_meta().sstables(), &classified[s]);
+        }
+        if (fallback.has_value()) {
+            LOG(INFO) << describe_index_rebuild(target->id(), flushed[s]->id(), *fallback, /*flushed=*/true);
+            drop_source_sstables(flushed, target);
+            return Status::OK();
+        }
+    }
+    // A flush writes no embedded page, so every page a carried sstable copies was registered before the flush and
+    // written with the merged file; one that was not leaves the sstable nothing to point at.
+    for (size_t s = 0; s < flushed.size(); ++s) {
+        for (const auto& c : classified[s].ssts) {
+            if (c.copy_page.has_value() && !plan->page_offsets.contains(*c.copy_page)) {
+                const SstFallback fallback{c.sst->filename(), "its delete vector page was not planned"};
+                LOG(INFO) << describe_index_rebuild(target->id(), flushed[s]->id(), fallback, /*flushed=*/true);
+                drop_source_sstables(flushed, target);
+                return Status::OK();
+            }
+        }
+    }
+    auto* sstables = target->mutable_sstable_meta()->mutable_sstables();
+    for (size_t s = 0; s < flushed.size(); ++s) {
+        const auto& source = classified[s];
+        // The pages of the source written into the merged file for its sstables alone, each counted once.
+        std::set<PageKey> copied_pages;
+        for (const auto& c : source.ssts) {
+            if (c.left_out) {
+                record_shared_sst_orphan(*c.sst, target);
             } else {
-                // No shared_rssid (legacy format): accumulate rssid_offset so that a
-                // stacked merge (parent sstable already has an offset from a prior
-                // merge) composes correctly. The read path at
-                // persistent_index_sstable.cpp:214 adds the sstable's rssid_offset
-                // once to each stored rssid, so the stored offset must be the total
-                // cumulative shift from the original rowset-id to the current tablet.
-                if (sst.has_delvec() && sst.delvec().size() > 0) {
-                    return Status::Corruption("Sstable has delvec but no shared_rssid, cannot project delvec");
+                *sstables->Add() = materialize_sstable(*plan, c);
+                if (c.copy_page.has_value() && plan->pinned_pages.contains(*c.copy_page)) {
+                    copied_pages.insert(*c.copy_page);
                 }
-                const int64_t accumulated_offset = static_cast<int64_t>(sst.rssid_offset()) + ctx.rssid_offset();
-                if (accumulated_offset < std::numeric_limits<int32_t>::min() ||
-                    accumulated_offset > std::numeric_limits<int32_t>::max()) {
-                    return Status::Corruption(fmt::format(
-                            "accumulated rssid_offset exceeds int32 range: sst_offset={} ctx_offset={} sum={}",
-                            sst.rssid_offset(), ctx.rssid_offset(), accumulated_offset));
-                }
-                out->set_rssid_offset(static_cast<int32_t>(accumulated_offset));
-                uint64_t low = sst.max_rss_rowid() & 0xffffffffULL;
-                int64_t high = static_cast<int64_t>(sst.max_rss_rowid() >> 32);
-                const int64_t new_high = high + ctx.rssid_offset();
-                if (new_high < 0 || new_high > std::numeric_limits<uint32_t>::max()) {
-                    return Status::Corruption(
-                            fmt::format("rssid high overflow in merge projection: high={} ctx_offset={} new_high={}",
-                                        high, ctx.rssid_offset(), new_high));
-                }
-                out->set_max_rss_rowid((static_cast<uint64_t>(new_high) << 32) | low);
-                out->clear_delvec();
             }
         }
-    }
-
-    // The merge above appends sstables in source-child iteration order. The post-projection
-    // max_rss_rowid is what LakePersistentIndex::commit() and the size-tiered compaction
-    // strategy use to enforce the index-wide ordering invariant. If different children
-    // contributed sstables whose projected (rssid<<32|rowid) values interleave — for
-    // example, when a tombstone-bearing delete-only sstable in one child has its low
-    // word saturated near UINT32_MAX and a freshly-written sstable in the next child
-    // has a smaller projected high word — the source-order output would carry the
-    // disorder forward and any later commit/compaction on the merged tablet would
-    // refuse to publish with "sstables are not ordered". Reorder defensively here so
-    // the merged metadata always satisfies the invariant.
-    //
-    // Constraint: a single naive sort by max_rss_rowid alone breaks a separate invariant
-    // that LakePersistentIndex::init() and apply_opcompaction rely on — sstables sharing
-    // the same fileset_id must be contiguous in metadata order. Same fileset_id sstables
-    // can span a wide max_rss_rowid range (a fileset accretes via append() across
-    // multiple memtable flushes, persistent_index_sstable_fileset.cpp:96), and other
-    // fileset_ids' sstables can fall within that range. A flat sort by max_rss_rowid
-    // would interleave them, splitting one logical fileset into multiple physical
-    // filesets in init()'s grouping (which keys on adjacent fileset_id) and confusing
-    // apply_opcompaction's contiguous-range find_if (lake_persistent_index.cpp:838).
-    //
-    // Approach: bucket source-order entries into contiguous-fileset_id blocks, sort
-    // blocks by their first element's max_rss_rowid, and emit. This:
-    //   * Keeps same-fileset_id sstables together (init / apply_opcompaction invariant).
-    //   * Within a block, preserves source order — already monotonic in max_rss_rowid
-    //     per source child since the projection paths preserve relative order
-    //     (rssid_offset path adds a constant; shared_rssid path collapses to a single
-    //     mapped_rssid with low word in range order).
-    //   * Across blocks, orders by first-element max_rss_rowid — the sort key the flat
-    //     sort would have used. Cross-block monotonicity matches the original PR's
-    //     intent for cross-source ordering.
-    //
-    // Compare as `int64_t` rather than `uint64_t` to match the downstream check:
-    // LakePersistentIndex::commit() (lake_persistent_index.cpp:880-881) fetches
-    // max_rss_rowid into an `int64_t` and does a signed `>` comparison. When the
-    // encoded (rssid<<32|rowid) sets the high bit — e.g. an ingest_sst entry with
-    // rssid >= 2^31, or a delete-only sstable whose memtable max_rss_rowid was set to
-    // (rowset_id<<32|UINT32_MAX) (persistent_index_memtable.cpp:110, 131) — unsigned
-    // ordering is the reverse of signed ordering against any low-rssid sibling.
-    // Sstables without an explicit fileset_id are not part of any logical fileset
-    // group (they predate fileset_id, or are test fixtures). Treat each as its own
-    // singleton block so block-sort orders them by max_rss_rowid like the original
-    // flat sort would. When both sides have a fileset_id, only consider them in the
-    // same block if the ids match.
-    auto same_block_as_predecessor = [](const PersistentIndexSstablePB& prev, const PersistentIndexSstablePB& cur) {
-        if (!prev.has_fileset_id() || !cur.has_fileset_id()) return false;
-        return prev.fileset_id().hi() == cur.fileset_id().hi() && prev.fileset_id().lo() == cur.fileset_id().lo();
-    };
-
-    struct SstableBlock {
-        std::vector<PersistentIndexSstablePB> sstables;
-        int64_t sort_key = 0;
-    };
-    std::vector<SstableBlock> blocks;
-    blocks.reserve(dest->size());
-    for (const auto& sst : *dest) {
-        if (blocks.empty() || !same_block_as_predecessor(blocks.back().sstables.back(), sst)) {
-            blocks.emplace_back();
-            blocks.back().sort_key = static_cast<int64_t>(sst.max_rss_rowid());
-        }
-        blocks.back().sstables.push_back(sst);
-    }
-    std::stable_sort(blocks.begin(), blocks.end(),
-                     [](const SstableBlock& a, const SstableBlock& b) { return a.sort_key < b.sort_key; });
-
-    dest->Clear();
-    for (const auto& block : blocks) {
-        for (const auto& sst : block.sstables) {
-            *dest->Add() = sst;
+        if (source.left_out > 0 || source.lowered > 0 || source.reowned > 0 || !copied_pages.empty()) {
+            const auto& projection = plan->projections[s];
+            LOG(INFO) << "tablet merge into " << target->id() << " carries the SSTs of source tablet "
+                      << flushed[s]->id() << ": SSTs left out below RSSID "
+                      << (projection.empty() ? std::string("none") : std::to_string(projection.source_begin())) << ": "
+                      << source.left_out << ", SST watermarks lowered: " << source.lowered
+                      << ", SSTs given owner 0: " << source.reowned
+                      << ", delete vector pages copied: " << copied_pages.size();
         }
     }
-
+    std::stable_sort(sstables->begin(), sstables->end(), [](const auto& a, const auto& b) {
+        return static_cast<int64_t>(a.max_rss_rowid()) < static_cast<int64_t>(b.max_rss_rowid());
+    });
+    if (sstables->empty()) target->clear_sstable_meta();
     return Status::OK();
-}
-
-void update_next_rowset_id(TabletMetadataPB* metadata) {
-    uint32_t max_end = 1; // invariant: next_rowset_id >= 1
-    for (const auto& rowset : metadata->rowsets()) {
-        max_end = std::max(max_end, rowset.id() + get_rowset_id_step(rowset));
-    }
-    // Also consider sstable_meta projected max_rss_rowid. merge_sstables advances
-    // each shared sstable's high word by ctx.rssid_offset (tablet_merger.cpp ~615),
-    // and the legacy non-shared_rssid branch can produce projected high words
-    // larger than any surviving rowset.id (e.g. when a delete-only sstable from a
-    // child contributes a high rssid that has no corresponding rowset in the merged
-    // metadata). If next_rowset_id is set from rowset.id alone, future writes on
-    // this tablet — and on SPLIT children that inherit this metadata — will assign
-    // rssids smaller than the projected sstable highs, producing sstables whose
-    // max_rss_rowid is LESS than existing entries and violating the ascending-order
-    // invariant that LakePersistentIndex::commit() (lake_persistent_index.cpp:881)
-    // enforces. The downstream symptom is the compaction publish failing with
-    // "sstables are not ordered, last_max_rss_rowid=A : max_rss_rowid=B" and the
-    // next reshard job parking in PREPARING because visibleVersion never catches
-    // up. Bound next_rowset_id by (max projected high word) + 1 so any new rssid
-    // is strictly greater than every projected sstable rssid.
-    if (metadata->has_sstable_meta()) {
-        for (const auto& sst : metadata->sstable_meta().sstables()) {
-            uint64_t projected_high = sst.max_rss_rowid() >> 32;
-            // Clamp the projected high to uint32 range; rssids are uint32 elsewhere
-            // and any saturated high word would already break the rssid encoding.
-            if (projected_high < std::numeric_limits<uint32_t>::max()) {
-                max_end = std::max(max_end, static_cast<uint32_t>(projected_high) + 1);
-            }
-        }
-    }
-    metadata->set_next_rowset_id(max_end);
-}
-
-void merge_schemas(const std::vector<TabletMergeContext>& merge_contexts, TabletMetadataPB* new_metadata) {
-    // Step 1: Collect all historical_schemas from all children (union by schema_id)
-    auto* merged_schemas = new_metadata->mutable_historical_schemas();
-    merged_schemas->clear();
-    for (const auto& ctx : merge_contexts) {
-        for (const auto& [schema_id, schema] : ctx.metadata()->historical_schemas()) {
-            (*merged_schemas)[schema_id] = schema;
-        }
-    }
-
-    // Step 2: Prune rowset_to_schema entries for non-existent rowset_ids
-    std::unordered_set<uint32_t> rowset_ids;
-    rowset_ids.reserve(new_metadata->rowsets_size());
-    for (const auto& rowset : new_metadata->rowsets()) {
-        rowset_ids.insert(rowset.id());
-    }
-
-    auto* rowset_to_schema = new_metadata->mutable_rowset_to_schema();
-    for (auto it = rowset_to_schema->begin(); it != rowset_to_schema->end();) {
-        if (rowset_ids.count(it->first) == 0) {
-            it = rowset_to_schema->erase(it);
-        } else {
-            ++it;
-        }
-    }
-
-    // Step 3: Prune historical_schemas not referenced by any rowset_to_schema
-    std::unordered_set<int64_t> referenced_schema_ids;
-    for (const auto& [rowset_id, schema_id] : *rowset_to_schema) {
-        referenced_schema_ids.insert(schema_id);
-    }
-
-    for (auto it = merged_schemas->begin(); it != merged_schemas->end();) {
-        if (referenced_schema_ids.count(it->first) == 0) {
-            it = merged_schemas->erase(it);
-        } else {
-            ++it;
-        }
-    }
-
-    // Step 4: Ensure current schema is present (may have been pruned in step 3)
-    if (new_metadata->schema().has_id() && merged_schemas->count(new_metadata->schema().id()) == 0) {
-        (*merged_schemas)[new_metadata->schema().id()] = new_metadata->schema();
-    }
 }
 
 } // namespace
@@ -1414,76 +1635,17 @@ StatusOr<MutableTabletMetadataPtr> merge_tablet(TabletManager* tablet_manager,
     if (old_tablet_metadatas.empty()) {
         return Status::InvalidArgument("No old tablet metadata to merge");
     }
-
-    std::vector<TabletMergeContext> merge_contexts;
-    merge_contexts.reserve(old_tablet_metadatas.size());
-    for (const auto& old_tablet_metadata : old_tablet_metadatas) {
-        if (old_tablet_metadata == nullptr) {
-            return Status::InvalidArgument("old tablet metadata is null");
-        }
-        merge_contexts.emplace_back(old_tablet_metadata);
+    for (const auto& metadata : old_tablet_metadatas) {
+        if (metadata == nullptr) return Status::InvalidArgument("old tablet metadata is null");
     }
-
-    auto new_tablet_metadata = std::make_shared<TabletMetadataPB>(*merge_contexts.front().metadata());
-    new_tablet_metadata->set_id(merging_tablet.new_tablet_id());
-    new_tablet_metadata->set_version(new_version);
-    new_tablet_metadata->set_commit_time(txn_info.commit_time());
-    new_tablet_metadata->set_gtid(txn_info.gtid());
-    new_tablet_metadata->clear_rowsets();
-    new_tablet_metadata->clear_delvec_meta();
-    new_tablet_metadata->clear_sstable_meta();
-    new_tablet_metadata->clear_dcg_meta();
-    new_tablet_metadata->clear_rowset_to_schema();
-    new_tablet_metadata->clear_compaction_inputs();
-    new_tablet_metadata->clear_orphan_files();
-    new_tablet_metadata->clear_prev_garbage_version();
-    new_tablet_metadata->set_cumulative_point(0);
-
-    // Phase 1: Prepare rssid offsets and merged range
-    for (size_t i = 1; i < merge_contexts.size(); ++i) {
-        // Temporarily set next_rowset_id for compute_rssid_offset
-        uint32_t temp_next = merge_contexts.front().metadata()->next_rowset_id();
-        for (size_t j = 0; j < i; ++j) {
-            for (const auto& rowset : merge_contexts[j].metadata()->rowsets()) {
-                uint32_t end = static_cast<uint32_t>(static_cast<int64_t>(rowset.id() + get_rowset_id_step(rowset)) +
-                                                     merge_contexts[j].rssid_offset());
-                temp_next = std::max(temp_next, end);
-            }
-        }
-        new_tablet_metadata->set_next_rowset_id(temp_next);
-        merge_contexts[i].set_rssid_offset(compute_rssid_offset(*new_tablet_metadata, *merge_contexts[i].metadata()));
+    auto plan_or = plan_merge(old_tablet_metadatas, merging_tablet, new_version, txn_info);
+    if (!plan_or.ok()) {
+        return merge_rejection(plan_or.status(), old_tablet_metadatas, merging_tablet.new_tablet_id());
     }
-
-    // Merge tablet-level range via union_range
-    TabletRangePB merged_range = merge_contexts.front().metadata()->range();
-    for (size_t i = 1; i < merge_contexts.size(); ++i) {
-        ASSIGN_OR_RETURN(merged_range,
-                         tablet_reshard_helper::union_range(merged_range, merge_contexts[i].metadata()->range()));
-    }
-    new_tablet_metadata->mutable_range()->CopyFrom(merged_range);
-
-    // Phase 2: Merge rowsets (version-driven k-way merge with dedup)
-    RETURN_IF_ERROR(merge_rowsets(merge_contexts, new_tablet_metadata.get()));
-
-    // Phase 2.5: Merge schemas (must run before merge_dcg_meta, which needs
-    // historical_schemas to locate rebuild schemas for shared-segment rebuild).
-    merge_schemas(merge_contexts, new_tablet_metadata.get());
-
-    // Phase 3: Projections (map_rssid uses shared_rssid_map + rssid_offset)
-    RETURN_IF_ERROR(merge_dcg_meta(tablet_manager, merge_contexts, merging_tablet.new_tablet_id(), new_version,
-                                   txn_info.txn_id(), new_tablet_metadata.get()));
-
-    if (is_primary_key(*new_tablet_metadata)) {
-        RETURN_IF_ERROR(merge_delvecs(tablet_manager, merge_contexts, new_version, txn_info.txn_id(),
-                                      new_tablet_metadata.get()));
-    }
-
-    RETURN_IF_ERROR(merge_sstables(tablet_manager, merge_contexts, new_tablet_metadata.get()));
-
-    // Phase 4: Finalize
-    update_next_rowset_id(new_tablet_metadata.get());
-
-    return new_tablet_metadata;
+    auto plan = std::move(plan_or).value();
+    RETURN_IF_ERROR(write_delvecs(tablet_manager, &plan, txn_info.txn_id()));
+    RETURN_IF_ERROR(merge_sstables(tablet_manager, &plan));
+    return plan.target;
 }
 
 } // namespace starrocks::lake

@@ -14,8 +14,11 @@
 
 package com.starrocks.planner;
 
+import com.baidu.bjf.remoting.protobuf.Codec;
+import com.baidu.bjf.remoting.protobuf.ProtobufProxy;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.protobuf.CodedOutputStream;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.LocalTablet;
 import com.starrocks.catalog.Tablet;
@@ -24,15 +27,25 @@ import com.starrocks.catalog.Tuple;
 import com.starrocks.catalog.Variant;
 import com.starrocks.common.Config;
 import com.starrocks.common.Range;
+import com.starrocks.proto.TabletRangePB;
+import com.starrocks.proto.TuplePB;
+import com.starrocks.proto.VariantPB;
+import com.starrocks.proto.VariantTypePB;
 import com.starrocks.sql.ast.expression.LiteralExpr;
+import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.type.BooleanType;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.TypeSerializer;
 import com.starrocks.type.VarcharType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
@@ -520,6 +533,282 @@ public class RangeDistributionPrunerTest {
         Assertions.assertThrows(IllegalStateException.class, () -> {
             new RangeDistributionPruner(Lists.newArrayList(tablet), Lists.newArrayList(k1), Maps.newHashMap());
         });
+    }
+
+    @Test
+    public void testSingleColumnNonAsciiEqualityPrune() {
+        Column k = new Column("k", VarcharType.VARCHAR, false);
+
+        List<Tablet> tablets = Lists.newArrayList();
+        // Unsigned byte order: a < b < c < d < m < é (é's first UTF-8 byte 0xC3 > ASCII 'm' 0x6D).
+        // Tablet 3 spans an ASCII lower bound to a non-ASCII upper bound; [m, é] is a valid
+        // ascending range ONLY under unsigned bytes. The old signed compare ranks é below every
+        // ASCII byte, inverting that range so RangeDistributionPruner's TreeMap lookup drops it.
+        tablets.add(createTablet(1L, "a", "b", k));
+        tablets.add(createTablet(2L, "c", "d", k));
+        tablets.add(createTablet(3L, "m", "é", k));
+
+        PartitionColumnFilter filter = new PartitionColumnFilter();
+        filter.setLowerBound(new StringLiteral("é"), true);
+        filter.setUpperBound(new StringLiteral("é"), true);
+        Map<String, PartitionColumnFilter> filters = Maps.newHashMap();
+        filters.put("k", filter);
+
+        RangeDistributionPruner pruner =
+                new RangeDistributionPruner(tablets, Lists.newArrayList(k), filters);
+
+        // "é" lies in tablet 3's [m, é] under unsigned bytes, so only tablet 3 matches. The old
+        // signed-byte compare inverts that range and orders every tablet above the query, so the
+        // pruner returns empty (misses tablet 3) -- this assertion is the RED/GREEN guard.
+        Assertions.assertEquals(Collections.singleton(3L), new HashSet<>(pruner.prune()));
+    }
+
+    @Test
+    public void testArityMismatchOnFirstTabletReturnsAllTabletsNotPrefix() {
+        Column k1 = new Column("k1", IntegerType.INT, false);
+
+        List<Tablet> tablets = Lists.newArrayList();
+        // Tablet 1's range has 2 columns while rangeDistributionColumns only has 1: arity mismatch.
+        tablets.add(createTablet(1L, Lists.newArrayList("0", "0"), Lists.newArrayList("9", "9"),
+                Lists.newArrayList(k1, k1)));
+        tablets.add(createTablet(2L, "10", "19", k1));
+        tablets.add(createTablet(3L, "20", "29", k1));
+
+        PartitionColumnFilter filter = new PartitionColumnFilter();
+        filter.setLowerBound(new StringLiteral("15"), true);
+        filter.setUpperBound(new StringLiteral("15"), true);
+        Map<String, PartitionColumnFilter> filters = Maps.newHashMap();
+        filters.put("k1", filter);
+
+        RangeDistributionPruner pruner =
+                new RangeDistributionPruner(tablets, Lists.newArrayList(k1), filters);
+
+        Collection<Long> result = pruner.prune();
+        Assertions.assertEquals(
+                new HashSet<>(Lists.newArrayList(1L, 2L, 3L)),
+                new HashSet<>(result));
+    }
+
+    @Test
+    public void testArityMismatchOnMiddleTabletReturnsAllTablets() {
+        Column k1 = new Column("k1", IntegerType.INT, false);
+
+        List<Tablet> tablets = Lists.newArrayList();
+        tablets.add(createTablet(1L, "0", "9", k1));
+        // Tablet 2 (middle) has a 2-column range while rangeDistributionColumns only has 1: arity mismatch.
+        tablets.add(createTablet(2L, Lists.newArrayList("10", "10"), Lists.newArrayList("19", "19"),
+                Lists.newArrayList(k1, k1)));
+        tablets.add(createTablet(3L, "20", "29", k1));
+
+        PartitionColumnFilter filter = new PartitionColumnFilter();
+        filter.setLowerBound(new StringLiteral("25"), true);
+        filter.setUpperBound(new StringLiteral("25"), true);
+        Map<String, PartitionColumnFilter> filters = Maps.newHashMap();
+        filters.put("k1", filter);
+
+        RangeDistributionPruner pruner =
+                new RangeDistributionPruner(tablets, Lists.newArrayList(k1), filters);
+
+        Collection<Long> result = pruner.prune();
+        Assertions.assertEquals(
+                new HashSet<>(Lists.newArrayList(1L, 2L, 3L)),
+                new HashSet<>(result));
+    }
+
+    @Test
+    public void testCaptureRangeOnceIgnoresDifferentReferenceOnSecondCall() {
+        Column k1 = new Column("k1", IntegerType.INT, false);
+
+        Tablet mockedTablet = Mockito.mock(Tablet.class);
+        Mockito.when(mockedTablet.getId()).thenReturn(1L);
+        TabletRange firstSnapshot = new TabletRange(Range.of(
+                new Tuple(Lists.newArrayList(Variant.of(k1.getType(), "0"))),
+                new Tuple(Lists.newArrayList(Variant.of(k1.getType(), "9"))),
+                true, true));
+        // Every call after the first returns null: if the pruner ever re-fetches the range instead of
+        // using its first captured snapshot, this would surface as a crash rather than a wrong result.
+        Mockito.when(mockedTablet.getRange()).thenReturn(firstSnapshot, (TabletRange) null);
+
+        PartitionColumnFilter filter = new PartitionColumnFilter();
+        filter.setLowerBound(new StringLiteral("5"), true);
+        filter.setUpperBound(new StringLiteral("5"), true);
+        Map<String, PartitionColumnFilter> filters = Maps.newHashMap();
+        filters.put("k1", filter);
+
+        RangeDistributionPruner pruner =
+                new RangeDistributionPruner(Lists.newArrayList(mockedTablet), Lists.newArrayList(k1), filters);
+
+        Collection<Long> result = pruner.prune();
+        Assertions.assertEquals(Collections.singleton(1L), new HashSet<>(result));
+    }
+
+    @Test
+    public void testIsNullSelectsFirstTablet() {
+        // #11612: a nullable sort key split into (-inf, 50) and [50, +inf). A NULL sort-key value is
+        // encoded as NullVariant, which sorts as the smallest real value (Min < Null < normal), so
+        // NULL rows are contained in the range that starts at -inf -- here the first tablet. Before
+        // the fix, WHERE k1 IS NULL threw IllegalArgumentException("Invalid int value: NULL") here.
+        Column k1 = new Column("k1", IntegerType.INT, true);
+        List<Tablet> tablets = Lists.newArrayList(
+                createTabletOpenBounds(1L, null, "50", k1),
+                createTabletOpenBounds(2L, "50", null, k1));
+
+        PartitionColumnFilter filter = new PartitionColumnFilter();
+        filter.setLowerBound(new NullLiteral(), true);
+        filter.setUpperBound(new NullLiteral(), true);
+        Map<String, PartitionColumnFilter> filters = Maps.newHashMap();
+        filters.put("k1", filter);
+
+        RangeDistributionPruner pruner =
+                new RangeDistributionPruner(tablets, Lists.newArrayList(k1), filters);
+
+        Collection<Long> result = pruner.prune();
+        Assertions.assertEquals(Collections.singleton(1L), new HashSet<>(result));
+    }
+
+    @Test
+    public void testCompositeLeadingIsNullSelectsFirstTablet() {
+        // Two-column sort key (k1, k2) split into (-inf, (10,100)) and [(10,100), +inf). k1 IS NULL:
+        // NULL sorts before any real k1, so the matching rows are contained in the first tablet
+        // (range starts at -inf). The pruner fills the unconstrained trailing column k2 with
+        // [-inf, +inf], giving query bounds (NULL, min)..(NULL, max), which overlaps only the first.
+        Column k1 = new Column("k1", IntegerType.INT, true);
+        Column k2 = new Column("k2", IntegerType.INT, false);
+        List<Column> cols = Lists.newArrayList(k1, k2);
+
+        Tuple boundary = new Tuple(Lists.newArrayList(
+                Variant.of(k1.getType(), "10"), Variant.of(k2.getType(), "100")));
+        LocalTablet first = new LocalTablet(1L);
+        first.setRange(new TabletRange(Range.of((Tuple) null, boundary, false, false)));
+        LocalTablet second = new LocalTablet(2L);
+        second.setRange(new TabletRange(Range.of(boundary, (Tuple) null, true, false)));
+        List<Tablet> tablets = Lists.newArrayList(first, second);
+
+        PartitionColumnFilter k1Filter = new PartitionColumnFilter();
+        k1Filter.setLowerBound(new NullLiteral(), true);
+        k1Filter.setUpperBound(new NullLiteral(), true);
+        Map<String, PartitionColumnFilter> filters = Maps.newHashMap();
+        filters.put("k1", k1Filter);
+
+        RangeDistributionPruner pruner = new RangeDistributionPruner(tablets, cols, filters);
+        Collection<Long> result = pruner.prune();
+        Assertions.assertEquals(Collections.singleton(1L), new HashSet<>(result));
+    }
+
+    @Test
+    public void testInPredicateWithNullLiteral() {
+        // WHERE k1 IN (55, NULL): under SQL three-valued logic the NULL entry never matches, so it
+        // is ignored; only 55 -> tablet [50, +inf). Must not crash parsing "NULL" as INT.
+        Column k1 = new Column("k1", IntegerType.INT, true);
+        List<Tablet> tablets = Lists.newArrayList(
+                createTabletOpenBounds(1L, null, "50", k1),
+                createTabletOpenBounds(2L, "50", null, k1));
+
+        PartitionColumnFilter filter = new PartitionColumnFilter();
+        List<LiteralExpr> inValues = Lists.newArrayList();
+        inValues.add(new StringLiteral("55"));
+        inValues.add(new NullLiteral());
+        filter.setInPredicateLiterals(inValues);
+        Map<String, PartitionColumnFilter> filters = Maps.newHashMap();
+        filters.put("k1", filter);
+
+        RangeDistributionPruner pruner =
+                new RangeDistributionPruner(tablets, Lists.newArrayList(k1), filters);
+
+        Set<Long> result = pruner.prune().stream().collect(Collectors.toSet());
+        Assertions.assertEquals(Collections.singleton(2L), result);
+    }
+
+    // Tablet 1 = (-inf, boundary) and tablet 2 = [boundary, +inf), with the boundary decoded from wire bytes the
+    // way a compute node's split result reaches FE; return the tablets matching an equality filter on the probe.
+    private Set<Long> pruneSplitAtWireBoundary(byte[] boundary, String probe) throws Exception {
+        Column k = new Column("k", VarcharType.VARCHAR, false);
+
+        TabletRangePB lowerPb = new TabletRangePB();
+        lowerPb.upperBound = tuplePBFromWire(boundary);
+        lowerPb.upperBoundIncluded = false;
+        TabletRangePB upperPb = new TabletRangePB();
+        upperPb.lowerBound = tuplePBFromWire(boundary);
+        upperPb.lowerBoundIncluded = true;
+        LocalTablet tablet1 = new LocalTablet(1L);
+        tablet1.setRange(TabletRange.fromProto(lowerPb));
+        LocalTablet tablet2 = new LocalTablet(2L);
+        tablet2.setRange(TabletRange.fromProto(upperPb));
+
+        PartitionColumnFilter filter = new PartitionColumnFilter();
+        filter.setLowerBound(new StringLiteral(probe), true);
+        filter.setUpperBound(new StringLiteral(probe), true);
+        Map<String, PartitionColumnFilter> filters = Maps.newHashMap();
+        filters.put("k", filter);
+
+        RangeDistributionPruner pruner = new RangeDistributionPruner(
+                Lists.newArrayList(tablet1, tablet2), Lists.newArrayList(k), filters);
+        return new HashSet<>(pruner.prune());
+    }
+
+    // Wire bytes of a VariantPB as the compute node writes them: type, variant_type and the value as raw bytes in
+    // field 2, decoded by the protobuf codec FE uses, so the value never passes through a String.
+    public static TuplePB tuplePBFromWire(byte[] raw) throws Exception {
+        Codec<VariantPB> codec = ProtobufProxy.create(VariantPB.class);
+        VariantPB typeOnly = new VariantPB();
+        typeOnly.type = TypeSerializer.toProtobuf(VarcharType.VARCHAR);
+        typeOnly.variantType = VariantTypePB.NORMAL_VALUE;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        CodedOutputStream coded = CodedOutputStream.newInstance(out);
+        coded.writeRawBytes(codec.encode(typeOnly));
+        coded.writeByteArray(2, raw);
+        coded.flush();
+        TuplePB tuple = new TuplePB();
+        tuple.values = List.of(codec.decode(out.toByteArray()));
+        return tuple;
+    }
+
+    private static byte[] concat(String prefix, int repeat, int... tail) {
+        byte[] head = prefix.repeat(repeat).getBytes(StandardCharsets.UTF_8);
+        byte[] bytes = Arrays.copyOf(head, head.length + tail.length);
+        for (int i = 0; i < tail.length; i++) {
+            bytes[head.length + i] = (byte) tail[i];
+        }
+        return bytes;
+    }
+
+    // The boundary 'p' x 10, C3 A9, FF is not valid UTF-8. The probe is above 'p' x 10, C3 A9 and below FF at the
+    // next byte, so it belongs to tablet 1 under unsigned byte order; lossy decoding would turn the boundary into
+    // "pppppppppp" + "é" + U+FFFD and put the probe in tablet 2.
+    @Test
+    public void testPruneWithBoundaryThatIsNotValidUtf8() throws Exception {
+        byte[] boundary = concat("p", 10, 0xC3, 0xA9, 0xFF);
+        String probe = "pppppppppp" + "é😀";
+        Assertions.assertTrue(Arrays.compareUnsigned(probe.getBytes(StandardCharsets.UTF_8), boundary) < 0);
+        Assertions.assertEquals(Collections.singleton(1L), pruneSplitAtWireBoundary(boundary, probe));
+    }
+
+    // The boundary 'p' x 35, C3 ends in a truncated multi-byte sequence; the probe extends it with a valid
+    // continuation byte and sorts above it.
+    @Test
+    public void testPruneWithBoundaryTruncatedInsideAMultiByteCharacter() throws Exception {
+        byte[] boundary = concat("p", 35, 0xC3);
+        String probe = "p".repeat(35) + "é";
+        Assertions.assertTrue(Arrays.compareUnsigned(probe.getBytes(StandardCharsets.UTF_8), boundary) > 0);
+        Assertions.assertEquals(Collections.singleton(2L), pruneSplitAtWireBoundary(boundary, probe));
+    }
+
+    @Test
+    public void testPruneWithValidNonAsciiBoundaryFromTheWire() throws Exception {
+        byte[] boundary = concat("p", 10, 0xC3, 0xA9);
+        Assertions.assertEquals(Collections.singleton(1L), pruneSplitAtWireBoundary(boundary, "a"));
+        Assertions.assertEquals(Collections.singleton(2L),
+                pruneSplitAtWireBoundary(boundary, new String(boundary, StandardCharsets.UTF_8)));
+    }
+
+    // Build a tablet with optional open (infinite) bounds: a null lower/upper string means -inf/+inf,
+    // matching how a split builds the first tablet (-inf, c1) and the last tablet [c_{n-1}, +inf).
+    private Tablet createTabletOpenBounds(long id, String lower, String upper, Column column) {
+        LocalTablet tablet = new LocalTablet(id);
+        Tuple lowerTuple = lower == null ? null : new Tuple(Lists.newArrayList(Variant.of(column.getType(), lower)));
+        Tuple upperTuple = upper == null ? null : new Tuple(Lists.newArrayList(Variant.of(column.getType(), upper)));
+        tablet.setRange(new TabletRange(Range.of(lowerTuple, upperTuple, lower != null, false)));
+        return tablet;
     }
 
     private Tablet createTablet(long id, String lower, String upper, Column column) {

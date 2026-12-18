@@ -120,6 +120,10 @@ Status PersistentIndexSstableFileset::multi_get(const Slice* keys, const KeyInde
     // 0. if single standalone sstable, directly get.
     if (_standalone_sstable != nullptr) {
         DCHECK(_sstable_map.empty());
+        // Diagnostic: every multi_get on a standalone fileset queries exactly one sstable.
+        // Compared with `pindex_init_sst_cnt`, this lets us tell whether a lazy-SST-open
+        // refactor (defer Table::Open until first touch) would actually skip work.
+        TRACE_COUNTER_INCREMENT("pindex_sstables_queried_cnt", 1);
         return _standalone_sstable->multi_get(keys, key_indexes, version, values, found_key_indexes);
     }
     // 1. divide key_indexes into different groups according to sstables
@@ -134,12 +138,14 @@ Status PersistentIndexSstableFileset::multi_get(const Slice* keys, const KeyInde
                 const auto& [start_key, end_key] = key_pair;
                 if (comparator->Compare(keys[key_index], Slice(end_key)) <= 0) {
                     // key in range [start_key, end_key]
-                    sstable_key_indexes_map[sstable.get()].insert(key_index);
+                    auto& sstable_key_indexes = sstable_key_indexes_map[sstable.get()];
+                    sstable_key_indexes.insert(sstable_key_indexes.end(), key_index);
                 }
             }
         }
     }
     // 2. multi get from each sstable
+    TRACE_COUNTER_INCREMENT("pindex_sstables_queried_cnt", sstable_key_indexes_map.size());
     for (const auto& [sstable, sstable_key_indexes] : sstable_key_indexes_map) {
         RETURN_IF_ERROR(sstable->multi_get(keys, sstable_key_indexes, version, values, found_key_indexes));
     }
@@ -180,6 +186,26 @@ size_t PersistentIndexSstableFileset::memory_usage() const {
         total_memory += _standalone_sstable->memory_usage();
     }
     return total_memory;
+}
+
+void PersistentIndexSstableFileset::for_each_sstable(
+        const std::function<void(const PersistentIndexSstable&)>& fn) const {
+    for (const auto& [key_pair, sstable] : _sstable_map) {
+        fn(*sstable);
+    }
+    if (_standalone_sstable != nullptr) {
+        fn(*_standalone_sstable);
+    }
+}
+
+bool PersistentIndexSstableFileset::any_sstable(
+        const std::function<bool(const PersistentIndexSstablePB&)>& pred) const {
+    for (const auto& [key_pair, sstable] : _sstable_map) {
+        if (pred(sstable->sstable_pb())) {
+            return true;
+        }
+    }
+    return _standalone_sstable != nullptr && pred(_standalone_sstable->sstable_pb());
 }
 
 void PersistentIndexSstableFileset::print_debug_info(std::stringstream& ss) {

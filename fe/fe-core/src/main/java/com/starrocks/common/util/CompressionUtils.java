@@ -22,7 +22,6 @@ import com.starrocks.thrift.TCompressionType;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.util.ArrayList;
@@ -30,7 +29,6 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.zip.GZIPInputStream;
-import java.util.zip.GZIPOutputStream;
 
 public class CompressionUtils {
     private static final ImmutableMap<String, TCompressionType> T_COMPRESSION_BY_NAME =
@@ -72,6 +70,20 @@ public class CompressionUtils {
         }
     }
 
+    // Whether a load can send its chunks to the tablets with the named compression: none, or one of the block codecs of
+    // the compute nodes (get_block_compression_codec). AUTO, DEFLATE and BZIP2 have a name but no block codec there,
+    // so a load planned with one of them fails on the compute nodes.
+    public static boolean isSupportedLoadTransmissionCompression(String name) {
+        TCompressionType compressionType = T_COMPRESSION_BY_NAME.get(name);
+        return compressionType == TCompressionType.NO_COMPRESSION
+                || compressionType == TCompressionType.LZ4
+                || compressionType == TCompressionType.LZ4_FRAME
+                || compressionType == TCompressionType.SNAPPY
+                || compressionType == TCompressionType.ZLIB
+                || compressionType == TCompressionType.ZSTD
+                || compressionType == TCompressionType.GZIP;
+    }
+
     public static List<String> getSupportedCompressionNames() {
         return new ArrayList<>(T_COMPRESSION_BY_NAME.keySet());
     }
@@ -87,13 +99,8 @@ public class CompressionUtils {
         if (Strings.isNullOrEmpty(origStr)) {
             return null;
         }
-
-        ByteArrayOutputStream outStream = new ByteArrayOutputStream();
-        GZIPOutputStream gzip = new GZIPOutputStream(outStream);
-        gzip.write(origStr.getBytes());
-        gzip.flush();
-        gzip.close();
-        return outStream.toByteArray();
+        // Off-heap, so that compressing large profiles does not hold the GC locker; see OffHeapDeflate.
+        return OffHeapDeflate.gzip(origStr.getBytes());
     }
 
 

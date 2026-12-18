@@ -114,16 +114,16 @@ public class Status {
         return this.errorCode == TStatusCode.REMOTE_FILE_NOT_FOUND;
     }
 
+    public boolean isLakeMetaVersionNotFound() {
+        return this.errorCode == TStatusCode.LAKE_META_VERSION_NOT_FOUND;
+    }
+
     public boolean isGlobalDictError() {
         return this.errorCode == TStatusCode.GLOBAL_DICT_ERROR;
     }
 
     public boolean isSuppressedError() {
         return isGlobalDictError();
-    }
-
-    public boolean isGlobalDictNotMatch() {
-        return this.errorCode == TStatusCode.GLOBAL_DICT_NOT_MATCH;
     }
 
     public void setErrorMsg(String errorMsg) {

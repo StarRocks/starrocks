@@ -15,9 +15,12 @@
 package com.starrocks.common.util;
 
 import com.google.common.base.Preconditions;
+import com.google.common.base.Throwables;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.starrocks.common.Config;
+import com.starrocks.common.ErrorReportException;
+import com.starrocks.common.StarRocksException;
 import com.starrocks.mysql.MysqlAuthPacket;
 import com.starrocks.plugin.AuditEvent;
 import com.starrocks.qe.ConnectContext;
@@ -25,14 +28,23 @@ import com.starrocks.qe.QueryDetail;
 import com.starrocks.qe.QueryDetailQueue;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.service.FrontendOptions;
+import com.starrocks.sql.analyzer.AstToSQLBuilder;
+import com.starrocks.sql.ast.StatementBase;
 
 import java.lang.management.ThreadInfo;
+import java.lang.reflect.InvocationTargetException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Objects;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 public class LogUtil {
+    private static final String DESENSITIZED = "<desensitized>";
+
     public static void logConnectionInfoToAuditLogAndQueryQueue(ConnectContext ctx, MysqlAuthPacket authPacket) {
         boolean enableConnectionLog = false;
         if (Config.audit_log_modules != null) {
@@ -55,7 +67,10 @@ public class LogUtil {
                 .setFeIp(FrontendOptions.getLocalHostAddress())
                 .setDb(authPacket == null ? "null" : authPacket.getDb())
                 .setState(ctx.getState().toString())
-                .setErrorCode(ctx.getState().getErrorMessage());
+                // Connection audit has always reported the message in ErrorCode; keep doing so
+                // for the users already reading that field, collapsed so it cannot break the record.
+                .setErrorCode(AuditEvent.collapseSeparators(ctx.getState().getErrorMessage()))
+                .setErrorMessage(ctx.getState().getErrorMessage());
         GlobalStateMgr.getCurrentState().getAuditEventProcessor().handleAuditEvent(builder.build());
 
         QueryDetail queryDetail = new QueryDetail();
@@ -195,6 +210,174 @@ public class LogUtil {
             sb.append(character);
         } else if (sb.length() > 0 && sb.charAt(sb.length() - 1) != ' ') {
             sb.append(" ");
+        }
+    }
+
+    // Some connectors (e.g. Hive metastore) only ever throw when a table is missing rather than
+    // returning null/empty, wrapping the real signal (e.g. NoSuchObjectException) as a cause several
+    // layers deep. Callers that need to special-case "not found" must check the whole cause chain by
+    // type instead of matching on the outer exception's message, which is not a stable contract.
+    public static boolean isCausedBy(Throwable e, Class<? extends Throwable> exceptionType) {
+        return Throwables.getCausalChain(e).stream().anyMatch(exceptionType::isInstance);
+    }
+
+    public static List<Throwable> unwindException(Throwable e, int maxDepth) {
+        List<Throwable> result = new ArrayList<>();
+        for (int i = 0; i < maxDepth; i++) {
+            if (e == null) {
+                break;
+            }
+            boolean skip = true;
+            Throwable parent = null;
+            if (e instanceof InvocationTargetException) {
+                parent = ((InvocationTargetException) e).getTargetException();
+            } else {
+                parent = e.getCause();
+                // A layer contributes nothing beyond its cause when either:
+                //  - it has no message of its own (e.g. `new Foo(null, cause)`), or
+                //  - its message is just the JDK default `Throwable(Throwable cause)` ctor's
+                //    `cause.toString()` (e.g. ErrorReport.wrapWithRuntimeException's bare
+                //    `new RuntimeException(ddlException)`, used purely to smuggle a checked
+                //    exception past a signature that can't declare one).
+                // Unpeel such layers instead of showing the same text twice.
+                skip = parent != null && (e.getMessage() == null || Objects.equals(e.getMessage(), parent.toString()));
+            }
+            if (!skip) {
+                result.add(e);
+            }
+            if (parent == e) {
+                break;
+            }
+            e = parent;
+        }
+        return result;
+    }
+
+    public static String getUnwoundExceptionMessage(Throwable e) {
+        final int maxDepth = 20;
+        List<Throwable> unwound = unwindException(e, maxDepth);
+        // Some call sites re-wrap an exception into a different type purely for classification
+        // purposes (e.g. `new AnalysisException(semanticException.getMessage(), semanticException)`),
+        // carrying the same message forward unchanged. Collapse those adjacent duplicates so they
+        // don't show up twice, and so a message that was never really "unwound" doesn't get a
+        // class-name prefix it never had before.
+        List<Throwable> result = new ArrayList<>();
+        String prevMsg = null;
+        for (Throwable t : unwound) {
+            String msg = t.getMessage();
+            if (result.isEmpty() || !Objects.equals(msg, prevMsg)) {
+                result.add(t);
+            }
+            prevMsg = msg;
+        }
+        if (result.isEmpty()) {
+            return e.getMessage();
+        }
+        if (result.size() == 1) {
+            // e itself may have been unpeeled away as a content-free wrapper; report the surviving
+            // layer's own message rather than the original (possibly now-irrelevant) top-level message.
+            return result.get(0).getMessage();
+        }
+        // The outermost layer is usually a generic internal wrapper (e.g. StarRocksConnectorException,
+        // AnalysisException) whose class name carries no value to the user; only deeper layers reveal
+        // which underlying system actually failed, so only those get a class-name prefix.
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < result.size(); i++) {
+            Throwable t = result.get(i);
+            String msg = t.getMessage();
+            if (i > 0) {
+                sb.append(t.getClass().getSimpleName());
+                if (msg != null && !msg.isEmpty()) {
+                    sb.append(": ");
+                }
+            }
+            if (msg != null) {
+                sb.append(msg);
+            }
+            sb.append("\n");
+        }
+        sb.deleteCharAt(sb.length() - 1);
+        return sb.toString();
+    }
+
+    // SQL for failure logs. Off: {@code sql} with credentials masked; on: see desensitizeSql.
+    public static String redactSqlForLog(String sql, StatementBase stmt) {
+        return Config.enable_sql_desensitize_in_log ? desensitizedSql(stmt) : SqlCredentialRedactor.redact(sql);
+    }
+
+    // Like redactSqlForLog, for call sites that log {@code sql} as is when desensitize is off.
+    public static String desensitizeSql(String sql, StatementBase stmt) {
+        return Config.enable_sql_desensitize_in_log ? desensitizedSql(stmt) : sql;
+    }
+
+    // The statement with literals as `?`, or a placeholder when there is none; never throws, as it runs on
+    // failure paths.
+    private static String desensitizedSql(StatementBase stmt) {
+        if (stmt == null) {
+            return DESENSITIZED;
+        }
+        try {
+            return AstToSQLBuilder.toDesensitizedSQL(stmt);
+        } catch (Throwable t) {
+            return DESENSITIZED;
+        }
+    }
+
+    // Under enable_sql_desensitize_in_log, text that can quote SQL values (exception messages, unparsed SQL)
+    // stays out of logs.
+    public static String desensitizeText(String text) {
+        return Config.enable_sql_desensitize_in_log ? DESENSITIZED : text;
+    }
+
+    // A failure for a log line that prints only its message. Under enable_sql_desensitize_in_log, its type and error
+    // code take the place of the message, which can quote SQL values.
+    public static String desensitizeMessage(Throwable e) {
+        if (!Config.enable_sql_desensitize_in_log) {
+            return e.getMessage();
+        }
+        Enum<?> code = null;
+        if (e instanceof StarRocksException sre) {
+            code = sre.getErrorCode() != null ? sre.getErrorCode() : sre.getInternalErrorCode();
+        } else if (e instanceof ErrorReportException ere) {
+            code = ere.getErrorCode();
+        }
+        return e.getClass().getName() + (code == null ? "" : "(" + code.name() + ")") + ": " + DESENSITIZED;
+    }
+
+    // desensitizeMessage for a failure formatted into the line as a whole, which prints "type: message" when off.
+    public static String desensitizeToString(Throwable e) {
+        return Config.enable_sql_desensitize_in_log ? desensitizeMessage(e) : String.valueOf(e);
+    }
+
+    // Keeps exception types and stack frames, drops messages; returns {@code e} itself when desensitize is off.
+    public static Throwable desensitize(Throwable e) {
+        if (!Config.enable_sql_desensitize_in_log || e == null) {
+            return e;
+        }
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        seen.add(e);
+        return withoutMessage(e, 0, seen);
+    }
+
+    // Copies the cause chain and suppressed exceptions once each; they can refer back to each other.
+    private static Throwable withoutMessage(Throwable e, int depth, Set<Throwable> seen) {
+        final int maxDepth = 20;
+        Throwable cause = e.getCause() != null && depth < maxDepth && seen.add(e.getCause())
+                ? withoutMessage(e.getCause(), depth + 1, seen) : null;
+        Throwable copy = new DesensitizedThrowable(e.getClass().getName(), cause);
+        copy.setStackTrace(e.getStackTrace());
+        for (Throwable suppressed : e.getSuppressed()) {
+            if (depth < maxDepth && seen.add(suppressed)) {
+                copy.addSuppressed(withoutMessage(suppressed, depth + 1, seen));
+            }
+        }
+        return copy;
+    }
+
+    // Log4j prints getClass().getName() + message, so the original type travels as the message.
+    private static final class DesensitizedThrowable extends Throwable {
+        DesensitizedThrowable(String originalClassName, Throwable cause) {
+            super(originalClassName, cause);
         }
     }
 }

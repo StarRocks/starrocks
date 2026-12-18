@@ -14,28 +14,33 @@
 
 #include <gtest/gtest.h>
 #include <lz4/lz4.h>
+#include <velocypack/vpack.h>
 
+#include <algorithm>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <vector>
 
 #include "base/testutil/assert.h"
 #include "base/testutil/parallel_test.h"
+#include "base/utility/defer_op.h"
+#include "column/chunk_factory.h"
 #include "column/column_access_path.h"
 #include "column/column_helper.h"
+#include "column/fixed_length_column.h"
 #include "column/json_column.h"
 #include "column/nullable_column.h"
 #include "column/vectorized_fwd.h"
 #include "common/config_json_flat_fwd.h"
+#include "common/config_scan_io_fwd.h"
 #include "common/statusor.h"
 #include "fs/fs.h"
 #include "fs/fs_memory.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "gutil/casts.h"
-#include "storage/aggregate_type.h"
 #include "storage/chunk_helper.h"
-#include "storage/chunk_iterator.h"
-#include "storage/flat_json_config.h"
+#include "storage/flat_json_metrics.h"
 #include "storage/olap_common.h"
 #include "storage/rowset/column_iterator.h"
 #include "storage/rowset/column_reader.h"
@@ -46,14 +51,52 @@
 #include "storage/rowset/segment_writer.h"
 #include "storage/tablet_schema_helper.h"
 #include "storage/types.h"
+#include "storage_primitive/aggregate_type.h"
+#include "storage_primitive/chunk_iterator.h"
+#include "storage_primitive/flat_json_config.h"
+#include "testutil/global_dict_test_helper.h"
 #include "types/json_value.h"
 #include "types/logical_type.h"
-#include "util/json_flattener.h"
 
 namespace starrocks {
 
 // NOLINTNEXTLINE
 static const std::string TEST_DIR = "/flat_json_column_rw_test";
+
+namespace {
+
+class TestJsonColumnIterator final : public ColumnIterator {
+public:
+    explicit TestJsonColumnIterator(MutableColumnPtr source) : _source(std::move(source)) {}
+
+    Status seek_to_first() override {
+        _current = 0;
+        return Status::OK();
+    }
+
+    Status seek_to_ordinal(ordinal_t ord) override {
+        _current = std::min<size_t>(static_cast<size_t>(ord), _source->size());
+        return Status::OK();
+    }
+
+    ordinal_t num_rows() const override { return _source->size(); }
+
+    Status next_batch(size_t* n, Column* dst) override {
+        size_t rows = std::min(*n, _source->size() - _current);
+        dst->append(*_source, _current, rows);
+        _current += rows;
+        *n = rows;
+        return Status::OK();
+    }
+
+    ordinal_t get_current_ordinal() const override { return static_cast<ordinal_t>(_current); }
+
+private:
+    MutableColumnPtr _source;
+    size_t _current = 0;
+};
+
+} // namespace
 
 class FlatJsonColumnRWTest : public testing::Test {
 public:
@@ -162,6 +205,7 @@ protected:
 protected:
     std::shared_ptr<TabletSchema> _dummy_segment_schema;
     std::shared_ptr<ColumnMetaPB> _meta;
+    MemPool _mem_pool;
 };
 
 TEST_F(FlatJsonColumnRWTest, testNormalJson) {
@@ -228,6 +272,33 @@ TEST_F(FlatJsonColumnRWTest, testNormalJsonWithPath) {
     EXPECT_EQ("{a: 4, b: 24}", read_json->debug_item(3));
 }
 
+TEST_F(FlatJsonColumnRWTest, testJsonExtractIteratorUsesLocalRuntimeState) {
+    MutableColumnPtr source = JsonColumn::create();
+    auto* json_col = down_cast<JsonColumn*>(source.get());
+    ASSIGN_OR_ABORT(auto jv1, JsonValue::parse("{\"a\": 1, \"b\": 21}"));
+    ASSIGN_OR_ABORT(auto jv2, JsonValue::parse("{\"a\": 2, \"b\": 22}"));
+    json_col->append(&jv1);
+    json_col->append(&jv2);
+
+    ASSIGN_OR_ABORT(auto iter, create_json_extract_iterator(std::make_unique<TestJsonColumnIterator>(std::move(source)),
+                                                            false, "a", LogicalType::TYPE_BIGINT));
+
+    ColumnIteratorOptions iter_opts;
+    OlapReaderStatistics stats;
+    iter_opts.stats = &stats;
+    ASSERT_OK(iter->init(iter_opts));
+
+    auto result = Int64Column::create();
+    size_t rows_read = 2;
+    ASSERT_OK(iter->next_batch(&rows_read, result.get()));
+
+    ASSERT_EQ(2, rows_read);
+    ASSERT_EQ(2, result->size());
+    EXPECT_EQ(1, result->get_data()[0]);
+    EXPECT_EQ(2, result->get_data()[1]);
+    EXPECT_EQ(1, stats.extract_json_hits["$.a"]);
+}
+
 TEST_F(FlatJsonColumnRWTest, testNormalFlatJsonWithPath) {
     MutableColumnPtr write_col = JsonColumn::create();
     auto* json_col = down_cast<JsonColumn*>(write_col.get());
@@ -292,6 +363,76 @@ TEST_F(FlatJsonColumnRWTest, testNormalFlatJsonWithoutPath) {
     ASSERT_EQ(0, read_json->get_flat_fields().size());
     EXPECT_EQ("{\"a\": 1, \"b\": 21}", read_json->debug_item(0));
     EXPECT_EQ("{\"a\": 4, \"b\": 24}", read_json->debug_item(3));
+}
+
+TEST_F(FlatJsonColumnRWTest, testWriteFallbackIsCountedAndLogged) {
+    // The write path undoes the flattening in place -- sub-writers dropped, is_flat cleared, children
+    // removed -- and then writes the column as plain JSON. Nothing about the finished segment says it was
+    // meant to be flat, and flat_json_segment_write_total was already incremented on the way in, so it
+    // counts this as a flat segment write. Without a counter of its own the fallback is invisible.
+    int32_t old_limit = config::olap_string_max_length;
+    config::olap_string_max_length = 64;
+    DeferOp reset_limit([&]() { config::olap_string_max_length = old_limit; });
+
+    MutableColumnPtr write_col = JsonColumn::create();
+    auto* json_col = down_cast<JsonColumn*>(write_col.get());
+    std::string oversized(200, 'n');
+    ASSIGN_OR_ABORT(auto jv1, JsonValue::parse(R"({"a": 1, "s": "s1"})"));
+    ASSIGN_OR_ABORT(auto jv2, JsonValue::parse(R"({"a": 2, "s": "s2"})"));
+    ASSIGN_OR_ABORT(auto jv3, JsonValue::parse(R"({"a": 3, "s": "s3"})"));
+    ASSIGN_OR_ABORT(auto jv4, JsonValue::parse(R"({"a": 4, "s": "s4"})"));
+    ASSIGN_OR_ABORT(auto jv5, JsonValue::parse(R"({"a": 5, "s": ")" + oversized + R"("})"));
+    json_col->append(&jv1);
+    json_col->append(&jv2);
+    json_col->append(&jv3);
+    json_col->append(&jv4);
+    json_col->append(&jv5);
+
+    int64_t before = FlatJsonMetrics::instance()->flat_json_write_fallback_total.value();
+
+    MutableColumnPtr read_col = JsonColumn::create();
+    ColumnWriterOptions writer_opts;
+    writer_opts.need_flat = true;
+    test_json(writer_opts, "/test_flat_json_write_fallback.data", write_col, read_col, nullptr);
+
+    EXPECT_EQ(before + 1, FlatJsonMetrics::instance()->flat_json_write_fallback_total.value());
+    EXPECT_FALSE(_meta->json_meta().is_flat());
+    auto* read_json = down_cast<JsonColumn*>(read_col.get());
+    EXPECT_EQ(5, read_json->size());
+    EXPECT_EQ(R"({"a": 1, "s": "s1"})", read_json->debug_item(0));
+    EXPECT_EQ(R"({"a": 4, "s": "s4"})", read_json->debug_item(3));
+}
+
+TEST_F(FlatJsonColumnRWTest, testNothingWorthFlatteningIsNotAFallback) {
+    // Every row carries a different key, so each path is present in 1 of 5 rows -- below
+    // json_flat_sparsity_factory -- and the deriver returns nothing. That reaches finish() through the
+    // same failure branch as a real fallback, and counting or warning about it would fire on ordinary
+    // tables of unstructured documents, which is exactly the noise that makes a warning worthless.
+    MutableColumnPtr write_col = JsonColumn::create();
+    auto* json_col = down_cast<JsonColumn*>(write_col.get());
+    ASSIGN_OR_ABORT(auto jv1, JsonValue::parse(R"({"k1": 1})"));
+    ASSIGN_OR_ABORT(auto jv2, JsonValue::parse(R"({"k2": 2})"));
+    ASSIGN_OR_ABORT(auto jv3, JsonValue::parse(R"({"k3": 3})"));
+    ASSIGN_OR_ABORT(auto jv4, JsonValue::parse(R"({"k4": 4})"));
+    ASSIGN_OR_ABORT(auto jv5, JsonValue::parse(R"({"k5": 5})"));
+    json_col->append(&jv1);
+    json_col->append(&jv2);
+    json_col->append(&jv3);
+    json_col->append(&jv4);
+    json_col->append(&jv5);
+
+    int64_t before = FlatJsonMetrics::instance()->flat_json_write_fallback_total.value();
+
+    MutableColumnPtr read_col = JsonColumn::create();
+    ColumnWriterOptions writer_opts;
+    writer_opts.need_flat = true;
+    test_json(writer_opts, "/test_flat_json_no_paths.data", write_col, read_col, nullptr);
+
+    EXPECT_EQ(before, FlatJsonMetrics::instance()->flat_json_write_fallback_total.value());
+    EXPECT_FALSE(_meta->json_meta().is_flat());
+    auto* read_json = down_cast<JsonColumn*>(read_col.get());
+    EXPECT_EQ(5, read_json->size());
+    EXPECT_EQ(R"({"k1": 1})", read_json->debug_item(0));
 }
 
 TEST_F(FlatJsonColumnRWTest, testNullNormalFlatJson) {
@@ -2168,7 +2309,7 @@ TEST_F(FlatJsonColumnRWTest, testGetIORangeVec) {
 GROUP_SLOW_TEST_F(FlatJsonColumnRWTest, testJsonColumnCompression) {
     constexpr size_t num_rows = 16 * 4096; // Generate several MBs of data
     // Construct JSON objects with the same schema
-    auto col = ChunkHelper::column_from_field_type(TYPE_JSON, true);
+    auto col = ChunkFactory::column_from_field_type(TYPE_JSON, true);
     col->reserve(num_rows);
     std::string json_strings;
     std::vector<std::string> kind_dict = {"commit", "rebase", "merge"};
@@ -2500,6 +2641,122 @@ TEST_F(FlatJsonColumnRWTest, testSegmentWriterIteratorWithMixedDataTypes) {
     }
 }
 
+// A path the flattener stores as a VARCHAR sub-column holds JSON strings. Reading it through a JSON-typed
+// extended column must hand those strings back as JSON strings -- one that reads like JSON text included --
+// and must not cast the sub-column to JSON, which parses such a string into an object. Numeric sub-columns read
+// as JSON keep their numbers. (Every row holds every path: a sparse path or a JSON null would keep it out of
+// the scalar sub-columns this test is about.)
+TEST_F(FlatJsonColumnRWTest, testJsonTypedExtendedColumnOverScalarSubColumns) {
+    TabletSchemaPB schema_pb;
+    {
+        ColumnPB* json_column = schema_pb.add_column();
+        json_column->set_unique_id(0);
+        json_column->set_name("json_col");
+        json_column->set_type("json");
+        json_column->set_is_nullable(true);
+    }
+    auto tablet_schema = TabletSchema::create(schema_pb);
+
+    std::vector<std::string> json_strings = {
+            R"({"s": "{\"a\":1}", "n": 1, "d": 1.5})",
+            R"({"s": "[1,2]", "n": -2, "d": 2.5})",
+            R"({"s": "plain", "n": 3, "d": 3.5})",
+            R"({"s": "", "n": 4, "d": 4.5})",
+    };
+
+    std::string file_name = TEST_DIR + "/test_json_typed_extended_column.data";
+    auto fs = std::make_shared<MemoryFileSystem>();
+    ASSERT_TRUE(fs->create_dir(TEST_DIR).ok());
+    {
+        SegmentWriterOptions opts;
+        opts.flat_json_config = std::make_shared<FlatJsonConfig>();
+        opts.flat_json_config->set_flat_json_enabled(true);
+        ASSIGN_OR_ABORT(auto wfile, fs->new_writable_file(file_name));
+        auto segment_writer = std::make_unique<SegmentWriter>(std::move(wfile), 0, tablet_schema, opts);
+        ASSERT_OK(segment_writer->init());
+        auto json_column = JsonColumn::create();
+        for (const auto& json_str : json_strings) {
+            JsonValue json_value;
+            ASSERT_OK(JsonValue::parse(json_str, &json_value));
+            json_column->append(&json_value);
+        }
+        SchemaPtr chunk_schema = std::make_shared<Schema>(tablet_schema->schema());
+        auto chunk = std::make_shared<Chunk>(Columns{json_column}, chunk_schema);
+        ASSERT_OK(segment_writer->append_chunk(*chunk));
+        uint64_t index_size, segment_file_size;
+        ASSERT_OK(segment_writer->finalize_columns(&index_size));
+        ASSERT_OK(segment_writer->finalize_footer(&segment_file_size));
+    }
+
+    ASSIGN_OR_ABORT(auto segment, Segment::open(fs, FileInfo{file_name}, 0, tablet_schema));
+    {
+        // The shape this test needs: every path is a scalar sub-column. Assert it so the test fails loudly if
+        // the flattener changes instead of silently no longer reaching the conversion.
+        const auto* reader = segment->column_with_uid(0);
+        ASSERT_TRUE(reader != nullptr);
+        ASSERT_TRUE(reader->is_flat_json());
+        std::map<std::string, LogicalType> types;
+        for (const auto& sub : *reader->sub_readers()) {
+            types[sub->name()] = sub->column_type();
+        }
+        ASSERT_EQ(TYPE_VARCHAR, types["s"]);
+        ASSERT_EQ(TYPE_BIGINT, types["n"]);
+        ASSERT_EQ(TYPE_DOUBLE, types["d"]);
+    }
+
+    OlapReaderStatistics reader_stats;
+    ColumnIteratorOptions column_opts;
+    column_opts.stats = &reader_stats;
+    ASSIGN_OR_ABORT(auto read_file, fs->new_random_access_file(file_name));
+    column_opts.read_file = read_file.get();
+
+    auto read_as_json = [&](const std::string& field) -> MutableColumnPtr {
+        ASSIGN_OR_ABORT(auto path, ColumnAccessPath::create(TAccessPathType::FIELD, "$", 0));
+        ColumnAccessPath::insert_json_path(path.get(), TYPE_JSON, field);
+        TabletColumn col(STORAGE_AGGREGATE_NONE, TYPE_JSON, true);
+        col.set_unique_id(123);
+        col.set_extended_info(std::make_unique<ExtendedColumnInfo>(path.get(), 0));
+        ASSIGN_OR_ABORT(auto column_iter, segment->new_column_iterator_or_default(col, path.get()));
+        CHECK_OK(column_iter->init(column_opts));
+        CHECK_OK(column_iter->seek_to_first());
+        size_t count = json_strings.size();
+        auto column = ColumnHelper::create_column(TypeDescriptor::create_json_type(), true);
+        CHECK_OK(column_iter->next_batch(&count, column.get()));
+        CHECK_EQ(json_strings.size(), column->size());
+        return column;
+    };
+
+    {
+        auto column = read_as_json("s");
+        const std::vector<std::string> expected{R"({"a":1})", "[1,2]", "plain", ""};
+        for (size_t i = 0; i < expected.size(); ++i) {
+            vpack::Slice slice = column->get(i).get_json()->to_vslice();
+            EXPECT_TRUE(slice.isString()) << "row " << i << ": " << column->get(i).get_json()->to_string_uncheck();
+            if (slice.isString()) {
+                EXPECT_EQ(expected[i], slice.copyString());
+            }
+        }
+    }
+    {
+        auto column = read_as_json("n");
+        const std::vector<int64_t> expected{1, -2, 3, 4};
+        for (size_t i = 0; i < expected.size(); ++i) {
+            vpack::Slice slice = column->get(i).get_json()->to_vslice();
+            ASSERT_TRUE(slice.isInteger()) << "row " << i;
+            EXPECT_EQ(expected[i], slice.getInt());
+        }
+    }
+    {
+        auto column = read_as_json("d");
+        const std::vector<double> expected{1.5, 2.5, 3.5, 4.5};
+        for (size_t i = 0; i < expected.size(); ++i) {
+            vpack::Slice slice = column->get(i).get_json()->to_vslice();
+            ASSERT_TRUE(slice.isDouble()) << "row " << i;
+            EXPECT_EQ(expected[i], slice.getDouble());
+        }
+    }
+}
+
 TEST_F(FlatJsonColumnRWTest, test_json_global_dict) {
     // Test JSON global dictionary functionality
     auto fs = std::make_shared<MemoryFileSystem>();
@@ -2554,13 +2811,9 @@ TEST_F(FlatJsonColumnRWTest, test_json_global_dict) {
     // Write data with global dictionary
     {
         // Create global dictionary for sub-columns
-        GlobalDictByNameMaps global_dicts;
-        GlobalDictMap name_dict = {{"Alice", 0}, {"Bob", 1}, {"Charlie", 2}};
-        GlobalDictMap city_dict = {{"Beijing", 0}, {"Shanghai", 1}, {"Guangzhou", 2}};
-
-        // Store dictionaries with column names
-        global_dicts["test_json.name"] = GlobalDictsWithVersion<GlobalDictMap>{name_dict, 1};
-        global_dicts["test_json.city"] = GlobalDictsWithVersion<GlobalDictMap>{city_dict, 1};
+        GlobalDictByNameMaps global_dicts = PaddedGlobalDictBuilder::build_by_name(
+                &_mem_pool, {{"test_json.name", {{"Alice", 0}, {"Bob", 1}, {"Charlie", 2}}},
+                             {"test_json.city", {{"Beijing", 0}, {"Shanghai", 1}, {"Guangzhou", 2}}}});
 
         SegmentWriterOptions opts;
         opts.global_dicts = &global_dicts;
@@ -2600,13 +2853,8 @@ TEST_F(FlatJsonColumnRWTest, test_json_global_dict) {
         ASSIGN_OR_ABORT(auto wfile2, fs->new_writable_file(file_name + "_invalid"));
 
         // Create incomplete dictionary that doesn't contain all values
-        GlobalDictByNameMaps invalid_global_dicts;
-
-        GlobalDictMap incomplete_name_dict;
-        incomplete_name_dict["Alice"] = 0;
-        incomplete_name_dict["Bob"] = 1;
-
-        invalid_global_dicts["test_json.name"] = GlobalDictsWithVersion<GlobalDictMap>{incomplete_name_dict, 1};
+        GlobalDictByNameMaps invalid_global_dicts =
+                PaddedGlobalDictBuilder::build_by_name(&_mem_pool, {{"test_json.name", {{"Alice", 0}, {"Bob", 1}}}});
 
         SegmentWriterOptions seg_opts;
         seg_opts.global_dicts = &invalid_global_dicts;
@@ -2648,14 +2896,13 @@ TEST_F(FlatJsonColumnRWTest, test_json_global_dict) {
         ASSIGN_OR_ABORT(auto wfile3, fs->new_writable_file(file_name + "_different_types"));
 
         // Create global dictionary expecting consistent data types
-        GlobalDictByNameMaps type_consistent_global_dicts;
-        GlobalDictMap name_dict = {{"Alice", 0}, {"Bob", 1}, {"Charlie", 2}, {"David", 3}, {"Eve", 4}, {"Frank", 5}};
-        GlobalDictMap age_dict = {{"30", 0}, {"25", 1}, {"28", 2}, {"35", 3}, {"29", 4}, {"33", 5}}; // All as strings
-        GlobalDictMap city_dict = {{"Beijing", 0}, {"Shanghai", 1}, {"Guangzhou", 2}, {"Shenzhen", 3}, {"Chengdu", 4}};
-
-        type_consistent_global_dicts["test_json.name"] = GlobalDictsWithVersion<GlobalDictMap>{name_dict, 1};
-        type_consistent_global_dicts["test_json.age"] = GlobalDictsWithVersion<GlobalDictMap>{age_dict, 1};
-        type_consistent_global_dicts["test_json.city"] = GlobalDictsWithVersion<GlobalDictMap>{city_dict, 1};
+        GlobalDictByNameMaps type_consistent_global_dicts = PaddedGlobalDictBuilder::build_by_name(
+                &_mem_pool,
+                {{"test_json.name", {{"Alice", 0}, {"Bob", 1}, {"Charlie", 2}, {"David", 3}, {"Eve", 4}, {"Frank", 5}}},
+                 {"test_json.age",
+                  {{"30", 0}, {"25", 1}, {"28", 2}, {"35", 3}, {"29", 4}, {"33", 5}}}, // All as strings
+                 {"test_json.city",
+                  {{"Beijing", 0}, {"Shanghai", 1}, {"Guangzhou", 2}, {"Shenzhen", 3}, {"Chengdu", 4}}}});
 
         SegmentWriterOptions seg_opts3;
         seg_opts3.global_dicts = &type_consistent_global_dicts;
@@ -2698,16 +2945,12 @@ TEST_F(FlatJsonColumnRWTest, test_json_global_dict) {
         ASSIGN_OR_ABORT(auto wfile4, fs->new_writable_file(file_name + "_complex_types"));
 
         // Create global dictionary for nested fields
-        GlobalDictByNameMaps complex_global_dicts;
-        GlobalDictMap user_id_dict = {{"1001", 0}, {"1002", 1}, {"1003", 2}, {"1004", 3}, {"1005", 4}};
-        GlobalDictMap user_name_dict = {{"Alice", 0}, {"Bob", 1}, {"Charlie", 2}, {"David", 3}, {"Eve", 4}};
-        GlobalDictMap user_active_dict = {{"true", 0}, {"false", 1}};
-        GlobalDictMap user_score_dict = {{"95.5", 0}, {"88", 1}, {"92.0", 2}, {"85.5", 3}, {"90", 4}};
-
-        complex_global_dicts["test_json.user.id"] = GlobalDictsWithVersion<GlobalDictMap>{user_id_dict, 1};
-        complex_global_dicts["test_json.user.name"] = GlobalDictsWithVersion<GlobalDictMap>{user_name_dict, 1};
-        complex_global_dicts["test_json.user.active"] = GlobalDictsWithVersion<GlobalDictMap>{user_active_dict, 1};
-        complex_global_dicts["test_json.user.score"] = GlobalDictsWithVersion<GlobalDictMap>{user_score_dict, 1};
+        GlobalDictByNameMaps complex_global_dicts = PaddedGlobalDictBuilder::build_by_name(
+                &_mem_pool,
+                {{"test_json.user.id", {{"1001", 0}, {"1002", 1}, {"1003", 2}, {"1004", 3}, {"1005", 4}}},
+                 {"test_json.user.name", {{"Alice", 0}, {"Bob", 1}, {"Charlie", 2}, {"David", 3}, {"Eve", 4}}},
+                 {"test_json.user.active", {{"true", 0}, {"false", 1}}},
+                 {"test_json.user.score", {{"95.5", 0}, {"88", 1}, {"92.0", 2}, {"85.5", 3}, {"90", 4}}}});
 
         SegmentWriterOptions seg_opts4;
         seg_opts4.global_dicts = &complex_global_dicts;
@@ -2743,6 +2986,328 @@ TEST_F(FlatJsonColumnRWTest, test_json_global_dict) {
     // Clean up additional test files
     ASSERT_OK(fs->delete_file(file_name + "_different_types"));
     ASSERT_OK(fs->delete_file(file_name + "_complex_types"));
+}
+
+// What this pins: use_zstd_compression on a JSON column reaches the flat sub-columns, so one of
+// them actually builds a compression dictionary. (It does NOT pin the child metas inheriting
+// compression_level: get_block_compression_codec falls back to a default ZSTD instance for an
+// out-of-range level rather than returning null, so that line could be removed and this test
+// would still pass.)
+TEST_F(FlatJsonColumnRWTest, testZstdCompressionOnFlatJson) {
+    auto fs = std::make_shared<MemoryFileSystem>();
+    ASSERT_TRUE(fs->create_dir(TEST_DIR).ok());
+    const std::string fname = TEST_DIR + "/test_e4_zstd_compression_dict_flat_json.data";
+    auto segment = create_dummy_segment(fs, fname);
+
+    // Rows with a stable extractable "role" and a large per-row "content" string
+    // (~2KB) so whichever sub-column (or the remain blob) holds it is a PLAIN
+    // string past the compression-dict sample gate. The row count is what makes the
+    // dictionary reachable at all: one page is sampled and the next eight are the trial,
+    // all nine written without it, so the column has to run well past ten 64KB pages --
+    // 900 x ~2KB is about 27 of them, rather than the ten a smaller corpus would land on.
+    const int N = 900;
+    auto write_col = JsonColumn::create();
+    auto* json_col = down_cast<JsonColumn*>(write_col.get());
+    for (int i = 0; i < N; i++) {
+        std::string filler;
+        for (int k = 0; k < 40; k++) {
+            filler += "shared scaffolding tokens that repeat across rows ";
+        }
+        std::string raw =
+                std::string("{\"role\":\"assistant\",\"content\":\"msg ") + std::to_string(i) + " " + filler + "\"}";
+        ASSIGN_OR_ABORT(auto jv, JsonValue::parse(raw));
+        json_col->append(&jv);
+    }
+
+    ColumnWriterOptions writer_opts;
+    writer_opts.need_flat = true;
+    writer_opts.use_zstd_compression = true; // enable compression dict
+    // Whether a dictionary pays on this corpus is not what this test is about, and the answer
+    // moves with the filler; the decision itself is covered by the
+    // zstd_compression_dict_{dropped,kept}_when_it_*pay* cases. A negative threshold keeps it
+    // regardless -- and asserts, in passing, that the parent's threshold reaches the children.
+    writer_opts.zstd_compression_dict_min_gain = -1.0;
+
+    TabletColumn json_tablet_column = create_with_default_value<TYPE_JSON>("");
+    {
+        ASSIGN_OR_ABORT(auto wfile, fs->new_writable_file(fname));
+        writer_opts.meta = _meta.get();
+        writer_opts.meta->set_column_id(0);
+        writer_opts.meta->set_unique_id(0);
+        writer_opts.meta->set_type(TYPE_JSON);
+        writer_opts.meta->set_length(0);
+        writer_opts.meta->set_encoding(DEFAULT_ENCODING);
+        writer_opts.meta->set_compression(starrocks::ZSTD); // compression dict requires ZSTD
+        // Mimic segment_writer, which stamps the table compression_level (default
+        // -1), so the flat-JSON child metas inherit a real level instead of the proto
+        // default 0 -- the propagation this test guards.
+        writer_opts.meta->set_compression_level(-1);
+        writer_opts.meta->set_is_nullable(false);
+
+        ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(writer_opts, &json_tablet_column, wfile.get()));
+        ASSERT_OK(writer->init());
+        ASSERT_TRUE(writer->append(*write_col).ok());
+        ASSERT_TRUE(writer->finish().ok());
+        ASSERT_TRUE(writer->write_data().ok());
+        ASSERT_TRUE(writer->write_ordinal_index().ok());
+        ASSERT_TRUE(wfile->close().ok());
+    }
+
+    // compression dict built a compression dictionary somewhere for this JSON column -- either on the
+    // top-level blob (non-flat fallback) or on a flat string/JSON sub-column.
+    bool has_dict = _meta->has_zstd_compression_dict_page() && _meta->zstd_compression_dict_page().size() > 0;
+    for (int i = 0; i < _meta->children_columns_size() && !has_dict; i++) {
+        const auto& child = _meta->children_columns(i);
+        if (child.has_zstd_compression_dict_page() && child.zstd_compression_dict_page().size() > 0) {
+            has_dict = true;
+        }
+    }
+    ASSERT_TRUE(has_dict)
+            << "compression dict built no compression dictionary for the JSON column (top-level or any sub-column)";
+
+    // Roundtrip: read every row back.
+    {
+        ASSIGN_OR_ABORT(auto reader, ColumnReader::create(_meta.get(), segment.get(), nullptr));
+        ASSIGN_OR_ABORT(auto iter, reader->new_iterator());
+        ASSIGN_OR_ABORT(auto read_file, fs->new_random_access_file(fname));
+        ColumnIteratorOptions iter_opts;
+        OlapReaderStatistics stats;
+        iter_opts.stats = &stats;
+        iter_opts.read_file = read_file.get();
+        ASSERT_OK(iter->init(iter_opts));
+        ASSERT_OK(iter->seek_to_first());
+        auto read_col = JsonColumn::create();
+        size_t rows_read = N;
+        ASSERT_OK(iter->next_batch(&rows_read, read_col.get()));
+        ASSERT_EQ(static_cast<size_t>(N), read_col->size());
+    }
+}
+
+// Regression for reading a JSON subfield whose INTERMEDIATE level is stored as a JSON sub-column.
+//
+// JsonPathDeriver::_dfs_finalize() stores a node as one JSON sub-column as soon as the node carries
+// both object and scalar values inside the same segment, so a single row holding `{"a": 4}` next to
+// rows holding `{"a":{"b":{"c":..,"d":..}}}` collapses the whole subtree into the sub-column "a" of
+// type JSON. The descendants then live INSIDE that sub-column -- they are not in remain -- while the
+// remain bloom filter only ever learns the DIRECT children of the collapsed node ("b"), never the
+// leaves ("c"/"d"). Segment::_new_extended_column_iterator() used to read the bloom miss as "this
+// segment has no such field" and hand back an all-NULL iterator, so every typed read of `a.b.c` /
+// `a.b.d` silently produced NULL although `select j` still showed the value on disk. That is not
+// only a projection returning NULL: the same iterator feeds predicates, joins, sorts, aggregates and
+// DELETE, so rows disappear from WHERE, sums come out short and a DELETE reports success while
+// leaving matching rows behind.
+TEST_F(FlatJsonColumnRWTest, testDeepFieldUnderJsonAncestorSubColumn) {
+    const std::string kJsonColumnName = "json_col";
+    TabletSchemaPB schema_pb;
+    {
+        ColumnPB* json_column = schema_pb.add_column();
+        json_column->set_unique_id(0);
+        json_column->set_name(kJsonColumnName);
+        json_column->set_type("json");
+        json_column->set_is_nullable(true);
+    }
+    auto tablet_schema = TabletSchema::create(schema_pb);
+
+    // Row 4 is the odd one out: its "a" is a scalar, which makes the flattener keep the whole "a"
+    // subtree in a single JSON sub-column instead of flattening "a.b.c" / "a.b.d".
+    // "o" stays a normal intermediate node (only "o.inner" is stored) and "p" a normal scalar leaf.
+    std::vector<std::string> json_strings = {R"({"a": {"b": {"c": 1, "d": 2}}, "k": 1, "o": {"inner": 1}, "p": 1})",
+                                             R"({"a": {"b": {"c": 2, "d": 4}}, "k": 2, "o": {"inner": 2}, "p": 2})",
+                                             R"({"a": {"b": {"c": 3, "d": 6}}, "k": 3, "o": {"inner": 3}, "p": 3})",
+                                             R"({"a": 4, "k": 4, "o": {"inner": 4}, "p": 4})",
+                                             R"({"a": {"b": {"c": 5, "d": 10}}, "k": 5, "o": {"inner": 5}, "p": 5})",
+                                             R"({"a": {"b": {"c": 6, "d": 12}}, "k": 6, "o": {"inner": 6}, "p": 6})"};
+
+    std::string file_name = TEST_DIR + "/test_json_ancestor_subcolumn.data";
+    auto fs = std::make_shared<MemoryFileSystem>();
+    ASSERT_TRUE(fs->create_dir(TEST_DIR).ok());
+
+    {
+        SegmentWriterOptions opts;
+        opts.flat_json_config = std::make_shared<FlatJsonConfig>();
+        opts.flat_json_config->set_flat_json_enabled(true);
+        ASSIGN_OR_ABORT(auto wfile, fs->new_writable_file(file_name));
+        auto segment_writer = std::make_unique<SegmentWriter>(std::move(wfile), 0, tablet_schema, opts);
+        ASSERT_OK(segment_writer->init());
+
+        auto json_column = JsonColumn::create();
+        for (const auto& json_str : json_strings) {
+            JsonValue json_value;
+            ASSERT_OK(JsonValue::parse(json_str, &json_value));
+            json_column->append(&json_value);
+        }
+
+        SchemaPtr chunk_schema = std::make_shared<Schema>(tablet_schema->schema());
+        auto chunk = std::make_shared<Chunk>(Columns{json_column}, chunk_schema);
+        ASSERT_OK(segment_writer->append_chunk(*chunk));
+        uint64_t index_size, segment_file_size;
+        ASSERT_OK(segment_writer->finalize_columns(&index_size));
+        ASSERT_OK(segment_writer->finalize_footer(&segment_file_size));
+    }
+
+    ASSIGN_OR_ABORT(auto segment, Segment::open(fs, FileInfo{file_name}, 0, tablet_schema));
+
+    {
+        // The shape this regression needs: "a" is one JSON sub-column, its descendants are NOT
+        // sub-columns of their own. Assert it so the test fails loudly if the flattener changes,
+        // instead of silently no longer reproducing the bug.
+        const auto* reader = segment->column_with_uid(0);
+        ASSERT_TRUE(reader != nullptr);
+        ASSERT_TRUE(reader->is_flat_json());
+        auto [begin, end] = reader->user_sub_reader_range();
+        std::vector<std::string> names;
+        LogicalType a_type = TYPE_NONE;
+        for (size_t i = begin; i < end; ++i) {
+            const auto& sub = (*reader->sub_readers())[i];
+            names.emplace_back(sub->name());
+            if (sub->name() == "a") {
+                a_type = sub->column_type();
+            }
+        }
+        ASSERT_EQ(std::vector<std::string>({"a", "k", "o.inner", "p"}), names);
+        ASSERT_EQ(TYPE_JSON, a_type);
+    }
+
+    {
+        // The whole column still reads back intact -- the data is on disk, only the subfield read
+        // path was wrong, which is why no re-import is needed to recover from this bug.
+        OlapReaderStatistics stats;
+        SegmentReadOptions read_opts;
+        read_opts.fs = fs;
+        read_opts.tablet_schema = tablet_schema;
+        read_opts.stats = &stats;
+        ASSIGN_OR_ABORT(auto segment_iterator, segment->new_iterator(*tablet_schema->schema(), read_opts));
+
+        auto read_chunk = std::make_shared<Chunk>();
+        read_chunk->append_column(ColumnHelper::create_column(TypeDescriptor::create_json_type(), true), 0);
+        ASSERT_OK(segment_iterator->get_next(read_chunk.get()));
+        ASSERT_EQ(read_chunk->num_rows(), json_strings.size());
+        auto read_json_column = read_chunk->get_column_by_index(0);
+        for (size_t i = 0; i < json_strings.size(); ++i) {
+            JsonValue expected_json;
+            ASSERT_OK(JsonValue::parse(json_strings[i], &expected_json));
+            ASSERT_EQ(expected_json.to_string().value(), read_json_column->get(i).get_json()->to_string().value());
+        }
+    }
+
+    {
+        OlapReaderStatistics reader_stats;
+        ColumnIteratorOptions column_opts;
+        column_opts.stats = &reader_stats;
+        ASSIGN_OR_ABORT(auto read_file, fs->new_random_access_file(file_name));
+        column_opts.read_file = read_file.get();
+
+        // clang-format off
+        std::vector<std::tuple<std::string, LogicalType, std::string>> fields = {
+            // THE BUG: two levels below the JSON sub-column "a". The leaf name never reaches the
+            // remain bloom filter, so these used to come back all-NULL.
+            {"a.b.d", TYPE_BIGINT, "[2, 4, 6, NULL, 10, 12]"},
+            {"a.b.c", TYPE_BIGINT, "[1, 2, 3, NULL, 5, 6]"},
+            {"a.b.c", TYPE_VARCHAR, "['1', '2', '3', NULL, '5', '6']"},
+            // a leaf that really is absent, below the same JSON ancestor: NULL is the right answer
+            {"a.b.zz", TYPE_BIGINT, "[NULL, NULL, NULL, NULL, NULL, NULL]"},
+
+            // GUARD, opposite direction (#75764): an intermediate node whose descendants ARE
+            // flattened ("o.inner") must still be rebuilt from them rather than reported absent.
+            {"o", TYPE_VARCHAR, R"(['{"inner": 1}', '{"inner": 2}', '{"inner": 3}', '{"inner": 4}', '{"inner": 5}', '{"inner": 6}'])"},
+            {"o.inner", TYPE_BIGINT, "[1, 2, 3, 4, 5, 6]"},
+            // GUARD: a plain flattened leaf is unaffected
+            {"k", TYPE_BIGINT, "[1, 2, 3, 4, 5, 6]"},
+            // GUARD: the ancestor sub-column is a SCALAR ("p" is a BIGINT sub-column), so it cannot
+            // hold "p.q" -- the fast NULL path must stay.
+            {"p.q", TYPE_BIGINT, "[NULL, NULL, NULL, NULL, NULL, NULL]"},
+            // GUARD: a field that exists nowhere keeps the fast NULL path
+            {"nope", TYPE_BIGINT, "[NULL, NULL, NULL, NULL, NULL, NULL]"},
+            // GUARD: path-segment boundary -- the sub-column "a" is not an ancestor of "ab.c"
+            {"ab.c", TYPE_BIGINT, "[NULL, NULL, NULL, NULL, NULL, NULL]"},
+        };
+        // clang-format on
+
+        for (const auto& [field_name, field_type, expected] : fields) {
+            ASSIGN_OR_ABORT(auto path, ColumnAccessPath::create(TAccessPathType::FIELD, "$", 0));
+            ColumnAccessPath::insert_json_path(path.get(), field_type, field_name);
+            ASSERT_EQ("$." + field_name, path->linear_path());
+
+            TabletColumn col(STORAGE_AGGREGATE_NONE, field_type, true);
+            col.set_unique_id(123);
+            col.set_extended_info(std::make_unique<ExtendedColumnInfo>(path.get(), 0));
+
+            ASSIGN_OR_ABORT(auto column_iter, segment->new_column_iterator_or_default(col, path.get()));
+            ASSERT_OK(column_iter->init(column_opts));
+            ASSERT_OK(column_iter->seek_to_first());
+            size_t count = json_strings.size();
+            auto column = ColumnHelper::create_column(TypeDescriptor(field_type), true);
+            ASSERT_OK(column_iter->next_batch(&count, column.get()));
+            ASSERT_EQ(json_strings.size(), column->size());
+            // EXPECT, not ASSERT: report every field in one run instead of stopping at the first
+            EXPECT_EQ(expected, column->debug_string())
+                    << fmt::format("field={} type={}", field_name, logical_type_to_string(field_type));
+        }
+    }
+}
+
+// flat_json.zero.null.slots travels in TFlatJsonConfig and FlatJsonConfigPB. A config that does not carry it -- from an
+// FE, a tablet meta or a tablet metadata written before the property existed -- means false.
+TEST(FlatJsonConfigZeroNullSlotsTest, round_trip_and_default) {
+    TFlatJsonConfig old_thrift;
+    old_thrift.__set_flat_json_enable(true);
+    FlatJsonConfig from_old_thrift;
+    from_old_thrift.set_zero_null_slots(true);
+    from_old_thrift.update(old_thrift);
+    ASSERT_FALSE(from_old_thrift.zero_null_slots());
+
+    TFlatJsonConfig thrift = old_thrift;
+    thrift.__set_zero_null_slots(true);
+    FlatJsonConfig from_thrift;
+    from_thrift.update(thrift);
+    ASSERT_TRUE(from_thrift.zero_null_slots());
+
+    FlatJsonConfigPB pb;
+    from_thrift.to_pb(&pb);
+    ASSERT_TRUE(pb.has_zero_null_slots());
+    ASSERT_TRUE(pb.zero_null_slots());
+    FlatJsonConfig from_pb;
+    from_pb.update(pb);
+    ASSERT_TRUE(from_pb.zero_null_slots());
+
+    FlatJsonConfigPB old_pb;
+    old_pb.set_flat_json_enable(true);
+    FlatJsonConfig from_old_pb;
+    from_old_pb.set_zero_null_slots(true);
+    from_old_pb.update(old_pb);
+    ASSERT_FALSE(from_old_pb.zero_null_slots());
+
+    FlatJsonConfig updated;
+    updated.update(from_pb);
+    ASSERT_TRUE(updated.zero_null_slots());
+    FlatJsonConfig assigned;
+    assigned = from_pb;
+    ASSERT_TRUE(assigned.zero_null_slots());
+    FlatJsonConfig copied(from_pb);
+    ASSERT_TRUE(copied.zero_null_slots());
+
+    // Left at the default, the config serializes byte for byte as one written before the field existed, so tablet
+    // merge, which compares the serialized configs of its source tablets, sees the two as the same.
+    FlatJsonConfig by_default(true, 0.25, 0.75, 12);
+    ASSERT_FALSE(by_default.zero_null_slots());
+    FlatJsonConfigPB default_pb;
+    by_default.to_pb(&default_pb);
+    ASSERT_FALSE(default_pb.has_zero_null_slots());
+    FlatJsonConfigPB written_before;
+    written_before.set_flat_json_enable(true);
+    written_before.set_flat_json_null_factor(0.25);
+    written_before.set_flat_json_sparsity_factor(0.75);
+    written_before.set_flat_json_max_column_max(12);
+    written_before.set_version(0);
+    ASSERT_EQ(written_before.SerializeAsString(), default_pb.SerializeAsString());
+
+    // Written over a message that held true, a config back at the default leaves no field behind.
+    FlatJsonConfigPB reused;
+    from_thrift.to_pb(&reused);
+    ASSERT_TRUE(reused.has_zero_null_slots());
+    by_default.to_pb(&reused);
+    ASSERT_FALSE(reused.has_zero_null_slots());
+    ASSERT_EQ(written_before.SerializeAsString(), reused.SerializeAsString());
 }
 
 } // namespace starrocks

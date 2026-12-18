@@ -17,8 +17,10 @@
 #include <gtest/gtest.h>
 
 #include "base/testutil/assert.h"
+#include "column/chunk_factory.h"
 #include "column/datum_tuple.h"
 #include "fs/fs_util.h"
+#include "gutil/walltime.h"
 #include "storage/chunk_helper.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_writer.h"
@@ -27,6 +29,7 @@
 #include "storage/tablet.h"
 #include "storage/tablet_manager.h"
 #include "storage/tablet_schema_helper.h"
+#include "testutil/exprs_test_helper.h"
 
 namespace starrocks {
 
@@ -68,20 +71,20 @@ protected:
         TColumn k1;
         k1.column_name = "k1";
         k1.__set_is_key(true);
-        k1.column_type.type = TPrimitiveType::INT;
+        k1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(k1);
 
         TColumn k2;
         k2.column_name = "k2";
         k2.__set_is_key(true);
-        k2.column_type.type = TPrimitiveType::INT;
+        k2.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(k2);
 
         TColumn v1;
         v1.column_name = "v1";
         v1.__set_is_key(false);
-        v1.column_type.type = TPrimitiveType::VARCHAR;
-        v1.column_type.len = INT32_MAX;
+        v1.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, INT32_MAX));
+        v1.__set_index_len(0);
         request.tablet_schema.columns.push_back(v1);
 
         auto st = StorageEngine::instance()->create_tablet(request);
@@ -140,12 +143,12 @@ void BinlogReaderTest::create_rowset(int32_t* start_key, RowsetInfo& rowset_info
         int64_t extra_rows = seg_index < rowset_info.total_rows % rowset_info.num_segments;
         int64_t num_rows = avg_rows + extra_rows;
         std::vector<uint32_t> column_indexes{0, 1, 2};
-        auto chunk = ChunkHelper::new_chunk(_schema, num_rows);
+        auto chunk = ChunkFactory::new_chunk(_schema, num_rows);
         for (int i = *start_key; i < num_rows + *start_key; i++) {
-            auto cols = chunk->mutable_columns();
-            cols[0]->append_datum(Datum(static_cast<int32_t>(i)));
-            cols[1]->append_datum(Datum(static_cast<int32_t>(i)));
-            cols[2]->append_datum(Datum(Slice(std::to_string(i))));
+            auto cols = chunk->columns();
+            cols[0]->as_mutable_ptr()->append_datum(Datum(static_cast<int32_t>(i)));
+            cols[1]->as_mutable_ptr()->append_datum(Datum(static_cast<int32_t>(i)));
+            cols[2]->as_mutable_ptr()->append_datum(Datum(Slice(std::to_string(i))));
         }
         ASSERT_OK(rowset_writer->flush_chunk(*chunk));
         *start_key += num_rows;
@@ -196,7 +199,7 @@ void verify_binlog_reader(TabletSharedPtr tablet, std::vector<RowsetInfo>& rowse
     ASSERT_OK(binlog_reader->seek(rowset_infos[rowset_index].version, row_index));
     ASSERT_EQ(rowset_infos[next_rowset_index].version, binlog_reader->next_version());
     ASSERT_EQ(next_row_index, binlog_reader->next_seq_id());
-    ChunkPtr chunk = ChunkHelper::new_chunk(output_schema, 100);
+    ChunkPtr chunk = ChunkFactory::new_chunk(output_schema, 100);
     Status st;
     while (true) {
         chunk->reset();

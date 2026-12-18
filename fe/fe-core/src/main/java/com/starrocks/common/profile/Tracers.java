@@ -21,6 +21,7 @@ import org.apache.commons.lang3.StringUtils;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 
 public class Tracers {
@@ -48,6 +49,19 @@ public class Tracers {
 
     private boolean isCommandLog = false;
 
+    // A statement-scoped sequence: the retries of one statement keep this tracer, so an event numbered before a retry
+    // is still unique after it. Forks share the sequence (their own TimeWatcher, same events).
+    private AtomicLong sequence = new AtomicLong();
+
+    /** The next sequence number of this statement, shared by its planning retries and forks. */
+    public long nextSequence() {
+        return sequence.incrementAndGet();
+    }
+
+    public static long nextStatementSequence() {
+        return THREAD_LOCAL.get().nextSequence();
+    }
+
     private Tracer tracer(Module module, Mode mode) {
         // need return real tracer when mode && module enable
         // enable mode is `modeMask |= 1 << mode.ordinal()`, check mode is `(modeMask >> mode.ordinal()) & 1`, so
@@ -57,6 +71,9 @@ public class Tracers {
 
     public static void register(ConnectContext context) {
         Tracers tracers = THREAD_LOCAL.get();
+        // A reused worker registers again for the next statement execution without closing: the sequence is per
+        // execution, not per thread. init() must not reset it: it runs per statement of a multi-statement packet.
+        tracers.sequence.set(0);
         tracers.isCommandLog = StringUtils.equalsIgnoreCase("command", context.getSessionVariable().getTraceLogMode());
         LogTracer logTracer = tracers.isCommandLog ? new CommandLogTracer() : new FileLogTracer();
         LogTracer reasonTracer = tracers.isCommandLog ? new CommandLogTracer() : new FileLogTracer();
@@ -68,6 +85,7 @@ public class Tracers {
     public static void register() {
         // default register FileLogTracer
         Tracers tracers = THREAD_LOCAL.get();
+        tracers.sequence.set(0);
         LogTracer logTracer = new FileLogTracer();
         LogTracer reasonTracer = new FileLogTracer();
         tracers.allTracer[0] = EMPTY_TRACER;
@@ -82,6 +100,29 @@ public class Tracers {
 
     public static void set(Tracers tracers) {
         THREAD_LOCAL.set(tracers);
+    }
+
+    /**
+     * Create a lightweight fork of this Tracers for use in a parallel worker thread.
+     * The fork shares the timing stopwatch, VarTracer, logTracer, and reasonTracer with
+     * the owner but gets its own TimeWatcher (to be merged back via {@link #mergeFrom}).
+     */
+    public Tracers fork(boolean retainScope) {
+        Tracers f = new Tracers();
+        f.moduleMask = this.moduleMask;
+        f.modeMask = this.modeMask;
+        f.sequence = this.sequence;
+        f.allTracer[0] = EMPTY_TRACER;
+        f.allTracer[1] = this.allTracer[1].fork(retainScope);
+        return f;
+    }
+
+    /**
+     * Merge timer data from a forked Tracers back into this (owner) Tracers.
+     * Thread-safe — may be called from a worker thread after fork completes.
+     */
+    public void mergeFrom(Tracers other) {
+        this.allTracer[1].mergeFrom(other.allTracer[1]);
     }
 
     /**

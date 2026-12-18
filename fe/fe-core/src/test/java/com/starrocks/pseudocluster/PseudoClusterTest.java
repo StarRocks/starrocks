@@ -43,7 +43,6 @@ import org.junit.jupiter.api.Test;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
@@ -126,7 +125,14 @@ public class PseudoClusterTest {
             stmt.execute("execute stmt1 using @i");
             stmt.execute("execute stmt1 using @i");
             stmt.execute("execute stmt3");
-            stmt.execute("select * from test where pk = ?", 1);
+            {
+                // Over the text protocol nothing can bind a ? placeholder, so the query is rejected rather than
+                // registered as an unnamed prepared statement and answered with OK without running.
+                SQLException e = Assertions.assertThrows(SQLException.class,
+                        () -> stmt.execute("select * from test where pk = ?"));
+                Assertions.assertTrue(e.getMessage().contains("? placeholders are only allowed in prepared statements"),
+                        e.getMessage());
+            }
 
             {
                 SQLException e = Assertions.assertThrows(SQLException.class,
@@ -148,7 +154,7 @@ public class PseudoClusterTest {
             // client prepared stmt
             PreparedStatement pstmt = connection.prepareStatement("select * from test where pk = ?");
             pstmt.setInt(1, 1);
-            ResultSet rs = pstmt.executeQuery();
+            pstmt.executeQuery();
             pstmt.close();
         } finally {
             stmt.close();
@@ -172,7 +178,14 @@ public class PseudoClusterTest {
             stmt.execute("execute stmt1 using @i");
             stmt.execute("execute stmt1 using @i");
             stmt.execute("execute stmt3");
-            stmt.execute("select * from test where pk = ?", 1);
+            {
+                // Over the text protocol nothing can bind a ? placeholder, so the query is rejected rather than
+                // registered as an unnamed prepared statement and answered with OK without running.
+                SQLException e = Assertions.assertThrows(SQLException.class,
+                        () -> stmt.execute("select * from test where pk = ?"));
+                Assertions.assertTrue(e.getMessage().contains("? placeholders are only allowed in prepared statements"),
+                        e.getMessage());
+            }
             try {
                 stmt.execute("prepare stmt2 from insert overwrite test values (1,2)");
                 Assertions.fail("expected exception was not occured.");

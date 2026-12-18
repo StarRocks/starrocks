@@ -15,11 +15,11 @@
 #pragma once
 
 #include <boost/algorithm/string.hpp>
+#include <memory>
 #include <orc/OrcFile.hh>
 
 #include "column/vectorized_fwd.h"
 #include "common/object_pool.h"
-#include "exec/hdfs_scanner/hdfs_scanner.h"
 #include "exprs/expr.h"
 #include "formats/orc/column_reader.h"
 #include "formats/orc/orc_mapping.h"
@@ -34,6 +34,8 @@ class ColumnStatistics;
 namespace starrocks {
 class RandomAccessFile;
 class RuntimeState;
+struct SkipRowsContext;
+using SkipRowsContextPtr = std::shared_ptr<SkipRowsContext>;
 } // namespace starrocks
 namespace starrocks {
 
@@ -77,6 +79,8 @@ public:
     Status apply_dict_filter_eval_cache(const std::unordered_map<SlotId, FilterPtr>& dict_filter_eval_cache,
                                         Filter* filter);
     size_t get_cvb_size();
+    // File-level row number of the first row of the batch read last.
+    int64_t current_row_number() const { return _row_reader->getRowNumber(); }
     int64_t tzoffset_in_seconds() { return _tzoffset_in_seconds; }
     const cctz::time_zone& tzinfo() { return _tzinfo; }
     void drop_nanoseconds_in_datetime() { _drop_nanoseconds_in_datetime = true; }
@@ -103,6 +107,7 @@ public:
         }
     }
     void set_case_sensitive(bool case_sensitive) { _case_sensitive = case_sensitive; }
+    void set_iceberg_schema(const TIcebergSchema* schema) { _orc_mapping_options.iceberg_schema = schema; }
     void set_invalid_as_null(bool invalid_as_null) { _invalid_as_null = invalid_as_null; }
 
     static void build_column_name_set(std::unordered_set<std::string>* name_set,
@@ -115,6 +120,12 @@ public:
     SlotDescriptor* get_current_slot() const { return _current_slot; }
     void set_current_file_name(const std::string& name) { _current_file_name = name; }
     void report_error_message(const std::string& error_msg);
+    // Phase 4 of the rejected records feature: capture every row marked 0
+    // in _broker_load_filter as a structured JSON Lines record before the
+    // caller filters the chunk. Called unconditionally; itself gates on
+    // `state->enable_log_rejected_record()` so it is a cheap no-op when
+    // rejected-record logging is disabled.
+    void capture_rejected_rows_before_filter(Chunk* chunk);
     const orc::Type* get_orc_type_by_slot_id(const SlotId& slot_id) const;
 
     void set_lazy_load_context(LazyLoadContext* ctx) { _lazy_load_ctx = ctx; }
@@ -214,5 +225,14 @@ private:
 
     std::string _current_file_name;
 };
+
+// Free helper extracted from OrcChunkReader::capture_rejected_rows_before_filter
+// for testability. For each row where filter[i] == 0, calls
+// writer->append_from_chunk with per-slot column names derived from
+// src_slot_descriptors. Declared here so unit tests can exercise the
+// per-row emit path without constructing a full OrcChunkReader.
+class RejectedRecordWriter;
+void orc_emit_rejected_rows(RejectedRecordWriter* writer, const Chunk& chunk,
+                            const std::vector<SlotDescriptor*>& src_slot_descriptors, const Filter& filter);
 
 } // namespace starrocks

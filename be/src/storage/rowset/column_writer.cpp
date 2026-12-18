@@ -34,12 +34,16 @@
 
 #include "storage/rowset/column_writer.h"
 
+#include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <memory>
+#include <type_traits>
 
 #include "base/simd/simd.h"
 #include "column/binary_column.h"
 #include "column/column_helper.h"
+#include "column/geo_column.h"
 #include "column/nullable_column.h"
 #include "column/raw_data_visitor.h"
 #include "common/config_compression_fwd.h"
@@ -55,11 +59,15 @@
 #endif
 #include "base/bit/rle_encoding.h"
 #include "base/compression/block_compression.h"
+#include "base/compression/zstd_dict.h"
 #include "base/string/faststring.h"
+#include "base/utility/alignment.h"
+#include "common/bloom_filter.h"
 #include "storage/rowset/array_column_writer.h"
 #include "storage/rowset/bitmap_index_writer.h"
 #include "storage/rowset/bitshuffle_page.h"
 #include "storage/rowset/bloom_filter_index_writer.h"
+#include "storage/rowset/dict_page.h"
 #include "storage/rowset/encoding_info.h"
 #include "storage/rowset/json_column_writer.h"
 #include "storage/rowset/map_column_writer.h"
@@ -69,12 +77,34 @@
 #include "storage/rowset/page_io.h"
 #include "storage/rowset/struct_column_writer.h"
 #include "storage/rowset/zone_map_index.h"
+#include "storage/storage_metrics.h"
+#include "types/geo_type_info.h"
 #include "types/logical_type.h"
-#include "util/bloom_filter.h"
 
 namespace starrocks {
 
-ColumnWriterOptions::ColumnWriterOptions() : data_page_size(config::data_page_size) {}
+namespace {
+
+// The v2 write path checks the value slots of NULL rows, and zeroes them where needed, this many bytes at a time, in a
+// block on the stack.
+constexpr size_t kNullSlotBlockBytes = 4096;
+
+} // namespace
+
+ColumnWriterOptions::ColumnWriterOptions()
+        : data_page_size(config::data_page_size),
+          // Declaration order, which -Wreorder enforces under the -Werror that non-test builds use:
+          // the gain is declared before the sample size in column_writer.h.
+          //
+          // Clamped, because a negative value would mean "keep the dictionary
+          // whatever it measures". Tests reach that on purpose by setting the field
+          // directly; an operator should not reach it by mis-typing a config.
+          zstd_compression_dict_min_gain(std::max(0.0, config::zstd_compression_dict_min_gain)),
+          // Signed config into an unsigned field: a negative value would wrap to 4G and turn the
+          // cap into "no cap", making the dictionary the whole of the first eligible page -- up to
+          // the 1MB a per-column page size allows, or a single oversized row.
+          zstd_compression_dict_sample_bytes(static_cast<uint32_t>(
+                  std::clamp<int64_t>(config::zstd_compression_dict_sample_bytes, 0, 1024 * 1024))) {}
 
 #define INDEX_ADD_VALUES(index, data, size) \
     do {                                    \
@@ -168,6 +198,8 @@ public:
             _encode_buf.resize(bitshuffle::compress_lz4_bound(_null_map.size(), sizeof(uint8_t), 0));
             int64_t r = bitshuffle::compress_lz4(_null_map.data(), _encode_buf.data(), _null_map.size(),
                                                  sizeof(uint8_t), 0);
+            // Page format selection counts the original flags, without the codec's padding.
+            _null_map.resize(old_size);
             if (r < 0) {
                 LOG(ERROR) << "bitshuffle compress failed: " << bitshuffle_error_msg(r);
                 return {};
@@ -240,8 +272,9 @@ public:
     // Speculate char/varchar encoding and reset encoding
     void speculate_column_and_set_encoding(const Column& column);
 
-    // Speculate char/varchar encoding
-    EncodingTypePB speculate_string_encoding(const BinaryColumn& bin_col);
+    // Speculate char/varchar encoding. For dictionary encoding, |dict_bytes| is set to the size estimate of the
+    // dictionary page of the distinct values in |bin_col| (0 when the column is too short to speculate on).
+    EncodingTypePB speculate_string_encoding(const BinaryColumn& bin_col, size_t* dict_bytes);
 
     Status finish_current_page() override { return _scalar_column_writer->finish_current_page(); };
 
@@ -254,6 +287,9 @@ public:
     Status write_ordinal_index() override { return _scalar_column_writer->write_ordinal_index(); };
     Status write_zone_map() override { return _scalar_column_writer->write_zone_map(); };
     Status write_bitmap_index() override { return _scalar_column_writer->write_bitmap_index(); };
+    void take_ordinal_index_builders(std::vector<DeferredOrdinalIndex>* out) override {
+        _scalar_column_writer->take_ordinal_index_builders(out);
+    }
     Status write_bloom_filter_index() override { return _scalar_column_writer->write_bloom_filter_index(); };
     Status write_inverted_index() override { return _scalar_column_writer->write_inverted_index(); };
 
@@ -300,6 +336,9 @@ public:
     Status write_ordinal_index() override { return _scalar_column_writer->write_ordinal_index(); };
     Status write_zone_map() override { return _scalar_column_writer->write_zone_map(); };
     Status write_bitmap_index() override { return _scalar_column_writer->write_bitmap_index(); };
+    void take_ordinal_index_builders(std::vector<DeferredOrdinalIndex>* out) override {
+        _scalar_column_writer->take_ordinal_index_builders(out);
+    }
     Status write_bloom_filter_index() override { return _scalar_column_writer->write_bloom_filter_index(); };
 
     ordinal_t get_next_rowid() const override { return _scalar_column_writer->get_next_rowid(); };
@@ -374,6 +413,12 @@ ScalarColumnWriter::ScalarColumnWriter(const ColumnWriterOptions& opts, TypeInfo
     DCHECK(opts.meta->has_compression());
     DCHECK(opts.meta->has_is_nullable());
     DCHECK(wfile != nullptr);
+    // Only fixed-length values. String, binary and object types write a Slice per row, built from the row's value: an
+    // empty string or a default object for a NULL row that NullableColumn::append_nulls() made, the old value for one
+    // that set_null() made.
+    const LogicalType type = this->type_info()->type();
+    _zero_null_slots = opts.zero_null_slots && is_nullable() && !is_string_type(type) && !is_binary_type(type) &&
+                       !is_object_type(type) && this->type_info()->size() <= kNullSlotBlockBytes;
 }
 
 ScalarColumnWriter::~ScalarColumnWriter() {
@@ -487,6 +532,11 @@ uint64_t ScalarColumnWriter::estimate_buffer_size() {
         size += _inverted_index_builder->size();
     }
 #endif
+    // The retained dictionary sample is pending output like everything above: write_data()
+    // persists it as the dictionary page (whose size the sample bounds). Leaving it out lets a
+    // wide table pass the flush checks and then overshoot max_segment_file_size by roughly one
+    // dictionary page per nominated column.
+    size += _zstd_compression_dict_sample.size();
     return size;
 }
 
@@ -529,6 +579,29 @@ Status ScalarColumnWriter::write_data() {
     }
     _opts.meta->set_all_dict_encoded(_page_builder->all_dict_encoded());
 
+    // persist the per-column compression dictionary page. It is a no-dict,
+    // self-decodable DICTIONARY_PAGE holding the raw sample bytes, read back on
+    // the read path to build the DDict. Gated on _cdict_used so a column that
+    // built a dict but never actually dict-compressed any page writes nothing.
+    // A PLAIN compression dict column never enters the DICT_ENCODING branch above, so the two
+    // dict pages never coexist.
+    if (_cdict_used) {
+        DCHECK(!_zstd_compression_dict_sample.empty());
+        PageFooterPB zstd_compression_dict_footer;
+        zstd_compression_dict_footer.set_type(DICTIONARY_PAGE);
+        zstd_compression_dict_footer.set_uncompressed_size(_zstd_compression_dict_sample.size());
+        zstd_compression_dict_footer.mutable_dict_page_footer()->set_encoding(PLAIN_ENCODING);
+
+        PagePointer zstd_compression_dict_pp;
+        std::vector<Slice> zstd_compression_dict_body{Slice(_zstd_compression_dict_sample)};
+        RETURN_IF_ERROR(PageIO::compress_and_write_page(_compress_codec, _opts.compression_min_space_saving, _wfile,
+                                                        zstd_compression_dict_body, zstd_compression_dict_footer,
+                                                        &zstd_compression_dict_pp));
+        zstd_compression_dict_pp.to_proto(_opts.meta->mutable_zstd_compression_dict_page());
+        StorageMetrics::instance()->zstd_compression_dict_pages_written.increment(1);
+        StorageMetrics::instance()->zstd_compression_dict_bytes.increment(zstd_compression_dict_pp.size);
+    }
+
     Page* page = _pages.head;
     while (page != nullptr) {
         RETURN_IF_ERROR(_write_data_page(page));
@@ -565,6 +638,12 @@ inline Status ScalarColumnWriter::set_encoding(const EncodingTypePB& encoding) {
     return Status::OK();
 }
 
+void ScalarColumnWriter::reserve_dictionary(size_t bytes) {
+    if (_page_builder != nullptr) {
+        _page_builder->reserve_dictionary(bytes);
+    }
+}
+
 Status ScalarColumnWriter::write_ordinal_index() {
     return _ordinal_index_builder->finish(_wfile, _opts.meta->add_indexes());
 }
@@ -574,6 +653,13 @@ Status ScalarColumnWriter::write_zone_map() {
         return _zone_map_index_builder->finish(_wfile, _opts.meta->add_indexes());
     }
     return Status::OK();
+}
+
+// Give up the ordinal-index builder so the rest of this writer can be destroyed on schedule. The
+// meta pointer travels with it because write_ordinal_index() records the page pointer through
+// _opts.meta, and by the time the region is written this writer is gone.
+void ScalarColumnWriter::take_ordinal_index_builders(std::vector<DeferredOrdinalIndex>* out) {
+    out->push_back({std::move(_ordinal_index_builder), _opts.meta});
 }
 
 Status ScalarColumnWriter::write_bitmap_index() {
@@ -610,6 +696,12 @@ Status ScalarColumnWriter::_write_data_page(Page* page) {
     RETURN_IF_ERROR(PageIO::write_page(_wfile, compressed_body, page->footer, &pp));
     _ordinal_index_builder->append_entry(page->footer.data_page_footer().first_ordinal(), pp);
     return Status::OK();
+}
+
+int ScalarColumnWriter::_effective_compression_level() const {
+    return (_opts.meta != nullptr && _opts.meta->has_compression_level() && _opts.meta->compression_level() > 0)
+                   ? _opts.meta->compression_level()
+                   : -1;
 }
 
 Status ScalarColumnWriter::finish_current_page() {
@@ -658,10 +750,118 @@ Status ScalarColumnWriter::finish_current_page() {
         // for page format v2 or above, use the encoding type of config::null_encoding
         data_page_footer->set_null_encoding(_null_map_builder_v2->null_encoding());
     }
+    // lazily build the per-column compression dictionary from the first eligible
+    // page's encoded values, BEFORE compressing this page, so page 0 itself is
+    // dict-compressed. Building it is best-effort: a build failure leaves the column
+    // without a dictionary and the flush goes on. Compressing against one is not --
+    // once a dictionary exists, a failure to compress a page with it, or to write the
+    // dictionary page in write_data(), fails the flush like any other write error.
+    // Both plain variants qualify. PLAIN_ENCODING_DELTA_OFFSET (picked for high-cardinality strings
+    // when enable_binary_plain_delta_offset is on) differs from PLAIN_ENCODING only in what the offset
+    // trailer stores -- deltas instead of absolutes -- at the same size and position inside the encoded
+    // values, and the dictionary is raw content, so the sample is equally usable. The read path cannot
+    // tell them apart either: the dictionary is applied at the codec layer, before any page decoder
+    // exists. Excluding it would have made the whole feature a silent no-op for exactly the columns it
+    // targets whenever that switch is on. DICT_ENCODING is still excluded, deliberately: those values
+    // are already deduplicated.
+    const auto encoding = _encoding_info != nullptr ? _encoding_info->encoding() : DEFAULT_ENCODING;
+    if (_opts.use_zstd_compression && !_zstd_compression_dict_ready && !_zstd_compression_dict_abandoned &&
+        _compress_codec != nullptr && _compress_codec->type() == CompressionTypePB::ZSTD && _encoding_info != nullptr &&
+        (encoding == PLAIN_ENCODING || encoding == PLAIN_ENCODING_DELTA_OFFSET) && _page_builder->count() > 0 &&
+        _opts.zstd_compression_dict_sample_bytes > 0 &&
+        encoded_values->size() >= static_cast<size_t>(config::zstd_compression_dict_min_sample_bytes)) {
+        // The first data page is always format v2 -- the format only drops to v1 when the
+        // PREVIOUS page was mostly nulls -- so even an all-null first page arrives here with
+        // non-empty encoded values to sample, because v2 puts null rows into the page builder.
+        // This says nothing about frames: the sampling page and every trial page after it are
+        // written without the dictionary, so a dictionary-compressed page is always preceded by
+        // plain ones. That is safe for its own reason, which nodict_frame_decodes_under_ddict
+        // pins: a no-dict frame decodes identically whether or not a raw-content dictionary is
+        // referenced.
+        DCHECK(_first_rowid != 0 || _curr_page_format == 2);
+        size_t sample_len = std::min<size_t>(encoded_values->size(), _opts.zstd_compression_dict_sample_bytes);
+        _zstd_compression_dict_sample.assign(reinterpret_cast<const char*>(encoded_values->data()), sample_len);
+        auto cdict_or =
+                compression::ZstdCDict::create(Slice(_zstd_compression_dict_sample), _effective_compression_level());
+        if (cdict_or.ok()) {
+            _compression_cdict = std::move(cdict_or.value());
+            _zstd_compression_dict_ready = true;
+            // This page is the sample; compressing it against itself would be both
+            // free and meaningless; it goes out plain and the NEXT page decides
+            // whether the dictionary is worth keeping.
+            _sampling_page = true;
+        } else {
+            // Degrade for the whole column, not just this page: retrying on every later page
+            // would rebuild a dictionary that just failed and would count the fallback once per
+            // page, where the metric is documented as once per column per segment.
+            _zstd_compression_dict_sample.clear();
+            _zstd_compression_dict_abandoned = true;
+            StorageMetrics::instance()->zstd_compression_dict_build_fallback.increment(1);
+        }
+    }
+    const compression::ZstdCDict* cdict = _zstd_compression_dict_ready ? _compression_cdict.get() : nullptr;
+    if (_sampling_page) {
+        // The dictionary was sampled from this very page. Compressing it against
+        // itself would collapse it to almost nothing and would prove nothing about
+        // the rest of the column, so this page goes out plain. That is safe: the
+        // reader decodes a no-dict frame identically whether or not a raw-content
+        // dictionary is referenced.
+        _sampling_page = false;
+        cdict = nullptr;
+    }
+
     // trying to compress page body
     faststring compressed_body;
-    RETURN_IF_ERROR(
-            PageIO::compress_page_body(_compress_codec, _opts.compression_min_space_saving, body, &compressed_body));
+    if (cdict != nullptr && !_zstd_compression_dict_proven) {
+        // Trial. Compress both ways, keep the PLAIN result so the decision stays
+        // reversible, and accumulate over several pages before deciding. Whether a
+        // dictionary pays is a property of the data, so it is measured rather than
+        // guessed from row length or page size.
+        faststring dict_body;
+        RETURN_IF_ERROR(PageIO::compress_page_body(_compress_codec, _opts.compression_min_space_saving, body,
+                                                   &compressed_body, nullptr));
+        RETURN_IF_ERROR(PageIO::compress_page_body(_compress_codec, _opts.compression_min_space_saving, body,
+                                                   &dict_body, cdict));
+        // compress_page_body returns an empty body when compressing did not save
+        // enough to be worth it; that case means "the uncompressed size".
+        const uint64_t raw_size = Slice::compute_total_size(body);
+        _zstd_compression_dict_trial_with += dict_body.size() == 0 ? raw_size : dict_body.size();
+        _zstd_compression_dict_trial_without += compressed_body.size() == 0 ? raw_size : compressed_body.size();
+        cdict = nullptr; // this page goes out plain whichever way the trial lands
+
+        if (++_zstd_compression_dict_trial_pages >= kZstdDictTrialPages) {
+            _zstd_compression_dict_proven = true;
+            // Signed on purpose: a dictionary that made the pages BIGGER has to be able to fail
+            // this test, and a saving floored at zero cannot express that -- it would pass any
+            // margin of zero or less.
+            const int64_t saved = static_cast<int64_t>(_zstd_compression_dict_trial_without) -
+                                  static_cast<int64_t>(_zstd_compression_dict_trial_with);
+            // One condition: the saving has to be large, not merely real, and it has to exist at
+            // all -- a dictionary that broke even is pure cost, a page of its own plus a load per
+            // segment on every read. A negative margin is the one exception: it is not reachable
+            // from config (the value is floored at zero there) and means "keep the dictionary
+            // whatever the measurement says", which is how the roundtrip test gets the dictionary
+            // path to run on data that would rightly decline one.
+            // The other half of the rule is structural rather than arithmetic -- a column too
+            // short to finish the trial never gets a dictionary at all, which is the
+            // right answer for it, because the dictionary page is roughly a page in
+            // size and cannot pay for itself over a handful.
+            const double min_gain = _opts.zstd_compression_dict_min_gain;
+            const bool worth_the_margin =
+                    (min_gain < 0.0 || saved > 0) &&
+                    static_cast<double>(saved) >= static_cast<double>(_zstd_compression_dict_trial_without) * min_gain;
+            if (!worth_the_margin) {
+                _compression_cdict.reset();
+                _zstd_compression_dict_sample.clear();
+                _zstd_compression_dict_ready = false;
+                _zstd_compression_dict_abandoned = true;
+                StorageMetrics::instance()->zstd_compression_dict_build_fallback.increment(1);
+            }
+        }
+    } else {
+        RETURN_IF_ERROR(PageIO::compress_page_body(_compress_codec, _opts.compression_min_space_saving, body,
+                                                   &compressed_body, cdict));
+    }
     if (compressed_body.size() == 0) {
         // page body is uncompressed
         double space_saving =
@@ -672,7 +872,10 @@ Status ScalarColumnWriter::finish_current_page() {
         // is swaped to the encoded_values for opt the memory allocation.
         // In this scenario, the page is all 256K, bug actual data size is 6K.
         // So, we should shrink the page to the right size.
-        if (space_saving >= _opts.compression_min_space_saving) {
+        // A plain page whose buffer has room for the next pages is also shrunk when its size takes a smaller allocator
+        // size class than its buffer, the memory the page holds until the segment is written.
+        if (space_saving >= _opts.compression_min_space_saving ||
+            _page_builder->shrinking_saves_a_size_class(*encoded_values)) {
             encoded_values->shrink_to_fit();
         }
 
@@ -684,6 +887,11 @@ Status ScalarColumnWriter::finish_current_page() {
     } else {
         // page body is compressed
         page->data.emplace_back(compressed_body.build());
+        if (cdict != nullptr) {
+            // This page was actually compressed referencing the compression dict, so
+            // the dict page must be persisted (gate for write_data()).
+            _cdict_used = true;
+        }
     }
 
     _push_back_page(page.release());
@@ -712,9 +920,13 @@ Status ScalarColumnWriter::append(const Column& column) {
     const Column* data_column = ColumnHelper::get_data_column(&column);
     const uint8_t* ptr;
     // TODO: Remove slice cache from column writer
-    if (data_column->is_binary() || data_column->is_large_binary()) {
-        data_column->is_large_binary() ? down_cast<const LargeBinaryColumn*>(data_column)->build_slices(_slice_buf)
-                                       : down_cast<const BinaryColumn*>(data_column)->build_slices(_slice_buf);
+    if (data_column->is_binary()) {
+        down_cast<const BinaryColumn*>(data_column)->build_slices(_slice_buf);
+        ptr = reinterpret_cast<const uint8_t*>(_slice_buf.data());
+    } else if (data_column->is_geo()) {
+        const auto* geo = down_cast<const GeoColumn*>(data_column);
+        DCHECK(geo->descriptor().type == *get_geo_type_descriptor(_type_info.get()));
+        geo->build_slices(_slice_buf);
         ptr = reinterpret_cast<const uint8_t*>(_slice_buf.data());
     } else {
         RawDataVisitor visitor;
@@ -772,6 +984,124 @@ Status ScalarColumnWriter::append_array_offsets(const Column& column) {
     return Status::OK();
 }
 
+namespace {
+
+// The word a value of N bytes is read and written in: the widest unsigned type that divides N.
+template <size_t N>
+using NullSlotWord =
+        std::conditional_t<N % 8 == 0, uint64_t,
+                           std::conditional_t<N % 4 == 0, uint32_t, std::conditional_t<N % 2 == 0, uint16_t, uint8_t>>>;
+
+// Whether a NULL row among |count| values of N bytes holds anything but zero. ORs the words of the NULL rows under a
+// mask, with no branch on the NULL flags, so the compiler can vectorize it.
+template <size_t N>
+bool null_slots_hold_bytes(const uint8_t* src, const uint8_t* null_flags, size_t count) {
+    using Word = NullSlotWord<N>;
+    constexpr size_t kWords = N / sizeof(Word);
+    Word bits = 0;
+    for (size_t i = 0; i < count; i++) {
+        const auto mask = static_cast<Word>(Word(0) - static_cast<Word>(null_flags[i] != 0));
+        for (size_t w = 0; w < kWords; w++) {
+            Word value;
+            memcpy(&value, src + i * N + w * sizeof(Word), sizeof(Word));
+            bits = static_cast<Word>(bits | (value & mask));
+        }
+    }
+    return bits != 0;
+}
+
+// Copies |count| values of N bytes from |src| to |dst| with the values of NULL rows set to zero. Branch-free.
+template <size_t N>
+void copy_zeroing_null_slots(const uint8_t* src, const uint8_t* null_flags, size_t count, uint8_t* dst) {
+    using Word = NullSlotWord<N>;
+    constexpr size_t kWords = N / sizeof(Word);
+    for (size_t i = 0; i < count; i++) {
+        const auto mask = static_cast<Word>(Word(0) - static_cast<Word>(null_flags[i] == 0));
+        for (size_t w = 0; w < kWords; w++) {
+            Word value;
+            memcpy(&value, src + i * N + w * sizeof(Word), sizeof(Word));
+            value = static_cast<Word>(value & mask);
+            memcpy(dst + i * N + w * sizeof(Word), &value, sizeof(Word));
+        }
+    }
+}
+
+template <size_t N>
+bool zero_null_slots(const uint8_t* src, const uint8_t* null_flags, size_t count, uint8_t* dst) {
+    if (!null_slots_hold_bytes<N>(src, null_flags, count)) {
+        return false;
+    }
+    copy_zeroing_null_slots<N>(src, null_flags, count, dst);
+    return true;
+}
+
+} // namespace
+
+bool ScalarColumnWriter::zero_null_slots_of_block(const uint8_t* src, const uint8_t* null_flags, size_t count,
+                                                  size_t field_size, uint8_t* dst) {
+    switch (field_size) {
+    case 1:
+        return zero_null_slots<1>(src, null_flags, count, dst);
+    case 2:
+        return zero_null_slots<2>(src, null_flags, count, dst);
+    case 3:
+        return zero_null_slots<3>(src, null_flags, count, dst);
+    case 4:
+        return zero_null_slots<4>(src, null_flags, count, dst);
+    case 8:
+        return zero_null_slots<8>(src, null_flags, count, dst);
+    case 12:
+        return zero_null_slots<12>(src, null_flags, count, dst);
+    case 16:
+        return zero_null_slots<16>(src, null_flags, count, dst);
+    case 32:
+        return zero_null_slots<32>(src, null_flags, count, dst);
+    default:
+        break;
+    }
+    bool holds_bytes = false;
+    for (size_t i = 0; i < count && !holds_bytes; i++) {
+        if (null_flags[i] != 0) {
+            const uint8_t* value = src + i * field_size;
+            holds_bytes = std::any_of(value, value + field_size, [](uint8_t b) { return b != 0; });
+        }
+    }
+    if (!holds_bytes) {
+        return false;
+    }
+    memcpy(dst, src, count * field_size);
+    for (size_t i = 0; i < count; i++) {
+        if (null_flags[i] != 0) {
+            memset(dst + i * field_size, 0, field_size);
+        }
+    }
+    return true;
+}
+
+size_t ScalarColumnWriter::_add_values_zeroing_null_slots(const uint8_t* data, const uint8_t* null_flags, size_t count,
+                                                          size_t field_size) {
+    // The page builder copies or encodes the values inside add(), so the same block serves every add().
+    alignas(64) uint8_t block[kNullSlotBlockBytes];
+    const size_t rows_per_block = kNullSlotBlockBytes / field_size;
+    size_t num_written = 0;
+    while (num_written < count) {
+        const size_t num_rows = std::min(count - num_written, rows_per_block);
+        const uint8_t* values = data + num_written * field_size;
+        const uint8_t* flags = null_flags + num_written;
+        // A block without NULL rows, or whose NULL rows already hold zero, goes to the page builder as it is.
+        if (memchr(flags, 1, num_rows) != nullptr &&
+            zero_null_slots_of_block(values, flags, num_rows, field_size, block)) {
+            values = block;
+        }
+        const size_t num_added = _page_builder->add(values, num_rows);
+        num_written += num_added;
+        if (num_added < num_rows) {
+            break;
+        }
+    }
+    return num_written;
+}
+
 Status ScalarColumnWriter::_append(const uint8_t* data, const uint8_t* null_flags, size_t count, bool has_null) {
     const size_t field_size = type_info()->size();
     size_t remaining = count;
@@ -780,7 +1110,13 @@ Status ScalarColumnWriter::_append(const uint8_t* data, const uint8_t* null_flag
         bool has_null_in_page = false;
         size_t num_written = 0;
         if (_curr_page_format == 2) {
-            num_written = _page_builder->add(data, remaining);
+            // A v2 page encodes the value slot of every row, and that of a NULL row holds whatever the column's
+            // memory held. Hand the page builder those slots zeroed where they hold anything else.
+            if (_zero_null_slots && has_null) {
+                num_written = _add_values_zeroing_null_slots(data, null_flags, remaining, field_size);
+            } else {
+                num_written = _page_builder->add(data, remaining);
+            }
             page_full = num_written < remaining;
             if (_null_map_builder_v2 != nullptr) {
                 _null_map_builder_v2->add_null_flags(null_flags, num_written);
@@ -804,7 +1140,7 @@ Status ScalarColumnWriter::_append(const uint8_t* data, const uint8_t* null_flag
                 size_t num_add = run;
                 if (!is_null) {
                     num_add = _page_builder->add(ptr, run);
-                    _null_map_builder_v1->add_run(false, run);
+                    _null_map_builder_v1->add_run(false, num_add);
                 } else {
                     _null_map_builder_v1->add_run(true, run);
                     has_null_in_page = true;
@@ -902,33 +1238,52 @@ Status StringColumnWriter::append(const Column& column) {
 
 inline void StringColumnWriter::speculate_column_and_set_encoding(const Column& column) {
     Status st;
+    size_t dict_bytes = 0;
     if (column.is_nullable()) {
         const auto& data_col = down_cast<const NullableColumn&>(column).data_column();
         const auto& bin_col = down_cast<const BinaryColumn&>(*data_col);
-        const auto detect_encoding = speculate_string_encoding(bin_col);
+        const auto detect_encoding = speculate_string_encoding(bin_col, &dict_bytes);
         st = _scalar_column_writer->set_encoding(detect_encoding);
     } else if (column.is_binary()) {
         const auto& bin_col = down_cast<const BinaryColumn&>(column);
-        auto detect_encoding = speculate_string_encoding(bin_col);
+        auto detect_encoding = speculate_string_encoding(bin_col, &dict_bytes);
         st = _scalar_column_writer->set_encoding(detect_encoding);
     }
     CHECK(st.ok()) << st;
+    // The values the speculation went through are the first the column writer adds (all of them when the segment has
+    // fewer rows than a speculation takes), so their dictionary is reserved once instead of grown value by value.
+    if (dict_bytes > 0) {
+        _scalar_column_writer->reserve_dictionary(dict_bytes);
+    }
 }
 
-inline EncodingTypePB StringColumnWriter::speculate_string_encoding(const BinaryColumn& bin_col) {
+inline EncodingTypePB StringColumnWriter::speculate_string_encoding(const BinaryColumn& bin_col, size_t* dict_bytes) {
+    *dict_bytes = 0;
     auto row_count = bin_col.size();
     auto ratio = config::dictionary_encoding_ratio;
     auto max_card = static_cast<size_t>(static_cast<double>(row_count) * ratio);
 
+    // When the column is too high-cardinality for dictionary encoding, fall back to plain.
+    // If delta-offset plain is enabled, use the delta-offset variant so the offset trailer
+    // (which dominates the compressed size of high-cardinality string columns) compresses
+    // far better. The choice is recorded in the column meta encoding.
+    const EncodingTypePB plain_encoding =
+            config::enable_binary_plain_delta_offset ? PLAIN_ENCODING_DELTA_OFFSET : PLAIN_ENCODING;
+
     if (row_count > dictionary_min_rowcount) {
         phmap::flat_hash_set<size_t> hash_set;
+        // The size estimate of a dictionary page of the distinct values: their bytes, one offset each and the count.
+        size_t distinct_bytes = sizeof(uint32_t);
         for (size_t i = 0; i < row_count; i++) {
-            size_t hash = SliceHash()(bin_col.get_slice(i));
-            hash_set.insert(hash);
+            Slice value = bin_col.get_slice(i);
+            if (hash_set.insert(SliceHash()(value)).second) {
+                distinct_bytes += value.size + sizeof(uint32_t);
+            }
             if (hash_set.size() > max_card) {
-                return PLAIN_ENCODING;
+                return plain_encoding;
             }
         }
+        *dict_bytes = distinct_bytes;
     }
 
     return DICT_ENCODING;
@@ -947,6 +1302,14 @@ Status StringColumnWriter::finish() {
         if (!st.ok()) {
             return st;
         }
+    } else {
+        // No append ever ran, so the deferred speculate-and-set-encoding in
+        // append() never ran either and the inner ScalarColumnWriter still has
+        // _encoding_info == nullptr. ScalarColumnWriter::finish() dereferences
+        // _encoding_info unconditionally, so install a default encoding here
+        // before forwarding. DEFAULT_ENCODING resolves to the type's default
+        // inside EncodingInfo::get().
+        RETURN_IF_ERROR(_scalar_column_writer->set_encoding(DEFAULT_ENCODING));
     }
 
     return _scalar_column_writer->finish();
@@ -1077,7 +1440,11 @@ inline EncodingTypePB DictColumnWriter::speculate_encoding(const Column& column)
 
     if (row_count > dictionary_min_rowcount) {
         using CppType = typename RunTimeTypeTraits<Type>::CppType;
-        phmap::flat_hash_set<CppType> hash_set;
+        // Count distinct values the way DictPageBuilder keys its dictionary, so the count matches the number of
+        // entries the dictionary will take (for FLOAT and DOUBLE, +0.0 and -0.0 are two values and the copies of
+        // one NaN are one).
+        phmap::flat_hash_set<CppType, typename DictKeyTraits<CppType>::Hash, typename DictKeyTraits<CppType>::Eq>
+                hash_set;
         for (size_t i = 0; i < row_count; i++) {
             CppType value = numerical_col->immutable_data()[i];
             hash_set.insert(value);
@@ -1103,6 +1470,11 @@ Status DictColumnWriter::finish() {
         if (!st.ok()) {
             return st;
         }
+    } else {
+        // Same deferred-encoding hazard as StringColumnWriter::finish(): with
+        // zero appends the inner ScalarColumnWriter has _encoding_info ==
+        // nullptr, and its finish() would deref it.
+        RETURN_IF_ERROR(_scalar_column_writer->set_encoding(DEFAULT_ENCODING));
     }
 
     return _scalar_column_writer->finish();

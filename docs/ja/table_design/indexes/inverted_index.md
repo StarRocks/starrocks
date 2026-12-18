@@ -1,7 +1,9 @@
 ---
 displayed_sidebar: docs
+description: "StarRocks v3.3 以降の全文転置インデックスはテキストを単語に分割してキーワード検索を加速します。"
 toc_max_heading_level: 4
 sidebar_position: 50
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 import Beta from '../../_assets/commonMarkdown/_beta.mdx'
@@ -28,7 +30,7 @@ StarRocksは、基盤となるデータを列ごとに整理されたデータ�
 
 ### 全文転置インデックスの作成
 
-全文転置インデックスを作成する前に、FE構成項目`enable_experimental_gin`を有効にする必要があります。
+v4.2.0 では、全文転置インデックスを作成する前に、FE 構成項目 `enable_experimental_gin` を有効にする必要があります。v4.2.1 以降、この構成項目は削除されており、この手順は不要です。
 
 ```sql
 ADMIN SET FRONTEND CONFIG ("enable_experimental_gin" = "true");
@@ -107,6 +109,8 @@ ALTER TABLE t DROP index idx;
 
 ここで、キーワードは文字列リテラルである必要があります。式はサポートされていません。
 
+NULL を許可するインデックス列では、値が `NULL` の行は `NOT MATCH`、`NOT MATCH_ANY`、`NOT MATCH_ALL` の結果に含まれません。
+
 1. テーブルを作成し、テストデータを数行挿入します。
 
    ```SQL
@@ -161,7 +165,7 @@ ALTER TABLE t DROP index idx;
 
 **注記:**
 
-- クエリ中、キーワードは「`%`」を使用してあいまい一致させることができます。形式は「`%keyword%`」です。ただし、キーワードは単語の一部を含んでいる必要があります。例えば、キーワードが「<code>starrocks </code>」の場合、スペースが含まれているため、単語「`starrocks`」とは一致しません。
+- クエリ中、キーワードは「`%`」を使用してあいまい一致させることができます。形式は「`%keyword%`」です。ただし、キーワードは単語の一部を含んでいる必要があります。例えば、キーワードが「`starrocks `」の場合、スペースが含まれているため、単語「`starrocks`」とは一致しません。
 
   ```SQL
   MySQL [example_db]> SELECT * FROM t WHERE t.value MATCH "star%";
@@ -176,6 +180,8 @@ ALTER TABLE t DROP index idx;
   MySQL [example_db]> SELECT * FROM t WHERE t.value MATCH "starrocks ";
   Empty set (0.02 sec)
   ```
+
+- 組み込み実装（`imp_lib` = `builtin`）で `parser` が `english` の転置インデックスでは、`MATCH` キーワード中の「`_`」は任意の 1 文字に一致します。英語パーサーで分割された単語は英字と数字だけで構成され、「`_`」を含みません。例えば、`MATCH "c_che"` は単語 `cache` と `c4che` に一致します。その他のパーサーでは、「`_`」は文字「`_`」そのものにのみ一致します。
 
 - 全文転置インデックスの構築に英語または多言語のトークン化が使用されている場合、全文転置インデックスが実際に保存される際には、大文字の英単語は小文字に変換されます。したがって、クエリ時には、全文転置インデックスを利用してデータ行を特定するために、キーワードは大文字ではなく小文字にする必要があります。
 
@@ -406,4 +412,38 @@ DISTRIBUTED BY HASH(`id1`);
 
 ```SQL
 CREATE INDEX idx_gram ON t (v) USING GIN('parser' = 'english', 'imp_lib' = 'builtin', 'dict_gram_num' = '3');
+```
+
+### lower_case
+
+`lower_case` パラメーターは、英語トークン化（`"parser" = "english"`）を使用する 組み込み（builtin） 転置インデックス実装でのみ利用可能です。インデックス構築時およびクエリのマッチング時に、英語トークンを小文字に正規化するかどうかを制御します。
+
+#### パラメーターの詳細
+
+| パラメーター | デフォルト値 | 有効な値 | 説明 |
+|------|-------|-------|------|
+| `lower_case` | `true` | `true`、`false` | 英語トークンを小文字に正規化するかどうか。`"imp_lib" = "builtin"` かつ `"parser" = "english"` の場合にのみ有効です。 |
+
+- `true`（デフォルト）：インデックス構築時とクエリキーワードのマッチング時の両方で大文字の英字が小文字に変換されるため、マッチングは大文字と小文字を区別しません。これは既存の動作を維持します。
+- `false`：インデックス構築時とマッチング時の両方で大文字と小文字が保持されるため、マッチングは大文字と小文字を区別します。`Apple`、`apple`、`APPLE` のように大文字と小文字のみが異なる単語を区別する必要がある場合に使用します。
+
+#### 例
+
+大文字と小文字を区別する組み込み英語転置インデックスを作成します：
+
+```SQL
+CREATE TABLE `t_case` (
+    `id1` bigint(20) NOT NULL COMMENT "",
+    `value` varchar(255) NOT NULL COMMENT "",
+    INDEX gin_cs (`value`) USING GIN (
+        "parser" = "english",
+        "imp_lib" = "builtin",
+        "lower_case" = "false"
+    ) COMMENT 'case-sensitive builtin english index'
+)
+DUPLICATE KEY(`id1`)
+DISTRIBUTED BY HASH(`id1`)
+PROPERTIES (
+    "replicated_storage" = "false"
+);
 ```

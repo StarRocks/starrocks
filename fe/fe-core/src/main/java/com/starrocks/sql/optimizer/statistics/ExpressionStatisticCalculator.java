@@ -12,38 +12,44 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 package com.starrocks.sql.optimizer.statistics;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.FunctionSet;
+import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.ast.expression.LargeIntLiteral;
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.ConstantOperatorUtils;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.OperatorType;
+import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CaseWhenOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.LambdaFunctionOperator;
+import com.starrocks.sql.optimizer.operator.scalar.MatchExprOperator;
+import com.starrocks.sql.optimizer.operator.scalar.PredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorVisitor;
+import com.starrocks.sql.optimizer.rewrite.ScalarOperatorFunctions;
 import com.starrocks.sql.spm.SPMFunctions;
+import com.starrocks.type.BooleanType;
 import com.starrocks.type.Type;
 import com.starrocks.type.VarcharType;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.math.BigInteger;
-import java.time.DateTimeException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.time.temporal.ChronoUnit;
 import java.time.temporal.IsoFields;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -60,6 +66,7 @@ public class ExpressionStatisticCalculator {
 
     public static final long DAYS_FROM_0_TO_1970 = 719528;
     public static final long DAYS_FROM_0_TO_9999 = 3652424;
+    private static final double UINT32_DOMAIN_CARDINALITY = 4294967296.0;
 
     public static ColumnStatistic calculate(ScalarOperator operator, Statistics input) {
         return calculate(operator, input, input != null ? input.getOutputRowCount() : 0);
@@ -71,6 +78,9 @@ public class ExpressionStatisticCalculator {
             return ColumnStatistic.unknown();
         }
         return operator.accept(new ExpressionStatisticVisitor(input, rowCount), null);
+    }
+
+    private record NullableBooleanProbabilities(double pTrue, double pFalse, double pNull) {
     }
 
     private static class ExpressionStatisticVisitor extends ScalarOperatorVisitor<ColumnStatistic, Void> {
@@ -86,13 +96,36 @@ public class ExpressionStatisticCalculator {
             this.rowCount = Math.max(1.0, rowCount);
         }
 
+        private static Map<String, Long> makeBooleanMCVs(long trueRows, long falseRows) {
+            Map<String, Long> mcvs = new java.util.LinkedHashMap<>();
+            if (trueRows > 0) {
+                mcvs.put(booleanToMcvValue(true), trueRows);
+            }
+            if (falseRows > 0) {
+                mcvs.put(booleanToMcvValue(false), falseRows);
+            }
+            return mcvs;
+        }
+
         @Override
         public ColumnStatistic visit(ScalarOperator operator, Void context) {
             if (operator.getChildren().size() > 1) {
-                return operator.getChild(0).accept(this, context);
+                ColumnStatistic firstChildStat = operator.getChild(0).accept(this, context);
+                // Predicates without a dedicated visitor (IN, LIKE, BETWEEN, EXISTS, MULTI_IN, MATCH, ...)
+                // fall through to here. Returning the first operand's stats MCV for a boolean expression is potentially
+                // dangerous, so we are removing histograms here.
+                if (!firstChildStat.isUnknown() && firstChildStat.getHistogram() != null
+                        && isBooleanPredicate(operator)) {
+                    return ColumnStatistic.buildFrom(firstChildStat).setHistogram(null).build();
+                }
+                return firstChildStat;
             } else {
                 return ColumnStatistic.unknown();
             }
+        }
+
+        private static boolean isBooleanPredicate(ScalarOperator operator) {
+            return operator instanceof PredicateOperator || operator instanceof MatchExprOperator;
         }
 
         @Override
@@ -139,6 +172,210 @@ public class ExpressionStatisticCalculator {
                         .setAverageRowSize(operator.toString().length());
             }
             return builder.build();
+        }
+
+        @Override
+        public ColumnStatistic visitCompoundPredicate(CompoundPredicateOperator operator, Void context) {
+            if (inputStatistics == null || Double.isNaN(inputStatistics.getOutputRowCount())) {
+                return ColumnStatistic.unknown();
+            }
+
+            if (operator.isNot()) {
+                // not just swaps pTrue and pFalse, pNull stays the same.
+                return computeBooleanProbabilities(operator.getChild(0), context)
+                        .map(p -> buildCompoundResult(operator, p.pFalse(), p.pTrue(), p.pNull()))
+                        .orElseGet(ColumnStatistic::unknown);
+            }
+
+            var left = computeBooleanProbabilities(operator.getChild(0), context);
+            var right = computeBooleanProbabilities(operator.getChild(1), context);
+
+            if (left.isEmpty() || right.isEmpty()) {
+                return ColumnStatistic.unknown();
+            }
+
+            double pTrue;
+            double pFalse;
+            var l = left.get();
+            var r = right.get();
+            if (operator.isAnd()) {
+                pTrue = l.pTrue() * r.pTrue();
+                pFalse = (l.pFalse() + r.pFalse()) - (l.pFalse() * r.pFalse());
+            } else {
+                pTrue = (l.pTrue() + r.pTrue()) - (l.pTrue() * r.pTrue());
+                pFalse = l.pFalse() * r.pFalse();
+            }
+            double pNull = clampFraction(1.0 - pTrue - pFalse);
+
+            return buildCompoundResult(operator, pTrue, pFalse, pNull);
+        }
+
+        private Optional<NullableBooleanProbabilities> computeBooleanProbabilities(ScalarOperator child, Void context) {
+            ColumnStatistic childStat = child.accept(this, context);
+            double pNull = childStat.isUnknown() ? 0.0 : clampFraction(childStat.getNullsFraction());
+            double nonNullMass = 1.0 - pNull;
+
+            // Extract from boolean MCV histogram if available. This is the most accurate strategy since it reflects the actual
+            // boolean value distribution. The MCV's true/false counts are treated as the conditional distribution among
+            // non-null rows and scaled by (1 - pNull), so pTrue + pFalse + pNull == 1 by construction (independent of how
+            // the MCV counts relate to rowCount).
+
+            if (!childStat.isUnknown() && childStat.getHistogram() != null && child.getType().isBoolean()) {
+                Map<String, Long> mcv = childStat.getHistogram().getMCV();
+                if (!mcv.isEmpty()) {
+                    String trueKey = booleanToMcvValue(true);
+                    String falseKey = booleanToMcvValue(false);
+
+                    if (mcv.containsKey(trueKey) || mcv.containsKey(falseKey)) {
+                        long trueCount = mcv.getOrDefault(trueKey, 0L);
+                        long falseCount = mcv.getOrDefault(falseKey, 0L);
+                        long mcvTotal = trueCount + falseCount;
+                        double pTrue = mcvTotal > 0 ? nonNullMass * trueCount / mcvTotal : 0.0;
+                        double pFalse = mcvTotal > 0 ? nonNullMass - pTrue : 0.0;
+                        return Optional.of(new NullableBooleanProbabilities(pTrue, pFalse, pNull));
+                    }
+                }
+            }
+
+            // Use PredicateStatisticsCalculator selectivity as a fallback. A predicate evaluates to UNKNOWN (not TRUE) on NULL
+            // inputs, so pTrue is capped at the non-null mass and pFalse takes the remainder, again keeping the sum at 1.
+            Statistics predicateStatistics = PredicateStatisticsCalculator.statisticsCalculate(child, inputStatistics);
+            if (predicateStatistics != null && !Double.isNaN(predicateStatistics.getOutputRowCount())) {
+                double inputStatisticsRows = inputStatistics.getOutputRowCount();
+                if (!Double.isNaN(inputStatisticsRows) && inputStatisticsRows > 0) {
+                    double pTrueRaw = clampFraction(predicateStatistics.getOutputRowCount() / inputStatisticsRows);
+                    double pTrue = Math.min(pTrueRaw, nonNullMass);
+                    double pFalse = nonNullMass - pTrue;
+                    return Optional.of(new NullableBooleanProbabilities(pTrue, pFalse, pNull));
+                }
+            }
+
+            return Optional.empty();
+        }
+
+        private ColumnStatistic buildCompoundResult(CompoundPredicateOperator operator, double pTrue, double pFalse,
+                                                    double pNull) {
+            long trueRows = Math.round(rowCount * pTrue);
+            long falseRows = Math.round(rowCount * pFalse);
+
+            final var mcvs = makeBooleanMCVs(trueRows, falseRows);
+
+            ColumnStatistic.Builder builder = ColumnStatistic.builder()
+                    .setMinValue(0)
+                    .setMaxValue(1).setNullsFraction(pNull)
+                    .setAverageRowSize(operator.getType().getTypeSize())
+                    .setDistinctValuesCount(2);
+
+            if (!mcvs.isEmpty()) {
+                builder.setHistogram(new Histogram(Collections.emptyList(), mcvs));
+            }
+
+            return builder.build();
+        }
+
+        private static double clampFraction(double value) {
+            if (Double.isNaN(value)) {
+                return 0.0;
+            }
+            return Math.max(0.0, Math.min(1.0, value));
+        }
+
+        @Override
+        public ColumnStatistic visitBinaryPredicate(BinaryPredicateOperator operator, Void context) {
+            // Constant binary predicates can be introduced after the normal scalar constant-folding pass,
+            // for example `(SELECT 'season') > (SELECT 'a.season')` becomes `'season' > 'a.season'`
+            // when uncorrelated scalar subqueries are rewritten and merged into projections.
+            Optional<ConstantOperator> constantResult = evaluateConstantBinaryPredicate(operator);
+            if (constantResult.isPresent()) {
+                return constantResult.get().accept(this, context);
+            }
+
+            if (inputStatistics == null || Double.isNaN(inputStatistics.getOutputRowCount())) {
+                return ColumnStatistic.unknown();
+            }
+
+            ColumnStatistic leftStat = operator.getChild(0).accept(this, context);
+            ColumnStatistic rightStat = operator.getChild(1).accept(this, context);
+
+            // For non-null-safe predicates (=, <, >, <=, >=, !=), if either operand is NULL
+            // the result is NULL (SQL three-valued logic). Only <=> is guaranteed non-null.
+            // An unknown operand is treated as contributing no nulls so a known operand's null mass survives.
+            double nullsFraction = 0.0;
+            if (operator.getBinaryType() != BinaryType.EQ_FOR_NULL) {
+                double leftNullFrac = leftStat.isUnknown() ? 0.0 : leftStat.getNullsFraction();
+                double rightNullFrac = rightStat.isUnknown() ? 0.0 : rightStat.getNullsFraction();
+                // Probability that at least one operand is NULL
+                nullsFraction = 1.0 - (1.0 - leftNullFrac) * (1.0 - rightNullFrac);
+            }
+
+            ColumnStatistic.Builder builder = ColumnStatistic.builder()
+                    .setMinValue(0)
+                    .setMaxValue(1)
+                    .setNullsFraction(nullsFraction)
+                    .setAverageRowSize(operator.getType().getTypeSize())
+                    .setDistinctValuesCount(2);
+
+            if (leftStat.isUnknown() || rightStat.isUnknown()) {
+                return builder.build();
+            }
+
+            Statistics predicateStatistics = PredicateStatisticsCalculator.statisticsCalculate(operator, inputStatistics);
+            if (predicateStatistics == null || Double.isNaN(predicateStatistics.getOutputRowCount())) {
+                return ColumnStatistic.unknown();
+            }
+
+            long inputRows = Math.max(1L, Math.round(inputStatistics.getOutputRowCount()));
+            long nullRows = Math.round(inputRows * nullsFraction);
+            long nonNullRows = Math.max(0L, inputRows - nullRows);
+            long nonNullTrueRows = Math.min(inputRows, Math.round(predicateStatistics.getOutputRowCount()));
+            long trueRows = Math.min(Math.max(0L, nonNullTrueRows), nonNullRows);
+            long falseRows = nonNullRows - trueRows;
+
+            final var mcvs = makeBooleanMCVs(trueRows, falseRows);
+
+            if (!mcvs.isEmpty()) {
+                builder.setHistogram(new Histogram(Collections.emptyList(), mcvs));
+            }
+
+            return builder.build();
+        }
+
+        private Optional<ConstantOperator> evaluateConstantBinaryPredicate(BinaryPredicateOperator operator) {
+            if (!operator.getChild(0).isConstantRef() || !operator.getChild(1).isConstantRef()) {
+                return Optional.empty();
+            }
+
+            ConstantOperator left = (ConstantOperator) operator.getChild(0);
+            ConstantOperator right = (ConstantOperator) operator.getChild(1);
+
+            if (operator.getBinaryType() != BinaryType.EQ_FOR_NULL && (left.isNull() || right.isNull())) {
+                return Optional.of(ConstantOperator.createNull(BooleanType.BOOLEAN));
+            }
+
+            switch (operator.getBinaryType()) {
+                case EQ:
+                    return Optional.of(ConstantOperator.createBoolean(left.compareTo(right) == 0));
+                case NE:
+                    return Optional.of(ConstantOperator.createBoolean(left.compareTo(right) != 0));
+                case EQ_FOR_NULL:
+                    if (left.isNull() && right.isNull()) {
+                        return Optional.of(ConstantOperator.createBoolean(true));
+                    } else if (!left.isNull() && !right.isNull()) {
+                        return Optional.of(ConstantOperator.createBoolean(left.compareTo(right) == 0));
+                    } else {
+                        return Optional.of(ConstantOperator.createBoolean(false));
+                    }
+                case GE:
+                    return Optional.of(ConstantOperator.createBoolean(left.compareTo(right) >= 0));
+                case GT:
+                    return Optional.of(ConstantOperator.createBoolean(left.compareTo(right) > 0));
+                case LE:
+                    return Optional.of(ConstantOperator.createBoolean(left.compareTo(right) <= 0));
+                case LT:
+                    return Optional.of(ConstantOperator.createBoolean(left.compareTo(right) < 0));
+                default:
+                    return Optional.empty();
+            }
         }
 
         @Override
@@ -189,12 +426,7 @@ public class ExpressionStatisticCalculator {
                 long trueRows = operator.isNotNull() ? nonNullRows : nullRows;
                 long falseRows = operator.isNotNull() ? nullRows : nonNullRows;
                 // Add MCV for each branch
-                if (trueRows > 0) {
-                    mcvs.put(booleanToMcvValue(true), trueRows);
-                }
-                if (falseRows > 0) {
-                    mcvs.put(booleanToMcvValue(false), falseRows);
-                }
+                mcvs = makeBooleanMCVs(trueRows, falseRows);
             }
 
             final var builder = ColumnStatistic.builder() //
@@ -359,6 +591,7 @@ public class ExpressionStatisticCalculator {
             double minValue = columnStatistic.getMinValue();
             double maxValue = columnStatistic.getMaxValue();
             double distinctValue = Math.min(rowCount, columnStatistic.getDistinctValuesCount());
+            double nullsFraction = columnStatistic.getNullsFraction();
             final boolean minMaxValueInfinite = Double.isInfinite(minValue) || Double.isInfinite(maxValue);
             switch (callOperator.getFnName().toLowerCase()) {
                 case FunctionSet.SIGN:
@@ -397,18 +630,19 @@ public class ExpressionStatisticCalculator {
                     maxValue = 127;
                     distinctValue = 128;
                     break;
-                case FunctionSet.YEAR:
+                case FunctionSet.YEAR: {
                     minValue = 1700;
                     maxValue = 2100;
-                    try {
-                        minValue = Utils.getDatetimeFromLong((long) columnStatistic.getMinValue()).getYear();
-                        maxValue = Utils.getDatetimeFromLong((long) columnStatistic.getMaxValue()).getYear();
-                    } catch (DateTimeException e) {
-                        LOG.debug("get date type column statistics min/max failed. " + e);
+                    Optional<LocalDateTime> yearMin = Utils.getDatetimeFromStatistic(columnStatistic.getMinValue());
+                    Optional<LocalDateTime> yearMax = Utils.getDatetimeFromStatistic(columnStatistic.getMaxValue());
+                    if (yearMin.isPresent() && yearMax.isPresent()) {
+                        minValue = yearMin.get().getYear();
+                        maxValue = yearMax.get().getYear();
                     }
                     distinctValue =
                             Math.min(columnStatistic.getDistinctValuesCount(), (maxValue - minValue + 1));
                     break;
+                }
                 case FunctionSet.QUARTER:
                     minValue = 1;
                     maxValue = 4;
@@ -417,6 +651,11 @@ public class ExpressionStatisticCalculator {
                 case FunctionSet.MONTH:
                     minValue = 1;
                     maxValue = 12;
+                    distinctValue = 12;
+                    break;
+                case FunctionSet.MONTHNAME:
+                    minValue = Double.NEGATIVE_INFINITY;
+                    maxValue = Double.POSITIVE_INFINITY;
                     distinctValue = 12;
                     break;
                 case FunctionSet.WEEKOFYEAR:
@@ -453,24 +692,34 @@ public class ExpressionStatisticCalculator {
                     maxValue = 59;
                     distinctValue = 60;
                     break;
-                case FunctionSet.TO_DATE:
-                    if (minMaxValueInfinite) {
+                case FunctionSet.FROM_UNIXTIME:
+                    minValue = Double.NEGATIVE_INFINITY;
+                    maxValue = Double.POSITIVE_INFINITY;
+                    break;
+                case FunctionSet.TO_DATE, FunctionSet.DATE: {
+                    Optional<LocalDateTime> dateMin = Utils.getDatetimeFromStatistic(minValue);
+                    Optional<LocalDateTime> dateMax = Utils.getDatetimeFromStatistic(maxValue);
+                    if (dateMin.isEmpty() || dateMax.isEmpty()) {
                         break;
                     }
-                    minValue = Utils.getDatetimeFromLong((long) minValue).toLocalDate()
+                    minValue = dateMin.get().toLocalDate()
                             .atStartOfDay(ZoneId.systemDefault()).toEpochSecond();
-                    maxValue = Utils.getDatetimeFromLong((long) maxValue).toLocalDate()
+                    maxValue = dateMax.get().toLocalDate()
                             .atStartOfDay(ZoneId.systemDefault()).toEpochSecond();
                     break;
-                case FunctionSet.TO_DAYS:
-                    if (minMaxValueInfinite) {
+                }
+                case FunctionSet.TO_DAYS: {
+                    Optional<LocalDateTime> daysMin = Utils.getDatetimeFromStatistic(minValue);
+                    Optional<LocalDateTime> daysMax = Utils.getDatetimeFromStatistic(maxValue);
+                    if (daysMin.isEmpty() || daysMax.isEmpty()) {
                         break;
                     }
-                    minValue = Utils.getDatetimeFromLong((long) minValue).toLocalDate().toEpochDay() +
+                    minValue = daysMin.get().toLocalDate().toEpochDay() +
                             (double) DAYS_FROM_0_TO_1970;
-                    maxValue = Utils.getDatetimeFromLong((long) maxValue).toLocalDate().toEpochDay() +
+                    maxValue = daysMax.get().toLocalDate().toEpochDay() +
                             (double) DAYS_FROM_0_TO_1970;
                     break;
+                }
                 case FunctionSet.FROM_DAYS:
                     if (minValue < DAYS_FROM_0_TO_1970) {
                         minValue = LocalDate.ofEpochDay(0).atStartOfDay(ZoneId.systemDefault()).toEpochSecond();
@@ -496,7 +745,16 @@ public class ExpressionStatisticCalculator {
                         }
                     }
                     break;
+                case FunctionSet.DAYNAME:
+                    minValue = Double.NEGATIVE_INFINITY;
+                    maxValue = Double.POSITIVE_INFINITY;
+                    distinctValue = 7;
+                    break;
                 case FunctionSet.TIMESTAMP:
+                    break;
+                case FunctionSet.TIME_TO_SEC:
+                    minValue = Double.NEGATIVE_INFINITY;
+                    maxValue = Double.POSITIVE_INFINITY;
                     break;
                 case FunctionSet.ABS:
                     double absMinValue;
@@ -526,10 +784,25 @@ public class ExpressionStatisticCalculator {
                     maxValue = 1;
                     break;
                 case FunctionSet.SQRT:
-                    minValue = 0;
-                    if (maxValue < 0) {
-                        return ColumnStatistic.unknown();
+                case FunctionSet.DSQRT:
+                    if (minValue < 0) {
+                        if (maxValue < 0) {
+                            // Every input evaluates to NULL. unknown() would claim 0% nulls and
+                            // trip isUnknown() fallbacks; report an all-null estimate instead.
+                            // [0, 0] is the limit of [0, sqrt(max)] as max approaches 0.
+                            nullsFraction = 1;
+                            distinctValue = 0;
+                        } else if (!minMaxValueInfinite) {
+                            // An infinite endpoint makes the negative share Inf/Inf or finite/Inf,
+                            // so leave NDV/nulls unchanged rather than writing NaN or 0.
+                            double negativeShare = maxValue > minValue ? -minValue / (maxValue - minValue) : 1.0;
+                            nullsFraction = Math.min(1.0, nullsFraction + (1 - nullsFraction) * negativeShare);
+                            distinctValue = Math.max(1, distinctValue * (1 - negativeShare));
+                        }
+                        minValue = 0;
+                        maxValue = Math.max(maxValue, 0);
                     }
+                    minValue = Math.sqrt(minValue);
                     maxValue = Math.sqrt(maxValue);
                     break;
                 case FunctionSet.SQUARE:
@@ -563,6 +836,18 @@ public class ExpressionStatisticCalculator {
                     // murmur_hash3_32's range is uint32_t, so 0 ~ 4294967295
                     minValue = 0;
                     maxValue = 4294967295.0;
+                    distinctValue = rowCount;
+                    break;
+                case FunctionSet.XX_HASH32:
+                    // xx_hash32's range is int32_t
+                    minValue = Integer.MIN_VALUE;
+                    maxValue = Integer.MAX_VALUE;
+                    distinctValue = Math.min(rowCount, UINT32_DOMAIN_CARDINALITY);
+                    break;
+                case FunctionSet.XX_HASH64:
+                    // xx_hash64's range is int64_t
+                    minValue = Long.MIN_VALUE;
+                    maxValue = Long.MAX_VALUE;
                     distinctValue = rowCount;
                     break;
                 case FunctionSet.XX_HASH3_64:
@@ -614,7 +899,7 @@ public class ExpressionStatisticCalculator {
             return ColumnStatistic.builder()
                     .setMinValue(minValue)
                     .setMaxValue(maxValue)
-                    .setNullsFraction(columnStatistic.getNullsFraction())
+                    .setNullsFraction(nullsFraction)
                     .setAverageRowSize(averageRowSize)
                     .setDistinctValuesCount(distinctValue)
                     .setHistogram(transformHistogramForUnary(callOperator, columnStatistic).orElse(null))
@@ -644,6 +929,11 @@ public class ExpressionStatisticCalculator {
                 case FunctionSet.SECONDS_DIFF:
                     minValue = left.getMinValue() - right.getMaxValue();
                     maxValue = left.getMaxValue() - right.getMinValue();
+                    break;
+                case FunctionSet.FROM_UNIXTIME:
+                    minValue = Double.NEGATIVE_INFINITY;
+                    maxValue = Double.POSITIVE_INFINITY;
+                    distinctValues = left.getDistinctValuesCount();
                     break;
                 case FunctionSet.YEARS_DIFF:
                     interval = 3600L * 24L * 365L;
@@ -713,6 +1003,8 @@ public class ExpressionStatisticCalculator {
                     minValue = left.getMinValue();
                     maxValue = left.getMaxValue();
                     break;
+                case FunctionSet.COALESCE:
+                    return calcCoalesceStats(List.of(left, right), callOperator);
                 case FunctionSet.WEEK:
                     minValue = 0;
                     maxValue = 53;
@@ -750,6 +1042,24 @@ public class ExpressionStatisticCalculator {
                     collectionSize = arrayStats.getCollectionSize();
                     distinctValues = calculateArrayMapNdv(callOperator, List.of(left, right));
                     break;
+                case FunctionSet.DATE_TRUNC:
+                    return calculateDateTruncStats(callOperator, right);
+                case FunctionSet.STR_TO_DATE:
+                case FunctionSet.STR2DATE:
+                    minValue = Double.NEGATIVE_INFINITY;
+                    maxValue = Double.POSITIVE_INFINITY;
+                    distinctValues = Math.min(rowCount * (1 - nullsFraction),
+                            left.getDistinctValuesCount() * right.getDistinctValuesCount());
+                    break;
+                case FunctionSet.LTRIM:
+                case FunctionSet.LTRIM_STRING:
+                case FunctionSet.RTRIM:
+                case FunctionSet.RTRIM_STRING:
+                    minValue = Double.NEGATIVE_INFINITY;
+                    maxValue = Double.POSITIVE_INFINITY;
+                    averageRowSize = left.getAverageRowSize();
+                    distinctValues = Math.min(rowCount, left.getDistinctValuesCount());
+                    break;
                 default:
                     return ColumnStatistic.unknown();
             }
@@ -765,12 +1075,313 @@ public class ExpressionStatisticCalculator {
 
         }
 
+        private ColumnStatistic calcConvertTzStats(List<ColumnStatistic> inputs, CallOperator callOperator) {
+            ColumnStatistic childStat = inputs.get(0);
+            ColumnStatistic fromTzStat = inputs.get(1);
+            ColumnStatistic toTzStat = inputs.get(2);
+
+            Optional<ConstantOperator> fromTz = toConstantOperator(callOperator.getChild(1));
+            Optional<ConstantOperator> toTz = toConstantOperator(callOperator.getChild(2));
+            // Invalid constant zones are not folded when the datetime is a column, but the BE
+            // returns NULL for every row (convert_tz_prepare sets is_valid=false).
+            if ((fromTz.isPresent() && !ConvertTzStatisticUtils.isValidTimeZone(fromTz.get()))
+                    || (toTz.isPresent() && !ConvertTzStatisticUtils.isValidTimeZone(toTz.get()))) {
+                return ColumnStatistic.builder()
+                        .setNullsFraction(1.0)
+                        .setAverageRowSize(callOperator.getType().getTypeSize())
+                        .setDistinctValuesCount(0)
+                        .build();
+            }
+
+            final double nullsFraction = 1.0
+                    - (1.0 - childStat.getNullsFraction())
+                    * (1.0 - fromTzStat.getNullsFraction())
+                    * (1.0 - toTzStat.getNullsFraction());
+            final double nonNullRowCount = rowCount * (1.0 - nullsFraction);
+
+            final double distinctValues = Math.min(nonNullRowCount,
+                    childStat.getDistinctValuesCount()
+                            * fromTzStat.getDistinctValuesCount()
+                            * toTzStat.getDistinctValuesCount());
+
+            double minValue = childStat.getMinValue() - ConvertTzStatisticUtils.MAX_TIMEZONE_OFFSET_SECONDS;
+            double maxValue = childStat.getMaxValue() + ConvertTzStatisticUtils.MAX_TIMEZONE_OFFSET_SECONDS;
+
+            if (fromTz.isPresent() && toTz.isPresent()
+                    && !childStat.hasNaNValue() && !childStat.isInfiniteRange()
+                    && !ConvertTzStatisticUtils.hasTimezoneOffsetDrift(childStat.getMinValue(), childStat.getMaxValue(),
+                            fromTz.get(), toTz.get())) {
+                OptionalDouble convertedMin =
+                        ConvertTzStatisticUtils.convertTzDateTime(childStat.getMinValue(), fromTz.get(), toTz.get());
+                OptionalDouble convertedMax =
+                        ConvertTzStatisticUtils.convertTzDateTime(childStat.getMaxValue(), fromTz.get(), toTz.get());
+                if (convertedMin.isPresent() && convertedMax.isPresent()) {
+                    minValue = Math.min(convertedMin.getAsDouble(), convertedMax.getAsDouble());
+                    maxValue = Math.max(convertedMin.getAsDouble(), convertedMax.getAsDouble());
+                }
+            }
+
+            return ColumnStatistic.builder()
+                    .setMinValue(minValue)
+                    .setMaxValue(maxValue)
+                    .setNullsFraction(nullsFraction)
+                    .setAverageRowSize(callOperator.getType().getTypeSize())
+                    .setDistinctValuesCount(distinctValues)
+                    .setHistogram(ConvertTzStatisticUtils.transformHistogram(
+                            callOperator, childStat, minValue, maxValue, nonNullRowCount, fromTz, toTz)
+                            .orElse(null))
+                    .build();
+        }
+
+        private ColumnStatistic calcCoalesceStats(List<ColumnStatistic> inputs, CallOperator callOperator) {
+            double nullsFraction = inputs.stream()
+                    .mapToDouble(ColumnStatistic::getNullsFraction)
+                    .reduce(1.0, (accumulator, nullFraction) -> accumulator * nullFraction);
+            List<ColumnStatistic> reachableInputs = reachableCoalesceInputs(inputs);
+            double distinctValues = Math.min(rowCount,
+                    reachableInputs.stream()
+                            .mapToDouble(ColumnStatistic::getDistinctValuesCount)
+                            .sum());
+            double coalesceMin = Double.NEGATIVE_INFINITY;
+            double coalesceMax = Double.POSITIVE_INFINITY;
+            final Type resultType = callOperator.getType();
+            if (resultType.isNumericType() || resultType.isDateType() || resultType.isTime()) {
+                coalesceMin = reachableInputs.stream()
+                        .mapToDouble(ColumnStatistic::getMinValue).min().orElse(Double.NEGATIVE_INFINITY);
+                coalesceMax = reachableInputs.stream()
+                        .mapToDouble(ColumnStatistic::getMaxValue).max().orElse(Double.POSITIVE_INFINITY);
+            }
+            Map<String, Long> mcv = buildCoalesceMcv(inputs);
+            ColumnStatistic.Builder builder = ColumnStatistic.builder()
+                    .setMinValue(coalesceMin)
+                    .setMaxValue(coalesceMax)
+                    .setNullsFraction(nullsFraction)
+                    .setAverageRowSize(callOperator.getType().getTypeSize())
+                    .setDistinctValuesCount(distinctValues);
+
+            if (!mcv.isEmpty()) {
+                builder.setHistogram(new Histogram(Collections.emptyList(), mcv));
+            }
+
+            return builder.build();
+        }
+
+        private List<ColumnStatistic> reachableCoalesceInputs(List<ColumnStatistic> inputs) {
+            List<ColumnStatistic> reachable = new ArrayList<>();
+            for (ColumnStatistic input : inputs) {
+                final double nullsFraction = input.getNullsFraction();
+                if (nullsFraction < 1.0) {
+                    reachable.add(input);
+                }
+                if (nullsFraction == 0) {
+                    break;
+                }
+            }
+            return reachable;
+        }
+
+        private Map<String, Long> buildCoalesceMcv(List<ColumnStatistic> inputs) {
+            Map<String, Long> coalesceMcv = new HashMap<>();
+            long maxRows = Math.round(rowCount);
+            List<Map.Entry<String, Double>> contributions = collectWeightedCoalesceMcv(inputs);
+            long mcvTotalRowsAccountedFor = 0;
+            for (int i = 0; i < contributions.size(); i++) {
+                final var contribution = contributions.get(i);
+                long scaled = Math.round(contribution.getValue());
+                if (scaled <= 0) {
+                    continue;
+                }
+                if (mcvTotalRowsAccountedFor + scaled >= maxRows) {
+                    scaleRemainingMcvs(contributions.subList(i, contributions.size()),
+                            maxRows - mcvTotalRowsAccountedFor, coalesceMcv);
+                    return coalesceMcv;
+                }
+                coalesceMcv.merge(contribution.getKey(), scaled, Long::sum);
+                mcvTotalRowsAccountedFor += scaled;
+            }
+
+            return coalesceMcv;
+        }
+
+        private List<Map.Entry<String, Double>> collectWeightedCoalesceMcv(List<ColumnStatistic> inputs) {
+            List<Map.Entry<String, Double>> contributions = new ArrayList<>();
+            double weight = 1.0;
+            for (ColumnStatistic input : inputs) {
+                final double nullsFraction = input.getNullsFraction();
+                final var histogram = input.getHistogram();
+                if (nullsFraction < 1 && histogram != null) {
+                    for (final var entry : histogram.getMCV().entrySet().stream()
+                            .sorted((a, b) -> {
+                                int cmp = Long.compare(b.getValue(), a.getValue());
+                                return cmp != 0 ? cmp : a.getKey().compareTo(b.getKey());
+                            })
+                            .collect(Collectors.toList())) {
+                        contributions.add(Map.entry(entry.getKey(), entry.getValue() * weight));
+                    }
+                }
+                // A never-null column means every later column is unreachable.
+                if (nullsFraction == 0) {
+                    break;
+                }
+                weight *= nullsFraction;
+            }
+            return contributions;
+        }
+
+        private void scaleRemainingMcvs(List<Map.Entry<String, Double>> remaining, long remainingBudget,
+                                        Map<String, Long> targetMcv) {
+            if (remainingBudget <= 0) {
+                return;
+            }
+            double totalWeighted = remaining.stream().mapToDouble(Map.Entry::getValue).sum();
+            if (totalWeighted <= 0) {
+                return;
+            }
+            for (final var entry : remaining) {
+                double scaled = Math.floor(remainingBudget * entry.getValue() / totalWeighted);
+                if (scaled > 0) {
+                    targetMcv.merge(entry.getKey(), (long) scaled, Long::sum);
+                }
+            }
+        }
+
+        private ColumnStatistic calculateDateTruncStats(CallOperator callOperator, ColumnStatistic dateStatistic) {
+            final var fmtArg = toConstantOperator(callOperator.getChild(0));
+            final var type = callOperator.getType();
+            double minValue = Double.NEGATIVE_INFINITY;
+            double maxValue = Double.POSITIVE_INFINITY;
+            double distinctValues = dateStatistic.getDistinctValuesCount();
+
+            Histogram transformedHistogram = null;
+            if (fmtArg.isPresent()) {
+                final var fmtString = fmtArg.get().getVarchar().toLowerCase();
+                final Optional<Long> estimatedNdv;
+                final var minDateTime = Utils.getDatetimeFromStatistic(dateStatistic.getMinValue());
+                final var maxDateTime = Utils.getDatetimeFromStatistic(dateStatistic.getMaxValue());
+                if (!dateStatistic.hasNaNValue() && minDateTime.isPresent() && maxDateTime.isPresent()) {
+                    final var truncatedMinDateTime = truncateDateValue(fmtString, minDateTime.get(), type);
+                    final var truncatedMaxDateTime = truncateDateValue(fmtString, maxDateTime.get(), type);
+
+                    if (truncatedMinDateTime.isPresent() && truncatedMaxDateTime.isPresent()) {
+                        minValue = Utils.getLongFromDateTime(truncatedMinDateTime.get());
+                        maxValue = Utils.getLongFromDateTime(truncatedMaxDateTime.get());
+                        estimatedNdv = estimateDateTruncDistinctValues(fmtString, truncatedMinDateTime.get(),
+                                truncatedMaxDateTime.get());
+                    } else {
+                        // Fallback if we could not truncate the min or max value.
+                        estimatedNdv = estimateDateTruncDistinctValues(fmtString, type);
+                    }
+                } else {
+                    // Fallback if we do not have min/max stats.
+                    estimatedNdv = estimateDateTruncDistinctValues(fmtString, type);
+                }
+
+                if (estimatedNdv.isPresent()) {
+                    distinctValues = Math.min(dateStatistic.getDistinctValuesCount(), estimatedNdv.get());
+                }
+
+                transformedHistogram = transformHistogramForDateTrunc(fmtString, dateStatistic, callOperator.getType());
+            }
+
+            return ColumnStatistic.buildFrom(dateStatistic) //
+                    .setMinValue(minValue) //
+                    .setMaxValue(maxValue) //
+                    .setDistinctValuesCount(distinctValues) //
+                    .setHistogram(transformedHistogram) //
+                    .build();
+        }
+
+        private Histogram transformHistogramForDateTrunc(String fmtString, ColumnStatistic dateStatistic,
+                                                         Type resultType) {
+            final var histogram = dateStatistic.getHistogram();
+            if (histogram == null || histogram.getMCV().isEmpty()) {
+                return null;
+            }
+
+            Map<String, Long> newMcv = new HashMap<>();
+            for (final var entry : histogram.getMCV().entrySet()) {
+                // Parse MCV key string back to a date/datetime constant
+                final var parsedKey = ConstantOperator.createVarchar(entry.getKey()).castTo(resultType);
+                if (parsedKey.isEmpty() || parsedKey.get().isNull()) {
+                    return null;
+                }
+
+                // Apply date_trunc
+                final var truncatedKey = truncateDateValue(fmtString, parsedKey.get().getDatetime(), resultType);
+                if (truncatedKey.isEmpty()) {
+                    return null;
+                }
+
+                // Convert truncated value back to string key
+                final var truncatedKeyString = ConstantOperator.createDatetime(truncatedKey.get(), resultType)
+                        .castTo(VarcharType.VARCHAR);
+                if (truncatedKeyString.isEmpty()) {
+                    return null;
+                }
+
+                newMcv.merge(truncatedKeyString.get().getVarchar(), entry.getValue(), Long::sum);
+            }
+
+            return new Histogram(Collections.emptyList(), newMcv);
+        }
+
+        private Optional<LocalDateTime> truncateDateValue(String fmt, LocalDateTime value, Type resultType) {
+            try {
+                final var truncatedValue = ScalarOperatorFunctions.dateTrunc(ConstantOperator.createVarchar(fmt),
+                        ConstantOperator.createDatetime(value, resultType));
+                if (truncatedValue == null || truncatedValue.isNull()) {
+                    return Optional.empty();
+                }
+                return Optional.of(truncatedValue.getDatetime());
+            } catch (IllegalArgumentException e) {
+                return Optional.empty();
+            }
+        }
+
+        private Optional<Long> estimateDateTruncDistinctValues(String fmt, LocalDateTime minDateTime, LocalDateTime maxDateTime) {
+            Optional<Long> distinctValues = Optional.empty();
+            distinctValues = switch (fmt) {
+                case FunctionSet.YEAR ->
+                        Optional.of(ChronoUnit.YEARS.between(minDateTime.toLocalDate(), maxDateTime.toLocalDate()) + 1L);
+                case FunctionSet.QUARTER -> Optional.of(quarterOrdinal(maxDateTime) - quarterOrdinal(minDateTime) + 1L);
+                case FunctionSet.MONTH ->
+                        Optional.of(ChronoUnit.MONTHS.between(minDateTime.toLocalDate(), maxDateTime.toLocalDate()) + 1L);
+                case FunctionSet.WEEK ->
+                        Optional.of(ChronoUnit.WEEKS.between(minDateTime.toLocalDate(), maxDateTime.toLocalDate()) + 1L);
+                case FunctionSet.DAY ->
+                        Optional.of(ChronoUnit.DAYS.between(minDateTime.toLocalDate(), maxDateTime.toLocalDate()) + 1L);
+                case FunctionSet.HOUR -> Optional.of(ChronoUnit.HOURS.between(minDateTime, maxDateTime) + 1L);
+                case FunctionSet.MINUTE -> Optional.of(ChronoUnit.MINUTES.between(minDateTime, maxDateTime) + 1L);
+                case FunctionSet.SECOND -> Optional.of(ChronoUnit.SECONDS.between(minDateTime, maxDateTime) + 1L);
+                // Do not estimate for more precise truncations (below seconds), since the upper bound NDV would be very high.
+                default -> distinctValues;
+            };
+            return distinctValues;
+        }
+
+        private Optional<Long> estimateDateTruncDistinctValues(String fmt, Type resultType) {
+            final var truncatedMin = truncateDateValue(fmt, ConstantOperator.MIN_DATETIME, resultType);
+            final var truncatedMax = truncateDateValue(fmt, ConstantOperator.MAX_DATETIME, resultType);
+            if (truncatedMin.isPresent() && truncatedMax.isPresent()) {
+                return estimateDateTruncDistinctValues(fmt, truncatedMin.get(), truncatedMax.get());
+            }
+            return Optional.empty();
+        }
+
+        private long quarterOrdinal(LocalDateTime dateTime) {
+            return dateTime.getYear() * 4L + (dateTime.getMonthValue() - 1L) / 3L;
+        }
+
         private ColumnStatistic multiaryExpressionCalculate(CallOperator callOperator,
                                                             List<ColumnStatistic> childColumnStatisticList) {
             double distinctValues;
             double averageRowSize;
             double nullsFraction;
             switch (callOperator.getFnName().toLowerCase()) {
+                case FunctionSet.CONVERT_TZ:
+                    return calcConvertTzStats(childColumnStatisticList, callOperator);
+                case FunctionSet.COALESCE:
+                    return calcCoalesceStats(childColumnStatisticList, callOperator);
                 case FunctionSet.IF:
                     final var condStat = childColumnStatisticList.get(0);
                     final var thenStat = childColumnStatisticList.get(1);
@@ -785,7 +1396,7 @@ public class ExpressionStatisticCalculator {
                     // If condition MCVs are available, use branch row weights and collapse
                     // stats to the surviving branch when one side is unreachable.
                     final var conditionHistogram = condStat.getHistogram();
-                    if (conditionHistogram != null && conditionHistogram.getMCV() != null) {
+                    if (conditionHistogram != null) {
                         final var conditionMcv = conditionHistogram.getMCV();
                         final long trueRows = conditionMcv.getOrDefault(booleanToMcvValue(true), 0L);
                         final long falseRows = conditionMcv.getOrDefault(booleanToMcvValue(false), 0L);
@@ -853,7 +1464,7 @@ public class ExpressionStatisticCalculator {
         private Histogram buildIfMcv(ColumnStatistic condStat,
                                      ColumnStatistic thenStat,
                                      ColumnStatistic elseStat) {
-            if (condStat.getHistogram() == null || condStat.getHistogram().getMCV() == null) {
+            if (condStat.getHistogram() == null) {
                 return null;
             }
 
@@ -862,8 +1473,8 @@ public class ExpressionStatisticCalculator {
             long trueRows = conditionMcv.getOrDefault(booleanToMcvValue(true), 0L);
             long falseRows = conditionMcv.getOrDefault(booleanToMcvValue(false), 0L);
 
-            final boolean thenHasHist = thenStat.getHistogram() != null && thenStat.getHistogram().getMCV() != null;
-            final boolean elseHasHist = elseStat.getHistogram() != null && elseStat.getHistogram().getMCV() != null;
+            final boolean thenHasHist = thenStat.getHistogram() != null;
+            final boolean elseHasHist = elseStat.getHistogram() != null;
 
             // If neither branch has a histogram, nothing to propagate.
             if (!thenHasHist && !elseHasHist) {
@@ -919,11 +1530,13 @@ public class ExpressionStatisticCalculator {
         }
 
         private double calcDistinctValForWeek(ColumnStatistic col) {
-            if (col.hasNaNValue() || col.isInfiniteRange()) {
+            Optional<LocalDateTime> minOpt = Utils.getDatetimeFromStatistic(col.getMinValue());
+            Optional<LocalDateTime> maxOpt = Utils.getDatetimeFromStatistic(col.getMaxValue());
+            if (col.hasNaNValue() || minOpt.isEmpty() || maxOpt.isEmpty()) {
                 return 53;
             }
-            LocalDateTime min = Utils.getDatetimeFromLong((long) col.getMinValue());
-            LocalDateTime max = Utils.getDatetimeFromLong((long) col.getMaxValue());
+            LocalDateTime min = minOpt.get();
+            LocalDateTime max = maxOpt.get();
 
             // the range is more than one year
             if (min.plusYears(1).compareTo(max) <= 0) {
@@ -953,7 +1566,7 @@ public class ExpressionStatisticCalculator {
          */
         private Optional<Histogram> transformHistogramForUnary(CallOperator callOperator, ColumnStatistic childStats) {
             Histogram childHist = childStats == null ? null : childStats.getHistogram();
-            if (childHist == null || childHist.getMCV() == null || childHist.getMCV().isEmpty()) {
+            if (childHist == null || childHist.getMCV().isEmpty()) {
                 return Optional.empty();
             }
 
@@ -979,7 +1592,7 @@ public class ExpressionStatisticCalculator {
             //     - if buckets are all <= 0: y = -x (monotonic decreasing) => [l,u] -> [-u,-l], reverse order
             //     - if buckets cross 0: non-monotonic => fail closed (Optional.empty()) to avoid inconsistent histogram
             List<Bucket> newBuckets = childHist.getBuckets();
-            if (newBuckets != null && !newBuckets.isEmpty()) {
+            if (!newBuckets.isEmpty()) {
                 boolean needNegateBuckets = FunctionSet.NEGATIVE.equalsIgnoreCase(fn);
                 if (FunctionSet.ABS.equalsIgnoreCase(fn)) {
                     boolean allNonNegative = newBuckets.stream().allMatch(b -> b.getLower() >= 0);
@@ -1053,7 +1666,7 @@ public class ExpressionStatisticCalculator {
          * For x +/- const we will:
          * - transform MCV keys by applying the exact operation
          * - shift bucket bounds for x +/- const when the mapping is monotonic (x +/- const)
-         *   (for const - x we transform buckets by reversing order)
+         * (for const - x we transform buckets by reversing order)
          */
         private Optional<Histogram> transformHistogramForBinary(
                 CallOperator callOperator, ColumnStatistic leftStats, ColumnStatistic rightStats) {
@@ -1082,7 +1695,7 @@ public class ExpressionStatisticCalculator {
             ConstantOperator constOp = constOpOpt.get();
             ColumnStatistic baseStats = leftIsConst ? rightStats : leftStats;
             Histogram baseHist = baseStats == null ? null : baseStats.getHistogram();
-            if (baseHist == null || baseHist.getMCV() == null || baseHist.getMCV().isEmpty()) {
+            if (baseHist == null || baseHist.getMCV().isEmpty()) {
                 return Optional.empty();
             }
 
@@ -1127,16 +1740,14 @@ public class ExpressionStatisticCalculator {
                     final double bucketShift = FunctionSet.SUBTRACT.equalsIgnoreCase(callOperator.getFnName())
                             ? -deltaOpt.getAsDouble()
                             : deltaOpt.getAsDouble();
-                    if (baseHist.getBuckets() != null) {
-                        newBuckets = baseHist.getBuckets().stream()
+                    newBuckets = baseHist.getBuckets().stream()
                             .map(b -> new Bucket(b.getLower() + bucketShift, b.getUpper() + bucketShift,
                                     b.getCount(), b.getUpperRepeats()))
                             .collect(Collectors.toList());
-                    }
                 }
             } else {
                 OptionalDouble cOpt = ConstantOperatorUtils.doubleValueFromConstant(constOp);
-                if (cOpt.isPresent() && baseHist.getBuckets() != null && !baseHist.getBuckets().isEmpty()) {
+                if (cOpt.isPresent() && !baseHist.getBuckets().isEmpty()) {
                     final double cDouble = cOpt.getAsDouble();
                     final List<Bucket> baseBuckets = baseHist.getBuckets();
                     long prevCum = 0L;
@@ -1300,7 +1911,6 @@ public class ExpressionStatisticCalculator {
 
             return ColumnStatistic.unknown();
         }
-
 
         private static ColumnStatistic getArrayMapLambdaStats(CallOperator callOperator,
                                                               LambdaFunctionOperator lambda,

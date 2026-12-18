@@ -16,10 +16,12 @@
 #include <gtest/gtest.h>
 
 #include "butil/time.h"
+#include "column/chunk.h"
+#include "common/bloom_filter.h"
 #include "exprs/function_call_expr.h"
 #include "exprs/like_predicate.h"
 #include "exprs/mock_vectorized_expr.h"
-#include "util/bloom_filter.h"
+#include "testutil/column_test_helper.h"
 
 namespace starrocks {
 
@@ -56,7 +58,7 @@ TEST_F(LikeTest, startConstPatternLike) {
 
     context->set_constant_columns(columns);
 
-    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = LikePredicate::like(context, columns).value();
 
@@ -72,7 +74,7 @@ TEST_F(LikeTest, startConstPatternLike) {
         }
     }
 
-    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
 }
 
@@ -95,7 +97,7 @@ TEST_F(LikeTest, endConstPatternLike) {
 
     context->set_constant_columns(columns);
 
-    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = LikePredicate::like(context, columns).value();
 
@@ -118,7 +120,7 @@ TEST_F(LikeTest, endConstPatternLike) {
         }
     }
 
-    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
 }
 
@@ -139,7 +141,7 @@ TEST_F(LikeTest, substringConstPatternLike) {
 
     context->set_constant_columns(columns);
 
-    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = LikePredicate::like(context, columns).value();
 
@@ -155,7 +157,7 @@ TEST_F(LikeTest, substringConstPatternLike) {
         }
     }
 
-    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
 }
 
@@ -172,14 +174,14 @@ TEST_F(LikeTest, haystackConstantLike) {
 
     context->set_constant_columns(columns);
 
-    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = LikePredicate::like(context, columns).value();
 
     ASSERT_TRUE(result->is_constant());
     ASSERT_TRUE(ColumnHelper::get_const_value<TYPE_BOOLEAN>(result));
 
-    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
 }
 
@@ -207,14 +209,14 @@ TEST_F(LikeTest, haystackConstantLikeLargerThanHyperscan) {
 
     context->set_constant_columns(columns);
 
-    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = LikePredicate::like(context, columns).value();
 
     ASSERT_TRUE(result->is_constant());
     ASSERT_FALSE(ColumnHelper::get_const_value<TYPE_BOOLEAN>(result));
 
-    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
 }
 
@@ -242,7 +244,7 @@ TEST_F(LikeTest, haystackNullableLike) {
     columns.emplace_back(std::move(pattern));
     context->set_constant_columns(columns);
 
-    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = LikePredicate::like(context, columns).value();
 
@@ -260,7 +262,77 @@ TEST_F(LikeTest, haystackNullableLike) {
         }
     }
 
-    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+                        .ok());
+}
+
+TEST_F(LikeTest, substringLikeOwnsItsNullColumn) {
+    // LIKE '%es%' runs the substring matcher. Its result must not share the haystack's NULL column: when both
+    // are in one chunk and the chunk is filtered, a shared NULL column is filtered twice and the haystack's
+    // NULL flags shift (RB-1182).
+    auto context = FunctionContext::create_test_context();
+    std::unique_ptr<FunctionContext> ctx(context);
+    Columns columns;
+
+    const size_t num_rows = 20;
+    auto haystack = BinaryColumn::create();
+    auto null = NullColumn::create();
+    for (size_t i = 0; i < num_rows; ++i) {
+        // rows 2, 5, 8, ... are NULL
+        null->append(i % 3 == 2);
+        haystack->append(i % 2 == 0 ? "test" : "other");
+    }
+    ColumnPtr haystack_column = NullableColumn::create(std::move(haystack), std::move(null));
+    columns.emplace_back(haystack_column);
+    columns.emplace_back(ColumnHelper::create_const_column<TYPE_VARCHAR>("%es%", 1));
+    context->set_constant_columns(columns);
+    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+
+    ColumnPtr result = LikePredicate::like(context, columns).value();
+    ASSERT_TRUE(result->is_nullable());
+    ASSERT_NE(down_cast<const NullableColumn*>(result.get())->null_column().get(),
+              down_cast<const NullableColumn*>(haystack_column.get())->null_column().get());
+
+    // filter both columns of one chunk: drop row 0 and every fourth row
+    Chunk chunk;
+    chunk.append_column(haystack_column, 0);
+    chunk.append_column(result, 1);
+    Filter filter(num_rows, 1);
+    for (size_t i = 0; i < num_rows; i += 4) {
+        filter[i] = 0;
+    }
+    chunk.filter(filter);
+
+    const auto& kept_haystack = chunk.get_column_by_slot_id(0);
+    const auto& kept_result = chunk.get_column_by_slot_id(1);
+    size_t row = 0;
+    for (size_t i = 0; i < num_rows; ++i) {
+        if (!filter[i]) {
+            continue;
+        }
+        ASSERT_EQ(i % 3 == 2, kept_haystack->is_null(row)) << "row " << i;
+        ASSERT_EQ(i % 3 == 2, kept_result->is_null(row)) << "row " << i;
+        if (i % 3 != 2) {
+            ASSERT_EQ(i % 2 == 0 ? "test" : "other", kept_haystack->get(row).get_slice().to_string()) << "row " << i;
+            ASSERT_EQ(i % 2 == 0, kept_result->get(row).get_uint8()) << "row " << i;
+        }
+        ++row;
+    }
+    ASSERT_EQ(row, chunk.num_rows());
+
+    // a nullable haystack without NULLs gives a non-nullable result
+    auto no_null_haystack = BinaryColumn::create();
+    for (size_t i = 0; i < num_rows; ++i) {
+        no_null_haystack->append("test");
+    }
+    Columns no_null_columns;
+    no_null_columns.emplace_back(NullableColumn::create(std::move(no_null_haystack), NullColumn::create(num_rows, 0)));
+    no_null_columns.emplace_back(columns[1]);
+    ColumnPtr no_null_result = LikePredicate::like(context, no_null_columns).value();
+    ASSERT_FALSE(no_null_result->is_nullable());
+    ASSERT_EQ(num_rows, no_null_result->size());
+
+    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
 }
 
@@ -281,7 +353,7 @@ TEST_F(LikeTest, patternEmptyLike) {
 
     context->set_constant_columns(columns);
 
-    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = LikePredicate::like(context, columns).value();
 
@@ -293,7 +365,7 @@ TEST_F(LikeTest, patternEmptyLike) {
         ASSERT_TRUE(v->immutable_data()[l]);
     }
 
-    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
 }
 
@@ -314,7 +386,7 @@ TEST_F(LikeTest, patternStrAndPatternBothEmptyLike) {
 
     context->set_constant_columns(columns);
 
-    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = LikePredicate::like(context, columns).value();
 
@@ -326,7 +398,7 @@ TEST_F(LikeTest, patternStrAndPatternBothEmptyLike) {
         ASSERT_TRUE(v->immutable_data()[l]);
     }
 
-    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
 }
 
@@ -348,7 +420,7 @@ TEST_F(LikeTest, patternStrAndPatternBothEmptyExplicitNullPtrLike) {
 
     context->set_constant_columns(columns);
 
-    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = LikePredicate::like(context, columns).value();
 
@@ -360,7 +432,7 @@ TEST_F(LikeTest, patternStrAndPatternBothEmptyExplicitNullPtrLike) {
         ASSERT_TRUE(v->immutable_data()[l]);
     }
 
-    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
 }
 
@@ -377,14 +449,14 @@ TEST_F(LikeTest, patternOnlyNullLike) {
 
     context->set_constant_columns(columns);
 
-    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = LikePredicate::like(context, columns).value();
 
     ASSERT_TRUE(result->is_constant());
     ASSERT_TRUE(result->is_nullable());
 
-    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
 }
 
@@ -411,7 +483,7 @@ TEST_F(LikeTest, rowsPatternLike) {
 
     context->set_constant_columns(columns);
 
-    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = LikePredicate::like(context, columns).value();
 
@@ -427,7 +499,7 @@ TEST_F(LikeTest, rowsPatternLike) {
         }
     }
 
-    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
 }
 
@@ -458,7 +530,7 @@ TEST_F(LikeTest, rowsNullablePatternLike) {
 
     context->set_constant_columns(columns);
 
-    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = LikePredicate::like(context, columns).value();
 
@@ -477,7 +549,7 @@ TEST_F(LikeTest, rowsNullablePatternLike) {
         }
     }
 
-    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
 }
 
@@ -499,7 +571,7 @@ TEST_F(LikeTest, rowsPatternRegex) {
 
     context->set_constant_columns(columns);
 
-    ASSERT_TRUE(LikePredicate::regex_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    ASSERT_TRUE(LikePredicate::regex_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = LikePredicate::regex(context, columns).value();
 
@@ -515,8 +587,9 @@ TEST_F(LikeTest, rowsPatternRegex) {
         }
     }
 
-    ASSERT_TRUE(LikePredicate::regex_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
-                        .ok());
+    ASSERT_TRUE(
+            LikePredicate::regex_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+                    .ok());
 }
 
 TEST_F(LikeTest, constValueLike) {
@@ -526,17 +599,8 @@ TEST_F(LikeTest, constValueLike) {
     const int num_rows = 10;
 
     auto value_col = ColumnHelper::create_const_column<TYPE_VARCHAR>("abcd", num_rows);
-    auto pattern_col = BinaryColumn::create();
-    pattern_col->append("abc");
-    pattern_col->append("ab%");
-    pattern_col->append("abc_");
-    pattern_col->append("%cd");
-    pattern_col->append("_bcd");
-    pattern_col->append("a%d");
-    pattern_col->append("ab_d");
-    pattern_col->append("abcd");
-    pattern_col->append("abcm");
-    pattern_col->append("abcd_");
+    auto pattern_col = ColumnTestHelper::build_column<Slice>(
+            {"abc", "ab%", "abc_", "%cd", "_bcd", "a%d", "ab_d", "abcd", "abcm", "abcd_"});
 
     bool expected[num_rows] = {false, true, true, true, true, true, true, true, false, false};
 
@@ -545,7 +609,7 @@ TEST_F(LikeTest, constValueLike) {
     columns.emplace_back(std::move(pattern_col));
     context->set_constant_columns(columns);
 
-    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = LikePredicate::like(context, columns).value();
     ASSERT_TRUE(result->is_numeric());
@@ -556,7 +620,7 @@ TEST_F(LikeTest, constValueLike) {
         ASSERT_EQ(expected[i], v->immutable_data()[i]);
     }
 
-    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
 }
 
@@ -567,11 +631,7 @@ TEST_F(LikeTest, constValueRegexp) {
     const int num_rows = 4;
 
     auto value_col = ColumnHelper::create_const_column<TYPE_VARCHAR>("abcd", num_rows);
-    auto pattern_col = BinaryColumn::create();
-    pattern_col->append("abc");
-    pattern_col->append("ab.*");
-    pattern_col->append("abcd");
-    pattern_col->append("abcm");
+    auto pattern_col = ColumnTestHelper::build_column<Slice>({"abc", "ab.*", "abcd", "abcm"});
 
     bool expected[num_rows] = {true, true, true, false};
 
@@ -580,7 +640,7 @@ TEST_F(LikeTest, constValueRegexp) {
     columns.emplace_back(std::move(pattern_col));
     context->set_constant_columns(columns);
 
-    ASSERT_TRUE(LikePredicate::regex_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    ASSERT_TRUE(LikePredicate::regex_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = LikePredicate::regex(context, columns).value();
     ASSERT_TRUE(result->is_numeric());
@@ -591,8 +651,9 @@ TEST_F(LikeTest, constValueRegexp) {
         ASSERT_EQ(expected[i], v->immutable_data()[i]);
     }
 
-    ASSERT_TRUE(LikePredicate::regex_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
-                        .ok());
+    ASSERT_TRUE(
+            LikePredicate::regex_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+                    .ok());
 }
 
 TEST_F(LikeTest, constValueRegexpLargerThanHyperscan) {
@@ -616,15 +677,16 @@ TEST_F(LikeTest, constValueRegexpLargerThanHyperscan) {
 
     context->set_constant_columns(columns);
 
-    ASSERT_TRUE(LikePredicate::regex_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    ASSERT_TRUE(LikePredicate::regex_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = LikePredicate::regex(context, columns).value();
 
     ASSERT_TRUE(result->is_constant());
     ASSERT_FALSE(ColumnHelper::get_const_value<TYPE_BOOLEAN>(result));
 
-    ASSERT_TRUE(LikePredicate::regex_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
-                        .ok());
+    ASSERT_TRUE(
+            LikePredicate::regex_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+                    .ok());
 }
 
 TEST_F(LikeTest, constValueLikeComplicateForHyperscan) {
@@ -649,15 +711,16 @@ TEST_F(LikeTest, constValueLikeComplicateForHyperscan) {
 
     context->set_constant_columns(columns);
 
-    ASSERT_TRUE(LikePredicate::regex_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    ASSERT_TRUE(LikePredicate::regex_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = LikePredicate::regex(context, columns).value();
 
     ASSERT_TRUE(result->is_constant());
     ASSERT_FALSE(ColumnHelper::get_const_value<TYPE_BOOLEAN>(result));
 
-    ASSERT_TRUE(LikePredicate::regex_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
-                        .ok());
+    ASSERT_TRUE(
+            LikePredicate::regex_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+                    .ok());
 }
 
 TEST_F(LikeTest, backslashEscapeConstSubstring) {
@@ -678,7 +741,7 @@ TEST_F(LikeTest, backslashEscapeConstSubstring) {
     columns.emplace_back(std::move(pattern));
 
     context->set_constant_columns(columns);
-    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = LikePredicate::like(context, columns).value();
     auto v = ColumnHelper::cast_to<TYPE_BOOLEAN>(result);
@@ -688,7 +751,7 @@ TEST_F(LikeTest, backslashEscapeConstSubstring) {
     ASSERT_TRUE(v->get_data()[2]);  // star\ matches
     ASSERT_TRUE(v->get_data()[3]);  // \start matches
 
-    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
 }
 
@@ -710,7 +773,7 @@ TEST_F(LikeTest, backslashEscapeConstEndsWith) {
     columns.emplace_back(std::move(pattern));
 
     context->set_constant_columns(columns);
-    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = LikePredicate::like(context, columns).value();
     auto v = ColumnHelper::cast_to<TYPE_BOOLEAN>(result);
@@ -720,7 +783,7 @@ TEST_F(LikeTest, backslashEscapeConstEndsWith) {
     ASSERT_FALSE(v->get_data()[2]);
     ASSERT_FALSE(v->get_data()[3]);
 
-    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
 }
 
@@ -742,7 +805,7 @@ TEST_F(LikeTest, backslashEscapeConstStartsWith) {
     columns.emplace_back(std::move(pattern));
 
     context->set_constant_columns(columns);
-    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = LikePredicate::like(context, columns).value();
     auto v = ColumnHelper::cast_to<TYPE_BOOLEAN>(result);
@@ -752,7 +815,7 @@ TEST_F(LikeTest, backslashEscapeConstStartsWith) {
     ASSERT_FALSE(v->get_data()[2]);
     ASSERT_FALSE(v->get_data()[3]);
 
-    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
 }
 
@@ -774,7 +837,7 @@ TEST_F(LikeTest, backslashEscapeConstEquals) {
     columns.emplace_back(std::move(pattern));
 
     context->set_constant_columns(columns);
-    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = LikePredicate::like(context, columns).value();
     auto v = ColumnHelper::cast_to<TYPE_BOOLEAN>(result);
@@ -784,7 +847,7 @@ TEST_F(LikeTest, backslashEscapeConstEquals) {
     ASSERT_FALSE(v->get_data()[2]);
     ASSERT_FALSE(v->get_data()[3]);
 
-    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
 }
 
@@ -805,7 +868,7 @@ TEST_F(LikeTest, backslashEscapeConstEqualsEscapedPercent) {
     columns.emplace_back(std::move(pattern));
 
     context->set_constant_columns(columns);
-    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = LikePredicate::like(context, columns).value();
     auto v = ColumnHelper::cast_to<TYPE_BOOLEAN>(result);
@@ -814,7 +877,7 @@ TEST_F(LikeTest, backslashEscapeConstEqualsEscapedPercent) {
     ASSERT_FALSE(v->get_data()[1]);
     ASSERT_FALSE(v->get_data()[2]);
 
-    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
 }
 
@@ -862,7 +925,7 @@ TEST_F(LikeTest, backslashEscapeRowPattern) {
     columns.emplace_back(std::move(pat));
 
     context->set_constant_columns(columns);
-    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = LikePredicate::like_fn(context, columns).value();
     auto v = ColumnHelper::cast_to<TYPE_BOOLEAN>(result);
@@ -876,7 +939,7 @@ TEST_F(LikeTest, backslashEscapeRowPattern) {
     ASSERT_TRUE(v->get_data()[6]);  // "ab" matches "a\b"
     ASSERT_FALSE(v->get_data()[7]); // "a\b" does not match "a\b" pattern
 
-    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
 }
 
@@ -913,5 +976,100 @@ TEST_F(LikeTest, splitLikePatternIntoNgramSet) {
     ngram_set.clear();
     VectorizedFunctionCallExpr::split_like_string_to_ngram(pattern, options, ngram_set);
     ASSERT_EQ(0, ngram_set.size());
+}
+
+TEST_F(LikeTest, issue76417LikeMultiline) {
+    auto context = FunctionContext::create_test_context();
+    std::unique_ptr<FunctionContext> ctx(context);
+
+    std::string test_str =
+            "-- --------------------------------------------------------------------------------\n"
+            "-- @Time     : 2026-05-07 17:02\n"
+            "    ,track_path                 ARRAY<STRING> COMMENT";
+
+    // Test with BinaryColumn
+    {
+        auto str = BinaryColumn::create();
+        str->append(test_str);
+        str->append("another row without matching keyword");
+
+        auto pattern = ColumnHelper::create_const_column<TYPE_VARCHAR>("%track_path%", 2);
+        Columns columns;
+        columns.emplace_back(std::move(str));
+        columns.emplace_back(std::move(pattern));
+        context->set_constant_columns(columns);
+
+        ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+        auto result = LikePredicate::like(context, columns).value();
+        ASSERT_TRUE(result->is_numeric());
+        auto v = ColumnHelper::cast_to<TYPE_BOOLEAN>(result);
+        ASSERT_TRUE(v->immutable_data()[0]);
+        ASSERT_FALSE(v->immutable_data()[1]);
+
+        ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+    }
+
+    // Test with ConstColumn
+    {
+        auto haystack = ColumnHelper::create_const_column<TYPE_VARCHAR>(test_str, 1);
+        auto pattern = ColumnHelper::create_const_column<TYPE_VARCHAR>("%track_path%", 1);
+        Columns columns;
+        columns.emplace_back(std::move(haystack));
+        columns.emplace_back(std::move(pattern));
+        context->set_constant_columns(columns);
+
+        ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+        auto result = LikePredicate::like(context, columns).value();
+        ASSERT_TRUE(result->is_constant());
+        ASSERT_TRUE(ColumnHelper::get_const_value<TYPE_BOOLEAN>(result));
+
+        ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+    }
+}
+
+TEST_F(LikeTest, issue76417RegexpAlternation) {
+    auto context = FunctionContext::create_test_context();
+    std::unique_ptr<FunctionContext> ctx(context);
+
+    std::string test_str = "gk|abc_0.054523_psc2.8.225|cba_0.060057";
+
+    // Test with BinaryColumn
+    {
+        auto str = BinaryColumn::create();
+        str->append(test_str);
+        str->append("gk|xyz_dummy|cba_dummy");
+
+        auto pattern = ColumnHelper::create_const_column<TYPE_VARCHAR>("abc_[0-9]+[.][0-9]+", 2);
+        Columns columns;
+        columns.emplace_back(std::move(str));
+        columns.emplace_back(std::move(pattern));
+        context->set_constant_columns(columns);
+
+        ASSERT_TRUE(LikePredicate::regex_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+        auto result = LikePredicate::regex(context, columns).value();
+        ASSERT_TRUE(result->is_numeric());
+        auto v = ColumnHelper::cast_to<TYPE_BOOLEAN>(result);
+        ASSERT_TRUE(v->immutable_data()[0]);
+        ASSERT_FALSE(v->immutable_data()[1]);
+
+        ASSERT_TRUE(LikePredicate::regex_close(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+    }
+
+    // Test with ConstColumn
+    {
+        auto haystack = ColumnHelper::create_const_column<TYPE_VARCHAR>(test_str, 1);
+        auto pattern = ColumnHelper::create_const_column<TYPE_VARCHAR>("abc_[0-9]+[.][0-9]+", 1);
+        Columns columns;
+        columns.emplace_back(std::move(haystack));
+        columns.emplace_back(std::move(pattern));
+        context->set_constant_columns(columns);
+
+        ASSERT_TRUE(LikePredicate::regex_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+        auto result = LikePredicate::regex(context, columns).value();
+        ASSERT_TRUE(result->is_constant());
+        ASSERT_TRUE(ColumnHelper::get_const_value<TYPE_BOOLEAN>(result));
+
+        ASSERT_TRUE(LikePredicate::regex_close(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+    }
 }
 } // namespace starrocks

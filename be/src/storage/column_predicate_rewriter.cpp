@@ -22,6 +22,8 @@
 #include "base/simd/simd.h"
 #include "column/binary_column.h"
 #include "column/column_helper.h"
+#include "column/global_dict/config.h"
+#include "column/global_dict/miscs.h"
 #include "column/nullable_column.h"
 #include "column/vectorized_fwd.h"
 #include "common/object_pool.h"
@@ -30,14 +32,13 @@
 #include "exprs/expr_context.h"
 #include "exprs/in_const_predicate.hpp"
 #include "gutil/casts.h"
-#include "runtime/global_dict/config.h"
-#include "runtime/global_dict/miscs.h"
 #include "runtime/runtime_state.h"
-#include "storage/column_expr_predicate.h"
-#include "storage/column_predicate.h"
-#include "storage/range.h"
+#include "storage/column_predicate_inverted_index_fallback.h"
 #include "storage/rowset/column_reader.h"
 #include "storage/rowset/scalar_column_iterator.h"
+#include "storage_primitive/column_expr_predicate.h"
+#include "storage_primitive/column_predicate_factory.h"
+#include "storage_primitive/range.h"
 #include "types/datum.h"
 
 namespace starrocks {
@@ -213,11 +214,7 @@ StatusOr<ColumnPredicateRewriter::RewriteStatus> ColumnPredicateRewriter::_rewri
     if (PredicateType::kInList == pred->type()) {
         std::vector<Datum> values = pred->values();
         std::vector<int> codewords;
-        for (const auto& value : values) {
-            if (int code = _column_iterators[cid]->dict_lookup(value.get_slice()); code >= 0) {
-                codewords.emplace_back(code);
-            }
-        }
+        _column_iterators[cid]->dict_lookup_batch(values, &codewords);
         if (codewords.empty()) {
             return RewriteStatus::ALWAYS_FALSE;
         }
@@ -233,11 +230,7 @@ StatusOr<ColumnPredicateRewriter::RewriteStatus> ColumnPredicateRewriter::_rewri
     if (PredicateType::kNotInList == pred->type()) {
         std::vector<Datum> values = pred->values();
         std::vector<int> codewords;
-        for (const auto& value : values) {
-            if (int code = _column_iterators[cid]->dict_lookup(value.get_slice()); code >= 0) {
-                codewords.emplace_back(code);
-            }
-        }
+        _column_iterators[cid]->dict_lookup_batch(values, &codewords);
         if (codewords.empty()) {
             if (!field->is_nullable()) {
                 return RewriteStatus::ALWAYS_TRUE;
@@ -321,6 +314,18 @@ StatusOr<ColumnPredicateRewriter::RewriteStatus> ColumnPredicateRewriter::_rewri
 
         return _rewrite_expr_predicate(pool, dict_column, code_column, field->is_nullable(), pred, dest_pred);
     }
+
+    if (PredicateType::kGinFallback == pred->type()) {
+        const auto* fallback_pred = down_cast<const InvertedIndexFallbackPredicate*>(pred);
+        // The bitmap is the set of rows for which the predicate is TRUE (negation
+        // and NULLs already folded in), so an empty bitmap means the predicate
+        // holds for no row regardless of whether it was negated.
+        if (fallback_pred->get_bitmap().isEmpty()) {
+            return RewriteStatus::ALWAYS_FALSE;
+        }
+        return RewriteStatus::UNCHANGED;
+    }
+
     if (PredicateType::kPlaceHolder == pred->type()) {
         return RewriteStatus::ALWAYS_TRUE;
     }
@@ -590,14 +595,47 @@ Status GlobalDictPredicatesRewriter::rewrite_predicate(ObjectPool* pool, Predica
 // ZonemapPredicatesRewriter
 // ------------------------------------------------------------------------------------
 
+// Whether a zone map can never drop a page for this node: a MATCH, or an expression that is not monotonic and has no
+// rewrite for zone maps, keeps every page (ColumnExprPredicate::zone_map_filter), and so do an AND of such nodes only
+// and an OR holding one. Such a node is left out of the zone map tree: it filters nothing there, and keeping it makes
+// the scan load the column's zone map index, a remote read per segment on shared-data.
+struct ZoneMapUselessChecker {
+    bool operator()(const PredicateColumnNode& node) const {
+        const auto* pred = node.col_pred();
+        if (!pred->is_expr_predicate()) {
+            return false;
+        }
+        const auto* expr_pred = down_cast<const ColumnExprPredicate*>(pred);
+        if (expr_pred->is_match_expr()) {
+            return true;
+        }
+        return !expr_pred->is_monotonic() && !expr_pred->has_zone_map_rewrite();
+    }
+    bool operator()(const PredicateAndNode& node) const {
+        return std::all_of(node.children().begin(), node.children().end(),
+                           [this](const auto& child) { return child.visit(*this); });
+    }
+    bool operator()(const PredicateOrNode& node) const {
+        return std::any_of(node.children().begin(), node.children().end(),
+                           [this](const auto& child) { return child.visit(*this); });
+    }
+};
+constexpr ZoneMapUselessChecker is_zone_map_useless{};
+
 struct ZonemapPredicatesRewriterVisitor {
     template <CompoundNodeType ParentType>
     Status operator()(const PredicateColumnNode& node, PredicateCompoundNode<ParentType>& parent) const {
+        if (is_zone_map_useless(node)) {
+            return Status::OK();
+        }
         return ZonemapPredicatesRewriter::_rewrite_predicate(pool, node.col_pred(), parent);
     }
 
     template <CompoundNodeType Type, CompoundNodeType ParentType>
     Status operator()(const PredicateCompoundNode<Type>& node, PredicateCompoundNode<ParentType>& parent) const {
+        if (is_zone_map_useless(node)) {
+            return Status::OK();
+        }
         PredicateCompoundNode<Type> new_node;
         for (const auto& child : node.children()) {
             RETURN_IF_ERROR(child.visit(*this, new_node));

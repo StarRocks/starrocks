@@ -21,10 +21,11 @@
 #include "column/fixed_length_column.h"
 #include "common/config_exec_fwd.h"
 #include "common/logging.h"
-#include "exec/hdfs_scanner/hdfs_scanner.h"
+#include "connector/hive/scanner/hdfs_scanner.h"
 #include "exprs/expr_executor.h"
 #include "exprs/expr_factory.h"
 #include "formats/parquet/column_chunk_reader.h"
+#include "formats/parquet/column_reader_factory.h"
 #include "formats/parquet/file_reader.h"
 #include "formats/parquet/metadata.h"
 #include "formats/parquet/page_reader.h"
@@ -39,7 +40,7 @@
 
 namespace starrocks::parquet {
 
-static HdfsScanStats g_hdfs_scan_stats{};
+static FormatScannerStats g_hdfs_stats{};
 
 class IcebergSchemaEvolutionTest : public testing::Test {
 public:
@@ -97,8 +98,10 @@ protected:
     HdfsScannerContext* _create_scan_context() {
         auto* ctx = _pool.add(new HdfsScannerContext());
         auto* lazy_column_coalesce_counter = _pool.add(new std::atomic<int32_t>(0));
-        ctx->lazy_column_coalesce_counter = lazy_column_coalesce_counter;
-        ctx->stats = &g_hdfs_scan_stats;
+        ctx->format_scan_context.lazy_column_coalesce_counter = lazy_column_coalesce_counter;
+
+        ctx->format_scan_context.stats = &g_hdfs_stats;
+        ctx->format_scan_context.predicate_tree = &ctx->predicates.predicate_tree;
         return ctx;
     }
 
@@ -111,9 +114,16 @@ protected:
         return scan_range;
     }
 
-    std::shared_ptr<RowDescriptor> _row_desc = nullptr;
+    void _set_scan_range(HdfsScannerContext* ctx, THdfsScanRange* scan_range) {
+        ctx->scan_range = scan_range;
+        ctx->format_scan_context.scan_range_offset = scan_range->offset;
+        ctx->format_scan_context.scan_range_length = scan_range->length;
+    }
+
     RuntimeState* _runtime_state = nullptr;
     ObjectPool _pool;
+
+    HdfsScannerContext _scanner_ctx;
 };
 
 TEST_F(IcebergSchemaEvolutionTest, TestStructAddSubfield) {
@@ -154,33 +164,33 @@ TEST_F(IcebergSchemaEvolutionTest, TestStructAddSubfield) {
 
     std::vector<TIcebergSchemaField> fields{field_id, field_col};
     schema.__set_fields(fields);
-    ctx->lake_schema = &schema;
+    ctx->format_scan_context.lake_schema = &schema;
 
-    TypeDescriptor id = TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT);
+    TypeDescriptor id = TYPE_BIGINT_DESC;
 
     TypeDescriptor col = TypeDescriptor::from_logical_type(LogicalType::TYPE_STRUCT);
 
-    col.children.emplace_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+    col.children.emplace_back(TYPE_INT_DESC);
     col.field_names.emplace_back("a");
 
-    col.children.emplace_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+    col.children.emplace_back(TYPE_INT_DESC);
     col.field_names.emplace_back("b");
 
-    col.children.emplace_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+    col.children.emplace_back(TYPE_INT_DESC);
     col.field_names.emplace_back("c");
 
-    col.children.emplace_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+    col.children.emplace_back(TYPE_INT_DESC);
     col.field_names.emplace_back("d");
 
     Utils::SlotDesc slot_descs[] = {{"id", id}, {"col", col}, {""}};
 
     TupleDescriptor* tuple_desc = parquet::Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
-    Utils::make_column_info_vector(tuple_desc, &ctx->materialized_columns);
+    Utils::make_column_info_vector(tuple_desc, &ctx->format_scan_context.materialized_columns);
     ctx->slot_descs = tuple_desc->slots();
-    ctx->scan_range = (_create_scan_range(add_struct_subfield_file_path));
+    _set_scan_range(ctx, _create_scan_range(add_struct_subfield_file_path));
     // --------------finish init context---------------
 
-    Status status = file_reader->init(ctx);
+    Status status = file_reader->init(&ctx->format_scan_context);
     if (!status.ok()) {
         std::cout << status.message() << std::endl;
     }
@@ -197,6 +207,239 @@ TEST_F(IcebergSchemaEvolutionTest, TestStructAddSubfield) {
     ASSERT_EQ(1, chunk->num_rows());
 
     EXPECT_EQ("[1, {a:2,b:3,c:4,d:NULL}]", chunk->debug_row(0));
+}
+
+TEST_F(IcebergSchemaEvolutionTest, TestStructAddSubfieldWithInitialDefault) {
+    // A subfield the file lacks reads its Iceberg initial-default instead of NULL.
+    auto file = _create_file(add_struct_subfield_file_path);
+    auto file_reader = std::make_shared<FileReader>(config::vector_chunk_size, file.get(),
+                                                    std::filesystem::file_size(add_struct_subfield_file_path));
+
+    // --------------init context---------------
+    auto ctx = _create_scan_context();
+    TIcebergSchema schema = TIcebergSchema{};
+
+    TIcebergSchemaField field_id{};
+    field_id.__set_field_id(1);
+    field_id.__set_name("id");
+
+    TIcebergSchemaField field_col{};
+    field_col.__set_field_id(2);
+    field_col.__set_name("col");
+
+    TIcebergSchemaField field_col_a{};
+    field_col_a.__set_field_id(3);
+    field_col_a.__set_name("a");
+
+    TIcebergSchemaField field_col_b{};
+    field_col_b.__set_field_id(4);
+    field_col_b.__set_name("b");
+
+    TIcebergSchemaField field_col_c{};
+    field_col_c.__set_field_id(5);
+    field_col_c.__set_name("c");
+
+    TIcebergSchemaField field_col_d{};
+    field_col_d.__set_field_id(6);
+    field_col_d.__set_name("d");
+    field_col_d.__set_initial_default("7");
+
+    std::vector<TIcebergSchemaField> subfields{field_col_a, field_col_b, field_col_c, field_col_d};
+    field_col.__set_children(subfields);
+
+    std::vector<TIcebergSchemaField> fields{field_id, field_col};
+    schema.__set_fields(fields);
+    ctx->format_scan_context.lake_schema = &schema;
+
+    TypeDescriptor id = TYPE_BIGINT_DESC;
+
+    TypeDescriptor col = TypeDescriptor::from_logical_type(LogicalType::TYPE_STRUCT);
+
+    col.children.emplace_back(TYPE_INT_DESC);
+    col.field_names.emplace_back("a");
+
+    col.children.emplace_back(TYPE_INT_DESC);
+    col.field_names.emplace_back("b");
+
+    col.children.emplace_back(TYPE_INT_DESC);
+    col.field_names.emplace_back("c");
+
+    col.children.emplace_back(TYPE_INT_DESC);
+    col.field_names.emplace_back("d");
+
+    Utils::SlotDesc slot_descs[] = {{"id", id}, {"col", col}, {""}};
+
+    TupleDescriptor* tuple_desc = parquet::Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
+    Utils::make_column_info_vector(tuple_desc, &ctx->format_scan_context.materialized_columns);
+    ctx->slot_descs = tuple_desc->slots();
+    _set_scan_range(ctx, _create_scan_range(add_struct_subfield_file_path));
+    // --------------finish init context---------------
+
+    Status status = file_reader->init(&ctx->format_scan_context);
+    if (!status.ok()) {
+        std::cout << status.message() << std::endl;
+    }
+    ASSERT_TRUE(status.ok());
+
+    EXPECT_EQ(file_reader->_row_group_readers.size(), 1);
+
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnHelper::create_column(id, true), chunk->num_columns());
+    chunk->append_column(ColumnHelper::create_column(col, true), chunk->num_columns());
+
+    status = file_reader->get_next(&chunk);
+    ASSERT_TRUE(status.ok());
+    ASSERT_EQ(1, chunk->num_rows());
+
+    EXPECT_EQ("[1, {a:2,b:3,c:4,d:7}]", chunk->debug_row(0));
+}
+
+TEST_F(IcebergSchemaEvolutionTest, TestStructOnlyMissingSubfieldWithInitialDefault) {
+    // Only a subfield the file lacks is used: an unused stored subfield gives the struct's levels, so the struct is
+    // not NULL and the subfield reads its initial-default.
+    auto file = _create_file(add_struct_subfield_file_path);
+    auto file_reader = std::make_shared<FileReader>(config::vector_chunk_size, file.get(),
+                                                    std::filesystem::file_size(add_struct_subfield_file_path));
+
+    // --------------init context---------------
+    auto ctx = _create_scan_context();
+    TIcebergSchema schema = TIcebergSchema{};
+
+    TIcebergSchemaField field_id{};
+    field_id.__set_field_id(1);
+    field_id.__set_name("id");
+
+    TIcebergSchemaField field_col{};
+    field_col.__set_field_id(2);
+    field_col.__set_name("col");
+
+    TIcebergSchemaField field_col_d{};
+    field_col_d.__set_field_id(6);
+    field_col_d.__set_name("d");
+    field_col_d.__set_initial_default("7");
+
+    std::vector<TIcebergSchemaField> subfields{field_col_d};
+    field_col.__set_children(subfields);
+
+    std::vector<TIcebergSchemaField> fields{field_id, field_col};
+    schema.__set_fields(fields);
+    ctx->format_scan_context.lake_schema = &schema;
+
+    TypeDescriptor id = TYPE_BIGINT_DESC;
+
+    TypeDescriptor col = TypeDescriptor::from_logical_type(LogicalType::TYPE_STRUCT);
+    col.children.emplace_back(TYPE_INT_DESC);
+    col.field_names.emplace_back("d");
+
+    Utils::SlotDesc slot_descs[] = {{"id", id}, {"col", col}, {""}};
+
+    TupleDescriptor* tuple_desc = parquet::Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
+    Utils::make_column_info_vector(tuple_desc, &ctx->format_scan_context.materialized_columns);
+    ctx->slot_descs = tuple_desc->slots();
+    _set_scan_range(ctx, _create_scan_range(add_struct_subfield_file_path));
+    // --------------finish init context---------------
+
+    Status status = file_reader->init(&ctx->format_scan_context);
+    if (!status.ok()) {
+        std::cout << status.message() << std::endl;
+    }
+    ASSERT_TRUE(status.ok());
+
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnHelper::create_column(id, true), chunk->num_columns());
+    chunk->append_column(ColumnHelper::create_column(col, true), chunk->num_columns());
+
+    status = file_reader->get_next(&chunk);
+    ASSERT_TRUE(status.ok());
+    ASSERT_EQ(1, chunk->num_rows());
+
+    EXPECT_EQ("[1, {d:7}]", chunk->debug_row(0));
+}
+
+TEST_F(IcebergSchemaEvolutionTest, TestStructAddSubfieldWithTimeInitialDefault) {
+    // A default the subfield type cannot parse (TIME) keeps reading NULL instead of failing the scan.
+    auto file = _create_file(add_struct_subfield_file_path);
+    auto file_reader = std::make_shared<FileReader>(config::vector_chunk_size, file.get(),
+                                                    std::filesystem::file_size(add_struct_subfield_file_path));
+
+    // --------------init context---------------
+    auto ctx = _create_scan_context();
+    TIcebergSchema schema = TIcebergSchema{};
+
+    TIcebergSchemaField field_id{};
+    field_id.__set_field_id(1);
+    field_id.__set_name("id");
+
+    TIcebergSchemaField field_col{};
+    field_col.__set_field_id(2);
+    field_col.__set_name("col");
+
+    TIcebergSchemaField field_col_a{};
+    field_col_a.__set_field_id(3);
+    field_col_a.__set_name("a");
+
+    TIcebergSchemaField field_col_b{};
+    field_col_b.__set_field_id(4);
+    field_col_b.__set_name("b");
+
+    TIcebergSchemaField field_col_c{};
+    field_col_c.__set_field_id(5);
+    field_col_c.__set_name("c");
+
+    TIcebergSchemaField field_col_d{};
+    field_col_d.__set_field_id(6);
+    field_col_d.__set_name("d");
+    field_col_d.__set_initial_default("01:02:03");
+
+    std::vector<TIcebergSchemaField> subfields{field_col_a, field_col_b, field_col_c, field_col_d};
+    field_col.__set_children(subfields);
+
+    std::vector<TIcebergSchemaField> fields{field_id, field_col};
+    schema.__set_fields(fields);
+    ctx->format_scan_context.lake_schema = &schema;
+
+    TypeDescriptor id = TYPE_BIGINT_DESC;
+
+    TypeDescriptor col = TypeDescriptor::from_logical_type(LogicalType::TYPE_STRUCT);
+
+    col.children.emplace_back(TYPE_INT_DESC);
+    col.field_names.emplace_back("a");
+
+    col.children.emplace_back(TYPE_INT_DESC);
+    col.field_names.emplace_back("b");
+
+    col.children.emplace_back(TYPE_INT_DESC);
+    col.field_names.emplace_back("c");
+
+    col.children.emplace_back(TYPE_TIME_DESC);
+    col.field_names.emplace_back("d");
+
+    Utils::SlotDesc slot_descs[] = {{"id", id}, {"col", col}, {""}};
+
+    TupleDescriptor* tuple_desc = parquet::Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
+    Utils::make_column_info_vector(tuple_desc, &ctx->format_scan_context.materialized_columns);
+    ctx->slot_descs = tuple_desc->slots();
+    _set_scan_range(ctx, _create_scan_range(add_struct_subfield_file_path));
+    // --------------finish init context---------------
+
+    Status status = file_reader->init(&ctx->format_scan_context);
+    if (!status.ok()) {
+        std::cout << status.message() << std::endl;
+    }
+    ASSERT_TRUE(status.ok());
+
+    EXPECT_EQ(file_reader->_row_group_readers.size(), 1);
+
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnHelper::create_column(id, true), chunk->num_columns());
+    chunk->append_column(ColumnHelper::create_column(col, true), chunk->num_columns());
+
+    status = file_reader->get_next(&chunk);
+    ASSERT_TRUE(status.ok());
+    ASSERT_EQ(1, chunk->num_rows());
+
+    // TIME is stored as seconds: 01:02:03 -> 3723
+    EXPECT_EQ("[1, {a:2,b:3,c:4,d:3723}]", chunk->debug_row(0));
 }
 
 TEST_F(IcebergSchemaEvolutionTest, TestStructEvolutionPadNull) {
@@ -237,22 +480,22 @@ TEST_F(IcebergSchemaEvolutionTest, TestStructEvolutionPadNull) {
 
     std::vector<TIcebergSchemaField> fields{field_id, field_col};
     schema.__set_fields(fields);
-    ctx->lake_schema = &schema;
+    ctx->format_scan_context.lake_schema = &schema;
 
     TypeDescriptor col = TypeDescriptor::from_logical_type(LogicalType::TYPE_STRUCT);
 
-    col.children.emplace_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+    col.children.emplace_back(TYPE_INT_DESC);
     col.field_names.emplace_back("d");
 
     Utils::SlotDesc slot_descs[] = {{"col", col}, {""}};
 
     TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
-    Utils::make_column_info_vector(tuple_desc, &ctx->materialized_columns);
+    Utils::make_column_info_vector(tuple_desc, &ctx->format_scan_context.materialized_columns);
     ctx->slot_descs = tuple_desc->slots();
-    ctx->scan_range = (_create_scan_range(add_struct_subfield_file_path));
+    _set_scan_range(ctx, _create_scan_range(add_struct_subfield_file_path));
     // --------------finish init context---------------
 
-    Status status = file_reader->init(ctx);
+    Status status = file_reader->init(&ctx->format_scan_context);
     if (!status.ok()) {
         std::cout << status.message() << std::endl;
     }
@@ -267,7 +510,8 @@ TEST_F(IcebergSchemaEvolutionTest, TestStructEvolutionPadNull) {
     ASSERT_TRUE(status.ok());
     ASSERT_EQ(1, chunk->num_rows());
 
-    EXPECT_EQ("[NULL]", chunk->debug_row(0));
+    // col is stored and not null; only its subfield d was added later, so just d reads NULL.
+    EXPECT_EQ("[{d:NULL}]", chunk->debug_row(0));
 }
 
 TEST_F(IcebergSchemaEvolutionTest, TestStructDropSubfield) {
@@ -300,27 +544,27 @@ TEST_F(IcebergSchemaEvolutionTest, TestStructDropSubfield) {
 
     std::vector<TIcebergSchemaField> fields{field_id, field_col};
     schema.__set_fields(fields);
-    ctx->lake_schema = &schema;
+    ctx->format_scan_context.lake_schema = &schema;
 
-    TypeDescriptor id = TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT);
+    TypeDescriptor id = TYPE_BIGINT_DESC;
 
     TypeDescriptor col = TypeDescriptor::from_logical_type(LogicalType::TYPE_STRUCT);
 
-    col.children.emplace_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+    col.children.emplace_back(TYPE_INT_DESC);
     col.field_names.emplace_back("a");
 
-    col.children.emplace_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+    col.children.emplace_back(TYPE_INT_DESC);
     col.field_names.emplace_back("b");
 
     Utils::SlotDesc slot_descs[] = {{"id", id}, {"col", col}, {""}};
 
     TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
-    Utils::make_column_info_vector(tuple_desc, &ctx->materialized_columns);
+    Utils::make_column_info_vector(tuple_desc, &ctx->format_scan_context.materialized_columns);
     ctx->slot_descs = tuple_desc->slots();
-    ctx->scan_range = (_create_scan_range(add_struct_subfield_file_path));
+    _set_scan_range(ctx, _create_scan_range(add_struct_subfield_file_path));
     // --------------finish init context---------------
 
-    Status status = file_reader->init(ctx);
+    Status status = file_reader->init(&ctx->format_scan_context);
     if (!status.ok()) {
         std::cout << status.message() << std::endl;
     }
@@ -369,27 +613,27 @@ TEST_F(IcebergSchemaEvolutionTest, TestStructReorderSubfield) {
 
     std::vector<TIcebergSchemaField> fields{field_id, field_col};
     schema.__set_fields(fields);
-    ctx->lake_schema = &schema;
+    ctx->format_scan_context.lake_schema = &schema;
 
-    TypeDescriptor id = TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT);
+    TypeDescriptor id = TYPE_BIGINT_DESC;
 
     TypeDescriptor col = TypeDescriptor::from_logical_type(LogicalType::TYPE_STRUCT);
 
-    col.children.emplace_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+    col.children.emplace_back(TYPE_INT_DESC);
     col.field_names.emplace_back("b");
 
-    col.children.emplace_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+    col.children.emplace_back(TYPE_INT_DESC);
     col.field_names.emplace_back("a");
 
     Utils::SlotDesc slot_descs[] = {{"id", id}, {"col", col}, {""}};
 
     TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
-    Utils::make_column_info_vector(tuple_desc, &ctx->materialized_columns);
+    Utils::make_column_info_vector(tuple_desc, &ctx->format_scan_context.materialized_columns);
     ctx->slot_descs = tuple_desc->slots();
-    ctx->scan_range = (_create_scan_range(add_struct_subfield_file_path));
+    _set_scan_range(ctx, _create_scan_range(add_struct_subfield_file_path));
     // --------------finish init context---------------
 
-    Status status = file_reader->init(ctx);
+    Status status = file_reader->init(&ctx->format_scan_context);
     if (!status.ok()) {
         std::cout << status.message() << std::endl;
     }
@@ -446,33 +690,33 @@ TEST_F(IcebergSchemaEvolutionTest, TestStructRenameSubfield) {
 
     std::vector<TIcebergSchemaField> fields{field_id, field_col};
     schema.__set_fields(fields);
-    ctx->lake_schema = &schema;
+    ctx->format_scan_context.lake_schema = &schema;
 
-    TypeDescriptor id = TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT);
+    TypeDescriptor id = TYPE_BIGINT_DESC;
 
     TypeDescriptor col = TypeDescriptor::from_logical_type(LogicalType::TYPE_STRUCT);
 
-    col.children.emplace_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+    col.children.emplace_back(TYPE_INT_DESC);
     col.field_names.emplace_back("a_rename");
 
-    col.children.emplace_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+    col.children.emplace_back(TYPE_INT_DESC);
     col.field_names.emplace_back("b_rename");
 
-    col.children.emplace_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+    col.children.emplace_back(TYPE_INT_DESC);
     col.field_names.emplace_back("c_rename");
 
-    col.children.emplace_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+    col.children.emplace_back(TYPE_INT_DESC);
     col.field_names.emplace_back("d_rename");
 
     Utils::SlotDesc slot_descs[] = {{"id", id}, {"col", col}, {""}};
 
     TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
-    Utils::make_column_info_vector(tuple_desc, &ctx->materialized_columns);
+    Utils::make_column_info_vector(tuple_desc, &ctx->format_scan_context.materialized_columns);
     ctx->slot_descs = tuple_desc->slots();
-    ctx->scan_range = (_create_scan_range(add_struct_subfield_file_path));
+    _set_scan_range(ctx, _create_scan_range(add_struct_subfield_file_path));
     // --------------finish init context---------------
 
-    Status status = file_reader->init(ctx);
+    Status status = file_reader->init(&ctx->format_scan_context);
     if (!status.ok()) {
         std::cout << status.message() << std::endl;
     }
@@ -592,35 +836,35 @@ TEST_F(IcebergSchemaEvolutionTest, TestAddColumn) {
 
     std::vector<TIcebergSchemaField> fields{field_id, field_col};
     schema.__set_fields(fields);
-    ctx->lake_schema = &schema;
+    ctx->format_scan_context.lake_schema = &schema;
 
-    TypeDescriptor id = TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT);
+    TypeDescriptor id = TYPE_BIGINT_DESC;
 
-    TypeDescriptor col = TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT);
+    TypeDescriptor col = TYPE_BIGINT_DESC;
 
-    TypeDescriptor new_conjunct = TypeDescriptor::from_logical_type(LogicalType::TYPE_INT);
+    TypeDescriptor new_conjunct = TYPE_INT_DESC;
 
     Utils::SlotDesc slot_descs[] = {{"id", id}, {"col", col}, {"new_conjunct", new_conjunct}, {""}};
 
     {
         Utils::SlotDesc min_max_slots[] = {
-                {"new_conjunct", TypeDescriptor::from_logical_type(LogicalType::TYPE_INT), 2},
+                {"new_conjunct", TYPE_INT_DESC, 2},
                 {""},
         };
         ctx->min_max_tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, min_max_slots);
 
         // create min max conjuncts
         // new_conjunct is null
-        _create_null_conjunct_ctxs(2, &ctx->min_max_conjunct_ctxs, _pool, _runtime_state);
+        _create_null_conjunct_ctxs(2, &ctx->format_scan_context.conjuncts.min_max_ctxs, _pool, _runtime_state);
     }
 
     TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
-    Utils::make_column_info_vector(tuple_desc, &ctx->materialized_columns);
+    Utils::make_column_info_vector(tuple_desc, &ctx->format_scan_context.materialized_columns);
     ctx->slot_descs = tuple_desc->slots();
-    ctx->scan_range = (_create_scan_range(add_struct_subfield_file_path));
+    _set_scan_range(ctx, _create_scan_range(add_struct_subfield_file_path));
     // --------------finish init context---------------
 
-    Status status = file_reader->init(ctx);
+    Status status = file_reader->init(&ctx->format_scan_context);
     if (!status.ok()) {
         std::cout << status.message() << std::endl;
     }
@@ -657,19 +901,19 @@ TEST_F(IcebergSchemaEvolutionTest, TestDropColumn) {
 
     std::vector<TIcebergSchemaField> fields{field_id};
     schema.__set_fields(fields);
-    ctx->lake_schema = &schema;
+    ctx->format_scan_context.lake_schema = &schema;
 
-    TypeDescriptor id = TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT);
+    TypeDescriptor id = TYPE_BIGINT_DESC;
 
     Utils::SlotDesc slot_descs[] = {{"id", id}, {""}};
 
     TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
-    Utils::make_column_info_vector(tuple_desc, &ctx->materialized_columns);
+    Utils::make_column_info_vector(tuple_desc, &ctx->format_scan_context.materialized_columns);
     ctx->slot_descs = tuple_desc->slots();
-    ctx->scan_range = (_create_scan_range(add_struct_subfield_file_path));
+    _set_scan_range(ctx, _create_scan_range(add_struct_subfield_file_path));
     // --------------finish init context---------------
 
-    Status status = file_reader->init(ctx);
+    Status status = file_reader->init(&ctx->format_scan_context);
     if (!status.ok()) {
         std::cout << status.message() << std::endl;
     }
@@ -702,19 +946,19 @@ TEST_F(IcebergSchemaEvolutionTest, TestRenameColumn) {
 
     std::vector<TIcebergSchemaField> fields{field_id};
     schema.__set_fields(fields);
-    ctx->lake_schema = &schema;
+    ctx->format_scan_context.lake_schema = &schema;
 
-    TypeDescriptor rename_id = TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT);
+    TypeDescriptor rename_id = TYPE_BIGINT_DESC;
 
     Utils::SlotDesc slot_descs[] = {{"rename_id", rename_id}, {""}};
 
     TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
-    Utils::make_column_info_vector(tuple_desc, &ctx->materialized_columns);
+    Utils::make_column_info_vector(tuple_desc, &ctx->format_scan_context.materialized_columns);
     ctx->slot_descs = tuple_desc->slots();
-    ctx->scan_range = (_create_scan_range(add_struct_subfield_file_path));
+    _set_scan_range(ctx, _create_scan_range(add_struct_subfield_file_path));
     // --------------finish init context---------------
 
-    Status status = file_reader->init(ctx);
+    Status status = file_reader->init(&ctx->format_scan_context);
     if (!status.ok()) {
         std::cout << status.message() << std::endl;
     }
@@ -758,24 +1002,24 @@ TEST_F(IcebergSchemaEvolutionTest, TestReorderColumn) {
 
     std::vector<TIcebergSchemaField> fields{field_col, field_id};
     schema.__set_fields(fields);
-    ctx->lake_schema = &schema;
+    ctx->format_scan_context.lake_schema = &schema;
 
     TypeDescriptor col = TypeDescriptor::from_logical_type(LogicalType::TYPE_STRUCT);
 
-    col.children.emplace_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+    col.children.emplace_back(TYPE_INT_DESC);
     col.field_names.emplace_back("a");
 
-    TypeDescriptor id = TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT);
+    TypeDescriptor id = TYPE_BIGINT_DESC;
 
     Utils::SlotDesc slot_descs[] = {{"col", col}, {"id", id}, {""}};
 
     TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
-    Utils::make_column_info_vector(tuple_desc, &ctx->materialized_columns);
+    Utils::make_column_info_vector(tuple_desc, &ctx->format_scan_context.materialized_columns);
     ctx->slot_descs = tuple_desc->slots();
-    ctx->scan_range = (_create_scan_range(add_struct_subfield_file_path));
+    _set_scan_range(ctx, _create_scan_range(add_struct_subfield_file_path));
     // --------------finish init context---------------
 
-    Status status = file_reader->init(ctx);
+    Status status = file_reader->init(&ctx->format_scan_context);
     if (!status.ok()) {
         std::cout << status.message() << std::endl;
     }
@@ -816,22 +1060,22 @@ TEST_F(IcebergSchemaEvolutionTest, TestWidenColumnType) {
 
     std::vector<TIcebergSchemaField> fields{field_col};
     schema.__set_fields(fields);
-    ctx->lake_schema = &schema;
+    ctx->format_scan_context.lake_schema = &schema;
 
     TypeDescriptor col = TypeDescriptor::from_logical_type(LogicalType::TYPE_STRUCT);
 
-    col.children.emplace_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT));
+    col.children.emplace_back(TYPE_BIGINT_DESC);
     col.field_names.emplace_back("a");
 
     Utils::SlotDesc slot_descs[] = {{"col", col}, {""}};
 
     TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
-    Utils::make_column_info_vector(tuple_desc, &ctx->materialized_columns);
+    Utils::make_column_info_vector(tuple_desc, &ctx->format_scan_context.materialized_columns);
     ctx->slot_descs = tuple_desc->slots();
-    ctx->scan_range = (_create_scan_range(add_struct_subfield_file_path));
+    _set_scan_range(ctx, _create_scan_range(add_struct_subfield_file_path));
     // --------------finish init context---------------
 
-    Status status = file_reader->init(ctx);
+    Status status = file_reader->init(&ctx->format_scan_context);
     if (!status.ok()) {
         std::cout << status.message() << std::endl;
     }
@@ -876,21 +1120,21 @@ TEST_F(IcebergSchemaEvolutionTest, TestWithoutFieldId) {
 
     std::vector<TIcebergSchemaField> fields{field_c1, field_c2, field_c3};
     schema.__set_fields(fields);
-    ctx->lake_schema = &schema;
+    ctx->format_scan_context.lake_schema = &schema;
 
-    TypeDescriptor rename_c1 = TypeDescriptor::from_logical_type(LogicalType::TYPE_INT);
-    TypeDescriptor c2 = TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT);
-    TypeDescriptor rename_c3 = TypeDescriptor::from_logical_type(LogicalType::TYPE_VARCHAR);
+    TypeDescriptor rename_c1 = TYPE_INT_DESC;
+    TypeDescriptor c2 = TYPE_BIGINT_DESC;
+    TypeDescriptor rename_c3 = TYPE_VARCHAR_DESC;
 
     Utils::SlotDesc slot_descs[] = {{"rename_c1", rename_c1}, {"c2", c2}, {"rename_c3", rename_c3}, {""}};
 
     TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
-    Utils::make_column_info_vector(tuple_desc, &ctx->materialized_columns);
+    Utils::make_column_info_vector(tuple_desc, &ctx->format_scan_context.materialized_columns);
     ctx->slot_descs = tuple_desc->slots();
-    ctx->scan_range = (_create_scan_range(no_field_id_file_path));
+    _set_scan_range(ctx, _create_scan_range(no_field_id_file_path));
     // --------------finish init context---------------
 
-    Status status = file_reader->init(ctx);
+    Status status = file_reader->init(&ctx->format_scan_context);
     if (!status.ok()) {
         std::cout << status.message() << std::endl;
     }
@@ -938,24 +1182,24 @@ TEST_F(IcebergSchemaEvolutionTest, TestWithoutSubfield) {
 
         std::vector<TIcebergSchemaField> fields{field_id, field_col};
         schema.__set_fields(fields);
-        ctx->lake_schema = &schema;
+        ctx->format_scan_context.lake_schema = &schema;
 
-        TypeDescriptor id = TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT);
+        TypeDescriptor id = TYPE_BIGINT_DESC;
 
         TypeDescriptor col = TypeDescriptor::from_logical_type(LogicalType::TYPE_STRUCT);
 
-        col.children.emplace_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+        col.children.emplace_back(TYPE_INT_DESC);
         col.field_names.emplace_back("not_existed");
 
         Utils::SlotDesc slot_descs[] = {{"id", id}, {"col", col}, {""}};
 
         TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
-        Utils::make_column_info_vector(tuple_desc, &ctx->materialized_columns);
+        Utils::make_column_info_vector(tuple_desc, &ctx->format_scan_context.materialized_columns);
         ctx->slot_descs = tuple_desc->slots();
-        ctx->scan_range = (_create_scan_range(add_struct_subfield_file_path));
+        _set_scan_range(ctx, _create_scan_range(add_struct_subfield_file_path));
         // --------------finish init context---------------
 
-        Status status = file_reader->init(ctx);
+        Status status = file_reader->init(&ctx->format_scan_context);
         if (!status.ok()) {
             std::cout << status.message() << std::endl;
         }
@@ -971,7 +1215,8 @@ TEST_F(IcebergSchemaEvolutionTest, TestWithoutSubfield) {
         ASSERT_TRUE(status.ok());
         ASSERT_EQ(1, chunk->num_rows());
 
-        EXPECT_EQ("[1, NULL]", chunk->debug_row(0));
+        // The struct is stored and not null; only its subfield was added later, so just the subfield reads NULL.
+        EXPECT_EQ("[1, {not_existed:NULL}]", chunk->debug_row(0));
     }
 
     // has no valid column
@@ -997,22 +1242,22 @@ TEST_F(IcebergSchemaEvolutionTest, TestWithoutSubfield) {
 
         std::vector<TIcebergSchemaField> fields{field_col};
         schema.__set_fields(fields);
-        ctx->lake_schema = &schema;
+        ctx->format_scan_context.lake_schema = &schema;
 
         TypeDescriptor col = TypeDescriptor::from_logical_type(LogicalType::TYPE_STRUCT);
 
-        col.children.emplace_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+        col.children.emplace_back(TYPE_INT_DESC);
         col.field_names.emplace_back("not_existed");
 
         Utils::SlotDesc slot_descs[] = {{"col", col}, {""}};
 
         TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
-        Utils::make_column_info_vector(tuple_desc, &ctx->materialized_columns);
+        Utils::make_column_info_vector(tuple_desc, &ctx->format_scan_context.materialized_columns);
         ctx->slot_descs = tuple_desc->slots();
-        ctx->scan_range = (_create_scan_range(add_struct_subfield_file_path));
+        _set_scan_range(ctx, _create_scan_range(add_struct_subfield_file_path));
         // --------------finish init context---------------
 
-        Status status = file_reader->init(ctx);
+        Status status = file_reader->init(&ctx->format_scan_context);
         if (!status.ok()) {
             std::cout << status.message() << std::endl;
         }
@@ -1026,7 +1271,8 @@ TEST_F(IcebergSchemaEvolutionTest, TestWithoutSubfield) {
         status = file_reader->get_next(&chunk);
         ASSERT_TRUE(status.ok());
         ASSERT_EQ(1, chunk->num_rows());
-        EXPECT_EQ("[NULL]", chunk->debug_row(0));
+        // The struct is stored and not null; only its subfield was added later, so just the subfield reads NULL.
+        EXPECT_EQ("[{not_existed:NULL}]", chunk->debug_row(0));
     }
 }
 
@@ -1041,22 +1287,22 @@ TEST_F(IcebergSchemaEvolutionTest, TestHiveWithoutSubfield) {
         // --------------init context---------------
         auto ctx = _create_scan_context();
 
-        TypeDescriptor id = TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT);
+        TypeDescriptor id = TYPE_BIGINT_DESC;
 
         TypeDescriptor col = TypeDescriptor::from_logical_type(LogicalType::TYPE_STRUCT);
 
-        col.children.emplace_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+        col.children.emplace_back(TYPE_INT_DESC);
         col.field_names.emplace_back("not_existed");
 
         Utils::SlotDesc slot_descs[] = {{"id", id}, {"col", col}, {""}};
 
         TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
-        Utils::make_column_info_vector(tuple_desc, &ctx->materialized_columns);
+        Utils::make_column_info_vector(tuple_desc, &ctx->format_scan_context.materialized_columns);
         ctx->slot_descs = tuple_desc->slots();
-        ctx->scan_range = (_create_scan_range(add_struct_subfield_file_path));
+        _set_scan_range(ctx, _create_scan_range(add_struct_subfield_file_path));
         // --------------finish init context---------------
 
-        Status status = file_reader->init(ctx);
+        Status status = file_reader->init(&ctx->format_scan_context);
         if (!status.ok()) {
             std::cout << status.message() << std::endl;
         }
@@ -1085,18 +1331,18 @@ TEST_F(IcebergSchemaEvolutionTest, TestHiveWithoutSubfield) {
         auto ctx = _create_scan_context();
         TypeDescriptor col = TypeDescriptor::from_logical_type(LogicalType::TYPE_STRUCT);
 
-        col.children.emplace_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+        col.children.emplace_back(TYPE_INT_DESC);
         col.field_names.emplace_back("not_existed");
 
         Utils::SlotDesc slot_descs[] = {{"col", col}, {""}};
 
         TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
-        Utils::make_column_info_vector(tuple_desc, &ctx->materialized_columns);
+        Utils::make_column_info_vector(tuple_desc, &ctx->format_scan_context.materialized_columns);
         ctx->slot_descs = tuple_desc->slots();
-        ctx->scan_range = (_create_scan_range(add_struct_subfield_file_path));
+        _set_scan_range(ctx, _create_scan_range(add_struct_subfield_file_path));
         // --------------finish init context---------------
 
-        Status status = file_reader->init(ctx);
+        Status status = file_reader->init(&ctx->format_scan_context);
         if (!status.ok()) {
             std::cout << status.message() << std::endl;
         }
@@ -1155,16 +1401,16 @@ TEST_F(IcebergSchemaEvolutionTest, TestInnerStructWithoutSubfield) {
 
         std::vector<TIcebergSchemaField> fields{field_id, field_col};
         schema.__set_fields(fields);
-        ctx->lake_schema = &schema;
+        ctx->format_scan_context.lake_schema = &schema;
 
-        TypeDescriptor id = TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT);
+        TypeDescriptor id = TYPE_BIGINT_DESC;
 
         TypeDescriptor col_struct = TypeDescriptor::from_logical_type(LogicalType::TYPE_STRUCT);
-        col_struct.children.emplace_back(TypeDescriptor::from_logical_type(TYPE_INT));
+        col_struct.children.emplace_back(TYPE_INT_DESC);
         col_struct.field_names.emplace_back("age");
 
         TypeDescriptor col_detail = TypeDescriptor::from_logical_type(LogicalType::TYPE_STRUCT);
-        col_detail.children.emplace_back(TypeDescriptor::from_logical_type(TYPE_INT));
+        col_detail.children.emplace_back(TYPE_INT_DESC);
         col_detail.field_names.emplace_back("not_existed");
 
         col_struct.children.emplace_back(col_detail);
@@ -1173,12 +1419,12 @@ TEST_F(IcebergSchemaEvolutionTest, TestInnerStructWithoutSubfield) {
         Utils::SlotDesc slot_descs[] = {{"id", id}, {"col_struct", col_struct}, {""}};
 
         TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
-        Utils::make_column_info_vector(tuple_desc, &ctx->materialized_columns);
+        Utils::make_column_info_vector(tuple_desc, &ctx->format_scan_context.materialized_columns);
         ctx->slot_descs = tuple_desc->slots();
-        ctx->scan_range = (_create_scan_range(add_struct_subfield_file_path));
+        _set_scan_range(ctx, _create_scan_range(struct_map_array_file_path));
         // --------------finish init context---------------
 
-        Status status = file_reader->init(ctx);
+        Status status = file_reader->init(&ctx->format_scan_context);
         if (!status.ok()) {
             std::cout << status.message() << std::endl;
         }
@@ -1194,7 +1440,8 @@ TEST_F(IcebergSchemaEvolutionTest, TestInnerStructWithoutSubfield) {
         ASSERT_TRUE(status.ok());
         ASSERT_EQ(1, chunk->num_rows());
 
-        EXPECT_EQ("[1, {age:10,detail:NULL}]", chunk->debug_row(0));
+        // detail is stored and not null; only its subfield was added later.
+        EXPECT_EQ("[1, {age:10,detail:{not_existed:NULL}}]", chunk->debug_row(0));
     }
     {
         auto file = _create_file(struct_map_array_file_path);
@@ -1233,15 +1480,15 @@ TEST_F(IcebergSchemaEvolutionTest, TestInnerStructWithoutSubfield) {
 
         std::vector<TIcebergSchemaField> fields{field_id, field_col_map};
         schema.__set_fields(fields);
-        ctx->lake_schema = &schema;
+        ctx->format_scan_context.lake_schema = &schema;
 
-        TypeDescriptor id = TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT);
+        TypeDescriptor id = TYPE_BIGINT_DESC;
 
         TypeDescriptor col_map = TypeDescriptor::from_logical_type(LogicalType::TYPE_MAP);
-        col_map.children.emplace_back(TypeDescriptor::from_logical_type(TYPE_INT));
+        col_map.children.emplace_back(TYPE_INT_DESC);
 
         TypeDescriptor col_map_value = TypeDescriptor::from_logical_type(LogicalType::TYPE_STRUCT);
-        col_map_value.children.emplace_back(TypeDescriptor::from_logical_type(TYPE_INT));
+        col_map_value.children.emplace_back(TYPE_INT_DESC);
         col_map_value.field_names.emplace_back("not_existed");
 
         col_map.children.emplace_back(col_map_value);
@@ -1249,12 +1496,12 @@ TEST_F(IcebergSchemaEvolutionTest, TestInnerStructWithoutSubfield) {
         Utils::SlotDesc slot_descs[] = {{"id", id}, {"col_map", col_map}, {""}};
 
         TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
-        Utils::make_column_info_vector(tuple_desc, &ctx->materialized_columns);
+        Utils::make_column_info_vector(tuple_desc, &ctx->format_scan_context.materialized_columns);
         ctx->slot_descs = tuple_desc->slots();
-        ctx->scan_range = (_create_scan_range(add_struct_subfield_file_path));
+        _set_scan_range(ctx, _create_scan_range(struct_map_array_file_path));
         // --------------finish init context---------------
 
-        Status status = file_reader->init(ctx);
+        Status status = file_reader->init(&ctx->format_scan_context);
         if (!status.ok()) {
             std::cout << status.message() << std::endl;
         }
@@ -1270,7 +1517,8 @@ TEST_F(IcebergSchemaEvolutionTest, TestInnerStructWithoutSubfield) {
         ASSERT_TRUE(status.ok());
         ASSERT_EQ(1, chunk->num_rows());
 
-        EXPECT_EQ("[1, {1:NULL}]", chunk->debug_row(0));
+        // The map value is stored and not null; only its subfield was added later.
+        EXPECT_EQ("[1, {1:{not_existed:NULL}}]", chunk->debug_row(0));
     }
 
     // test with hive
@@ -1281,14 +1529,14 @@ TEST_F(IcebergSchemaEvolutionTest, TestInnerStructWithoutSubfield) {
 
         // --------------init context---------------
         auto ctx = _create_scan_context();
-        TypeDescriptor id = TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT);
+        TypeDescriptor id = TYPE_BIGINT_DESC;
 
         TypeDescriptor col_struct = TypeDescriptor::from_logical_type(LogicalType::TYPE_STRUCT);
-        col_struct.children.emplace_back(TypeDescriptor::from_logical_type(TYPE_INT));
+        col_struct.children.emplace_back(TYPE_INT_DESC);
         col_struct.field_names.emplace_back("age");
 
         TypeDescriptor col_detail = TypeDescriptor::from_logical_type(LogicalType::TYPE_STRUCT);
-        col_detail.children.emplace_back(TypeDescriptor::from_logical_type(TYPE_INT));
+        col_detail.children.emplace_back(TYPE_INT_DESC);
         col_detail.field_names.emplace_back("not_existed");
 
         col_struct.children.emplace_back(col_detail);
@@ -1297,12 +1545,12 @@ TEST_F(IcebergSchemaEvolutionTest, TestInnerStructWithoutSubfield) {
         Utils::SlotDesc slot_descs[] = {{"id", id}, {"col_Struct", col_struct}, {""}};
 
         TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
-        Utils::make_column_info_vector(tuple_desc, &ctx->materialized_columns);
+        Utils::make_column_info_vector(tuple_desc, &ctx->format_scan_context.materialized_columns);
         ctx->slot_descs = tuple_desc->slots();
-        ctx->scan_range = (_create_scan_range(add_struct_subfield_file_path));
+        _set_scan_range(ctx, _create_scan_range(add_struct_subfield_file_path));
         // --------------finish init context---------------
 
-        Status status = file_reader->init(ctx);
+        Status status = file_reader->init(&ctx->format_scan_context);
         if (!status.ok()) {
             std::cout << status.message() << std::endl;
         }
@@ -1327,12 +1575,12 @@ TEST_F(IcebergSchemaEvolutionTest, TestInnerStructWithoutSubfield) {
 
         // --------------init context---------------
         auto ctx = _create_scan_context();
-        TypeDescriptor id = TypeDescriptor::from_logical_type(LogicalType::TYPE_BIGINT);
+        TypeDescriptor id = TYPE_BIGINT_DESC;
 
         TypeDescriptor col_array = TypeDescriptor::from_logical_type(LogicalType::TYPE_ARRAY);
 
         TypeDescriptor col_array_struct = TypeDescriptor::from_logical_type(LogicalType::TYPE_STRUCT);
-        col_array_struct.children.emplace_back(TypeDescriptor::from_logical_type(TYPE_INT));
+        col_array_struct.children.emplace_back(TYPE_INT_DESC);
         col_array_struct.field_names.emplace_back("not_existed");
 
         col_array.children.emplace_back(col_array_struct);
@@ -1340,12 +1588,12 @@ TEST_F(IcebergSchemaEvolutionTest, TestInnerStructWithoutSubfield) {
         Utils::SlotDesc slot_descs[] = {{"id", id}, {"col_ARRAY", col_array}, {""}};
 
         TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
-        Utils::make_column_info_vector(tuple_desc, &ctx->materialized_columns);
+        Utils::make_column_info_vector(tuple_desc, &ctx->format_scan_context.materialized_columns);
         ctx->slot_descs = tuple_desc->slots();
-        ctx->scan_range = (_create_scan_range(add_struct_subfield_file_path));
+        _set_scan_range(ctx, _create_scan_range(add_struct_subfield_file_path));
         // --------------finish init context---------------
 
-        Status status = file_reader->init(ctx);
+        Status status = file_reader->init(&ctx->format_scan_context);
         if (!status.ok()) {
             std::cout << status.message() << std::endl;
         }
@@ -1363,6 +1611,102 @@ TEST_F(IcebergSchemaEvolutionTest, TestInnerStructWithoutSubfield) {
 
         EXPECT_EQ("[1, NULL]", chunk->debug_row(0));
     }
+}
+
+TEST_F(IcebergSchemaEvolutionTest, TestArrayStructOnlyMissingSubfieldWithListSibling) {
+    // The element struct's stored subfields hold only lists and the only used subfield was added after the file was
+    // written: a list still gives the element levels, so the array keeps its rows and the subfield reads NULL.
+    // Files (written by pyarrow, field ids as in the comments):
+    //   required int32 id = 1;
+    //   optional group arr (LIST) = 2 { repeated group list { optional group element = 3 {
+    //     optional group items (LIST) = 4 { repeated group list { optional int32 element = 5; } } } } }
+    //   with rows (1, [{[1,2]}, {[3]}]), (2, []), (3, NULL), (4, [NULL, {NULL}, {[]}]);
+    // and the same with `items` wrapped in `optional group s = 7`, so the list is reached only through a struct.
+    for (const std::string file_name : {"array_struct_only_list_subfield", "array_struct_only_nested_list_subfield"}) {
+        SCOPED_TRACE(file_name);
+        const std::string file_path =
+                "./be/test/formats/parquet/test_data/iceberg_schema_evolution/" + file_name + ".parquet";
+        auto file = _create_file(file_path);
+        auto file_reader = std::make_shared<FileReader>(config::vector_chunk_size, file.get(),
+                                                        std::filesystem::file_size(file_path));
+
+        // --------------init context---------------
+        auto ctx = _create_scan_context();
+        TIcebergSchema schema = TIcebergSchema{};
+
+        TIcebergSchemaField field_id{};
+        field_id.__set_field_id(1);
+        field_id.__set_name("id");
+
+        TIcebergSchemaField field_b{};
+        field_b.__set_field_id(6);
+        field_b.__set_name("b");
+
+        TIcebergSchemaField field_element{};
+        field_element.__set_field_id(3);
+        field_element.__set_name("element");
+        field_element.__set_children({field_b});
+
+        TIcebergSchemaField field_arr{};
+        field_arr.__set_field_id(2);
+        field_arr.__set_name("arr");
+        field_arr.__set_children({field_element});
+
+        schema.__set_fields({field_id, field_arr});
+        ctx->format_scan_context.lake_schema = &schema;
+
+        TypeDescriptor id = TypeDescriptor::from_logical_type(LogicalType::TYPE_INT);
+        TypeDescriptor element = TypeDescriptor::create_struct_type({"b"}, {TYPE_INT_DESC});
+        TypeDescriptor arr = TypeDescriptor::create_array_type(element);
+
+        Utils::SlotDesc slot_descs[] = {{"id", id}, {"arr", arr}, {""}};
+
+        TupleDescriptor* tuple_desc = parquet::Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
+        Utils::make_column_info_vector(tuple_desc, &ctx->format_scan_context.materialized_columns);
+        ctx->slot_descs = tuple_desc->slots();
+        _set_scan_range(ctx, _create_scan_range(file_path));
+        // --------------finish init context---------------
+
+        ASSERT_OK(file_reader->init(&ctx->format_scan_context));
+
+        auto chunk = std::make_shared<Chunk>();
+        chunk->append_column(ColumnHelper::create_column(id, true), chunk->num_columns());
+        chunk->append_column(ColumnHelper::create_column(arr, true), chunk->num_columns());
+
+        ASSERT_OK(file_reader->get_next(&chunk));
+        ASSERT_EQ(4, chunk->num_rows());
+
+        EXPECT_EQ("[1, [{b:NULL},{b:NULL}]]", chunk->debug_row(0));
+        EXPECT_EQ("[2, []]", chunk->debug_row(1));
+        EXPECT_EQ("[3, NULL]", chunk->debug_row(2));
+        EXPECT_EQ("[4, [NULL,{b:NULL},{b:NULL}]]", chunk->debug_row(3));
+    }
+}
+
+TEST_F(IcebergSchemaEvolutionTest, TestStructLevelSourcePrefersDirectList) {
+    // A list under a struct subfield is the last resort: a direct list subfield is taken even when it comes later.
+    auto make_field = [](std::string name, ColumnType type, std::vector<ParquetField> children = {}) {
+        ParquetField field{};
+        field.name = std::move(name);
+        field.type = type;
+        field.physical_type = tparquet::Type::INT32;
+        field.children = std::move(children);
+        return field;
+    };
+    auto make_list = [&](std::string name) {
+        return make_field(std::move(name), ColumnType::ARRAY, {make_field("element", ColumnType::SCALAR)});
+    };
+
+    ParquetField element = make_field("element", ColumnType::STRUCT,
+                                      {make_field("s", ColumnType::STRUCT, {make_list("items")}), make_list("tiny")});
+    const ParquetField* source = ColumnReaderFactory::find_struct_level_source(element);
+    ASSERT_NE(nullptr, source);
+    EXPECT_EQ("tiny", source->name);
+
+    element.children.pop_back();
+    source = ColumnReaderFactory::find_struct_level_source(element);
+    ASSERT_NE(nullptr, source);
+    EXPECT_EQ("s", source->name);
 }
 
 } // namespace starrocks::parquet

@@ -21,9 +21,11 @@
 #include <memory>
 
 #include "base/testutil/assert.h"
+#include "column/chunk_factory.h"
 #include "column/datum_tuple.h"
 #include "column/vectorized_fwd.h"
 #include "gutil/strings/substitute.h"
+#include "gutil/walltime.h"
 #include "runtime/descriptor_helper.h"
 #include "storage/chunk_helper.h"
 #include "storage/rowset/rowset_factory.h"
@@ -35,8 +37,10 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet.h"
 #include "storage/tablet_manager.h"
-#include "storage/union_iterator.h"
+#include "storage/tablet_updates.h"
 #include "storage/update_manager.h"
+#include "storage_primitive/union_iterator.h"
+#include "testutil/exprs_test_helper.h"
 
 namespace starrocks {
 
@@ -71,13 +75,13 @@ public:
         std::unique_ptr<RowsetWriter> writer;
         EXPECT_TRUE(RowsetFactory::create_rowset_writer(writer_context, &writer).ok());
         auto schema = ChunkHelper::convert_schema(tablet->tablet_schema());
-        auto chunk = ChunkHelper::new_chunk(schema, data.size());
-        auto cols = chunk->mutable_columns();
+        auto chunk = ChunkFactory::new_chunk(schema, data.size());
+        auto cols = chunk->columns();
         for (int pos = start_pos; pos < end_pos; pos++) {
             const DatumTuple& row = data[pos];
             DatumTuple tmp_row;
             for (size_t i = 0; i < row.size(); i++) {
-                cols[i]->append_datum(row.get(i));
+                cols[i]->as_mutable_ptr()->append_datum(row.get(i));
             }
         }
         CHECK_OK(writer->flush_chunk(*chunk));
@@ -98,29 +102,29 @@ public:
         TColumn pk1;
         pk1.column_name = "pk1_bigint";
         pk1.__set_is_key(true);
-        pk1.column_type.type = TPrimitiveType::BIGINT;
+        pk1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         request.tablet_schema.columns.push_back(pk1);
         TColumn pk2;
         pk2.column_name = "pk2_int";
         pk2.__set_is_key(true);
-        pk2.column_type.type = TPrimitiveType::INT;
+        pk2.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(pk2);
         TColumn pk3;
         pk3.column_name = "pk3_int";
         pk3.__set_is_key(true);
-        pk3.column_type.type = TPrimitiveType::INT;
+        pk3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(pk3);
 
         TColumn k2;
         k2.column_name = "v1";
         k2.__set_is_key(false);
-        k2.column_type.type = TPrimitiveType::SMALLINT;
+        k2.__set_type_desc(ExprsTestHelper::SmallIntTTypeDesc);
         request.tablet_schema.columns.push_back(k2);
 
         TColumn k3;
         k3.column_name = "v2";
         k3.__set_is_key(false);
-        k3.column_type.type = TPrimitiveType::INT;
+        k3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(k3);
         auto st = StorageEngine::instance()->create_tablet(request);
         CHECK(st.ok()) << st.to_string();
@@ -199,7 +203,7 @@ void collect_chunk_iterator_result(StatusOr<ChunkIteratorPtr>& status_or, Chunk&
         ASSERT_TRUE(status_or.status().is_end_of_file());
     }
     ChunkIteratorPtr iterator = status_or.value();
-    ChunkPtr chunk = ChunkHelper::new_chunk(iterator->schema(), 2);
+    ChunkPtr chunk = ChunkFactory::new_chunk(iterator->schema(), 2);
     Status status = iterator->get_next(chunk.get());
     result.reset();
     while (status.ok()) {
@@ -260,9 +264,9 @@ TEST_F(TableReaderTest, test_basic_read) {
     EXPECT_TRUE(table_reader->init(params).ok());
 
     // 3. verify multi_get
-    ChunkPtr key_chunk = ChunkHelper::new_chunk(_key_schema, 10);
+    ChunkPtr key_chunk = ChunkFactory::new_chunk(_key_schema, 10);
     std::vector<bool> expected_found;
-    ChunkPtr expected_value_chunk = ChunkHelper::new_chunk(_value_schema, 10);
+    ChunkPtr expected_value_chunk = ChunkFactory::new_chunk(_value_schema, 10);
 
     // key (1, 1, 2), value (2, 1)
     build_multi_get_request(rows[1], key_chunk.get(), expected_found, expected_value_chunk.get());
@@ -286,7 +290,7 @@ TEST_F(TableReaderTest, test_basic_read) {
     expected_found.emplace_back(false);
 
     std::vector<bool> found;
-    const ChunkPtr& value_chunk = ChunkHelper::new_chunk(_value_schema, 10);
+    const ChunkPtr& value_chunk = ChunkFactory::new_chunk(_value_schema, 10);
     Status status = table_reader->multi_get(*key_chunk, {"v1", "v2"}, found, *value_chunk);
     ASSERT_OK(status);
     ASSERT_EQ(expected_found.size(), found.size());
@@ -299,8 +303,8 @@ TEST_F(TableReaderTest, test_basic_read) {
     Schema scan_key_schema = ChunkHelper::convert_schema(_tablets[0]->tablet_schema(), {0, 1});
     Schema scan_value_schema = ChunkHelper::convert_schema(_tablets[0]->tablet_schema(), {2, 3, 4});
 
-    const ChunkPtr& expect_scan_result = ChunkHelper::new_chunk(scan_value_schema, 0);
-    const ChunkPtr& scan_result = ChunkHelper::new_chunk(scan_value_schema, 0);
+    const ChunkPtr& expect_scan_result = ChunkFactory::new_chunk(scan_value_schema, 0);
+    const ChunkPtr& scan_result = ChunkFactory::new_chunk(scan_value_schema, 0);
     std::vector<const ColumnPredicate*> predicates;
 
     // scan prefix key (1, 1)
@@ -324,6 +328,69 @@ TEST_F(TableReaderTest, test_basic_read) {
     status_or = table_reader->scan({"pk3_int", "v1", "v2"}, predicates);
     collect_chunk_iterator_result(status_or, *scan_result);
     verify_chunk_eq(scan_value_schema, expect_scan_result.get(), scan_result.get());
+}
+
+// multi_get reads through TabletUpdates::get_column_values, which pads CHAR to its declared width for a partial
+// update. A lookup hands the values to a query (a short-circuit point lookup, dict_mapping) and must return them
+// as a scan does: 'ab' in a CHAR(10) came back as 'ab' and eight '\0', length 10.
+TEST_F(TableReaderTest, test_multi_get_char_is_not_padded) {
+    TCreateTabletReq request;
+    request.tablet_id = rand();
+    request.__set_version(1);
+    request.tablet_schema.schema_hash = rand();
+    request.tablet_schema.short_key_column_count = 1;
+    request.tablet_schema.keys_type = TKeysType::PRIMARY_KEYS;
+    request.tablet_schema.storage_type = TStorageType::COLUMN;
+    TColumn pk;
+    pk.column_name = "pk";
+    pk.__set_is_key(true);
+    pk.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
+    request.tablet_schema.columns.push_back(pk);
+    TColumn c;
+    c.column_name = "c";
+    c.__set_is_key(false);
+    c.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::CHAR, 10));
+    request.tablet_schema.columns.push_back(c);
+    ASSERT_OK(StorageEngine::instance()->create_tablet(request));
+    TabletSharedPtr tablet = StorageEngine::instance()->tablet_manager()->get_tablet(request.tablet_id, false);
+    _tablets.push_back(tablet);
+
+    DatumTupleVector rows(2);
+    rows[0].append(Datum((int64_t)1));
+    rows[0].append(Datum(Slice("ab")));
+    rows[1].append(Datum((int64_t)2));
+    rows[1].append(Datum(Slice("")));
+    create_rowset(tablet, 2, rows, 0, 2);
+    while (true) {
+        std::vector<RowsetSharedPtr> dummy_rowsets;
+        EditVersion full_version;
+        ASSERT_OK(tablet->updates()->get_applied_rowsets(2, &dummy_rowsets, &full_version));
+        if (full_version.major_number() == 2) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+
+    LocalTableReaderParams params;
+    params.version = 2;
+    params.tablet_id = tablet->tablet_id();
+    auto table_reader = std::make_shared<TableReader>();
+    ASSERT_OK(table_reader->init(params));
+
+    Schema key_schema = ChunkHelper::convert_schema(tablet->tablet_schema(), {0});
+    Schema value_schema = ChunkHelper::convert_schema(tablet->tablet_schema(), {1});
+    ChunkPtr key_chunk = ChunkFactory::new_chunk(key_schema, 2);
+    key_chunk->get_column_raw_ptr_by_index(0)->append_datum(Datum((int64_t)1));
+    key_chunk->get_column_raw_ptr_by_index(0)->append_datum(Datum((int64_t)2));
+    std::vector<bool> found;
+    ChunkPtr value_chunk = ChunkFactory::new_chunk(value_schema, 2);
+    ASSERT_OK(table_reader->multi_get(*key_chunk, {"c"}, found, *value_chunk));
+    ASSERT_EQ(2, found.size());
+    ASSERT_TRUE(found[0]);
+    ASSERT_TRUE(found[1]);
+    ASSERT_EQ(2, value_chunk->num_rows());
+    EXPECT_EQ("ab", value_chunk->get(0).get(0).get_slice().to_string());
+    EXPECT_EQ("", value_chunk->get(1).get(0).get_slice().to_string());
 }
 
 } // namespace starrocks

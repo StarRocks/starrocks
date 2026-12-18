@@ -54,6 +54,13 @@ if [ ! -f ${TP_DIR}/vars.sh ]; then
 fi
 . ${TP_DIR}/vars.sh
 
+if [[ ! -f "${TP_DIR}/package-manifest.sh" ]]; then
+    echo "package-manifest.sh is missing".
+    exit 1
+fi
+. "${TP_DIR}/package-manifest.sh"
+starrocks_set_default_packages "${MACHINE_TYPE}"
+
 # Check args
 usage() {
     echo "
@@ -68,6 +75,11 @@ Usage: $0 [options...] [packages...]
     --clean                Clean extracted source before building
     --continue <package>   Continue building from specified package
     -h, --help             Show this help message
+
+  Notes:
+    When packages are given (also with --continue), only the archives those
+    packages are built from are downloaded, unpacked and patched. A full build
+    still processes every archive.
 
   Examples:
     # Build all packages with default parallelism
@@ -88,6 +100,9 @@ Usage: $0 [options...] [packages...]
 
     # Clean and build only specific packages
     $0 --clean boost thrift
+
+    # Install the optional, prebuilt Lance shared library
+    $0 -j2 lance
   "
     exit 1
 }
@@ -221,7 +236,13 @@ if [[ "${CLEAN}" -eq 1 ]]; then
     clean_sources
 fi
 
-# Download thirdparties.
+# Download thirdparties. A partial build only needs its own archives, so limit
+# the download/unpack/patch pass accordingly.
+if [[ "${#packages[@]}" -ne 0 ]]; then
+    starrocks_restrict_archives "${packages[@]}"
+elif [[ "${CONTINUE}" -eq 1 ]]; then
+    starrocks_restrict_archives_from "${start_package}"
+fi
 ${TP_DIR}/download-thirdparty.sh
 
 # set COMPILER
@@ -270,6 +291,7 @@ check_prerequest "automake --version" "automake"
 check_prerequest "libtoolize --version" "libtool"
 
 BUILD_SYSTEM=${BUILD_SYSTEM:-make}
+export CMAKE_POLICY_VERSION_MINIMUM="${CMAKE_POLICY_VERSION_MINIMUM:-3.5}"
 
 # sudo apt-get install binutils-dev
 # sudo yum install binutils-devel
@@ -310,6 +332,36 @@ if [ -e /proc/cpuinfo ] ; then
     if [[ -z $(grep -o 'avx[^ ]\+' /proc/cpuinfo) ]]; then
         THIRD_PARTY_BUILD_WITH_AVX2=OFF
     fi
+fi
+
+# Helper function to append compiler/linker flags cleanly
+append_flags() {
+    local base="$1"
+    local extra="$2"
+
+    if [[ -z "${base}" ]]; then
+        echo "${extra}"
+    elif [[ -z "${extra}" ]]; then
+        echo "${base}"
+    else
+        echo "${base} ${extra}"
+    fi
+}
+
+# Detect ARMv8 CRC32 support for AArch64
+if [[ "${MACHINE_TYPE}" == "aarch64" && -z "${THIRD_PARTY_BUILD_WITH_ARM_CRC}" ]]; then
+    THIRD_PARTY_BUILD_WITH_ARM_CRC=ON
+    if [[ -e /proc/cpuinfo ]]; then
+        if [[ -z $(grep -E '^Features' /proc/cpuinfo | grep -o '\<crc32\>') ]]; then
+            THIRD_PARTY_BUILD_WITH_ARM_CRC=OFF
+        fi
+    fi
+fi
+
+# Target architecture compiler flags for thirdparty libraries
+TP_TARGET_ARCH_FLAGS=""
+if [[ "${MACHINE_TYPE}" == "aarch64" && "${THIRD_PARTY_BUILD_WITH_ARM_CRC}" == "ON" ]]; then
+    TP_TARGET_ARCH_FLAGS="-march=armv8-a+crc"
 fi
 
 check_if_source_exist() {
@@ -363,11 +415,12 @@ build_openssl() {
     # use customized CFLAGS/CPPFLAGS/CXXFLAGS/LDFLAGS
     unset CXXFLAGS
     unset CPPFLAGS
-    export CFLAGS="-O3 -fno-omit-frame-pointer -fPIC"
+    export CFLAGS="$(append_flags "-O3 -fno-omit-frame-pointer -fPIC" "${TP_TARGET_ARCH_FLAGS}")"
 
+    # no-tests: install_sw installs none of the test and fuzz programs, so do not build them.
     LDFLAGS="-L${TP_LIB_DIR}" \
     LIBDIR="lib" \
-    ./Configure --prefix=$TP_INSTALL_DIR -lz -no-shared ${OPENSSL_PLATFORM} --libdir=lib
+    ./Configure --prefix=$TP_INSTALL_DIR -lz -no-shared no-tests ${OPENSSL_PLATFORM} --libdir=lib
     make -j$PARALLEL
     make install_sw
 
@@ -401,8 +454,8 @@ build_thrift() {
 
 # llvm
 build_llvm() {
-    export CFLAGS="-O3 -fno-omit-frame-pointer -std=c99 -D_POSIX_C_SOURCE=200112L ${FILE_PREFIX_MAP_OPTION}"
-    export CXXFLAGS="-O3 -fno-omit-frame-pointer -Wno-class-memaccess ${FILE_PREFIX_MAP_OPTION}"
+    export CFLAGS="$(append_flags "-O3 -fno-omit-frame-pointer -std=c99 -D_POSIX_C_SOURCE=200112L ${FILE_PREFIX_MAP_OPTION}" "${TP_TARGET_ARCH_FLAGS}")"
+    export CXXFLAGS="$(append_flags "-O3 -fno-omit-frame-pointer -Wno-class-memaccess ${FILE_PREFIX_MAP_OPTION}" "${TP_TARGET_ARCH_FLAGS}")"
 
     LLVM_TARGET="X86"
     if [[ "${MACHINE_TYPE}" == "aarch64" ]]; then
@@ -457,6 +510,14 @@ build_llvm() {
         "LLVMSelectionDAG"
         "LLVMMCParser"
         "LLVMSupport"
+        # LLVM 18 OrcJIT references llvm::findVCToolChain* defined in
+        # WindowsDriver (via COFFVCRuntimeBootstrapper). Required to link
+        # libstarrocks_be even on Linux.
+        "LLVMWindowsDriver"
+        # LLVM 18 split these out of LLVMCodeGen / LLVMipo / pass plugins.
+        "LLVMCodeGenTypes"
+        "LLVMFrontendOffloading"
+        "LLVMHipStdPar"
     )
     if [ "${LLVM_TARGET}" == "X86" ]; then
         LLVM_TARGETS_TO_BUILD+=("LLVMX86Info" "LLVMX86Desc" "LLVMX86CodeGen" "LLVMX86AsmParser" "LLVMX86Disassembler")
@@ -497,9 +558,11 @@ build_llvm() {
     -DCMAKE_INSTALL_PREFIX=${TP_INSTALL_DIR}/llvm ../llvm-build
 
     REQUIRES_RTTI=1 ${BUILD_SYSTEM} -j$PARALLEL ${LLVM_TARGETS_TO_BUILD[@]}
-    ${BUILD_SYSTEM} install-llvm-headers
-    ${BUILD_SYSTEM} ${LLVM_TARGETS_TO_INSTALL[@]}
-    ${BUILD_SYSTEM} install-LLVM
+    ${BUILD_SYSTEM} -j$PARALLEL install-llvm-headers
+    ${BUILD_SYSTEM} -j$PARALLEL ${LLVM_TARGETS_TO_INSTALL[@]}
+    # install-LLVM still compiles every component library that libLLVM.so
+    # needs beyond the targets above, so it must run in parallel too.
+    ${BUILD_SYSTEM} -j$PARALLEL install-LLVM
 
     export LD_LIBRARY_PATH="${BASE_DY_LIB_BASE}"
     restore_compile_flags
@@ -544,7 +607,8 @@ build_glog() {
         -DCMAKE_INSTALL_PREFIX=$TP_INSTALL_DIR \
         -DBUILD_SHARED_LIBS=OFF \
         -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-        -DCMAKE_INSTALL_LIBDIR=lib
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DBUILD_TESTING=OFF
 
     ${BUILD_SYSTEM} -j$PARALLEL
     ${BUILD_SYSTEM} install
@@ -572,6 +636,21 @@ build_xxhash() {
     mkdir -p $TP_INCLUDE_DIR/xxhash && cp $TP_SOURCE_DIR/$XXHASH_SOURCE/xxhash.h $TP_INCLUDE_DIR/xxhash/
 }
 
+# blake3
+build_blake3() {
+    check_if_source_exist $BLAKE3_SOURCE
+    cd $TP_SOURCE_DIR/$BLAKE3_SOURCE/c
+    ${CMAKE_CMD} -G "${CMAKE_GENERATOR}" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=$TP_INSTALL_DIR \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DBUILD_SHARED_LIBS=OFF \
+        -S . -B build
+    ${CMAKE_CMD} --build build -j "${PARALLEL}"
+    ${CMAKE_CMD} --install build
+}
+
 # rapidjson
 build_rapidjson() {
     check_if_source_exist $RAPIDJSON_SOURCE
@@ -588,7 +667,12 @@ build_simdjson() {
     #ref: https://github.com/simdjson/simdjson/blob/master/HACKING.md
     mkdir -p $BUILD_DIR
     cd $BUILD_DIR
-    $CMAKE_CMD -G "${CMAKE_GENERATOR}" -DCMAKE_CXX_FLAGS="-O3 -fPIC" -DCMAKE_C_FLAGS="-O3 -fPIC" -DCMAKE_POSITION_INDEPENDENT_CODE=True -DSIMDJSON_AVX512_ALLOWED=OFF -DSIMDJSON_SKIPUTF8VALIDATION=ON ..
+    $CMAKE_CMD -G "${CMAKE_GENERATOR}" \
+        -DCMAKE_CXX_FLAGS="$(append_flags "${CXXFLAGS}" "-O3 -fPIC")" \
+        -DCMAKE_C_FLAGS="$(append_flags "${CFLAGS}" "-O3 -fPIC")" \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=True \
+        -DSIMDJSON_AVX512_ALLOWED=OFF \
+        -DSIMDJSON_SKIPUTF8VALIDATION=ON ..
     $CMAKE_CMD --build .
     mkdir -p $TP_INSTALL_DIR/lib
 
@@ -604,11 +688,13 @@ build_poco() {
   mkdir -p $BUILD_DIR
   cd $BUILD_DIR
   rm -rf CMakeCache.txt CMakeFiles/
+  # poco defaults to RelWithDebInfo.
   $CMAKE_CMD .. -DBUILD_SHARED_LIBS=NO -DOPENSSL_ROOT_DIR=$TP_INSTALL_DIR -DCMAKE_INSTALL_PREFIX=$TP_INSTALL_DIR \
+   "${CMAKE_RELWITHDEBINFO_NO_G[@]}" \
    -DENABLE_XML=OFF -DENABLE_JSON=OFF -DENABLE_NET=ON -DENABLE_NETSSL=ON -DENABLE_CRYPTO=OFF -DENABLE_JWT=OFF -DENABLE_DATA=OFF -DENABLE_DATA_SQLITE=OFF -DENABLE_DATA_MYSQL=OFF -DENABLE_DATA_POSTGRESQL=OFF -DENABLE_DATA_ODBC=OFF \
    -DENABLE_MONGODB=OFF -DENABLE_REDIS=OFF -DENABLE_UTIL=OFF -DENABLE_ZIP=OFF -DENABLE_APACHECONNECTOR=OFF -DENABLE_ENCODINGS=OFF \
    -DENABLE_PAGECOMPILER=OFF -DENABLE_PAGECOMPILER_FILE2PAGE=OFF -DENABLE_ACTIVERECORD=OFF -DENABLE_ACTIVERECORD_COMPILER=OFF -DENABLE_PROMETHEUS=OFF
-  $CMAKE_CMD --build . --config Release --target install
+  $CMAKE_CMD --build . --config Release --target install -j "${PARALLEL}"
 }
 
 # snappy
@@ -624,7 +710,9 @@ build_snappy() {
     -DCMAKE_INSTALL_LIBDIR=lib64 \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
     -DCMAKE_INSTALL_INCLUDEDIR=$TP_INCLUDE_DIR/snappy \
-    -DSNAPPY_BUILD_TESTS=0 ../
+    -DCMAKE_CXX_FLAGS="${CXXFLAGS}" \
+    -DSNAPPY_BUILD_TESTS=OFF \
+    -DSNAPPY_BUILD_BENCHMARKS=OFF ../
     ${BUILD_SYSTEM} -j$PARALLEL
     ${BUILD_SYSTEM} install
     if [ -f $TP_INSTALL_DIR/lib64/libsnappy.a ]; then
@@ -650,28 +738,33 @@ build_gperftools() {
     fi
 
     LDFLAGS="-L${TP_LIB_DIR}" \
-    CFLAGS="-O3 -fno-omit-frame-pointer -fPIC -g" \
+    CFLAGS="$(append_flags "-O3 -fno-omit-frame-pointer -fPIC ${TP_DEBUG_FLAGS}" "${TP_TARGET_ARCH_FLAGS}")" \
     ./configure --prefix=$TP_INSTALL_DIR/gperftools --disable-shared --enable-static --disable-libunwind --with-pic --enable-frame-pointers
     make -j$PARALLEL
     make install
 }
 
-# zlib
+# zlib-ng (compat mode: drop-in replacement for zlib with SSE/AVX2/NEON optimizations)
 build_zlib() {
     check_if_source_exist $ZLIB_SOURCE
     cd $TP_SOURCE_DIR/$ZLIB_SOURCE
 
-    LDFLAGS="-L${TP_LIB_DIR}" \
-    ./configure --prefix=$TP_INSTALL_DIR --static
-    make -j$PARALLEL
-    make install
-
-    # build minizip
-    cd $TP_SOURCE_DIR/$ZLIB_SOURCE/contrib/minizip
-    autoreconf --force --install
-    ./configure --prefix=$TP_INSTALL_DIR --enable-static=yes --enable-shared=no
-    make -j$PARALLEL
-    make install
+    mkdir -p build
+    cd build
+    $CMAKE_CMD .. \
+        -G "${CMAKE_GENERATOR}" \
+        -DCMAKE_INSTALL_PREFIX=$TP_INSTALL_DIR \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DZLIB_COMPAT=ON \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DBUILD_TESTING=OFF \
+        -DWITH_GTEST=OFF \
+        -DWITH_FUZZERS=OFF \
+        -DWITH_BENCHMARKS=OFF \
+        -DWITH_BENCHMARK_APPS=OFF \
+        -DCMAKE_BUILD_TYPE=Release
+    ${BUILD_SYSTEM} -j$PARALLEL
+    ${BUILD_SYSTEM} install
 }
 
 # lz4
@@ -700,7 +793,9 @@ build_lzo2() {
 build_bzip() {
     check_if_source_exist $BZIP_SOURCE
     cd $TP_SOURCE_DIR/$BZIP_SOURCE
-    make -j$PARALLEL install PREFIX=$TP_INSTALL_DIR
+    # Same as the CFLAGS of the (patched) Makefile, with TP_DEBUG_FLAGS instead of -g.
+    make -j$PARALLEL install PREFIX=$TP_INSTALL_DIR \
+        CFLAGS="-Wall -Winline -O2 ${TP_DEBUG_FLAGS} -D_FILE_OFFSET_BITS=64 -fPIC"
 }
 
 # curl
@@ -708,6 +803,9 @@ build_curl() {
     check_if_source_exist $CURL_SOURCE
     cd $TP_SOURCE_DIR/$CURL_SOURCE
 
+    PKG_CONFIG_PATH="" \
+    PKG_CONFIG_LIBDIR="${TP_INSTALL_DIR}/lib/pkgconfig:${TP_INSTALL_DIR}/lib64/pkgconfig" \
+    CPPFLAGS="-I${TP_INCLUDE_DIR}" \
     LDFLAGS="-L${TP_LIB_DIR}" LIBS="-lssl -lcrypto -ldl" \
     ./configure --prefix=$TP_INSTALL_DIR --disable-shared --enable-static  \
                 --without-librtmp --with-ssl=${TP_INSTALL_DIR} --without-libidn2 \
@@ -723,7 +821,8 @@ build_re2() {
     cd $TP_SOURCE_DIR/$RE2_SOURCE
 
     $CMAKE_CMD -G "${CMAKE_GENERATOR}" -DCMAKE_BUILD_TYPE=Release \
-	    -DBUILD_SHARED_LIBS=0 -DCMAKE_INSTALL_PREFIX=$TP_INSTALL_DIR -DCMAKE_INSTALL_LIBDIR=lib
+	    -DBUILD_SHARED_LIBS=0 -DCMAKE_INSTALL_PREFIX=$TP_INSTALL_DIR -DCMAKE_INSTALL_LIBDIR=lib \
+	    -DRE2_BUILD_TESTING=OFF
     ${BUILD_SYSTEM} -j$PARALLEL install
 }
 
@@ -734,8 +833,21 @@ build_boost() {
 
     # It is difficult to generate static linked b2, so we use LD_LIBRARY_PATH instead
     ./bootstrap.sh --prefix=$TP_INSTALL_DIR
+    local boost_cxxflags="$(append_flags "-std=c++11 ${TP_DEBUG_FLAGS} -fPIC -I$TP_INCLUDE_DIR -L$TP_LIB_DIR ${FILE_PREFIX_MAP_OPTION}" "${TP_TARGET_ARCH_FLAGS}")"
+    # Build only the compiled libraries something links; the headers are installed in full.
+    #   BE (be/cmake_modules/ThirdParty.cmake): thread regex program_options filesystem
+    #     context iostreams, plus chrono and atomic that FindBoost adds for thread/filesystem.
+    #   avro-cpp: filesystem iostreams program_options regex system.
+    #   date_time: BE uses it header-only today; kept so FindBoost callers can still ask for it.
+    # Everything else (pulsar, thrift, clucene, hyperscan, opentelemetry) uses headers only.
+    local boost_libraries=(atomic chrono context date_time filesystem iostreams program_options regex system thread)
+    local boost_with_args=()
+    local boost_library
+    for boost_library in "${boost_libraries[@]}"; do
+        boost_with_args+=("--with-${boost_library}")
+    done
     LD_LIBRARY_PATH=${STARROCKS_GCC_HOME}/lib:${STARROCKS_GCC_HOME}/lib64:${LD_LIBRARY_PATH} \
-    ./b2 link=static runtime-link=static -j $PARALLEL --without-test --without-mpi --without-graph --without-graph_parallel --without-python cxxflags="-std=c++11 -g -fPIC -I$TP_INCLUDE_DIR -L$TP_LIB_DIR ${FILE_PREFIX_MAP_OPTION}" install
+    ./b2 link=static runtime-link=static -j $PARALLEL "${boost_with_args[@]}" cxxflags="${boost_cxxflags}" install
 }
 
 #leveldb
@@ -753,15 +865,37 @@ build_brpc() {
     check_if_source_exist $BRPC_SOURCE
 
     cd $TP_SOURCE_DIR/$BRPC_SOURCE
-    CMAKE_GENERATOR="Unix Makefiles"
-    BUILD_SYSTEM='make'
-    PATH=$PATH:$TP_INSTALL_DIR/bin/ ./config_brpc.sh --headers="$TP_INSTALL_DIR/include" --libs="$TP_INSTALL_DIR/bin $TP_INSTALL_DIR/lib" --with-glog --with-thrift
-    make -j$PARALLEL
-    cp -rf output/* ${TP_INSTALL_DIR}/
-    if [ -f $TP_INSTALL_DIR/lib/libbrpc.a ]; then
-        mkdir -p $TP_INSTALL_DIR/lib64
-        cp $TP_SOURCE_DIR/$BRPC_SOURCE/output/lib/libbrpc.a $TP_INSTALL_DIR/lib64/
-    fi
+    # Match Starlet's CMake build and keep C++17 for glog 0.7.1 compatibility.
+    rm -rf build
+    # WITH_DEBUG_SYMBOLS=OFF drops brpc's own -g, so that the debug level comes from TP_DEBUG_FLAGS.
+    PATH="$TP_INSTALL_DIR/bin:$PATH" $CMAKE_CMD -S . -B build -G "${CMAKE_GENERATOR}" \
+        -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+        "${CMAKE_RELWITHDEBINFO_NO_G[@]}" \
+        -DWITH_DEBUG_SYMBOLS=OFF \
+        -DCMAKE_INSTALL_PREFIX="$TP_INSTALL_DIR" \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DCMAKE_PREFIX_PATH="$TP_INSTALL_DIR" \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_CXX_STANDARD=17 \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DBUILD_BRPC_TOOLS=OFF \
+        -DDOWNLOAD_GTEST=OFF \
+        -DOPENSSL_ROOT_DIR="$TP_INSTALL_DIR" \
+        -DOPENSSL_USE_STATIC_LIBS=TRUE \
+        -DProtobuf_USE_STATIC_LIBS=ON \
+        -DProtobuf_INCLUDE_DIR="$TP_INSTALL_DIR/include" \
+        -DProtobuf_LIBRARY="$TP_INSTALL_DIR/lib/libprotobuf.a" \
+        -DProtobuf_PROTOC_EXECUTABLE="$TP_INSTALL_DIR/bin/protoc" \
+        -DProtobuf_PROTOC_LIBRARY="$TP_INSTALL_DIR/lib/libprotoc.a" \
+        -DGFLAGS_INCLUDE_PATH="$TP_INSTALL_DIR/include" \
+        -DGFLAGS_LIBRARY="$TP_INSTALL_DIR/lib/libgflags.a" \
+        -DGLOG_LIB="$TP_INSTALL_DIR/lib/libglog.a" \
+        -DWITH_GLOG=ON \
+        -DWITH_THRIFT=ON
+    $CMAKE_CMD --build build -j "$PARALLEL"
+    $CMAKE_CMD --install build
+    mkdir -p "$TP_INSTALL_DIR/lib64"
+    cp "$TP_INSTALL_DIR/lib/libbrpc.a" "$TP_INSTALL_DIR/lib64/"
 }
 
 # rocksdb
@@ -771,9 +905,12 @@ build_rocksdb() {
     cd $TP_SOURCE_DIR/$ROCKSDB_SOURCE
     make clean
 
+    # The Makefile adds its own -g to CFLAGS/CXXFLAGS. OPT is appended after it, so the
+    # debug level is passed there.
+    OPT="${TP_DEBUG_FLAGS}" \
     CFLAGS= \
-    EXTRA_CFLAGS="-I ${TP_INCLUDE_DIR} -I ${TP_INCLUDE_DIR}/snappy -I ${TP_INCLUDE_DIR}/lz4 -L${TP_LIB_DIR} ${FILE_PREFIX_MAP_OPTION}" \
-    EXTRA_CXXFLAGS="-fPIC -Wno-redundant-move -Wno-deprecated-copy -Wno-stringop-truncation -Wno-pessimizing-move -I ${TP_INCLUDE_DIR} -I ${TP_INCLUDE_DIR}/snappy ${FILE_PREFIX_MAP_OPTION}" \
+    EXTRA_CFLAGS="$(append_flags "-I ${TP_INCLUDE_DIR} -I ${TP_INCLUDE_DIR}/snappy -I ${TP_INCLUDE_DIR}/lz4 -L${TP_LIB_DIR} ${FILE_PREFIX_MAP_OPTION}" "${TP_TARGET_ARCH_FLAGS}")" \
+    EXTRA_CXXFLAGS="$(append_flags "-fPIC -Wno-redundant-move -Wno-deprecated-copy -Wno-stringop-truncation -Wno-pessimizing-move -I ${TP_INCLUDE_DIR} -I ${TP_INCLUDE_DIR}/snappy ${FILE_PREFIX_MAP_OPTION}" "${TP_TARGET_ARCH_FLAGS}")" \
     EXTRA_LDFLAGS="-static-libstdc++ -static-libgcc" \
     PORTABLE=1 make USE_RTTI=1 -j$PARALLEL static_lib
 
@@ -785,7 +922,7 @@ build_rocksdb() {
 build_kerberos() {
     check_if_source_exist $KRB5_SOURCE
     cd $TP_SOURCE_DIR/$KRB5_SOURCE/src
-    CFLAGS="-std=gnu17 -fcommon -fPIC ${FILE_PREFIX_MAP_OPTION}" LDFLAGS="-L$TP_INSTALL_DIR/lib -pthread -ldl" \
+    CFLAGS="$(append_flags "-std=gnu17 -fcommon -fPIC ${FILE_PREFIX_MAP_OPTION}" "${TP_TARGET_ARCH_FLAGS}")" LDFLAGS="-L$TP_INSTALL_DIR/lib -pthread -ldl" \
     ./configure --prefix=$TP_INSTALL_DIR --enable-static --disable-shared --with-spake-openssl=$TP_INSTALL_DIR
     make -j$PARALLEL
     make install
@@ -795,7 +932,7 @@ build_kerberos() {
 build_sasl() {
     check_if_source_exist $SASL_SOURCE
     cd $TP_SOURCE_DIR/$SASL_SOURCE
-    CFLAGS="-fPIC" LDFLAGS="-L$TP_INSTALL_DIR/lib -lresolv -pthread -ldl" ./autogen.sh --prefix=$TP_INSTALL_DIR --enable-gssapi=yes --enable-static --disable-shared --with-openssl=$TP_INSTALL_DIR --with-gss_impl=mit --with-dblib=none
+    CFLAGS="$(append_flags "-fPIC" "${TP_TARGET_ARCH_FLAGS}")" LDFLAGS="-L$TP_INSTALL_DIR/lib -lresolv -pthread -ldl" ./autogen.sh --prefix=$TP_INSTALL_DIR --enable-gssapi=yes --enable-static --disable-shared --with-openssl=$TP_INSTALL_DIR --with-gss_impl=mit --with-dblib=none
     make -j$PARALLEL
     make install
 }
@@ -822,7 +959,9 @@ build_pulsar() {
 
     cd $TP_SOURCE_DIR/$PULSAR_SOURCE
 
+    # pulsar defaults to RelWithDebInfo.
     $CMAKE_CMD -DCMAKE_LIBRARY_PATH=$TP_INSTALL_DIR/lib -DCMAKE_INCLUDE_PATH=$TP_INSTALL_DIR/include \
+        "${CMAKE_RELWITHDEBINFO_NO_G[@]}" \
         -DPROTOC_PATH=$TP_INSTALL_DIR/bin/protoc -DOPENSSL_ROOT_DIR=$TP_INSTALL_DIR -DBUILD_TESTS=OFF -DBUILD_PYTHON_WRAPPER=OFF -DBUILD_DYNAMIC_LIB=OFF .
     ${BUILD_SYSTEM} -j$PARALLEL
 
@@ -849,22 +988,26 @@ build_flatbuffers() {
 build_brotli() {
     check_if_source_exist $BROTLI_SOURCE
     cd $TP_SOURCE_DIR/$BROTLI_SOURCE
+    rm -rf $BUILD_DIR
     mkdir -p $BUILD_DIR
     cd $BUILD_DIR
-    ${CMAKE_CMD} .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$TP_INSTALL_DIR -DCMAKE_INSTALL_LIBDIR=lib64
+    ${CMAKE_CMD} .. -G "${CMAKE_GENERATOR}" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=$TP_INSTALL_DIR \
+        -DCMAKE_INSTALL_LIBDIR=lib64 \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DBROTLI_DISABLE_TESTS=ON \
+        -DBROTLI_BUNDLED_MODE=OFF
     ${BUILD_SYSTEM} -j$PARALLEL
     ${BUILD_SYSTEM} install
-    mv -f $TP_INSTALL_DIR/lib64/libbrotlienc-static.a $TP_INSTALL_DIR/lib64/libbrotlienc.a
-    mv -f $TP_INSTALL_DIR/lib64/libbrotlidec-static.a $TP_INSTALL_DIR/lib64/libbrotlidec.a
-    mv -f $TP_INSTALL_DIR/lib64/libbrotlicommon-static.a $TP_INSTALL_DIR/lib64/libbrotlicommon.a
-    rm $TP_INSTALL_DIR/lib64/libbrotli*.so
-    rm $TP_INSTALL_DIR/lib64/libbrotli*.so.*
+    rm -f $TP_INSTALL_DIR/lib64/libbrotli*.so $TP_INSTALL_DIR/lib64/libbrotli*.so.*
 }
 
 # arrow
 build_arrow() {
-    export CXXFLAGS="-O3 -fno-omit-frame-pointer -fPIC -g ${FILE_PREFIX_MAP_OPTION}"
-    export CFLAGS="-O3 -fno-omit-frame-pointer -fPIC -g ${FILE_PREFIX_MAP_OPTION}"
+    export CXXFLAGS="$(append_flags "-O3 -fno-omit-frame-pointer -fPIC ${TP_DEBUG_FLAGS} -fno-sized-deallocation ${FILE_PREFIX_MAP_OPTION}" "${TP_TARGET_ARCH_FLAGS}")"
+    export CFLAGS="$(append_flags "-O3 -fno-omit-frame-pointer -fPIC ${TP_DEBUG_FLAGS} ${FILE_PREFIX_MAP_OPTION}" "${TP_TARGET_ARCH_FLAGS}")"
     export CPPFLAGS=$CXXFLAGS
 
     check_if_source_exist $ARROW_SOURCE
@@ -881,13 +1024,18 @@ build_arrow() {
     export ARROW_ZSTD_URL=${TP_SOURCE_DIR}/${ZSTD_NAME}
     export ARROW_THRIFT_URL=${TP_SOURCE_DIR}/${THRIFT_NAME}
     export LDFLAGS="-L${TP_LIB_DIR} -static-libstdc++ -static-libgcc"
-    if [[ "$THIRD_PARTY_BUILD_WITH_AVX2" == "OFF" ]] ; then
+    if [[ "${MACHINE_TYPE}" == "aarch64" ]]; then
+        # ARROW_RUNTIME_SIMD_LEVEL only accepts MAX|NONE|SSE4_2|AVX2|AVX512, and arrow
+        # consumes it exclusively in its x86 branch, so NEON is rejected by the option
+        # validator. Disable runtime dispatch here; NEON is selected at compile time.
+        arrow_simd_level=NEON
+        arrow_runtime_simd_level=NONE
+    elif [[ "$THIRD_PARTY_BUILD_WITH_AVX2" == "OFF" ]] ; then
         # https://github.com/apache/arrow/blob/main/cpp/cmake_modules/DefineOptions.cmake#L179
         # default to SSE4_2 on x86 and NEON on Arm
         arrow_simd_level=DEFAULT
         arrow_runtime_simd_level=SSE4_2
     else
-        # TODO: what's the correct level setting for ARM arch?
         arrow_simd_level=AVX2
         arrow_runtime_simd_level=AVX2
     fi
@@ -899,7 +1047,7 @@ build_arrow() {
     # so disable jemalloc here and use SystemAllocator.
     #
     # Currently, the standard APIs are hooked in BE, so the jemalloc standard APIs will actually be used.
-    ${CMAKE_CMD} -DARROW_PARQUET=ON -DARROW_JSON=ON -DARROW_IPC=ON -DARROW_USE_GLOG=OFF -DARROW_BUILD_STATIC=ON -DARROW_BUILD_SHARED=OFF \
+    ${CMAKE_CMD} -DARROW_TESTING=ON -DGTest_SOURCE=SYSTEM -DGTest_ROOT=$TP_INSTALL_DIR -DARROW_PARQUET=ON -DPARQUET_REQUIRE_ENCRYPTION=ON -DARROW_JSON=ON -DARROW_IPC=ON -DARROW_USE_GLOG=OFF -DARROW_BUILD_STATIC=ON -DARROW_BUILD_SHARED=OFF \
     -DARROW_WITH_BROTLI=ON -DARROW_WITH_LZ4=ON -DARROW_WITH_SNAPPY=ON -DARROW_WITH_ZLIB=ON -DARROW_WITH_ZSTD=ON \
     -DARROW_WITH_UTF8PROC=OFF -DARROW_WITH_RE2=OFF \
     -DARROW_JEMALLOC=OFF -DARROW_MIMALLOC=OFF \
@@ -916,11 +1064,13 @@ build_arrow() {
     -DLZ4_INCLUDE_DIR=$TP_INSTALL_DIR/include/lz4 \
     -DARROW_LZ4_USE_SHARED=OFF \
     -DBROTLI_ROOT=$TP_INSTALL_DIR \
+    -DBrotli_SOURCE=SYSTEM \
     -DARROW_BROTLI_USE_SHARED=OFF \
     -Dgflags_ROOT=$TP_INSTALL_DIR/ \
     -DSnappy_ROOT=$TP_INSTALL_DIR/ \
     -DGLOG_ROOT=$TP_INSTALL_DIR/ \
     -DLZ4_ROOT=$TP_INSTALL_DIR/ \
+    -Dlz4_SOURCE=SYSTEM \
     -DBoost_DIR=$TP_INSTALL_DIR \
     -DBoost_ROOT=$TP_INSTALL_DIR \
     -DARROW_BOOST_USE_SHARED=OFF \
@@ -930,7 +1080,10 @@ build_arrow() {
     -DCMAKE_PREFIX_PATH=${TP_INSTALL_DIR} \
     -G "${CMAKE_GENERATOR}" \
     -DThrift_ROOT=$TP_INSTALL_DIR/ \
-    -Dthrift_SOURCE=SYSTEM ..
+    -DARROW_THRIFT_USE_SHARED=OFF \
+    -DThrift_SOURCE=SYSTEM \
+    -Dxsimd_SOURCE=SYSTEM \
+    -Dxsimd_DIR=$TP_INSTALL_DIR/share/cmake/xsimd ..
 
     ${BUILD_SYSTEM} -j$PARALLEL
     ${BUILD_SYSTEM} install
@@ -943,6 +1096,24 @@ build_arrow() {
     # copy zstd headers
     mkdir -p ${TP_INSTALL_DIR}/include/zstd
     cp ./zstd_ep-install/include/* ${TP_INSTALL_DIR}/include/zstd
+
+    # Expose two of parquet-cpp's internal encryption headers. They are private to Arrow:
+    # ARROW_INSTALL_ALL_HEADERS skips any header whose name matches "internal", and only the
+    # high-level FileEncryption/DecryptionProperties are public. BE needs the module-level
+    # InternalFileDecryptor, Decryptor, AesDecryptor and CreateModuleAad to decrypt Parquet Modular
+    # Encryption footers, page headers, pages, page index and bloom filters inside StarRocks' own
+    # reader, which keeps its pruning optimizations. Arrow's public reader would mean giving that
+    # reader up. The write path uses only the public API and needs neither header.
+    #
+    # Being internal, these can change in any Arrow release: GetFooterDecryptorForColumn{Meta,Data}
+    # exist in 19.0.1 and are gone by 24.0.0. Arrow is pinned by version and checksum in vars.sh, the
+    # BE use is confined to formats/parquet/{metadata,page_reader}.cpp, and an API change is a compile
+    # error at the Arrow bump rather than a silent behaviour change. The symbols are already in
+    # libparquet.a; only the headers are missing.
+    mkdir -p ${TP_INSTALL_DIR}/include/parquet/encryption
+    for h in internal_file_decryptor.h encryption_internal.h; do
+        cp -f "$TP_SOURCE_DIR/$ARROW_SOURCE/cpp/src/parquet/encryption/$h" ${TP_INSTALL_DIR}/include/parquet/encryption/
+    done
 
     restore_compile_flags
 }
@@ -964,6 +1135,28 @@ build_s2() {
     -DGLOG_ROOT_DIR="$TP_INSTALL_DIR/include" \
     -DWITH_GLOG=ON \
     -DCMAKE_LIBRARY_PATH="$TP_INSTALL_DIR/lib;$TP_INSTALL_DIR/lib64" ..
+    ${BUILD_SYSTEM} -j$PARALLEL
+    ${BUILD_SYSTEM} install
+}
+
+# H3
+build_h3() {
+    check_if_source_exist $H3_SOURCE
+    cd $TP_SOURCE_DIR/$H3_SOURCE
+    mkdir -p $BUILD_DIR
+    cd $BUILD_DIR
+    rm -rf CMakeCache.txt CMakeFiles/
+    $CMAKE_CMD -G "${CMAKE_GENERATOR}" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DBUILD_TESTING=OFF \
+        -DBUILD_BENCHMARKS=OFF \
+        -DBUILD_FUZZERS=OFF \
+        -DBUILD_FILTERS=OFF \
+        -DBUILD_GENERATORS=OFF \
+        -DENABLE_DOCS=OFF \
+        -DCMAKE_INSTALL_PREFIX=$TP_INSTALL_DIR \
+        -DCMAKE_INSTALL_LIBDIR=lib ..
     ${BUILD_SYSTEM} -j$PARALLEL
     ${BUILD_SYSTEM} install
 }
@@ -1046,6 +1239,7 @@ build_croaringbitmap() {
     -DROARING_DISABLE_NATIVE=ON \
     -DFORCE_AVX=$FORCE_AVX \
     -DROARING_DISABLE_AVX512=ON \
+    -DROARING_USE_CPM=OFF \
     -DCMAKE_INSTALL_LIBDIR=lib \
     -DCMAKE_LIBRARY_PATH="$TP_INSTALL_DIR/lib;$TP_INSTALL_DIR/lib64" ..
     ${BUILD_SYSTEM} -j$PARALLEL
@@ -1079,7 +1273,9 @@ build_cctz() {
     check_if_source_exist $CCTZ_SOURCE
     cd $TP_SOURCE_DIR/$CCTZ_SOURCE
 
-    make -j$PARALLEL
+    # The Makefile adds its own -g to CXXFLAGS. TEST_FLAGS is appended after it, so the
+    # debug level is passed there.
+    make -j$PARALLEL TEST_FLAGS="${TP_DEBUG_FLAGS}"
     PREFIX=${TP_INSTALL_DIR} make install
 }
 
@@ -1087,24 +1283,29 @@ build_cctz() {
 build_fmt() {
     check_if_source_exist $FMT_SOURCE
     cd $TP_SOURCE_DIR/$FMT_SOURCE
-    mkdir -p build
-    cd build
+    rm -rf build-static
+    mkdir -p build-static
+    cd build-static
     $CMAKE_CMD -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=${TP_INSTALL_DIR} ../ \
-            -DCMAKE_INSTALL_LIBDIR=lib64 -G "${CMAKE_GENERATOR}" -DFMT_TEST=OFF
+            -DCMAKE_INSTALL_LIBDIR=lib64 -G "${CMAKE_GENERATOR}" -DFMT_TEST=OFF \
+            -DBUILD_SHARED_LIBS=OFF
     ${BUILD_SYSTEM} -j$PARALLEL
     ${BUILD_SYSTEM} install
+    test -f "${TP_INSTALL_DIR}/lib64/libfmt.a"
 }
 
 build_fmt_shared() {
     check_if_source_exist $FMT_SOURCE
     cd $TP_SOURCE_DIR/$FMT_SOURCE
-    mkdir -p build
-    cd build
+    rm -rf build-shared
+    mkdir -p build-shared
+    cd build-shared
     $CMAKE_CMD -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=${TP_INSTALL_DIR} ../ \
             -DCMAKE_INSTALL_LIBDIR=lib64 -G "${CMAKE_GENERATOR}" -DFMT_TEST=OFF \
-            -DBUILD_SHARED_LIBS=ON 
+            -DBUILD_SHARED_LIBS=ON
     ${BUILD_SYSTEM} -j$PARALLEL
     ${BUILD_SYSTEM} install
+    test -f "${TP_INSTALL_DIR}/lib64/libfmt.so.10"
 }
 
 #ryu
@@ -1165,9 +1366,21 @@ build_hyperscan() {
     check_if_source_exist $HYPERSCAN_SOURCE
     cd $TP_SOURCE_DIR/$HYPERSCAN_SOURCE
     export PATH=$TP_INSTALL_DIR/bin:$PATH
+
+    # FAT_RUNTIME bundles multiple ISA-specific code paths (SSE4.2, AVX2, AVX-512)
+    # with IFUNC-based runtime dispatch.  It defaults to ON for x86_64 Linux and
+    # must stay enabled there so that a single artifact runs correctly across
+    # different x86_64 micro-architectures.  Vectorscan on AArch64 does not
+    # benefit from this (ARM NEON is the baseline), and the option can cause
+    # build issues, so disable it only for aarch64.
+    local FAT_RUNTIME_FLAG="-DNO_SIMDE_IN_FAT=ON"
+    if [[ "${MACHINE_TYPE}" == "aarch64" ]]; then
+        FAT_RUNTIME_FLAG="-DFAT_RUNTIME=OFF"
+    fi
+
     $CMAKE_CMD -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=${TP_INSTALL_DIR} -DBOOST_ROOT=$STARROCKS_THIRDPARTY/installed/include \
           -DCMAKE_CXX_COMPILER=$STARROCKS_GCC_HOME/bin/g++ -DCMAKE_C_COMPILER=$STARROCKS_GCC_HOME/bin/gcc  -DCMAKE_INSTALL_LIBDIR=lib \
-          -DBUILD_EXAMPLES=OFF -DBUILD_UNIT=OFF
+          -DBUILD_EXAMPLES=OFF -DBUILD_UNIT=OFF -DBUILD_BENCHMARKS=OFF ${FAT_RUNTIME_FLAG}
     ${BUILD_SYSTEM} -j$PARALLEL
     ${BUILD_SYSTEM} install
 }
@@ -1179,7 +1392,7 @@ build_mariadb() {
 
     unset CXXFLAGS
     unset CPPFLAGS
-    export CFLAGS="-O3 -fno-omit-frame-pointer -fPIC ${FILE_PREFIX_MAP_OPTION}"
+    export CFLAGS="$(append_flags "-O3 -fno-omit-frame-pointer -fPIC ${FILE_PREFIX_MAP_OPTION}" "${TP_TARGET_ARCH_FLAGS}")"
 
     # force use make build system, since ninja doesn't support install only headers
     CMAKE_GENERATOR="Unix Makefiles"
@@ -1227,6 +1440,7 @@ build_aws_cpp_sdk() {
     cd $TP_SOURCE_DIR/$AWS_SDK_CPP_SOURCE
     # only build s3, s3-crt, transfer manager, identity-management and sts, you can add more components if you want.
     $CMAKE_CMD -Bbuild -DBUILD_ONLY="core;s3;s3-crt;transfer;identity-management;sts;kms" -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+               "${CMAKE_RELWITHDEBINFO_NO_G[@]}" \
                -DBUILD_SHARED_LIBS=OFF -DCMAKE_INSTALL_PREFIX=${TP_INSTALL_DIR} -DENABLE_TESTING=OFF \
                -DENABLE_CURL_LOGGING=OFF \
                -G "${CMAKE_GENERATOR}" \
@@ -1247,10 +1461,12 @@ build_aws_cpp_sdk() {
 build_vpack() {
     check_if_source_exist $VPACK_SOURCE
     cd $TP_SOURCE_DIR/$VPACK_SOURCE
+    rm -rf build
     mkdir -p build
     cd build
     $CMAKE_CMD .. \
         -DCMAKE_CXX_STANDARD="17" \
+        -DCMAKE_CXX_STANDARD_REQUIRED=ON \
         -G "${CMAKE_GENERATOR}" \
         -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=${TP_INSTALL_DIR} \
         -DCMAKE_CXX_COMPILER=$STARROCKS_GCC_HOME/bin/g++ -DCMAKE_C_COMPILER=$STARROCKS_GCC_HOME/bin/gcc
@@ -1287,13 +1503,17 @@ build_jemalloc() {
     # time one, but aborts on a larger one. If not defined, it falls back to the
     # the build system's _SC_PAGESIZE, which in many architectures can vary. Set
     # this to 64K (2^16) for arm architecture, and default 4K on x86 for performance.
-    local addition_opts=" --with-lg-page=12"
+    local addition_opts
     if [[ $MACHINE_TYPE == "aarch64" ]] ; then
-        # change to 64K for arm architecture
+        # 64K for arm architecture
         addition_opts=" --with-lg-page=16"
+    else
+        addition_opts=" --with-lg-page=12"
     fi
+    local jemalloc_cflags="$(append_flags "-O3 -fno-omit-frame-pointer -fPIC ${TP_DEBUG_FLAGS}" "${TP_TARGET_ARCH_FLAGS}")"
+
     # build jemalloc with release
-    CFLAGS="-O3 -fno-omit-frame-pointer -fPIC -g" \
+    CFLAGS="${jemalloc_cflags}" \
     ./configure --prefix=${TP_INSTALL_DIR}/jemalloc --with-jemalloc-prefix=je --enable-prof --disable-cxx --disable-libdl $addition_opts
     make -j$PARALLEL
     make install
@@ -1301,11 +1521,39 @@ build_jemalloc() {
     mkdir -p ${TP_INSTALL_DIR}/jemalloc/lib-static/
     mv ${TP_INSTALL_DIR}/jemalloc/lib/*.so* ${TP_INSTALL_DIR}/jemalloc/lib-shared/
     mv ${TP_INSTALL_DIR}/jemalloc/lib/*.a ${TP_INSTALL_DIR}/jemalloc/lib-static/
-    # build jemalloc with debug options
-    CFLAGS="-O3 -fno-omit-frame-pointer -fPIC -g" \
+    # build jemalloc with debug options. Each subsequent ./configure below
+    # reuses this same source tree with different flags (page size,
+    # --disable-static, --enable-debug); autotools' generated Makefile
+    # doesn't reliably detect a configure-option change and rebuild the
+    # affected objects, so force a clean rebuild before every configure
+    # pass after the first.
+    make distclean
+    CFLAGS="${jemalloc_cflags}" \
     ./configure --prefix=${TP_INSTALL_DIR}/jemalloc-debug --with-jemalloc-prefix=je --enable-prof --disable-static --enable-debug --enable-fill --enable-prof --disable-cxx --disable-libdl $addition_opts
     make -j$PARALLEL
     make install
+
+    if [[ $MACHINE_TYPE == "aarch64" ]] ; then
+        # arm64 kernels vary between 4K and 64K pages depending on distro/kernel
+        # config. The 64K release/debug builds above are the safe default
+        # (work on any runtime page size <= 64K), but waste memory via larger
+        # chunk granularity on the common 4K-page case. Build matching 4K
+        # release and debug variants so downstream consumers can pick the
+        # pair matching the host via getconf PAGESIZE.
+        local page4k_opts=" --with-lg-page=12"
+
+        make distclean
+        CFLAGS="${jemalloc_cflags}" \
+        ./configure --prefix=${TP_INSTALL_DIR}/jemalloc-pg4k --with-jemalloc-prefix=je --enable-prof --disable-static --disable-cxx --disable-libdl $page4k_opts
+        make -j$PARALLEL
+        make install
+
+        make distclean
+        CFLAGS="${jemalloc_cflags}" \
+        ./configure --prefix=${TP_INSTALL_DIR}/jemalloc-debug-pg4k --with-jemalloc-prefix=je --enable-prof --disable-static --enable-debug --enable-fill --disable-cxx --disable-libdl $page4k_opts
+        make -j$PARALLEL
+        make install
+    fi
 }
 
 # google benchmark
@@ -1319,6 +1567,7 @@ build_benchmark() {
     # Force the POSIX regex backend to avoid CentOS7 try_run failures when the
     # probe binaries pick up the system libstdc++ instead of the toolchain one.
     cmake -DBENCHMARK_DOWNLOAD_DEPENDENCIES=OFF \
+          -DBENCHMARK_ENABLE_TESTING=OFF \
           -DBENCHMARK_ENABLE_GTEST_TESTS=OFF \
           -DBENCHMARK_INSTALL_DOCS=OFF \
           -DBENCHMARK_INSTALL_TOOLS=OFF \
@@ -1354,9 +1603,9 @@ build_streamvbyte() {
     cd $BUILD_DIR
     rm -rf CMakeCache.txt CMakeFiles/
 
-    CMAKE_GENERATOR="Unix Makefiles"
-    BUILD_SYSTEM='make'
-    $CMAKE_CMD .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX:PATH=$TP_INSTALL_DIR/
+    # Pick the generator on the command line: assigning CMAKE_GENERATOR and
+    # BUILD_SYSTEM here would leak make to every package built after this one.
+    $CMAKE_CMD .. -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX:PATH=$TP_INSTALL_DIR/
 
     make -j$PARALLEL
     make install
@@ -1393,10 +1642,13 @@ build_avro_cpp() {
     cd $TP_SOURCE_DIR/$AVRO_SOURCE/lang/c++
     mkdir -p build
     cd build
+    local cmake_prefix_path="${TP_INSTALL_DIR};${TP_INSTALL_DIR}/lib/cmake;${TP_INSTALL_DIR}/lib64/cmake"
 
     LDFLAGS="-L${TP_LIB_DIR} -static-libstdc++ -static-libgcc" \
-    $CMAKE_CMD .. -DCMAKE_BUILD_TYPE=Release -DBOOST_ROOT=${TP_INSTALL_DIR} -DBoost_USE_STATIC_RUNTIME=ON  -DCMAKE_PREFIX_PATH=${TP_INSTALL_DIR} -DSNAPPY_INCLUDE_DIR=${TP_INSTALL_DIR}/include -DSNAPPY_LIBRARIES=${TP_INSTALL_DIR}/lib
-    LIBRARY_PATH=${TP_INSTALL_DIR}/lib64:$LIBRARY_PATH LD_LIBRARY_PATH=${STARROCKS_GCC_HOME}/lib64:$LD_LIBRARY_PATH ${BUILD_SYSTEM} -j$PARALLEL
+    $CMAKE_CMD .. -DCMAKE_BUILD_TYPE=Release -DBOOST_ROOT=${TP_INSTALL_DIR} -DBoost_USE_STATIC_RUNTIME=ON  -DCMAKE_PREFIX_PATH="${cmake_prefix_path}" -DSNAPPY_INCLUDE_DIR=${TP_INSTALL_DIR}/include -DSNAPPY_LIBRARIES=${TP_INSTALL_DIR}/lib
+    # Only the static library is installed; skip the shared library, the code
+    # generators and the unit tests, which would otherwise compile everything twice.
+    LIBRARY_PATH=${TP_INSTALL_DIR}/lib64:$LIBRARY_PATH LD_LIBRARY_PATH=${STARROCKS_GCC_HOME}/lib64:$LD_LIBRARY_PATH ${BUILD_SYSTEM} -j$PARALLEL avrocpp_s
 
     # cp include and lib
     cp libavrocpp_s.a ${TP_INSTALL_DIR}/lib64/
@@ -1405,14 +1657,14 @@ build_avro_cpp() {
 
 # serders
 build_serdes() {
-    export CFLAGS="-O3 -fno-omit-frame-pointer -fPIC -g"
+    export CFLAGS="$(append_flags "-O3 -fno-omit-frame-pointer -fPIC ${TP_DEBUG_FLAGS}" "${TP_TARGET_ARCH_FLAGS}")"
     check_if_source_exist $SERDES_SOURCE
     cd $TP_SOURCE_DIR/$SERDES_SOURCE
     export LIBS="-lrt -lpthread -lcurl -ljansson -lrdkafka -lrdkafka++ -lavro -lssl -lcrypto -ldl"
     ./configure --prefix=${TP_INSTALL_DIR} \
                 --libdir=${TP_INSTALL_DIR}/lib \
-                --CFLAGS="-I ${TP_INSTALL_DIR}/include"  \
-                --CXXFLAGS="-I ${TP_INSTALL_DIR}/include" \
+                --CFLAGS="$(append_flags "-I ${TP_INSTALL_DIR}/include" "${TP_TARGET_ARCH_FLAGS}")" \
+                --CXXFLAGS="$(append_flags "-I ${TP_INSTALL_DIR}/include" "${TP_TARGET_ARCH_FLAGS}")" \
                 --LDFLAGS="-L ${TP_INSTALL_DIR}/lib -L ${TP_INSTALL_DIR}/lib64" \
                 --enable-static \
                 --disable-shared
@@ -1483,7 +1735,7 @@ build_clucene() {
         -DBUILD_SHARED_LIBRARIES=OFF \
         -DBOOST_ROOT="$TP_INSTALL_DIR" \
         -DZLIB_ROOT="$TP_INSTALL_DIR" \
-        -DCMAKE_CXX_FLAGS="-g -fno-omit-frame-pointer -Wno-narrowing ${FILE_PREFIX_MAP_OPTION}" \
+        -DCMAKE_CXX_FLAGS="$(append_flags "${TP_DEBUG_FLAGS} -fno-omit-frame-pointer -Wno-narrowing ${FILE_PREFIX_MAP_OPTION}" "${TP_TARGET_ARCH_FLAGS}")" \
         -DUSE_STAT64=0 \
         -DCMAKE_BUILD_TYPE=Release \
         -DUSE_AVX2=$THIRD_PARTY_BUILD_WITH_AVX2 \
@@ -1591,8 +1843,8 @@ build_icu() {
     # Use a subshell to prevent LD_LIBRARY_PATH from affecting the external environment
     (
         export LD_LIBRARY_PATH=${STARROCKS_GCC_HOME}/lib:${STARROCKS_GCC_HOME}/lib64:${LD_LIBRARY_PATH:-}
-        export CFLAGS="-O3 -fno-omit-frame-pointer -fPIC"
-        export CXXFLAGS="-O3 -fno-omit-frame-pointer -fPIC"
+        export CFLAGS="$(append_flags "-O3 -fno-omit-frame-pointer -fPIC" "${TP_TARGET_ARCH_FLAGS}")"
+        export CXXFLAGS="$(append_flags "-O3 -fno-omit-frame-pointer -fPIC" "${TP_TARGET_ARCH_FLAGS}")"
         ./runConfigureICU Linux --prefix=$TP_INSTALL_DIR --enable-static --disable-shared
         make -j$PARALLEL
         make install
@@ -1646,11 +1898,112 @@ build_azure() {
         -DLibXml2_ROOT=$TP_INSTALL_DIR \
         -DCMAKE_INSTALL_LIBDIR=lib
 
-    ${BUILD_SYSTEM} -j "${PARALLEL}"
-    ${BUILD_SYSTEM} install
+    # The repository configures every SDK (keyvault, attestation, tables, queues, ...),
+    # but BE and starlet link only these five. Build and install just them; each SDK
+    # directory has its own cmake_install.cmake.
+    local azure_sdks=(core/azure-core identity/azure-identity storage/azure-storage-common
+                      storage/azure-storage-blobs storage/azure-storage-files-datalake)
+    local azure_targets=()
+    local azure_sdk
+    for azure_sdk in "${azure_sdks[@]}"; do
+        azure_targets+=("${azure_sdk#*/}")
+    done
+    ${BUILD_SYSTEM} -j "${PARALLEL}" "${azure_targets[@]}"
+    for azure_sdk in "${azure_sdks[@]}"; do
+        ${CMAKE_CMD} --install "sdk/${azure_sdk}"
+    done
 
     unset AZURE_SDK_DISABLE_AUTO_VCPKG
     unset PKG_CONFIG_LIBDIR
+}
+
+# prometheus-cpp, crc32c, nlohmann_json and google-cloud-cpp are dependencies of starlet
+# (USE_STAROS). They are built here with the options starlet's third_party uses, so that BE
+# takes them from this tree instead of from the starlet artifacts.
+
+# prometheus-cpp: the core library only; starlet and BE use its metric types.
+build_prometheus_cpp() {
+    check_if_source_exist $PROMETHEUS_CPP_SOURCE
+    cd $TP_SOURCE_DIR/$PROMETHEUS_CPP_SOURCE
+
+    rm -rf $BUILD_DIR
+    ${CMAKE_CMD} -S . -B $BUILD_DIR -G "${CMAKE_GENERATOR}" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=${TP_INSTALL_DIR} \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_CXX_STANDARD=17 \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DBUILD_TESTING=OFF \
+        -DENABLE_TESTING=OFF \
+        -DUSE_THIRDPARTY_LIBRARIES=OFF \
+        -DENABLE_PUSH=OFF \
+        -DENABLE_PULL=OFF \
+        -DZLIB_LIBRARY_RELEASE=${TP_LIB_DIR}/libz.a
+    ${BUILD_SYSTEM} -C $BUILD_DIR -j "${PARALLEL}"
+    ${BUILD_SYSTEM} -C $BUILD_DIR install
+}
+
+build_crc32c() {
+    check_if_source_exist $CRC32C_SOURCE
+    cd $TP_SOURCE_DIR/$CRC32C_SOURCE
+
+    rm -rf $BUILD_DIR
+    ${CMAKE_CMD} -S . -B $BUILD_DIR -G "${CMAKE_GENERATOR}" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=${TP_INSTALL_DIR} \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_CXX_STANDARD=17 \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DCRC32C_BUILD_TESTS=OFF \
+        -DCRC32C_BUILD_BENCHMARKS=OFF \
+        -DCRC32C_USE_GLOG=OFF
+    ${BUILD_SYSTEM} -C $BUILD_DIR -j "${PARALLEL}"
+    ${BUILD_SYSTEM} -C $BUILD_DIR install
+}
+
+# nlohmann_json is header only; this installs the headers and its CMake package.
+build_nlohmann_json() {
+    check_if_source_exist $NLOHMANN_JSON_SOURCE
+    cd $TP_SOURCE_DIR/$NLOHMANN_JSON_SOURCE
+
+    rm -rf $BUILD_DIR
+    ${CMAKE_CMD} -S . -B $BUILD_DIR -G "${CMAKE_GENERATOR}" \
+        -DCMAKE_INSTALL_PREFIX=${TP_INSTALL_DIR} \
+        -DJSON_BuildTests=OFF
+    ${BUILD_SYSTEM} -C $BUILD_DIR install
+}
+
+# google-cloud-cpp: only the storage client, which is what starlet's GCS file system uses.
+# storage is a REST client, so gRPC and the googleapis protos (downloaded at configure time)
+# are not needed.
+build_google_cloud_cpp() {
+    check_if_source_exist $GOOGLE_CLOUD_CPP_SOURCE
+    cd $TP_SOURCE_DIR/$GOOGLE_CLOUD_CPP_SOURCE
+
+    rm -rf $BUILD_DIR
+    ${CMAKE_CMD} -S . -B $BUILD_DIR -G "${CMAKE_GENERATOR}" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=${TP_INSTALL_DIR} \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DCMAKE_PREFIX_PATH=${TP_INSTALL_DIR} \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_CXX_STANDARD=17 \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DBUILD_TESTING=OFF \
+        -DGOOGLE_CLOUD_CPP_ENABLE=storage \
+        -DGOOGLE_CLOUD_CPP_ENABLE_GRPC=OFF \
+        -DGOOGLE_CLOUD_CPP_WITH_MOCKS=OFF \
+        -DGOOGLE_CLOUD_CPP_ENABLE_EXAMPLES=OFF \
+        -DOPENSSL_ROOT_DIR=${TP_INSTALL_DIR} \
+        -DOPENSSL_USE_STATIC_LIBS=TRUE \
+        -DCURL_INCLUDE_DIR=${TP_INCLUDE_DIR} \
+        -DCURL_LIBRARY=${TP_LIB_DIR}/libcurl.a \
+        -DZLIB_INCLUDE_DIR=${TP_INCLUDE_DIR} \
+        -DZLIB_LIBRARY=${TP_LIB_DIR}/libz.a
+    ${BUILD_SYSTEM} -C $BUILD_DIR -j "${PARALLEL}"
+    ${BUILD_SYSTEM} -C $BUILD_DIR install
 }
 
 build_libdivide() {
@@ -1681,12 +2034,136 @@ build_flamegraph() {
 build_benchgen() {
     check_if_source_exist ${BENCHGEN_SOURCE}
     cd ${TP_SOURCE_DIR}/${BENCHGEN_SOURCE}
+    perl -0pi -e 's/brotlicommon snappy zstd\)/brotlicommon lz4 snappy zstd)/' \
+        cmake_modules/BenchmarkArrow.cmake
+    perl -0pi -e 's/set\(CMAKE_CXX_STANDARD 17\)/set(CMAKE_CXX_STANDARD 20)/' CMakeLists.txt
     ${CMAKE_CMD} -G "${CMAKE_GENERATOR}" -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_LIBDIR=lib \
         -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_CXX_FLAGS="${CXXFLAGS} -fno-sized-deallocation" \
         -DBENCHGEN_ARROW_PREFIX="${TP_INSTALL_DIR}" -S . -B build
     ${CMAKE_CMD} --build build -j "${PARALLEL}"
     ${CMAKE_CMD} --install build
+}
+
+# Downloaded and built independently, like tenann. No Rust toolchain is needed here.
+build_lance() {
+    if [[ "${LANCE_SUPPORTED:-0}" != "1" ]]; then
+        echo "Prebuilt Lance requires Linux with glibc >= 2.17; build its standalone repository for other platforms."
+        return 1
+    fi
+    check_if_source_exist "${LANCE_SOURCE}"
+    echo "${LANCE_SHA256}  ${TP_SOURCE_DIR}/${LANCE_NAME}" | sha256sum --check --status
+    rm -rf "${TP_INSTALL_DIR}/lance"
+    cp -a "${TP_SOURCE_DIR}/${LANCE_SOURCE}" "${TP_INSTALL_DIR}/lance"
+}
+
+# paimon-cpp
+# Third-party deps are BUNDLED: paimon-cpp's cmake downloads them at build
+# time from the URLs pinned in its third_party/versions.txt (network required).
+# Protobuf is the one exception and reuses the thirdparty-built one: protoc is
+# a build-time executable, and the protoc built by the bundled protobuf may
+# require a newer runtime libstdc++ than the host provides (e.g. rocky9),
+# while the thirdparty protoc is linked with -static-libstdc++ and runs
+# anywhere. Same pattern as build_arrow. paimon's bundled ORC inherits the
+# resolved protobuf automatically.
+build_paimon_cpp() {
+    check_if_source_exist $PAIMON_CPP_SOURCE
+
+    # build_arrow exports ARROW_*_URL to feed StarRocks' own Arrow build
+    # offline; paimon-cpp's bundled Arrow honors the same env vars, so they
+    # must not leak into this build (those tarballs do not match the
+    # versions pinned by paimon's bundled Arrow and fail its SHA256 check).
+    local arrow_url_var
+    for arrow_url_var in $(compgen -v | grep -E '^ARROW_[A-Z0-9_]+_URL$'); do
+        unset "${arrow_url_var}"
+    done
+
+    cd $TP_SOURCE_DIR/$PAIMON_CPP_SOURCE
+    mkdir -p $BUILD_DIR
+    cd $BUILD_DIR
+    rm -rf CMakeCache.txt CMakeFiles/
+
+    # protobuf required for rocky9
+    ${CMAKE_CMD} .. -G "${CMAKE_GENERATOR}" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=$TP_INSTALL_DIR/paimon-cpp \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        '-DCMAKE_INSTALL_RPATH=$ORIGIN' \
+        -DPAIMON_BUILD_STATIC=OFF \
+        -DPAIMON_ENABLE_ORC=ON \
+        -DPAIMON_ENABLE_AVRO=ON \
+        -DPAIMON_ENABLE_LUMINA=ON \
+        -DPAIMON_ENABLE_LUCENE=OFF \
+        -DPAIMON_ENABLE_FULL_TEXT=OFF \
+        -DPAIMON_ENABLE_JINDO=OFF \
+        -DPAIMON_DEPENDENCY_SOURCE=BUNDLED \
+        -DProtobuf_SOURCE=SYSTEM \
+        -DProtobuf_ROOT=$TP_INSTALL_DIR \
+        -DCMAKE_PREFIX_PATH=$TP_INSTALL_DIR
+
+    ${BUILD_SYSTEM} -j$PARALLEL
+    ${BUILD_SYSTEM} install
+    # be/ resolves paimon strictly from <prefix>/lib (CMAKE_INSTALL_LIBDIR pinned above).
+    local library
+    for library in libpaimon.so libpaimon_lumina_index.so liblumina.so; do
+        if [[ ! -f "${TP_INSTALL_DIR}/paimon-cpp/lib/${library}" ]]; then
+            echo "Error: ${TP_INSTALL_DIR}/paimon-cpp/lib/${library} not found after install" >&2
+            exit 1
+        fi
+    done
+    restore_compile_flags
+}
+
+# libnl
+# Only nsjail uses it, and only for the macvlan support it includes unconditionally.
+build_libnl() {
+    check_if_source_exist $LIBNL_SOURCE
+    cd $TP_SOURCE_DIR/$LIBNL_SOURCE
+
+    # Its configure insists on pkg-config existing, but only consults it for optional
+    # dependencies none of which are built here, so hand it a stand-in rather than
+    # require the tool (`true` is resolved from PATH: a build sandbox may have no
+    # /bin). The objects are linked into nsjail, which is a PIE.
+    PKG_CONFIG=true \
+    CFLAGS="$(append_flags "${CFLAGS}" "-fPIC")" \
+        ./configure --prefix=$TP_INSTALL_DIR --disable-shared --enable-static --disable-cli
+    make -j$PARALLEL
+    make install
+}
+
+# nsjail
+build_nsjail() {
+    check_if_source_exist $NSJAIL_SOURCE
+    cd $TP_SOURCE_DIR/$NSJAIL_SOURCE
+
+    # Kafel's Makefile gives parser.c/parser.h and lexer.c/lexer.h separate
+    # recipes that write the same files. Parallel make can run bison or flex
+    # twice and compile an incomplete generated header. Build Kafel serially
+    # before the parallel nsjail build.
+    LDFLAGS="" CFLAGS=-fPIE make -j1 -C kafel
+
+    # nsjail resolves protobuf and libnl through pkg-config, which here would find a
+    # host protobuf or nothing at all. Hand it the ones built above instead: PKG_CONFIG
+    # only has to be set for its "install pkg-config" check, NL3_EXISTS=no stops it from
+    # calling pkg-config for libnl, and the flags below are what pkg-config would have
+    # printed. protoc is taken from PATH, and the generated config parser links the
+    # static libraries, so the binary needs none of them at run time.
+    #
+    # The include directories are given with -isystem because nsjail builds with -Werror
+    # and protobuf's headers still use std::iterator, which C++17 deprecates.
+    PATH="$TP_INSTALL_DIR/bin:$PATH" \
+    LDFLAGS="$TP_LIB_DIR/libnl-route-3.a $TP_LIB_DIR/libnl-3.a" \
+        make -j$PARALLEL \
+            PKG_CONFIG=none \
+            NL3_EXISTS=no \
+            PROTOBUF_CFLAGS="-isystem $TP_INCLUDE_DIR" \
+            PROTOBUF_LIBS="$TP_LIB_DIR/libprotobuf.a" \
+            USER_DEFINES="-isystem $TP_INCLUDE_DIR/libnl3"
+
+    mkdir -p $TP_INSTALL_DIR/bin
+    cp -f nsjail $TP_INSTALL_DIR/bin/nsjail
 }
 
 # restore cxxflags/cppflags/cflags to default one
@@ -1701,6 +2178,23 @@ restore_compile_flags() {
     unset LDFLAGS
 }
 
+# Set the debug info flags of package $1: TP_DEBUG_FLAGS for the build functions that set
+# their own compile flags, and GLOBAL_CFLAGS/GLOBAL_CXXFLAGS/CFLAGS/CXXFLAGS for the others.
+set_debug_flags() {
+    local level="-g2"
+    local pkg
+    for pkg in "${MINIMAL_DEBUG_INFO_PACKAGES[@]}"; do
+        if [[ "$1" == "${pkg}" ]]; then
+            level="-g1"
+        fi
+    done
+    export TP_DEBUG_FLAGS="${level} -gz=zlib"
+    export GLOBAL_CFLAGS="${GLOBAL_CFLAGS_NO_DEBUG} ${TP_DEBUG_FLAGS}"
+    export GLOBAL_CXXFLAGS="${GLOBAL_CXXFLAGS_NO_DEBUG} ${TP_DEBUG_FLAGS}"
+    export CFLAGS=$GLOBAL_CFLAGS
+    export CXXFLAGS=$GLOBAL_CXXFLAGS
+}
+
 strip_binary() {
     # strip binary tools and ignore any errors
     echo "Strip binaries in $TP_INSTALL_DIR/bin/ ..."
@@ -1710,22 +2204,52 @@ strip_binary() {
 
 # strip `$TP_SOURCE_DIR` and `$TP_INSTALL_DIR` from source code file path
 export FILE_PREFIX_MAP_OPTION="-ffile-prefix-map=${TP_SOURCE_DIR}=. -ffile-prefix-map=${TP_INSTALL_DIR}=."
-# set GLOBAL_C*FLAGS for easy restore in each sub build process
+# Debug info level of the thirdparty libraries.
+# Packages are built with full debug info (-g2), except the packages listed below, which are
+# built with -g1: line tables plus function and inlined-function records. That is enough to
+# symbolize a stack trace, inlined frames included, with addr2line or gdb, at a fraction of
+# the size of full debug info; local variables and types are not kept.
+# The list is hardcoded on purpose: building one more package with -g1 needs a change to this
+# list. Entries are package names as in package-manifest.sh.
+MINIMAL_DEBUG_INFO_PACKAGES=(
+    arrow
+    aws_cpp_sdk
+    azure
+    benchgen
+    google_cloud_cpp
+    grpc
+    paimon_cpp
+    poco
+    protobuf
+    thrift
+)
+for pkg in "${MINIMAL_DEBUG_INFO_PACKAGES[@]}"; do
+    if ! declare -F "build_${pkg}" > /dev/null; then
+        echo "Unknown package ${pkg} in MINIMAL_DEBUG_INFO_PACKAGES"
+        exit 1
+    fi
+done
+
+# CMake adds "-O2 -g -DNDEBUG" for RelWithDebInfo, and that -g would override the level in
+# CFLAGS/CXXFLAGS. Packages built as RelWithDebInfo pass these to keep -O2 and NDEBUG only.
+CMAKE_RELWITHDEBINFO_NO_G=(
+    "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O2 -DNDEBUG"
+    "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O2 -DNDEBUG"
+)
+
+# set GLOBAL_C*FLAGS for easy restore in each sub build process.
+# The debug info flags are added per package by set_debug_flags.
 export GLOBAL_CPPFLAGS="-I${TP_INCLUDE_DIR} "
-export GLOBAL_CFLAGS="-O3 -fno-omit-frame-pointer -std=gnu17 -fPIC -g -gz=zlib ${FILE_PREFIX_MAP_OPTION}"
-export GLOBAL_CXXFLAGS="-O3 -fno-omit-frame-pointer -Wno-class-memaccess -fPIC -g -gz=zlib ${FILE_PREFIX_MAP_OPTION}"
+export GLOBAL_CFLAGS_NO_DEBUG="-O3 -fno-omit-frame-pointer -std=gnu17 -fPIC ${FILE_PREFIX_MAP_OPTION}"
+export GLOBAL_CXXFLAGS_NO_DEBUG="-O3 -fno-omit-frame-pointer -Wno-class-memaccess -fPIC ${FILE_PREFIX_MAP_OPTION}"
 
-# set those GLOBAL_*FLAGS to the CFLAGS/CXXFLAGS/CPPFLAGS
-export CPPFLAGS=$GLOBAL_CPPFLAGS
-export CXXFLAGS=$GLOBAL_CXXFLAGS
-export CFLAGS=$GLOBAL_CFLAGS
-
-if [[ ! -f "${TP_DIR}/package-manifest.sh" ]]; then
-    echo "package-manifest.sh is missing".
-    exit 1
+if [[ -n "${TP_TARGET_ARCH_FLAGS}" ]]; then
+    export GLOBAL_CFLAGS_NO_DEBUG="$(append_flags "${GLOBAL_CFLAGS_NO_DEBUG}" "${TP_TARGET_ARCH_FLAGS}")"
+    export GLOBAL_CXXFLAGS_NO_DEBUG="$(append_flags "${GLOBAL_CXXFLAGS_NO_DEBUG}" "${TP_TARGET_ARCH_FLAGS}")"
 fi
-. "${TP_DIR}/package-manifest.sh"
-starrocks_set_default_packages "${MACHINE_TYPE}"
+
+# set GLOBAL_CPPFLAGS to CPPFLAGS; CFLAGS/CXXFLAGS are set per package by set_debug_flags
+export CPPFLAGS=$GLOBAL_CPPFLAGS
 
 # Initialize packages array - if none specified, build all
 if [[ "${#packages[@]}" -eq 0 ]]; then
@@ -1740,7 +2264,10 @@ for package in "${packages[@]}"; do
     fi
     if [[ "${CONTINUE}" -eq 0 ]] || [[ "${PACKAGE_FOUND}" -eq 1 ]]; then
         command="build_${package}"
+        package_start=${SECONDS}
+        set_debug_flags "${package}"
         ${command}
+        echo "===== finish build ${package} in $((SECONDS - package_start))s"
     fi
 done
 
