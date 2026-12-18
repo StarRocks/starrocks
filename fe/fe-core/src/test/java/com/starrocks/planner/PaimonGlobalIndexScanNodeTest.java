@@ -16,6 +16,7 @@ package com.starrocks.planner;
 
 import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Table;
+import com.starrocks.common.VectorIndexParams;
 import com.starrocks.connector.CatalogConnector;
 import com.starrocks.connector.metadata.MetadataTableFactoryProvider;
 import com.starrocks.connector.metadata.MetadataTableType;
@@ -25,13 +26,21 @@ import com.starrocks.connector.paimon.PaimonGlobalIndexPlanner;
 import com.starrocks.connector.paimon.PaimonGlobalIndexRequest;
 import com.starrocks.connector.paimon.PaimonMetadataTableFactory;
 import com.starrocks.credential.CloudConfiguration;
+import com.starrocks.datacache.DataCacheOptions;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.SessionVariable;
+import com.starrocks.qe.StmtExecutor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
 import com.starrocks.sql.ast.expression.BinaryType;
+import com.starrocks.sql.optimizer.OptExpression;
+import com.starrocks.sql.optimizer.operator.logical.LogicalMetadataScanOperator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalMetadataScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.rule.tree.DataCachePopulateRewriteRule;
+import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.thrift.THdfsFileFormat;
 import com.starrocks.thrift.TPaimonGlobalIndexFile;
 import com.starrocks.thrift.TPlanNode;
@@ -41,13 +50,19 @@ import com.starrocks.type.IntegerType;
 import mockit.Expectations;
 import mockit.Mocked;
 import mockit.Verifications;
+import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.Range;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -66,9 +81,11 @@ class PaimonGlobalIndexScanNodeTest {
     }
 
     private static PaimonGlobalIndexRequest request() {
-        return PaimonGlobalIndexRequest.create("file:/orders", "main", 42, 1, 1000,
-                new BinaryPredicateOperator(BinaryType.EQ, new ColumnRefOperator(1, IntegerType.INT, "k", true),
-                        ConstantOperator.createInt(10)), Map.of(1, 7));
+        return PaimonGlobalIndexRequest.builder("file:/orders", 42, 1, 1000)
+                .withScalarPredicate(new BinaryPredicateOperator(BinaryType.EQ,
+                        new ColumnRefOperator(1, IntegerType.INT, "k", true),
+                        ConstantOperator.createInt(10)), Map.of(1, DataTypes.FIELD(7, "k", DataTypes.INT())))
+                .build();
     }
 
     @Test
@@ -108,13 +125,19 @@ class PaimonGlobalIndexScanNodeTest {
                 () -> factory.createTable(context, "paimon", "db", "other", MetadataTableType.PAIMON_GLOBAL_INDEX));
     }
 
-    @Test
-    void testScanRangesCarryRowIdsAndPhysicalFileBytes(@Mocked GlobalStateMgr state,
-            @Mocked CatalogConnector connector, @Mocked MetadataMgr manager) {
-        var binding = request();
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testScanRangesCarryRowIdsAndPhysicalFileBytes(boolean ann, @Mocked GlobalStateMgr state,
+            @Mocked CatalogConnector connector, @Mocked MetadataMgr manager) throws Exception {
+        String token = "index-job";
+        var binding = ann
+                ? PaimonGlobalIndexRequest.builder("file:/orders", 42, 1, 1000)
+                        .withVector(7, "vec", VectorIndexParams.MetricsType.L2_DISTANCE, List.of(1.0f, 2.0f), 10)
+                        .withPartitionRanges(List.of(new Range(100, 199)))
+                        .build()
+                : request();
         TPaimonGlobalIndexFile file = new TPaimonGlobalIndexFile();
         file.setField_id(7);
-        file.setField_type("int");
         file.setPath("file:/orders/index/index-7");
         file.setFile_size(2048);
         file.setRow_range_from(100);
@@ -130,14 +153,18 @@ class PaimonGlobalIndexScanNodeTest {
                 GlobalStateMgr.getCurrentState().getMetadataMgr();
                 result = manager;
                 manager.getSerializedMetaSpec("paimon", "db", "orders", 42,
-                        binding.toTransportString(), MetadataTableType.PAIMON_GLOBAL_INDEX);
+                        token, MetadataTableType.PAIMON_GLOBAL_INDEX);
                 result = metadata;
             }};
         TupleDescriptor descriptor = new TupleDescriptor(new TupleId(3));
         descriptor.setTable(new PaimonGlobalIndexMetadataTable(origin()));
         var scan = new PaimonGlobalIndexScanNode(new PlanNodeId(0), descriptor);
-        scan.preProcessMetadataPredicate(binding.toTransportString());
-        scan.setupScanRangeLocations();
+        scan.preProcessMetadataPredicate(token);
+        ConnectContext context = new ConnectContext();
+        context.setMetadataContext(true);
+        try (var scope = context.bindScope(); var ignored = context.bindMetadataRequest(token, binding)) {
+            scan.setupScanRangeLocations();
+        }
         var locations = scan.getScanRangeLocations(0);
         assertEquals(1, locations.size());
         var range = locations.get(0).getScan_range().getHdfs_scan_range();
@@ -145,27 +172,83 @@ class PaimonGlobalIndexScanNodeTest {
         assertEquals(2048, range.getFile_length());
         assertEquals(0, range.getOffset());
         assertEquals(THdfsFileFormat.UNKNOWN, range.getFile_format());
-        assertEquals("file:/orders/#global-index/42/0", range.getFull_path());
+        assertEquals(ann ? "file:/orders/index/index-7" : "file:/orders/#global-index-range/100-199",
+                range.getFull_path());
         var task = range.getPaimon_global_index_scan_range();
-        assertEquals(PaimonGlobalIndexRequest.CURRENT_VERSION, task.getProtocol_version());
         assertEquals(0, task.getShard_id());
         assertEquals(100, task.getRange_from());
         assertEquals(199, task.getRange_to());
-        assertEquals(42, task.getSnapshot_id());
-        assertEquals("file:/orders", task.getTable_path());
-        assertEquals(binding.toJson(), task.getQuery_json());
         assertEquals(List.of(file), task.getIndex_files());
         assertNotNull(scan.getScanNodePredicates());
-        TPlanNode node = new TPlanNode();
-        scan.toThrift(node);
-        assertEquals(TPlanNodeType.HDFS_SCAN_NODE, node.getNode_type());
-        assertEquals(3, node.getHdfs_scan_node().getTuple_id());
-        assertEquals("PAIMON_GLOBAL_INDEX", node.getHdfs_scan_node().getMetadata_table_type());
-        assertTrue(node.getHdfs_scan_node().isSetCloud_configuration());
+
+        TPlanNode unsetCache = new TPlanNode();
+        scan.toThrift(unsetCache);
+        assertEquals(TPlanNodeType.HDFS_SCAN_NODE, unsetCache.getNode_type());
+        assertEquals(3, unsetCache.getHdfs_scan_node().getTuple_id());
+        assertEquals("PAIMON_GLOBAL_INDEX", unsetCache.getHdfs_scan_node().getMetadata_table_type());
+        assertEquals(binding.toBeThrift(), unsetCache.getHdfs_scan_node().getPaimon_global_index_request());
+        assertTrue(unsetCache.getHdfs_scan_node().isSetCloud_configuration());
+        assertFalse(unsetCache.getHdfs_scan_node().isSetDatacache_options());
+
+        scan.setDataCacheOptions(DataCacheOptions.DataCacheOptionsBuilder.builder().setEnablePopulate(true).build());
+        TPlanNode populate = new TPlanNode();
+        scan.toThrift(populate);
+        assertTrue(populate.getHdfs_scan_node().isSetDatacache_options());
+        assertTrue(populate.getHdfs_scan_node().getDatacache_options().isEnable_populate_datacache());
+
+        scan.setDataCacheOptions(DataCacheOptions.DataCacheOptionsBuilder.builder().setEnablePopulate(false).build());
+        TPlanNode noPopulate = new TPlanNode();
+        scan.toThrift(noPopulate);
+        assertTrue(noPopulate.getHdfs_scan_node().isSetDatacache_options());
+        assertFalse(noPopulate.getHdfs_scan_node().getDatacache_options().isEnable_populate_datacache());
     }
 
     @Test
-    void testInvalidTransportDoesNotDiscoverMetadata(@Mocked GlobalStateMgr state, @Mocked CatalogConnector connector) {
+    void testDataCachePopulateRewriteRuleForMetadataScan() {
+        var metadataTable = new PaimonGlobalIndexMetadataTable(origin());
+        ConnectContext context = new ConnectContext();
+        SessionVariable variables = new SessionVariable();
+        context.setSessionVariable(variables);
+        var query = SqlParser.parseOneWithStarRocksDialect("SELECT 1", variables);
+
+        // AUTO with QueryStatement executor enables populate.
+        context.setExecutor(StmtExecutor.newInternalExecutor(context, query));
+        variables.setEnableScanDataCache(true);
+        variables.setEnablePopulateDataCache(true);
+        variables.setDataCachePopulateMode("auto");
+        PhysicalMetadataScanOperator autoScan = new PhysicalMetadataScanOperator(
+                new LogicalMetadataScanOperator(metadataTable, Map.of(), Map.of(), -1, null));
+        new DataCachePopulateRewriteRule(context).rewrite(OptExpression.create(autoScan), null);
+        assertNotNull(autoScan.getDataCacheOptions());
+        assertTrue(autoScan.getDataCacheOptions().isEnablePopulate());
+
+        // NEVER disables populate while still emitting DataCacheOptions.
+        variables.setDataCachePopulateMode("never");
+        PhysicalMetadataScanOperator neverScan = new PhysicalMetadataScanOperator(
+                new LogicalMetadataScanOperator(metadataTable, Map.of(), Map.of(), -1, null));
+        new DataCachePopulateRewriteRule(context).rewrite(OptExpression.create(neverScan), null);
+        assertNotNull(neverScan.getDataCacheOptions());
+        assertFalse(neverScan.getDataCacheOptions().isEnablePopulate());
+
+        // AUTO without executor downgrades to NEVER.
+        context.setExecutor(null);
+        variables.setDataCachePopulateMode("auto");
+        PhysicalMetadataScanOperator noExecutorScan = new PhysicalMetadataScanOperator(
+                new LogicalMetadataScanOperator(metadataTable, Map.of(), Map.of(), -1, null));
+        new DataCachePopulateRewriteRule(context).rewrite(OptExpression.create(noExecutorScan), null);
+        assertNotNull(noExecutorScan.getDataCacheOptions());
+        assertFalse(noExecutorScan.getDataCacheOptions().isEnablePopulate());
+
+        // Disabling scan data cache leaves DataCacheOptions unset.
+        variables.setEnableScanDataCache(false);
+        PhysicalMetadataScanOperator disabledScan = new PhysicalMetadataScanOperator(
+                new LogicalMetadataScanOperator(metadataTable, Map.of(), Map.of(), -1, null));
+        new DataCachePopulateRewriteRule(context).rewrite(OptExpression.create(disabledScan), null);
+        assertNull(disabledScan.getDataCacheOptions());
+    }
+
+    @Test
+    void testUnboundTokenDoesNotDiscoverMetadata(@Mocked GlobalStateMgr state, @Mocked CatalogConnector connector) {
         new Expectations() {{
                 GlobalStateMgr.getCurrentState().getConnectorMgr().getConnector("paimon");
                 result = connector;
@@ -173,8 +256,12 @@ class PaimonGlobalIndexScanNodeTest {
         TupleDescriptor descriptor = new TupleDescriptor(new TupleId(0));
         descriptor.setTable(new PaimonGlobalIndexMetadataTable(origin()));
         var scan = new PaimonGlobalIndexScanNode(new PlanNodeId(0), descriptor);
-        scan.preProcessMetadataPredicate("invalid base64");
-        assertThrows(IllegalArgumentException.class, scan::setupScanRangeLocations);
+        scan.preProcessMetadataPredicate("unbound");
+        ConnectContext context = new ConnectContext();
+        context.setMetadataContext(true);
+        try (var scope = context.bindScope()) {
+            assertThrows(IllegalArgumentException.class, scan::setupScanRangeLocations);
+        }
         new Verifications() {{
                 state.getMetadataMgr();
                 times = 0;
