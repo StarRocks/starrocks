@@ -1,0 +1,64 @@
+-- name: test_update_row_count_multi_fe @sequential @multi_fe
+-- Freeze reconciliation before creating the table so it cannot hide inflated SAMPLE metadata.
+[UC]old_sync=ADMIN SHOW FRONTEND CONFIG LIKE "enable_sync_tablet_stats";
+ADMIN SET FRONTEND CONFIG ("enable_sync_tablet_stats" = "false");
+CREATE DATABASE update_row_count_replay_${uuid0};
+USE update_row_count_replay_${uuid0};
+CREATE TABLE t (k INT NOT NULL, v INT) PRIMARY KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 1
+PROPERTIES ("replication_num" = "1", "enable_statistic_collect_on_first_load" = "false",
+            "enable_statistic_auto_collect" = "false");
+-- The initial INSERT seeds SAMPLE metadata; do not ANALYZE or refresh it between UPDATEs.
+INSERT INTO t SELECT generate_series, 0 FROM TABLE(generate_series(1, 1000));
+other_fe: sync;
+other_fe: EXPLAIN COSTS SELECT k, v FROM t;
+-- result:
+[REGEX](?s).*\d+:OlapScanNode\b(?:(?!\d+:\w).)*?\bcardinality=1000(?:\s|$).*
+-- !result
+other_fe: SELECT COUNT(*), SUM(v) FROM t;
+-- result:
+1000	0
+-- !result
+SET partial_update_mode = "row";
+UPDATE t SET v = v + 1 WHERE k > 0;
+other_fe: EXPLAIN COSTS SELECT k, v FROM t;
+-- result:
+[REGEX](?s).*\d+:OlapScanNode\b(?:(?!\d+:\w).)*?\bcardinality=1000(?:\s|$).*
+-- !result
+other_fe: SELECT COUNT(*), SUM(v) FROM t;
+-- result:
+1000	1000
+-- !result
+UPDATE t SET v = v + 1 WHERE k > 0;
+other_fe: EXPLAIN COSTS SELECT k, v FROM t;
+-- result:
+[REGEX](?s).*\d+:OlapScanNode\b(?:(?!\d+:\w).)*?\bcardinality=1000(?:\s|$).*
+-- !result
+other_fe: SELECT COUNT(*), SUM(v) FROM t;
+-- result:
+1000	2000
+-- !result
+SET partial_update_mode = "column";
+UPDATE t SET v = v + 1 WHERE k > 0;
+other_fe: EXPLAIN COSTS SELECT k, v FROM t;
+-- result:
+[REGEX](?s).*\d+:OlapScanNode\b(?:(?!\d+:\w).)*?\bcardinality=1000(?:\s|$).*
+-- !result
+other_fe: SELECT COUNT(*), SUM(v) FROM t;
+-- result:
+1000	3000
+-- !result
+UPDATE t SET v = v + 1 WHERE k > 0;
+other_fe: EXPLAIN COSTS SELECT k, v FROM t;
+-- result:
+[REGEX](?s).*\d+:OlapScanNode\b(?:(?!\d+:\w).)*?\bcardinality=1000(?:\s|$).*
+-- !result
+other_fe: SELECT COUNT(*), SUM(v) FROM t;
+-- result:
+1000	4000
+-- !result
+
+CLEANUP {
+DROP DATABASE IF EXISTS default_catalog.update_row_count_replay_${uuid0} FORCE;
+ADMIN SET FRONTEND CONFIG ("enable_sync_tablet_stats" = "${old_sync.split()[2]}");
+} END CLEANUP
