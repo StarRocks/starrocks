@@ -242,4 +242,140 @@ public class IcebergScanBudgetTest {
             }
         }
     }
+
+    private static List<FileScanTask> unwrap(List<FileScanTask> sampled) {
+        List<FileScanTask> out = new ArrayList<>();
+        for (FileScanTask t : sampled) {
+            out.add(((IcebergSampledScanTask) t).getDelegate());
+        }
+        return out;
+    }
+
+    // Many one-row files next to two big ones: the big ones are read for certain, weighted down to the inclusion rate
+    // of the hashed rest, so a weighted count keeps the big files' share.
+    @Test
+    public void testWeightedSampleTakesBigFilesForCertain() throws Exception {
+        List<FileScanTask> listing = new ArrayList<>();
+        for (int i = 0; i < 600; i++) {
+            listing.add(task("s3://b/small-" + i, 1));
+        }
+        FileScanTask big1 = task("s3://b/big-1", 5000);
+        FileScanTask big2 = task("s3://b/big-2", 5000);
+        listing.add(big1);
+        listing.add(big2);
+        Collections.shuffle(listing, new java.util.Random(7));
+
+        List<FileScanTask> out = IcebergMetadata.pickWeightedSampleTasks(listing.iterator(), -1, 100, -1, 0);
+        Assertions.assertEquals(100, out.size());
+        double certainWeight = 98.0 / 600;
+        double weightedBig = 0;
+        double weightedSmall = 0;
+        for (FileScanTask t : out) {
+            IcebergSampledScanTask sampled = (IcebergSampledScanTask) t;
+            if (sampled.getDelegate() == big1 || sampled.getDelegate() == big2) {
+                Assertions.assertEquals(certainWeight, sampled.getWeight(), 1e-9);
+                weightedBig += sampled.getWeight() * sampled.file().recordCount();
+            } else {
+                Assertions.assertEquals(1.0, sampled.getWeight(), 1e-9);
+                weightedSmall += sampled.getWeight() * sampled.file().recordCount();
+            }
+        }
+        Assertions.assertTrue(unwrap(out).containsAll(List.of(big1, big2)));
+        // big files hold 10000 of 10600 rows
+        Assertions.assertEquals(10000.0 / 10600, weightedBig / (weightedBig + weightedSmall), 1e-9);
+    }
+
+    // Files of one size: nothing reaches the certain threshold, every weight is 1 and the pick is the uniform one.
+    @Test
+    public void testWeightedSampleOnEvenFilesIsTheUniformPick() throws Exception {
+        List<FileScanTask> listing = new ArrayList<>();
+        for (int i = 0; i < 300; i++) {
+            listing.add(task("s3://b/f-" + i, 10));
+        }
+        List<FileScanTask> uniform = IcebergMetadata.pickSampleTasks(listing.iterator(), 2000, 50, -1, 0);
+        List<FileScanTask> weighted = IcebergMetadata.pickWeightedSampleTasks(listing.iterator(), 2000, 50, -1, 0);
+        for (FileScanTask t : weighted) {
+            Assertions.assertEquals(1.0, ((IcebergSampledScanTask) t).getWeight(), 1e-9);
+        }
+        Assertions.assertEquals(uniform, unwrap(weighted));
+    }
+
+    // Same with the rows or the bytes cap binding before the files cap: the threshold for a certain task follows how
+    // many tasks the uniform pick actually takes, so equal-size tasks never qualify.
+    @Test
+    public void testWeightedSampleOnEvenFilesUnderRowsOrBytesCapIsTheUniformPick() throws Exception {
+        List<FileScanTask> listing = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            listing.add(task("s3://b/f-" + i, 100));
+        }
+        // rows cap first
+        Assertions.assertEquals(IcebergMetadata.pickSampleTasks(listing.iterator(), -1, 100, 400, 0),
+                unwrap(IcebergMetadata.pickWeightedSampleTasks(listing.iterator(), -1, 100, 400, 0)));
+        // bytes cap first
+        Assertions.assertEquals(IcebergMetadata.pickSampleTasks(listing.iterator(), 300, 100, -1, 0),
+                unwrap(IcebergMetadata.pickWeightedSampleTasks(listing.iterator(), 300, 100, -1, 0)));
+    }
+
+    // The certain part uses at most half of each cap: a big file over half the rows cap stays in the hashed pick.
+    @Test
+    public void testWeightedSampleCertainPartWithinHalfTheCaps() throws Exception {
+        List<FileScanTask> listing = new ArrayList<>();
+        for (int i = 0; i < 600; i++) {
+            listing.add(task("s3://b/small-" + i, 1));
+        }
+        listing.add(task("s3://b/big", 5000));
+        List<FileScanTask> out = IcebergMetadata.pickWeightedSampleTasks(listing.iterator(), -1, 100, 6000, 0);
+        for (FileScanTask t : out) {
+            Assertions.assertEquals(1.0, ((IcebergSampledScanTask) t).getWeight(), 1e-9);
+        }
+    }
+
+    @Test
+    public void testWeightedSampleSkipsATaskOverHalfTheCapsAndTakesTheNext() throws Exception {
+        List<FileScanTask> listing = new ArrayList<>();
+        for (int i = 0; i < 1000; i++) {
+            listing.add(task("s3://b/small-" + i, 1000));
+        }
+        FileScanTask huge = task("s3://b/huge", 6_000_000);
+        FileScanTask big = task("s3://b/big", 4_000_000);
+        listing.add(huge);
+        listing.add(big);
+        // rows cap 10M: the 6M task is over half of it, the 4M one still fits and is certain
+        List<FileScanTask> out = IcebergMetadata.pickWeightedSampleTasks(listing.iterator(), -1, 100, 10_000_000, 0);
+        IcebergSampledScanTask certain = null;
+        for (FileScanTask t : out) {
+            IcebergSampledScanTask sampled = (IcebergSampledScanTask) t;
+            if (sampled.getDelegate() == big) {
+                certain = sampled;
+            }
+            if (sampled.getDelegate() == huge) {
+                Assertions.assertEquals(1.0, sampled.getWeight(), 1e-9);
+            }
+        }
+        Assertions.assertNotNull(certain);
+        Assertions.assertTrue(certain.getWeight() < 1.0, String.valueOf(certain.getWeight()));
+    }
+
+    @Test
+    public void testWeightedSampleWithOneFileCapIsTheUniformPick() throws Exception {
+        List<FileScanTask> listing = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            listing.add(task("s3://b/small-" + i, 1));
+        }
+        listing.add(task("s3://b/big", 1000));
+        List<FileScanTask> weighted = IcebergMetadata.pickWeightedSampleTasks(listing.iterator(), -1, 1, -1, 0);
+        List<FileScanTask> uniform = IcebergMetadata.pickSampleTasks(listing.iterator(), -1, 1, -1, 0);
+        Assertions.assertEquals(uniform, weighted);
+        Assertions.assertEquals(1, weighted.size());
+        Assertions.assertFalse(weighted.get(0) instanceof IcebergSampledScanTask);
+    }
+
+    @Test
+    public void testWeightedIteratorNeedsFilesCap() throws Exception {
+        CloseableIterator<FileScanTask> it =
+                IcebergMetadata.boundedFileScanTaskIterator(new RecordingIterator(tasks(10, 100)), 250, -1, -1, 0, true);
+        for (FileScanTask t : drain(it)) {
+            Assertions.assertFalse(t instanceof IcebergSampledScanTask);
+        }
+    }
 }

@@ -354,10 +354,8 @@ constexpr size_t type_estimated_overhead_bytes(LogicalType ltype) {
 //   (flat scalar)          everything not listed below  value stored inline in the column buffer
 //   lt_is_string           CHAR, VARCHAR                Slice into a shared byte buffer
 //   lt_is_binary           BINARY, VARBINARY            ditto
-//   lt_is_geo              GEOGRAPHY, GEOMETRY          WKB bytes in GeoColumn, but GeoColumn::immutable_data()
-//                                                       throws, so generic viewers such as ColumnViewer cannot
-//                                                       read GEO; read WKB with GeoColumn::get_wkb().
-//                                                       Byte equality of WKB is not geo equality
+//   lt_is_geo              GEOGRAPHY, GEOMETRY          ditto (WKB bytes in GeoColumn); RunTimeCppType
+//                                                       is Slice, so byte equality is not geo equality
 //   lt_is_object_family    HLL, OBJECT (= BITMAP),      value lives in ObjectColumn<T>::_pool;
 //                          PERCENTILE, JSON, VARIANT    RunTimeCppType is `T*`, never memcpy-able
 //   lt_is_collection       ARRAY, MAP, STRUCT           values live in child columns, so building a

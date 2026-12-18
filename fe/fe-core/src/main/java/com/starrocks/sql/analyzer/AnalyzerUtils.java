@@ -142,6 +142,7 @@ import com.starrocks.thrift.TFunctionBinaryType;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.BooleanType;
 import com.starrocks.type.DateType;
+import com.starrocks.type.GeoType;
 import com.starrocks.type.InvalidType;
 import com.starrocks.type.MapType;
 import com.starrocks.type.PrimitiveType;
@@ -1935,6 +1936,10 @@ public class AnalyzerUtils {
                     PrimitiveType.DECIMAL32 == srcType.getPrimitiveType()) {
                 newType = TypeFactory.createDecimalV3Type(srcType.getPrimitiveType(),
                         srcType.getPrecision(), srcType.getDecimalDigits());
+            } else if (srcType instanceof GeoType) {
+                // A native GEO type carries its semantic descriptor (CRS, edges). Rebuilding it from the
+                // primitive type would drop the descriptor, so keep it as it is.
+                newType = srcType;
             } else {
                 newType = TypeFactory.createType(srcType.getPrimitiveType());
             }

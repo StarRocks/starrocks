@@ -1,0 +1,58 @@
+-- name: test_having_agg_compared_with_agg
+CREATE DATABASE test_having_agg_compared_with_agg_${uuid0};
+-- result:
+-- !result
+USE test_having_agg_compared_with_agg_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t (k INT NOT NULL, g INT NULL, v INT NULL, s VARCHAR(10) NULL) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 1, 10, 'a'), (2, 1, 20, 'b'), (3, 2, 5, 'c'), (4, 2, NULL, 'd'), (5, 3, NULL, NULL);
+-- result:
+-- !result
+SELECT g, max(v) FROM t GROUP BY g HAVING max(v) = max(v) ORDER BY g;
+-- result:
+1	20
+2	5
+-- !result
+SELECT g, max(v) FROM t GROUP BY g HAVING CAST(max(v) AS BIGINT) = max(v) ORDER BY g;
+-- result:
+1	20
+2	5
+-- !result
+SELECT s, max(s) FROM t GROUP BY s HAVING max(s) BETWEEN max(s) AND max(s) ORDER BY s;
+-- result:
+a	a
+b	b
+c	c
+d	d
+-- !result
+SELECT g, min(v) FROM t GROUP BY g HAVING min(v) <= min(v) + 1 ORDER BY g;
+-- result:
+1	10
+2	5
+-- !result
+SELECT (SELECT max(v) FROM t GROUP BY g HAVING CAST(max(v) AS BIGINT) = max(v) ORDER BY 1 LIMIT 1);
+-- result:
+5
+-- !result
+SELECT k, MAP{k: (SELECT max(v) FROM t GROUP BY g HAVING CAST(max(v) AS BIGINT) = max(v) ORDER BY 1 DESC LIMIT 1)} FROM t ORDER BY k;
+-- result:
+1	{1:20}
+2	{2:20}
+3	{3:20}
+4	{4:20}
+5	{5:20}
+-- !result
+SELECT g, max(v) FROM t GROUP BY g HAVING max(v) = 20 ORDER BY g;
+-- result:
+1	20
+-- !result
+SELECT g, min(v) FROM t GROUP BY g HAVING min(v) = 5 ORDER BY g;
+-- result:
+2	5
+-- !result
+DROP DATABASE test_having_agg_compared_with_agg_${uuid0} FORCE;
+-- result:
+-- !result

@@ -49,7 +49,6 @@ import com.starrocks.sql.ast.DmlStmt;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.SlotRef;
-import com.starrocks.sql.common.UnsupportedException;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
@@ -401,11 +400,6 @@ public class PaimonDeletePlanTest extends PlanTestBase {
                 "does not support `using` clause");
         assertAnalysisError("with cte as (select 1 as c) delete from " + target("pk_part") + " where id = 1",
                 "does not support `with` clause");
-        StatementBase updateStmt = SqlParser.parse("update " + target("pk_part") + " set value = 'x' where id = 1",
-                connectContext.getSessionVariable()).get(0);
-        UnsupportedException unsupported = Assertions.assertThrows(UnsupportedException.class,
-                () -> Analyzer.analyze(updateStmt, connectContext));
-        Assertions.assertTrue(unsupported.getMessage().contains("does not support update"), unsupported.getMessage());
 
         connectContext.setTxnId(1234);
         assertAnalysisError("delete from " + target("pk_part") + " where id = 1", "explicit transaction");

@@ -129,6 +129,24 @@ This topic introduces the following types of FE configurations:
 - Description: Timeout in milliseconds applied to the BRPC TalkTimeoutController before sending a plan fragment. `BackendServiceClient.sendPlanFragmentAsync` sets this value prior to calling the backend `execPlanFragmentAsync`. It governs how long BRPC will wait when borrowing an idle connection from the connection pool and while performing the send; if exceeded, the RPC will fail and may trigger the method's retry logic. Set this lower to fail fast under contention, or raise it to tolerate transient pool exhaustion or slow networks. Be cautious: very large values can delay failure detection and block request threads.
 - Introduced in: v3.3.11, v3.4.1, v3.5.0
 
+### `connector_partition_summary_max_partitions`
+
+- Default: 200000
+- Type: Long
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of analyzed partitions of an external table column whose per-partition statistics (row count, NULL count, NDV and value range of each partition) the FE keeps in the statistics cache to estimate the rows a partition filter selects. Each partition takes about 48 bytes per column. For a column analyzed over more partitions, the estimate falls back to the table-wide statistics. Applies to tables that cannot merge a partition column per value; see `connector_partition_summary_mergeable_max_partitions` for the others. `0` disables the per-partition statistics. A change applies to the statistics loaded after it.
+- Introduced in: v26.4
+
+### `connector_partition_summary_mergeable_max_partitions`
+
+- Default: 20000
+- Type: Long
+- Unit: -
+- Is mutable: Yes
+- Description: The same limit as `connector_partition_summary_max_partitions`, for a table that can merge the per-partition statistics of a partition column per value of the column (an identity partition column of an Iceberg table). Over the limit, such a column keeps one entry per value, all the partitions of one value (for example one tenant across many dates) merged into it, so a filter on that column is still estimated from the analyzed rows and the limit can be lower than for other tables, which saves FE memory and planning time. The merge runs in the background when the statistics are loaded. A column with more values than the limit, or a filter on another partition column, falls back to the table-wide statistics. `0` disables the per-partition statistics of these tables. A change applies to the statistics loaded after it.
+- Introduced in: v26.4
+
 ### `connector_row_size_estimate_bytes`
 
 - Default: 256

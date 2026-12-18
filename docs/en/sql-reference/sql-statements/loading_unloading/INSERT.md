@@ -131,15 +131,31 @@ SELECT * FROM source_wiki_edit;
 
 ### Insert into native GEO columns (experimental)
 
-For [experimental native GEO tables](../table_bucket_part_index/CREATE_TABLE.md), use explicit WKT or WKB constructors. A `GEOMETRY` value must match the target CRS ignoring ASCII case. Leading zeros remain significant. Implicit casts from strings or binary values and between the two GEO types are unsupported.
+For [experimental native GEO tables](../table_bucket_part_index/CREATE_TABLE.md), use explicit constructors for WKT in `VARCHAR` and WKB in `VARBINARY`. A `GEOMETRY` value must match the target CRS ignoring ASCII case. Leading zeros remain significant. Implicit casts from strings or binary values and between the two GEO types are unsupported.
 
-This example assumes nullable `location GEOGRAPHY` and `shape GEOMETRY('EPSG:03857')` columns. `DEFAULT` writes SQL `NULL` with or without an explicit `DEFAULT NULL`.
+On a test cluster, set `enable_experimental_geo_table` to `true` in `fe.conf` before starting the FE. Run the example in a database in `default_catalog`. `DEFAULT` writes SQL `NULL` with or without an explicit `DEFAULT NULL`.
 
 ```sql
+CREATE TABLE locations (
+    id BIGINT NOT NULL, location GEOGRAPHY NULL, shape GEOMETRY('EPSG:03857') NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+
 INSERT INTO locations (id, location, shape)
 VALUES (1, ST_GeogFromText('POINT (1 2)'),
            ST_GeomFromText('POINT (1000 2000)', 'EpSg:03857'));
 INSERT INTO locations (id, location, shape) VALUES (2, DEFAULT, DEFAULT);
+```
+
+With `INSERT SELECT`, you can copy native GEO values directly when the source and target columns have the same GEO type and descriptor, including the CRS. The following example copies `location` and `shape` to `locations_copy`.
+
+```sql
+CREATE TABLE locations_copy (
+    id BIGINT NOT NULL, location GEOGRAPHY NULL, shape GEOMETRY('EPSG:03857') NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+
+INSERT INTO locations_copy (id, location, shape)
+SELECT id, location, shape
+FROM locations;
 ```
 
 ### Example 1: General usage

@@ -1,0 +1,53 @@
+-- name: test_trim_non_constant_remove_chars
+CREATE DATABASE test_trim_non_constant_remove_chars_${uuid0};
+-- result:
+-- !result
+USE test_trim_non_constant_remove_chars_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t1 (id INT, s VARCHAR(20), rm VARCHAR(20)) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t1 VALUES (1, 'xxabcxx', 'x'), (2, 'yyabcyy', 'y');
+-- result:
+-- !result
+SELECT id, trim(s, rm) FROM t1;
+-- result:
+E: (1064, 'Getting analyzing error. Detail message: The second parameter of trim must be a constant string.')
+-- !result
+SELECT id, ltrim(s, space(id)) FROM t1;
+-- result:
+E: (1064, 'Getting analyzing error. Detail message: The second parameter of ltrim must be a constant string.')
+-- !result
+SELECT id, trim(s, 'x'), ltrim(s, 'x'), rtrim(s, 'y') FROM t1 ORDER BY id;
+-- result:
+1	abc	abcxx	xxabcxx
+2	yyabcyy	yyabcyy	yyabc
+-- !result
+SELECT id, trim(s, concat('x', '')) FROM t1 ORDER BY id;
+-- result:
+1	abc
+2	yyabcyy
+-- !result
+SELECT id, trim(s) FROM t1 ORDER BY id;
+-- result:
+1	xxabcxx
+2	yyabcyy
+-- !result
+SELECT id, trim(s, rm) FROM (SELECT id, s, 'x' AS rm FROM t1) t ORDER BY id;
+-- result:
+1	abc
+2	yyabcyy
+-- !result
+WITH c AS (SELECT id, s, 'y' AS rm FROM t1) SELECT id, rtrim(s, rm) FROM c ORDER BY id;
+-- result:
+1	xxabcxx
+2	yyabc
+-- !result
+SELECT id, trim(s, rm) FROM (SELECT id, s, rm FROM t1) t;
+-- result:
+E: (1064, 'Getting analyzing error. Detail message: The second parameter of trim must be a constant string.')
+-- !result
+DROP DATABASE test_trim_non_constant_remove_chars_${uuid0} FORCE;
+-- result:
+-- !result

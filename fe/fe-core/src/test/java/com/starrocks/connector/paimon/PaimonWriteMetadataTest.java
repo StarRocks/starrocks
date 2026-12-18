@@ -990,6 +990,21 @@ public class PaimonWriteMetadataTest {
         metadata.finishSink(DB, "pk_target", List.of(deleteReport), null, deleteOp, null);
         assertEquals(COMMITTED, deleteOp.getPublicationState());
         assertEquals(List.of("1|one|10", "3|two|30"), freshRowsFor(pkId));
+
+        PaimonTable updateTable = ((PaimonTable) metadata.getTable(null, DB, "pk_target")).copyForWrite();
+        PaimonSinkExtra updateOp = PaimonSinkExtra.from(updateTable, APPEND, TPaimonDmlType.UPDATE, Map.of(),
+                "row_level_update", "UTC");
+        List<CommitMessage> updateMessages;
+        try (BatchTableWrite writer = ((FileStoreTable) catalog.getTable(pkId)).newBatchWriteBuilder().newWrite()) {
+            writer.write(GenericRow.ofKind(RowKind.UPDATE_AFTER, 3, BinaryString.fromString("two"), 300));
+            updateMessages = writer.prepareCommit();
+        }
+        TSinkCommitInfo updateReport = reportForTable((FileStoreTable) catalog.getTable(pkId), updateOp, PRODUCER,
+                updateMessages);
+        completeProducerReports(updateOp, List.of(updateReport));
+        metadata.finishSink(DB, "pk_target", List.of(updateReport), null, updateOp, null);
+        assertEquals(COMMITTED, updateOp.getPublicationState());
+        assertEquals(List.of("1|one|10", "3|two|300"), freshRowsFor(pkId));
     }
 
     @Test

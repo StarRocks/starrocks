@@ -31,6 +31,11 @@ public interface LazyMaterializationSupport {
 
     ColumnRefSet predicateUsedColumns(PhysicalScanOperator scanOperator);
 
+    // Columns the scan produces but the lookup cannot fetch by row id later, so the scan always reads them.
+    default ColumnRefSet nonFetchableColumns(PhysicalScanOperator scanOperator) {
+        return new ColumnRefSet();
+    }
+
     List<ColumnRefOperator> addRowIdColumns(PhysicalScanOperator scanOperator, ColumnRefFactory columnRefFactory);
 
     Pair<Integer, ColumnDict> getGlobalDict(PhysicalScanOperator scanOperator, ColumnRefOperator column);
