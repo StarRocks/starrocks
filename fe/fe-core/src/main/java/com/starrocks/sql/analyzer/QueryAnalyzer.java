@@ -1977,6 +1977,7 @@ public class QueryAnalyzer {
                 }
             }
 
+<<<<<<< HEAD
             List<Field> fields = new ArrayList<>();
             for (int fieldIdx = 0; fieldIdx < outputTypes.length; ++fieldIdx) {
                 Expr firstValue = rows.isEmpty() ? null : rows.get(0).get(fieldIdx);
@@ -1984,6 +1985,26 @@ public class QueryAnalyzer {
                 Type outputType = outputTypes[fieldIdx] == null ? firstValue.getType() : outputTypes[fieldIdx];
                 fields.add(new Field(node.getColumnOutputNames().get(fieldIdx), outputType,
                         node.getResolveTableName(), firstValue,
+=======
+            // score() cannot be rewritten in a VALUES relation (e.g. INSERT ... VALUES (score())), so it
+            // would reach the BE with no implementation; reject it here.
+            for (List<Expr> row : rows) {
+                for (Expr e : row) {
+                    AnalyzerUtils.verifyNoScoreFunction(e, "VALUES");
+                }
+            }
+
+            List<String> columnNames = node.getColumnOutputNames();
+            if (columnNames.size() != outputTypes.length) {
+                throw new SemanticException("In definition of view, derived table or common table expression, " +
+                        "VALUES list and column names list have different column counts", node.getPos());
+            }
+
+            List<Field> fields = new ArrayList<>();
+            for (int fieldIdx = 0; fieldIdx < outputTypes.length; ++fieldIdx) {
+                fields.add(new Field(columnNames.get(fieldIdx), outputTypes[fieldIdx],
+                        node.getResolveTableName(), rows.isEmpty() ? null : rows.get(0).get(fieldIdx),
+>>>>>>> c9257d86d19... [BugFix][RB-1110] Check the column alias count of a VALUES inline table (#73158)
                         true, nullableColumns[fieldIdx]));
             }
 
