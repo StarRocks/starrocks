@@ -41,6 +41,10 @@ import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.system.ComputeNode;
 import com.starrocks.system.SystemInfoService;
 import com.starrocks.thrift.TUniqueId;
+import io.grpc.ManagedChannel;
+import io.grpc.netty.GrpcSslContexts;
+import io.grpc.netty.NettyChannelBuilder;
+import io.netty.handler.ssl.SslContextBuilder;
 import org.apache.arrow.flight.Action;
 import org.apache.arrow.flight.CallStatus;
 import org.apache.arrow.flight.CloseSessionRequest;
@@ -50,6 +54,7 @@ import org.apache.arrow.flight.FlightClient;
 import org.apache.arrow.flight.FlightConstants;
 import org.apache.arrow.flight.FlightDescriptor;
 import org.apache.arrow.flight.FlightEndpoint;
+import org.apache.arrow.flight.FlightGrpcUtils;
 import org.apache.arrow.flight.FlightInfo;
 import org.apache.arrow.flight.FlightStream;
 import org.apache.arrow.flight.Location;
@@ -90,6 +95,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import javax.net.ssl.SSLException;
 
 public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseable {
     private static final Logger LOG = LogManager.getLogger(ArrowFlightSqlServiceImpl.class);
@@ -653,7 +659,8 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
         }
     }
 
-    private FlightClient getOrCreateClient(String host, int port, boolean peerIsFe) throws Exception {
+    @VisibleForTesting
+    FlightClient getOrCreateClient(String host, int port, boolean peerIsFe) throws Exception {
         return clientCache.get(clientKey(host, port, peerIsFe), () -> createClient(host, port, peerIsFe));
     }
 
@@ -670,7 +677,7 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
     }
 
     @VisibleForTesting
-    FlightClient createClient(String host, int port, boolean peerIsFe) {
+    FlightClient createClient(String host, int port, boolean peerIsFe) throws SSLException {
         return newClient(rootAllocator, host, port, usesTls(peerIsFe) ? tlsConfig : null);
     }
 
@@ -679,18 +686,35 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
      * Over TLS, the server's certificate is verified against the CA certificates, or the default trust store of the JVM
      * if there are none, and if client authentication is required this FE presents its own certificate.
      */
-    static FlightClient newClient(BufferAllocator allocator, String host, int port, ArrowFlightSqlTlsConfig tls) {
+    static FlightClient newClient(BufferAllocator allocator, String host, int port, ArrowFlightSqlTlsConfig tls)
+            throws SSLException {
+        // FlightClient.Builder resolves the host once and pins the channel to that IP, so a node that came back
+        // on a new IP stayed unreachable through its cached client. A channel built from the host name lets gRPC
+        // resolve it again when it reconnects. Message limits match what FlightClient.Builder sets.
+        NettyChannelBuilder channelBuilder = NettyChannelBuilder.forAddress(host, port)
+                .maxInboundMessageSize(Integer.MAX_VALUE)
+                .maxInboundMetadataSize(Integer.MAX_VALUE);
         if (tls == null) {
-            return FlightClient.builder().allocator(allocator).location(Location.forGrpcInsecure(host, port)).build();
+            channelBuilder.usePlaintext();
+        } else {
+            channelBuilder.useTransportSecurity();
+            SslContextBuilder sslBuilder = GrpcSslContexts.forClient();
+            if (tls.getCaCertPem() != null) {
+                sslBuilder.trustManager(new ByteArrayInputStream(tls.getCaCertPem()));
+            }
+            if (tls.isRequireClientAuth()) {
+                sslBuilder.keyManager(new ByteArrayInputStream(tls.getCertPem()),
+                        new ByteArrayInputStream(tls.getKeyPem()));
+            }
+            channelBuilder.sslContext(sslBuilder.build());
         }
-        FlightClient.Builder builder = FlightClient.builder().allocator(allocator).location(Location.forGrpcTls(host, port));
-        if (tls.getCaCertPem() != null) {
-            builder.trustedCertificates(new ByteArrayInputStream(tls.getCaCertPem()));
+        ManagedChannel channel = channelBuilder.build();
+        try {
+            return FlightGrpcUtils.createFlightClient(allocator, channel);
+        } catch (RuntimeException | Error e) {
+            channel.shutdownNow();
+            throw e;
         }
-        if (tls.isRequireClientAuth()) {
-            builder.clientCertificate(new ByteArrayInputStream(tls.getCertPem()), new ByteArrayInputStream(tls.getKeyPem()));
-        }
-        return builder.build();
     }
 
     private FlightStream getStreamWithRetry(FlightClient client, Ticket ticket, String host, int port,
