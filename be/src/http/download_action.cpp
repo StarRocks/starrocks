@@ -37,15 +37,6 @@
 #include <sstream>
 #include <string>
 
-<<<<<<< HEAD
-=======
-#include "base/path/filesystem_util.h"
-#include "base/path/path_util.h"
-#include "base/testutil/sync_point.h"
-#include "base/time/time.h"
-#include "common/config_http_fwd.h"
-#include "common/system/master_info.h"
->>>>>>> 0e8e7f4 ([BugFix] Fix BE crash in DownloadAction::handle_normal when is_directory fails (#87381))
 #include "fs/fs.h"
 #include "fs/fs_util.h"
 #include "http/http_channel.h"
@@ -55,6 +46,7 @@
 #include "util/filesystem_util.h"
 #include "util/path_util.h"
 #include "util/time.h"
+#include "testutil/sync_point.h"
 
 namespace starrocks {
 
