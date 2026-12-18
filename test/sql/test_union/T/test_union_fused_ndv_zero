@@ -1,0 +1,15 @@
+-- name: test_union_fused_ndv_zero
+-- UNION ALL branches that run the same aggregation with different filters are fused into one aggregation, and each
+-- aggregate f(x) becomes f_if(x, <branch filter>). The _if combinator is always nullable, so approx_count_distinct / ndv
+-- returned NULL instead of 0 for a group without a non-NULL value. They keep f(if(filter, x, NULL)) now.
+create database db_${uuid0};
+use db_${uuid0};
+create table t_pv (g varchar(10), k int, v int) duplicate key(g) distributed by hash(g) buckets 3 properties ("replication_num" = "1");
+insert into t_pv values ('a', 1, 10), ('a', 1, 20), ('b', 2, 30), ('c', 3, 40), ('c', 1, null);
+set cbo_extract_common_plan = true;
+select * from (select g, approx_count_distinct(if(k = 1, v, null)) a1, ndv(if(k = 1, v, null)) n1, count(if(k = 1, v, null)) c1 from t_pv group by g) x where g = 'a' union all select * from (select g, approx_count_distinct(if(k = 1, v, null)) a1, ndv(if(k = 1, v, null)) n1, count(if(k = 1, v, null)) c1 from t_pv group by g) x where g <> 'a' order by g;
+select * from (select * from (select g, k, v from t_pv) s pivot (approx_count_distinct(v) for k in (1, 2))) x where g = 'a' union all select * from (select * from (select g, k, v from t_pv) s pivot (approx_count_distinct(v) for k in (1, 2))) x where g <> 'a' order by g;
+select g, approx_count_distinct(v), ndv(v), sum(v) from t_pv where k = 1 group by g union all select g, approx_count_distinct(v), ndv(v), sum(v) from t_pv where k = 3 group by g order by 1, 2;
+set cbo_extract_common_plan = false;
+select g, approx_count_distinct(v), ndv(v), sum(v) from t_pv where k = 1 group by g union all select g, approx_count_distinct(v), ndv(v), sum(v) from t_pv where k = 3 group by g order by 1, 2;
+drop database db_${uuid0} force;

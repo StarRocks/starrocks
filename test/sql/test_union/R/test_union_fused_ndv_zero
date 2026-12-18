@@ -1,0 +1,46 @@
+-- name: test_union_fused_ndv_zero
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t_pv (g varchar(10), k int, v int) duplicate key(g) distributed by hash(g) buckets 3 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t_pv values ('a', 1, 10), ('a', 1, 20), ('b', 2, 30), ('c', 3, 40), ('c', 1, null);
+-- result:
+-- !result
+set cbo_extract_common_plan = true;
+-- result:
+-- !result
+select * from (select g, approx_count_distinct(if(k = 1, v, null)) a1, ndv(if(k = 1, v, null)) n1, count(if(k = 1, v, null)) c1 from t_pv group by g) x where g = 'a' union all select * from (select g, approx_count_distinct(if(k = 1, v, null)) a1, ndv(if(k = 1, v, null)) n1, count(if(k = 1, v, null)) c1 from t_pv group by g) x where g <> 'a' order by g;
+-- result:
+a	2	2	2
+b	0	0	0
+c	0	0	0
+-- !result
+select * from (select * from (select g, k, v from t_pv) s pivot (approx_count_distinct(v) for k in (1, 2))) x where g = 'a' union all select * from (select * from (select g, k, v from t_pv) s pivot (approx_count_distinct(v) for k in (1, 2))) x where g <> 'a' order by g;
+-- result:
+a	2	0
+b	0	1
+c	0	0
+-- !result
+select g, approx_count_distinct(v), ndv(v), sum(v) from t_pv where k = 1 group by g union all select g, approx_count_distinct(v), ndv(v), sum(v) from t_pv where k = 3 group by g order by 1, 2;
+-- result:
+a	2	2	30
+c	0	0	None
+c	1	1	40
+-- !result
+set cbo_extract_common_plan = false;
+-- result:
+-- !result
+select g, approx_count_distinct(v), ndv(v), sum(v) from t_pv where k = 1 group by g union all select g, approx_count_distinct(v), ndv(v), sum(v) from t_pv where k = 3 group by g order by 1, 2;
+-- result:
+a	2	2	30
+c	0	0	None
+c	1	1	40
+-- !result
+drop database db_${uuid0} force;
+-- result:
+-- !result
