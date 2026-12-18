@@ -173,9 +173,9 @@ Status validate_variant_value(std::string_view raw, const std::vector<std::strin
             expected = 17;
             break;
         default:
-            // StarRocks also has TIME_NTZ and nanosecond timestamp tags. Public Paimon 0.3
+            // StarRocks also has TIME_NTZ and nanosecond timestamp tags. Paimon C++
             // does not support them; never silently reinterpret them as another primitive.
-            return Status::NotSupported("VARIANT primitive is not supported by public Paimon 0.3");
+            return Status::NotSupported("VARIANT primitive is not supported by Paimon C++");
         }
         return raw.size() == expected ? Status::OK() : Status::InvalidArgument("Invalid VARIANT primitive extent");
     }
@@ -359,8 +359,8 @@ StatusOr<Conversion> make_conversion(const TypeDescriptor& source, const std::sh
                 if (parsed.ec != std::errc() || parsed.ptr != text.data() + text.size() || bound <= 0) {
                     return Status::InvalidArgument("Invalid starrocks.paimon.length metadata");
                 }
-                // Native VARCHAR bounds count code points; the SR source length hint must not narrow them.
-                result.length = source.type == TYPE_VARCHAR
+                // Native CHAR/VARCHAR bounds count code points; the SR source length hint must not narrow them.
+                result.length = (source.type == TYPE_VARCHAR || source.type == TYPE_CHAR)
                                         ? bound
                                         : (source.len > 0 ? std::min<int64_t>(source.len, bound) : bound);
             }
@@ -703,11 +703,11 @@ Status append_cell(const Column* column, size_t row, const Conversion& conversio
         }
         // Byte length is an upper bound on the code point count, so short values need no extra scan.
         if (conversion.length >= 0 && value.size > conversion.length &&
-            (conversion.source.type != TYPE_VARCHAR ||
+            (conversion.source.type == TYPE_VARBINARY ||
              utf8_len(value.data, value.data + value.size) > conversion.length)) {
-            return Status::InvalidArgument(conversion.source.type == TYPE_VARCHAR
-                                                   ? "Paimon VARCHAR character length exceeded"
-                                                   : "Paimon string/binary byte length exceeded");
+            return Status::InvalidArgument(conversion.source.type == TYPE_VARBINARY
+                                                   ? "Paimon binary byte length exceeded"
+                                                   : "Paimon string character length exceeded");
         }
         if (conversion.source.type == TYPE_VARBINARY) {
             return from_arrow(static_cast<arrow::BinaryBuilder*>(builder)->Append(value.data, value.size));

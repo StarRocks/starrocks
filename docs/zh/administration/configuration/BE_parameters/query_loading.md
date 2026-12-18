@@ -216,6 +216,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
   - 自 2.4 版本起，该参数默认值由 `true` 变更为 `false`。自 3.1 版本起，该参数由静态变为动态。
 - 引入版本：-
 
+### enable_distinct_agg_output_new_keys
+
+- 默认值：true
+- 类型：Boolean
+- 单位：-
+- 是否动态：是
+- 描述：DISTINCT 聚合的最终阶段是否在 key 首次插入哈希集合时就立即输出该 key，而不是等全部输入到达后再输出整个哈希集合。仅在聚合没有 LIMIT 和 HAVING 谓词、且不使用 Spill、Query Cache 和按 bucket 处理时生效。正在运行的查询使用其启动时读取到的值。生效时，该聚合的 Query Profile 中会显示 `OutputNewKeys: true`。
+- 引入版本：-
+
 ### enable_bitmap_index_memory_page_cache
 
 - 默认值：true
@@ -691,8 +700,17 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 类型：Int
 - 单位：-
 - 是否动态：是
-- 描述：快速重发多发的请求的上限，按每个对象存储客户端上每类请求（PutObject、HeadObject、GetObject）的请求数的百分比计算。超时的发送用完这份预算后，请求不再带短超时，直到又有足够多的请求正常完成，所以对象存储整体变慢时快速重发会自己停下来。每个客户端每类请求初始有 100 个令牌，余额最多 100 个。请求带短超时发送之前先取 1 个令牌，这次发送没有超时就还回去，所以并发的请求不会超出预算；取不到令牌的请求不带短超时发送。GetObject 只在空闲时间超限、要中止这次发送时才取令牌，发送过程中不占令牌；取不到令牌就不中止。取值 0 到 100，`0` 表示关闭快速重发。
+- 描述：快速重发多发的请求的上限，按每个对象存储客户端上每类请求（PutObject、HeadObject、GetObject）的请求数的百分比计算。超时的发送用完这份预算后，请求不再带短超时，直到又有足够多的请求正常完成，所以对象存储整体变慢时快速重发会自己停下来。每个客户端每类请求初始有 `object_storage_fast_retry_budget_max_tokens` 个令牌，余额最多也是这么多。请求带短超时发送之前先取 1 个令牌，这次发送没有超时就还回去，所以并发的请求也不会透支预算；取不到令牌的请求不带短超时发送。其他发送还占着令牌时，正常完成的请求也照样补回令牌，所以同时占着令牌的发送可能多于 `object_storage_fast_retry_budget_max_tokens`。GetObject 只在空闲时间超限、要中止这次发送时才取令牌，发送过程中不占令牌；取不到令牌就不中止。取值 0 到 100，`0` 表示关闭快速重发。
 - 引入版本：v4.2.1
+
+### object_storage_fast_retry_budget_max_tokens
+
+- 默认值：100
+- 类型：Int
+- 单位：-
+- 是否动态：是
+- 描述：快速重发的预算（`object_storage_fast_retry_budget_percent`）在每个对象存储客户端上每类请求（PutObject、HeadObject、GetObject）最多有多少个令牌，也是每个客户端初始的令牌数。它限制一连串超时在按百分比补充之前最多多发多少个请求。PutObject 和 HeadObject 在带短超时发送期间一直占着令牌，所以同一个客户端上同时在发的这类请求多时，令牌会被占完；之后的发送不带短超时，计入 `object_storage_fast_retry_total` 的 `no_budget`，直到有令牌还回或补回。PutObject 或 HeadObject 的 `no_budget` 增长时，可以结合 `expired` 判断原因：之前一段时间 `expired` 没有增长，多半是令牌被在途的发送占着，同时在发的这类请求比令牌多，调大这个值可以让它们也带上短超时；跟在一段 `expired` 之后增长，多半是超时用完了预算，正在按比例补回，这是预期的行为。GetObject 发送期间不占令牌，只在一次发送超过空闲时间限制、要中止它时才取令牌，因此 GetObject 的 `no_budget` 表示这样的一次发送因为之前的中止已经用完预算而没有被中止；调大这个值只会让一连串超时中能被中止的发送变多。这些计数按进程和请求类别累计，而预算按客户端分别计算，所以只能作为线索。修改对之后发出的请求生效，已经创建的客户端也一样；已经在发的请求仍按开始时的值。剩余令牌等于请求开始时读到的值减去在用的令牌，也就是已经取出、还没有还回或补回的令牌，最少为 0。修改不会清掉在用的令牌：在用 10 个令牌时，设为 5 或 8 都没有剩余令牌，设为 12 剩 2 个，设为 100 剩 90 个。`0` 表示关闭快速重发。
+- 引入版本：-
 
 ### parquet_late_materialization_enable
 
@@ -756,15 +774,6 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 是否动态：是
 - 描述：GC 线程清理过期数据的间隔时间。
 - 引入版本：-
-
-### pipeline_analytic_enable_ignore_nulls_streaming
-
-- 默认值：true
-- 类型：Boolean
-- 单位：-
-- 是否动态：是
-- 描述：是否以流式方式计算带 `IGNORE NULLS` 的窗口函数。开启后，计算过程中不再需要的行会及时从输入缓冲区中释放，而不是将整个分区保存在内存中。设为 `false` 可回退为物化整个分区的方式。
-- 引入版本：v4.2.0
 
 ### pipeline_connector_scan_thread_num_per_cpu
 
@@ -1269,6 +1278,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 是否动态：是
 - 描述：控制 random bucketing 大小检查在 Lake metadata 缓存未命中时是否允许回退到对象存储 LIST。`true` 表示回退到 LIST 元数据文件计算 base size（历史行为、估算更准确）；`false` 表示跳过 LIST，直接使用 `base_size = 0`，可减少 LIST object 请求，但因大小估算精度下降，可能使 immutable 标记稍晚触发。
 - 引入版本：4.1.0, 4.0.7, 3.5.15
+
+### enable_simd_csv
+
+- 默认值：true
+- 类型：Boolean
+- 单位：-
+- 是否动态：是
+- 描述：CSV 读取器将 CSV 数据的行拆分为字段时是否使用 SIMD 指令。该参数只影响 CSV 数据的解析速度，取 `true` 或 `false` 解析出的行相同。修改后对之后打开的数据文件和 Stream Load 作业生效。
+- 引入版本：-
 
 ### enable_stream_load_verbose_log
 

@@ -82,8 +82,10 @@ struct FastRetryPolicy {
     int64_t max_body_bytes = 0;
     // Upper bound of the extra requests, in percent of the requests of the class. 0 turns fast retry off.
     int32_t budget_percent = 0;
+    // Most tokens that the budget of the class holds on one client. 0 turns fast retry off.
+    int64_t budget_max_tokens = 0;
 
-    bool enabled() const { return timeout_ms > 0 && budget_percent > 0; }
+    bool enabled() const { return timeout_ms > 0 && budget_percent > 0 && budget_max_tokens > 0; }
 };
 
 // The current policy of a class, read from the mutable BE configs.
@@ -92,34 +94,39 @@ FastRetryPolicy fast_retry_policy(FastRetryRequestClass request_class);
 // Bounds the extra requests that fast retry sends for one class on one client. A send takes a whole token before
 // it carries the short timeout, keeps it when the send times out and gives it back otherwise; a send that finds no
 // whole token goes without the short timeout. Every request of the class that completes without such a timeout
-// adds budget_percent / 100 of a token. A client starts with kMaxTokens, which is also the cap. Since a token is
-// taken before the send, concurrent sends cannot overdraw it: the extra requests stay within budget_percent of the
-// requests plus kMaxTokens, and fast retry stops by itself when the object storage is slow as a whole. How many
-// sends carry the short timeout at the same time depends on the tokens left when they start.
+// adds budget_percent / 100 of a token. A client starts with budget_max_tokens, which is also the cap. Since a token
+// is taken before the send, concurrent sends cannot overdraw it: the extra requests stay within budget_percent of the
+// requests plus budget_max_tokens, and fast retry stops by itself when the object storage is slow as a whole. How
+// many sends carry the short timeout at the same time depends on the tokens left when they start: requests that
+// complete while tokens are held still add their share, so the sends that hold a token can outnumber the cap.
+// The budget counts the tokens in use, that is taken and not yet given back or earned again, and the tokens left
+// are the cap minus them, never less than 0. The cap comes with the policy of each request, so a change of it
+// applies to the requests that start after it, also on the clients that exist already, and does not clear the
+// tokens in use.
 // A GET_OBJECT send takes its token only when its idle limit has run out, to abort the send: it holds none while it
 // runs, so the GETs in flight are all watched however many there are. Without a token it is not aborted.
 class FastRetryBudget {
 public:
-    static constexpr int64_t kMaxTokens = 100;
-
     // Takes a whole token for a send that carries the short timeout. Returns false, and takes nothing, when less than
-    // a whole token is left.
-    bool try_acquire();
+    // a whole token is left under max_tokens.
+    bool try_acquire(int64_t max_tokens);
     // Gives back the token of a send that did not time out.
-    void release() { add(kMilliTokensPerToken); }
-    void on_completed(int32_t budget_percent) { add(static_cast<int64_t>(budget_percent) * kMilliTokensPerPercent); }
+    void release() { give_back(kMilliTokensPerToken); }
+    void on_completed(int32_t budget_percent) {
+        give_back(static_cast<int64_t>(budget_percent) * kMilliTokensPerPercent);
+    }
 
-    int64_t tokens() const { return _milli_tokens.load(std::memory_order_relaxed) / kMilliTokensPerToken; }
+    // Whole tokens left under max_tokens, 0 when none is left.
+    int64_t tokens(int64_t max_tokens) const;
 
 private:
     static constexpr int64_t kMilliTokensPerToken = 1000;
     static constexpr int64_t kMilliTokensPerPercent = kMilliTokensPerToken / 100;
-    static constexpr int64_t kMaxMilliTokens = kMaxTokens * kMilliTokensPerToken;
 
-    // Adds up to the cap.
-    void add(int64_t milli_tokens);
+    // Takes milli_tokens off the tokens in use, down to none, so that the tokens left never exceed the cap.
+    void give_back(int64_t milli_tokens);
 
-    std::atomic<int64_t> _milli_tokens{kMaxMilliTokens};
+    std::atomic<int64_t> _used_milli_tokens{0};
 };
 
 enum class FastRetryResult : uint8_t {

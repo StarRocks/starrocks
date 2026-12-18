@@ -14,11 +14,13 @@
 
 package com.starrocks.alter.reshard.presplit;
 
+import com.starrocks.alter.reshard.TabletReshardUtils;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.authorization.PrivilegeType;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.IcebergTable;
+import com.starrocks.catalog.LocalTablet;
 import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.OlapTable;
@@ -32,6 +34,7 @@ import com.starrocks.catalog.Tablet;
 import com.starrocks.common.Config;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.util.concurrent.lock.Locker;
+import com.starrocks.lake.LakeTablet;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
@@ -100,6 +103,7 @@ import static com.starrocks.alter.reshard.presplit.PresplitTestSupport.generated
 import static com.starrocks.alter.reshard.presplit.PresplitTestSupport.mockConnectContextWithSessionPreSplit;
 import static com.starrocks.alter.reshard.presplit.PresplitTestSupport.stubGeneratedSchema;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -1814,6 +1818,138 @@ public class InsertPreSplitHookTableTest {
     }
 
     @Test
+    public void aSourceSizedBeforeItsLatestLoadIsNotHeldToTheFloor() throws Exception {
+        // A tablet last sized at 100 in a partition made visible at 200: the published size may miss that
+        // load, so the load is sampled however small the size reads.
+        Assertions.assertEquals(0L, inputTooSmallSkipsForSourceHolding(lakeTabletSizedAt(1L, 100L), true));
+    }
+
+    @Test
+    public void aSourceSizedAfterItsLatestLoadIsHeldToTheFloor() throws Exception {
+        // Its stats version is unknown (0), as after an FE restart, so the time alone decides.
+        Assertions.assertEquals(1L, inputTooSmallSkipsForSourceHolding(lakeTabletSizedAt(1L, 200L), false));
+    }
+
+    @Test
+    public void aSourceSizedFromAnOlderVersionIsNotHeldToTheFloor() throws Exception {
+        // Sized at 200 but from version 4 of a partition now visible at version 5, as when a stats pass snapshots
+        // the version just before a load publishes and is stamped just after it.
+        Assertions.assertEquals(0L, inputTooSmallSkipsForSourceHolding(lakeTabletSizedAt(1L, 200L, 4L), true));
+    }
+
+    @Test
+    public void sizeMayBeStaleReadsOnlyTheScannedPartitionsAndLakeTablets() throws Exception {
+        try (SourceFixture fixture = sourceFixture()) {
+            // Each partition is made visible at 200 at version 5. A tablet that is not a lake tablet carries no
+            // size time.
+            fixture.withVisibleSourcePartitions(Map.of(
+                    "p1", lakeTabletSizedAt(1L, 200L),
+                    "p2", lakeTabletSizedAt(2L, 100L),
+                    "p3", new LocalTablet(3L),
+                    "p4", lakeTabletSizedAt(4L, 200L, 5L),
+                    "p5", lakeTabletSizedAt(5L, 200L, 4L)));
+
+            Assertions.assertTrue(TablePreSplitSource.sizeMayBeStale(fixture.sourceTable, List.of()));
+            Assertions.assertFalse(TablePreSplitSource.sizeMayBeStale(fixture.sourceTable, List.of("p1")));
+            Assertions.assertTrue(TablePreSplitSource.sizeMayBeStale(fixture.sourceTable, List.of("p1", "p2")));
+            Assertions.assertFalse(TablePreSplitSource.sizeMayBeStale(fixture.sourceTable, List.of("p3")));
+            Assertions.assertFalse(TablePreSplitSource.sizeMayBeStale(fixture.sourceTable, List.of("p4")));
+            Assertions.assertTrue(TablePreSplitSource.sizeMayBeStale(fixture.sourceTable, List.of("p5")));
+        }
+    }
+
+    @Test
+    public void prepareChecksOnlyTheNamedSourcePartitionsForAStaleSize() throws Exception {
+        // Only p2 holds a tablet sized before its partition's latest load.
+        for (List<String> named : List.of(List.of("p1"), List.of("p2"))) {
+            try (SourceFixture fixture = sourceFixture()) {
+                fixture.withVisibleSourcePartitions(Map.of(
+                        "p1", lakeTabletSizedAt(1L, 200L),
+                        "p2", lakeTabletSizedAt(2L, 100L)));
+                fixture.restrictSourceTo(named);
+
+                Assertions.assertEquals(named.contains("p2"), fixture.prepare().estimateMayBeStale(), "named=" + named);
+            }
+        }
+    }
+
+    @Test
+    public void prepareReadsTheStaleFlagBeforeTheSize() throws Exception {
+        // Reading the size refreshes the tablet's statistics, as a stats pass landing between the two reads would.
+        // The flag must still see the tablet as stale: read after the size, it would be cleared next to the old size.
+        try (SourceFixture fixture = sourceFixture()) {
+            LakeTablet tablet = lakeTabletSizedAt(1L, 100L);
+            fixture.withVisibleSourcePartitions(Map.of("p1", tablet));
+            when(fixture.sourceTable.getDataSize()).thenAnswer(invocation -> {
+                tablet.setDataSizeUpdateTime(200L);
+                return 1000L;
+            });
+
+            PreSplitFlow.Prepared prepared = fixture.prepare();
+
+            Assertions.assertEquals(1000L, prepared.estimatedBytes());
+            Assertions.assertTrue(prepared.estimateMayBeStale());
+        }
+    }
+
+    /**
+     * Runs a whole-table INSERT whose OLAP source reports 1000 bytes, below the floor, from one partition made
+     * visible at 200 at version 5 that holds {@code tablet}. Returns the INPUT_TOO_SMALL skips recorded, after
+     * checking the single-partition pipeline is built, with the mark, only when sampled.
+     */
+    private static long inputTooSmallSkipsForSourceHolding(LakeTablet tablet, boolean expectSampled)
+            throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<TabletReshardUtils> reshardUtils = PresplitTestSupport.stubComputeNodeCount(1);
+                MockedStatic<PreSplitTargets> targets =
+                        Mockito.mockStatic(PreSplitTargets.class, Mockito.CALLS_REAL_METHODS);
+                MockedStatic<DefaultPreSplitPipeline> pipelineStatic =
+                        Mockito.mockStatic(DefaultPreSplitPipeline.class)) {
+            fixture.withVisibleSourcePartitions(Map.of("p1", tablet));
+            when(fixture.sourceTable.getDataSize()).thenReturn(1000L);
+            fixture.coordinator.when(() -> TabletPreSplitCoordinator.skipBelowPreSplitFloor(any(), anyLong(), any()))
+                    .thenCallRealMethod();
+            fixture.coordinator.when(() -> TabletPreSplitCoordinator.preSplitFloorBytes(any())).thenCallRealMethod();
+            fixture.coordinator.when(() -> TabletPreSplitCoordinator.preSplitTargetSize(any())).thenCallRealMethod();
+            fixture.coordinator.when(() -> TabletPreSplitCoordinator.submitAsynchronously(
+                            any(), any(), anyLong(), any(), any(), any(), anyInt(), any()))
+                    .thenReturn(new PreSplitOutcome.Skipped(SkipReason.NO_USEFUL_CUTS));
+            Assertions.assertTrue(1000L < TabletPreSplitCoordinator.preSplitFloorBytes(fixture.target()));
+            targets.when(() -> PreSplitTargets.findEligibleTarget(any(), eq(fixture.target())))
+                    .thenReturn(new PreSplitTargets.EligibleTarget(mock(Database.class), fixture.target(), 11L,
+                            List.of(new IndexPreSplitTarget(BASE_INDEX_META_ID, 22L, List.of(bigintColumn("k"))))));
+            pipelineStatic.when(() -> DefaultPreSplitPipeline.forLoadKind(
+                            any(), any(), any(), anyLong(), any(), any(), anyBoolean()))
+                    .thenReturn(mock(DefaultPreSplitPipeline.class));
+
+            long skips = recordedSkips(SkipReason.INPUT_TOO_SMALL,
+                    () -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context));
+
+            int sampled = expectSampled ? 1 : 0;
+            pipelineStatic.verify(() -> DefaultPreSplitPipeline.forLoadKind(
+                    any(), eq(fixture.target()), any(), eq(1000L), eq(LoadKind.INSERT_FROM_TABLE), any(), eq(true)),
+                    times(sampled));
+            pipelineStatic.verify(() -> DefaultPreSplitPipeline.forLoadKind(
+                    any(), any(), any(), anyLong(), any(), any(), anyBoolean()), times(sampled));
+            fixture.coordinator.verify(() -> TabletPreSplitCoordinator.submitAsynchronously(
+                    any(), any(), anyLong(), any(), any(), any(), anyInt(), any()), times(sampled));
+            return skips;
+        }
+    }
+
+    private static LakeTablet lakeTabletSizedAt(long tabletId, long dataSizeUpdateTime) {
+        LakeTablet tablet = new LakeTablet(tabletId);
+        tablet.setDataSizeUpdateTime(dataSizeUpdateTime);
+        return tablet;
+    }
+
+    private static LakeTablet lakeTabletSizedAt(long tabletId, long dataSizeUpdateTime, long statsVersion) {
+        LakeTablet tablet = lakeTabletSizedAt(tabletId, dataSizeUpdateTime);
+        tablet.setRowCount(0L, statsVersion);
+        return tablet;
+    }
+
+    @Test
     public void prepareDoesNotSizeAnExternalSourceTheUserCannotSelect() throws Exception {
         // The SELECT re-check and the policy gate still guard a new source kind, and they run before
         // the connector statistics are read.
@@ -2498,6 +2634,30 @@ public class InsertPreSplitHookTableTest {
             when(partition.getSubPartitions()).thenReturn(List.of(physicalPartition));
             when(sourceTable.getPartition(name, false)).thenReturn(partition);
             return partition;
+        }
+
+        /**
+         * Makes each named partition the source's, visible at 200 at version 5 with one visible index, also its
+         * queryable base index, holding its tablet, both by name and in {@code getAllPartitions}.
+         */
+        private void withVisibleSourcePartitions(Map<String, Tablet> tabletByPartition) {
+            List<Partition> partitions = new ArrayList<>();
+            tabletByPartition.forEach((name, tablet) -> {
+                MaterializedIndex index = mock(MaterializedIndex.class);
+                when(index.getTablets()).thenReturn(List.of(tablet));
+                PhysicalPartition physicalPartition = mock(PhysicalPartition.class);
+                when(physicalPartition.getVisibleVersionTime()).thenReturn(200L);
+                when(physicalPartition.getVisibleVersion()).thenReturn(5L);
+                when(physicalPartition.getLatestMaterializedIndices(MaterializedIndex.IndexExtState.VISIBLE))
+                        .thenReturn(List.of(index));
+                when(physicalPartition.getQueryableBaseIndex()).thenReturn(index);
+                Partition partition = mock(Partition.class);
+                when(partition.getId()).thenReturn(tablet.getId());
+                when(partition.getSubPartitions()).thenReturn(List.of(physicalPartition));
+                when(sourceTable.getPartition(name, false)).thenReturn(partition);
+                partitions.add(partition);
+            });
+            when(sourceTable.getAllPartitions()).thenReturn(partitions);
         }
 
         /** Stubs {@code table} as an eligible target: single-tier, range-distribution, NORMAL, one index, scalar sort key. */

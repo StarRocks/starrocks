@@ -92,8 +92,11 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -108,6 +111,12 @@ import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT;
 import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT_DEFAULT;
 
 public class IcebergTable extends Table {
+    public static final Set<TableWriteTrait> WRITE_TRAITS = Collections.unmodifiableSet(EnumSet.of(
+            TableWriteTrait.DATA_FILE_SINK, TableWriteTrait.PIPELINE_SINK, TableWriteTrait.TABLE_SINK_FRAGMENT,
+            TableWriteTrait.HIVE_STYLE_STATIC_PARTITION, TableWriteTrait.EXTERNAL_WRITE_TARGET,
+            TableWriteTrait.CONNECTOR_SINK_OVERWRITE, TableWriteTrait.INTERNAL_CATALOG_UNSUPPORTED,
+            TableWriteTrait.NO_LOAD_TRANSACTION));
+
     private static final Logger LOG = LogManager.getLogger(IcebergTable.class);
 
     private static final String PARQUET_FORMAT = "parquet";
@@ -120,9 +129,11 @@ public class IcebergTable extends Table {
     public static final String LAST_UPDATED_SEQUENCE_NUMBER = "_last_updated_sequence_number";
     public static final String FILE_PATH = MetadataColumns.FILE_PATH.name();
     public static final String ROW_POSITION = MetadataColumns.ROW_POSITION.name();
+    // rows of the table a row read by a weighted statistics sample stands for; 1 outside such a sample
+    public static final String SAMPLE_WEIGHT = "$sample_weight";
 
     public static final Set<String> ICEBERG_META_COLUMNS = Set.of(
-            DATA_SEQUENCE_NUMBER, SPEC_ID, ROW_ID, LAST_UPDATED_SEQUENCE_NUMBER, FILE_PATH, ROW_POSITION
+            DATA_SEQUENCE_NUMBER, SPEC_ID, ROW_ID, LAST_UPDATED_SEQUENCE_NUMBER, FILE_PATH, ROW_POSITION, SAMPLE_WEIGHT
     );
 
     private String catalogName;
@@ -370,6 +381,48 @@ public class IcebergTable extends Table {
     @Override
     public Map<String, Double> getPartitionColumnGranules() {
         return IcebergPartitionSourceRanges.granules(this);
+    }
+
+    @Override
+    public Set<String> getIdentityPartitionColumnNames() {
+        Set<String> identity = null;
+        Schema schema = getReadSchema();
+        for (PartitionSpec spec : getNativeTable().specs().values()) {
+            Set<String> names = new HashSet<>();
+            for (PartitionField field : spec.fields()) {
+                String name = schema.findColumnName(field.sourceId());
+                if (name != null && field.transform().isIdentity()) {
+                    names.add(name.toLowerCase(Locale.ROOT));
+                }
+            }
+            if (identity == null) {
+                identity = names;
+            } else {
+                identity.retainAll(names);
+            }
+        }
+        return identity == null ? Set.of() : identity;
+    }
+
+    // What was written since ANALYZE comes from the snapshot history, not from the analyzed partitions' names.
+    @Override
+    public Set<String> getPartitionSummaryMergeableColumnNames() {
+        return getIdentityPartitionColumnNames();
+    }
+
+    @Override
+    public Set<String> getPartitionSourceColumnNames() {
+        Set<String> names = new HashSet<>();
+        Schema schema = getReadSchema();
+        for (PartitionSpec spec : getNativeTable().specs().values()) {
+            for (PartitionField field : spec.fields()) {
+                String name = schema.findColumnName(field.sourceId());
+                if (name != null && !field.transform().isVoid()) {
+                    names.add(name.toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+        return names;
     }
 
     public List<String> getPartitionColumnNames() {
@@ -796,11 +849,6 @@ public class IcebergTable extends Table {
     }
 
     @Override
-    public boolean supportPreCollectMetadata() {
-        return true;
-    }
-
-    @Override
     public boolean isTemporal() {
         return true;
     }
@@ -933,5 +981,10 @@ public class IcebergTable extends Table {
             return new IcebergTable(id, srTableName, catalogName, resourceName, catalogDBName, catalogTableName,
                     comment, fullSchema, nativeTable, icebergProperties);
         }
+    }
+
+    @Override
+    public Set<TableWriteTrait> getWriteTraits() {
+        return WRITE_TRAITS;
     }
 }

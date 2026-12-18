@@ -147,7 +147,7 @@ ColumnReader::~ColumnReader() {
 
 Status ColumnReader::_init(ColumnMetaPB* meta, const TabletColumn* column) {
     _column_type = static_cast<LogicalType>(meta->type());
-    if (_column_type == TYPE_GEOGRAPHY || _column_type == TYPE_GEOMETRY) {
+    if (is_geo_type(_column_type)) {
         const auto* descriptor = column == nullptr ? nullptr : column->geo_descriptor();
         if (descriptor == nullptr) {
             return Status::InvalidArgument("Missing GEO descriptor in the storage schema");
@@ -1004,6 +1004,30 @@ int64_t ColumnReader::data_page_footprint() const {
         iter.next();
     }
     return total_size;
+}
+
+std::optional<int64_t> ColumnReader::read_footprint() const {
+    int64_t bytes = int64_t{_dict_page_pointer.size} + _zstd_compression_dict_page_pointer.size;
+    if (_ordinal_index != nullptr) {
+        if (has_loaded_ordinal_index()) {
+            bytes += data_page_footprint();
+        } else if (_index_root_pages.ordinal_root_is_data) {
+            // The column's only data page, which the footer points at.
+            bytes += _index_root_pages.ordinal.size;
+        } else {
+            return std::nullopt;
+        }
+    }
+    if (_sub_readers != nullptr) {
+        for (const auto& sub_reader : *_sub_readers) {
+            const auto sub_bytes = sub_reader->read_footprint();
+            if (!sub_bytes.has_value()) {
+                return std::nullopt;
+            }
+            bytes += *sub_bytes;
+        }
+    }
+    return bytes;
 }
 
 Status ColumnReader::zone_map_filter(const std::vector<const ColumnPredicate*>& predicates,

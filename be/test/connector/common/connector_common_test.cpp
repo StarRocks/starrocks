@@ -118,6 +118,26 @@ TEST(ConnectorCommonTest, LocationProviderIncludesWriterTag) {
     LocationProvider provider("s3://bucket/table", "query", 2, 3, "parquet", "data");
 
     ASSERT_EQ("s3://bucket/table/query_2_data_3_0.parquet", provider.get());
+    ASSERT_EQ("s3://bucket/table/query_2_data_3_1.parquet", provider.get());
+    ASSERT_EQ("s3://bucket/table/dt=2026/query_2_data_3_0.parquet", provider.get("dt=2026"));
+}
+
+TEST(ConnectorCommonTest, LocationProviderNamesFilesAfterUserPrefix) {
+    // the only writer of the location numbers its files right after the prefix
+    auto single = LocationProvider::with_user_prefix("s3://bucket/unload/", "orders_20261013_", true, 2, 3, "csv");
+    ASSERT_EQ("s3://bucket/unload", single.root_location());
+    ASSERT_EQ("s3://bucket/unload/orders_20261013_0.csv", single.get());
+    ASSERT_EQ("s3://bucket/unload/orders_20261013_1.csv", single.get());
+
+    // several writers keep their files apart with the fragment instance and the driver
+    auto multi = LocationProvider::with_user_prefix("s3://bucket/unload", "orders_", false, 2, 3, "csv.gz");
+    ASSERT_EQ("s3://bucket/unload/orders_2_3_0.csv.gz", multi.get());
+    ASSERT_EQ("s3://bucket/unload/orders_2_3_1.csv.gz", multi.get());
+
+    // with partition_by, the prefix starts the file names inside every partition directory
+    ASSERT_EQ("s3://bucket/unload/dt=2026-10-13/orders_2_3_0.csv.gz", multi.get("dt=2026-10-13/"));
+    ASSERT_EQ("s3://bucket/unload/dt=2026-10-13/orders_2_3_1.csv.gz", multi.get("dt=2026-10-13/"));
+    ASSERT_EQ("s3://bucket/unload/dt=2026-10-14/orders_2_3_0.csv.gz", multi.get("dt=2026-10-14"));
 }
 
 TEST(ConnectorCommonTest, HivePartitionUtilsFormatsDecimalScale) {

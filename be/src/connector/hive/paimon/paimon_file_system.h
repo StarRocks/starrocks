@@ -162,19 +162,20 @@ public:
     // Flush finalizes the object; subsequent writes are rejected (SR contract).
     static std::shared_ptr<PaimonFileSystem> create_for_write(std::shared_ptr<PaimonWriteFileTracker> tracker);
 
+    using paimon::FileSystem::Open;
     paimon::Result<std::unique_ptr<paimon::InputStream>> Open(const std::string& path) const override;
     paimon::Result<std::unique_ptr<paimon::OutputStream>> Create(const std::string& path,
                                                                  bool overwrite) const override;
     paimon::Status Mkdirs(const std::string& path) const override;
     paimon::Status Rename(const std::string& src, const std::string& dst) const override;
     paimon::Status Delete(const std::string& path, bool recursive) const override;
-    paimon::Result<std::unique_ptr<paimon::FileStatus>> GetFileStatus(const std::string& path) const override;
+    paimon::Result<paimon::FileStatus> GetFileStatus(const std::string& path) const override;
     paimon::Status ListDir(const std::string& directory,
-                           std::vector<std::unique_ptr<paimon::BasicFileStatus>>* file_status_list) const override;
+                           std::vector<paimon::BasicFileStatus>* file_status_list) const override;
     paimon::Status ListFileStatus(const std::string& path,
-                                  std::vector<std::unique_ptr<paimon::FileStatus>>* file_status_list) const override;
+                                  std::vector<paimon::FileStatus>* file_status_list) const override;
     paimon::Result<bool> Exists(const std::string& path) const override;
-    // v0.3's default helper discards Close() errors; keep them observable here.
+    // v0.4's default helper still discards Close() errors; keep them observable here.
     paimon::Status WriteFile(const std::string& path, const std::string& content, bool overwrite) override;
     // SR rename is not an atomic publication primitive (e.g. S3 copy+delete).
     paimon::Status AtomicStore(const std::string& path, const std::string& content) override;

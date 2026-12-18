@@ -63,7 +63,9 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -981,6 +983,39 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
         return Map.of();
     }
 
+    /**
+     * The lower-cased source columns of every partitioning the table's data files may use (after partition evolution,
+     * older ones too): a predicate on one of them may prune partitions without the scan statistics accounting for
+     * it exactly.
+     */
+    public Set<String> getPartitionSourceColumnNames() {
+        Set<String> names = new HashSet<>();
+        getPartitionColumnNames().forEach(name -> names.add(name.toLowerCase(Locale.ROOT)));
+        return names;
+    }
+
+    /**
+     * The lower-cased partition columns that hold one value per partition in every partitioning the data files may
+     * use (identity partitions): pruning by a predicate on them keeps exactly the matching rows. A plain partition
+     * column is one; a transformed one (a day, a bucket) is not.
+     */
+    public Set<String> getIdentityPartitionColumnNames() {
+        return getPartitionSourceColumnNames();
+    }
+
+    /**
+     * The partition columns whose per-partition ANALYZE statistics can be merged per value of the column when the
+     * table has more analyzed partitions than the FE keeps one by one (see
+     * {@link com.starrocks.connector.statistics.ConnectorPartitionSummaryLoader#maxPartitions}). A merged entry holds
+     * all the partitions of one value of the column, not one partition, so a column qualifies when its values are the
+     * partition values (an identity partition column) and the table can tell what was written since ANALYZE without
+     * the names of the analyzed partitions. None by default: such a table keeps the higher limit and, over it, plans
+     * from the whole-table statistics.
+     */
+    public Set<String> getPartitionSummaryMergeableColumnNames() {
+        return Set.of();
+    }
+
     public List<String> getPartitionColumnNames() {
         return Lists.newArrayList();
     }
@@ -993,8 +1028,12 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
         return false;
     }
 
-    public boolean supportPreCollectMetadata() {
-        return false;
+    /**
+     * How INSERT planning and execution treat this table. A table class that INSERT treats specially overrides it;
+     * empty by default.
+     */
+    public Set<TableWriteTrait> getWriteTraits() {
+        return Collections.emptySet();
     }
 
     public boolean isTemporal() {

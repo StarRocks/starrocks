@@ -21,6 +21,7 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.starrocks.connector.delta.DeltaUtils;
 import com.starrocks.connector.metastore.MetastoreTable;
+import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.expression.ExprToThrift;
@@ -37,7 +38,10 @@ import io.delta.kernel.engine.Engine;
 import io.delta.kernel.internal.SnapshotImpl;
 import io.delta.kernel.internal.actions.Metadata;
 
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -110,7 +114,12 @@ public class DeltaLakeTable extends Table {
     @Override
     public String getUUID() {
         if (CatalogMgr.isExternalCatalog(catalogName)) {
-            return String.join(".", catalogName, dbName, tableName, Long.toString(createTime));
+            if (metastoreTable.hasTableIdentifier()) {
+                // Directory names can contain dots, e.g. Spark's <db>.db layout, so they are encoded.
+                return StatisticsUtils.buildEncodedTableUUID(catalogName, dbName, tableName,
+                        metastoreTable.getTableIdentifier());
+            }
+            return String.join(".", catalogName, dbName, tableName, metastoreTable.getTableIdentifier());
         } else {
             return Long.toString(id);
         }
@@ -133,6 +142,16 @@ public class DeltaLakeTable extends Table {
 
     public List<String> getPartitionColumnNames() {
         return partColumnNames;
+    }
+
+    // Delta Lake partitions are identity partitions: a partition holds one value of every partition column.
+    @Override
+    public Map<String, Double> getPartitionColumnGranules() {
+        Map<String, Double> granules = new HashMap<>();
+        for (String name : getPartitionColumnNames()) {
+            granules.put(name.toLowerCase(Locale.ROOT), 0.0);
+        }
+        return granules;
     }
 
     public boolean isUnPartitioned() {

@@ -37,6 +37,7 @@ import com.starrocks.server.WarehouseManager;
 import com.starrocks.thrift.TNetworkAddress;
 import com.starrocks.thrift.TResourceGroupUsage;
 import com.starrocks.thrift.TStatusCode;
+import com.starrocks.thrift.TUniqueId;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -142,6 +143,10 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
     // A failed heartbeat withdraws it: the node may come back on another binary, and only its next successful
     // heartbeat says which.
     private transient volatile LeaderLease lakeIndexFastPathHeartbeatLease = LeaderLease.INVALID;
+
+    // The process uid of the node's last live heartbeat answer, kept by the leader to notice a restart. Runtime only,
+    // like the process uid of the transactions it began.
+    private transient volatile TUniqueId processUid;
 
     // Tracking the heartbeat status, CONNECTING/ALIVE/SHUTDOWN/DISCONNECTED
     @SerializedName("status")
@@ -433,6 +438,14 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
 
     public void setLastUpdateMs(long currentTime) {
         this.lastUpdateMs = currentTime;
+    }
+
+    public TUniqueId getProcessUid() {
+        return processUid;
+    }
+
+    public void setProcessUid(TUniqueId processUid) {
+        this.processUid = processUid;
     }
 
     public long getLastStartTime() {

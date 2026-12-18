@@ -1,0 +1,161 @@
+-- name: test_stream_load_csv_simd @sequential
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+CREATE TABLE enclose_on (
+    id INT NOT NULL,
+    a VARCHAR(65533),
+    b VARCHAR(65533),
+    c VARCHAR(65533)
+) DUPLICATE KEY (id)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+CREATE TABLE enclose_off LIKE enclose_on;
+-- result:
+-- !result
+CREATE TABLE plain_on LIKE enclose_on;
+-- result:
+-- !result
+CREATE TABLE plain_off LIKE enclose_on;
+-- result:
+-- !result
+CREATE TABLE fullwidth_on LIKE enclose_on;
+-- result:
+-- !result
+CREATE TABLE fullwidth_off LIKE enclose_on;
+-- result:
+-- !result
+update information_schema.be_configs set value = "true" where name = "enable_simd_csv";
+-- result:
+-- !result
+select distinct value from information_schema.be_configs where name = "enable_simd_csv";
+-- result:
+true
+-- !result
+shell: curl -s --location-trusted -u root: -H "Expect:100-continue" -H "column_separator:," -H 'enclose:"' -H 'escape:\' -T ${root_path}/sql/test_stream_load/data/csv_simd_enclose.csv -XPUT ${url}/api/db_${uuid0}/enclose_on/_stream_load | jq -r '.Status, .NumberLoadedRows, .NumberFilteredRows'
+-- result:
+0
+Success
+120
+0
+-- !result
+shell: curl -s --location-trusted -u root: -H "Expect:100-continue" -H "column_separator:," -T ${root_path}/sql/test_stream_load/data/csv_simd_plain.csv -XPUT ${url}/api/db_${uuid0}/plain_on/_stream_load | jq -r '.Status, .NumberLoadedRows, .NumberFilteredRows'
+-- result:
+0
+Success
+120
+0
+-- !result
+shell: curl -s --location-trusted -u root: -H "Expect:100-continue" -H "column_separator:，" -H 'enclose:"' -H 'escape:\' -T ${root_path}/sql/test_stream_load/data/csv_simd_fullwidth.csv -XPUT ${url}/api/db_${uuid0}/fullwidth_on/_stream_load | jq -r '.Status, .NumberLoadedRows, .NumberFilteredRows'
+-- result:
+0
+Success
+60
+0
+-- !result
+update information_schema.be_configs set value = "false" where name = "enable_simd_csv";
+-- result:
+-- !result
+select distinct value from information_schema.be_configs where name = "enable_simd_csv";
+-- result:
+false
+-- !result
+shell: curl -s --location-trusted -u root: -H "Expect:100-continue" -H "column_separator:," -H 'enclose:"' -H 'escape:\' -T ${root_path}/sql/test_stream_load/data/csv_simd_enclose.csv -XPUT ${url}/api/db_${uuid0}/enclose_off/_stream_load | jq -r '.Status, .NumberLoadedRows, .NumberFilteredRows'
+-- result:
+0
+Success
+120
+0
+-- !result
+shell: curl -s --location-trusted -u root: -H "Expect:100-continue" -H "column_separator:," -T ${root_path}/sql/test_stream_load/data/csv_simd_plain.csv -XPUT ${url}/api/db_${uuid0}/plain_off/_stream_load | jq -r '.Status, .NumberLoadedRows, .NumberFilteredRows'
+-- result:
+0
+Success
+120
+0
+-- !result
+shell: curl -s --location-trusted -u root: -H "Expect:100-continue" -H "column_separator:，" -H 'enclose:"' -H 'escape:\' -T ${root_path}/sql/test_stream_load/data/csv_simd_fullwidth.csv -XPUT ${url}/api/db_${uuid0}/fullwidth_off/_stream_load | jq -r '.Status, .NumberLoadedRows, .NumberFilteredRows'
+-- result:
+0
+Success
+60
+0
+-- !result
+update information_schema.be_configs set value = "true" where name = "enable_simd_csv";
+-- result:
+-- !result
+sync;
+-- result:
+-- !result
+select count(*) from enclose_on x full join enclose_off y on x.id = y.id where not (x.a <=> y.a and x.b <=> y.b and x.c <=> y.c);
+-- result:
+0
+-- !result
+select count(*) from plain_on x full join plain_off y on x.id = y.id where not (x.a <=> y.a and x.b <=> y.b and x.c <=> y.c);
+-- result:
+0
+-- !result
+select count(*) from fullwidth_on x full join fullwidth_off y on x.id = y.id where not (x.a <=> y.a and x.b <=> y.b and x.c <=> y.c);
+-- result:
+0
+-- !result
+select count(*), sum(length(a)), sum(length(b)), sum(length(c)), sum(crc32(a)), sum(crc32(b)), sum(crc32(c)) from enclose_on;
+-- result:
+120	14230	14065	13958	286452932275	221501761199	244547601049
+-- !result
+select count(*), sum(length(a)), sum(length(b)), sum(length(c)), sum(crc32(a)), sum(crc32(b)), sum(crc32(c)) from plain_on;
+-- result:
+120	12833	17371	15853	262339358084	229822924513	257773828213
+-- !result
+select count(*), sum(length(a)), sum(length(b)), sum(length(c)), sum(crc32(a)), sum(crc32(b)), sum(crc32(c)) from fullwidth_on;
+-- result:
+60	8535	8644	6301	134257525668	137153347557	133417294165
+-- !result
+select id, a, b, c from enclose_on where id <= 2 order by id;
+-- result:
+1	你好，世界	plain	x
+2	hello, "world"	say "你好"	数据库
+-- !result
+select id, a, replace(b, '\\', '<BACKSLASH>'), c from enclose_on where id = 3;
+-- result:
+3	a,b	back<BACKSLASH>slash	逗号,在引号里
+-- !result
+select id, length(a), length(b), c from enclose_on where id in (4, 5) order by id;
+-- result:
+4	300	64	yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+5	65	64	"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
+-- !result
+select id, replace(a, '\n', '<LF>'), length(b), replace(c, '\\', '<BACKSLASH>') from enclose_on where id = 6;
+-- result:
+6	two<LF>lines	64	end<BACKSLASH>
+-- !result
+select id, a, b, c from plain_on where id = 1;
+-- result:
+1	你好	世界	！
+-- !result
+select id, length(a), length(b), length(c) from plain_on where id in (2, 3, 4) order by id;
+-- result:
+2	300	64	63
+3	255	256	257
+4	1	900	1
+-- !result
+select id, a, b, c from fullwidth_on where id <= 2 order by id;
+-- result:
+1	你好！世界	（plain）	x
+2	a,b	逗号，在引号里	？
+-- !result
+select id, length(a), length(b), right(c, 4) from fullwidth_on where id = 3;
+-- result:
+3	120	66	：：：x
+-- !result
+drop database db_${uuid0};
+-- result:
+-- !result
+CLEANUP {
+    update information_schema.be_configs set value = "true" where name = "enable_simd_csv";
+} END CLEANUP

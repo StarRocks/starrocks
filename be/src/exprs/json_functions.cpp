@@ -926,6 +926,9 @@ StatusOr<ColumnPtr> JsonFunctions::_full_json_length(FunctionContext* context, c
 }
 
 StatusOr<ColumnPtr> JsonFunctions::json_keys(FunctionContext* context, const Columns& columns) {
+    // An all-NULL argument is a const column whose data column is no JsonColumn, so it must not reach the
+    // is_flat_json() probe below
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     if (columns.size() < 2) {
         return _json_keys_without_path(context, columns);
     }
@@ -1091,6 +1094,8 @@ static StatusOr<JsonValue> _remove_json_paths_core(JsonValue* json_value,
                                                    vpack::Builder* builder);
 
 StatusOr<ColumnPtr> JsonFunctions::json_remove(FunctionContext* context, const Columns& columns) {
+    // Like MySQL, a NULL document or path makes the result NULL. A constant NULL argument returns here; a NULL in a
+    // nullable path column is handled per row below.
     RETURN_IF_COLUMNS_ONLY_NULL(columns);
     RETURN_IF(columns.size() < 2,
               Status::InvalidArgument("json_remove requires at least 2 arguments: json_doc and path"));
@@ -1150,20 +1155,26 @@ StatusOr<ColumnPtr> JsonFunctions::json_remove(FunctionContext* context, const C
         } else {
             // Some paths are non-constant, parse them for each row
             std::vector<JsonPath> row_paths = valid_paths; // Start with pre-parsed constant paths
+            bool has_null_path = false;
 
             for (size_t path_idx = 0; path_idx < path_viewers.size(); path_idx++) {
-                bool is_constant = columns[path_idx + 1]->is_constant();
-
-                if (!is_constant) {
-                    // Parse non-constant paths for each row
-                    if (!path_viewers[path_idx].is_null(row)) {
-                        Slice path_str = path_viewers[path_idx].value(row);
-                        auto jsonpath = JsonPath::parse(path_str);
-                        if (jsonpath.ok()) {
-                            row_paths.emplace_back(jsonpath.value());
-                        }
-                    }
+                if (columns[path_idx + 1]->is_constant()) {
+                    continue;
                 }
+                // Parse non-constant paths for each row; a NULL path makes the row NULL
+                if (path_viewers[path_idx].is_null(row)) {
+                    has_null_path = true;
+                    break;
+                }
+                Slice path_str = path_viewers[path_idx].value(row);
+                auto jsonpath = JsonPath::parse(path_str);
+                if (jsonpath.ok()) {
+                    row_paths.emplace_back(jsonpath.value());
+                }
+            }
+            if (has_null_path) {
+                result.append_null();
+                continue;
             }
 
             // Build lookup structures for this row (including non-constant paths)

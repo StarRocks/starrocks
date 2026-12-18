@@ -34,7 +34,17 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
 #include <iostream>
+#include <limits>
+#include <list>
+#include <random>
+#include <type_traits>
+#include <vector>
 
 #include "base/coding.h"
 #include "base/compression/block_compression.h"
@@ -42,6 +52,7 @@
 #include "base/testutil/assert.h"
 #include "base/types/decimal12.h"
 #include "base/uid_util.h"
+#include "base/utility/alignment.h"
 #include "base/utility/defer_op.h"
 #include "cache/mem_cache/page_handle.h"
 #include "column/array_column.h"
@@ -54,6 +65,7 @@
 #include "column/fixed_length_column.h"
 #include "column/geo_column.h"
 #include "column/nullable_column.h"
+#include "column/runtime_type_traits.h"
 #include "column/vectorized_fwd.h"
 #include "common/config_rowset_fwd.h"
 #include "fs/fs_memory.h"
@@ -64,13 +76,19 @@
 #include "storage/lake/index_delta_group_loader.h"
 #include "storage/olap_common.h"
 #include "storage/rowset/binary_plain_page.h"
+#include "storage/rowset/bitshuffle_page.h"
+#include "storage/rowset/bitshuffle_wrapper.h"
 #include "storage/rowset/column_reader.h"
 #include "storage/rowset/column_writer.h"
 #include "storage/rowset/default_value_column_iterator.h"
+#include "storage/rowset/encoding_info.h"
 #include "storage/rowset/ordinal_page_index.h"
 #include "storage/rowset/page_io.h"
+#include "storage/rowset/parsed_page.h"
+#include "storage/rowset/rle_page.h"
 #include "storage/rowset/scalar_column_iterator.h"
 #include "storage/rowset/segment.h"
+#include "storage/rowset/storage_page_decoder.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet_schema_helper.h"
 #include "storage/types.h"
@@ -99,6 +117,23 @@ protected:
 
     template <uint32_t version>
     void test_int_array(const std::string& null_encoding = "0");
+
+    template <LogicalType type, uint32_t version>
+    void test_dict_encoded_float_bits(const std::vector<RunTimeCppType<type>>& values);
+
+    template <LogicalType type, uint32_t version>
+    void test_zone_map_skips_nan();
+
+    // A column of |num_rows| rows that cycles through |cycle|.
+    template <typename T>
+    static std::vector<T> repeat_cycle(const std::vector<T>& cycle, size_t num_rows) {
+        std::vector<T> values;
+        values.reserve(num_rows);
+        for (size_t i = 0; i < num_rows; i++) {
+            values.push_back(cycle[i % cycle.size()]);
+        }
+        return values;
+    }
 
     template <LogicalType type>
     MutableColumnPtr numeric_data(int null_ratio);
@@ -610,6 +645,372 @@ TEST_F(ColumnReaderWriterTest, bitshuffle_null_padding_does_not_affect_next_page
     }
 }
 
+namespace {
+// Nullable BOOLEAN values, about 30% NULL; NULL rows store false, as the column writer does.
+struct NullableBooleans {
+    std::vector<uint8_t> values;
+    std::vector<uint8_t> nulls;
+};
+
+NullableBooleans random_nullable_booleans(size_t rows, uint32_t seed) {
+    std::mt19937 rng(seed);
+    NullableBooleans r;
+    r.values.resize(rows);
+    r.nulls.resize(rows);
+    for (size_t i = 0; i < rows; ++i) {
+        r.nulls[i] = rng() % 10 < 3;
+        r.values[i] = r.nulls[i] ? 0 : rng() % 2;
+    }
+    return r;
+}
+
+void expect_boolean_row(const NullableBooleans& src, const Column& dst, size_t dst_index, size_t row) {
+    const auto& nc = down_cast<const NullableColumn&>(dst);
+    ASSERT_EQ(src.nulls[row] != 0, nc.is_null(dst_index)) << "row " << row;
+    if (!src.nulls[row]) {
+        ASSERT_EQ(src.values[row], down_cast<const BooleanColumn*>(nc.data_column().get())->immutable_data()[dst_index])
+                << "row " << row;
+    }
+}
+} // namespace
+
+// Segments written before RlePageBuilder capped its value count keep a nullable BOOLEAN column in one RLE page of all
+// their rows, and reads decode only the blocks of null flags they touch. Check every read path against the source.
+TEST_F(ColumnReaderWriterTest, read_nullable_boolean_column_in_one_page) {
+    const auto saved_null_encoding = config::null_encoding;
+    DeferOp restore([&] { config::null_encoding = saved_null_encoding; });
+    const size_t kRows = 200003; // 25 blocks of null flags, the last one partial
+    for (int null_encoding : {0, 1}) {
+        config::null_encoding = null_encoding;
+        auto src = random_nullable_booleans(kRows, null_encoding + 1);
+        ColumnMetaPB meta;
+        auto opts = make_writer_opts<TYPE_BOOLEAN, RLE, 2>(&meta, true, false);
+        opts.data_page_size = 1 << 20; // room for all rows in one RLE page, as before the cap
+        const auto fname = TEST_DIR + "/" + generate_uuid_string() + ".data";
+        {
+            ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(fname));
+            TabletColumn column = make_tablet_column<TYPE_BOOLEAN>();
+            ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(opts, &column, wfile.get()));
+            ASSERT_OK(writer->init());
+            auto data = BooleanColumn::create();
+            data->get_data().assign(src.values.begin(), src.values.end());
+            auto nulls = NullColumn::create();
+            nulls->get_data().assign(src.nulls.begin(), src.nulls.end());
+            auto col = NullableColumn::create(std::move(data), std::move(nulls));
+            ASSERT_OK(writer->append(*col));
+            flush_column_writer(writer.get());
+            ASSERT_OK(wfile->close());
+        }
+        auto segment = create_dummy_segment(fname);
+        // ColumnReader::create takes the indexes out of the meta it gets, so each reader gets its own copy.
+        std::list<ColumnMetaPB> metas;
+        auto open_iterator = [&]() {
+            metas.push_back(meta);
+            return create_and_init_iterator(metas.back(), segment.get(), fname);
+        };
+        std::mt19937 rng(null_encoding + 7);
+
+        // Point reads, as late materialization does, each from a newly opened iterator.
+        for (int i = 0; i < 40; ++i) {
+            auto iter = open_iterator();
+            rowid_t row = rng() % kRows;
+            ASSERT_OK(iter->seek_to_ordinal(row));
+            ASSERT_EQ(kRows, down_cast<ScalarColumnIterator*>(iter.get())->get_current_page()->num_rows());
+            auto dst = ChunkFactory::column_from_field_type(TYPE_BOOLEAN, true);
+            size_t n = 1;
+            ASSERT_OK(iter->next_batch(&n, dst.get()));
+            ASSERT_EQ(1, n);
+            expect_boolean_row(src, *dst, 0, row);
+        }
+
+        auto iter = open_iterator();
+        // Rows spread over the page, read by rowid from one iterator.
+        {
+            std::vector<rowid_t> rowids;
+            for (rowid_t r = 7; r < kRows; r += 4099) {
+                rowids.push_back(r);
+            }
+            auto dst = ChunkFactory::column_from_field_type(TYPE_BOOLEAN, true);
+            ASSERT_OK(iter->fetch_values_by_rowid(rowids.data(), rowids.size(), dst.get()));
+            ASSERT_EQ(rowids.size(), dst->size());
+            for (size_t i = 0; i < rowids.size(); ++i) {
+                expect_boolean_row(src, *dst, i, rowids[i]);
+            }
+        }
+        // Sparse ranges, each crossing a block boundary of the null flags.
+        {
+            SparseRange<> range;
+            range.add(Range<>(8100, 8300));
+            range.add(Range<>(90000, 106500));
+            range.add(Range<>(kRows - 100, kRows));
+            auto dst = ChunkFactory::column_from_field_type(TYPE_BOOLEAN, true);
+            ASSERT_OK(iter->seek_to_ordinal(range.begin()));
+            ASSERT_OK(iter->next_batch(range, dst.get()));
+            ASSERT_EQ(range.span_size(), dst->size());
+            size_t offset = 0;
+            SparseRangeIterator<> range_iter = range.new_iterator();
+            while (range_iter.has_more()) {
+                Range<> r = range_iter.next(range.span_size());
+                for (size_t i = 0; i < r.span_size(); ++i) {
+                    expect_boolean_row(src, *dst, offset + i, r.begin() + i);
+                }
+                offset += r.span_size();
+            }
+        }
+        // A scan of the whole page.
+        {
+            ASSERT_OK(iter->seek_to_first());
+            auto dst = ChunkFactory::column_from_field_type(TYPE_BOOLEAN, true);
+            size_t n = kRows;
+            ASSERT_OK(iter->next_batch(&n, dst.get()));
+            ASSERT_EQ(kRows, n);
+            for (size_t i = 0; i < kRows; ++i) {
+                expect_boolean_row(src, *dst, i, i);
+            }
+        }
+        {
+            ASSERT_OK(iter->seek_to_first());
+            size_t null_count = 0;
+            ASSERT_OK(iter->null_count(&null_count));
+            ASSERT_EQ(static_cast<size_t>(std::count(src.nulls.begin(), src.nulls.end(), 1)), null_count);
+        }
+    }
+}
+
+// A one-page BOOLEAN column parsed directly: reads decode its null flags block by block. When the blocks don't decode
+// as expected, reads return what decoding all null flags at once returns (the behavior before): an error or the same
+// flags.
+TEST_F(ColumnReaderWriterTest, parse_one_page_boolean_null_flags) {
+    const size_t kRows = 200003;
+    const size_t kBlockRows = 8192; // bitshuffle's default block size for 1-byte elements
+    auto src = random_nullable_booleans(kRows, 11);
+    const EncodingInfo* encoding = nullptr;
+    ASSERT_OK(EncodingInfo::get(TYPE_BOOLEAN, RLE, &encoding));
+    PageBuilderOptions builder_opts;
+    builder_opts.data_page_size = 1 << 20;
+    RlePageBuilder<TYPE_BOOLEAN> builder(builder_opts);
+    ASSERT_EQ(kRows, builder.add(src.values.data(), kRows));
+    faststring* data = builder.finish();
+    const size_t rows_pad = ALIGN_UP(kRows, 8u);
+    std::vector<uint8_t> flags(rows_pad, 0);
+    memcpy(flags.data(), src.nulls.data(), kRows);
+    std::vector<uint8_t> nullmap(bitshuffle::compress_lz4_bound(rows_pad, 1, 0));
+    int64_t nullmap_size = bitshuffle::compress_lz4(flags.data(), nullmap.data(), rows_pad, 1, 0);
+    ASSERT_GT(nullmap_size, 0);
+    nullmap.resize(nullmap_size);
+    // Each block of null flags is a 4-byte big-endian size and its LZ4 data.
+    auto block_size = [](const std::vector<uint8_t>& nm, size_t offset) {
+        return (uint32_t(nm[offset]) << 24) | (uint32_t(nm[offset + 1]) << 16) | (uint32_t(nm[offset + 2]) << 8) |
+               uint32_t(nm[offset + 3]);
+    };
+    std::vector<size_t> block_offsets;
+    for (size_t offset = 0; offset < nullmap.size(); offset += 4 + block_size(nullmap, offset)) {
+        block_offsets.push_back(offset);
+    }
+    ASSERT_EQ((rows_pad + kBlockRows - 1) / kBlockRows, block_offsets.size());
+
+    // Parses a page of the BOOLEANs above, or of the given data.
+    auto parse = [&](const std::vector<uint8_t>& nm, std::unique_ptr<ParsedPage>* page,
+                     const faststring* page_data = nullptr, const EncodingInfo* page_encoding = nullptr) {
+        if (page_data == nullptr) {
+            page_data = data;
+            page_encoding = encoding;
+        }
+        DataPageFooterPB footer;
+        footer.set_first_ordinal(0);
+        footer.set_num_values(kRows);
+        footer.set_nullmap_size(nm.size());
+        footer.set_format_version(2);
+        footer.set_null_encoding(BITSHUFFLE_NULL);
+        auto* body = new std::vector<uint8_t>(page_data->data(), page_data->data() + page_data->size());
+        body->insert(body->end(), nm.begin(), nm.end());
+        Slice body_slice(body->data(), body->size());
+        return parse_page(page, PageHandle(body), body_slice, footer, page_encoding, PagePointer(0, body->size()), 0);
+    };
+    auto read_row = [&](const std::vector<uint8_t>& nm, size_t row, Column* dst) -> Status {
+        std::unique_ptr<ParsedPage> page;
+        RETURN_IF_ERROR(parse(nm, &page));
+        RETURN_IF_ERROR(page->seek(row));
+        size_t n = 1;
+        return page->read(dst, &n);
+    };
+
+    // Point reads, each from a newly parsed page, a read of the whole page, and the null count.
+    std::mt19937 rng(3);
+    for (int i = 0; i < 30; ++i) {
+        size_t row = rng() % kRows;
+        auto dst = ChunkFactory::column_from_field_type(TYPE_BOOLEAN, true);
+        ASSERT_OK(read_row(nullmap, row, dst.get()));
+        expect_boolean_row(src, *dst, 0, row);
+    }
+    {
+        std::unique_ptr<ParsedPage> page;
+        ASSERT_OK(parse(nullmap, &page));
+        auto dst = ChunkFactory::column_from_field_type(TYPE_BOOLEAN, true);
+        size_t n = kRows;
+        ASSERT_OK(page->read(dst.get(), &n));
+        ASSERT_EQ(kRows, n);
+        for (size_t i = 0; i < kRows; ++i) {
+            expect_boolean_row(src, *dst, i, i);
+        }
+    }
+    {
+        // Chunks that cross block boundaries, like a scan.
+        std::unique_ptr<ParsedPage> page;
+        ASSERT_OK(parse(nullmap, &page));
+        auto dst = ChunkFactory::column_from_field_type(TYPE_BOOLEAN, true);
+        for (size_t begin = 0; begin < kRows; begin += 5000) {
+            size_t n = std::min<size_t>(5000, kRows - begin);
+            ASSERT_OK(page->read(dst.get(), &n));
+        }
+        ASSERT_EQ(kRows, dst->size());
+        for (size_t i = 0; i < kRows; ++i) {
+            expect_boolean_row(src, *dst, i, i);
+        }
+    }
+    {
+        // Reads moving backward, twice: the second pass decodes blocks again until the page decodes all of them.
+        std::unique_ptr<ParsedPage> page;
+        ASSERT_OK(parse(nullmap, &page));
+        auto dst = ChunkFactory::column_from_field_type(TYPE_BOOLEAN, true);
+        std::vector<size_t> rows;
+        for (size_t pass = 0; pass < 2; ++pass) {
+            for (size_t b = block_offsets.size(); b-- > 0;) {
+                rows.push_back(std::min(b * kBlockRows + 7 + pass, kRows - 1));
+                rows.push_back(b * kBlockRows);
+            }
+        }
+        for (size_t r : rows) {
+            ASSERT_OK(page->seek(r));
+            size_t n = 1;
+            ASSERT_OK(page->read(dst.get(), &n));
+        }
+        for (size_t i = 0; i < rows.size(); ++i) {
+            expect_boolean_row(src, *dst, i, rows[i]);
+        }
+    }
+    {
+        std::unique_ptr<ParsedPage> page;
+        ASSERT_OK(parse(nullmap, &page));
+        ASSIGN_OR_ABORT(size_t null_count, page->read_null_count());
+        ASSERT_EQ(static_cast<size_t>(std::count(src.nulls.begin(), src.nulls.end(), 1)), null_count);
+    }
+
+    auto expect_like_whole_decode = [&](std::vector<uint8_t> nm, size_t row) {
+        std::vector<uint8_t> whole(rows_pad);
+        bool whole_ok = bitshuffle::decompress_lz4(nm.data(), whole.data(), rows_pad, 1, 0) >= 0;
+        auto dst = ChunkFactory::column_from_field_type(TYPE_BOOLEAN, true);
+        Status st = read_row(nm, row, dst.get());
+        if (!whole_ok) {
+            ASSERT_FALSE(st.ok()) << "row " << row;
+            return;
+        }
+        ASSERT_OK(st);
+        ASSERT_EQ(whole[row] != 0, dst->is_null(0)) << "row " << row;
+    };
+    const size_t block = 5;
+    const size_t row = block * kBlockRows + 100;
+    {
+        // Extra bytes after the last block: the block sizes no longer add up to the size of the null flags, so the
+        // page decodes all of them at once, which ignores the extra bytes.
+        auto nm = nullmap;
+        nm.insert(nm.end(), 4, 0);
+        expect_like_whole_decode(nm, row);
+    }
+    {
+        // A block whose LZ4 data holds only half of its rows, padded to its size: the block sizes still add up, the
+        // read fails to decode the block and decodes all null flags instead.
+        std::vector<uint8_t> half(bitshuffle::compress_lz4_bound(kBlockRows / 2, 1, kBlockRows / 2));
+        int64_t half_size = bitshuffle::compress_lz4(flags.data() + block * kBlockRows, half.data(), kBlockRows / 2, 1,
+                                                     kBlockRows / 2);
+        ASSERT_GT(half_size, 4);
+        size_t data_begin = block_offsets[block] + 4;
+        size_t data_size = block_size(nullmap, block_offsets[block]);
+        ASSERT_LE(static_cast<size_t>(half_size - 4), data_size);
+        auto nm = nullmap;
+        std::fill(nm.begin() + data_begin, nm.begin() + data_begin + data_size, 0);
+        std::copy(half.begin() + 4, half.begin() + half_size, nm.begin() + data_begin);
+        expect_like_whole_decode(nm, row);
+    }
+
+    // Null flags whose block 12 fails to decode, so that a read fails once it decodes all of them.
+    const size_t bad_block = 12;
+    auto bad_nm = nullmap;
+    std::fill_n(bad_nm.begin() + block_offsets[bad_block] + 4, block_size(nullmap, block_offsets[bad_block]), 0xFF);
+    {
+        std::vector<uint8_t> whole(rows_pad);
+        ASSERT_LT(bitshuffle::decompress_lz4(bad_nm.data(), whole.data(), rows_pad, 1, 0), 0);
+    }
+    ASSERT_EQ(25u, block_offsets.size());
+    {
+        // A read of the last block and then of blocks 0 to 11 decodes each block once. Reading blocks 0 to 5 again
+        // decodes 6 blocks again, no more than a quarter of the 25 blocks; block 6 makes it 7, and the page decodes
+        // all null flags, which fails on block 12.
+        std::unique_ptr<ParsedPage> page;
+        ASSERT_OK(parse(bad_nm, &page));
+        auto dst = ChunkFactory::column_from_field_type(TYPE_BOOLEAN, true);
+        auto read_at = [&](size_t row) -> Status {
+            RETURN_IF_ERROR(page->seek(row));
+            size_t n = 1;
+            return page->read(dst.get(), &n);
+        };
+        std::vector<size_t> rows{24 * kBlockRows + 1};
+        for (size_t b = 0; b < bad_block; ++b) {
+            rows.push_back(b * kBlockRows + 1);
+        }
+        for (size_t b = 0; b < 6; ++b) {
+            rows.push_back(b * kBlockRows + 2);
+        }
+        for (size_t r : rows) {
+            ASSERT_OK(read_at(r));
+        }
+        for (size_t i = 0; i < rows.size(); ++i) {
+            expect_boolean_row(src, *dst, i, rows[i]);
+        }
+        ASSERT_FALSE(read_at(6 * kBlockRows + 2).ok());
+    }
+    {
+        // A read that fails on block 12 after decoding blocks 10 and 11 over the window of the last read, which
+        // holds block 11, does not leave that window behind: reading block 11 again returns its own null flags.
+        // read_by_rowids needs BIT_SHUFFLE data.
+        const EncodingInfo* int_encoding = nullptr;
+        ASSERT_OK(EncodingInfo::get(TYPE_INT, BIT_SHUFFLE, &int_encoding));
+        BitshufflePageBuilder<TYPE_INT> int_builder(builder_opts);
+        std::vector<int32_t> ints(kRows, 1);
+        ASSERT_EQ(kRows, int_builder.add(reinterpret_cast<const uint8_t*>(ints.data()), kRows));
+        // Reads decompress a BIT_SHUFFLE page before parsing it.
+        faststring* encoded = int_builder.finish();
+        Slice int_slice(encoded->data(), encoded->size());
+        PageFooterPB int_footer;
+        int_footer.set_type(DATA_PAGE);
+        int_footer.mutable_data_page_footer()->set_nullmap_size(0);
+        std::unique_ptr<std::vector<uint8_t>> decoded;
+        ASSERT_OK(StoragePageDecoder::decode_page(&int_footer, 0, BIT_SHUFFLE, &decoded, &int_slice));
+        faststring int_data;
+        int_data.append(int_slice.data, int_slice.size);
+        std::unique_ptr<ParsedPage> page;
+        ASSERT_OK(parse(bad_nm, &page, &int_data, int_encoding));
+        auto dst = ChunkFactory::column_from_field_type(TYPE_INT, true);
+        rowid_t row = 11 * kBlockRows + 5;
+        size_t n = 1;
+        ASSERT_OK(page->read_by_rowids(dst.get(), &row, &n));
+        ASSERT_OK(page->seek(10 * kBlockRows));
+        n = 3 * kBlockRows;
+        ASSERT_FALSE(page->read(dst.get(), &n).ok());
+        std::vector<rowid_t> rowids;
+        for (rowid_t r = 11 * kBlockRows; r < 12 * kBlockRows; ++r) {
+            rowids.push_back(r);
+        }
+        dst = ChunkFactory::column_from_field_type(TYPE_INT, true);
+        n = rowids.size();
+        ASSERT_OK(page->read_by_rowids(dst.get(), rowids.data(), &n));
+        ASSERT_EQ(rowids.size(), n);
+        for (size_t i = 0; i < n; ++i) {
+            ASSERT_EQ(src.nulls[rowids[i]] != 0, dst->is_null(i)) << "row " << rowids[i];
+        }
+    }
+}
+
 // NOLINTNEXTLINE
 TEST_F(ColumnReaderWriterTest, test_double) {
     test_numeric_types<TYPE_DOUBLE>();
@@ -629,6 +1030,156 @@ TEST_F(ColumnReaderWriterTest, test_datetime) {
     test_nullable_data<TYPE_DATETIME, BIT_SHUFFLE, 1>(*col, "0");
     test_nullable_data<TYPE_DATETIME, BIT_SHUFFLE, 2>(*col, "0");
     test_nullable_data<TYPE_DATETIME, BIT_SHUFFLE, 2>(*col, "1");
+}
+
+// Writes |values| as a nullable FLOAT or DOUBLE column, every 7th row null, with dictionary encoding on for
+// non-string columns, so the column goes through DictColumnWriter. Checks that the writer chose dictionary
+// encoding and kept it for every page, and that every non-null value reads back with the bits it was written
+// with. type_info->cmp() is not used here: it takes +0.0 and -0.0 as equal.
+template <LogicalType type, uint32_t version>
+void ColumnReaderWriterTest::test_dict_encoded_float_bits(const std::vector<RunTimeCppType<type>>& values) {
+    using CppType = RunTimeCppType<type>;
+    static_assert(std::is_floating_point_v<CppType>);
+    using Bits = std::conditional_t<sizeof(CppType) == sizeof(uint32_t), uint32_t, uint64_t>;
+
+    const double old_ratio = config::dictionary_encoding_ratio_for_non_string_column;
+    config::dictionary_encoding_ratio_for_non_string_column = 0.7;
+    DeferOp reset_ratio([&]() { config::dictionary_encoding_ratio_for_non_string_column = old_ratio; });
+
+    auto src = ChunkFactory::column_from_field_type(type, true);
+    for (size_t i = 0; i < values.size(); i++) {
+        if (i % 7 == 6) {
+            src->append_nulls(1);
+        } else {
+            ASSERT_EQ(1u, src->append_numbers(&values[i], sizeof(CppType)));
+        }
+    }
+
+    ColumnMetaPB meta;
+    const std::string fname = TEST_DIR + "/" + generate_uuid_string() + ".data";
+    {
+        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(fname));
+        ColumnWriterOptions writer_opts = make_writer_opts<type, DEFAULT_ENCODING, version>(&meta);
+        TabletColumn column(STORAGE_AGGREGATE_NONE, type);
+        ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(writer_opts, &column, wfile.get()));
+        ASSERT_OK(writer->init());
+        ASSERT_OK(writer->append(*src));
+        flush_column_writer(writer.get());
+        ASSERT_OK(wfile->close());
+    }
+    ASSERT_EQ(DICT_ENCODING, meta.encoding());
+    ASSERT_TRUE(meta.all_dict_encoded());
+
+    auto segment = create_dummy_segment(fname);
+    auto iter = create_and_init_iterator(meta, segment.get(), fname);
+    ASSERT_OK(iter->seek_to_first());
+    auto dst = ChunkFactory::column_from_field_type(type, true);
+    size_t rows_read = src->size();
+    ASSERT_OK(iter->next_batch(&rows_read, dst.get()));
+    ASSERT_EQ(src->size(), rows_read);
+    ASSERT_EQ(src->size(), dst->size());
+    const auto decoded = GetStorageContainer<type>::get_data(dst);
+    for (size_t i = 0; i < values.size(); i++) {
+        ASSERT_EQ(src->is_null(i), dst->is_null(i)) << "row " << i;
+        if (!src->is_null(i)) {
+            ASSERT_EQ(std::bit_cast<Bits>(values[i]), std::bit_cast<Bits>(decoded[i])) << "row " << i;
+        }
+    }
+}
+
+// +0.0 and -0.0, whichever comes first, and NaNs of either sign and with a payload keep their bits through a
+// dictionary encoded DOUBLE column. A column of one repeated NaN is dictionary encoded as well: its copies take
+// one dictionary entry, so they count as one value when the writer decides the encoding.
+// NOLINTNEXTLINE
+TEST_F(ColumnReaderWriterTest, test_dict_encoded_double_keeps_bits) {
+    const double quiet_nan = std::numeric_limits<double>::quiet_NaN();
+    const double negative_nan = std::bit_cast<double>(std::bit_cast<uint64_t>(quiet_nan) | (uint64_t{1} << 63));
+    const double payload_nan = std::bit_cast<double>(std::bit_cast<uint64_t>(quiet_nan) | uint64_t{0x123});
+    const double inf = std::numeric_limits<double>::infinity();
+    ASSERT_TRUE(std::isnan(negative_nan));
+    ASSERT_TRUE(std::isnan(payload_nan));
+
+    const auto positive_zero_first =
+            repeat_cycle<double>({0.0, -0.0, quiet_nan, 1.5, negative_nan, payload_nan, -2.25, inf, -inf}, 2000);
+    test_dict_encoded_float_bits<TYPE_DOUBLE, 1>(positive_zero_first);
+    test_dict_encoded_float_bits<TYPE_DOUBLE, 2>(positive_zero_first);
+
+    const auto negative_zero_first =
+            repeat_cycle<double>({-0.0, 0.0, payload_nan, 1.5, quiet_nan, negative_nan, -2.25, -inf, inf}, 2000);
+    test_dict_encoded_float_bits<TYPE_DOUBLE, 1>(negative_zero_first);
+    test_dict_encoded_float_bits<TYPE_DOUBLE, 2>(negative_zero_first);
+
+    const std::vector<double> one_nan(2000, quiet_nan);
+    test_dict_encoded_float_bits<TYPE_DOUBLE, 1>(one_nan);
+    test_dict_encoded_float_bits<TYPE_DOUBLE, 2>(one_nan);
+}
+
+// NOLINTNEXTLINE
+TEST_F(ColumnReaderWriterTest, test_dict_encoded_float_keeps_bits) {
+    const float quiet_nan = std::numeric_limits<float>::quiet_NaN();
+    const float negative_nan = std::bit_cast<float>(std::bit_cast<uint32_t>(quiet_nan) | (uint32_t{1} << 31));
+    ASSERT_TRUE(std::isnan(negative_nan));
+
+    const auto positive_zero_first = repeat_cycle<float>({0.0f, -0.0f, quiet_nan, 1.5f, negative_nan}, 2000);
+    test_dict_encoded_float_bits<TYPE_FLOAT, 1>(positive_zero_first);
+    test_dict_encoded_float_bits<TYPE_FLOAT, 2>(positive_zero_first);
+
+    const auto negative_zero_first = repeat_cycle<float>({-0.0f, 0.0f, negative_nan, 1.5f, quiet_nan}, 2000);
+    test_dict_encoded_float_bits<TYPE_FLOAT, 1>(negative_zero_first);
+    test_dict_encoded_float_bits<TYPE_FLOAT, 2>(negative_zero_first);
+
+    const std::vector<float> one_nan(2000, quiet_nan);
+    test_dict_encoded_float_bits<TYPE_FLOAT, 1>(one_nan);
+    test_dict_encoded_float_bits<TYPE_FLOAT, 2>(one_nan);
+}
+
+// The zone map of a FLOAT or DOUBLE column leaves NaN out of the minimum and maximum. ScalarColumnWriter hands the
+// rows [1, NULL, 100, NaN] to the zone map as the runs [1] and [100, NaN]; std::minmax_element took the NaN as the
+// maximum of the second run, NaN > 1 is false, and the column recorded the maximum 1.
+template <LogicalType type, uint32_t version>
+void ColumnReaderWriterTest::test_zone_map_skips_nan() {
+    using CppType = RunTimeCppType<type>;
+    const CppType one = 1;
+    const CppType hundred = 100;
+    const CppType nan = std::numeric_limits<CppType>::quiet_NaN();
+    auto src = ChunkFactory::column_from_field_type(type, true);
+    ASSERT_EQ(1u, src->append_numbers(&one, sizeof(CppType)));
+    src->append_nulls(1);
+    ASSERT_EQ(1u, src->append_numbers(&hundred, sizeof(CppType)));
+    ASSERT_EQ(1u, src->append_numbers(&nan, sizeof(CppType)));
+
+    ColumnMetaPB meta;
+    const std::string fname = TEST_DIR + "/" + generate_uuid_string() + ".data";
+    {
+        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(fname));
+        ColumnWriterOptions writer_opts = make_writer_opts<type, BIT_SHUFFLE, version>(&meta);
+        TabletColumn column(STORAGE_AGGREGATE_NONE, type);
+        ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(writer_opts, &column, wfile.get()));
+        ASSERT_OK(writer->init());
+        ASSERT_OK(writer->append(*src));
+        flush_column_writer(writer.get());
+        ASSERT_OK(wfile->close());
+    }
+
+    const ZoneMapPB* segment_zone_map = nullptr;
+    for (const auto& index : meta.indexes()) {
+        if (index.type() == ZONE_MAP_INDEX) {
+            segment_zone_map = &index.zone_map_index().segment_zone_map();
+        }
+    }
+    ASSERT_NE(nullptr, segment_zone_map);
+    EXPECT_EQ("1", segment_zone_map->min());
+    EXPECT_EQ("100", segment_zone_map->max());
+    EXPECT_TRUE(segment_zone_map->has_null());
+    EXPECT_TRUE(segment_zone_map->has_not_null());
+}
+
+// NOLINTNEXTLINE
+TEST_F(ColumnReaderWriterTest, test_zone_map_skips_nan) {
+    test_zone_map_skips_nan<TYPE_DOUBLE, 1>();
+    test_zone_map_skips_nan<TYPE_DOUBLE, 2>();
+    test_zone_map_skips_nan<TYPE_FLOAT, 1>();
+    test_zone_map_skips_nan<TYPE_FLOAT, 2>();
 }
 
 TEST_F(ColumnReaderWriterTest, geo_v2_corruption_preserves_previous_page) {
@@ -929,6 +1480,77 @@ TEST_F(ColumnReaderWriterTest, test_array_fetch_by_rowid_offsets_only) {
     }
 }
 
+// Covers ParsedPageV2::read_by_rowids on a nullable v2 VARCHAR column: scattered, repeated
+// rowids spanning several pages, NULL rows mixed in, and a destination column that already
+// holds rows, so the null flags must be appended after the existing ones.
+// NOLINTNEXTLINE
+TEST_F(ColumnReaderWriterTest, test_nullable_varchar_fetch_by_rowid) {
+    const size_t kNumRows = 20000;
+    std::vector<std::string> values(kNumRows);
+    auto src = ChunkFactory::column_from_field_type(TYPE_VARCHAR, true);
+    for (size_t i = 0; i < kNumRows; ++i) {
+        if (i % 3 == 0) {
+            src->append_nulls(1);
+        } else {
+            values[i] = strings::Substitute("value_$0", i);
+            src->append_datum(Datum(Slice(values[i])));
+        }
+    }
+
+    ColumnMetaPB meta;
+    const std::string fname = TEST_DIR + "/" + generate_uuid_string() + ".data";
+    {
+        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(fname));
+        ColumnWriterOptions writer_opts = make_writer_opts<TYPE_VARCHAR, PLAIN_ENCODING, 2>(&meta);
+        TabletColumn column = create_varchar_key(1, true, 128);
+        ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(writer_opts, &column, wfile.get()));
+        ASSERT_OK(writer->init());
+        ASSERT_OK(writer->append(*src));
+        flush_column_writer(writer.get());
+        ASSERT_OK(wfile->close());
+    }
+
+    auto segment = create_dummy_segment(fname);
+    auto iter = create_and_init_iterator(meta, segment.get(), fname);
+
+    // Sorted rowids with duplicates: every 7th row, even ones repeated, plus the last row.
+    std::vector<rowid_t> rowids;
+    for (size_t i = 0; i < kNumRows; i += 7) {
+        rowids.push_back(i);
+        if (i % 2 == 0) {
+            rowids.push_back(i);
+        }
+    }
+    rowids.push_back(kNumRows - 1);
+
+    auto dst = ChunkFactory::column_from_field_type(TYPE_VARCHAR, true);
+    const std::string existing = "existing";
+    dst->append_nulls(1);
+    dst->append_datum(Datum(Slice(existing)));
+    const size_t kExisting = dst->size();
+
+    ASSERT_OK(iter->fetch_values_by_rowid(rowids.data(), rowids.size(), dst.get()));
+    ASSERT_EQ(kExisting + rowids.size(), dst->size());
+
+    auto* nullable_dst = down_cast<NullableColumn*>(dst.get());
+    ASSERT_EQ(dst->size(), nullable_dst->null_column_data().size());
+    ASSERT_TRUE(nullable_dst->has_null());
+    EXPECT_TRUE(dst->is_null(0));
+    EXPECT_FALSE(dst->is_null(1));
+    EXPECT_EQ(Slice(existing), dst->get(1).get_slice());
+
+    for (size_t i = 0; i < rowids.size(); ++i) {
+        const rowid_t rowid = rowids[i];
+        const size_t pos = kExisting + i;
+        if (rowid % 3 == 0) {
+            ASSERT_TRUE(dst->is_null(pos)) << " pos " << pos << " rowid " << rowid;
+        } else {
+            ASSERT_FALSE(dst->is_null(pos)) << " pos " << pos << " rowid " << rowid;
+            ASSERT_EQ(Slice(values[rowid]), dst->get(pos).get_slice()) << " pos " << pos << " rowid " << rowid;
+        }
+    }
+}
+
 TEST_F(ColumnReaderWriterTest, test_scalar_column_total_mem_footprint) {
     auto col = ChunkFactory::column_from_field_type(TYPE_INT, true);
     size_t count = 1024;
@@ -967,6 +1589,325 @@ TEST_F(ColumnReaderWriterTest, test_scalar_column_total_mem_footprint) {
         ASSERT_EQ(1024, meta.num_rows());
         ASSERT_EQ(1024 * 4 + 1024, reader->total_mem_footprint());
     }
+}
+
+namespace {
+
+// What the value slots of NULL rows hold in a test column.
+enum class NullSlotBytes { kRandom, kZero, kLastNonNull };
+
+// Builds |num_appends| appends of |rows_per_append| rows of a nullable TYPE column: row r holds value_of(r) and is
+// NULL when is_null(r). The value slot of a NULL row holds random bytes, zeros, or the value of the last non-NULL row
+// before it across the appends (zeros before the first one), like a column buffer reused from an earlier chunk.
+template <LogicalType TYPE, typename ValueOf, typename IsNull>
+std::vector<MutableColumnPtr> make_nullable_appends(size_t num_appends, size_t rows_per_append, ValueOf value_of,
+                                                    IsNull is_null, NullSlotBytes slots, uint64_t seed) {
+    using CppType = RunTimeCppType<TYPE>;
+    constexpr size_t kWidth = sizeof(CppType);
+    std::mt19937_64 rng(seed);
+    std::array<uint8_t, kWidth> last{};
+    std::vector<MutableColumnPtr> appends;
+    for (size_t a = 0; a < num_appends; a++) {
+        auto col = ChunkFactory::column_from_field_type(TYPE, true);
+        col->reserve(rows_per_append);
+        for (size_t i = 0; i < rows_per_append; i++) {
+            const CppType value = value_of(a * rows_per_append + i);
+            CHECK_EQ(1, col->append_numbers(&value, kWidth));
+        }
+        auto* nullable = down_cast<NullableColumn*>(col.get());
+        uint8_t* raw = down_cast<RunTimeColumnType<TYPE>*>(nullable->data_column_raw_ptr())->mutable_raw_data();
+        for (size_t i = 0; i < rows_per_append; i++) {
+            uint8_t* slot = raw + i * kWidth;
+            if (!is_null(a * rows_per_append + i)) {
+                memcpy(last.data(), slot, kWidth);
+                continue;
+            }
+            CHECK(col->set_null(i));
+            switch (slots) {
+            case NullSlotBytes::kRandom:
+                for (size_t b = 0; b < kWidth; b++) {
+                    slot[b] = static_cast<uint8_t>(rng());
+                }
+                break;
+            case NullSlotBytes::kZero:
+                memset(slot, 0, kWidth);
+                break;
+            case NullSlotBytes::kLastNonNull:
+                memcpy(slot, last.data(), kWidth);
+                break;
+            }
+        }
+        appends.emplace_back(std::move(col));
+    }
+    return appends;
+}
+
+// Writes |appends| as one column of v2 BIT_SHUFFLE pages, with ColumnWriterOptions::zero_null_slots set to |zero|, and
+// returns the bytes of the file.
+template <LogicalType TYPE>
+std::string write_nullable_appends(MemoryFileSystem* fs, const std::string& fname,
+                                   const std::vector<MutableColumnPtr>& appends, bool zero,
+                                   CompressionTypePB compression, ColumnMetaPB* meta) {
+    ASSIGN_OR_ABORT(auto wfile, fs->new_writable_file(fname));
+    ColumnWriterOptions writer_opts;
+    writer_opts.page_format = 2;
+    writer_opts.meta = meta;
+    meta->set_column_id(0);
+    meta->set_unique_id(0);
+    meta->set_type(TYPE);
+    meta->set_length(0);
+    meta->set_encoding(BIT_SHUFFLE);
+    meta->set_compression(compression);
+    meta->set_is_nullable(true);
+    writer_opts.need_zone_map = true;
+    writer_opts.zero_null_slots = zero;
+    TabletColumn column(STORAGE_AGGREGATE_NONE, TYPE);
+    ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(writer_opts, &column, wfile.get()));
+    CHECK(writer->init().ok());
+    for (const auto& col : appends) {
+        CHECK(writer->append(*col).ok());
+    }
+    CHECK(writer->finish().ok());
+    CHECK(writer->write_data().ok());
+    CHECK(writer->write_ordinal_index().ok());
+    CHECK(writer->write_zone_map().ok());
+    CHECK(wfile->close().ok());
+    ASSIGN_OR_ABORT(auto rfile, fs->new_random_access_file(fname));
+    ASSIGN_OR_ABORT(auto bytes, rfile->read_all());
+    return bytes;
+}
+
+} // namespace
+
+// A v2 page encodes the value slot of every row, NULL or not, and NullableColumn::append_nulls() leaves those slots
+// uninitialized. With zero_null_slots the page must not depend on what the slots held: it is the page of the same
+// rows with zeros there. Without it, high-entropy bytes there make the bitshuffle + LZ4 page much larger.
+TEST_F(ColumnReaderWriterTest, test_nullable_page_ignores_null_slot_bytes) {
+    // 8,192 BIGINT rows, every other one NULL: one 64 KB page.
+    auto value_of = [](size_t row) { return static_cast<int64_t>(row % 1000); };
+    auto is_null = [](size_t row) { return row % 2 == 0; };
+    auto write = [&](NullSlotBytes slots, bool zero, CompressionTypePB compression, const std::string& name) {
+        ColumnMetaPB meta;
+        return write_nullable_appends<TYPE_BIGINT>(
+                _fs.get(), strings::Substitute("$0/$1.data", TEST_DIR, name),
+                make_nullable_appends<TYPE_BIGINT>(1, 8192, value_of, is_null, slots, 42), zero, compression, &meta);
+    };
+
+    // Byte equality is checked on uncompressed pages: the LZ4 frame codec reuses a pooled context, and the first
+    // frame of a process (a fresh hash table) can come out a byte different from a later one of the same page.
+    const std::string kept_zero = write(NullSlotBytes::kZero, false, NO_COMPRESSION, "kept_zero");
+    const std::string zeroed_random = write(NullSlotBytes::kRandom, true, NO_COMPRESSION, "zeroed_random");
+    ASSERT_TRUE(zeroed_random == kept_zero) << zeroed_random.size() << " bytes vs " << kept_zero.size();
+    const std::string zeroed_last = write(NullSlotBytes::kLastNonNull, true, NO_COMPRESSION, "zeroed_last");
+    ASSERT_TRUE(zeroed_last == kept_zero) << zeroed_last.size() << " bytes vs " << kept_zero.size();
+    const std::string zeroed_zero = write(NullSlotBytes::kZero, true, NO_COMPRESSION, "zeroed_zero");
+    ASSERT_TRUE(zeroed_zero == kept_zero) << zeroed_zero.size() << " bytes vs " << kept_zero.size();
+
+    // Without zeroing, high-entropy bytes in the NULL slots make the bitshuffle + LZ4 page much larger.
+    const uint64_t kept_random_lz4 = write(NullSlotBytes::kRandom, false, LZ4_FRAME, "kept_random_lz4").size();
+    const uint64_t kept_zero_lz4 = write(NullSlotBytes::kZero, false, LZ4_FRAME, "kept_zero_lz4").size();
+    ASSERT_GT(kept_random_lz4, 2 * kept_zero_lz4);
+}
+
+// The values go to the page builder a block at a time, and a page can take only part of a block or of an append. The
+// zeroing must still cover every NULL row of every page, and the rows read back must equal the rows appended.
+TEST_F(ColumnReaderWriterTest, test_nullable_page_zeroing_across_pages) {
+    // A 64 KB page holds 8,192 BIGINT values and a block 512. Appends of 5,000 rows end a page in the middle of one;
+    // appends of 4,096 rows fill a page exactly, so the next append finds it full; an append of 20,000 rows spans
+    // more than two pages. The first ten rows are NULL.
+    const std::vector<std::pair<size_t, size_t>> shapes = {{3, 5000}, {4, 4096}, {2, 20000}};
+    auto value_of = [](size_t row) { return static_cast<int64_t>(1000000000000LL + row); };
+    auto is_null = [](size_t row) { return row < 10 || row % 3 == 0; };
+    for (const auto& [num_appends, rows_per_append] : shapes) {
+        SCOPED_TRACE(strings::Substitute("$0 appends of $1 rows", num_appends, rows_per_append));
+        const auto random_appends = make_nullable_appends<TYPE_BIGINT>(num_appends, rows_per_append, value_of, is_null,
+                                                                       NullSlotBytes::kRandom, 7);
+        const std::string fname = strings::Substitute("$0/across_pages_$1.data", TEST_DIR, rows_per_append);
+        ColumnMetaPB meta;
+        const std::string zeroed =
+                write_nullable_appends<TYPE_BIGINT>(_fs.get(), fname, random_appends, true, NO_COMPRESSION, &meta);
+        ColumnMetaPB zero_meta;
+        const std::string kept_zero = write_nullable_appends<TYPE_BIGINT>(
+                _fs.get(), fname + ".zero",
+                make_nullable_appends<TYPE_BIGINT>(num_appends, rows_per_append, value_of, is_null,
+                                                   NullSlotBytes::kZero, 7),
+                false, NO_COMPRESSION, &zero_meta);
+        ASSERT_TRUE(zeroed == kept_zero) << zeroed.size() << " bytes vs " << kept_zero.size();
+
+        auto segment = create_dummy_segment(fname);
+        auto iter = create_and_init_iterator(meta, segment.get(), fname);
+        ASSERT_OK(iter->seek_to_first());
+        auto dst = ChunkFactory::column_from_field_type(TYPE_BIGINT, true);
+        size_t rows_read = num_appends * rows_per_append;
+        dst->reserve(rows_read);
+        ASSERT_OK(iter->next_batch(&rows_read, dst.get()));
+        ASSERT_EQ(num_appends * rows_per_append, rows_read);
+        ASSERT_GE(_reader->num_data_pages(), 2);
+        TypeInfoPtr type_info = get_type_info(TYPE_BIGINT);
+        for (size_t r = 0; r < rows_read; r++) {
+            const Column& src = *random_appends[r / rows_per_append];
+            ASSERT_EQ(0, type_info->cmp(src.get(r % rows_per_append), dst->get(r))) << "row " << r;
+        }
+    }
+}
+
+// The check and the copy have a loop for each value width. Each width below must come out as the same rows with zeros
+// in the NULL slots, across blocks and pages, and read back unchanged.
+TEST_F(ColumnReaderWriterTest, test_nullable_page_zeroing_widths) {
+    auto is_null = [](size_t row) { return row < 5 || row % 3 == 0; };
+    auto check = [&](auto type_tag, auto value_of) {
+        constexpr LogicalType TYPE = decltype(type_tag)::value;
+        SCOPED_TRACE(logical_type_to_string(TYPE));
+        const size_t num_appends = 3;
+        const size_t rows_per_append = 1500;
+        const auto random_appends = make_nullable_appends<TYPE>(num_appends, rows_per_append, value_of, is_null,
+                                                                NullSlotBytes::kRandom, 11);
+        const std::string fname = strings::Substitute("$0/widths_$1.data", TEST_DIR, logical_type_to_string(TYPE));
+        ColumnMetaPB meta;
+        const std::string zeroed =
+                write_nullable_appends<TYPE>(_fs.get(), fname, random_appends, true, NO_COMPRESSION, &meta);
+        ColumnMetaPB zero_meta;
+        const std::string kept_zero = write_nullable_appends<TYPE>(
+                _fs.get(), fname + ".zero",
+                make_nullable_appends<TYPE>(num_appends, rows_per_append, value_of, is_null, NullSlotBytes::kZero, 11),
+                false, NO_COMPRESSION, &zero_meta);
+        ASSERT_TRUE(zeroed == kept_zero) << zeroed.size() << " bytes vs " << kept_zero.size();
+
+        auto segment = create_dummy_segment(fname);
+        auto iter = create_and_init_iterator(meta, segment.get(), fname);
+        ASSERT_OK(iter->seek_to_first());
+        auto dst = ChunkFactory::column_from_field_type(TYPE, true);
+        size_t rows_read = num_appends * rows_per_append;
+        dst->reserve(rows_read);
+        ASSERT_OK(iter->next_batch(&rows_read, dst.get()));
+        ASSERT_EQ(num_appends * rows_per_append, rows_read);
+        TypeInfoPtr type_info = get_type_info(TYPE);
+        for (size_t r = 0; r < rows_read; r++) {
+            const Column& src = *random_appends[r / rows_per_append];
+            ASSERT_EQ(0, type_info->cmp(src.get(r % rows_per_append), dst->get(r))) << "row " << r;
+        }
+    };
+    using LargeInt = RunTimeCppType<TYPE_LARGEINT>;
+    check(std::integral_constant<LogicalType, TYPE_TINYINT>(),
+          [](size_t row) { return static_cast<int8_t>(row % 100); });
+    check(std::integral_constant<LogicalType, TYPE_SMALLINT>(), [](size_t row) { return static_cast<int16_t>(row); });
+    check(std::integral_constant<LogicalType, TYPE_INT>(), [](size_t row) { return static_cast<int32_t>(row * 7); });
+    check(std::integral_constant<LogicalType, TYPE_BIGINT>(),
+          [](size_t row) { return static_cast<int64_t>(1000000000000LL + row); });
+    check(std::integral_constant<LogicalType, TYPE_DOUBLE>(), [](size_t row) { return 1000.5 + row; });
+    check(std::integral_constant<LogicalType, TYPE_DATETIME>(), [](size_t row) {
+        return TimestampValue::create(2026, 11, 23, 10, 20, 1).add<TimeUnit::SECOND>(static_cast<int>(row));
+    });
+    check(std::integral_constant<LogicalType, TYPE_LARGEINT>(),
+          [](size_t row) { return (LargeInt(1) << 100) + static_cast<LargeInt>(row); });
+}
+
+// The block check and copy, called directly for every width that has its own loop and for one that takes the generic
+// loop (5 bytes), so the widths of the legacy and 256-bit types are covered without building such columns.
+TEST_F(ColumnReaderWriterTest, test_zero_null_slots_of_block_widths) {
+    std::mt19937_64 rng(5);
+    for (size_t width : std::vector<size_t>{1, 2, 3, 4, 5, 8, 12, 16, 32}) {
+        SCOPED_TRACE(width);
+        const size_t count = 37;
+        std::vector<uint8_t> src(count * width);
+        std::vector<uint8_t> flags(count);
+        for (size_t i = 0; i < count; i++) {
+            flags[i] = i % 3 == 0 ? 1 : 0;
+            for (size_t b = 0; b < width; b++) {
+                src[i * width + b] = static_cast<uint8_t>(rng() | 1);
+            }
+        }
+        std::vector<uint8_t> dst(count * width, 0xAB);
+        ASSERT_TRUE(ScalarColumnWriter::zero_null_slots_of_block(src.data(), flags.data(), count, width, dst.data()));
+        for (size_t i = 0; i < count * width; i++) {
+            ASSERT_EQ(flags[i / width] != 0 ? 0 : src[i], dst[i]) << "byte " << i;
+        }
+
+        // NULL slots that already hold zero: nothing to copy, and |dst| keeps what it held.
+        for (size_t i = 0; i < count; i += 3) {
+            memset(src.data() + i * width, 0, width);
+        }
+        std::vector<uint8_t> untouched(count * width, 0xCD);
+        ASSERT_FALSE(
+                ScalarColumnWriter::zero_null_slots_of_block(src.data(), flags.data(), count, width, untouched.data()));
+        ASSERT_TRUE(std::all_of(untouched.begin(), untouched.end(), [](uint8_t b) { return b == 0xCD; }));
+    }
+
+    ColumnWriterOptions opts;
+    opts.meta = nullptr; // The constructor leaves it unset, and to_string() prints it when it is set.
+    opts.zero_null_slots = true;
+    ASSERT_NE(std::string::npos, opts.to_string().find("zero_null_slots=1"));
+}
+
+// The flat JSON flattener fills a sub-column with NullableColumn::append_nulls() for the rows that lack its key, which
+// leaves their value slots as whatever the column's memory held. Built that way, row by row, and with bytes in those
+// slots, the column must still come out as the same rows with zeros in the NULL slots.
+TEST_F(ColumnReaderWriterTest, test_nullable_page_zeroing_append_nulls) {
+    const size_t rows = 8192;
+    auto value_of = [](size_t row) { return static_cast<int64_t>(row % 1000); };
+    auto is_null = [](size_t row) { return row % 3 != 0; };
+    auto col = ChunkFactory::column_from_field_type(TYPE_BIGINT, true);
+    for (size_t row = 0; row < rows; row++) {
+        if (is_null(row)) {
+            ASSERT_TRUE(col->append_nulls(1));
+        } else {
+            const int64_t value = value_of(row);
+            ASSERT_EQ(1u, col->append_numbers(&value, sizeof(value)));
+        }
+    }
+    // Put bytes the memory could have held into the NULL slots. They are written here rather than read back from
+    // whatever append_nulls() left, which the test cannot read: those slots hold no value.
+    auto* nullable = down_cast<NullableColumn*>(col.get());
+    auto* slots = reinterpret_cast<int64_t*>(
+            down_cast<RunTimeColumnType<TYPE_BIGINT>*>(nullable->data_column_raw_ptr())->mutable_raw_data());
+    for (size_t row = 0; row < rows; row++) {
+        if (is_null(row)) {
+            slots[row] = static_cast<int64_t>(0x5a5a5a5a5a5a5a5aLL ^ static_cast<int64_t>(row));
+        }
+    }
+    std::vector<MutableColumnPtr> appends;
+    appends.emplace_back(std::move(col));
+    ColumnMetaPB meta;
+    const std::string zeroed = write_nullable_appends<TYPE_BIGINT>(_fs.get(), TEST_DIR + "/append_nulls.data", appends,
+                                                                   true, NO_COMPRESSION, &meta);
+    ColumnMetaPB zero_meta;
+    const std::string kept_zero = write_nullable_appends<TYPE_BIGINT>(
+            _fs.get(), TEST_DIR + "/append_nulls_zero.data",
+            make_nullable_appends<TYPE_BIGINT>(1, rows, value_of, is_null, NullSlotBytes::kZero, 13), false,
+            NO_COMPRESSION, &zero_meta);
+    ASSERT_TRUE(zeroed == kept_zero) << zeroed.size() << " bytes vs " << kept_zero.size();
+}
+
+// The two ends of what zeroing saves on a nullable BIGINT page.
+// - Most: 95% of the rows NULL with high-entropy bytes in their slots and every other row the same value, so the page
+//   is nearly all slot bytes, and zeroed they compress to almost nothing. Measured with the default LZ4_FRAME
+//   compression.
+// - Nothing: a column without NULL rows (a key every document has), or one whose NULL slots already hold zero (memory
+//   fresh from the system), where the page is the same bytes either way. Compared without the outer compression:
+//   the LZ4 frame codec borrows a pooled context, and the same page can come out a byte apart from a fresh one.
+TEST_F(ColumnReaderWriterTest, test_nullable_page_zeroing_gain_bounds) {
+    const size_t rows = 8192; // one 64 KB page
+    auto constant = [](size_t) { return static_cast<int64_t>(42); };
+    auto write = [&](const std::string& name, auto is_null, NullSlotBytes slots, bool zero,
+                     CompressionTypePB compression) {
+        ColumnMetaPB meta;
+        return write_nullable_appends<TYPE_BIGINT>(
+                _fs.get(), TEST_DIR + "/gain_" + name + ".data",
+                make_nullable_appends<TYPE_BIGINT>(1, rows, constant, is_null, slots, 21), zero, compression, &meta);
+    };
+
+    auto mostly_null = [](size_t row) { return row % 20 != 0; };
+    const size_t kept = write("most_kept", mostly_null, NullSlotBytes::kRandom, false, LZ4_FRAME).size();
+    const size_t zeroed = write("most_zeroed", mostly_null, NullSlotBytes::kRandom, true, LZ4_FRAME).size();
+    LOG(INFO) << "95% NULL rows with random slot bytes: " << kept << " bytes kept, " << zeroed << " bytes zeroed";
+    ASSERT_GT(kept, 10 * zeroed);
+
+    auto never_null = [](size_t) { return false; };
+    ASSERT_TRUE(write("none_kept", never_null, NullSlotBytes::kRandom, false, NO_COMPRESSION) ==
+                write("none_zeroed", never_null, NullSlotBytes::kRandom, true, NO_COMPRESSION));
+    auto half_null = [](size_t row) { return row % 2 == 0; };
+    ASSERT_TRUE(write("zero_kept", half_null, NullSlotBytes::kZero, false, NO_COMPRESSION) ==
+                write("zero_zeroed", half_null, NullSlotBytes::kZero, true, NO_COMPRESSION));
 }
 
 TEST_F(ColumnReaderWriterTest, test_large_varchar_column_writer) {

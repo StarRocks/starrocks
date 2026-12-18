@@ -870,6 +870,35 @@ TEST_F(OrcFileWriterTest, TestFactory) {
     ASSERT_OK(maybe_writer.status());
 }
 
+// By default a file that already has the name is kept and creating the writer fails, as file systems that can tell
+// (HDFS, local disks) enforce; with overwrite_existing, which allow_overwrite sets, the file is truncated instead.
+TEST_F(OrcFileWriterTest, TestFactoryOverwriteExisting) {
+    std::vector<TypeDescriptor> type_descs{TYPE_BOOLEAN_DESC};
+    auto column_names = _make_type_names(type_descs);
+    auto fs = std::make_shared<MemoryFileSystem>();
+    const std::string earlier_content = "earlier unload";
+    {
+        ASSIGN_OR_ABORT(auto file, fs->new_writable_file("/orders_0.orc"));
+        ASSERT_OK(file->append(earlier_content));
+        ASSERT_OK(file->close());
+    }
+
+    auto keeping = formats::ORCFileWriterFactory(fs, TCompressionType::NO_COMPRESSION, {}, column_names,
+                                                 ColumnSlotIdEvaluator::from_types(type_descs), nullptr, nullptr);
+    ASSERT_OK(keeping.init());
+    ASSERT_TRUE(keeping.create("/orders_0.orc").status().is_already_exist());
+    ASSIGN_OR_ABORT(auto kept_size, fs->get_file_size("/orders_0.orc"));
+    ASSERT_EQ(earlier_content.size(), kept_size);
+
+    auto overwriting = formats::ORCFileWriterFactory(fs, TCompressionType::NO_COMPRESSION, {}, column_names,
+                                                     ColumnSlotIdEvaluator::from_types(type_descs), nullptr, nullptr);
+    overwriting.set_overwrite_existing(true);
+    ASSERT_OK(overwriting.init());
+    ASSERT_OK(overwriting.create("/orders_0.orc").status());
+    ASSIGN_OR_ABORT(auto truncated_size, fs->get_file_size("/orders_0.orc"));
+    ASSERT_EQ(uint64_t{0}, truncated_size);
+}
+
 TEST_F(OrcFileWriterTest, TestOrcPatchedBaseWrongBaseWidth) {
     std::vector<TypeDescriptor> type_descs{TYPE_BIGINT_DESC};
     auto column_names = _make_type_names(type_descs);

@@ -852,6 +852,51 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：Arrow Flight SQL サーバーが受け付けるリクエストヘッダーの合計サイズの上限（バイト）。1 つの gRPC リクエストのすべてのヘッダーを合計して数えます。Arrow Flight SQL セッションの最初のリクエストはクライアントの認証情報をヘッダーで運び、ユーザーの所属グループを列挙した JWT はグループ数に応じて大きくなります。Microsoft Entra ID が 1 つのトークンに入れるグループ ID は最大 200 個で、約 10 KB になります。gRPC のデフォルトの 8 KB では認証が始まる前にこのようなリクエストが拒否されるため、デフォルト値は `http_max_header_size` に合わせています。クライアントがより大きなトークンを送る場合は値を大きくしてください。変更後は FE の再起動が必要です。
 - 導入時期：v4.2
 
+### `arrow_flight_ssl_enable`
+
+- デフォルト：false
+- タイプ：Boolean
+- 単位：-
+- 変更可能：No
+- 説明：FE の Arrow Flight SQL サーバーが TLS（`grpc+tls://`）で提供されるかどうか。FE が Arrow Flight SQL のリクエストを他の FE に転送するときも TLS を使用します。`arrow_flight_ssl_cert_file` と `arrow_flight_ssl_key_file` が必要です。これらが存在しない、読み取れない、秘密鍵が証明書と一致しない、または証明書の有効期限が切れているかまだ有効でない場合、FE は起動しません。BE の Arrow Flight サーバーへの接続は対象外で、平文のままです。クラスターのすべての FE で同じ設定を使用する必要があります。変更後は FE の再起動が必要です。
+- 導入時期：-
+
+### `arrow_flight_ssl_cert_file`
+
+- デフォルト：空文字列
+- タイプ：String
+- 単位：-
+- 変更可能：No
+- 説明：Arrow Flight SQL サーバーの証明書（チェーン）を含む PEM ファイル。他の FE、およびクエリ結果を取得するクライアントは、FE が公開しているホスト（通常は IP アドレス）で接続するため、証明書はそのホストに対して有効である必要があります。変更後は FE の再起動が必要です。
+- 導入時期：-
+
+### `arrow_flight_ssl_key_file`
+
+- デフォルト：空文字列
+- タイプ：String
+- 単位：-
+- 変更可能：No
+- 説明：`arrow_flight_ssl_cert_file` の秘密鍵を含む PEM ファイル。暗号化されておらず、PKCS#8（`-----BEGIN PRIVATE KEY-----`）または PKCS#1（`-----BEGIN RSA PRIVATE KEY-----`）形式である必要があります。変更後は FE の再起動が必要です。
+- 導入時期：-
+
+### `arrow_flight_ssl_ca_cert_file`
+
+- デフォルト：空文字列
+- タイプ：String
+- 単位：-
+- 変更可能：No
+- 説明：信頼する CA 証明書を含む PEM ファイル。FE は、接続先の他の FE を検証するためにこれらを使用します。`arrow_flight_ssl_require_client_auth` が `true` の場合、サーバーはクライアント証明書の検証にも使用します。空の場合は、他の FE の検証に JVM のデフォルトのトラストストアが使用されます。ファイルに PEM 証明書が含まれていない場合、FE は起動しません。変更後は FE の再起動が必要です。
+- 導入時期：-
+
+### `arrow_flight_ssl_require_client_auth`
+
+- デフォルト：false
+- タイプ：Boolean
+- 単位：-
+- 変更可能：No
+- 説明：クライアントに、`arrow_flight_ssl_ca_cert_file` 内のいずれかの CA によって署名された証明書の提示を要求するかどうか（相互 TLS）。FE は他の FE に接続するとき、`arrow_flight_ssl_cert_file` を自身のクライアント証明書として提示するため、その証明書はクライアント認証にも有効である必要があります。変更後は FE の再起動が必要です。
+- 導入時期：-
+
 ### `brpc_idle_wait_max_time`
 
 - デフォルト：10000
@@ -1442,7 +1487,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Int
 - 単位：Milliseconds
 - 変更可能：Yes
-- 説明：連続する 2 回の Hive メタデータ キャッシュ更新の間隔。
+- 説明：外部カタログのキャッシュ済みメタデータを連続してバックグラウンド更新する間隔。各 FE のバックグラウンドタスクは、この間隔で Hive、Iceberg、Delta Lake、Paimon、MaxCompute カタログのキャッシュ済みメタデータを更新し、外部データソースのデータ変更を検知します。これは FE レベルの設定であり、対象となるすべてのカタログに適用されます。間隔はカタログごとに指定できません。更新は `enable_background_refresh_connector_metadata` で有効になります。Hive、Iceberg、Delta Lake、Paimon では、テーブルが最後にアクセスされてから `background_refresh_metadata_time_secs_since_last_access_secs` を超えると、そのテーブルは更新されなくなります。
 - 導入時期：v2.5.5
 
 ### `background_refresh_metadata_time_secs_since_last_access_secs`
@@ -1451,7 +1496,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Long
 - 単位：Seconds
 - 変更可能：Yes
-- 説明：Hive メタデータキャッシュ更新タスクの有効期限。アクセスされた Hive カタログの場合、指定された時間以上アクセスされていない場合、StarRocks はそのキャッシュされたメタデータの更新を停止します。アクセスされていない Hive カタログの場合、StarRocks はそのキャッシュされたメタデータを更新しません。
+- 説明：テーブルが最後にアクセスされてから、StarRocks がそのテーブルのキャッシュ済みメタデータの更新を続ける時間。この打ち切りはテーブルごとに適用されますが、最終アクセス時刻が記録されている場合に限ります。最終アクセス時刻が記録されている Hive、Iceberg、Delta Lake、Paimon のテーブルでは、最終アクセスからの経過時間がこの値を超えると、StarRocks はキャッシュ済みメタデータの更新を停止します。アクセスされていないテーブルは更新されません。同じバックグラウンド更新に参加する MaxCompute カタログは、この打ち切り時間を使いません。
 - 導入時期：v2.5.5
 
 ### `bdbje_cleaner_threads`
@@ -1649,7 +1694,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Boolean
 - 単位：-
 - 変更可能：Yes
-- 説明：定期的な Hive メタデータキャッシュ更新を有効にするかどうか。有効にすると、StarRocks は Hive クラスターのメタストア (Hive Metastore または AWS Glue) をポーリングし、頻繁にアクセスされる Hive カタログのキャッシュされたメタデータを更新してデータ変更を認識します。`true` は Hive メタデータキャッシュ更新を有効にすることを示し、`false` は無効にすることを示します。
+- 説明：外部カタログのキャッシュ済みメタデータを定期的にバックグラウンド更新するかどうか。有効にすると、各 FE のバックグラウンドタスクが Hive、Iceberg、Delta Lake、Paimon、MaxCompute カタログのキャッシュ済みメタデータを定期的に更新し、データ変更を検知します。実際の更新動作は各カタログのキャッシュ設定に依存します。Hive のメタデータは Hive Metastore または AWS Glue から読み取ります。Iceberg REST カタログを含む Iceberg カタログは、設定されたカタログサービス（Hive Metastore、AWS Glue、REST、Hadoop、または JDBC）から読み取ります。更新ではテーブルメタデータを再取得し、そのメタデータが変わった場合はキャッシュ済みのマニフェストとデータファイルも更新します。`true` は更新を有効にし、`false` は無効にします。
 - 導入時期：v2.5.5
 
 ### `refresh_other_fe_dispatch_executor_thread_num`
@@ -1697,6 +1742,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 変更可能：Yes
 - 説明：この項目が `false` (デフォルト) に設定されている場合、StarRocks は、バッチ作成された範囲パーティションが標準の時刻単位境界に揃うことを強制します。穴の作成を避けるために、非整列の範囲は拒否されます。この項目を `true` に設定すると、そのアラインメントチェックが無効になり、バッチで部分的な (非標準の) パーティションを作成できるようになります。これにより、ギャップや誤ったパーティション範囲が生成される可能性があります。意図的に部分的なバッチパーティションが必要であり、関連するリスクを受け入れる場合にのみ `true` に設定する必要があります。
 - 導入時期：v3.2.0
+
+### `enable_graceful_leader_transfer`
+
+- デフォルト：true
+- タイプ：Boolean
+- 単位：-
+- 変更可能：Yes
+- 説明：共有なしクラスタの Leader FE がプロセスを再起動せずに降格できるかどうかを指定します。`false` にすると、FE は `FORCE` の有無にかかわらず `ALTER SYSTEM TRANSFER LEADER` を拒否します。その後 Leader FE がリーダーの役割を失うと、そのプロセスは終了します。設定の変更は FE の再起動なしで反映されます。
+- 導入時期：-
 
 ### `enable_internal_sql`
 

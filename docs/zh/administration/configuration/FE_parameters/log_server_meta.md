@@ -869,6 +869,51 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: Arrow Flight SQL 服务端接受的请求头总大小上限（字节），按一个 gRPC 请求的所有请求头合计。Arrow Flight SQL 会话的第一个请求在请求头里携带客户端凭据，而列出用户所属组的 JWT 会随组数变大：Microsoft Entra ID 在一个 token 里最多放 200 个组 ID，约 10 KB。gRPC 默认的 8 KB 会在认证开始之前就拒绝这样的请求，因此默认值与 `http_max_header_size` 保持一致。客户端发送的 token 更大时请调大该值。修改后需要重启 FE。
 - 引入版本: v4.2
 
+### `arrow_flight_ssl_enable`
+
+- 默认值: false
+- 类型: Boolean
+- 单位: -
+- 是否可变: No
+- 描述: FE 的 Arrow Flight SQL 服务是否通过 TLS（`grpc+tls://`）提供服务。FE 将 Arrow Flight SQL 请求转发给其他 FE 时也使用 TLS。需要同时设置 `arrow_flight_ssl_cert_file` 和 `arrow_flight_ssl_key_file`：如果它们缺失或无法读取、私钥与证书不匹配，或者证书已过期或尚未生效，FE 将无法启动。FE 到 BE 的 Arrow Flight 服务的连接不在覆盖范围内，保持明文。集群中所有 FE 必须使用相同的设置。修改后需要重启 FE。
+- 引入版本: -
+
+### `arrow_flight_ssl_cert_file`
+
+- 默认值: 空字符串
+- 类型: String
+- 单位: -
+- 是否可变: No
+- 描述: Arrow Flight SQL 服务端证书（链）的 PEM 文件。其他 FE 以及获取查询结果的客户端都通过 FE 对外公布的主机（通常是其 IP 地址）连接该 FE，因此证书必须对该主机有效。修改后需要重启 FE。
+- 引入版本: -
+
+### `arrow_flight_ssl_key_file`
+
+- 默认值: 空字符串
+- 类型: String
+- 单位: -
+- 是否可变: No
+- 描述: `arrow_flight_ssl_cert_file` 对应私钥的 PEM 文件，必须未加密，格式为 PKCS#8（`-----BEGIN PRIVATE KEY-----`）或 PKCS#1（`-----BEGIN RSA PRIVATE KEY-----`）。修改后需要重启 FE。
+- 引入版本: -
+
+### `arrow_flight_ssl_ca_cert_file`
+
+- 默认值: 空字符串
+- 类型: String
+- 单位: -
+- 是否可变: No
+- 描述: 受信任的 CA 证书的 PEM 文件。FE 使用这些证书验证其连接的其他 FE；当 `arrow_flight_ssl_require_client_auth` 为 `true` 时，服务端使用它们验证客户端证书。如果为空，则使用 JVM 默认的信任库验证其他 FE。如果该文件不包含任何 PEM 证书，FE 将无法启动。修改后需要重启 FE。
+- 引入版本: -
+
+### `arrow_flight_ssl_require_client_auth`
+
+- 默认值: false
+- 类型: Boolean
+- 单位: -
+- 是否可变: No
+- 描述: 是否要求客户端提供由 `arrow_flight_ssl_ca_cert_file` 中某个 CA 签发的证书（双向 TLS）。FE 连接其他 FE 时会出示 `arrow_flight_ssl_cert_file` 作为自己的客户端证书，因此该证书必须同时可用于客户端认证。修改后需要重启 FE。
+- 引入版本: -
+
 ### `brpc_idle_wait_max_time`
 
 - 默认值: 10000
@@ -1459,7 +1504,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Int
 - 单位: 毫秒
 - 是否可变: Yes
-- 描述: 两次 Hive 元数据缓存刷新之间的间隔。
+- 描述: 两次外部 catalog 缓存元数据后台刷新之间的间隔。每个 FE 上的后台任务按该间隔刷新 Hive、Iceberg、Delta Lake、Paimon 和 MaxCompute catalog 的缓存元数据，以便 StarRocks 感知外部数据源中的数据变化。这是 FE 级配置，作用于上述所有 catalog，刷新间隔不能按 catalog 分别设置。刷新由 `enable_background_refresh_connector_metadata` 开启。对于 Hive、Iceberg、Delta Lake 和 Paimon，某张表自上次访问起超过 `background_refresh_metadata_time_secs_since_last_access_secs` 后不再刷新。
 - 引入版本: v2.5.5
 
 ### `background_refresh_metadata_time_secs_since_last_access_secs`
@@ -1468,7 +1513,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Long
 - 单位: 秒
 - 是否可变: Yes
-- 描述: Hive 元数据缓存刷新任务的过期时间。对于已访问的 Hive Catalog，如果超过指定时间未访问，StarRocks 将停止刷新其缓存的元数据。对于未访问的 Hive Catalog，StarRocks 不会刷新其缓存的元数据。
+- 描述: 一张表自上次访问后，StarRocks 继续刷新该表缓存元数据的时长。该截止时间按表应用，但仅在记录了上次访问时间时生效。对于已记录上次访问时间的 Hive、Iceberg、Delta Lake 和 Paimon 表，自上次访问起超过该值后，StarRocks 停止刷新其缓存元数据。未被访问过的表不会被刷新。参与同一后台刷新的 MaxCompute catalog 不使用该截止时间。
 - 引入版本: v2.5.5
 
 ### `bdbje_cleaner_threads`
@@ -1666,7 +1711,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Boolean
 - 单位: -
 - 是否可变: Yes
-- 描述: 是否启用周期性 Hive 元数据缓存刷新。启用后，StarRocks 会轮询 Hive 集群的 metastore（Hive Metastore 或 AWS Glue），并刷新频繁访问的 Hive Catalog 的缓存元数据，以感知数据变化。`true` 表示启用 Hive 元数据缓存刷新，`false` 表示禁用。
+- 描述: 是否启用外部 catalog 缓存元数据的周期性后台刷新。启用后，每个 FE 上的后台任务会周期性刷新 Hive、Iceberg、Delta Lake、Paimon 和 MaxCompute catalog 的缓存元数据，以便感知数据变化。实际刷新行为取决于各 catalog 的缓存配置。Hive 元数据从 Hive Metastore 或 AWS Glue 读取。Iceberg catalog（包括 Iceberg REST catalog）从其配置的 catalog 服务读取，服务类型可以是 Hive Metastore、AWS Glue、REST、Hadoop 或 JDBC。刷新会重新加载表元数据，并在表元数据发生变化时刷新已缓存的 manifest 和数据文件。`true` 表示启用，`false` 表示禁用。
 - 引入版本: v2.5.5
 
 ### `refresh_other_fe_dispatch_executor_thread_num`
@@ -1714,6 +1759,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 是否可变: Yes
 - 描述: 当此项设置为 `false`（默认）时，StarRocks 会强制批量创建的范围分区与标准时间单位边界对齐。它将拒绝非对齐的范围以避免创建空洞。将此项设置为 `true` 会禁用该对齐检查，并允许批量创建部分（非标准）分区，这可能会产生间隙或错位的分区范围。仅当您有意需要部分批量分区并接受相关风险时才应将其设置为 `true`。
 - 引入版本: v3.2.0
+
+### `enable_graceful_leader_transfer`
+
+- 默认值: true
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 控制存算一体集群的 Leader FE 能否原地降级。设为 `false` 后，FE 会拒绝 `ALTER SYSTEM TRANSFER LEADER`，包括带 `FORCE` 的请求。如果 Leader FE 随后失去 Leader 角色，其进程会退出。修改此配置立即生效，无需重启 FE。
+- 引入版本: -
 
 ### `enable_internal_sql`
 

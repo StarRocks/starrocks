@@ -83,6 +83,7 @@ ScanOperator::~ScanOperator() {
         return;
     }
 
+    _destroying = true;
     for (size_t i = 0; i < _chunk_sources.size(); i++) {
         _close_chunk_source(state, i);
     }

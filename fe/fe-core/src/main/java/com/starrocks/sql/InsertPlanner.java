@@ -36,6 +36,7 @@ import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableFunctionTable;
 import com.starrocks.catalog.TableName;
+import com.starrocks.catalog.TableWriteTrait;
 import com.starrocks.common.Config;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
@@ -571,8 +572,8 @@ public class InsertPlanner {
             session.getSessionVariable().setEnableLocalShuffleAgg(false);
             session.getSessionVariable().setEnableMaterializedViewRewrite(enableMVRewrite);
             // Enable spill for connector sinks before planning, so the optimizer and the fragments see spill on.
-            if (currentVariable.isEnableConnectorSinkSpill() && (targetTable instanceof IcebergTable
-                    || targetTable instanceof HiveTable || targetTable instanceof TableFunctionTable)) {
+            if (currentVariable.isEnableConnectorSinkSpill()
+                    && targetTable.getWriteTraits().contains(TableWriteTrait.DATA_FILE_SINK)) {
                 currentVariable.setEnableSpill(true);
                 if (currentVariable.getConnectorSinkSpillMemLimitThreshold() < currentVariable.getSpillMemLimitThreshold()) {
                     currentVariable.setSpillMemLimitThreshold(currentVariable.getConnectorSinkSpillMemLimitThreshold());
@@ -749,8 +750,7 @@ public class InsertPlanner {
 
             ConnectorSinkShuffleSpec.forTable(targetTable).ifPresent(spec -> spec.applyToExecPlan(execPlan, dataSink));
             PlanFragment sinkFragment = execPlan.getFragments().get(0);
-            if (canUsePipeline && (targetTable instanceof OlapTable || targetTable.isIcebergTable() ||
-                    targetTable.isHiveTable() || targetTable.isPaimonTable() || targetTable.isTableFunctionTable())) {
+            if (canUsePipeline && targetTable.getWriteTraits().contains(TableWriteTrait.TABLE_SINK_FRAGMENT)) {
                 if (shuffleServiceEnable) {
                     // For shuffle insert into, we only support tablet sink dop = 1
                     // because for tablet sink dop > 1, local passthourgh exchange will influence the order of sending,
@@ -896,6 +896,8 @@ public class InsertPlanner {
                 "must values");
         ValuesRelation values = (ValuesRelation) insertStatement.getQueryStatement().getQueryRelation();
         RelationFields fields = insertStatement.getQueryStatement().getQueryRelation().getRelationFields();
+        Table targetTable = insertStatement.getTargetTable();
+        List<String> targetColumnNames = insertStatement.getTargetColumnNames();
 
         // The values rows do not contain the columns skipped by needToSkip() (e.g. partition columns of
         // a static partition insert, which may be at any position for Iceberg tables) nor generated
@@ -910,51 +912,33 @@ public class InsertPlanner {
             if (targetColumn.isGeneratedColumn()) {
                 continue;
             }
-            int valueIdx = sourceIdx++;
-            boolean isAutoIncrement = targetColumn.isAutoIncrement();
-            if (insertStatement.getTargetColumnNames() == null) {
-                for (List<Expr> row : values.getRows()) {
-                    if (isAutoIncrement && row.get(valueIdx).getType() == NullType.NULL) {
-                        throw new SemanticException(" `NULL` value is not supported for an AUTO_INCREMENT column: " +
-                                targetColumn.getName() + " You can use `default` for an" +
-                                " AUTO INCREMENT column");
-                    }
-                    if (row.get(valueIdx) instanceof DefaultValueExpr) {
-                        if (isAutoIncrement) {
-                            row.set(valueIdx, new NullLiteral());
-                        } else {
-                            row.set(valueIdx, new StringLiteral(
-                                    IcebergApiConverter.resolveInsertDefaultValue(
-                                            insertStatement.getTargetTable(), targetColumn, session)));
-                        }
-                    }
-                    row.set(valueIdx, TypeManager.addCastExpr(row.get(valueIdx), targetColumn.getType()));
-                }
-                fields.getFieldByIndex(valueIdx).setType(targetColumn.getType());
-            } else {
-                int idx = insertStatement.getTargetColumnNames().indexOf(targetColumn.getName().toLowerCase());
-                if (idx != -1) {
-                    for (List<Expr> row : values.getRows()) {
-                        if (isAutoIncrement && row.get(idx).getType() == NullType.NULL) {
-                            throw new SemanticException(
-                                    " `NULL` value is not supported for an AUTO_INCREMENT column: " +
-                                            targetColumn.getName() + " You can use `default` for an" +
-                                            " AUTO INCREMENT column");
-                        }
-                        if (row.get(idx) instanceof DefaultValueExpr) {
-                            if (isAutoIncrement) {
-                                row.set(idx, new NullLiteral());
-                            } else {
-                                row.set(idx, new StringLiteral(
-                                        IcebergApiConverter.resolveInsertDefaultValue(
-                                            insertStatement.getTargetTable(), targetColumn, session)));
-                            }
-                        }
-                        row.set(idx, TypeManager.addCastExpr(row.get(idx), targetColumn.getType()));
-                    }
-                    fields.getFieldByIndex(idx).setType(targetColumn.getType());
-                }
+            int valueIdx = targetColumnNames == null ? sourceIdx++
+                    : targetColumnNames.indexOf(targetColumn.getName().toLowerCase());
+            if (valueIdx == -1) {
+                continue;
             }
+
+            boolean isAutoIncrement = targetColumn.isAutoIncrement();
+            for (List<Expr> row : values.getRows()) {
+                Expr value = row.get(valueIdx);
+                if (isAutoIncrement && value.getType() == NullType.NULL) {
+                    throw new SemanticException(" `NULL` value is not supported for an AUTO_INCREMENT column: " +
+                            targetColumn.getName() + " You can use `default` for an AUTO INCREMENT column");
+                }
+                if (value instanceof DefaultValueExpr) {
+                    if (isAutoIncrement) {
+                        value = new NullLiteral();
+                    } else if (targetTable.isNativeTable() &&
+                            targetColumn.getDefaultValueType() == Column.DefaultValueType.NULL) {
+                        value = NullLiteral.create(targetColumn.getType());
+                    } else {
+                        value = new StringLiteral(
+                                IcebergApiConverter.resolveInsertDefaultValue(targetTable, targetColumn, session));
+                    }
+                }
+                row.set(valueIdx, TypeManager.addCastExpr(value, targetColumn.getType()));
+            }
+            fields.getFieldByIndex(valueIdx).setType(targetColumn.getType());
         }
     }
 
@@ -1251,6 +1235,10 @@ public class InsertPlanner {
     @VisibleForTesting
     static void checkGeoAssignment(Type sourceType, Column targetColumn) {
         Type targetType = targetColumn.getType();
+        if (sourceType.isNull() && targetType.isGeoType() && targetColumn.isAllowNull()) {
+            // The insert projection folds the cast to a NULL of the target type.
+            return;
+        }
         if (!sourceType.equals(targetType) &&
                 (sourceType.isGeoType() || sourceType.hasNestedGeoType() ||
                         targetType.isGeoType() || targetType.hasNestedGeoType())) {
@@ -1455,7 +1443,7 @@ public class InsertPlanner {
     static void checkExternalWriteTypes(Table table, List<Column> columns, List<ColumnRefOperator> outputColumns) {
         Preconditions.checkState(columns.size() == outputColumns.size(),
                 "columns size %s must equal outputColumns size %s", columns.size(), outputColumns.size());
-        if (!table.isIcebergTable() && !table.isHiveTable() && !table.isTableFunctionTable()) {
+        if (!table.getWriteTraits().contains(TableWriteTrait.DATA_FILE_SINK)) {
             return;
         }
         for (int i = 0; i < columns.size(); i++) {
@@ -1508,7 +1496,7 @@ public class InsertPlanner {
     private boolean isKeyPartitionStaticInsert(InsertStmt insertStmt, QueryRelation queryRelation) {
         Table targetTable = insertStmt.getTargetTable();
 
-        if (!(targetTable.isHiveTable() || targetTable.isIcebergTable())) {
+        if (!targetTable.getWriteTraits().contains(TableWriteTrait.HIVE_STYLE_STATIC_PARTITION)) {
             return false;
         }
 

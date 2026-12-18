@@ -230,13 +230,6 @@ std::shared_ptr<paimon::Predicate> PaimonPredicateConverter::convert_in(int32_t 
                : ::paimon::PredicateBuilder::In(field_index, field_name, fieldType, literals);
 }
 
-// FIXME: paimon-cpp page-index pruning misreads 4/8-byte FIXED_LEN_BYTE_ARRAY decimal stats
-// (apache/paimon-cpp#345). Precision 7-9 and 17-18 encode to exactly those widths, so keep them
-// out of pushdown until the fix lands.
-bool PaimonPredicateConverter::_ok_to_paimon_decimal(const starrocks::TypeDescriptor& type) {
-    return !((type.precision >= 7 && type.precision <= 9) || (type.precision >= 17 && type.precision <= 18));
-}
-
 bool PaimonPredicateConverter::_ok_to_paimon_literal(starrocks::Expr* lit) {
     // translate_to_paimon_literal down_casts to VectorizedLiteral, so anything that is
     // not a literal (e.g. a function call on the right-hand side) must be rejected here.
@@ -266,7 +259,7 @@ bool PaimonPredicateConverter::_ok_to_paimon_literal(starrocks::Expr* lit) {
     case LogicalType::TYPE_DECIMAL32:
     case LogicalType::TYPE_DECIMAL64:
     case LogicalType::TYPE_DECIMAL128:
-        return _ok_to_paimon_decimal(lit->type());
+        return true;
     default:
         return false;
     }
@@ -348,7 +341,7 @@ bool PaimonPredicateConverter::_ok_to_paimon_type(const starrocks::TypeDescripto
     case LogicalType::TYPE_DECIMAL32:
     case LogicalType::TYPE_DECIMAL64:
     case LogicalType::TYPE_DECIMAL128:
-        return _ok_to_paimon_decimal(type);
+        return true;
     default:
         return false;
     }

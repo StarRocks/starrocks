@@ -19,7 +19,7 @@ The primary key of a Primary Key table has a UNIQUE constraint and NOT NULL cons
 - Since v3.0, the sort key of a Primary Key table is decoupled from the table's primary key, and the sort key can be specified separately. As such, table creation flexibility is improved.
 - Since v3.1, StarRocks shared-data clusters support creating Primary Key tables. 
   - Since v3.1.4, persistent indexes can be created and stored in **local disks**.
-  - Since v3.3.2, persistent indexes can be created and stored in **object storages**.
+  - Since v3.3.2, persistent indexes can be created and stored in **object storage**.
 
 :::
 
@@ -67,7 +67,7 @@ During data reading, the metadata is used to find which rowsets need to be read 
 
    ![pk4](../../_assets/table_design/pk4.png)
 
-- **Primary key index**: The primary key index stores the mapping between the data rows identified by those primary key values and the locations of those data rows. It is implemented as a HashMap, where the keys represent the encoded primary key values, and the values represent the locations of data rows（including `rowset_id`, `segment_id` and `rowid`）. Normarlly, the primary key index is only used during data writing to find the rowset and row in which each data row identified by a specific primary key value resides.
+- **Primary key index**: The primary key index stores the mapping between the data rows identified by those primary key values and the locations of those data rows. It is implemented as a HashMap, where the keys represent the encoded primary key values, and the values represent the locations of data rows (including `rowset_id`, `segment_id` and `rowid`). Normally, the primary key index is only used during data writing to find the rowset and row in which each data row identified by a specific primary key value resides.
 - **DelVector**: The DelVector stores the delete markers for each segment file (columnar file) in every rowset.
 - **Rowset**: The rowset is a logical concept and stores the dataset from a batch of data changes in a tablet.
 - **Segment**: The data in the rowset is actually segmented and stored in one or more segment files (columnar files). Each segment file contains column values and indexes information related to the columns.
@@ -208,7 +208,7 @@ During data loading, the data is stored after being sorted according to the sort
 
 :::info
 
-- If the sort key is specified, the Prefix index is built based on the sort key. If no sorti key is specified,the Prefix index are built based on the Primary Key.
+- If the sort key is specified, the Prefix index is built based on the sort key. If no sort key is specified, the Prefix index is built based on the Primary Key.
 - After table creation, you can use `ALTER TABLE ... ORDER BY ...` to change the sort key. Deleting the sort key is not supported, and modifying the data types of sort columns is not supported.
 
 :::

@@ -1168,7 +1168,7 @@ optimizeClause
      ;
 
 addColumnClause
-    : ADD COLUMN columnDesc (FIRST | AFTER identifier)? ((TO | IN) rollupName=identifier)? properties?
+    : ADD COLUMN ifNotExists columnDesc (FIRST | AFTER identifier)? ((TO | IN) rollupName=identifier)? properties?
     ;
 
 addPartitionColumnClause
@@ -1176,7 +1176,7 @@ addPartitionColumnClause
     ;
 
 addColumnsClause
-    : ADD COLUMN '(' columnDesc (',' columnDesc)* ')' ((TO | IN) rollupName=identifier)? properties?
+    : ADD COLUMN ifNotExists '(' columnDesc (',' columnDesc)* ')' ((TO | IN) rollupName=identifier)? properties?
     ;
 
 dropColumnClause
@@ -2849,10 +2849,12 @@ primaryExpression
     : userVariable                                                                        #userVariableExpression
     | systemVariable                                                                      #systemVariableExpression
     | DICTIONARY_GET '(' expressionList ')'                                               #dictionaryGetExpr
+    // literalExpression comes before functionCall: INTERVAL is a non-reserved word, so `INTERVAL (1) DAY` also
+    // parses as a call to a function named interval with DAY as the column alias; prefer the interval literal
+    | literalExpression                                                                   #literal
     | functionCall                                                                        #functionCallExpression
     | '{' FN functionCall '}'                                                             #odbcFunctionCallExpression
     | primaryExpression COLLATE (identifier | string)                                     #collate
-    | literalExpression                                                                   #literal
     | columnReference                                                                     #columnRef
     | base = primaryExpression (DOT_IDENTIFIER | '.' fieldName = identifier )             #dereference
     | primaryExpression DOUBLE_COLON type                                                 #typeCast
@@ -3331,6 +3333,8 @@ baseType
     | VARIANT
     | VARBINARY typeParameter?
     | BINARY typeParameter?
+    | GEOGRAPHY
+    | GEOMETRY '(' SINGLE_QUOTED_TEXT ')'
     ;
 
 decimalType
@@ -3416,7 +3420,7 @@ nonReserved
     | ENABLE | END | ENGINE | ENGINES | ERRORS | EVENTS | EXECUTE | EXTERNAL | EXTRACT | EVERY | ENCLOSE | ESCAPE | EXPORT
     | FAILPOINT | FAILPOINTS | FIELDS | FILE | FILTER | FIRST | FLOOR | FOLLOWING | FORMAT | FN | FRONTEND | FRONTENDS | FOLLOWER | FREE
     | FUNCTIONS
-    | GLOBAL | GRANTS | GROUP_CONCAT
+    | GEOGRAPHY | GEOMETRY | GLOBAL | GRANTS | GROUP_CONCAT
     | HASH | HISTOGRAM | HELP | HLL_UNION | HOST | HOUR | HOURS | HUB
     | IDENTIFIED | IMAGE | IMPERSONATE | INACTIVE | INCLUDE | INCREMENTAL | INDEXES | INSTALL | INTEGRATION | INTEGRATIONS | INTERMEDIATE
     | INTERVAL | ISOLATION

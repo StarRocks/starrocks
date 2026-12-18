@@ -1,0 +1,12 @@
+-- name: test_distinct_expr_over_window_projected_input
+-- A DISTINCT window argument that is an expression, over an input that already has a projection (an ORDER BY
+-- expression), was pushed down reading a column that does not exist there: "Unknown error".
+CREATE DATABASE test_distinct_expr_over_window_${uuid0};
+USE test_distinct_expr_over_window_${uuid0};
+CREATE TABLE t (k INT NOT NULL, s VARCHAR(20) NOT NULL, p VARCHAR(20) NOT NULL) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t VALUES (1, '1', '1.5'), (2, '0', '1.5'), (3, '1', '2.5'), (4, '3', '2.5'), (5, 'b', '1.5'), (6, '3', '3.5');
+SELECT k, count(DISTINCT s :: BOOLEAN) OVER (ORDER BY upper(s), k) FROM t ORDER BY k;
+SELECT k, count(DISTINCT s :: BOOLEAN) OVER (PARTITION BY CAST(p AS DECIMAL(10,2)) ORDER BY upper(s), k) FROM t ORDER BY k;
+SELECT k, count(DISTINCT s :: BOOLEAN) OVER (ORDER BY upper(s), k), sum(DISTINCT CAST(s AS INT)) OVER (ORDER BY upper(s), k) FROM t ORDER BY k;
+SELECT count(*) FROM (SELECT k, count(DISTINCT s :: BOOLEAN) OVER (ORDER BY upper(s), k) AS c FROM t) a JOIN (SELECT k, count(DISTINCT b) OVER (ORDER BY u, k) AS c FROM (SELECT k, s :: BOOLEAN AS b, upper(s) AS u FROM t) x) b ON a.k = b.k AND a.c = b.c;
+DROP DATABASE test_distinct_expr_over_window_${uuid0} FORCE;

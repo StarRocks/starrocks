@@ -379,11 +379,14 @@ TEST_F(ObjectStorageSharedDnsTest, a_lost_query_holds_the_others_for_one_connect
     DelayingHttpServer server([](size_t, const ReceivedRequest&) -> int64_t { return 0; });
     const std::string url = std::string("http://") + shared_dns_test::kSlowDnsHost + ":" +
                             std::to_string(server.port()) + "/bucket/key";
-    SharedDnsCurlHttpClient client(client_config());
 
     std::atomic<int> failures{0};
     std::atomic<int64_t> slowest_ok_ms{0};
     auto send = [&] {
+        // Each request has a client of its own, with no connection that another request has opened and given back
+        // already: on a shared client, a shard's first request could send on such a connection without a lookup,
+        // depending on how the threads are scheduled. The shards and their gates are shared by all clients.
+        SharedDnsCurlHttpClient client(client_config());
         const auto start = std::chrono::steady_clock::now();
         auto response = client.MakeRequest(head_request(url));
         const int64_t ms =
@@ -414,12 +417,9 @@ TEST_F(ObjectStorageSharedDnsTest, a_lost_query_holds_the_others_for_one_connect
     EXPECT_EQ(1, failures.load());
     // The others got through after about one connect timeout, not after the stall.
     EXPECT_LT(slowest_ok_ms.load(), shared_dns_test::kStallMs - 500);
-    // One lookup per shard, plus the one that took over in the stalled shard; the rest came from the shared caches.
-    // The request that took over may also have sent on a connection that another shard's request had opened already,
-    // without a lookup.
-    const int lookups = shared_dns_test::slow_dns_lookups.load();
-    EXPECT_GE(lookups, static_cast<int>(ObjectStorageSharedDns::kCacheShards));
-    EXPECT_LE(lookups, static_cast<int>(ObjectStorageSharedDns::kCacheShards) + 1);
+    // One lookup per shard, plus the one that took over in the stalled shard, whose cache had no answer yet; the rest
+    // came from the shared caches.
+    EXPECT_EQ(static_cast<int>(ObjectStorageSharedDns::kCacheShards) + 1, shared_dns_test::slow_dns_lookups.load());
     // libcurl reports no lookup time for the send whose lookup failed, and it still counts as a slow lookup.
     EXPECT_EQ(1, ObjectStorageSharedDns::instance()->slow_lookups() - slow_lookups_before);
 }

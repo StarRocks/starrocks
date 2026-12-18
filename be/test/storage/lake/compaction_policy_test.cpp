@@ -228,7 +228,7 @@ TEST_F(LakeCompactionPolicyTest, test_base_respects_window_and_interval) {
 
 // ------ SizeTieredCompactionPolicy ------
 
-// 1 rowset with 2 overlap segments
+// 1 rowset with 2 overlap segments, below the 3 segments a level needs here
 //
 // rowsets:      [1]
 // rowsets size: [327680]
@@ -241,13 +241,65 @@ TEST_F(LakeCompactionPolicyTest, test_size_tiered_min_compaction) {
     _tablet_metadata->set_version(2);
     CHECK_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
 
-    ASSERT_EQ(2, compaction_score(_tablet_mgr.get(), _tablet_metadata));
+    // Nothing is picked, so the tablet reports no work.
+    ASSERT_EQ(0, compaction_score(_tablet_mgr.get(), _tablet_metadata));
 
     ASSIGN_OR_ABORT(auto compaction_policy,
                     CompactionPolicy::create(_tablet_mgr.get(), _tablet_metadata, false /* force_base_compaction */));
     ASSIGN_OR_ABORT(auto input_rowsets, compaction_policy->pick_rowsets());
     // compaction input rowsets: []
     ASSERT_TRUE(input_rowsets.empty());
+}
+
+// The score of a size-tiered tablet must be zero whenever an automatic compaction would pick nothing.
+// Otherwise a lake_compaction_score_selector_min_score below the minimum segment count of a level lets FE
+// schedule the tablet over and over, and each compaction commits a version with no input rowsets.
+// With the default min_cumulative_compaction_num_singleton_deltas a level needs 5 segments.
+//
+// rowsets:      [1] with 3 overlapped segments, as written by one load that spills
+//               then [1, 2, 3, 4], then [1, 2, 3, 4, 5]
+// rowsets size: [393216], then 327680 each
+TEST_F(LakeCompactionPolicyTest, test_size_tiered_score_matches_pick) {
+    config::enable_size_tiered_compaction_strategy = true;
+    config::min_cumulative_compaction_num_singleton_deltas = 5;
+
+    auto check_score_and_pick = [&](double expected_score, size_t expected_input_rowsets) {
+        CHECK_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+        EXPECT_EQ(expected_score, compaction_score(_tablet_mgr.get(), _tablet_metadata));
+        ASSIGN_OR_ABORT(auto policy, CompactionPolicy::create(_tablet_mgr.get(), _tablet_metadata,
+                                                              false /* force_base_compaction */));
+        ASSIGN_OR_ABORT(auto input_rowsets, policy->pick_rowsets());
+        EXPECT_EQ(expected_input_rowsets, input_rowsets.size());
+    };
+
+    auto* spilled = _tablet_metadata->mutable_rowsets()->Add();
+    for (int i = 0; i < 3; ++i) {
+        spilled->add_segment_metas()->set_filename("segment" + std::to_string(i));
+    }
+    spilled->set_overlapped(true);
+    spilled->set_num_rows(3);
+    spilled->set_data_size(3 * config::size_tiered_min_level_size);
+    spilled->set_id(1);
+    _tablet_metadata->set_version(2);
+    check_score_and_pick(0, 0);
+
+    // A manual compaction still merges the 3 segments.
+    ASSIGN_OR_ABORT(auto manual,
+                    CompactionPolicy::create(_tablet_mgr.get(), _tablet_metadata, true /* force_base_compaction */));
+    ASSIGN_OR_ABORT(auto manual_rowsets, manual->pick_rowsets());
+    ASSERT_EQ(1, manual_rowsets.size());
+    EXPECT_EQ(1, manual_rowsets[0]->id());
+
+    _tablet_metadata->clear_rowsets();
+    for (uint32 id = 1; id <= 4; ++id) {
+        add_data_rowset(id, false, 2);
+    }
+    _tablet_metadata->set_version(3);
+    check_score_and_pick(0, 0);
+
+    add_data_rowset(5, false, 2);
+    _tablet_metadata->set_version(4);
+    check_score_and_pick(5, 5);
 }
 
 // 6 rowsets in level 2
@@ -497,7 +549,8 @@ TEST_F(LakeCompactionPolicyTest, test_size_tiered_descending_order_level_size) {
     _tablet_metadata->set_version(2);
     CHECK_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
 
-    ASSERT_EQ(2, compaction_score(_tablet_mgr.get(), _tablet_metadata));
+    // The selected level holds 2 segments, below the 3 a level needs here: nothing is picked and the score is 0.
+    ASSERT_EQ(0, compaction_score(_tablet_mgr.get(), _tablet_metadata));
 
     ASSIGN_OR_ABORT(auto compaction_policy,
                     CompactionPolicy::create(_tablet_mgr.get(), _tablet_metadata, false /* force_base_compaction */));

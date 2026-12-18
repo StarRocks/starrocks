@@ -27,7 +27,7 @@ struct PercentileDiscDispatcher {
     template <LogicalType pt>
     void operator()(AggregateFuncResolver* resolver) {
         if constexpr (lt_is_datetime<pt> || lt_is_date<pt> || lt_is_arithmetic<pt> || lt_is_string<pt> ||
-                      lt_is_decimal_of_any_version<pt>) {
+                      lt_is_decimal_of_any_version<pt> || lt_is_decimal<pt>) {
             resolver->add_aggregate_mapping_variadic<pt, pt, PercentileState<pt>>(
                     "percentile_disc", false, AggregateFactory::MakePercentileDiscAggregateFunction<pt>());
         }
@@ -38,7 +38,7 @@ struct LowCardPercentileDispatcher {
     template <LogicalType pt>
     void operator()(AggregateFuncResolver* resolver) {
         if constexpr (lt_is_datetime<pt> || lt_is_date<pt> || lt_is_arithmetic<pt> ||
-                      lt_is_decimal_of_any_version<pt>) {
+                      lt_is_decimal_of_any_version<pt> || lt_is_decimal<pt>) {
             resolver->add_aggregate_mapping_variadic<pt, pt, LowCardPercentileState<pt>>(
                     "percentile_disc_lc", false, AggregateFactory::MakeLowCardPercentileCntAggregateFunction<pt>());
             resolver->add_aggregate_mapping<pt, TYPE_VARCHAR, LowCardPercentileState<pt>>(

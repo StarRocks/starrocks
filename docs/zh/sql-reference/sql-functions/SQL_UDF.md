@@ -158,6 +158,15 @@ RETURNS concat(year(dt), '-', lpad(month(dt), 2, '0'));
 SELECT get_year_month(create_time) as ym FROM events GROUP BY ym;
 ```
 
+如果 SQL UDF 的返回值不包含 GEO，其函数体可以使用嵌套的 `GEOGRAPHY` 和 `GEOMETRY` 值。例如，可以从数组中取出 `GEOMETRY` 元素，并将其 WKT 作为字符串返回。
+
+```SQL
+CREATE FUNCTION geo_wkt(wkt STRING)
+RETURNS ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1]);
+
+SELECT geo_wkt('POINT (1 2)');
+```
+
 ## 查看和管理
 
 ### 查看所有函数

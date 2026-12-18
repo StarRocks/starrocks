@@ -563,7 +563,7 @@ public class IcebergExclusionRangeTest {
         Assertions.assertEquals(Expression.Operation.NOT_IN, convert(new InPredicateOperator(true, List.of(S))).op());
         Assertions.assertEquals(Expression.Operation.NOT_IN, convert(new InPredicateOperator(true, true,
                 S, ConstantOperator.createVarchar("a"), ConstantOperator.createVarchar("c"))).op());
-        Assertions.assertEquals(Expression.Operation.NOT_IN, convert(new InPredicateOperator(true,
+        Assertions.assertEquals(Expression.Operation.TRUE, convert(new InPredicateOperator(true,
                 List.of(S, ConstantOperator.createVarchar("a"), ConstantOperator.createNull(VarcharType.VARCHAR)))).op());
         ScalarOperator cast = new CastOperator(VarcharType.VARCHAR, ConstantOperator.createInt(1));
         Assertions.assertEquals(Expression.Operation.TRUE,

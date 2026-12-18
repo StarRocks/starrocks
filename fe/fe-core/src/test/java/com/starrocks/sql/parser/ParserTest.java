@@ -40,6 +40,7 @@ import com.starrocks.sql.ast.expression.CompoundPredicate;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprToSql;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
+import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.Type;
 import com.starrocks.type.TypeFactory;
@@ -74,6 +75,24 @@ class ParserTest {
                 "(select * from skew_tbl where c_custkey_skew = 100) t on abs(c_custkey) = c_custkey_skew;";
         SqlParser.parse(sql, new SessionVariable());
         System.out.println();
+    }
+
+    @Test
+    void testStringLiteralEscapes() {
+        String sql = "select 'a\\nb\\tc\\rd\\be\\0f\\Zg', '\\_\\%', 'a\\qb', 'tail\\\\', "
+                + "'can''t', \"a\"\"b\", 'a\\'b', \"a\\\"b\"";
+        QueryStatement stmt = (QueryStatement) SqlParser.parseSingleStatement(sql, SqlModeHelper.MODE_DEFAULT);
+        SelectRelation select = (SelectRelation) stmt.getQueryRelation();
+        List<String> values = select.getSelectList().getItems().stream()
+                .map(item -> ((StringLiteral) item.getExpr()).getStringValue())
+                .toList();
+        assertEquals(List.of("a\nb\tc\rd\be\0f\032g", "\\_\\%", "aqb", "tail\\", "can't", "a\"b", "a'b", "a\"b"),
+                values);
+    }
+
+    @Test
+    void testStringLiteralDecoderPreservesUnpairedTrailingBackslash() {
+        assertEquals("tail\\", AstBuilderUtils.decodeStringLiteral("'tail\\'"));
     }
 
     @Test

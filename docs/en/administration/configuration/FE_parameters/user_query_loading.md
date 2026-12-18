@@ -129,6 +129,24 @@ This topic introduces the following types of FE configurations:
 - Description: Timeout in milliseconds applied to the BRPC TalkTimeoutController before sending a plan fragment. `BackendServiceClient.sendPlanFragmentAsync` sets this value prior to calling the backend `execPlanFragmentAsync`. It governs how long BRPC will wait when borrowing an idle connection from the connection pool and while performing the send; if exceeded, the RPC will fail and may trigger the method's retry logic. Set this lower to fail fast under contention, or raise it to tolerate transient pool exhaustion or slow networks. Be cautious: very large values can delay failure detection and block request threads.
 - Introduced in: v3.3.11, v3.4.1, v3.5.0
 
+### `connector_partition_summary_max_partitions`
+
+- Default: 200000
+- Type: Long
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of analyzed partitions of an external table column whose per-partition statistics (row count, NULL count, NDV and value range of each partition) the FE keeps in the statistics cache to estimate the rows a partition filter selects. Each partition takes about 48 bytes per column. For a column analyzed over more partitions, the estimate falls back to the table-wide statistics. Applies to tables that cannot merge a partition column per value; see `connector_partition_summary_mergeable_max_partitions` for the others. `0` disables the per-partition statistics. A change applies to the statistics loaded after it.
+- Introduced in: v26.4
+
+### `connector_partition_summary_mergeable_max_partitions`
+
+- Default: 20000
+- Type: Long
+- Unit: -
+- Is mutable: Yes
+- Description: The same limit as `connector_partition_summary_max_partitions`, for a table that can merge the per-partition statistics of a partition column per value of the column (an identity partition column of an Iceberg table). Over the limit, such a column keeps one entry per value, all the partitions of one value (for example one tenant across many dates) merged into it, so a filter on that column is still estimated from the analyzed rows and the limit can be lower than for other tables, which saves FE memory and planning time. The merge runs in the background when the statistics are loaded. A column with more values than the limit, or a filter on another partition column, falls back to the table-wide statistics. `0` disables the per-partition statistics of these tables. A change applies to the statistics loaded after it.
+- Introduced in: v26.4
+
 ### `connector_row_size_estimate_bytes`
 
 - Default: 256
@@ -198,6 +216,24 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: The SQL shape of external-table statistics collection queries. `agg` computes the statistics of all columns in one aggregation and then turns the result into one row per column, which uses less backend CPU. `cte` scans the data once and runs one aggregation per column over the shared scan. Valid values: `agg` and `cte`.
+- Introduced in: -
+
+### `connector_table_analyze_columns_per_branch`
+
+- Default: 0
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The minimum number of columns in one scan branch when a single partition is collected with the `agg` SQL shape and `statistic_collect_parallel` is greater than 1 on an Iceberg table with all scan caps disabled. With the `agg` shape, the columns are split into independent scan branches combined with `UNION ALL` in one query. The branch width is `max(this value, ceil(column_count / statistic_collect_parallel))`; a value of `0` or less uses `ceil(column_count / statistic_collect_parallel)`. The number of branches is therefore at most `statistic_collect_parallel`. When any scan cap is positive or the connector is not Iceberg, the query keeps the single-scan shape.
+- Introduced in: -
+
+### `connector_table_analyze_branch_pipeline_dop_limit`
+
+- Default: 4
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum `pipeline_dop` assigned to an external-table statistics collection query split into independent column scan branches. A split task gets `min(this value, max(1, statistic_collect_parallel / branch_count))`; single-scan queries keep the configured parallelism. The cap prevents a small number of branches from receiving an overly large per-branch pipeline DOP while still raising parallelism when branches are few. Values less than `1` are treated as `1`.
 - Introduced in: -
 
 ### `connector_table_analyze_sample_enumeration_ratio`
@@ -674,6 +710,42 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Description: The maximum number of child expressions allowed in an expression.
 - Introduced in: -
 
+### `delta_lake_scan_stats_planning_budget_ms`
+
+- Default: -1
+- Type: Long
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: The planning time one Delta Lake scan may spend reading the add-files of its snapshot for its statistics (row count and, with the session variable `enable_delta_lake_column_statistics`, the aggregated column statistics) when the table has no ANALYZE statistics. The files are read as a stream and only their aggregate is kept, not the file list. A collection running past the budget by half again gives up and the scan is planned with the default statistics. The budget is checked between the files and batches read, not inside one read: a checkpoint or log file that is not yet in the metadata cache is read in full first, so a single slow read can exceed the budget. A negative value such as `-1` sets no limit; `0` turns these statistics off.
+- Introduced in: -
+
+### `external_scan_stats_planning_budget_ms`
+
+- Default: 500
+- Type: Long
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: Deprecated: use `iceberg_scan_stats_planning_budget_ms`. It still applies to Iceberg scans while the Iceberg-specific budget is left at its default, and it is the default budget of other formats' file-level sources. The planning time one external table scan may spend reading table metadata for its file-level statistics (currently the manifest entries of an Iceberg snapshot: the row count of the selected partitions with deletion vectors subtracted and, with the session variable `enable_iceberg_column_statistics`, the aggregated column bounds). Only the manifest entries the scan planner keeps in memory are read: a scan whose manifests are not in memory keeps the cheaper estimates, so the first query on a table may not get file-level statistics until a query has cached its manifests. The time is predicted before anything is read, from the manifests to open and the entries to decode; a scan predicted above the budget keeps the cheaper estimates (manifest list, ANALYZE statistics, or defaults), and a collection running past the budget by half again gives up. The entries are read as a stream and no file list is kept, so the scan's incremental scan range delivery is not affected. Incremental reads and scans with LIMIT do not use it. `0` turns file-level statistics off; a negative value such as `-1` sets no limit and also reads the manifests not in memory (for tests that need stable file-level statistics).
+- Introduced in: -
+
+### `iceberg_scan_stats_planning_budget_ms`
+
+- Default: 500
+- Type: Long
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: The planning time one Iceberg scan may spend reading table metadata for its file-level statistics (the manifest entries of a snapshot: the row count of the selected partitions with deletion vectors subtracted and, with the session variable `enable_iceberg_column_statistics`, the aggregated column bounds). Only the manifest entries the scan planner keeps in memory are read: a scan whose manifests are not in memory keeps the cheaper estimates, so the first query on a table may not get file-level statistics until a query has cached its manifests. The time is predicted before anything is read, from the manifests to open and the entries to decode; a scan predicted above the budget keeps the cheaper estimates (manifest list, ANALYZE statistics, or defaults), and a collection running past the budget by half again gives up. The entries are read as a stream and no file list is kept, so the scan's incremental scan range delivery is not affected. Incremental reads and scans with LIMIT do not use it. `0` turns file-level statistics off; a negative value such as `-1` sets no limit and also reads the manifests not in memory (for tests that need stable file-level statistics). It takes precedence over `external_scan_stats_planning_budget_ms`, which is kept for compatibility and still applies while this parameter is at its default.
+- Introduced in: -
+
+### `paimon_scan_stats_planning_budget_ms`
+
+- Default: -1
+- Type: Long
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: The planning time one Paimon scan may spend planning its splits for its row count when the table has no ANALYZE statistics and no native Paimon table statistics are used. The split planning is not interrupted: a result finished past the budget by half again is dropped and the scan is planned with the default statistics. A negative value such as `-1` sets no limit; `0` turns these statistics off.
+- Introduced in: -
+
 ### `histogram_batch_insert_buffer_size`
 
 - Default: 20971520
@@ -761,7 +833,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Type: Boolean
 - Unit: -
 - Is mutable: Yes
-- Description: Whether to enforce SSL certificate and host name verification for the `http_request` function. When it is `true`, the `ssl_verify` parameter of the function is ignored, and users cannot disable the verification.
+- Description: Whether to enforce SSL certificate and host name verification for the `http_request` function. When it is `true`, users cannot disable the verification, and a call that sets the `ssl_verify` parameter of the function to `false` returns an error response.
 - Introduced in: v4.2.0
 
 ### `http_slow_request_threshold_ms`
@@ -1593,6 +1665,15 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Is mutable: Yes
 - Description: Number of daily partitions to keep in the internal `_statistics_.rejected_records` system table. The value is passed to `TableKeeper` (clamped to a minimum of 1) and reconciled into the target table's `partition_live_number` property on every keeper tick. Adjust this value when you need rejected row history beyond the default week (for audit or longer replay windows) or when storage budgets are tight. The value only affects new daily partitions and the keeper's TTL reconciliation; it does not retroactively restore already-dropped partitions.
 - Introduced in: v4.2.0
+
+### `routine_load_default_execution_mode`
+
+- Default: classic
+- Type: String
+- Unit: -
+- Is mutable: Yes
+- Description: The execution mode of a new Kafka Routine Load job that does not set the job property `execution_mode`. Valid values: `coordinated` and `classic`. In `coordinated` mode, each round of the job loads the partitions with new data in one transaction, executed on several nodes and committed by the FE. In `classic` mode, each task of the job loads some of the partitions on one BE. Changing this value does not affect existing jobs. Jobs created before this parameter existed run in `classic` mode.
+- Introduced in: -
 
 ### `routine_load_max_backoff_interval_second`
 

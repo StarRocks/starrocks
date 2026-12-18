@@ -851,6 +851,8 @@ public class GlobalLateMaterializeNativeTest extends PlanTestBase {
 
             // At least one deferred column is non-numeric (S_COMMENT VARCHAR):
             // cost-based GLM should allow the rewrite → FETCH node present.
+            // Keep S_COMMENT a plain VARCHAR: dict-encoded it would be an INT column.
+            sv.setEnableLowCardinalityOptimize(false);
             plan = getFragmentPlan(
                     "select S_SUPPKEY, S_COMMENT " +
                     "from supplier_nullable order by S_SUPPKEY limit 10");
@@ -881,6 +883,7 @@ public class GlobalLateMaterializeNativeTest extends PlanTestBase {
 
         } finally {
             sv.setEnableGlobalLateMaterializationCostBased(false);
+            sv.setEnableLowCardinalityOptimize(true);
         }
     }
 }

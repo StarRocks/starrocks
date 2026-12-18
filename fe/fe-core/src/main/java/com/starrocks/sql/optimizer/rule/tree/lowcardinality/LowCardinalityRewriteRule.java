@@ -32,7 +32,7 @@ public class LowCardinalityRewriteRule implements TreeRewriteRule {
         SessionVariable session = optimizerContext.getSessionVariable();
         ConnectContext connectContext = optimizerContext.getConnectContext();
         boolean isQuery = connectContext.getState().isQuery();
-        if (!session.isEnableLowCardinalityOptimize() || !session.isUseLowCardinalityOptimizeV2()) {
+        if (!session.isEnableLowCardinalityOptimize()) {
             return root;
         }
 

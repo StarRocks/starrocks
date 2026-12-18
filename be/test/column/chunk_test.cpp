@@ -1237,4 +1237,190 @@ TEST_F(ChunkTest, test_mutable_chunk_unpack_and_duplicate_const_columns) {
     ASSERT_FALSE(mutable_chunk->has_const_column());
 }
 
+// The chunk keeps an address -> index table of its columns so that a column handed in twice is detected.
+// These tests hold on to the columns they replace so that no address is reused, and read the table directly. Where
+// they also go through append_column(ColumnPtr&&), a column the chunk believes it already holds is copied and
+// any other is taken as is.
+TEST_F(ChunkTest, test_column_ptr_set_forgets_updated_column) {
+    auto chunk = std::make_unique<Chunk>();
+    ColumnPtr old_column = make_column(0);
+    chunk->append_column(old_column, (SlotId)1);
+
+    chunk->update_column(make_column(1), (SlotId)1);
+    ASSERT_FALSE(chunk->_is_column_ptr_shared(old_column.get()));
+    ASSERT_TRUE(chunk->_is_column_ptr_shared(chunk->get_column_by_slot_id(1).get()));
+    ASSERT_EQ(1, chunk->_column_ptr_set.size());
+
+    ColumnPtr again = old_column;
+    chunk->append_column(std::move(again), (SlotId)2);
+    ASSERT_EQ(old_column.get(), chunk->get_column_by_slot_id(2).get());
+
+    chunk->update_column_by_index(make_column(2), 1);
+    ASSERT_FALSE(chunk->_is_column_ptr_shared(old_column.get()));
+    ASSERT_EQ(2, chunk->_column_ptr_set.size());
+}
+
+TEST_F(ChunkTest, test_column_ptr_set_after_remove) {
+    auto chunk = std::make_unique<Chunk>();
+    for (SlotId slot = 0; slot < 5; slot++) {
+        chunk->append_column(make_column(slot), slot);
+    }
+    ColumnPtr removed = chunk->get_column_by_slot_id(1);
+    chunk->remove_column_by_slot_id(1);
+    ASSERT_FALSE(chunk->_is_column_ptr_shared(removed.get()));
+    for (size_t i = 0; i < chunk->num_columns(); i++) {
+        const Column* column = chunk->get_column_by_index(i).get();
+        ASSERT_TRUE(chunk->_is_column_ptr_shared(column));
+        ASSERT_EQ(i, chunk->_column_ptr_set.at(column));
+    }
+    // The last column moved from index 4 to 3; writing it back to its slot must see the new index.
+    ColumnPtr last = chunk->get_column_by_slot_id(4);
+    chunk->update_column(last, (SlotId)4);
+    ASSERT_EQ(last.get(), chunk->get_column_by_index(3).get());
+
+    chunk->remove_column_by_index(0);
+    chunk->reset_slot_id_to_index();
+    chunk->remove_columns_by_index({0, 2});
+    ASSERT_EQ(1, chunk->num_columns());
+    ASSERT_FALSE(chunk->_is_column_ptr_shared(last.get()));
+    ASSERT_EQ(1, chunk->_column_ptr_set.size());
+    ASSERT_EQ(0, chunk->_column_ptr_set.at(chunk->get_column_by_index(0).get()));
+}
+
+TEST_F(ChunkTest, test_column_ptr_set_swap_chunk) {
+    auto left = std::make_unique<Chunk>();
+    auto right = std::make_unique<Chunk>();
+    left->append_column(make_column(0), (SlotId)1);
+    right->append_column(make_column(1), (SlotId)1);
+    ColumnPtr left_column = left->get_column_by_slot_id(1);
+    ColumnPtr right_column = right->get_column_by_slot_id(1);
+
+    left->swap_chunk(*right);
+    ASSERT_TRUE(left->_is_column_ptr_shared(right_column.get()));
+    ASSERT_FALSE(left->_is_column_ptr_shared(left_column.get()));
+    ASSERT_TRUE(right->_is_column_ptr_shared(left_column.get()));
+    ASSERT_FALSE(right->_is_column_ptr_shared(right_column.get()));
+
+    // |left| now holds right_column, so handing it in again must copy it.
+    ColumnPtr copy = right_column;
+    left->append_column(std::move(copy), (SlotId)2);
+    ASSERT_NE(right_column.get(), left->get_column_by_slot_id(2).get());
+    // left_column is no longer in |left| and is taken as is.
+    copy = left_column;
+    left->append_column(std::move(copy), (SlotId)3);
+    ASSERT_EQ(left_column.get(), left->get_column_by_slot_id(3).get());
+}
+
+TEST_F(ChunkTest, test_column_ptr_set_clone_unique) {
+    auto chunk = std::make_unique<Chunk>(make_columns(2), make_schema(2));
+    auto cloned = chunk->clone_unique();
+    for (size_t i = 0; i < cloned->num_columns(); i++) {
+        ASSERT_TRUE(cloned->_is_column_ptr_shared(cloned->get_column_by_index(i).get()));
+        ASSERT_FALSE(cloned->_is_column_ptr_shared(chunk->get_column_by_index(i).get()));
+    }
+    ASSERT_EQ(2, cloned->_column_ptr_set.size());
+}
+
+TEST_F(ChunkTest, test_column_ptr_set_from_mutable_chunk) {
+    MutableColumns columns;
+    columns.emplace_back(FixedLengthColumn<int32_t>::create());
+    columns.emplace_back(FixedLengthColumn<int32_t>::create());
+    Chunk::SlotHashMap slot_map;
+    slot_map[1] = 0;
+    slot_map[2] = 1;
+
+    Chunk constructed(MutableChunk(std::move(columns), slot_map));
+    ASSERT_TRUE(constructed._is_column_ptr_shared(constructed.get_column_by_index(0).get()));
+    ASSERT_TRUE(constructed._is_column_ptr_shared(constructed.get_column_by_index(1).get()));
+    ASSERT_EQ(2, constructed._column_ptr_set.size());
+
+    MutableColumns more_columns;
+    more_columns.emplace_back(FixedLengthColumn<int32_t>::create());
+    Chunk::SlotHashMap more_slot_map;
+    more_slot_map[1] = 0;
+    ColumnPtr replaced = constructed.get_column_by_index(0);
+    constructed = MutableChunk(std::move(more_columns), more_slot_map);
+    ASSERT_TRUE(constructed._is_column_ptr_shared(constructed.get_column_by_index(0).get()));
+    ASSERT_FALSE(constructed._is_column_ptr_shared(replaced.get()));
+    ASSERT_EQ(1, constructed._column_ptr_set.size());
+}
+
+// columns() hands out the vector itself, so a column can be replaced behind the table's back.
+TEST_F(ChunkTest, test_column_ptr_set_ignores_entries_of_columns_replaced_directly) {
+    auto chunk = std::make_unique<Chunk>();
+    ColumnPtr old_column = make_column(0);
+    chunk->append_column(old_column, (SlotId)1);
+
+    chunk->columns()[0] = make_column(1);
+    ASSERT_FALSE(chunk->_is_column_ptr_shared(old_column.get()));
+
+    chunk->append_column(old_column, (SlotId)2);
+    ASSERT_EQ(old_column.get(), chunk->get_column_by_slot_id(2).get());
+    ASSERT_EQ(1, chunk->_column_ptr_set.at(old_column.get()));
+
+    // Replacing the untracked column of slot 1 must not disturb the entry of slot 2's column.
+    ColumnPtr direct = chunk->get_column_by_slot_id(1);
+    chunk->update_column(make_column(2), (SlotId)1);
+    ASSERT_TRUE(chunk->_is_column_ptr_shared(old_column.get()));
+    ASSERT_FALSE(chunk->_is_column_ptr_shared(direct.get()));
+}
+
+TEST_F(ChunkTest, test_column_ptr_set_remove_after_clone_unique) {
+    Chunk::SlotHashMap slot_map;
+    slot_map[1] = 0;
+    slot_map[2] = 1;
+    slot_map[3] = 2;
+    auto chunk = std::make_unique<Chunk>(make_columns(3), slot_map);
+    auto cloned = chunk->clone_unique();
+    ColumnPtr first = cloned->get_column_by_index(0);
+
+    // The table has not been rebuilt since the clone; removing a column must leave it usable.
+    cloned->remove_column_by_index(0);
+    ASSERT_FALSE(cloned->_is_column_ptr_shared(first.get()));
+    ASSERT_EQ(2, cloned->_column_ptr_set.size());
+    for (size_t i = 0; i < cloned->num_columns(); i++) {
+        const Column* column = cloned->get_column_by_index(i).get();
+        ASSERT_TRUE(cloned->_is_column_ptr_shared(column));
+        ASSERT_EQ(i, cloned->_column_ptr_set.at(column));
+    }
+}
+
+// An entry can name an index past the end once columns are dropped through columns().
+TEST_F(ChunkTest, test_column_ptr_set_ignores_entries_past_the_end) {
+    auto chunk = std::make_unique<Chunk>();
+    chunk->append_column(make_column(0), (SlotId)1);
+    chunk->append_column(make_column(1), (SlotId)2);
+    ColumnPtr last = chunk->get_column_by_index(1);
+
+    chunk->columns().pop_back();
+    ASSERT_FALSE(chunk->_is_column_ptr_shared(last.get()));
+    ASSERT_TRUE(chunk->_is_column_ptr_shared(chunk->get_column_by_index(0).get()));
+}
+
+// Entries left behind by columns replaced through columns() must not pile up over the life of a chunk: the
+// table may pass 2 * columns + 16 entries by the one insert that notices it, and is then rebuilt.
+TEST_F(ChunkTest, test_column_ptr_set_stays_bounded) {
+    auto chunk = std::make_unique<Chunk>();
+    chunk->append_column(make_column(0), (SlotId)1);
+    Columns replaced;
+    for (int i = 0; i < 100; i++) {
+        replaced.emplace_back(chunk->get_column_by_index(0));
+        chunk->columns()[0] = make_column(i);
+        replaced.emplace_back(chunk->get_column_by_index(0));
+        chunk->update_column(make_column(i), (SlotId)1);
+        ASSERT_LE(chunk->_column_ptr_set.size(), 2 * chunk->num_columns() + 17);
+    }
+    ASSERT_TRUE(chunk->_is_column_ptr_shared(chunk->get_column_by_index(0).get()));
+}
+
+TEST_F(ChunkTest, test_column_ptr_set_emptied_by_move_to_mutable_chunk) {
+    Chunk chunk;
+    chunk.append_column(make_column(0), (SlotId)1);
+    chunk.append_column(make_column(1), (SlotId)2);
+
+    MutableChunk moved(std::move(chunk));
+    ASSERT_EQ(2, moved.num_columns());
+    ASSERT_TRUE(chunk._column_ptr_set.empty()); // NOLINT(bugprone-use-after-move)
+}
+
 } // namespace starrocks

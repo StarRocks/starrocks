@@ -14,6 +14,7 @@
 
 package com.starrocks.sql.optimizer.rule.transformation;
 
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Function;
@@ -23,6 +24,7 @@ import com.starrocks.common.Pair;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.sql.ast.HintNode;
 import com.starrocks.sql.ast.JoinOperator;
+import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.common.TypeManager;
 import com.starrocks.sql.optimizer.JoinHelper;
@@ -93,6 +95,12 @@ public class SkewJoinOptimizeRule extends TransformationRule {
 
     private static final String RAND_COL = "rand_col";
 
+    // The rewrite replaces the join hint with SKEW, which makes the join a shuffle join on rand_col. These hints ask
+    // for a different distribution, so the statistics-based rewrite must not override them. A SHUFFLE hint is not in
+    // this set, because the rewritten join is still a shuffle join.
+    private static final ImmutableSet<String> NON_SHUFFLE_DISTRIBUTION_HINTS = ImmutableSet.of(
+            HintNode.HINT_JOIN_BROADCAST, HintNode.HINT_JOIN_BUCKET, HintNode.HINT_JOIN_COLOCATE);
+
     public SkewJoinOptimizeRule() {
         super(RuleType.TF_SKEW_JOIN_OPTIMIZE_RULE,
                 Pattern.create(OperatorType.LOGICAL_JOIN, OperatorType.PATTERN_LEAF, OperatorType.PATTERN_LEAF));
@@ -148,6 +156,11 @@ public class SkewJoinOptimizeRule extends TransformationRule {
             return false;
         }
 
+        // respect a join hint that asks for a distribution other than shuffle
+        if (NON_SHUFFLE_DISTRIBUTION_HINTS.contains(joinOperator.getJoinHint())) {
+            return false;
+        }
+
         ColumnRefSet leftOutputColumns = input.inputAt(0).getOutputColumns();
         ColumnRefSet rightOutputColumns = input.inputAt(1).getOutputColumns();
 
@@ -182,6 +195,11 @@ public class SkewJoinOptimizeRule extends TransformationRule {
             }
             if (!skewInfoOpt.get().isSkewed()) {
                 return false;
+            }
+            if (isNullSafeEqual(equalConj)) {
+                // A NULL key must match NULL on the other side of a null-safe join, but the salting gives NULL a
+                // random salt on the skew side and 0 on the other side, so salting this key would lose NULL rows.
+                continue;
             }
             final var leftCol = (ColumnRefOperator) equalConj.getChild(0);
             final var rightCol = (ColumnRefOperator) equalConj.getChild(1);
@@ -247,6 +265,7 @@ public class SkewJoinOptimizeRule extends TransformationRule {
 
         ScalarOperator skewColumn = oldJoinOperator.getSkewColumn();
         ScalarOperator otherSideSkewColumn = null;
+        BinaryPredicateOperator skewConj = null;
 
         List<BinaryPredicateOperator> equalConjs = JoinHelper.
                 getEqualsPredicate(leftOutputColumns, rightOutputColumns,
@@ -257,9 +276,11 @@ public class SkewJoinOptimizeRule extends TransformationRule {
             // skew column may be left or right column of the equal predicate
             if (skewColumn.equals(child0)) {
                 otherSideSkewColumn = child1;
+                skewConj = equalConj;
                 break;
             } else if (skewColumn.equals(child1)) {
                 otherSideSkewColumn = child0;
+                skewConj = equalConj;
                 break;
             } else {
                 // find the skew column in the left/right child project map
@@ -285,9 +306,14 @@ public class SkewJoinOptimizeRule extends TransformationRule {
                 }
 
                 if (otherSideSkewColumn != null) {
+                    skewConj = equalConj;
                     break;
                 }
             }
+        }
+        if (skewConj != null && isNullSafeEqual(skewConj)) {
+            // see check(): salting a null-safe key loses the rows whose key is NULL, so keep the join as it is
+            return Lists.newArrayList();
         }
         // when use hint, we should check the skew column, and throw exception if not found
         if (otherSideSkewColumn == null && oldJoinOperator.getJoinHint().equals(HintNode.HINT_JOIN_SKEW)) {
@@ -355,6 +381,10 @@ public class SkewJoinOptimizeRule extends TransformationRule {
 
         OptExpression joinExpression = OptExpression.create(newJoinOperator, newLeftChild, newRightChild);
         return Lists.newArrayList(joinExpression);
+    }
+
+    private static boolean isNullSafeEqual(BinaryPredicateOperator predicate) {
+        return predicate.getBinaryType() == BinaryType.EQ_FOR_NULL;
     }
 
     private OptExpression addSaltForSkewChild(OptExpression input, ScalarOperator skewColumn,

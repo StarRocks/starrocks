@@ -22,7 +22,8 @@ Map the SQL-tester framework and the end-to-end regression surface used to valid
 ## Guardrails
 
 - Use `${uuid0}` for objects that must be unique across runs.
-- Clean up created objects in each case.
+- Put a case's final drops and storage removal in its `CLEANUP { ... } END CLEANUP` block, not at the end of the case body; a drop that is a step of the test stays in the body.
+- Never hard-code object storage (`oss://`, `${oss_bucket}`, `ossutil64`, credentials); use `${storage_root}`, `${storage_cli}`, `create_catalog`, and `${storage_props}`. Rules and example: `test/AGENTS.md`, "Cleanup" and "External Storage and Catalogs".
 - Prefer focused tags and filters over whole-tree runs during iteration.
 
 ## Test and Validation
@@ -30,6 +31,7 @@ Map the SQL-tester framework and the end-to-end regression surface used to valid
 - `T/` files define statements; `R/` files define validation expectations.
 - Use `[ORDER]`, `[UC]`, shell commands, and helper functions deliberately so expectations stay deterministic.
 - Cloud/native mode tags should reflect the actual runtime dependency of a case.
+- Cross-FE behavior (a change made through one FE seen through another, e.g. external-table cache invalidation) is checked with `other_fe:` statements in `@multi_fe` cases. They check cross-FE behavior only on a cluster with a second FE; on a one-FE cluster their `other_fe:` statements run on the case's own FE. The PR pipeline deploys a second FE only for a PR labeled `multi-fe`; the inspection's Release/Ubuntu runs deploy one too. Rules in `test/README.md`, "RUN A STATEMENT ON ANOTHER FE".
 
 ## Sequential CI Coverage
 

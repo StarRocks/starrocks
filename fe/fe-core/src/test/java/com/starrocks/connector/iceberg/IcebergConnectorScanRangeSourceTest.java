@@ -40,6 +40,7 @@ import com.starrocks.thrift.THdfsScanRange;
 import com.starrocks.thrift.TIcebergDeleteFile;
 import com.starrocks.thrift.TScanRangeLocations;
 import com.starrocks.type.DateType;
+import com.starrocks.type.FloatType;
 import com.starrocks.type.VarbinaryType;
 import mockit.Mock;
 import mockit.MockUp;
@@ -1087,6 +1088,41 @@ public class IcebergConnectorScanRangeSourceTest extends TableTestBase {
         // It should NOT be in the extendedColumnSlotIds list
         Assertions.assertFalse(scanRangeSource.getExtendedColumnSlotIds().contains(
                 lastUpdatedSequenceNumberSlot.getId().asInt()));
+    }
+
+    @Test
+    public void testBuildScanRangeFillsTheSampleWeight() throws Exception {
+        TupleDescriptor localTupleDescriptor = new TupleDescriptor(new TupleId(2));
+        SlotDescriptor idSlot = new SlotDescriptor(new SlotId(1), localTupleDescriptor);
+        idSlot.setType(INT);
+        idSlot.setColumn(new Column("id", INT));
+        localTupleDescriptor.addSlot(idSlot);
+
+        SlotDescriptor weightSlot = new SlotDescriptor(new SlotId(2), localTupleDescriptor);
+        weightSlot.setType(FloatType.DOUBLE);
+        weightSlot.setColumn(new Column(IcebergTable.SAMPLE_WEIGHT, FloatType.DOUBLE));
+        localTupleDescriptor.addSlot(weightSlot);
+
+        mockedNativeTableA.newFastAppend().appendFile(FILE_A).commit();
+        List<Column> schema = Lists.newArrayList(new Column("id", INT), new Column("data", VARCHAR));
+        IcebergTable icebergTable = new IcebergTable(1, "iceberg_table", "iceberg_catalog",
+                "resource", "db", "table", "", schema, mockedNativeTableA, Maps.newHashMap());
+
+        IcebergConnectorScanRangeSource scanRangeSource = new IcebergConnectorScanRangeSource(icebergTable,
+                RemoteFileInfoDefaultSource.EMPTY, IcebergMORParams.EMPTY, localTupleDescriptor, Optional.empty(),
+                PartitionIdGenerator.of(), false, false);
+
+        FileScanTask plain = Lists.newArrayList(mockedNativeTableA.newScan().planFiles()).get(0);
+        long partitionId = scanRangeSource.addPartition(plain);
+        int slot = weightSlot.getId().asInt();
+        // a task of a weighted sample hands its weight to the scan, any other task 1
+        FileScanTask sampled = new IcebergSampledScanTask(plain, 0.25);
+        THdfsScanRange sampledRange = scanRangeSource.buildScanRange(sampled, sampled.file(), partitionId);
+        Assertions.assertEquals(0.25,
+                sampledRange.getExtended_columns().get(slot).getNodes().get(0).getFloat_literal().getValue());
+        THdfsScanRange plainRange = scanRangeSource.buildScanRange(plain, plain.file(), partitionId);
+        Assertions.assertEquals(1.0,
+                plainRange.getExtended_columns().get(slot).getNodes().get(0).getFloat_literal().getValue());
     }
 
     @Test
