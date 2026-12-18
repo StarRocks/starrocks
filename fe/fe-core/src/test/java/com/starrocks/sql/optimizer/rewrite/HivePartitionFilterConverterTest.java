@@ -15,8 +15,8 @@
 package com.starrocks.sql.optimizer.rewrite;
 
 import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.Lists;
 import com.starrocks.catalog.Column;
+import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
@@ -67,12 +67,10 @@ public class HivePartitionFilterConverterTest {
                         BinaryPredicateOperator.eq(dateStrRef, ConstantOperator.createVarchar("2026-05-25")),
                         partitionColumns));
 
-        // Commuted constant = column equality
-        Assertions.assertEquals(
-                Optional.of("s_date = \"2026-05-25\""),
-                HivePartitionFilterConverter.convert(
-                        BinaryPredicateOperator.eq(ConstantOperator.createVarchar("2026-05-25"), dateStrRef),
-                        partitionColumns));
+        // Unnormalized constant = column equality is declined to match ListPartitionPruner#evalBinaryPredicate
+        Assertions.assertTrue(HivePartitionFilterConverter.convert(
+                BinaryPredicateOperator.eq(ConstantOperator.createVarchar("2026-05-25"), dateStrRef),
+                partitionColumns).isEmpty());
 
         // Single-element IN simplifies to equality
         Assertions.assertEquals(
@@ -149,15 +147,13 @@ public class HivePartitionFilterConverterTest {
     @Test
     public void testPartialAndAndStrictOr() {
         // Partial AND converts supported STRING predicates and drops unsupported INT/range/!=/non-partition conjuncts
-        ScalarOperator partialAnd = new CompoundPredicateOperator(
-                CompoundPredicateOperator.CompoundType.AND,
-                Lists.newArrayList(
-                        BinaryPredicateOperator.ge(dateStrRef, ConstantOperator.createVarchar("2026-05-25")),
-                        BinaryPredicateOperator.eq(pidIntRef, ConstantOperator.createInt(3091)),
-                        new InPredicateOperator(false, eventStrRef,
-                                ConstantOperator.createVarchar("app_create"),
-                                ConstantOperator.createVarchar("app_timer")),
-                        BinaryPredicateOperator.ne(nonPartStrRef, ConstantOperator.createVarchar(""))));
+        ScalarOperator partialAnd = Utils.compoundAnd(
+                BinaryPredicateOperator.ge(dateStrRef, ConstantOperator.createVarchar("2026-05-25")),
+                BinaryPredicateOperator.eq(pidIntRef, ConstantOperator.createInt(3091)),
+                new InPredicateOperator(false, eventStrRef,
+                        ConstantOperator.createVarchar("app_create"),
+                        ConstantOperator.createVarchar("app_timer")),
+                BinaryPredicateOperator.ne(nonPartStrRef, ConstantOperator.createVarchar("")));
 
         Assertions.assertEquals(
                 Optional.of("(b_event = \"app_create\" or b_event = \"app_timer\")"),
@@ -189,6 +185,69 @@ public class HivePartitionFilterConverterTest {
                         BinaryPredicateOperator.eq(dateStrRef, ConstantOperator.createVarchar("2026-05-25")),
                         BinaryPredicateOperator.eq(pidIntRef, ConstantOperator.createInt(1))),
                 partitionColumns).isEmpty());
+
+        // Partial AND dropping is forbidden inside OR (preserves ScanAppliedConjuncts#prunedPartitions contract)
+        ScalarOperator partialAndInsideOrNonPart = new CompoundPredicateOperator(
+                CompoundPredicateOperator.CompoundType.OR,
+                new CompoundPredicateOperator(
+                        CompoundPredicateOperator.CompoundType.AND,
+                        BinaryPredicateOperator.eq(dateStrRef, ConstantOperator.createVarchar("2026-05-25")),
+                        BinaryPredicateOperator.eq(nonPartStrRef, ConstantOperator.createVarchar("user1"))),
+                BinaryPredicateOperator.eq(dateStrRef, ConstantOperator.createVarchar("2026-05-26")));
+        Assertions.assertTrue(
+                HivePartitionFilterConverter.convert(partialAndInsideOrNonPart, partitionColumns).isEmpty());
+
+        ScalarOperator partialAndInsideOrIntPart = new CompoundPredicateOperator(
+                CompoundPredicateOperator.CompoundType.OR,
+                new CompoundPredicateOperator(
+                        CompoundPredicateOperator.CompoundType.AND,
+                        BinaryPredicateOperator.eq(dateStrRef, ConstantOperator.createVarchar("2026-05-25")),
+                        BinaryPredicateOperator.eq(pidIntRef, ConstantOperator.createInt(1))),
+                BinaryPredicateOperator.eq(dateStrRef, ConstantOperator.createVarchar("2026-05-26")));
+        Assertions.assertTrue(
+                HivePartitionFilterConverter.convert(partialAndInsideOrIntPart, partitionColumns).isEmpty());
+
+        // Wholly convertible AND inside OR over STRING partition columns still converts
+        ScalarOperator wholeAndInsideOr = new CompoundPredicateOperator(
+                CompoundPredicateOperator.CompoundType.OR,
+                new CompoundPredicateOperator(
+                        CompoundPredicateOperator.CompoundType.AND,
+                        BinaryPredicateOperator.eq(dateStrRef, ConstantOperator.createVarchar("2026-05-25")),
+                        BinaryPredicateOperator.eq(eventStrRef, ConstantOperator.createVarchar("app_create"))),
+                new CompoundPredicateOperator(
+                        CompoundPredicateOperator.CompoundType.AND,
+                        BinaryPredicateOperator.eq(dateStrRef, ConstantOperator.createVarchar("2026-05-26")),
+                        BinaryPredicateOperator.eq(eventStrRef, ConstantOperator.createVarchar("app_timer"))));
+        Assertions.assertEquals(
+                Optional.of("((s_date = \"2026-05-25\" and b_event = \"app_create\") or "
+                        + "(s_date = \"2026-05-26\" and b_event = \"app_timer\"))"),
+                HivePartitionFilterConverter.convert(wholeAndInsideOr, partitionColumns));
+
+        // Top-level AND still pushes sibling exact conjunct alongside a declined mixed-OR conjunct
+        ScalarOperator topLevelAndWithDeclinedOr = new CompoundPredicateOperator(
+                CompoundPredicateOperator.CompoundType.AND,
+                partialAndInsideOrNonPart,
+                new InPredicateOperator(false, eventStrRef,
+                        ConstantOperator.createVarchar("app_create"),
+                        ConstantOperator.createVarchar("app_timer")));
+        Assertions.assertEquals(
+                Optional.of("(b_event = \"app_create\" or b_event = \"app_timer\")"),
+                HivePartitionFilterConverter.convert(topLevelAndWithDeclinedOr, partitionColumns));
+
+        // Derived range conjuncts (isFromPredicateRangeDerive) are skipped so ScanAppliedConjuncts stays exact
+        InPredicateOperator derivedIn = new InPredicateOperator(false, dateStrRef,
+                ConstantOperator.createVarchar("2026-05-25"),
+                ConstantOperator.createVarchar("2026-05-26"));
+        derivedIn.setFromPredicateRangeDerive(true);
+        Assertions.assertTrue(HivePartitionFilterConverter.convert(derivedIn, partitionColumns).isEmpty());
+
+        ScalarOperator derivedWithExactSibling = new CompoundPredicateOperator(
+                CompoundPredicateOperator.CompoundType.AND,
+                derivedIn,
+                BinaryPredicateOperator.eq(eventStrRef, ConstantOperator.createVarchar("app_create")));
+        Assertions.assertEquals(
+                Optional.of("b_event = \"app_create\""),
+                HivePartitionFilterConverter.convert(derivedWithExactSibling, partitionColumns));
     }
 
     @Test

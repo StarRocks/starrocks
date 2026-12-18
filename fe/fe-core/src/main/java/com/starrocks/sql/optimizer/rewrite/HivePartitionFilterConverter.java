@@ -17,6 +17,7 @@ package com.starrocks.sql.optimizer.rewrite;
 import com.google.common.collect.ImmutableSet;
 import com.starrocks.catalog.Column;
 import com.starrocks.sql.ast.expression.BinaryType;
+import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
@@ -27,6 +28,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.type.Type;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -41,9 +43,12 @@ import java.util.stream.Collectors;
  * Converts strictly safe Hive partition predicates to the filter syntax accepted by
  * Hive Metastore {@code get_partitions_by_filter}.
  *
- * <p>Scope is intentionally restricted to {@code STRING} partition columns with {@code =},
- * {@code IN}, partial {@code AND}, and {@code OR} (only when every branch converts) so HMS
- * DirectSQL / JDO / collation differences can never silently drop matching partitions.
+ * <p>Scope is intentionally restricted to non-derived top-level conjuncts over {@code STRING}
+ * partition columns built from {@code =}, {@code IN}, {@code AND}, and {@code OR} (where each
+ * pushed top-level conjunct converts wholly, with no partial {@code AND} dropping inside
+ * {@code OR}). This guarantees both that HMS DirectSQL / JDO / collation differences can never
+ * silently drop matching partitions, and that every HMS-pushed conjunct corresponds to an exact
+ * partition conjunct in {@code ScanOperatorPredicates} / {@code ScanAppliedConjuncts}.
  * Any extra partitions returned due to case-insensitive collations are still pruned by
  * StarRocks FE {@code ListPartitionPruner}.
  */
@@ -57,6 +62,24 @@ public final class HivePartitionFilterConverter {
     // Cap total atomic equality predicates emitted into a single HMS filter string (including expanded IN items)
     // to avoid excessive Filter.g parser/stack overhead on HMS.
     static final int MAX_FILTER_PREDICATES = 256;
+
+    static final class ConversionResult {
+        private final String expression;
+        private final List<ScalarOperator> pushedConjuncts;
+
+        private ConversionResult(String expression, List<ScalarOperator> pushedConjuncts) {
+            this.expression = expression;
+            this.pushedConjuncts = Collections.unmodifiableList(pushedConjuncts);
+        }
+
+        String getExpression() {
+            return expression;
+        }
+
+        List<ScalarOperator> getPushedConjuncts() {
+            return pushedConjuncts;
+        }
+    }
 
     private static final class ConvertedFilter {
         private final String expression;
@@ -73,6 +96,11 @@ public final class HivePartitionFilterConverter {
 
     public static Optional<String> convert(LogicalScanOperator operator, List<Column> partitionColumns,
                                            ScalarOperator predicate) {
+        return convertWithConjuncts(operator, partitionColumns, predicate).map(ConversionResult::getExpression);
+    }
+
+    static Optional<ConversionResult> convertWithConjuncts(LogicalScanOperator operator, List<Column> partitionColumns,
+                                                           ScalarOperator predicate) {
         if (predicate == null || partitionColumns.isEmpty()) {
             return Optional.empty();
         }
@@ -86,18 +114,53 @@ public final class HivePartitionFilterConverter {
         if (partitionColumnMap.isEmpty()) {
             return Optional.empty();
         }
-        return convert(predicate, partitionColumnMap);
+        return convertTopLevel(predicate, partitionColumnMap);
     }
 
     static Optional<String> convert(ScalarOperator predicate, Map<ColumnRefOperator, Column> partitionColumnMap) {
-        return convert(predicate, partitionColumnMap, MAX_FILTER_PREDICATES)
-                .map(filter -> filter.expression);
+        return convertTopLevel(predicate, partitionColumnMap).map(ConversionResult::getExpression);
     }
 
-    private static Optional<ConvertedFilter> convert(ScalarOperator predicate,
-                                                     Map<ColumnRefOperator, Column> partitionColumnMap,
-                                                     int maxPredicates) {
-        if (predicate == null || partitionColumnMap.isEmpty() || maxPredicates <= 0) {
+    private static Optional<ConversionResult> convertTopLevel(ScalarOperator predicate,
+                                                              Map<ColumnRefOperator, Column> partitionColumnMap) {
+        if (predicate == null || partitionColumnMap.isEmpty()) {
+            return Optional.empty();
+        }
+
+        List<String> convertedExpressions = new ArrayList<>();
+        List<ScalarOperator> pushedConjuncts = new ArrayList<>();
+        int remaining = MAX_FILTER_PREDICATES;
+        for (ScalarOperator conjunct : Utils.extractConjuncts(predicate)) {
+            if (remaining <= 0) {
+                break;
+            }
+            // Skip ranges derived only to prune: ScanAppliedConjuncts excludes them from accepted conjuncts
+            // and relies on ListPartitionPruner detecting whether they narrowed the exact-conjunct partition set.
+            if (conjunct.isFromPredicateRangeDerive()) {
+                continue;
+            }
+            Optional<ConvertedFilter> converted = convertWhole(conjunct, partitionColumnMap, remaining);
+            if (converted.isPresent()) {
+                convertedExpressions.add(converted.get().expression);
+                pushedConjuncts.add(conjunct);
+                remaining -= converted.get().predicateCount;
+            }
+        }
+
+        if (convertedExpressions.isEmpty()) {
+            return Optional.empty();
+        }
+        String expression = convertedExpressions.size() == 1
+                ? convertedExpressions.get(0)
+                : convertedExpressions.stream().collect(Collectors.joining(" and ", "(", ")"));
+        return Optional.of(new ConversionResult(expression, pushedConjuncts));
+    }
+
+    private static Optional<ConvertedFilter> convertWhole(ScalarOperator predicate,
+                                                          Map<ColumnRefOperator, Column> partitionColumnMap,
+                                                          int maxPredicates) {
+        if (predicate == null || partitionColumnMap.isEmpty() || maxPredicates <= 0
+                || predicate.isFromPredicateRangeDerive()) {
             return Optional.empty();
         }
         if (predicate instanceof BinaryPredicateOperator) {
@@ -118,19 +181,15 @@ public final class HivePartitionFilterConverter {
             return Optional.empty();
         }
 
+        // Match ListPartitionPruner#evalBinaryPredicate (column = constant) so every pushed conjunct is
+        // evaluated locally as an exact partition conjunct.
         ScalarOperator left = predicate.getChild(0);
         ScalarOperator right = predicate.getChild(1);
-        ColumnRefOperator columnRef;
-        ConstantOperator constant;
-        if (left instanceof ColumnRefOperator && right instanceof ConstantOperator) {
-            columnRef = (ColumnRefOperator) left;
-            constant = (ConstantOperator) right;
-        } else if (left instanceof ConstantOperator && right instanceof ColumnRefOperator) {
-            columnRef = (ColumnRefOperator) right;
-            constant = (ConstantOperator) left;
-        } else {
+        if (!(left instanceof ColumnRefOperator) || !(right instanceof ConstantOperator)) {
             return Optional.empty();
         }
+        ColumnRefOperator columnRef = (ColumnRefOperator) left;
+        ConstantOperator constant = (ConstantOperator) right;
 
         Column column = partitionColumnMap.get(columnRef);
         if (!isSupportedPartitionColumn(column) || constant.isNull()) {
@@ -185,24 +244,24 @@ public final class HivePartitionFilterConverter {
             return Optional.empty();
         }
 
+        // Inside a top-level conjunct (e.g. an OR or an AND nested under OR), every child must convert wholly.
+        // Allowing partial AND dropping inside OR (such as `(p = 'a' AND c > 1) OR p = 'b'`) would pre-filter
+        // HMS partitions using a predicate that is not in ScanOperatorPredicates#partitionConjuncts, breaking
+        // ScanAppliedConjuncts#prunedPartitions.
         List<String> convertedChildren = new ArrayList<>();
         int remaining = maxPredicates;
         int totalPredicates = 0;
         for (ScalarOperator child : predicate.getChildren()) {
             if (remaining <= 0) {
-                if (predicate.isOr()) {
-                    return Optional.empty();
-                }
-                break;
-            }
-            Optional<ConvertedFilter> converted = convert(child, partitionColumnMap, remaining);
-            if (converted.isPresent()) {
-                convertedChildren.add(converted.get().expression);
-                totalPredicates += converted.get().predicateCount;
-                remaining -= converted.get().predicateCount;
-            } else if (predicate.isOr()) {
                 return Optional.empty();
             }
+            Optional<ConvertedFilter> converted = convertWhole(child, partitionColumnMap, remaining);
+            if (converted.isEmpty()) {
+                return Optional.empty();
+            }
+            convertedChildren.add(converted.get().expression);
+            totalPredicates += converted.get().predicateCount;
+            remaining -= converted.get().predicateCount;
         }
 
         if (convertedChildren.isEmpty()) {

@@ -130,9 +130,11 @@ public class OptExternalPartitionPruner {
             Map<ColumnRefOperator, Set<Long>> columnToNullPartitions = Maps.newConcurrentMap();
 
             try {
-                initPartitionInfo(logicalScanOperator, context, columnToPartitionValuesMap, columnToNullPartitions);
+                List<ScalarOperator> hmsPushedConjuncts = initPartitionInfo(
+                        logicalScanOperator, context, columnToPartitionValuesMap, columnToNullPartitions);
                 classifyConjuncts(logicalScanOperator, columnToPartitionValuesMap);
-                computePartitionInfo(logicalScanOperator, context, columnToPartitionValuesMap, columnToNullPartitions);
+                computePartitionInfo(logicalScanOperator, context, columnToPartitionValuesMap,
+                        columnToNullPartitions, hmsPushedConjuncts);
             } catch (Exception e) {
                 LOG.warn("HMS table partition prune failed : ", e);
                 throw new StarRocksPlannerException(e.getMessage(), ErrorType.INTERNAL_ERROR);
@@ -307,11 +309,14 @@ public class OptExternalPartitionPruner {
         return partitionValues;
     }
 
-    private static void initPartitionInfo(LogicalScanOperator operator, OptimizerContext context,
-                                          Map<ColumnRefOperator,
-                                                  ConcurrentNavigableMap<LiteralExpr, Set<Long>>> columnToPartitionValuesMap,
-                                          Map<ColumnRefOperator, Set<Long>> columnToNullPartitions) throws AnalysisException {
+    private static List<ScalarOperator> initPartitionInfo(LogicalScanOperator operator, OptimizerContext context,
+                                                          Map<ColumnRefOperator,
+                                                                  ConcurrentNavigableMap<LiteralExpr, Set<Long>>>
+                                                                  columnToPartitionValuesMap,
+                                                          Map<ColumnRefOperator, Set<Long>> columnToNullPartitions)
+            throws AnalysisException {
         Table table = operator.getTable();
+        List<ScalarOperator> hmsPushedConjuncts = List.of();
         // RemoteScanPartitionPruneRule may be run multiple times, such like after MaterializedViewRewriter rewrite，
         // the predicates of scan operator may changed, it need to re-compute the ScanOperatorPredicates.
         operator.getScanOperatorPredicates().clear();
@@ -348,19 +353,21 @@ public class OptExternalPartitionPruner {
                                     table.getCatalogTableName(), partitionValues);
                     partitionNamesFiltered = true;
                 } else {
-                    Optional<String> metastoreFilter =
-                            HivePartitionFilterConverter.convert(operator, partitionColumns, operator.getPredicate());
+                    Optional<HivePartitionFilterConverter.ConversionResult> metastoreFilter =
+                            HivePartitionFilterConverter.convertWithConjuncts(
+                                    operator, partitionColumns, operator.getPredicate());
                     if (metastoreFilter.isPresent()) {
                         Optional<List<String>> filteredPartitionNames =
                                 GlobalStateMgr.getCurrentState().getMetadataMgr()
                                         .listPartitionNamesByFilter(
                                                 table.getCatalogName(), table.getCatalogDBName(),
-                                                table.getCatalogTableName(), metastoreFilter.get());
+                                                table.getCatalogTableName(), metastoreFilter.get().getExpression());
                         if (filteredPartitionNames.isPresent()) {
                             partitionNames = filteredPartitionNames.get();
                             partitionNamesFiltered = true;
+                            hmsPushedConjuncts = metastoreFilter.get().getPushedConjuncts();
                             LOG.debug("Use HMS partition filter [{}] for table {}.{}.{}",
-                                    metastoreFilter.get(), table.getCatalogName(),
+                                    metastoreFilter.get().getExpression(), table.getCatalogName(),
                                     table.getCatalogDBName(), table.getCatalogTableName());
                         }
                     }
@@ -448,6 +455,7 @@ public class OptExternalPartitionPruner {
         }
         LOG.debug("Table: {}, partition values map: {}, null partition map: {}", table.getName(),
                 columnToPartitionValuesMap, columnToNullPartitions);
+        return hmsPushedConjuncts;
     }
 
     /**
@@ -567,7 +575,8 @@ public class OptExternalPartitionPruner {
     private static void computePartitionInfo(LogicalScanOperator operator, OptimizerContext context,
                                              Map<ColumnRefOperator,
                                                      ConcurrentNavigableMap<LiteralExpr, Set<Long>>> columnToPartitionValuesMap,
-                                             Map<ColumnRefOperator, Set<Long>> columnToNullPartitions) throws AnalysisException {
+                                             Map<ColumnRefOperator, Set<Long>> columnToNullPartitions,
+                                             List<ScalarOperator> hmsPushedConjuncts) throws AnalysisException {
         Table table = operator.getTable();
         ScanOperatorPredicates scanOperatorPredicates = operator.getScanOperatorPredicates();
         if (table.isHMSTable()) {
@@ -596,6 +605,20 @@ public class OptExternalPartitionPruner {
             scanOperatorPredicates.getInexactPruningPartitionConjuncts()
                     .addAll(partitionPruner.getInexactPruningConjuncts());
             scanOperatorPredicates.setPartitionsKeptByExactConjuncts(partitionPruner.isKeptByExactConjuncts());
+            // If HMS pre-filtered the partition list using a pushed conjunct that ListPartitionPruner could not
+            // evaluate locally (e.g. a multi-column OR where every returned partition has NULL on one branch column),
+            // decline reporting the narrowed partition set as exact for ScanAppliedConjuncts#prunedPartitions.
+            if (!hmsPushedConjuncts.isEmpty() && !selectedPartitionIds.isEmpty()) {
+                for (ScalarOperator pushedConjunct : hmsPushedConjuncts) {
+                    if (scanOperatorPredicates.getNoEvalPartitionConjuncts().contains(pushedConjunct)
+                            && !scanOperatorPredicates.getFullyAppliedPartitionConjuncts().contains(pushedConjunct)) {
+                        if (!scanOperatorPredicates.getInexactPruningPartitionConjuncts().contains(pushedConjunct)) {
+                            scanOperatorPredicates.getInexactPruningPartitionConjuncts().add(pushedConjunct);
+                        }
+                        scanOperatorPredicates.setPartitionsKeptByExactConjuncts(false);
+                    }
+                }
+            }
         } else if (table instanceof PaimonTable) {
             List<String> fieldNames = operator.getColRefToColumnMetaMap().keySet().stream()
                     .map(ColumnRefOperator::getName)

@@ -212,6 +212,7 @@ public class HivePartitionPruneTest extends ConnectorPlanTestBase {
     public void testHivePartitionFilterPushdownSafeSubsetAndFallback() throws Exception {
         AtomicReference<String> pushedFilter = new AtomicReference<>();
         boolean[] throwOnFilter = new boolean[] {false};
+        boolean[] sawNullStatsPartitionKeys = new boolean[] {false};
         MockedMetadataMgr metadataMgr = (MockedMetadataMgr) GlobalStateMgr.getCurrentState().getMetadataMgr();
         ConnectorMetadata originalMetadata =
                 metadataMgr.getOptionalMetadata(MockedHiveMetadata.MOCKED_HIVE_CATALOG_NAME).orElseThrow();
@@ -224,6 +225,9 @@ public class HivePartitionPruneTest extends ConnectorPlanTestBase {
                     throw new RuntimeException("HMS filter RPC not supported");
                 }
                 if ("lineitem_mul_par3".equals(tableName)) {
+                    if (filter.contains("__HIVE_DEFAULT_PARTITION__")) {
+                        return Optional.of(List.of("l_shipdate=__HIVE_DEFAULT_PARTITION__/l_orderkey=1"));
+                    }
                     return Optional.of(List.of(
                             "l_shipdate=1998-01-01/l_orderkey=1",
                             "l_shipdate=1998-01-01/l_orderkey=2",
@@ -232,6 +236,17 @@ public class HivePartitionPruneTest extends ConnectorPlanTestBase {
                             "l_shipdate=1998-01-02/l_orderkey=10"));
                 }
                 return Optional.empty();
+            }
+
+            @Override
+            public Statistics getTableStatistics(OptimizerContext session, com.starrocks.catalog.Table table,
+                                                 Map<ColumnRefOperator, Column> columns,
+                                                 List<PartitionKey> partitionKeys, ScalarOperator predicate,
+                                                 long limit, com.starrocks.common.tvr.TvrVersionRange version) {
+                if (partitionKeys == null) {
+                    sawNullStatsPartitionKeys[0] = true;
+                }
+                return super.getTableStatistics(session, table, columns, partitionKeys, predicate, limit, version);
             }
         });
 
@@ -242,13 +257,15 @@ public class HivePartitionPruneTest extends ConnectorPlanTestBase {
             Assertions.assertNull(pushedFilter.get());
             assertContains(eqPlan, "partitions=3/3");
 
-            // 2. STRING IN pushes down to get_partitions_by_filter
+            // 2. STRING IN pushes down to get_partitions_by_filter and keeps exact statistics contract
             pushedFilter.set(null);
+            sawNullStatsPartitionKeys[0] = false;
             String strInPlan = getFragmentPlan(
                     "select * from lineitem_mul_par3 where l_shipdate in ('1998-01-01', '1998-01-02')");
             Assertions.assertEquals("(l_shipdate = \"1998-01-01\" or l_shipdate = \"1998-01-02\")",
                     pushedFilter.get());
             assertContains(strInPlan, "partitions=5/5");
+            Assertions.assertFalse(sawNullStatsPartitionKeys[0]);
 
             // 3. Partial AND: pushes STRING IN to HMS, while INT equality is pruned locally by FE ListPartitionPruner
             pushedFilter.set(null);
@@ -259,12 +276,20 @@ public class HivePartitionPruneTest extends ConnectorPlanTestBase {
                     pushedFilter.get());
             assertContains(partialAndPlan, "partitions=2/5");
 
-            // 4. OR with an unsupported (INT) branch is not pushed down; falls back to listPartitionNames
+            // 4. OR with an unsupported (INT) branch or mixed non-partition AND inside OR is not pushed down
+            // (including optimizer-derived range predicates), preserving ScanAppliedConjuncts#prunedPartitions
             pushedFilter.set(null);
             String mixedOrPlan = getFragmentPlan(
                     "select * from lineitem_mul_par3 where l_shipdate = '1998-01-03' or l_orderkey = 5");
             Assertions.assertNull(pushedFilter.get());
             assertContains(mixedOrPlan, "partitions=2/8");
+
+            pushedFilter.set(null);
+            String partialAndInOrPlan = getFragmentPlan(
+                    "select * from lineitem_mul_par3 " +
+                            "where (l_shipdate = '1998-01-01' and l_partkey > 1) or l_shipdate = '1998-01-02'");
+            Assertions.assertNull(pushedFilter.get());
+            assertContains(partialAndInOrPlan, "partitions=5/8");
 
             // 5. STRING range, STRING !=, INT predicates, and DATE predicates are not pushed down
             pushedFilter.set(null);
@@ -289,7 +314,25 @@ public class HivePartitionPruneTest extends ConnectorPlanTestBase {
             Assertions.assertNull(pushedFilter.get());
             assertContains(dateBetweenPlan, "partitions=3/4");
 
-            // 6. Exception during connector listPartitionNamesByFilter is caught by MetadataMgr and falls back cleanly
+            // 6. When HMS pre-filters to partitions that prevent ListPartitionPruner from evaluating a pushed
+            // conjunct (e.g. only NULL partition values), OptExternalPartitionPruner declines the narrowed key set
+            // for ScanAppliedConjuncts#prunedPartitions (StatisticsCalculator passes partitionKeys = null)
+            pushedFilter.set(null);
+            sawNullStatsPartitionKeys[0] = false;
+            ExecPlan nullPartPlan = getExecPlan(
+                    "select * from lineitem_mul_par3 " +
+                            "where l_shipdate in ('__HIVE_DEFAULT_PARTITION__', '1998-01-01')");
+            Assertions.assertEquals(
+                    "(l_shipdate = \"__HIVE_DEFAULT_PARTITION__\" or l_shipdate = \"1998-01-01\")",
+                    pushedFilter.get());
+            PhysicalHiveScanOperator nullPartScan = hiveScan(nullPartPlan.getPhysicalPlan(), new double[1]);
+            Assertions.assertNotNull(nullPartScan);
+            Assertions.assertFalse(nullPartScan.getScanOperatorPredicates().isPartitionsKeptByExactConjuncts());
+            Assertions.assertFalse(
+                    nullPartScan.getScanOperatorPredicates().getInexactPruningPartitionConjuncts().isEmpty());
+            Assertions.assertTrue(sawNullStatsPartitionKeys[0]);
+
+            // 7. Exception during connector listPartitionNamesByFilter is caught by MetadataMgr and falls back cleanly
             pushedFilter.set(null);
             throwOnFilter[0] = true;
             String fallbackPlan = getFragmentPlan(

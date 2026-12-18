@@ -138,35 +138,53 @@ public class HiveMetastoreOperationsTest {
 
     @Test
     public void testGetPartitionKeysByFilterOnlyForHms() {
-        Optional<List<String>> partitionNames =
-                hmsOps.getPartitionKeysByFilter("db1", "table1", "col1 = \"1\"");
+        // Default config is false (opt-in)
+        Assertions.assertFalse(com.starrocks.common.Config.enable_hms_partition_filter_pushdown);
+        Assertions.assertTrue(hmsOps.getPartitionKeysByFilter("db1", "table1", "col1 = \"1\"").isEmpty());
 
-        Assertions.assertTrue(partitionNames.isPresent());
-        Assertions.assertEquals(2, partitionNames.get().size());
-        Assertions.assertTrue(partitionNames.get().contains("col1=1"));
-        Assertions.assertTrue(partitionNames.get().contains("col1=2"));
+        boolean prevEnabled = com.starrocks.common.Config.enable_hms_partition_filter_pushdown;
+        try {
+            com.starrocks.common.Config.enable_hms_partition_filter_pushdown = true;
+            Optional<List<String>> partitionNames =
+                    hmsOps.getPartitionKeysByFilter("db1", "table1", "col1 = \"1\"");
 
-        HiveMetastoreOperations glueOps = new HiveMetastoreOperations(
-                cachingHiveMetastore, true, new Configuration(), MetastoreType.GLUE, "hive_catalog");
-        Assertions.assertTrue(glueOps.getPartitionKeysByFilter(
-                "db1", "table1", "col1 = \"1\"").isEmpty());
+            Assertions.assertTrue(partitionNames.isPresent());
+            Assertions.assertEquals(2, partitionNames.get().size());
+            Assertions.assertTrue(partitionNames.get().contains("col1=1"));
+            Assertions.assertTrue(partitionNames.get().contains("col1=2"));
+
+            HiveMetastoreOperations glueOps = new HiveMetastoreOperations(
+                    cachingHiveMetastore, true, new Configuration(), MetastoreType.GLUE, "hive_catalog");
+            Assertions.assertTrue(glueOps.getPartitionKeysByFilter(
+                    "db1", "table1", "col1 = \"1\"").isEmpty());
+        } finally {
+            com.starrocks.common.Config.enable_hms_partition_filter_pushdown = prevEnabled;
+        }
     }
 
     @Test
     public void testGetPartitionKeysByFilterSkipsWhenCachedDisabledExceededOrFailed() {
-        // 1. Config switch off -> skips HMS filter pushdown
-        boolean prevEnabled = com.starrocks.common.Config.enable_hms_partition_filter_pushdown;
-        try {
-            com.starrocks.common.Config.enable_hms_partition_filter_pushdown = false;
-            Assertions.assertTrue(hmsOps.getPartitionKeysByFilter("db1", "table1", "col1 = \"1\"").isEmpty());
-        } finally {
-            com.starrocks.common.Config.enable_hms_partition_filter_pushdown = prevEnabled;
-        }
+        // 1. Default global config (false) skips HMS filter pushdown unless overridden per catalog
+        com.starrocks.connector.ConnectorProperties defaultProps = new com.starrocks.connector.ConnectorProperties(
+                com.starrocks.connector.ConnectorType.HIVE, Map.of());
+        HiveMetadata defaultMeta = new HiveMetadata(
+                "hive_catalog", null, hmsOps, null, null, Optional.empty(), null, defaultProps);
+        Assertions.assertTrue(defaultMeta.listPartitionNamesByFilter("db1", "table1", "col1 = \"1\"").isEmpty());
 
-        // 2. Limit exceeded (2 > maxPartitions=1) -> returns Optional.empty() for listPartitionNames fallback
+        // 2. Catalog-level opt-in ("true") enables pushdown even when global default is false
+        com.starrocks.connector.ConnectorProperties enabledProps = new com.starrocks.connector.ConnectorProperties(
+                com.starrocks.connector.ConnectorType.HIVE,
+                Map.of(com.starrocks.connector.ConnectorProperties.ENABLE_HMS_PARTITION_FILTER_PUSHDOWN, "true"));
+        HiveMetadata enabledMeta = new HiveMetadata(
+                "hive_catalog", null, hmsOps, null, null, Optional.empty(), null, enabledProps);
+        Optional<List<String>> optedInNames = enabledMeta.listPartitionNamesByFilter("db1", "table1", "col1 = \"1\"");
+        Assertions.assertTrue(optedInNames.isPresent());
+        Assertions.assertEquals(2, optedInNames.get().size());
+
+        // 3. Limit exceeded (2 > maxPartitions=1) -> returns Optional.empty() for listPartitionNames fallback
         Assertions.assertTrue(hmsOps.getPartitionKeysByFilter("db1", "table1", "col1 = \"1\"", 1).isEmpty());
 
-        // 3. Full partition names already cached in partitionKeysCache -> skips HMS filter RPC
+        // 4. Full partition names already cached in partitionKeysCache -> skips HMS filter RPC
         java.util.concurrent.atomic.AtomicInteger filterRpcCalls = new java.util.concurrent.atomic.AtomicInteger();
         HiveMetaClient countingClient = new HiveMetastoreTest.MockedHiveMetaClient() {
             @Override
@@ -186,7 +204,7 @@ public class HiveMetastoreOperationsTest {
         Assertions.assertTrue(cachedOps.getPartitionKeysByFilter("db1", "table1", "col1 = \"1\"", 100).isEmpty());
         Assertions.assertEquals(0, filterRpcCalls.get());
 
-        // 4. HMS throws exception -> logs warning and returns Optional.empty() instead of failing planning
+        // 5. HMS throws exception -> logs warning and returns Optional.empty() instead of failing planning
         HiveMetaClient failingClient = new HiveMetastoreTest.MockedHiveMetaClient() {
             @Override
             public List<org.apache.hadoop.hive.metastore.api.Partition> getPartitionsByFilter(
@@ -200,20 +218,27 @@ public class HiveMetastoreOperationsTest {
                 false, new Configuration(), MetastoreType.HMS, "hive_catalog");
         Assertions.assertTrue(failingOps.getPartitionKeysByFilter("db1", "table1", "col1 = \"1\"", 100).isEmpty());
 
-        // 5. Catalog-level ConnectorProperties switch and max-partitions override
-        com.starrocks.connector.ConnectorProperties disabledProps = new com.starrocks.connector.ConnectorProperties(
-                com.starrocks.connector.ConnectorType.HIVE,
-                Map.of(com.starrocks.connector.ConnectorProperties.ENABLE_HMS_PARTITION_FILTER_PUSHDOWN, "false"));
-        HiveMetadata disabledMeta = new HiveMetadata(
-                "hive_catalog", null, hmsOps, null, null, Optional.empty(), null, disabledProps);
-        Assertions.assertTrue(disabledMeta.listPartitionNamesByFilter("db1", "table1", "col1 = \"1\"").isEmpty());
+        // 6. Catalog-level ConnectorProperties disable and max-partitions overrides when global switch is enabled
+        boolean prevEnabled = com.starrocks.common.Config.enable_hms_partition_filter_pushdown;
+        try {
+            com.starrocks.common.Config.enable_hms_partition_filter_pushdown = true;
+            com.starrocks.connector.ConnectorProperties disabledProps = new com.starrocks.connector.ConnectorProperties(
+                    com.starrocks.connector.ConnectorType.HIVE,
+                    Map.of(com.starrocks.connector.ConnectorProperties.ENABLE_HMS_PARTITION_FILTER_PUSHDOWN, "false"));
+            HiveMetadata disabledMeta = new HiveMetadata(
+                    "hive_catalog", null, hmsOps, null, null, Optional.empty(), null, disabledProps);
+            Assertions.assertTrue(disabledMeta.listPartitionNamesByFilter("db1", "table1", "col1 = \"1\"").isEmpty());
 
-        com.starrocks.connector.ConnectorProperties lowLimitProps = new com.starrocks.connector.ConnectorProperties(
-                com.starrocks.connector.ConnectorType.HIVE,
-                Map.of(com.starrocks.connector.ConnectorProperties.HMS_PARTITION_FILTER_PUSHDOWN_MAX_PARTITIONS, "1"));
-        HiveMetadata lowLimitMeta = new HiveMetadata(
-                "hive_catalog", null, hmsOps, null, null, Optional.empty(), null, lowLimitProps);
-        Assertions.assertTrue(lowLimitMeta.listPartitionNamesByFilter("db1", "table1", "col1 = \"1\"").isEmpty());
+            com.starrocks.connector.ConnectorProperties lowLimitProps = new com.starrocks.connector.ConnectorProperties(
+                    com.starrocks.connector.ConnectorType.HIVE,
+                    Map.of(com.starrocks.connector.ConnectorProperties.HMS_PARTITION_FILTER_PUSHDOWN_MAX_PARTITIONS,
+                            "1"));
+            HiveMetadata lowLimitMeta = new HiveMetadata(
+                    "hive_catalog", null, hmsOps, null, null, Optional.empty(), null, lowLimitProps);
+            Assertions.assertTrue(lowLimitMeta.listPartitionNamesByFilter("db1", "table1", "col1 = \"1\"").isEmpty());
+        } finally {
+            com.starrocks.common.Config.enable_hms_partition_filter_pushdown = prevEnabled;
+        }
     }
 
     @Test
