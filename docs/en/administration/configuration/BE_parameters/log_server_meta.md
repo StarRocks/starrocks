@@ -268,6 +268,15 @@ This topic introduces the following types of BE configurations:
 - Description: The interval at which the BE checks its cached bRPC stubs and resets the stubs whose connection has failed. bRPC health-checks a failed connection every few seconds until the connection is released, and logs `Fail to wait EPOLLOUT` on every check against an unreachable address, such as the old IP address of a restarted BE pod in Kubernetes. Resetting a stub releases the failed connection, and the stub opens a new connection for its next RPC. A value less than or equal to `0` disables the check.
 - Introduced in: v4.2.0
 
+### brpc_idle_timeout_second
+
+- Default: 30
+- Type: Int
+- Unit: Seconds
+- Is mutable: No
+- Description: Sets bRPC's `idle_timeout_second` flag at BE startup. Pooled connections that transmit no data for this many seconds are closed. A non-positive value keeps idle connections open. It only takes effect when `brpc_connection_type` is `"pooled"`. To change it without a restart, use the bRPC flags page on the bRPC port: `/flags/idle_timeout_second?setvalue=<seconds>`. A value set that way is lost when the BE restarts.
+- Introduced in: -
+
 ### brpc_max_body_size
 
 - Default: 2147483648
