@@ -159,22 +159,18 @@ class MetadataScanStatsSources implements ScanStatsSources {
                     .distinct().collect(Collectors.toList());
             List<ConnectorTableColumnStats> columnStats = GlobalStateMgr.getCurrentState().getStatisticStorage()
                     .getConnectorTableStatistics(table, columnNames, request.isQueryTriggerAnalyzeEnabled());
+            // the scanned partition columns with a summary; the estimate uses those that agree, and a conjunct on
+            // another one is left to the optimizer
             Map<String, ConnectorTableColumnStats> statsByColumn = new HashMap<>();
             long maxPartitions = ConnectorPartitionSummaryLoader.maxPartitions(table);
             for (int i = 0; i < columnNames.size() && i < columnStats.size(); i++) {
-<<<<<<< HEAD
-                if (!columnStats.get(i).isUnknown()) {
-=======
                 // a summary loaded under a higher limit is not walked past the current one
                 if (!columnStats.get(i).isUnknown() && columnStats.get(i).getPartitionSummary() != null
                         && columnStats.get(i).getPartitionSummary().size() <= maxPartitions) {
->>>>>>> d49b72d ([Enhancement] Merge per-partition ANALYZE statistics per tenant when an Iceberg table has too many partitions (#87365))
                     statsByColumn.put(columnNames.get(i).toLowerCase(Locale.ROOT), columnStats.get(i));
                 }
             }
-            // without a summary for every scanned partition column there is nothing to estimate from
-            if (statsByColumn.size() < columnNames.size()
-                    || statsByColumn.values().stream().anyMatch(stats -> stats.getPartitionSummary() == null)) {
+            if (statsByColumn.isEmpty()) {
                 return Double.NaN;
             }
             Map<String, Pair<Double, Double>> ranges = partitionSourceColumnRanges.get();
@@ -182,7 +178,8 @@ class MetadataScanStatsSources implements ScanStatsSources {
                 return Double.NaN;
             }
             return PartitionAnalyzedRows.estimate(conjuncts, partitionColumns, statsByColumn, ranges, granules,
-                    analyzed.getOutputRowCount(), changesSinceAnalyze(request, columnNames, statsByColumn));
+                    analyzed.getOutputRowCount(),
+                    changesSinceAnalyze(request, List.copyOf(statsByColumn.keySet()), statsByColumn));
         } catch (Exception e) {
             LOG.warn("Failed to estimate the rows of {}.{} from its analyzed partitions", request.catalogName(),
                     table.getName(), e);

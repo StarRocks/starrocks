@@ -67,8 +67,6 @@ public final class PartitionAnalyzedRows {
         final boolean isString;
         // a DATE holds its day as seconds, so consecutive partitions are a day apart
         boolean isDate;
-        // a DATE or DATETIME: its values are spread over time rather than skewed, see selectionRank
-        boolean isTime;
         // whole numbers are at least 1 apart; other values can sit arbitrarily close
         boolean isIntegral;
         // range
@@ -154,7 +152,6 @@ public final class PartitionAnalyzedRows {
             boolean isString = ref.getType().getPrimitiveType().isCharFamily();
             Constraint constraint = new Constraint(ref.getName().toLowerCase(Locale.ROOT), isString);
             constraint.isDate = ref.getType().isDate();
-            constraint.isTime = ref.getType().isDateType();
             constraint.isIntegral = ref.getType().isIntegerType();
             if (type == BinaryType.EQ) {
                 return withPoints(constraint, List.of(c)) ? constraint : null;
@@ -194,7 +191,6 @@ public final class PartitionAnalyzedRows {
             Constraint constraint = new Constraint(ref.getName().toLowerCase(Locale.ROOT),
                     ref.getType().getPrimitiveType().isCharFamily());
             constraint.isDate = ref.getType().isDate();
-            constraint.isTime = ref.getType().isDateType();
             constraint.isIntegral = ref.getType().isIntegerType();
             return !constants.isEmpty() && withPoints(constraint, constants) ? constraint : null;
         }
@@ -275,7 +271,12 @@ public final class PartitionAnalyzedRows {
         if (constraints == null) {
             return Double.NaN;
         }
-<<<<<<< HEAD
+        // sorted, a partition counts the numeric points inside its [min, max] by binary search (see share)
+        for (Constraint constraint : constraints) {
+            if (constraint.points != null) {
+                Arrays.sort(constraint.points);
+            }
+        }
 
         // every handled column needs a summary of the right kind, over the same partitions
         Map<String, ConnectorPartitionSummary> summaries = new java.util.HashMap<>();
@@ -309,17 +310,6 @@ public final class PartitionAnalyzedRows {
             if (!isComparable(constraint, summaries.get(constraint.column))) {
                 return Double.NaN;
             }
-=======
-        // sorted, a partition counts the numeric points inside its [min, max] by binary search (see share)
-        for (Constraint constraint : constraints) {
-            if (constraint.points != null) {
-                Arrays.sort(constraint.points);
-            }
-        }
-        Map<String, ConnectorPartitionSummary> summaries = usableSummaries(constraints, stats, scanRowCount);
-        if (summaries.isEmpty()) {
-            return PartitionRowsEstimate.declined(DeclineReason.NO_PARTITION_SUMMARY);
->>>>>>> d49b72d ([Enhancement] Merge per-partition ANALYZE statistics per tenant when an Iceberg table has too many partitions (#87365))
         }
         // A partition with non-NULL values but no min / max (not collected, or not parsed) cannot be told to match or
         // not; counting it whole would count rows the conjuncts may remove.
@@ -390,96 +380,11 @@ public final class PartitionAnalyzedRows {
         if (reachesUnanalyzed) {
             total += addedRows;
         }
-<<<<<<< HEAD
         if (total > 0) {
             return total;
         }
         // no analyzed partition matches: with no write since ANALYZE, nothing else can either
         return unchanged ? 1 : Double.NaN;
-=======
-        Map<String, ConnectorPartitionSummary> best = Map.of();
-        for (ConnectorPartitionSummary reference : usable.values()) {
-            Map<String, ConnectorPartitionSummary> group = new TreeMap<>();
-            usable.forEach((column, summary) -> {
-                if (samePartitions(summary, reference)) {
-                    group.put(column, summary);
-                }
-            });
-            if (isBetterGroup(group, best, constraints)) {
-                best = group;
-            }
-        }
-        return best;
-    }
-
-    // More columns first. Between two summaries merged each on its own values (a tenant and a date, see
-    // ConnectorPartitionSummaryLoader#loadGrouped), the one that counts the rows of the values a predicate selects on
-    // a non-time column: that is where rows are skewed, while a time range is left to the table's spread. An equality
-    // or IN names those values ahead of a range (a date kept as an integer is a range too). Then the one with more
-    // entries.
-    private static boolean isBetterGroup(Map<String, ConnectorPartitionSummary> group,
-                                         Map<String, ConnectorPartitionSummary> best, List<Constraint> constraints) {
-        if (group.size() != best.size()) {
-            return group.size() > best.size();
-        }
-        if (best.isEmpty()) {
-            return false;
-        }
-        int groupRank = selectionRank(group, constraints);
-        int bestRank = selectionRank(best, constraints);
-        if (groupRank != bestRank) {
-            return groupRank > bestRank;
-        }
-        return group.values().iterator().next().size() > best.values().iterator().next().size();
-    }
-
-    // whether a group holds summaries merged per value: their entries are values, not partitions, and carry no
-    // partition name hashes
-    private static boolean isMerged(Map<String, ConnectorPartitionSummary> group) {
-        return group.values().stream().allMatch(summary -> summary.getPartitionNameHashes() == null);
-    }
-
-    // For a group merged per value: 2 for an equality or IN on a non-time column, 1 for a range on one, 0 for a time
-    // column only. 0 for a group of partitions, which keeps the order between those and makes one sort key for all
-    // the groups.
-    private static int selectionRank(Map<String, ConnectorPartitionSummary> group, List<Constraint> constraints) {
-        if (!isMerged(group)) {
-            return 0;
-        }
-        int rank = 0;
-        for (Constraint constraint : constraints) {
-            if (group.containsKey(constraint.column) && !constraint.isTime) {
-                rank = Math.max(rank, constraint.points != null || constraint.stringPoints != null ? 2 : 1);
-            }
-        }
-        return rank;
-    }
-
-    private static int indexOf(List<ScalarOperator> conjuncts, ScalarOperator conjunct) {
-        for (int i = 0; i < conjuncts.size(); i++) {
-            if (conjuncts.get(i) == conjunct) {
-                return i;
-            }
-        }
-        return conjuncts.size();
-    }
-
-    // Summaries loaded at different times (a column analyzed again alone) can cover the same partitions with
-    // different row counts, and the row count of each partition comes from one of them.
-    private static boolean samePartitions(ConnectorPartitionSummary summary, ConnectorPartitionSummary reference) {
-        if (summary == reference) {
-            return true;
-        }
-        if (summary.size() != reference.size() || summary.getFingerprint() != reference.getFingerprint()) {
-            return false;
-        }
-        for (int i = 0; i < reference.size(); i++) {
-            if (summary.rowCount(i) != reference.rowCount(i)) {
-                return false;
-            }
-        }
-        return true;
->>>>>>> d49b72d ([Enhancement] Merge per-partition ANALYZE statistics per tenant when an Iceberg table has too many partitions (#87365))
     }
 
     // Whether every numeric constraint can select a value inside the table's current range of its column (a column
