@@ -242,6 +242,70 @@ public class DeleteAnalyzer {
 
         // Create table relation with WHERE predicate
         TableRelation tableRelation = new TableRelation(tableName);
+<<<<<<< HEAD
+=======
+        AnalyzerUtils.setIcebergWriteBranch(tableRelation, table, deleteStatement.getTargetBranch());
+        Relation relation = tableRelation;
+        if (deleteStatement.getUsingRelations() != null) {
+            List<Relation> usingRelations = deleteStatement.getUsingRelations();
+            for (int i = 0; i < usingRelations.size(); i++) {
+                relation = new JoinRelation(null, relation, usingRelations.get(i), null,
+                        deleteStatement.isLateralUsingRelation(i));
+            }
+            // a row joined to several USING rows must be deleted once, or the delete file counts it twice
+            selectList.setIsDistinct(true);
+        }
+        SelectRelation selectRelation = new SelectRelation(
+                selectList,
+                relation,
+                deleteStatement.getWherePredicate(),
+                null,
+                null
+        );
+        if (deleteStatement.getCommonTableExpressions() != null) {
+            deleteStatement.getCommonTableExpressions().forEach(selectRelation::addCTERelation);
+        }
+
+        // Create query statement
+        QueryStatement queryStatement = new QueryStatement(selectRelation);
+        queryStatement.setIsExplain(deleteStatement.isExplain(), deleteStatement.getExplainLevel());
+
+        // Analyze the query statement
+        new QueryAnalyzer(session).analyze(queryStatement);
+        deleteStatement.setQueryStatement(queryStatement);
+    }
+
+    private static void analyzePaimonTable(DeleteStmt deleteStatement, PaimonTable paimonTable,
+                                           ConnectContext session) {
+        PaimonTable writeTarget = PaimonUtils.prepareDmlWriteTarget(
+                paimonTable, session, deleteStatement.getTargetBranch(), "DELETE");
+        if (writeTarget.getPrimaryKeyColumnNames().isEmpty()) {
+            throw new SemanticException("Paimon DELETE is only supported for primary-key tables");
+        }
+        if (new CoreOptions(writeTarget.getNativeTable().options()).ignoreDelete()) {
+            throw new SemanticException("Paimon DELETE is not supported when table option 'ignore-delete' is true");
+        }
+        if (deleteStatement.getPartitionNames() != null) {
+            throw new SemanticException("Delete for Paimon table does not support specifying partitions",
+                    deleteStatement.getPartitionNames().getPos());
+        }
+        if (deleteStatement.getUsingRelations() != null) {
+            throw new SemanticException("Delete for Paimon table does not support `using` clause");
+        }
+        if (deleteStatement.getCommonTableExpressions() != null) {
+            throw new SemanticException("Delete for Paimon table does not support `with` clause");
+        }
+
+        TableName tableName = TableName.fromTableRef(deleteStatement.getTableRef());
+        List<Column> targetColumns = writeTarget.getFullSchema();
+        SelectList selectList = new SelectList();
+        for (Column col : targetColumns) {
+            selectList.addItem(new SelectListItem(new SlotRef(tableName, col.getName()), col.getName()));
+        }
+
+        TableRelation tableRelation = new TableRelation(tableName);
+        tableRelation.setTable(writeTarget);
+>>>>>>> 60a036b ([BugFix] Keep LATERAL after a comma in FROM, in SELECT and UPDATE ... FROM (#86983))
         SelectRelation selectRelation = new SelectRelation(
                 selectList,
                 tableRelation,
@@ -318,8 +382,10 @@ public class DeleteAnalyzer {
 
         Relation relation = new TableRelation(tableName);
         if (deleteStatement.getUsingRelations() != null) {
-            for (Relation r : deleteStatement.getUsingRelations()) {
-                relation = new JoinRelation(null, relation, r, null, false);
+            List<Relation> usingRelations = deleteStatement.getUsingRelations();
+            for (int i = 0; i < usingRelations.size(); i++) {
+                relation = new JoinRelation(null, relation, usingRelations.get(i), null,
+                        deleteStatement.isLateralUsingRelation(i));
             }
         }
         SelectRelation selectRelation =

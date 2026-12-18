@@ -46,6 +46,8 @@ public class DeleteStmt extends DmlStmt {
     private TableRef tableRef;
     private final PartitionRef partitionRef;
     private final List<Relation> usingRelations;
+    // for each of usingRelations, whether LATERAL comes before it: USING a, LATERAL b
+    private final List<Boolean> usingRelationLaterals;
     private final Expr wherePredicate;
     private final List<CTERelation> commonTableExpressions;
 
@@ -70,7 +72,24 @@ public class DeleteStmt extends DmlStmt {
 
     public DeleteStmt(TableRef tableRef, PartitionRef partitionNames, List<Relation> usingRelations,
                       Expr wherePredicate, List<CTERelation> commonTableExpressions, NodePosition pos) {
+<<<<<<< HEAD
+=======
+        this(tableRef, partitionNames, usingRelations, wherePredicate, commonTableExpressions, null, pos);
+    }
+
+    public DeleteStmt(TableRef tableRef, PartitionRef partitionNames, List<Relation> usingRelations,
+                      Expr wherePredicate, List<CTERelation> commonTableExpressions, String targetBranch,
+                      NodePosition pos) {
+        this(tableRef, partitionNames, usingRelations, null, wherePredicate, commonTableExpressions, targetBranch,
+                pos);
+    }
+
+    public DeleteStmt(TableRef tableRef, PartitionRef partitionNames, List<Relation> usingRelations,
+                      List<Boolean> usingRelationLaterals, Expr wherePredicate,
+                      List<CTERelation> commonTableExpressions, String targetBranch, NodePosition pos) {
+>>>>>>> 60a036b ([BugFix] Keep LATERAL after a comma in FROM, in SELECT and UPDATE ... FROM (#86983))
         super(pos);
+        this.usingRelationLaterals = usingRelationLaterals;
         this.tableRef = tableRef;
         this.partitionRef = partitionNames;
         this.usingRelations = usingRelations;
@@ -113,6 +132,10 @@ public class DeleteStmt extends DmlStmt {
 
     public List<Relation> getUsingRelations() {
         return usingRelations;
+    }
+
+    public boolean isLateralUsingRelation(int index) {
+        return usingRelationLaterals != null && usingRelationLaterals.get(index);
     }
 
     public List<Predicate> getDeleteConditions() {
