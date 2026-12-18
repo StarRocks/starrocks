@@ -15,10 +15,10 @@
 #include "storage/rowset/map_column_iterator.h"
 
 #include "column/column_access_path.h"
-#include "column/const_column.h"
 #include "column/map_column.h"
 #include "column/nullable_column.h"
 #include "storage/rowset/scalar_column_iterator.h"
+#include "storage/rowset/unread_column.h"
 
 namespace starrocks {
 
@@ -40,28 +40,9 @@ Status MapColumnIterator::init(const ColumnIteratorOptions& opts) {
     RETURN_IF_ERROR(_keys->init(opts));
     RETURN_IF_ERROR(_values->init(opts));
 
-    if (_path == nullptr || _path->children().empty()) {
-        _access_keys = true;
-        _access_values = true;
-        return Status::OK();
-    }
-
-    _access_keys = false;
-    _access_values = false;
-
-    // KEY: read key & offset
-    // OFFSET: read offset
-    // ALL/INDEX: read key & value & offset
-    for (const auto& p : _path->children()) {
-        if (p->is_key()) {
-            _access_keys |= true;
-        }
-
-        if (p->is_all() || p->is_index()) {
-            _access_values |= true;
-            _access_keys |= true;
-        }
-    }
+    auto access = map_access(_path);
+    _access_keys = access.keys;
+    _access_values = access.values;
 
     return Status::OK();
 }
@@ -107,23 +88,31 @@ Status MapColumnIterator::next_batch(size_t* n, Column* dst) {
     if (_access_keys) {
         RETURN_IF_ERROR(_keys->next_batch(&num_to_read, map_column->keys_column().get()));
     } else {
+<<<<<<< HEAD
         if (!map_column->keys_column()->is_constant()) {
             map_column->keys_column()->append_default(1);
             map_column->keys_column() = ConstColumn::create(map_column->keys_column(), num_to_read);
         } else {
             map_column->keys_column()->append_default(num_to_read);
         }
+=======
+        append_unread_rows(map_column->keys_column(), num_to_read);
+>>>>>>> 0552fb8 ([BugFix] Give ARRAY/MAP columns missing from a segment the same placeholder shape as stored ones (#86519))
     }
 
     if (_access_values) {
         RETURN_IF_ERROR(_values->next_batch(&num_to_read, map_column->values_column().get()));
     } else {
+<<<<<<< HEAD
         if (!map_column->values_column()->is_constant()) {
             map_column->values_column()->append_default(1);
             map_column->values_column() = ConstColumn::create(map_column->values_column(), num_to_read);
         } else {
             map_column->values_column()->append_default(num_to_read);
         }
+=======
+        append_unread_rows(map_column->values_column(), num_to_read);
+>>>>>>> 0552fb8 ([BugFix] Give ARRAY/MAP columns missing from a segment the same placeholder shape as stored ones (#86519))
     }
 
     return Status::OK();
@@ -158,23 +147,31 @@ Status MapColumnIterator::next_batch(const SparseRange<>& range, Column* dst) {
     if (_access_keys) {
         RETURN_IF_ERROR(_keys->next_batch(element_read_range, map_column->keys_column().get()));
     } else {
+<<<<<<< HEAD
         if (!map_column->keys_column()->is_constant()) {
             map_column->keys_column()->append_default(1);
             map_column->keys_column() = ConstColumn::create(map_column->keys_column(), read_rows);
         } else {
             map_column->keys_column()->append_default(read_rows);
         }
+=======
+        append_unread_rows(map_column->keys_column(), read_rows);
+>>>>>>> 0552fb8 ([BugFix] Give ARRAY/MAP columns missing from a segment the same placeholder shape as stored ones (#86519))
     }
 
     if (_access_values) {
         RETURN_IF_ERROR(_values->next_batch(element_read_range, map_column->values_column().get()));
     } else {
+<<<<<<< HEAD
         if (!map_column->values_column()->is_constant()) {
             map_column->values_column()->append_default(1);
             map_column->values_column() = ConstColumn::create(map_column->values_column(), read_rows);
         } else {
             map_column->values_column()->append_default(read_rows);
         }
+=======
+        append_unread_rows(map_column->values_column(), read_rows);
+>>>>>>> 0552fb8 ([BugFix] Give ARRAY/MAP columns missing from a segment the same placeholder shape as stored ones (#86519))
     }
 
     return Status::OK();
@@ -229,6 +226,7 @@ Status MapColumnIterator::fetch_values_by_rowid(const rowid_t* rowids, size_t si
     }
 
     if (!_access_keys) {
+<<<<<<< HEAD
         if (!map_column->keys_column()->is_constant()) {
             map_column->keys_column()->append_default(1);
             map_column->keys_column() = ConstColumn::create(map_column->keys_column(), offset - start);
@@ -244,6 +242,13 @@ Status MapColumnIterator::fetch_values_by_rowid(const rowid_t* rowids, size_t si
         } else {
             map_column->values_column()->append_default(offset - start);
         }
+=======
+        append_unread_rows(map_column->keys_column(), offset - start);
+    }
+
+    if (!_access_values) {
+        append_unread_rows(map_column->values_column(), offset - start);
+>>>>>>> 0552fb8 ([BugFix] Give ARRAY/MAP columns missing from a segment the same placeholder shape as stored ones (#86519))
     }
 
     return Status::OK();
