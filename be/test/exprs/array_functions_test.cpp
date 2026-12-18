@@ -5373,7 +5373,8 @@ TEST_F(ArrayFunctionsTest, array_top_n_only_count_nullable) {
 // The NULLs can come from n alone: a non-nullable array - a constant one here, as in
 // array_top_n([3, 1, 2], n) - with a nullable n must still give a nullable result.
 TEST_F(ArrayFunctionsTest, array_top_n_nullable_count_only) {
-    auto array_data = ColumnTestHelper::build_array_column<int32_t>(TYPE_ARRAY_INT_DESC, false, {{3, 1, 2}});
+    auto array_data = ColumnHelper::create_column(TYPE_ARRAY_INT, false);
+    array_data->append_datum(DatumArray{(int32_t)3, (int32_t)1, (int32_t)2});
     ColumnPtr src_column = ConstColumn::create(std::move(array_data), 3);
 
     auto count_column = ColumnHelper::create_column(TYPE_INT_DESC, true);
@@ -5389,8 +5390,10 @@ TEST_F(ArrayFunctionsTest, array_top_n_nullable_count_only) {
 
 // Same with a non-nullable array column, and NULLs from both arguments at once.
 TEST_F(ArrayFunctionsTest, array_top_n_nullable_both) {
-    auto plain_src =
-            ColumnTestHelper::build_array_column<int32_t>(TYPE_ARRAY_INT_DESC, false, {{4, 9}, {1, 2, 3}, {5}});
+    auto plain_src = ColumnHelper::create_column(TYPE_ARRAY_INT, false);
+    plain_src->append_datum(DatumArray{(int32_t)4, (int32_t)9});
+    plain_src->append_datum(DatumArray{(int32_t)1, (int32_t)2, (int32_t)3});
+    plain_src->append_datum(DatumArray{(int32_t)5});
     auto count_column = ColumnHelper::create_column(TYPE_INT_DESC, true);
     count_column->append_nulls(1);
     count_column->append_datum(Datum((int32_t)2));
@@ -5399,7 +5402,7 @@ TEST_F(ArrayFunctionsTest, array_top_n_nullable_both) {
     auto dest_column = ArrayFunctions::array_top_n(nullptr, {std::move(plain_src), count_column}).value();
     ASSERT_STREQ(dest_column->debug_string().c_str(), "[NULL, [3,2], [5]]");
 
-    auto nullable_src = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, true);
+    auto nullable_src = ColumnHelper::create_column(TYPE_ARRAY_INT, true);
     nullable_src->append_datum(DatumArray{(int32_t)4, (int32_t)9});
     nullable_src->append_datum(DatumArray{(int32_t)1, (int32_t)2, (int32_t)3});
     nullable_src->append_nulls(1);
