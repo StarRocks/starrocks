@@ -85,7 +85,7 @@ public final class ConnectorPartitionSummaryLoader {
         }
         Set<String> result = new HashSet<>();
         for (String column : declared) {
-            Type type = StatisticUtils.resolveQueryStatisticsColumnType(table, column);
+            Type type = StatisticUtils.getQueryStatisticsColumnType(table, column);
             if (type != null && canSummarize(type)) {
                 result.add(column.toLowerCase(Locale.ROOT));
             }
@@ -164,7 +164,7 @@ public final class ConnectorPartitionSummaryLoader {
                 break;
             }
             try {
-                Type type = StatisticUtils.resolveQueryStatisticsColumnType(table, column);
+                Type type = StatisticUtils.getQueryStatisticsColumnType(table, column);
                 if (type == null) {
                     continue;
                 }

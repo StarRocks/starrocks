@@ -290,7 +290,7 @@ public class ConnectorPartitionSummaryTest {
         };
         new MockUp<com.starrocks.statistic.StatisticUtils>() {
             @Mock
-            public com.starrocks.type.Type resolveQueryStatisticsColumnType(Table table, String column) {
+            public com.starrocks.type.Type getQueryStatisticsColumnType(Table table, String column) {
                 return com.starrocks.type.IntegerType.INT;
             }
         };
@@ -342,7 +342,7 @@ public class ConnectorPartitionSummaryTest {
         };
         new MockUp<com.starrocks.statistic.StatisticUtils>() {
             @Mock
-            public com.starrocks.type.Type resolveQueryStatisticsColumnType(Table table, String column) {
+            public com.starrocks.type.Type getQueryStatisticsColumnType(Table table, String column) {
                 return com.starrocks.type.IntegerType.INT;
             }
         };
