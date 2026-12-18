@@ -34,6 +34,7 @@
 
 #include "storage/rowset/page_io.h"
 
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -108,10 +109,13 @@ Status PageIO::compress_page_body(const BlockCompressionCodec* codec, double min
         if (CurrentThread::is_catched()) {
             throw;
         }
+        // Release any heap buffer before allocating the error status, and format without a temporary string.
+        faststring{}.swap(*compressed_body);
         // Pooled codecs publish the compressed length before copying the result into the page.
-        return Status::MemoryAllocFailed(
-                Substitute("Page compression allocation failed, input_bytes=$0, output_slice_bytes=$1",
-                           uncompressed_size, compressed_slice.size));
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "Page compression allocation failed, input_bytes=%zu, output_slice_bytes=%zu",
+                      uncompressed_size, compressed_slice.size);
+        return Status::MemoryAllocFailed(msg);
     }
     return Status::OK();
 }

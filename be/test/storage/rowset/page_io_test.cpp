@@ -63,13 +63,14 @@ TEST(PageIOCompressionTest, allocation_failure_clears_output_and_returns_error) 
     const std::string input(1024, 'x');
     for (auto type : {LZ4_FRAME, SNAPPY}) {
         FailingPageCodec codec(type);
-        faststring output;
+        faststring output(input.size());
         output.append("old", 3);
         auto st = PageIO::compress_page_body(&codec, 0.1, {Slice(input)}, &output);
         EXPECT_EQ(TStatusCode::MEM_ALLOC_FAILED, st.code());
         EXPECT_NE(std::string_view::npos, st.message().find("input_bytes=1024"));
         EXPECT_NE(std::string_view::npos, st.message().find("output_slice_bytes=42"));
         EXPECT_EQ(0, output.size());
+        EXPECT_EQ(faststring::kInitialCapacity, output.capacity());
     }
 }
 

@@ -317,22 +317,24 @@ TEST_F(CompactionManagerTest, releases_disk_slot_on_exception_cancellation_and_r
     EXPECT_EQ(0, manager->running_base_tasks_num_for_dir(dir));
 
     // Cancel before the worker runs, as in a pool shutdown with queued tasks.
-    auto* sync = SyncPoint::GetInstance();
-    sync->SetCallBack("ThreadPool::do_submit:replace_task", [caller = std::this_thread::get_id()](void* arg) {
-        if (std::this_thread::get_id() == caller) {
-            auto& task = *static_cast<std::shared_ptr<Runnable>*>(arg);
-            task->cancel();
-            task = std::make_shared<CancellableRunnable>([] {}, [] {});
-        }
-    });
-    sync->EnableProcessing();
-    DeferOp clear([&] {
-        sync->DisableProcessing();
-        sync->ClearCallBack("ThreadPool::do_submit:replace_task");
-    });
-    manager->submit_compaction_task({tablet, CUMULATIVE_COMPACTION});
-    manager->TEST_get_compaction_thread_pool()->wait();
-    EXPECT_EQ(0, manager->running_cumulative_tasks_num_for_dir(dir));
+    {
+        auto* sync = SyncPoint::GetInstance();
+        sync->SetCallBack("ThreadPool::do_submit:replace_task", [caller = std::this_thread::get_id()](void* arg) {
+            if (std::this_thread::get_id() == caller) {
+                auto& task = *static_cast<std::shared_ptr<Runnable>*>(arg);
+                task->cancel();
+                task = std::make_shared<CancellableRunnable>([] {}, [] {});
+            }
+        });
+        sync->EnableProcessing();
+        DeferOp clear([&] {
+            sync->DisableProcessing();
+            sync->ClearCallBack("ThreadPool::do_submit:replace_task");
+        });
+        manager->submit_compaction_task({tablet, CUMULATIVE_COMPACTION});
+        manager->TEST_get_compaction_thread_pool()->wait();
+        EXPECT_EQ(0, manager->running_cumulative_tasks_num_for_dir(dir));
+    }
 
     // A rejected submission has no worker to release its slot.
     manager->stop();
