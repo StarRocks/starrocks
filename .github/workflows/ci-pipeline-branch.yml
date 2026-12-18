@@ -213,6 +213,20 @@ jobs:
               - 'build.sh'
               - 'thirdparty/**'
               - 'docker/dockerfiles/dev-env/dev-env.Dockerfile'
+              # Inputs of run-be-ut.sh outside be/: scripts it runs, config the BE tests load,
+              # and the java-extensions modules whose classes BE tests load over JNI. A build
+              # break elsewhere in java-extensions/ is caught by FE UT, which covers all of it.
+              - 'env.sh'
+              - 'bin/common.sh'
+              - 'build-support/build_helpers.sh'
+              - 'build-support/gen_build_version.py'
+              - 'conf/be_test.conf'
+              - 'conf/core-site.xml'
+              - 'conf/type_checker_config.xml'
+              - 'java-extensions/pom.xml'
+              - 'java-extensions/java-utils/**'
+              - 'java-extensions/udf-extensions/**'
+              - 'java-extensions/hadoop-lib/**'
 
       # Keep aligned with THIRDPARTY_PATHSPECS in build-support/check_thirdparty_merge_base.py.
       - uses: dorny/paths-filter@v3
@@ -453,6 +467,9 @@ jobs:
               - 'run-fe-ut.sh'
               - 'run-java-exts-ut.sh'
               - 'java-extensions/**'
+              # Run by run-fe-ut.sh and by the fe-core build.
+              - 'env.sh'
+              - 'build-support/gen_build_version.py'
 
       - run: echo ${{ steps.changes.outputs.fe }}
 

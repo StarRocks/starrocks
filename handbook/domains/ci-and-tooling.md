@@ -25,6 +25,7 @@ Map the local scripts and GitHub workflows that enforce structural rules, run va
 
 - Structural rules should be enforced by small repo-local scripts with actionable error messages.
 - CI path filters must stay aligned with the files each checker owns.
+- The BE UT and FE UT filters must list the files outside `be/` / `fe/` that change what those UTs build or load: the scripts `run-be-ut.sh` / `run-fe-ut.sh` run, the `conf/` files BE tests load, and the `java-extensions` modules whose classes BE tests load over JNI. When either starts depending on a new file, add it in both `ci-pipeline.yml` and `ci-pipeline-branch.yml`, and in the `BE_CHANGE` / `FE_CHANGE` lists of `ci-tool` `scripts/check-blacklist.sh`, which decide whether a later push may reuse the previous commit's UT result.
 - Generated handbook or AGENTS content should be validated mechanically when a generator exists.
 
 ## Test and Validation
