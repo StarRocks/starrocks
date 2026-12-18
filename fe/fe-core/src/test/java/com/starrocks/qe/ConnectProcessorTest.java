@@ -2419,6 +2419,51 @@ public class ConnectProcessorTest extends DDLTestBase {
         }
     }
 
+    // A forwarded statement must not run when the follower's pinned Ranger access cluster name could not be
+    // replayed on the leader, or it would be authorized under the default cluster instead.
+    @Test
+    public void testProxyExecuteAbortsWhenRangerAccessClusterNameReplayFails() throws Exception {
+        TMasterOpRequest request = new TMasterOpRequest();
+        request.setCatalog("default");
+        request.setDb("testDb1");
+        request.setUser("root");
+        request.setSql("select 1");
+        request.setIsInternalStmt(true);
+        request.setModified_variables_sql("set ranger_access_cluster_name = 'gw'");
+        request.setCurrent_user_ident(new TUserIdentity().setUsername("root").setHost("127.0.0.1"));
+        request.setQueryId(UUIDUtil.genTUniqueId());
+        request.setSession_id(UUID.randomUUID().toString());
+        request.setIsLastStmt(true);
+
+        ConnectContext ctx = UtFrameUtils.initCtxForNewPrivilege(UserIdentity.ROOT);
+        ctx.setCurrentCatalog("default");
+        ctx.setDatabase("testDb1");
+        ctx.setQualifiedUser("root");
+        ctx.setGlobalStateMgr(GlobalStateMgr.getCurrentState());
+        ctx.setCurrentUserIdentity(UserIdentity.ROOT);
+        ctx.setCurrentRoleIds(UserIdentity.ROOT);
+        ctx.setSessionId(java.util.UUID.randomUUID());
+        ctx.setThreadLocalInfo();
+
+        ConnectProcessor processor = new ConnectProcessor(ctx);
+        try (MockedConstruction<StmtExecutor> executors = Mockito.mockConstruction(StmtExecutor.class,
+                (mock, mockCtx) -> {
+                    // the replayed SET fails, as it does for a user that is not an allowed setter
+                    Mockito.doAnswer(invocation -> {
+                        ctx.getState().setError("user root is not allowed to set ranger_access_cluster_name");
+                        return null;
+                    }).when(mock).execute();
+                    Mockito.when(mock.getQueryStatisticsForAuditLog()).thenReturn(null);
+                })) {
+            TMasterOpResult result = processor.proxyExecute(request, null);
+            Assertions.assertNotNull(result);
+            // only the replayed SET was run, the forwarded statement was not
+            Assertions.assertEquals(1, executors.constructed().size());
+            Assertions.assertEquals(QueryState.MysqlStateType.ERR, ctx.getState().getStateType());
+            Assertions.assertTrue(ctx.getState().getErrorMessage().contains("not allowed to set"));
+        }
+    }
+
     // Verify leader-side proxy execution preserves multi-stmt context so query detail records the current stmt SQL.
     // Verify leader-side proxy execution preserves multi-stmt context so query detail records the current stmt SQL.
     @Test

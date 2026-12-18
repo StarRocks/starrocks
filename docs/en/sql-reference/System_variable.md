@@ -2009,6 +2009,13 @@ Grouped scans support ordinary, nonprepared physical rowid splitting when `enabl
 
 A scan supports at most 1,024 groups and 8,192 root clip tasks; these limits do not cap generated I/O children. Group Execution capacity also applies. EXPLAIN reports grouped execution and unique source/group/root-task counts. `RangeClipTasks` counts successfully opened root clips once and excludes children; `MorselsCount` includes roots and children. Use `PeakIOTasks` with scan time, rows and remote bytes to assess I/O concurrency. Ordinary tablet and segment counters may count repeated task reads and are not global unique-source counts. This mode does not guarantee a speedup or constant-memory DISTINCT aggregation. The default remains `colocate`.
 
+### ranger_access_cluster_name
+
+* **Description**: The cluster name that the Apache Ranger access requests of this session carry. The Ranger audit shows it, and policy conditions such as `accessed-from-cluster` match on it. When it is empty, requests carry the cluster name configured for the Ranger plugin (`ranger.plugin.starrocks.access.cluster.name`), or `starrocks` if none is configured. Only a `SET` statement by a login user listed in the FE parameter `ranger_access_cluster_name_setters` can set it, once per session. It cannot be set globally, with a `SET_VAR` hint, through user properties, or through warehouse session variables. This lets a trusted gateway pin the access context of a session so that the client cannot change it.
+* **Default**: ""
+* **Data type**: String
+* **Introduced in**: v4.2
+
 ### resource_group
 
         * **Description**: The specified resource group of this session

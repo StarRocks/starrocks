@@ -444,6 +444,11 @@ public class TaskRun implements Comparable<TaskRun> {
                 key = key.substring(PropertyAnalyzer.PROPERTIES_MATERIALIZED_VIEW_SESSION_PREFIX.length());
             }
             String value = entry.getValue();
+            if (SessionVariable.RANGER_ACCESS_CLUSTER_NAME.equalsIgnoreCase(key)) {
+                // only a trusted setter's SET statement may set it, never task or materialized view properties
+                LOG.warn("ignore property {} of task {}: it can only be set by a SET statement", key, taskId);
+                continue;
+            }
             boolean set = false;
             try {
                 set = (runCtx.modifySystemVariable(new SystemVariable(key, new StringLiteral(value)), true));

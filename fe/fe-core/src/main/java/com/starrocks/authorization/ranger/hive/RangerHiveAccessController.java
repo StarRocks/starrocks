@@ -47,8 +47,7 @@ public class RangerHiveAccessController extends RangerAccessController {
                               PrivilegeType privilegeType) throws AccessDeniedException {
         hasPermission(resourceOf(catalogName, db)
                         .build(),
-                context.getCurrentUserIdentity(),
-                context.getGroups(),
+                context,
                 privilegeType);
     }
 
@@ -57,8 +56,7 @@ public class RangerHiveAccessController extends RangerAccessController {
             throws AccessDeniedException {
         hasPermission(resourceOf(catalogName, db)
                         .build(),
-                context.getCurrentUserIdentity(),
-                context.getGroups(),
+                context,
                 PrivilegeType.ANY);
     }
 
@@ -68,8 +66,7 @@ public class RangerHiveAccessController extends RangerAccessController {
         hasPermission(resourceOf(tableName.getCatalog(), tableName.getDb())
                         .setTable(tableName.getTbl())
                         .build(),
-                context.getCurrentUserIdentity(),
-                context.getGroups(),
+                context,
                 privilegeType);
     }
 
@@ -79,8 +76,7 @@ public class RangerHiveAccessController extends RangerAccessController {
         hasPermission(resourceOf(tableName.getCatalog(), tableName.getDb())
                         .setTable(tableName.getTbl())
                         .build(),
-                context.getCurrentUserIdentity(),
-                context.getGroups(),
+                context,
                 PrivilegeType.ANY);
     }
 
@@ -91,8 +87,7 @@ public class RangerHiveAccessController extends RangerAccessController {
                         .setTable(tableName.getTbl())
                         .setColumn(column)
                         .build(),
-                context.getCurrentUserIdentity(),
-                context.getGroups(),
+                context,
                 privilegeType);
     }
 

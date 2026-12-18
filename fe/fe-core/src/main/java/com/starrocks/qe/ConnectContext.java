@@ -52,6 +52,7 @@ import com.starrocks.authorization.ObjectType;
 import com.starrocks.authorization.PrivilegeException;
 import com.starrocks.authorization.PrivilegeType;
 import com.starrocks.catalog.UserIdentity;
+import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
@@ -682,12 +683,58 @@ public class ConnectContext {
         if (!globalStateMgr.getVariableMgr().containsVariable(setVar.getVariable())) {
             return false;
         }
+        if (SessionVariable.RANGER_ACCESS_CLUSTER_NAME.equalsIgnoreCase(setVar.getVariable())) {
+            setRangerAccessClusterName(setVar);
+            return true;
+        }
         globalStateMgr.getVariableMgr().setSystemVariable(sessionVariable, setVar, onlySetSessionVar);
         if (!SetType.GLOBAL.equals(setVar.getType())
                 && globalStateMgr.getVariableMgr().shouldForwardToLeader(setVar.getVariable())) {
             modifiedSessionVariables.put(setVar.getVariable(), setVar);
         }
         return true;
+    }
+
+    /**
+     * The only way to set {@link SessionVariable#RANGER_ACCESS_CLUSTER_NAME}; VariableMgr refuses to change it.
+     * The login user (the qualified user, which EXECUTE AS does not change) must be listed in
+     * {@link Config#ranger_access_cluster_name_setters}, and the value can be set only once per session.
+     * Setting the value the session already has is a no-op, so EXECUTE AS and statements forwarded to the
+     * leader can re-apply it.
+     */
+    private synchronized void setRangerAccessClusterName(SystemVariable setVar) throws DdlException {
+        String name = SessionVariable.RANGER_ACCESS_CLUSTER_NAME;
+        if (setVar.getType() == SetType.GLOBAL) {
+            ErrorReport.reportDdlException(ErrorCode.ERR_LOCAL_VARIABLE, name);
+        }
+        // `SET ... = DEFAULT` has no expression and means the default, empty.
+        String value = setVar.getResolvedExpression() == null ? "" : setVar.getResolvedExpression().getStringValue();
+        String current = sessionVariable.getRangerAccessClusterName();
+        if (!value.equals(current)) {
+            if (StringUtils.isNotEmpty(current)) {
+                throw new DdlException(name + " is already set for this session and cannot be changed");
+            }
+            String loginUser = getQualifiedUser();
+            if (!isRangerAccessClusterNameSetter(loginUser)) {
+                throw new DdlException("user " + loginUser + " is not allowed to set " + name);
+            }
+            sessionVariable.setRangerAccessClusterName(value);
+        }
+        if (StringUtils.isNotEmpty(sessionVariable.getRangerAccessClusterName())) {
+            modifiedSessionVariables.put(setVar.getVariable(), setVar);
+        }
+    }
+
+    private static boolean isRangerAccessClusterNameSetter(String loginUser) {
+        if (StringUtils.isEmpty(loginUser)) {
+            return false;
+        }
+        for (String setter : Config.ranger_access_cluster_name_setters.split(",")) {
+            if (loginUser.equals(setter.trim())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -806,6 +853,23 @@ public class ConnectContext {
     public void resetSessionVariable() {
         this.sessionVariable = globalStateMgr.getVariableMgr().newSessionVariable();
         modifiedSessionVariables.clear();
+    }
+
+    /**
+     * Reset the session variables of the same logical session (COM_RESET_CONNECTION), keeping
+     * {@link SessionVariable#RANGER_ACCESS_CLUSTER_NAME}. The user is not re-authenticated, so the value a
+     * trusted setter pinned must survive, or the set-once rule could be bypassed by resetting and setting again.
+     */
+    public void resetSessionVariableKeepingRangerAccessClusterName() {
+        String pinned = sessionVariable.getRangerAccessClusterName();
+        SystemVariable pinnedSetVar = modifiedSessionVariables.get(SessionVariable.RANGER_ACCESS_CLUSTER_NAME);
+        resetSessionVariable();
+        if (StringUtils.isNotEmpty(pinned)) {
+            sessionVariable.setRangerAccessClusterName(pinned);
+            if (pinnedSetVar != null) {
+                modifiedSessionVariables.put(SessionVariable.RANGER_ACCESS_CLUSTER_NAME, pinnedSetVar);
+            }
+        }
     }
 
     public UserVariable getUserVariableCopyInWrite(String variable) {
@@ -1214,6 +1278,8 @@ public class ConnectContext {
         try {
             final VariableMgr variableMgr = GlobalStateMgr.getCurrentState().getVariableMgr();
             this.sessionVariable = variableMgr.newSessionVariable();
+            // Not re-applied through VariableMgr, which refuses to change it: carry it over as is.
+            this.sessionVariable.setRangerAccessClusterName(old.getRangerAccessClusterName());
             applyWarehouseSessionVariable(currentWarehouse, this.sessionVariable);
         } catch (Exception e) {
             this.sessionVariable = old;
