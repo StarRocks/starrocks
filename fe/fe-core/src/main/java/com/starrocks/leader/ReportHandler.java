@@ -1395,6 +1395,7 @@ public class ReportHandler extends Daemon implements MemoryTrackable {
                                             .setTableId(tableId)
                                             .setPartitionId(partitionId)
                                             .setIndexId(indexId)
+                                            .setTabletId(tabletId)
                                             .setVersion(partition.getVisibleVersion())
                                             .setStorageMedium(TStorageMedium.HDD)
                                             .setEnablePersistentIndex(olapTable.enablePersistentIndex())
