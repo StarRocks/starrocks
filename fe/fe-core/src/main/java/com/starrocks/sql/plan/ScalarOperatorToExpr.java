@@ -441,18 +441,6 @@ public class ScalarOperatorToExpr {
             if (!FeConstants.runningUnitTest && SPMFunctions.isSPMFunctions(call)) {
                 throw UnsupportedException.unsupportedException("spm function only used in create baseline stmt");
             }
-<<<<<<< HEAD
-=======
-            // The builtin score() has no BE implementation; it must have been rewritten to the synthetic
-            // __bm25_score column by RewriteToBM25PlanRule. Reaching expression translation still as a bare
-            // score() means the query shape prevented that rewrite (e.g. a subquery/join in the block turned
-            // TopN -> OlapScan into TopN -> ... -> Join -> Scan). Reject it here rather than ship an
-            // unexecutable call to the BE. This is the last-line guard behind the analyzer's Bm25ScoreValidator.
-            if (call.isBM25ScoreCall()) {
-                throw new SemanticException("score() is only supported for full-text top-N ranking "
-                        + "(SELECT ... WHERE <col> MATCH '<q>' ORDER BY score() [DESC] LIMIT <n>); "
-                        + "it could not be applied to this query shape");
-            }
             // trim/ltrim/rtrim(str, remove_str): the BE reads remove_str once when it prepares the function and
             // fails the query if it is not constant. Checked here rather than in the analyzer because a column of a
             // derived table or CTE that projects a constant is only replaced by that constant during planning.
@@ -462,7 +450,6 @@ public class ScalarOperatorToExpr {
                 throw new SemanticException(String.format("The second parameter of %s must be a constant string",
                         fnName.toLowerCase()));
             }
->>>>>>> 9aea7dc9826... [BugFix][RB-1221] Reject a non-constant second argument of trim / ltrim / rtrim (#73231)
             switch (fnName.toLowerCase()) {
                 /*
                  * Arithmetic
