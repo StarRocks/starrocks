@@ -4274,7 +4274,6 @@ TEST_F(ArrayFunctionsTest, array_top_n_non_positive_count) {
     ASSERT_STREQ(dest_column->debug_string().c_str(), "[[], [], [7]]");
 }
 
-<<<<<<< HEAD
 // Only n is nullable: the result has to be nullable although the array argument is not.
 TEST_F(ArrayFunctionsTest, array_top_n_only_count_nullable) {
     auto src_column =
@@ -4285,6 +4284,44 @@ TEST_F(ArrayFunctionsTest, array_top_n_only_count_nullable) {
     ASSERT_EQ(3, dest_column->size());
     ASSERT_TRUE(dest_column->is_nullable());
     ASSERT_STREQ(dest_column->debug_string().c_str(), "[[5,3], NULL, [2]]");
+}
+
+// The NULLs can come from n alone: a non-nullable array - a constant one here, as in
+// array_top_n([3, 1, 2], n) - with a nullable n must still give a nullable result.
+TEST_F(ArrayFunctionsTest, array_top_n_nullable_count_only) {
+    auto array_data = ColumnTestHelper::build_array_column<int32_t>(TYPE_ARRAY_INT_DESC, false, {{3, 1, 2}});
+    ColumnPtr src_column = ConstColumn::create(std::move(array_data), 3);
+
+    auto count_column = ColumnHelper::create_column(TYPE_INT_DESC, true);
+    count_column->append_datum(Datum((int32_t)2));
+    count_column->append_nulls(1);
+    count_column->append_datum(Datum((int32_t)1));
+
+    auto dest_column = ArrayFunctions::array_top_n(nullptr, {src_column, std::move(count_column)}).value();
+    ASSERT_EQ(3, dest_column->size());
+    ASSERT_TRUE(dest_column->is_nullable());
+    ASSERT_STREQ(dest_column->debug_string().c_str(), "[[3,2], NULL, [3]]");
+}
+
+// Same with a non-nullable array column, and NULLs from both arguments at once.
+TEST_F(ArrayFunctionsTest, array_top_n_nullable_both) {
+    auto plain_src =
+            ColumnTestHelper::build_array_column<int32_t>(TYPE_ARRAY_INT_DESC, false, {{4, 9}, {1, 2, 3}, {5}});
+    auto count_column = ColumnHelper::create_column(TYPE_INT_DESC, true);
+    count_column->append_nulls(1);
+    count_column->append_datum(Datum((int32_t)2));
+    count_column->append_datum(Datum((int32_t)3));
+
+    auto dest_column = ArrayFunctions::array_top_n(nullptr, {std::move(plain_src), count_column}).value();
+    ASSERT_STREQ(dest_column->debug_string().c_str(), "[NULL, [3,2], [5]]");
+
+    auto nullable_src = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, true);
+    nullable_src->append_datum(DatumArray{(int32_t)4, (int32_t)9});
+    nullable_src->append_datum(DatumArray{(int32_t)1, (int32_t)2, (int32_t)3});
+    nullable_src->append_nulls(1);
+
+    dest_column = ArrayFunctions::array_top_n(nullptr, {std::move(nullable_src), count_column}).value();
+    ASSERT_STREQ(dest_column->debug_string().c_str(), "[NULL, [3,2], NULL]");
 }
 
 // The results below must not share a column with their arguments: the caller may wrap a result in a NullableColumn
@@ -4331,44 +4368,6 @@ TEST_F(ArrayFunctionsTest, array_contains_generic_owns_null_column) {
             ASSERT_EQ("[1, NULL]", result->debug_string());
         }
     }
-=======
-// The NULLs can come from n alone: a non-nullable array - a constant one here, as in
-// array_top_n([3, 1, 2], n) - with a nullable n must still give a nullable result.
-TEST_F(ArrayFunctionsTest, array_top_n_nullable_count_only) {
-    auto array_data = ColumnTestHelper::build_array_column<int32_t>(TYPE_ARRAY_INT_DESC, false, {{3, 1, 2}});
-    ColumnPtr src_column = ConstColumn::create(std::move(array_data), 3);
-
-    auto count_column = ColumnHelper::create_column(TYPE_INT_DESC, true);
-    count_column->append_datum(Datum((int32_t)2));
-    count_column->append_nulls(1);
-    count_column->append_datum(Datum((int32_t)1));
-
-    auto dest_column = ArrayFunctions::array_top_n(nullptr, {src_column, std::move(count_column)}).value();
-    ASSERT_EQ(3, dest_column->size());
-    ASSERT_TRUE(dest_column->is_nullable());
-    ASSERT_STREQ(dest_column->debug_string().c_str(), "[[3,2], NULL, [3]]");
-}
-
-// Same with a non-nullable array column, and NULLs from both arguments at once.
-TEST_F(ArrayFunctionsTest, array_top_n_nullable_both) {
-    auto plain_src =
-            ColumnTestHelper::build_array_column<int32_t>(TYPE_ARRAY_INT_DESC, false, {{4, 9}, {1, 2, 3}, {5}});
-    auto count_column = ColumnHelper::create_column(TYPE_INT_DESC, true);
-    count_column->append_nulls(1);
-    count_column->append_datum(Datum((int32_t)2));
-    count_column->append_datum(Datum((int32_t)3));
-
-    auto dest_column = ArrayFunctions::array_top_n(nullptr, {std::move(plain_src), count_column}).value();
-    ASSERT_STREQ(dest_column->debug_string().c_str(), "[NULL, [3,2], [5]]");
-
-    auto nullable_src = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, true);
-    nullable_src->append_datum(DatumArray{(int32_t)4, (int32_t)9});
-    nullable_src->append_datum(DatumArray{(int32_t)1, (int32_t)2, (int32_t)3});
-    nullable_src->append_nulls(1);
-
-    dest_column = ArrayFunctions::array_top_n(nullptr, {std::move(nullable_src), count_column}).value();
-    ASSERT_STREQ(dest_column->debug_string().c_str(), "[NULL, [3,2], NULL]");
->>>>>>> 76ac738e67e... [BugFix][RB-2585] Return a nullable array_top_n result when only the count argument is nullable (#73619)
 }
 
 // A constant n is the shape the planner produces for `array_top_n(col, 3)`.

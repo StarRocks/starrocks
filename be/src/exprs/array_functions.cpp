@@ -1859,34 +1859,43 @@ StatusOr<ColumnPtr> ArrayFunctions::array_top_n(FunctionContext* ctx, const Colu
 
     size_t chunk_size = columns[0]->size();
     ColumnPtr src_column = ColumnHelper::unpack_and_duplicate_const_column(chunk_size, columns[0]);
-    ColumnPtr count_input = ColumnHelper::unpack_and_duplicate_const_column(chunk_size, columns[1]);
+    MutableColumnPtr dest_column = src_column->clone_empty();
 
-    // A NULL row comes from either argument, so the result is nullable as soon as one of them is: a
-    // non-nullable array with a nullable n (array_top_n([3, 1, 2], n)) still needs a nullable result.
+    bool is_nullable = false;
+    bool has_null = false;
     NullColumn::MutablePtr null_result = nullptr;
+
+    // Handle array column nullability
     const ArrayColumn* array_column = nullptr;
-    if (src_column->is_nullable()) {
-        const auto* src_nullable_column = down_cast<const NullableColumn*>(src_column.get());
+    if (columns[0]->is_nullable()) {
+        is_nullable = true;
+        has_null = columns[0]->has_null();
+
+        const auto* src_nullable_column = down_cast<const NullableColumn*>(columns[0].get());
         array_column = down_cast<const ArrayColumn*>(src_nullable_column->data_column().get());
         null_result = NullColumn::static_pointer_cast(src_nullable_column->null_column()->clone());
     } else {
         array_column = down_cast<const ArrayColumn*>(src_column.get());
     }
 
+    // Handle count column nullability
     const Int32Column* count_column = nullptr;
-    if (count_input->is_nullable()) {
-        const auto* count_nullable_column = down_cast<const NullableColumn*>(count_input.get());
-        count_column = down_cast<const Int32Column*>(count_nullable_column->data_column().get());
+    if (columns[1]->is_nullable()) {
+        is_nullable = true;
+        has_null = (columns[1]->has_null() || has_null);
+
+        const auto* src_nullable_column = down_cast<const NullableColumn*>(columns[1].get());
+        count_column = down_cast<const Int32Column*>(src_nullable_column->data_column().get());
         if (null_result) {
-            null_result = FunctionHelper::union_null_column(null_result, count_nullable_column->null_column());
+            null_result = FunctionHelper::union_null_column(null_result, src_nullable_column->null_column());
         } else {
-            null_result = NullColumn::static_pointer_cast(count_nullable_column->null_column()->clone());
+            null_result = NullColumn::static_pointer_cast(src_nullable_column->null_column()->clone());
         }
     } else {
-        count_column = down_cast<const Int32Column*>(count_input.get());
+        count_column = down_cast<const Int32Column*>(
+                ColumnHelper::unpack_and_duplicate_const_column(chunk_size, columns[1]).get());
     }
 
-<<<<<<< HEAD
     // Setup destination column
     ArrayColumn* dest_data_column = nullptr;
     if (is_nullable) {
@@ -1902,10 +1911,6 @@ StatusOr<ColumnPtr> ArrayFunctions::array_top_n(FunctionContext* ctx, const Colu
     } else {
         dest_data_column = down_cast<ArrayColumn*>(dest_column.get());
     }
-=======
-    MutableColumnPtr dest_column = array_column->clone_empty();
-    auto* dest_data_column = down_cast<ArrayColumn*>(dest_column.get());
->>>>>>> 76ac738e67e... [BugFix][RB-2585] Return a nullable array_top_n result when only the count argument is nullable (#73619)
 
     // Get the elements column for comparison
     const Column* elements_column = array_column->elements_column().get();
@@ -1981,9 +1986,6 @@ StatusOr<ColumnPtr> ArrayFunctions::array_top_n(FunctionContext* ctx, const Colu
     }
 
     dest_data_column->elements_column_raw_ptr()->append_selective(*elements_column, kept);
-    if (null_result) {
-        return NullableColumn::create(std::move(dest_column), std::move(null_result));
-    }
     return dest_column;
 }
 
