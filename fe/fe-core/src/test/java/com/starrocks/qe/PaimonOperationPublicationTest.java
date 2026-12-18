@@ -515,6 +515,7 @@ public class PaimonOperationPublicationTest {
     public void testRowLevelDeleteReusesCapturedPaimonTargetAndPublishes() throws Exception {
         PaimonTable capturedTarget = mock(PaimonTable.class);
         when(capturedTarget.isPaimonTable()).thenReturn(true);
+        when(capturedTarget.getWriteTraits()).thenReturn(PaimonTable.WRITE_TRAITS);
         TableRef ref = new TableRef(QualifiedName.of(List.of("p", "db", "t")), null, NodePosition.ZERO);
         DeleteStmt deleteStmt = new DeleteStmt(ref, null, null);
         deleteStmt.setTable(capturedTarget);
