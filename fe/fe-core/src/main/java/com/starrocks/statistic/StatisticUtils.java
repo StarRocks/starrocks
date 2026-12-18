@@ -47,6 +47,7 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.DmlType;
 import com.starrocks.qe.SimpleExecutor;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.ColumnDef;
@@ -61,6 +62,7 @@ import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.statistics.StatisticsEstimateCoefficient;
 import com.starrocks.thrift.TResultSinkType;
+import com.starrocks.thrift.TStatisticData;
 import com.starrocks.transaction.InsertOverwriteJobStats;
 import com.starrocks.transaction.TransactionState;
 import com.starrocks.type.DateType;
@@ -76,6 +78,7 @@ import org.apache.iceberg.PartitionField;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -84,6 +87,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -104,29 +108,16 @@ public class StatisticUtils {
             .add("starrocks_monitor")
             .add("information_schema").build();
 
-    public static ConnectContext buildConnectContext() {
-        return buildConnectContext(TResultSinkType.MYSQL_PROTOCAL);
+    public static ConnectContext buildConnectContextWithWarehouse(long warehouseId) {
+        ConnectContext context = buildConnectContext();
+        context.setCurrentWarehouseId(warehouseId);
+        applyStatsSessionOverrides(context);
+        return context;
     }
 
-    public static ConnectContext buildConnectContext(TResultSinkType connectType) {
-        ConnectContext context;
-        switch (connectType) {
-            case MYSQL_PROTOCAL:
-                context = ConnectContext.buildInner();
-                break;
-            case HTTP_PROTOCAL:
-                context = new HttpConnectContext();
-                break;
-            default:
-                throw new IllegalStateException("Unexpected value: " + connectType);
-        }
-        // Set warehouse FIRST: ConnectContext.setCurrentWarehouse() replaces sessionVariable
-        // with a fresh clone of defaultSessionVariable, which would discard every override
-        // applied below (enable_profile, queryTimeoutS, parallelism, pipeline, CTE reuse, etc.).
-        WarehouseManager manager = GlobalStateMgr.getCurrentState().getWarehouseMgr();
-        Warehouse warehouse = manager.getBackgroundWarehouse();
-        context.setCurrentWarehouse(warehouse.getName());
-
+    // Re-apply the statistics session overrides after a warehouse switch: ConnectContext.setCurrentWarehouse()
+    // replaces sessionVariable with a fresh clone of defaultSessionVariable, discarding everything below.
+    public static void applyStatsSessionOverrides(ConnectContext context) {
         // Note: statistics query does not register query id to QeProcessorImpl::coordinatorMap,
         // but QeProcessorImpl::reportExecStatus will check query id,
         // So we must disable report query status from BE to FE
@@ -152,6 +143,31 @@ public class StatisticUtils {
         context.getSessionVariable().setEnableSPMRewrite(false);
         context.getSessionVariable().setSingleNodeExecPlan(false);
         context.getSessionVariable().setEnablePredicateColLateMaterialize(false);
+    }
+
+    public static ConnectContext buildConnectContext() {
+        return buildConnectContext(TResultSinkType.MYSQL_PROTOCAL);
+    }
+
+    public static ConnectContext buildConnectContext(TResultSinkType connectType) {
+        ConnectContext context;
+        switch (connectType) {
+            case MYSQL_PROTOCAL:
+                context = ConnectContext.buildInner();
+                break;
+            case HTTP_PROTOCAL:
+                context = new HttpConnectContext();
+                break;
+            default:
+                throw new IllegalStateException("Unexpected value: " + connectType);
+        }
+        // Set warehouse FIRST: ConnectContext.setCurrentWarehouse() replaces sessionVariable
+        // with a fresh clone of defaultSessionVariable, which would discard every override
+        // applied below (enable_profile, queryTimeoutS, parallelism, pipeline, CTE reuse, etc.).
+        WarehouseManager manager = GlobalStateMgr.getCurrentState().getWarehouseMgr();
+        Warehouse warehouse = manager.getBackgroundWarehouse();
+        context.setCurrentWarehouse(warehouse.getName());
+        applyStatsSessionOverrides(context);
 
         context.setStatisticsContext(true);
         context.setOnlyReadIcebergCache(true);
@@ -522,6 +538,70 @@ public class StatisticUtils {
         return Hashing.murmur3_128().hashUnencodedChars(tableUuid).toString();
     }
 
+    // Largest column_name that the BE accepts for the table's PK is the default of primary_key_limit_size (128B)
+    // column_statistics PK is (table_id BIGINT, partition_id BIGINT, column_name VARCHAR): 128 - 2 * 8
+    static final int COLUMN_NAME_PK_MAX_BYTES = 112;
+
+    // histogram_statistics PK is (table_id BIGINT, column_name VARCHAR): 128 - 8
+    static final int HISTOGRAM_COLUMN_NAME_PK_MAX_BYTES = 120;
+
+    // Marks a stored column_name as a hash. Raw names with this prefix are hashed as well, so a stored
+    // name that starts with it is always a hash and can never be the raw name of another column.
+    static final String HASHED_COLUMN_NAME_PREFIX = "__sr_pk_hash_";
+
+    // The column_name stored in column_statistics: the raw name, or HASHED_COLUMN_NAME_PREFIX plus a
+    // deterministic, fixed-length (32 hex chars) hash if it exceeds the PK size limit.
+    public static String toStoredColumnName(String columnName) {
+        return toStoredColumnName(columnName, COLUMN_NAME_PK_MAX_BYTES);
+    }
+
+    // The column_name stored in histogram_statistics, same as toStoredColumnName.
+    public static String toStoredHistogramColumnName(String columnName) {
+        return toStoredColumnName(columnName, HISTOGRAM_COLUMN_NAME_PK_MAX_BYTES);
+    }
+
+    static String toStoredName(String columnName, boolean histogram) {
+        return histogram ? toStoredHistogramColumnName(columnName) : toStoredColumnName(columnName);
+    }
+
+    static String toStoredColumnName(String columnName, int maxBytes) {
+        // The size limit only applies to PRIMARY_KEYS tables. column_statistics and histogram_statistics are
+        // PRIMARY_KEYS in shared-nothing and UNIQUE_KEYS in shared-data.
+        if (RunMode.isSharedDataMode()) {
+            return columnName;
+        }
+        if (columnName.getBytes(StandardCharsets.UTF_8).length <= maxBytes
+                && !columnName.startsWith(HASHED_COLUMN_NAME_PREFIX)) {
+            return columnName;
+        }
+        return HASHED_COLUMN_NAME_PREFIX + Hashing.murmur3_128().hashUnencodedChars(columnName);
+    }
+
+    // Statistics rows come back with the stored column_name, which is a hash for long names. The statistics caches
+    // match on the real name, and a hash cannot be reversed. We map the stored names of the requested columns back to
+    // the real ones. histogram selects the limit of histogram_statistics instead of column_statistics.
+    public static void restoreColumnNames(List<TStatisticData> rows, Collection<String> requestedNames,
+                                          boolean histogram) {
+        Map<String, String> storedToReal = new HashMap<>();
+        for (String name : requestedNames) {
+            String stored = toStoredName(name, histogram);
+            if (!stored.equals(name)) {
+                storedToReal.put(stored, name);
+            }
+        }
+        // If we have no hashed names we are done
+        if (storedToReal.isEmpty()) {
+            return;
+        }
+
+        for (TStatisticData row : rows) {
+            String real = storedToReal.get(row.getColumnName());
+            if (real != null) {
+                row.setColumnName(real);
+            }
+        }
+    }
+
     public static Optional<Double> convertStatisticsToDouble(Type type, String statistic) {
         if (!type.canStatistic()) {
             // No statistics for this type (e.g. VARBINARY): the caller estimates without a value, as for VARCHAR.
@@ -530,7 +610,8 @@ public class StatisticUtils {
         try {
             switch (type.getPrimitiveType()) {
                 case BOOLEAN:
-                    if (statistic.equalsIgnoreCase("TRUE")) {
+                    // a value cast to VARCHAR (the most common values of a histogram) reads "1" / "0"
+                    if (statistic.equalsIgnoreCase("TRUE") || statistic.trim().equals("1")) {
                         return Optional.of(1D);
                     } else {
                         return Optional.of(0D);
@@ -596,7 +677,9 @@ public class StatisticUtils {
     }
 
     public static boolean isUnsupportedHistogramColumnType(Type type) {
-        return type.isComplexType() || type.isJsonType() || type.isOnlyMetricType() || type.isBinaryType();
+        // the most common values are collected with a GROUP BY on the column (VARIANT, for one, cannot be grouped)
+        return type.isComplexType() || type.isJsonType() || type.isOnlyMetricType() || type.isBinaryType()
+                || !type.canGroupBy();
     }
 
     public static double multiplyRowCount(double left, double right) {

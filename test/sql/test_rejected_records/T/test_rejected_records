@@ -217,11 +217,11 @@ shell: python3 -c 'import pyarrow as pa, pyarrow.parquet as pq; tbl = pa.table({
 
 -- Upload fixture to the CI OSS sandbox; output piped to /dev/null so byte
 -- sizes / transfer stats don't leak into R.
-shell: ossutil64 mkdir oss://${oss_bucket}/test_rejected_records/${uuid0} >/dev/null 2>&1 || true; ossutil64 cp --force /tmp/rej_parquet_${uuid0}.parquet oss://${oss_bucket}/test_rejected_records/${uuid0}/rej.parquet >/dev/null 2>&1; echo 0
+shell: ${storage_cli} mkdir ${storage_root}/test_rejected_records/${uuid0} >/dev/null 2>&1 || true; ${storage_cli} cp --force /tmp/rej_parquet_${uuid0}.parquet ${storage_root}/test_rejected_records/${uuid0}/rej.parquet >/dev/null 2>&1; echo 0
 
 set log_rejected_record_num = -1;
 set insert_max_filter_ratio = 1.0;
-insert into t select cast(id as int), cast(val as int), name from files("path" = "oss://${oss_bucket}/test_rejected_records/${uuid0}/rej.parquet", "fs.oss.endpoint" = "${oss_endpoint}", "fs.oss.accessKeyId" = "${oss_ak}", "fs.oss.accessKeySecret" = "${oss_sk}", "format" = "parquet");
+insert into t select cast(id as int), cast(val as int), name from files("path" = "${storage_root}/test_rejected_records/${uuid0}/rej.parquet", ${storage_props}, "format" = "parquet");
 
 select * from t order by id;
 
@@ -235,7 +235,7 @@ where target_database='db_${uuid0}' and target_table='t'
 order by created_at limit 5;
 
 shell: { ${mysql_cmd} -Ne "show backends"; ${mysql_cmd} -Ne "show compute nodes"; } | awk '{print $2":"$5}' | sort -u | while read h; do curl -s -X POST "http://$h/api/update_config?enable_rejected_record_sync=false" >/dev/null; done; echo "0"
-shell: rm -f /tmp/rej_parquet_${uuid0}.parquet; ossutil64 rm -rf oss://${oss_bucket}/test_rejected_records/${uuid0}/ >/dev/null 2>&1 || true; echo 0
+shell: rm -f /tmp/rej_parquet_${uuid0}.parquet; ${storage_cli} rm -rf ${storage_root}/test_rejected_records/${uuid0}/ >/dev/null 2>&1 || true; echo 0
 drop database db_${uuid0};
 
 -- =============================================================
@@ -256,11 +256,11 @@ shell: { ${mysql_cmd} -Ne "show backends"; ${mysql_cmd} -Ne "show compute nodes"
 
 shell: python3 -c 'import pyarrow as pa, pyarrow.orc as po; tbl = pa.table({"id": pa.array([1,2,3],pa.int32()), "val": pa.array(["100","bad_val","200"],pa.string()), "name": pa.array(["alice","bob","carol"],pa.string())}); po.write_table(tbl, "/tmp/rej_orc_${uuid0}.orc"); print(0)'
 
-shell: ossutil64 mkdir oss://${oss_bucket}/test_rejected_records/${uuid0} >/dev/null 2>&1 || true; ossutil64 cp --force /tmp/rej_orc_${uuid0}.orc oss://${oss_bucket}/test_rejected_records/${uuid0}/rej.orc >/dev/null 2>&1; echo 0
+shell: ${storage_cli} mkdir ${storage_root}/test_rejected_records/${uuid0} >/dev/null 2>&1 || true; ${storage_cli} cp --force /tmp/rej_orc_${uuid0}.orc ${storage_root}/test_rejected_records/${uuid0}/rej.orc >/dev/null 2>&1; echo 0
 
 set log_rejected_record_num = -1;
 set insert_max_filter_ratio = 1.0;
-insert into t select cast(id as int), cast(val as int), name from files("path" = "oss://${oss_bucket}/test_rejected_records/${uuid0}/rej.orc", "fs.oss.endpoint" = "${oss_endpoint}", "fs.oss.accessKeyId" = "${oss_ak}", "fs.oss.accessKeySecret" = "${oss_sk}", "format" = "orc");
+insert into t select cast(id as int), cast(val as int), name from files("path" = "${storage_root}/test_rejected_records/${uuid0}/rej.orc", ${storage_props}, "format" = "orc");
 
 select * from t order by id;
 
@@ -274,7 +274,7 @@ where target_database='db_${uuid0}' and target_table='t'
 order by created_at limit 5;
 
 shell: { ${mysql_cmd} -Ne "show backends"; ${mysql_cmd} -Ne "show compute nodes"; } | awk '{print $2":"$5}' | sort -u | while read h; do curl -s -X POST "http://$h/api/update_config?enable_rejected_record_sync=false" >/dev/null; done; echo "0"
-shell: rm -f /tmp/rej_orc_${uuid0}.orc; ossutil64 rm -rf oss://${oss_bucket}/test_rejected_records/${uuid0}/ >/dev/null 2>&1 || true; echo 0
+shell: rm -f /tmp/rej_orc_${uuid0}.orc; ${storage_cli} rm -rf ${storage_root}/test_rejected_records/${uuid0}/ >/dev/null 2>&1 || true; echo 0
 drop database db_${uuid0};
 
 -- =============================================================
@@ -586,11 +586,11 @@ create table t (id int not null, val int not null)
 
 shell: { ${mysql_cmd} -Ne "show backends"; ${mysql_cmd} -Ne "show compute nodes"; } | awk '{print $2":"$5}' | sort -u | while read h; do curl -s -X POST "http://$h/api/update_config?enable_rejected_record_sync=true" >/dev/null; done; echo "0"
 
-shell: printf '1,10\n2,bad\n3,30' > /tmp/rej_files_${uuid0}.csv; ossutil64 mkdir oss://${oss_bucket}/test_rejected_records/${uuid0} >/dev/null 2>&1 || true; ossutil64 cp --force /tmp/rej_files_${uuid0}.csv oss://${oss_bucket}/test_rejected_records/${uuid0}/rej.csv >/dev/null 2>&1; echo 0
+shell: printf '1,10\n2,bad\n3,30' > /tmp/rej_files_${uuid0}.csv; ${storage_cli} mkdir ${storage_root}/test_rejected_records/${uuid0} >/dev/null 2>&1 || true; ${storage_cli} cp --force /tmp/rej_files_${uuid0}.csv ${storage_root}/test_rejected_records/${uuid0}/rej.csv >/dev/null 2>&1; echo 0
 
 set log_rejected_record_num = -1;
 set insert_max_filter_ratio = 1.0;
-insert into t select cast($1 as int), cast($2 as int) from files("path" = "oss://${oss_bucket}/test_rejected_records/${uuid0}/rej.csv", "fs.oss.endpoint" = "${oss_endpoint}", "fs.oss.accessKeyId" = "${oss_ak}", "fs.oss.accessKeySecret" = "${oss_sk}", "format" = "csv", "csv.column_separator" = ",", "csv.row_delimiter" = "\n");
+insert into t select cast($1 as int), cast($2 as int) from files("path" = "${storage_root}/test_rejected_records/${uuid0}/rej.csv", ${storage_props}, "format" = "csv", "csv.column_separator" = ",", "csv.row_delimiter" = "\n");
 
 select * from t order by id;
 
@@ -606,7 +606,7 @@ where target_database='db_${uuid0}' and target_table='t'
 order by created_at limit 1;
 
 shell: { ${mysql_cmd} -Ne "show backends"; ${mysql_cmd} -Ne "show compute nodes"; } | awk '{print $2":"$5}' | sort -u | while read h; do curl -s -X POST "http://$h/api/update_config?enable_rejected_record_sync=false" >/dev/null; done; echo "0"
-shell: rm -f /tmp/rej_files_${uuid0}.csv; ossutil64 rm -rf oss://${oss_bucket}/test_rejected_records/${uuid0}/ >/dev/null 2>&1 || true; echo 0
+shell: rm -f /tmp/rej_files_${uuid0}.csv; ${storage_cli} rm -rf ${storage_root}/test_rejected_records/${uuid0}/ >/dev/null 2>&1 || true; echo 0
 drop database db_${uuid0};
 
 -- =============================================================

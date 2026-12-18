@@ -1568,4 +1568,70 @@ PARALLEL_TEST(ProtobufChunkSerde, TestChunkWithExtraData) {
     }
 }
 
+// Flexible partial update: a chunk that holds only some of the load's slots, in an order of its own, is read with
+// the meta it carries and the slot types of the load.
+PARALLEL_TEST(ProtobufChunkSerde, subset_chunk_is_read_with_its_own_meta) {
+    const std::unordered_map<SlotId, TypeDescriptor> slot_types = {
+            {1, TYPE_INT_DESC}, {2, TYPE_VARCHAR_DESC}, {3, TYPE_BIGINT_DESC}, {4, TYPE_SMALLINT_DESC}};
+
+    // Slots 4 and 1 only, nullable and not.
+    auto smallint = NullableColumn::create(Int16Column::create(), NullColumn::create());
+    smallint->append_datum(Datum(static_cast<int16_t>(7)));
+    smallint->append_nulls(1);
+    auto ints = Int32Column::create();
+    ints->append(10);
+    ints->append(11);
+    Chunk::SlotHashMap slot_map;
+    slot_map[4] = 0;
+    slot_map[1] = 1;
+    Columns columns;
+    columns.emplace_back(std::move(smallint));
+    columns.emplace_back(std::move(ints));
+    Chunk chunk(std::move(columns), slot_map);
+
+    ASSIGN_OR_ABORT(auto chunk_pb, ProtobufChunkSerde::serialize(chunk));
+    ASSIGN_OR_ABORT(auto meta, build_protobuf_chunk_meta(slot_types, chunk_pb));
+    ASSERT_EQ(2, meta.types.size());
+    ASSERT_EQ(TYPE_SMALLINT, meta.types[0].type);
+    ASSERT_EQ(TYPE_INT, meta.types[1].type);
+    ASSERT_EQ((std::vector<bool>{true, false}), meta.is_nulls);
+    ASSERT_EQ((std::vector<bool>{false, false}), meta.is_consts);
+
+    ProtobufChunkDeserializer deserializer(meta, &chunk_pb);
+    ASSIGN_OR_ABORT(auto restored, deserializer.deserialize(chunk_pb.data()));
+    ASSERT_EQ(2, restored.num_rows());
+    ASSERT_EQ(2, restored.num_columns());
+    ASSERT_FALSE(restored.is_slot_exist(2));
+    ASSERT_FALSE(restored.is_slot_exist(3));
+    ASSERT_EQ(7, restored.get_column_by_slot_id(4)->get(0).get_int16());
+    ASSERT_TRUE(restored.get_column_by_slot_id(4)->is_null(1));
+    ASSERT_EQ(10, restored.get_column_by_slot_id(1)->get(0).get_int32());
+    ASSERT_EQ(11, restored.get_column_by_slot_id(1)->get(1).get_int32());
+}
+
+PARALLEL_TEST(ProtobufChunkSerde, subset_chunk_meta_rejects_a_bad_slot_map) {
+    const std::unordered_map<SlotId, TypeDescriptor> slot_types = {{1, TYPE_INT_DESC}, {2, TYPE_INT_DESC}};
+    const auto meta_of = [&](const std::vector<int32_t>& slot_id_map, int num_columns) {
+        ChunkPB chunk_pb;
+        for (const int32_t v : slot_id_map) {
+            chunk_pb.add_slot_id_map(v);
+        }
+        for (int i = 0; i < num_columns; ++i) {
+            chunk_pb.add_is_nulls(false);
+        }
+        return build_protobuf_chunk_meta(slot_types, chunk_pb);
+    };
+    ASSERT_OK(meta_of({2, 0, 1, 1}, 2).status());
+    // A slot the load does not have.
+    ASSERT_FALSE(meta_of({3, 0}, 1).ok());
+    // A column index out of range, and two slots on one column.
+    ASSERT_FALSE(meta_of({1, 1}, 1).ok());
+    ASSERT_FALSE(meta_of({1, 0, 2, 0}, 2).ok());
+    // One slot on two columns.
+    ASSERT_FALSE(meta_of({1, 0, 1, 1}, 2).ok());
+    // A column without a slot, and no column at all.
+    ASSERT_FALSE(meta_of({1, 0}, 2).ok());
+    ASSERT_FALSE(meta_of({}, 0).ok());
+}
+
 } // namespace starrocks::serde

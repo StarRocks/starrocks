@@ -136,7 +136,7 @@ public class IcebergFileStatsSourceTest {
         ScanStatsRequest compound = new ScanStatsRequest(original.session(), original.catalogName(), original.table(),
                 original.columns(), original.partitionKeys(), or, -1, original.versionRange());
         assertNull(plan(compound, catalog));
-        Statistics statistics = plan.collect(ScanStatsDeadline.NONE);
+        Statistics statistics = plan.collector().collect(ScanStatsDeadline.NONE, true);
         assertEquals(20, statistics.getOutputRowCount());
         assertEquals(List.of(original.predicate()), statistics.getAppliedConjuncts());
         assertEquals(Statistics.RowCountGranularity.PARTITION, statistics.getRowCountGranularity());
@@ -146,15 +146,42 @@ public class IcebergFileStatsSourceTest {
         plan = plan(request(table, table.currentSnapshot().snapshotId()), catalog);
         assertNotNull(plan);
         assertEquals(3, plan.work().coldEntries());
-        assertEquals(7, plan.collect(ScanStatsDeadline.NONE).getOutputRowCount());
-        assertEquals(20, plan(original, catalog).collect(ScanStatsDeadline.NONE).getOutputRowCount());
+        assertEquals(7, plan.collector().collect(ScanStatsDeadline.NONE, true).getOutputRowCount());
+        assertEquals(20, plan(original, catalog).collector().collect(ScanStatsDeadline.NONE, true).getOutputRowCount());
         table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(spec).ofPositionDeletes()
                 .withPath("/data/delete.parquet").withPartitionPath("tenant=1")
                 .withRecordCount(1).withFileSizeInBytes(10).build()).commit();
         // A position delete file is read with the snapshot but not subtracted: the count is an upper bound.
         plan = plan(request(table, table.currentSnapshot().snapshotId()), catalog);
         assertEquals(4, plan.work().coldEntries());
-        assertEquals(7, plan.collect(ScanStatsDeadline.NONE).getOutputRowCount());
+        assertEquals(7, plan.collector().collect(ScanStatsDeadline.NONE, true).getOutputRowCount());
+    }
+
+    @Test
+    public void testCollectedStatisticsFollowTheScanStatsContract() {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("tenant").build();
+        org.apache.iceberg.Table table = new HadoopTables(new Configuration()).create(SCHEMA, spec,
+                Map.of("format-version", "2"), tempDir.resolve("contract").toString());
+        table.newFastAppend().appendFile(file(spec, "tenant=1", 7))
+                .appendFile(file(spec, "tenant=2", 9000)).commit();
+        ScanStatsRequest request = request(table, table.currentSnapshot().snapshotId());
+        ScanStatsPlan plan = plan(request, mock(IcebergCatalog.class));
+        assertNotNull(plan);
+        Statistics statistics = plan.collector().collect(ScanStatsDeadline.NONE, true);
+        assertNotNull(statistics);
+        // the invariants every source of a scan estimate must keep
+        assertTrue(Double.isFinite(statistics.getOutputRowCount()));
+        assertTrue(statistics.getOutputRowCount() >= 0);
+        assertTrue(statistics.hasReportedAppliedConjuncts());
+        assertEquals(Statistics.RowCountGranularity.PARTITION, statistics.getRowCountGranularity());
+        List<ScalarOperator> predicateConjuncts =
+                com.starrocks.sql.optimizer.Utils.extractConjuncts(request.predicate());
+        for (ScalarOperator applied : statistics.getAppliedConjuncts()) {
+            assertTrue(predicateConjuncts.stream().anyMatch(conjunct -> conjunct == applied));
+        }
+        for (ScalarOperator estimated : statistics.getEstimatedConjuncts()) {
+            assertTrue(statistics.getAppliedConjuncts().stream().anyMatch(conjunct -> conjunct == estimated));
+        }
     }
 
     @Test
@@ -184,7 +211,7 @@ public class IcebergFileStatsSourceTest {
                 request(table, table.currentSnapshot().snapshotId()), catalog);
         // Remove only this test's own manifest: a cache hit must not try to read it.
         table.io().deleteFile(manifest.path());
-        assertEquals(7, plan.collect(ScanStatsDeadline.NONE).getOutputRowCount());
+        assertEquals(7, plan.collector().collect(ScanStatsDeadline.NONE, true).getOutputRowCount());
     }
 
     @Test
@@ -200,7 +227,7 @@ public class IcebergFileStatsSourceTest {
         CachingIcebergCatalog catalog = mock(CachingIcebergCatalog.class);
         when(catalog.cachedPartitionStatsFiles(manifest)).thenReturn(Set.of(file(other, "tenant=1", 7)));
         ScanStatsPlan plan = plan(request(table, table.currentSnapshot().snapshotId()), catalog);
-        assertNull(plan.collect(ScanStatsDeadline.NONE));
+        assertNull(plan.collector().collect(ScanStatsDeadline.NONE, true));
     }
 
     @Test
@@ -215,7 +242,7 @@ public class IcebergFileStatsSourceTest {
         ScanStatsPlan plan = plan(
                 request(table, table.currentSnapshot().snapshotId()), mock(IcebergCatalog.class));
         assertNotNull(plan);
-        assertNull(plan.collect(ScanStatsDeadline.NONE));
+        assertNull(plan.collector().collect(ScanStatsDeadline.NONE, true));
     }
 
     private static DataFile file(PartitionSpec spec, String partition, long rows) {
@@ -415,7 +442,7 @@ public class IcebergFileStatsSourceTest {
         ScanStatsPlan plan = plan(request, mock(IcebergCatalog.class));
         assertNotNull(plan);
         assertEquals(List.of(predicate), plan.appliedConjuncts());
-        Statistics statistics = plan.collect(ScanStatsDeadline.NONE);
+        Statistics statistics = plan.collector().collect(ScanStatsDeadline.NONE, true);
         // a quarter of the last day: (1000 - 240) / 4
         assertEquals(190, statistics.getOutputRowCount());
         assertEquals(List.of(predicate), statistics.getAppliedConjuncts());
@@ -424,16 +451,16 @@ public class IcebergFileStatsSourceTest {
         // aligned with the day: exact
         ScalarOperator aligned = new BinaryPredicateOperator(BinaryType.GE, ts,
                 ConstantOperator.createDatetime(java.time.LocalDateTime.parse("2026-12-02T00:00:00")));
-        Statistics exact = plan(withPredicate(request, aligned, -1), mock(IcebergCatalog.class)).collect(
-                ScanStatsDeadline.NONE);
+        Statistics exact = plan(withPredicate(request, aligned, -1), mock(IcebergCatalog.class)).collector().collect(
+                ScanStatsDeadline.NONE, true);
         assertEquals(760, exact.getOutputRowCount());
         assertEquals(List.of(aligned), exact.getAppliedConjuncts());
         assertEquals(List.of(), exact.getEstimatedConjuncts());
         // the predicate may keep a day in part; asked for an exact count, the partly kept day declines it
         assertEquals(List.of(predicate), plan.interpolableConjuncts());
-        assertNull(plan.collectExact(ScanStatsDeadline.NONE));
-        assertEquals(760, plan(withPredicate(request, aligned, -1), mock(IcebergCatalog.class)).collectExact(
-                ScanStatsDeadline.NONE).getOutputRowCount());
+        assertNull(plan.collector().collect(ScanStatsDeadline.NONE, false));
+        assertEquals(760, plan(withPredicate(request, aligned, -1), mock(IcebergCatalog.class)).collector()
+                .collect(ScanStatsDeadline.NONE, false).getOutputRowCount());
     }
 
     @Test
@@ -448,7 +475,7 @@ public class IcebergFileStatsSourceTest {
         table.newRowDelta().addDeletes(dv(spec, "tenant=1", kept, 2)).addDeletes(dv(spec, "tenant=1", gone, 5))
                 .commit();
         ScanStatsPlan plan = plan(request(table, table.currentSnapshot().snapshotId()), mock(IcebergCatalog.class));
-        assertEquals(5, plan.collect(ScanStatsDeadline.NONE).getOutputRowCount());
+        assertEquals(5, plan.collector().collect(ScanStatsDeadline.NONE, true).getOutputRowCount());
     }
 
     @Test
@@ -491,10 +518,10 @@ public class IcebergFileStatsSourceTest {
         assertNotNull(plan);
         assertEquals(3, plan.work().coldEntries());
         assertEquals(1, plan.work().coldManifests());
-        assertEquals(20, plan.collect(ScanStatsDeadline.NONE).getOutputRowCount());
+        assertEquals(20, plan.collector().collect(ScanStatsDeadline.NONE, true).getOutputRowCount());
         // a small snapshot and a scan without a predicate are counted too
         assertEquals(9020, metadata.planFileStatistics(withPredicate(request, null, -1))
-                .collect(ScanStatsDeadline.NONE).getOutputRowCount());
+                .collector().collect(ScanStatsDeadline.NONE, true).getOutputRowCount());
 
         // A LIMIT scan and an unknown snapshot keep the existing estimate.
         assertNull(metadata.planFileStatistics(withPredicate(request, request.predicate(), 10)));
@@ -503,15 +530,15 @@ public class IcebergFileStatsSourceTest {
         // A manifest that disappears before collection falls back instead of failing the query.
         ScanStatsPlan stale = metadata.planFileStatistics(request);
         table.currentSnapshot().dataManifests(table.io()).forEach(m -> table.io().deleteFile(m.path()));
-        assertNull(stale.collect(ScanStatsDeadline.NONE));
+        assertNull(stale.collector().collect(ScanStatsDeadline.NONE, true));
     }
 
     @Test
     public void testPassedDeadlineGivesUp() {
         org.apache.iceberg.Table table = tenantTable("deadline");
         ScanStatsPlan plan = plan(request(table, table.currentSnapshot().snapshotId()), mock(IcebergCatalog.class));
-        assertNull(plan.collect(ScanStatsDeadline.afterMillis(-1)));
-        assertEquals(20, plan.collect(ScanStatsDeadline.NONE).getOutputRowCount());
+        assertNull(plan.collector().collect(ScanStatsDeadline.afterMillis(-1), true));
+        assertEquals(20, plan.collector().collect(ScanStatsDeadline.NONE, true).getOutputRowCount());
     }
 
     @Test
@@ -529,9 +556,9 @@ public class IcebergFileStatsSourceTest {
         // one data and one delete manifest, both kept by tenant = 1
         assertEquals(2, plan.work().coldManifests());
         // the deletion vector of tenant=2 belongs to a pruned partition; the whole table is 7 + 9000 - 3 - 100
-        assertEquals(4, plan.collect(ScanStatsDeadline.NONE).getOutputRowCount());
+        assertEquals(4, plan.collector().collect(ScanStatsDeadline.NONE, true).getOutputRowCount());
         assertEquals(8904, plan(withPredicate(request, null, -1), mock(IcebergCatalog.class))
-                .collect(ScanStatsDeadline.NONE).getOutputRowCount());
+                .collector().collect(ScanStatsDeadline.NONE, true).getOutputRowCount());
     }
 
     private static DeleteFile dv(PartitionSpec spec, String partition, DataFile dataFile, long rows) {
@@ -554,12 +581,12 @@ public class IcebergFileStatsSourceTest {
 
         ScanStatsPlan rowsOnly = plan(request, mock(IcebergCatalog.class));
         assertEquals(false, rowsOnly.work().decodesBounds());
-        assertEquals(true, rowsOnly.collect(ScanStatsDeadline.NONE).getColumnStatistic(tenant).isUnknown());
+        assertEquals(true, rowsOnly.collector().collect(ScanStatsDeadline.NONE, true).getColumnStatistic(tenant).isUnknown());
 
         request.session().getSessionVariable().setEnableIcebergColumnStatistics(true);
         ScanStatsPlan bounds = plan(request, mock(IcebergCatalog.class));
         assertEquals(true, bounds.work().decodesBounds());
-        Statistics statistics = bounds.collect(ScanStatsDeadline.NONE);
+        Statistics statistics = bounds.collector().collect(ScanStatsDeadline.NONE, true);
         assertEquals(20, statistics.getOutputRowCount());
         // only the files of tenant = 1 count
         assertEquals(5, statistics.getColumnStatistic(tenant).getMinValue());
@@ -587,7 +614,7 @@ public class IcebergFileStatsSourceTest {
         ScanStatsPlan plan = IcebergFileStatsSource.plan(request, IcebergFileStatsSource.ManifestEntries.NONE,
                 new IcebergStatisticProvider(), fieldIds -> Set.of(1));
         assertEquals(true, plan.work().decodesBounds());
-        Statistics statistics = plan.collect(ScanStatsDeadline.NONE);
+        Statistics statistics = plan.collector().collect(ScanStatsDeadline.NONE, true);
         assertEquals(10, statistics.getColumnStatistic(tenant).getMinValue());
         assertEquals(true, statistics.getColumnStatistic(ts).isUnknown());
 
@@ -595,7 +622,7 @@ public class IcebergFileStatsSourceTest {
         plan = IcebergFileStatsSource.plan(request, IcebergFileStatsSource.ManifestEntries.NONE,
                 new IcebergStatisticProvider(), fieldIds -> Set.of());
         assertEquals(false, plan.work().decodesBounds());
-        assertEquals(true, plan.collect(ScanStatsDeadline.NONE).getColumnStatistic(tenant).isUnknown());
+        assertEquals(true, plan.collector().collect(ScanStatsDeadline.NONE, true).getColumnStatistic(tenant).isUnknown());
     }
 
     @Test
@@ -624,13 +651,13 @@ public class IcebergFileStatsSourceTest {
         // not asked for: rows only
         ScanStatsPlan rowsOnly = plan(request, catalog);
         assertEquals(false, rowsOnly.work().decodesBounds());
-        assertEquals(true, rowsOnly.collect(ScanStatsDeadline.NONE).getColumnStatistic(ts).isUnknown());
+        assertEquals(true, rowsOnly.collector().collect(ScanStatsDeadline.NONE, true).getColumnStatistic(ts).isUnknown());
 
         // asked for: the bounds of ts over the counted files of tenant 1, the other columns stay unknown
         ScanStatsPlan bounds = plan(request.withPredicateColumnBounds(), catalog);
         assertEquals(true, bounds.work().decodesBounds());
         assertNotEquals(rowsOnly.cacheKey(), bounds.cacheKey());
-        Statistics statistics = bounds.collect(ScanStatsDeadline.NONE);
+        Statistics statistics = bounds.collector().collect(ScanStatsDeadline.NONE, true);
         assertEquals(2000, statistics.getOutputRowCount());
         assertEquals(List.of(tenantOnly.predicate()), statistics.getAppliedConjuncts());
         ColumnStatistic tsStatistic = statistics.getColumnStatistic(ts);
@@ -657,6 +684,126 @@ public class IcebergFileStatsSourceTest {
         accumulator.add(both, 0, 1, Set.of());
         assertEquals(Set.of(2), accumulator.stats().getMinValues().keySet());
         assertEquals(Set.of(2), accumulator.stats().getMaxValues().keySet());
+    }
+
+    // A Puffin NDV of the snapshot read adds no work: it goes with the statistics of the columns aggregated anyway, and
+    // is reported apart for the merge with an ANALYZE distribution.
+    @Test
+    public void testPuffinNdvOfTheSnapshotRead() {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("tenant").build();
+        org.apache.iceberg.Table table = new HadoopTables(new Configuration()).create(SCHEMA, spec,
+                Map.of("format-version", "2"), tempDir.resolve("puffin").toString());
+        java.time.LocalDateTime day10 = java.time.LocalDateTime.of(2026, 10, 10, 0, 10);
+        table.newFastAppend().appendFile(withTsBounds(spec, "tenant=1", 2000, day10, day10.plusHours(1)))
+                .appendFile(withTsBounds(spec, "tenant=2", 100000, day10.minusDays(9), day10.plusHours(1)))
+                .commit();
+        long snapshotId = table.currentSnapshot().snapshotId();
+        table.updateStatistics().setStatistics(new org.apache.iceberg.GenericStatisticsFile(snapshotId,
+                "/path/to/stats.puffin", 100, 10, List.of(new org.apache.iceberg.GenericBlobMetadata(
+                        org.apache.iceberg.puffin.StandardBlobTypes.APACHE_DATASKETCHES_THETA_V1, snapshotId, 1,
+                        List.of(2), Map.of("ndv", "500")), new org.apache.iceberg.GenericBlobMetadata(
+                        org.apache.iceberg.puffin.StandardBlobTypes.APACHE_DATASKETCHES_THETA_V1, snapshotId, 1,
+                        List.of(1), Map.of("ndv", "1000"))))).commit();
+        ScanStatsRequest tenantOnly = request(table, snapshotId);
+        ColumnRefOperator tenant = tenantOnly.columns().keySet().iterator().next();
+        ColumnRefOperator ts = new ColumnRefOperator(2, DateType.DATETIME, "ts", true);
+        Map<ColumnRefOperator, Column> columns = new HashMap<>(tenantOnly.columns());
+        columns.put(ts, new Column("ts", DateType.DATETIME));
+        ScanStatsRequest request = new ScanStatsRequest(tenantOnly.session(), tenantOnly.catalogName(),
+                tenantOnly.table(), columns, tenantOnly.partitionKeys(), tenantOnly.predicate(), -1,
+                tenantOnly.versionRange());
+        IcebergCatalog catalog = mock(IcebergCatalog.class);
+
+        // nothing aggregated: rows only, the Puffin NDV reported by itself
+        ScanStatsPlan rowsOnlyWithNdv = plan(request, catalog);
+        assertEquals(false, rowsOnlyWithNdv.work().decodesBounds());
+        Statistics statistics = rowsOnlyWithNdv.collector().collect(ScanStatsDeadline.NONE, true);
+        assertEquals(2000, statistics.getOutputRowCount());
+        assertEquals(true, statistics.getColumnStatistic(ts).isUnknown());
+        long computedAt = table.snapshot(snapshotId).timestampMillis();
+        // tenant = 1 is applied exactly: one tenant in the scan, not the snapshot's 1000
+        assertEquals(Map.of(ts, new Statistics.VersionNdv(500, computedAt), tenant, Statistics.VersionNdv.exact(1)),
+                statistics.getVersionDistinctValues());
+
+        // the columns aggregated anyway carry it, with the identity partition values of the counted files: one tenant
+        request.session().getSessionVariable().setEnableIcebergColumnStatistics(true);
+        ScanStatsPlan withBounds = plan(request, catalog);
+        assertEquals(true, withBounds.work().decodesBounds());
+        statistics = withBounds.collector().collect(ScanStatsDeadline.NONE, true);
+        ColumnStatistic tsStatistic = statistics.getColumnStatistic(ts);
+        assertEquals(500, tsStatistic.getDistinctValuesCount());
+        assertEquals(3600, tsStatistic.getMaxValue() - tsStatistic.getMinValue());
+        assertEquals(Map.of(ts, new Statistics.VersionNdv(500, computedAt), tenant, Statistics.VersionNdv.exact(1)),
+                statistics.getVersionDistinctValues());
+
+        // a position delete may remove a partition's last rows: the identity count is no longer exact
+        table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(spec).ofPositionDeletes()
+                .withPath("/data/puffin-delete.parquet").withPartitionPath("tenant=1")
+                .withRecordCount(1).withFileSizeInBytes(10).build()).commit();
+        long deleteSnapshotId = table.currentSnapshot().snapshotId();
+        ScalarOperator bothTenants = new BinaryPredicateOperator(BinaryType.GE, tenant, ConstantOperator.createInt(1));
+        ScanStatsRequest afterDelete = new ScanStatsRequest(request.session(), request.catalogName(),
+                request.table(), columns, request.partitionKeys(), bothTenants, -1,
+                request(table, deleteSnapshotId).versionRange());
+        statistics = plan(afterDelete, catalog).collector().collect(ScanStatsDeadline.NONE, true);
+        assertEquals(false, statistics.getVersionDistinctValues().containsKey(tenant));
+        assertNotEquals(2, statistics.getColumnStatistic(tenant).getDistinctValuesCount());
+        request.session().getSessionVariable().setEnableIcebergColumnStatistics(false);
+
+        // not read: rows only
+        request.session().getSessionVariable().setEnableReadIcebergPuffinNdv(false);
+        ScanStatsPlan rowsOnly = plan(request, catalog);
+        assertEquals(false, rowsOnly.work().decodesBounds());
+        assertEquals(Map.of(tenant, Statistics.VersionNdv.exact(1)),
+                rowsOnly.collector().collect(ScanStatsDeadline.NONE, true).getVersionDistinctValues());
+    }
+
+    // A partly matched file may keep no row of its identity partition value: the count is then not exact.
+    @Test
+    public void testPartlyMatchedFileMakesIdentityCountNotExact() {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("tenant").day("ts").build();
+        org.apache.iceberg.Table table = new HadoopTables(new Configuration()).create(SCHEMA, spec,
+                Map.of("format-version", "2"), tempDir.resolve("partial-identity").toString());
+        table.newFastAppend().appendFile(file(spec, "tenant=1/ts_day=2026-12-02", 100))
+                .appendFile(file(spec, "tenant=2/ts_day=2026-12-02", 200)).commit();
+        IcebergTable icebergTable = mock(IcebergTable.class);
+        when(icebergTable.getNativeTable()).thenReturn(table);
+        when(icebergTable.getReadSchema()).thenAnswer(invocation -> table.schema());
+        when(icebergTable.getPartitionSourceColumnNames()).thenReturn(Set.of("tenant", "ts"));
+        when(icebergTable.getPartitionColumnNames()).thenReturn(List.of("tenant", "ts"));
+        ColumnRefOperator tenant = new ColumnRefOperator(1, IntegerType.INT, "tenant", true);
+        ColumnRefOperator ts = new ColumnRefOperator(2, DateType.DATETIME, "ts", true);
+        ScalarOperator partial = new BinaryPredicateOperator(BinaryType.GE, ts,
+                ConstantOperator.createDatetime(java.time.LocalDateTime.parse("2026-12-02T18:00:00")));
+        ScanStatsRequest request = new ScanStatsRequest(OptimizerFactory.mockContext(new ColumnRefFactory()),
+                "catalog", icebergTable, Map.of(tenant, new Column("tenant", IntegerType.INT),
+                ts, new Column("ts", DateType.DATETIME)), List.of(), partial, -1,
+                TvrTableSnapshot.of(Optional.of(table.currentSnapshot().snapshotId())));
+        request.session().getSessionVariable().setEnableIcebergColumnStatistics(true);
+        Statistics statistics = plan(request, mock(IcebergCatalog.class)).collector()
+                .collect(ScanStatsDeadline.NONE, true);
+        assertEquals(List.of(partial), statistics.getEstimatedConjuncts());
+        assertEquals(false, statistics.getVersionDistinctValues().containsKey(tenant));
+        assertNotEquals(2, statistics.getColumnStatistic(tenant).getDistinctValuesCount());
+        // aligned with the day: both files kept whole, the count is exact
+        ScalarOperator aligned = new BinaryPredicateOperator(BinaryType.GE, ts,
+                ConstantOperator.createDatetime(java.time.LocalDateTime.parse("2026-12-02T00:00:00")));
+        statistics = plan(withPredicate(request, aligned, -1), mock(IcebergCatalog.class)).collector()
+                .collect(ScanStatsDeadline.NONE, true);
+        assertEquals(Statistics.VersionNdv.exact(2), statistics.getVersionDistinctValues().get(tenant));
+    }
+
+    // A file its deletion vectors delete whole keeps no row of its identity partition: its value is not counted.
+    @Test
+    public void testFileDeletedWholeAddsNoIdentityValue() {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("tenant").build();
+        org.apache.iceberg.Table table = new HadoopTables(new Configuration()).create(SCHEMA, spec,
+                Map.of("format-version", "2"), tempDir.resolve("dv-identity").toString());
+        IcebergFileStatsSource.BoundsAccumulator accumulator = new IcebergFileStatsSource.BoundsAccumulator(table,
+                new IcebergStatisticProvider(), true, Set.of(1));
+        accumulator.add(withBounds(spec, "tenant=1", 7, 1, 1), 7, 1, Set.of());
+        accumulator.add(withBounds(spec, "tenant=2", 9, 2, 2), 3, 1, Set.of());
+        assertEquals(Map.of(1, 1L), accumulator.identityPartitionNdv());
     }
 
     // A file whose ts column (field 2) holds values in [min, max].
@@ -728,7 +875,7 @@ public class IcebergFileStatsSourceTest {
         ScanStatsPlan plan = plan(withPredicate(request,
                 com.starrocks.sql.optimizer.Utils.compoundAnd(request.predicate(), nonPartition), -1), catalog);
         assertNotNull(plan);
-        assertEquals(List.of(request.predicate()), plan.collect(ScanStatsDeadline.NONE).getAppliedConjuncts());
+        assertEquals(List.of(request.predicate()), plan.collector().collect(ScanStatsDeadline.NONE, true).getAppliedConjuncts());
         // Only a non-partition conjunct: nothing to apply.
         // a conjunct on other columns only is left to the selectivity of the whole count
         assertEquals(List.of(), plan(withPredicate(request, nonPartition, -1), catalog).appliedConjuncts());
@@ -768,7 +915,7 @@ public class IcebergFileStatsSourceTest {
         ScanStatsPlan plan = plan(withPredicate(request, predicate, -1), catalog);
         assertNotNull(plan);
         assertEquals(List.of(predicate), plan.appliedConjuncts());
-        return plan.collect(ScanStatsDeadline.NONE).getOutputRowCount();
+        return plan.collector().collect(ScanStatsDeadline.NONE, true).getOutputRowCount();
     }
 
     @Test

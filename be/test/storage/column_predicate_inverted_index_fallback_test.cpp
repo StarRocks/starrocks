@@ -360,6 +360,13 @@ TEST(ChooseInvertedIndexQueryTypeTest, all_branches) {
 
     EXPECT_EQ(QT::MATCH_WILDCARD_QUERY, choose_inverted_index_query_type(true, false, IGN, "foo%bar").value());
     EXPECT_EQ(QT::EQUAL_QUERY, choose_inverted_index_query_type(true, false, IGN, "foobar").value());
+
+    // A MATCH pattern with '_' goes to the wildcard lookup; MATCH_ANY / MATCH_ALL keep their own.
+    EXPECT_EQ(QT::MATCH_WILDCARD_QUERY,
+              choose_inverted_index_query_type(false, true, TExprOpcode::MATCH, "c_che").value());
+    EXPECT_EQ(QT::EQUAL_QUERY, choose_inverted_index_query_type(false, true, TExprOpcode::MATCH, "cache").value());
+    EXPECT_EQ(QT::MATCH_ANY_QUERY,
+              choose_inverted_index_query_type(false, true, TExprOpcode::MATCH_ANY, "c_che").value());
 }
 
 namespace {

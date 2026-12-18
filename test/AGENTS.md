@@ -71,7 +71,10 @@ use test_db_${uuid0};
 create table t1 (c1 int, c2 string) distributed by hash(c1);
 insert into t1 values (1, 'a'), (2, 'b');
 select * from t1 order by c1;
-drop database test_db_${uuid0};
+
+CLEANUP {
+drop database if exists test_db_${uuid0} force;
+} END CLEANUP
 ```
 
 ### R Files (Results)
@@ -89,7 +92,10 @@ select * from t1 order by c1;
 1	a
 2	b
 -- !result
-drop database test_db_${uuid0};
+
+CLEANUP {
+drop database if exists test_db_${uuid0} force;
+} END CLEANUP
 ```
 
 ## Key Features
@@ -152,6 +158,75 @@ hello
 function: wait_load_finish("label")
 ```
 
+### Reads on Another FE
+
+```sql
+-- name: test_write_visible_on_other_fe @multi_fe
+-- setup statements here, then once:
+other_fe: sync;
+insert into hive_cat_${uuid0}.db_${uuid0}.t values (1, 1);
+other_fe: select count(*) from hive_cat_${uuid0}.db_${uuid0}.t;
+```
+
+`other_fe:` runs a statement on another FE, never the leader, and keeps its reads there (`follower_query_forward_mode` is `follower`; do not set it in an `other_fe:` statement). Tag the case `@multi_fe` (reading the file fails if the tag and `other_fe:` do not come together); sync once after the setup, never before the reads that check a change. On a one-FE cluster the statements run on the case's own FE: the case is checked, nothing across FEs is. Details: `test/README.md`, "RUN A STATEMENT ON ANOTHER FE".
+
+#### When a Case Needs Another FE
+
+Every FE keeps its own copy of the metadata and its own caches, and a non-leader FE runs some statements differently from the leader. A one-FE cluster hides bugs in both. Ask two questions about the change under test:
+
+1. **Does a non-leader FE handle the statement differently?** A non-leader forwards DDL, DML, transaction statements and some `SHOW`s to the leader; `RedirectStatus` (`fe-core/.../qe/RedirectStatus.java`) decides which, and `LeaderOpExecutor` sends the statement with the session's catalog, database, user and session variables. If the change adds a statement, changes its `RedirectStatus`, changes what the forward carries, or adds a check or a side effect that runs only on the leader, check the statement through `other_fe:`.
+2. **Does the change keep state that the other FEs must see?** Two kinds:
+   - Metadata written to the journal (`EditLog`) and replayed on each FE: catalogs, databases, tables, partitions, MVs, users, roles and privileges, resource groups, global variables, storage volumes. Check that the replay builds the same state: write on the leader, read through `other_fe:`.
+   - Caches that are not in the journal: external-table metadata (`CachingHiveMetastore`, `CachingIcebergCatalog`, `ConnectorMetadataCache`), statistics (`CachedStatisticStorage`), and any new in-memory cache. Check that a write or `REFRESH` on one FE invalidates the cache on the others.
+
+If either answer is yes, add a `@multi_fe` case for the cross-FE part. If both are no, as for most changes, a one-FE case is enough: planner rules, expressions and functions, BE execution and storage formats return the same result on every FE.
+
+Keep the one-FE checks in ordinary cases even when you add a `@multi_fe` case. The PR pipeline deploys a second FE only for a PR labeled `multi-fe`; without the label `@multi_fe` cases run on one FE and check nothing across FEs. The inspection's Release/Ubuntu runs deploy a second FE.
+
+### Cleanup (MUST)
+
+The final teardown of a case (every drop of an object it created, and the removal of files it wrote) goes in the case's `CLEANUP { ... } END CLEANUP` block, never at the end of the case body. CLEANUP runs in tearDown whether the case passes or fails, so it still runs after a failed statement; its results are not checked. A drop that is itself a step of the test, such as dropping a table to re-create it under the same name, stays in the body; CLEANUP then drops whatever is left. Details: `test/README.md`, "CLEANUP".
+
+- Put `drop table` / `drop database` / `drop catalog` in CLEANUP with `if exists`, and `force` where the statement takes it (tables, databases). Do not drop them at the end of the body.
+  - On an external catalog, `force` on a table or database is recommended but optional: Hive and Iceberg take it, another connector may not. Check that the statement succeeds (CLEANUP does not check results) before relying on it.
+- Use fully qualified names (`catalog.db.table`) in CLEANUP. It runs on the case's connection as the case left it, so after a failure the current catalog and database can be anything.
+- Drop in reverse dependency order: tables, then databases, then catalogs. Write `set catalog default_catalog;` before dropping an external catalog you switched into.
+- Remove the case's object-store prefix last: `shell: ${storage_cli} rm -rf ${storage_root}/<case_name>/${uuid0}/ > /dev/null`.
+- A case that creates an external catalog or writes under `${storage_root}` MUST have a CLEANUP block.
+
+### External Storage and Catalogs (MUST)
+
+The object-store backend (OSS, S3, MinIO, local) is chosen in `sr.conf`, not in the case. A case MUST work unchanged on every backend:
+
+- MUST NOT hard-code a scheme or bucket (`oss://`, `s3://`, `${oss_bucket}`), a storage tool (`ossutil64`, `aws s3`, `mc`), or credentials (AK/SK, `${oss_ak}`, `${oss_sk}`, `aliyun.oss.*`, `aws.s3.access_key`, `aws.s3.secret_key`, `aws.s3.endpoint`).
+- Paths: `${storage_root}/<case_name>/${uuid0}/...`, so every run writes under its own prefix.
+- Storage commands: `shell: ${storage_cli} cp|rm|mkdir|cat|ls ...` (ossutil-style arguments; `ls` lists a prefix recursively, one object URI per line).
+- Catalogs whose files live in the object store (Iceberg, Delta Lake, Paimon, Hudi, unified, Hive with a `${storage_root}` location): `function: create_catalog("<name>_${uuid0}", {"type": "...", ...})`, not a plain `create external catalog`. A plain `create external catalog` is only for catalogs that need no object-store credentials, such as JDBC/MySQL. Pass the properties you would have written in `PROPERTIES (...)` minus credentials; the helper appends `${storage_props}`. Pass credential keys (`aws.*`, `fs.oss.*`) only for a catalog that must not use the test backend's, e.g. Glue with its own credential chain.
+- Inline property lists such as `files(...)`: append `${storage_props}`, e.g. `files("path" = "${storage_root}/...", "format" = "parquet", ${storage_props})`.
+
+Minimal Iceberg case:
+
+```sql
+-- name: test_iceberg_my_feature
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+create database ice_cat_${uuid0}.ice_db_${uuid0} properties ("location" = "${storage_root}/test_iceberg_my_feature/${uuid0}/ice_db_${uuid0}");
+set catalog ice_cat_${uuid0};
+use ice_db_${uuid0};
+create table t1_${uuid0} (c1 int, c2 string);
+insert into t1_${uuid0} values (1, 'a'), (2, 'b');
+select * from t1_${uuid0} order by c1;
+
+CLEANUP {
+drop table if exists ice_cat_${uuid0}.ice_db_${uuid0}.t1_${uuid0} force;
+drop database if exists ice_cat_${uuid0}.ice_db_${uuid0} force;
+set catalog default_catalog;
+drop catalog if exists ice_cat_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_my_feature/${uuid0}/ > /dev/null
+} END CLEANUP
+```
+
+Backend selection and `bin/storage-cli`: `test/README.md`, "Object storage backend".
+
 ### Cluster Mode Tags
 
 ```sql
@@ -168,6 +243,7 @@ function: wait_load_finish("label")
    ```
    test/sql/test_feature/T/test_my_feature
    ```
+   Name the file without an extension (no `.sql`). The R file has exactly the same name under `R/`; the runner pairs T and R by path and loads every file in those directories whatever its name.
 
 2. **Write test cases**:
    ```sql
@@ -175,7 +251,10 @@ function: wait_load_finish("label")
    create database test_db_${uuid0};
    use test_db_${uuid0};
    -- Your test SQL here
-   drop database test_db_${uuid0};
+
+   CLEANUP {
+   drop database if exists test_db_${uuid0} force;
+   } END CLEANUP
    ```
 
 3. **Generate R file**:
@@ -204,10 +283,11 @@ function: wait_load_finish("label")
 ## Best Practices
 
 1. **Use unique names**: Always use `${uuid0}` for database/table names
-2. **Clean up**: Drop created objects at the end
-3. **Order results**: Use `[ORDER]` tag when order matters
-4. **Minimal tests**: Test one thing per case
-5. **Descriptive names**: Name cases clearly
+2. **Clean up in CLEANUP**: The final drops and storage removal go in the `CLEANUP` block, not at the end of the case body (see "Cleanup")
+3. **No hard-coded storage**: Use `${storage_root}`, `${storage_cli}`, `create_catalog` and `${storage_props}`; never `oss://`, `ossutil64` or credentials (see "External Storage and Catalogs")
+4. **Order results**: Use `[ORDER]` tag when order matters
+5. **Minimal tests**: Test one thing per case
+6. **Descriptive names**: Name cases clearly
 
 ## Troubleshooting
 

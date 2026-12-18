@@ -2139,6 +2139,9 @@ public class OlapTable extends Table {
 
         lastSchemaUpdateTime = new AtomicLong(-1);
 
+        relatedMaterializedViews = relatedMaterializedViews == null
+                ? Sets.newConcurrentHashSet() : Sets.newConcurrentHashSet(relatedMaterializedViews);
+
         // Keep the FE metadata of shared-data primary-key tables on the cloud-native persistent
         // index after an image load (mirrors the BE normalization). See the method for details.
         normalizeCloudNativePersistentIndex();
@@ -2738,6 +2741,16 @@ public class OlapTable extends Table {
 
     public Boolean enableLoadProfile() {
         return tableProperty.enableLoadProfile();
+    }
+
+    public boolean enableTabletWriteLog() {
+        return tableProperty != null && tableProperty.enableTabletWriteLog();
+    }
+
+    public void setEnableTabletWriteLog(boolean enable) {
+        tableProperty.modifyTableProperties(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG,
+                Boolean.toString(enable));
+        tableProperty.buildEnableTabletWriteLog();
     }
 
     public int getLoadInitialOpenPartitionNumber() {
@@ -3644,6 +3657,10 @@ public class OlapTable extends Table {
             properties.put(PropertyAnalyzer.PROPERTIES_ENABLE_LOAD_PROFILE, "true");
         }
 
+        if (enableTabletWriteLog()) {
+            properties.put(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG, "true");
+        }
+
         if (isSetEnableStatisticCollectOnFirstLoad()) {
             properties.put(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_COLLECT_ON_FIRST_LOAD,
                     Boolean.toString(enableStatisticCollectOnFirstLoad()));
@@ -3856,6 +3873,13 @@ public class OlapTable extends Table {
             String flatJsonColumnMax = tableProperties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX);
             if (!Strings.isNullOrEmpty(flatJsonColumnMax)) {
                 properties.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX, flatJsonColumnMax);
+            }
+
+            // Shown only when on, so the definition of a table left at the default still runs on a version
+            // without this property.
+            String zeroNullSlots = tableProperties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS);
+            if ("true".equalsIgnoreCase(zeroNullSlots)) {
+                properties.put(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS, zeroNullSlots);
             }
         }
     }

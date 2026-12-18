@@ -21,21 +21,30 @@ import com.starrocks.connector.GetRemoteFilesParams;
 import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.OptimizerFactory;
+import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
+import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.VarcharType;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -72,7 +81,9 @@ public class DeltaLakeStatisticsEnumerationTest {
         ctx = new ConnectContext();
         ctx.setThreadLocalInfo();
         ctx.getSessionVariable().setEnableConnectorIncrementalScanRanges(incremental);
-        return OptimizerFactory.mockContext(ctx, new ColumnRefFactory());
+        OptimizerContext oc = OptimizerFactory.mockContext(ctx, new ColumnRefFactory());
+        oc.getSessionVariable().setDisableTableStatsFromMetadataForSingleTable(false);
+        return oc;
     }
 
     private static Map<ColumnRefOperator, Column> columns(DeltaLakePlanningBench.Env env, OptimizerContext oc) {
@@ -83,16 +94,22 @@ public class DeltaLakeStatisticsEnumerationTest {
         return columns;
     }
 
+    // The scan's statistics as the policy plans them: the file-level source is a ScanStatsPlan, and the shared runner
+    // owns the budget, the query cache and the deadline.
     private static Statistics stats(DeltaLakeMetadata metadata, DeltaLakePlanningBench.Env env, OptimizerContext oc,
                                     Map<ColumnRefOperator, Column> columns) {
-        return metadata.getTableStatistics(oc, env.table, columns, null, null, -1,
-                TvrTableSnapshot.of(env.table.getDeltaSnapshot().getVersion()));
+        return stats(metadata, env, oc, columns, null);
     }
 
     private static Statistics stats(DeltaLakeMetadata metadata, DeltaLakePlanningBench.Env env, OptimizerContext oc,
                                     Map<ColumnRefOperator, Column> columns, ScalarOperator predicate) {
-        return metadata.getTableStatistics(oc, env.table, columns, null, predicate, -1,
-                TvrTableSnapshot.of(env.table.getDeltaSnapshot().getVersion()));
+        return DeltaLakePlanningBench.plannedStatistics(metadata, env, oc, columns, predicate);
+    }
+
+    private static String cacheKey(DeltaLakePlanningBench.Env env, boolean columnStatistics,
+                                   Map<ColumnRefOperator, Column> columns, ScalarOperator predicate) {
+        return DeltaLakeMetadata.statisticsCacheKey(env.table, env.table.getDeltaSnapshot().getVersion(), predicate,
+                columns.values(), columnStatistics);
     }
 
     private static GetRemoteFilesParams scanParams(DeltaLakePlanningBench.Env env) {
@@ -137,16 +154,19 @@ public class DeltaLakeStatisticsEnumerationTest {
 
     @Test
     public void testStatisticsReusedInQuery() throws Exception {
+        Config.delta_lake_scan_stats_planning_budget_ms = -1;
         OptimizerContext oc = optimizerContext(true);
         DeltaLakePlanningBench.Env env = DeltaLakePlanningBench.openTable(path);
         Map<ColumnRefOperator, Column> columns = columns(env, oc);
         DeltaLakeMetadata metadata = DeltaLakePlanningBench.newMetadata();
+        boolean columnStatistics = oc.getSessionVariable().enableDeltaLakeColumnStatistics();
 
         Statistics first = stats(metadata, env, oc, columns);
         Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA, first.getStatsSource());
-        // from here on a scan that is not served from the query's statistics gets the defaults
-        Config.delta_lake_scan_stats_planning_budget_ms = 0;
-        // the same scan derived again in the query
+        Assertions.assertNotNull(oc.getExternalScanStatsCache().collected(
+                cacheKey(env, columnStatistics, columns, null)));
+
+        // the same scan derived again in the query is served from the query's cache
         Statistics again = stats(metadata, env, oc, columns);
         Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA, again.getStatsSource());
         Assertions.assertEquals(first.getOutputRowCount(), again.getOutputRowCount());
@@ -156,18 +176,27 @@ public class DeltaLakeStatisticsEnumerationTest {
         Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA, otherStats.getStatsSource());
         Assertions.assertEquals(first.getOutputRowCount(), otherStats.getOutputRowCount());
         Assertions.assertEquals(other.keySet(), otherStats.getColumnStatistics().keySet());
+
+        // with the source turned off a scan is not served from the cache either
+        Config.delta_lake_scan_stats_planning_budget_ms = 0;
+        Assertions.assertEquals(Statistics.StatsSource.NONE, stats(metadata, env, oc, columns).getStatsSource());
+
         // another query is planned from scratch
+        Config.delta_lake_scan_stats_planning_budget_ms = -1;
         OptimizerContext next = OptimizerFactory.mockContext(ctx, new ColumnRefFactory());
-        Assertions.assertEquals(Statistics.StatsSource.NONE,
-                stats(metadata, env, next, columns(env, next)).getStatsSource());
+        Statistics nextStats = stats(metadata, env, next, columns(env, next));
+        Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA, nextStats.getStatsSource());
+        Assertions.assertEquals(first.getOutputRowCount(), nextStats.getOutputRowCount());
     }
 
     @Test
     public void testPredicateGroupingKeepsStatisticsApart() throws Exception {
+        Config.delta_lake_scan_stats_planning_budget_ms = -1;
         OptimizerContext oc = optimizerContext(true);
         DeltaLakePlanningBench.Env env = DeltaLakePlanningBench.openTable(path);
         Map<ColumnRefOperator, Column> columns = columns(env, oc);
         DeltaLakeMetadata metadata = DeltaLakePlanningBench.newMetadata();
+        boolean columnStatistics = oc.getSessionVariable().enableDeltaLakeColumnStatistics();
         List<ColumnRefOperator> refs = new ArrayList<>(columns.keySet());
         ScalarOperator p = new IsNullPredicateOperator(refs.get(0));
         ScalarOperator q = new IsNullPredicateOperator(refs.get(1));
@@ -179,16 +208,20 @@ public class DeltaLakeStatisticsEnumerationTest {
 
         Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA,
                 stats(metadata, env, oc, columns, orFirst).getStatsSource());
-        // from here on a scan that is not served from the query's statistics gets the defaults
-        Config.delta_lake_scan_stats_planning_budget_ms = 0;
+        Assertions.assertNotNull(oc.getExternalScanStatsCache().collected(
+                cacheKey(env, columnStatistics, columns, orFirst)));
+        // the other grouping printed the same: the cache does not conflate them
+        Assertions.assertNull(oc.getExternalScanStatsCache().collected(
+                cacheKey(env, columnStatistics, columns, andFirst)));
         Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA,
-                stats(metadata, env, oc, columns, orFirst).getStatsSource());
-        Assertions.assertEquals(Statistics.StatsSource.NONE,
                 stats(metadata, env, oc, columns, andFirst).getStatsSource());
+        Assertions.assertNotNull(oc.getExternalScanStatsCache().collected(
+                cacheKey(env, columnStatistics, columns, andFirst)));
     }
 
     @Test
     public void testRowCountReusedAcrossProjections() throws Exception {
+        Config.delta_lake_scan_stats_planning_budget_ms = -1;
         OptimizerContext oc = optimizerContext(true);
         oc.getSessionVariable().setEnableDeltaLakeColumnStatistics(false);
         DeltaLakePlanningBench.Env env = DeltaLakePlanningBench.openTable(path);
@@ -199,9 +232,9 @@ public class DeltaLakeStatisticsEnumerationTest {
 
         Statistics firstStats = stats(metadata, env, oc, first);
         Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA, firstStats.getStatsSource());
-        // from here on a scan that is not served from the query's statistics gets the defaults
-        Config.delta_lake_scan_stats_planning_budget_ms = 0;
-        // another projection of the same snapshot (SELECT a ... UNION ALL SELECT b ...): the same row count
+        Assertions.assertNotNull(oc.getExternalScanStatsCache().collected(cacheKey(env, false, first, null)));
+        // another projection of the same snapshot (SELECT a ... UNION ALL SELECT b ...): the same row count,
+        // rebuilt on its own column
         Statistics secondStats = stats(metadata, env, oc, second);
         Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA, secondStats.getStatsSource());
         Assertions.assertEquals(firstStats.getOutputRowCount(), secondStats.getOutputRowCount());
@@ -241,5 +274,71 @@ public class DeltaLakeStatisticsEnumerationTest {
         Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA, full.getStatsSource());
         Assertions.assertEquals(rowsOf(metadata.getRemoteFiles(env.table, scanParams(env))),
                 (long) full.getOutputRowCount());
+    }
+
+    private static ColumnRefOperator ref(Map<ColumnRefOperator, Column> columns, String name) {
+        return columns.keySet().stream().filter(column -> column.getName().equals(name)).findFirst().orElseThrow();
+    }
+
+    private static ScalarOperator eq(ScalarOperator column, String value) {
+        return new BinaryPredicateOperator(BinaryType.EQ, column, ConstantOperator.createVarchar(value));
+    }
+
+    // The statistics report the conjuncts their row count includes: a conjunct on the partition column that the
+    // kernel predicate takes whole, an OR of them included. They report them on the scan's own references, whether
+    // collected or reused (keyed by column names), with column statistics or without.
+    @Test
+    public void testReportsWholePartitionConjuncts() throws Exception {
+        Config.delta_lake_scan_stats_planning_budget_ms = -1;
+        for (boolean columnStatistics : Arrays.asList(true, false)) {
+            OptimizerContext oc = optimizerContext(true);
+            oc.getSessionVariable().setEnableDeltaLakeColumnStatistics(columnStatistics);
+            DeltaLakePlanningBench.Env env = DeltaLakePlanningBench.openTable(path);
+            DeltaLakeMetadata metadata = DeltaLakePlanningBench.newMetadata();
+            Map<ColumnRefOperator, Column> columns = columns(env, oc);
+            ColumnRefOperator dt = ref(columns, "dt");
+            ColumnRefOperator c1 = ref(columns, "c1");
+
+            long one = (long) stats(metadata, env, oc, columns, eq(dt, "2025-0001")).getOutputRowCount();
+            long two = (long) stats(metadata, env, oc, columns, eq(dt, "2025-0002")).getOutputRowCount();
+            ScalarOperator either = CompoundPredicateOperator.or(eq(dt, "2025-0001"), eq(dt, "2025-0002"));
+            // a data column comparison is accepted and interpolated by each file's min/max
+            ScalarOperator dataRange = new BinaryPredicateOperator(BinaryType.GT, c1, ConstantOperator.createBigint(1));
+            // only one side of the AND is converted: the files of dt = '2025-0001' stay, beyond the conjunct's rows
+            ScalarOperator partial = CompoundPredicateOperator.or(
+                    CompoundPredicateOperator.and(eq(dt, "2025-0001"),
+                            eq(new CallOperator("concat", VarcharType.VARCHAR, List.of(dt, dt)), "x")),
+                    eq(dt, "2025-0002"));
+            ScalarOperator predicate = Utils.compoundAnd(either, dataRange, partial);
+            Statistics collected = stats(metadata, env, oc, columns, Utils.compoundAnd(either, partial));
+            Assertions.assertEquals(one + two, (long) collected.getOutputRowCount());
+            Assertions.assertEquals(List.of(either), collected.getAppliedConjuncts());
+            Assertions.assertEquals(List.of(either, dataRange),
+                    stats(metadata, env, oc, columns, predicate).getAppliedConjuncts());
+
+            // another scan of the snapshot with the same predicate reuses the collection: reported on its references
+            Map<ColumnRefOperator, Column> other = columns(env, oc);
+            ColumnRefOperator otherDt = ref(other, "dt");
+            ScalarOperator otherEither = CompoundPredicateOperator.or(eq(otherDt, "2025-0001"), eq(otherDt, "2025-0002"));
+            Statistics reused = stats(metadata, env, oc, other, otherEither);
+            Assertions.assertEquals(one + two, (long) reused.getOutputRowCount());
+            Assertions.assertEquals(List.of(otherEither), reused.getAppliedConjuncts());
+            ConnectContext.remove();
+        }
+    }
+
+    @Test
+    public void testDoesNotAcceptAStringPartitionCast() throws Exception {
+        OptimizerContext oc = optimizerContext(true);
+        DeltaLakePlanningBench.Env env = DeltaLakePlanningBench.openTable(path);
+        ColumnRefOperator dt = ref(columns(env, oc), "dt");
+        // dt is a string partition column: the scan evaluates its casts on each file's partition value, keeping a
+        // file it cannot fold, so the count cannot promise the cast's rows
+        ScalarOperator castGe = new BinaryPredicateOperator(BinaryType.GE, new CastOperator(DateType.DATETIME, dt),
+                ConstantOperator.createDatetime(LocalDateTime.of(2025, 1, 1, 0, 0)));
+        Assertions.assertEquals(List.of(), DeltaLakeMetadata.acceptedConjuncts(env.table, castGe));
+        ScalarOperator castOrEq = CompoundPredicateOperator.or(castGe, eq(dt, "2025-0001"));
+        Assertions.assertEquals(List.of(), DeltaLakeMetadata.acceptedConjuncts(env.table, castOrEq));
+        ConnectContext.remove();
     }
 }

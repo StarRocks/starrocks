@@ -287,6 +287,23 @@ public class DeltaLakeMetadataTest {
     }
 
     @Test
+    public void testIdentityPartitionColumns() {
+        // Partition columns whose value binds to a typed constant: string, integer and DATE, not DATETIME.
+        List<Column> schema = Lists.newArrayList(
+                new Column("c1", com.starrocks.type.IntegerType.INT, true),      // non-partition int -> excluded
+                new Column("C2", com.starrocks.type.StringType.STRING, true),    // partition string -> kept
+                new Column("c3", com.starrocks.type.IntegerType.BIGINT, true),   // partition bigint -> kept
+                new Column("c4", com.starrocks.type.DateType.DATE, true),        // partition date -> kept
+                new Column("c5", com.starrocks.type.DateType.DATETIME, true));   // partition datetime -> excluded
+        DeltaLakeTable table = new DeltaLakeTable(1, "delta0", "db1", "table1", schema,
+                Lists.newArrayList("C2", "c3", "c4", "c5"), null, null,
+                new MetastoreTable("db1", "table1", "path/to/table", 123));
+
+        Assertions.assertEquals(Sets.newHashSet("c2", "c3", "c4"),
+                DeltaLakeMetadata.identityPartitionColumns(table, Sets.newHashSet("C2", "c3", "c4", "c5")));
+    }
+
+    @Test
     public void testInvalidateTableForReadDoesNoRemoteLoad() {
         AtomicInteger snapshotLoads = new AtomicInteger();
         new MockUp<DeltaLakeMetastore>() {

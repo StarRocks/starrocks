@@ -58,6 +58,7 @@ import com.starrocks.catalog.ExternalOlapTable;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.InternalCatalog;
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.PartitionAccessTimeMgr;
 import com.starrocks.catalog.ResourceGroup;
 import com.starrocks.catalog.ResourceGroupClassifier;
@@ -133,6 +134,7 @@ import com.starrocks.planner.IcebergRowDeltaSink;
 import com.starrocks.planner.IcebergScanNode;
 import com.starrocks.planner.IcebergTableSink;
 import com.starrocks.planner.OlapScanNode;
+import com.starrocks.planner.PaimonMetadataDeleteNode;
 import com.starrocks.planner.PaimonTableSink;
 import com.starrocks.planner.PlanFragment;
 import com.starrocks.planner.PlanNodeId;
@@ -2448,6 +2450,12 @@ public class StmtExecutor {
             analyzeStatus.getProperties().put(IS_MULTI_COLUMN_STATS, "true");
         }
 
+        // Resolve the warehouse (and capture submission-time settings) before publishing any analyze status:
+        // a stale warehouse must fail the statement without leaving an orphan PENDING entry.
+        int statisticCollectParallelism = context.getSessionVariable().getStatisticCollectParallelism();
+        long currentWarehouseId = context.getCurrentWarehouseId();
+        String currentWarehouseName = context.getCurrentWarehouseName();
+
         analyzeStatus.setStatus(StatsConstants.ScheduleStatus.FAILED);
         GlobalStateMgr.getCurrentState().getAnalyzeMgr().addAnalyzeStatus(analyzeStatus);
         analyzeStatus.setStatus(StatsConstants.ScheduleStatus.PENDING);
@@ -2456,7 +2464,8 @@ public class StmtExecutor {
         int queryTimeout = context.getSessionVariable().getQueryTimeoutS();
         int insertTimeout = context.getSessionVariable().getInsertTimeoutS();
         try {
-            Runnable originalTask = () -> executeAnalyze(analyzeStmt, analyzeStatus, db, table);
+            Runnable originalTask = () -> executeAnalyze(analyzeStmt, analyzeStatus, db, table,
+                    currentWarehouseId, currentWarehouseName, statisticCollectParallelism);
             CancelableAnalyzeTask cancelableTask = new CancelableAnalyzeTask(originalTask, analyzeStatus);
             GlobalStateMgr.getCurrentState().getAnalyzeMgr().getAnalyzeTaskThreadPool().execute(cancelableTask);
 
@@ -2519,17 +2528,21 @@ public class StmtExecutor {
                 planNodeIds, context.getSessionVariable().getColorExplainOutput()));
     }
 
-    protected void executeAnalyze(AnalyzeStmt analyzeStmt, AnalyzeStatus analyzeStatus, Database db, Table table) {
-        ConnectContext statsConnectCtx = StatisticUtils.buildConnectContext();
+    protected void executeAnalyze(AnalyzeStmt analyzeStmt, AnalyzeStatus analyzeStatus, Database db,
+                                Table table, long warehouseId, String warehouseName,
+                                int statisticCollectParallelism) {
+        ConnectContext statsConnectCtx = StatisticUtils.buildConnectContextWithWarehouse(warehouseId);
         if (table.isTemporaryTable()) {
             statsConnectCtx.setSessionId(context.getSessionId());
         }
-        // from current session, may execute analyze stmt
-        statsConnectCtx.getSessionVariable().setStatisticCollectParallelism(
-                context.getSessionVariable().getStatisticCollectParallelism());
         statsConnectCtx.setStatisticsConnection(true);
-        // honor session variable for ANALYZE
-        statsConnectCtx.setCurrentWarehouse(context.getCurrentWarehouseName());
+        // honor session variable for ANALYZE; use the values captured when the statement was submitted, so a
+        // queued async task is not affected by later changes on the caller connection.
+        statsConnectCtx.setCurrentWarehouse(warehouseName);
+        // setCurrentWarehouse re-clones the session variable; re-apply stats overrides and then the caller's
+        // session parallelism, so a session SET statistic_collect_parallel works and other stats options survive.
+        StatisticUtils.applyStatsSessionOverrides(statsConnectCtx);
+        statsConnectCtx.getSessionVariable().setStatisticCollectParallelism(statisticCollectParallelism);
         try (var guard = statsConnectCtx.bindScope()) {
             executeAnalyze(statsConnectCtx, analyzeStmt, analyzeStatus, db, table);
         } finally {
@@ -3685,6 +3698,40 @@ public class StmtExecutor {
         boolean isSchedulerExplain = parsedStmt.isExplain()
                 && StatementBase.ExplainLevel.SCHEDULER.equals(parsedStmt.getExplainLevel());
 
+        // Handle metadata-level delete for Paimon before generic EXPLAIN handling,
+        // because metadata-only delete plans have no physical optimizer tree (physicalPlan == null).
+        if (stmt instanceof DeleteStmt && execPlan != null && execPlan.isPaimonMetadataDelete()) {
+            if (isExplainAnalyze) {
+                Preconditions.checkState(false, "explain analyze only supports insert into olap native table");
+            }
+            if (isSchedulerExplain || stmt.isExplain() || parsedStmt.isExplain()) {
+                StatementBase.ExplainLevel effectiveLevel = parsedStmt.getExplainLevel();
+                if (effectiveLevel != StatementBase.ExplainLevel.NORMAL
+                        && effectiveLevel != StatementBase.ExplainLevel.VERBOSE
+                        && effectiveLevel != StatementBase.ExplainLevel.COSTS) {
+                    effectiveLevel = StatementBase.ExplainLevel.NORMAL;
+                }
+                String explainPrefix = isSchedulerExplain ? "EXECUTE IN FE\n" : "";
+                handleExplainStmt(explainPrefix + buildExplainString(execPlan, parsedStmt, context,
+                        ResourceGroupClassifier.QueryType.INSERT, effectiveLevel));
+                return;
+            }
+            PaimonMetadataDeleteNode node = (PaimonMetadataDeleteNode) execPlan.getTopFragment().getPlanRoot();
+            PaimonTable table = node.getTable();
+            ScalarOperator predicate = node.getPredicate();
+
+            Optional<ConnectorMetadata> connectorMetadata = GlobalStateMgr.getCurrentState()
+                    .getMetadataMgr().getOptionalMetadata(table.getCatalogName());
+            if (connectorMetadata.isPresent()) {
+                connectorMetadata.get().executeMetadataDelete(table, predicate, context);
+            } else {
+                throw new StarRocksConnectorException("Can not find {} connector metadata for table: {}",
+                        table.getCatalogName(), table.getName());
+            }
+            context.getState().setOk();
+            return;
+        }
+
         if (isExplainAnalyze) {
             context.getSessionVariable().setEnableProfile(true);
             context.getSessionVariable().setEnableAsyncProfile(false);
@@ -3737,6 +3784,8 @@ public class StmtExecutor {
         final Table targetTable;
         if (stmt instanceof InsertStmt && ((InsertStmt) stmt).getTargetTable() != null) {
             targetTable = ((InsertStmt) stmt).getTargetTable();
+        } else if (stmt instanceof DeleteStmt deleteStmt && deleteStmt.getTable() instanceof PaimonTable) {
+            targetTable = deleteStmt.getTable();
         } else {
             TableName tableNameObj = new TableName(catalogName, dbName, tableName, tableRef.getPos());
             targetTable = MetaUtils.getSessionAwareTable(context, database, tableNameObj);

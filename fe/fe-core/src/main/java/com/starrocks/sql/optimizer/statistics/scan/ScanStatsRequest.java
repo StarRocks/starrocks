@@ -35,6 +35,8 @@ import java.util.Map;
  *                              conjuncts use: a policy that pairs that row count with a whole-table distribution asks
  *                              for them, since the whole table's range of such a column (a time column of a table
  *                              partitioned by tenant) describes rows other than those counted
+ * @param estimateId            the number of this estimate in its statement (0 when it is not traced): the decisions
+ *                              and the file-source status of one estimate share it, so a profile can pair them
  */
 public record ScanStatsRequest(OptimizerContext session,
                                String catalogName,
@@ -44,12 +46,21 @@ public record ScanStatsRequest(OptimizerContext session,
                                ScalarOperator predicate,
                                long limit,
                                TvrVersionRange versionRange,
-                               boolean predicateColumnBounds) {
+                               boolean predicateColumnBounds,
+                               long estimateId) {
 
     public ScanStatsRequest(OptimizerContext session, String catalogName, Table table,
                             Map<ColumnRefOperator, Column> columns, List<PartitionKey> partitionKeys,
                             ScalarOperator predicate, long limit, TvrVersionRange versionRange) {
-        this(session, catalogName, table, columns, partitionKeys, predicate, limit, versionRange, false);
+        this(session, catalogName, table, columns, partitionKeys, predicate, limit, versionRange, false, 0);
+    }
+
+    public ScanStatsRequest(OptimizerContext session, String catalogName, Table table,
+                            Map<ColumnRefOperator, Column> columns, List<PartitionKey> partitionKeys,
+                            ScalarOperator predicate, long limit, TvrVersionRange versionRange,
+                            boolean predicateColumnBounds) {
+        this(session, catalogName, table, columns, partitionKeys, predicate, limit, versionRange,
+                predicateColumnBounds, 0);
     }
 
     /**
@@ -57,7 +68,13 @@ public record ScanStatsRequest(OptimizerContext session,
      */
     public ScanStatsRequest withPredicateColumnBounds() {
         return predicateColumnBounds ? this : new ScanStatsRequest(session, catalogName, table, columns,
-                partitionKeys, predicate, limit, versionRange, true);
+                partitionKeys, predicate, limit, versionRange, true, estimateId);
+    }
+
+    /** This request, numbered as one estimate of its statement. */
+    public ScanStatsRequest withEstimateId(long estimateId) {
+        return new ScanStatsRequest(session, catalogName, table, columns, partitionKeys, predicate, limit,
+                versionRange, predicateColumnBounds, estimateId);
     }
 
     /**

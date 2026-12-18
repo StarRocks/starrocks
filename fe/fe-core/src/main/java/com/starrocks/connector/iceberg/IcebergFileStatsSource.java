@@ -20,8 +20,11 @@ import com.starrocks.catalog.IcebergTable;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.connector.iceberg.cost.IcebergFileStats;
 import com.starrocks.connector.iceberg.cost.IcebergStatisticProvider;
+import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
@@ -222,13 +225,15 @@ final class IcebergFileStatsSource {
         ScalarOperatorToIcebergExpr.IcebergContext context =
                 new ScalarOperatorToIcebergExpr.IcebergContext(nativeTable.schema().asStruct());
         for (ScalarOperator conjunct : Utils.extractConjuncts(request.predicate())) {
-            if (!IcebergPartitionPredicates.onPartitionSourceColumns(conjunct, partitionColumns)) {
+            IcebergPartitionPredicates.PartitionConjunct partitionConjunct =
+                    IcebergPartitionPredicates.classify(conjunct, table, null, partitionColumns);
+            if (!partitionConjunct.onSourceColumns()) {
                 continue;
             }
             if (!currentSchema) {
                 return decline(DeclineReason.HISTORICAL_SCHEMA, "partition predicate on a historical read schema");
             }
-            if (!IcebergPartitionPredicates.resolvedByPartitionValues(conjunct, table)) {
+            if (!partitionConjunct.resolvedByPartitionValues()) {
                 return decline(DeclineReason.PARTITION_PREDICATE_NOT_CONVERTIBLE,
                         "partition predicate not resolved by partition values");
             }
@@ -263,7 +268,7 @@ final class IcebergFileStatsSource {
                 snapshot.deleteManifests(nativeTable.io()), nativeTable, filter);
         // Only manifests in memory are read: checked per manifest, without visiting its entries, before anything is
         // read. A budget without a limit (tests that want stable statistics) reads the others from storage too.
-        long budget = ScanStatsSwitches.configuredFileSourceBudgetMs();
+        long budget = ScanStatsSwitches.configuredIcebergFileSourceBudgetMs();
         long coldManifests = 0;
         long coldEntries = 0;
         long memoryEntries = 0;
@@ -285,12 +290,26 @@ final class IcebergFileStatsSource {
             }
         }
 
+        // Counting the rows alone is over the budget: decline before reading anything else (the Puffin NDVs).
+        ScanStatsWork rowsOnly = new ScanStatsWork(coldManifests, coldEntries, memoryEntries, false);
+        if (budget > 0 && rowsOnly.estimateMillis() > budget) {
+            Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".plan", rowsOnly.toString());
+            return decline(DeclineReason.OVER_BUDGET, "over the planning budget");
+        }
         boolean allColumns = request.session() != null
                 && request.session().getSessionVariable().enableIcebergColumnStatistics();
+        // The Puffin NDVs that describe the snapshot read, from the table metadata alone (no manifest is read).
+        Map<Integer, IcebergStatisticProvider.PuffinNdv> puffinNdv = IcebergStatisticProvider.readFreshPuffinNdvs(
+                table, request.columns(), request.session(), request.versionRange());
+        // The Puffin NDVs add no work: they go with the statistics of the columns aggregated anyway, and are
+        // reported apart (versionDistinctValues) for the merge with an ANALYZE distribution.
         Set<Integer> requestedFieldIds = request.columns().isEmpty() ? Set.of()
                 : allColumns ? requestedFieldIds(request, readSchema)
                 : request.predicateColumnBounds() && !applied.isEmpty()
                 ? residualFieldIds(request, readSchema, applied, partitionColumns) : Set.of();
+        if (!puffinNdv.isEmpty()) {
+            Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".puffinNdv", puffinNdv.size() + " columns");
+        }
         // Only the columns whose statistics the cached entries keep are aggregated, from every manifest alike: the
         // other requested columns stay unknown rather than turning the bounds of all of them off.
         Set<Integer> boundsFieldIds = requestedFieldIds.isEmpty() ? Set.of()
@@ -347,7 +366,27 @@ final class IcebergFileStatsSource {
         return new ScanStatsPlan(cacheKey, work, appliedConjuncts, interpolable, (deadline, interpolate) ->
                 collect(request, table, dataManifests, deleteManifests, partitionFilter, appliedConjuncts,
                         readsStorage ? ManifestEntries.orRead(cachedEntries, nativeTable, collectedFieldIds, deadline)
-                                : cachedEntries, provider, collectedFieldIds, unknownFieldIds, interpolate, deadline));
+                                : cachedEntries, provider, collectedFieldIds, unknownFieldIds, puffinNdv, interpolate,
+                        deadline));
+    }
+
+    // The column of `column = non-NULL constant`, or null.
+    private static ColumnRefOperator equalityColumn(ScalarOperator conjunct) {
+        if (!(conjunct instanceof BinaryPredicateOperator predicate) || predicate.getBinaryType() != BinaryType.EQ) {
+            return null;
+        }
+        if (predicate.getChild(0) instanceof ColumnRefOperator ref
+                && predicate.getChild(1) instanceof ConstantOperator constant && !constant.isNull()) {
+            return ref;
+        }
+        if (predicate.getChild(1) instanceof ColumnRefOperator ref
+                && predicate.getChild(0) instanceof ConstantOperator constant && !constant.isNull()) {
+            return ref;
+        }
+        return null;
+    }
+    private static boolean readsPuffinNdv(ScanStatsRequest request) {
+        return request.session() != null && request.session().getSessionVariable().enableReadIcebergPuffinNdv();
     }
 
     // The column of an applied conjunct (a comparison of a column with constants), or null.
@@ -381,8 +420,9 @@ final class IcebergFileStatsSource {
                                       List<ManifestFile> deleteManifests, Expression filter,
                                       List<ScalarOperator> applied, ManifestEntries cached,
                                       IcebergStatisticProvider provider, Set<Integer> boundsFieldIds,
-                                      Set<Integer> unknownFieldIds, boolean interpolate,
-                                      ScanStatsDeadline deadline) {
+                                      Set<Integer> unknownFieldIds,
+                                      Map<Integer, IcebergStatisticProvider.PuffinNdv> puffinNdv,
+                                      boolean interpolate, ScanStatsDeadline deadline) {
         org.apache.iceberg.Table nativeTable = table.getNativeTable();
         Map<Integer, PartitionSpec> specs = nativeTable.specs();
         Counter counter = new Counter(deadline);
@@ -416,8 +456,7 @@ final class IcebergFileStatsSource {
             Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".rowsUpperBound", "position or equality deletes");
         }
 
-        boolean partitionNdv = request.session() != null
-                && request.session().getSessionVariable().enableReadIcebergPuffinNdv();
+        boolean partitionNdv = readsPuffinNdv(request);
         BoundsAccumulator accumulator = boundsFieldIds == null ? null
                 : new BoundsAccumulator(nativeTable, provider, partitionNdv, boundsFieldIds);
         RowCount count = new RowCount(deletionVectors, interpolate);
@@ -466,9 +505,13 @@ final class IcebergFileStatsSource {
                 .setAppliedConjuncts(applied)
                 .setEstimatedConjuncts(estimated);
         IcebergFileStats stats = accumulator == null ? null : accumulator.stats;
+        // The identity partition count is exact for the scan only when every counted file is kept whole and no
+        // position or equality delete may remove a partition's last rows: a partly matched file may keep no row of
+        // its identity value. Otherwise it is not used, and does not override a newer ANALYZE NDV.
+        Map<Integer, Long> exactIdentityNdv = accumulator == null || otherDeletes || count.partialFiles > 0
+                ? Map.of() : accumulator.identityPartitionNdv();
         Map<ColumnRefOperator, ColumnStatistic> columnStatistics = provider.buildFileLevelColumnStatistics(table,
-                request.columns(), request.session(), request.versionRange(), stats,
-                accumulator == null ? Map.of() : accumulator.identityPartitionNdv());
+                request.columns(), request.session(), request.versionRange(), stats, exactIdentityNdv, puffinNdv);
         if (!unknownFieldIds.isEmpty()) {
             // columns whose statistics were not aggregated: no bounds, no null count, no derived NDV
             Schema readSchema = table.getReadSchema() == null ? nativeTable.schema() : table.getReadSchema();
@@ -482,6 +525,18 @@ final class IcebergFileStatsSource {
             columnStatistics = withUnknown;
         }
         builder.addColumnStatistics(columnStatistics);
+        Map<ColumnRefOperator, Statistics.VersionNdv> versionNdv = new HashMap<>(
+                IcebergStatisticProvider.versionDistinctValues(table, request.columns(), puffinNdv, exactIdentityNdv,
+                        liveRows));
+        // An exactly applied `column = constant` leaves one value of the column in the scan, whatever the NDV of
+        // the whole snapshot.
+        applied.stream().filter(conjunct -> !estimated.contains(conjunct)).forEach(conjunct -> {
+            ColumnRefOperator ref = equalityColumn(conjunct);
+            if (ref != null && request.columns().containsKey(ref)) {
+                versionNdv.put(ref, Statistics.VersionNdv.exact(1));
+            }
+        });
+        builder.setVersionDistinctValues(versionNdv);
         Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".rows", rows + " - " + deletedRows + " deleted");
         return builder.build();
     }
@@ -679,7 +734,10 @@ final class IcebergFileStatsSource {
                     nonPartitionPrimitiveColumns, Math.round(deletedRows * fraction));
             if (identityValues != null && file.recordCount() > 0) {
                 specIds.add(file.specId());
-                addIdentityValues(file);
+                // a file its deletion vectors delete whole keeps no row of its partition
+                if (file.recordCount() > deletedRows) {
+                    addIdentityValues(file);
+                }
             }
         }
 

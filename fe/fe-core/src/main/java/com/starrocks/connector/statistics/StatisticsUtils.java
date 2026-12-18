@@ -53,6 +53,10 @@ public class StatisticsUtils {
 
     private static final Logger LOG = LogManager.getLogger(StatisticsUtils.class);
 
+    // Marks the identifier part of a table UUID built by buildEncodedTableUUID. '~' never starts an identifier
+    // of the other formats (create time, Iceberg UUID).
+    private static final String ENCODED_TABLE_UUID_PREFIX = "~enc1~";
+
     public static Table getTableByUUID(ConnectContext context, String tableUUID) {
         return resolveStatisticsTable(context, parseStatisticsTableName(tableUUID), tableUUID);
     }
@@ -77,6 +81,10 @@ public class StatisticsUtils {
     }
 
     private static StatisticsTableName parseStatisticsTableName(String tableUUID) {
+        StatisticsTableName encoded = parseEncodedTableUUID(tableUUID);
+        if (encoded != null) {
+            return encoded;
+        }
         int catalogEnd = tableUUID.indexOf('.');
         int tableEnd = tableUUID.lastIndexOf('.');
         int databaseEnd = tableUUID.lastIndexOf('.', tableEnd - 1);
@@ -99,9 +107,38 @@ public class StatisticsUtils {
     private record StatisticsTableName(String catalog, String database, String table) {
     }
 
+    /**
+     * Builds a table UUID that splits into exactly catalog, database, table and identifier even when the names
+     * contain dots: dots and percent signs in them are percent-encoded, and the identifier part starts with
+     * {@link #ENCODED_TABLE_UUID_PREFIX} so the parser decodes the names again. UUIDs of other formats are unchanged.
+     */
+    public static String buildEncodedTableUUID(String catalog, String database, String table, String identifier) {
+        return String.join(".", catalog, encodeTableUUIDPart(database), encodeTableUUIDPart(table),
+                ENCODED_TABLE_UUID_PREFIX + encodeTableUUIDPart(identifier));
+    }
+
+    private static StatisticsTableName parseEncodedTableUUID(String tableUUID) {
+        String[] parts = tableUUID.split("\\.", -1);
+        if (parts.length != 4 || !parts[3].startsWith(ENCODED_TABLE_UUID_PREFIX)) {
+            return null;
+        }
+        Preconditions.checkState(!parts[0].isEmpty() && !parts[1].isEmpty() && !parts[2].isEmpty(),
+                "Invalid connector statistics table UUID");
+        return new StatisticsTableName(parts[0], decodeTableUUIDPart(parts[1]), decodeTableUUIDPart(parts[2]));
+    }
+
+    private static String encodeTableUUIDPart(String part) {
+        return part.replace("%", "%25").replace(".", "%2E");
+    }
+
+    // An encoded part has every literal '%' as "%25", so "%2E" only ever comes from an encoded dot.
+    private static String decodeTableUUIDPart(String part) {
+        return part.replace("%2E", ".").replace("%25", "%");
+    }
+
     public static List<String> getTableNameByUUID(String tableUUID) {
         String[] splits = tableUUID.split("\\.", -1);
-        if (splits.length > 4) {
+        if (splits.length > 4 || parseEncodedTableUUID(tableUUID) != null) {
             StatisticsTableName name = parseStatisticsTableName(tableUUID);
             // Check the UUID before callers use the decoded name to build statistics SQL.
             try (ConnectContext.ContextScope scope = ConnectContext.enterOnlyReadIcebergCacheScope(ConnectContext.get())) {

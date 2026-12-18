@@ -15,16 +15,22 @@
 package com.starrocks.server;
 
 import com.starrocks.catalog.Column;
+import com.starrocks.catalog.DeltaLakeTable;
+import com.starrocks.catalog.IcebergTable;
+import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Table;
+import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.connector.statistics.ConnectorPartitionSummary;
+import com.starrocks.connector.statistics.ConnectorPartitionSummaryLoader;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
 import com.starrocks.connector.statistics.PartitionAnalyzedRows;
 import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.scan.DeclineReason;
@@ -32,7 +38,7 @@ import com.starrocks.sql.optimizer.statistics.scan.PartitionRowsEstimate;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSources;
-import com.starrocks.statistic.StatisticUtils;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSwitches;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -69,6 +75,33 @@ class MetadataScanStatsSources implements ScanStatsSources {
     }
 
     @Override
+    public Map<ColumnRefOperator, Long> analyzedAtMillis(ScanStatsRequest request) {
+        if (FeConstants.runningUnitTest) {
+            return Map.of();
+        }
+        try {
+            List<ColumnRefOperator> refs = List.copyOf(request.columns().keySet());
+            List<String> names = refs.stream().map(ref -> request.columns().get(ref).getName()).toList();
+            List<ConnectorTableColumnStats> stats = GlobalStateMgr.getCurrentState().getStatisticStorage()
+                    .getConnectorTableStatistics(request.table(), names, request.isQueryTriggerAnalyzeEnabled());
+            ZoneId zone = statisticsTimeZone();
+            Map<ColumnRefOperator, Long> times = new HashMap<>();
+            for (int i = 0; i < refs.size() && i < stats.size(); i++) {
+                ConnectorTableColumnStats column = stats.get(i);
+                LocalDateTime written = column == null || column.isUnknown() ? null
+                        : parseUpdateTime(column.getUpdateTime());
+                if (written != null) {
+                    times.put(refs.get(i), written.atZone(zone).toInstant().toEpochMilli());
+                }
+            }
+            return times;
+        } catch (Exception e) {
+            LOG.warn("Failed to read the ANALYZE times of {}.{}", request.catalogName(), request.table().getName(), e);
+            return Map.of();
+        }
+    }
+
+    @Override
     public Statistics connectorMetadata(ScanStatsRequest request) {
         return metadataMgr.getOptionalMetadata(request.catalogName())
                 .map(metadata -> metadata.getTableStatistics(request.session(), request.table(), request.columns(),
@@ -83,15 +116,26 @@ class MetadataScanStatsSources implements ScanStatsSources {
     }
 
     @Override
+    public long fileSourceBudgetMs(ScanStatsRequest request) {
+        if (request.table() instanceof DeltaLakeTable) {
+            // Delta keeps its own budget (default -1, no limit).
+            return Config.delta_lake_scan_stats_planning_budget_ms;
+        }
+        if (request.table() instanceof IcebergTable) {
+            return ScanStatsSwitches.configuredIcebergFileSourceBudgetMs();
+        }
+        if (request.table() instanceof PaimonTable) {
+            // Paimon keeps its own budget (default -1, no limit): its split count was not bounded before.
+            return Config.paimon_scan_stats_planning_budget_ms;
+        }
+        return ScanStatsSwitches.configuredFileSourceBudgetMs();
+    }
+
+    @Override
     public Map<String, Pair<Double, Double>> partitionSourceColumnRanges(ScanStatsRequest request) {
         return metadataMgr.getOptionalMetadata(request.catalogName())
                 .map(metadata -> metadata.getPartitionSourceColumnRanges(request.table(), request.versionRange()))
                 .orElse(Map.of());
-    }
-
-    @Override
-    public boolean isMetadataStatisticsBlocked(ScanStatsRequest request) {
-        return StatisticUtils.statisticTableBlackListCheck(request.table().getId());
     }
 
     // A table takes part by returning its partition columns from getPartitionColumnGranules.
@@ -123,8 +167,11 @@ class MetadataScanStatsSources implements ScanStatsSources {
             // the scanned partition columns with a summary; the estimate uses those that agree, and a conjunct on
             // another one is left to the optimizer
             Map<String, ConnectorTableColumnStats> statsByColumn = new HashMap<>();
+            long maxPartitions = ConnectorPartitionSummaryLoader.maxPartitions(table);
             for (int i = 0; i < columnNames.size() && i < columnStats.size(); i++) {
-                if (!columnStats.get(i).isUnknown() && columnStats.get(i).getPartitionSummary() != null) {
+                // a summary loaded under a higher limit is not walked past the current one
+                if (!columnStats.get(i).isUnknown() && columnStats.get(i).getPartitionSummary() != null
+                        && columnStats.get(i).getPartitionSummary().size() <= maxPartitions) {
                     statsByColumn.put(columnNames.get(i).toLowerCase(Locale.ROOT), columnStats.get(i));
                 }
             }

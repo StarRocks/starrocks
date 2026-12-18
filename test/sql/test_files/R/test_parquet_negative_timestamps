@@ -1,25 +1,30 @@
 -- name: test_parquet_negative_timestamps
-
 create database db_${uuid0};
+-- result:
+-- !result
 use db_${uuid0};
-
-shell: ossutil64 cp --force ./sql/test_files/parquet_format/negative_timestamps.parquet oss://${oss_bucket}/test_files/parquet_format/${uuid0}/negative_timestamps.parquet >/dev/null
+-- result:
+-- !result
+shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/negative_timestamps.parquet ${storage_root}/test_files/parquet_format/${uuid0}/negative_timestamps.parquet >/dev/null
 -- result:
 0
--- !result
 
+-- !result
 create table imported (
     id int, local_ms datetime, utc_ms datetime, local_us datetime, utc_us datetime,
     local_ns datetime, utc_ns datetime
 ) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
-
+-- result:
+-- !result
 set time_zone = "UTC";
+-- result:
+-- !result
 insert into imported select * from files(
-    "path" = "oss://${oss_bucket}/test_files/parquet_format/${uuid0}/negative_timestamps.parquet",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/negative_timestamps.parquet",
     "format" = "parquet",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}");
+    ${storage_props});
+-- result:
+-- !result
 [ORDER]select * from imported order by id;
 -- result:
 1	1969-12-31 23:59:59.999000	1969-12-31 23:59:59.999000	1969-12-31 23:59:59.999999	1969-12-31 23:59:59.999999	1969-12-31 23:59:59.999999	1969-12-31 23:59:59.999999
@@ -48,14 +53,17 @@ insert into imported select * from files(
 10	2021-01-01	2021-01-01	2021-01-01	2021-01-01	2021-01-01	2021-01-01
 -- !result
 truncate table imported;
-
+-- result:
+-- !result
 set time_zone = "Asia/Shanghai";
+-- result:
+-- !result
 insert into imported select * from files(
-    "path" = "oss://${oss_bucket}/test_files/parquet_format/${uuid0}/negative_timestamps.parquet",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/negative_timestamps.parquet",
     "format" = "parquet",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}");
+    ${storage_props});
+-- result:
+-- !result
 [ORDER]select * from imported order by id;
 -- result:
 1	1969-12-31 23:59:59.999000	1970-01-01 07:59:59.999000	1969-12-31 23:59:59.999999	1970-01-01 07:59:59.999999	1969-12-31 23:59:59.999999	1970-01-01 07:59:59.999999
@@ -84,14 +92,17 @@ insert into imported select * from files(
 10	2021-01-01	2021-01-01	2021-01-01	2021-01-01	2021-01-01	2021-01-01
 -- !result
 truncate table imported;
-
+-- result:
+-- !result
 set time_zone = "America/Los_Angeles";
+-- result:
+-- !result
 insert into imported select * from files(
-    "path" = "oss://${oss_bucket}/test_files/parquet_format/${uuid0}/negative_timestamps.parquet",
+    "path" = "${storage_root}/test_files/parquet_format/${uuid0}/negative_timestamps.parquet",
     "format" = "parquet",
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}");
+    ${storage_props});
+-- result:
+-- !result
 [ORDER]select * from imported order by id;
 -- result:
 1	1969-12-31 23:59:59.999000	1969-12-31 15:59:59.999000	1969-12-31 23:59:59.999999	1969-12-31 15:59:59.999999	1969-12-31 23:59:59.999999	1969-12-31 15:59:59.999999
@@ -120,10 +131,16 @@ insert into imported select * from files(
 10	2021-01-01	2021-01-01	2021-01-01	2020-12-31	2020-12-31	2020-12-31
 -- !result
 truncate table imported;
-
+-- result:
+-- !result
 set time_zone = DEFAULT;
+-- result:
+-- !result
 drop database db_${uuid0};
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_files/parquet_format/${uuid0}/ >/dev/null
+-- result:
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/test_files/parquet_format/${uuid0}/ >/dev/null
 -- result:
 0
+
 -- !result

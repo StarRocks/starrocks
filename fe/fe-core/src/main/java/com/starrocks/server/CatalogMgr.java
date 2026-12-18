@@ -100,7 +100,7 @@ public class CatalogMgr {
     }
 
     public void createCatalogForRestore(Catalog catalog) throws DdlException {
-        dropCatalogForRestore(catalog, false);
+        dropCatalogForRestore(catalog.getName());
         createCatalog(catalog.getType(), catalog.getName(), catalog.getComment(), catalog.getConfig());
     }
 
@@ -152,13 +152,9 @@ public class CatalogMgr {
         }
     }
 
-    public void dropCatalogForRestore(Catalog catalog, boolean isReplay) {
-        if (!isReplay && catalogExists(catalog.getName())) {
-            DropCatalogStmt stmt = new DropCatalogStmt(catalog.getName());
-            dropCatalog(stmt);
-        } else if (isReplay) {
-            DropCatalogLog dropCatalogLog = new DropCatalogLog(catalog.getName());
-            replayDropCatalog(dropCatalogLog);
+    public void dropCatalogForRestore(String catalogName) {
+        if (catalogExists(catalogName)) {
+            dropCatalog(new DropCatalogStmt(catalogName));
         }
     }
 

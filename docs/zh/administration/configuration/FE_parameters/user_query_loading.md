@@ -129,6 +129,24 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 在发送计划片段之前应用于 BRPC TalkTimeoutController 的超时（毫秒）。`BackendServiceClient.sendPlanFragmentAsync` 在调用后端 `execPlanFragmentAsync` 之前设置此值。它控制 BRPC 在从连接池借用空闲连接以及执行发送时将等待多长时间；如果超过，RPC 将失败并可能触发该方法的重试逻辑。在争用情况下，将此值设置得更低以快速失败，或提高它以容忍瞬时池耗尽或慢速网络。请谨慎：非常大的值可能会延迟故障检测并阻塞请求线程。
 - 引入版本: v3.3.11, v3.4.1, v3.5.0
 
+### `connector_partition_summary_max_partitions`
+
+- 默认值: 200000
+- 类型: Long
+- 单位: -
+- 是否可变: Yes
+- 描述: 外部表一个列最多保留多少个已分析分区的逐分区统计信息（每个分区的行数、NULL 数、NDV 和取值范围）。FE 将其放在统计信息缓存中，用于估算分区过滤条件选中的行数。每个分区每列约占 48 字节。已分析分区数超过该值的列，估算回退到整表统计信息。适用于不能按分区列取值合并的表，能合并的表见 `connector_partition_summary_mergeable_max_partitions`。`0` 表示关闭逐分区统计信息。修改后对之后加载的统计信息生效。
+- 引入版本: v26.4
+
+### `connector_partition_summary_mergeable_max_partitions`
+
+- 默认值: 20000
+- 类型: Long
+- 单位: -
+- 是否可变: Yes
+- 描述: 与 `connector_partition_summary_max_partitions` 含义相同，适用于能把某个分区列的逐分区统计信息按该列取值合并的表（Iceberg 表的 identity 分区列）。超过该值时，这类列按取值各保留一条记录，同一取值的所有分区（例如一个租户在多个日期上的分区）合并为一条，因此对该列的过滤条件仍按已分析的行数估算，上限也可以比其他表更低，节省 FE 内存和规划时间。合并在后台加载统计信息时进行。取值数超过该值的列，或其他分区列上的过滤条件，回退到整表统计信息。`0` 表示关闭这类表的逐分区统计信息。修改后对之后加载的统计信息生效。
+- 引入版本: v26.4
+
 ### `connector_row_size_estimate_bytes`
 
 - 默认值: 256
@@ -198,6 +216,24 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 外部表统计信息收集查询的 SQL 形式。`agg` 在一次聚合中计算所有列的统计信息，再把结果转换为每列一行，BE CPU 开销更低；`cte` 扫描一次数据，在共享的扫描上为每列各执行一次聚合。有效值：`agg` 和 `cte`。
+- 引入版本: -
+
+### `connector_table_analyze_columns_per_branch`
+
+- 默认值: 0
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: 当使用 `agg` SQL 形式、`statistic_collect_parallel` 大于 1，且对关闭了所有扫描上限的 Iceberg 表收集单个分区时，每个扫描分支包含的最小列数。使用 `agg` 形式时，列会被拆分为多个独立的扫描分支，并在一条查询中通过 `UNION ALL` 合并。分支列宽为 `max(该值, ceil(列数 / statistic_collect_parallel))`；取值 `0` 或更小时使用 `ceil(列数 / statistic_collect_parallel)`。因此分支数最多为 `statistic_collect_parallel`。当任一扫描上限为正，或 connector 不是 Iceberg 时，查询保持单扫描形态。
+- 引入版本: -
+
+### `connector_table_analyze_branch_pipeline_dop_limit`
+
+- 默认值: 4
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: 外部表统计信息收集查询被拆成独立列扫描分支时，单条分支查询允许的最大 `pipeline_dop`。拆分 task 的分支管道并行度为 `min(该值, max(1, statistic_collect_parallel / branch_count))`；单扫描查询仍使用原配置的并行度。该上限避免分支数较少时每个分支拿到过大的 `pipeline_dop`，同时在分支较少时仍能适当提高并行。取值小于 `1` 时按 `1` 处理。
 - 引入版本: -
 
 ### `connector_table_analyze_sample_enumeration_ratio`
@@ -688,7 +724,25 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Long
 - 单位: 毫秒
 - 是否可变: Yes
-- 描述: 一个外表扫描为获取文件级统计信息读取表元数据可花费的规划时间（目前是 Iceberg snapshot 的 manifest entry：选中分区的行数并扣除 deletion vector；打开会话变量 `enable_iceberg_column_statistics` 时还包括聚合后的列上下界）。只读取扫描在内存中缓存的 manifest entry：manifest 不在内存中的扫描使用开销更小的估算，因此一张表的第一次查询可能要等查询把其 manifest 缓存后才会用上文件级统计信息。读取前根据要打开的 manifest 数和要解码的 entry 数预估耗时；预估超过预算的扫描使用开销更小的估算（manifest list、ANALYZE 统计信息或默认值），实际收集超过预算的 1.5 倍时放弃。entry 以流式读取，不保留文件列表，不影响扫描的增量 scan range 下发。增量读和带 LIMIT 的扫描不使用。设置为 `0` 关闭文件级统计信息；设置为负值（如 `-1`）表示不限时，并且也会读取不在内存中的 manifest（用于需要稳定文件级统计信息的测试）。
+- 描述: 已废弃，请使用 `iceberg_scan_stats_planning_budget_ms`。当 Iceberg 专用预算保持默认值时，该参数仍对 Iceberg 扫描生效；它也是其他格式文件级源的默认预算。一个外表扫描为获取文件级统计信息读取表元数据可花费的规划时间（目前是 Iceberg snapshot 的 manifest entry：选中分区的行数并扣除 deletion vector；打开会话变量 `enable_iceberg_column_statistics` 时还包括聚合后的列上下界）。只读取扫描在内存中缓存的 manifest entry：manifest 不在内存中的扫描使用开销更小的估算，因此一张表的第一次查询可能要等查询把其 manifest 缓存后才会用上文件级统计信息。读取前根据要打开的 manifest 数和要解码的 entry 数预估耗时；预估超过预算的扫描使用开销更小的估算（manifest list、ANALYZE 统计信息或默认值），实际收集超过预算的 1.5 倍时放弃。entry 以流式读取，不保留文件列表，不影响扫描的增量 scan range 下发。增量读和带 LIMIT 的扫描不使用。设置为 `0` 关闭文件级统计信息；设置为负值（如 `-1`）表示不限时，并且也会读取不在内存中的 manifest（用于需要稳定文件级统计信息的测试）。
+- 引入版本: -
+
+### `iceberg_scan_stats_planning_budget_ms`
+
+- 默认值: 500
+- 类型: Long
+- 单位: 毫秒
+- 是否可变: Yes
+- 描述: 一个 Iceberg 扫描为获取文件级统计信息读取表元数据可花费的规划时间（snapshot 的 manifest entry：选中分区的行数并扣除 deletion vector；打开会话变量 `enable_iceberg_column_statistics` 时还包括聚合后的列上下界）。只读取扫描在内存中缓存的 manifest entry：manifest 不在内存中的扫描使用开销更小的估算，因此一张表的第一次查询可能要等查询把其 manifest 缓存后才会用上文件级统计信息。读取前根据要打开的 manifest 数和要解码的 entry 数预估耗时；预估超过预算的扫描使用开销更小的估算（manifest list、ANALYZE 统计信息或默认值），实际收集超过预算的 1.5 倍时放弃。entry 以流式读取，不保留文件列表，不影响扫描的增量 scan range 下发。增量读和带 LIMIT 的扫描不使用。设置为 `0` 关闭文件级统计信息；设置为负值（如 `-1`）表示不限时，并且也会读取不在内存中的 manifest（用于需要稳定文件级统计信息的测试）。该参数优先于 `external_scan_stats_planning_budget_ms`；后者为兼容保留，在本参数保持默认值时仍然生效。
+- 引入版本: -
+
+### `paimon_scan_stats_planning_budget_ms`
+
+- 默认值: -1
+- 类型: Long
+- 单位: 毫秒
+- 是否可变: Yes
+- 描述: 表没有 ANALYZE 统计信息、且不使用 Paimon 原生表统计时，一个 Paimon 扫描为获取行数规划 split 可花费的规划时间。split 规划不会被打断：超过预算的 1.5 倍才完成的结果会被丢弃，扫描使用默认统计信息。设置为负值（如 `-1`）表示不限时；设置为 `0` 关闭该统计信息。
 - 引入版本: -
 
 ### `histogram_batch_insert_buffer_size`
@@ -769,7 +823,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Int
 - 单位: -
 - 是否可变: Yes
-- 描述: `http_request` 函数的 SSRF（服务端请求伪造）防护级别。有效值：`1`（TRUSTED）允许所有请求，包括访问内网 IP 地址的请求。`2`（PUBLIC）拦截内网 IP 地址，允许所有公网主机。`3`（RESTRICTED）只允许访问 `http_request_ip_allowlist` 和 `http_request_host_allowlist_regexp` 设置的白名单中的主机。`4`（PARANOID）拦截所有请求。
+- 描述: `http_request` 函数的 SSRF（服务端请求伪造）防护级别。有效值：`1`（TRUSTED）允许所有请求，包括访问内网 IP 地址的请求。`2`（PUBLIC）拦截内网 IP 地址，允许所有公网主机。`3`（RESTRICTED）只允许访问 `http_request_ip_allowlist` 和 `http_request_host_allowlist_regexp` 设置的白名单中的主机。`4`（PARANOID）拦截所有请求。更多信息，参见 [http_request](../../../sql-reference/sql-functions/scalar-functions/http_request.md#security-configuration)。
 - 引入版本: v4.2.0
 
 ### `http_request_ssl_verification_required`
@@ -778,7 +832,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Boolean
 - 单位: -
 - 是否可变: Yes
-- 描述: 是否强制 `http_request` 函数校验 SSL 证书和主机名。设为 `true` 时，函数的 `ssl_verify` 参数不生效，用户无法关闭校验。
+- 描述: 是否强制 `http_request` 函数校验 SSL 证书和主机名。设为 `true` 时，用户无法关闭校验，调用函数时将 `ssl_verify` 参数设为 `false` 会返回错误响应。
 - 引入版本: v4.2.0
 
 ### `http_slow_request_threshold_ms`

@@ -144,7 +144,7 @@ public class IcebergFormatV4ReadTest extends TableTestBase {
         long budget = Config.external_scan_stats_planning_budget_ms;
         Config.external_scan_stats_planning_budget_ms = -1;
         try {
-            return metadata.planFileStatistics(request).collect(ScanStatsDeadline.NONE);
+            return metadata.planFileStatistics(request).collector().collect(ScanStatsDeadline.NONE, true);
         } finally {
             Config.external_scan_stats_planning_budget_ms = budget;
         }

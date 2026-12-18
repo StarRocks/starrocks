@@ -20,7 +20,6 @@ import com.starrocks.connector.statistics.PartitionAnalyzedRows;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
-import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 
 import java.util.ArrayList;
@@ -58,14 +57,14 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
     private final AnalyzeScanStatsPolicy fallback = new AnalyzeScanStatsPolicy();
 
     @Override
-    public ScanStatsResult estimate(ScanStatsRequest request, ScanStatsSources sources) {
+    public ScanStatsResult estimate(ScanStatsRequest request, ScanStatsSources sources, boolean metadataBlocked) {
         // Only Iceberg reports a per-file row count; another format's metadata would be read and thrown away.
-        ScanStatsSwitches switches = ScanStatsSwitches.read(request, sources);
+        ScanStatsSwitches switches = ScanStatsSwitches.read(request, metadataBlocked);
         if (!request.table().isIcebergTable() || switches.incrementalRead() || !switches.metadataAllowed()) {
             return fallback.estimate(request, sources, switches);
         }
         Statistics analyzed = sources.analyzed(request);
-        if (analyzed == null || analyzed.getColumnStatistics().values().stream().allMatch(ColumnStatistic::isUnknown)) {
+        if (AnalyzeScanStatsPolicy.lacksAnalyzeStatistics(analyzed)) {
             return fallback.estimate(request, sources, switches);
         }
         PartitionSourceRanges ranges = new PartitionSourceRanges(request, sources);
@@ -73,9 +72,12 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
         // A partition count the check below would reject is not worth reading the manifests for. An estimate for a
         // partly kept partition is only wanted when the per-partition ANALYZE rows cannot estimate it. The bounds of the
         // other conjuncts' columns over the counted files narrow the ANALYZE distribution to the counted rows.
-        Statistics metadata = new StatsCollectionRunner(request.withPredicateColumnBounds(), sources, switches)
-                .fileMetadata(applied -> !hasPartitionConjunctNotAbsorbed(request, applied, true),
-                partitionRows::cannotAnswer);
+        ScanStatsRequest fileRequest = request.withPredicateColumnBounds();
+        Statistics metadata = new FileStatsCollectionRunner(fileRequest, switches,
+                sources.fileSourceBudgetMs(fileRequest))
+                .collect(() -> sources.fileMetadata(fileRequest),
+                        applied -> !hasPartitionConjunctNotAbsorbed(request, applied, true),
+                        partitionRows::cannotAnswer);
         if (metadata == null) {
             metadata = sources.connectorMetadata(request);
         }
@@ -100,8 +102,10 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
                 ? "table metadata row count with the ANALYZE value distribution"
                 : "table metadata row count, partly kept partitions interpolated, with the ANALYZE value distribution");
         Map<String, Pair<Double, Double>> columnRanges = ranges.get();
+        // the ANALYZE times are read only when the metadata has NDVs of its own to weigh against ANALYZE's
         Statistics merged = ScanStatsCombiner.metadataWithAnalyzedDistribution(metadata, analyzed, request.columns(),
-                columnRanges == null ? Map.of() : columnRanges);
+                columnRanges == null ? Map.of() : columnRanges,
+                metadata.getVersionDistinctValues().isEmpty() ? Map.of() : sources.analyzedAtMillis(request));
         // Like other metadata statistics, the dump records them as planned: replay serves them back as they are.
         return new ScanStatsResult(merged, merged, false, decisions);
     }
@@ -112,7 +116,7 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
     // that path. A conjunct derived only to help pruning is never estimated, so it does not count.
     static boolean hasPartitionConjunctNotAbsorbed(ScanStatsRequest request, Statistics metadata,
                                                    boolean absorbEstimated) {
-        List<ScalarOperator> applied = metadata.getAppliedConjuncts() == null ? List.of()
+        List<ScalarOperator> applied = !metadata.hasReportedAppliedConjuncts() ? List.of()
                 : metadata.getAppliedConjuncts().stream()
                 .filter(conjunct -> absorbEstimated || !metadata.getEstimatedConjuncts().contains(conjunct)).toList();
         return hasPartitionConjunctNotAbsorbed(request, applied,

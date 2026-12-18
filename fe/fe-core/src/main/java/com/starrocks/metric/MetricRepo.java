@@ -79,6 +79,7 @@ import com.starrocks.load.routineload.KafkaRoutineLoadJob;
 import com.starrocks.load.routineload.RoutineLoadJob;
 import com.starrocks.load.routineload.RoutineLoadMgr;
 import com.starrocks.memory.MemoryUsageTracker;
+import com.starrocks.memory.ProcessMemoryStats;
 import com.starrocks.metric.Metric.MetricType;
 import com.starrocks.metric.Metric.MetricUnit;
 import com.starrocks.monitor.jvm.JvmStatCollector;
@@ -131,9 +132,18 @@ public final class MetricRepo {
 
     public static volatile boolean hasInit = false;
     public static final SystemMetrics SYSTEM_METRICS = new SystemMetrics();
+    // Read once at the start of every scrape, in updateMetrics(), so that the bytes and the ratio of one
+    // scrape come from the same reading: heap_actual_size_bytes with heap_memory_ratio, and
+    // process_memory_bytes with process_memory_ratio.
+    private static volatile ProcessMemoryStats.Usage heapUsage = ProcessMemoryStats.getInstance().getHeapUsage();
+    private static volatile ProcessMemoryStats.Usage processUsage = ProcessMemoryStats.getInstance().getProcessUsage();
 
     public static final String TABLET_NUM = "tablet_num";
     public static final String TABLET_MAX_COMPACTION_SCORE = "tablet_max_compaction_score";
+    public static final String HEAP_ACTUAL_SIZE_BYTES = "heap_actual_size_bytes";
+    public static final String HEAP_MEMORY_RATIO = "heap_memory_ratio";
+    public static final String PROCESS_MEMORY_BYTES = "process_memory_bytes";
+    public static final String PROCESS_MEMORY_RATIO = "process_memory_ratio";
     private static final String ICEBERG_TIME_TRAVEL_QUERY_TOTAL_METRIC_NAME = "iceberg_time_travel_query_total";
     private static final String ICEBERG_TIME_TRAVEL_QUERY_TOTAL_METRIC_DESC = "total iceberg time travel query";
     private static final String PLAN_ADVISOR_GUIDE_GENERATED_TOTAL_METRIC_NAME = "plan_advisor_guide_generated_total";
@@ -1341,6 +1351,9 @@ public final class MetricRepo {
         // init system metrics
         initSystemMetrics();
 
+        // init process memory metrics
+        initProcessMemoryMetrics();
+
         // init clone metrics
         initCloneMetrics();
 
@@ -1483,6 +1496,55 @@ public final class MetricRepo {
         };
         tpcOutSegs.addLabel(new MetricLabel("name", "tcp_out_segs"));
         STARROCKS_METRIC_REGISTER.addMetric(tpcOutSegs);
+    }
+
+    private static void initProcessMemoryMetrics() {
+        // What the old generation holds once the garbage in it is gone, as opposed to jvm_old_size_bytes,
+        // which is its usage at the moment of the scrape. Shown for diagnosis only.
+        GaugeMetric<Long> heapActualSize = new GaugeMetric<Long>(
+                HEAP_ACTUAL_SIZE_BYTES, MetricUnit.BYTES,
+                "bytes the old generation still held when the last GC that collected it ended") {
+            @Override
+            public Long getValue() {
+                return heapUsage.getUsedBytes();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(heapActualSize);
+
+        // heap_actual_size_bytes over the maximum heap size. A percentage between 0 and 100 rather than a
+        // fraction: information_schema.fe_metrics keeps only the integer part of a value.
+        GaugeMetric<Double> heapMemoryRatio = new GaugeMetric<Double>(
+                HEAP_MEMORY_RATIO, MetricUnit.PERCENT,
+                "heap_actual_size_bytes as a percentage of the maximum heap size") {
+            @Override
+            public Double getValue() {
+                return heapUsage.getUsedPercent();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(heapMemoryRatio);
+
+        // The whole process: its resident set size, by itself and against the memory it may use, which is
+        // the limit of its cgroup or else the physical memory. This covers what the two heap metrics can
+        // not see, the memory outside the heap.
+        GaugeMetric<Long> processMemoryBytes = new GaugeMetric<Long>(
+                PROCESS_MEMORY_BYTES, MetricUnit.BYTES,
+                "resident set size of the FE process") {
+            @Override
+            public Long getValue() {
+                return processUsage.getUsedBytes();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(processMemoryBytes);
+
+        GaugeMetric<Double> processMemoryRatio = new GaugeMetric<Double>(
+                PROCESS_MEMORY_RATIO, MetricUnit.PERCENT,
+                "resident set size of the FE process as a percentage of its memory limit") {
+            @Override
+            public Double getValue() {
+                return processUsage.getUsedPercent();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(processMemoryRatio);
     }
 
     private static void initCloneMetrics() {
@@ -1966,6 +2028,8 @@ public final class MetricRepo {
     // update some metrics to make a ready to be visited
     private static void updateMetrics() {
         SYSTEM_METRICS.update();
+        heapUsage = ProcessMemoryStats.getInstance().getHeapUsage();
+        processUsage = ProcessMemoryStats.getInstance().getProcessUsage();
     }
 
     // collect table-level metrics

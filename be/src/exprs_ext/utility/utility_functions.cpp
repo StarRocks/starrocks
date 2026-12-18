@@ -70,6 +70,19 @@ StatusOr<ColumnPtr> UtilityFunctions::sleep(FunctionContext* context, const Colu
 
     auto size = columns[0]->size();
     ColumnBuilder<TYPE_BOOLEAN> result(size);
+
+    // enable_sleep_function=false: return the same result at once, without sleeping.
+    if (!context->state()->query_options().enable_sleep_function) {
+        for (int row = 0; row < size; ++row) {
+            if (data_column.is_null(row)) {
+                result.append_null();
+            } else {
+                result.append(true);
+            }
+        }
+        return result.build(ColumnHelper::is_all_const(columns));
+    }
+
     auto& cancelled = context->state()->cancelled_ref();
     for (int row = 0; row < size; ++row) {
         if (data_column.is_null(row)) {
@@ -305,7 +318,8 @@ StatusOr<ColumnPtr> UtilityFunctions::uuid_v7_numeric(FunctionContext*, const Co
 StatusOr<ColumnPtr> UtilityFunctions::assert_true(FunctionContext* context, const Columns& columns) {
     auto column = columns[0];
     std::string msg = "assert_true failed due to false value";
-    if (columns.size() > 1 && columns[1]->is_constant()) {
+    // A message that is NULL for the whole chunk is an only-null const column whose data column is no BinaryColumn
+    if (columns.size() > 1 && columns[1]->is_constant() && !columns[1]->only_null()) {
         msg = ColumnHelper::get_const_value<TYPE_VARCHAR>(columns[1]).to_string();
     }
 

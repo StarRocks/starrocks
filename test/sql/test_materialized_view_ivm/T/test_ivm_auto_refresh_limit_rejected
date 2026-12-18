@@ -2,13 +2,7 @@
 -- DEFERRED then keeps that schedule from racing the manual refreshes.
 
 -- name: test_ivm_auto_refresh_limit_create_rejected
-create external catalog arpl_ice_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("arpl_ice_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 set catalog arpl_ice_${uuid0};
 create database arpl_ice_db_${uuid0};
 use arpl_ice_db_${uuid0};
@@ -37,13 +31,7 @@ drop database db_${uuid0} force;
 drop catalog arpl_ice_${uuid0};
 
 -- name: test_ivm_auto_refresh_limit_alter_rejected
-create external catalog arpl_ice_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("arpl_ice_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 set catalog arpl_ice_${uuid0};
 create database arpl_ice_db_${uuid0};
 use arpl_ice_db_${uuid0};

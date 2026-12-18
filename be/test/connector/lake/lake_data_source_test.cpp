@@ -21,6 +21,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "base/testutil/assert.h"
@@ -34,6 +35,7 @@
 #include "column/schema.h"
 #include "column/vectorized_fwd.h"
 #include "common/config_exec_fwd.h"
+#include "common/config_lake_fwd.h"
 #include "common/config_scan_io_fwd.h"
 #include "common/config_storage_fwd.h"
 #include "common/logging.h"
@@ -49,6 +51,7 @@
 #include "exec_primitive/runtime_filter/runtime_filter_probe.h"
 #include "fs/fs_factory.h"
 #include "fs/fs_util.h"
+#include "fs/remote_read_context.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/descriptors_ext.h"
@@ -1464,6 +1467,57 @@ TEST_F(LakeDataSourceTest, open_with_vector_search_options) {
     EXPECT_DOUBLE_EQ(params.vector_search_option->vector_range, -1.5);
 }
 
+// The ANN distance slot is filled in after the storage read, so it cannot carry rows. An FE that marks every real
+// column unused when a scan outputs only the distance would leave the storage schema empty; init_scanner_columns
+// keeps the lowest real column then, and leaves the unused set alone when a real column is already output.
+TEST_F(LakeDataSourceTest, distance_only_output_keeps_a_row_carrier) {
+    TabletSchemaPB schema_pb;
+    schema_pb.set_id(next_id());
+    schema_pb.set_num_short_key_columns(1);
+    schema_pb.set_keys_type(DUP_KEYS);
+    schema_pb.set_num_rows_per_row_block(65535);
+    for (const char* name : {"c0", "c1", "c2"}) {
+        auto* c = schema_pb.add_column();
+        c->set_unique_id(next_id());
+        c->set_name(name);
+        c->set_type("INT");
+        c->set_is_key(std::string_view(name) == "c0");
+        c->set_is_nullable(false);
+    }
+    auto tablet_schema = TabletSchema::create(schema_pb);
+
+    // The distance slot comes first and c2 before c1, so the carrier is picked by column id, not slot order.
+    constexpr SlotId kDistanceSlotId = 9;
+    ObjectPool pool;
+    auto make_slot = [&](SlotId id, const std::string& name, LogicalType type) {
+        return pool.add(new SlotDescriptor(TSlotDescriptorBuilder().id(id).type(type).column_name(name).build()));
+    };
+    const std::vector<SlotDescriptor*> slots{make_slot(kDistanceSlotId, "__distance", TYPE_FLOAT),
+                                             make_slot(2, "c2", TYPE_INT), make_slot(1, "c1", TYPE_INT)};
+    constexpr uint32_t c1 = 1;
+    constexpr uint32_t c2 = 2;
+
+    starrocks::connector::LakeDataSourceProvider provider(create_lake_plan_node());
+    auto init_scanner_columns = [&](std::unordered_set<uint32_t> unused) {
+        TScanRange scan_range;
+        starrocks::connector::LakeDataSource ds(&provider, scan_range);
+        ds._tablet_schema = tablet_schema;
+        ds._slots = &slots;
+        ds._params.skip_aggregation = true;
+        ds._unused_output_column_ids = std::move(unused);
+        ds._use_vector_index = true;
+        ds._vector_slot_id = kDistanceSlotId;
+        ds._params.vector_search_option = std::make_shared<VectorSearchOption>();
+        std::vector<uint32_t> scanner_columns;
+        std::vector<uint32_t> reader_columns;
+        EXPECT_OK(ds.init_scanner_columns(scanner_columns, reader_columns));
+        return ds._unused_output_column_ids;
+    };
+
+    EXPECT_EQ(std::unordered_set<uint32_t>({c2}), init_scanner_columns({c1, c2}));
+    EXPECT_EQ(std::unordered_set<uint32_t>({c1}), init_scanner_columns({c1}));
+}
+
 TEST_F(LakeDataSourceTest, test_has_all_pk_columns_selected) {
     // Build a PK tablet schema: c0 (key), c1 (key), c2 (value)
     TabletSchemaPB pk_schema_pb;
@@ -2105,8 +2159,10 @@ TEST_F(LakeDataSourceTest, apply_child_split_context_trims_coarse_by_pruned_rang
 // ---------------------------------------------------------------------------
 TEST_F(LakeDataSourceTest, init_counter_registers_prepared_split_counters) {
     auto provider = make_split_provider(/*could_split_physically=*/false);
+    provider._enable_lake_prepared_physical_split_scan = true;
     TScanRange scan_range;
     connector::LakeDataSource ds(&provider, scan_range);
+    ds._use_vector_index = true;
     RuntimeProfile parent("LakeDataSourceTest");
     ds.set_runtime_profile(&parent);
     auto rs = create_runtime_state_for_test();
@@ -2191,6 +2247,108 @@ TEST_F(LakeDataSourceTest, init_counter_registers_prepared_split_counters) {
                         "         - VectorANNSearch: 0.000ns\n"),
               std::string::npos)
             << text;
+}
+
+// Every scan range opens its own LakeDataSource, so a scan that can not use a feature must not pay for the counters
+// of that feature. The decision depends on the query and the configuration only, so that every scan range of a query
+// registers the same counters.
+TEST_F(LakeDataSourceTest, init_counter_skips_counters_of_unused_features) {
+    const bool old_metadata_filter = config::enable_lake_segment_metadata_filter;
+    DeferOp restore([&] { config::enable_lake_segment_metadata_filter = old_metadata_filter; });
+    ASSERT_FALSE(remote_io_scheduler_enabled());
+    auto rs = create_runtime_state_for_test();
+    TScanRange scan_range;
+
+    config::enable_lake_segment_metadata_filter = false;
+    auto provider = make_split_provider(/*could_split_physically=*/false);
+    connector::LakeDataSource ds(&provider, scan_range);
+    RuntimeProfile parent("LakeDataSourceTest");
+    ds.set_runtime_profile(&parent);
+    ds.init_counter(rs.get());
+    RuntimeProfile* profile = ds._runtime_profile;
+    ASSERT_NE(profile, nullptr);
+    for (const auto* name : {"SegmentInit", "ShortKeyFilter", "SegmentRead", "IOStatistics", "BitmapIndexPrefetchPages",
+                             "RemotePrefetchBlocks", "SegmentFirstChunks"}) {
+        EXPECT_NE(profile->get_counter(name), nullptr) << name;
+    }
+    for (const auto* name : {"LakePreparedSplit", "PreparedRowsets", "SeedPrepareTime", "TabletPrepareTime",
+                             "VectorIndex", "VectorIndexFilterRows", "SeedVectorIndex", "GinFilter", "GinFilterRows"}) {
+        EXPECT_EQ(profile->get_counter(name), nullptr) << name;
+    }
+    EXPECT_EQ(ds._lake_late_rf_reinit_counter, nullptr);
+    // Updating the counters of a feature that registered none is a no-op.
+    OlapReaderStatistics stats;
+    stats.lake_prepared_tablet_prepare_ns = 1;
+    stats.rows_gin_filtered = 1;
+    stats.vector_index_load_ns = 1;
+    ds._update_vector_index_counters(stats);
+    ds._update_prepared_split_counters(stats);
+    ds._update_tablet_prepare_counters(stats);
+    ds._update_gin_counters(stats);
+    EXPECT_EQ(profile->get_counter("TabletPrepareTime"), nullptr);
+
+    // The segment metadata filter opens segments ahead of the splits without the prepared split.
+    config::enable_lake_segment_metadata_filter = true;
+    connector::LakeDataSource filter_ds(&provider, scan_range);
+    RuntimeProfile filter_parent("LakeDataSourceTest");
+    filter_ds.set_runtime_profile(&filter_parent);
+    filter_ds.init_counter(rs.get());
+    RuntimeProfile* filter_profile = filter_ds._runtime_profile;
+    for (const auto* name : {"LakePreparedSplit", "TabletPrepareTime", "TabletPrepareIndexWarmBlocks"}) {
+        EXPECT_NE(filter_profile->get_counter(name), nullptr) << name;
+    }
+    for (const auto* name : {"PreparedRowsets", "SeedPrepareTime", "LateRuntimeFilterReinit"}) {
+        EXPECT_EQ(filter_profile->get_counter(name), nullptr) << name;
+    }
+
+    // The prepared split without a vector index adds its own counters and the tablet prepare breakdown only.
+    auto split_provider = make_split_provider(/*could_split_physically=*/false);
+    split_provider._enable_lake_prepared_physical_split_scan = true;
+    connector::LakeDataSource split_ds(&split_provider, scan_range);
+    RuntimeProfile split_parent("LakeDataSourceTest");
+    split_ds.set_runtime_profile(&split_parent);
+    split_ds.init_counter(rs.get());
+    RuntimeProfile* split_profile = split_ds._runtime_profile;
+    for (const auto* name : {"LakePreparedSplit", "PreparedRowsets", "SeedPrepareTime", "TabletPrepareTime",
+                             "TabletPrepareIndexWarmBlocks", "LateRuntimeFilterReinit"}) {
+        EXPECT_NE(split_profile->get_counter(name), nullptr) << name;
+    }
+    for (const auto* name : {"VectorIndex", "SeedVectorIndex", "GinFilter"}) {
+        EXPECT_EQ(split_profile->get_counter(name), nullptr) << name;
+    }
+}
+
+// Time counters merge as an average: a scan range that recorded nothing for a registered feature still contributes
+// its zero, because every scan range of the query registers the same counters.
+TEST_F(LakeDataSourceTest, optional_counters_merge_with_zero_contributions) {
+    const bool old_metadata_filter = config::enable_lake_segment_metadata_filter;
+    DeferOp restore([&] { config::enable_lake_segment_metadata_filter = old_metadata_filter; });
+    config::enable_lake_segment_metadata_filter = true;
+    auto rs = create_runtime_state_for_test();
+    auto provider = make_split_provider(/*could_split_physically=*/false);
+    TScanRange scan_range;
+    connector::LakeDataSource busy(&provider, scan_range);
+    connector::LakeDataSource idle(&provider, scan_range);
+    RuntimeProfile busy_parent("LakeDataSourceTest");
+    RuntimeProfile idle_parent("LakeDataSourceTest");
+    busy.set_runtime_profile(&busy_parent);
+    idle.set_runtime_profile(&idle_parent);
+    busy.init_counter(rs.get());
+    idle.init_counter(rs.get());
+
+    OlapReaderStatistics stats;
+    stats.lake_prepared_tablet_prepare_ns = 100;
+    busy._update_tablet_prepare_counters(stats);
+    idle._update_tablet_prepare_counters(OlapReaderStatistics());
+
+    ObjectPool pool;
+    std::vector<RuntimeProfile*> profiles{busy._runtime_profile, idle._runtime_profile};
+    auto* merged = RuntimeProfile::merge_isomorphic_profiles(&pool, profiles);
+    auto* tablet_prepare = merged->get_counter("TabletPrepareTime");
+    ASSERT_NE(tablet_prepare, nullptr);
+    EXPECT_EQ(tablet_prepare->value(), 50);
+    ASSERT_TRUE(tablet_prepare->min_value().has_value());
+    EXPECT_EQ(tablet_prepare->min_value().value(), 0);
 }
 
 TEST_F(LakeDataSourceTest, reopen_reader_requires_initialized_reader) {

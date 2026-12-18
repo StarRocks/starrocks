@@ -47,7 +47,8 @@ public class PartitionAnalyzedRowsTest {
     private static final ColumnRefOperator TS = new ColumnRefOperator(1, DateType.DATETIME, "event_ts", true);
     private static final ColumnRefOperator TENANT = new ColumnRefOperator(2, IntegerType.BIGINT, "tenant_id", true);
     private static final ColumnRefOperator NAME = new ColumnRefOperator(3, VarcharType.VARCHAR, "name", true);
-    private static final Set<String> PARTITION_COLUMNS = Set.of("event_ts", "tenant_id", "name");
+    private static final ColumnRefOperator DATE_KEY = new ColumnRefOperator(4, IntegerType.INT, "date_key", true);
+    private static final Set<String> PARTITION_COLUMNS = Set.of("event_ts", "tenant_id", "name", "date_key");
     private static final double DAY = 86400;
 
     // Columns missing from ranges get the analyzed partitions' bounds: the table holds no partition ANALYZE missed.
@@ -214,6 +215,48 @@ public class PartitionAnalyzedRowsTest {
     }
 
     @Test
+    public void testLongInListOverManyPartitions() {
+        // one identity partition per tenant: 120,000 partitions, tenant t holds t % 7 + 1 rows
+        int n = 120_000;
+        long[] rows = new long[n];
+        double[] ndv = new double[n];
+        double[] bounds = new double[n];
+        long total = 0;
+        for (int t = 0; t < n; t++) {
+            rows[t] = t % 7 + 1;
+            ndv[t] = 1;
+            bounds[t] = t;
+            total += rows[t];
+        }
+        ConnectorPartitionSummary summary = new ConnectorPartitionSummary(rows, new long[n], ndv, bounds,
+                bounds.clone(), null, null, 9);
+        Map<String, ConnectorTableColumnStats> stats = byColumn("tenant_id", stats(summary, total));
+        // 181 points in descending order: a point per partition compared with every partition would be over budget
+        List<ScalarOperator> points = new ArrayList<>();
+        points.add(TENANT);
+        long expected = 0;
+        for (int i = 180; i >= 0; i--) {
+            long tenant = i * 613L;
+            points.add(ConstantOperator.createBigint(tenant));
+            expected += tenant % 7 + 1;
+        }
+        ScalarOperator in = new InPredicateOperator(false, points);
+        assertEquals(expected, est(List.of(in), stats, Map.of()), 0.5);
+    }
+
+    @Test
+    public void testSeveralPointsInOnePartition() {
+        // partitions [0, 9] and [10, 19], 10 distinct values each
+        ConnectorPartitionSummary summary = new ConnectorPartitionSummary(new long[] {100, 200}, new long[2],
+                new double[] {10, 10}, new double[] {0, 10}, new double[] {9, 19}, null, null, 9);
+        Map<String, ConnectorTableColumnStats> stats = byColumn("tenant_id", stats(summary, 300));
+        ScalarOperator in = new InPredicateOperator(false, TENANT, ConstantOperator.createBigint(15),
+                ConstantOperator.createBigint(3), ConstantOperator.createBigint(12), ConstantOperator.createBigint(9));
+        // two of the first partition's 10 values, two of the second's
+        assertEquals(100 * 0.2 + 200 * 0.2, est(List.of(in), stats, Map.of()), 0.5);
+    }
+
+    @Test
     public void testTwoPartitionColumns() {
         // [tenant_id, day]: tenant 50 on days 0 and 1, tenant 7 on day 1
         long[] rows = {300, 500, 40};
@@ -231,14 +274,32 @@ public class PartitionAnalyzedRowsTest {
                 List.of(eq(TENANT, 50), ge(TS, "2026-10-02T00:00:00")), stats, Map.of()), 0.5);
         // summaries of different partition sets do not line up: one column's rows answer for its own conjunct only,
         // the other conjunct is left to the optimizer
+        long[] hashes = {1, 2, 3};
+        stats.put("event_ts", stats(new ConnectorPartitionSummary(rows, new long[3], new double[] {300, 500, 40},
+                tsMin, tsMax, null, null, 9, hashes), 840));
         stats.put("tenant_id", stats(new ConnectorPartitionSummary(rows, new long[3], new double[] {1, 1, 1},
-                new double[] {50, 50, 7}, new double[] {50, 50, 7}, null, null, 10), 840));
+                new double[] {50, 50, 7}, new double[] {50, 50, 7}, null, null, 10, hashes), 840));
         ScalarOperator tenant50 = eq(TENANT, 50);
         ScalarOperator fromDay1 = ge(TS, "2026-10-02T00:00:00");
         PartitionRowsEstimate estimate = estimate(List.of(tenant50, fromDay1), stats);
         assertEquals(540, estimate.rows(), 0.5);
         assertEquals(List.of(fromDay1), estimate.appliedConjuncts());
         assertEquals(Set.of("event_ts"), estimate.coveredPartitionColumns());
+        // merged each on its own values, the summary that counts the tenant's rows is used: rows are skewed there,
+        // while a time range is left to the table's spread
+        stats.put("event_ts", stats(new ConnectorPartitionSummary(rows, new long[3], new double[] {300, 500, 40},
+                tsMin, tsMax, null, null, 9), 840));
+        stats.put("tenant_id", stats(new ConnectorPartitionSummary(rows, new long[3], new double[] {1, 1, 1},
+                new double[] {50, 50, 7}, new double[] {50, 50, 7}, null, null, 10), 840));
+        estimate = estimate(List.of(tenant50, fromDay1), stats);
+        assertEquals(800, estimate.rows(), 0.5);
+        assertEquals(List.of(tenant50), estimate.appliedConjuncts());
+        // a range on the tenant selects its values as well (the table unchanged: the range spans unanalyzed values)
+        estimate = CollectedFreshnessRule.apply(PartitionAnalyzedRows.estimate(List.of(cmp(BinaryType.GE, TENANT, 40),
+                cmp(BinaryType.LE, TENANT, 50), fromDay1), PARTITION_COLUMNS, stats, current(stats, Map.of()),
+                Map.of("event_ts", DAY), Double.NaN, columns -> TableChangesSince.UNCHANGED));
+        assertEquals(800, estimate.rows(), 0.5);
+        assertEquals(Set.of("tenant_id"), estimate.coveredPartitionColumns());
     }
 
     @Test
@@ -279,6 +340,20 @@ public class PartitionAnalyzedRowsTest {
         assertEquals(100, est(List.of(new BinaryPredicateOperator(
                 BinaryType.GE, TENANT, ConstantOperator.createBigint(0))), byColumn("tenant_id", stats(summary, 200)),
                 Map.of()), 0.5);
+    }
+
+    @Test
+    public void testMissingBoundsOnNonNullPartitionDeclines() {
+        // the second partition has values but no min / max: it cannot be told to match, so no estimate
+        long[] rows = {100, 100};
+        ConnectorPartitionSummary summary = new ConnectorPartitionSummary(rows, new long[2],
+                new double[] {100, 100}, new double[] {10, Double.NaN}, new double[] {20, Double.NaN},
+                null, null, 1);
+        ScalarOperator predicate = new BinaryPredicateOperator(BinaryType.GE, TENANT, ConstantOperator.createBigint(0));
+        assertTrue(Double.isNaN(est(List.of(predicate), byColumn("tenant_id", stats(summary, 200)), Map.of())));
+        PartitionRowsEstimate estimate = PartitionAnalyzedRows.estimate(List.of(predicate), PARTITION_COLUMNS,
+                byColumn("tenant_id", stats(summary, 200)), Map.of(), Map.of("event_ts", DAY), Double.NaN);
+        assertEquals(DeclineReason.NO_PARTITION_SUMMARY, estimate.declinedReason());
     }
 
     @Test
@@ -482,6 +557,71 @@ public class PartitionAnalyzedRowsTest {
                 Map.of(), granules, Double.NaN, columns -> TableChangesSince.appended(60)).declinedReason());
         // anything else written since: a (tenant, day) may have been added inside both columns' analyzed values
         assertTrue(Double.isNaN(estSince(tenant50, stats, Map.of(), granules, TableChangesSince.UNKNOWN)));
+    }
+
+    // Two summaries merged each on its own values cannot be combined: the tenant equality is preferred over an
+    // equality on a DATETIME, though the time summary has more entries
+    @Test
+    public void testTenantPreferredOverDatetimeEquality() {
+        double t0 = seconds("2026-10-01T00:00:00");
+        double[] ts = {t0, t0 + 1, t0 + 2, t0 + 3};
+        Map<String, ConnectorTableColumnStats> stats = new HashMap<>();
+        stats.put("event_ts", stats(new ConnectorPartitionSummary(new long[] {900, 50, 25, 25}, new long[4],
+                new double[] {1, 1, 1, 1}, ts, ts, null, null, 1), 1000));
+        stats.put("tenant_id", stats(new ConnectorPartitionSummary(new long[] {950, 50}, new long[2],
+                new double[] {1, 1}, new double[] {50, 7}, new double[] {50, 7}, null, null, 2), 1000));
+        ScalarOperator tsEq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createDatetime(
+                LocalDateTime.parse("2026-10-01T00:00:00")));
+        assertEquals(950, est(List.of(eq(TENANT, 50), tsEq), stats, Map.of()), 0.5);
+        assertEquals(950, est(List.of(tsEq, eq(TENANT, 50)), stats, Map.of()), 0.5);
+    }
+
+    // A date kept as an integer is no time column: between two merged summaries the tenant equality still goes ahead
+    // of its range, though the date summary has more entries
+    @Test
+    public void testTenantEqualityPreferredOverIntegerDateRange() {
+        Map<String, ConnectorTableColumnStats> stats = new HashMap<>();
+        double[] days = {20261201, 20261202, 20261203, 20261204};
+        stats.put("date_key", stats(new ConnectorPartitionSummary(new long[] {250, 250, 250, 250}, new long[4],
+                new double[] {1, 1, 1, 1}, days, days, null, null, 1), 1000));
+        stats.put("tenant_id", stats(new ConnectorPartitionSummary(new long[] {950, 50}, new long[2],
+                new double[] {1, 1}, new double[] {7, 50}, new double[] {7, 50}, null, null, 2), 1000));
+        ScalarOperator fromDay2 = cmp(BinaryType.GE, DATE_KEY, 20261202);
+        for (List<ScalarOperator> conjuncts : List.of(List.of(eq(TENANT, 7), fromDay2), List.of(fromDay2, eq(TENANT, 7)))) {
+            PartitionRowsEstimate estimate = CollectedFreshnessRule.apply(PartitionAnalyzedRows.estimate(conjuncts,
+                    PARTITION_COLUMNS, stats, current(stats, Map.of()), Map.of("event_ts", DAY), Double.NaN,
+                    columns -> TableChangesSince.UNCHANGED));
+            assertEquals(950, estimate.rows(), 0.5);
+            assertEquals(Set.of("tenant_id"), estimate.coveredPartitionColumns());
+        }
+    }
+
+    // One sort key for every group: a group of partitions ranks with a time-only merged group. Met in name order
+    // (event_ts, name, tenant_id), pairwise rules would let the merged name summary beat the time one and then lose to
+    // the group of partitions on its entries; the merged summary an equality selects on is used instead
+    @Test
+    public void testMergedAndPartitionGroupsOrderedByOneKey() {
+        Map<String, ConnectorTableColumnStats> stats = new HashMap<>();
+        double t0 = seconds("2026-10-01T00:00:00");
+        double[] ts = new double[10];
+        long[] tsRows = new long[10];
+        for (int i = 0; i < 10; i++) {
+            ts[i] = t0 + i * DAY;
+            tsRows[i] = 100;
+        }
+        stats.put("event_ts", stats(new ConnectorPartitionSummary(tsRows, new long[10], new double[10], ts, ts,
+                null, null, 1), 1000));
+        stats.put("name", stats(new ConnectorPartitionSummary(new long[] {950, 50}, new long[2], new double[] {1, 1},
+                null, null, new String[] {"a", "b"}, new String[] {"a", "b"}, 2), 1000));
+        double[] tenants = {1, 2, 3, 4, 5};
+        stats.put("tenant_id", stats(new ConnectorPartitionSummary(new long[] {200, 200, 200, 200, 200}, new long[5],
+                new double[] {1, 1, 1, 1, 1}, tenants, tenants, null, null, 3, new long[] {1, 2, 3, 4, 5}), 1000));
+        ScalarOperator nameA = new BinaryPredicateOperator(BinaryType.EQ, NAME, ConstantOperator.createVarchar("a"));
+        PartitionRowsEstimate estimate = CollectedFreshnessRule.apply(PartitionAnalyzedRows.estimate(
+                List.of(nameA, eq(TENANT, 1), ge(TS, "2026-10-03T00:00:00")), PARTITION_COLUMNS, stats,
+                current(stats, Map.of()), Map.of("event_ts", DAY), Double.NaN, columns -> TableChangesSince.UNCHANGED));
+        assertEquals(Set.of("name"), estimate.coveredPartitionColumns());
+        assertEquals(950, estimate.rows(), 0.5);
     }
 
     @Test

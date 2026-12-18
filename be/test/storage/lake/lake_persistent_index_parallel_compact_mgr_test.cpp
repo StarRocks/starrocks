@@ -542,6 +542,85 @@ TEST_F(LakePersistentIndexParallelCompactMgrTest, test_compact_overlapping_sstab
     ASSERT_EQ(output_sstables[0].range().end_key(), sst2.range().end_key());
 }
 
+TEST_F(LakePersistentIndexParallelCompactMgrTest, test_output_bloom_filter_bits_per_key) {
+    using Mgr = LakePersistentIndexParallelCompactMgr;
+    const int32_t old_bits = config::pk_index_large_sstable_bloom_filter_bits_per_key;
+    DeferOp restore([&]() { config::pk_index_large_sstable_bloom_filter_bits_per_key = old_bits; });
+    // The tablet's index holds 1000 bytes of sstables.
+    TabletMetadataPB metadata;
+    for (int filesize : {700, 200, 100}) {
+        metadata.mutable_sstable_meta()->add_sstables()->set_filesize(filesize);
+    }
+    auto make_candidates = [](std::initializer_list<int> filesizes) {
+        std::vector<std::vector<PersistentIndexSstablePB>> candidates;
+        for (int filesize : filesizes) {
+            PersistentIndexSstablePB sst;
+            sst.set_filesize(filesize);
+            candidates.push_back({sst});
+        }
+        return candidates;
+    };
+    // A quarter of the index bytes, split across two filesets, and just below a quarter.
+    const auto large = make_candidates({100, 150});
+    const auto small = make_candidates({100, 149});
+
+    // Default: every output keeps the default bits, even a base-level merge. So does a non-positive value.
+    for (int32_t bits : {10, 0, -1}) {
+        config::pk_index_large_sstable_bloom_filter_bits_per_key = bits;
+        EXPECT_EQ(Mgr::kDefaultBloomFilterBitsPerKey, Mgr::output_bloom_filter_bits_per_key(small, metadata, true));
+        EXPECT_EQ(Mgr::kDefaultBloomFilterBitsPerKey, Mgr::output_bloom_filter_bits_per_key(large, metadata, false));
+    }
+
+    config::pk_index_large_sstable_bloom_filter_bits_per_key = 8;
+    // A base-level merge is large whatever its input size.
+    EXPECT_EQ(8, Mgr::output_bloom_filter_bits_per_key(small, metadata, true));
+    EXPECT_EQ(8, Mgr::output_bloom_filter_bits_per_key(large, metadata, false));
+    EXPECT_EQ(Mgr::kDefaultBloomFilterBitsPerKey, Mgr::output_bloom_filter_bits_per_key(small, metadata, false));
+}
+
+TEST_F(LakePersistentIndexParallelCompactMgrTest, test_compact_with_large_sstable_bloom_filter_bits) {
+    const int32_t old_bits = config::pk_index_large_sstable_bloom_filter_bits_per_key;
+    DeferOp restore([&]() { config::pk_index_large_sstable_bloom_filter_bits_per_key = old_bits; });
+    auto mgr = std::make_unique<LakePersistentIndexParallelCompactMgr>(_tablet_mgr.get());
+    ASSERT_OK(mgr->init());
+
+    PersistentIndexSstablePB sst1, sst2;
+    ASSERT_OK(create_test_sstable("test_sst_1.sst", 0, 1000, &sst1));
+    ASSERT_OK(create_test_sstable("test_sst_2.sst", 500, 1000, &sst2));
+    std::vector<std::vector<PersistentIndexSstablePB>> candidates;
+    candidates.push_back({sst1});
+    candidates.push_back({sst2});
+
+    // Resident filter bytes of the sstables a base-level compaction of |candidates| writes.
+    auto output_filter_bytes = [&]() -> size_t {
+        std::vector<PersistentIndexSstablePB> output_sstables;
+        EXPECT_OK(mgr->compact(candidates, _tablet_metadata, true, &output_sstables));
+        EXPECT_FALSE(output_sstables.empty());
+        size_t bytes = 0;
+        for (const auto& sst_pb : output_sstables) {
+            EXPECT_NE(sst1.filename(), sst_pb.filename());
+            EXPECT_NE(sst2.filename(), sst_pb.filename());
+            auto filepath = _tablet_mgr->sst_location(_tablet_metadata->id(), sst_pb.filename());
+            auto rf = fs::new_random_access_file(RandomAccessFileOptions(), filepath);
+            EXPECT_OK(rf.status());
+            auto sst = std::make_unique<PersistentIndexSstable>();
+            EXPECT_OK(sst->init(std::move(rf).value(), sst_pb, nullptr, true /* need_filter */));
+            bytes += sst->filter_memory_usage();
+        }
+        return bytes;
+    };
+
+    config::pk_index_large_sstable_bloom_filter_bits_per_key = 10;
+    const size_t default_bytes = output_filter_bytes();
+    config::pk_index_large_sstable_bloom_filter_bits_per_key = 6;
+    const size_t low_bytes = output_filter_bytes();
+
+    // 6 bits per key instead of 10.
+    ASSERT_GT(default_bytes, 0u);
+    ASSERT_LT(low_bytes, default_bytes * 7 / 10);
+    ASSERT_GT(low_bytes, default_bytes * 5 / 10);
+}
+
 #if defined(USE_STAROS) && !defined(BUILD_FORMAT_LIB)
 // Overwrite the 1-byte compression-type trailer of the first data block with an
 // invalid value, reproducing the production "Corruption: bad block type" failure.

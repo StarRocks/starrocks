@@ -1,0 +1,6 @@
+-- name: test_assert_true_null_message
+CREATE TABLE t_atn (k INT, b BOOLEAN) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 3 PROPERTIES ("replication_num" = "1");
+INSERT INTO t_atn VALUES (1, true), (2, true), (3, true);
+SELECT k, assert_true(b, CASE WHEN k > 100 THEN 'msg' END) FROM t_atn ORDER BY k;
+SELECT k, assert_true(CASE WHEN k < 100 THEN true END, CASE WHEN k > 100 THEN 'msg' END) FROM t_atn ORDER BY k;
+SELECT k, assert_true(b, 'msg') FROM t_atn ORDER BY k;

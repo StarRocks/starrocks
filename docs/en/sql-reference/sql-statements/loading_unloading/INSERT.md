@@ -46,7 +46,7 @@ You can submit an asynchronous INSERT task using [SUBMIT TASK](ETL/SUBMIT_TASK.m
 | BY NAME       | To match the source and destination columns by their names. **You cannot specify both `column_name` and `BY NAME`.** If it is not specified, the destination columns are mapped one on one in sequence to the source columns, regardless of what the destination column names are.  |
 | PROPERTIES    | Properties of the INSERT job. Each property must be a key-value pair. For supported properties, see [PROPERTIES](#properties). |
 | expression    | Expression that assigns values to the column.                |
-| DEFAULT       | Assigns default value to the column.                         |
+| DEFAULT       | Assigns default value to the column. In `INSERT ... VALUES` into a native StarRocks table, `DEFAULT` inserts SQL `NULL` for a nullable column whose default is `NULL` or unspecified. |
 | query         | Query statement whose result will be loaded into the destination table. It can be any SQL statement supported by StarRocks. |
 | FILES()       | Table function [FILES()](../../sql-functions/table-functions/files.md). You can use this function to unload data into remote storage. |
 
@@ -128,6 +128,19 @@ SELECT * FROM source_wiki_edit;
 - Dynamic Overwrite supports partitions based on mixed expressions.
 
 ## Example
+
+### Insert into native GEO columns (experimental)
+
+For [experimental native GEO tables](../table_bucket_part_index/CREATE_TABLE.md), use explicit WKT or WKB constructors. A `GEOMETRY` value must match the target CRS ignoring ASCII case. Leading zeros remain significant. Implicit casts from strings or binary values and between the two GEO types are unsupported.
+
+This example assumes nullable `location GEOGRAPHY` and `shape GEOMETRY('EPSG:03857')` columns. `DEFAULT` writes SQL `NULL` with or without an explicit `DEFAULT NULL`.
+
+```sql
+INSERT INTO locations (id, location, shape)
+VALUES (1, ST_GeogFromText('POINT (1 2)'),
+           ST_GeomFromText('POINT (1000 2000)', 'EpSg:03857'));
+INSERT INTO locations (id, location, shape) VALUES (2, DEFAULT, DEFAULT);
+```
 
 ### Example 1: General usage
 
