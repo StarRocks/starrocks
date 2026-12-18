@@ -34,7 +34,10 @@
 
 #include "storage/rowset/default_value_column_iterator.h"
 
+#include "column/array_column.h"
 #include "column/column.h"
+#include "column/map_column.h"
+#include "column/nullable_column.h"
 #include "storage/range.h"
 #include "storage/types.h"
 #include "util/mem_util.hpp"
@@ -43,6 +46,14 @@ namespace starrocks {
 
 Status DefaultValueColumnIterator::init(const ColumnIteratorOptions& opts) {
     _opts = opts;
+
+    if (_type_info->type() == TYPE_ARRAY) {
+        _reads_part_of_value = reads_array_offsets_only(_path);
+    } else if (_type_info->type() == TYPE_MAP) {
+        _map_access = map_access(_path);
+        _reads_part_of_value = !_map_access.values;
+    }
+
     // be consistent with segment v1
     // if _has_default_value, we should create default column iterator for this column, and
     // "NULL" is a special default value which means the default value is null.
@@ -94,8 +105,41 @@ Status DefaultValueColumnIterator::init(const ColumnIteratorOptions& opts) {
     return Status::OK();
 }
 
+// Appends |n| rows of the default value to an ARRAY or MAP column the path reads only part of: the part it
+// does not read is filled as ArrayColumnIterator and MapColumnIterator fill it. ARRAY and MAP columns have no
+// default value on this branch, so every row is NULL and holds no element.
+void DefaultValueColumnIterator::_append_part_of_value(size_t n, Column* dst) {
+    DCHECK(_is_default_value_null);
+    Column* data = dst;
+    if (dst->is_nullable()) {
+        auto* nullable = down_cast<NullableColumn*>(dst);
+        uint8_t is_null = 1;
+        nullable->null_column()->append_value_multiple_times(&is_null, n);
+        nullable->set_has_null(true);
+        data = nullable->data_column().get();
+    }
+
+    if (_type_info->type() == TYPE_ARRAY) {
+        auto* array = down_cast<ArrayColumn*>(data);
+        uint32_t end = array->offsets_column()->get_data().back();
+        array->offsets_column()->append_value_multiple_times(&end, n);
+        append_unread_rows(array->elements_column(), 0);
+    } else {
+        auto* map = down_cast<MapColumn*>(data);
+        uint32_t end = map->offsets_column()->get_data().back();
+        map->offsets_column()->append_value_multiple_times(&end, n);
+        if (!_map_access.keys) {
+            append_unread_rows(map->keys_column(), 0);
+        }
+        append_unread_rows(map->values_column(), 0);
+    }
+}
+
 Status DefaultValueColumnIterator::next_batch(size_t* n, Column* dst) {
-    if (_is_default_value_null) {
+    if (_reads_part_of_value) {
+        _append_part_of_value(*n, dst);
+        _current_rowid += *n;
+    } else if (_is_default_value_null) {
         [[maybe_unused]] bool ok = dst->append_nulls(*n);
         _current_rowid += *n;
         DCHECK(ok) << "cannot append null to non-nullable column";
@@ -130,7 +174,9 @@ Status DefaultValueColumnIterator::next_batch(const SparseRange<>& range, Column
     if (to_read == 0) {
         return Status::OK();
     }
-    if (_is_default_value_null) {
+    if (_reads_part_of_value) {
+        _append_part_of_value(to_read, dst);
+    } else if (_is_default_value_null) {
         [[maybe_unused]] bool ok = dst->append_nulls(to_read);
         _current_rowid = range.end();
         DCHECK(ok) << "cannot append null to non-nullable column";

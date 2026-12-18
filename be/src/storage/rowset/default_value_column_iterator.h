@@ -37,6 +37,7 @@
 #include "runtime/mem_pool.h"
 #include "runtime/mem_tracker.h"
 #include "storage/rowset/column_iterator.h"
+#include "storage/rowset/unread_column.h"
 
 namespace starrocks {
 
@@ -47,14 +48,16 @@ using TypeInfoPtr = std::shared_ptr<TypeInfo>;
 class DefaultValueColumnIterator final : public ColumnIterator {
 public:
     DefaultValueColumnIterator(bool has_default_value, std::string default_value, bool is_nullable,
-                               TypeInfoPtr type_info, size_t schema_length, ordinal_t num_rows)
+                               TypeInfoPtr type_info, size_t schema_length, ordinal_t num_rows,
+                               const ColumnAccessPath* path = nullptr)
             : _has_default_value(has_default_value),
               _default_value(std::move(default_value)),
               _is_nullable(is_nullable),
               _type_info(std::move(type_info)),
               _schema_length(schema_length),
               _pool(),
-              _num_rows(num_rows) {}
+              _num_rows(num_rows),
+              _path(path) {}
 
     bool only_nulls() const override { return _is_default_value_null; }
 
@@ -102,6 +105,8 @@ public:
     }
 
 private:
+    void _append_part_of_value(size_t n, Column* dst);
+
     bool _has_default_value;
     std::string _default_value;
     bool _is_nullable;
@@ -116,6 +121,12 @@ private:
     ordinal_t _current_rowid = 0;
     ordinal_t _num_rows = 0;
     bool _may_contain_deleted_row = false;
+
+    // Optional: the access path of the scan, when it prunes subfields.
+    const ColumnAccessPath* _path = nullptr;
+    // Whether |_path| reads only part of an ARRAY or MAP value, and which parts of a MAP it reads.
+    bool _reads_part_of_value = false;
+    MapAccess _map_access;
 };
 
 } // namespace starrocks
