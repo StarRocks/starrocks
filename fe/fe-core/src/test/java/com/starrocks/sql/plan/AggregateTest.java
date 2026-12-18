@@ -33,8 +33,12 @@ import org.apache.commons.lang3.StringUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static com.starrocks.server.WarehouseManager.DEFAULT_WAREHOUSE_ID;
 import static org.hamcrest.CoreMatchers.containsString;
@@ -3845,6 +3849,31 @@ public class AggregateTest extends PlanTestBase {
         } finally {
             connectContext.getSessionVariable().setNewPlanerAggStage(stage);
             connectContext.getSessionVariable().setEnableEliminateAgg(eliminateAgg);
+        }
+    }
+
+    @Test
+    public void testWideAggregateKeepsOneCallPerColumn() throws Exception {
+        int width = 200;
+        String columns = IntStream.range(0, width).mapToObj(i -> ", c" + i + " bigint").collect(Collectors.joining());
+        starRocksAssert.withTable("CREATE TABLE t_wide_sum (k int NOT NULL" + columns + ") " +
+                "DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        try {
+            List<String> items = new ArrayList<>();
+            for (int i = 0; i < width; i++) {
+                items.add(switch (i % 3) {
+                    case 0 -> "sum(c" + i + ")";
+                    case 1 -> "SUM(C" + i + ") + 1";
+                    default -> "sum(c" + i + ") * sum(C" + i + ")";
+                });
+            }
+            String plan = getFragmentPlan("select k, " + String.join(", ", items) + ", sum(C0) + sum(c" + (width - 1) +
+                    ") from t_wide_sum group by k having sum(C3) > 0 order by sum(c7), max(C5)");
+            String expectedOutput = IntStream.range(0, width).mapToObj(i -> "sum(" + (i + 2) + ": c" + i + ")")
+                    .collect(Collectors.joining(", ")) + ", max(7: c5)";
+            assertContains(plan, "output: " + expectedOutput + "\n");
+        } finally {
+            starRocksAssert.dropTable("t_wide_sum");
         }
     }
 }
