@@ -360,6 +360,11 @@ public class FunctionAnalyzer {
     private static void analyzeBuiltinAggFunction(String fnName,
                                                   FunctionParams fnParams,
                                                   FunctionCallExpr functionCallExpr) {
+        if (FunctionSet.FUSED_MULTI_DISTINCT_FUNCTIONS.contains(fnName)) {
+            throw new SemanticException(fnName + " is an internal function and cannot be called directly",
+                    functionCallExpr.getPos());
+        }
+
         if (fnParams.isStar() && !fnName.equals(FunctionSet.COUNT)) {
             throw new SemanticException("'*' can only be used in conjunction with COUNT: " + ExprToSql.toSql(functionCallExpr),
                     functionCallExpr.getPos());
