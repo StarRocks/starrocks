@@ -548,9 +548,6 @@ public final class MetricRepo {
 
     public static List<LeaderAwareGaugeMetric<Long>> GAUGE_ROUTINE_LOAD_LAGS;
 
-    public static volatile List<GaugeMetricImpl<Long>> GAUGE_MEMORY_USAGE_STATS;
-    public static volatile List<GaugeMetricImpl<Long>> GAUGE_OBJECT_COUNT_STATS;
-
     public static Histogram HISTO_CACHE_MISS_RATIO;
     public static GaugeMetricImpl<Float> GAUGE_CACHE_MISS_RATIO_AVERAGE;
     public static GaugeMetricImpl<Float> GAUGE_CACHE_MISS_RATIO_P50;
@@ -587,8 +584,6 @@ public final class MetricRepo {
         }
 
         GAUGE_ROUTINE_LOAD_LAGS = new ArrayList<>();
-        GAUGE_MEMORY_USAGE_STATS = new ArrayList<>();
-        GAUGE_OBJECT_COUNT_STATS = new ArrayList<>();
 
         GAUGE_THRIFT_SERVER_ACCEPTOR_STALL_MS = new GaugeMetric<>(
                 "thrift_server_acceptor_stall_ms", MetricUnit.MILLISECONDS,
@@ -1788,37 +1783,6 @@ public final class MetricRepo {
         } // end for compute nodes
     }
 
-    public static void updateMemoryUsageMetrics() {
-        // Use only previously sampled values. A full memory collection can take database locks.
-        List<GaugeMetricImpl<Long>> memoryUsageGauges = new ArrayList<>();
-        MemoryUsageTracker.MEMORY_USAGE.forEach((moduleName, module) -> {
-            if (module != null) {
-                module.forEach((className, memoryState) -> {
-                    GaugeMetricImpl<Long> metricBytes =
-                            new GaugeMetricImpl<>("memory_usage", MetricUnit.BYTES,
-                                    "The bytes of module");
-                    metricBytes.addLabel(new MetricLabel("module", moduleName));
-                    metricBytes.addLabel(new MetricLabel("className", className));
-                    metricBytes.setValue(memoryState.getCurrentConsumption());
-                    memoryUsageGauges.add(metricBytes);
-                });
-            }
-        });
-
-        List<GaugeMetricImpl<Long>> objectCountGauges = new ArrayList<>();
-        for (MemoryUsageTracker.ObjectCount sample : MemoryUsageTracker.getObjectCounts()) {
-            GaugeMetricImpl<Long> metricCount = new GaugeMetricImpl<>("object_count", MetricUnit.NOUNIT,
-                    "The count of object", sample.count());
-            metricCount.addLabel(new MetricLabel("module", sample.moduleName()));
-            metricCount.addLabel(new MetricLabel("className", sample.className()));
-            metricCount.addLabel(new MetricLabel("objectName", sample.objectName()));
-            objectCountGauges.add(metricCount);
-        }
-
-        GAUGE_MEMORY_USAGE_STATS = memoryUsageGauges;
-        GAUGE_OBJECT_COUNT_STATS = objectCountGauges;
-    }
-
     public static void updateRoutineLoadProcessMetrics() {
         List<RoutineLoadJob> jobs = GlobalStateMgr.getCurrentState().getRoutineLoadMgr().getRoutineLoadJobByState(
                 Sets.newHashSet(RoutineLoadJob.JobState.NEED_SCHEDULE,
@@ -2160,12 +2124,23 @@ public final class MetricRepo {
         }
     }
 
-    private static void collectMemoryUsageMetrics(MetricVisitor visitor) {
-        for (GaugeMetricImpl<Long> metric : GAUGE_MEMORY_USAGE_STATS) {
-            visitor.visit(metric);
-        }
-        for (GaugeMetricImpl<Long> metric : GAUGE_OBJECT_COUNT_STATS) {
-            visitor.visit(metric);
+    @VisibleForTesting
+    static void collectMemoryUsageMetrics(MetricVisitor visitor) {
+        // Only read existing samples. A full memory collection can take database locks.
+        MemoryUsageTracker.MEMORY_USAGE.forEach((moduleName, module) -> module.forEach((className, stat) -> {
+            GaugeMetricImpl<Long> bytes = new GaugeMetricImpl<>("memory_usage", MetricUnit.BYTES,
+                    "The bytes of module", stat.getCurrentConsumption());
+            bytes.addLabel(new MetricLabel("module", moduleName));
+            bytes.addLabel(new MetricLabel("className", className));
+            visitor.visit(bytes);
+        }));
+        for (MemoryUsageTracker.ObjectCount sample : MemoryUsageTracker.getObjectCounts()) {
+            GaugeMetricImpl<Long> count = new GaugeMetricImpl<>("object_count", MetricUnit.NOUNIT,
+                    "The count of object", sample.count());
+            count.addLabel(new MetricLabel("module", sample.moduleName()));
+            count.addLabel(new MetricLabel("className", sample.className()));
+            count.addLabel(new MetricLabel("objectName", sample.objectName()));
+            visitor.visit(count);
         }
     }
 
