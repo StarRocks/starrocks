@@ -45,7 +45,6 @@ target_link_libraries(ConnectorCommon PUBLIC
 
 ADD_BE_LIB(ConnectorHive
         hive/hive_connector.cpp
-        hive/delta_lake_chunk_sink.cpp
         hive/hive_chunk_sink.cpp
         hive/scanner/cache_select_scanner.cpp
         hive/scanner/hdfs_scanner.cpp
@@ -172,6 +171,31 @@ target_link_libraries(ConnectorIceberg PUBLIC
 )
 
 target_link_libraries(ConnectorIceberg PRIVATE
+        Expr
+        Runtime
+        FileSystem
+        ColumnSortCore
+        ColumnCore
+        Base
+        Gutil
+)
+
+ADD_BE_LIB(ConnectorDeltaLake
+        delta_lake/delta_lake_chunk_sink.cpp
+)
+
+target_link_libraries(ConnectorDeltaLake PUBLIC
+        ConnectorCommon
+        ConnectorPrimitive
+        FormatCore
+        FormatParquet
+        ChunkCore
+        Types
+        Common
+        StarRocksGen
+)
+
+target_link_libraries(ConnectorDeltaLake PRIVATE
         Expr
         Runtime
         FileSystem

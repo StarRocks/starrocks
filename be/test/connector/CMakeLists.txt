@@ -92,7 +92,6 @@ add_executable(connector_hive_test
         ${BE_TEST_MACOS_LINK_STUBS}
         hive/hive_test_main.cpp
         hive/hive_connector_test.cpp
-        hive/delta_lake_chunk_sink_test.cpp
         hive/hive_chunk_sink_test.cpp
         hive/scanner/cache_select_scanner_test.cpp
         hive/scanner/hdfs_scanner_json_test.cpp
@@ -254,3 +253,23 @@ if (WITH_CONNECTOR_ELASTICSEARCH)
     target_link_libraries(connector_elasticsearch_test ${CONNECTOR_ELASTICSEARCH_TEST_LINK_LIBS} gtest_main)
     set_target_properties(connector_elasticsearch_test PROPERTIES COMPILE_FLAGS "-fno-access-control")
 endif()
+
+set(CONNECTOR_DELTA_LAKE_TEST_LINK_LIBS
+    ConnectorDeltaLake
+    ${CONNECTOR_COMMON_TEST_DEPENDENCIES}
+    ${STARROCKS_STATIC_LINK_LIBS}
+    ${WL_LINK_DYNAMIC} ${STARROCKS_SYSTEM_LINK_LIBS} ${WRAP_LINKER_FLAGS}
+    ${WL_START_GROUP}
+    gmock
+    gtest
+    ${WL_END_GROUP}
+)
+
+add_executable(connector_delta_lake_test
+        ${BE_TEST_MACOS_LINK_STUBS}
+        ${BE_TEST_JNI_ENV_STUB}
+        delta_lake/delta_lake_test_main.cpp
+        delta_lake/delta_lake_chunk_sink_test.cpp
+)
+target_link_libraries(connector_delta_lake_test ${CONNECTOR_DELTA_LAKE_TEST_LINK_LIBS})
+set_target_properties(connector_delta_lake_test PROPERTIES COMPILE_FLAGS "-fno-access-control")

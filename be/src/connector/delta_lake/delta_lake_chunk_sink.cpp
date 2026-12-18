@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "connector/hive/delta_lake_chunk_sink.h"
+#include "connector/delta_lake/delta_lake_chunk_sink.h"
 
 #include <arrow/util/decimal.h>
 #include <fmt/format.h>

@@ -401,4 +401,5 @@ target_link_libraries(Exec PRIVATE
     ConnectorFile
     ConnectorHive
     ConnectorIceberg
+    ConnectorDeltaLake
 )
