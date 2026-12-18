@@ -18,6 +18,7 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.TableWriteTrait;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.Status;
 import com.starrocks.common.jmockit.Deencapsulation;
@@ -102,6 +103,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -514,6 +516,7 @@ public class PaimonOperationPublicationTest {
     public void testRowLevelDeleteReusesCapturedPaimonTargetAndPublishes() throws Exception {
         PaimonTable capturedTarget = mock(PaimonTable.class);
         when(capturedTarget.isPaimonTable()).thenReturn(true);
+        when(capturedTarget.getWriteTraits()).thenReturn(PaimonTable.WRITE_TRAITS);
         TableRef ref = new TableRef(QualifiedName.of(List.of("p", "db", "t")), null, NodePosition.ZERO);
         DeleteStmt deleteStmt = new DeleteStmt(ref, null, null);
         deleteStmt.setTable(capturedTarget);
@@ -688,7 +691,7 @@ public class PaimonOperationPublicationTest {
             statement = new InsertStmt(target, null, null, null, mock(QueryStatement.class), mode != APPEND,
                     Map.of(), NodePosition.ZERO);
             assertEquals(operation.isOverwrite(), statement.isOverwrite());
-            statement.setTargetTable(new Table(Table.TableType.PAIMON));
+            statement.setTargetTable(tableWithTraits(Table.TableType.PAIMON, PaimonTable.WRITE_TRAITS));
             statement.setOrigStmt(new OriginStatement("insert into p.db.t select 1", 0));
             PlanFragment fragment = mock(PlanFragment.class);
             PaimonTableSink sink = mock(PaimonTableSink.class);
@@ -724,5 +727,15 @@ public class PaimonOperationPublicationTest {
             global.close();
             ConnectContext.remove();
         }
+    }
+
+    // A bare table of the given type that INSERT treats like the table class whose write traits it carries.
+    private static Table tableWithTraits(Table.TableType type, Set<TableWriteTrait> traits) {
+        return new Table(type) {
+            @Override
+            public Set<TableWriteTrait> getWriteTraits() {
+                return traits;
+            }
+        };
     }
 }
