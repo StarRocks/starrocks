@@ -10,6 +10,8 @@ products: [oss, enterprise, cloud, anywhere]
 
 将 `input` 转换成指定数据类型的值，如 `cast (input as BIGINT)` 将当前 `input` 转换为 BIGINT 类型的值。
 
+不同的整数转换为 `DOUBLE` 后可能相等。例如，`9007199254740992` 和 `9007199254740993` 会转换为同一个 `DOUBLE` 值。如需精确匹配整数 ID，请直接比较整数。
+
 从 2.4 版本开始支持将 Array 字符串 和 JSON array 转换为 ARRAY 类型。
 
 :::note
