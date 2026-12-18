@@ -190,10 +190,6 @@ public class MetricCalculator extends TimerTask {
             MetricRepo.updateRoutineLoadProcessMetrics();
         }
 
-        if (Config.memory_tracker_enable)  {
-            MetricRepo.updateMemoryUsageMetrics();
-        }
-
         // Clean up stale routine load lag time metrics
         RoutineLoadLagTimeMetricMgr.getInstance().cleanupStaleMetrics();
 

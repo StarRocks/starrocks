@@ -24,6 +24,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -39,11 +40,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class MemoryUsageMetricsTest {
-    private static String refreshAndExport() {
-        MetricRepo.updateMemoryUsageMetrics();
+    private static String exportMetrics() {
         PrometheusMetricVisitor visitor = new PrometheusMetricVisitor("starrocks_fe");
-        MetricRepo.GAUGE_MEMORY_USAGE_STATS.forEach(visitor::visit);
-        MetricRepo.GAUGE_OBJECT_COUNT_STATS.forEach(visitor::visit);
+        MetricRepo.collectMemoryUsageMetrics(visitor);
         return visitor.build();
     }
 
@@ -59,17 +58,13 @@ class MemoryUsageMetricsTest {
         var previousTasks = MemoryUsageTracker.REFERENCE.put("Task", Map.of("TaskRunManager", tasks));
         var previousTransactions = MemoryUsageTracker.REFERENCE.put("Transaction", Map.of("GlobalTransactionMgr", transactions));
         var previousTaskUsage = MemoryUsageTracker.MEMORY_USAGE.remove("Task");
-        var previousBytes = MetricRepo.GAUGE_MEMORY_USAGE_STATS;
-        var previousCounts = MetricRepo.GAUGE_OBJECT_COUNT_STATS;
         try {
-            MetricRepo.GAUGE_MEMORY_USAGE_STATS = List.of();
-            MetricRepo.GAUGE_OBJECT_COUNT_STATS = List.of();
             String task = "starrocks_fe_object_count{module=\"Task\", className=\"TaskRunManager\", objectName=\"";
             String txn = "starrocks_fe_object_count{module=\"Transaction\", className=\"GlobalTransactionMgr\", "
                     + "objectName=\"Txn\"} ";
 
             MemoryUsageTracker.trackMemory();
-            String first = refreshAndExport();
+            String first = exportMetrics();
             assertTrue(first.contains(task + "PendingTaskRun\"} 0\n"));
             assertTrue(first.contains(task + "RunningTaskRun\"} 1\n"));
             assertTrue(first.contains(task + "HistoryTaskRun\"} 2\n"));
@@ -77,17 +72,17 @@ class MemoryUsageMetricsTest {
             assertFalse(first.contains("starrocks_fe_memory_usage{module=\"Task\""));
 
             MemoryUsageTracker.trackMemory();
-            String second = refreshAndExport();
+            String second = exportMetrics();
             assertTrue(second.contains(task + "PendingTaskRun\"} 500\n"));
             assertTrue(second.contains(task + "RunningTaskRun\"} 3\n"));
             assertTrue(second.contains(task + "HistoryTaskRun\"} 4\n"));
             assertTrue(second.contains(txn + "7\n"));
 
             MemoryUsageTracker.trackMemory();
-            String third = refreshAndExport();
+            String third = exportMetrics();
             assertTrue(third.contains(task + "PendingTaskRun\"} 0\n"));
             assertFalse(third.contains(task + "RunningTaskRun"));
-            assertEquals(third, refreshAndExport());
+            assertEquals(third, exportMetrics());
             verify(tasks, times(3)).estimateCount();
             verify(transactions, times(3)).estimateCount();
             verify(tasks, never()).estimateSize();
@@ -97,8 +92,6 @@ class MemoryUsageMetricsTest {
             MemoryUsageTracker.REFERENCE.compute("Transaction", (key, value) -> previousTransactions);
             MemoryUsageTracker.MEMORY_USAGE.compute("Task", (key, value) -> previousTaskUsage);
             MemoryUsageTracker.trackMemory();
-            MetricRepo.GAUGE_MEMORY_USAGE_STATS = previousBytes;
-            MetricRepo.GAUGE_OBJECT_COUNT_STATS = previousCounts;
         }
     }
 
@@ -161,24 +154,61 @@ class MemoryUsageMetricsTest {
     }
 
     @Test
-    void testBytesRefreshWithUnchangedClassCount() {
-        var previousBytes = MetricRepo.GAUGE_MEMORY_USAGE_STATS;
-        var previousCounts = MetricRepo.GAUGE_OBJECT_COUNT_STATS;
+    void testCaseSensitiveCatalogLabels() {
+        var manager = GlobalStateMgr.getCurrentState().getConnectorMgr();
+        CatalogConnector upper = mock(CatalogConnector.class);
+        CatalogConnector lower = mock(CatalogConnector.class);
+        for (CatalogConnector connector : List.of(upper, lower)) {
+            when(connector.supportMemoryTrack()).thenReturn(true);
+            when(connector.normalConnectorClassName()).thenReturn("IcebergConnector");
+        }
+        when(upper.estimateSize()).thenReturn(100L);
+        when(lower.estimateSize()).thenReturn(900L);
+        when(upper.estimateCount()).thenReturn(Map.of("Table", 1L));
+        when(lower.estimateCount()).thenReturn(Map.of("Table", 9L));
+
+        var previous = new HashMap<>(MemoryUsageTracker.MEMORY_USAGE);
+        manager.addConnector("Cat", upper);
+        manager.addConnector("cat", lower);
         try {
-            MetricRepo.GAUGE_MEMORY_USAGE_STATS = List.of();
-            MetricRepo.GAUGE_OBJECT_COUNT_STATS = List.of();
+            MemoryUsageTracker.MEMORY_USAGE.clear();
+            MemoryUsageTracker.collectMemoryUsage();
+            MemoryUsageTracker.trackMemory();
+            String bytes = "starrocks_fe_memory_usage{module=\"Connector\", className=\"IcebergConnector.";
+            String count = "starrocks_fe_object_count{module=\"Connector\", className=\"IcebergConnector.";
+            String metrics = exportMetrics();
+            assertTrue(metrics.contains(bytes + "Cat\"} 100\n"));
+            assertTrue(metrics.contains(bytes + "cat\"} 900\n"));
+            assertTrue(metrics.contains(count + "Cat\", objectName=\"Table\"} 1\n"));
+            assertTrue(metrics.contains(count + "cat\", objectName=\"Table\"} 9\n"));
+            assertEquals(metrics, exportMetrics());
+            for (CatalogConnector connector : List.of(upper, lower)) {
+                verify(connector).estimateSize();
+                verify(connector, times(2)).estimateCount();
+            }
+        } finally {
+            manager.removeConnector("Cat");
+            manager.removeConnector("cat");
+            MemoryUsageTracker.MEMORY_USAGE.clear();
+            MemoryUsageTracker.MEMORY_USAGE.putAll(previous);
+            MemoryUsageTracker.trackMemory();
+        }
+    }
+
+    @Test
+    void testBytesRefreshWithUnchangedClassCount() {
+        var previous = MemoryUsageTracker.MEMORY_USAGE.get("TestModule");
+        try {
             String metric = "starrocks_fe_memory_usage{module=\"TestModule\", className=\"TestTracker\"} ";
             for (long bytes : List.of(4096L, 1024L, 0L)) {
                 MemoryStat stat = new MemoryStat();
                 stat.setCurrentConsumption(bytes);
                 stat.setCounterMap(Map.of());
                 MemoryUsageTracker.MEMORY_USAGE.put("TestModule", Map.of("TestTracker", stat));
-                assertTrue(refreshAndExport().contains(metric + bytes + "\n"));
+                assertTrue(exportMetrics().contains(metric + bytes + "\n"));
             }
         } finally {
-            MemoryUsageTracker.MEMORY_USAGE.remove("TestModule");
-            MetricRepo.GAUGE_MEMORY_USAGE_STATS = previousBytes;
-            MetricRepo.GAUGE_OBJECT_COUNT_STATS = previousCounts;
+            MemoryUsageTracker.MEMORY_USAGE.compute("TestModule", (key, value) -> previous);
         }
     }
 }
