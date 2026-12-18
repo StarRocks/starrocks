@@ -1,0 +1,85 @@
+-- name: test_grouping_sets_union_rewrite_no_agg
+CREATE DATABASE test_grouping_sets_union_rewrite_no_agg_${uuid0};
+-- result:
+-- !result
+USE test_grouping_sets_union_rewrite_no_agg_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t1 (a INT NOT NULL, b INT NULL) DUPLICATE KEY(a) DISTRIBUTED BY HASH(a) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t1 VALUES (1, 10), (2, 20), (3, 30);
+-- result:
+-- !result
+SET enable_rewrite_groupingsets_to_union_all = true;
+-- result:
+-- !result
+SELECT row_number() OVER (ORDER BY a) AS rn FROM t1 GROUP BY ROLLUP (a, b) ORDER BY rn;
+-- result:
+1
+2
+3
+4
+5
+6
+7
+-- !result
+SELECT a FROM t1 GROUP BY ROLLUP (a, b) ORDER BY a;
+-- result:
+None
+1
+1
+2
+2
+3
+3
+-- !result
+SELECT a, b FROM t1 GROUP BY CUBE (a, b) ORDER BY a, b;
+-- result:
+None	None
+None	10
+None	20
+None	30
+1	None
+1	10
+2	None
+2	20
+3	None
+3	30
+-- !result
+SELECT a FROM t1 GROUP BY ROLLUP (a) ORDER BY a;
+-- result:
+None
+1
+2
+3
+-- !result
+SELECT a, sum(b) FROM t1 GROUP BY ROLLUP (a, b) ORDER BY a, 2;
+-- result:
+None	60
+1	10
+1	10
+2	20
+2	20
+3	30
+3	30
+-- !result
+SET enable_rewrite_groupingsets_to_union_all = false;
+-- result:
+-- !result
+SELECT a, b FROM t1 GROUP BY CUBE (a, b) ORDER BY a, b;
+-- result:
+None	None
+None	10
+None	20
+None	30
+1	None
+1	10
+2	None
+2	20
+3	None
+3	30
+-- !result
+DROP DATABASE test_grouping_sets_union_rewrite_no_agg_${uuid0} FORCE;
+-- result:
+-- !result
