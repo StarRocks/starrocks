@@ -32,6 +32,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
@@ -216,6 +217,18 @@ public class HivePartitionPruneTest extends ConnectorPlanTestBase {
         MockedMetadataMgr metadataMgr = (MockedMetadataMgr) GlobalStateMgr.getCurrentState().getMetadataMgr();
         ConnectorMetadata originalMetadata =
                 metadataMgr.getOptionalMetadata(MockedHiveMetadata.MOCKED_HIVE_CATALOG_NAME).orElseThrow();
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Statistics getTableStatistics(Invocation invocation, OptimizerContext session, String catalogName,
+                                                 com.starrocks.catalog.Table table,
+                                                 Map<ColumnRefOperator, Column> columns,
+                                                 List<PartitionKey> partitionKeys, ScalarOperator predicate) {
+                if (partitionKeys == null) {
+                    sawNullStatsPartitionKeys[0] = true;
+                }
+                return invocation.proceed();
+            }
+        };
         metadataMgr.registerMockedMetadata(MockedHiveMetadata.MOCKED_HIVE_CATALOG_NAME, new MockedHiveMetadata() {
             @Override
             public Optional<List<String>> listPartitionNamesByFilter(
@@ -236,17 +249,6 @@ public class HivePartitionPruneTest extends ConnectorPlanTestBase {
                             "l_shipdate=1998-01-02/l_orderkey=10"));
                 }
                 return Optional.empty();
-            }
-
-            @Override
-            public Statistics getTableStatistics(OptimizerContext session, com.starrocks.catalog.Table table,
-                                                 Map<ColumnRefOperator, Column> columns,
-                                                 List<PartitionKey> partitionKeys, ScalarOperator predicate,
-                                                 long limit, com.starrocks.common.tvr.TvrVersionRange version) {
-                if (partitionKeys == null) {
-                    sawNullStatsPartitionKeys[0] = true;
-                }
-                return super.getTableStatistics(session, table, columns, partitionKeys, predicate, limit, version);
             }
         });
 
