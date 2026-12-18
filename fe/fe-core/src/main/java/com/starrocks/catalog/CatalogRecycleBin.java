@@ -1668,6 +1668,10 @@ public class CatalogRecycleBin extends LeaderDaemon implements Writable, MemoryT
         return Lists.newArrayList(idToDatabase.keySet());
     }
 
+    public synchronized Set<Long> getAllTableIds() {
+        return new HashSet<>(idToTableInfo.columnKeySet());
+    }
+
     public void save(ImageWriter imageWriter) throws IOException, SRMetaBlockException {
         int numJson = 1 + idToDatabase.size() + 1 + idToTableInfo.size()
                 + 1 + idToPartition.size() + 1
