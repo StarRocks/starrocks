@@ -39,6 +39,7 @@
 #include "runtime/mem_pool.h"
 #include "runtime/mem_tracker.h"
 #include "storage/rowset/column_iterator.h"
+#include "storage/rowset/unread_column.h"
 #include "storage/types.h"
 
 namespace starrocks {
@@ -120,6 +121,20 @@ public:
     }
 
 private:
+<<<<<<< HEAD
+=======
+    // Builds the synthetic zone map that describes this iterator's constant output: every row of a
+    // column that is physically absent from the segment carries the same value, so the zone map
+    // degenerates to min == max (or to "all NULL"). Returns false when no sound zone map can be
+    // built, in which case the caller must fall back to the legacy conservative behaviour.
+    bool _build_constant_zone_map(ZoneMapDetail* detail) const;
+
+    void _append_part_of_value(size_t n, Column* dst);
+
+    // True when |pred| reads a zone-map Datum through exactly this column's storage type.
+    bool _predicate_type_matches(const ColumnPredicate* pred) const;
+
+>>>>>>> 0552fb8 ([BugFix] Give ARRAY/MAP columns missing from a segment the same placeholder shape as stored ones (#86519))
     bool _has_default_value;
     std::string _default_value;
     bool _is_nullable;
@@ -141,6 +156,9 @@ private:
     // For missing columns filled by default value, we need this to project STRUCT default datums
     // to match the pruned column shape.
     const ColumnAccessPath* _path = nullptr;
+    // Whether |_path| reads only part of an ARRAY or MAP value, and which parts of a MAP it reads.
+    bool _reads_part_of_value = false;
+    MapAccess _map_access;
 };
 
 } // namespace starrocks
