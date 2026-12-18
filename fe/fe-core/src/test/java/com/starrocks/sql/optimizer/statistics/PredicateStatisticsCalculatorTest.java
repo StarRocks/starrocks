@@ -266,7 +266,8 @@ public class PredicateStatisticsCalculatorTest {
         Statistics result = HistogramStatisticsUtils.estimateInPredicateWithHistogram(
                 columnRef, columnStatistic, constants, false, statistics);
 
-        Assertions.assertEquals(350, (int) result.getOutputRowCount());
+        // apple + banana (110 of the 350 histogram rows); the MCV holds every histogram row, so 'cherry' adds none
+        Assertions.assertEquals(346, (int) result.getOutputRowCount());
         Assertions.assertEquals(3, result.getColumnStatistic(columnRef).getDistinctValuesCount(), 0.001);
         Assertions.assertEquals(0, result.getColumnStatistic(columnRef).getNullsFraction(), 0.001);
     }

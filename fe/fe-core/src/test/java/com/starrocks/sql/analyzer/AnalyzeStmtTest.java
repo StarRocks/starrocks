@@ -399,6 +399,14 @@ public class AnalyzeStmtTest {
     }
 
     @Test
+    public void testHistogramWeightedSampleProperty() {
+        analyzeSuccess("analyze table hive0.tpch.customer update histogram on c_name " +
+                "properties('histogram_weighted_sample' = 'false')");
+        analyzeFail("analyze table db.tbl update histogram on kk1 properties('histogram_weighted_sample' = 'false')",
+                "Property 'histogram_weighted_sample' is only supported for external tables");
+    }
+
+    @Test
     public void testExternalScanCapProperties() {
         // Accepted on external tables.
         analyzeSuccess("analyze table hive0.tpch.customer properties('scan_bytes_cap' = '1073741824')");

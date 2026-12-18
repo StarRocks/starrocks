@@ -98,6 +98,7 @@ public class AnalyzeStmtAnalyzer {
             StatsConstants.EXTERNAL_ANALYZE_SCAN_BYTES_CAP,
             StatsConstants.EXTERNAL_ANALYZE_SCAN_FILES_CAP,
             StatsConstants.EXTERNAL_ANALYZE_SCAN_ROWS_CAP,
+            StatsConstants.EXTERNAL_HISTOGRAM_WEIGHTED_SAMPLE,
 
             //Deprecated , just not throw exception
             StatsConstants.PRO_SAMPLE_RATIO,
@@ -124,7 +125,8 @@ public class AnalyzeStmtAnalyzer {
     private static final List<String> EXTERNAL_ONLY_PROPERTIES = Lists.newArrayList(
             StatsConstants.EXTERNAL_ANALYZE_SCAN_BYTES_CAP,
             StatsConstants.EXTERNAL_ANALYZE_SCAN_FILES_CAP,
-            StatsConstants.EXTERNAL_ANALYZE_SCAN_ROWS_CAP);
+            StatsConstants.EXTERNAL_ANALYZE_SCAN_ROWS_CAP,
+            StatsConstants.EXTERNAL_HISTOGRAM_WEIGHTED_SAMPLE);
 
     public static boolean isSupportedHistogramAnalyzeTableType(Table table) {
         return table.isNativeTableOrMaterializedView() || table.isHiveTable() || table.isIcebergTable();

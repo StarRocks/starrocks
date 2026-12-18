@@ -819,6 +819,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String EXTERNAL_STATS_SCAN_BYTES_CAP = "external_stats_scan_bytes_cap";
     public static final String EXTERNAL_STATS_SCAN_FILES_CAP = "external_stats_scan_files_cap";
     public static final String EXTERNAL_STATS_SCAN_ROWS_CAP = "external_stats_scan_rows_cap";
+    public static final String EXTERNAL_STATS_SCAN_WEIGHTED = "external_stats_scan_weighted";
 
     public static final String ENABLE_ANALYZE_PHASE_PRUNE_COLUMNS = "enable_analyze_phase_prune_columns";
 
@@ -2345,6 +2346,11 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VarAttr(name = EXTERNAL_STATS_SCAN_ROWS_CAP, flag = VariableMgr.INVISIBLE)
     private long externalStatsScanRowsCap = -1;
+
+    // Under a scan cap, pick a size-aware weighted sample (the external histogram job; see
+    // IcebergMetadata#pickWeightedSampleTasks). Honored only on a statistics connection.
+    @VarAttr(name = EXTERNAL_STATS_SCAN_WEIGHTED, flag = VariableMgr.INVISIBLE)
+    private boolean externalStatsScanWeighted = false;
 
     @VarAttr(name = STATISTIC_META_COLLECT_PARALLEL, flag = VariableMgr.INVISIBLE)
     private int statisticMetaCollectParallelism = 10;
@@ -4375,6 +4381,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setExternalStatsScanRowsCap(long externalStatsScanRowsCap) {
         this.externalStatsScanRowsCap = externalStatsScanRowsCap;
+    }
+
+    public boolean isExternalStatsScanWeighted() {
+        return externalStatsScanWeighted;
+    }
+
+    public void setExternalStatsScanWeighted(boolean externalStatsScanWeighted) {
+        this.externalStatsScanWeighted = externalStatsScanWeighted;
     }
 
     public int getStatisticMetaCollectParallelism() {

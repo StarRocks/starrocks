@@ -45,6 +45,7 @@ import com.starrocks.thrift.TIcebergGeoMetadata;
 import com.starrocks.thrift.TIcebergSchema;
 import com.starrocks.thrift.TIcebergSchemaField;
 import com.starrocks.type.ArrayType;
+import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.MapType;
 import com.starrocks.type.PrimitiveType;
@@ -398,6 +399,10 @@ public class IcebergApiConverter {
         fullSchema.add(column);
 
         column = new Column(IcebergTable.ROW_POSITION, IntegerType.BIGINT, true);
+        column.setIsHidden(true);
+        fullSchema.add(column);
+
+        column = new Column(IcebergTable.SAMPLE_WEIGHT, FloatType.DOUBLE, true);
         column.setIsHidden(true);
         fullSchema.add(column);
     }
