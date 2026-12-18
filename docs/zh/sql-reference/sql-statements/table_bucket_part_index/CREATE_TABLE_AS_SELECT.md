@@ -257,3 +257,17 @@ ERROR_MESSAGE: NULL
 ```SQL
 SELECT * FROM order_statistics;
 ```
+
+### 实验性原生 GEO 列
+
+在隔离的存算一体或存算分离测试集群中，启动 FE 前将 [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) 设为 `true`。原生 GEO CTAS 支持在永久内部 OLAP `DUPLICATE KEY` 表中创建可空的标量 `GEOGRAPHY` 和 `GEOMETRY` 值列。请将支持的键列放在首位，GEO 列不能用于键、分区或分桶。
+
+```sql
+CREATE TABLE places
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ('replication_num' = '1')
+AS SELECT 1 AS id,
+          ST_GeogFromText('POINT (1 2)') AS location,
+          ST_GeomFromText('POINT (3 4)', 'EPSG:3857') AS shape;
+```
