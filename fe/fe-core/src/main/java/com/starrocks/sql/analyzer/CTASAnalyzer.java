@@ -20,7 +20,9 @@ import com.starrocks.catalog.TableName;
 import com.starrocks.common.Config;
 import com.starrocks.connector.ConnectorType;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.ColumnDef;
 import com.starrocks.sql.ast.CreateTableAsSelectStmt;
 import com.starrocks.sql.ast.CreateTableStmt;
@@ -115,6 +117,14 @@ public class CTASAnalyzer {
                 ColumnDef columnDef = new ColumnDef(finalColumnNames.get(i), new TypeDef(type), false,
                         null, null, allowNull, ColumnDef.DefaultValueDef.NOT_SET, "");
                 createTableStmt.addColumnDef(columnDef);
+            }
+        } else if (createTableStmt.isOlapEngine() && CatalogMgr.isInternalCatalog(tableNameObject.getCatalog())
+                && keysDesc != null && keysDesc.getKeysType() == KeysType.DUP_KEYS) {
+            // Reuse the original schema while letting CREATE TABLE infer value-column aggregation again.
+            for (ColumnDef columnDef : createTableStmt.getColumnDefs()) {
+                if (!columnDef.isKey() && columnDef.getAggregateType() == AggregateType.NONE) {
+                    columnDef.setAggregateType(null);
+                }
             }
         }
 

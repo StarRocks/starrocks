@@ -28,6 +28,7 @@ import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.ColumnDef;
 import com.starrocks.sql.ast.CreateDbStmt;
 import com.starrocks.sql.ast.CreateTableAsSelectStmt;
+import com.starrocks.sql.ast.CreateTableStmt;
 import com.starrocks.sql.ast.KeysDesc;
 import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.QueryStatement;
@@ -691,6 +692,56 @@ public class CTASAnalyzerTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "DUPLICATE KEY(id) | CAST(NULL AS INT) | true | NONE | DUP_KEYS",
+            "'' | CAST(42 AS INT) | false | NONE | DUP_KEYS",
+            "DUPLICATE KEY(id, tag) | CAST(42 AS INT) | false | | DUP_KEYS",
+            "PRIMARY KEY(id) | CAST(NULL AS INT) | true | REPLACE | PRIMARY_KEYS"
+    })
+    public void testRepeatedAnalysisPreservesKeyAndValueColumns(
+            String keyClause, String value, boolean nullable, AggregateType aggregate, KeysType keysType) throws Exception {
+        ConnectContext ctx = starRocksAssert.getCtx();
+        String sql = "CREATE TABLE repeated_ctas " + keyClause
+                + " DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')"
+                + " AS SELECT CAST('a' AS VARCHAR(10)) AS id, " + value + " AS tag";
+        CreateTableAsSelectStmt stmt = (CreateTableAsSelectStmt) UtFrameUtils.parseStmtWithNewParser(sql, ctx);
+        CreateTableStmt ddl = stmt.getCreateTableStmt();
+        List<ColumnDef> originalDefs = List.copyOf(ddl.getColumnDefs());
+        boolean tagIsKey = aggregate == null;
+
+        for (int pass = 1; pass <= 3; pass++) {
+            if (pass > 1) {
+                Analyzer.analyze(stmt, ctx);
+            }
+            Assertions.assertEquals(keysType, ddl.getKeysDesc().getKeysType());
+            Assertions.assertEquals(tagIsKey ? List.of("id", "tag") : List.of("id"),
+                    ddl.getKeysDesc().getKeysColumnNames());
+            List<ColumnDef> definitions = ddl.getColumnDefs();
+            List<Column> columns = ddl.getColumns();
+            Assertions.assertEquals(2, definitions.size());
+            Assertions.assertEquals(2, columns.size());
+            Assertions.assertSame(originalDefs.get(0), definitions.get(0));
+            Assertions.assertSame(originalDefs.get(1), definitions.get(1));
+            assertCtasColumn(definitions.get(0), columns.get(0), "id", "varchar(10)", true, false, null);
+            assertCtasColumn(definitions.get(1), columns.get(1), "tag", "int(11)", tagIsKey, nullable, aggregate);
+        }
+    }
+
+    private static void assertCtasColumn(ColumnDef definition, Column column, String name, String type, boolean key,
+                                         boolean nullable, AggregateType aggregate) {
+        Assertions.assertEquals(name, definition.getName());
+        Assertions.assertEquals(type, definition.getType().toSql());
+        Assertions.assertEquals(key, definition.isKey());
+        Assertions.assertEquals(nullable, definition.isAllowNull());
+        Assertions.assertEquals(aggregate, definition.getAggregateType());
+        Assertions.assertEquals(name, column.getName());
+        Assertions.assertEquals(definition.getType(), column.getType());
+        Assertions.assertEquals(key, column.isKey());
+        Assertions.assertEquals(nullable, column.isAllowNull());
+        Assertions.assertEquals(aggregate, column.getAggregationType());
+        Assertions.assertEquals(!key, column.isAggregationTypeImplicit());
+    }
 
     private static void assertVarcharLength(TypeDef typeDef, int expectedLength) {
         ScalarType scalarType = (ScalarType) typeDef.getType();

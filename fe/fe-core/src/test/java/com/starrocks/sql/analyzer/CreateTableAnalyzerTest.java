@@ -58,6 +58,13 @@ public class CreateTableAnalyzerTest {
     }
 
     @Test
+    public void testDuplicateKeyRejectsExplicitSum() {
+        analyzeFail("CREATE TABLE duplicate_with_sum (id INT, tag INT SUM) DUPLICATE KEY(id)"
+                        + " DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')",
+                "DUP_KEYS table should not specify aggregate type for non-key column[tag]");
+    }
+
+    @Test
     public void testAnalyze() {
         String sql = "CREATE TABLE test_create_table_db.starrocks_test_table\n" +
                 "(\n" +
