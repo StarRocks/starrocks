@@ -119,15 +119,31 @@ SELECT * FROM source_wiki_edit;
 
 ### 写入原生 GEO 列（实验性）
 
-向[实验性原生 GEO 表](../table_bucket_part_index/CREATE_TABLE.md)写入数据时，请使用显式 WKT 或 WKB 构造函数。`GEOMETRY` 值的 CRS 必须与目标列匹配，比较时忽略 ASCII 字母大小写，但保留前导零的区别。不支持从字符串或二进制值隐式转换为 GEO 类型，也不支持两种 GEO 类型之间的隐式转换。
+向[实验性原生 GEO 表](../table_bucket_part_index/CREATE_TABLE.md)写入 `VARCHAR` 中的 WKT 或 `VARBINARY` 中的 WKB 时，请使用显式构造函数。`GEOMETRY` 值的 CRS 必须与目标列匹配，比较时忽略 ASCII 字母大小写，但保留前导零的区别。不支持从字符串或二进制值隐式转换为 GEO 类型，也不支持两种 GEO 类型之间的隐式转换。
 
-此示例中的 `location GEOGRAPHY` 和 `shape GEOMETRY('EPSG:03857')` 列均可为空。无论是否显式声明 `DEFAULT NULL`，`DEFAULT` 都写入 SQL `NULL`。
+在测试集群上，启动 FE 之前在 `fe.conf` 中将 `enable_experimental_geo_table` 设为 `true`。在 `default_catalog` 下的数据库中运行此示例。无论是否显式声明 `DEFAULT NULL`，`DEFAULT` 都写入 SQL `NULL`。
 
 ```sql
+CREATE TABLE locations (
+    id BIGINT NOT NULL, location GEOGRAPHY NULL, shape GEOMETRY('EPSG:03857') NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+
 INSERT INTO locations (id, location, shape)
 VALUES (1, ST_GeogFromText('POINT (1 2)'),
            ST_GeomFromText('POINT (1000 2000)', 'EpSg:03857'));
 INSERT INTO locations (id, location, shape) VALUES (2, DEFAULT, DEFAULT);
+```
+
+使用 `INSERT SELECT` 时，如果源列和目标列的 GEO 类型及描述符（包括 CRS）一致，就可以直接复制原生 GEO 值。以下示例将 `location` 和 `shape` 复制到 `locations_copy`。
+
+```sql
+CREATE TABLE locations_copy (
+    id BIGINT NOT NULL, location GEOGRAPHY NULL, shape GEOMETRY('EPSG:03857') NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+
+INSERT INTO locations_copy (id, location, shape)
+SELECT id, location, shape
+FROM locations;
 ```
 
 ### 示例一：一般用法
