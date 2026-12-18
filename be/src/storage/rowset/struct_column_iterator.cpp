@@ -184,9 +184,48 @@ StatusOr<std::vector<std::pair<int64_t, int64_t>>> StructColumnIterator::get_io_
         res.insert(res.end(), vec.begin(), vec.end());
     }
 
-    for (size_t i = 0; i < _access_iters.size(); i++) {
-        ASSIGN_OR_RETURN(auto vec, _access_iters[i]->get_io_range_vec(range, dst));
-        res.insert(res.end(), vec.begin(), vec.end());
+    // `dst` is nullptr when the ranges are collected for IO coalescing: the field iterators get nullptr too.
+    if (dst == nullptr) {
+        for (auto* iter : _access_iters) {
+            ASSIGN_OR_RETURN(auto vec, iter->get_io_range_vec(range, nullptr));
+            res.insert(res.end(), vec.begin(), vec.end());
+        }
+        return res;
+    }
+
+    StructColumn* struct_column = nullptr;
+    if (dst->is_nullable()) {
+        struct_column = down_cast<StructColumn*>(down_cast<NullableColumn*>(dst)->data_column_raw_ptr());
+    } else {
+        struct_column = down_cast<StructColumn*>(dst);
+    }
+
+    // Each field iterator has to get its own field column: a nested complex iterator unpacks its `dst` and checks
+    // its nullability against the field's on-disk null flag.
+    const size_t num_fields = struct_column->fields_size();
+    if (num_fields == _access_iters.size()) {
+        // The usual layout: `dst` has only the accessed fields, in order.
+        for (size_t i = 0; i < _access_iters.size(); i++) {
+            ASSIGN_OR_RETURN(auto vec,
+                             _access_iters[i]->get_io_range_vec(range, struct_column->field_column_raw_ptr(i)));
+            res.insert(res.end(), vec.begin(), vec.end());
+        }
+    } else if (num_fields == _field_iters.size()) {
+        // `dst` has every field of the struct while only some are accessed.
+        for (int field_idx = 0; field_idx < static_cast<int>(num_fields); field_idx++) {
+            auto it = _access_index_map.find(field_idx);
+            if (it == _access_index_map.end()) {
+                continue;
+            }
+            ASSIGN_OR_RETURN(auto vec, _access_iters[it->second]->get_io_range_vec(
+                                               range, struct_column->field_column_raw_ptr(field_idx)));
+            res.insert(res.end(), vec.begin(), vec.end());
+        }
+    } else {
+        return Status::InternalError(
+                fmt::format("struct column has {} fields, but the struct has {} fields of which {} "
+                            "are accessed",
+                            num_fields, _field_iters.size(), _access_iters.size()));
     }
     return res;
 }
