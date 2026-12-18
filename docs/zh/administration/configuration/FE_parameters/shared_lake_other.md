@@ -1302,11 +1302,11 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 
 ### `enable_hms_partition_filter_pushdown`
 
-- 默认值: true
+- 默认值: false
 - 类型: Boolean
 - 单位: -
 - 是否可变: Yes
-- 描述: 是否将支持的 Hive `STRING` 分区谓词（`=`、`IN`、部分 `AND` 以及所有分支均可转换的 `OR`）通过 `get_partitions_by_filter` 下推至原生 Hive Metastore（HMS）。仅对使用原生 HMS 且尚未缓存全量分区名的 Hive Catalog 生效。若 Hive Catalog 在 `PROPERTIES` 中显式设置了 `"enable_hms_partition_filter_pushdown"`，则优先使用 Catalog 级配置。若 HMS 返回异常或匹配分区数超过 `hms_partition_filter_pushdown_max_partitions`，FE 会自动回退到 `listPartitionNames`。
+- 描述: 是否将支持的 Hive `STRING` 分区谓词（由 `=`、`IN`、`AND` 及整体可转换的 `OR` 组成的非派生顶层 `AND` 合取项）通过 `get_partitions_by_filter` 下推至原生 Hive Metastore（HMS）。仅对使用原生 HMS 且尚未缓存全量分区名的 Hive Catalog 生效。若 Hive Catalog 在 `PROPERTIES` 中显式设置了 `"enable_hms_partition_filter_pushdown"`，则优先使用 Catalog 级配置。若 HMS 返回异常或匹配分区数超过 `hms_partition_filter_pushdown_max_partitions`，FE 会自动回退到 `listPartitionNames`。
 - 引入版本: -
 
 ### `enable_materialized_view_concurrent_prepare`

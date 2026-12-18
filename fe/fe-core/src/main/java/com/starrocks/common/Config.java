@@ -3618,7 +3618,7 @@ public class Config extends ConfigBase {
 
     @ConfField(mutable = true, comment = "Enable pushing down Hive STRING partition filters (=, IN, AND, OR) " +
             "to HMS via get_partitions_by_filter.")
-    public static boolean enable_hms_partition_filter_pushdown = true;
+    public static boolean enable_hms_partition_filter_pushdown = false;
 
     @ConfField(mutable = true, comment = "Maximum number of partitions that may be fetched via HMS " +
             "get_partitions_by_filter before falling back to listPartitionNames (checked by requesting N + 1 " +

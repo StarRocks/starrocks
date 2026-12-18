@@ -1266,11 +1266,11 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 
 ### `enable_hms_partition_filter_pushdown`
 
-- Default: true
+- Default: false
 - Type: Boolean
 - Unit: -
 - Is mutable: Yes
-- Description: Whether to push down supported Hive `STRING` partition predicates (`=`, `IN`, partial `AND`, and `OR` when every branch can be converted) to native Hive Metastore (HMS) via `get_partitions_by_filter`. Only effective for native HMS-backed Hive catalogs when full partition names are not already cached. A Hive catalog that sets `"enable_hms_partition_filter_pushdown"` in `PROPERTIES` overrides this global setting. If HMS returns an error or the matched partition count exceeds `hms_partition_filter_pushdown_max_partitions`, FE falls back to `listPartitionNames`.
+- Description: Whether to push down supported Hive `STRING` partition predicates (non-derived top-level `AND` conjuncts built from `=`, `IN`, `AND`, and `OR` where each pushed conjunct converts wholly) to native Hive Metastore (HMS) via `get_partitions_by_filter`. Only effective for native HMS-backed Hive catalogs when full partition names are not already cached. A Hive catalog that sets `"enable_hms_partition_filter_pushdown"` in `PROPERTIES` overrides this global setting. If HMS returns an error or the matched partition count exceeds `hms_partition_filter_pushdown_max_partitions`, FE falls back to `listPartitionNames`.
 - Introduced in: -
 
 ### `enable_materialized_view_concurrent_prepare`
