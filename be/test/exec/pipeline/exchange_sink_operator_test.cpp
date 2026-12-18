@@ -1115,4 +1115,368 @@ TEST_F(SinkBufferCancelTest, notify_when_last_sender_leaves_after_cancel) {
     EXPECT_TRUE(observer.notified_finished);
 }
 
+class ImmediateReplyInternalService : public starrocks::PInternalService {
+public:
+    void transmit_chunk(google::protobuf::RpcController* /*controller*/,
+                        const starrocks::PTransmitChunkParams* request, starrocks::PTransmitChunkResult* response,
+                        google::protobuf::Closure* done) override {
+        num_requests.fetch_add(1, std::memory_order_relaxed);
+        if (request != nullptr && !request->eos()) {
+            num_data_requests.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (response != nullptr) {
+            response->mutable_status()->set_status_code(0);
+        }
+        done->Run();
+    }
+
+    std::atomic<int> num_requests{0};
+    std::atomic<int> num_data_requests{0};
+};
+
+class SinkBufferMemTrackerTest : public SinkBufferCancelTest {
+protected:
+    void SetUp() override {
+        SinkBufferCancelTest::SetUp();
+
+        // Replace the base fixture's parentless instance_mem_tracker with a multi-level hierarchy
+        // (root -> query_pool -> query -> instance) so consume_without_root / release_without_root
+        // update instance, query, and query_pool while leaving root untouched.
+        _factory.reset();
+        _sink_buffer.reset();
+        _fragment_context.reset();
+        _runtime_state.reset();
+        _query_context->set_query_execution_services(nullptr);
+        _query_context.reset();
+
+        _root_tracker = std::make_unique<MemTracker>(-1, "test_root", nullptr);
+        _query_pool_tracker =
+                std::make_unique<MemTracker>(MemTrackerType::QUERY_POOL, -1, "test_query_pool", _root_tracker.get());
+
+        _query_context = std::make_shared<QueryContext>();
+        _query_context->set_query_execution_services(&_exec_env->query_execution_services());
+        _query_context->init_mem_tracker(-1, _query_pool_tracker.get());
+
+        TQueryOptions query_options;
+        query_options.__set_query_timeout(300);
+        TQueryGlobals query_globals;
+        _runtime_state = std::make_shared<RuntimeState>(_fragment_id, query_options, query_globals,
+                                                        &_exec_env->query_execution_services(), _exec_env);
+        _query_context->attach_to_runtime_state(_runtime_state.get());
+        _runtime_state->init_mem_trackers(_query_context->mem_tracker());
+
+        _fragment_context = std::make_shared<FragmentContext>();
+        _fragment_context->set_fragment_instance_id(_fragment_id);
+        _fragment_context->set_runtime_state(std::shared_ptr{_runtime_state});
+        _runtime_state->set_fragment_ctx(_fragment_context.get(), &_fragment_context->fragment_runtime_state());
+        _runtime_state->set_fragment_dict_state(_fragment_context->dict_state());
+    }
+
+    void TearDown() override {
+        // Destroy child trackers (instance -> query) before their parents (query_pool -> root).
+        _factory.reset();
+        _sink_buffer.reset();
+        _fragment_context.reset();
+        _runtime_state.reset();
+        if (_query_context != nullptr) {
+            _query_context->set_query_execution_services(nullptr);
+            _query_context.reset();
+        }
+        _query_pool_tracker.reset();
+        _root_tracker.reset();
+    }
+
+    std::shared_ptr<SinkBuffer> make_multi_dest_sink_buffer(int port, const std::vector<TUniqueId>& dest_ids) {
+        TNetworkAddress addr;
+        addr.__set_hostname("127.0.0.1");
+        addr.__set_port(port);
+
+        std::vector<TPlanFragmentDestination> destinations;
+        destinations.reserve(dest_ids.size());
+        for (const auto& dest_id : dest_ids) {
+            TPlanFragmentDestination dest;
+            dest.__set_fragment_instance_id(dest_id);
+            dest.__set_brpc_server(addr);
+            destinations.emplace_back(std::move(dest));
+        }
+        return std::make_shared<SinkBuffer>(_fragment_context.get(), destinations, /*is_dest_merge*/ false);
+    }
+
+    void expect_tracker_consumption(int64_t expected_bytes) {
+        EXPECT_EQ(_runtime_state->instance_mem_tracker()->consumption(), expected_bytes);
+        EXPECT_EQ(_query_context->mem_tracker()->consumption(), expected_bytes);
+        EXPECT_EQ(_query_pool_tracker->consumption(), expected_bytes);
+        EXPECT_EQ(_root_tracker->consumption(), 0);
+    }
+
+    std::unique_ptr<MemTracker> _root_tracker;
+    std::unique_ptr<MemTracker> _query_pool_tracker;
+};
+
+// Broadcast channels share a single brpc attachment. Its logical memory must be accounted once on
+// instance/query/query_pool trackers while any destination RPC is in flight and released once when
+// the last destination completes, never driving trackers negative by K * attachment_size.
+TEST_F(SinkBufferMemTrackerTest, broadcast_shared_attachment_accounted_once_and_never_negative) {
+    constexpr int kNumDests = 4;
+    // Exceed 16 KiB (2 x 8 KiB IOBuf blocks) to exercise butil::IOBuf BigView copy/swap/clear paths.
+    constexpr size_t kAttachmentBytes = 32 * 1024;
+
+    brpc::Server server;
+    HangingInternalService service(/*expected_requests*/ kNumDests);
+    brpc::ServerOptions options;
+    options.num_threads = kNumDests + 2;
+    ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+    ASSERT_EQ(server.Start(0, &options), 0);
+    const int port = server.listen_address().port;
+    DeferOp stop_server([&] {
+        service.release.count_down();
+        server.Stop(0);
+        server.Join();
+    });
+
+    std::vector<TUniqueId> dest_ids;
+    for (int i = 0; i < kNumDests; ++i) {
+        dest_ids.emplace_back(make_dest_id(/*lo*/ 5000 + i));
+    }
+    auto buffer = make_multi_dest_sink_buffer(port, dest_ids);
+    buffer->incr_sinker(_runtime_state.get());
+
+    auto stub = std::make_shared<PInternalService_RecoverableStub>(server.listen_address(), "");
+    ASSERT_OK(stub->reset_channel());
+
+    {
+        butil::IOBuf shared_attachment;
+        shared_attachment.append(std::string(kAttachmentBytes, 'a'));
+        auto guard = SinkBuffer::create_attachment_mem_guard(_runtime_state.get(), shared_attachment.size());
+        ASSERT_NE(guard.get(), nullptr);
+        expect_tracker_consumption(static_cast<int64_t>(kAttachmentBytes));
+
+        for (const auto& dest_id : dest_ids) {
+            auto request = make_request(dest_id, port, stub);
+            request.attachment = shared_attachment;
+            request.attachment_mem_guard = guard;
+            ASSERT_OK(buffer->add_request(request));
+        }
+    }
+
+    ASSERT_TRUE(service.received.wait_for(std::chrono::seconds(10)));
+    // Still in flight across all K destinations: charged once, never negative and never Kx.
+    expect_tracker_consumption(static_cast<int64_t>(kAttachmentBytes));
+
+    // Allow all K RPCs to complete successfully.
+    service.release.count_down();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (buffer->_total_in_flight_rpc.load() > 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(buffer->_total_in_flight_rpc.load(), 0);
+    expect_tracker_consumption(0);
+
+    buffer->cancel_one_sinker(_runtime_state.get());
+    while (!buffer->is_finished() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(buffer->is_finished());
+}
+
+// Direct SinkBuffer::add_request() callers (without a pre-created guard) must stay balanced on
+// both normal RPC completion and RPC cancellation.
+TEST_F(SinkBufferMemTrackerTest, direct_add_request_balanced_across_success_and_cancel) {
+    brpc::Server server;
+    FirstRepliesInternalService service(/*expected_held_requests*/ 1);
+    brpc::ServerOptions options;
+    options.num_threads = 4;
+    ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+    ASSERT_EQ(server.Start(0, &options), 0);
+    const int port = server.listen_address().port;
+    DeferOp stop_server([&] {
+        service.release.count_down();
+        server.Stop(0);
+        server.Join();
+    });
+
+    auto dest_id = make_dest_id(/*lo*/ 5100);
+    auto buffer = make_remote_sink_buffer(port, dest_id);
+    buffer->incr_sinker(_runtime_state.get());
+
+    auto stub = std::make_shared<PInternalService_RecoverableStub>(server.listen_address(), "");
+    ASSERT_OK(stub->reset_channel());
+
+    // First RPC completes immediately via success_function.
+    {
+        auto req1 = make_request(dest_id, port, stub);
+        req1.attachment.append(std::string(2048, 'x'));
+        ASSERT_OK(buffer->add_request(req1));
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (buffer->_total_in_flight_rpc.load() > 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(buffer->_total_in_flight_rpc.load(), 0);
+    ASSERT_EQ(service.num_requests.load(), 1);
+    expect_tracker_consumption(0);
+
+    // Second RPC stays in flight and is aborted via cancel_one_sinker -> failed_function.
+    auto req2 = make_request(dest_id, port, stub);
+    req2.attachment.append(std::string(3072, 'y'));
+    ASSERT_OK(buffer->add_request(req2));
+    ASSERT_TRUE(service.held.wait_for(std::chrono::seconds(10)));
+    expect_tracker_consumption(3072);
+
+    buffer->cancel_one_sinker(_runtime_state.get());
+    while (!buffer->is_finished() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(buffer->is_finished());
+    expect_tracker_consumption(0);
+}
+
+// Unsent requests still queued in SinkBuffer when cancelled must release their memory cleanly when
+// SinkBuffer is destroyed, and requests added after _is_finishing must not leak or go negative.
+TEST_F(SinkBufferMemTrackerTest, queued_unsent_requests_released_on_buffer_destroy_and_finishing) {
+    brpc::Server server;
+    HangingInternalService service(/*expected_requests*/ 1);
+    brpc::ServerOptions options;
+    options.num_threads = 2;
+    ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+    ASSERT_EQ(server.Start(0, &options), 0);
+    const int port = server.listen_address().port;
+    DeferOp stop_server([&] {
+        service.release.count_down();
+        server.Stop(0);
+        server.Join();
+    });
+
+    auto dest_id = make_dest_id(/*lo*/ 5200);
+    auto buffer = make_remote_sink_buffer(port, dest_id);
+    buffer->incr_sinker(_runtime_state.get());
+
+    auto stub = std::make_shared<PInternalService_RecoverableStub>(server.listen_address(), "");
+    ASSERT_OK(stub->reset_channel());
+
+    // First request is sent and held in flight; second stays queued behind it because the first
+    // packet to a destination must finish before any subsequent packet is dispatched.
+    auto req1 = make_request(dest_id, port, stub);
+    req1.attachment.append(std::string(1024, 'a'));
+    ASSERT_OK(buffer->add_request(req1));
+    ASSERT_TRUE(service.received.wait_for(std::chrono::seconds(10)));
+
+    auto req2 = make_request(dest_id, port, stub);
+    req2.attachment.append(std::string(2048, 'b'));
+    ASSERT_OK(buffer->add_request(req2));
+    expect_tracker_consumption(1024 + 2048);
+
+    // Cancelling aborts req1 (releasing 1024 bytes) while req2 stays queued until ~SinkBuffer().
+    buffer->cancel_one_sinker(_runtime_state.get());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!buffer->is_finished() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(buffer->is_finished());
+    expect_tracker_consumption(2048);
+
+    // Requests submitted after _is_finishing must be dropped cleanly without leaking or going negative.
+    {
+        auto req3 = make_request(dest_id, port, stub);
+        req3.attachment.append(std::string(4096, 'c'));
+        req3.attachment_mem_guard =
+                SinkBuffer::create_attachment_mem_guard(_runtime_state.get(), req3.attachment.size());
+        ASSERT_OK(buffer->add_request(req3));
+        EXPECT_TRUE(req3.attachment.empty());
+        EXPECT_EQ(req3.attachment_mem_guard.get(), nullptr);
+    }
+    expect_tracker_consumption(2048);
+
+    // Destroying SinkBuffer clears queued req2 and releases the remaining 2048 bytes.
+    buffer.reset();
+    expect_tracker_consumption(0);
+}
+
+// End-to-end broadcast through ExchangeSinkOperator::push_chunk() and set_finishing() across
+// multiple remote destinations must keep instance/query/query_pool trackers balanced at zero.
+TEST_F(SinkBufferMemTrackerTest, exchange_sink_broadcast_end_to_end_mem_tracker) {
+    constexpr int kNumDests = 3;
+    constexpr int kNumChunks = 5;
+
+    brpc::Server server;
+    ImmediateReplyInternalService service;
+    brpc::ServerOptions options;
+    options.num_threads = 4;
+    ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+    ASSERT_EQ(server.Start(0, &options), 0);
+    const int port = server.listen_address().port;
+    DeferOp stop_server([&] {
+        server.Stop(0);
+        server.Join();
+    });
+
+    BthreadTimer timer;
+    ASSERT_OK(timer.start());
+    BrpcStubCache cache(&timer);
+    RpcServices rpc_services;
+    rpc_services.brpc_stub_cache = &cache;
+    QueryExecutionServices query_execution_services = _exec_env->query_execution_services();
+    query_execution_services.rpc = &rpc_services;
+    _runtime_state->set_query_execution_services(&query_execution_services);
+    DeferOp restore_services(
+            [&] { _runtime_state->set_query_execution_services(&_exec_env->query_execution_services()); });
+
+    _fragment_context->prepare_pass_through_chunk_buffer();
+    DeferOp destroy_pass_through([&] { _fragment_context->destroy_pass_through_chunk_buffer(); });
+
+    const int64_t prev_batch_bytes = config::max_transmit_batched_bytes;
+    config::max_transmit_batched_bytes = 1;
+    DeferOp restore_batch_bytes([&] { config::max_transmit_batched_bytes = prev_batch_bytes; });
+
+    TNetworkAddress addr;
+    addr.__set_hostname("127.0.0.1");
+    addr.__set_port(port);
+
+    std::vector<TPlanFragmentDestination> destinations;
+    destinations.reserve(kNumDests);
+    for (int i = 0; i < kNumDests; ++i) {
+        TPlanFragmentDestination dest;
+        dest.__set_fragment_instance_id(make_dest_id(/*lo*/ 6000 + i));
+        dest.__set_brpc_server(addr);
+        destinations.emplace_back(std::move(dest));
+    }
+
+    auto sink_buffer = std::make_shared<SinkBuffer>(_fragment_context.get(), destinations, /*is_dest_merge*/ false);
+    auto factory = std::make_shared<ExchangeSinkOperatorFactory>(
+            0, 0, sink_buffer, TPartitionType::UNPARTITIONED, destinations,
+            /*is_pipeline_level_shuffle*/ false, /*num_shuffles_per_channel*/ 1,
+            /*sender_id*/ 0, /*dest_node_id*/ 0, /*partition_exprs*/ std::vector<ExprContext*>(),
+            /*enable_exchange_pass_through*/ false, /*enable_exchange_perf*/ false, _fragment_context.get(),
+            /*output_columns*/ std::vector<int32_t>(),
+            /*bucket_properties*/ std::vector<TBucketProperty>());
+    factory->set_runtime_state(_runtime_state.get());
+    ASSERT_OK(factory->prepare(_runtime_state.get()));
+
+    auto op = factory->create(1, 0);
+    ASSERT_OK(op->prepare(_runtime_state.get()));
+    ASSERT_OK(op->prepare_local_state(_runtime_state.get()));
+
+    for (int i = 0; i < kNumChunks; ++i) {
+        ASSERT_OK(op->push_chunk(_runtime_state.get(), make_payload_chunk(/*num_rows*/ 64, /*json_payload*/ false)));
+    }
+    // Buffer one more chunk below the batch threshold so set_finishing() also exercises the
+    // broadcast flush path (_chunk_request != nullptr) in addition to push_chunk().
+    config::max_transmit_batched_bytes = 1 << 20;
+    ASSERT_OK(op->push_chunk(_runtime_state.get(), make_payload_chunk(/*num_rows*/ 64, /*json_payload*/ false)));
+    ASSERT_OK(op->set_finishing(_runtime_state.get()));
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!sink_buffer->is_finished() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(sink_buffer->is_finished());
+
+    op->close(_runtime_state.get());
+    factory->close(_runtime_state.get());
+
+    EXPECT_GE(service.num_data_requests.load(), kNumDests * (kNumChunks + 1));
+    EXPECT_GE(service.num_requests.load(), kNumDests * (kNumChunks + 2));
+    expect_tracker_consumption(0);
+}
+
 } // namespace starrocks::pipeline
