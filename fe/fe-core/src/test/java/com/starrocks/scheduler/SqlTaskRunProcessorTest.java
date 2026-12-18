@@ -54,6 +54,24 @@ public class SqlTaskRunProcessorTest {
     }
 
     @Test
+    public void testKilledRewriteDoesNotStartInsert() throws Exception {
+        OptimizeTask task = new OptimizeTask("optimize-cancelled");
+        task.setSource(Constants.TaskSource.INSERT);
+        task.setDbName("db1");
+        task.setDefinition("INSERT INTO t SELECT 1");
+        TaskRun run = TaskRunBuilder.newBuilder(task).build();
+        run.initStatus(UUID.randomUUID().toString(), System.currentTimeMillis());
+        run.kill();
+        ConnectContext previous = ConnectContext.get();
+        try {
+            Assertions.assertEquals(Constants.TaskRunState.FAILED, run.executeTaskRun());
+            Assertions.assertEquals("TaskRun killed before SQL execution", run.getStatus().getErrorMessage());
+        } finally {
+            ConnectContext.set(previous);
+        }
+    }
+
+    @Test
     public void testAuditClientIpSetForSubmitTaskInsert(@Mocked StatementBase mockStmt,
                                                         @Mocked com.starrocks.mysql.MysqlChannel mockChannel)
             throws Exception {

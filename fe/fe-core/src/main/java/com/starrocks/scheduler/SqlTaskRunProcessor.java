@@ -52,6 +52,12 @@ public class SqlTaskRunProcessor extends BaseTaskRunProcessor {
 
             executor = StmtExecutor.newInternalExecutor(ctx, sqlStmt);
             ctx.setExecutor(executor);
+            // Pair with TaskRun.kill() after publishing the executor. Either we observe the kill
+            // here, or the cancelling thread sees this executor when it calls runCtx.kill().
+            if (context.getTaskRun() != null && context.getTaskRun().isKilled()) {
+                ctx.getState().setError("TaskRun killed before SQL execution");
+                return Constants.TaskRunState.FAILED;
+            }
             ctx.setMultiStmt(false);
             ctx.setThreadLocalInfo();
             executor.addRunningQueryDetail(sqlStmt);
