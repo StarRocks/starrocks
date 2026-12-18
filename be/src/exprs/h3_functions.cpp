@@ -204,7 +204,7 @@ struct H3ArrayBuilder {
         _row_begin = values->size();
         values->resize_uninitialized(_row_begin + capacity);
         // H3 can write through the corresponding unsigned type of the BIGINT storage.
-        static_assert(std::is_same_v<H3Index, std::make_unsigned_t<int64_t> >);
+        static_assert(std::is_same_v<H3Index, std::make_unsigned_t<int64_t>>);
         auto* cells = reinterpret_cast<H3Index*>(values->get_data().data() + _row_begin);
         if (zero_fill) std::memset(cells, 0, capacity * sizeof(H3Index));
         return cells;
@@ -615,13 +615,13 @@ public:
     }
 
     size_t vertex_count() const { return _vertex_count; }
-    const std::vector<std::vector<LatLng> >& vertices() const { return _vertices; }
+    const std::vector<std::vector<LatLng>>& vertices() const { return _vertices; }
     int64_t slots = 0;
 
 private:
     H3PolygonComponent() = default;
-    std::vector<std::vector<LatLng> > _vertices;
-    std::vector< ::GeoLoop> _holes;
+    std::vector<std::vector<LatLng>> _vertices;
+    std::vector<::GeoLoop> _holes;
     size_t _vertex_count = 0;
 };
 
