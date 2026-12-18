@@ -19,10 +19,12 @@
 #include <algorithm>
 
 #include "base/testutil/parallel_test.h"
+#include "base/utility/defer_op.h"
 #include "column/column_helper.h"
 #include "column/const_column.h"
 #include "column/nullable_column.h"
 #include "column/vectorized_fwd.h"
+#include "common/config_local_io_fwd.h"
 #include "testutil/column_test_helper.h"
 
 namespace starrocks {
@@ -709,6 +711,54 @@ PARALLEL_TEST(BinaryColumnTest, test_immutable_bytes_size_binary_column) {
     col->append_string("hello"); // 5 bytes
     col->append_string("world"); // 5 bytes
     EXPECT_EQ(col->immutable_data().immutable_bytes_size(), 10);
+}
+
+// BinaryImmContainer::operator[] reads the bytes and offsets it recorded: check it against get_slice() over 32-bit and
+// 64-bit offsets and over bytes the column only views.
+PARALLEL_TEST(BinaryColumnTest, test_immutable_data_matches_get_slice) {
+    std::vector<std::string> values;
+    for (size_t i = 0; i < 1000; ++i) {
+        values.emplace_back(std::string(i % 17, static_cast<char>('a' + i % 26)));
+    }
+    auto check = [&](const BinaryColumn& column) {
+        const auto data = column.immutable_data();
+        ASSERT_EQ(values.size(), data.size());
+        for (size_t i = 0; i < values.size(); ++i) {
+            ASSERT_EQ(column.get_slice(i), data[i]) << "row " << i;
+            ASSERT_EQ(values[i], data[i].to_string()) << "row " << i;
+        }
+    };
+
+    auto small = BinaryColumn::create();
+    for (const auto& v : values) {
+        small->append(Slice(v));
+    }
+    ASSERT_FALSE(small->get_offset().is_large());
+    check(*small);
+
+    auto large = BinaryColumn::create();
+    large->get_offset().ensure_width_for_value(uint64_t{1} << 32);
+    ASSERT_TRUE(large->get_offset().is_large());
+    for (const auto& v : values) {
+        large->append(Slice(v));
+    }
+    check(*large);
+
+    const bool old_zero_copy = config::enable_zero_copy_from_page_cache;
+    config::enable_zero_copy_from_page_cache = true;
+    DeferOp restore_zero_copy([old_zero_copy] { config::enable_zero_copy_from_page_cache = old_zero_copy; });
+    auto owner = std::make_shared<std::string>();
+    BinaryColumn::Offsets offsets;
+    offsets.emplace_back(0);
+    for (const auto& v : values) {
+        owner->append(v);
+        offsets.emplace_back(owner->size());
+    }
+    ContainerResource resource(owner, owner->data(), owner->size());
+    auto viewed = BinaryColumn::create(std::move(resource), std::move(offsets));
+    // The column reads the bytes where the owner keeps them.
+    ASSERT_EQ(owner->data(), viewed->get_string_begin());
+    check(*viewed);
 }
 
 // ---- append(const Column& src, size_t offset, size_t count) ----
