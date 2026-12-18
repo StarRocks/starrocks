@@ -92,7 +92,6 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
-import javax.net.ssl.SSLException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -144,8 +143,16 @@ public class ArrowFlightSqlServiceImplTest {
         }
 
         @Override
-        FlightClient createClient(String host, int port, boolean peerIsFe) throws SSLException {
-            return createdClient != null ? createdClient : super.createClient(host, port, peerIsFe);
+        FlightClient getOrCreateClient(String key, String host, int port) throws Exception {
+            if (createdClient == null) {
+                return super.getOrCreateClient(key, host, port);
+            }
+            FlightClient cached = getClientFromCacheForTesting(key);
+            if (cached != null) {
+                return cached;
+            }
+            addToCacheForTesting(key, createdClient);
+            return createdClient;
         }
 
         @Override
