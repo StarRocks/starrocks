@@ -24,6 +24,7 @@
 #include "exprs/decimal_binary_function.h"
 #include "exprs/function_context.h"
 #include "exprs/function_helper.h"
+#include "exprs/int_div_by_const.h"
 #include "exprs/unary_function.h"
 
 namespace starrocks {
@@ -413,6 +414,9 @@ public:
                 return VectorizedDiv::template evaluate<Type>(l, r);
             }
         } else {
+            if (auto remainder = int_div_mod_by_const<Type, true>(l, r); remainder != nullptr) {
+                return remainder;
+            }
             return VectorizedUnstrictBinaryFunction<RValueCheckZeroImpl, modImpl>::evaluate<Type>(l, r);
         }
     }
