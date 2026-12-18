@@ -17,7 +17,6 @@ package com.starrocks.sql.plan;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
-<<<<<<< HEAD
 import com.starrocks.analysis.ArithmeticExpr;
 import com.starrocks.analysis.ArraySliceExpr;
 import com.starrocks.analysis.BetweenPredicate;
@@ -56,11 +55,8 @@ import com.starrocks.analysis.Subquery;
 import com.starrocks.analysis.TableName;
 import com.starrocks.analysis.VarBinaryLiteral;
 import com.starrocks.catalog.Function;
-import com.starrocks.catalog.Type;
-=======
 import com.starrocks.catalog.FunctionSet;
-import com.starrocks.catalog.TableName;
->>>>>>> 890c6a6 ([BugFix] Reject a non-constant second argument of trim / ltrim / rtrim (#87383))
+import com.starrocks.catalog.Type;
 import com.starrocks.common.FeConstants;
 import com.starrocks.qe.GlobalVariable;
 import com.starrocks.sql.analyzer.AnalyzerUtils;

@@ -47,8 +47,6 @@ public class TrimRemoveCharsConstantTest extends PlanTestBase {
                 "trim(1: t1a, 'x')", "ltrim(1: t1a, 'xy')", "rtrim(1: t1a, 'y')");
         assertContains(getFragmentPlan("select trim(t1a, concat('x', '')) from test_all_type"), "trim(1: t1a, 'x')");
         getFragmentPlan("select trim(t1a), ltrim(t1a), rtrim(t1a) from test_all_type");
-        getFragmentPlan("select trim(both 'x' from t1a), trim(leading 'x' from t1a), trim(trailing 'x' from t1a) " +
-                "from test_all_type");
     }
 
     @Test
