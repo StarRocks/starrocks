@@ -269,8 +269,10 @@ public class DeleteAnalyzer {
         AnalyzerUtils.setIcebergWriteBranch(tableRelation, table, deleteStatement.getTargetBranch());
         Relation relation = tableRelation;
         if (deleteStatement.getUsingRelations() != null) {
-            for (Relation r : deleteStatement.getUsingRelations()) {
-                relation = new JoinRelation(null, relation, r, null, false);
+            List<Relation> usingRelations = deleteStatement.getUsingRelations();
+            for (int i = 0; i < usingRelations.size(); i++) {
+                relation = new JoinRelation(null, relation, usingRelations.get(i), null,
+                        deleteStatement.isLateralUsingRelation(i));
             }
             // a row joined to several USING rows must be deleted once, or the delete file counts it twice
             selectList.setIsDistinct(true);
@@ -421,8 +423,10 @@ public class DeleteAnalyzer {
 
         Relation relation = new TableRelation(tableName);
         if (deleteStatement.getUsingRelations() != null) {
-            for (Relation r : deleteStatement.getUsingRelations()) {
-                relation = new JoinRelation(null, relation, r, null, false);
+            List<Relation> usingRelations = deleteStatement.getUsingRelations();
+            for (int i = 0; i < usingRelations.size(); i++) {
+                relation = new JoinRelation(null, relation, usingRelations.get(i), null,
+                        deleteStatement.isLateralUsingRelation(i));
             }
         }
         SelectRelation selectRelation =
