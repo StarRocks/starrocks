@@ -57,6 +57,7 @@
 #include "exprs/expr_context.h"
 #include "exprs/unary_function.h"
 #include "gutil/casts.h"
+#include "gutil/strings/fastmem.h"
 #include "runtime/exception.h"
 #include "runtime/runtime_state.h"
 #include "types/datetime_value.h"
@@ -142,8 +143,33 @@ struct CastFn {
     };
 // clang-format on
 
+// Converts a number [-]HHMMSS to int64_t. Returns false for a NaN, an infinity or a number out of the range of int64_t,
+// whose conversion to an integer would be undefined.
+template <typename Type>
+static inline bool time_literal_to_int64(const Type& value, int64_t* result) {
+    if constexpr (std::is_floating_point_v<Type>) {
+        // -2^63 and 2^63 are exact in a double, so every value strictly between them fits in int64_t.
+        if (!(value > -9223372036854775808.0 && value < 9223372036854775808.0)) {
+            return false;
+        }
+    } else if constexpr (std::is_same_v<Type, int128_t>) {
+        if (value < std::numeric_limits<int64_t>::min() || value > std::numeric_limits<int64_t>::max()) {
+            return false;
+        }
+    }
+    *result = static_cast<int64_t>(value);
+    return true;
+}
+
+// True if the number [-]HHMMSS is not a time: its minutes or seconds are above 59, or it doesn't fit in int64_t.
 DEFINE_UNARY_FN_WITH_IMPL(TimeCheck, value) {
-    return ((uint64_t)value % 100 > 59 || (uint64_t)value % 10000 > 5959);
+    int64_t literal;
+    if (!time_literal_to_int64(value, &literal)) {
+        return true;
+    }
+    // The absolute value, in unsigned arithmetic: -INT64_MIN does not fit in int64_t.
+    const uint64_t abs = literal < 0 ? 0 - static_cast<uint64_t>(literal) : literal;
+    return abs % 100 > 59 || abs % 10000 > 5959;
 }
 
 // boolean cast implements
@@ -1104,11 +1130,18 @@ DEFINE_UNARY_FN_WITH_IMPL(DateToTime, value) {
     return 0;
 }
 
+// The number [-]HHMMSS as a TIME in seconds: 4000 is 00:40:00 and -10 is -00:00:10.
 DEFINE_UNARY_FN_WITH_IMPL(NumberToTime, value) {
-    uint64_t data = value;
-    uint64_t hour = data / 10000;
-    uint64_t min = (data / 100) % 100;
-    uint64_t sec = data % 100;
+    int64_t literal;
+    if (!time_literal_to_int64(value, &literal)) {
+        // TimeCheck makes such a number NULL
+        return 0;
+    }
+    // Integer division and % truncate toward zero, so the hours, minutes and seconds all carry the sign of the number.
+    // |literal| < 2^63, so |hour| < 2^63 / 10000 and the seconds can't overflow.
+    const int64_t hour = literal / 10000;
+    const int64_t min = literal / 100 % 100;
+    const int64_t sec = literal % 100;
     return (hour * 60 + min) * 60 + sec;
 }
 
@@ -1369,12 +1402,28 @@ public:
                         RETURN_IF(!l->getType()->isFloatingPointTy(),
                                   Status::JitCompileError("Check overflow failed, data type is not float point"));
 
-                        auto* max = llvm::ConstantFP::get(l->getType(),
-                                                          static_cast<double>(std::numeric_limits<ToCppType>::max()));
-                        auto* min = llvm::ConstantFP::get(
-                                l->getType(), static_cast<double>(std::numeric_limits<ToCppType>::lowest()));
-                        max_overflow = b.CreateFCmpOGT(l, max);
-                        min_overflow = b.CreateFCmpOLT(l, min);
+                        if constexpr (std::is_integral_v<ToCppType>) {
+                            // The bounds of check_signed_number_overflow, which the interpreted cast uses: the integer
+                            // max 2^n - 1 rounds up to 2^n in floating point, so "value > max" let 2^n through and the
+                            // conversion wrapped (CAST(CAST(BIGINT_MAX AS DOUBLE) AS BIGINT) gave INT64_MIN). The
+                            // value must lie in [lowest, 2^n); the ordered comparisons also put NaN out of range.
+                            auto* lower = llvm::ConstantFP::get(
+                                    l->getType(),
+                                    static_cast<double>(floating_to_integral_lower_bound<FromCppType, ToCppType>));
+                            auto* upper = llvm::ConstantFP::get(
+                                    l->getType(),
+                                    static_cast<double>(floating_to_integral_upper_bound<FromCppType, ToCppType>));
+                            auto* in_range = b.CreateAnd(b.CreateFCmpOGE(l, lower), b.CreateFCmpOLT(l, upper));
+                            max_overflow = b.CreateNot(in_range);
+                            min_overflow = b.getFalse();
+                        } else {
+                            auto* max = llvm::ConstantFP::get(
+                                    l->getType(), static_cast<double>(std::numeric_limits<ToCppType>::max()));
+                            auto* min = llvm::ConstantFP::get(
+                                    l->getType(), static_cast<double>(std::numeric_limits<ToCppType>::lowest()));
+                            max_overflow = b.CreateFCmpOGT(l, max);
+                            min_overflow = b.CreateFCmpOLT(l, min);
+                        }
                     }
 
                     auto* is_overflow = b.CreateOr(max_overflow, min_overflow);
@@ -1472,29 +1521,63 @@ DEFINE_STRING_UNARY_FN_WITH_IMPL(DoubleCastToString, v) {
     return {buf, len};
 }
 
-// clang-format off
 // The StringUnaryFunction templace is defined in unary_function.h
 // This place is a trait for this, it's for performance.
 // CastToString will copy string when returning value,
 // it will consume 400ms when casting 10^8 rows.
 // It's better to eliminate the CastToString overload.
+// Sizes the bytes for the longest possible value up front and writes each row straight into
+// them, like the temporal casts below: appending row by row with bytes.insert() costs an
+// out-of-line vector range insert per row, plus regrowth whenever a value outgrows the
+// reserve. When the values turn out much shorter than the longest one, the bytes are shrunk
+// to fit so that a column of small numbers does not keep the whole reserve.
+template <LogicalType FromType>
+inline ColumnPtr int_cast_to_string_in_place(const ColumnPtr& v1) {
+    using FromCppType = RunTimeCppType<FromType>;
+    // digits10 + 1 digits, plus a sign; LARGEINT spells out its 39 digits.
+    constexpr size_t kMaxLen = FromType == TYPE_LARGEINT ? 40 : std::numeric_limits<FromCppType>::digits10 + 2;
+    const auto& r1 = ColumnHelper::cast_to_raw<FromType>(v1)->get_data();
+    auto result = RunTimeColumnType<TYPE_VARCHAR>::create();
+    const size_t size = v1->size();
+    auto& offset = result->get_offset();
+    offset.resize(size + 1);
+    auto& bytes = result->get_bytes();
+    bytes.resize(kMaxLen * size);
+    char* dst = reinterpret_cast<char*>(bytes.data());
+    size_t off = 0;
+    for (size_t i = 0; i < size; ++i) {
+        const FromCppType v = r1[i];
+        if constexpr (FromType == TYPE_LARGEINT) {
+            // fmt::format_int has no __int128 overload: values in the int64 range (the usual
+            // case) take it, only wider ones are formatted as __int128.
+            if (v >= std::numeric_limits<int64_t>::min() && v <= std::numeric_limits<int64_t>::max()) {
+                auto f = fmt::format_int(static_cast<int64_t>(v));
+                strings::memcpy_inlined(dst + off, f.data(), f.size());
+                off += f.size();
+            } else {
+                off = fmt::format_to(dst + off, "{}", v) - dst;
+            }
+        } else {
+            auto f = fmt::format_int(v);
+            strings::memcpy_inlined(dst + off, f.data(), f.size());
+            off += f.size();
+        }
+        DCHECK_LE(off, kMaxLen * (i + 1));
+        offset.set(i + 1, off);
+    }
+    bytes.resize(off);
+    if (bytes.capacity() > off + off / 2) {
+        bytes.shrink_to_fit();
+    }
+    return result;
+}
+
+// clang-format off
 #define DEFINE_INT_CAST_TO_STRING(FROM_TYPE, TO_TYPE)                                                       \
     template <>                                                                                             \
     template <>                                                                                             \
     inline ColumnPtr StringUnaryFunction<CastToString>::evaluate<FROM_TYPE, TO_TYPE>(const ColumnPtr& v1) { \
-        auto& r1 = ColumnHelper::cast_to_raw<FROM_TYPE>(v1)->get_data();                                    \
-        auto result = RunTimeColumnType<TO_TYPE>::create();                                                 \
-        auto& offset = result->get_offset();                                                                \
-        offset.resize(v1->size() + 1);                                                                      \
-        auto& bytes = result->get_bytes();                                                                  \
-        bytes.reserve(sizeof(RunTimeColumnType<FROM_TYPE>) * v1->size());                                   \
-        int size = v1->size();                                                                              \
-        for (int i = 0; i < size; ++i) {                                                                    \
-            auto f = fmt::format_int(r1[i]);                                                                \
-            bytes.insert(bytes.end(), (uint8_t*)f.data(), (uint8_t*)f.data() + f.size());                   \
-            offset.set(i + 1, bytes.size());                                                               \
-        }                                                                                                   \
-        return result;                                                                                      \
+        return int_cast_to_string_in_place<FROM_TYPE>(v1);                                                  \
     }
 // clang-format on
 
@@ -1503,6 +1586,7 @@ DEFINE_INT_CAST_TO_STRING(TYPE_TINYINT, TYPE_VARCHAR);
 DEFINE_INT_CAST_TO_STRING(TYPE_SMALLINT, TYPE_VARCHAR);
 DEFINE_INT_CAST_TO_STRING(TYPE_INT, TYPE_VARCHAR);
 DEFINE_INT_CAST_TO_STRING(TYPE_BIGINT, TYPE_VARCHAR);
+DEFINE_INT_CAST_TO_STRING(TYPE_LARGEINT, TYPE_VARCHAR);
 
 // Specialized temporal-to-string: writes directly into the bytes buffer via to_string(char*, n),
 // avoiding per-row std::string allocation + copy that the generic StringUnaryFunction path does.

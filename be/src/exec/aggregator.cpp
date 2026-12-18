@@ -17,12 +17,14 @@
 #include <algorithm>
 #include <memory>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 
 #include "column/chunk.h"
 #include "column/column_helper.h"
 #include "column/nullable_column.h"
 #include "column/vectorized_fwd.h"
+#include "common/config_cow_fwd.h"
 #include "common/config_exec_flow_fwd.h"
 #include "common/logging.h"
 #include "common/runtime_profile.h"
@@ -1961,6 +1963,57 @@ Status Aggregator::convert_hash_map_to_chunk(int32_t chunk_size, ChunkPtr* chunk
 void Aggregator::build_hash_set(size_t chunk_size) {
     _hash_set_variant.visit(
             [&](auto& hash_set) { hash_set->build_hash_set(chunk_size, _group_by_columns, _mem_pool.get()); });
+}
+
+void Aggregator::build_hash_set_with_new_keys(size_t chunk_size) {
+    _hash_set_variant.visit([&](auto& hash_set) {
+        hash_set->build_hash_set_with_new_keys(chunk_size, _group_by_columns, _mem_pool.get(), &_streaming_selection);
+    });
+}
+
+Status Aggregator::output_new_distinct_keys(ChunkPtr* chunk) {
+    const size_t num_rows = _streaming_selection.size();
+    const bool all_new = SIMD::count_zero(_streaming_selection) == 0;
+    const auto& slots = _use_intermediate_as_output() ? _intermediate_tuple_desc->slots() : _output_tuple_desc->slots();
+    // With COW, group by columns may share sub-columns (e.g. map_keys(m) and m), so filtering them in place would
+    // filter a shared sub-column twice. Copy the selected rows into fresh columns instead.
+    const bool copy = config::enable_cow_optimization;
+    Buffer<uint32_t> indexes;
+    std::unordered_map<const Column*, ColumnPtr> copied;
+    if (copy) {
+        indexes.reserve(num_rows);
+        for (uint32_t i = 0; i < num_rows; i++) {
+            if (_streaming_selection[i]) indexes.push_back(i);
+        }
+    }
+    ChunkPtr result_chunk = std::make_shared<Chunk>();
+    for (size_t i = 0; i < _group_by_columns.size(); i++) {
+        if (_group_by_columns[i]->is_constant()) {
+            _group_by_columns[i] =
+                    ColumnHelper::unfold_const_column(_group_by_types[i].result_type, num_rows, _group_by_columns[i]);
+        }
+        if (copy) {
+            auto& out = copied[_group_by_columns[i].get()];
+            if (out == nullptr) {
+                auto dst = _group_by_columns[i]->clone_empty();
+                dst->append_selective(*_group_by_columns[i], indexes.data(), 0, indexes.size());
+                out = std::move(dst);
+            }
+            // The rvalue overload detaches a column that is already in the chunk, so each slot owns its column.
+            ColumnPtr col = out;
+            result_chunk->append_column(std::move(col), slots[i]->id());
+            continue;
+        }
+        // Several group by expressions may share one column: filter it only once.
+        if (!all_new && _group_by_columns[i]->size() == num_rows) {
+            _group_by_columns[i]->as_mutable_raw_ptr()->filter(_streaming_selection);
+        }
+        ColumnPtr col = _group_by_columns[i];
+        result_chunk->append_column(std::move(col), slots[i]->id());
+    }
+    // The source counts these rows when it hands them downstream, so the sink does not touch _num_rows_returned.
+    *chunk = std::move(result_chunk);
+    return Status::OK();
 }
 
 void Aggregator::build_hash_set_with_selection(size_t chunk_size) {

@@ -66,6 +66,7 @@ import com.starrocks.sql.ast.QualifiedName;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.TableRef;
+import com.starrocks.sql.ast.UpdateStmt;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.plan.ExecPlan;
@@ -537,6 +538,39 @@ public class PaimonOperationPublicationTest {
                     fixture.operation, fixture.context);
             assertEquals(QueryState.MysqlStateType.OK, fixture.queryState.getStateType());
             verifyNoInteractions(fixture.transactions, fixture.loads);
+        }
+    }
+
+    @Test
+    public void testRowLevelUpdateReusesCapturedPaimonTargetAndPublishes() throws Exception {
+        for (long loadedRows : List.of(1L, 0L)) {
+            PaimonTable capturedTarget = mock(PaimonTable.class);
+            when(capturedTarget.isPaimonTable()).thenReturn(true);
+            UpdateStmt updateStmt = (UpdateStmt) SqlParser.parseSingleStatement(
+                    "update p.db.t set v = 10 where id = 1", 0);
+            updateStmt.setTable(capturedTarget);
+            updateStmt.setOrigStmt(new OriginStatement("update p.db.t set v = 10 where id = 1", 0));
+
+            try (Fixture fixture = new Fixture(APPEND, loadedRows, 0)) {
+                doAnswer(invocation -> {
+                    fixture.operation.transition(PaimonSinkExtra.PublicationState.WRITING,
+                            PaimonSinkExtra.PublicationState.PREPARED);
+                    fixture.operation.transition(PaimonSinkExtra.PublicationState.PREPARED,
+                            PaimonSinkExtra.PublicationState.COMMITTED);
+                    return null;
+                }).when(fixture.metadata).finishSink(eq("p"), eq("db"), eq("t"), anyList(), isNull(),
+                        eq(fixture.operation), eq(fixture.context));
+
+                StmtExecutor dmlExecutor = new StmtExecutor(fixture.context, updateStmt);
+                dmlExecutor.handleDMLStmt(fixture.plan, updateStmt);
+
+                verify(fixture.metadata, never()).getTable(any(ConnectContext.class), anyString(), anyString(),
+                        anyString());
+                verify(fixture.metadata).finishSink("p", "db", "t", fixture.profile.getSinkCommitInfos(), null,
+                        fixture.operation, fixture.context);
+                assertEquals(QueryState.MysqlStateType.OK, fixture.queryState.getStateType());
+                verifyNoInteractions(fixture.transactions, fixture.loads);
+            }
         }
     }
 

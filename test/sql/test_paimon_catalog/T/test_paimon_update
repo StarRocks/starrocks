@@ -1,0 +1,64 @@
+-- name: test_paimon_update_primary_key
+function: create_paimon_ddl_catalog("paimon_upd_${uuid0}", "${uuid0}")
+set paimon_reader_mode = 'native';
+set pipeline_dop = 4;
+create database paimon_upd_${uuid0}.writer_db;
+create table paimon_upd_${uuid0}.writer_db.pk_rows (id bigint not null, p varchar(32) not null, value varchar(64), score int not null, alt_score int not null) primary key(id, p) partition by(p) properties ('bucket'='4', 'bucket-key'='id', 'file.format'='parquet');
+insert into paimon_upd_${uuid0}.writer_db.pk_rows values (1, 'a', 'one', 10, 100), (2, 'a', 'two', 20, 200), (3, 'b', 'three', 30, 300), (4, 'c', 'four', 40, 400);
+update paimon_upd_${uuid0}.writer_db.pk_rows set value = concat(value, '_v2'), score = score + 5 where p = 'a' and id = 1;
+update paimon_upd_${uuid0}.writer_db.pk_rows set score = alt_score, alt_score = score where p = 'a' and id = 2;
+update paimon_upd_${uuid0}.writer_db.pk_rows set value = default where p = 'b' and id = 3;
+update paimon_upd_${uuid0}.writer_db.pk_rows set value = 'subq' where id in (select id from paimon_upd_${uuid0}.writer_db.pk_rows where p = 'c');
+with target_ids as (select id from paimon_upd_${uuid0}.writer_db.pk_rows where p = 'c') update paimon_upd_${uuid0}.writer_db.pk_rows set value = 'cte' where id in (select id from target_ids);
+update paimon_upd_${uuid0}.writer_db.pk_rows set value = 'no_match' where id = 999;
+[ORDER]select id, p, value, score, alt_score from paimon_upd_${uuid0}.writer_db.pk_rows order by id;
+function: create_paimon_ddl_catalog("paimon_upd_reader_${uuid0}", "${uuid0}")
+set paimon_reader_mode = 'jni';
+[ORDER]select id, p, value, score, alt_score from paimon_upd_reader_${uuid0}.writer_db.pk_rows order by id;
+set paimon_reader_mode = 'native';
+create table paimon_upd_${uuid0}.writer_db.pk_seq_rows (id int not null, seq bigint not null, value varchar(64)) primary key(id) properties ('bucket'='2', 'file.format'='parquet', 'sequence.field'='seq');
+insert into paimon_upd_${uuid0}.writer_db.pk_seq_rows values (1, 100, 'init_a'), (2, 200, 'init_b');
+update paimon_upd_${uuid0}.writer_db.pk_seq_rows set value = 'updated_a' where id = 1;
+[ORDER]select id, seq, value from paimon_upd_${uuid0}.writer_db.pk_seq_rows order by id;
+set paimon_reader_mode = 'jni';
+[ORDER]select id, seq, value from paimon_upd_reader_${uuid0}.writer_db.pk_seq_rows order by id;
+set paimon_reader_mode = 'native';
+create table paimon_upd_${uuid0}.writer_db.pk_ignore_del (id int not null, value varchar(64)) primary key(id) properties ('bucket'='2', 'file.format'='parquet', 'ignore-delete'='true');
+insert into paimon_upd_${uuid0}.writer_db.pk_ignore_del values (1, 'before'), (2, 'keep');
+update paimon_upd_${uuid0}.writer_db.pk_ignore_del set value = 'after' where id = 1;
+[ORDER]select id, value from paimon_upd_${uuid0}.writer_db.pk_ignore_del order by id;
+set paimon_reader_mode = 'jni';
+[ORDER]select id, value from paimon_upd_reader_${uuid0}.writer_db.pk_ignore_del order by id;
+CLEANUP {
+  set catalog default_catalog;
+  drop table if exists paimon_upd_${paimon_ddl_warehouse_id}.writer_db.pk_ignore_del;
+  drop table if exists paimon_upd_${paimon_ddl_warehouse_id}.writer_db.pk_seq_rows;
+  drop table if exists paimon_upd_${paimon_ddl_warehouse_id}.writer_db.pk_rows;
+  drop database if exists paimon_upd_${paimon_ddl_warehouse_id}.writer_db;
+  drop catalog if exists paimon_upd_reader_${paimon_ddl_warehouse_id};
+  drop catalog if exists paimon_upd_${paimon_ddl_warehouse_id};
+} END CLEANUP
+
+-- name: test_paimon_update_rejections
+function: create_paimon_ddl_catalog("paimon_upd_${uuid0}", "${uuid0}")
+create database paimon_upd_${uuid0}.writer_db;
+create table paimon_upd_${uuid0}.writer_db.append_rows (id int not null, value varchar(32)) properties ('bucket'='-1', 'file.format'='parquet');
+create table paimon_upd_${uuid0}.writer_db.pk_rows (id int not null, p varchar(16) not null, value varchar(32), req int not null) primary key(id, p) partition by(p) properties ('bucket'='2', 'file.format'='parquet');
+create table paimon_upd_${uuid0}.writer_db.pk_seq (id int not null, seq bigint not null, value varchar(32)) primary key(id) properties ('bucket'='2', 'file.format'='parquet', 'sequence.field'='seq');
+create table paimon_upd_${uuid0}.writer_db.pk_dv (id int not null, value varchar(32)) primary key(id) properties ('bucket'='2', 'file.format'='parquet', 'deletion-vectors.enabled'='true');
+function: assert_query_error_contains("update paimon_upd_${uuid0}.writer_db.append_rows set value = 'x' where id = 1", "primary-key tables")
+function: assert_query_error_contains("update paimon_upd_${uuid0}.writer_db.pk_rows set value = 'x'", "must specify where clause")
+function: assert_query_error_contains("update paimon_upd_${uuid0}.writer_db.pk_rows set id = 2 where id = 1", "primary key column")
+function: assert_query_error_contains("update paimon_upd_${uuid0}.writer_db.pk_rows set p = 'b' where id = 1", "primary key column")
+function: assert_query_error_contains("update paimon_upd_${uuid0}.writer_db.pk_rows set req = null where id = 1", "does not allow NULL values")
+function: assert_query_error_contains("update paimon_upd_${uuid0}.writer_db.pk_seq set seq = 5 where id = 1", "sequence.field column")
+function: assert_query_error_contains("update paimon_upd_${uuid0}.writer_db.pk_dv set value = 'x' where id = 1", "deletion-vectors.enabled")
+CLEANUP {
+  set catalog default_catalog;
+  drop table if exists paimon_upd_${paimon_ddl_warehouse_id}.writer_db.pk_dv;
+  drop table if exists paimon_upd_${paimon_ddl_warehouse_id}.writer_db.pk_seq;
+  drop table if exists paimon_upd_${paimon_ddl_warehouse_id}.writer_db.pk_rows;
+  drop table if exists paimon_upd_${paimon_ddl_warehouse_id}.writer_db.append_rows;
+  drop database if exists paimon_upd_${paimon_ddl_warehouse_id}.writer_db;
+  drop catalog if exists paimon_upd_${paimon_ddl_warehouse_id};
+} END CLEANUP

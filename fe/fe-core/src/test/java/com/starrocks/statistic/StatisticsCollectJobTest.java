@@ -1428,8 +1428,8 @@ public class StatisticsCollectJobTest extends PlanTestNoneDBBase {
         Assertions.assertEquals(50, collectSqlList.size());
     }
 
-    // The aggregate shape collects every column of a partition with one aggregation and unpivots its single
-    // row, so columns are not split by parallelism and there is no per-column fan-out of the scan.
+    // The aggregate shape collects every column of a partition with one query and unpivots its result rows.
+    // Non-Iceberg connectors keep one scan regardless of parallelism.
     @Test
     public void testExternalFullStatisticsAggregateShape() {
         String saved = Config.connector_table_analyze_collect_sql_shape;
@@ -1453,10 +1453,84 @@ public class StatisticsCollectJobTest extends PlanTestNoneDBBase {
                         "'" + task.getPartitionName() + "', 'c1', c0_0, c0_1, c0_2, c0_3, c0_4, c0_5 FROM agg_cte");
                 Assertions.assertFalse(task.getSql().contains("base_cte_table"));
                 Assertions.assertFalse(task.getSql().contains("GROUP BY"));
+                Assertions.assertFalse(task.hasScanBranches());
+                Assertions.assertEquals(8, ExternalFullStatisticsCollectJob.pipelineDopForTask(
+                        task.getScanBranchCount(), 8, 4));
             }
             assertContains(tasks.toString(), "`par_col` = 0", "`par_col` = 1", "`par_col` = 2");
+
+            for (ExternalFullStatisticsCollectJob.CollectTask task : collectJob.buildCollectSQLList(2)) {
+                assertContains(task.getSql(), "WITH agg_cte AS (SELECT ");
+                Assertions.assertFalse(task.getSql().contains("agg_cte_0 AS (SELECT "));
+                Assertions.assertFalse(task.hasScanBranches());
+            }
         } finally {
             Config.connector_table_analyze_collect_sql_shape = saved;
+        }
+    }
+
+    @Test
+    public void testExternalFullStatisticsAggregateShapeScanBranches() {
+        String saved = Config.connector_table_analyze_collect_sql_shape;
+        int savedColumnsPerBranch = Config.connector_table_analyze_columns_per_branch;
+        Config.connector_table_analyze_collect_sql_shape = "agg";
+        try {
+            Database database = connectContext.getGlobalStateMgr().getMetadataMgr()
+                    .getDb(connectContext, "iceberg0", "partitioned_transforms_db");
+            Table table = connectContext.getGlobalStateMgr().getMetadataMgr()
+                    .getTable(connectContext, "iceberg0", "partitioned_transforms_db", "t0_year");
+            ExternalFullStatisticsCollectJob collectJob = (ExternalFullStatisticsCollectJob)
+                    StatisticsCollectJobFactory.buildExternalStatisticsCollectJob("iceberg0", database, table, null,
+                            Lists.newArrayList("id", "data", "ts"),
+                            StatsConstants.AnalyzeType.FULL, StatsConstants.ScheduleType.ONCE, Maps.newHashMap());
+            int partitions = collectJob.getPartitionNames().size();
+            Assertions.assertTrue(partitions > 0);
+            List<ExternalFullStatisticsCollectJob.CollectTask> tasks = collectJob.buildCollectSQLList(1);
+            Assertions.assertEquals(partitions, tasks.size());
+            for (ExternalFullStatisticsCollectJob.CollectTask task : tasks) {
+                assertContains(task.getSql(), "WITH agg_cte AS (SELECT ");
+                Assertions.assertFalse(task.hasScanBranches());
+            }
+
+            Config.connector_table_analyze_columns_per_branch = 0;
+            // parallelism 2 -> width ceil(3/2)=2 -> 2 independent scan branches per partition query.
+            List<ExternalFullStatisticsCollectJob.CollectTask> branchedTasks = collectJob.buildCollectSQLList(2);
+            Assertions.assertEquals(partitions, branchedTasks.size());
+            for (ExternalFullStatisticsCollectJob.CollectTask task : branchedTasks) {
+                assertContains(task.getSql(), "WITH agg_cte_0 AS (SELECT ", "agg_cte_1 AS (SELECT ",
+                        "FROM agg_cte_0", "FROM agg_cte_1");
+                Assertions.assertFalse(task.getSql().contains("WITH agg_cte AS ("));
+                Assertions.assertTrue(task.hasScanBranches());
+                Assertions.assertEquals(4, ExternalFullStatisticsCollectJob.pipelineDopForTask(
+                        task.getScanBranchCount(), 8, 4));
+            }
+            // A configured minimum column width caps branches: width 3 covers all 3 columns -> one scan.
+            Config.connector_table_analyze_columns_per_branch = 3;
+            for (ExternalFullStatisticsCollectJob.CollectTask task : collectJob.buildCollectSQLList(4)) {
+                assertContains(task.getSql(), "WITH agg_cte AS (SELECT ");
+                Assertions.assertFalse(task.hasScanBranches());
+            }
+            // A positive scan cap keeps the shared single scan (no duplicate sampling / enumeration).
+            Config.connector_table_analyze_columns_per_branch = 0;
+            collectJob.prepareScanBudget(1024, 10, 1000, 1L);
+            for (ExternalFullStatisticsCollectJob.CollectTask task : collectJob.buildCollectSQLList(2)) {
+                assertContains(task.getSql(), "WITH agg_cte AS (SELECT ");
+                Assertions.assertFalse(task.hasScanBranches());
+            }
+            // Each partition remains its own query; with 3 columns and P=8 -> 3 branches, dop=8/3=2.
+            collectJob.prepareScanBudget(0, 0, 0, 1L);
+            List<ExternalFullStatisticsCollectJob.CollectTask> perPartitionTasks = collectJob.buildCollectSQLList(8);
+            Assertions.assertEquals(partitions, perPartitionTasks.size());
+            for (ExternalFullStatisticsCollectJob.CollectTask task : perPartitionTasks) {
+                Assertions.assertEquals(1, task.getPartitionNames().size());
+                Assertions.assertEquals(3, task.getScanBranchCount());
+                assertContains(task.getSql(), "WITH agg_cte_0 AS (SELECT ", "agg_cte_2 AS (SELECT ");
+                Assertions.assertEquals(2, ExternalFullStatisticsCollectJob.pipelineDopForTask(
+                        task.getScanBranchCount(), 8, 4));
+            }
+        } finally {
+            Config.connector_table_analyze_collect_sql_shape = saved;
+            Config.connector_table_analyze_columns_per_branch = savedColumnsPerBranch;
         }
     }
 

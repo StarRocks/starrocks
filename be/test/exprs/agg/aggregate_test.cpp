@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <random>
@@ -1483,6 +1484,52 @@ TEST_F(AggregateTest, test_percentile_disc) {
 
     // [3,4,6], rate = 0.1 -> 4
     ASSERT_EQ(4, result_column->get_data()[0]);
+}
+
+// percentile_disc and percentile_disc_lc on DECIMAL256, with values outside the int128 range and a
+// serialize/merge round trip between two partial states.
+TEST_F(AggregateTest, test_percentile_disc_decimal256) {
+    const auto desc = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL256, 76, 0);
+    const int256_t big = int256_t(1) << 200;
+    const std::vector<int256_t> part1 = {-big, int256_t(1), int256_t(2)};
+    const std::vector<int256_t> part2 = {int256_t(2), big};
+
+    for (const char* name : {"percentile_disc", "percentile_disc_lc"}) {
+        // sorted: -big, 1, 2, 2, big
+        for (auto [rate, expected] :
+             std::vector<std::pair<double, int256_t>>{{0.0, -big}, {0.5, int256_t(2)}, {1.0, big}}) {
+            std::vector<TypeDescriptor> arg_types = {desc, TYPE_DOUBLE_DESC};
+            std::unique_ptr<FunctionContext> local_ctx(
+                    FunctionContext::create_test_context(std::move(arg_types), desc));
+            ColumnPtr rate_column = ColumnHelper::create_const_column<TYPE_DOUBLE>(rate, 1);
+            local_ctx->set_constant_columns({nullptr, rate_column});
+            const AggregateFunction* func = get_aggregate_function(name, TYPE_DECIMAL256, TYPE_DECIMAL256, false);
+            ASSERT_NE(nullptr, func) << name;
+
+            auto update = [&](const std::vector<int256_t>& values) {
+                auto state = ManagedAggrState::create(ctx, func);
+                auto data_column = Decimal256Column::create(76, 0);
+                for (const auto& v : values) {
+                    data_column->append(v);
+                }
+                std::vector<const Column*> raw_columns = {data_column.get(), rate_column.get()};
+                func->update_batch_single_state(local_ctx.get(), data_column->size(), raw_columns.data(),
+                                                state->state());
+                return state;
+            };
+            auto state1 = update(part1);
+            auto state2 = update(part2);
+
+            MutableColumnPtr serde_column = BinaryColumn::create();
+            func->serialize_to_column(local_ctx.get(), state1->state(), serde_column.get());
+            func->merge(local_ctx.get(), serde_column.get(), state2->state(), 0);
+
+            auto result_column = Decimal256Column::create(76, 0);
+            func->finalize_to_column(local_ctx.get(), state2->state(), result_column.get());
+            ASSERT_EQ(1, result_column->size());
+            ASSERT_TRUE(expected == result_column->get_data()[0]) << name << " rate=" << rate;
+        }
+    }
 }
 
 TEST_F(AggregateTest, test_intersect_count) {
@@ -3446,6 +3493,98 @@ TEST_F(AggregateTest, test_approx_top_k_convert_to_serialize_format_nullable) {
     const std::vector<std::string> expected = {"NULL:585", "36:185", "35:180", "34:175", "33:170"};
     ASSERT_EQ(expected, approx_top_k_bigint_result(*updated_result));
     ASSERT_EQ(expected, approx_top_k_bigint_result(*merged_result));
+}
+
+// The batch updates of the nullable wrapper leave the states as update() called row by row does, over NULLs spread
+// over the chunk, a run of NULLs longer than a SIMD window, a group that only gets NULLs, and a chunk of NULLs only.
+TEST_F(AggregateTest, test_nullable_batch_updates_match_row_updates) {
+    constexpr size_t kRows = 1000;
+    constexpr size_t kGroups = 7;
+    Filter selection(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+        selection[i] = i % 5 == 1;
+    }
+    const std::vector<std::function<bool(size_t)>> null_patterns = {
+            [](size_t i) { return i % 3 == 0 || i % kGroups == kGroups - 1 || (i >= 200 && i < 264); },
+            [](size_t) { return true; },
+    };
+
+    auto check = [&](const std::string& name, LogicalType arg_type, LogicalType result_type,
+                     const std::function<void(Column*, size_t)>& append_value) {
+        std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context(
+                {TypeDescriptor::from_logical_type(arg_type)}, TypeDescriptor::from_logical_type(result_type)));
+        FunctionContext* fctx = local_ctx.get();
+        const AggregateFunction* func = get_aggregate_function(name, arg_type, result_type, true);
+        ASSERT_NE(nullptr, func) << name;
+
+        for (const auto& is_null_row : null_patterns) {
+            auto data = ColumnHelper::create_column(TypeDescriptor::from_logical_type(arg_type), false);
+            auto nulls = NullColumn::create();
+            for (size_t i = 0; i < kRows; ++i) {
+                append_value(data.get(), i);
+                nulls->append(is_null_row(i));
+            }
+            ColumnPtr input = NullableColumn::create(std::move(data), std::move(nulls));
+            const Column* columns[1] = {input.get()};
+
+            // Updates num_groups states, row i going to state i % num_groups, and returns their results.
+            auto run = [&](size_t num_groups, const std::function<void(std::vector<AggDataPtr>&)>& update) {
+                std::vector<std::unique_ptr<ManagedAggrState>> groups;
+                std::vector<AggDataPtr> states(kRows);
+                for (size_t g = 0; g < num_groups; ++g) {
+                    groups.emplace_back(ManagedAggrState::create(fctx, func));
+                }
+                for (size_t i = 0; i < kRows; ++i) {
+                    states[i] = groups[i % num_groups]->state();
+                }
+                update(states);
+                auto result = ColumnHelper::create_column(TypeDescriptor::from_logical_type(result_type), true);
+                std::vector<std::string> values;
+                for (auto& group : groups) {
+                    func->finalize_to_column(fctx, group->state(), result.get());
+                    values.emplace_back(result->debug_item(result->size() - 1));
+                }
+                return values;
+            };
+            auto row_by_row = [&](size_t num_groups, const Filter* filter) {
+                return run(num_groups, [&](std::vector<AggDataPtr>& states) {
+                    for (size_t i = 0; i < kRows; ++i) {
+                        if (filter == nullptr || (*filter)[i] == 0) {
+                            func->update(fctx, columns, states[i], i);
+                        }
+                    }
+                });
+            };
+
+            auto grouped = run(kGroups, [&](std::vector<AggDataPtr>& states) {
+                func->update_batch(fctx, kRows, 0, columns, states.data());
+            });
+            ASSERT_EQ(row_by_row(kGroups, nullptr), grouped) << name;
+
+            auto selected = run(kGroups, [&](std::vector<AggDataPtr>& states) {
+                func->update_batch_selectively(fctx, kRows, 0, columns, states.data(), selection);
+            });
+            ASSERT_EQ(row_by_row(kGroups, &selection), selected) << name;
+
+            auto single = run(1, [&](std::vector<AggDataPtr>& states) {
+                func->update_batch_single_state(fctx, kRows, columns, states[0]);
+            });
+            ASSERT_EQ(row_by_row(1, nullptr), single) << name;
+        }
+    };
+
+    auto append_string = [](Column* column, size_t i) {
+        down_cast<BinaryColumn*>(column)->append("s" + std::to_string(i * 7919 % 1009));
+    };
+    auto append_int = [](Column* column, size_t i) {
+        down_cast<Int32Column*>(column)->append(static_cast<int32_t>(i * 31 % 101));
+    };
+    check("max", TYPE_VARCHAR, TYPE_VARCHAR, append_string);
+    check("min", TYPE_VARCHAR, TYPE_VARCHAR, append_string);
+    check("ndv", TYPE_VARCHAR, TYPE_BIGINT, append_string);
+    check("ndv", TYPE_INT, TYPE_BIGINT, append_int);
+    check("max", TYPE_INT, TYPE_INT, append_int);
+    check("sum", TYPE_INT, TYPE_BIGINT, append_int);
 }
 
 } // namespace starrocks

@@ -59,6 +59,7 @@ import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.connector.RemoteMetaSplit;
 import com.starrocks.connector.SerializedMetaSpec;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.iceberg.cost.IcebergStatisticProvider;
 import com.starrocks.connector.iceberg.hive.IcebergHiveCatalog;
 import com.starrocks.connector.iceberg.procedure.IcebergProcedureRegistry;
 import com.starrocks.connector.iceberg.procedure.RemoveOrphanFilesProcedure;
@@ -3783,6 +3784,57 @@ public class IcebergMetadataTest extends TableTestBase {
         // a malformed NDV falls back to the estimate instead of failing the query
         setPuffinStatistics(mockedNativeTableA, deleted, thetaBlob(deleted, 1, "not-a-number"));
         Assertions.assertEquals(0.3 * 104, columnStatisticsNdv(metadata, icebergTable, id, deleted), 0.001);
+    }
+
+    // A Puffin NDV is dated by the commit of the snapshot it was computed on: a blob carried over to a newer
+    // statistics file keeps its own source snapshot's time; with that snapshot gone, its time is unknown.
+    @Test
+    public void testPuffinNdvComputedAt() {
+        mockedNativeTableA.newFastAppend().appendFile(FILE_A).commit();
+        long analyzed = mockedNativeTableA.currentSnapshot().snapshotId();
+        mockedNativeTableA.newRewrite().rewriteFiles(Set.of(FILE_A), Set.of(FILE_A_2)).commit();
+        long compacted = mockedNativeTableA.currentSnapshot().snapshotId();
+        TvrVersionRange version = TvrTableSnapshot.of(Optional.of(compacted));
+
+        setPuffinStatistics(mockedNativeTableA, compacted, thetaBlob(analyzed, 1, "4"));
+        Assertions.assertEquals(Map.of(1, new IcebergStatisticProvider.PuffinNdv(4,
+                        mockedNativeTableA.snapshot(analyzed).timestampMillis())),
+                IcebergStatisticProvider.readFreshPuffinNdvs(mockedNativeTableA, Set.of(1), version));
+
+        setPuffinStatistics(mockedNativeTableA, compacted, thetaBlob(424242L, 1, "6"));
+        Assertions.assertEquals(Map.of(1, new IcebergStatisticProvider.PuffinNdv(6,
+                        IcebergStatisticProvider.PuffinNdv.UNKNOWN_TIME)),
+                IcebergStatisticProvider.readFreshPuffinNdvs(mockedNativeTableA, Set.of(1), version));
+    }
+
+    // The manifest-list row count (what remains when the file-level statistics cannot answer, e.g. manifests not in
+    // memory) reports the Puffin NDVs of the snapshot apart from its unknown column statistics, for the ANALYZE merge.
+    @Test
+    public void testManifestRowCountReportsPuffinNdv() {
+        IcebergMetadata metadata = newStatsMetadata();
+        mockedNativeTableA.newFastAppend().appendFile(FILE_A).appendFile(DataFiles.builder(SPEC_A)
+                .withPath("/path/to/data-big.parquet").withFileSizeInBytes(10).withPartitionPath("data_bucket=0")
+                .withRecordCount(100).build()).commit();
+        long snapshot = mockedNativeTableA.currentSnapshot().snapshotId();
+        setPuffinStatistics(mockedNativeTableA, snapshot, thetaBlob(snapshot, 1, "3"));
+        IcebergTable icebergTable = new IcebergTable(1, "srTableName", CATALOG_NAME, "resource_name", "db_name",
+                "table_name", "", Lists.newArrayList(new Column("id", INT), new Column("data", VARCHAR)),
+                mockedNativeTableA, Maps.newHashMap());
+        ColumnRefOperator id = new ColumnRefOperator(3, INT, "id", true);
+        ColumnRefOperator data = new ColumnRefOperator(4, VARCHAR, "data", true);
+        Map<ColumnRefOperator, Column> columns = Map.of(id, new Column("id", INT), data, new Column("data", VARCHAR));
+        OptimizerContext context = OptimizerFactory.mockContext(new ColumnRefFactory());
+        TvrVersionRange version = TvrTableSnapshot.of(Optional.of(snapshot));
+
+        Statistics statistics = metadata.getTableStatistics(context, icebergTable, columns, null, null, -1, version);
+        Assertions.assertEquals(Statistics.RowCountGranularity.MANIFEST, statistics.getRowCountGranularity());
+        Assertions.assertTrue(statistics.getColumnStatistic(id).isUnknown());
+        Assertions.assertEquals(Map.of(id, new Statistics.VersionNdv(3,
+                mockedNativeTableA.snapshot(snapshot).timestampMillis())), statistics.getVersionDistinctValues());
+
+        context.getSessionVariable().setEnableReadIcebergPuffinNdv(false);
+        Assertions.assertEquals(Map.of(), metadata.getTableStatistics(context, icebergTable, columns, null, null, -1,
+                version).getVersionDistinctValues());
     }
 
     // An incremental delta is not estimated from metadata, even with column statistics on: the Puffin NDV of the end

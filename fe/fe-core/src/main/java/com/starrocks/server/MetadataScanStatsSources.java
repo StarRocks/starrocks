@@ -25,10 +25,12 @@ import com.starrocks.common.Pair;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.connector.statistics.ConnectorPartitionSummary;
+import com.starrocks.connector.statistics.ConnectorPartitionSummaryLoader;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
 import com.starrocks.connector.statistics.PartitionAnalyzedRows;
 import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.scan.DeclineReason;
@@ -70,6 +72,33 @@ class MetadataScanStatsSources implements ScanStatsSources {
         return FeConstants.runningUnitTest ? null :
                 metadataMgr.getTableStatisticsFromInternalStatistics(request.table(), request.columns(),
                         request.isQueryTriggerAnalyzeEnabled());
+    }
+
+    @Override
+    public Map<ColumnRefOperator, Long> analyzedAtMillis(ScanStatsRequest request) {
+        if (FeConstants.runningUnitTest) {
+            return Map.of();
+        }
+        try {
+            List<ColumnRefOperator> refs = List.copyOf(request.columns().keySet());
+            List<String> names = refs.stream().map(ref -> request.columns().get(ref).getName()).toList();
+            List<ConnectorTableColumnStats> stats = GlobalStateMgr.getCurrentState().getStatisticStorage()
+                    .getConnectorTableStatistics(request.table(), names, request.isQueryTriggerAnalyzeEnabled());
+            ZoneId zone = statisticsTimeZone();
+            Map<ColumnRefOperator, Long> times = new HashMap<>();
+            for (int i = 0; i < refs.size() && i < stats.size(); i++) {
+                ConnectorTableColumnStats column = stats.get(i);
+                LocalDateTime written = column == null || column.isUnknown() ? null
+                        : parseUpdateTime(column.getUpdateTime());
+                if (written != null) {
+                    times.put(refs.get(i), written.atZone(zone).toInstant().toEpochMilli());
+                }
+            }
+            return times;
+        } catch (Exception e) {
+            LOG.warn("Failed to read the ANALYZE times of {}.{}", request.catalogName(), request.table().getName(), e);
+            return Map.of();
+        }
     }
 
     @Override
@@ -138,8 +167,11 @@ class MetadataScanStatsSources implements ScanStatsSources {
             // the scanned partition columns with a summary; the estimate uses those that agree, and a conjunct on
             // another one is left to the optimizer
             Map<String, ConnectorTableColumnStats> statsByColumn = new HashMap<>();
+            long maxPartitions = ConnectorPartitionSummaryLoader.maxPartitions(table);
             for (int i = 0; i < columnNames.size() && i < columnStats.size(); i++) {
-                if (!columnStats.get(i).isUnknown() && columnStats.get(i).getPartitionSummary() != null) {
+                // a summary loaded under a higher limit is not walked past the current one
+                if (!columnStats.get(i).isUnknown() && columnStats.get(i).getPartitionSummary() != null
+                        && columnStats.get(i).getPartitionSummary().size() <= maxPartitions) {
                     statsByColumn.put(columnNames.get(i).toLowerCase(Locale.ROOT), columnStats.get(i));
                 }
             }

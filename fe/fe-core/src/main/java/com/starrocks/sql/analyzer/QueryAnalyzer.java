@@ -113,9 +113,11 @@ import com.starrocks.sql.ast.expression.FieldReference;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.FunctionParams;
 import com.starrocks.sql.ast.expression.IntLiteral;
+import com.starrocks.sql.ast.expression.LimitElement;
 import com.starrocks.sql.ast.expression.LiteralExprFactory;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
+import com.starrocks.sql.ast.expression.UserVariableExpr;
 import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.sql.common.TypeManager;
 import com.starrocks.sql.optimizer.dump.HiveMetaStoreTableDumpInfo;
@@ -211,6 +213,8 @@ public class QueryAnalyzer {
     public void preResolvePaimonWriteTarget(StatementBase statement) {
         if (statement instanceof InsertStmt insertStmt) {
             preResolvePaimonInsertTarget(insertStmt);
+        } else if (statement instanceof UpdateStmt updateStmt) {
+            new ExternalTablesOnlyVisitor(false).preResolveExternalWriteTarget(updateStmt.getTableRef(), true, true);
         } else if (statement instanceof DeleteStmt deleteStmt) {
             new ExternalTablesOnlyVisitor(false).preResolveExternalWriteTarget(deleteStmt.getTableRef(), true, true);
         }
@@ -1309,7 +1313,9 @@ public class QueryAnalyzer {
                             throw new SemanticException(Type.NOT_SUPPORT_JOIN_ERROR_MSG);
                         }
                         
-                        Type compatibleType = TypeManager.getCompatibleTypeForBinary(true, leftType, rightType);
+                        // USING is an equi-join, so ask for the equality compatible type, as the merged output
+                        // column does below; the range one has no common type for MAP or STRUCT.
+                        Type compatibleType = TypeManager.getCompatibleTypeForBinary(false, leftType, rightType);
                         if (!canCastTo(leftType, compatibleType) || !canCastTo(rightType, compatibleType)) {
                             throw new SemanticException(
                                     "USING column '%s' has incompatible types: %s and %s",
@@ -1684,6 +1690,7 @@ public class QueryAnalyzer {
             Scope scope = new Scope(RelationId.of(subquery), new RelationFields(outputFields.build()));
 
             analyzeOrderByClause(subquery, scope);
+            analyzeLimitClause(subquery);
             subquery.setScope(scope);
 
             GeneratedColumnExprMappingCollector collector = new GeneratedColumnExprMappingCollector();
@@ -1700,6 +1707,8 @@ public class QueryAnalyzer {
             for (OrderByElement orderByElement : query.getOrderBy()) {
                 Expr expression = orderByElement.getExpr();
                 AnalyzerUtils.verifyNoGroupingFunctions(expression, "ORDER BY");
+                // like the ORDER BY of a SELECT: this ORDER BY is translated without a plan to attach a subquery to
+                AnalyzerUtils.verifyNoSubQuery(expression, "ORDER BY");
 
                 if (expression instanceof IntLiteral) {
                     long ordinal = ((IntLiteral) expression).getLongValue();
@@ -1711,11 +1720,43 @@ public class QueryAnalyzer {
 
                 analyzeExpression(expression, new AnalyzeState(), scope);
 
+                // This ORDER BY sorts the rows the set operation / parenthesized query already produced; nothing
+                // aggregates them or computes a window over them here, so neither can be evaluated.
+                AnalyzerUtils.verifyNoWindowFunctions(expression, "ORDER BY");
+                List<Expr> aggregations = Lists.newArrayList();
+                expression.collectAll(e -> ExprUtils.isAggregate(e), aggregations);
+                if (!aggregations.isEmpty()) {
+                    throw new SemanticException("ORDER BY clause cannot contain aggregations", expression.getPos());
+                }
+
                 if (!expression.getType().canOrderBy()) {
                     throw new SemanticException(Type.NOT_SUPPORT_ORDER_ERROR_MSG);
                 }
 
                 orderByElement.setExpr(expression);
+            }
+        }
+
+        // The LIMIT / OFFSET of a set operation or a parenthesized query belongs to that relation, and SelectAnalyzer
+        // only analyzes the LIMIT of a SELECT. A user variable there (LIMIT @v) has to be analyzed here, which fills
+        // in the value LimitElement.getLimit() / getOffset() read, and checked to be an integer, as
+        // SelectAnalyzer.analyzeLimit does.
+        private void analyzeLimitClause(QueryRelation query) {
+            LimitElement limitElement = query.getLimit();
+            if (limitElement == null) {
+                return;
+            }
+            analyzeLimitUserVariable(limitElement.getLimitExpr(), "LIMIT");
+            analyzeLimitUserVariable(limitElement.getOffsetExpr(), "OFFSET");
+        }
+
+        private void analyzeLimitUserVariable(Expr expr, String clause) {
+            if (!(expr instanceof UserVariableExpr)) {
+                return;
+            }
+            ExpressionAnalyzer.analyzeExpressionIgnoreSlot(expr, session);
+            if (!(((UserVariableExpr) expr).getValue() instanceof IntLiteral)) {
+                throw new SemanticException("%s clause %s must be number", clause, ExprToSql.toMySql(expr));
             }
         }
 
@@ -1884,6 +1925,7 @@ public class QueryAnalyzer {
             Scope setOpOutputScope = new Scope(RelationId.of(node), new RelationFields(fields));
 
             analyzeOrderByClause(node, setOpOutputScope);
+            analyzeLimitClause(node);
             node.setScope(setOpOutputScope);
             return setOpOutputScope;
         }
@@ -2426,7 +2468,7 @@ public class QueryAnalyzer {
          */
         @Override
         public Void visitUpdateStatement(UpdateStmt node, Void context) {
-            preResolveExternalWriteTarget(node.getTableRef());
+            preResolveExternalWriteTarget(node.getTableRef(), true, false);
             if (node.getQueryStatement() != null) {
                 return super.visitUpdateStatement(node, context);
             }

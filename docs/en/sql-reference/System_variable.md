@@ -1252,6 +1252,13 @@ If a Join (other than Broadcast Join and Replicated Join) has multiple equi-join
 * **Default**: false
 * **Introduced in**: v3.2.3
 
+### enable_sleep_function
+
+* **Scope**: Session, Global
+* **Description**: Whether `sleep()` actually sleeps. When set to `false`, `sleep(n)` returns its usual result (`true`, or `NULL` for a `NULL` argument) at once without sleeping. A `sleep()` in a `WHERE` clause runs once per row and holds a scan thread for the whole query. To stop SQL injected through an application from stalling the scan threads of every BE, an administrator can run `SET GLOBAL enable_sleep_function = false`. Like other global variables, the new value applies only to the current session and new sessions. Run [REFRESH CONNECTIONS](sql-statements/cluster-management/config_vars/REFRESH_CONNECTIONS.md) to apply it to existing connections, such as those in an application's connection pool. Statements that are already running are not affected.
+* **Default**: `true`
+* **Data Type**: boolean
+
 ### enable_sort_aggregate
 
 * **Description**: Specifies whether to enable sorted streaming. `true` indicates sorted streaming is enabled to sort data in data streams.
@@ -1724,7 +1731,7 @@ Used for MySQL client compatibility. No practical usage.
 
 ### one_tablet_opt_max_tablet_rows
 
-* **Description**: Controls the single-tablet optimization by tablet size. When a query is pruned to a single tablet, StarRocks can run the aggregation in a single phase and gather the result on a single node, skipping the shuffle. This is efficient for a small tablet, but will serialize the whole query on one node when the tablet is large. If the row count of the selected single tablet exceeds this threshold, the optimization is disabled and a normal distributed (shuffled) plan is used instead. Set it to `-1` to disable this gate and always apply the single-tablet optimization regardless of tablet size.
+* **Description**: When a query scans one tablet, StarRocks can run a single aggregation phase and return results without a shuffle. If the tablet exceeds this row limit, StarRocks normally uses a distributed plan. For a range-distributed table, the optimization can still apply when the first range key column is also the first sort key column. The histogram on that column must indicate that the estimated row count for the selected range is at most 1,048,576 and does not exceed this limit. Without a usable histogram, StarRocks uses the tablet row count. Set this variable to `-1` to disable the size check.
 * **Default**: 10000000
 * **Data type**: Long
 * **Introduced in**: v4.2

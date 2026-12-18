@@ -48,6 +48,7 @@ import com.starrocks.sql.optimizer.OptimizerFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.parser.NodePosition;
+import com.starrocks.statistic.ExternalFullStatisticsCollectJob;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.statistic.StatsConstants;
 import com.starrocks.statistic.columns.ColumnUsage;
@@ -126,7 +127,7 @@ public class AnalyzeStmtAnalyzer {
             StatsConstants.EXTERNAL_ANALYZE_SCAN_ROWS_CAP);
 
     public static boolean isSupportedHistogramAnalyzeTableType(Table table) {
-        return table.isNativeTableOrMaterializedView() || table.isHiveTable();
+        return table.isNativeTableOrMaterializedView() || table.isHiveTable() || table.isIcebergTable();
     }
 
     static class AnalyzeStatementAnalyzerVisitor implements AstVisitorExtendInterface<Void, ConnectContext> {
@@ -459,6 +460,12 @@ public class AnalyzeStmtAnalyzer {
                     throw new SemanticException("Can't create histogram statistics on table type is %s",
                             analyzeTable.getType().name());
                 }
+                // A scheduled external job runs every non-FULL type as a SAMPLE column statistics job: an Iceberg
+                // histogram is collected by a manual ANALYZE only.
+                if (statement instanceof CreateAnalyzeJobStmt && analyzeTable.isIcebergTable()) {
+                    throw new SemanticException("Can't create a scheduled histogram job on table type is %s, " +
+                            "use ANALYZE TABLE ... UPDATE HISTOGRAM", analyzeTable.getType().name());
+                }
                 // Explicitly-listed columns: reject unsupported types outright.
                 for (Expr column : columns) {
                     if (StatisticUtils.isUnsupportedHistogramColumnType(column.getType())) {
@@ -499,6 +506,10 @@ public class AnalyzeStmtAnalyzer {
                 if (analyzeTable.isNativeTableOrMaterializedView()) {
                     OlapTable analyzedOlapTable = (OlapTable) analyzeTable;
                     totalRows = analyzedOlapTable.getRowCount();
+                } else if (analyzeTable.isIcebergTable()) {
+                    // The snapshot summary's record count instead of listing every partition, and no more than the
+                    // rows cap lets the collection read.
+                    totalRows = icebergHistogramInputRows(analyzeTable, properties);
                 } else {
                     List<String> partitionNames = GlobalStateMgr.getCurrentState().getMetadataMgr()
                             .listPartitionNames(tableName.getCatalog(), tableName.getDb(),
@@ -539,6 +550,18 @@ public class AnalyzeStmtAnalyzer {
                                     .setScale(8, RoundingMode.HALF_UP).doubleValue()));
                 }
             }
+        }
+
+        private static double icebergHistogramInputRows(Table table, Map<String, String> properties) {
+            double rows;
+            try {
+                rows = Double.parseDouble(table.getStatsCollectMetadata().getOrDefault("total_rows", "0"));
+            } catch (NumberFormatException e) {
+                rows = 0;
+            }
+            long rowsCap = ExternalFullStatisticsCollectJob.resolveScanCap(properties,
+                    StatsConstants.EXTERNAL_ANALYZE_SCAN_ROWS_CAP, Config.connector_table_analyze_scan_rows_cap, -1);
+            return rowsCap > 0 ? Math.min(rows, rowsCap) : rows;
         }
 
         @Override

@@ -192,7 +192,7 @@ public:
     static AggregateFunctionPtr MakeHllUnionCountAggregateFunction();
 
     template <LogicalType T>
-    static AggregateFunctionPtr MakeHllNdvAggregateFunction();
+    static auto MakeHllNdvAggregateFunction();
 
     template <LogicalType T>
     static AggregateFunctionPtr MakeHllSketchAggregateFunction();
@@ -274,7 +274,7 @@ public:
     }
 
     template <LogicalType LT>
-    static AggregateFunctionPtr MakeHistogramHllNdvAggregationFunction() {
+    static auto MakeHistogramHllNdvAggregationFunction() {
         return new HistogramHllNdvAggregateFunction<LT>();
     }
 
@@ -419,7 +419,7 @@ auto AggregateFactory::MakeFusedMultiDistinctAggregateFunction() {
 }
 
 template <LogicalType LT>
-AggregateFunctionPtr AggregateFactory::MakeHllNdvAggregateFunction() {
+auto AggregateFactory::MakeHllNdvAggregateFunction() {
     return new HllNdvAggregateFunction<LT, false>();
 }
 
