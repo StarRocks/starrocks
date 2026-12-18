@@ -26,9 +26,7 @@ import com.starrocks.catalog.TableName;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.connector.ConnectorMetadata;
-import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.IcebergMetadata;
-import com.starrocks.connector.paimon.PaimonSinkExtra;
 import com.starrocks.connector.paimon.PaimonUtils;
 import com.starrocks.load.Load;
 import com.starrocks.planner.DataPartition;
@@ -38,14 +36,12 @@ import com.starrocks.planner.IcebergDeleteSink;
 import com.starrocks.planner.IcebergMetadataDeleteNode;
 import com.starrocks.planner.OlapTableSink;
 import com.starrocks.planner.PaimonMetadataDeleteNode;
-import com.starrocks.planner.PaimonTableSink;
 import com.starrocks.planner.PlanFragment;
 import com.starrocks.planner.PlanFragmentId;
 import com.starrocks.planner.PlanNodeId;
 import com.starrocks.planner.SlotDescriptor;
 import com.starrocks.planner.TupleDescriptor;
 import com.starrocks.qe.ConnectContext;
-import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.DeleteStmt;
@@ -57,7 +53,6 @@ import com.starrocks.sql.optimizer.Optimizer;
 import com.starrocks.sql.optimizer.OptimizerFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
-import com.starrocks.sql.optimizer.base.ConnectorSinkShuffleSpec;
 import com.starrocks.sql.optimizer.base.PhysicalPropertySet;
 import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalFilterOperator;
@@ -71,7 +66,6 @@ import com.starrocks.sql.optimizer.transformer.RelationTransformer;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.sql.plan.PlanFragmentBuilder;
 import com.starrocks.thrift.TPaimonDmlType;
-import com.starrocks.thrift.TPaimonOverwriteMode;
 import com.starrocks.thrift.TResultSinkType;
 import com.starrocks.type.IntegerType;
 import org.apache.logging.log4j.LogManager;
@@ -80,7 +74,6 @@ import org.apache.logging.log4j.Logger;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
-import java.util.function.Consumer;
 
 public class DeletePlanner {
     private static final Logger LOG = LogManager.getLogger(DeletePlanner.class);
@@ -251,13 +244,14 @@ public class DeletePlanner {
             if (table instanceof IcebergTable) {
                 setupIcebergDeleteSink(execPlan, colNames, (IcebergTable) table, deleteStatement.getTargetBranch(),
                         session);
-                configureIcebergTableSinkPipeline(execPlan, session, canUsePipeline);
+                IcebergPlannerUtils.configureIcebergSinkPipeline(execPlan, session, canUsePipeline);
             } else if (table instanceof PaimonTable paimonTable) {
-                setupPaimonDeleteSink(execPlan, paimonTable, session);
-                configurePaimonTableSinkPipeline(execPlan, session, canUsePipeline);
+                PaimonPlannerUtils.setupPaimonDmlSink(execPlan, paimonTable, TPaimonDmlType.DELETE, session);
+                PaimonPlannerUtils.configurePaimonSinkPipeline(execPlan, session, canUsePipeline);
             } else if (table instanceof OlapTable) {
                 setupOlapTableSink(execPlan, deleteStatement, session);
-                configureOlapTableSinkPipeline(execPlan, session, canUsePipeline);
+                DmlPlannerUtils.configureSinkPipeline(execPlan, session, canUsePipeline,
+                        PlanFragment::setHasOlapTableSink, true);
             } else {
                 throw new SemanticException("Unsupported table type for delete: " + table.getType());
             }
@@ -405,96 +399,4 @@ public class DeletePlanner {
 
         execPlan.getFragments().get(0).setSink(dataSink);
     }
-
-    private void setupPaimonDeleteSink(ExecPlan execPlan, PaimonTable paimonTable, ConnectContext session) {
-        DescriptorTable descriptorTable = execPlan.getDescTbl();
-        TupleDescriptor tupleDesc = descriptorTable.createTupleDescriptor();
-        for (Column column : paimonTable.getFullSchema()) {
-            SlotDescriptor slotDescriptor = descriptorTable.addSlotDescriptor(tupleDesc);
-            slotDescriptor.setIsMaterialized(true);
-            slotDescriptor.setType(column.getType());
-            slotDescriptor.setColumn(column);
-            slotDescriptor.setIsNullable(PaimonUtils.isWriteColumnNullable(paimonTable, column.getName()));
-        }
-        tupleDesc.computeMemLayout();
-
-        DataSink dataSink;
-        try {
-            PaimonSinkExtra extra = PaimonSinkExtra.from(paimonTable, TPaimonOverwriteMode.APPEND,
-                    TPaimonDmlType.DELETE, Collections.emptyMap(), PaimonUtils.getWriteOperationId(session),
-                    session.getSessionVariable().getTimeZone());
-            dataSink = new PaimonTableSink(paimonTable, tupleDesc, extra);
-        } catch (StarRocksConnectorException e) {
-            throw new SemanticException(e.getMessage());
-        }
-        ConnectorSinkShuffleSpec.forTable(paimonTable).ifPresent(spec -> spec.applyToExecPlan(execPlan, dataSink));
-        execPlan.getFragments().get(0).setSink(dataSink);
-    }
-
-    private void configurePaimonTableSinkPipeline(ExecPlan execPlan, ConnectContext session, boolean canUsePipeline) {
-        if (!canUsePipeline) {
-            execPlan.getFragments().get(0).setPipelineDop(1);
-            return;
-        }
-        PlanFragment sinkFragment = execPlan.getFragments().get(0);
-        configureCommonSinkPipeline(sinkFragment, session, PlanFragment::setHasPaimonTableSink);
-    }
-
-    /**
-     * Configures pipeline for Olap Table sink fragment
-     */
-    private void configureOlapTableSinkPipeline(ExecPlan execPlan, ConnectContext session,
-                                                boolean canUsePipeline) {
-        if (!canUsePipeline) {
-            execPlan.getFragments().get(0).setPipelineDop(1);
-            return;
-        }
-
-        PlanFragment sinkFragment = execPlan.getFragments().get(0);
-        configureCommonSinkPipeline(sinkFragment, session, PlanFragment::setHasOlapTableSink);
-        sinkFragment.setForceAssignScanRangesPerDriverSeq();
-    }
-
-    /**
-     * Configures pipeline for Iceberg Table sink fragment
-     */
-    private void configureIcebergTableSinkPipeline(ExecPlan execPlan, ConnectContext session, boolean canUsePipeline) {
-        if (!canUsePipeline) {
-            execPlan.getFragments().get(0).setPipelineDop(1);
-            return;
-        }
-
-        PlanFragment sinkFragment = execPlan.getFragments().get(0);
-        configureCommonSinkPipeline(sinkFragment, session, PlanFragment::setHasIcebergTableSink);
-    }
-
-    /**
-     * Common pipeline configuration logic for both OLAP and Iceberg sinks.
-     * Extracts the shared configuration patterns to reduce duplication.
-     *
-     * @param sinkFragment    The sink fragment to configure
-     * @param session         The connect context
-     * @param setSinkTypeFlag Consumer to set the sink type flag on the fragment
-     */
-    private void configureCommonSinkPipeline(
-            PlanFragment sinkFragment,
-            ConnectContext session,
-            Consumer<PlanFragment> setSinkTypeFlag) {
-        SessionVariable sv = session.getSessionVariable();
-
-        // Set pipeline dop based on adaptive sink configuration
-        if (sv.getEnableAdaptiveSinkDop()) {
-            long warehouseId = session.getCurrentComputeResource().getWarehouseId();
-            sinkFragment.setPipelineDop(sv.getSinkDegreeOfParallelism(warehouseId));
-        } else {
-            sinkFragment.setPipelineDop(sv.getParallelExecInstanceNum());
-        }
-        setSinkTypeFlag.accept(sinkFragment);
-
-        // Common pipeline settings for sink operations
-        sinkFragment.disableRuntimeAdaptiveDop();
-        sinkFragment.setForceSetTableSinkDop();
-    }
-
-
 }
