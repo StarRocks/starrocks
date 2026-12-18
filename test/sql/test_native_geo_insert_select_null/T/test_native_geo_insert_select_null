@@ -1,0 +1,24 @@
+-- name: test_native_geo_insert_select_null
+CREATE DATABASE native_geo_insert_select_null_${uuid0};
+USE native_geo_insert_select_null_${uuid0};
+CREATE TABLE dst (
+    id BIGINT NOT NULL, g GEOGRAPHY NULL, p GEOMETRY('EPSG:03857') NULL, l GEOMETRY('LOCAL:CITY') NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+INSERT INTO dst VALUES
+    (1, ST_GeogFromText('POINT (1 2)'), ST_GeomFromText('POINT (3 4)','EPSG:03857'), DEFAULT),
+    (2, ST_GeogFromText('POINT (5 6)'), DEFAULT, ST_GeomFromText('POINT (7 8)','LOCAL:CITY'));
+
+INSERT INTO dst (id,g) SELECT 3,NULL;
+INSERT INTO dst (id,p) SELECT 4,NULL;
+INSERT INTO dst SELECT 5,NULL,NULL,NULL;
+INSERT INTO dst (p,id,l,g) SELECT NULL,id+10,NULL,NULL FROM dst WHERE id IN (1,2);
+function: assert_query_error_contains("INSERT INTO dst (id,p) SELECT 20,CAST(NULL AS GEOMETRY('EPSG:3857'))", "Cannot assign GEOMETRY('EPSG:3857') to column 'p' of type GEOMETRY('EPSG:03857')")
+function: assert_query_error_contains("INSERT INTO dst (id,g) SELECT id+30,l FROM dst WHERE id IN (1,2)", "native geo assignments require identical types")
+INSERT INTO dst SELECT 21,NULL,NULL,NULL;
+
+[ORDER]SELECT id,ST_AsText(g),g IS NULL,ST_AsText(p),p IS NULL,ST_AsText(l),l IS NULL
+    FROM dst ORDER BY id;
+
+CLEANUP {
+    DROP DATABASE IF EXISTS default_catalog.native_geo_insert_select_null_${uuid0} FORCE;
+} END CLEANUP
