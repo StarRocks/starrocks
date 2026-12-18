@@ -16,6 +16,7 @@ package com.starrocks.connector.delta;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.common.util.DateUtils;
+import com.starrocks.common.util.TimeUtils;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.type.Type;
 import io.delta.kernel.types.BinaryType;
@@ -24,8 +25,10 @@ import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.Comparator;
@@ -51,6 +54,8 @@ public class DeltaLakeFileStats {
     private final Map<String, Double> nullCounts;
     private final Set<String> corruptedStats;
     private boolean hasValidColumnMetrics;
+    // The session zone, in which a scan reads an ISO-8601 TIMESTAMP partition value (DeltaScanFiles).
+    private final ZoneId sessionZone;
 
     public DeltaLakeFileStats(StructType schema, Set<String> nonPartitionPrimitiveColumns,
                               Set<String> partitionPrimitiveColumns,
@@ -62,6 +67,7 @@ public class DeltaLakeFileStats {
         this.partitionPrimitiveColumns = partitionPrimitiveColumns;
         this.recordCount = numRecords;
         this.size = fileSize;
+        this.sessionZone = TimeUtils.getTimeZone().toZoneId();
 
         if (fileStat == null || fileStat.minValues == null || fileStat.maxValues == null
                 || fileStat.nullCount == null) {
@@ -95,6 +101,7 @@ public class DeltaLakeFileStats {
         this.partitionPrimitiveColumns = null;
         this.recordCount = recordCount;
         this.size = 0;
+        this.sessionZone = null;
         this.minValues = null;
         this.maxValues = null;
         this.nullCounts = null;
@@ -218,7 +225,7 @@ public class DeltaLakeFileStats {
                                       Predicate<Integer> predicate) {
         for (String col : partitionPrimitiveColumns) {
             String newValue = newStat.get(col);
-            if (newValue == null) {
+            if (isNullPartitionValue(newValue)) {
                 continue;
             }
 
@@ -281,10 +288,24 @@ public class DeltaLakeFileStats {
 
     private void updatePartitionNullCount(Map<String, String> partitionValues, long numRecords) {
         for (String col : partitionPrimitiveColumns) {
-            if (partitionValues.containsKey(col) && partitionValues.get(col) == null) {
+            if (partitionValues.containsKey(col) && isNullPartitionValue(partitionValues.get(col))) {
                 nullCounts.merge(col, (double) numRecords, DeltaLakeFileStats::sumNullCount);
             }
         }
+    }
+
+    // The Delta protocol writes a NULL partition value as null or "".
+    private static boolean isNullPartitionValue(String value) {
+        return value == null || value.isEmpty();
+    }
+
+    // A TIMESTAMP partition value in the standard form is a wall clock, encoded like any other as UTC; one in the
+    // ISO-8601 form (...T...Z) is an instant, which a scan reads as its wall clock in the session zone
+    // (DeltaScanFiles.toSessionWallClock): its bound is that wall clock, encoded the same way.
+    private double parseTimestampPartitionValue(String str) {
+        Instant instant = DeltaScanFiles.parseInstant(str);
+        return instant != null ? LocalDateTime.ofInstant(instant, sessionZone).toEpochSecond(ZoneOffset.UTC)
+                : parseDate(str);
     }
 
     private static double parseTimestampWithAtZone(String str) {
@@ -341,8 +362,9 @@ public class DeltaLakeFileStats {
             case DOUBLE:
             case DECIMAL:
                 return Double.parseDouble(value);
-            case DATE:
             case TIMESTAMP:
+                return parseTimestampPartitionValue(value);
+            case DATE:
             case TIMESTAMP_NTZ:
                 return parseDate(value);
             default:

@@ -23,10 +23,13 @@ import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.metastore.MetastoreTable;
 import com.starrocks.planner.PartitionIdGenerator;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.StringType;
 import io.delta.kernel.internal.actions.Format;
 import io.delta.kernel.internal.actions.Metadata;
+import io.delta.kernel.types.StructType;
+import io.delta.kernel.types.TimestampType;
 import io.delta.kernel.utils.FileStatus;
 import mockit.Expectations;
 import mockit.Mock;
@@ -36,6 +39,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -130,5 +134,56 @@ public class DeltaConnectorScanRangeSourceTest {
         scanRangeSource.addPartition(newFileScanTask("/path/to/f1.parquet", "2020-01-01"));
         scanRangeSource.addPartition(newFileScanTask("/path/to/f2.parquet", "2020-01-01"));
         Assertions.assertEquals(1, scanRangeSource.selectedPartitionCount());
+    }
+
+    @Test
+    public void testNullAndStringNullArePartitionsOfTheirOwn(@Mocked Metadata metadata, @Mocked Format format)
+            throws Exception {
+        DeltaConnectorScanRangeSource scanRangeSource = newScanRangeSource(metadata, format);
+
+        Map<String, String> nullValue = new HashMap<>();
+        nullValue.put("date", null);
+        long realNull = scanRangeSource.addPartition(new FileScanTask(FileStatus.of("/path/to/f1.parquet", 1024, 0),
+                1, nullValue, null));
+        long emptyNull = scanRangeSource.addPartition(newFileScanTask("/path/to/f2.parquet", ""));
+        long stringNull = scanRangeSource.addPartition(newFileScanTask("/path/to/f3.parquet", "null"));
+
+        // null and "" are both NULL; the string 'null' is a value
+        Assertions.assertEquals(realNull, emptyNull);
+        Assertions.assertNotEquals(realNull, stringNull);
+        Assertions.assertEquals(2, scanRangeSource.selectedPartitionCount());
+    }
+
+    // An ISO-8601 TIMESTAMP partition value is an instant: the same instant in two spellings is one partition.
+    @Test
+    public void testSameTimestampInstantInTwoFormsIsOnePartition(@Mocked Metadata metadata, @Mocked Format format)
+            throws Exception {
+        List<Column> columns = ImmutableList.of(
+                new Column("id", IntegerType.INT, true),
+                new Column("ts", DateType.DATETIME, true));
+        table = new DeltaLakeTable(1L, "delta_catalog", "delta_db", "t1", columns, ImmutableList.of("ts"),
+                null, null, new MetastoreTable("delta_db", "t1", "file:///tmp/delta/t1", 0));
+        new Expectations() {
+            {
+                metadata.getSchema();
+                result = new StructType().add("id", io.delta.kernel.types.IntegerType.INTEGER)
+                        .add("ts", TimestampType.TIMESTAMP);
+                minTimes = 0;
+            }
+        };
+        connectContext.getSessionVariable().setTimeZone("Asia/Shanghai");
+        DeltaConnectorScanRangeSource scanRangeSource = newScanRangeSource(metadata, format);
+
+        long iso = scanRangeSource.addPartition(new FileScanTask(FileStatus.of("/path/to/f1.parquet", 1024, 0), 1,
+                Map.of("ts", "2024-03-31T01:30:00.000000Z"), null));
+        long isoNoFraction = scanRangeSource.addPartition(new FileScanTask(FileStatus.of("/path/to/f2.parquet",
+                1024, 0), 1, Map.of("ts", "2024-03-31T01:30:00Z"), null));
+        // the standard form is a wall clock: 01:30 in every session, so another partition
+        long standard = scanRangeSource.addPartition(new FileScanTask(FileStatus.of("/path/to/f3.parquet",
+                1024, 0), 1, Map.of("ts", "2024-03-31 01:30:00"), null));
+
+        Assertions.assertEquals(iso, isoNoFraction);
+        Assertions.assertNotEquals(iso, standard);
+        Assertions.assertEquals(2, scanRangeSource.selectedPartitionCount());
     }
 }
