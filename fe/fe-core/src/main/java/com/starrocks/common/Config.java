@@ -4520,6 +4520,12 @@ public class Config extends ConfigBase {
                     "this item, otherwise an older FE silently skips all replica updates. Default: false")
     public static boolean lake_enable_incremental_shard_replica_journal = false;
 
+    @ConfField(mutable = true, comment =
+            "Whether StarMgr stops routing requests to a decommissioning compute node right away. When true, " +
+                    "a tablet served only by such a node gets a replica on another node on its first access. " +
+                    "Default: false")
+    public static boolean starmgr_drain_route_away_immediately = false;
+
     @ConfField(mutable = false, comment =
             "Whether StarMgr maintains a compute node -> shards reverse index, so that per-node shard " +
                     "lookups cost the node's own fan-out instead of a full shard-map scan. Read once at " +

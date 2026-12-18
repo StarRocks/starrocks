@@ -175,6 +175,7 @@ public class StarMgrServer {
                 Config.lake_scheduler_colocate_group_sample_empty_fallback_percent;
         com.staros.util.Config.ENABLE_INCREMENTAL_SHARD_REPLICA_JOURNAL =
                 Config.lake_enable_incremental_shard_replica_journal;
+        com.staros.util.Config.WORKER_DRAIN_ROUTE_AWAY_IMMEDIATELY = Config.starmgr_drain_route_away_immediately;
         // Deliberately not refreshed below: StarMgr builds the reverse index while loadImage() runs at the
         // end of this method and maintains it from there on, so a later change cannot take effect without a
         // restart, and applying one at runtime would leave an index that was never seeded.
@@ -214,6 +215,7 @@ public class StarMgrServer {
                     Config.lake_scheduler_colocate_group_sample_empty_fallback_percent;
             com.staros.util.Config.ENABLE_INCREMENTAL_SHARD_REPLICA_JOURNAL =
                     Config.lake_enable_incremental_shard_replica_journal;
+            com.staros.util.Config.WORKER_DRAIN_ROUTE_AWAY_IMMEDIATELY = Config.starmgr_drain_route_away_immediately;
             int maxThreads = Config.starmgr_grpc_server_max_worker_threads;
             ThreadPoolManager.setScalingThreadPoolSize(grpcExecutor, grpcExecutorCoreThreads(maxThreads), maxThreads);
         });
