@@ -492,6 +492,7 @@ set(EXEC_FILES
         ./util/stack_trace_mutex_test.cpp
         ./util/download_util_test.cpp
         ./util/numeric_types_test.cpp
+        ./util/variant_converter_test.cpp
         ./util/stack_util_test.cpp
         ./util/byte_stream_split_test.cpp
         ./util/url_coding_test.cpp

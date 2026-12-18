@@ -216,7 +216,7 @@ ORDER BY test_id;
 -- result:
 1	non_numeric_string_to_int	STRING	INT	None	PASS
 2	non_numeric_string_to_bigint	STRING	BIGINT	None	PASS
-6	bigint_max_to_int_overflow	BIGINT	INT	-1	FAIL
+6	bigint_max_to_int_overflow	BIGINT	INT	None	FAIL
 7	array_to_int	ARRAY	INT	None	PASS
 8	object_to_int	OBJECT	INT	None	PASS
 11	valid_numeric_string_to_int	STRING	INT	None	FAIL
@@ -243,8 +243,8 @@ FROM variant_fallback_cast_test
 WHERE target_cast = 'SMALLINT'
 ORDER BY test_id;
 -- result:
-4	large_int_to_smallint_overflow	100000	-31072	OVERFLOW	PASS
-5	negative_overflow_to_smallint	-50000	15536	OVERFLOW	PASS
+4	large_int_to_smallint_overflow	100000	None	OVERFLOW	PASS
+5	negative_overflow_to_smallint	-50000	None	OVERFLOW	PASS
 -- !result
 SELECT 'Query 8: Validate CAST of complex types to primitives fails gracefully' AS test_description;
 -- result:
