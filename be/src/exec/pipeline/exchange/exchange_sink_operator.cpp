@@ -1036,19 +1036,16 @@ Status ExchangeSinkOperator::serialize_chunk(const Chunk* src, ChunkPB* dst, boo
 
 AttachmentMemGuardPtr ExchangeSinkOperator::construct_brpc_attachment(const PTransmitChunkParamsPtr& chunk_request,
                                                                       butil::IOBuf& attachment) {
-    {
-        // Allocate IOBuf blocks under process_mem_tracker because butil::IOBuf shares refcounted
-        // blocks across broadcast channels, caches blocks in TLS pools, and frees them
-        // asynchronously on bRPC bthreads (which run under process_mem_tracker).
-        SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(nullptr);
-        for (int i = 0; i < chunk_request->chunks().size(); ++i) {
-            auto* chunk = chunk_request->mutable_chunks(i);
-            chunk->set_data_size(chunk->data().size());
-            attachment.append(chunk->data());
-        }
-    }
     for (int i = 0; i < chunk_request->chunks().size(); ++i) {
         auto* chunk = chunk_request->mutable_chunks(i);
+        chunk->set_data_size(chunk->data().size());
+        {
+            // Allocate IOBuf blocks under process_mem_tracker because butil::IOBuf shares refcounted
+            // blocks across broadcast channels, caches blocks in TLS pools, and frees them
+            // asynchronously on bRPC bthreads (which run under process_mem_tracker).
+            SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(nullptr);
+            attachment.append(chunk->data());
+        }
         chunk->clear_data();
         // If the request is too big, free the memory in order to avoid OOM
         if (_is_large_chunk(chunk->data_size())) {

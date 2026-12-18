@@ -698,8 +698,9 @@ Status SinkBuffer::_try_to_send_rpc(const TUniqueId& instance_id, const std::fun
         closure->cntl.set_timeout_ms(_brpc_timeout_ms);
         set_ignore_overcrowded_for_query(closure->cntl);
 
-        Status st = _send_rpc(closure, request);
-        if (UNLIKELY(!st.ok())) {
+        bool is_launched = false;
+        Status st = _send_rpc(closure, request, &is_launched);
+        if (UNLIKELY(!is_launched)) {
             delete closure;
             --context.num_in_flight_rpcs;
             --_total_in_flight_rpc;
@@ -712,19 +713,29 @@ Status SinkBuffer::_try_to_send_rpc(const TUniqueId& instance_id, const std::fun
 }
 
 Status SinkBuffer::_send_rpc(DisposableClosure<PTransmitChunkResult, ClosureContext>* closure,
-                             const TransmitChunkInfo& request) {
-    auto register_in_flight_cid = [&]() {
-        // The call id must be obtained before launching the RPC, as per bRPC doc.
-        // Register only after all fallible setup (such as HTTP stub lookup) succeeds so
-        // cancel_one_sinker() can never race with deleting an unlaunched closure.
-        const auto call_id = closure->cntl.call_id();
-        auto& context = sink_ctx(request.fragment_instance_id.lo);
-        std::lock_guard cids_guard(context.in_flight_rpc_cids_mutex);
+                             const TransmitChunkInfo& request, bool* is_launched) {
+    *is_launched = false;
+    auto register_in_flight_cid = [&]() -> bool {
         // Do not cancel eos request, because eos request is the last request to be sent,
         // and it must be sent to the destination.
-        if (!request.params->eos()) {
-            bthread_id_list_add(&context.in_flight_rpc_cids, call_id);
+        if (request.params->eos()) {
+            return true;
         }
+        // Synchronize late registration with cancel_one_sinker() (which sets _is_finishing before
+        // draining in_flight_rpc_cids under the same mutex):
+        // - If cancel_one_sinker() already drained the list, we observe _is_finishing == true and
+        //   abort before calling call_id() or launching the RPC.
+        // - Otherwise call_id is added before cancel_one_sinker() swaps the list and will be
+        //   cancelled with ECANCELED.
+        auto& context = sink_ctx(request.fragment_instance_id.lo);
+        std::lock_guard cids_guard(context.in_flight_rpc_cids_mutex);
+        if (_is_finishing) {
+            return false;
+        }
+        // The call id must be obtained before launching the RPC, as per bRPC doc.
+        const auto call_id = closure->cntl.call_id();
+        bthread_id_list_add(&context.in_flight_rpc_cids, call_id);
+        return true;
     };
 
     auto expected_iobuf_size = request.attachment.size() + request.params->ByteSizeLong() + sizeof(size_t) * 2;
@@ -753,7 +764,10 @@ Status SinkBuffer::_send_rpc(DisposableClosure<PTransmitChunkResult, ClosureCont
         if (!res.ok()) {
             return res.status();
         }
-        register_in_flight_cid();
+        if (UNLIKELY(!register_in_flight_cid())) {
+            return Status::OK();
+        }
+        *is_launched = true;
         res.value()->transmit_chunk_via_http(&closure->cntl, nullptr, &closure->result, closure);
     } else {
         closure->cntl.request_attachment().append(request.attachment);
@@ -762,7 +776,10 @@ Status SinkBuffer::_send_rpc(DisposableClosure<PTransmitChunkResult, ClosureCont
         // is acceptable for a diagnostic counter.
         update_peak(_peak_connection_in_flight_rpc, stub->num_in_flight_rpcs());
         update_peak(_peak_connection_in_flight_bytes, stub->num_in_flight_payload_bytes());
-        register_in_flight_cid();
+        if (UNLIKELY(!register_in_flight_cid())) {
+            return Status::OK();
+        }
+        *is_launched = true;
         stub->transmit_chunk(&closure->cntl, request.params.get(), &closure->result, closure);
     }
     return Status::OK();
