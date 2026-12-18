@@ -14,9 +14,11 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <type_traits>
+#include <utility>
 
 #include "base/types/int256.h"
 
@@ -59,102 +61,48 @@ struct EXP10<T, 0> {
     static constexpr type value = static_cast<type>(1);
 };
 
-inline constexpr int32_t exp10_int32(int n) {
-    constexpr int32_t values[] = {EXP10<int32_t, 0>::value, EXP10<int32_t, 1>::value, EXP10<int32_t, 2>::value,
-                                  EXP10<int32_t, 3>::value, EXP10<int32_t, 4>::value, EXP10<int32_t, 5>::value,
-                                  EXP10<int32_t, 6>::value, EXP10<int32_t, 7>::value, EXP10<int32_t, 8>::value,
-                                  EXP10<int32_t, 9>::value};
-    constexpr int max_n = decimal_precision_limit<int32_t>;
+namespace decimal_internal {
+
+template <typename T, int... Ns>
+constexpr std::array<T, sizeof...(Ns)> make_exp10_table(std::integer_sequence<int, Ns...>) {
+    return {EXP10<T, Ns>::value...};
+}
+
+// 10^0 .. 10^precision_limit, kept at namespace scope so that there is one copy in read-only data.
+// A local `constexpr` array indexed at run time is rebuilt on the stack on every call (624 bytes for
+// int128, 2464 for int256), which made each lookup cost a memcpy.
+template <typename T>
+inline constexpr auto exp10_table =
+        make_exp10_table<T>(std::make_integer_sequence<int, decimal_precision_limit<T> + 1>{});
+
+template <typename T>
+inline constexpr T exp10(int n) {
+    constexpr int max_n = decimal_precision_limit<T>;
     if (n < 0) {
-        return values[0];
+        return exp10_table<T>[0];
     }
     if (n > max_n) {
-        return values[max_n];
+        return exp10_table<T>[max_n];
     }
-    return values[n];
+    return exp10_table<T>[n];
+}
+
+} // namespace decimal_internal
+
+inline constexpr int32_t exp10_int32(int n) {
+    return decimal_internal::exp10<int32_t>(n);
 }
 
 inline constexpr int64_t exp10_int64(int n) {
-    constexpr int64_t values[] = {
-            EXP10<int64_t, 0>::value,  EXP10<int64_t, 1>::value,  EXP10<int64_t, 2>::value,  EXP10<int64_t, 3>::value,
-            EXP10<int64_t, 4>::value,  EXP10<int64_t, 5>::value,  EXP10<int64_t, 6>::value,  EXP10<int64_t, 7>::value,
-            EXP10<int64_t, 8>::value,  EXP10<int64_t, 9>::value,  EXP10<int64_t, 10>::value, EXP10<int64_t, 11>::value,
-            EXP10<int64_t, 12>::value, EXP10<int64_t, 13>::value, EXP10<int64_t, 14>::value, EXP10<int64_t, 15>::value,
-            EXP10<int64_t, 16>::value, EXP10<int64_t, 17>::value, EXP10<int64_t, 18>::value,
-    };
-    constexpr int max_n = decimal_precision_limit<int64_t>;
-    if (n < 0) {
-        return values[0];
-    }
-    if (n > max_n) {
-        return values[max_n];
-    }
-    return values[n];
+    return decimal_internal::exp10<int64_t>(n);
 }
 
 inline constexpr int128_t exp10_int128(int n) {
-    constexpr int128_t values[] = {
-            EXP10<int128_t, 0>::value,  EXP10<int128_t, 1>::value,  EXP10<int128_t, 2>::value,
-            EXP10<int128_t, 3>::value,  EXP10<int128_t, 4>::value,  EXP10<int128_t, 5>::value,
-            EXP10<int128_t, 6>::value,  EXP10<int128_t, 7>::value,  EXP10<int128_t, 8>::value,
-            EXP10<int128_t, 9>::value,  EXP10<int128_t, 10>::value, EXP10<int128_t, 11>::value,
-            EXP10<int128_t, 12>::value, EXP10<int128_t, 13>::value, EXP10<int128_t, 14>::value,
-            EXP10<int128_t, 15>::value, EXP10<int128_t, 16>::value, EXP10<int128_t, 17>::value,
-            EXP10<int128_t, 18>::value, EXP10<int128_t, 19>::value, EXP10<int128_t, 20>::value,
-            EXP10<int128_t, 21>::value, EXP10<int128_t, 22>::value, EXP10<int128_t, 23>::value,
-            EXP10<int128_t, 24>::value, EXP10<int128_t, 25>::value, EXP10<int128_t, 26>::value,
-            EXP10<int128_t, 27>::value, EXP10<int128_t, 28>::value, EXP10<int128_t, 29>::value,
-            EXP10<int128_t, 30>::value, EXP10<int128_t, 31>::value, EXP10<int128_t, 32>::value,
-            EXP10<int128_t, 33>::value, EXP10<int128_t, 34>::value, EXP10<int128_t, 35>::value,
-            EXP10<int128_t, 36>::value, EXP10<int128_t, 37>::value, EXP10<int128_t, 38>::value,
-    };
-    constexpr int max_n = decimal_precision_limit<int128_t>;
-    if (n < 0) {
-        return values[0];
-    }
-    if (n > max_n) {
-        return values[max_n];
-    }
-    return values[n];
+    return decimal_internal::exp10<int128_t>(n);
 }
 
 inline constexpr int256_t exp10_int256(int n) {
-    constexpr int256_t values[] = {
-            EXP10<int256_t, 0>::value,  EXP10<int256_t, 1>::value,  EXP10<int256_t, 2>::value,
-            EXP10<int256_t, 3>::value,  EXP10<int256_t, 4>::value,  EXP10<int256_t, 5>::value,
-            EXP10<int256_t, 6>::value,  EXP10<int256_t, 7>::value,  EXP10<int256_t, 8>::value,
-            EXP10<int256_t, 9>::value,  EXP10<int256_t, 10>::value, EXP10<int256_t, 11>::value,
-            EXP10<int256_t, 12>::value, EXP10<int256_t, 13>::value, EXP10<int256_t, 14>::value,
-            EXP10<int256_t, 15>::value, EXP10<int256_t, 16>::value, EXP10<int256_t, 17>::value,
-            EXP10<int256_t, 18>::value, EXP10<int256_t, 19>::value, EXP10<int256_t, 20>::value,
-            EXP10<int256_t, 21>::value, EXP10<int256_t, 22>::value, EXP10<int256_t, 23>::value,
-            EXP10<int256_t, 24>::value, EXP10<int256_t, 25>::value, EXP10<int256_t, 26>::value,
-            EXP10<int256_t, 27>::value, EXP10<int256_t, 28>::value, EXP10<int256_t, 29>::value,
-            EXP10<int256_t, 30>::value, EXP10<int256_t, 31>::value, EXP10<int256_t, 32>::value,
-            EXP10<int256_t, 33>::value, EXP10<int256_t, 34>::value, EXP10<int256_t, 35>::value,
-            EXP10<int256_t, 36>::value, EXP10<int256_t, 37>::value, EXP10<int256_t, 38>::value,
-            EXP10<int256_t, 39>::value, EXP10<int256_t, 40>::value, EXP10<int256_t, 41>::value,
-            EXP10<int256_t, 42>::value, EXP10<int256_t, 43>::value, EXP10<int256_t, 44>::value,
-            EXP10<int256_t, 45>::value, EXP10<int256_t, 46>::value, EXP10<int256_t, 47>::value,
-            EXP10<int256_t, 48>::value, EXP10<int256_t, 49>::value, EXP10<int256_t, 50>::value,
-            EXP10<int256_t, 51>::value, EXP10<int256_t, 52>::value, EXP10<int256_t, 53>::value,
-            EXP10<int256_t, 54>::value, EXP10<int256_t, 55>::value, EXP10<int256_t, 56>::value,
-            EXP10<int256_t, 57>::value, EXP10<int256_t, 58>::value, EXP10<int256_t, 59>::value,
-            EXP10<int256_t, 60>::value, EXP10<int256_t, 61>::value, EXP10<int256_t, 62>::value,
-            EXP10<int256_t, 63>::value, EXP10<int256_t, 64>::value, EXP10<int256_t, 65>::value,
-            EXP10<int256_t, 66>::value, EXP10<int256_t, 67>::value, EXP10<int256_t, 68>::value,
-            EXP10<int256_t, 69>::value, EXP10<int256_t, 70>::value, EXP10<int256_t, 71>::value,
-            EXP10<int256_t, 72>::value, EXP10<int256_t, 73>::value, EXP10<int256_t, 74>::value,
-            EXP10<int256_t, 75>::value, EXP10<int256_t, 76>::value,
-    };
-    constexpr int max_n = decimal_precision_limit<int256_t>;
-    if (n < 0) {
-        return values[0];
-    }
-    if (n > max_n) {
-        return values[max_n];
-    }
-    return values[n];
+    return decimal_internal::exp10<int256_t>(n);
 }
 
 template <typename T>
