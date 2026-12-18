@@ -3339,6 +3339,28 @@ public class AggregateTest extends PlanTestBase {
     }
 
     @Test
+    public void testSplitTopNAggWithOffset() throws Exception {
+        boolean old = connectContext.getSessionVariable().isEnableSplitTopNAgg();
+        connectContext.getSessionVariable().setEnableSplitTopNAgg(true);
+        try {
+            // The inner top-N picks the first limit + offset groups, the outer top-N skips offset of them.
+            String plan = getFragmentPlan("select v1, count(distinct v2), count(*) from t0 "
+                    + "group by v1 order by 1, 2 limit 5 offset 10");
+            assertContains(plan, "equal join conjunct");
+            Assertions.assertEquals(1, StringUtils.countMatches(plan, "offset: 10"), plan);
+            assertContains(plan, "limit: 15");
+
+            // limit + offset over enable_split_topn_agg_limit: not split
+            plan = getFragmentPlan("select v1, count(distinct v2), count(*) from t0 "
+                    + "group by v1 order by 1, 2 limit 5 offset 9999");
+            assertNotContains(plan, "equal join conjunct");
+            assertContains(plan, "offset: 9999");
+        } finally {
+            connectContext.getSessionVariable().setEnableSplitTopNAgg(old);
+        }
+    }
+
+    @Test
     public void testSplitTopNAgg() throws Exception {
         FeConstants.runningUnitTest = true;
         try {
