@@ -1661,7 +1661,29 @@ public class QueryAnalyzer {
                 ErrorReport.reportSemanticException(ErrorCode.ERR_DERIVED_MUST_HAVE_ALIAS);
             }
 
+<<<<<<< HEAD
             Scope queryOutputScope = process(subquery.getQueryStatement(), context);
+=======
+            Scope queryOutputScope;
+            if (policyRewrites.remove(subquery)) {
+                // A policy expression is not part of the view body, so its names resolve as they did before.
+                TableName enclosingViewName = session.getExpandingViewName();
+                session.setExpandingViewName(null);
+                try {
+                    queryOutputScope = process(subquery.getQueryStatement(), context);
+                } finally {
+                    session.setExpandingViewName(enclosingViewName);
+                }
+            } else {
+                queryOutputScope = process(subquery.getQueryStatement(), context);
+            }
+            // An ORDER BY without LIMIT does not change what a derived table returns, so it is dropped -- after the
+            // query has been analyzed with it, so that an ORDER BY on an unknown column is still an error
+            QueryRelation subqueryRelation = subquery.getQueryStatement().getQueryRelation();
+            if (!subqueryRelation.hasLimit() && subqueryRelation.hasOrderByClause()) {
+                subqueryRelation.setOrderBy(new ArrayList<>());
+            }
+>>>>>>> c6a7f8a6a35... [BugFix][RB-1139] Analyze the ORDER BY of a derived table before dropping it (#73233)
 
             ImmutableList.Builder<Field> outputFields = ImmutableList.builder();
 
