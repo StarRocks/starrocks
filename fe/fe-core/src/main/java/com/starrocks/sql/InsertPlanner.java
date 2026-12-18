@@ -1227,6 +1227,10 @@ public class InsertPlanner {
     @VisibleForTesting
     static void checkGeoAssignment(Type sourceType, Column targetColumn) {
         Type targetType = targetColumn.getType();
+        if (sourceType.isNull() && targetType.isGeoType() && targetColumn.isAllowNull()) {
+            // The insert projection folds the cast to a NULL of the target type.
+            return;
+        }
         if (!sourceType.equals(targetType) &&
                 (sourceType.isGeoType() || sourceType.hasNestedGeoType() ||
                         targetType.isGeoType() || targetType.hasNestedGeoType())) {
