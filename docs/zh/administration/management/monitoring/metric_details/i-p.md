@@ -781,6 +781,13 @@ products: [oss, enterprise, cloud, anywhere]
 - 单位：计数
 - 描述：通过网络发送的数据包总数。
 
+## `object_count`
+
+- 单位：个
+- 类型：瞬时值（Gauge）
+- 标签：`module`、`className`、`objectName`
+- 描述：FE 跟踪的对象数量，按模块、类和对象类型分别统计。FE 内存跟踪器定期采样，采样间隔由 [`memory_tracker_interval_seconds`](../../../configuration/FE_parameters/log_server_meta.md#memory_tracker_interval_seconds) 控制，默认为 60 秒。该指标在 Prometheus 中的名称为 `starrocks_fe_object_count`。
+
 ## `object_storage_dns_lookup_total`
 
 - 单位：计数
