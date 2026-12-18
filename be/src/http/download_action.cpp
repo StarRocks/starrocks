@@ -43,10 +43,10 @@
 #include "http/http_request.h"
 #include "http/utils.h"
 #include "runtime/exec_env.h"
+#include "testutil/sync_point.h"
 #include "util/filesystem_util.h"
 #include "util/path_util.h"
 #include "util/time.h"
-#include "testutil/sync_point.h"
 
 namespace starrocks {
 
