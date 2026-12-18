@@ -219,9 +219,9 @@ public class ExpressionTest extends PlanTestBase {
                         + "and 2";
         String planFragment = getFragmentPlan(sql);
         Assertions.assertTrue(planFragment.contains("  1:Project\n"
-                + "  |  <slot 4> : CAST(1: v1 * 1: v1 AS DOUBLE) / 6: cast % 6: cast + 6: cast - CAST(1: v1 DIV 1: v1"
-                + " AS DOUBLE)\n"
-                + "  |  <slot 5> : 2: v2 & ~ 1: v1 | 3: v3 ^ 1\n"
+                + "  |  <slot 4> : (((CAST(1: v1 * 1: v1 AS DOUBLE) / 6: cast) % 6: cast) + 6: cast)"
+                + " - CAST(1: v1 DIV 1: v1 AS DOUBLE)\n"
+                + "  |  <slot 5> : (2: v2 & ~ 1: v1) | (3: v3 ^ 1)\n"
                 + "  |  common expressions:\n"
                 + "  |  <slot 6> : CAST(1: v1 AS DOUBLE)\n"));
         Assertions.assertTrue(planFragment.contains("PREDICATES: 1: v1 >= 1, 1: v1 <= 10, 2: v2 > 1, 2: v2 < 10, 3: "
