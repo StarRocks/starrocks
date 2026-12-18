@@ -80,8 +80,8 @@ Status decompose_delta_lake_table_sink_to_pipeline(const DeltaLakeTableSink& sin
         ops.emplace_back(std::move(op));
         context->add_pipeline(ops);
     } else {
-        // Each chunk reaching the sink must hold one partition: the sink reads the partition values
-        // of a chunk from its first row.
+        // The local key partition exchange groups rows by partition, but its key does not tell NULL from
+        // the string 'null', so a chunk can still hold several partitions; DeltaLakeChunkSink::add splits it.
         std::vector<ExprContext*> partition_expr_ctxs;
         RETURN_IF_ERROR(ExprFactory::create_expr_trees(runtime_state->obj_pool(), partition_exprs, &partition_expr_ctxs,
                                                        runtime_state));
