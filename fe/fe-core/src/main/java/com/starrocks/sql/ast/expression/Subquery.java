@@ -109,11 +109,7 @@ public class Subquery extends Expr {
 
     @Override
     public Subquery clone() {
-<<<<<<< HEAD
-        Subquery ret = new Subquery(queryStatement);
-=======
         Subquery ret = new Subquery(this);
->>>>>>> 2999b446a48... [BugFix][RB-1174][RB-1424] Keep the analyzed state when cloning a subquery (#73404)
         LOG.debug("SUBQUERY clone old={} new={}",
                 System.identityHashCode(this),
                 System.identityHashCode(ret));

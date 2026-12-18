@@ -395,6 +395,12 @@ public class IcebergTable extends Table {
         return identity == null ? Set.of() : identity;
     }
 
+    // What was written since ANALYZE comes from the snapshot history, not from the analyzed partitions' names.
+    @Override
+    public Set<String> getPartitionSummaryMergeableColumnNames() {
+        return getIdentityPartitionColumnNames();
+    }
+
     @Override
     public Set<String> getPartitionSourceColumnNames() {
         Set<String> names = new HashSet<>();
