@@ -134,11 +134,7 @@ public class CompactionScheduler extends Daemon {
             Map.Entry<PartitionIdentifier, CompactionJob> entry = iterator.next();
             PartitionIdentifier partition = entry.getKey();
 
-            // Make sure all running compactions' priority is reset
             PartitionStatistics statistics = compactionManager.getStatistics(partition);
-            if (statistics != null && statistics.getPriority() != PartitionStatistics.CompactionPriority.DEFAULT) {
-                statistics.resetPriority();
-            }
 
             CompactionJob job = entry.getValue();
             if (!job.transactionHasCommitted()) {
@@ -271,6 +267,8 @@ public class CompactionScheduler extends Daemon {
                 continue;
             }
             info.taskRunning += job.getNumTabletCompactionTasks();
+            // Consume the request that started this job. Later requests must survive while it runs.
+            compactionManager.consumeScheduledPriority(partitionStatisticsSnapshot);
             runningCompactions.put(partitionStatisticsSnapshot.getPartition(), job);
             if (MetricRepo.hasInit) {
                 // Feed the partition's MAX tablet score because the trigger logic itself selects

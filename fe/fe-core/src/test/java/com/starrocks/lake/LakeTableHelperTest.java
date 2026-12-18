@@ -71,6 +71,10 @@ import java.util.concurrent.Future;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
 public class LakeTableHelperTest {
     private static ConnectContext connectContext;
     private static final String DB_NAME = "test_lake_table_helper";
@@ -88,6 +92,21 @@ public class LakeTableHelperTest {
 
     @AfterAll
     public static void afterClass() {
+    }
+
+    @Test
+    public void testFailedShardCleanupReportsFailureAndRemovesTabletMetadata() {
+        LakeTable table = mock(LakeTable.class);
+        when(table.isCloudNativeTableOrMaterializedView()).thenReturn(true);
+        new MockUp<LakeTableCleaner>() {
+            @Mock
+            public boolean cleanTable() {
+                return false;
+            }
+        };
+
+        Assertions.assertFalse(LakeTableHelper.deleteTableFromRecycleBin(testDb().getId(), table, false));
+        verify(table).removeTabletsFromInvertedIndex();
     }
 
     private static LakeTable createTable(String sql) throws Exception {

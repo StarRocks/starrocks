@@ -36,6 +36,8 @@ public class PartitionStatistics {
     // default priority is 0, manual compaction will have priority value 1
     @SerializedName(value = "priority")
     private volatile CompactionPriority priority = CompactionPriority.DEFAULT;
+    // Leader-local counter. Image serialization excludes fields without @SerializedName.
+    private long priorityRevision;
     // not persist on purpose, used to control the interval of continuous partial success compaction
     private int punishFactor = 1;
 
@@ -141,14 +143,28 @@ public class PartitionStatistics {
         return compactionScore;
     }
 
-    public CompactionPriority getPriority() {
+    public synchronized CompactionPriority getPriority() {
         // For backward compatibility
         // prevent null value when deserializing JSON that doesn't include the priority field
         return priority == null ? CompactionPriority.DEFAULT : priority;
     }
 
-    public void setPriority(CompactionPriority priority) {
+    public synchronized void setPriority(CompactionPriority priority) {
         this.priority = priority;
+        priorityRevision++;
+    }
+
+    record PrioritySnapshot(CompactionPriority priority, long revision) {
+    }
+
+    synchronized PrioritySnapshot snapshotPriority() {
+        return new PrioritySnapshot(getPriority(), priorityRevision);
+    }
+
+    synchronized void resetPriorityIfUnchanged(long revision) {
+        if (priorityRevision == revision) {
+            resetPriority();
+        }
     }
 
     public void resetPriority() {

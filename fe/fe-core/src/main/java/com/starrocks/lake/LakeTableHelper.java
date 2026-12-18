@@ -77,18 +77,16 @@ public class LakeTableHelper {
     static boolean deleteTableFromRecycleBin(long dbId, OlapTable table, boolean replay) {
         Preconditions.checkState(table.isCloudNativeTableOrMaterializedView());
         table.removeTableBinds(replay);
-        if (replay) {
-            table.removeTabletsFromInvertedIndex();
-            GlobalStateMgr.getCurrentState().getWarehouseMgr().removeTableWarehouseInfo(table.getId());
-            return true;
+        boolean allShardsRemoved = replay || new LakeTableCleaner(table).cleanTable();
+        if (!allShardsRemoved) {
+            LOG.warn("Failed to remove some shards for table {}-{}. Manual removal of directories may be required.",
+                    table.getId(), table.getName());
         }
-        LakeTableCleaner cleaner = new LakeTableCleaner(table);
-        boolean succ = cleaner.cleanTable();
-        if (succ) {
-            table.removeTabletsFromInvertedIndex();
-            GlobalStateMgr.getCurrentState().getWarehouseMgr().removeTableWarehouseInfo(table.getId());
-        }
-        return succ;
+        // Some shards may have been removed while others failed. Release the FE metadata
+        // while reporting the outcome of physical cleanup to the caller.
+        table.removeTabletsFromInvertedIndex();
+        GlobalStateMgr.getCurrentState().getWarehouseMgr().removeTableWarehouseInfo(table.getId());
+        return allShardsRemoved;
     }
 
     static AlterJobV2Builder alterTable(OlapTable table) {
