@@ -76,6 +76,8 @@ public class PrivilegeType {
     public static final PrivilegeType CREATE_EXTERNAL_CATALOG = new PrivilegeType(26, "CREATE EXTERNAL CATALOG");
     public static final PrivilegeType CREATE_STORAGE_VOLUME = new PrivilegeType(27, "CREATE STORAGE VOLUME");
     public static final PrivilegeType CREATE_PIPE = new PrivilegeType(28, "CREATE PIPE");
+    public static final PrivilegeType CREATE_TASK = new PrivilegeType(29, "CREATE TASK");
+    public static final PrivilegeType DROP_TASK = new PrivilegeType(30, "DROP TASK");
 
     /**
      * NOTICE: PrivilegeType cannot use a value exceeding 20000, please follow the above sequence number
@@ -112,6 +114,8 @@ public class PrivilegeType {
             CREATE_EXTERNAL_CATALOG,
             CREATE_STORAGE_VOLUME,
             CREATE_PIPE,
+            CREATE_TASK,
+            DROP_TASK,
             CREATE_WAREHOUSE,
             SECURITY
     ).build();
