@@ -24,13 +24,43 @@ lib/__init__.py and with it cup and timeout_decorator. Nothing here needs a driv
 Run with: python3 test/lib/test_random_settings.py
 """
 
+import copy
+import json
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import random_settings as rs
+
+
+def _choice(variable, default="false", values=("true",), **extra):
+    return dict(variable=variable, default=default, values=list(values), **extra)
+
+
+class SettingsFileTest(unittest.TestCase):
+    def test_the_file_is_valid(self):
+        rs.validate(rs.load())
+
+    def test_every_variable_is_sometimes_changed_and_sometimes_left_at_its_default(self):
+        picks = [rs.pick(seed, "test_a") for seed in range(1, 400)]
+        for choice in rs.choices():
+            name = choice["variable"]
+            self.assertTrue(any(name not in settings for settings in picks), name)
+            self.assertTrue(any(name in settings for settings in picks), name)
+
+    def test_every_value_comes_from_the_file(self):
+        allowed = {}
+        for choice in rs.choices():
+            allowed.setdefault(choice["variable"], set()).update(choice["values"])
+            for name, value in choice.get("also_set", {}).items():
+                allowed.setdefault(name, set()).add(value)
+        for seed in range(1, 200):
+            for name, value in rs.pick(seed, "test_a").items():
+                self.assertIn(value, allowed[name], name)
 
 
 class PickTest(unittest.TestCase):
@@ -42,31 +72,42 @@ class PickTest(unittest.TestCase):
         self.assertTrue(any(rs.pick(42, "test_%d" % i) != base for i in range(20)))
         self.assertTrue(any(rs.pick(seed, "test_a") != base for seed in range(1, 21)))
 
-    def test_every_value_comes_from_one_alternative(self):
-        allowed = {}
-        for alternatives in rs.CHOICES:
-            for alternative in alternatives:
-                for name, value in alternative.items():
-                    allowed.setdefault(name, set()).add(value)
-        for seed in range(1, 200):
-            for name, value in rs.pick(seed, "test_a").items():
-                self.assertIn(value, allowed[name], name)
-
     def test_spill_is_set_with_its_mode(self):
         for seed in range(1, 200):
             settings = rs.pick(seed, "test_a")
             self.assertEqual("enable_spill" in settings, "spill_mode" in settings)
+            if "spill_mode" in settings:
+                self.assertEqual("'force'", settings["spill_mode"])
 
-    def test_each_choice_is_sometimes_left_at_its_default(self):
-        picks = [rs.pick(seed, "test_a") for seed in range(1, 400)]
-        for alternatives in rs.CHOICES:
-            name = next(iter(alternatives[0]))
-            self.assertTrue(any(name not in settings for settings in picks), name)
-            self.assertTrue(any(name in settings for settings in picks), name)
+    def test_adding_removing_or_changing_a_choice_does_not_move_the_others(self):
+        base = rs.choices()
+        changed = copy.deepcopy(base)
+        del changed[0]
+        changed.insert(3, _choice("enable_new_switch"))
+        changed[6]["values"].append("'another'")
+        moved = {base[0]["variable"], "enable_new_switch", changed[6]["variable"]}
+        for case in ["test_%d" % i for i in range(300)]:
+            before, after = rs.pick(7, case), rs.pick(7, case, choice_list=changed)
+            for name in (set(before) | set(after)) - moved:
+                self.assertEqual(before.get(name), after.get(name), (case, name))
+
+    def test_requires(self):
+        choice_list = [_choice("parent", default="true", values=["false"]),
+                       _choice("child", default="1", values=["2"], requires={"parent": "true"})]
+        picks = [rs.pick(seed, "test_a", choice_list=choice_list) for seed in range(1, 200)]
+        self.assertTrue(all("child" not in p for p in picks if p.get("parent") == "false"))
+        self.assertTrue(any("child" in p for p in picks if "parent" not in p))
+
+    def test_dp_reorder_size_only_with_dp_reorder_on(self):
+        for seed in range(1, 300):
+            settings = rs.pick(seed, "test_a")
+            if settings.get("cbo_enable_dp_join_reorder") == "false":
+                self.assertNotIn("cbo_max_reorder_node_use_dp", settings)
 
     def test_cases_waiting_for_the_global_dict_keep_low_cardinality_on(self):
         kept = ("cbo_enable_low_cardinality_optimize", "low_cardinality_optimize_v2")
-        for check in ["wait_global_dict_ready('c1', 't1')", "assert_has_global_dict('c1', 't1')"]:
+        for check in ["wait_global_dict_ready('c1', 't1')", "assert_has_global_dict('c1', 't1')",
+                      "try_collect_dict_N_times('c1', 't1', 3)"]:
             self.assertEqual(set(kept), rs.keep_default(["select 1;", "function: " + check]))
         sqls = ["select 1;", "function: wait_global_dict_ready('c1', 't1')"]
         picks = [rs.pick(seed, "test_a", sqls) for seed in range(1, 200)]
@@ -78,9 +119,50 @@ class PickTest(unittest.TestCase):
                 full.pop(name, None)
             self.assertEqual(full, rs.pick(seed, "test_a", sqls))
 
-    def test_variables_are_unique_across_choices(self):
-        names = [name for alternatives in rs.CHOICES for name in alternatives[0]]
-        self.assertEqual(len(names), len(set(names)))
+
+class ValidateTest(unittest.TestCase):
+    def assertInvalid(self, choice_list, message):
+        with self.assertRaises(ValueError) as ctx:
+            rs.validate(choice_list)
+        self.assertIn(message, str(ctx.exception))
+
+    def test_bad_choices(self):
+        self.assertInvalid([_choice("a", default="true", values=["true", "false"])], "must not repeat the default")
+        self.assertInvalid([_choice("a", values=[])], "non-empty list")
+        self.assertInvalid([_choice("a", values=["1", "1"])], "not unique")
+        self.assertInvalid([_choice("a"), _choice("a")], "already set by")
+        self.assertInvalid([_choice("a", also_set={"b": "1"}), _choice("b")], "already set by")
+        self.assertInvalid([_choice("a", requires={"b": "true"}), _choice("b")], "not a variable of an earlier choice")
+        self.assertInvalid([_choice("b"), _choice("a", requires={"b": "2"})], "never takes")
+        self.assertInvalid([_choice("a", keep_default_if_calls=["not a name"])], "function names")
+        self.assertInvalid([_choice("a", vaules=["1"])], "unknown keys")
+        self.assertInvalid([_choice("a", default=1)], "SQL literal string")
+
+    def test_good_choices(self):
+        rs.validate([_choice("b", default="1", values=["2", "3"], also_set={"c": "'x'"}),
+                     _choice("a", requires={"b": "2"}, keep_default_if_calls=["wait_global_dict_ready"])])
+
+
+class LoadTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+
+    def write(self, name, choice_list):
+        with open(os.path.join(self.dir, name), "w") as f:
+            json.dump({"choices": choice_list}, f)
+
+    def test_other_editions_append_their_variables(self):
+        self.write("random_settings.json", [_choice("a")])
+        self.write("random_settings.ee.json", [_choice("b")])
+        loaded = rs.load(os.path.join(self.dir, "random_settings.json"))
+        self.assertEqual(["a", "b"], [c["variable"] for c in loaded])
+
+    def test_a_variable_in_two_files_is_an_error(self):
+        self.write("random_settings.json", [_choice("a")])
+        self.write("random_settings.ee.json", [_choice("a")])
+        with self.assertRaises(ValueError):
+            rs.load(os.path.join(self.dir, "random_settings.json"))
 
 
 class ExemptTest(unittest.TestCase):

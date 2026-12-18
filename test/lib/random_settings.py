@@ -19,71 +19,90 @@
 """
 Random, result-invariant session variables for `run.py --random-settings=SEED`.
 
-Every variable here changes how a query runs -- parallelism, spilling, caching, runtime filters,
-plan shape -- but must not change what it returns. A run picks the values for each case from the
-seed and the case name, so a failing case replays with the same seed and `--case_filter`, in any
-order and at any concurrency. A failure under random settings is either a product bug or a case
-whose output depends on the settings; the latter gets the `@no_random_settings` tag.
+Every variable in random_settings.json changes how a query runs -- parallelism, spilling, caching,
+runtime filters, plan shape -- but must not change what it returns. A run picks the values for each
+case from the seed and the case name, so a failing case replays with the same seed and
+`--case_filter`, in any order and at any concurrency. A failure under random settings is either a
+product bug or a case whose output depends on the settings; the latter gets the
+`@no_random_settings` tag.
+
+Each variable takes its value from the seed, the case name and its own name, so adding, removing or
+changing one variable in the JSON leaves the values of all the others as they were: a seed keeps
+meaning the same settings across commits, and runs with the same seed stay comparable.
 
 Imported by path in its tests, so it must not import anything outside the standard library.
 """
 
+import functools
+import glob
 import hashlib
+import json
+import os
 import random
 import re
 
 OPT_OUT_TAG = "no_random_settings"
 
-
-def _bool(name):
-    return [{name: "true"}, {name: "false"}]
-
-
-def _values(name, *values):
-    return [{name: value} for value in values]
+_DIR = os.path.dirname(os.path.abspath(__file__))
+SETTINGS_FILE = os.path.join(_DIR, "random_settings.json")
+_CHOICE_KEYS = {"group", "variable", "default", "values", "also_set", "requires", "keep_default_if_calls", "note"}
 
 
-# One entry per independent choice. Each alternative is the set of variables SET together; leaving
-# everything at its default is always one more alternative, so a run keeps covering the default
-# path as well. Values are SQL literals.
-CHOICES = [
-    # parallelism and execution
-    _values("pipeline_dop", "1", "2", "4"),
-    _values("chunk_size", "1024", "2048"),
-    _values("io_tasks_per_scan_operator", "1", "8"),
-    [{"enable_spill": "true", "spill_mode": "'force'"}],
-    [{"enable_query_cache": "true"}],
-    _bool("enable_group_execution"),
-    _bool("enable_per_bucket_optimize"),
-    _bool("enable_local_shuffle_agg"),
-    _bool("enable_shared_scan"),
-    _bool("enable_sort_aggregate"),
-    _values("streaming_preaggregation_mode", "'force_preaggregation'", "'force_streaming'", "'auto'"),
-    _bool("enable_hash_join_range_direct_mapping_opt"),
-    # runtime filters
-    _bool("enable_global_runtime_filter"),
-    _bool("runtime_filter_on_exchange_node"),
-    _bool("enable_join_runtime_filter_push_down"),
-    # low-cardinality dictionary optimization
-    _bool("cbo_enable_low_cardinality_optimize"),
-    _bool("low_cardinality_optimize_v2"),
-    # optimizer rewrites
-    _values("new_planner_agg_stage", "1", "2", "3", "4"),
-    _values("cbo_push_down_aggregate_mode", "-1", "0", "1", "2", "3"),
-    _bool("enable_rewrite_simple_agg_to_meta_scan"),
-    _bool("enable_eliminate_agg"),
-    _bool("enable_predicate_reorder"),
-    _bool("cbo_derive_range_join_predicate"),
-    # Not cbo_cte_reuse: with it off, count(distinct a, b) next to count(distinct b, c) is an error.
-    _bool("enable_rewrite_groupingsets_to_union_all"),
-    _bool("cbo_push_down_distinct_below_window"),
-    _bool("enable_lambda_pushdown"),
-    _bool("enable_partition_column_value_only_optimization"),
-    # join reorder
-    _bool("cbo_enable_greedy_join_reorder"),
-    _bool("cbo_enable_dp_join_reorder"),
-    _values("cbo_max_reorder_node_use_dp", "0", "4", "10"),
-]
+def validate(choice_list):
+    """Raise ValueError when the choices are not usable; see the description in random_settings.json."""
+    seen = {}
+    for i, choice in enumerate(choice_list):
+        where = "choice %d (%s)" % (i, choice.get("variable", "?"))
+        unknown = set(choice) - _CHOICE_KEYS
+        if unknown:
+            raise ValueError("%s: unknown keys %s" % (where, sorted(unknown)))
+        name, default, values = choice.get("variable"), choice.get("default"), choice.get("values")
+        if not isinstance(name, str) or not name:
+            raise ValueError("%s: variable must be a non-empty string" % where)
+        if not isinstance(default, str):
+            raise ValueError("%s: default must be a SQL literal string" % where)
+        if not isinstance(values, list) or not values or not all(isinstance(v, str) for v in values):
+            raise ValueError("%s: values must be a non-empty list of SQL literal strings" % where)
+        if default in values:
+            raise ValueError("%s: values must not repeat the default %s" % (where, default))
+        if len(set(values)) != len(values):
+            raise ValueError("%s: values are not unique" % where)
+        also_set = choice.get("also_set", {})
+        if not isinstance(also_set, dict) or not all(isinstance(v, str) for v in also_set.values()):
+            raise ValueError("%s: also_set must map variables to SQL literal strings" % where)
+        for variable in [name] + list(also_set):
+            if variable in seen:
+                raise ValueError("%s: %s is already set by %s" % (where, variable, seen[variable]))
+            seen[variable] = where
+        requires = choice.get("requires", {})
+        if not isinstance(requires, dict):
+            raise ValueError("%s: requires must map variables to values" % where)
+        for variable, value in requires.items():
+            earlier = next((c for c in choice_list[:i] if c.get("variable") == variable), None)
+            if earlier is None:
+                raise ValueError("%s: requires %s, which is not a variable of an earlier choice" % (where, variable))
+            if value != earlier["default"] and value not in earlier["values"]:
+                raise ValueError("%s: requires %s=%s, which %s never takes" % (where, variable, value, variable))
+        calls = choice.get("keep_default_if_calls", [])
+        if not isinstance(calls, list) or not all(isinstance(c, str) and re.match(r"^\w+$", c) for c in calls):
+            raise ValueError("%s: keep_default_if_calls must be a list of function names" % where)
+
+
+def load(path=SETTINGS_FILE):
+    """The choices of random_settings.json, followed by those of any random_settings.*.json next to it."""
+    choice_list = []
+    for file in [path] + sorted(glob.glob(os.path.join(os.path.dirname(path), "random_settings.*.json"))):
+        with open(file) as f:
+            choice_list.extend(json.load(f)["choices"])
+    validate(choice_list)
+    return choice_list
+
+
+@functools.lru_cache(maxsize=None)
+def choices():
+    """Loaded on first use, so a run without --random-settings never reads the JSON."""
+    return load()
+
 
 # A case stays at the default settings when its output shows them: plans, profiles, traces and the
 # variables themselves. Matched against every statement of the case, after its leading [UC] /
@@ -100,19 +119,6 @@ _SETTINGS_DEPENDENT = re.compile(
     r"|\b(session|global)_variables\b",
     re.IGNORECASE,
 )
-
-
-# Variables a case keeps at the default, while the rest are still random, because the case waits for
-# something they turn off.
-_KEEP_DEFAULT = [
-    # These wait for or check the low-cardinality dictionary, which is only collected with the
-    # optimization on; the dictionary of an ARRAY<STRING> column also needs its v2.
-    (
-        re.compile(r"^function:\s*(wait_global_dict_ready|try_collect_dict_N_times|assert_has_global_dict)\b",
-                   re.IGNORECASE),
-        {"cbo_enable_low_cardinality_optimize", "low_cardinality_optimize_v2"},
-    ),
-]
 
 
 def _statements(sql_list):
@@ -138,31 +144,55 @@ def exempt_reason(sql_list, tags):
     return None
 
 
-def keep_default(sql_list):
-    """The variables this case must leave at the default."""
+def _keep_default_patterns(choice_list):
+    patterns = []
+    for choice in choice_list:
+        calls = choice.get("keep_default_if_calls")
+        if calls:
+            names = {choice["variable"]} | set(choice.get("also_set", {}))
+            patterns.append((re.compile(r"^function:\s*(%s)\b" % "|".join(calls), re.IGNORECASE), names))
+    return patterns
+
+
+def keep_default(sql_list, choice_list=None):
+    """
+    The variables this case must leave at the default, while the rest are still random: the case waits
+    for something they turn off (keep_default_if_calls).
+    """
+    patterns = _keep_default_patterns(choices() if choice_list is None else choice_list)
     names = set()
     for stmt in _statements(sql_list):
         stmt = _STATEMENT_PREFIX.sub("", stmt, count=1)
-        for pattern, variables in _KEEP_DEFAULT:
+        for pattern, variables in patterns:
             if pattern.search(stmt):
                 names |= variables
     return names
 
 
-def pick(seed, case_name, sql_list=()):
+def _rng(seed, case_name, variable):
+    digest = hashlib.sha256(("%s:%s:%s" % (seed, case_name, variable)).encode("utf-8")).digest()
+    return random.Random(int.from_bytes(digest[:8], "big"))
+
+
+def pick(seed, case_name, sql_list=(), choice_list=None):
     """
-    The settings of one case, as an ordered {variable: SQL literal}. Same seed and case name, same settings;
-    the variables the case's statements need at the default are left out.
+    The settings of one case, as an ordered {variable: SQL literal}. Same seed, case name and choice, same
+    value: each variable draws from its own hash, so the other choices do not move it. A variable stays at
+    its default when the case keeps it there or its requires do not hold.
     """
-    digest = hashlib.sha256(("%s:%s" % (seed, case_name)).encode("utf-8")).digest()
-    rng = random.Random(int.from_bytes(digest[:8], "big"))
-    settings = {}
-    for alternatives in CHOICES:
-        index = rng.randrange(len(alternatives) + 1)
-        if index < len(alternatives):
-            settings.update(alternatives[index])
-    excluded = keep_default(sql_list)
-    return {name: value for name, value in settings.items() if name not in excluded}
+    choice_list = choices() if choice_list is None else choice_list
+    excluded = keep_default(sql_list, choice_list)
+    settings, effective = {}, {}
+    for choice in choice_list:
+        name, values = choice["variable"], choice["values"]
+        effective[name] = choice["default"]
+        if name in excluded or any(effective.get(v) != want for v, want in choice.get("requires", {}).items()):
+            continue
+        index = _rng(seed, case_name, name).randrange(len(values) + 1)
+        if index < len(values):
+            effective[name] = settings[name] = values[index]
+            settings.update(choice.get("also_set", {}))
+    return settings
 
 
 def set_statement(name, value):
