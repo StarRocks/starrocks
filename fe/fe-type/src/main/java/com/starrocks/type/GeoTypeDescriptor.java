@@ -84,9 +84,11 @@ public final class GeoTypeDescriptor {
         if (crs.isEmpty()) {
             throw new IllegalArgumentException("Native geo types require a non-empty CRS");
         }
-        Integer derivedSrid = deriveSrid(crs);
-        if (srid != null && derivedSrid != null && !srid.equals(derivedSrid)) {
-            throw new IllegalArgumentException("Native geo SRID conflicts with its CRS");
+        if (srid != null) {
+            Integer derivedSrid = deriveSrid(Ascii.toUpperCase(crs));
+            if (derivedSrid != null && !srid.equals(derivedSrid)) {
+                throw new IllegalArgumentException("Native geo SRID conflicts with its CRS");
+            }
         }
         boolean geography = primitive == PrimitiveType.GEOGRAPHY;
         boolean sphericalEdge = edgeAlgorithm != EdgeAlgorithm.UNKNOWN && edgeAlgorithm != EdgeAlgorithm.PLANAR;

@@ -14,6 +14,8 @@
 
 package com.starrocks.server;
 
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParseException;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.HashDistributionInfo;
@@ -47,6 +49,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.MockedStatic;
 
@@ -123,6 +126,33 @@ class GeoMetadataImageTest {
         assertEquals(kind, loadedType().getPrimitiveType());
         assertEquals(IMAGE_ID, state.getImageJournalId());
         assertEquals(IMAGE_ID, state.getReplayedJournalId());
+    }
+
+    @Test
+    void testNativeTableImagePreservesGeoColumns() throws Exception {
+        Database db = new Database(10001, "geo_image");
+        state.getLocalMetastore().unprotectCreateDb(db);
+        Column id = new Column("id", IntegerType.INT, false);
+        id.setIsKey(true);
+        List<Column> columns = List.of(id,
+                new Column("g", GeoType.createGeographyType("OGC:CRS84"), true),
+                new Column("p", GeoType.createGeometryType("LOCAL:CITY"), true));
+        OlapTable table = new OlapTable(10002, "places", columns, KeysType.DUP_KEYS,
+                new SinglePartitionInfo(), new HashDistributionInfo(1, List.of(id)));
+        table.setBaseIndexMetaId(10003);
+        table.setIndexMeta(10003, "places", columns, 0, 0, (short) 1, TStorageType.COLUMN, KeysType.DUP_KEYS);
+        db.registerTableUnlocked(table);
+
+        state.saveImage(new ImageWriter(imageDirectory.toString(), IMAGE_ID), imageFile.toFile());
+        assertChecksumMatches();
+        loadIntoFreshState();
+        OlapTable loaded = assertInstanceOf(OlapTable.class, state.getLocalMetastore().getTable("geo_image", "places"));
+        assertEquals(columns, loaded.getFullSchema());
+        for (Column column : columns.subList(1, columns.size())) {
+            GeoType type = assertInstanceOf(GeoType.class, loaded.getColumn(column.getName()).getType());
+            assertEquals(((GeoType) column.getType()).getGeoDescriptor(), type.getGeoDescriptor());
+            assertTrue(loaded.getColumn(column.getName()).isAllowNull());
+        }
     }
 
     @ParameterizedTest
@@ -250,6 +280,26 @@ class GeoMetadataImageTest {
         loadIntoFreshState();
         assertEquals(kind, loadedType().getPrimitiveType());
         assertNull(loadedType().getGeoDescriptor());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"GEOGRAPHY, false", "GEOMETRY, false", "GEOGRAPHY, true", "GEOMETRY, true"})
+    void testImageRejectsInvalidModernDescriptor(PrimitiveType kind, boolean conflictingSrid) throws Exception {
+        ScalarType original = writeImage(kind);
+        JsonObject corrupted = GsonUtils.GSON.toJsonTree(original, Type.class).getAsJsonObject();
+        if (conflictingSrid) {
+            corrupted.getAsJsonObject("geo").addProperty("srid", -1);
+        } else {
+            corrupted.remove("geo");
+        }
+        replaceType(original, corrupted.toString());
+        assertChecksumMatches();
+
+        JsonParseException error = assertThrows(JsonParseException.class, this::loadIntoFreshState);
+        String invariant = conflictingSrid ? "SRID conflicts" : "Missing GEO descriptor";
+        assertTrue(error.getMessage().contains(invariant), error::getMessage);
+        assertNotNull(error.getCause());
+        assertNull(state.getLocalMetastore().getDb("geo_image"));
     }
 
     @Test
