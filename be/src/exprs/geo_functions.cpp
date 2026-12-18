@@ -37,6 +37,7 @@
 #include "column/geo_column.h"
 #include "column/nullable_column.h"
 #include "common/logging.h"
+#include "exprs/geo_input.h"
 #include "geo/geo_buffer.h"
 #include "geo/geo_exact_arithmetic.h"
 #include "geo/geo_measurements.h"
@@ -52,51 +53,6 @@
 namespace starrocks {
 
 namespace {
-
-// Row dimensions are not part of the descriptor: kernels decode each row's own WKB header and reject Z/M rows.
-Status check_geography_boundary(const GeoColumn& column) {
-    const auto& descriptor = column.descriptor();
-    const auto& type = descriptor.type;
-    if (type.logical_type != GEO_LOGICAL_TYPE_GEOGRAPHY || type.edge_algorithm != GEO_EDGE_ALGORITHM_SPHERICAL ||
-        type.crs != "OGC:CRS84" || (type.srid.has_value() && type.srid.value() != kCrs84Srid)) {
-        return Status::NotSupported("Unsupported GEOGRAPHY SQL boundary descriptor");
-    }
-    return Status::OK();
-}
-
-Status check_geometry_boundary(const GeoColumn& column) {
-    const auto& descriptor = column.descriptor();
-    const auto& type = descriptor.type;
-    if (type.logical_type != GEO_LOGICAL_TYPE_GEOMETRY || type.edge_algorithm != GEO_EDGE_ALGORITHM_PLANAR ||
-        type.crs.empty() || type.srid != derive_geo_srid(type.crs)) {
-        return Status::NotSupported("Unsupported GEOMETRY SQL boundary descriptor");
-    }
-    return Status::OK();
-}
-
-struct GeoInput {
-    const GeoColumn* data;
-    const NullableColumn* nullable;
-    bool constant;
-
-    size_t index(size_t row) const { return constant ? 0 : row; }
-    bool is_null(size_t row) const { return nullable != nullptr && nullable->is_null(index(row)); }
-    Slice wkb(size_t row) const { return data->get_wkb(index(row)); }
-};
-
-template <LogicalType Type>
-StatusOr<GeoInput> geo_input(const ColumnPtr& column) {
-    const bool constant = column->is_constant();
-    const Column* source = constant ? down_cast<const ConstColumn*>(column.get())->data_column().get() : column.get();
-    const auto* nullable = source->is_nullable() ? down_cast<const NullableColumn*>(source) : nullptr;
-    const auto* geo = down_cast<const GeoColumn*>(nullable ? nullable->data_column().get() : source);
-    if constexpr (Type == TYPE_GEOGRAPHY) {
-        RETURN_IF_ERROR(check_geography_boundary(*geo));
-    } else {
-        RETURN_IF_ERROR(check_geometry_boundary(*geo));
-    }
-    return GeoInput{geo, nullable, constant};
-}
 
 bool decode_canonical_xy_point(Slice wkb, WkbCoordinate* point) {
     // Finite canonical XY POINTs survive parse/write without normalization.
@@ -1581,36 +1537,26 @@ template <LogicalType OutputType, LogicalType GeoType>
 StatusOr<ColumnPtr> serialize_geo(const Columns& columns, bool text) {
     const size_t size = columns[0]->size();
     if (columns[0]->only_null()) return ColumnHelper::create_const_null_column(size);
-    const bool constant = columns[0]->is_constant();
-    const size_t rows = constant ? 1 : size;
-    const Column* source = columns[0].get();
-    if (constant) source = down_cast<const ConstColumn*>(source)->data_column().get();
-    const NullableColumn* nullable = source->is_nullable() ? down_cast<const NullableColumn*>(source) : nullptr;
-    const auto* geo = down_cast<const GeoColumn*>(nullable ? nullable->data_column().get() : source);
-    if constexpr (GeoType == TYPE_GEOGRAPHY) {
-        RETURN_IF_ERROR(check_geography_boundary(*geo));
-    } else {
-        static_assert(GeoType == TYPE_GEOMETRY);
-        RETURN_IF_ERROR(check_geometry_boundary(*geo));
-    }
+    ASSIGN_OR_RETURN(const auto input, geo_input<GeoType>(columns[0]));
+    const size_t rows = input.constant ? 1 : size;
     constexpr auto semantics = GeoType == TYPE_GEOGRAPHY ? WkbCoordinateSemantics::GEOGRAPHY_CRS84
                                                          : WkbCoordinateSemantics::GEOMETRY_CARTESIAN;
 
     ColumnBuilder<OutputType> result(rows);
     for (size_t row = 0; row < rows; ++row) {
-        if (nullable != nullptr && nullable->is_null(row)) {
+        if (input.is_null(row)) {
             result.append_null();
             continue;
         }
         WkbGeometry geometry;
-        RETURN_IF_ERROR(WkbCodec::parse_wkb(geo->get_wkb(row), &geometry, semantics));
+        RETURN_IF_ERROR(WkbCodec::parse_wkb(input.wkb(row), &geometry, semantics));
         std::string value;
         RETURN_IF_ERROR(text ? WkbCodec::to_wkt(geometry, &value, semantics)
                              : WkbCodec::to_wkb(geometry, &value, semantics));
         result.append(Slice(value));
     }
     auto output = result.build(false);
-    if (constant) return ConstColumn::create(std::move(output), size);
+    if (input.constant) return ConstColumn::create(std::move(output), size);
     return output;
 }
 
@@ -2400,23 +2346,19 @@ Status GeoFunctions::native_geo_transform_close(FunctionContext* context, Functi
 StatusOr<ColumnPtr> GeoFunctions::st_geometry_srid(FunctionContext*, const Columns& columns) {
     const size_t size = columns[0]->size();
     if (columns[0]->only_null()) return ColumnHelper::create_const_null_column(size);
-    const bool constant = columns[0]->is_constant();
-    const Column* source =
-            constant ? down_cast<const ConstColumn*>(columns[0].get())->data_column().get() : columns[0].get();
-    const auto* nullable = source->is_nullable() ? down_cast<const NullableColumn*>(source) : nullptr;
-    const auto* geo = down_cast<const GeoColumn*>(nullable ? nullable->data_column().get() : source);
-    RETURN_IF_ERROR(check_geometry_boundary(*geo));
-    const size_t rows = constant ? 1 : size;
+    ASSIGN_OR_RETURN(const auto input, geo_input<TYPE_GEOMETRY>(columns[0]));
+    const auto& srid = input.data->descriptor().type.srid;
+    const size_t rows = input.constant ? 1 : size;
     ColumnBuilder<TYPE_INT> result(rows);
     for (size_t row = 0; row < rows; ++row) {
-        if ((nullable != nullptr && nullable->is_null(row)) || !geo->descriptor().type.srid.has_value()) {
+        if (input.is_null(row) || !srid.has_value()) {
             result.append_null();
         } else {
-            result.append(geo->descriptor().type.srid.value());
+            result.append(srid.value());
         }
     }
     auto output = result.build(false);
-    if (constant) return ConstColumn::create(std::move(output), size);
+    if (input.constant) return ConstColumn::create(std::move(output), size);
     return output;
 }
 
