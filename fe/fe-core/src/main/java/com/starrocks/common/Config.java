@@ -3398,6 +3398,22 @@ public class Config extends ConfigBase {
             "1 means one query per partition.")
     public static int connector_table_analyze_partitions_per_query = 16;
 
+    // The most analyzed partitions of an external table column whose per-partition statistics the FE keeps one by
+    // one (about 48 bytes each) for row count estimates; over it the estimate falls back to the whole-table
+    // statistics. 0 turns them off. A change applies to the statistics loaded after it.
+    @ConfField(mutable = true, comment = "Max analyzed partitions of an external table column whose per-partition " +
+            "statistics the FE keeps for row count estimates.")
+    public static long connector_partition_summary_max_partitions = 200000;
+
+    // The same limit for a table that can merge a partition column per value (an Iceberg identity partition column):
+    // over it, that column keeps one entry per value (all the partitions of a tenant in one) instead of one per
+    // partition, so a filter on it is still counted exactly and the limit can be much lower. Over as many values, or
+    // on another column, the estimate falls back. 0 turns them off.
+    @ConfField(mutable = true, comment = "Max analyzed partitions of an external table column whose per-partition " +
+            "statistics the FE keeps for row count estimates, for a table that can merge them per value of a " +
+            "partition column above it (Iceberg identity partition columns).")
+    public static long connector_partition_summary_mergeable_max_partitions = 20000;
+
     // "cte": one scan shared by one aggregation per column; "agg": one aggregation for all columns, unpivoted.
     @ConfField(mutable = true, comment = "SQL shape of external-table analyze collection queries: cte or agg.")
     public static String connector_table_analyze_collect_sql_shape = "agg";
