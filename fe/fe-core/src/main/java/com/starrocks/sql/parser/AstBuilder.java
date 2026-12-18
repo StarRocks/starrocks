@@ -2469,12 +2469,8 @@ public class AstBuilder extends StarRocksBaseVisitor<ParseNode> {
         TableName targetTableName = qualifiedNameToTableName(qualifiedName);
         List<ColumnAssignment> assignments = visit(context.assignmentList().assignment(), ColumnAssignment.class);
         List<Relation> fromRelations = null;
-<<<<<<< HEAD
-        if (context.fromClause() instanceof StarRocksParser.DualContext) {
-=======
         List<Boolean> fromRelationLaterals = null;
-        if (context.fromClause() instanceof com.starrocks.sql.parser.StarRocksParser.DualContext) {
->>>>>>> 60a036b ([BugFix] Keep LATERAL after a comma in FROM, in SELECT and UPDATE ... FROM (#86983))
+        if (context.fromClause() instanceof StarRocksParser.DualContext) {
             ValuesRelation valuesRelation = ValuesRelation.newDualRelation(createPos(context.fromClause()));
             fromRelations = Lists.newArrayList(valuesRelation);
         } else {
@@ -2485,12 +2481,8 @@ public class AstBuilder extends StarRocksBaseVisitor<ParseNode> {
             }
         }
         Expr where = context.where != null ? (Expr) visit(context.where) : null;
-<<<<<<< HEAD
-        UpdateStmt ret = new UpdateStmt(targetTableName, assignments, fromRelations, where, ctes, createPos(context));
-=======
-        UpdateStmt ret = new UpdateStmt(tableRef, assignments, fromRelations, fromRelationLaterals, where, ctes,
-                getWriteBranch(context.writeBranch()), createPos(context));
->>>>>>> 60a036b ([BugFix] Keep LATERAL after a comma in FROM, in SELECT and UPDATE ... FROM (#86983))
+        UpdateStmt ret = new UpdateStmt(targetTableName, assignments, fromRelations, fromRelationLaterals, where,
+                ctes, createPos(context));
         if (context.explainDesc() != null) {
             ret.setIsExplain(true, getExplainType(context.explainDesc()));
             if (StatementBase.ExplainLevel.ANALYZE.equals(ret.getExplainLevel())) {
@@ -2517,12 +2509,8 @@ public class AstBuilder extends StarRocksBaseVisitor<ParseNode> {
         List<Boolean> usingRelationLaterals = context.using != null ? lateralFlags(context.using) : null;
         Expr where = context.where != null ? (Expr) visit(context.where) : null;
         DeleteStmt ret =
-<<<<<<< HEAD
-                new DeleteStmt(targetTableName, partitionNames, usingRelations, where, ctes, createPos(context));
-=======
-                new DeleteStmt(tableRef, partitionNames, usingRelations, usingRelationLaterals, where, ctes,
-                        getWriteBranch(context.writeBranch()), createPos(context));
->>>>>>> 60a036b ([BugFix] Keep LATERAL after a comma in FROM, in SELECT and UPDATE ... FROM (#86983))
+                new DeleteStmt(targetTableName, partitionNames, usingRelations, usingRelationLaterals, where, ctes,
+                        createPos(context));
         if (context.explainDesc() != null) {
             ret.setIsExplain(true, getExplainType(context.explainDesc()));
             if (StatementBase.ExplainLevel.ANALYZE.equals(ret.getExplainLevel())) {
@@ -5798,11 +5786,11 @@ public class AstBuilder extends StarRocksBaseVisitor<ParseNode> {
     }
 
     // FROM a, b, LATERAL c: a cross join for each comma, lateral when LATERAL follows the comma
-    private Relation relationsToJoinRelation(com.starrocks.sql.parser.StarRocksParser.RelationsContext context) {
-        List<com.starrocks.sql.parser.StarRocksParser.RelationContext> relationContexts = context.relation();
+    private Relation relationsToJoinRelation(StarRocksParser.RelationsContext context) {
+        List<StarRocksParser.RelationContext> relationContexts = context.relation();
         Relation relation = (Relation) visit(relationContexts.get(0));
         for (int i = 1; i < relationContexts.size(); i++) {
-            com.starrocks.sql.parser.StarRocksParser.RelationContext relationContext = relationContexts.get(i);
+            StarRocksParser.RelationContext relationContext = relationContexts.get(i);
             relation = new JoinRelation(null, relation, (Relation) visit(relationContext), null,
                     isLateralRelation(context, relationContext));
         }
@@ -5810,17 +5798,17 @@ public class AstBuilder extends StarRocksBaseVisitor<ParseNode> {
     }
 
     // for each relation of FROM a, b, LATERAL c, whether LATERAL comes before it
-    private static List<Boolean> lateralFlags(com.starrocks.sql.parser.StarRocksParser.RelationsContext context) {
+    private static List<Boolean> lateralFlags(StarRocksParser.RelationsContext context) {
         return context.relation().stream()
                 .map(relationContext -> isLateralRelation(context, relationContext))
                 .collect(Collectors.toList());
     }
 
-    private static boolean isLateralRelation(com.starrocks.sql.parser.StarRocksParser.RelationsContext context,
-                                             com.starrocks.sql.parser.StarRocksParser.RelationContext relationContext) {
+    private static boolean isLateralRelation(StarRocksParser.RelationsContext context,
+                                             StarRocksParser.RelationContext relationContext) {
         ParseTree previous = context.getChild(context.children.indexOf(relationContext) - 1);
         return previous instanceof TerminalNode &&
-                ((TerminalNode) previous).getSymbol().getType() == com.starrocks.sql.parser.StarRocksLexer.LATERAL;
+                ((TerminalNode) previous).getSymbol().getType() == StarRocksLexer.LATERAL;
     }
 
     @Override
@@ -6116,23 +6104,8 @@ public class AstBuilder extends StarRocksBaseVisitor<ParseNode> {
     }
 
     @Override
-<<<<<<< HEAD
     public ParseNode visitParenthesizedRelation(StarRocksParser.ParenthesizedRelationContext context) {
-        if (context.relations().relation().size() == 1) {
-            return visit(context.relations().relation().get(0));
-        } else {
-            List<Relation> relations = visit(context.relations().relation(), Relation.class);
-            Iterator<Relation> iterator = relations.iterator();
-            Relation relation = iterator.next();
-            while (iterator.hasNext()) {
-                relation = new JoinRelation(null, relation, iterator.next(), null, false);
-            }
-            return relation;
-        }
-=======
-    public ParseNode visitParenthesizedRelation(com.starrocks.sql.parser.StarRocksParser.ParenthesizedRelationContext context) {
         return relationsToJoinRelation(context.relations());
->>>>>>> 60a036b ([BugFix] Keep LATERAL after a comma in FROM, in SELECT and UPDATE ... FROM (#86983))
     }
 
     @Override

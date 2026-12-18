@@ -73,29 +73,16 @@ public class DeleteStmt extends DmlStmt {
 
     public DeleteStmt(TableName tableName, PartitionNames partitionNames, List<Relation> usingRelations,
                       Expr wherePredicate, List<CTERelation> commonTableExpressions, NodePosition pos) {
-<<<<<<< HEAD
-        super(pos);
-        this.tblName = tableName;
-        this.partitionNames = partitionNames;
-=======
-        this(tableRef, partitionNames, usingRelations, wherePredicate, commonTableExpressions, null, pos);
+        this(tableName, partitionNames, usingRelations, null, wherePredicate, commonTableExpressions, pos);
     }
 
-    public DeleteStmt(TableRef tableRef, PartitionRef partitionNames, List<Relation> usingRelations,
-                      Expr wherePredicate, List<CTERelation> commonTableExpressions, String targetBranch,
-                      NodePosition pos) {
-        this(tableRef, partitionNames, usingRelations, null, wherePredicate, commonTableExpressions, targetBranch,
-                pos);
-    }
-
-    public DeleteStmt(TableRef tableRef, PartitionRef partitionNames, List<Relation> usingRelations,
+    public DeleteStmt(TableName tableName, PartitionNames partitionNames, List<Relation> usingRelations,
                       List<Boolean> usingRelationLaterals, Expr wherePredicate,
-                      List<CTERelation> commonTableExpressions, String targetBranch, NodePosition pos) {
+                      List<CTERelation> commonTableExpressions, NodePosition pos) {
         super(pos);
         this.usingRelationLaterals = usingRelationLaterals;
-        this.tableRef = tableRef;
-        this.partitionRef = partitionNames;
->>>>>>> 60a036b ([BugFix] Keep LATERAL after a comma in FROM, in SELECT and UPDATE ... FROM (#86983))
+        this.tblName = tableName;
+        this.partitionNames = partitionNames;
         this.usingRelations = usingRelations;
         this.wherePredicate = wherePredicate;
         this.commonTableExpressions = commonTableExpressions;
