@@ -947,30 +947,15 @@ public final class AggregatedMaterializedViewRewriter extends MaterializedViewRe
                 newAggregations.putAll(eqContext.getNewColumnRefToAggFuncMap());
                 aggColRefToAggMap.put(origColRef, newAggregate);
             } else if (!newAggregate.isAggregate()) {
-                // If rewritten function is not an aggregation function, it could be like ScalarFunc(AggregateFunc(...))
-                // We need to decompose it into Projection function and Aggregation function
-                // E.g. count(distinct x) => array_length(array_unique_agg(x))
-                // The array_length is a ScalarFunction and array_unique_agg is AggregateFunction
-                // So it's decomposed into 1: array_length(slot_2), 2: array_unique_agg(x)
-                CallOperator realAggregate = null;
-                int foundIndex = -1;
-                for (int i = 0; i < newAggregate.getChildren().size(); i++) {
-                    if (newAggregate.getChild(i) instanceof CallOperator) {
-                        CallOperator call = (CallOperator) newAggregate.getChild(i);
-                        if (call.isAggregate()) {
-                            foundIndex = i;
-                            realAggregate = call;
-                            break;
-                        }
-                    }
-                }
-                Preconditions.checkState(foundIndex != -1,
-                        "no aggregate functions found: " + newAggregate.getChildren());
-
-                ColumnRefOperator innerAgg = context.getQueryRefFactory()
-                                .create(realAggregate, realAggregate.getType(), realAggregate.isNullable());
+                // Scalar wrappers can be nested, for example array_length(array_remove(array_unique_agg(x), NULL)).
                 CallOperator copyProject = (CallOperator) newAggregate.clone();
-                copyProject.setChild(foundIndex, innerAgg);
+                Pair<CallOperator, Integer> aggregateSlot = findRollupAggregateSlot(copyProject);
+                Preconditions.checkState(aggregateSlot != null,
+                        "no aggregate functions found: " + newAggregate.getChildren());
+                CallOperator realAggregate = (CallOperator) aggregateSlot.first.getChild(aggregateSlot.second);
+                ColumnRefOperator innerAgg = context.getQueryRefFactory()
+                        .create(realAggregate, realAggregate.getType(), realAggregate.isNullable());
+                aggregateSlot.first.setChild(aggregateSlot.second, innerAgg);
 
                 ColumnRefOperator outerProject = context.getQueryRefFactory()
                                 .create(copyProject, copyProject.getType(), copyProject.isNullable());
@@ -1004,6 +989,23 @@ public final class AggregatedMaterializedViewRewriter extends MaterializedViewRe
         }
 
         return newAggregations;
+    }
+
+    private static Pair<CallOperator, Integer> findRollupAggregateSlot(CallOperator projection) {
+        for (int i = 0; i < projection.getChildren().size(); i++) {
+            if (projection.getChild(i) instanceof CallOperator child && child.isAggregate()) {
+                return Pair.create(projection, i);
+            }
+        }
+        for (ScalarOperator argument : projection.getChildren()) {
+            if (argument instanceof CallOperator child) {
+                Pair<CallOperator, Integer> slot = findRollupAggregateSlot(child);
+                if (slot != null) {
+                    return slot;
+                }
+            }
+        }
+        return null;
     }
 
     private Pair<CallOperator, EquivalentShuttleContext> getRollupAggregate(RewriteContext rewriteContext,
