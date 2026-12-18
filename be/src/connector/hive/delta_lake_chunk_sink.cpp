@@ -344,7 +344,9 @@ StatusOr<TDeltaLakeDataFile> DeltaLakeChunkSink::make_data_file(const formats::F
             }
             TDeltaLakeColumnStats stats;
             stats.__set_name(name);
-            stats.__set_null_count(it->second.null_count);
+            if (it->second.null_count.has_value()) {
+                stats.__set_null_count(*it->second.null_count);
+            }
             if (it->second.min_value.has_value()) {
                 if (auto bound = DeltaLakeSinkUtils::stats_bound(type, *it->second.min_value, false)) {
                     stats.__set_min_value(*bound);

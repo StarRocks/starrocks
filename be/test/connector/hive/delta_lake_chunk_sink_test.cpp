@@ -168,6 +168,7 @@ TEST_F(DeltaLakeChunkSinkTest, MakeDataFileUnpartitioned) {
                           {{"id", TYPE_INT_DESC},
                            {"name", TYPE_VARCHAR_DESC},
                            {"score", TypeDescriptor(TYPE_DOUBLE)},
+                           {"count_less", TYPE_INT_DESC},
                            {"missing", TYPE_INT_DESC}});
     auto result = file_result(std::string(kRoot) + "/query_0_0_0.parquet");
     std::map<std::string, formats::FileColumnStatistics> by_name;
@@ -177,6 +178,7 @@ TEST_F(DeltaLakeChunkSinkTest, MakeDataFileUnpartitioned) {
     by_name["score"] = {
             .value_count = 3, .null_count = 2, .min_value = plain<double>(1), .max_value = plain<double>(2)};
     by_name["not_requested"] = {.value_count = 3, .null_count = 0};
+    by_name["count_less"] = {.min_value = plain<int32_t>(1), .max_value = plain<int32_t>(2)};
     result.file_statistics.column_statistics_by_name = by_name;
 
     ASSIGN_OR_ABORT(auto data_file, sink->make_data_file(result));
@@ -186,17 +188,23 @@ TEST_F(DeltaLakeChunkSinkTest, MakeDataFileUnpartitioned) {
     EXPECT_FALSE(data_file.__isset.partition_values);
 
     // Statistics come in column name order; a column without statistics in the file is left out.
-    ASSERT_EQ(3, data_file.column_stats.size());
-    const auto& id = data_file.column_stats[0];
+    ASSERT_EQ(4, data_file.column_stats.size());
+    // A column without counts keeps its bounds and leaves the null count unset.
+    const auto& count_less = data_file.column_stats[0];
+    EXPECT_EQ("count_less", count_less.name);
+    EXPECT_FALSE(count_less.__isset.null_count);
+    EXPECT_EQ("1", count_less.min_value);
+    EXPECT_EQ("2", count_less.max_value);
+    const auto& id = data_file.column_stats[1];
     EXPECT_EQ("id", id.name);
     EXPECT_EQ(1, id.null_count);
     EXPECT_EQ("-3", id.min_value);
     EXPECT_EQ("7", id.max_value);
-    const auto& name = data_file.column_stats[1];
+    const auto& name = data_file.column_stats[2];
     EXPECT_EQ("name", name.name);
     EXPECT_EQ("a", name.min_value);
     EXPECT_EQ("zz", name.max_value);
-    const auto& score = data_file.column_stats[2];
+    const auto& score = data_file.column_stats[3];
     EXPECT_EQ("score", score.name);
     EXPECT_EQ(2, score.null_count);
     EXPECT_FALSE(score.__isset.min_value);
