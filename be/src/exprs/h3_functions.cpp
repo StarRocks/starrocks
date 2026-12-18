@@ -295,7 +295,7 @@ Status GeoFunctions::h3_polygon_to_cells_close(FunctionContext* context, Functio
 
 StatusOr<ColumnPtr> GeoFunctions::h3_from_geo(FunctionContext*, const Columns& columns) {
     const size_t size = columns[0]->size();
-    if (columns[0]->only_null() || columns[1]->only_null()) return ColumnHelper::create_const_null_column(size);
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     ASSIGN_OR_RETURN(const auto input, h3_geo_input(columns[0]));
     ColumnViewer<TYPE_INT> resolutions(columns[1]);
     const bool constant = ColumnHelper::is_all_const(columns);
@@ -329,7 +329,7 @@ StatusOr<ColumnPtr> GeoFunctions::h3_from_geo(FunctionContext*, const Columns& c
 
 StatusOr<ColumnPtr> GeoFunctions::h3_resolution(FunctionContext*, const Columns& columns) {
     const size_t size = columns[0]->size();
-    if (columns[0]->only_null()) return ColumnHelper::create_const_null_column(size);
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     ColumnViewer<TYPE_BIGINT> input(columns[0]);
     const bool constant = columns[0]->is_constant();
     if (!columns[0]->has_null()) {
@@ -367,7 +367,7 @@ StatusOr<ColumnPtr> GeoFunctions::h3_resolution(FunctionContext*, const Columns&
 
 StatusOr<ColumnPtr> GeoFunctions::h3_to_parent(FunctionContext*, const Columns& columns) {
     const size_t size = columns[0]->size();
-    if (columns[0]->only_null() || columns[1]->only_null()) return ColumnHelper::create_const_null_column(size);
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     ColumnViewer<TYPE_BIGINT> input(columns[0]);
     ColumnViewer<TYPE_INT> resolutions(columns[1]);
     const bool constant = ColumnHelper::is_all_const(columns);
@@ -431,7 +431,7 @@ StatusOr<ColumnPtr> GeoFunctions::h3_to_parent(FunctionContext*, const Columns& 
 
 StatusOr<ColumnPtr> GeoFunctions::h3_grid_disk(FunctionContext*, const Columns& columns) {
     const size_t size = columns[0]->size();
-    if (columns[0]->only_null() || columns[1]->only_null()) return ColumnHelper::create_const_null_column(size);
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     ColumnViewer<TYPE_BIGINT> input(columns[0]);
     ColumnViewer<TYPE_INT> ks(columns[1]);
     const bool constant = ColumnHelper::is_all_const(columns);
@@ -466,7 +466,7 @@ StatusOr<ColumnPtr> GeoFunctions::h3_grid_disk(FunctionContext*, const Columns& 
 
 StatusOr<ColumnPtr> GeoFunctions::h3_to_children(FunctionContext*, const Columns& columns) {
     const size_t size = columns[0]->size();
-    if (columns[0]->only_null() || columns[1]->only_null()) return ColumnHelper::create_const_null_column(size);
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     ColumnViewer<TYPE_BIGINT> input(columns[0]);
     ColumnViewer<TYPE_INT> resolutions(columns[1]);
     const bool constant = ColumnHelper::is_all_const(columns);
@@ -540,7 +540,7 @@ private:
 
 StatusOr<ColumnPtr> GeoFunctions::h3_to_boundary(FunctionContext* context, const Columns& columns) {
     const size_t size = columns[0]->size();
-    if (columns[0]->only_null()) return ColumnHelper::create_const_null_column(size);
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     if (context == nullptr || context->get_return_type().type != TYPE_GEOGRAPHY ||
         !context->get_return_type().geo_type.has_value()) {
         return Status::NotSupported("H3_ToBoundary requires GEOGRAPHY return descriptor");
@@ -726,7 +726,7 @@ Status h3_fill_polygon(H3PolygonPlan& plan, int resolution, std::vector<H3Index>
 
 StatusOr<ColumnPtr> GeoFunctions::h3_polygon_to_cells(FunctionContext* context, const Columns& columns) {
     const size_t size = columns[0]->size();
-    if (columns[0]->only_null() || columns[1]->only_null()) return ColumnHelper::create_const_null_column(size);
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     ASSIGN_OR_RETURN(const auto input, h3_geo_input(columns[0]));
     ColumnViewer<TYPE_INT> resolutions(columns[1]);
     const bool constant = ColumnHelper::is_all_const(columns);

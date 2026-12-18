@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "exprs/geo_functions.h"
+
 #include <gflags/gflags.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
@@ -28,8 +30,6 @@
 #include <random>
 #include <thread>
 #include <unordered_set>
-
-#include "exprs/geo_functions.h"
 
 #define BOOST_MATH_DISABLE_FLOAT128
 #define BOOST_CSTDFLOAT_NO_LIBQUADMATH_SUPPORT
