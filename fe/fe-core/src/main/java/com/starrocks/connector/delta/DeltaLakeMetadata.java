@@ -142,12 +142,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
     public List<RemoteFileInfo> getRemoteFiles(Table table, GetRemoteFilesParams params) {
         List<RemoteFileInfo> files = new ArrayList<>();
         try (Timer ignored = Tracers.watchScope(Tracers.get(), EXTERNAL, "DELTA_LAKE.processSplit." + table.getName());
-<<<<<<< HEAD
-                CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator =
-                        buildFileScanTaskIterator(table, params.getPredicate(), params.isEnableColumnStats())) {
-=======
                 CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator = scanFileTasks(table, params)) {
->>>>>>> 1a8cccc2580... [Enhancement][RB-1306] Add bounded-cost scan budget and histogram support for Delta Lake ANALYZE (#74469)
             while (iterator.hasNext()) {
                 files.add(new DeltaRemoteFileInfo(iterator.next().first));
             }
@@ -540,32 +535,16 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
     // The add files the kernel keeps with `deltaLakePredicate`, as file scan tasks with their stats when
     // `needStats`. `deadline`: checked before each batch and each file read, past it the iterator throws
     // DeadlinePassed. The caller wraps it with the engine's file system access.
-    private CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> scanFiles(
-<<<<<<< HEAD
+    private static CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> scanFiles(
             Table table, Predicate deltaLakePredicate, boolean needStats, ScanStatsDeadline deadline) {
         DeltaLakeTable deltaLakeTable = (DeltaLakeTable) table;
         Metadata metadata = deltaLakeTable.getDeltaMetadata();
         DeltaLakeEngine engine = (DeltaLakeEngine) deltaLakeTable.getDeltaEngine();
         SnapshotImpl snapshot = (SnapshotImpl) deltaLakeTable.getDeltaSnapshot();
         ScanBuilderImpl scanBuilder = (ScanBuilderImpl) snapshot.getScanBuilder();
-        ScanImpl scan = (ScanImpl) scanBuilder.withFilter(deltaLakePredicate).build();
-        long estimateRowSize = table.getColumns().stream().mapToInt(column -> column.getType().getTypeSize()).sum();
-=======
-            Table table, DeltaScanContext context, Predicate deltaLakePredicate, boolean needStats,
-            ScanStatsDeadline deadline) {
-        return scanFiles(context, deltaLakePredicate, needStats, deadline, estimateRowSize(table, context));
-    }
-
-    private static CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> scanFiles(
-            DeltaScanContext context, Predicate deltaLakePredicate, boolean needStats, ScanStatsDeadline deadline,
-            long estimateRowSize) {
-        Metadata metadata = context.metadata();
-        DeltaLakeEngine engine = (DeltaLakeEngine) context.engine();
-        SnapshotImpl snapshot = context.snapshot();
-        ScanBuilderImpl scanBuilder = (ScanBuilderImpl) snapshot.getScanBuilder();
         ScanImpl scan = (ScanImpl) (deltaLakePredicate == null ? scanBuilder.build()
                 : scanBuilder.withFilter(deltaLakePredicate).build());
->>>>>>> 1a8cccc2580... [Enhancement][RB-1306] Add bounded-cost scan budget and histogram support for Delta Lake ANALYZE (#74469)
+        long estimateRowSize = defaultRowSize(table);
         return new CloseableIterator<>() {
             CloseableIterator<FilteredColumnarBatch> scanFilesAsBatches;
             CloseableIterator<Row> scanFileRows;
@@ -676,23 +655,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         return result;
     }
 
-<<<<<<< HEAD
-    private RemoteFileInfoSource buildRemoteInfoSource(Table table, GetRemoteFilesParams params) {
-        CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator =
-                buildFileScanTaskIterator(table, params.getPredicate(), params.isEnableColumnStats());
-=======
-    // Overridable for a connector whose scan carries its own snapshot and engine.
-    protected DeltaScanContext scanContext(Table table, GetRemoteFilesParams params) {
-        return DeltaScanContext.of((DeltaLakeTable) table);
-    }
-
-    // Bytes per row for an add-file without numRecords; overridable for a table holding a narrowed schema.
-    protected long estimateRowSize(Table table, DeltaScanContext context) {
-        return defaultRowSize(table);
-    }
-
-    // Bytes per visible column of a row, for an add-file without numRecords. Hidden meta columns are not read;
-    // a governed view overrides this with the physical table's row width.
+    // Bytes per visible column of a row, for an add-file without numRecords. Hidden meta columns are not read.
     static long defaultRowSize(Table table) {
         if (table instanceof DeltaLakeTable deltaTable) {
             return deltaTable.getRowSizeForEstimation();
@@ -711,14 +674,12 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
 
     public static Map<String, Long> partitionRowCounts(DeltaLakeTable table, long maxFiles, long deadlineMillis,
                                                         BooleanSupplier cancelled) {
-        DeltaScanContext context = DeltaScanContext.of(table);
         List<String> partitionColumns = table.getPartitionColumnNames();
-        long rowSize = Math.max(1, defaultRowSize(table));
         Map<String, long[]> perPartition = new HashMap<>(); // partition -> {rows, exact(1) / unknown(0)}
         long seen = 0;
         CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> files =
-                ((DeltaLakeEngine) context.engine()).withFileSystemAccess(
-                        scanFiles(context, null, false, ScanStatsDeadline.NONE, rowSize));
+                ((DeltaLakeEngine) table.getDeltaEngine()).withFileSystemAccess(
+                        scanFiles(table, null, false, ScanStatsDeadline.NONE));
         try (files) {
             while (files.hasNext()) {
                 if (cancelled != null && cancelled.getAsBoolean()) {
@@ -782,19 +743,18 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
     // carries one. Shared with a governed catalog's enumeration.
     protected CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> scanFileTasks(Table table,
                                                                                               GetRemoteFilesParams params) {
-        DeltaScanContext context = scanContext(table, params);
         CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator =
-                buildFileScanTaskIterator(table, context, params.getPredicate(), params.isEnableColumnStats());
-        return maybeApplyScanBudget(iterator, table, context, params);
+                buildFileScanTaskIterator(table, params.getPredicate(), params.isEnableColumnStats());
+        return maybeApplyScanBudget(iterator, table, params);
     }
 
     private CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> maybeApplyScanBudget(
             CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> delegate, Table table,
-            DeltaScanContext context, GetRemoteFilesParams params) {
+            GetRemoteFilesParams params) {
         if (params == null || !params.hasScanBudget()) {
             return delegate;
         }
-        long rowSize = Math.max(1, estimateRowSize(table, context));
+        long rowSize = Math.max(1, defaultRowSize(table));
         long filesCap = params.getScanFilesCap();
         return boundedFileScanTaskIterator(delegate, rowSize, params.getScanBytesCap(), filesCap,
                 params.getScanRowsCap(), ScanBudgetSampler.maxEnumeratedFiles(filesCap,
@@ -918,7 +878,6 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
 
     private RemoteFileInfoSource buildRemoteInfoSource(Table table, GetRemoteFilesParams params) {
         CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator = scanFileTasks(table, params);
->>>>>>> 1a8cccc2580... [Enhancement][RB-1306] Add bounded-cost scan budget and histogram support for Delta Lake ANALYZE (#74469)
         return new RemoteFileInfoSource() {
             @Override
             public RemoteFileInfo getOutput() {

@@ -15,9 +15,7 @@
 package com.starrocks.planner;
 
 import com.starrocks.catalog.DeltaLakeTable;
-import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.connector.GetRemoteFilesParams;
-import com.starrocks.epack.connector.lakeformation.QueryScopedCredentials;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 import org.junit.jupiter.api.Assertions;
@@ -66,18 +64,5 @@ public class DeltaLakeScanNodeBudgetTest {
         Assertions.assertEquals(11, statistics.getScanBytesCap());
         Assertions.assertEquals(22, statistics.getScanFilesCap());
         Assertions.assertEquals(33, statistics.getScanRowsCap());
-    }
-
-    // A governed table cannot read its transaction log for extrapolation outside the attempt, so its statistics
-    // scans stay uncapped (exact full scan) instead of storing a truncated sample without a total.
-    @Test
-    public void testGovernedScanDoesNotCarryCaps() {
-        DeltaLakeScanNode node = newScanNode();
-        QueryScopedCredentials credentials = Mockito.mock(QueryScopedCredentials.class);
-        Deencapsulation.setField(node, "queryScopedCredentials", credentials);
-
-        GetRemoteFilesParams params = node.buildGetRemoteFilesParams(7, context(true, 11, 22, 33));
-        Assertions.assertFalse(params.hasScanBudget());
-        Assertions.assertSame(credentials, params.getQueryScopedCredentials());
     }
 }

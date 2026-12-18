@@ -14,11 +14,17 @@
 
 package com.starrocks.connector.delta;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import com.starrocks.catalog.DeltaLakeTable;
+import com.starrocks.common.Pair;
 import com.starrocks.connector.hive.IHiveMetastore;
 import com.starrocks.connector.metastore.MetastoreTable;
+import io.delta.kernel.data.ColumnarBatch;
 import io.delta.kernel.internal.SnapshotImpl;
+import io.delta.kernel.types.StructType;
 import org.apache.hadoop.conf.Configuration;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -56,8 +62,11 @@ public class DeltaLakePartitionRowCountsTest {
         }
         Files.writeString(log.resolve("00000000000000000000.json"), sb.toString());
 
+        Cache<Pair<DeltaLakeFileStatus, StructType>, List<ColumnarBatch>> checkpointCache =
+                CacheBuilder.newBuilder().build();
+        Cache<DeltaLakeFileStatus, List<JsonNode>> jsonCache = CacheBuilder.newBuilder().build();
         DeltaLakeEngine engine = DeltaLakeEngine.create(new Configuration(),
-                new DeltaLakeCatalogProperties(Map.of()), null, null, false);
+                new DeltaLakeCatalogProperties(Map.of()), checkpointCache, jsonCache);
         SnapshotImpl snapshot = (SnapshotImpl) io.delta.kernel.Table.forPath(engine, tableDir.toString())
                 .getLatestSnapshot(engine);
         return DeltaUtils.convertDeltaSnapshotToSRTable("delta0",

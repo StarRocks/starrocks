@@ -30,6 +30,7 @@ import com.starrocks.connector.StatisticsScanCaps;
 import com.starrocks.connector.delta.DeltaConnectorScanRangeSource;
 import com.starrocks.connector.delta.DeltaUtils;
 import com.starrocks.credential.CloudConfiguration;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.plan.HDFSScanNodePredicates;
@@ -135,13 +136,7 @@ public class DeltaLakeScanNode extends ScanNode {
         DeltaUtils.checkProtocolAndMetadata(snapshot.getProtocol(), snapshot.getMetadata());
         long snapshotId = snapshot.getVersion();
 
-<<<<<<< HEAD
-        GetRemoteFilesParams params =
-                GetRemoteFilesParams.newBuilder().setTableVersionRange(TvrTableSnapshot.of(Optional.of(snapshotId)))
-                        .setPredicate(predicate).setFieldNames(fieldNames).build();
-=======
         GetRemoteFilesParams params = buildGetRemoteFilesParams(snapshotId, ConnectContext.get());
->>>>>>> 1a8cccc2580... [Enhancement][RB-1306] Add bounded-cost scan budget and histogram support for Delta Lake ANALYZE (#74469)
         RemoteFileInfoSource remoteFileInfoSource = null;
         if (enableIncrementalScanRanges) {
             remoteFileInfoSource = GlobalStateMgr.getCurrentState().getMetadataMgr().getRemoteFilesAsync(deltaLakeTable, params);
@@ -159,15 +154,8 @@ public class DeltaLakeScanNode extends ScanNode {
     GetRemoteFilesParams buildGetRemoteFilesParams(long snapshotId, ConnectContext connectContext) {
         GetRemoteFilesParams.Builder builder =
                 GetRemoteFilesParams.newBuilder().setTableVersionRange(TvrTableSnapshot.of(Optional.of(snapshotId)))
-                        .setPredicate(predicate).setFieldNames(fieldNames)
-                        // Carried: the listing runs after planning, with nothing left to look them up in.
-                        .setQueryScopedCredentials(queryScopedCredentials);
-        // A governed table (per-query credentials) cannot read the full transaction log for extrapolation
-        // outside its attempt, so keep its statistics scans uncapped rather than storing a truncated sample
-        // without a total.
-        if (queryScopedCredentials == null) {
-            StatisticsScanCaps.apply(builder, connectContext);
-        }
+                        .setPredicate(predicate).setFieldNames(fieldNames);
+        StatisticsScanCaps.apply(builder, connectContext);
         return builder.build();
     }
 

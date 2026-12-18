@@ -160,8 +160,6 @@ public class DeltaLakeTable extends Table {
         return partColumnNames.isEmpty();
     }
 
-<<<<<<< HEAD
-=======
     // User-visible schema: synthetic hidden meta columns (such as _file) stay in getFullSchema() for internal
     // statistics SQL and scan planning, but do not appear in SHOW COLUMNS or the MySQL field list.
     @Override
@@ -175,12 +173,6 @@ public class DeltaLakeTable extends Table {
                 .mapToInt(column -> column.getType().getTypeSize()).sum();
     }
 
-    // Overridable for a table whose log metadata is unreachable once planning is over.
-    public RemoteFileInputFormat getRemoteFileFormat() {
-        return DeltaUtils.getRemoteFileFormat(getDeltaMetadata().getFormat().getProvider());
-    }
-
->>>>>>> 1a8cccc2580... [Enhancement][RB-1306] Add bounded-cost scan budget and histogram support for Delta Lake ANALYZE (#74469)
     public THdfsPartition toHdfsPartition(DescriptorTable.ReferencedPartitionInfo info) {
         Metadata deltaMetadata = getDeltaMetadata();
         PartitionKey key = info.getKey();
