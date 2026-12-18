@@ -45,25 +45,14 @@ public class UpdateStmt extends DmlStmt {
 
     public UpdateStmt(TableRef tableRef, List<ColumnAssignment> assignments, List<Relation> fromRelations,
                       Expr wherePredicate, List<CTERelation> commonTableExpressions, NodePosition pos) {
-<<<<<<< HEAD
-        super(pos);
-=======
-        this(tableRef, assignments, fromRelations, wherePredicate, commonTableExpressions, null, pos);
-    }
-
-    public UpdateStmt(TableRef tableRef, List<ColumnAssignment> assignments, List<Relation> fromRelations,
-                      Expr wherePredicate, List<CTERelation> commonTableExpressions, String targetBranch,
-                      NodePosition pos) {
-        this(tableRef, assignments, fromRelations, null, wherePredicate, commonTableExpressions, targetBranch, pos);
+        this(tableRef, assignments, fromRelations, null, wherePredicate, commonTableExpressions, pos);
     }
 
     public UpdateStmt(TableRef tableRef, List<ColumnAssignment> assignments, List<Relation> fromRelations,
                       List<Boolean> fromRelationLaterals, Expr wherePredicate, List<CTERelation> commonTableExpressions,
-                      String targetBranch, NodePosition pos) {
+                      NodePosition pos) {
         super(pos);
         this.fromRelationLaterals = fromRelationLaterals;
-        this.targetBranch = targetBranch;
->>>>>>> 60a036b ([BugFix] Keep LATERAL after a comma in FROM, in SELECT and UPDATE ... FROM (#86983))
         this.tableRef = tableRef;
         this.assignments = assignments;
         this.fromRelations = fromRelations;

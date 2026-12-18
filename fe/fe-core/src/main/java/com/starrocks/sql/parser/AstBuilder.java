@@ -2724,12 +2724,8 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
             }
         }
         Expr where = context.where != null ? (Expr) visit(context.where) : null;
-<<<<<<< HEAD
-        UpdateStmt ret = new UpdateStmt(tableRef, assignments, fromRelations, where, ctes, createPos(context));
-=======
         UpdateStmt ret = new UpdateStmt(tableRef, assignments, fromRelations, fromRelationLaterals, where, ctes,
-                getWriteBranch(context.writeBranch()), createPos(context));
->>>>>>> 60a036b ([BugFix] Keep LATERAL after a comma in FROM, in SELECT and UPDATE ... FROM (#86983))
+                createPos(context));
         if (context.explainDesc() != null) {
             ret.setIsExplain(true, getExplainType(context.explainDesc()));
             if (StatementBase.ExplainLevel.ANALYZE.equals(ret.getExplainLevel())) {
@@ -2756,12 +2752,8 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         List<Boolean> usingRelationLaterals = context.using != null ? lateralFlags(context.using) : null;
         Expr where = context.where != null ? (Expr) visit(context.where) : null;
         DeleteStmt ret =
-<<<<<<< HEAD
-                new DeleteStmt(tableRef, partitionNames, usingRelations, where, ctes, createPos(context));
-=======
                 new DeleteStmt(tableRef, partitionNames, usingRelations, usingRelationLaterals, where, ctes,
-                        getWriteBranch(context.writeBranch()), createPos(context));
->>>>>>> 60a036b ([BugFix] Keep LATERAL after a comma in FROM, in SELECT and UPDATE ... FROM (#86983))
+                        createPos(context));
         if (context.explainDesc() != null) {
             ret.setIsExplain(true, getExplainType(context.explainDesc()));
             if (StatementBase.ExplainLevel.ANALYZE.equals(ret.getExplainLevel())) {
