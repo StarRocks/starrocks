@@ -127,9 +127,16 @@ StatusOr<std::unique_ptr<ConnectorSink>> IcebergChunkSinkProvider::create_sink(i
             options["encryption_algorithm"] = ctx->encryption_algorithm;
             options["encryption_dek_length"] = std::to_string(ctx->encryption_dek_length);
         }
-        file_writer_factory = std::make_shared<formats::ParquetFileWriterFactory>(
+        auto parquet_factory = std::make_shared<formats::ParquetFileWriterFactory>(
                 fs, ctx->compression_type, options, ctx->column_names, column_evaluators, ctx->parquet_field_ids,
                 ctx->executor, runtime_state, ctx->nullable);
+        if (!ctx->column_dictionary_enabled.empty()) {
+            parquet_factory->set_column_dictionary_enabled(ctx->column_dictionary_enabled);
+        }
+        if (!ctx->column_encoding.empty()) {
+            parquet_factory->set_column_encoding(ctx->column_encoding);
+        }
+        file_writer_factory = std::move(parquet_factory);
     } else {
         file_writer_factory = std::make_shared<formats::UnknownFileWriterFactory>(ctx->format);
     }

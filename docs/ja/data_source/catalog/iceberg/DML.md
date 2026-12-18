@@ -134,6 +134,14 @@ Iceberg テーブルにロードされるクエリストートメントの結果
 
 Parquet データファイルでは、Iceberg テーブルプロパティ `write.parquet.page-version` に `v1` または `v2` を指定できます（大文字と小文字は区別されません）。未設定の場合、StarRocks は DataPage V1 を書き込みます。無効な値の場合は書き込みが失敗します。データファイルのスキーマに BOOLEAN カラムが含まれる場合（配列、マップ、構造体内にネストされている場合も含む）、StarRocks リーダーが RLE エンコードされた値を現在デコードできないため、DataPage V2 の書き込みは拒否されます。このプロパティは位置削除ファイルには適用されません。Parquet のデータページバージョンと Iceberg のテーブルフォーマットバージョンは別の設定です。
 
+### Parquet 辞書エンコーディング
+
+Parquet データファイルでは、Iceberg テーブルプロパティ `write.parquet.dict-encoding-enabled.column.<col>` に `true` または `false` を指定できます（大文字と小文字は区別されません）。未設定の場合、StarRocks は辞書エンコーディングを使用します（辞書が大きくなりすぎると PLAIN にフォールバックします）。無効な値の場合は書き込みが失敗します。このプロパティは位置削除ファイルには適用されません。
+
+### Parquet 値エンコーディング
+
+Parquet データファイルでは、StarRocks 固有のテーブルプロパティ `write.parquet.encoding.column.<col>` で、辞書を使わない場合の値エンコーディングを列ごとに指定できます。使用できる値は `PLAIN`、`DELTA_BINARY_PACKED`、`DELTA_LENGTH_BYTE_ARRAY`、`DELTA_BYTE_ARRAY`、`BYTE_STREAM_SPLIT` です（大文字と小文字は区別されません）。このプロパティを設定すると、その列の辞書エンコーディングは無効になります。Arrow は辞書がオフのときだけ指定したエンコーディングを適用するためです。無効なエンコーディング名、またはその列の Parquet 物理型と互換性のないエンコーディングを指定すると、書き込みは失敗します。未設定の場合、StarRocks は辞書エンコーディングを維持し、フォールバックは PLAIN です。このプロパティは位置削除ファイルには適用されません。他のエンジンはこのプロパティを無視します。
+
 ## DELETE
 
 指定された条件に基づいて Iceberg テーブルからデータを削除するには、DELETE ステートメントを使用できます。この機能は StarRocks v4.1 以降でサポートされています。`WITH` 句、`USING` 句、および `FOR VERSION AS OF` は v4.2 以降でサポートされています。WHERE 句は必須であり、PARTITION 句はサポートされていません。

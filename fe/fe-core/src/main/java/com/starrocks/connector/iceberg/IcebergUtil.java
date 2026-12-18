@@ -124,6 +124,140 @@ public final class IcebergUtil {
         return value.toLowerCase(Locale.ROOT);
     }
 
+    // Iceberg 1.12.0 has no TableProperties constant for this prefix; keep the Iceberg string.
+    public static final String PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX =
+            "write.parquet.dict-encoding-enabled.column.";
+    // StarRocks-specific; Iceberg defines no value-encoding property.
+    public static final String PARQUET_ENCODING_COLUMN_PREFIX = "write.parquet.encoding.column.";
+
+    private static final Set<String> PARQUET_VALUE_ENCODINGS = Set.of(
+            "PLAIN",
+            "DELTA_BINARY_PACKED",
+            "DELTA_LENGTH_BYTE_ARRAY",
+            "DELTA_BYTE_ARRAY",
+            "BYTE_STREAM_SPLIT");
+
+    /** Returns per-column dictionary flags, or null when none are set. */
+    public static Map<String, Boolean> getParquetColumnDictEncodingEnabled(Map<String, String> properties) {
+        return getParquetColumnDictEncodingEnabled(properties, null);
+    }
+
+    public static Map<String, Boolean> getParquetColumnDictEncodingEnabled(Map<String, String> properties,
+                                                                          Schema schema) {
+        Map<String, Boolean> result = new HashMap<>();
+        for (Map.Entry<String, String> entry : properties.entrySet()) {
+            if (!entry.getKey().startsWith(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX)) {
+                continue;
+            }
+            String column = entry.getKey().substring(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX.length());
+            Preconditions.checkArgument(!column.isEmpty(),
+                    "write.parquet.dict-encoding-enabled.column. requires a column name");
+            rejectUnknownColumn(column, schema, entry.getKey());
+            result.put(column, parseTrueFalse(entry.getKey(), entry.getValue()));
+        }
+        return result.isEmpty() ? null : result;
+    }
+
+    /** Returns per-column Parquet value encodings, or null when none are set. */
+    public static Map<String, String> getParquetColumnEncoding(Map<String, String> properties) {
+        return getParquetColumnEncoding(properties, null);
+    }
+
+    public static Map<String, String> getParquetColumnEncoding(Map<String, String> properties, Schema schema) {
+        Map<String, String> result = new HashMap<>();
+        for (Map.Entry<String, String> entry : properties.entrySet()) {
+            if (!entry.getKey().startsWith(PARQUET_ENCODING_COLUMN_PREFIX)) {
+                continue;
+            }
+            String column = entry.getKey().substring(PARQUET_ENCODING_COLUMN_PREFIX.length());
+            Preconditions.checkArgument(!column.isEmpty(),
+                    "write.parquet.encoding.column. requires a column name");
+            rejectUnknownColumn(column, schema, entry.getKey());
+            String encoding = parseParquetValueEncoding(entry.getKey(), entry.getValue());
+            if (schema != null) {
+                checkEncodingCompatible(column, encoding, schema.findField(column));
+            }
+            result.put(column, encoding);
+        }
+        return result.isEmpty() ? null : result;
+    }
+
+    /**
+     * Arrow applies a chosen encoding only when dictionary encoding is off. A set encoding
+     * therefore disables the dictionary for that column (encoding wins over an explicit true).
+     */
+    public static Map<String, Boolean> mergeParquetColumnDictEncodingEnabled(Map<String, Boolean> dictEnabled,
+                                                                            Map<String, String> encodings) {
+        if ((dictEnabled == null || dictEnabled.isEmpty()) && (encodings == null || encodings.isEmpty())) {
+            return null;
+        }
+        Map<String, Boolean> merged = new HashMap<>();
+        if (dictEnabled != null) {
+            merged.putAll(dictEnabled);
+        }
+        if (encodings != null) {
+            for (String column : encodings.keySet()) {
+                merged.put(column, Boolean.FALSE);
+            }
+        }
+        return merged;
+    }
+
+    private static boolean parseTrueFalse(String key, String value) {
+        if (value != null && "true".equalsIgnoreCase(value.trim())) {
+            return true;
+        }
+        if (value != null && "false".equalsIgnoreCase(value.trim())) {
+            return false;
+        }
+        throw new IllegalArgumentException(key + " must be true or false: " + value);
+    }
+
+    private static String parseParquetValueEncoding(String key, String value) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException(key + " must be PLAIN, DELTA_BINARY_PACKED, "
+                    + "DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY, or BYTE_STREAM_SPLIT: " + value);
+        }
+        String encoding = value.trim().toUpperCase(Locale.ROOT);
+        Preconditions.checkArgument(PARQUET_VALUE_ENCODINGS.contains(encoding),
+                "%s must be PLAIN, DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, "
+                        + "DELTA_BYTE_ARRAY, or BYTE_STREAM_SPLIT: %s", key, value);
+        return encoding;
+    }
+
+    private static void rejectUnknownColumn(String column, Schema schema, String key) {
+        if (schema == null || schema.columns() == null || schema.columns().isEmpty()) {
+            return;
+        }
+        if (schema.findField(column) == null) {
+            throw new IllegalArgumentException(key + " refers to unknown column: " + column);
+        }
+    }
+
+    private static void checkEncodingCompatible(String column, String encoding, Types.NestedField field) {
+        if (field == null) {
+            return;
+        }
+        Type type = field.type();
+        if (!type.isPrimitiveType()) {
+            throw new IllegalArgumentException("write.parquet.encoding.column." + column + "=" + encoding
+                    + " is not valid for a non-primitive column");
+        }
+        Type.TypeID id = type.typeId();
+        boolean supported = switch (encoding) {
+            case "PLAIN" -> true;
+            case "DELTA_BINARY_PACKED" -> id == Type.TypeID.INTEGER || id == Type.TypeID.LONG
+                    || id == Type.TypeID.DATE || id == Type.TypeID.TIME
+                    || id == Type.TypeID.TIMESTAMP || id == Type.TypeID.TIMESTAMP_NANO;
+            case "DELTA_LENGTH_BYTE_ARRAY", "DELTA_BYTE_ARRAY" ->
+                    id == Type.TypeID.STRING || id == Type.TypeID.BINARY;
+            case "BYTE_STREAM_SPLIT" -> id == Type.TypeID.FLOAT || id == Type.TypeID.DOUBLE;
+            default -> false;
+        };
+        Preconditions.checkArgument(supported,
+                "write.parquet.encoding.column.%s=%s is not valid for type %s", column, encoding, type);
+    }
+
     public static String fileName(String path) {
         return path.substring(path.lastIndexOf('/') + 1);
     }
