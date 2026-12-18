@@ -54,6 +54,19 @@ public class ExternalHistogramStatisticsCollectJob extends StatisticsCollectJob 
         return "ExternalHistogram";
     }
 
+    // A uniform file pick under a scan cap misses a value living in a few big files among many small ones; on Iceberg
+    // the scan can pick a size-aware weighted sample instead (IcebergMetadata#pickWeightedSampleTasks), and the
+    // queries weight each row by IcebergTable.SAMPLE_WEIGHT. The weighted pick needs a files cap; without one the scan
+    // takes the uniform pick, so the queries stay unweighted too.
+    boolean isWeightedSample() {
+        return table.isIcebergTable()
+                && !"false".equalsIgnoreCase(
+                        properties == null ? null : properties.get(StatsConstants.EXTERNAL_HISTOGRAM_WEIGHTED_SAMPLE))
+                && ExternalFullStatisticsCollectJob.resolveScanCap(properties,
+                        StatsConstants.EXTERNAL_ANALYZE_SCAN_FILES_CAP, Config.connector_table_analyze_scan_files_cap,
+                        -1) > 0;
+    }
+
     @Override
     public void collect(ConnectContext context, AnalyzeStatus analyzeStatus) throws Exception {
         SessionVariable sessionVariable = context.getSessionVariable();
@@ -66,6 +79,8 @@ public class ExternalHistogramStatisticsCollectJob extends StatisticsCollectJob 
         long savedScanBytesCap = sessionVariable.getExternalStatsScanBytesCap();
         long savedScanFilesCap = sessionVariable.getExternalStatsScanFilesCap();
         long savedScanRowsCap = sessionVariable.getExternalStatsScanRowsCap();
+        boolean savedScanWeighted = sessionVariable.isExternalStatsScanWeighted();
+        boolean weighted = isWeightedSample();
         long jobId = analyzeStatus.getId();
         long scanBytesCap = ExternalFullStatisticsCollectJob.resolveScanCap(properties,
                 StatsConstants.EXTERNAL_ANALYZE_SCAN_BYTES_CAP, Config.connector_table_analyze_scan_bytes_cap, jobId);
@@ -74,8 +89,8 @@ public class ExternalHistogramStatisticsCollectJob extends StatisticsCollectJob 
         long scanRowsCap = ExternalFullStatisticsCollectJob.resolveScanCap(properties,
                 StatsConstants.EXTERNAL_ANALYZE_SCAN_ROWS_CAP, Config.connector_table_analyze_scan_rows_cap, jobId);
         LOG.info("[ExternalStats] histogram scan budget | jobId={} catalog={} db={} table={} bytesCap={} filesCap={} " +
-                        "rowsCap={}", jobId, catalogName, db.getOriginName(), table.getName(), scanBytesCap,
-                scanFilesCap, scanRowsCap);
+                        "rowsCap={} weighted={}", jobId, catalogName, db.getOriginName(), table.getName(), scanBytesCap,
+                scanFilesCap, scanRowsCap, weighted);
 
         HistogramCollector collector =
                 new HistogramCollector(new ExternalHistogramTraits(this, new HistogramCollectParams(properties)));
@@ -83,11 +98,13 @@ public class ExternalHistogramStatisticsCollectJob extends StatisticsCollectJob 
             sessionVariable.setExternalStatsScanBytesCap(scanBytesCap);
             sessionVariable.setExternalStatsScanFilesCap(scanFilesCap);
             sessionVariable.setExternalStatsScanRowsCap(scanRowsCap);
+            sessionVariable.setExternalStatsScanWeighted(weighted);
             collector.collect(context, analyzeStatus);
         } finally {
             sessionVariable.setExternalStatsScanBytesCap(savedScanBytesCap);
             sessionVariable.setExternalStatsScanFilesCap(savedScanFilesCap);
             sessionVariable.setExternalStatsScanRowsCap(savedScanRowsCap);
+            sessionVariable.setExternalStatsScanWeighted(savedScanWeighted);
             collectedColumns = List.copyOf(collector.collectedColumns());
         }
     }
