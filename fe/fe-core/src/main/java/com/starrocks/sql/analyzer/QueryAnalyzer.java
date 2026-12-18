@@ -211,6 +211,8 @@ public class QueryAnalyzer {
     public void preResolvePaimonWriteTarget(StatementBase statement) {
         if (statement instanceof InsertStmt insertStmt) {
             preResolvePaimonInsertTarget(insertStmt);
+        } else if (statement instanceof UpdateStmt updateStmt) {
+            new ExternalTablesOnlyVisitor(false).preResolveExternalWriteTarget(updateStmt.getTableRef(), true, true);
         } else if (statement instanceof DeleteStmt deleteStmt) {
             new ExternalTablesOnlyVisitor(false).preResolveExternalWriteTarget(deleteStmt.getTableRef(), true, true);
         }
@@ -2439,7 +2441,7 @@ public class QueryAnalyzer {
          */
         @Override
         public Void visitUpdateStatement(UpdateStmt node, Void context) {
-            preResolveExternalWriteTarget(node.getTableRef());
+            preResolveExternalWriteTarget(node.getTableRef(), true, false);
             if (node.getQueryStatement() != null) {
                 return super.visitUpdateStatement(node, context);
             }
