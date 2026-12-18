@@ -1476,6 +1476,52 @@ TEST_F(AggregateTest, test_percentile_disc) {
     ASSERT_EQ(4, result_column->get_data()[0]);
 }
 
+// percentile_disc and percentile_disc_lc on DECIMAL256, with values outside the int128 range and a
+// serialize/merge round trip between two partial states.
+TEST_F(AggregateTest, test_percentile_disc_decimal256) {
+    const auto desc = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL256, 76, 0);
+    const int256_t big = int256_t(1) << 200;
+    const std::vector<int256_t> part1 = {-big, int256_t(1), int256_t(2)};
+    const std::vector<int256_t> part2 = {int256_t(2), big};
+
+    for (const char* name : {"percentile_disc", "percentile_disc_lc"}) {
+        // sorted: -big, 1, 2, 2, big
+        for (auto [rate, expected] :
+             std::vector<std::pair<double, int256_t>>{{0.0, -big}, {0.5, int256_t(2)}, {1.0, big}}) {
+            std::vector<TypeDescriptor> arg_types = {desc, TYPE_DOUBLE_DESC};
+            std::unique_ptr<FunctionContext> local_ctx(
+                    FunctionContext::create_test_context(std::move(arg_types), desc));
+            ColumnPtr rate_column = ColumnHelper::create_const_column<TYPE_DOUBLE>(rate, 1);
+            local_ctx->set_constant_columns({nullptr, rate_column});
+            const AggregateFunction* func = get_aggregate_function(name, TYPE_DECIMAL256, TYPE_DECIMAL256, false);
+            ASSERT_NE(nullptr, func) << name;
+
+            auto update = [&](const std::vector<int256_t>& values) {
+                auto state = ManagedAggrState::create(ctx, func);
+                auto data_column = Decimal256Column::create(76, 0);
+                for (const auto& v : values) {
+                    data_column->append(v);
+                }
+                std::vector<const Column*> raw_columns = {data_column.get(), rate_column.get()};
+                func->update_batch_single_state(local_ctx.get(), data_column->size(), raw_columns.data(),
+                                                state->state());
+                return state;
+            };
+            auto state1 = update(part1);
+            auto state2 = update(part2);
+
+            MutableColumnPtr serde_column = BinaryColumn::create();
+            func->serialize_to_column(local_ctx.get(), state1->state(), serde_column.get());
+            func->merge(local_ctx.get(), serde_column.get(), state2->state(), 0);
+
+            auto result_column = Decimal256Column::create(76, 0);
+            func->finalize_to_column(local_ctx.get(), state2->state(), result_column.get());
+            ASSERT_EQ(1, result_column->size());
+            ASSERT_TRUE(expected == result_column->get_data()[0]) << name << " rate=" << rate;
+        }
+    }
+}
+
 TEST_F(AggregateTest, test_intersect_count) {
     const AggregateFunction* group_concat_function =
             get_aggregate_function("intersect_count", TYPE_INT, TYPE_BIGINT, false);
