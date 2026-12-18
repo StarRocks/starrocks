@@ -213,6 +213,8 @@ public class QueryAnalyzer {
     public void preResolvePaimonWriteTarget(StatementBase statement) {
         if (statement instanceof InsertStmt insertStmt) {
             preResolvePaimonInsertTarget(insertStmt);
+        } else if (statement instanceof UpdateStmt updateStmt) {
+            new ExternalTablesOnlyVisitor(false).preResolveExternalWriteTarget(updateStmt.getTableRef(), true, true);
         } else if (statement instanceof DeleteStmt deleteStmt) {
             new ExternalTablesOnlyVisitor(false).preResolveExternalWriteTarget(deleteStmt.getTableRef(), true, true);
         }
@@ -1977,23 +1979,6 @@ public class QueryAnalyzer {
                 }
             }
 
-<<<<<<< HEAD
-            List<Field> fields = new ArrayList<>();
-            for (int fieldIdx = 0; fieldIdx < outputTypes.length; ++fieldIdx) {
-                Expr firstValue = rows.isEmpty() ? null : rows.get(0).get(fieldIdx);
-                // A column containing only DEFAULT keeps the placeholder's analyzed type until INSERT planning.
-                Type outputType = outputTypes[fieldIdx] == null ? firstValue.getType() : outputTypes[fieldIdx];
-                fields.add(new Field(node.getColumnOutputNames().get(fieldIdx), outputType,
-                        node.getResolveTableName(), firstValue,
-=======
-            // score() cannot be rewritten in a VALUES relation (e.g. INSERT ... VALUES (score())), so it
-            // would reach the BE with no implementation; reject it here.
-            for (List<Expr> row : rows) {
-                for (Expr e : row) {
-                    AnalyzerUtils.verifyNoScoreFunction(e, "VALUES");
-                }
-            }
-
             List<String> columnNames = node.getColumnOutputNames();
             if (columnNames.size() != outputTypes.length) {
                 throw new SemanticException("In definition of view, derived table or common table expression, " +
@@ -2002,9 +1987,11 @@ public class QueryAnalyzer {
 
             List<Field> fields = new ArrayList<>();
             for (int fieldIdx = 0; fieldIdx < outputTypes.length; ++fieldIdx) {
-                fields.add(new Field(columnNames.get(fieldIdx), outputTypes[fieldIdx],
-                        node.getResolveTableName(), rows.isEmpty() ? null : rows.get(0).get(fieldIdx),
->>>>>>> c9257d86d19... [BugFix][RB-1110] Check the column alias count of a VALUES inline table (#73158)
+                Expr firstValue = rows.isEmpty() ? null : rows.get(0).get(fieldIdx);
+                // A column containing only DEFAULT keeps the placeholder's analyzed type until INSERT planning.
+                Type outputType = outputTypes[fieldIdx] == null ? firstValue.getType() : outputTypes[fieldIdx];
+                fields.add(new Field(columnNames.get(fieldIdx), outputType,
+                        node.getResolveTableName(), firstValue,
                         true, nullableColumns[fieldIdx]));
             }
 
@@ -2487,7 +2474,7 @@ public class QueryAnalyzer {
          */
         @Override
         public Void visitUpdateStatement(UpdateStmt node, Void context) {
-            preResolveExternalWriteTarget(node.getTableRef());
+            preResolveExternalWriteTarget(node.getTableRef(), true, false);
             if (node.getQueryStatement() != null) {
                 return super.visitUpdateStatement(node, context);
             }

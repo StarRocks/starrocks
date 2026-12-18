@@ -23,8 +23,12 @@ import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.MaterializedIndexMeta;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
+import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.paimon.PaimonUtils;
+import com.starrocks.connector.paimon.PaimonWriteCapabilities;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.analyzer.SelectAnalyzer.RewriteAliasVisitor;
 import com.starrocks.sql.ast.ColumnAssignment;
@@ -45,15 +49,21 @@ import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.common.TypeManager;
 import com.starrocks.type.NullType;
+import org.apache.paimon.CoreOptions;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.types.DataField;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.stream.Collectors;
 
 import static com.starrocks.sql.common.UnsupportedException.unsupportedException;
@@ -162,49 +172,23 @@ public class UpdateAnalyzer {
     }
 
     /**
-     * Analyze Iceberg table update statement.
-     * For Iceberg update, we convert:
-     *   UPDATE table SET col1=expr1, col2=expr2 WHERE condition
-     * to:
-     *   INSERT INTO iceberg_row_delta_sink
-     *   SELECT _file, _pos, partition_col1, ..., new_col1, new_col2, ...
-     *   FROM table WHERE condition
+     * Build and validate the assignment map for external-table UPDATE statements (Iceberg, Paimon).
      */
-    private static void analyzeIcebergTable(UpdateStmt updateStmt, IcebergTable icebergTable,
-                                            ConnectContext session) {
-        if (icebergTable.getFormatVersion() != 2) {
-            throw new SemanticException(
-                    "UPDATE is only supported for Iceberg V2 tables, but table format version is "
-                            + icebergTable.getFormatVersion());
-        }
+    private static Map<String, ColumnAssignment> buildExternalUpdateAssignments(
+            UpdateStmt updateStmt, Table table, TableName tableName, boolean rejectDuplicateAssignments) {
         if (updateStmt.getWherePredicate() == null) {
             throw new SemanticException("Update must specify where clause to prevent full table update");
         }
-        if (updateStmt.getFromRelations() != null) {
-            throw new SemanticException("Update for Iceberg table do not support `from` clause, use MERGE INTO instead");
-        }
-
-        // Build assignment map
-        List<ColumnAssignment> assignmentList = updateStmt.getAssignments();
         Map<String, ColumnAssignment> assignmentByColName = new HashMap<>();
-        for (ColumnAssignment col : assignmentList) {
-            assignmentByColName.put(col.getColumn().toLowerCase(), col);
-        }
-
-        // Reject partition column updates
-        List<Column> partitionColumns = icebergTable.getPartitionColumns().stream()
-                .filter(Objects::nonNull).toList();
-        for (Column partitionCol : partitionColumns) {
-            if (assignmentByColName.containsKey(partitionCol.getName().toLowerCase())) {
-                throw new SemanticException("Update for Iceberg table do not support updating partition column: "
-                        + partitionCol.getName());
+        for (ColumnAssignment assignment : updateStmt.getAssignments()) {
+            String key = assignment.getColumn().toLowerCase(Locale.ROOT);
+            ColumnAssignment previous = assignmentByColName.put(key, assignment);
+            if (rejectDuplicateAssignments && previous != null) {
+                throw new SemanticException("Duplicate assignment to column '%s'", assignment.getColumn());
             }
         }
-
-        // Validate assignment columns exist and are writable
-        TableName tableName = TableName.fromTableRef(updateStmt.getTableRef());
         for (String colName : assignmentByColName.keySet()) {
-            Column col = icebergTable.getColumn(colName);
+            Column col = table.getColumn(colName);
             if (col == null) {
                 throw new SemanticException("table '%s' does not have column '%s'", tableName.getTbl(), colName);
             }
@@ -212,49 +196,38 @@ public class UpdateAnalyzer {
                 throw new SemanticException("Updating metadata column '%s' is not allowed", colName);
             }
         }
+        return assignmentByColName;
+    }
 
-        // Build SELECT list: _file, _pos, partition_cols, full schema (with SET exprs)
-        SelectList selectList = new SelectList();
-
-        // Add _file column
-        SlotRef filePathColumn = new SlotRef(tableName, IcebergTable.FILE_PATH);
-        selectList.addItem(new SelectListItem(filePathColumn, IcebergTable.FILE_PATH));
-
-        // Add _pos column
-        SlotRef posColumn = new SlotRef(tableName, IcebergTable.ROW_POSITION);
-        selectList.addItem(new SelectListItem(posColumn, IcebergTable.ROW_POSITION));
-
-        // No separate partition prefix — partition columns are already part of the full
-        // table schema in the data section below. Adding them here would create duplicate
-        // SlotRefs that the optimizer merges, changing the column count and breaking
-        // the BE layout assumptions.
-        // Partition shuffle uses the partition columns from the data section.
-
-        // Add full target-table schema: for assigned columns use the SET expression,
-        // for unassigned columns use SlotRef to keep original value.
-        // Skip hidden metadata columns (_file, _pos) — they are already in the prefix
-        // and must not appear in the data section written to Parquet files.
-        List<Column> dataColumns = icebergTable.getBaseSchema().stream()
-                .filter(col -> !col.isHidden())
-                .toList();
-        for (Column col : dataColumns) {
-            ColumnAssignment assign = assignmentByColName.get(col.getName().toLowerCase());
+    private static void appendExternalUpdateColumns(SelectList selectList, TableName tableName,
+                                                    List<Column> dataColumns,
+                                                    Map<String, ColumnAssignment> assignmentByColName,
+                                                    BiFunction<Integer, Column, Expr> defaultExprResolver) {
+        for (int i = 0; i < dataColumns.size(); i++) {
+            Column col = dataColumns.get(i);
+            ColumnAssignment assign = assignmentByColName.get(col.getName().toLowerCase(Locale.ROOT));
             if (assign != null) {
                 Expr assignExpr = assign.getExpr();
                 if (assignExpr instanceof DefaultValueExpr) {
-                    // Iceberg V2 does not support column default values
-                    // (initial-default / write-default are V3 features)
-                    throw new SemanticException("DEFAULT value is not supported for Iceberg V2 tables");
+                    assignExpr = defaultExprResolver.apply(i, col);
                 }
                 selectList.addItem(new SelectListItem(assignExpr, col.getName()));
             } else {
                 selectList.addItem(new SelectListItem(new SlotRef(tableName, col.getName()), col.getName()));
             }
         }
+    }
 
-        // Create table relation with WHERE predicate
-        TableRelation tableRelation = new TableRelation(tableName);
-        AnalyzerUtils.setIcebergWriteBranch(tableRelation, icebergTable, updateStmt.getTargetBranch());
+    /**
+     * Shared query rewrite and analysis pipeline for external-table UPDATE statements (Iceberg, Paimon):
+     * wraps the SELECT list + TableRelation + WHERE + optional WITH CTEs into a QueryStatement, analyzes it,
+     * validates/casts the data columns, pins explicit output column names, and binds results onto UpdateStmt.
+     */
+    private static void analyzeExternalUpdateQuery(UpdateStmt updateStmt, Table writeTarget,
+                                                   TableRelation tableRelation, SelectList selectList,
+                                                   List<Column> dataColumns, int dataColumnStart,
+                                                   BiConsumer<Integer, Expr> outputColumnValidator,
+                                                   ConnectContext session) {
         SelectRelation selectRelation = new SelectRelation(
                 selectList,
                 tableRelation,
@@ -266,37 +239,158 @@ public class UpdateAnalyzer {
             updateStmt.getCommonTableExpressions().forEach(selectRelation::addCTERelation);
         }
 
-        // Create query statement
         QueryStatement queryStatement = new QueryStatement(selectRelation);
         queryStatement.setIsExplain(updateStmt.isExplain(), updateStmt.getExplainLevel());
-
-        // Analyze the query statement
         new QueryAnalyzer(session).analyze(queryStatement);
 
-        // Cast data columns to target schema types.
-        // Layout: [_file, _pos, data_cols...]
-        // Only data_cols need casting — _file/_pos are fixed types.
         List<Expr> outputExprs = queryStatement.getQueryRelation().getOutputExpression();
-        int dataColumnStart = 2;
         List<Expr> castOutputExprs = Lists.newArrayList(outputExprs);
         for (int i = 0; i < dataColumns.size(); i++) {
             int outputIdx = dataColumnStart + i;
-            castOutputExprs.set(outputIdx,
-                    TypeManager.addCastExpr(outputExprs.get(outputIdx), dataColumns.get(i).getType()));
+            Expr expr = outputExprs.get(outputIdx);
+            if (outputColumnValidator != null) {
+                outputColumnValidator.accept(i, expr);
+            }
+            castOutputExprs.set(outputIdx, TypeManager.addCastExpr(expr, dataColumns.get(i).getType()));
         }
         ((SelectRelation) queryStatement.getQueryRelation()).setOutputExpr(castOutputExprs);
 
-        // Pin the SELECT list aliases as the relation's explicit column names so the
-        // planner reads them via the standard getColumnOutputNames() path. Without
-        // this, QueryRelation falls back to scope-derived names which include hidden
-        // metadata columns (_file, _pos) twice for Iceberg.
+        // Pin SELECT list aliases as explicit output column names so the planner reads them via
+        // getColumnOutputNames() instead of scope-derived names (which include hidden columns for Iceberg).
         ((SelectRelation) queryStatement.getQueryRelation()).setColumnOutputNames(
                 selectList.getItems().stream()
                         .map(SelectListItem::getAlias)
                         .collect(Collectors.toList()));
 
-        updateStmt.setTable(icebergTable);
+        updateStmt.setTable(writeTarget);
         updateStmt.setQueryStatement(queryStatement);
+    }
+
+    /**
+     * Analyze Iceberg table update statement.
+     * For Iceberg update, we convert:
+     *   UPDATE table SET col1=expr1, col2=expr2 WHERE condition
+     * to:
+     *   INSERT INTO iceberg_row_delta_sink
+     *   SELECT _file, _pos, new_col1, new_col2, ...
+     *   FROM table WHERE condition
+     */
+    private static void analyzeIcebergTable(UpdateStmt updateStmt, IcebergTable icebergTable,
+                                            ConnectContext session) {
+        if (icebergTable.getFormatVersion() != 2) {
+            throw new SemanticException(
+                    "UPDATE is only supported for Iceberg V2 tables, but table format version is "
+                            + icebergTable.getFormatVersion());
+        }
+        if (updateStmt.getFromRelations() != null) {
+            throw new SemanticException("Update for Iceberg table do not support `from` clause, use MERGE INTO instead");
+        }
+
+        TableName tableName = TableName.fromTableRef(updateStmt.getTableRef());
+        Map<String, ColumnAssignment> assignmentByColName =
+                buildExternalUpdateAssignments(updateStmt, icebergTable, tableName, false);
+
+        // Reject partition column updates
+        List<Column> partitionColumns = icebergTable.getPartitionColumns().stream()
+                .filter(Objects::nonNull).toList();
+        for (Column partitionCol : partitionColumns) {
+            if (assignmentByColName.containsKey(partitionCol.getName().toLowerCase(Locale.ROOT))) {
+                throw new SemanticException("Update for Iceberg table do not support updating partition column: "
+                        + partitionCol.getName());
+            }
+        }
+
+        // Build SELECT list: [_file, _pos, data_cols...]
+        // Partition columns are already in data_cols and reused for partition shuffle; hidden metadata
+        // columns (_file, _pos) stay only in the prefix and must not appear in the data section.
+        SelectList selectList = new SelectList();
+        selectList.addItem(new SelectListItem(new SlotRef(tableName, IcebergTable.FILE_PATH), IcebergTable.FILE_PATH));
+        selectList.addItem(new SelectListItem(
+                new SlotRef(tableName, IcebergTable.ROW_POSITION), IcebergTable.ROW_POSITION));
+
+        List<Column> dataColumns = icebergTable.getBaseSchema().stream()
+                .filter(col -> !col.isHidden())
+                .toList();
+        appendExternalUpdateColumns(selectList, tableName, dataColumns, assignmentByColName, (idx, col) -> {
+            // Iceberg V2 does not support column default values (initial-default / write-default are V3 features)
+            throw new SemanticException("DEFAULT value is not supported for Iceberg V2 tables");
+        });
+
+        TableRelation tableRelation = new TableRelation(tableName);
+        AnalyzerUtils.setIcebergWriteBranch(tableRelation, icebergTable, updateStmt.getTargetBranch());
+        analyzeExternalUpdateQuery(updateStmt, icebergTable, tableRelation, selectList, dataColumns, 2, null, session);
+    }
+
+    private static void analyzePaimonTable(UpdateStmt updateStmt, PaimonTable paimonTable,
+                                           ConnectContext session) {
+        PaimonTable writeTarget = PaimonUtils.prepareDmlWriteTarget(
+                paimonTable, session, updateStmt.getTargetBranch(), "UPDATE");
+        if (writeTarget.getPrimaryKeyColumnNames().isEmpty()) {
+            throw new SemanticException("Paimon UPDATE is only supported for primary-key tables");
+        }
+        try {
+            PaimonWriteCapabilities.validateRowLevelUpdate(writeTarget.getNativeTable());
+        } catch (StarRocksConnectorException e) {
+            throw new SemanticException(e.getMessage(), e);
+        }
+        if (updateStmt.getFromRelations() != null) {
+            throw new SemanticException("Update for Paimon table does not support `from` clause");
+        }
+
+        TableName tableName = TableName.fromTableRef(updateStmt.getTableRef());
+        Map<String, ColumnAssignment> assignmentByColName =
+                buildExternalUpdateAssignments(updateStmt, writeTarget, tableName, true);
+
+        List<String> primaryKeys = writeTarget.getPrimaryKeyColumnNames();
+        List<String> partitionCols = writeTarget.getPartitionColumnNames();
+        List<String> bucketKeys = ((FileStoreTable) writeTarget.getNativeTable()).schema().bucketKeys();
+        List<String> sequenceFields = new CoreOptions(writeTarget.getNativeTable().options()).sequenceField();
+        for (String colName : assignmentByColName.keySet()) {
+            Column col = writeTarget.getColumn(colName);
+            if (primaryKeys.stream().anyMatch(pk -> pk.equalsIgnoreCase(col.getName()))) {
+                throw new SemanticException("Update for Paimon table does not support updating primary key column: "
+                        + col.getName());
+            }
+            if (partitionCols.stream().anyMatch(part -> part.equalsIgnoreCase(col.getName()))) {
+                throw new SemanticException("Update for Paimon table does not support updating partition column: "
+                        + col.getName());
+            }
+            if (bucketKeys.stream().anyMatch(bk -> bk.equalsIgnoreCase(col.getName()))) {
+                throw new SemanticException("Update for Paimon table does not support updating bucket key column: "
+                        + col.getName());
+            }
+            if (sequenceFields.stream().anyMatch(seq -> seq.equalsIgnoreCase(col.getName()))) {
+                throw new SemanticException("Update for Paimon table does not support updating sequence.field column: "
+                        + col.getName());
+            }
+        }
+
+        List<Column> targetColumns = writeTarget.getFullSchema();
+        List<DataField> nativeFields = writeTarget.getNativeTable().rowType().getFields();
+        SelectList selectList = new SelectList();
+        appendExternalUpdateColumns(selectList, tableName, targetColumns, assignmentByColName, (idx, col) -> {
+            DataField nativeField = nativeFields.get(idx);
+            if (nativeField.defaultValue() != null) {
+                throw new SemanticException("Paimon native default values are not supported for column '%s'; "
+                        + "provide an explicit value", col.getName());
+            }
+            if (!nativeField.type().isNullable()) {
+                throw new SemanticException("Column has no default value, column=%s", col.getName());
+            }
+            return TypeManager.addCastExpr(new NullLiteral(), col.getType());
+        });
+
+        TableRelation tableRelation = new TableRelation(tableName);
+        tableRelation.setTable(writeTarget);
+        analyzeExternalUpdateQuery(updateStmt, writeTarget, tableRelation, selectList, targetColumns, 0,
+                (idx, expr) -> {
+                    if (!nativeFields.get(idx).type().isNullable()
+                            && (expr instanceof NullLiteral || expr.getType().isNull())) {
+                        throw new SemanticException("Column '%s' does not allow NULL values",
+                                targetColumns.get(idx).getName());
+                    }
+                },
+                session);
     }
 
     public static void analyze(UpdateStmt updateStmt, ConnectContext session) {
@@ -316,6 +410,12 @@ public class UpdateAnalyzer {
         // Handle Iceberg table UPDATE separately (like DeleteAnalyzer does for DELETE)
         if (table instanceof IcebergTable) {
             analyzeIcebergTable(updateStmt, (IcebergTable) table, session);
+            return;
+        }
+
+        // Handle Paimon table UPDATE separately
+        if (table instanceof PaimonTable paimonTable) {
+            analyzePaimonTable(updateStmt, paimonTable, session);
             return;
         }
 

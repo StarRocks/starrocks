@@ -69,7 +69,7 @@ public final class PaimonWriteCapabilities {
             if (field == null) {
                 throw new StarRocksConnectorException("Paimon primary-key column does not exist: %s", pk);
             }
-            validateRowLevelDeleteKeyType("primary key", pk, field.type());
+            validateLosslessTimestampType("DELETE", "primary key", pk, field.type());
         }
         List<String> sequenceFields = new CoreOptions(table.options()).sequenceField();
         for (String seqField : sequenceFields) {
@@ -77,34 +77,61 @@ public final class PaimonWriteCapabilities {
             if (field == null) {
                 throw new StarRocksConnectorException("Paimon sequence.field column does not exist: %s", seqField);
             }
-            validateRowLevelDeleteKeyType("sequence.field", seqField, field.type());
+            validateLosslessTimestampType("DELETE", "sequence.field", seqField, field.type());
         }
     }
 
-    private static void validateRowLevelDeleteKeyType(String role, String name, DataType type) {
+    /**
+     * Validate row-level UPDATE restrictions. Row-level UPDATE scans and rewrites every column of
+     * matched rows via StarRocks DATETIME (microsecond, no zone offset), so any column using
+     * TIMESTAMP(p > 6) or TIMESTAMP_LTZ would suffer precision loss or DST shift on rewrite.
+     */
+    public static void validateRowLevelUpdate(Table nativeTable) {
+        validateWrite(nativeTable);
+        FileStoreTable table = (FileStoreTable) nativeTable;
+        TableSchema schema = table.schema();
+        if (schema.primaryKeys().isEmpty()) {
+            throw new StarRocksConnectorException("Paimon UPDATE requires a primary-key table");
+        }
+        CoreOptions options = new CoreOptions(table.options());
+        if (options.deletionVectorsEnabled()) {
+            throw new StarRocksConnectorException(
+                    "Paimon UPDATE is not supported when table option 'deletion-vectors.enabled' is true");
+        }
+        if (options.rowkindField().filter(v -> !v.isBlank()).isPresent()) {
+            throw new StarRocksConnectorException(
+                    "Paimon UPDATE is not supported when table option 'rowkind.field' is set");
+        }
+        for (org.apache.paimon.types.DataField field : schema.fields()) {
+            validateLosslessTimestampType("UPDATE", "table", field.name(), field.type());
+        }
+    }
+
+    private static void validateLosslessTimestampType(String operation, String role, String name, DataType type) {
         switch (type.getTypeRoot()) {
             case TIMESTAMP_WITHOUT_TIME_ZONE:
                 int precision = ((TimestampType) type).getPrecision();
                 if (precision > 6) {
                     throw new StarRocksConnectorException(
-                            "Paimon row-level DELETE does not support %s column '%s' of type TIMESTAMP(%d)",
-                            role, name, precision);
+                            "Paimon row-level %s does not support %s column '%s' of type TIMESTAMP(%d)",
+                            operation, role, name, precision);
                 }
                 break;
             case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
                 throw new StarRocksConnectorException(
-                        "Paimon row-level DELETE does not support %s column '%s' of type TIMESTAMP_LTZ",
-                        role, name);
+                        "Paimon row-level %s does not support %s column '%s' of type TIMESTAMP_LTZ",
+                        operation, role, name);
             default:
                 break;
         }
         if (type instanceof ArrayType) {
-            validateRowLevelDeleteKeyType(role, name, ((ArrayType) type).getElementType());
+            validateLosslessTimestampType(operation, role, name, ((ArrayType) type).getElementType());
         } else if (type instanceof MapType) {
-            validateRowLevelDeleteKeyType(role, name, ((MapType) type).getKeyType());
-            validateRowLevelDeleteKeyType(role, name, ((MapType) type).getValueType());
+            validateLosslessTimestampType(operation, role, name, ((MapType) type).getKeyType());
+            validateLosslessTimestampType(operation, role, name, ((MapType) type).getValueType());
         } else if (type instanceof RowType) {
-            ((RowType) type).getFields().forEach(field -> validateRowLevelDeleteKeyType(role, name, field.type()));
+            ((RowType) type).getFields()
+                    .forEach(field -> validateLosslessTimestampType(operation, role, name, field.type()));
         }
     }
 

@@ -439,6 +439,41 @@ public class AnalyzeAggregateTest {
     }
 
     @Test
+    public void testPercentileDiscOnlyForTypesTheBackendRegisters() {
+        // percentile_disc_lc has no string implementation.
+        analyzeFail("select percentile_disc_lc(ta, 0.5) from tall",
+                "No matching function with signature: percentile_disc_lc(varchar");
+        analyzeFail("select percentile_disc_lc(cast(ta as char(10)), 0.5) from tall",
+                "No matching function with signature: percentile_disc_lc(char(10)");
+
+        analyzeSuccess("select percentile_disc(cast(tb as decimal(50, 2)), 0.5) from tall");
+        analyzeSuccess("select percentile_disc_lc(cast(tb as decimal(76, 0)), 0.5) from tall");
+
+        analyzeSuccess("select percentile_disc(ta, 0.5) from tall");
+        analyzeSuccess("select percentile_disc(cast(tb as decimal(38, 2)), 0.5) from tall");
+        analyzeSuccess("select percentile_disc_lc(tb, 0.5), percentile_disc_lc(td, 0.5) from tall");
+        analyzeSuccess("select percentile_disc_lc(cast(tb as decimal(38, 2)), 0.5) from tall");
+        analyzeSuccess("select percentile_disc_lc(cast(tb as decimalv2(10, 2)), 0.5) from tall");
+    }
+
+    @Test
+    public void testFusedMultiDistinctIsNotCallable() {
+        for (String fn : List.of("fused_multi_distinct_count", "fused_multi_distinct_count_sum",
+                "fused_multi_distinct_count_avg", "fused_multi_distinct_count_sum_avg")) {
+            analyzeFail("select v2, " + fn + "(v1) from t0 group by v2",
+                    fn + " is an internal function and cannot be called directly");
+            analyzeFail("select " + fn + "(v1) over (partition by v2) from t0",
+                    fn + " is an internal function and cannot be called directly");
+            analyzeFail("select " + fn + "(cast(v1 as decimal(20, 2))) over (partition by v2) from t0",
+                    fn + " is an internal function and cannot be called directly");
+            analyzeFail("select " + fn + "_if(v1, v2 > 0) from t0", fn);
+            analyzeFail("select " + fn + "_state(v1) from t0", fn);
+        }
+        analyzeSuccess("select count(distinct v1) over (partition by v2), sum(distinct v1) over (partition by v2), " +
+                "avg(distinct v1) over (partition by v2) from t0");
+    }
+
+    @Test
     public void testPercentileApproxWeightedFunction() {
         // Test parameter count validation
         analyzeFail("select percentile_approx_weighted(1, 2) from tall group by tb");

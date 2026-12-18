@@ -215,6 +215,60 @@ public class PaimonWriteCapabilitiesTest {
                 pkTableWithTypes(DataTypes.INT().notNull(), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6), pkOpts)));
     }
 
+    @Test
+    public void testRowLevelUpdateRejectsUnsupportedOptionsAndLossyTimestamps() {
+        Map<String, String> pkOpts = Map.of("bucket", "2", "file.format", "parquet");
+
+        // Append-only table is rejected.
+        Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelUpdate(table(false, Map.of("bucket", "-1"))));
+
+        // deletion-vectors.enabled=true and rowkind.field are rejected.
+        Map<String, String> dvOpts = Map.of("bucket", "2", "file.format", "parquet",
+                "deletion-vectors.enabled", "true");
+        StarRocksConnectorException dvError = Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelUpdate(
+                        pkTableWithTypes(DataTypes.INT().notNull(), DataTypes.INT(), dvOpts)));
+        Assertions.assertTrue(dvError.getMessage().contains("deletion-vectors.enabled"));
+
+        Map<String, String> rowkindOpts = Map.of("bucket", "2", "file.format", "parquet", "rowkind.field", "seq");
+        StarRocksConnectorException rowkindError = Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelUpdate(
+                        pkTableWithTypes(DataTypes.INT().notNull(), DataTypes.STRING(), rowkindOpts)));
+        Assertions.assertTrue(rowkindError.getMessage().contains("rowkind.field"));
+
+        // Any column (PK, non-PK value, or nested ARRAY/MAP/ROW) using TIMESTAMP(9) or TIMESTAMP_LTZ is rejected.
+        Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelUpdate(
+                        pkTableWithTypes(DataTypes.TIMESTAMP(9).notNull(), DataTypes.INT(), pkOpts)));
+        Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelUpdate(
+                        pkTableWithTypes(DataTypes.INT().notNull(), DataTypes.TIMESTAMP(9), pkOpts)));
+        Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelUpdate(
+                        pkTableWithTypes(DataTypes.INT().notNull(), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6),
+                                pkOpts)));
+        Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelUpdate(
+                        pkTableWithTypes(DataTypes.INT().notNull(), DataTypes.ARRAY(DataTypes.TIMESTAMP(9)), pkOpts)));
+        Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelUpdate(
+                        pkTableWithTypes(DataTypes.INT().notNull(),
+                                DataTypes.MAP(DataTypes.STRING(), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3)),
+                                pkOpts)));
+        Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonWriteCapabilities.validateRowLevelUpdate(
+                        pkTableWithTypes(DataTypes.INT().notNull(),
+                                DataTypes.ROW(DataTypes.FIELD(10, "t", DataTypes.TIMESTAMP(9))), pkOpts)));
+
+        // TIMESTAMP(0/3/6) and ignore-delete=true are allowed for UPDATE.
+        Map<String, String> ignoreDelOpts = Map.of("bucket", "2", "file.format", "parquet", "ignore-delete", "true");
+        Assertions.assertDoesNotThrow(() -> PaimonWriteCapabilities.validateRowLevelUpdate(
+                pkTableWithTypes(DataTypes.INT().notNull(), DataTypes.TIMESTAMP(6), ignoreDelOpts)));
+        Assertions.assertDoesNotThrow(() -> PaimonWriteCapabilities.validateRowLevelUpdate(
+                pkTableWithTypes(DataTypes.TIMESTAMP(3).notNull(), DataTypes.TIMESTAMP(0), pkOpts)));
+    }
+
     private static FileStoreTable pkTableWithTypes(DataType pkType, DataType secondType, Map<String, String> options) {
         Schema.Builder builder = Schema.newBuilder()
                 .column("id", pkType)
