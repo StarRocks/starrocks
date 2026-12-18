@@ -63,6 +63,22 @@ public class DeltaLakeEngine extends DefaultEngine {
                 new TraceDefaultParquetHandler(hadoopConf);
     }
 
+    // The Hadoop configuration this engine reads and writes with, for the write checks that inspect it.
+    Configuration getHadoopConf() {
+        return hadoopConf;
+    }
+
+    /**
+     * An engine for committing to the table: the same file systems, caches and credentials, with the S3 log store that
+     * creates a log file with a conditional write selected explicitly. Kernel's default for S3, which cannot
+     * coordinate independent writers, is never used for a write. The reading engine of the table is left unchanged.
+     */
+    DeltaLakeEngine forWrite() {
+        Configuration writeConf = new Configuration(hadoopConf);
+        DeltaLakeWriteSupport.selectS3LogStore(writeConf);
+        return new DeltaLakeEngine(writeConf, properties, checkpointCache, jsonCache);
+    }
+
     FileSystemAccess acquireFileSystemAccess() {
         return HadoopExt.getInstance().acquireFileSystemAccess(hadoopConf);
     }
