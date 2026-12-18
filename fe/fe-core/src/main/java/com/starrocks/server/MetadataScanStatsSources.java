@@ -25,6 +25,7 @@ import com.starrocks.common.Pair;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.connector.statistics.ConnectorPartitionSummary;
+import com.starrocks.connector.statistics.ConnectorPartitionSummaryLoader;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
 import com.starrocks.connector.statistics.PartitionAnalyzedRows;
 import com.starrocks.connector.statistics.TableChangesSince;
@@ -159,8 +160,15 @@ class MetadataScanStatsSources implements ScanStatsSources {
             List<ConnectorTableColumnStats> columnStats = GlobalStateMgr.getCurrentState().getStatisticStorage()
                     .getConnectorTableStatistics(table, columnNames, request.isQueryTriggerAnalyzeEnabled());
             Map<String, ConnectorTableColumnStats> statsByColumn = new HashMap<>();
+            long maxPartitions = ConnectorPartitionSummaryLoader.maxPartitions(table);
             for (int i = 0; i < columnNames.size() && i < columnStats.size(); i++) {
+<<<<<<< HEAD
                 if (!columnStats.get(i).isUnknown()) {
+=======
+                // a summary loaded under a higher limit is not walked past the current one
+                if (!columnStats.get(i).isUnknown() && columnStats.get(i).getPartitionSummary() != null
+                        && columnStats.get(i).getPartitionSummary().size() <= maxPartitions) {
+>>>>>>> d49b72d ([Enhancement] Merge per-partition ANALYZE statistics per tenant when an Iceberg table has too many partitions (#87365))
                     statsByColumn.put(columnNames.get(i).toLowerCase(Locale.ROOT), columnStats.get(i));
                 }
             }
