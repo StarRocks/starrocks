@@ -538,7 +538,7 @@ public class ArrowFlightSqlServiceImplTest {
                 FlightServer serverA = startNoOpServer(allocator);
                 FlightServer serverB = startNoOpServer(allocator)) {
             address.set(new InetSocketAddress("127.0.0.1", serverA.getPort()));
-            FlightClient client = service.getOrCreateClient("moving-node", 1, false);
+            FlightClient client = service.getOrCreateClient("moving-node:1", "moving-node", 1);
             assertEquals(FlightStatusCode.UNIMPLEMENTED, callStatus(client));
 
             serverA.close();
