@@ -41,6 +41,7 @@ set(EXPR_TEST_FILES
     binary_predicate_test.cpp
     bitmap_functions_test.cpp
     geography_functions_test.cpp
+    geo_input_test.cpp
     geo_overlay_test.cpp
     geo_buffer_function_test.cpp
     geo_topology_simplify_function_test.cpp

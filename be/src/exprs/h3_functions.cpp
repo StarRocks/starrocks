@@ -37,6 +37,7 @@
 #include "column/geo_column.h"
 #include "column/nullable_column.h"
 #include "exprs/geo_functions.h"
+#include "exprs/geo_input.h"
 #include "geo/geo_measurements.h"
 #include "geo/geo_types.h"
 #include "geo/wkb.h"
@@ -98,32 +99,18 @@ Status h3_array_size_check(int64_t count) {
     return Status::OK();
 }
 
-struct H3GeoInput {
-    const GeoColumn* data;
-    const NullableColumn* nullable;
-    bool constant;
-    size_t index(size_t row) const { return constant ? 0 : row; }
-    bool is_null(size_t row) const { return nullable != nullptr && nullable->is_null(index(row)); }
-    Slice wkb(size_t row) const { return data->get_wkb(index(row)); }
-};
-
-StatusOr<H3GeoInput> h3_geo_input(const ColumnPtr& column) {
-    const bool constant = column->is_constant();
-    const Column* source = constant ? down_cast<const ConstColumn*>(column.get())->data_column().get() : column.get();
-    const auto* nullable = source->is_nullable() ? down_cast<const NullableColumn*>(source) : nullptr;
-    const auto* geo = down_cast<const GeoColumn*>(nullable ? nullable->data_column().get() : source);
-    const auto& descriptor = geo->descriptor();
-    const auto& type = descriptor.type;
-    // h3_parse_geo checks each row's own WKB dimension.
-    if (type.logical_type != GEO_LOGICAL_TYPE_GEOGRAPHY || type.edge_algorithm != GEO_EDGE_ALGORITHM_SPHERICAL ||
-        type.crs != "OGC:CRS84" || (type.srid.has_value() && type.srid.value() != 4326)) {
+// Same reader and descriptor check as the native GEO kernels; only the error text is H3's own.
+// h3_parse_geo checks each row's own WKB dimension.
+StatusOr<ColumnViewer<TYPE_GEOGRAPHY>> h3_geo_input(const ColumnPtr& column) {
+    auto input = geo_viewer<TYPE_GEOGRAPHY>(column);
+    if (!input.ok()) {
         return Status::NotSupported("H3 requires CRS84 GEOGRAPHY with spherical edges");
     }
-    return H3GeoInput{geo, nullable, constant};
+    return input;
 }
 
-StatusOr<WkbGeometry> h3_parse_geo(const H3GeoInput& input, size_t row, bool polygon) {
-    const Slice wkb = input.wkb(row);
+StatusOr<WkbGeometry> h3_parse_geo(const ColumnViewer<TYPE_GEOGRAPHY>& input, size_t row, bool polygon) {
+    const Slice wkb = input.value(row);
     ASSIGN_OR_RETURN(const auto info, inspect_geo_wkb(wkb));
     if (info.dimension != GEO_DIMENSION_XY ||
         (polygon ? (info.geometry_type != 3 && info.geometry_type != 6) : info.geometry_type != 1)) {
@@ -183,14 +170,14 @@ struct H3PreparedGeo {
     std::optional<WkbGeometry> geometry;
 };
 
-StatusOr<const WkbGeometry*> h3_geometry(const H3GeoInput& input, size_t row, bool polygon,
+StatusOr<const WkbGeometry*> h3_geometry(const ColumnViewer<TYPE_GEOGRAPHY>& input, size_t row, bool polygon,
                                          const H3PreparedGeo* prepared, std::optional<WkbGeometry>* local,
                                          WkbGeometry* varying) {
     if (prepared != nullptr && prepared->constant) {
         RETURN_IF_ERROR(prepared->parse_status);
         return &prepared->geometry.value();
     }
-    if (input.constant) {
+    if (input.is_constant()) {
         if (!local->has_value()) {
             ASSIGN_OR_RETURN(auto parsed, h3_parse_geo(input, row, polygon));
             local->emplace(std::move(parsed));
@@ -217,7 +204,7 @@ struct H3ArrayBuilder {
         _row_begin = values->size();
         values->resize_uninitialized(_row_begin + capacity);
         // H3 can write through the corresponding unsigned type of the BIGINT storage.
-        static_assert(std::is_same_v<H3Index, std::make_unsigned_t<int64_t> >);
+        static_assert(std::is_same_v<H3Index, std::make_unsigned_t<int64_t>>);
         auto* cells = reinterpret_cast<H3Index*>(values->get_data().data() + _row_begin);
         if (zero_fill) std::memset(cells, 0, capacity * sizeof(H3Index));
         return cells;
@@ -321,7 +308,7 @@ StatusOr<ColumnPtr> GeoFunctions::h3_from_geo(FunctionContext*, const Columns& c
         }
         const int resolution = resolutions.value(row);
         RETURN_IF_ERROR(validate_h3_resolution(resolution));
-        ASSIGN_OR_RETURN(const H3Point point, h3_decode_point(input.wkb(row)));
+        ASSIGN_OR_RETURN(const H3Point point, h3_decode_point(input.value(row)));
         if (point.empty) {
             result.append_null();
             continue;
@@ -628,13 +615,13 @@ public:
     }
 
     size_t vertex_count() const { return _vertex_count; }
-    const std::vector<std::vector<LatLng> >& vertices() const { return _vertices; }
+    const std::vector<std::vector<LatLng>>& vertices() const { return _vertices; }
     int64_t slots = 0;
 
 private:
     H3PolygonComponent() = default;
-    std::vector<std::vector<LatLng> > _vertices;
-    std::vector< ::GeoLoop> _holes;
+    std::vector<std::vector<LatLng>> _vertices;
+    std::vector<::GeoLoop> _holes;
     size_t _vertex_count = 0;
 };
 
