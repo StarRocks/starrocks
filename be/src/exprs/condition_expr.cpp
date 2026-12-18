@@ -109,13 +109,22 @@ private:
         auto [all_const, num_rows] = ColumnHelper::num_packed_rows(columns);
 
         ColumnBuilder<Type> result(num_rows, this->type().precision, this->type().scale);
-
-        for (int row = 0; row < num_rows; ++row) {
-            if (lhs_viewer.is_null(row)) {
-                result.append(rhs_viewer.value(row), rhs_viewer.is_null(row));
-            } else {
-                result.append(lhs_viewer.value(row), lhs_viewer.is_null(row));
+        auto select_rows = [&](auto& out) {
+            for (int row = 0; row < num_rows; ++row) {
+                if (lhs_viewer.is_null(row)) {
+                    out.append(rhs_viewer.value(row), rhs_viewer.is_null(row));
+                } else {
+                    out.append(lhs_viewer.value(row), lhs_viewer.is_null(row));
+                }
             }
+        };
+        if constexpr (std::is_same_v<RunTimeColumnType<Type>, BinaryColumn>) {
+            // The strings are slices of the columns the viewers read, which outlive the collector.
+            BinaryResultCollector collector(num_rows);
+            select_rows(collector);
+            collector.flush_to(&result);
+        } else {
+            select_rows(result);
         }
 
         return result.build(ColumnHelper::is_all_const(columns));
@@ -180,18 +189,28 @@ private:
 
         size_t size = columns[0]->size();
         ColumnBuilder<Type> result(size, this->type().precision, this->type().scale);
-        for (int row = 0; row < size; ++row) {
-            if (lhs_viewer.is_null(row)) {
-                result.append_null();
-                continue;
-            }
+        auto select_rows = [&](auto& out) {
+            for (int row = 0; row < size; ++row) {
+                if (lhs_viewer.is_null(row)) {
+                    out.append_null();
+                    continue;
+                }
 
-            if (!rhs_viewer.is_null(row) && (rhs_viewer.value(row) == lhs_viewer.value(row))) {
-                result.append_null();
-                continue;
-            }
+                if (!rhs_viewer.is_null(row) && (rhs_viewer.value(row) == lhs_viewer.value(row))) {
+                    out.append_null();
+                    continue;
+                }
 
-            result.append(lhs_viewer.value(row), lhs_viewer.is_null(row));
+                out.append(lhs_viewer.value(row), lhs_viewer.is_null(row));
+            }
+        };
+        if constexpr (std::is_same_v<RunTimeColumnType<Type>, BinaryColumn>) {
+            // The strings are slices of the columns the viewers read, which outlive the collector.
+            BinaryResultCollector collector(size);
+            select_rows(collector);
+            collector.flush_to(&result);
+        } else {
+            select_rows(result);
         }
 
         return result.build(ColumnHelper::is_all_const(columns));
@@ -319,30 +338,40 @@ private:
         ColumnViewer<Type> lhs_viewer(columns[1]);
         ColumnViewer<Type> rhs_viewer(columns[2]);
         ColumnBuilder<Type> result(num_rows, this->type().precision, this->type().scale);
-        if constexpr (check_null) {
-            for (int row = 0; row < num_rows; ++row) {
-                if (bhs_viewer.is_null(row) || !bhs_viewer.value(row)) {
-                    if (rhs_viewer.is_null(row)) {
-                        result.append_null();
+        auto select_rows = [&](auto& out) {
+            if constexpr (check_null) {
+                for (int row = 0; row < num_rows; ++row) {
+                    if (bhs_viewer.is_null(row) || !bhs_viewer.value(row)) {
+                        if (rhs_viewer.is_null(row)) {
+                            out.append_null();
+                        } else {
+                            out.append(rhs_viewer.value(row));
+                        }
                     } else {
-                        result.append(rhs_viewer.value(row));
+                        if (lhs_viewer.is_null(row)) {
+                            out.append_null();
+                        } else {
+                            out.append(lhs_viewer.value(row));
+                        }
                     }
-                } else {
-                    if (lhs_viewer.is_null(row)) {
-                        result.append_null();
+                }
+            } else {
+                for (int row = 0; row < num_rows; ++row) {
+                    if (!bhs_viewer.value(row)) {
+                        out.append(rhs_viewer.value(row));
                     } else {
-                        result.append(lhs_viewer.value(row));
+                        out.append(lhs_viewer.value(row));
                     }
                 }
             }
+        };
+        if constexpr (std::is_same_v<RunTimeColumnType<Type>, BinaryColumn>) {
+            // The strings are slices of the columns the viewers read, which outlive the collector.
+            BinaryResultCollector collector(num_rows);
+            select_rows(collector);
+            collector.flush_to(&result);
         } else {
-            for (int row = 0; row < num_rows; ++row) {
-                if (!bhs_viewer.value(row)) {
-                    result.append(rhs_viewer.value(row));
-                } else {
-                    result.append(lhs_viewer.value(row));
-                }
-            }
+            select_rows(result);
         }
         return result.build(all_const);
     }

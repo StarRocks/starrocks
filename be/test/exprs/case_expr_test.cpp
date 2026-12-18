@@ -14,6 +14,7 @@
 
 #include "exprs/case_expr.h"
 
+#include <fmt/format.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
@@ -1746,4 +1747,108 @@ TEST_F(VectorizedCaseExprTest, simdMultiSelectorNonCanonicalTruthyBytes) {
     verify_simd_multi_selector_non_canonical_truthy_bytes<TYPE_INT>();
     verify_simd_multi_selector_non_canonical_truthy_bytes<TYPE_BIGINT>();
 }
+// CASE WHEN with a string result collects it as slices of the THEN and ELSE columns and appends it at once: check it
+// row by row with NULL in WHEN, THEN and ELSE, a constant ELSE and no ELSE.
+TEST_F(VectorizedCaseExprTest, whenStringResultMatchesRowByRow) {
+    using OptString = std::optional<std::string>;
+    constexpr size_t kRows = 4096;
+    auto strings_of = [](size_t seed, size_t null_every) {
+        std::vector<OptString> values;
+        for (size_t i = 0; i < kRows; ++i) {
+            if (null_every > 0 && i % null_every == 0) {
+                values.emplace_back(std::nullopt);
+            } else {
+                values.emplace_back(std::string((i * seed) % 23, static_cast<char>('a' + (i + seed) % 26)) +
+                                    std::to_string(i % 7));
+            }
+        }
+        return values;
+    };
+    auto strings_column = [](const std::vector<OptString>& values, bool nullable) -> ColumnPtr {
+        auto data = BinaryColumn::create();
+        auto nulls = NullColumn::create();
+        for (const auto& v : values) {
+            data->append(Slice(v.value_or("")));
+            nulls->append(v.has_value() ? 0 : 1);
+        }
+        if (!nullable) {
+            return data;
+        }
+        return NullableColumn::create(std::move(data), std::move(nulls));
+    };
+    // when(k) is true on rows where i % k == 0, NULL on rows where i % 13 == 0 if nullable.
+    auto when_value = [](size_t k, bool nullable, size_t i) -> std::optional<bool> {
+        if (nullable && i % 13 == 0) {
+            return std::nullopt;
+        }
+        return i % k == 0;
+    };
+    auto when_column = [&](size_t k, bool nullable) -> ColumnPtr {
+        auto data = BooleanColumn::create();
+        auto nulls = NullColumn::create();
+        for (size_t i = 0; i < kRows; ++i) {
+            auto v = when_value(k, nullable, i);
+            data->append(v.value_or(false));
+            nulls->append(v.has_value() ? 0 : 1);
+        }
+        if (!nullable) {
+            return data;
+        }
+        return NullableColumn::create(std::move(data), std::move(nulls));
+    };
+
+    const auto then1 = strings_of(3, 5);
+    const auto then2 = strings_of(7, 0);
+    const auto else_values = strings_of(11, 4);
+    // 0: no ELSE, 1: a constant ELSE, 2: a nullable ELSE column.
+    for (int else_kind : {0, 1, 2}) {
+        for (bool when_nullable : {false, true}) {
+            SCOPED_TRACE(fmt::format("else_kind={} when_nullable={}", else_kind, when_nullable));
+            TExprNode node = expr_node;
+            node.type = gen_type_desc(TPrimitiveType::VARCHAR);
+            node.case_expr.has_case_expr = false;
+            node.case_expr.has_else_expr = else_kind != 0;
+            std::unique_ptr<Expr> expr(VectorizedCaseExprFactory::from_thrift(node));
+
+            std::vector<std::unique_ptr<MockExpr>> children;
+            auto add_child = [&](const TypeDescriptor& type, ColumnPtr column) {
+                children.emplace_back(std::make_unique<MockExpr>(type, std::move(column)));
+                expr->_children.emplace_back(children.back().get());
+            };
+            add_child(TYPE_BOOLEAN_DESC, when_column(2, when_nullable));
+            add_child(TYPE_VARCHAR_DESC, strings_column(then1, true));
+            add_child(TYPE_BOOLEAN_DESC, when_column(3, when_nullable));
+            add_child(TYPE_VARCHAR_DESC, strings_column(then2, false));
+            if (else_kind == 1) {
+                auto data = BinaryColumn::create();
+                data->append(Slice("else"));
+                add_child(TYPE_VARCHAR_DESC, ConstColumn::create(std::move(data), kRows));
+            } else if (else_kind == 2) {
+                add_child(TYPE_VARCHAR_DESC, strings_column(else_values, true));
+            }
+
+            Chunk chunk;
+            ColumnPtr result = expr->evaluate(nullptr, &chunk);
+            ASSERT_EQ(kRows, result->size());
+            for (size_t i = 0; i < kRows; ++i) {
+                OptString expected;
+                if (when_value(2, when_nullable, i).value_or(false)) {
+                    expected = then1[i];
+                } else if (when_value(3, when_nullable, i).value_or(false)) {
+                    expected = then2[i];
+                } else if (else_kind == 1) {
+                    expected = "else";
+                } else if (else_kind == 2) {
+                    expected = else_values[i];
+                }
+                OptString actual;
+                if (!result->is_null(i)) {
+                    actual = result->get(i).get_slice().to_string();
+                }
+                ASSERT_EQ(expected, actual) << "row " << i;
+            }
+        }
+    }
+}
+
 } // namespace starrocks
