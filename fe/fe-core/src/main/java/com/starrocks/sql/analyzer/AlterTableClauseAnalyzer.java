@@ -793,7 +793,7 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
             if (table.isOlapOrCloudNativeTable() && ((OlapTable) table).getKeysType() == KeysType.PRIMARY_KEYS) {
                 columnDef.setAggregateType(AggregateType.REPLACE);
             }
-            ColumnDefAnalyzer.analyze(columnDef, true);
+            ColumnDefAnalyzer.analyze(columnDef, table.isOlapOrCloudNativeTable());
         } catch (AnalysisException e) {
             throw new SemanticException(PARSER_ERROR_MSG.invalidColumnDef(e.getMessage()), columnDef.getPos());
         }
@@ -901,7 +901,7 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
                 if (table.isOlapOrCloudNativeTable() && ((OlapTable) table).getKeysType() == KeysType.PRIMARY_KEYS) {
                     colDef.setAggregateType(AggregateType.REPLACE);
                 }
-                ColumnDefAnalyzer.analyze(colDef, true);
+                ColumnDefAnalyzer.analyze(colDef, table.isOlapOrCloudNativeTable());
             } catch (AnalysisException e) {
                 throw new SemanticException(PARSER_ERROR_MSG.invalidColumnDef(e.getMessage()), colDef.getPos());
             }
@@ -1092,7 +1092,7 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
                     }
                 }
             }
-            ColumnDefAnalyzer.analyze(columnDef, true);
+            ColumnDefAnalyzer.analyze(columnDef, table.isOlapOrCloudNativeTable());
         } catch (AnalysisException e) {
             throw new SemanticException(PARSER_ERROR_MSG.invalidColumnDef(e.getMessage()), columnDef.getPos());
         }

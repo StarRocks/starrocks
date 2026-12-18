@@ -15,6 +15,7 @@
 package com.starrocks.connector.iceberg;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
@@ -211,6 +212,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -1589,6 +1591,9 @@ public class IcebergMetadata implements ConnectorMetadata {
         ExternalScanPredicates.PartitionResidual residual = splitScanPartitionResidual(icebergTable, scalarOperators);
         boolean existPartitionTransformedEvolution = icebergTable.hasPartitionTransformedEvolution();
         Expression icebergPredicate = convertPredicate(icebergTable, residual.pushable);
+        // Files whose bounds of a variant path exclude the comparison of a rewritten variant path are skipped.
+        List<VariantBoundsPruner.PathPredicate> variantPredicates =
+                VariantBoundsPruner.extract(scalarOperators, icebergTable.getReadSchema());
 
         List<FileScanTask> icebergScanTasks = Lists.newArrayList();
         try (CloseableIterator<FileScanTask> iterator =
@@ -1601,11 +1606,17 @@ public class IcebergMetadata implements ConnectorMetadata {
                         icebergPartitionValues(scanTask, icebergTable, existPartitionTransformedEvolution))) {
                     continue;
                 }
+                if (!VariantBoundsPruner.mayMatch(scanTask.file(), variantPredicates)) {
+                    continue;
+                }
 
                 FileScanTask icebergSplitScanTask = scanTask;
                 if (enableCollectColumnStatistics) {
                     try (Timer ignored = Tracers.watchScope(EXTERNAL, "ICEBERG.buildSplitScanTask")) {
                         icebergSplitScanTask = buildIcebergSplitScanTask(scanTask, icebergPredicate, key);
+                    }
+                    if (scanTask instanceof IcebergSampledScanTask sampled) {
+                        icebergSplitScanTask = new IcebergSampledScanTask(icebergSplitScanTask, sampled.getWeight());
                     }
                 }
                 icebergScanTasks.add(icebergSplitScanTask);
@@ -1626,7 +1637,8 @@ public class IcebergMetadata implements ConnectorMetadata {
         }
         long filesCap = params.getScanFilesCap();
         return boundedFileScanTaskIterator(delegate, params.getScanBytesCap(), filesCap, params.getScanRowsCap(),
-                maxEnumeratedFiles(filesCap, Config.connector_table_analyze_sample_enumeration_ratio));
+                maxEnumeratedFiles(filesCap, Config.connector_table_analyze_sample_enumeration_ratio),
+                params.isScanWeighted());
     }
 
     // How many tasks a capped statistics scan lists: `ratio` times the files cap, so the share of listed files
@@ -1656,6 +1668,12 @@ public class IcebergMetadata implements ConnectorMetadata {
     static CloseableIterator<FileScanTask> boundedFileScanTaskIterator(CloseableIterator<FileScanTask> delegate,
                                                                        long bytesCap, long filesCap, long rowsCap,
                                                                        long maxEnumerated) {
+        return boundedFileScanTaskIterator(delegate, bytesCap, filesCap, rowsCap, maxEnumerated, false);
+    }
+
+    static CloseableIterator<FileScanTask> boundedFileScanTaskIterator(CloseableIterator<FileScanTask> delegate,
+                                                                       long bytesCap, long filesCap, long rowsCap,
+                                                                       long maxEnumerated, boolean weighted) {
         return new CloseableIterator<>() {
             private Iterator<FileScanTask> picked = null;
             private boolean closed = false;
@@ -1673,7 +1691,9 @@ public class IcebergMetadata implements ConnectorMetadata {
             private Iterator<FileScanTask> pick() {
                 if (picked == null) {
                     try {
-                        picked = pickSampleTasks(delegate, bytesCap, filesCap, rowsCap, maxEnumerated).iterator();
+                        picked = (weighted && filesCap > 0
+                                ? pickWeightedSampleTasks(delegate, bytesCap, filesCap, rowsCap, maxEnumerated)
+                                : pickSampleTasks(delegate, bytesCap, filesCap, rowsCap, maxEnumerated)).iterator();
                     } finally {
                         close();
                     }
@@ -1753,6 +1773,150 @@ public class IcebergMetadata implements ConnectorMetadata {
         return out;
     }
 
+    // Size-aware weighted sample for the histogram job. A uniform pick by path hash gives every task the same chance
+    // whatever its row count, so a value living in a few big files among many small ones is often missed (and when
+    // read, its share swings with the pick). Let k be how many tasks the uniform pick takes under the caps (filesCap,
+    // or fewer when the rows or bytes cap binds first, estimated from the averages). A task holding at least
+    // total_rows / k rows - one that a row-proportional pick of k tasks would take for certain - is taken for
+    // certain, largest first, using at most half of each cap; the other tasks are hash-picked as before under what
+    // the certain tasks left (k_rest of N_rest). Tasks of about the same size never reach total_rows / k. The weight is relative to the inclusion rate of the hashed tasks: 1 for a hashed task, k_rest / N_rest
+    // for a certain one. It goes to the scan as IcebergTable.SAMPLE_WEIGHT, so a weighted count is proportional to
+    // the table's (shares are unbiased), and keeping a row with probability r * weight gives an equal-probability
+    // row sample. On a table without such big tasks nothing is certain and every weight is 1: the pick and the
+    // counts are those of pickSampleTasks. Returned in listing order.
+    static List<FileScanTask> pickWeightedSampleTasks(Iterator<FileScanTask> tasks, long bytesCap, long filesCap,
+                                                      long rowsCap, long maxEnumerated) {
+        Preconditions.checkArgument(filesCap > 0, "weighted sample needs a files cap");
+        if (filesCap < 2) {
+            // half the files cap is no file: nothing can be certain, and taking the only file as certain would
+            // leave no hashed task to weigh it against. Plain uniform pick, every weight 1.
+            return pickSampleTasks(tasks, bytesCap, filesCap, rowsCap, maxEnumerated);
+        }
+        int maxCertain = (int) Math.min(Integer.MAX_VALUE, filesCap / 2);
+        // the largest tasks by rows, a min-heap bounded by the certain budget
+        PriorityQueue<RankedTask> largest = new PriorityQueue<>(
+                Comparator.comparingLong((RankedTask t) -> t.rows).thenComparingLong(t -> -t.seq));
+        // bottom-k by hash under the full caps, as pickSampleTasks: it holds enough for the hashed part after the
+        // certain tasks are taken out, since removing them only shortens what the remaining caps need
+        PriorityQueue<RankedTask> heap = new PriorityQueue<>(
+                Comparator.comparingLong((RankedTask t) -> t.hash).thenComparingLong(t -> t.seq).reversed());
+        long bytes = 0;
+        long rows = 0;
+        long totalRows = 0;
+        long totalBytes = 0;
+        long seq = 0;
+        while (tasks.hasNext()) {
+            if (maxEnumerated > 0 && seq >= maxEnumerated) {
+                LOG.info("[ExternalStats] statistics sample stopped listing files after {} tasks " +
+                        "(connector_table_analyze_sample_enumeration_ratio); picked among those", seq);
+                break;
+            }
+            FileScanTask task = tasks.next();
+            RankedTask ranked = new RankedTask(task, sampleHash(task), seq++);
+            totalRows += ranked.rows;
+            totalBytes += task.length();
+            largest.add(ranked);
+            if (largest.size() > maxCertain) {
+                largest.poll();
+            }
+            heap.add(ranked);
+            bytes += task.length();
+            rows += ranked.rows;
+            while (heap.size() > 1) {
+                RankedTask top = heap.peek();
+                if (!capReached(bytes - top.task.length(), heap.size() - 1, rows - top.rows,
+                        bytesCap, filesCap, rowsCap)) {
+                    break;
+                }
+                heap.poll();
+                bytes -= top.task.length();
+                rows -= top.rows;
+            }
+        }
+        long enumerated = seq;
+        // how many tasks the uniform pick takes: the files cap, or the rows / bytes cap over the average task
+        double uniformTasks = filesCap;
+        if (rowsCap > 0 && totalRows > 0) {
+            uniformTasks = Math.min(uniformTasks, (double) enumerated * rowsCap / totalRows);
+        }
+        if (bytesCap > 0 && totalBytes > 0) {
+            uniformTasks = Math.min(uniformTasks, (double) enumerated * bytesCap / totalBytes);
+        }
+
+        // certain stratum: rows_i * uniformTasks >= totalRows, largest first, within half of each cap
+        List<RankedTask> candidates = new ArrayList<>(largest);
+        candidates.sort(Comparator.comparingLong((RankedTask t) -> t.rows).reversed()
+                .thenComparingLong(t -> t.seq));
+        Set<Long> certainSeqs = new HashSet<>();
+        List<RankedTask> kept = new ArrayList<>();
+        long certainBytes = 0;
+        long certainRows = 0;
+        for (RankedTask t : candidates) {
+            if (totalRows <= 0 || (double) t.rows * uniformTasks < totalRows) {
+                break;
+            }
+            // a task that does not fit in what is left of the half caps stays with the hashed tasks; a smaller one
+            // further down may still fit
+            if ((bytesCap > 0 && certainBytes + t.task.length() > bytesCap / 2)
+                    || (rowsCap > 0 && certainRows + t.rows > rowsCap / 2)) {
+                continue;
+            }
+            certainSeqs.add(t.seq);
+            kept.add(t);
+            certainBytes += t.task.length();
+            certainRows += t.rows;
+        }
+
+        // hashed stratum: the remaining tasks by hash, up to what the certain ones left of each cap (soft cap)
+        List<RankedTask> rest = new ArrayList<>();
+        for (RankedTask t : heap) {
+            if (!certainSeqs.contains(t.seq)) {
+                rest.add(t);
+            }
+        }
+        rest.sort(Comparator.comparingLong((RankedTask t) -> t.hash).thenComparingLong(t -> t.seq));
+        long leftBytesCap = bytesCap > 0 ? bytesCap - certainBytes : 0;
+        long leftFilesCap = filesCap - kept.size();
+        long leftRowsCap = rowsCap > 0 ? rowsCap - certainRows : 0;
+        List<RankedTask> hashed = new ArrayList<>();
+        long hashedBytes = 0;
+        long hashedRows = 0;
+        for (RankedTask t : rest) {
+            if (capReached(hashedBytes, hashed.size(), hashedRows, leftBytesCap, leftFilesCap, leftRowsCap)) {
+                break;
+            }
+            hashed.add(t);
+            hashedBytes += t.task.length();
+            hashedRows += t.rows;
+        }
+        long restCount = enumerated - kept.size();
+        if (hashed.isEmpty() && restCount > 0) {
+            // no hashed task to weigh the certain ones against: fall back to the uniform pick
+            LOG.info("[ExternalStats] weighted statistics sample found no hashed task next to {} certain ones, " +
+                    "using the uniform pick", kept.size());
+            List<RankedTask> uniform = new ArrayList<>(heap);
+            uniform.sort(Comparator.comparingLong(t -> t.seq));
+            List<FileScanTask> out = new ArrayList<>(uniform.size());
+            for (RankedTask t : uniform) {
+                out.add(t.task);
+            }
+            return out;
+        }
+        double certainWeight = hashed.isEmpty() || restCount <= 0 ? 1.0 : Math.min(1.0, (double) hashed.size() / restCount);
+        LOG.info("[ExternalStats] weighted statistics sample | listed={} totalRows={} certain={} certainRows={} " +
+                        "hashed={} hashedRows={} certainWeight={}", enumerated, totalRows, kept.size(), certainRows,
+                hashed.size(), hashedRows, certainWeight);
+
+        List<FileScanTask> out = new ArrayList<>(kept.size() + hashed.size());
+        List<RankedTask> all = new ArrayList<>(kept);
+        all.addAll(hashed);
+        all.sort(Comparator.comparingLong(t -> t.seq));
+        for (RankedTask t : all) {
+            out.add(new IcebergSampledScanTask(t.task, certainSeqs.contains(t.seq) ? certainWeight : 1.0));
+        }
+        return out;
+    }
+
     private static boolean capReached(long bytes, long files, long rows, long bytesCap, long filesCap,
                                       long rowsCap) {
         return (bytesCap > 0 && bytes >= bytesCap) || (filesCap > 0 && files >= filesCap)
@@ -1806,6 +1970,11 @@ public class IcebergMetadata implements ConnectorMetadata {
         if (residual.hasResidual()) {
             baseSource = filterByPartitionResidual(baseSource, residual.residual, icebergTable,
                     icebergTable.hasPartitionTransformedEvolution());
+        }
+        List<VariantBoundsPruner.PathPredicate> variantPredicates =
+                VariantBoundsPruner.extract(scalarOperators, icebergTable.getReadSchema());
+        if (!variantPredicates.isEmpty()) {
+            baseSource = filterByVariantBounds(baseSource, variantPredicates);
         }
 
         IcebergTableMORParams tableFullMORParams = param.getTableFullMORParams();
@@ -1867,6 +2036,46 @@ public class IcebergMetadata implements ConnectorMetadata {
                     iterator.close();
                 } catch (Exception ignore) {
                 }
+            }
+        };
+    }
+
+    // Wraps a streaming source, dropping files whose bounds of a variant path exclude a comparison of that path.
+    @VisibleForTesting
+    static RemoteFileInfoSource filterByVariantBounds(RemoteFileInfoSource base,
+                                                      List<VariantBoundsPruner.PathPredicate> predicates) {
+        return new RemoteFileInfoSource() {
+            private RemoteFileInfo next;
+
+            private void advance() {
+                while (next == null && base.hasMoreOutput()) {
+                    RemoteFileInfo candidate = base.getOutput();
+                    if (candidate instanceof IcebergRemoteFileInfo &&
+                            !VariantBoundsPruner.mayMatch(
+                                    ((IcebergRemoteFileInfo) candidate).getFileScanTask().file(), predicates)) {
+                        continue;
+                    }
+                    next = candidate;
+                }
+            }
+
+            @Override
+            public RemoteFileInfo getOutput() {
+                advance();
+                RemoteFileInfo result = next;
+                next = null;
+                return result;
+            }
+
+            @Override
+            public boolean hasMoreOutput() {
+                advance();
+                return next != null;
+            }
+
+            @Override
+            public void close() throws Exception {
+                base.close();
             }
         };
     }
@@ -2118,17 +2327,34 @@ public class IcebergMetadata implements ConnectorMetadata {
                     .planWith(planningExecutor);
         }
 
+        // The bounds of a variant column are needed to skip files by the comparisons of its paths. The paths are bound
+        // to the schema that the scan reads, which is not the latest schema of the table for a time travel, while the
+        // statistics are requested by name against the schema of the scan, which an incremental scan takes from the
+        // current table. So the paths keep their field ids and each id is resolved to a name in the schema of the scan;
+        // a field that it does not have is left out, and the request of the caller stays as it is.
+        Schema scanSchema = scan.schema();
+        List<String> variantColumns = VariantBoundsPruner.variantColumnNames(
+                VariantBoundsPruner.extract(Utils.extractConjuncts(params.getPredicate()), icebergTable.getReadSchema()),
+                scanSchema);
+
         if (enableCollectColumnStats) {
             // Request the statistics of the given columns only (e.g. the min/max optimization), so the scan can be
-            // served from the manifest cache when it keeps them. Without stats columns (the column-statistics path),
-            // or when a name does not resolve against the scan schema, request all.
-            Schema scanSchema = scan.schema();
-            if (statsColumnNames != null && !statsColumnNames.isEmpty() &&
-                    statsColumnNames.stream().allMatch(name -> scanSchema.findField(name) != null)) {
-                scan = (Scan) scan.includeColumnStats(statsColumnNames);
+            // served from the manifest cache when it keeps them, plus the variant columns that the predicate reads.
+            // Without stats columns (the column-statistics path), or when a name does not resolve against the scan
+            // schema, request all.
+            Set<String> requestedColumnNames = statsColumnNames;
+            if (requestedColumnNames != null && !requestedColumnNames.isEmpty() && !variantColumns.isEmpty()) {
+                requestedColumnNames = new LinkedHashSet<>(requestedColumnNames);
+                requestedColumnNames.addAll(variantColumns);
+            }
+            if (requestedColumnNames != null && !requestedColumnNames.isEmpty() &&
+                    requestedColumnNames.stream().allMatch(name -> scanSchema.findField(name) != null)) {
+                scan = (Scan) scan.includeColumnStats(requestedColumnNames);
             } else {
                 scan = (Scan) scan.includeColumnStats();
             }
+        } else if (!variantColumns.isEmpty()) {
+            scan = (Scan) scan.includeColumnStats(variantColumns);
         }
 
         if (icebergPredicate.op() != Expression.Operation.TRUE) {
