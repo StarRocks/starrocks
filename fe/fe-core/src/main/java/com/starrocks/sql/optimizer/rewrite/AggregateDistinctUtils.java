@@ -23,7 +23,10 @@ import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHashAggregateOperator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalTopNOperator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalWindowOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.thrift.TFunctionBinaryType;
 import com.starrocks.type.Type;
 
@@ -187,6 +190,46 @@ public final class AggregateDistinctUtils {
             default:
                 throw unresolved(call);
         }
+    }
+
+    /** Rank pre-aggregation can only split DISTINCT when its selected implementation preserves the values. */
+    public static boolean canSplitWindowAggregate(CallOperator call) {
+        return !call.isDistinct() || supportsNativeDistinct(call.getFunction()) || isDedicatedArrayDistinct(call);
+    }
+
+    public static CallOperator rewriteForExecution(CallOperator call, PhysicalWindowOperator owner) {
+        if (!call.isDistinct()) {
+            return call;
+        }
+        if (isDedicatedArrayDistinct(call)) {
+            return withoutDistinct(call, call.getFunction());
+        }
+        if (!supportsNativeDistinct(call.getFunction())) {
+            throw new StarRocksPlannerException(ErrorType.USER_ERROR,
+                    "Unsupported DISTINCT window aggregate: %s", call);
+        }
+        if (owner.isInputIsBinary()) {
+            // The Top-N has already selected the intermediate state implementation.
+            return enableNativeDistinct(call);
+        }
+        return rewriteArrayAggForExecution(call);
+    }
+
+    public static CallOperator rewriteForExecution(ColumnRefOperator output, PhysicalTopNOperator owner) {
+        // Resolve the call through its owner rather than scanning all calls to check membership.
+        CallOperator call = owner.getPreAggCall() == null ? null : owner.getPreAggCall().get(output);
+        Preconditions.checkArgument(call != null, "Column is not a Top-N aggregate output: %s", output);
+        if (!call.isDistinct()) {
+            return call;
+        }
+        // Embedded calls produce the state consumed by a binary-input window; do not rebind one phase.
+        return isDedicatedArrayDistinct(call) ? withoutDistinct(call, call.getFunction()) : enableNativeDistinct(call);
+    }
+
+    private static boolean isDedicatedArrayDistinct(CallOperator call) {
+        return call.getFunction() instanceof AggregateFunction &&
+                call.getFunction().getBinaryType() == TFunctionBinaryType.BUILTIN &&
+                FunctionSet.ARRAY_AGG_DISTINCT.equalsIgnoreCase(call.getFunction().functionName());
     }
 
     private static CallOperator rewriteArrayAggForExecution(CallOperator source) {
