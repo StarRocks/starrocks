@@ -1500,10 +1500,14 @@ DEFINE_STRING_UNARY_FN_WITH_IMPL(DoubleCastToString, v) {
 // reserve. When the values turn out much shorter than the longest one, the bytes are shrunk
 // to fit so that a column of small numbers does not keep the whole reserve.
 template <LogicalType FromType>
-inline ColumnPtr int_cast_to_string_in_place(const ColumnPtr& v1) {
+inline ColumnPtr cast_to_string_in_place(const ColumnPtr& v1) {
     using FromCppType = RunTimeCppType<FromType>;
-    // digits10 + 1 digits, plus a sign; LARGEINT spells out its 39 digits.
-    constexpr size_t kMaxLen = FromType == TYPE_LARGEINT ? 40 : std::numeric_limits<FromCppType>::digits10 + 2;
+    // digits10 + 1 digits, plus a sign; LARGEINT spells out its 39 digits, and DECIMALV2 adds a
+    // decimal point to them.
+    constexpr size_t kMaxLen =
+            FromType == TYPE_LARGEINT
+                    ? 40
+                    : FromType == TYPE_DECIMALV2 ? 41 : std::numeric_limits<FromCppType>::digits10 + 2;
     const auto& r1 = ColumnHelper::cast_to_raw<FromType>(v1)->get_data();
     auto result = RunTimeColumnType<TYPE_VARCHAR>::create();
     const size_t size = v1->size();
@@ -1514,8 +1518,10 @@ inline ColumnPtr int_cast_to_string_in_place(const ColumnPtr& v1) {
     char* dst = reinterpret_cast<char*>(bytes.data());
     size_t off = 0;
     for (size_t i = 0; i < size; ++i) {
-        const FromCppType v = r1[i];
-        if constexpr (FromType == TYPE_LARGEINT) {
+        const FromCppType& v = r1[i];
+        if constexpr (FromType == TYPE_DECIMALV2) {
+            off += v.to_string(dst + off);
+        } else if constexpr (FromType == TYPE_LARGEINT) {
             // fmt::format_int has no __int128 overload: values in the int64 range (the usual
             // case) take it, only wider ones are formatted as __int128.
             if (v >= std::numeric_limits<int64_t>::min() && v <= std::numeric_limits<int64_t>::max()) {
@@ -1541,20 +1547,21 @@ inline ColumnPtr int_cast_to_string_in_place(const ColumnPtr& v1) {
 }
 
 // clang-format off
-#define DEFINE_INT_CAST_TO_STRING(FROM_TYPE, TO_TYPE)                                                       \
+#define DEFINE_CAST_TO_STRING_IN_PLACE(FROM_TYPE, TO_TYPE)                                                  \
     template <>                                                                                             \
     template <>                                                                                             \
     inline ColumnPtr StringUnaryFunction<CastToString>::evaluate<FROM_TYPE, TO_TYPE>(const ColumnPtr& v1) { \
-        return int_cast_to_string_in_place<FROM_TYPE>(v1);                                                  \
+        return cast_to_string_in_place<FROM_TYPE>(v1);                                                      \
     }
 // clang-format on
 
-DEFINE_INT_CAST_TO_STRING(TYPE_BOOLEAN, TYPE_VARCHAR);
-DEFINE_INT_CAST_TO_STRING(TYPE_TINYINT, TYPE_VARCHAR);
-DEFINE_INT_CAST_TO_STRING(TYPE_SMALLINT, TYPE_VARCHAR);
-DEFINE_INT_CAST_TO_STRING(TYPE_INT, TYPE_VARCHAR);
-DEFINE_INT_CAST_TO_STRING(TYPE_BIGINT, TYPE_VARCHAR);
-DEFINE_INT_CAST_TO_STRING(TYPE_LARGEINT, TYPE_VARCHAR);
+DEFINE_CAST_TO_STRING_IN_PLACE(TYPE_BOOLEAN, TYPE_VARCHAR);
+DEFINE_CAST_TO_STRING_IN_PLACE(TYPE_TINYINT, TYPE_VARCHAR);
+DEFINE_CAST_TO_STRING_IN_PLACE(TYPE_SMALLINT, TYPE_VARCHAR);
+DEFINE_CAST_TO_STRING_IN_PLACE(TYPE_INT, TYPE_VARCHAR);
+DEFINE_CAST_TO_STRING_IN_PLACE(TYPE_BIGINT, TYPE_VARCHAR);
+DEFINE_CAST_TO_STRING_IN_PLACE(TYPE_LARGEINT, TYPE_VARCHAR);
+DEFINE_CAST_TO_STRING_IN_PLACE(TYPE_DECIMALV2, TYPE_VARCHAR);
 
 // Specialized temporal-to-string: writes directly into the bytes buffer via to_string(char*, n),
 // avoiding per-row std::string allocation + copy that the generic StringUnaryFunction path does.

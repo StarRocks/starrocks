@@ -16,9 +16,12 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include "column/chunk.h"
 #include "column/column_helper.h"
 #include "column/const_column.h"
+#include "column/decimalv3_column.h"
 #include "column/geo_column.h"
 #include "column/nullable_column.h"
 #include "column/struct_column.h"
@@ -30,6 +33,7 @@
 #include "gen_cpp/Types_types.h"
 #include "runtime/runtime_state.h"
 #include "testutil/column_test_helper.h"
+#include "types/decimalv2_value.h"
 #include "types/logical_type.h"
 
 namespace starrocks {
@@ -219,6 +223,66 @@ TEST_F(MysqlResultWriterTest, geography_matches_varbinary_output) {
             EXPECT_EQ(desc, geo->descriptor());
         }
     }
+}
+
+// Decimals reach the client as the same text as a VARCHAR column holding their to_string().
+TEST_F(MysqlResultWriterTest, decimal_matches_string_output) {
+    auto run = [&](const TypeDescriptor& type, const ColumnPtr& column) {
+        auto ctxs = make_expr_ctxs({{type, column}});
+        Chunk chunk;
+        chunk.append_column(Int32Column::create(column->size()), 0);
+        RuntimeProfile profile("decimal_output");
+        RuntimeState state;
+        TUniqueId query_id;
+        BufferControlBlock sinker(query_id, 1024);
+        EXPECT_TRUE(sinker.init().ok());
+        MysqlResultWriter writer(&sinker, ctxs, false, &profile);
+        EXPECT_TRUE(writer.init(&state).ok());
+        for (auto* ctx : ctxs) {
+            EXPECT_TRUE(ctx->prepare(&state).ok());
+            EXPECT_TRUE(ctx->open(&state).ok());
+        }
+        auto result = writer.process_chunk(&chunk);
+        EXPECT_TRUE(result.ok()) << result.status();
+        std::vector<std::string> rows;
+        if (result.ok()) {
+            for (const auto& batch : result.value()) {
+                rows.insert(rows.end(), batch->result_batch.rows.begin(), batch->result_batch.rows.end());
+            }
+        }
+        for (auto* ctx : ctxs) ctx->close(&state);
+        return rows;
+    };
+    auto strings = [](const std::vector<std::string>& values) {
+        auto col = BinaryColumn::create();
+        for (const auto& v : values) {
+            col->append(Slice(v));
+        }
+        return col;
+    };
+
+    const int128_t u64_max = std::numeric_limits<uint64_t>::max();
+    auto dec128 = Decimal128Column::create(38, 6);
+    for (int128_t v : {int128_t(0), int128_t(-1), int128_t(1205000000), u64_max + 1, -(u64_max + 1)}) {
+        dec128->append(v);
+    }
+    EXPECT_EQ(run(TYPE_VARCHAR_DESC,
+                  strings({"0.000000", "-0.000001", "1205.000000", "18446744073709.551616", "-18446744073709.551616"})),
+              run(TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL128, 38, 6), dec128));
+
+    auto dec64 = Decimal64Column::create(18, 2);
+    for (int64_t v : {int64_t(0), int64_t(5), int64_t(-123456), int64_t(999999999999999999LL)}) {
+        dec64->append(v);
+    }
+    EXPECT_EQ(run(TYPE_VARCHAR_DESC, strings({"0.00", "0.05", "-1234.56", "9999999999999999.99"})),
+              run(TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL64, 18, 2), dec64));
+
+    auto dec_v2 = DecimalColumn::create();
+    for (int128_t v : {int128_t(0), int128_t(12050000000), int128_t(-1)}) {
+        dec_v2->append(DecimalV2Value(v));
+    }
+    EXPECT_EQ(run(TYPE_VARCHAR_DESC, strings({"0", "12.05", "-0.000000001"})),
+              run(TypeDescriptor::create_decimalv2_type(27, 9), dec_v2));
 }
 
 } // namespace starrocks

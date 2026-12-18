@@ -422,23 +422,25 @@ struct DecimalNonDecimalCast<overflow_mode, DecimalType, StringType, DecimalLTGu
         auto result = BinaryColumn::create();
         auto& bytes = result->get_bytes();
         auto& offsets = result->get_offset();
-        size_t max_length = decimal_precision_limit<DecimalCppType> + 4;
-        offsets.make_room(num_rows + 1, num_rows * max_length);
-        offsets.set(0, 0);
+        // Each row is written straight into bytes sized for the longest value, which are shrunk
+        // afterwards when the values turn out much shorter.
+        constexpr size_t max_length = DecimalV3Cast::to_string_max_len<DecimalCppType>;
+        offsets.resize(num_rows + 1);
         bytes.resize(num_rows * max_length);
-        auto bytes_data = &bytes.front();
+        auto bytes_data = reinterpret_cast<char*>(bytes.data());
         auto data_column = ColumnHelper::cast_to_raw<DecimalType>(column);
-        auto data = &data_column->get_data().front();
+        const auto& data = data_column->get_data();
         int precision = data_column->precision();
         int scale = data_column->scale();
         size_t bytes_off = 0;
-        for (auto i = 0; i < num_rows; ++i) {
-            auto s = DecimalV3Cast::to_string<DecimalCppType>(data[i], precision, scale);
-            strings::memcpy_inlined(bytes_data + bytes_off, s.data(), s.size());
-            bytes_off += s.size();
+        for (size_t i = 0; i < num_rows; ++i) {
+            bytes_off += DecimalV3Cast::to_string<DecimalCppType>(data[i], precision, scale, bytes_data + bytes_off);
             offsets.set(i + 1, bytes_off);
         }
         bytes.resize(bytes_off);
+        if (bytes.capacity() > bytes_off + bytes_off / 2) {
+            bytes.shrink_to_fit();
+        }
         return result;
     }
 };
