@@ -1117,9 +1117,8 @@ TEST_F(SinkBufferCancelTest, notify_when_last_sender_leaves_after_cancel) {
 
 class ImmediateReplyInternalService : public starrocks::PInternalService {
 public:
-    void transmit_chunk(google::protobuf::RpcController* /*controller*/,
-                        const starrocks::PTransmitChunkParams* request, starrocks::PTransmitChunkResult* response,
-                        google::protobuf::Closure* done) override {
+    void transmit_chunk(google::protobuf::RpcController* /*controller*/, const starrocks::PTransmitChunkParams* request,
+                        starrocks::PTransmitChunkResult* response, google::protobuf::Closure* done) override {
         num_requests.fetch_add(1, std::memory_order_relaxed);
         if (request != nullptr && !request->eos()) {
             num_data_requests.fetch_add(1, std::memory_order_relaxed);

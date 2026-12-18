@@ -398,8 +398,9 @@ Status ExchangeSinkOperator::Channel::send_one_chunk(RuntimeState* state, const 
     if (_current_request_bytes > config::max_transmit_batched_bytes || eos) {
         _chunk_request->set_eos(eos);
         _chunk_request->set_use_pass_through(_use_pass_through);
-        TransmitChunkInfo info = {this->_fragment_instance_id, _brpc_stub,             std::move(_chunk_request),
-                                  butil::IOBuf(),              _current_request_bytes, _brpc_dest_addr};
+        TransmitChunkInfo info = {this->_fragment_instance_id, _brpc_stub,
+                                  std::move(_chunk_request),   butil::IOBuf(),
+                                  _current_request_bytes,      _brpc_dest_addr};
         DeferOp clear_attachment([&info]() {
             if (!info.attachment.empty() || info.attachment_mem_guard != nullptr) {
                 SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(nullptr);
