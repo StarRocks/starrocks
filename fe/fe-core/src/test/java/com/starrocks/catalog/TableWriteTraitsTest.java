@@ -105,7 +105,7 @@ public class TableWriteTraitsTest {
     public void testDeltaLakeTable() {
         // Appends only: no static partition INSERT and no connector-side INSERT OVERWRITE. A Delta commit is not a
         // StarRocks load transaction.
-        assertTraits(DeltaLakeTable.class, CONNECTOR_FILE_SINK, PIPELINE_SINK, TABLE_SINK_FRAGMENT,
+        assertTraits(DeltaLakeTable.class, DATA_FILE_SINK, PIPELINE_SINK, TABLE_SINK_FRAGMENT,
                 EXTERNAL_WRITE_TARGET, NO_LOAD_TRANSACTION);
         assertEquals(DeltaLakeTable.WRITE_TRAITS, traitsOf(LightWeightDeltaLakeTable.class));
     }

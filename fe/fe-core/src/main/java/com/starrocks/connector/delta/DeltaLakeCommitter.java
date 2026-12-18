@@ -56,7 +56,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * retries an I/O failure at the same version, but forgets that an earlier attempt failed that way, and its retry
  * limit can fire after such an attempt. A failed attempt that never reached the store would let the files be deleted;
  * one that did may have created the log file. So the engine's JSON handler is wrapped to record any attempt to write
- * the log entry that ended in something other than "already exists", and the files are kept after one.
+ * the log entry that succeeded or ended in something other than "already exists", and the files are kept after one:
+ * a failure inside Kernel after a log entry was written must not delete files that the entry references.
  *
  * <p>No post-commit hook (checkpoint, checksum, log compaction) is run: milestone 1 leaves those to other engines.
  */
@@ -169,9 +170,10 @@ public final class DeltaLakeCommitter {
     }
 
     /**
-     * What a failure of {@code Transaction.commit} means for the data files. After an ambiguous attempt, any failure
-     * leaves the outcome unknown; Kernel's own unknown-state exception always does. Otherwise the log has no entry for
-     * the files, whether a conflict, the retry limit or another error ended the commit.
+     * What a failure of {@code Transaction.commit} means for the data files. After an attempt that wrote or may have
+     * written a log entry, any failure leaves the outcome unknown; Kernel's own unknown-state exception always does.
+     * Otherwise the log has no entry for the files, whether a conflict, the retry limit or another error ended the
+     * commit.
      */
     static DeltaLakeCommitException classify(Exception failure, boolean ambiguousAttempt) {
         if (ambiguousAttempt || failure instanceof CommitStateUnknownException) {
@@ -202,7 +204,7 @@ public final class DeltaLakeCommitter {
         };
     }
 
-    /** An engine that records whether an attempt to write a log entry ended without a known result. */
+    /** An engine that records whether an attempt to write a log entry may have reached the log. */
     static final class TrackingEngine implements Engine {
         private final Engine delegate;
         private final AtomicBoolean ambiguous = new AtomicBoolean();
@@ -241,7 +243,8 @@ public final class DeltaLakeCommitter {
         }
     }
 
-    // Anything but "the file already exists" may have followed a PUT that reached the store.
+    // A write that succeeded reached the store, and anything but "the file already exists" may have followed a PUT
+    // that did.
     static final class TrackingJsonHandler implements JsonHandler {
         private final JsonHandler delegate;
         private final AtomicBoolean ambiguous;
@@ -269,6 +272,7 @@ public final class DeltaLakeCommitter {
                 throws IOException {
             try {
                 delegate.writeJsonFileAtomically(filePath, data, overwrite);
+                ambiguous.set(true);
             } catch (IOException | RuntimeException e) {
                 if (!isAlreadyExists(e)) {
                     ambiguous.set(true);

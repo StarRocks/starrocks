@@ -49,6 +49,19 @@ public final class DeltaLakeWriteSupport {
     private DeltaLakeWriteSupport() {
     }
 
+    /**
+     * Refuses the write when the log store the commit selects by name is missing, as with a Delta Kernel older than
+     * 4.5, instead of failing at commit after the data files were written.
+     */
+    static void checkLogStoreAvailable(String className) {
+        try {
+            Class.forName(className, false, DeltaLakeWriteSupport.class.getClassLoader());
+        } catch (ClassNotFoundException | LinkageError e) {
+            throw refuse("the Delta log store %s is not on the FE classpath; writing Delta Lake tables needs "
+                    + "Delta Kernel 4.5 or later", className);
+        }
+    }
+
     /** Selects the conditional-write S3 log store for the S3 schemes, explicitly: it fails and never falls back. */
     static void selectS3LogStore(Configuration conf) {
         for (String scheme : S3_SCHEMES) {

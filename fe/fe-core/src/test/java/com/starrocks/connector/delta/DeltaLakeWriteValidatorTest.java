@@ -175,6 +175,24 @@ public class DeltaLakeWriteValidatorTest {
     }
 
     @Test
+    public void testCharAndVarcharColumns() {
+        StructType varchar = schema().add("v", StringType.STRING, FieldMetadata.builder()
+                .putString("__CHAR_VARCHAR_TYPE_STRING", "varchar(10)").build());
+        assertTrue(refusal(Map.of(), varchar, List.of()).contains("CHAR or VARCHAR"));
+        StructType nested = schema().add("s", new StructType().add("c", StringType.STRING, FieldMetadata.builder()
+                .putString("__CHAR_VARCHAR_TYPE_STRING", "char(3)").build()));
+        assertTrue(refusal(Map.of(), nested, List.of()).contains("s.c"));
+    }
+
+    @Test
+    public void testMissingLogStoreIsRefused() {
+        assertDoesNotThrow(() -> DeltaLakeWriteSupport.checkLogStoreAvailable(String.class.getName()));
+        StarRocksConnectorException e = assertThrows(StarRocksConnectorException.class,
+                () -> DeltaLakeWriteSupport.checkLogStoreAvailable("io.delta.storage.NoSuchLogStore"));
+        assertTrue(e.getMessage().contains("Delta Kernel 4.5"), e.getMessage());
+    }
+
+    @Test
     public void testTimestampWithTimeZoneColumn() {
         StructType timestamp = schema().add("ts", TimestampType.TIMESTAMP);
         assertTrue(refusal(Map.of(), timestamp, List.of()).contains("TIMESTAMP"));

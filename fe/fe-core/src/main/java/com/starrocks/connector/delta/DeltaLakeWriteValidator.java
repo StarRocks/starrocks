@@ -59,6 +59,7 @@ import java.util.Map;
  *   <li>deletion vectors or change data feed enabled, catalog-managed commits;</li>
  *   <li>a partition column that is not a string, boolean, integer, decimal, date or timestamp_ntz column;</li>
  *   <li>a TIMESTAMP column (the sink writes timestamps without a time zone);</li>
+ *   <li>a CHAR(n) or VARCHAR(n) column, whose length Delta Spark enforces on write;</li>
  *   <li>a location that is not on AWS S3 (or an allow-listed S3-compatible store).</li>
  * </ul>
  */
@@ -74,6 +75,7 @@ public final class DeltaLakeWriteValidator {
             throw DeltaLakeWriteSupport.refuse("writing Delta Lake tables is disabled; "
                     + "set the FE config enable_delta_lake_write to true");
         }
+        DeltaLakeWriteSupport.checkLogStoreAvailable(DeltaLakeWriteSupport.LOG_STORE_IMPL);
         Snapshot snapshot = table.getDeltaSnapshot();
         if (snapshot == null) {
             throw DeltaLakeWriteSupport.refuse("the table snapshot is not loaded");
@@ -148,6 +150,11 @@ public final class DeltaLakeWriteValidator {
             }
             if (lower.equals("current_default") || lower.equals("existence_default")) {
                 throw DeltaLakeWriteSupport.refuse("the column '%s' has a default value", path);
+            }
+            if (lower.equals("__char_varchar_type_string")) {
+                // Delta Spark enforces the declared length (and pads CHAR) on write; the sink does neither.
+                throw DeltaLakeWriteSupport.refuse("the column '%s' is a CHAR or VARCHAR column with a declared "
+                        + "length, which is not supported", path);
             }
         }
         validateType(field.getDataType(), path);

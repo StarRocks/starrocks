@@ -97,6 +97,19 @@ public class DeltaLakeCommitterTest {
         assertTrue(flag.get());
     }
 
+    @Test
+    public void testTrackingJsonHandlerRecordsAWriteThatSucceeded() throws Exception {
+        // A failure inside Kernel after the log entry was written must not let the files be deleted.
+        JsonHandler delegate = Mockito.mock(JsonHandler.class);
+        java.util.concurrent.atomic.AtomicBoolean flag = new java.util.concurrent.atomic.AtomicBoolean();
+        DeltaLakeCommitter.TrackingJsonHandler handler = new DeltaLakeCommitter.TrackingJsonHandler(delegate, flag);
+
+        handler.writeJsonFileAtomically("v1.json", null, false);
+        assertTrue(flag.get());
+        assertTrue(DeltaLakeCommitter.classify(new IllegalStateException("after the write"), flag.get())
+                .isOutcomeUnknown());
+    }
+
     private static TDeltaLakeDataFile file(String path, long rows) {
         TDeltaLakeDataFile file = new TDeltaLakeDataFile();
         file.setPath(path);
