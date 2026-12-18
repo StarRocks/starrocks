@@ -1493,7 +1493,12 @@ public class GlobalStateMgr {
         startAllNodeTypeDaemonThreads();
         insertOverwriteJobMgr.cancelRunningJobs();
 
-        MetricRepo.init();
+        if (!MetricRepo.hasInit) {
+            MetricRepo.init();
+        }
+        // Rebuild backend/CN tablet metrics from the latest replayed metadata
+        // (e.g. when MetricRepo.init() already ran as a follower or concurrently).
+        MetricRepo.generateBackendsTabletMetrics();
 
         isReady.set(true);
 
