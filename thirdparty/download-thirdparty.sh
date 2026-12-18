@@ -454,20 +454,6 @@ apply_patch() {
 # glog patch
 if [[ -d $TP_SOURCE_DIR/$GLOG_SOURCE ]] ; then
     cd $TP_SOURCE_DIR/$GLOG_SOURCE
-    if [ ! -f $PATCHED_MARK ] && [ $GLOG_SOURCE == "glog-0.3.3" ]; then
-        apply_patch -p1 $TP_PATCH_DIR/glog-0.3.3-vlog-double-lock-bug.patch
-        apply_patch -p1 $TP_PATCH_DIR/glog-0.3.3-for-starrocks2.patch
-        apply_patch -p1 $TP_PATCH_DIR/glog-0.3.3-remove-unwind-dependency.patch
-        # patch Makefile.am to make autoreconf work
-        apply_patch -p0 $TP_PATCH_DIR/glog-0.3.3-makefile.patch
-        touch $PATCHED_MARK
-    fi
-    if [ ! -f $PATCHED_MARK ] && [ $GLOG_SOURCE == "glog-0.4.0" ]; then
-        apply_patch -p1 $TP_PATCH_DIR/glog-0.4.0-for-starrocks2.patch
-        apply_patch -p1 $TP_PATCH_DIR/glog-0.4.0-remove-unwind-dependency.patch
-        apply_patch -p1 $TP_PATCH_DIR/glog-0.4.0-add-handler-after-output-log.patch
-        touch $PATCHED_MARK
-    fi
     if [ ! -f $PATCHED_MARK ] && [ $GLOG_SOURCE == "glog-0.7.1" ]; then
         apply_patch -p1 $TP_PATCH_DIR/glog-0.7.1.patch
         apply_patch -p1 $TP_PATCH_DIR/glog-0.7.1-add-handler-after-output-log.patch
@@ -523,15 +509,6 @@ if [[ -d $TP_SOURCE_DIR/$LIBEVENT_SOURCE ]] ; then
     echo "Finished patching $LIBEVENT_SOURCE"
 fi
 
-# thrift patch
-# cd $TP_SOURCE_DIR/$THRIFT_SOURCE
-# if [ ! -f $PATCHED_MARK ]; then
-#     patch -p0 < $TP_PATCH_DIR/thrift-0.9.3-aclocal.patch
-#     touch $PATCHED_MARK
-# fi
-# cd -
-# echo "Finished patching $THRIFT_SOURCE"
-
 if [[ -d $TP_SOURCE_DIR/$ROCKSDB_SOURCE ]] ; then
     cd $TP_SOURCE_DIR/$ROCKSDB_SOURCE
     if [ ! -f $PATCHED_MARK ] && [ $ROCKSDB_SOURCE == "rocksdb-6.22.1" ]; then
@@ -542,31 +519,6 @@ if [[ -d $TP_SOURCE_DIR/$ROCKSDB_SOURCE ]] ; then
     fi
     cd -
     echo "Finished patching $ROCKSDB_SOURCE"
-fi
-
-# brpc patch to disable shared library
-if [[ -d $TP_SOURCE_DIR/$BRPC_SOURCE ]] ; then
-    cd $TP_SOURCE_DIR/$BRPC_SOURCE
-    if [ ! -f $PATCHED_MARK ] && [ $BRPC_SOURCE == "brpc-0.9.5" ]; then
-        apply_patch -p1 $TP_PATCH_DIR/brpc-0.9.5.patch
-        touch $PATCHED_MARK
-    fi
-    if [ ! -f $PATCHED_MARK ] && [ $BRPC_SOURCE == "brpc-0.9.7" ]; then
-        apply_patch -p1 $TP_PATCH_DIR/brpc-0.9.7.patch
-        touch $PATCHED_MARK
-    fi
-    if [ ! -f $PATCHED_MARK ] && [ $BRPC_SOURCE == "brpc-1.3.0" ]; then
-        apply_patch -p1 $TP_PATCH_DIR/brpc-1.3.0.patch
-        apply_patch -p1 $TP_PATCH_DIR/brpc-1.3.0-CVE-2023-31039.patch
-        apply_patch -p1 $TP_PATCH_DIR/brpc-1.3.0-2479.patch
-        touch $PATCHED_MARK
-    fi
-    if [ ! -f $PATCHED_MARK ] && [ $BRPC_SOURCE == "brpc-1.9.0" ]; then
-        apply_patch $TP_PATCH_DIR/brpc-1.9.0.patch
-        touch $PATCHED_MARK
-    fi
-    cd -
-    echo "Finished patching $BRPC_SOURCE"
 fi
 
 # s2 patch to disable shared library
@@ -595,17 +547,6 @@ if [[ -d $TP_SOURCE_DIR/$RYU_SOURCE ]] ; then
     echo "Finished patching $RYU_SOURCE"
 fi
 
-# patch protobuf-3.5.1
-if [[ -d $TP_SOURCE_DIR/$PROTOBUF_SOURCE ]] ; then
-    cd $TP_SOURCE_DIR/$PROTOBUF_SOURCE
-    if [ ! -f $PATCHED_MARK ] && [ $PROTOBUF_SOURCE == "protobuf-3.5.1" ]; then
-        apply_patch -p1 $TP_PATCH_DIR/protobuf-3.5.1.patch
-        touch $PATCHED_MARK
-    fi
-    cd -
-    echo "Finished patching $PROTOBUF_SOURCE"
-fi
-
 # patch tcmalloc_hook
 if [[ -d $TP_SOURCE_DIR/$GPERFTOOLS_SOURCE ]] ; then
     cd $TP_SOURCE_DIR/$GPERFTOOLS_SOURCE
@@ -629,17 +570,6 @@ if [[ -d $TP_SOURCE_DIR/$LIBRDKAFKA_SOURCE ]] ; then
     echo "Finished patching $LIBRDKAFKA_SOURCE"
 fi
 
-# patch roaring-bitmap
-if [[ -d $TP_SOURCE_DIR/$CROARINGBITMAP_SOURCE ]] ; then
-    cd $TP_SOURCE_DIR/$CROARINGBITMAP_SOURCE
-    if [ ! -f $PATCHED_MARK ] && [ $CROARINGBITMAP_SOURCE = "CRoaring-0.2.60" ]; then
-        apply_patch -p1 $TP_PATCH_DIR/roaring-bitmap-patch-v0.2.60.patch
-        touch $PATCHED_MARK
-    fi
-    cd -
-    echo "Finished patching $CROARINGBITMAP_SOURCE"
-fi
-
 # patch pulsar
 if [[ -d $TP_SOURCE_DIR/$PULSAR_SOURCE ]] ; then
     cd $TP_SOURCE_DIR/$PULSAR_SOURCE
@@ -651,14 +581,9 @@ if [[ -d $TP_SOURCE_DIR/$PULSAR_SOURCE ]] ; then
     echo "Finished patching $PULSAR_SOURCE"
 fi
 
-# patch mariadb-connector-c-3.2.5
+# patch mariadb-connector-c
 if [[ -d $TP_SOURCE_DIR/$MARIADB_SOURCE ]] ; then
     cd $TP_SOURCE_DIR/$MARIADB_SOURCE
-    if [ ! -f $PATCHED_MARK ] && [ $MARIADB_SOURCE = "mariadb-connector-c-3.2.5" ]; then
-        apply_patch -p0 $TP_PATCH_DIR/mariadb-connector-c-3.2.5-for-starrocks-static-link.patch
-        touch $PATCHED_MARK
-        echo "Finished patching $MARIADB_SOURCE"
-    fi
     if [ ! -f $PATCHED_MARK ] && [ $MARIADB_SOURCE = "mariadb-connector-c-3.1.14" ]; then
         apply_patch -p1 $TP_PATCH_DIR/mariadb-connector-c-3.1.14-gcc14.patch
         touch $PATCHED_MARK
@@ -904,10 +829,6 @@ fi
 
 if [[ -d $TP_SOURCE_DIR/$BREAK_PAD_SOURCE ]] ; then
     cd $TP_SOURCE_DIR/$BREAK_PAD_SOURCE
-    if [ ! -f "$PATCHED_MARK" ] && [[ $BREAK_PAD_SOURCE == "breakpad-2022.07.12" ]] ; then
-        apply_patch -p1 "$TP_PATCH_DIR/breakpad-2022.07.12.patch"
-        touch "$PATCHED_MARK"
-    fi
     if [ ! -f "$PATCHED_MARK" ] && [[ $BREAK_PAD_SOURCE == "breakpad-2024.02.16" ]] ; then
         apply_patch -p1 "$TP_PATCH_DIR/breakpad-2024.02.16.patch"
         touch "$PATCHED_MARK"
