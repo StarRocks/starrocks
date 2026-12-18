@@ -26,7 +26,7 @@ set enable_async_profile = false;
 set big_query_profile_threshold = '2s';
 -- result:
 -- !result
-select count(*) from t0;
+select count(*) from t0 where v2 > 0;
 -- result:
 3
 -- !result
@@ -86,31 +86,6 @@ create table t0(v1 int, v2 int) duplicate key(v1) distributed by hash(v1) bucket
 insert into t0 values (1, 1), (2, 2), (3, 3);
 -- result:
 -- !result
-[UC]orig_ep=select @@enable_profile;
-[UC]orig_eap=select @@enable_async_profile;
-set enable_profile = true;
--- result:
--- !result
-set enable_async_profile = false;
--- result:
--- !result
-set custom_query_id = 'cqa_${uuid0}';
--- result:
--- !result
-select count(*) from t0;
--- result:
-3
--- !result
-set custom_query_id = '';
--- result:
--- !result
-[UC]probe_a=select get_query_profile('cqa_${uuid0}') like '%Summary%';
-set enable_profile = ${orig_ep};
--- result:
--- !result
-set enable_async_profile = ${orig_eap};
--- result:
--- !result
 other_fe: sync;
 -- result:
 -- !result
@@ -120,7 +95,7 @@ other_fe: set enable_profile = true;
 other_fe: set enable_async_profile = false;
 -- result:
 -- !result
-other_fe: select count(*) from t0;
+other_fe: select count(*) from t0 where v2 > 0;
 -- result:
 3
 -- !result
@@ -135,38 +110,11 @@ set enable_profile = true;
 set enable_async_profile = false;
 -- result:
 -- !result
-set custom_query_id = 'cq_${uuid0}';
--- result:
--- !result
-select count(*) from t0;
+select count(*) from t0 where v2 > 0;
 -- result:
 3
 -- !result
 [UC]qid_mine=select last_query_id();
-set custom_query_id = '';
--- result:
--- !result
-[UC]probe_vars=select concat(@@enable_profile, '/', @@enable_async_profile);
-[UC]probe_b=select get_query_profile('cq_${uuid0}') like '%Summary%';
-set custom_query_id = 'cqc_${uuid0}';
--- result:
--- !result
-select v1 from t0 where v1 = 1;
--- result:
-1
--- !result
-set custom_query_id = '';
--- result:
--- !result
-[UC]probe_c=select get_query_profile('cqc_${uuid0}') like '%Summary%';
-select get_query_profile('cq_${uuid0}') like '%Summary%' from (select 'a=${probe_a} b=${probe_b} c=${probe_c} vars=${probe_vars}' as probes) p;
--- result:
-1
--- !result
-select get_query_profile('cq_${uuid0}') like '%${qid_mine}%';
--- result:
-1
--- !result
 select get_query_profile('${qid_mine}') like '%Summary%';
 -- result:
 1

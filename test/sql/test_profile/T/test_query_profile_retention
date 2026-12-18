@@ -14,7 +14,7 @@ set enable_profile = false;
 set enable_async_profile = false;
 set big_query_profile_threshold = '2s';
 -- shorter than the threshold: no profile
-select count(*) from t0;
+select count(*) from t0 where v2 > 0;
 select get_query_profile(last_query_id()) = '';
 -- longer than the threshold: the profile is kept
 select sleep(3) from t1;
@@ -37,50 +37,26 @@ drop database db_${uuid0} force;
 
 -- name: test_get_query_profile_across_fe @multi_fe
 -- A profile is kept on the FE that ran the query. get_query_profile on another FE asks the other FEs for it.
+-- The queries filter: an FE that can prove the table's row count from its tablets answers an unfiltered
+-- count(*) itself (RewriteSimpleAggToMetaScanRule), without running anything on a BE, and such a query
+-- has no profile. The leader can, once a tablet stat cycle has passed; on CI it did for every run.
 create database db_${uuid0};
 use db_${uuid0};
 create table t0(v1 int, v2 int) duplicate key(v1) distributed by hash(v1) buckets 3 properties("replication_num" = "1");
 insert into t0 values (1, 1), (2, 2), (3, 3);
--- Probes, kept in variables and printed by the first check of the case's own profile below: whether
--- the case's FE keeps the profile of a query run before any other_fe: statement (a), of the same query
--- after them (b), and of a query of another shape (c), each named by a custom query id; and the
--- session's enable_profile / enable_async_profile when (b) runs. (a) sets its variables back, so the
--- statements up to (b) are those of a run without it.
-[UC]orig_ep=select @@enable_profile;
-[UC]orig_eap=select @@enable_async_profile;
-set enable_profile = true;
-set enable_async_profile = false;
-set custom_query_id = 'cqa_${uuid0}';
-select count(*) from t0;
-set custom_query_id = '';
-[UC]probe_a=select get_query_profile('cqa_${uuid0}') like '%Summary%';
-set enable_profile = ${orig_ep};
-set enable_async_profile = ${orig_eap};
 other_fe: sync;
 -- a query on the other FE, its profile read on the case's FE
 other_fe: set enable_profile = true;
 other_fe: set enable_async_profile = false;
-other_fe: select count(*) from t0;
+other_fe: select count(*) from t0 where v2 > 0;
 [UC]other_fe: qid_other=select last_query_id();
 select get_query_profile('${qid_other}') like '%Summary%';
 -- a query on the case's FE, its profile read on the other FE
 set enable_profile = true;
 set enable_async_profile = false;
--- a custom query id names the statement's profile whatever query id it is stored under
-set custom_query_id = 'cq_${uuid0}';
-select count(*) from t0;
+select count(*) from t0 where v2 > 0;
 [UC]qid_mine=select last_query_id();
-set custom_query_id = '';
-[UC]probe_vars=select concat(@@enable_profile, '/', @@enable_async_profile);
-[UC]probe_b=select get_query_profile('cq_${uuid0}') like '%Summary%';
-set custom_query_id = 'cqc_${uuid0}';
-select v1 from t0 where v1 = 1;
-set custom_query_id = '';
-[UC]probe_c=select get_query_profile('cqc_${uuid0}') like '%Summary%';
--- the case's FE kept a profile for the statement, under the query id last_query_id() reports;
--- so a miss on the other FE below is the cross-FE lookup's
-select get_query_profile('cq_${uuid0}') like '%Summary%' from (select 'a=${probe_a} b=${probe_b} c=${probe_c} vars=${probe_vars}' as probes) p;
-select get_query_profile('cq_${uuid0}') like '%${qid_mine}%';
+-- the case's FE kept it, so a miss on the other FE below is the cross-FE lookup's
 select get_query_profile('${qid_mine}') like '%Summary%';
 LOOP {
   PROPERTY: {"timeout": 30, "interval": 1, "desc": "read the profile of the case's FE query on the other FE"}
