@@ -1888,6 +1888,17 @@ public class Config extends ConfigBase {
     public static long catalog_recycle_bin_erase_fail_retry_interval_ms = 60L * 1000L; // 1 min
 
     /**
+     * Whether the recycle bin journals the partitions it erases in one batch, with its lock released.
+     * When false, each erased partition is journaled by its own blocking write while the recycle bin lock is
+     * held, so a pass holds the lock for (journal commit latency x partitions erased) and blocks operations
+     * that recycle partitions (INSERT OVERWRITE, materialized view refresh, partition TTL) for that long.
+     * When true, a pass submits all its erase logs to the journal first and waits for them together outside
+     * the lock. The journal entries written are the same in both modes.
+     */
+    @ConfField(mutable = true)
+    public static boolean enable_catalog_recycle_bin_batch_erase_partition = false;
+
+    /**
      * Parallel load fragment instance num in single host
      */
     @ConfField(mutable = true)
