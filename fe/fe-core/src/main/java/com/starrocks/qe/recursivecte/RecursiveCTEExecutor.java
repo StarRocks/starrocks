@@ -16,6 +16,7 @@ package com.starrocks.qe.recursivecte;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 import com.starrocks.catalog.TableName;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.common.util.UUIDUtil;
@@ -67,6 +68,7 @@ import org.apache.logging.log4j.Logger;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 public class RecursiveCTEExecutor {
@@ -259,6 +261,12 @@ public class RecursiveCTEExecutor {
 
     private class RecursiveCTESplitter extends AstTraverser<Void, Void> {
         private final List<CTERelation> nonRecursiveCTEs = Lists.newArrayList();
+        // The bodies of ordinary CTEs already walked. Every reference to a CTE shares its definition's query, so
+        // a body is rewritten in place once, however many references reach it.
+        private final Set<QueryStatement> walkedCteBodies = Sets.newIdentityHashSet();
+        // > 0 while an ordinary CTE's body is walked. The body keeps its own WITH clauses: they are not carried
+        // into the split statements, which carry the CTE itself.
+        private int cteBodyDepth = 0;
 
         @Override
         public Void visitSelect(SelectRelation node, Void context) {
@@ -268,8 +276,13 @@ public class RecursiveCTEExecutor {
                     if (cteRelation.isRecursive()) {
                         visit(cteRelation, context);
                     } else {
-                        nonRecursiveCTEs.add(cteRelation);
+                        if (cteBodyDepth == 0) {
+                            nonRecursiveCTEs.add(cteRelation);
+                        }
                         cteRelations.add(cteRelation);
+                        // Its body can read a recursive CTE defined before it, which has to become the temporary
+                        // table too.
+                        visitCteBody(cteRelation, context);
                     }
                 }
                 node.getCteRelations().clear();
@@ -346,8 +359,41 @@ public class RecursiveCTEExecutor {
         }
 
         @Override
+        public Void visitSubqueryRelation(SubqueryRelation node, Void context) {
+            // (WITH x AS (...) SELECT ...): the CTEs belong to the subquery itself, as memberStatement carries a
+            // union's own WITH clause along with each member. A body there can read an earlier recursive CTE.
+            if (node.hasWithClause()) {
+                node.getCteRelations().stream()
+                        .filter(cte -> !cte.isRecursive())
+                        .forEach(cte -> visitCteBody(cte, context));
+            }
+            return super.visitSubqueryRelation(node, context);
+        }
+
+        /** Walk the body of the ordinary CTE {@code cte} once, rewriting the recursive CTEs it reads. */
+        private void visitCteBody(CTERelation cte, Void context) {
+            QueryStatement body = cte.getCteQueryStatement();
+            if (body == null || !walkedCteBodies.add(body)) {
+                return;
+            }
+            cteBodyDepth++;
+            try {
+                visit(body, context);
+            } finally {
+                cteBodyDepth--;
+            }
+        }
+
+        @Override
         public Void visitCTE(CTERelation node, Void context) {
-            if (!node.isRecursive() || !node.isAnchor()) {
+            if (!node.isRecursive()) {
+                // A reference to an ordinary CTE (or its definition): what it reads is in its body.
+                visitCteBody(node, context);
+                return null;
+            }
+            if (!node.isAnchor()) {
+                // A reference to a recursive CTE shares the definition's query, which contains the reference: walking
+                // it would go round the cycle for good. rewriteCTERelation replaces it with the temporary table.
                 return null;
             }
 
