@@ -1648,7 +1648,7 @@ public class SubqueryTest extends PlanTestBase {
                     "  |  predicates: CAST(3: v3 AS DOUBLE) < 13: max\n" +
                     "  |  \n" +
                     "  6:ANALYTIC\n" +
-                    "  |  functions: [, max(CAST(5: v5 AS DOUBLE) / CAST(6: v6 AS DOUBLE) % CAST(4: v4 AS DOUBLE)), ]\n" +
+                    "  |  functions: [, max((CAST(5: v5 AS DOUBLE) / CAST(6: v6 AS DOUBLE)) % CAST(4: v4 AS DOUBLE)), ]\n" +
                     "  |  partition by: 1: v1\n" +
                     "  |  \n" +
                     "  5:SORT\n" +

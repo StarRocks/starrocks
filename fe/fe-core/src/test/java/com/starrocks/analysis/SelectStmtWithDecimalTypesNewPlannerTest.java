@@ -524,7 +524,7 @@ public class SelectStmtWithDecimalTypesNewPlannerTest {
         ctx.getSessionVariable().setSqlMode(sqlMode);
         plan = UtFrameUtils.getVerboseFragmentPlan(ctx, sql);
         Assertions.assertTrue(plan.contains(
-                "  |  2 <-> 123456789000000000000000000000000000.00 * 123456789.123456789 * 123456789.123456789"));
+                "  |  2 <-> (123456789000000000000000000000000000.00 * 123456789.123456789) * 123456789.123456789"));
     }
 
     @Test

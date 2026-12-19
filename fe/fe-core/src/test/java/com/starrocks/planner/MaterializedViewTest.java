@@ -417,7 +417,7 @@ public class MaterializedViewTest extends MaterializedViewTestBase {
         testRewriteOK(mv, "select max(empid + 1) from emps where deptno = 10");
         testRewriteFail(mv, "select max(empid) from emps where deptno = 10");
         // with typecast, cast(empid as bigint) is rewritten as col1 - 1
-        testRewriteOK(mv, "select max(empid + 2) from emps where deptno = 10").contains("col1 - 1 + 2");
+        testRewriteOK(mv, "select max(empid + 2) from emps where deptno = 10").contains("col1 - 1) + 2");
 
         testRewriteFail(mv, "select max(empid) from emps where deptno = 11");
         testRewriteFail(mv, "select max(empid) from emps");
