@@ -38,10 +38,16 @@
 namespace starrocks::pipeline {
 
 using PTransmitChunkParamsPtr = std::shared_ptr<PTransmitChunkParams>;
+class AttachmentMemGuard;
+using AttachmentMemGuardPtr = std::shared_ptr<AttachmentMemGuard>;
+
 struct ClosureContext {
     TUniqueId instance_id;
     int64_t sequence;
     int64_t send_timestamp;
+    // Shared logical-memory guard for the brpc attachment. Reset in the RPC callback before
+    // decrementing _total_in_flight_rpc (or when the closure is destroyed on error/shutdown).
+    mutable AttachmentMemGuardPtr attachment_mem_guard;
 };
 
 struct TransmitChunkInfo {
@@ -56,6 +62,10 @@ struct TransmitChunkInfo {
     // maybe passthrough or rpc request (physical attachment size)
     size_t request_byte_size;
     const TNetworkAddress brpc_addr;
+    // Shared logical-memory guard for `attachment`. Shared across all broadcast destinations
+    // so the attachment is accounted once on the instance/query MemTracker (without root) and
+    // released once the last queued copy and in-flight RPC completes.
+    AttachmentMemGuardPtr attachment_mem_guard = nullptr;
 };
 
 // TimeTrace is introduced to estimate time more accurately.
@@ -109,6 +119,11 @@ public:
 
     std::string to_string() const;
 
+    // Create a shared accounting guard for `bytes` of brpc attachment memory on the
+    // instance/query MemTracker hierarchy (without root). Returns nullptr if `bytes == 0`
+    // or if `state` / its trackers are unavailable.
+    static AttachmentMemGuardPtr create_attachment_mem_guard(RuntimeState* state, size_t bytes);
+
 private:
     using Mutex = bthread::Mutex;
 
@@ -124,8 +139,9 @@ private:
     // And we need to put this function and other extra works(pre_works) together as an atomic operation
     Status _try_to_send_rpc(const TUniqueId& instance_id, const std::function<void()>& pre_works);
 
-    // send by rpc or http
-    Status _send_rpc(DisposableClosure<PTransmitChunkResult, ClosureContext>* closure, const TransmitChunkInfo& req);
+    // send by rpc or http; sets *is_launched = true once the closure has been handed to bRPC.
+    Status _send_rpc(DisposableClosure<PTransmitChunkResult, ClosureContext>* closure, const TransmitChunkInfo& req,
+                     bool* is_launched);
 
     // How a request picks the bRPC stub that sends it; see config::brpc_stub_selection_policy.
     enum class StubSelectionPolicy {
