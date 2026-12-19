@@ -1266,9 +1266,12 @@ public class PaimonMetadataTest {
         Map<DataEvolutionBatchScan, GlobalIndexResult> attached = new IdentityHashMap<>();
         new MockUp<PaimonGlobalIndexPlanner>() {
             @Mock
-            public PaimonGlobalIndexRequest request(Invocation invocation, FileStoreTable table, long snapshotId,
-                                                   ScalarOperator predicate, Map<Integer, String> columnNames) {
-                return failure.equals("unsupported") ? null : invocation.proceed(table, snapshotId, predicate, columnNames);
+            public PaimonGlobalIndexRequest planRequest(Invocation invocation, FileStoreTable table, long snapshotId,
+                                                        PaimonVectorSearchQuery vectorQuery, ScalarOperator predicate,
+                                                        Map<Integer, String> columnNames) {
+                return failure.equals("unsupported")
+                        ? null
+                        : invocation.proceed(table, snapshotId, vectorQuery, predicate, columnNames);
             }
         };
         new MockUp<PaimonGlobalIndexCollectJob>() {
@@ -1438,7 +1441,7 @@ public class PaimonMetadataTest {
         GlobalIndexResult result = empty ? GlobalIndexResult.create(new RoaringNavigableMap64())
                 : GlobalIndexResult.fromRange(new org.apache.paimon.utils.Range(0, 0));
         var details = new PaimonGlobalIndexPlanInfo.Details("btree", List.of("id"), 2, 1, empty ? 0 : 1);
-        return new CollectedIndex(result, details);
+        return new CollectedIndex(result, details, false);
     }
 
     @Test
@@ -1452,7 +1455,8 @@ public class PaimonMetadataTest {
         AtomicInteger discoveries = new AtomicInteger();
         new MockUp<PaimonGlobalIndexPlanner>() {
             @Mock
-            public PaimonGlobalIndexRequest request(FileStoreTable table, long snapshotId, ScalarOperator predicate,
+            public PaimonGlobalIndexRequest planRequest(FileStoreTable table, long snapshotId,
+                    PaimonVectorSearchQuery vectorQuery, ScalarOperator predicate,
                     Map<Integer, String> columnNames) {
                 context.setStartTime(Instant.now().minusSeconds(31));
                 if (discoveries.incrementAndGet() == 1) {
