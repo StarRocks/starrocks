@@ -20,6 +20,7 @@ import com.staros.client.StarClientException;
 import com.staros.proto.FileCacheInfo;
 import com.staros.proto.FilePathInfo;
 import com.staros.proto.FileStoreInfo;
+import com.starrocks.catalog.CatalogRecycleBin;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.DistributionInfo;
@@ -62,6 +63,11 @@ import mockit.Mock;
 import mockit.MockUp;
 import mockit.Mocked;
 import org.apache.commons.lang3.reflect.FieldUtils;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -83,6 +89,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.starrocks.connector.share.credential.CloudConfigurationConstants.AWS_S3_ACCESS_KEY;
@@ -814,6 +822,127 @@ public class SharedDataStorageVolumeMgrTest {
         Assertions.assertEquals(storageVolumeToTables, svm1.storageVolumeToTables);
         Assertions.assertEquals(dbToStorageVolume, svm1.dbToStorageVolume);
         Assertions.assertEquals(tableToStorageVolume, svm1.tableToStorageVolume);
+    }
+
+    @Test
+    public void testPostLoadImageRemovesStaleTableBindings() throws Exception {
+        SharedDataStorageVolumeMgr source = new SharedDataStorageVolumeMgr();
+        Map<String, String> params = Map.of(AWS_S3_REGION, "region", AWS_S3_ENDPOINT, "endpoint",
+                AWS_S3_USE_AWS_SDK_DEFAULT_BEHAVIOR, "true");
+        String staleVolumeId = source.createStorageVolume("stale", "S3", List.of("s3://abc"),
+                params, Optional.empty(), "");
+        String retainedVolumeId = source.createStorageVolume("retained", "S3", List.of("s3://abc"),
+                params, Optional.empty(), "");
+
+        GlobalStateMgr state = new GlobalStateMgr(new NodeMgr());
+        LocalMetastore metastore = state.getLocalMetastore();
+        CatalogRecycleBin recycleBin = state.getRecycleBin();
+        Database db = new Database(100L, "live_db");
+        metastore.unprotectCreateDb(db);
+        LakeTable live = new LakeTable(101L, "tbl", List.of(), KeysType.DUP_KEYS,
+                new SinglePartitionInfo(), new HashDistributionInfo());
+        LakeTable temporary = new LakeTable(102L, "tbl", List.of(), KeysType.DUP_KEYS,
+                new SinglePartitionInfo(), new HashDistributionInfo());
+        temporary.setSessionId(UUID.randomUUID());
+        db.registerTableUnlocked(live);
+        db.registerTableUnlocked(temporary);
+        LakeTable recycled = new LakeTable(103L, "recycled", List.of(), KeysType.DUP_KEYS,
+                new SinglePartitionInfo(), new HashDistributionInfo());
+        recycleBin.recycleTable(db.getId(), recycled, true);
+        Database droppedDb = new Database(200L, "dropped_db");
+        LakeTable recycledInDroppedDb = new LakeTable(201L, "recycled", List.of(), KeysType.DUP_KEYS,
+                new SinglePartitionInfo(), new HashDistributionInfo());
+        recycleBin.recycleTable(droppedDb.getId(), recycledInDroppedDb, true);
+        recycleBin.recycleDatabase(droppedDb, Set.of(recycledInDroppedDb.getName()), true);
+        LakeTable recycledWithoutDb = new LakeTable(202L, "orphaned", List.of(), KeysType.DUP_KEYS,
+                new SinglePartitionInfo(), new HashDistributionInfo());
+        recycleBin.recycleTable(300L, recycledWithoutDb, false);
+        Set<Long> retainedIds = Set.of(live.getId(), temporary.getId(), recycled.getId(), recycledInDroppedDb.getId(),
+                recycledWithoutDb.getId());
+        for (Long tableId : retainedIds) {
+            source.replayBindTableToStorageVolume(retainedVolumeId, tableId);
+        }
+        source.replayBindDbToStorageVolume(retainedVolumeId, db.getId());
+        source.replayBindTableToStorageVolume(staleVolumeId, 301L);
+        source.replayBindTableToStorageVolume(retainedVolumeId, 302L);
+
+        UtFrameUtils.PseudoImage image = new UtFrameUtils.PseudoImage();
+        source.save(image.getImageWriter());
+        SharedDataStorageVolumeMgr loaded = new SharedDataStorageVolumeMgr();
+        SRMetaBlockReader reader = image.getMetaBlockReader();
+        loaded.load(reader);
+        reader.close();
+        Assertions.assertThrows(IllegalStateException.class, () -> loaded.removeStorageVolume("stale"));
+        Deencapsulation.setField(state, "storageVolumeMgr", loaded);
+        new MockUp<LakeTable>() {
+            @Mock
+            public void onReload() {
+            }
+        };
+
+        Deencapsulation.invoke(state, "postLoadImage");
+
+        Assertions.assertNull(loaded.getStorageVolumeIdOfTable(301L));
+        Assertions.assertNull(loaded.getStorageVolumeIdOfTable(302L));
+        Assertions.assertFalse(loaded.storageVolumeToTables.containsKey(staleVolumeId));
+        Assertions.assertEquals(retainedIds, loaded.storageVolumeToTables.get(retainedVolumeId));
+        for (Long tableId : retainedIds) {
+            Assertions.assertEquals(retainedVolumeId, loaded.getStorageVolumeIdOfTable(tableId));
+        }
+        Assertions.assertEquals(Set.of(db.getId()), loaded.storageVolumeToDbs.get(retainedVolumeId));
+        Assertions.assertEquals(retainedVolumeId, loaded.getStorageVolumeIdOfDb(db.getId()));
+        loaded.removeStorageVolume("stale");
+        Assertions.assertFalse(loaded.exists("stale"));
+        Assertions.assertThrows(IllegalStateException.class, () -> loaded.removeStorageVolume("retained"));
+
+        // The next checkpoint retains the cleaned maps, and repeating post-load cleanup is harmless.
+        UtFrameUtils.PseudoImage checkpoint = new UtFrameUtils.PseudoImage();
+        loaded.save(checkpoint.getImageWriter());
+        SharedDataStorageVolumeMgr checkpointLoaded = new SharedDataStorageVolumeMgr();
+        SRMetaBlockReader checkpointReader = checkpoint.getMetaBlockReader();
+        checkpointLoaded.load(checkpointReader);
+        checkpointReader.close();
+        checkpointLoaded.removeStaleTableBindings(metastore, recycleBin.getAllTableIds());
+        Assertions.assertEquals(loaded.storageVolumeToTables, checkpointLoaded.storageVolumeToTables);
+        Assertions.assertEquals(loaded.tableToStorageVolume, checkpointLoaded.tableToStorageVolume);
+    }
+
+    @Test
+    public void testCleanupLogsAffectedStorageVolumeIds() {
+        SharedDataStorageVolumeMgr manager = new SharedDataStorageVolumeMgr();
+        manager.replayBindTableToStorageVolume("stale-volume-a", 90101L);
+        manager.replayBindTableToStorageVolume("stale-volume-a", 90102L);
+        manager.replayBindTableToStorageVolume("stale-volume-b", 90103L);
+        manager.replayBindTableToStorageVolume("retained-volume", 90104L);
+        LocalMetastore metastore = new GlobalStateMgr(new NodeMgr()).getLocalMetastore();
+
+        List<String> messages = new CopyOnWriteArrayList<>();
+        AbstractAppender appender = new AbstractAppender("storage-volume-cleanup-log-capture", null, null) {
+            @Override
+            public void append(LogEvent event) {
+                messages.add(event.getMessage().getFormattedMessage());
+            }
+        };
+        Logger logger = (Logger) LogManager.getLogger(StorageVolumeMgr.class);
+        Level oldLevel = logger.getLevel();
+        appender.start();
+        logger.addAppender(appender);
+        logger.setLevel(Level.INFO);
+        try {
+            manager.removeStaleTableBindings(metastore, Set.of(90104L));
+            manager.removeStaleTableBindings(metastore, Set.of(90104L));
+        } finally {
+            logger.setLevel(oldLevel);
+            logger.removeAppender(appender);
+            appender.stop();
+        }
+
+        Assertions.assertEquals(1, messages.size());
+        String message = messages.get(0);
+        Assertions.assertTrue(message.startsWith("Removed 3 stale table bindings from storage volumes "));
+        Assertions.assertTrue(message.contains("stale-volume-a"));
+        Assertions.assertTrue(message.contains("stale-volume-b"));
+        Assertions.assertFalse(message.contains("retained-volume"));
     }
 
     @Test

@@ -19,6 +19,8 @@ import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
 import com.google.gson.annotations.SerializedName;
 import com.staros.util.LockCloseable;
+import com.starrocks.catalog.Database;
+import com.starrocks.catalog.Table;
 import com.starrocks.common.AlreadyExistsException;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
@@ -43,6 +45,8 @@ import com.starrocks.sql.ast.CreateStorageVolumeStmt;
 import com.starrocks.sql.ast.DropStorageVolumeStmt;
 import com.starrocks.sql.ast.SetDefaultStorageVolumeStmt;
 import com.starrocks.storagevolume.StorageVolume;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import java.io.DataInput;
 import java.io.IOException;
@@ -60,6 +64,8 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.regex.Pattern;
 
 public abstract class StorageVolumeMgr implements Writable, GsonPostProcessable {
+    private static final Logger LOG = LogManager.getLogger(StorageVolumeMgr.class);
+
     private static final String ENABLED = "enabled";
 
     public static final String DEFAULT = "default";
@@ -549,6 +555,40 @@ public abstract class StorageVolumeMgr implements Writable, GsonPostProcessable 
         this.defaultStorageVolumeId = data.defaultStorageVolumeId;
         this.dbToStorageVolume = data.dbToStorageVolume;
         this.tableToStorageVolume = data.tableToStorageVolume;
+    }
+
+    // Lake temporary tables dropped before the drop/replay fix can leave orphan bindings in saved
+    // images, blocking DROP STORAGE VOLUME after upgrade. New drops and replay already release bindings;
+    // this is a one-time migration for legacy images, and later checkpoints persist the cleaned maps.
+    //
+    // Remove this method and its postLoadImage call once affected legacy images are no longer supported
+    // for upgrade/restore and old FEs can no longer produce them during rolling upgrades.
+    //
+    // Only call after all image sections are loaded, before replay or DDL can create in-flight bindings.
+    void removeStaleTableBindings(LocalMetastore metastore, Set<Long> recycledTableIds) {
+        try (LockCloseable lock = new LockCloseable(rwLock.writeLock())) {
+            if (tableToStorageVolume.isEmpty()) {
+                return;
+            }
+            Set<Long> staleTableIds = new HashSet<>(tableToStorageVolume.keySet());
+            for (Long dbId : metastore.getDbIds()) {
+                Database db = metastore.getDb(dbId);
+                for (Table table : db.getTables()) {
+                    staleTableIds.remove(table.getId());
+                }
+            }
+            // Recycled tables can outlive their database entry when a database name is reused.
+            staleTableIds.removeAll(recycledTableIds);
+            Set<String> storageVolumeIds = new HashSet<>();
+            for (Long tableId : staleTableIds) {
+                storageVolumeIds.add(tableToStorageVolume.get(tableId));
+                unbindTableToStorageVolume(tableId);
+            }
+            if (!staleTableIds.isEmpty()) {
+                LOG.info("Removed {} stale table bindings from storage volumes {} after loading image",
+                        staleTableIds.size(), storageVolumeIds);
+            }
+        }
     }
 
     @Override
