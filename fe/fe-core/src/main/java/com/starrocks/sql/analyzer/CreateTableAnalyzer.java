@@ -142,7 +142,7 @@ public class CreateTableAnalyzer {
         com.starrocks.catalog.TableName tableNameObj = com.starrocks.catalog.TableName.fromTableRef(tableRef);
         analyzeMultiExprsPartition(statement, tableNameObj);
         preCheckColumnRef(statement);
-        analyzeKeysDesc(statement, fromCtas && CatalogMgr.isInternalCatalog(catalogName));
+        analyzeKeysDesc(statement);
         analyzePartitionDesc(statement);
         analyzeDistributionDesc(statement);
         analyzeSortKeys(statement); // analyzeSortKeys must be called after analyzeDistributionDesc
@@ -377,7 +377,7 @@ public class CreateTableAnalyzer {
         }
     }
 
-    private static void analyzeKeysDesc(CreateTableStmt stmt, boolean fromInternalCtas) {
+    private static void analyzeKeysDesc(CreateTableStmt stmt) {
         KeysDesc keysDesc = stmt.getKeysDesc();
         if (stmt.getEngineName().equalsIgnoreCase(Table.TableType.PAIMON.name())) {
             PaimonCreateTableAnalyzer.analyzeKeysDesc(stmt);
@@ -440,11 +440,6 @@ public class CreateTableAnalyzer {
             }
         }
 
-        validateAndApplyOlapKeys(stmt, keysDesc, columnDefs, fromInternalCtas);
-    }
-
-    private static void validateAndApplyOlapKeys(CreateTableStmt stmt, KeysDesc keysDesc,
-                                                 List<ColumnDef> columnDefs, boolean fromInternalCtas) {
         KeysType keysType = keysDesc.getKeysType();
         if (keysType == null) {
             throw new SemanticException("Keys type is null.");
@@ -489,19 +484,19 @@ public class CreateTableAnalyzer {
             }
         }
 
-        // Reanalyzed DUP CTAS keeps the NONE aggregation inferred during its first pass.
-        boolean allowInferredNone = fromInternalCtas && keysType == KeysType.DUP_KEYS;
+        // for olap table
         for (int i = keysColumnNames.size(); i < columnDefs.size(); ++i) {
-            AggregateType aggregateType = columnDefs.get(i).getAggregateType();
             if (keysType == KeysType.AGG_KEYS) {
-                if (aggregateType == null) {
+                if (columnDefs.get(i).getAggregateType() == null) {
                     throw new SemanticException(keysType.name() + " table should specify aggregate type for "
                             + "non-key column[" + columnDefs.get(i).getName() + "]");
                 }
-            } else if (aggregateType != null && aggregateType != AggregateType.REPLACE
-                    && !(allowInferredNone && aggregateType == AggregateType.NONE)) {
-                throw new SemanticException(keysType.name() + " table should not specify aggregate type for "
-                        + "non-key column[" + columnDefs.get(i).getName() + "]");
+            } else {
+                if (columnDefs.get(i).getAggregateType() != null
+                        && columnDefs.get(i).getAggregateType() != AggregateType.REPLACE) {
+                    throw new SemanticException(keysType.name() + " table should not specify aggregate type for "
+                            + "non-key column[" + columnDefs.get(i).getName() + "]");
+                }
             }
         }
 

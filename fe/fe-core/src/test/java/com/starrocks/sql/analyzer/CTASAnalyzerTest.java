@@ -736,21 +736,35 @@ public class CTASAnalyzerTest {
         String options = " DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')";
         CreateTableAsSelectStmt stmt = (CreateTableAsSelectStmt) UtFrameUtils.parseStmtWithNewParser(
                 create + options + " AS SELECT 1 AS id, 42 AS tag", ctx);
-        List<ColumnDef> original = List.copyOf(stmt.getCreateTableStmt().getColumnDefs());
-        Assertions.assertEquals(AggregateType.NONE, original.get(1).getAggregateType());
+        CreateTableStmt ddl = stmt.getCreateTableStmt();
+        List<ColumnDef> original = List.copyOf(ddl.getColumnDefs());
+        assertRetainedDuplicateKeySchema(ddl, original);
 
         starRocksAssert.withTable(create + " (id INT, tag INT)" + options);
         try {
             SemanticException error = Assertions.assertThrows(SemanticException.class, () -> Analyzer.analyze(stmt, ctx));
-            Assertions.assertTrue(error.getDetailMsg().contains("already exists"), error::getMessage);
-            List<ColumnDef> definitions = stmt.getCreateTableStmt().getColumnDefs();
-            Assertions.assertEquals(2, definitions.size());
-            Assertions.assertSame(original.get(0), definitions.get(0));
-            Assertions.assertSame(original.get(1), definitions.get(1));
-            Assertions.assertEquals(AggregateType.NONE, definitions.get(1).getAggregateType());
+            Assertions.assertEquals("Table '" + table + "' already exists", error.getDetailMsg());
+            assertRetainedDuplicateKeySchema(stmt.getCreateTableStmt(), original);
         } finally {
             starRocksAssert.dropTable(table);
         }
+
+        Analyzer.analyze(stmt, ctx);
+        Assertions.assertSame(ddl, stmt.getCreateTableStmt());
+        assertRetainedDuplicateKeySchema(ddl, original);
+    }
+
+    private static void assertRetainedDuplicateKeySchema(CreateTableStmt ddl, List<ColumnDef> original) {
+        Assertions.assertEquals(KeysType.DUP_KEYS, ddl.getKeysDesc().getKeysType());
+        Assertions.assertEquals(List.of("id"), ddl.getKeysDesc().getKeysColumnNames());
+        List<ColumnDef> definitions = ddl.getColumnDefs();
+        List<Column> columns = ddl.getColumns();
+        Assertions.assertEquals(2, definitions.size());
+        Assertions.assertEquals(2, columns.size());
+        Assertions.assertSame(original.get(0), definitions.get(0));
+        Assertions.assertSame(original.get(1), definitions.get(1));
+        assertCtasColumn(definitions.get(0), columns.get(0), "id", "tinyint(4)", true, false, null);
+        assertCtasColumn(definitions.get(1), columns.get(1), "tag", "tinyint(4)", false, false, AggregateType.NONE);
     }
 
     private static void assertCtasColumn(ColumnDef definition, Column column, String name, String type, boolean key,
