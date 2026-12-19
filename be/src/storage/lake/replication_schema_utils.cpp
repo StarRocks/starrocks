@@ -68,15 +68,6 @@ Status collect_columns(const TabletSchemaPB& schema, Columns* columns) {
     return Status::OK();
 }
 
-bool equivalent_column(const ColumnPB& a, const ColumnPB& b) {
-    auto lhs = a;
-    auto rhs = b;
-    lhs.clear_unique_id();
-    rhs.clear_unique_id();
-    // Child UIDs deliberately remain significant: nested UID conversion is not supported.
-    return MessageDifferencer::Equivalent(lhs, rhs);
-}
-
 // Diagnostics deliberately do not participate in equivalence. In particular, absent scalar
 // fields and explicit protobuf defaults must retain MessageDifferencer::Equivalent semantics.
 class ColumnDifferenceSummary {
@@ -231,6 +222,15 @@ private:
     int _visited = 0;
     bool _truncated = false;
 };
+
+bool equivalent_column(const ColumnPB& a, const ColumnPB& b) {
+    auto lhs = a;
+    auto rhs = b;
+    lhs.clear_unique_id();
+    rhs.clear_unique_id();
+    // Child UIDs deliberately remain significant: nested UID conversion is not supported.
+    return MessageDifferencer::Equivalent(lhs, rhs);
+}
 
 bool ordinary_value_column(const ColumnPB& column) {
     static const std::unordered_set<std::string> scalar_types = {
@@ -392,15 +392,9 @@ Status build_light_schema_change_uid_map(const TabletMetadataPB& source, const T
         referenced.emplace(schema_id, &history->second);
     }
 
-    // Keep the first definition and its origin together, including for retired UIDs.
-    struct Definition {
-        const ColumnPB* column;
-        int64_t schema_id;
-    };
-    std::map<int32_t, Definition> all_columns;
-    for (const auto& [uid, column] : current) {
-        all_columns.emplace(uid, Definition{column, source.schema().id()});
-    }
+    Columns all_columns = current;
+    // Only retired UIDs need extra provenance. Current definitions always come from source.schema().
+    std::map<int32_t, int64_t> retired_origins;
     std::set<std::string> stable_names;
     for (const auto& [_, c] : current) stable_names.insert(c->name());
     for (const auto& [schema_id, schema] : referenced) {
@@ -412,15 +406,17 @@ Status build_light_schema_change_uid_map(const TabletMetadataPB& source, const T
         std::unordered_set<int32_t> sort_set(sort_uids.begin(), sort_uids.end());
         for (const auto& [uid, column] : historical) {
             auto old = all_columns.find(uid);
-            if (old != all_columns.end() && !equivalent_column(*column, *old->second.column)) {
-                const auto& peer = old->second;
+            if (old != all_columns.end() && !equivalent_column(*column, *old->second)) {
+                const bool is_current = current.contains(uid);
+                const auto peer_id = is_current ? source.schema().id() : retired_origins.at(uid);
                 return unsupported(
                         fmt::format("column identity/definition changed: schema_id={} column_uid={} peer_schema_id={} "
                                     "peer_origin={} source_current_schema_id={} differences(column->peer)=[{}]",
-                                    schema_id, uid, peer.schema_id, current.count(uid) ? "current" : "historical",
-                                    source.schema().id(), ColumnDifferenceSummary().summarize(*column, *peer.column)));
+                                    schema_id, uid, peer_id, is_current ? "current" : "historical",
+                                    source.schema().id(), ColumnDifferenceSummary().summarize(*column, *old->second)));
             }
-            all_columns.emplace(uid, Definition{column, schema_id});
+            if (old == all_columns.end()) retired_origins.emplace(uid, schema_id);
+            all_columns.emplace(uid, column);
             if (current.count(uid) == 0 && (!ordinary_value_column(*column) || sort_set.count(uid))) {
                 return unsupported(fmt::format("non-scalar/key/sort/generated column dropped: column_uid={}", uid));
             }
