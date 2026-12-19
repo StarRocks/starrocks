@@ -48,6 +48,7 @@ import org.apache.paimon.predicate.LessThan;
 import org.apache.paimon.predicate.NotEqual;
 import org.apache.paimon.predicate.Or;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.StartsWith;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.BooleanType;
@@ -505,5 +506,46 @@ public class PaimonPredicateConverterTest {
         Assertions.assertNull(CONVERTER.convert(new LikePredicateOperator(
                         LikePredicateOperator.LikeType.LIKE, F1, ConstantOperator.createVarchar("abc\\%"))),
                 "An escaped trailing percent sign is a literal, not a wildcard");
+    }
+
+    @Test
+    public void testStartsWithCallReversedComparisonAndUnresolvedLiteralCast() {
+        PredicateBuilder builder = new PredicateBuilder(new RowType(DATA_FIELDS));
+        // Direct starts_with accepts literal prefixes including '_' and '\' without LIKE wildcard semantics.
+        Predicate startsWith = CONVERTER.convert(new com.starrocks.sql.optimizer.operator.scalar.CallOperator(
+                "starts_with", com.starrocks.type.BooleanType.BOOLEAN,
+                List.of(F1, ConstantOperator.createVarchar("a_c\\"))));
+        Assertions.assertEquals(builder.startsWith(1, BinaryString.fromString("a_c\\")), startsWith);
+
+        // Reversed comparisons commute cleanly to column-on-left.
+        Assertions.assertEquals(builder.greaterThan(0, 5),
+                CONVERTER.convert(new BinaryPredicateOperator(BinaryType.LT, ConstantOperator.createInt(5), F0)));
+        Assertions.assertEquals(builder.greaterOrEqual(0, 5),
+                CONVERTER.convert(new BinaryPredicateOperator(BinaryType.LE, ConstantOperator.createInt(5), F0)));
+        Assertions.assertEquals(builder.lessThan(0, 5),
+                CONVERTER.convert(new BinaryPredicateOperator(BinaryType.GT, ConstantOperator.createInt(5), F0)));
+        Assertions.assertEquals(builder.lessOrEqual(0, 5),
+                CONVERTER.convert(new BinaryPredicateOperator(BinaryType.GE, ConstantOperator.createInt(5), F0)));
+        Assertions.assertEquals(builder.equal(0, 5),
+                CONVERTER.convert(new BinaryPredicateOperator(BinaryType.EQ, ConstantOperator.createInt(5), F0)));
+        Assertions.assertEquals(builder.notEqual(0, 5),
+                CONVERTER.convert(new BinaryPredicateOperator(BinaryType.NE, ConstantOperator.createInt(5), F0)));
+
+        // Unresolved CAST on a literal must not be stripped: CAST(CAST(2 AS BOOLEAN) AS INT) is 1, not 2.
+        CastOperator nestedCast = new CastOperator(IntegerType.INT,
+                new CastOperator(com.starrocks.type.BooleanType.BOOLEAN, ConstantOperator.createInt(2)));
+        ScalarOperator castEq = new BinaryPredicateOperator(BinaryType.EQ, F0, nestedCast);
+        Assertions.assertNull(CONVERTER.convert(castEq));
+
+        // Nested AND/OR with an unsupported child: keep safe over-approximation for AND, drop whole OR.
+        ScalarOperator eq1 = new BinaryPredicateOperator(BinaryType.EQ, F0, ConstantOperator.createInt(1));
+        ScalarOperator eq2 = new BinaryPredicateOperator(BinaryType.EQ, F0, ConstantOperator.createInt(2));
+        ScalarOperator andInsideOr = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR,
+                new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND, eq1, castEq), eq2);
+        Assertions.assertEquals(PredicateBuilder.or(builder.equal(0, 1), builder.equal(0, 2)),
+                CONVERTER.convert(andInsideOr));
+        ScalarOperator orWithUnsupported = new CompoundPredicateOperator(
+                CompoundPredicateOperator.CompoundType.OR, eq1, castEq);
+        Assertions.assertNull(CONVERTER.convert(orWithUnsupported));
     }
 }

@@ -22,12 +22,14 @@ import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.VarcharType;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.BinaryRowWriter;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileHandler;
@@ -35,11 +37,13 @@ import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
+import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ScanMode;
 import org.apache.paimon.table.source.Split;
+import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.Filter;
@@ -129,7 +133,11 @@ class PaimonGlobalIndexMetadataTest {
     }
 
     private void indexes(List<IndexManifestEntry> entries) {
-        when(handler.scan(eq(snapshot), org.mockito.ArgumentMatchers.<Filter<IndexManifestEntry>>any())).thenReturn(entries);
+        when(handler.scan(eq(snapshot), org.mockito.ArgumentMatchers.<Filter<IndexManifestEntry>>any()))
+                .thenAnswer(call -> {
+                    Filter<IndexManifestEntry> filter = call.getArgument(1);
+                    return entries.stream().filter(filter::test).toList();
+                });
     }
 
     private void splits(List<Split> splits) {
@@ -291,5 +299,136 @@ class PaimonGlobalIndexMetadataTest {
         }
         indexes(entries);
         rejects("task payload exceeds");
+    }
+
+    private static BinaryRow intPartition(int value) {
+        BinaryRow row = new BinaryRow(1);
+        BinaryRowWriter writer = new BinaryRowWriter(row);
+        writer.writeInt(0, value);
+        writer.complete();
+        return row;
+    }
+
+    private static IndexManifestEntry partitionedIndex(int field, long from, long to, long bytes,
+                                                       String provider, BinaryRow partition) {
+        var global = new GlobalIndexMeta(from, to, field, new int[0], new byte[9]);
+        var file = new IndexFileMeta(provider, "index-" + field + "-" + from, bytes, to - from + 1, global, null);
+        return new IndexManifestEntry(FileKind.ADD, partition, 0, file);
+    }
+
+    private static DataSplit partitionedSplit(BinaryRow partition, Range range) {
+        DataFileMeta file = mock(DataFileMeta.class);
+        when(file.firstRowId()).thenReturn(range.from);
+        when(file.nonNullRowIdRange()).thenReturn(range);
+        DataSplit split = mock(DataSplit.class);
+        when(split.partition()).thenReturn(partition);
+        when(split.dataFiles()).thenReturn(List.of(file));
+        return split;
+    }
+
+    @Test
+    void testPartitionPredicatePrunesShardsAndCoverage() {
+        TableSchema partitioned = new TableSchema(1, List.of(
+                DataTypes.FIELD(7, "k", DataTypes.INT()),
+                DataTypes.FIELD(8, "p", DataTypes.INT())), 20, List.of("p"), List.of(),
+                Map.of("data-evolution.enabled", "true"), "");
+        when(table.schema()).thenReturn(partitioned);
+        when(table.schemaManager().schema(1)).thenReturn(partitioned);
+        when(table.schemaManager().schema(0)).thenReturn(new TableSchema(0, partitioned.fields(), 20,
+                List.of("p"), List.of(), partitioned.options(), ""));
+
+        BinaryRow p1 = intPartition(1);
+        BinaryRow p2 = intPartition(2);
+        // p1 has BTree [0, 19]; p2 has NO BTree index (and a mixed provider entry) plus data [20, 39].
+        indexes(List.of(
+                partitionedIndex(7, 0, 19, 100, "btree", p1),
+                partitionedIndex(7, 20, 39, 200, "bitmap", p2)));
+
+        SnapshotReader reader = mock(SnapshotReader.class, RETURNS_DEEP_STUBS);
+        when(table.newSnapshotReader().withSnapshot(snapshot).withMode(ScanMode.ALL)).thenReturn(reader);
+        when(reader.withPartitionFilter(any(Predicate.class))).thenReturn(reader);
+        // Even if the reader returns splits from both partitions, defense-in-depth filtering keeps only p1.
+        List<Split> bothPartitions = List.of(
+                partitionedSplit(p1, new Range(0, 19)),
+                partitionedSplit(p2, new Range(20, 39)));
+        when(reader.read().splits()).thenReturn(bothPartitions);
+
+        ScalarOperator scalar = new BinaryPredicateOperator(BinaryType.EQ,
+                new ColumnRefOperator(1, IntegerType.INT, "k", true), ConstantOperator.createInt(10));
+        ScalarOperator part = new BinaryPredicateOperator(BinaryType.EQ,
+                new ColumnRefOperator(2, IntegerType.INT, "p", true), ConstantOperator.createInt(1));
+        Predicate partitionFilter = new PaimonPredicateConverter(partitioned.logicalPartitionType()).convert(part);
+        request = PaimonGlobalIndexRequest.create(table.location().toString(), "main", 42,
+                partitioned.id(), partitioned.timeMillis(), scalar, Map.of(1, 7), partitionFilter);
+
+        ConnectContext context = new ConnectContext();
+        context.setMetadataContext(true);
+        context.setThreadLocalInfo();
+        PaimonGlobalIndexRequest decoded = PaimonGlobalIndexRequest.parseTransport(request.toTransportString());
+        var metadata = PaimonGlobalIndexPlanner.metadata(origin, decoded);
+        verify(reader).withPartitionFilter(any(Predicate.class));
+        assertEquals(1, metadata.getSplits().size());
+        var shard = (PaimonGlobalIndexPlanner.Shard) metadata.getSplits().get(0);
+        assertEquals(0L, shard.from());
+        assertEquals(19L, shard.to());
+        assertEquals(100L, shard.length());
+        assertEquals(1, shard.files().size());
+
+        // Partition schema change between current schema and snapshot schema must be rejected.
+        TableSchema changedPartition = new TableSchema(1, List.of(
+                DataTypes.FIELD(7, "k", DataTypes.INT()),
+                DataTypes.FIELD(8, "p", DataTypes.BIGINT())), 20, List.of("p"), List.of(),
+                Map.of("data-evolution.enabled", "true"), "");
+        when(table.schemaManager().schema(1)).thenReturn(changedPartition);
+        rejects("partition schema changed");
+    }
+
+    @Test
+    void testLargePartitionInListStaysOutOfBePayloadAndBudget() {
+        TableSchema partitioned = new TableSchema(1, List.of(
+                DataTypes.FIELD(7, "k", DataTypes.INT()),
+                DataTypes.FIELD(8, "p", DataTypes.INT())), 20, List.of("p"), List.of(),
+                Map.of("data-evolution.enabled", "true"), "");
+        when(table.schema()).thenReturn(partitioned);
+        when(table.schemaManager().schema(1)).thenReturn(partitioned);
+        when(table.schemaManager().schema(0)).thenReturn(new TableSchema(0, partitioned.fields(), 20,
+                List.of("p"), List.of(), partitioned.options(), ""));
+
+        List<ScalarOperator> inChildren = new ArrayList<>(1501);
+        inChildren.add(new ColumnRefOperator(2, IntegerType.INT, "p", true));
+        for (int i = 0; i < 1500; i++) {
+            inChildren.add(ConstantOperator.createInt(i));
+        }
+        Predicate largeIn = new PaimonPredicateConverter(partitioned.logicalPartitionType())
+                .convert(new InPredicateOperator(false, inChildren));
+        ScalarOperator scalar = new BinaryPredicateOperator(BinaryType.EQ,
+                new ColumnRefOperator(1, IntegerType.INT, "k", true), ConstantOperator.createInt(10));
+        PaimonGlobalIndexRequest withLargeIn = PaimonGlobalIndexRequest.create(table.location().toString(), "main", 42,
+                partitioned.id(), partitioned.timeMillis(), scalar, Map.of(1, 7), largeIn);
+        // BE JSON must stay small and exclude the partition IN list.
+        assertTrue(withLargeIn.toJson().length() < 1024);
+        assertFalse(withLargeIn.toJson().contains("partitionPredicate"));
+
+        List<IndexManifestEntry> entries = new ArrayList<>(400);
+        List<Split> dataSplits = new ArrayList<>(400);
+        for (int i = 0; i < 400; i++) {
+            BinaryRow partRow = intPartition(i);
+            long from = i * 10L;
+            long to = from + 9L;
+            entries.add(partitionedIndex(7, from, to, 100, "btree", partRow));
+            dataSplits.add(partitionedSplit(partRow, new Range(from, to)));
+        }
+        indexes(entries);
+        SnapshotReader reader = mock(SnapshotReader.class, RETURNS_DEEP_STUBS);
+        when(table.newSnapshotReader().withSnapshot(snapshot).withMode(ScanMode.ALL)).thenReturn(reader);
+        when(reader.withPartitionFilter(any(Predicate.class))).thenReturn(reader);
+        when(reader.read().splits()).thenReturn(dataSplits);
+
+        ConnectContext context = new ConnectContext();
+        context.setMetadataContext(true);
+        context.setThreadLocalInfo();
+        PaimonGlobalIndexRequest decoded = PaimonGlobalIndexRequest.parseTransport(withLargeIn.toTransportString());
+        var metadata = PaimonGlobalIndexPlanner.metadata(origin, decoded);
+        assertEquals(400, metadata.getSplits().size());
     }
 }
