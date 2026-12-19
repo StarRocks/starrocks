@@ -14,7 +14,9 @@
 
 #include "data_workflows/load/batch_write/isomorphic_batch_write.h"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <thrift/TApplicationException.h>
 
 #include "base/testutil/assert.h"
 #include "base/testutil/sync_point.h"
@@ -29,6 +31,56 @@
 #include "gen_cpp/FrontendService.h"
 
 namespace starrocks {
+
+namespace {
+
+class MockMergeCommitFrontend : public FrontendServiceNull {
+public:
+    MOCK_METHOD(void, requestMergeCommit, (TMergeCommitResult&, const TMergeCommitRequest&), (override));
+    MOCK_METHOD(void, getMergeCommitFailure, (TMergeCommitResult&, const TMergeCommitRequest&), (override));
+};
+
+} // namespace
+
+TEST(IsomorphicBatchWriteRpcTest, lookup_returns_planning_failure) {
+    testing::StrictMock<MockMergeCommitFrontend> client;
+    TMergeCommitRequest request;
+    TMergeCommitResult response;
+    EXPECT_CALL(client, requestMergeCommit(testing::_, testing::Ref(request)))
+            .WillOnce([](TMergeCommitResult& result, const TMergeCommitRequest&) {
+                result.__set_label("merge_commit_label");
+            });
+    IsomorphicBatchWrite::_call_merge_commit(client, request, response, false);
+    ASSERT_TRUE(response.__isset.label);
+    request.__set_previous_label(response.label);
+
+    EXPECT_CALL(client, getMergeCommitFailure(testing::_, testing::Ref(request)))
+            .WillOnce([](TMergeCommitResult& result, const TMergeCommitRequest& request) {
+                EXPECT_EQ("merge_commit_label", request.previous_label);
+                result.status.__set_status_code(TStatusCode::INTERNAL_ERROR);
+                result.status.__set_error_msgs({"Column has no default value. column: event_time"});
+            });
+    IsomorphicBatchWrite::_call_merge_commit(client, request, response, true);
+    EXPECT_EQ(TStatusCode::INTERNAL_ERROR, response.status.status_code);
+    EXPECT_THAT(response.status.error_msgs, testing::ElementsAre("Column has no default value. column: event_time"));
+}
+
+TEST(IsomorphicBatchWriteRpcTest, lookup_accepts_older_frontend_and_rethrows_other_rpc_errors) {
+    using apache::thrift::TApplicationException;
+
+    testing::StrictMock<MockMergeCommitFrontend> client;
+    TMergeCommitRequest request;
+    request.__set_previous_label("merge_commit_label");
+    TMergeCommitResult response;
+    response.status.__set_status_code(TStatusCode::INTERNAL_ERROR);
+    EXPECT_CALL(client, getMergeCommitFailure(testing::_, testing::Ref(request)))
+            .WillOnce(testing::Throw(TApplicationException(TApplicationException::UNKNOWN_METHOD)))
+            .WillOnce(testing::Throw(TApplicationException(TApplicationException::INTERNAL_ERROR)));
+
+    IsomorphicBatchWrite::_call_merge_commit(client, request, response, true);
+    EXPECT_EQ(TStatusCode::OK, response.status.status_code);
+    EXPECT_THROW(IsomorphicBatchWrite::_call_merge_commit(client, request, response, true), TApplicationException);
+}
 
 class IsomorphicBatchWriteTest : public testing::Test {
 public:
@@ -362,6 +414,7 @@ TEST_F(IsomorphicBatchWriteTest, reach_max_rpc_retry) {
     config::merge_commit_rpc_request_retry_interval_ms = 10;
     SyncPoint::GetInstance()->EnableProcessing();
     DeferOp defer([&]() {
+        SyncPoint::GetInstance()->ClearCallBack("IsomorphicBatchWrite::send_rpc_request::status_only");
         SyncPoint::GetInstance()->ClearCallBack("IsomorphicBatchWrite::send_rpc_request::request");
         SyncPoint::GetInstance()->ClearCallBack("IsomorphicBatchWrite::send_rpc_request::status");
         SyncPoint::GetInstance()->ClearCallBack("IsomorphicBatchWrite::send_rpc_request::response");
@@ -371,23 +424,44 @@ TEST_F(IsomorphicBatchWriteTest, reach_max_rpc_retry) {
     });
 
     int num_rpc_request = 0;
-    SyncPoint::GetInstance()->SetCallBack("IsomorphicBatchWrite::send_rpc_request::request",
-                                          [&](void* arg) { num_rpc_request += 1; });
+    bool status_only = false;
+    bool report_failure = false;
+    SyncPoint::GetInstance()->SetCallBack("IsomorphicBatchWrite::send_rpc_request::status_only",
+                                          [&](void* arg) { status_only = *static_cast<bool*>(arg); });
+    SyncPoint::GetInstance()->SetCallBack("IsomorphicBatchWrite::send_rpc_request::request", [&](void* arg) {
+        auto* request = static_cast<TMergeCommitRequest*>(arg);
+        ++num_rpc_request;
+        EXPECT_EQ(num_rpc_request != 1, request->__isset.previous_label);
+        EXPECT_EQ(num_rpc_request == 1 ? "" : "label", request->previous_label);
+        EXPECT_EQ(num_rpc_request == 6, status_only);
+    });
     SyncPoint::GetInstance()->SetCallBack("IsomorphicBatchWrite::send_rpc_request::status",
                                           [&](void* arg) { *((Status*)arg) = Status::OK(); });
     SyncPoint::GetInstance()->SetCallBack("IsomorphicBatchWrite::send_rpc_request::response", [&](void* arg) {
         TMergeCommitResult* result = (TMergeCommitResult*)arg;
         TStatus status;
-        status.__set_status_code(TStatusCode::OK);
+        if (status_only && report_failure) {
+            status.__set_status_code(TStatusCode::INTERNAL_ERROR);
+            status.__set_error_msgs({"Column has no default value. column: stuck_fr"});
+        } else {
+            status.__set_status_code(TStatusCode::OK);
+            result->__set_label("label");
+        }
         result->__set_status(status);
-        result->__set_label("label");
     });
 
     StreamLoadContext* data_ctx = build_data_context(batch_write_id, "data1");
     Status st = batch_write->append_data(data_ctx);
-    ASSERT_EQ(5, num_rpc_request);
+    ASSERT_EQ(6, num_rpc_request);
     ASSERT_TRUE(st.is_internal_error());
     ASSERT_TRUE(st.message().find("Failed to write data to stream load pipe, num retry: 5") != std::string::npos);
+    ASSERT_TRUE(st.message().find("No available stream load pipe") != std::string::npos);
+
+    num_rpc_request = 0;
+    report_failure = true;
+    st = batch_write->append_data(build_data_context(batch_write_id, "data2"));
+    ASSERT_EQ(6, num_rpc_request);
+    ASSERT_TRUE(st.message().find("Column has no default value. column: stuck_fr") != std::string::npos);
 }
 
 TEST_F(IsomorphicBatchWriteTest, stop_retry_if_rpc_failed) {

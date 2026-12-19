@@ -446,12 +446,12 @@ public class Load {
 
             if (tbl.getColumns().size() != 0 && tbl.getColumn(columnName) != null
                     && tbl.getColumn(columnName).isGeneratedColumn()) {
-                throw new DdlException("generated column: " + columnName + " can not be specified");
+                throw new InvalidLoadColumnMappingException("generated column: " + columnName + " can not be specified");
             }
 
             if (importColumnDesc.isColumn()) {
                 if (importColumnNames.contains(columnName)) {
-                    throw new DdlException("Duplicate column: " + columnName);
+                    throw new InvalidLoadColumnMappingException("Duplicate column: " + columnName);
                 }
                 importColumnNames.add(columnName);
                 continue;
@@ -472,11 +472,11 @@ public class Load {
             }
 
             if (mappingColumnNames.contains(columnName)) {
-                throw new DdlException("Duplicate column mapping: " + columnName);
+                throw new InvalidLoadColumnMappingException("Duplicate column mapping: " + columnName);
             }
 
             if (tbl.getColumn(columnName) == null && !columnName.equals(Load.LOAD_OP_COLUMN)) {
-                throw new DdlException("Mapping column is not in table. column: " + columnName);
+                throw new InvalidLoadColumnMappingException("Mapping column is not in table. column: " + columnName);
             }
             mappingColumnNames.add(columnName);
         }
@@ -488,7 +488,7 @@ public class Load {
             }
 
             if (refColumn.isGeneratedColumn()) {
-                throw new DdlException("Mapping column can not ref generated column: " + refName);
+                throw new InvalidLoadColumnMappingException("Mapping column can not ref generated column: " + refName);
             }
         }
 
@@ -631,7 +631,7 @@ public class Load {
                 Column.DefaultValueType defaultValueType = column.getDefaultValueType();
                 if (defaultValueType == Column.DefaultValueType.NULL && !column.isAllowNull() && !column.isAutoIncrement()
                         && !column.isGeneratedColumn()) {
-                    throw new DdlException("Column has no default value. column: " + columnName);
+                    throw new InvalidLoadColumnMappingException("Column has no default value. column: " + columnName);
                 }
             }
         }
@@ -1283,7 +1283,7 @@ public class Load {
             if (specified.contains(col.getName())) {
                 ret.add(col);
             } else if (col.isKey()) {
-                throw new DdlException("key column " + col.getName() + " not in partial update columns");
+                throw new InvalidLoadColumnMappingException("key column " + col.getName() + " not in partial update columns");
             } else if (col.isAutoIncrement()) {
                 if (missAutoIncrementColumn != null) {
                     missAutoIncrementColumn.add(Boolean.TRUE);
@@ -1455,8 +1455,9 @@ public class Load {
                     if (lambdaArgumentNames.contains(slot.getColumnName())) {
                         continue;
                     }
-                    ErrorReport.reportAnalysisException(ERR_EXPR_REFERENCED_COLUMN_NOT_FOUND, slot.getColumnName(),
-                            AstToSQLBuilder.toSQL(entry.getValue()), entry.getKey());
+                    throw new MissingLoadSourceColumnException(
+                            ErrorReport.reportCommon(null, ERR_EXPR_REFERENCED_COLUMN_NOT_FOUND, slot.getColumnName(),
+                                    AstToSQLBuilder.toSQL(entry.getValue()), entry.getKey()));
                 }
                 if (useVectorizedLoad) {
                     slotDesc.setIsMaterialized(true);

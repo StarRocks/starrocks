@@ -18,6 +18,7 @@ import com.starrocks.catalog.Database;
 import com.starrocks.common.Config;
 import com.starrocks.common.util.DebugUtil;
 import com.starrocks.common.util.UUIDUtil;
+import com.starrocks.load.streamload.AbstractStreamLoadTask;
 import com.starrocks.load.streamload.StreamLoadInfo;
 import com.starrocks.load.streamload.StreamLoadKvParams;
 import com.starrocks.load.streamload.StreamLoadMgr;
@@ -34,6 +35,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -92,6 +94,10 @@ public class MergeCommitJob implements MergeCommitTaskCallback {
     private final ConcurrentHashMap<String, MergeCommitTask> mergeCommitTasks;
 
     private final AtomicLong lastLoadCreateTimeMs;
+
+    // Keep the task lookup working even if it finishes before StreamLoadMgr registers it.
+    // The first of registration and completion removes this marker, and the second removes the task.
+    private final Set<String> tasksAwaitingRegistrationAndFinish = new HashSet<>();
 
     public MergeCommitJob(
             long id,
@@ -197,6 +203,14 @@ public class MergeCommitJob implements MergeCommitTaskCallback {
      * @return the result containing the status and the load label if successful
      */
     public RequestLoadResult requestLoad(String user, long backendId, String backendHost) {
+        return requestLoad(user, backendId, backendHost, null);
+    }
+
+    public RequestLoadResult requestLoad(String user, long backendId, String backendHost, String previousLabel) {
+        RequestLoadResult retry = getPreviousTaskResult(previousLabel, backendId, false);
+        if (retry != null) {
+            return retry;
+        }
         TStatus status = new TStatus();
         lock.readLock().lock();
         try {
@@ -253,6 +267,7 @@ public class MergeCommitJob implements MergeCommitTaskCallback {
                     dbId.get(), tableId, label, loadId, streamLoadInfo, batchWriteIntervalMs, loadParameters,
                     user, warehouseName, backendIds, queryCoordinatorFactory, this);
             mergeCommitTasks.put(label, newTask);
+            tasksAwaitingRegistrationAndFinish.add(label);
             try {
                 executor.execute(newTask);
             } catch (Exception e) {
@@ -279,6 +294,8 @@ public class MergeCommitJob implements MergeCommitTaskCallback {
                 } catch (Exception e) {
                     LOG.debug("Failed to register task in StreamLoadMgr, db={}, table={}, label={}",
                             tableId.getDbName(), tableId.getTableName(), newTask.getLabel(), e);
+                } finally {
+                    finishTaskLookup(newTask.getLabel());
                 }
             }
         }
@@ -297,12 +314,7 @@ public class MergeCommitJob implements MergeCommitTaskCallback {
 
     @Override
     public void finish(MergeCommitTask executor) {
-        lock.writeLock().lock();
-        try {
-            mergeCommitTasks.remove(executor.getLabel());
-        } finally {
-            lock.writeLock().unlock();
-        }
+        finishTaskLookup(executor.getLabel());
 
         long txnId = executor.getTxnId();
         if (!asyncMode && txnId > 0) {
@@ -314,6 +326,32 @@ public class MergeCommitJob implements MergeCommitTaskCallback {
                             tableId.getDbName(), txnId, backendId, e);
                 }
             }
+        }
+    }
+
+    RequestLoadResult getPreviousTaskResult(String label, long backendId, boolean reportRetryableFailures) {
+        if (label == null || label.isEmpty()) {
+            return null;
+        }
+        MergeCommitTask task = mergeCommitTasks.get(label);
+        if (task == null) {
+            AbstractStreamLoadTask registeredTask = GlobalStateMgr.getCurrentState().getStreamLoadMgr().getTaskByLabel(label);
+            if (!(registeredTask instanceof MergeCommitTask mergeCommitTask) || !mergeCommitTask.belongsTo(this)) {
+                return null;
+            }
+            task = mergeCommitTask;
+        }
+        return task.containsBackend(backendId) ? task.getRetryResult(reportRetryableFailures) : null;
+    }
+
+    private void finishTaskLookup(String label) {
+        lock.writeLock().lock();
+        try {
+            if (!tasksAwaitingRegistrationAndFinish.remove(label)) {
+                mergeCommitTasks.remove(label);
+            }
+        } finally {
+            lock.writeLock().unlock();
         }
     }
 

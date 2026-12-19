@@ -35,6 +35,9 @@ class ThreadPoolExecutor;
 }
 
 class StreamLoadContext;
+class FrontendServiceIf;
+class TMergeCommitRequest;
+class TMergeCommitResult;
 
 using BThreadCountDownLatch = GenericCountDownLatch<bthread::Mutex, bthread::ConditionVariable>;
 
@@ -68,7 +71,9 @@ private:
     Status _create_and_wait_async_task(StreamLoadContext* data_ctx);
     Status _execute_write(AsyncAppendDataContext* async_ctx);
     Status _write_data_to_pipe(AsyncAppendDataContext* data_ctx);
-    Status _send_rpc_request(StreamLoadContext* data_ctx);
+    Status _send_rpc_request(StreamLoadContext* data_ctx, std::string& previous_label, bool status_only);
+    static void _call_merge_commit(FrontendServiceIf& client, const TMergeCommitRequest& request,
+                                   TMergeCommitResult& response, bool status_only);
     Status _wait_for_load_finish(StreamLoadContext* data_ctx);
 
     BatchWriteId _batch_write_id;

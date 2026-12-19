@@ -2437,9 +2437,48 @@ public class FrontendServiceImplTest {
                 });
     }
 
-    private void testRequestMergeCommitBase(
-            Consumer<TMergeCommitRequest> setupRequest, Consumer<TMergeCommitResult> verifyResult) throws Exception {
+    @Test
+    public void testMergeCommitReportsPlanningFailureByPreviousLabel() throws TException {
         FrontendServiceImpl impl = new FrontendServiceImpl(exeEnv);
+        TMergeCommitRequest request = newMergeCommitRequest();
+        request.setPrevious_label("previous_label");
+        TableId table = new TableId(request.getDb(), request.getTbl());
+        StreamLoadKvParams loadParams = new StreamLoadKvParams(request.getParams());
+        TStatus failure = new TStatus(TStatusCode.INTERNAL_ERROR);
+        failure.addToError_msgs("Column has no default value. column: event_time");
+        AtomicInteger loadRequests = new AtomicInteger();
+        new MockUp<BatchWriteMgr>() {
+            @Mock
+            public RequestLoadResult requestLoad(TableId tableId, StreamLoadKvParams params, UserIdentity userIdentity,
+                                                 long backendId, String backendHost, String previousLabel) {
+                loadRequests.incrementAndGet();
+                assertEquals(UserIdentity.ROOT, userIdentity);
+                assertEquals(request.getBackend_host(), backendHost);
+                return new RequestLoadResult(getLoadFailure(tableId, params, backendId, previousLabel), null);
+            }
+
+            @Mock
+            public TStatus getLoadFailure(TableId tableId, StreamLoadKvParams params, long backendId, String label) {
+                assertEquals(table, tableId);
+                assertEquals(loadParams, params);
+                assertEquals(request.getBackend_id(), backendId);
+                assertEquals(request.getPrevious_label(), label);
+                return failure;
+            }
+        };
+
+        TMergeCommitResult retry = impl.requestMergeCommit(request);
+        assertEquals(failure, retry.getStatus());
+        Assertions.assertFalse(retry.isSetLabel());
+        assertEquals(1, loadRequests.get());
+
+        TMergeCommitResult lookup = impl.getMergeCommitFailure(request);
+        assertEquals(failure, lookup.getStatus());
+        Assertions.assertFalse(lookup.isSetLabel());
+        assertEquals(1, loadRequests.get());
+    }
+
+    private static TMergeCommitRequest newMergeCommitRequest() {
         TMergeCommitRequest request = new TMergeCommitRequest();
         request.setDb("test");
         request.setTbl("site_access_hour");
@@ -2451,7 +2490,13 @@ public class FrontendServiceImplTest {
         request.putToParams(HTTP_BATCH_WRITE_ASYNC, "true");
         request.putToParams(HTTP_BATCH_WRITE_INTERVAL_MS, "1000");
         request.putToParams(HTTP_BATCH_WRITE_PARALLEL, "4");
+        return request;
+    }
 
+    private void testRequestMergeCommitBase(
+            Consumer<TMergeCommitRequest> setupRequest, Consumer<TMergeCommitResult> verifyResult) throws Exception {
+        FrontendServiceImpl impl = new FrontendServiceImpl(exeEnv);
+        TMergeCommitRequest request = newMergeCommitRequest();
         new MockUp<BatchWriteMgr>() {
 
             @Mock

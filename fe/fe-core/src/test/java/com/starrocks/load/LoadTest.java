@@ -566,6 +566,32 @@ public class LoadTest {
     }
 
     @Test
+    public void testRejectInvalidLoadColumnMappings() {
+        Column source = new Column("source", IntegerType.INT);
+        Column generated = new Column("generated", IntegerType.INT);
+        List<Column> schema = List.of(source, generated);
+        generated.setGeneratedColumnExpr(ColumnIdExpr.create(schema, new SlotRef(null, "source")));
+        Table target = new Table(1L, "target", Table.TableType.OLAP, schema);
+        ImportColumnDesc field = new ImportColumnDesc("source");
+        ImportColumnDesc mapping = new ImportColumnDesc("source", new SlotRef(null, "input"));
+
+        assertInvalidLoadColumnMapping(target, List.of(new ImportColumnDesc("generated")),
+                "generated column: generated can not be specified");
+        assertInvalidLoadColumnMapping(target, List.of(field, new ImportColumnDesc("SOURCE")),
+                "Duplicate column: SOURCE");
+        assertInvalidLoadColumnMapping(target, List.of(mapping, new ImportColumnDesc("SOURCE", new SlotRef(null, "other"))),
+                "Duplicate column mapping: SOURCE");
+        assertInvalidLoadColumnMapping(target, List.of(new ImportColumnDesc("source", new SlotRef(null, "generated"))),
+                "Mapping column can not ref generated column: generated");
+    }
+
+    private static void assertInvalidLoadColumnMapping(Table table, List<ImportColumnDesc> columns, String message) {
+        InvalidLoadColumnMappingException error = Assertions.assertThrows(InvalidLoadColumnMappingException.class,
+                () -> Load.initColumns(table, columns, null));
+        Assertions.assertEquals(message, error.getMessage());
+    }
+
+    @Test
     public void testGeneratedColumnUsesMappingExprBeforeSourceSlot() throws StarRocksException {
         Column c1 = new Column("c1", IntegerType.INT, true, null, true, null, "");
         Column c2 = new Column("c2", IntegerType.INT, true, null, true, null, "");
