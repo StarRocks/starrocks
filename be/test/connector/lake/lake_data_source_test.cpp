@@ -926,11 +926,19 @@ TEST_F(LakeDataSourceTest, could_tablet_internal_parallel_skew_gate) {
 
     int64_t scan_parallelism = 0;
     int64_t splitted_scan_rows = 0;
+    // With the scan ranges filling pipeline_dop, the skew check reads the planner's row counts, not the metadata:
+    // give each range the row count of its tablet.
+    auto with_planner_row_counts = [](std::vector<TScanRangeParams> ranges, const std::vector<int64_t>& row_counts) {
+        for (size_t i = 0; i < ranges.size(); ++i) {
+            ranges[i].scan_range.internal_scan_range.__set_row_count(row_counts[i]);
+        }
+        return ranges;
+    };
 
     // Skewed: one 100-row tablet dwarfs a 2-row tablet; the per-driver ideal share is 51, so 100 > 51 * 1.5.
     auto big = make_tablet(100);
     auto small = make_tablet(2);
-    auto skewed_ranges = create_scan_ranges({big.get(), small.get()});
+    auto skewed_ranges = with_planner_row_counts(create_scan_ranges({big.get(), small.get()}), {100, 2});
 
     // (1) Optimization ON: the skewed big tablet overrides the count gate -> split.
     provider._enable_lake_prepared_physical_split_scan = true;
@@ -951,7 +959,7 @@ TEST_F(LakeDataSourceTest, could_tablet_internal_parallel_skew_gate) {
     // (3) Optimization ON but uniform tablets (50/50): no skew, so the count gate still holds -> no split.
     auto uniform_a = make_tablet(50);
     auto uniform_b = make_tablet(50);
-    auto uniform_ranges = create_scan_ranges({uniform_a.get(), uniform_b.get()});
+    auto uniform_ranges = with_planner_row_counts(create_scan_ranges({uniform_a.get(), uniform_b.get()}), {50, 50});
     provider._enable_lake_prepared_physical_split_scan = true;
     ASSIGN_OR_ABORT(auto could_when_uniform,
                     provider._could_tablet_internal_parallel(uniform_ranges, pipeline_dop, uniform_ranges.size(), mode,
@@ -965,7 +973,7 @@ TEST_F(LakeDataSourceTest, could_tablet_internal_parallel_skew_gate) {
     // its own whole share (100 vs 100 * 1.5) and is NOT flagged as skewed, so the count gate holds and there
     // is no split. Were the denominator the global total (min(4, dop=2)=2), the ideal share would drop to 50
     // and 100 > 50 * 1.5 would spuriously flag this uniform layout as skewed.
-    auto ge_slice = create_scan_ranges({big.get()});
+    auto ge_slice = with_planner_row_counts(create_scan_ranges({big.get()}), {100});
     const size_t fragment_wide_scan_ranges = 4; // > pipeline_dop, mimics 4 driver sequences
     provider._enable_lake_prepared_physical_split_scan = true;
     ASSIGN_OR_ABORT(auto could_when_ge_uniform,
@@ -988,6 +996,82 @@ TEST_F(LakeDataSourceTest, could_tablet_internal_parallel_skew_gate) {
                     provider._could_tablet_internal_parallel(low_ranges, low_dop, low_ranges.size(), mode,
                                                              &scan_parallelism, &splitted_scan_rows));
     EXPECT_FALSE(could_off_lowdop);
+}
+
+// With enough scan ranges to fill pipeline_dop, the skew check decides with the planner's tablet row counts and
+// reads no tablet metadata; without them it reads the metadata. The ranges below name a tablet version that does
+// not exist, so a metadata read surfaces as LakeMetaVersionNotFound.
+TEST_F(LakeDataSourceTest, could_tablet_internal_parallel_skew_gate_uses_planner_row_counts) {
+    auto saved_min_rows = config::tablet_internal_parallel_min_splitted_scan_rows;
+    auto saved_cap_rows = config::lake_prepared_split_max_splitted_scan_rows;
+    auto saved_bytes = config::tablet_internal_parallel_max_splitted_scan_bytes;
+    config::tablet_internal_parallel_min_splitted_scan_rows = 1;
+    config::lake_prepared_split_max_splitted_scan_rows = 4;
+    config::tablet_internal_parallel_max_splitted_scan_bytes = 32;
+    DeferOp restore([&]() {
+        config::tablet_internal_parallel_min_splitted_scan_rows = saved_min_rows;
+        config::lake_prepared_split_max_splitted_scan_rows = saved_cap_rows;
+        config::tablet_internal_parallel_max_splitted_scan_bytes = saved_bytes;
+    });
+
+    auto runtime_state = create_runtime_state_for_test();
+    auto plan_node = create_lake_plan_node();
+    connector::LakeDataSourceProvider provider(plan_node);
+    provider.set_lake_tablet_manager(_tablet_mgr);
+    provider.set_estimated_scan_row_bytes(sizeof(int32_t));
+    provider._runtime_state = runtime_state.get();
+    provider._enable_lake_prepared_physical_split_scan = true;
+
+    const int pipeline_dop = 2;
+    const auto mode = TTabletInternalParallelMode::type::AUTO;
+    auto make_ranges = [&](const std::vector<int64_t>& row_counts) {
+        auto ranges = create_scan_ranges(std::vector<TabletMetadata*>(row_counts.size(), _tablet_metadata.get()));
+        for (size_t i = 0; i < ranges.size(); ++i) {
+            auto& internal_scan_range = ranges[i].scan_range.internal_scan_range;
+            internal_scan_range.__set_version(std::to_string(_tablet_metadata->version() + 100));
+            if (row_counts[i] >= 0) {
+                internal_scan_range.__set_row_count(row_counts[i]);
+            }
+        }
+        return ranges;
+    };
+
+    int64_t scan_parallelism = 0;
+    int64_t splitted_scan_rows = 0;
+
+    // Uniform planner counts: no skew, no split.
+    auto uniform = make_ranges({50, 50});
+    ASSIGN_OR_ABORT(auto could_uniform,
+                    provider._could_tablet_internal_parallel(uniform, pipeline_dop, uniform.size(), mode,
+                                                             &scan_parallelism, &splitted_scan_rows));
+    EXPECT_FALSE(could_uniform);
+
+    // Skewed planner counts: split, with the scan parallelism of the planner's row sum.
+    auto skewed = make_ranges({100, 2});
+    ASSIGN_OR_ABORT(auto could_skewed,
+                    provider._could_tablet_internal_parallel(skewed, pipeline_dop, skewed.size(), mode,
+                                                             &scan_parallelism, &splitted_scan_rows));
+    EXPECT_TRUE(could_skewed);
+    EXPECT_EQ(config::lake_prepared_split_max_splitted_scan_rows, splitted_scan_rows);
+    EXPECT_EQ(102 / splitted_scan_rows, scan_parallelism);
+
+    // A zero planner count (FE has no statistics of the tablet yet) counts as an empty tablet: next to a big tablet it
+    // still flags the skew, and with every count zero there is nothing to split.
+    auto zero = make_ranges({100, 0});
+    ASSIGN_OR_ABORT(auto could_zero, provider._could_tablet_internal_parallel(zero, pipeline_dop, zero.size(), mode,
+                                                                              &scan_parallelism, &splitted_scan_rows));
+    EXPECT_TRUE(could_zero);
+    auto all_zero = make_ranges({0, 0});
+    ASSIGN_OR_ABORT(auto could_all_zero,
+                    provider._could_tablet_internal_parallel(all_zero, pipeline_dop, all_zero.size(), mode,
+                                                             &scan_parallelism, &splitted_scan_rows));
+    EXPECT_FALSE(could_all_zero);
+
+    // A range without a planner count: the metadata decides.
+    auto missing = make_ranges({100, -1});
+    auto could_missing = provider._could_tablet_internal_parallel(missing, pipeline_dop, missing.size(), mode,
+                                                                  &scan_parallelism, &splitted_scan_rows);
+    EXPECT_TRUE(could_missing.status().is_lake_meta_version_not_found()) << could_missing.status();
 }
 
 TEST_F(LakeDataSourceTest, get_tablet_schema) {
