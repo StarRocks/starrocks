@@ -14,6 +14,15 @@
 
 package com.starrocks.sql.analyzer;
 
+import com.starrocks.catalog.Function;
+import com.starrocks.sql.ast.QueryStatement;
+import com.starrocks.sql.ast.SelectRelation;
+import com.starrocks.sql.ast.expression.FunctionCallExpr;
+import com.starrocks.type.ArrayType;
+import com.starrocks.type.PrimitiveType;
+import com.starrocks.type.Type;
+import com.starrocks.type.TypeFactory;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -107,5 +116,42 @@ public class AnalyzeArrayTest {
         // Typed arrays and a NULL element keep working.
         analyzeSuccess("select array_contains([1, 2], NULL)");
         analyzeSuccess("select array_contains(cast(NULL as array<int>), 1)");
+    }
+
+    @Test
+    public void testUntypedNullWithDecimalInArrayContainsAndPosition() {
+        // Issue 84420: untyped NULL with a DecimalV3 argument must resolve to concrete decimal
+        // argument types rather than leaving wildcard decimal args for ImplicitCastRule to reject.
+        Type decimal32 = TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL32, 2, 1);
+        Type decimal64 = TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL64, 10, 2);
+        Type decimal128 = TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL128, 38, 0);
+
+        assertResolvedArrayCallArgs("select array_contains(NULL, 1.5)", new ArrayType(decimal32), decimal32);
+        assertResolvedArrayCallArgs("select array_position(NULL, 1.5)", new ArrayType(decimal32), decimal32);
+        assertResolvedArrayCallArgs("select array_contains(NULL, cast(NULL as decimal(10, 2)))",
+                new ArrayType(decimal64), decimal64);
+        assertResolvedArrayCallArgs("select array_position(NULL, cast(NULL as decimal(10, 2)))",
+                new ArrayType(decimal64), decimal64);
+        assertResolvedArrayCallArgs("select array_contains(NULL, dround(NULL))",
+                new ArrayType(decimal128), decimal128);
+        assertResolvedArrayCallArgs("select array_position(NULL, dround(NULL))",
+                new ArrayType(decimal128), decimal128);
+        // Nested decimal array elements keep using the polymorphic path.
+        assertResolvedArrayCallArgs("select array_contains(NULL, [1.5])",
+                new ArrayType(new ArrayType(decimal32)), new ArrayType(decimal32));
+        assertResolvedArrayCallArgs("select array_position(NULL, [1.5])",
+                new ArrayType(new ArrayType(decimal32)), new ArrayType(decimal32));
+    }
+
+    private static void assertResolvedArrayCallArgs(String sql, Type expectedArg0, Type expectedArg1) {
+        QueryStatement stmt = (QueryStatement) analyzeSuccess(sql);
+        FunctionCallExpr call = (FunctionCallExpr) ((SelectRelation) stmt.getQueryRelation())
+                .getOutputExpression().get(0);
+        Function fn = call.getFn();
+        Assertions.assertNotNull(fn);
+        Assertions.assertEquals(expectedArg0, fn.getArgs()[0]);
+        Assertions.assertEquals(expectedArg1, fn.getArgs()[1]);
+        Assertions.assertFalse(((ArrayType) fn.getArgs()[0]).getItemType().isWildcardDecimal());
+        Assertions.assertFalse(fn.getArgs()[1].isWildcardDecimal());
     }
 }
