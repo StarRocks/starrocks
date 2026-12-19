@@ -3616,6 +3616,16 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static int max_hive_partitions_per_rpc = 5000;
 
+    @ConfField(mutable = true, comment = "Enable pushing down Hive STRING partition filters (=, IN, AND, OR) " +
+            "to HMS via get_partitions_by_filter.")
+    public static boolean enable_hms_partition_filter_pushdown = false;
+
+    @ConfField(mutable = true, comment = "Maximum number of partitions that may be fetched via HMS " +
+            "get_partitions_by_filter before falling back to listPartitionNames (checked by requesting N + 1 " +
+            "partitions, clamped to 32766). Set to 0 to disable filter pushdown, or -1 to pass unlimited (-1) " +
+            "to HMS in environments using a server-side MetaStoreFilterHook that trims partitions after max_parts.")
+    public static int hms_partition_filter_pushdown_max_partitions = 1000;
+
     /**
      * The interval of lazy refreshing remote file's metadata cache
      */
