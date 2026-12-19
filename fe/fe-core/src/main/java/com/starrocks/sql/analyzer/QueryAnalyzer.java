@@ -1555,10 +1555,25 @@ public class QueryAnalyzer {
                 }
             }
 
+            List<String> columnNames = node.getColumnOutputNames();
+            if (columnNames.size() != outputTypes.length) {
+                throw new SemanticException("In definition of view, derived table or common table expression, " +
+                        "VALUES list and column names list have different column counts", node.getPos());
+            }
+
             List<Field> fields = new ArrayList<>();
             for (int fieldIdx = 0; fieldIdx < outputTypes.length; ++fieldIdx) {
+<<<<<<< HEAD
                 fields.add(new Field(node.getColumnOutputNames().get(fieldIdx), outputTypes[fieldIdx],
                         node.getResolveTableName(), rows.isEmpty() ? null : rows.get(0).get(fieldIdx)));
+=======
+                Expr firstValue = rows.isEmpty() ? null : rows.get(0).get(fieldIdx);
+                // A column containing only DEFAULT keeps the placeholder's analyzed type until INSERT planning.
+                Type outputType = outputTypes[fieldIdx] == null ? firstValue.getType() : outputTypes[fieldIdx];
+                fields.add(new Field(columnNames.get(fieldIdx), outputType,
+                        node.getResolveTableName(), firstValue,
+                        true, nullableColumns[fieldIdx]));
+>>>>>>> 3b43926 ([BugFix] Check the column alias count of a VALUES inline table (#87374))
             }
 
             Scope valuesScope = new Scope(RelationId.of(node), new RelationFields(fields));
