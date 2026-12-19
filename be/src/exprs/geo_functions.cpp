@@ -1104,26 +1104,24 @@ StatusOr<ColumnPtr> geo_intersects(FunctionContext* context, const Columns& colu
     return output;
 }
 
-StatusOr<MutableColumnPtr> create_geography_result(FunctionContext* context) {
+StatusOr<ColumnBuilder<TYPE_GEOGRAPHY>> create_geography_result(FunctionContext* context) {
     const auto& type = context->get_return_type();
     if (type.type != TYPE_GEOGRAPHY || !type.geo_type.has_value()) {
         return Status::NotSupported("GEOGRAPHY constructor requires semantic type metadata");
     }
-    GeoColumnDescriptor descriptor{type.geo_type.value()};
-    auto data = GeoColumn::create(std::move(descriptor));
-    RETURN_IF_ERROR(check_geo_boundary<TYPE_GEOGRAPHY>(*data));
-    return NullableColumn::create(std::move(data), NullColumn::create());
+    ColumnBuilder<TYPE_GEOGRAPHY> result(0, GeoColumnDescriptor{type.geo_type.value()});
+    RETURN_IF_ERROR(check_geo_boundary<TYPE_GEOGRAPHY>(*result.data_column_raw_ptr()));
+    return result;
 }
 
-StatusOr<MutableColumnPtr> create_geometry_result(FunctionContext* context) {
+StatusOr<ColumnBuilder<TYPE_GEOMETRY>> create_geometry_result(FunctionContext* context) {
     const auto& type = context->get_return_type();
     if (type.type != TYPE_GEOMETRY || !type.geo_type.has_value()) {
         return Status::NotSupported("GEOMETRY constructor requires semantic type metadata");
     }
-    GeoColumnDescriptor descriptor{type.geo_type.value()};
-    auto data = GeoColumn::create(std::move(descriptor));
-    RETURN_IF_ERROR(check_geo_boundary<TYPE_GEOMETRY>(*data));
-    return NullableColumn::create(std::move(data), NullColumn::create());
+    ColumnBuilder<TYPE_GEOMETRY> result(0, GeoColumnDescriptor{type.geo_type.value()});
+    RETURN_IF_ERROR(check_geo_boundary<TYPE_GEOMETRY>(*result.data_column_raw_ptr()));
+    return result;
 }
 
 struct NativeGeoOverlayArgument {
@@ -1161,8 +1159,7 @@ StatusOr<ColumnPtr> geo_overlay(FunctionContext* context, const Columns& columns
         return Status::InvalidArgument("Polygon overlay requires compatible GEOMETRY CRS descriptors");
     }
     ASSIGN_OR_RETURN(auto result, create_geometry_result(context));
-    const auto* output =
-            down_cast<const GeoColumn*>(down_cast<const NullableColumn*>(result.get())->data_column().get());
+    const auto* output = result.data_column_raw_ptr();
     if (!is_geo_compute_compatible(left.column()->descriptor(), output->descriptor())) {
         return Status::InvalidArgument("Polygon overlay return CRS does not match its inputs");
     }
@@ -1173,7 +1170,7 @@ StatusOr<ColumnPtr> geo_overlay(FunctionContext* context, const Columns& columns
     const size_t rows = constant ? 1 : size;
     for (size_t row = 0; row < rows; ++row) {
         if (left.is_null(row) || right.is_null(row)) {
-            result->append_nulls(1);
+            result.append_null();
             continue;
         }
         std::array<std::unique_ptr<PreparedGeoPolygon>, 2> varying;
@@ -1184,10 +1181,10 @@ StatusOr<ColumnPtr> geo_overlay(FunctionContext* context, const Columns& columns
         ASSIGN_OR_RETURN(auto geometry, a->overlay(*b, kind));
         std::string wkb;
         RETURN_IF_ERROR(WkbCodec::to_wkb(geometry, &wkb, WkbCoordinateSemantics::GEOMETRY_CARTESIAN));
-        result->append_datum(Datum(Slice(wkb)));
+        result.append(Slice(wkb));
     }
-    if (constant) return ConstColumn::create(std::move(result), size);
-    return result;
+    if (constant) return ConstColumn::create(result.build_nullable_column(), size);
+    return result.build_nullable_column();
 }
 
 struct NativeGeoBufferState {
@@ -1204,8 +1201,7 @@ StatusOr<ColumnPtr> geo_buffer(FunctionContext* context, const Columns& columns)
     RETURN_IF_COLUMNS_ONLY_NULL(columns);
     ASSIGN_OR_RETURN(auto input, geo_viewer<TYPE_GEOMETRY>(columns[0]));
     ASSIGN_OR_RETURN(auto result, create_geometry_result(context));
-    const auto* output =
-            down_cast<const GeoColumn*>(down_cast<const NullableColumn*>(result.get())->data_column().get());
+    const auto* output = result.data_column_raw_ptr();
     if (!is_geo_compute_compatible(input.column()->descriptor(), output->descriptor())) {
         return Status::InvalidArgument("ST_Buffer return CRS does not match its input");
     }
@@ -1217,7 +1213,7 @@ StatusOr<ColumnPtr> geo_buffer(FunctionContext* context, const Columns& columns)
     const size_t rows = constant && size != 0 ? 1 : size;
     for (size_t row = 0; row < rows; ++row) {
         if (input.is_null(row) || distances.is_null(row)) {
-            result->append_nulls(1);
+            result.append_null();
             continue;
         }
         const double distance = distances.value(row);
@@ -1238,10 +1234,10 @@ StatusOr<ColumnPtr> geo_buffer(FunctionContext* context, const Columns& columns)
         ASSIGN_OR_RETURN(auto geometry, model->buffer(distance));
         std::string wkb;
         RETURN_IF_ERROR(WkbCodec::to_wkb(geometry, &wkb, WkbCoordinateSemantics::GEOMETRY_CARTESIAN));
-        result->append_datum(Datum(Slice(wkb)));
+        result.append(Slice(wkb));
     }
-    if (constant && size != 0) return ConstColumn::create(std::move(result), size);
-    return result;
+    if (constant && size != 0) return ConstColumn::create(result.build_nullable_column(), size);
+    return result.build_nullable_column();
 }
 
 struct NativeGeoTopologySimplifyState {
@@ -1258,8 +1254,7 @@ StatusOr<ColumnPtr> geo_simplify(FunctionContext* context, const Columns& column
     RETURN_IF_COLUMNS_ONLY_NULL(columns);
     ASSIGN_OR_RETURN(auto input, geo_viewer<TYPE_GEOMETRY>(columns[0]));
     ASSIGN_OR_RETURN(auto result, create_geometry_result(context));
-    const auto* output =
-            down_cast<const GeoColumn*>(down_cast<const NullableColumn*>(result.get())->data_column().get());
+    const auto* output = result.data_column_raw_ptr();
     if (!is_geo_compute_compatible(input.column()->descriptor(), output->descriptor())) {
         return Status::InvalidArgument("ST_SimplifyPreserveTopology return CRS does not match its input");
     }
@@ -1271,7 +1266,7 @@ StatusOr<ColumnPtr> geo_simplify(FunctionContext* context, const Columns& column
     const size_t rows = constant && size != 0 ? 1 : size;
     for (size_t row = 0; row < rows; ++row) {
         if (input.is_null(row) || tolerances.is_null(row)) {
-            result->append_nulls(1);
+            result.append_null();
             continue;
         }
         const double tolerance = tolerances.value(row);
@@ -1292,10 +1287,10 @@ StatusOr<ColumnPtr> geo_simplify(FunctionContext* context, const Columns& column
             model = target->get();
         }
         ASSIGN_OR_RETURN(auto wkb, model->simplify(tolerance));
-        result->append_datum(Datum(Slice(wkb)));
+        result.append(Slice(wkb));
     }
-    if (constant && size != 0) return ConstColumn::create(std::move(result), size);
-    return result;
+    if (constant && size != 0) return ConstColumn::create(result.build_nullable_column(), size);
+    return result.build_nullable_column();
 }
 
 bool is_valid_canonical_geography_point(Slice wkb) {
@@ -1315,12 +1310,12 @@ StatusOr<ColumnPtr> construct_geography(FunctionContext* context, const Columns&
 
     for (size_t row = 0; row < rows; ++row) {
         if (input.is_null(row) || (srid && (srid->is_null(row) || srid->value(row) != kCrs84Srid))) {
-            result->append_nulls(1);
+            result.append_null();
             continue;
         }
         const Slice value = input.value(row);
         if (!text && is_valid_canonical_geography_point(value)) {
-            result->append_datum(Datum(value));
+            result.append(value);
             continue;
         }
         WkbGeometry geometry;
@@ -1329,13 +1324,13 @@ StatusOr<ColumnPtr> construct_geography(FunctionContext* context, const Columns&
         std::string wkb;
         if (status.ok()) status = WkbCodec::to_wkb(geometry, &wkb);
         if (!status.ok()) {
-            result->append_nulls(1);
+            result.append_null();
         } else {
-            result->append_datum(Datum(Slice(wkb)));
+            result.append(Slice(wkb));
         }
     }
-    if (constant) return ConstColumn::create(std::move(result), size);
-    return result;
+    if (constant) return ConstColumn::create(result.build_nullable_column(), size);
+    return result.build_nullable_column();
 }
 
 template <LogicalType InputType>
@@ -1360,13 +1355,13 @@ StatusOr<ColumnPtr> construct_geometry(FunctionContext* context, const Columns& 
     constexpr auto semantics = WkbCoordinateSemantics::GEOMETRY_CARTESIAN;
     for (size_t row = 0; row < rows; ++row) {
         if (input.is_null(row)) {
-            result->append_nulls(1);
+            result.append_null();
             continue;
         }
         const Slice value = input.value(row);
         WkbCoordinate point;
         if (!text && decode_canonical_xy_point(value, &point)) {
-            result->append_datum(Datum(value));
+            result.append(value);
             continue;
         }
         WkbGeometry geometry;
@@ -1375,13 +1370,13 @@ StatusOr<ColumnPtr> construct_geometry(FunctionContext* context, const Columns& 
         std::string wkb;
         if (status.ok()) status = WkbCodec::to_wkb(geometry, &wkb, semantics);
         if (!status.ok()) {
-            result->append_nulls(1);
+            result.append_null();
         } else {
-            result->append_datum(Datum(Slice(wkb)));
+            result.append(Slice(wkb));
         }
     }
-    if (constant) return ConstColumn::create(std::move(result), size);
-    return result;
+    if (constant) return ConstColumn::create(result.build_nullable_column(), size);
+    return result.build_nullable_column();
 }
 
 struct NativeGeoUnaryState {
@@ -1480,16 +1475,15 @@ StatusOr<ColumnPtr> geo_validity(FunctionContext* context, const Columns& column
 }
 
 template <LogicalType Type>
-StatusOr<MutableColumnPtr> create_centroid_result(FunctionContext* context) {
+StatusOr<ColumnBuilder<Type>> create_centroid_result(FunctionContext* context) {
     if (context == nullptr) return Status::InvalidArgument("ST_Centroid requires a function context");
     const auto& type = context->get_return_type();
     if (type.type != Type || !type.geo_type.has_value()) {
         return Status::NotSupported("ST_Centroid requires native GEO return metadata");
     }
-    GeoColumnDescriptor descriptor{type.geo_type.value()};
-    auto data = GeoColumn::create(std::move(descriptor));
-    RETURN_IF_ERROR(check_geo_boundary<Type>(*data));
-    return NullableColumn::create(std::move(data), NullColumn::create());
+    ColumnBuilder<Type> result(0, GeoColumnDescriptor{type.geo_type.value()});
+    RETURN_IF_ERROR(check_geo_boundary<Type>(*result.data_column_raw_ptr()));
+    return result;
 }
 
 template <LogicalType Type>
@@ -1506,7 +1500,7 @@ StatusOr<ColumnPtr> geo_centroid(FunctionContext* context, const Columns& column
     ASSIGN_OR_RETURN(auto result, create_centroid_result<Type>(context));
     for (size_t row = 0; row < rows; ++row) {
         if (input.is_null(row)) {
-            result->append_nulls(1);
+            result.append_null();
             continue;
         }
         WkbGeometry varying_geometry;
@@ -1524,10 +1518,10 @@ StatusOr<ColumnPtr> geo_centroid(FunctionContext* context, const Columns& column
         if (!centroid.empty) point.coordinates.emplace_back(centroid.coordinate);
         std::string wkb;
         RETURN_IF_ERROR(WkbCodec::to_wkb(point, &wkb, semantics));
-        result->append_datum(Datum(Slice(wkb)));
+        result.append(Slice(wkb));
     }
-    if (input.is_constant()) return ConstColumn::create(std::move(result), size);
-    return result;
+    if (input.is_constant()) return ConstColumn::create(result.build_nullable_column(), size);
+    return result.build_nullable_column();
 }
 template <LogicalType OutputType, LogicalType GeoType>
 StatusOr<ColumnPtr> serialize_geo(const Columns& columns, bool text) {
@@ -2377,16 +2371,16 @@ StatusOr<ColumnPtr> GeoFunctions::st_geometry_set_srid(FunctionContext* context,
     ASSIGN_OR_RETURN(auto result, create_geometry_result(context));
     for (size_t row = 0; row < rows; ++row) {
         if (input.is_null(row)) {
-            result->append_nulls(1);
+            result.append_null();
             continue;
         }
         WkbGeometry geometry;
         RETURN_IF_ERROR(WkbCodec::parse_wkb(input.value(row), &geometry, WkbCoordinateSemantics::GEOMETRY_CARTESIAN));
         // Re-tag the existing WKB; ST_SetSRID never changes its coordinate bytes.
-        result->append_datum(Datum(input.value(row)));
+        result.append(input.value(row));
     }
-    if (constant) return ConstColumn::create(std::move(result), size);
-    return result;
+    if (constant) return ConstColumn::create(result.build_nullable_column(), size);
+    return result.build_nullable_column();
 }
 
 StatusOr<ColumnPtr> GeoFunctions::st_geometry_transform(FunctionContext* context, const Columns& columns) {
@@ -2412,7 +2406,7 @@ StatusOr<ColumnPtr> GeoFunctions::st_geometry_transform(FunctionContext* context
     ASSIGN_OR_RETURN(auto result, create_geometry_result(context));
     for (size_t row = 0; row < rows; ++row) {
         if (input.is_null(row)) {
-            result->append_nulls(1);
+            result.append_null();
             continue;
         }
         WkbGeometry geometry;
@@ -2420,10 +2414,10 @@ StatusOr<ColumnPtr> GeoFunctions::st_geometry_transform(FunctionContext* context
         RETURN_IF_ERROR(transform_geometry_coordinates(&geometry, source_srid, target_srid));
         std::string wkb;
         RETURN_IF_ERROR(WkbCodec::to_wkb(geometry, &wkb, WkbCoordinateSemantics::GEOMETRY_CARTESIAN));
-        result->append_datum(Datum(Slice(wkb)));
+        result.append(Slice(wkb));
     }
-    if (constant) return ConstColumn::create(std::move(result), size);
-    return result;
+    if (constant) return ConstColumn::create(result.build_nullable_column(), size);
+    return result.build_nullable_column();
 }
 
 Status GeoFunctions::native_geo_buffer_prepare(FunctionContext* context, FunctionContext::FunctionStateScope scope) {
