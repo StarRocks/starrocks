@@ -162,7 +162,7 @@ This topic introduces the following types of FE configurations:
 - Type: Long
 - Unit: Bytes
 - Is mutable: Yes
-- Description: The primary per-scan byte budget for external-table statistics collection (Iceberg). Each per-(partition, column) statistics scan accumulates the byte size of the splits it opens and stops early once this budget is reached (a soft cap: the last split may overshoot), so an oversized single partition or unpartitioned table is collected as a bounded, degraded sample instead of failing or timing out. A value of `0` or less means this dimension is unlimited. Calibrate against the number of columns collected, because a partition runs one independent scan per column. Set this and `connector_table_analyze_scan_files_cap` and `connector_table_analyze_scan_rows_cap` all to `0` or less to disable bounded-cost collection entirely and fall back to full scans. Can be overridden per statement with `ANALYZE TABLE ... PROPERTIES("scan_bytes_cap" = "...")`.
+- Description: The primary per-scan byte budget for external-table statistics collection (Iceberg and Delta Lake). Each per-(partition, column) statistics scan accumulates the byte size of the splits it opens and stops early once this budget is reached (a soft cap: the last split may overshoot), so an oversized single partition or unpartitioned table is collected as a bounded, degraded sample instead of failing or timing out. A value of `0` or less means this dimension is unlimited. Calibrate against the number of columns collected, because a partition runs one independent scan per column. Set this and `connector_table_analyze_scan_files_cap` and `connector_table_analyze_scan_rows_cap` all to `0` or less to disable bounded-cost collection entirely and fall back to full scans. Can be overridden per statement with `ANALYZE TABLE ... PROPERTIES("scan_bytes_cap" = "...")`.
 - Introduced in: v4.1
 
 ### `connector_table_analyze_scan_files_cap`
@@ -171,7 +171,7 @@ This topic introduces the following types of FE configurations:
 - Type: Long
 - Unit: -
 - Is mutable: Yes
-- Description: The secondary per-scan file-count budget for external-table statistics collection (Iceberg). A statistics scan stops early once it has opened this many files, which caps the cost of a partition made up of a very large number of small files. A value of `0` or less means this dimension is unlimited. Can be overridden per statement with `ANALYZE TABLE ... PROPERTIES("scan_files_cap" = "...")`.
+- Description: The secondary per-scan file-count budget for external-table statistics collection (Iceberg and Delta Lake). A statistics scan stops early once it has opened this many files, which caps the cost of a partition made up of a very large number of small files. A value of `0` or less means this dimension is unlimited. Can be overridden per statement with `ANALYZE TABLE ... PROPERTIES("scan_files_cap" = "...")`.
 - Introduced in: v4.1
 
 ### `connector_table_analyze_scan_rows_cap`
@@ -180,7 +180,7 @@ This topic introduces the following types of FE configurations:
 - Type: Long
 - Unit: -
 - Is mutable: Yes
-- Description: The auxiliary per-scan estimated-row budget for external-table statistics collection (Iceberg). A statistics scan stops early once the estimated number of rows it has scanned reaches this budget. Because per-split row counts can only be estimated (the record count is recorded per file, not per split), this is an auxiliary soft budget rather than the primary control. The default aligns with `connector_table_query_trigger_analyze_small_table_rows`. A value of `0` or less means this dimension is unlimited. Can be overridden per statement with `ANALYZE TABLE ... PROPERTIES("scan_rows_cap" = "...")`.
+- Description: The auxiliary per-scan estimated-row budget for external-table statistics collection (Iceberg and Delta Lake). A statistics scan stops early once the estimated number of rows it has scanned reaches this budget. Because per-split row counts can only be estimated (the record count is recorded per file, not per split), this is an auxiliary soft budget rather than the primary control. The default aligns with `connector_table_query_trigger_analyze_small_table_rows`. A value of `0` or less means this dimension is unlimited. Can be overridden per statement with `ANALYZE TABLE ... PROPERTIES("scan_rows_cap" = "...")`.
 - Introduced in: v4.1
 
 ### `connector_table_analyze_query_timeout`
@@ -242,7 +242,7 @@ This topic introduces the following types of FE configurations:
 - Type: Long
 - Unit: -
 - Is mutable: Yes
-- Description: Bounds how many files an external-table (Iceberg) statistics scan lists when it is cut by the scan caps (`connector_table_analyze_scan_rows_cap`, `connector_table_analyze_scan_files_cap`, `connector_table_analyze_scan_bytes_cap`), as a multiple of `connector_table_analyze_scan_files_cap`. Such a scan picks the files it reads by file-path hash over every file in its scope, which means listing them all. After listing this many times the files cap, FE stops listing and picks the files among those listed so far, which keeps FE planning work bounded on tables with very many files. Because the limit follows the files cap, changing the files cap does not change the share of listed files that is read. A value of `0` or less, or no files cap, means no limit.
+- Description: Bounds how many files an external-table (Iceberg and Delta Lake) statistics scan lists when it is cut by the scan caps (`connector_table_analyze_scan_rows_cap`, `connector_table_analyze_scan_files_cap`, `connector_table_analyze_scan_bytes_cap`), as a multiple of `connector_table_analyze_scan_files_cap`. Such a scan picks the files it reads by file-path hash over every file in its scope, which means listing them all. After listing this many times the files cap, FE stops listing and picks the files among those listed so far, which keeps FE planning work bounded on tables with very many files. Because the limit follows the files cap, changing the files cap does not change the share of listed files that is read. A value of `0` or less, or no files cap, means no limit.
 - Introduced in: -
 
 ### `connector_table_analyze_sample_outlier_budget_ratio`
