@@ -413,6 +413,9 @@ public class ReplicationJob implements GsonPostProcessable {
     protected volatile int taskNum = 0;
     private Map<AgentTask, AgentTask> finishedTasks = Maps.newConcurrentMap();
 
+    // Like finishedTasks, this is leader-session state only. Publish failure before counting the task as finished.
+    protected volatile String firstReplicateSnapshotFailure;
+
     protected Table.TableType getTableType() {
         return tableType;
     }
@@ -651,7 +654,7 @@ public class ReplicationJob implements GsonPostProcessable {
         finishedTasks.put(task, task);
     }
 
-    public void finishReplicateSnapshotTask(ReplicateSnapshotTask task, TFinishTaskRequest request) {
+    public synchronized void finishReplicateSnapshotTask(ReplicateSnapshotTask task, TFinishTaskRequest request) {
         if (!runningTasks.remove(task, task)) {
             LOG.warn("Replicate snapshot task {} is finished, but cannot find it in running tasks", task);
             return;
@@ -661,7 +664,13 @@ public class ReplicationJob implements GsonPostProcessable {
             task.setFinished(true);
         } else {
             task.setFailed(true);
-            task.setErrorMsg(request.getTask_status().getError_msgs().get(0));
+            List<String> errors = request.getTask_status().getError_msgs();
+            String message = errors == null || errors.isEmpty() ? null : errors.get(0);
+            task.setErrorMsg(Strings.isNullOrEmpty(message) ? "Replicate snapshot task failed with status code: "
+                    + request.getTask_status().getStatus_code() : message);
+            if (firstReplicateSnapshotFailure == null) {
+                firstReplicateSnapshotFailure = task.getErrorMsg();
+            }
             LOG.warn("Replicate snapshot task failed, task: {}, error: {}", task, task.getErrorMsg());
         }
 
@@ -1169,7 +1178,8 @@ public class ReplicationJob implements GsonPostProcessable {
      * reports are dropped at the task-queue lookup). Journal-visible fields (state, transactionId,
      * ...) are untouched. Called from ReplicationMgr.onStopped() on leader demotion.
      */
-    protected void resetLeaderSessionTaskState() {
+    protected synchronized void resetLeaderSessionTaskState() {
+        firstReplicateSnapshotFailure = null;
         runningTasks.clear();
         finishedTasks.clear();
         taskNum = 0;

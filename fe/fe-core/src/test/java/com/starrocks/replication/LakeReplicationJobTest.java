@@ -53,6 +53,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -131,6 +132,28 @@ public class LakeReplicationJobTest {
                 "Replication transaction " + job.getTransactionId() + " is not visible in time");
     }
 
+    private ReplicateSnapshotTask copyLakeTaskWithTabletId(ReplicateSnapshotTask task, long tabletId) {
+        TReplicateSnapshotRequest request = task.toThrift();
+        String srcPartitionFullPath = request.isSetSrc_partition_full_path()
+                ? request.getSrc_partition_full_path() : null;
+        return new ReplicateSnapshotTask(task.getBackendId(), task.getDbId(), task.getTableId(), task.getPartitionId(),
+                task.getIndexId(), tabletId, request.getTablet_type(), request.getTransaction_id(),
+                request.getSchema_hash(), request.getVisible_version(), request.getData_version(),
+                request.getSrc_tablet_id(), request.getSrc_tablet_type(), request.getSrc_schema_hash(),
+                request.getSrc_visible_version(), request.getEncryption_meta(), request.getVirtual_tablet_id(),
+                request.getSrc_db_id(), request.getSrc_table_id(), request.getSrc_partition_id(), srcPartitionFullPath);
+    }
+
+    private TFinishTaskRequest buildFinishTaskRequest(TStatusCode statusCode, String errorMessage) {
+        TStatus status = new TStatus(statusCode);
+        if (errorMessage != null) {
+            status.addToError_msgs(errorMessage);
+        }
+        TFinishTaskRequest request = new TFinishTaskRequest();
+        request.setTask_status(status);
+        return request;
+    }
+
     @Test
     public void testNormal() throws Exception {
         Assertions.assertFalse(ReplicationJobState.INITIALIZING.equals(job));
@@ -207,19 +230,101 @@ public class LakeReplicationJobTest {
         job.run();
 
         Map<AgentTask, AgentTask> runningTasks = Deencapsulation.getField(job, "runningTasks");
-
         Assertions.assertEquals(ReplicationJobState.REPLICATING, job.getState());
 
-        for (AgentTask task : runningTasks.values()) {
-            TFinishTaskRequest request = new TFinishTaskRequest();
-            TStatus status = new TStatus(TStatusCode.INTERNAL_ERROR);
-            status.addToError_msgs("failed");
-            request.setTask_status(status);
-            job.finishReplicateSnapshotTask((ReplicateSnapshotTask) task, request);
-        }
+        ReplicateSnapshotTask firstTask = (ReplicateSnapshotTask) runningTasks.values().iterator().next();
+        ReplicateSnapshotTask secondTask = copyLakeTaskWithTabletId(firstTask, firstTask.getTabletId() + 1);
+        runningTasks.put(secondTask, secondTask);
+        Deencapsulation.setField(job, "taskNum", runningTasks.size());
+
+        String firstFailure = "first replication failure";
+        job.finishReplicateSnapshotTask(firstTask,
+                buildFinishTaskRequest(TStatusCode.INTERNAL_ERROR, firstFailure));
+        job.finishReplicateSnapshotTask(secondTask,
+                buildFinishTaskRequest(TStatusCode.INTERNAL_ERROR, "second replication failure"));
 
         job.run();
         Assertions.assertEquals(ReplicationJobState.ABORTED, job.getState());
+        Assertions.assertEquals(firstFailure, job.getErrorMessage());
+    }
+
+    @Test
+    public void testLastFailureDuringCompletionCheck() throws Exception {
+        // Deliver the final callback inside the completion check to reproduce the interleaving
+        // deterministically, without timing sleeps or background threads.
+        job.run();
+        Assertions.assertEquals(ReplicationJobState.REPLICATING, job.getState());
+        Assertions.assertEquals(1, job.getRunningTaskNum());
+        Map<AgentTask, AgentTask> runningTasks = Deencapsulation.getField(job, "runningTasks");
+        ReplicateSnapshotTask task = (ReplicateSnapshotTask) runningTasks.values().iterator().next();
+        new MockUp<ReplicationJob>() {
+            @Mock
+            protected boolean isAllTaskFinished() {
+                job.finishReplicateSnapshotTask(task, buildFinishTaskRequest(TStatusCode.INTERNAL_ERROR, null));
+                return job.getFinishedTaskNum() == job.getTotalTaskNum();
+            }
+        };
+        job.run();
+        Assertions.assertEquals(ReplicationJobState.ABORTED, job.getState());
+        Assertions.assertEquals("Replicate snapshot task failed with status code: INTERNAL_ERROR", job.getErrorMessage());
+    }
+
+    @Test
+    public void testMixedTaskResultsAbortBeforeAllTasksFinish() throws Exception {
+        job.run();
+        Assertions.assertEquals(ReplicationJobState.REPLICATING, job.getState());
+
+        Map<AgentTask, AgentTask> runningTasks = Deencapsulation.getField(job, "runningTasks");
+        ReplicateSnapshotTask successTask = (ReplicateSnapshotTask) runningTasks.values().iterator().next();
+        ReplicateSnapshotTask failedTask = copyLakeTaskWithTabletId(successTask, successTask.getTabletId() + 1);
+        ReplicateSnapshotTask unfinishedTask = copyLakeTaskWithTabletId(successTask, successTask.getTabletId() + 2);
+        runningTasks.put(failedTask, failedTask);
+        runningTasks.put(unfinishedTask, unfinishedTask);
+        Deencapsulation.setField(job, "taskNum", runningTasks.size());
+
+        job.finishReplicateSnapshotTask(successTask, buildFinishTaskRequest(TStatusCode.OK, null));
+        String failure = "LAKE_REPLICATION_SOURCE_HAS_HISTORICAL_ROWSET_SCHEMA: tablet test failure";
+        job.finishReplicateSnapshotTask(failedTask,
+                buildFinishTaskRequest(TStatusCode.NOT_IMPLEMENTED_ERROR, failure));
+
+        Assertions.assertEquals(1, job.getRunningTaskNum());
+        Assertions.assertEquals(2, job.getFinishedTaskNum());
+
+        job.run();
+
+        Assertions.assertEquals(ReplicationJobState.ABORTED, job.getState());
+        Assertions.assertEquals(failure, job.getErrorMessage());
+        Assertions.assertEquals(0, job.getRunningTaskNum());
+        Assertions.assertEquals(10, partition.getDefaultPhysicalPartition().getVisibleVersion());
+        Assertions.assertEquals(8, partition.getDefaultPhysicalPartition().getDataVersion());
+    }
+
+    @Test
+    public void testEmptyErrorsAndDuplicateReport() {
+        job.run();
+        ReplicateSnapshotTask task = (ReplicateSnapshotTask) job.runningTasks.values().iterator().next();
+        TFinishTaskRequest failure = buildFinishTaskRequest(TStatusCode.INTERNAL_ERROR, null);
+        failure.getTask_status().setError_msgs(Collections.emptyList());
+        job.finishReplicateSnapshotTask(task, failure);
+        job.finishReplicateSnapshotTask(task, buildFinishTaskRequest(TStatusCode.OK, null));
+        job.run();
+        Assertions.assertEquals(ReplicationJobState.ABORTED, job.getState());
+        Assertions.assertEquals("Replicate snapshot task failed with status code: INTERNAL_ERROR", job.getErrorMessage());
+    }
+
+    @Test
+    public void testFailureDoesNotSurviveLeaderSessionReset() {
+        job.run();
+        ReplicateSnapshotTask oldTask = (ReplicateSnapshotTask) job.runningTasks.values().iterator().next();
+        job.finishReplicateSnapshotTask(oldTask, buildFinishTaskRequest(TStatusCode.INTERNAL_ERROR, "old failure"));
+        job.resetLeaderSessionTaskState();
+        job.finishReplicateSnapshotTask(oldTask, buildFinishTaskRequest(TStatusCode.INTERNAL_ERROR, "late failure"));
+        job.run();
+        Assertions.assertEquals(ReplicationJobState.REPLICATING, job.getState());
+        ReplicateSnapshotTask retry = (ReplicateSnapshotTask) job.runningTasks.values().iterator().next();
+        job.finishReplicateSnapshotTask(retry, buildFinishTaskRequest(TStatusCode.OK, null));
+        job.run();
+        Assertions.assertEquals(ReplicationJobState.COMMITTED, job.getState());
     }
 
     @Test
