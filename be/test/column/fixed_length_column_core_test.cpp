@@ -43,14 +43,21 @@ TEST(FixedLengthColumnCoreTest, CompareAtDoubleWithNan) {
     lhs->append(nan);
     lhs->append(nan);
     lhs->append(2.0);
+    lhs->append(nan);
+    lhs->append(nan);
 
     rhs->append(0.0);
     rhs->append(1.0);
     rhs->append(nan);
+    rhs->append(nan);
+    rhs->append(std::numeric_limits<double>::infinity());
 
-    EXPECT_EQ(0, lhs->compare_at(0, 0, *rhs, -1));
-    EXPECT_LT(lhs->compare_at(1, 1, *rhs, -1), 0);
-    EXPECT_GT(lhs->compare_at(2, 2, *rhs, -1), 0);
+    // Sorting treats NaN as equal to NaN and above every numeric value.
+    EXPECT_GT(lhs->compare_at(0, 0, *rhs, -1), 0);
+    EXPECT_GT(lhs->compare_at(1, 1, *rhs, -1), 0);
+    EXPECT_LT(lhs->compare_at(2, 2, *rhs, -1), 0);
+    EXPECT_EQ(0, lhs->compare_at(3, 3, *rhs, -1));
+    EXPECT_GT(lhs->compare_at(4, 4, *rhs, -1), 0);
 }
 
 TEST(FixedLengthColumnCoreTest, DefaultValueDateTimestamp) {
