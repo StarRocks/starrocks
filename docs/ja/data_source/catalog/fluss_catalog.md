@@ -15,7 +15,12 @@ Fluss catalog は、データを StarRocks にロードせずに Apache Fluss �
 
 ## 使用上の注意
 
-現在のバージョンでは、Fluss catalog は DataLake が有効で、lake storage として Apache Paimon を使用する Fluss テーブルのクエリのみをサポートします。
+現在のバージョンでは：
+
+- DataLake が有効で、lake storage として Apache Paimon を使用するテーブルに対する通常のクエリは、lake snapshot とその後の Fluss ログを読み取ります（Union read）。lake snapshot がまだない場合は、DataLake が無効なテーブルと同様に Fluss のみから読み取ります。
+- Fluss のみから読み取る場合、ログテーブルは保持されているログを、主キーテーブルは現在の行を読み取ります。BE は tablet server 上で各バケットの最新の KV 状態をスキャンします。各バケットは、そのスキャンを開始した時点の状態で読み取られます。lake storage が Paimon 以外の主キーテーブルは、常にこの方法で読み取られます。
+- DataLake が有効で、lake storage が Paimon 以外のログテーブルに対する通常のクエリは、lake に最初の snapshot ができるまで Fluss のみから読み取ります。その後は、Fluss のみの読み取りでは lake 内の行が欠けるため、クエリは失敗します。`$rt` を使用すると、lake snapshot より後の Fluss ログを読み取れます。
+- `$lake` と `$rt` は、DataLake が有効なログテーブルにのみ使用できます。`$lake` と Union read には lake storage として Paimon が必要です。`$rt` は任意の lake storage で使用でき、lake snapshot を必要としません。
 
 ## Fluss catalog の作成
 
@@ -155,12 +160,12 @@ DROP CATALOG fluss_catalog;
 3. [SELECT](../../sql-reference/sql-statements/table_bucket_part_index/SELECT/SELECT.md) を使用して Fluss テーブルをクエリします。
 
    ```SQL
-   -- Union read: lake の履歴データと Fluss のリアルタイムデータ。
+   -- 通常のクエリ: lake storage が Paimon で lake snapshot がある場合は Union read（lake の履歴データと Fluss のリアルタイムデータ）。それ以外の場合は「使用上の注意」を参照してください。
    SELECT * FROM <table_name>;
 
    -- Lake read: lake の履歴データのみ。
    SELECT * FROM <table_name>$lake;
 
-   -- Real-time read: Fluss のリアルタイムデータのみ。
+   -- Real-time read: lake snapshot 以降の Fluss ログ。
    SELECT * FROM <table_name>$rt;
    ```
