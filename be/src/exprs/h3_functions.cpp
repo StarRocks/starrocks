@@ -552,16 +552,11 @@ StatusOr<ColumnPtr> GeoFunctions::h3_to_boundary(FunctionContext* context, const
     ColumnViewer<TYPE_BIGINT> input(columns[0]);
     const bool constant = columns[0]->is_constant();
     const size_t rows = constant ? 1 : size;
-    auto data = GeoColumn::create(std::move(descriptor));
-    auto nulls = NullColumn::create();
-    data->reserve(rows);
-    auto& null_data = nulls->get_data();
-    null_data.resize(rows, 0);
+    ColumnBuilder<TYPE_GEOGRAPHY> result(rows, std::move(descriptor));
     H3BoundaryWkb wkb;
     for (size_t row = 0; row < rows; ++row) {
         if (input.is_null(row)) {
-            data->append_default();
-            null_data[row] = 1;
+            result.append_null();
             continue;
         }
         ASSIGN_OR_RETURN(const H3Index cell, h3_cell(input.value(row)));
@@ -569,11 +564,10 @@ StatusOr<ColumnPtr> GeoFunctions::h3_to_boundary(FunctionContext* context, const
         const H3Error error = cellToBoundary(cell, &boundary);
         if (error != E_SUCCESS) return h3_error("H3_ToBoundary", error);
         RETURN_IF_ERROR(wkb.encode(boundary));
-        data->append_wkb(wkb.slice());
+        result.append(wkb.slice());
     }
-    auto result = NullableColumn::create(std::move(data), std::move(nulls));
-    if (constant) return ConstColumn::create(std::move(result), size);
-    return result;
+    if (constant) return ConstColumn::create(result.build_nullable_column(), size);
+    return result.build_nullable_column();
 }
 
 namespace {
