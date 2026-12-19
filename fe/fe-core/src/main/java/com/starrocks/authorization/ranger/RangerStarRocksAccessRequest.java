@@ -24,6 +24,9 @@ import java.util.Date;
 import java.util.Set;
 
 public class RangerStarRocksAccessRequest extends RangerAccessRequestImpl {
+    /** The cluster name of a request when the Ranger plugin has none configured. */
+    public static final String DEFAULT_CLUSTER_NAME = "starrocks";
+
     private static final Logger LOG = LogManager.getLogger(RangerStarRocksAccessRequest.class);
 
     private RangerStarRocksAccessRequest() {
@@ -32,7 +35,8 @@ public class RangerStarRocksAccessRequest extends RangerAccessRequestImpl {
     public static RangerStarRocksAccessRequest createAccessRequest(RangerAccessResourceImpl resource,
                                                                    UserIdentity user,
                                                                    Set<String> groups,
-                                                                   String accessType) {
+                                                                   String accessType,
+                                                                   String clusterName) {
         RangerStarRocksAccessRequest request = new RangerStarRocksAccessRequest();
         request.setUser(user.getUser());
         request.setUserGroups(groups);
@@ -40,11 +44,21 @@ public class RangerStarRocksAccessRequest extends RangerAccessRequestImpl {
         request.setResource(resource);
         request.setClientIPAddress(user.getHost());
         request.setClientType("starrocks");
-        request.setClusterName("starrocks");
+        request.setClusterName(resolveClusterName(clusterName));
         request.setAccessTime(new Date());
 
         LOG.debug("RangerStarRocksAccessRequest | " + request);
 
         return request;
+    }
+
+    /**
+     * The cluster name that Ranger audit shows and that policy conditions such as {@code accessed-from-cluster} match:
+     * the one configured for the plugin with {@code ranger.plugin.<service type>.access.cluster.name}, or
+     * {@value #DEFAULT_CLUSTER_NAME} if none is configured.
+     */
+    static String resolveClusterName(String configuredClusterName) {
+        return configuredClusterName == null || configuredClusterName.isBlank()
+                ? DEFAULT_CLUSTER_NAME : configuredClusterName;
     }
 }
