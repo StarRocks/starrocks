@@ -69,9 +69,11 @@ public class TableStatsCacheLoader implements AsyncCacheLoader<TableStatsCacheKe
                         pids.clear();
                     }
                 }
-                List<TStatisticData> statisticData = statisticExecutor.queryTableStats(connectContext, tableId, pids);
-                for (TStatisticData data : statisticData) {
-                    result.put(new TableStatsCacheKey(tableId, data.partitionId), Optional.of(data.rowCount));
+                if (!pids.isEmpty()) {
+                    List<TStatisticData> statisticData = statisticExecutor.queryTableStats(connectContext, tableId, pids);
+                    for (TStatisticData data : statisticData) {
+                        result.put(new TableStatsCacheKey(tableId, data.partitionId), Optional.of(data.rowCount));
+                    }
                 }
                 for (TableStatsCacheKey key : cacheKey) {
                     if (!result.containsKey(key)) {
