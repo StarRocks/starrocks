@@ -128,14 +128,16 @@ class GeoMetadataReplayTest {
         return Stream.of(PrimitiveType.GEOGRAPHY, PrimitiveType.GEOMETRY).flatMap(kind ->
                 Stream.of(OperationType.OP_MODIFY_VIEW_DEF, OperationType.OP_ADD_FUNCTION_V2,
                         OperationType.OP_CREATE_TABLE_V2).flatMap(op ->
-                        Stream.of(true, false).map(ignore -> Arguments.of(kind, op, ignore))));
+                        Stream.of(true, false).flatMap(ignore -> Stream.of("shape", "missing", "srid")
+                                .map(problem -> Arguments.of(kind, op, ignore, problem)))));
     }
 
     @ParameterizedTest
     @MethodSource("replayCases")
-    void testMalformedDescriptorHonorsOpcodePolicy(PrimitiveType kind, short op, boolean ignore) throws Exception {
+    void testMalformedDescriptorHonorsOpcodePolicy(PrimitiveType kind, short op, boolean ignore, String problem)
+            throws Exception {
         Config.metadata_journal_ignore_replay_failure = ignore;
-        checkReplay(kind, op, ignore && op != OperationType.OP_CREATE_TABLE_V2);
+        checkReplay(kind, op, ignore && op != OperationType.OP_CREATE_TABLE_V2, problem);
     }
 
     @ParameterizedTest
@@ -143,17 +145,17 @@ class GeoMetadataReplayTest {
     void testExplicitSkipIdOverridesNonIgnorableCreate(boolean matchingId) throws Exception {
         Config.metadata_journal_ignore_replay_failure = false;
         Config.metadata_journal_skip_bad_journal_ids = Long.toString(matchingId ? BAD_JOURNAL_ID : NEXT_JOURNAL_ID);
-        checkReplay(PrimitiveType.GEOMETRY, OperationType.OP_CREATE_TABLE_V2, matchingId);
+        checkReplay(PrimitiveType.GEOMETRY, OperationType.OP_CREATE_TABLE_V2, matchingId, "missing");
     }
 
     @Test
     void testRecoveryModeOverridesNonIgnorableCreate() throws Exception {
         Config.metadata_journal_ignore_replay_failure = false;
         Config.metadata_enable_recovery_mode = true;
-        checkReplay(PrimitiveType.GEOGRAPHY, OperationType.OP_CREATE_TABLE_V2, true);
+        checkReplay(PrimitiveType.GEOGRAPHY, OperationType.OP_CREATE_TABLE_V2, true, "srid");
     }
 
-    private void checkReplay(PrimitiveType kind, short op, boolean skipped) throws Exception {
+    private void checkReplay(PrimitiveType kind, short op, boolean skipped, String problem) throws Exception {
         GeoTypeDescriptor descriptor = kind == PrimitiveType.GEOMETRY ? GeoTypeDescriptor.geometry("EPSG:3857")
                 : new GeoTypeDescriptor(GeoTypeDescriptor.LogicalType.GEOGRAPHY,
                         GeoTypeDescriptor.EdgeAlgorithm.SPHERICAL,
@@ -176,7 +178,7 @@ class GeoMetadataReplayTest {
         String viewBefore = GsonUtils.GSON.toJson(view);
         String functionBefore = GsonUtils.GSON.toJson(function);
 
-        JsonObject bad = corruptRecord(op, db, view, function, type);
+        JsonObject bad = corruptRecord(op, db, view, function, type, problem);
         View nextView = new View(10004, "following", List.of(new Column("n", IntegerType.INT, false)));
         nextView.setInlineViewDefWithSqlMode("SELECT 7 AS n", 0);
         Map<Long, byte[]> records = Map.of(BAD_JOURNAL_ID, record(op, bad), NEXT_JOURNAL_ID,
@@ -223,7 +225,8 @@ class GeoMetadataReplayTest {
         }
     }
 
-    private JsonObject corruptRecord(short op, Database db, View view, SqlFunction function, ScalarType type) {
+    private JsonObject corruptRecord(short op, Database db, View view, SqlFunction function, ScalarType type,
+                                     String problem) {
         JsonObject payload;
         JsonObject geoType;
         String replacementSql = function.getSql().replace("wkt", "'POINT (9 9)'");
@@ -247,7 +250,12 @@ class GeoMetadataReplayTest {
                     .getAsJsonObject().getAsJsonObject("type");
         }
         assertEquals("GeoType", geoType.get("clazz").getAsString());
-        geoType.add("geo", new JsonArray());
+        switch (problem) {
+            case "shape" -> geoType.add("geo", new JsonArray());
+            case "missing" -> geoType.remove("geo");
+            case "srid" -> geoType.getAsJsonObject("geo").addProperty("srid", -1);
+            default -> throw new AssertionError(problem);
+        }
         return payload;
     }
 

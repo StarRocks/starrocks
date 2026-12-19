@@ -22,6 +22,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.Range;
 import com.starrocks.encryption.EncryptionKeyPBAdapter;
 import com.starrocks.persist.gson.internal.ColumnIdAdapter;
+import com.starrocks.persist.gson.internal.GeoTypeAdapterFactory;
 import com.starrocks.persist.gson.internal.GuavaMultimapAdapter;
 import com.starrocks.persist.gson.internal.GuavaTableAdapter;
 import com.starrocks.persist.gson.internal.MapTypeDeserializer;
@@ -61,6 +62,7 @@ public class DefaultGsonBuilderFactory implements IGsonBuilderFactory {
                 .registerTypeHierarchyAdapter(ColumnId.class, new ColumnIdAdapter())
                 .registerTypeHierarchyAdapter(Range.class, new RangeAdapter())
                 .registerTypeAdapterFactory(new ProcessHookTypeAdapterFactory())
+                .registerTypeAdapterFactory(new GeoTypeAdapterFactory())
                 // For call constructor with selectedFields
                 .registerTypeAdapter(MapType.class, new MapTypeDeserializer())
                 .registerTypeAdapter(StructType.class, new StructTypeDeserializer());
