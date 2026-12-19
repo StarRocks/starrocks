@@ -182,6 +182,139 @@ TEST_F(ReplicationSchemaUtilsTest, TypeChangeIsRejected) {
     EXPECT_TRUE(build().is_not_supported());
 }
 
+TEST_F(ReplicationSchemaUtilsTest, StructuralDifferenceIncludesValuesAndCurrentPeer) {
+    auto* column = history()->mutable_column(1);
+    column->set_type("BIGINT");
+    column->set_length(64);
+    column->set_precision(18);
+    column->set_frac(3);
+    column->set_is_nullable(false);
+    const auto status = build();
+    ASSERT_TRUE(status.is_not_supported());
+    const auto message = status.to_string();
+    EXPECT_NE(std::string::npos, message.find("column identity/definition changed: schema_id=101 column_uid=2"));
+    EXPECT_NE(std::string::npos, message.find("peer_schema_id=103 peer_origin=current source_current_schema_id=103"));
+    EXPECT_NE(std::string::npos, message.find("type=changed(present:BIGINT->present:INT)"));
+    EXPECT_NE(std::string::npos, message.find("length=present:64->absent:0"));
+    EXPECT_NE(std::string::npos, message.find("precision=present:18->absent:0"));
+    EXPECT_NE(std::string::npos, message.find("frac=present:3->absent:0"));
+    EXPECT_NE(std::string::npos, message.find("is_nullable=present:false->present:true"));
+}
+
+TEST_F(ReplicationSchemaUtilsTest, AggregationPresenceAndCaseAreNotNormalized) {
+    history()->mutable_column(1)->set_aggregation("none");
+    auto status = build();
+    ASSERT_TRUE(status.is_not_supported());
+    EXPECT_NE(std::string::npos, status.to_string().find("aggregation=changed(present:none->absent)"));
+    source.mutable_schema()->mutable_column(1)->set_aggregation("none");
+    target.mutable_schema()->mutable_column(1)->set_aggregation("none");
+    history()->mutable_column(1)->set_aggregation("NONE");
+    status = build();
+    ASSERT_TRUE(status.is_not_supported());
+    EXPECT_NE(std::string::npos, status.to_string().find("aggregation=changed(present:NONE->present:none)"));
+}
+
+TEST_F(ReplicationSchemaUtilsTest, ExplicitScalarDefaultsStillEquivalent) {
+    history()->mutable_column(1)->set_length(0);
+    history()->mutable_column(1)->set_precision(0);
+    history()->mutable_column(1)->set_visible(true);
+    history()->mutable_column(1)->set_has_bitmap_index(false);
+    history()->mutable_column(1)->set_aggregation("");
+    ASSERT_OK(build());
+}
+
+TEST_F(ReplicationSchemaUtilsTest, HistoricalPeerIsFirstReferencedDefinitionNotCurrent) {
+    auto& older = (*source.mutable_historical_schemas())[99];
+    older.CopyFrom(*history());
+    older.set_id(99);
+    source.add_rowsets()->set_id(3);
+    (*source.mutable_rowset_to_schema())[3] = 99;
+    history()->mutable_column(3)->set_length(128);
+    const auto status = build();
+    ASSERT_TRUE(status.is_not_supported());
+    EXPECT_NE(std::string::npos,
+              status.to_string().find("schema_id=101 column_uid=3 peer_schema_id=99 peer_origin=historical "
+                                      "source_current_schema_id=103"));
+    EXPECT_NE(std::string::npos, status.to_string().find("length=present:128->absent:0"));
+}
+
+TEST_F(ReplicationSchemaUtilsTest, NestedDifferencesRedactNamesDefaultsAndExpressions) {
+    for (auto* schema : {source.mutable_schema(), target.mutable_schema(), history()}) {
+        auto* column = schema->mutable_column(1);
+        column->set_type("STRUCT");
+        auto* child = column->add_children_columns();
+        child->set_unique_id(10);
+        child->set_name("peer_secret_child");
+        child->set_type("INT");
+    }
+    auto* child = history()->mutable_column(1)->mutable_children_columns(0);
+    child->set_unique_id(11);
+    child->set_name("source_secret_child");
+    child->set_default_value("credential_secret");
+    child->set_referenced_column("expression_secret");
+    child->set_type("unvalidated_type_secret");
+    child->set_aggregation("unvalidated_aggregation_secret");
+    history()->mutable_column(1)->mutable_agg_state_desc()->set_agg_func_name("function_secret");
+    const auto status = build();
+    ASSERT_TRUE(status.is_not_supported());
+    const auto message = status.to_string();
+    EXPECT_NE(std::string::npos, message.find("children_columns[0].unique_id=11->10"));
+    EXPECT_NE(std::string::npos, message.find("children_columns[0].default_value=changed(present:redacted(bytes=17)"));
+    EXPECT_NE(std::string::npos, message.find("agg_state_desc=changed(present->absent;redacted)"));
+    EXPECT_EQ(std::string::npos, message.find("secret"));
+}
+
+TEST_F(ReplicationSchemaUtilsTest, DeepNestedDifferenceStillRejectsAndTruncatesDiagnostics) {
+    for (auto* schema : {source.mutable_schema(), target.mutable_schema(), history()}) {
+        auto* column = schema->mutable_column(1);
+        for (int depth = 0; depth < 6; ++depth) {
+            column->set_type("STRUCT");
+            column = column->add_children_columns();
+            column->set_unique_id(10 + depth);
+            column->set_name("nested_sensitive_name");
+            column->set_type("INT");
+        }
+    }
+    auto* leaf = history()->mutable_column(1);
+    for (int depth = 0; depth < 6; ++depth) leaf = leaf->mutable_children_columns(0);
+    leaf->set_default_value("deep_sensitive_default");
+    leaf->set_referenced_column("deep_sensitive_expression");
+    const auto status = build();
+    ASSERT_TRUE(status.is_not_supported());
+    const auto message = status.to_string();
+    EXPECT_NE(std::string::npos, message.find("truncated=true"));
+    EXPECT_EQ(std::string::npos, message.find("sensitive"));
+    EXPECT_LT(message.size(), 1536);
+}
+
+TEST_F(ReplicationSchemaUtilsTest, DiagnosticOutputAndNestedTraversalAreBounded) {
+    const std::string secret(100000, 'z');
+    for (auto* schema : {source.mutable_schema(), target.mutable_schema(), history()}) {
+        auto* column = schema->mutable_column(1);
+        column->set_type("STRUCT");
+        for (int i = 0; i < 20; ++i) {
+            auto* child = column->add_children_columns();
+            child->set_unique_id(10 + i);
+            child->set_name("child" + std::to_string(i));
+            child->set_type("INT");
+        }
+    }
+    auto* column = history()->mutable_column(1);
+    column->set_default_value(secret);
+    for (auto& child : *column->mutable_children_columns()) {
+        child.set_default_value(secret);
+        child.set_referenced_column(secret);
+        child.set_aggregation(secret);
+    }
+    const auto status = build();
+    ASSERT_TRUE(status.is_not_supported());
+    const auto message = status.to_string();
+    EXPECT_LT(message.size(), 1536);
+    EXPECT_NE(std::string::npos, message.find("truncated=true"));
+    EXPECT_EQ(std::string::npos, message.find(std::string(32, 'z')));
+    EXPECT_EQ(message, build().to_string());
+}
+
 TEST_F(ReplicationSchemaUtilsTest, DefaultChangeIsRejected) {
     history()->mutable_column(1)->set_default_value("7");
     EXPECT_TRUE(build().is_not_supported());
