@@ -20,9 +20,11 @@
 #include <algorithm>
 #include <charconv>
 #include <new>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
+#include "base/time/timezone_utils.h"
 #include "base/utility/defer_op.h"
 #include "column/chunk.h"
 #include "fs/credential/cloud_configuration_factory.h"
@@ -47,6 +49,31 @@ StatusOr<int64_t> parse_param(const std::map<std::string, std::string>& params, 
         return Status::InvalidArgument(std::string("Invalid ODPS split parameter: ") + key);
     }
     return number;
+}
+
+// OdpsTable sends a region, Z, or a normalized ZoneOffset. Java permits seconds
+// and offsets up to 18 hours, beyond the fixed offsets accepted by TimezoneUtils.
+bool resolve_session_timezone(std::string_view zone, cctz::time_zone& result) {
+    if (zone == "Z") {
+        result = cctz::utc_time_zone();
+        return true;
+    }
+    if (!zone.starts_with('+') && !zone.starts_with('-')) {
+        return TimezoneUtils::find_cctz_time_zone(zone, result);
+    }
+    if (zone.size() != 6 && zone.size() != 9) return false;
+    int seconds = 0;
+    for (size_t i = 1; i < zone.size(); i += 3) {
+        if (i > 1 && zone[i - 1] != ':') return false;
+        const unsigned tens = zone[i] - '0';
+        const unsigned units = zone[i + 1] - '0';
+        if (tens > 5 || units > 9) return false;
+        seconds = seconds * 60 + tens * 10 + units;
+    }
+    if (zone.size() == 6) seconds *= 60;
+    if (seconds > 18 * 3600) return false;
+    result = cctz::fixed_time_zone(cctz::seconds(zone.front() == '-' ? -seconds : seconds));
+    return true;
 }
 
 Status from_arrow(const arrow::Status& status) {
@@ -114,8 +141,10 @@ Status OdpsNativeScanner::do_init(RuntimeState* state, const HdfsScannerContext&
     // Amortize IPC and ZSTD work over two chunks without enlarging already large batches.
     // read_chunk() still emits at most one SR chunk. Keep the byte limit for wide projections.
     constexpr int kMaxBatchRowsForTwoChunks = 8192;
-    const int chunk_rows = state->chunk_size();
-    _split.batch_rows = chunk_rows > 0 && chunk_rows <= kMaxBatchRowsForTwoChunks / 2 ? chunk_rows * 2 : chunk_rows;
+    constexpr int kTunnelMaxBatchRows = 20000;
+    const int rows = state->chunk_size();
+    const int batch_rows = rows > 0 && rows <= kMaxBatchRowsForTwoChunks / 2 ? rows * 2 : rows;
+    _split.batch_rows = std::min(batch_rows, kTunnelMaxBatchRows);
     _split.batch_raw_size = 4 * 1024 * 1024;
     return Status::OK();
 }
@@ -163,7 +192,14 @@ Status OdpsNativeScanner::do_open(RuntimeState* state) try {
         return Status::InvalidArgument("ODPS native scan requires a nonempty projection of physical columns");
     }
     const auto* table = tuple ? down_cast<const OdpsTableDescriptor*>(tuple->table_desc()) : nullptr;
-    _converter = std::make_unique<OdpsArrowConverter>(_scanner_ctx->materialize_slots, table);
+    // Read the same normalized session zone as JNI. Query globals can still contain the original spelling.
+    std::string_view zone = table ? table->get_time_zone() : std::string_view{};
+    if (zone.empty()) zone = state->timezone();
+    auto timezone = state->timezone_obj();
+    if (!zone.empty() && !resolve_session_timezone(zone, timezone)) {
+        return Status::InvalidArgument("Unknown ODPS session time zone: " + std::string(zone));
+    }
+    _converter = std::make_unique<OdpsArrowConverter>(_scanner_ctx->materialize_slots, table, timezone, &_pool);
     auto opened = OdpsRestReader::open(
             _split, _access_id, _access_key, [this, state] { return scan_stopped(state); }, _reader_stats, &_pool);
     RETURN_IF_ERROR(scan_status(from_arrow(opened.status()), state, "open"));
@@ -255,6 +291,8 @@ void OdpsNativeScanner::do_update_counter(HdfsScannerProfile* profile) {
         return;
     }
     COUNTER_UPDATE(ADD_COUNTER(root, "OdpsHttpRequests", TUnit::UNIT), stats.http_requests);
+    // Requests are counted per split, including failed opens. Exclude the initial attempt.
+    COUNTER_UPDATE(ADD_COUNTER(root, "OdpsHttpRetries", TUnit::UNIT), stats.http_requests - 1);
     COUNTER_UPDATE(ADD_COUNTER(root, "OdpsHttpBodyBytes", TUnit::BYTES), stats.body_bytes);
     COUNTER_UPDATE(ADD_TIMER(root, "OdpsHttpFirstByteTime"), stats.first_byte_ns);
     COUNTER_UPDATE(ADD_TIMER(root, "OdpsHttpResponseTime"), stats.response_ns);
@@ -263,12 +301,19 @@ void OdpsNativeScanner::do_update_counter(HdfsScannerProfile* profile) {
     COUNTER_UPDATE(ADD_TIMER(root, "OdpsArrowFirstBatchTime"), stats.first_batch_ns);
     COUNTER_UPDATE(ADD_TIMER(root, "OdpsArrowDecodeTime"), stats.decode_ns);
     COUNTER_UPDATE(ADD_COUNTER(root, "OdpsArrowBatches", TUnit::UNIT), stats.arrow_batches);
-    // Multiple splits can reuse one profile. Keep the largest decoded batch across them.
+    COUNTER_UPDATE(ADD_COUNTER(root, "OdpsExtendedIpcSplits", TUnit::UNIT), stats.extended_ipc);
+    COUNTER_UPDATE(ADD_COUNTER(root, "OdpsDictionaryBatches", TUnit::UNIT), stats.dictionary_batches);
+    // Multiple splits can reuse one profile. The Arrow pool also includes temporary allocations.
     COUNTER_SET(ADD_PEAK_COUNTER(root, "OdpsPeakArrowBatchBytes", TUnit::BYTES), _peak_arrow_batch_bytes);
+    COUNTER_SET(ADD_PEAK_COUNTER(root, "OdpsPeakArrowPoolBytes", TUnit::BYTES), _pool.max_memory());
     COUNTER_UPDATE(ADD_TIMER(root, "OdpsRetryBackoffTime"), stats.retry_backoff_ns);
     COUNTER_UPDATE(ADD_COUNTER(root, "OdpsMetricsFrames", TUnit::UNIT), stats.metrics_frames);
-    if (stats.metrics_frames > 0) {
+    COUNTER_UPDATE(ADD_COUNTER(root, "OdpsServerProcessingSamples", TUnit::UNIT), stats.server_processing_samples);
+    COUNTER_UPDATE(ADD_COUNTER(root, "OdpsRateLimitSamples", TUnit::UNIT), stats.rate_limit_samples);
+    if (stats.server_processing_samples > 0) {
         COUNTER_UPDATE(ADD_TIMER(root, "OdpsServerProcessingTime"), stats.server_processing_ns);
+    }
+    if (stats.rate_limit_samples > 0) {
         COUNTER_UPDATE(ADD_TIMER(root, "OdpsRateLimitTime"), stats.rate_limit_ns);
     }
 }

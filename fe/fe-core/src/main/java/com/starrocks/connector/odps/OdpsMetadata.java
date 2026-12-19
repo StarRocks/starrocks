@@ -61,6 +61,7 @@ import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.credential.aliyun.AliyunCloudConfiguration;
 import com.starrocks.credential.aliyun.AliyunCloudCredential;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
@@ -414,11 +415,15 @@ public class OdpsMetadata implements ConnectorMetadata {
         if (byRow && rowsPerSplit <= 0) {
             throw new StarRocksConnectorException(OdpsProperties.SPLIT_ROW_COUNT + " must be positive");
         }
-        boolean useNativeReader = ConnectContext.getSessionVariableOrDefault().isEnableOdpsNativeReader();
+        SessionVariable variables = ConnectContext.getSessionVariableOrDefault();
+        boolean useJniReader = variables.isEnableOdpsJniReader();
         TableIdentifier identifier = builder.getIdentifier();
-        EnvironmentSettings scanSettings = resolveScanSettings(identifier, useNativeReader);
+        EnvironmentSettings scanSettings = useJniReader ? settings : resolveNativeSettings(identifier);
         SplitOptions options = byRow ? SplitOptions.newBuilder().SplitByRowOffset().build() : SplitOptions.createDefault();
-        TableBatchReadSession session = builder.withSettings(scanSettings).withSplitOptions(options).buildBatchReadSession();
+        // Extended IPC allows Tunnel to choose dictionary encoding. JNI always requests standard IPC.
+        TableBatchReadSession session = builder.withSettings(scanSettings).withSplitOptions(options)
+                .enableExtendedArrowIPC(!useJniReader && variables.isEnableOdpsDictEncoding())
+                .buildBatchReadSession();
         InputSplitAssigner assigner = session.getInputSplitAssigner();
         List<InputSplit> splits = byRow ? buildRowOffsetSplits(assigner, rowsPerSplit, limit)
                 : Arrays.asList(assigner.getAllSplits());
@@ -426,15 +431,15 @@ public class OdpsMetadata implements ConnectorMetadata {
         Map<String, String> splitProperties = new HashMap<>();
         splitProperties.put("tunnel_endpoint", scanSettings.getTunnelEndpoint().orElse(""));
         splitProperties.put("quota_name", properties.get(OdpsProperties.TUNNEL_QUOTA));
-        if (useNativeReader) {
+        if (!useJniReader) {
             splitProperties.put(TABLE_DATA_RESOURCE, ResourceBuilder.buildTableDataResource("v1",
                     identifier.getProject(), identifier.getSchema(), identifier.getTable()));
         }
-        return new OdpsSplitsInfo(splits, session, splitPolicy, splitProperties, useNativeReader);
+        return new OdpsSplitsInfo(splits, splitPolicy, splitProperties, useJniReader);
     }
 
-    private EnvironmentSettings resolveScanSettings(TableIdentifier identifier, boolean useNativeReader) {
-        if (!useNativeReader || settings.getTunnelEndpoint().isPresent()) {
+    private EnvironmentSettings resolveNativeSettings(TableIdentifier identifier) {
+        if (settings.getTunnelEndpoint().isPresent()) {
             return settings;
         }
         // Pin the session and all its splits to one endpoint without changing the catalog settings.

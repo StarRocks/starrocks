@@ -190,21 +190,48 @@ MaxCompute テーブルのスキーマを表示するには、次のいずれか
    SELECT count(*) FROM <table_name> LIMIT 10;
    ```
 
-### MaxCompute ネイティブリーダーの使用
+### MaxCompute リーダーの選択
 
-StarRocks はデフォルトで JNI リーダーを使用します。すべての FE、BE、CN をアップグレードした後、現在のセッションでネイティブリーダーを有効にできます。FE は引き続き MaxCompute Java SDK を使用してデータを分割します。BE または CN は ZSTD で圧縮された Arrow データを Tunnel から直接読み取ります。`size` と `row_offset` の両方の分割方式をサポートしています。
+StarRocks はデフォルトでネイティブリーダーを使用します。FE は MaxCompute Java SDK を使用してデータを分割します。BE または CN は ZSTD で圧縮された Arrow データを MaxCompute Tunnel から直接読み取ります。ネイティブリーダーは `size` と `row_offset` の両方の分割方式をサポートします。
+
+ローリングアップグレードでは、すべての BE と CN をアップグレードしてから FE をアップグレードしてください。`EXPLAIN` を実行し、スキャンノードに表示される `ODPS READER: NATIVE` または `ODPS READER: JNI` で、クエリが使用するリーダーを確認できます。
 
 ```SQL
-SET enable_odps_native_reader = true;
 EXPLAIN SELECT * FROM <table_name>;
 ```
 
-スキャンノードに `ODPS READER: NATIVE` と表示されていることを確認します。ネイティブリーダーは辞書エンコードされた Arrow 列をサポートしていません。このような列を読み取るとクエリが失敗します。`SET enable_odps_native_reader = false;` を実行してから、JNI リーダーで再試行してください。
+現在のセッションで JNI リーダーを使用するには、[enable_odps_jni_reader](../../sql-reference/System_variable.md#enable_odps_jni_reader) を `true` に設定します。`false` に戻すとネイティブリーダーが使用されます。
+
+```SQL
+SET enable_odps_jni_reader = true;
+```
+
+#### 辞書エンコード
+
+ネイティブリーダーを使用する場合、StarRocks はデフォルトで拡張 Arrow IPC の使用を要求します。辞書エンコードされた列を返すかどうかは MaxCompute Tunnel が決定します。ネイティブリーダーを使い続けながら拡張 Arrow IPC の要求を停止するには、[enable_odps_dict_encoding](../../sql-reference/System_variable.md#enable_odps_dict_encoding) を `false` に設定します。
+
+```SQL
+SET enable_odps_jni_reader = false;
+SET enable_odps_dict_encoding = false;
+```
+
+#### ネイティブリーダーの Query Profile
+
+| カウンター | 内容 |
+| --- | --- |
+| `OdpsExtendedIpcSplits` | 拡張 Arrow IPC を使用した分割の数。 |
+| `OdpsDictionaryBatches` | ネストされた列も含め、辞書エンコードされた列が 1 つ以上ある Arrow レコードバッチの数。 |
+| `OdpsPeakArrowPoolBytes` | スキャナーの Arrow メモリプールのピーク使用量（バイト）。出力チャンクは含まれません。プロセスの常駐メモリ（RSS）は別途確認してください。 |
+| `OdpsHttpRetries` | 各分割の初回リクエストを除いた HTTP 再試行回数の合計。 |
+| `OdpsServerProcessingSamples` | Tunnel が返した有効なサーバー処理時間のサンプル数。 |
+| `OdpsRateLimitSamples` | Tunnel が返した有効なレート制限時間のサンプル数。 |
+
+どちらのサンプル数にも明示的なゼロを含め、欠損値と無効な値は除きます。Query Profile には、有効なサンプルがある場合にのみ対応する時間が表示されます。
 
 #### データ型に関する注意事項
 
 - StarRocks の `DECIMAL` にマッピングされる列をネイティブリーダーで読み取るには、[Fast DECIMAL](../../sql-reference/data-types/numeric/DECIMAL.md) を有効にする必要があります（デフォルトは `enable_decimal_v3 = true`）。
-- MaxCompute の `DATETIME` と `TIMESTAMP` の値を変換する際、ネイティブリーダーは BE または CN プロセスのローカルタイムゾーンを使用し、JNI リーダーは JVM のデフォルトタイムゾーンを使用します。リーダーを切り替える前に、すべてのノードで両方のタイムゾーンを揃えてください。SQL セッションのタイムゾーンを変更するだけでは、この差異は解消されません。
+- どちらのリーダーも、セッションのタイムゾーン（`time_zone`）を使用して MaxCompute の `DATETIME` と `TIMESTAMP` の値を変換します。ローリングアップグレード中、旧バージョンの FE が計画したクエリには、各 BE または CN の JVM のデフォルトタイムゾーンが引き続き使用されます。すべての FE のアップグレードが完了するまで、各 BE と CN でこの設定を統一してください。
 - `MAP` の要素の順序はリーダーによって異なる場合があります。同じキーが複数回現れる場合、ネイティブリーダーは最後の値を保持します。異なる 2 つのタイムスタンプキーが同じ StarRocks `DATETIME` 値に変換されると、クエリは失敗します。たとえば、2 つのキーがマイクロ秒未満の部分でのみ異なる場合に発生します。
 
 ## MaxCompute からデータをロード

@@ -27,6 +27,7 @@ import com.starrocks.catalog.OdpsTable;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.AnalysisException;
+import com.starrocks.common.DdlException;
 import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.ConnectorMetadataRequestContext;
 import com.starrocks.connector.GetRemoteFilesParams;
@@ -36,6 +37,7 @@ import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.credential.CloudType;
 import com.starrocks.credential.aliyun.AliyunCloudConfiguration;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.VariableMgr;
 import com.starrocks.sql.ast.PartitionValue;
 import com.starrocks.thrift.TTableDescriptor;
 import org.junit.jupiter.api.Assertions;
@@ -169,9 +171,14 @@ public class OdpsMetadataTest extends MockedBase {
                         odpsTable.getPartitionColumns());
         GetRemoteFilesParams params = GetRemoteFilesParams.newBuilder().setFieldNames(odpsTable.getPartitionColumnNames())
                 .setPartitionKeys(ImmutableList.of(partitionKey)).build();
-        List<RemoteFileInfo> remoteFileInfos =
-                odpsMetadata.getRemoteFiles(odpsTable, params, mockTableReadSessionBuilder);
-        Assertions.assertEquals(1, remoteFileInfos.size());
+        try (var discovery = mockConstruction(RemoteEnvironment.class, (env, construction) ->
+                when(env.getTunnelEndpoint("project")).thenReturn("https://tunnel.example.com"))) {
+            TableReadSessionBuilder builder = scanBuilder(tableBatchReadSession);
+            List<RemoteFileInfo> remoteFileInfos = odpsMetadata.getRemoteFiles(odpsTable, params, builder);
+            Assertions.assertEquals(1, remoteFileInfos.size());
+            Assertions.assertTrue(builder.isEnableExtendedArrowIPC());
+            Assertions.assertEquals(1, discovery.constructed().size());
+        }
     }
 
     @Test
@@ -213,16 +220,40 @@ public class OdpsMetadataTest extends MockedBase {
         OdpsMetadata metadata = new OdpsMetadata(odps, "odps", aliyunCloudCredential, new OdpsProperties(properties));
         ConnectContext ctx = new ConnectContext();
         try (var ignored = ctx.bindScope(); var discovery = mockConstruction(RemoteEnvironment.class)) {
-            Assertions.assertFalse(ctx.getSessionVariable().isEnableOdpsNativeReader());
-            for (boolean nativeReader : new boolean[] {true, false}) {
-                ctx.getSessionVariable().setEnableOdpsNativeReader(nativeReader);
-                OdpsSplitsInfo info = plan(metadata, scanBuilder(tableBatchReadSession), -1);
-                Assertions.assertEquals(nativeReader, info.useNativeReader());
+            Assertions.assertFalse(ctx.getSessionVariable().isEnableOdpsJniReader());
+            TableReadSessionBuilder builder = scanBuilder(tableBatchReadSession);
+            for (boolean useJni : new boolean[] {false, true, false}) {
+                ctx.getSessionVariable().setEnableOdpsJniReader(useJni);
+                OdpsSplitsInfo info = plan(metadata, builder, -1);
+                Assertions.assertEquals(useJni, info.useJniReader());
+                Assertions.assertEquals(!useJni, builder.isEnableExtendedArrowIPC());
                 Assertions.assertEquals("https://tunnel.example.com", info.getProperties().get("tunnel_endpoint"));
                 Assertions.assertEquals("pay-as-you-go", info.getProperties().get("quota_name"));
-                Assertions.assertEquals(nativeReader, info.getProperties().containsKey("table_data_resource"));
+                Assertions.assertEquals(!useJni, info.getProperties().containsKey("table_data_resource"));
             }
             Assertions.assertTrue(discovery.constructed().isEmpty());
+        }
+    }
+
+    @Test
+    public void testDictionaryNegotiationDoesNotChangeReader() throws DdlException {
+        ConnectContext ctx = new ConnectContext();
+        VariableMgr variables = new VariableMgr();
+        try (var ignored = ctx.bindScope();
+                var discovery = mockConstruction(RemoteEnvironment.class, (env, construction) ->
+                        when(env.getTunnelEndpoint("project")).thenReturn("https://tunnel.example.com"))) {
+            Assertions.assertTrue(ctx.getSessionVariable().isEnableOdpsDictEncoding());
+            TableReadSessionBuilder builder = scanBuilder(tableBatchReadSession);
+            for (boolean useJni : new boolean[] {false, true}) {
+                ctx.getSessionVariable().setEnableOdpsJniReader(useJni);
+                for (boolean enabled : new boolean[] {false, true}) {
+                    variables.applySessionVariable(Map.of("enable_odps_dict_encoding", Boolean.toString(enabled)),
+                            ctx.getSessionVariable());
+                    OdpsSplitsInfo info = plan(odpsMetadata, builder, -1);
+                    Assertions.assertEquals(useJni, info.useJniReader());
+                    Assertions.assertEquals(!useJni && enabled, builder.isEnableExtendedArrowIPC());
+                }
+            }
         }
     }
 
@@ -233,7 +264,6 @@ public class OdpsMetadataTest extends MockedBase {
         try (var ignored = ctx.bindScope();
                 var discovery = mockConstruction(RemoteEnvironment.class, (env, construction) ->
                         when(env.getTunnelEndpoint("project")).thenReturn(endpoint))) {
-            ctx.getSessionVariable().setEnableOdpsNativeReader(true);
             TableReadSessionBuilder builder = scanBuilder(tableBatchReadSession);
             OdpsSplitsInfo info = plan(odpsMetadata, builder, -1);
             Assertions.assertEquals(2, info.getSplits().size());
@@ -242,9 +272,10 @@ public class OdpsMetadataTest extends MockedBase {
             Assertions.assertEquals(endpoint, info.getProperties().get("tunnel_endpoint"));
             Assertions.assertTrue(info.getProperties().get("table_data_resource").startsWith("/api/storage/v1/"));
 
-            ctx.getSessionVariable().setEnableOdpsNativeReader(false);
+            ctx.getSessionVariable().setEnableOdpsJniReader(true);
             OdpsSplitsInfo jni = plan(odpsMetadata, builder, -1);
-            Assertions.assertFalse(jni.useNativeReader());
+            Assertions.assertTrue(jni.useJniReader());
+            Assertions.assertFalse(builder.isEnableExtendedArrowIPC());
             Assertions.assertTrue(builder.getSettings().getTunnelEndpoint().isEmpty());
             Assertions.assertEquals("", jni.getProperties().get("tunnel_endpoint"));
             Assertions.assertEquals(1, discovery.constructed().size());
@@ -255,7 +286,6 @@ public class OdpsMetadataTest extends MockedBase {
     public void testEmptyTunnelEndpointFailsPlanning() {
         ConnectContext ctx = new ConnectContext();
         try (var ignored = ctx.bindScope(); var discovery = mockConstruction(RemoteEnvironment.class)) {
-            ctx.getSessionVariable().setEnableOdpsNativeReader(true);
             StarRocksConnectorException error = Assertions.assertThrows(StarRocksConnectorException.class,
                     () -> plan(odpsMetadata, scanBuilder(tableBatchReadSession), -1));
             Assertions.assertTrue(error.getMessage().contains("empty endpoint"));
@@ -266,7 +296,6 @@ public class OdpsMetadataTest extends MockedBase {
     public void testInvalidSplitOptionsFailBeforeEndpointDiscovery() {
         ConnectContext ctx = new ConnectContext();
         try (var ignored = ctx.bindScope(); var discovery = mockConstruction(RemoteEnvironment.class)) {
-            ctx.getSessionVariable().setEnableOdpsNativeReader(true);
             for (String policy : List.of("unknown", OdpsProperties.ROW_OFFSET)) {
                 Map<String, String> properties = new HashMap<>(context.getProperties());
                 properties.put(OdpsProperties.SPLIT_POLICY, policy);
@@ -282,7 +311,7 @@ public class OdpsMetadataTest extends MockedBase {
     }
 
     @Test
-    public void testNativeRowRangesIncludeOnlyNonemptySplits() throws IOException {
+    public void testRowRangesIncludeOnlyNonemptySplits() throws IOException {
         Map<String, String> properties = new HashMap<>(context.getProperties());
         properties.put(OdpsProperties.TUNNEL_ENDPOINT, "https://tunnel.example.com");
         properties.put(OdpsProperties.SPLIT_POLICY, OdpsProperties.ROW_OFFSET);
@@ -294,15 +323,18 @@ public class OdpsMetadataTest extends MockedBase {
         when(assigner.getSplitByRowOffset(4, 2)).thenReturn(new RowRangeInputSplit("id", 4, 2));
         ConnectContext ctx = new ConnectContext();
         try (var ignored = ctx.bindScope()) {
-            ctx.getSessionVariable().setEnableOdpsNativeReader(true);
             TableBatchReadSession session = mock(TableBatchReadSession.class);
             when(session.getInputSplitAssigner()).thenReturn(assigner);
             TableReadSessionBuilder builder = scanBuilder(session);
-            Assertions.assertTrue(plan(metadata, builder, 0).isEmpty());
-            OdpsSplitsInfo info = plan(metadata, builder, 6);
-            Assertions.assertTrue(info.useNativeReader());
-            Assertions.assertEquals(2, info.getSplits().size());
-            Assertions.assertFalse(info.getSplits().contains(null));
+            for (boolean useJni : new boolean[] {false, true}) {
+                ctx.getSessionVariable().setEnableOdpsJniReader(useJni);
+                Assertions.assertTrue(plan(metadata, builder, 0).isEmpty());
+                OdpsSplitsInfo info = plan(metadata, builder, 6);
+                Assertions.assertEquals(useJni, info.useJniReader());
+                Assertions.assertEquals(!useJni, builder.isEnableExtendedArrowIPC());
+                Assertions.assertEquals(2, info.getSplits().size());
+                Assertions.assertFalse(info.getSplits().contains(null));
+            }
         }
     }
 }

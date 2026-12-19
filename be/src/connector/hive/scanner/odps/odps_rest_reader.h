@@ -68,7 +68,12 @@ public:
         // next() IPC processing and validation excluding HTTP pump time.
         int64_t decode_ns = 0;
         int64_t arrow_batches = 0;
+        int64_t dictionary_batches = 0; // Data batches with dictionary columns, not IPC dictionary messages.
+        bool extended_ipc = false;
         int64_t metrics_frames = 0;
+        // Optional durations are independent. A reported zero is a valid sample.
+        int64_t server_processing_samples = 0;
+        int64_t rate_limit_samples = 0;
         int64_t server_processing_ns = 0;
         int64_t rate_limit_ns = 0;
     };

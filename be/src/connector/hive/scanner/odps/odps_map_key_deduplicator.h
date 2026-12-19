@@ -32,7 +32,7 @@ class OdpsMapKeyDeduplicator {
 public:
     // Retain the first key and last value. Optional inputs cover only the newly appended rows.
     Status apply(MapColumn* map, size_t first_row, const Column* pruned_keys, LogicalType key_type,
-                 const int64_t* source_timestamps, const std::function<bool()>& cancelled);
+                 const std::function<int64_t(size_t)>& source_timestamp, const std::function<bool()>& cancelled);
     int64_t scratch_bytes() const { return std::max(_peak_bytes, _hashes.capacity() * sizeof(uint32_t)); }
 
 private:

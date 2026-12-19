@@ -56,7 +56,7 @@ import java.util.stream.Collectors;
 public class OdpsScanNode extends ScanNode {
     private static final Logger LOG = LogManager.getLogger(OdpsScanNode.class);
     private OdpsTable table;
-    private boolean useNativeReader;
+    private boolean useJniReader;
     private CloudConfiguration cloudConfiguration = null;
     private final HDFSScanNodePredicates scanNodePredicates = new HDFSScanNodePredicates();
 
@@ -94,16 +94,13 @@ public class OdpsScanNode extends ScanNode {
         List<RemoteFileInfo> fileInfos = GlobalStateMgr.getCurrentState().getMetadataMgr().getRemoteFiles(table, params);
         OdpsRemoteFileDesc remoteFileDesc = (OdpsRemoteFileDesc) fileInfos.get(0).getFiles().get(0);
         OdpsSplitsInfo splitsInfo = remoteFileDesc.getOdpsSplitsInfo();
-        useNativeReader = splitsInfo.useNativeReader();
+        useJniReader = splitsInfo.useJniReader();
         if (splitsInfo.isEmpty()) {
             LOG.warn("There is no odps splits on {}.{} and predicate: [{}]",
                     table.getCatalogDBName(), table.getCatalogTableName(), predicate);
             return;
         }
         Map<String, String> commonSplitInfo = new HashMap<>(splitsInfo.getProperties());
-        if (!useNativeReader) {
-            commonSplitInfo.put("read_session", splitsInfo.getSerializeSession());
-        }
         commonSplitInfo.put("split_policy", splitsInfo.getSplitPolicy().name().toLowerCase(Locale.ROOT));
         for (InputSplit inputSplit : splitsInfo.getSplits()) {
             TScanRangeLocations scanRangeLocations = new TScanRangeLocations();
@@ -127,7 +124,7 @@ public class OdpsScanNode extends ScanNode {
                             "unsupported split policy: " + splitsInfo.getSplitPolicy().name());
             }
             hdfsScanRange.setOdps_split_infos(splitInfo);
-            hdfsScanRange.setUse_odps_jni_reader(!useNativeReader);
+            hdfsScanRange.setUse_odps_jni_reader(useJniReader);
             hdfsScanRange.setFile_length(1);
             // backend selector use length to load balancing
             hdfsScanRange.setLength(1);
@@ -161,9 +158,7 @@ public class OdpsScanNode extends ScanNode {
         StringBuilder output = new StringBuilder();
         output.append(prefix).append("TABLE: ").append(table.getCatalogDBName()).append(".").append(table.getCatalogTableName())
                 .append("\n");
-        if (useNativeReader) {
-            output.append(prefix).append("ODPS READER: NATIVE\n");
-        }
+        output.append(prefix).append("ODPS READER: ").append(useJniReader ? "JNI" : "NATIVE").append("\n");
         return output.toString();
     }
 

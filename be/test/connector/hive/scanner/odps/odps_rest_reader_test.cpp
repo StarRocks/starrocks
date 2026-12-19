@@ -45,7 +45,9 @@
 #include <sstream>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "base/testutil/sync_point.h"
@@ -64,6 +66,7 @@
 #include "exprs/expr_factory.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/runtime_state.h"
+#include "types/timestamp_value.h"
 
 namespace starrocks {
 namespace {
@@ -256,6 +259,23 @@ TEST_F(OdpsRestReaderTest, RejectsMixedSplitParametersBeforeSendingRequest) {
     split.offset = 1;
     EXPECT_TRUE(open(split).status().IsInvalid());
     EXPECT_EQ(0, tunnel.attempts());
+}
+
+TEST_F(OdpsRestReaderTest, RejectsInvalidEndpointAndResourceBeforeSendingRequest) {
+    LocalTunnel tunnel([](const auto&, auto, int) { return response(""); });
+    auto stats = std::make_shared<OdpsRestReader::Stats>();
+    auto split = tunnel.v1_split();
+    for (const auto* endpoint : {"ftp://localhost", "http://", "https:///missing", "http://user@localhost",
+                                 "http://local\thost", "https://localhost\\path", "http://localhost?query"}) {
+        split.endpoint = endpoint;
+        EXPECT_TRUE(open(split, {}, stats).status().IsInvalid()) << endpoint;
+    }
+    split = tunnel.v1_split();
+    for (const auto* suffix : {"\r", "\n", "?", "#"}) {
+        split.table_data_resource = tunnel.v1_split().table_data_resource + suffix;
+        EXPECT_TRUE(open(split, {}, stats).status().IsInvalid());
+    }
+    EXPECT_EQ(0, stats->http_requests);
 }
 
 void expect_authorization(const Poco::Net::HTTPRequest& request, const std::string& canonical_resource) {
@@ -511,8 +531,8 @@ TEST_F(OdpsRestReaderTest, RetainsReturnedBatchUntilConsumerReleasesItAfterFailu
         SCOPED_TRACE(cancel);
         bool stopped = false;
         auto stats = std::make_shared<OdpsRestReader::Stats>();
-        auto reader = OdpsRestReader::open(
-                tunnel.v1_split(), "test-ak", "test-sk", [&] { return stopped; }, stats, &pool);
+        auto reader =
+                OdpsRestReader::open(tunnel.v1_split(), "test-ak", "test-sk", [&] { return stopped; }, stats, &pool);
         ASSERT_TRUE(reader.ok()) << reader.status();
         auto first = (*reader)->next();
         ASSERT_TRUE(first.ok()) << first.status();
@@ -536,11 +556,13 @@ TEST_F(OdpsRestReaderTest, RetainsReturnedBatchUntilConsumerReleasesItAfterFailu
 TEST_F(OdpsRestReaderTest, BoundsArrowBatchIndependentlyOfOutputChunkSize) {
     auto body = ipc({});
     ASSERT_TRUE(body.ok()) << body.status();
-    for (int chunk_rows : {4096, 8192, 16384}) {
+    const std::pair<int, int> cases[] = {{4096, 8192},   {8192, 8192},   {16384, 16384}, {20000, 20000},
+                                         {20001, 20000}, {24576, 20000}, {65535, 20000}};
+    for (const auto& [chunk_rows, batch_rows] : cases) {
+        SCOPED_TRACE(chunk_rows);
         LocalTunnel tunnel([&](const auto& request, auto, int) {
             EXPECT_NE(std::string::npos, request.getURI().find("max_batch_raw_size=4194304"));
-            EXPECT_NE(std::string::npos,
-                      request.getURI().find(chunk_rows == 16384 ? "max_batch_rows=16384" : "max_batch_rows=8192"));
+            EXPECT_NE(std::string::npos, request.getURI().find(fmt::format("max_batch_rows={}&", batch_rows)));
             return response(*body);
         });
         auto scanner = make_scanner(tunnel);
@@ -583,6 +605,180 @@ TEST_F(OdpsRestReaderTest, ReportsHttpBodySeparatelyFromDecodedScanBytes) {
     (*scanner)->do_close(&state);
 }
 
+void bind_odps_table(RuntimeState* state, OdpsScannerTestContext* params, const std::string& zone,
+                     std::initializer_list<TSlotDescriptor> slots) {
+    TDescriptorTableBuilder builder;
+    TTupleDescriptorBuilder tuple;
+    for (const auto& slot : slots) tuple.add_slot(slot);
+    tuple.build(&builder);
+    auto descriptors = builder.desc_tbl();
+    TTableDescriptor table;
+    table.__set_id(1);
+    table.__set_tableType(TTableType::ODPS_TABLE);
+    THdfsTable hdfs;
+    hdfs.__set_time_zone(zone);
+    table.__set_hdfsTable(hdfs);
+    descriptors.__set_tableDescriptors({table});
+    descriptors.tupleDescriptors[0].__set_tableId(1);
+    DescriptorTbl* tbl = nullptr;
+    ASSERT_TRUE(DescriptorTbl::create(state, state->obj_pool(), descriptors, &tbl, state->chunk_size()).ok());
+    params->tuple_desc = tbl->get_tuple_descriptor(0);
+    ASSERT_NE(nullptr, params->tuple_desc);
+    params->materialize_slots = params->tuple_desc->slots();
+}
+
+TEST_F(OdpsRestReaderTest, RejectsUnresolvableSessionTimeZoneBeforeOpeningTunnel) {
+    LocalTunnel tunnel([](const auto&, auto, int) { return response(""); });
+    for (auto zone : {"Missing/Region", "UTC+", "GMT+18:01", "+08:60", "-01:0203", "+0800001", "+18:00:01", "-19:00",
+                      "+0x:00", "+08:00:60", "-03:0-"}) {
+        SCOPED_TRACE(zone);
+        auto scanner = make_scanner(tunnel);
+        ASSERT_TRUE(scanner.ok()) << scanner.status();
+        TQueryGlobals globals;
+        globals.__set_time_zone("UTC");
+        RuntimeState state(globals);
+        OdpsScannerTestContext params;
+        ASSERT_NO_FATAL_FAILURE(bind_odps_table(
+                &state, &params, zone, {TSlotDescriptorBuilder().id(0).column_name("t").type(TYPE_DATETIME).build()}));
+        ASSERT_TRUE((*scanner)->init(&state, &params).ok());
+        EXPECT_TRUE((*scanner)->do_open(&state).is_invalid_argument());
+    }
+    EXPECT_EQ(0, tunnel.attempts());
+}
+
+TEST_F(OdpsRestReaderTest, ReadsReplacementDictionariesAcrossChunksUsingSessionTimeZone) {
+    auto make_body = []() -> arrow::Result<std::string> {
+        auto timestamp = arrow::timestamp(arrow::TimeUnit::MILLI, "UTC");
+        auto schema = arrow::schema(
+                {arrow::field("s", arrow::dictionary(arrow::int32(), arrow::utf8())), arrow::field("t", timestamp)});
+        auto options = arrow::ipc::IpcWriteOptions::Defaults();
+        ARROW_ASSIGN_OR_RAISE(options.codec, arrow::util::Codec::Create(arrow::Compression::ZSTD));
+        ARROW_ASSIGN_OR_RAISE(auto sink, arrow::io::BufferOutputStream::Create());
+        ARROW_ASSIGN_OR_RAISE(auto writer, arrow::ipc::MakeStreamWriter(sink, schema, options));
+        for (std::string_view label : {"first", "second"}) {
+            // Reuse dictionary index 0 for a different string without changing the schema.
+            arrow::Dictionary32Builder<arrow::StringType> strings;
+            ARROW_RETURN_NOT_OK(strings.Append(label));
+            ARROW_RETURN_NOT_OK(strings.AppendNull());
+            ARROW_RETURN_NOT_OK(strings.Append(label));
+            ARROW_ASSIGN_OR_RAISE(auto encoded, strings.Finish());
+            arrow::TimestampBuilder times(timestamp, arrow::default_memory_pool());
+            // 1990-07-01 00:00 UTC. The Shanghai offset was +09:00 during DST.
+            ARROW_RETURN_NOT_OK(times.AppendValues({646790400000, 646790400000, 646790400000}));
+            ARROW_ASSIGN_OR_RAISE(auto epochs, times.Finish());
+            ARROW_RETURN_NOT_OK(writer->WriteRecordBatch(*arrow::RecordBatch::Make(schema, 3, {encoded, epochs})));
+        }
+        ARROW_RETURN_NOT_OK(writer->Close());
+        ARROW_ASSIGN_OR_RAISE(auto buffer, sink->Finish());
+        return buffer->ToString();
+    };
+    auto data = make_body();
+    auto metrics = ipc({});
+    ASSERT_TRUE(data.ok()) << data.status();
+    ASSERT_TRUE(metrics.ok()) << metrics.status();
+    struct Case {
+        const char* query_zone;
+        const char* zone;
+        const char* expected;
+        bool extended;
+    };
+    const Case cases[] = {
+            {"PRC", "Asia/Shanghai", "1990-07-01 09:00:00", true},
+            {"CST", "Asia/Shanghai", "1990-07-01 09:00:00", false},
+            {"UTC+08:00", "+08:00", "1990-07-01 08:00:00", true},
+            {"GMT+8", "+08:00", "1990-07-01 08:00:00", false},
+            {"+08", "+08:00", "1990-07-01 08:00:00", true},
+            {"Asia/Shanghai", "Z", "1990-07-01 00:00:00", false},
+            {"UT-0530", "-05:30", "1990-06-30 18:30:00", true},
+            {"UTC", "-02:30:01", "1990-06-30 21:29:59", false},
+            {"+180000", "+18:00", "1990-07-01 18:00:00", true},
+            {"-05:30", "", "1990-06-30 18:30:00", false},
+    };
+    for (const auto& [query_zone, zone, expected, extended] : cases) {
+        SCOPED_TRACE(query_zone);
+        const auto body = extended ? "\x01" + *data + "\x02" + *metrics : *data;
+        LocalTunnel tunnel([&](const auto&, auto, int) {
+            return response(body, Framing::CHUNKED, 200, extended ? "Extended-Arrow-IPC-Enabled: true\r\n" : "");
+        });
+        auto scanner = make_scanner(tunnel);
+        ASSERT_TRUE(scanner.ok()) << scanner.status();
+        TQueryGlobals globals;
+        globals.__set_time_zone(query_zone);
+        RuntimeState state(globals);
+        state.set_chunk_size(2);
+        OdpsScannerTestContext params;
+        ASSERT_NO_FATAL_FAILURE(bind_odps_table(
+                &state, &params, zone,
+                {TSlotDescriptorBuilder().id(0).column_name("s").string_type(16).nullable(true).build(),
+                 TSlotDescriptorBuilder().id(1).column_name("t").type(TYPE_DATETIME).nullable(true).build()}));
+        ASSERT_TRUE((*scanner)->init(&state, &params).ok());
+        ASSERT_TRUE((*scanner)->do_open(&state).ok());
+        auto chunk = std::make_shared<Chunk>();
+        for (auto* slot : params.materialize_slots) {
+            chunk->append_column(ColumnHelper::create_column(slot->type(), true), slot->id());
+        }
+        for (const char* label : {"first", "second"}) {
+            for (int rows : {2, 1}) {
+                chunk->reset();
+                auto status = (*scanner)->do_get_next(&state, &chunk);
+                ASSERT_TRUE(status.ok()) << status;
+                ASSERT_EQ(rows, chunk->num_rows());
+                const auto& values = chunk->get_column_by_slot_id(0);
+                EXPECT_EQ(label, values->get(0).get_slice().to_string());
+                if (rows == 2) {
+                    EXPECT_TRUE(values->get(1).is_null());
+                }
+                EXPECT_EQ(expected, chunk->get_column_by_slot_id(1)->get(0).get_timestamp().to_string());
+            }
+        }
+        chunk->reset();
+        EXPECT_TRUE((*scanner)->do_get_next(&state, &chunk).is_end_of_file());
+        RuntimeProfile profile("ODPS");
+        HdfsScannerProfile scan_profile{};
+        scan_profile.runtime_profile = &profile;
+        (*scanner)->do_update_counter(&scan_profile);
+        ASSERT_NE(nullptr, profile.get_counter("OdpsExtendedIpcSplits"));
+        ASSERT_NE(nullptr, profile.get_counter("OdpsDictionaryBatches"));
+        EXPECT_EQ(extended ? 1 : 0, profile.get_counter("OdpsExtendedIpcSplits")->value());
+        // Two data batches, four chunks. Metrics frames are not data batches.
+        EXPECT_EQ(2, profile.get_counter("OdpsDictionaryBatches")->value());
+        (*scanner)->do_close(&state);
+    }
+}
+
+TEST_F(OdpsRestReaderTest, CountsNestedDictionaryBatchesOnlyWithinTheirIpcStream) {
+    auto nested_stream = []() -> arrow::Result<std::string> {
+        auto items = std::make_shared<arrow::Dictionary32Builder<arrow::StringType>>();
+        arrow::ListBuilder lists(arrow::default_memory_pool(), items);
+        ARROW_RETURN_NOT_OK(lists.Append());
+        ARROW_RETURN_NOT_OK(items->Append("x"));
+        ARROW_ASSIGN_OR_RAISE(auto values, lists.Finish());
+        auto schema = arrow::schema({arrow::field("a", values->type())});
+        auto batch = arrow::RecordBatch::Make(schema, 1, {values});
+        ARROW_ASSIGN_OR_RAISE(auto sink, arrow::io::BufferOutputStream::Create());
+        ARROW_ASSIGN_OR_RAISE(auto writer, arrow::ipc::MakeStreamWriter(sink, schema));
+        ARROW_RETURN_NOT_OK(writer->WriteRecordBatch(*batch));
+        ARROW_RETURN_NOT_OK(writer->WriteRecordBatch(*batch));
+        ARROW_RETURN_NOT_OK(writer->Close());
+        ARROW_ASSIGN_OR_RAISE(auto buffer, sink->Finish());
+        return buffer->ToString();
+    };
+    auto nested = nested_stream();
+    auto plain = ipc({1});
+    ASSERT_TRUE(nested.ok()) << nested.status();
+    ASSERT_TRUE(plain.ok()) << plain.status();
+    LocalTunnel tunnel([&](const auto&, auto, int) {
+        return response("\x01" + *nested + "\x01" + *plain, Framing::CHUNKED, 200,
+                        "Extended-Arrow-IPC-Enabled: true\r\n");
+    });
+    auto stats = std::make_shared<OdpsRestReader::Stats>();
+    auto status = drain(open(tunnel.v1_split(), {}, stats));
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_TRUE(stats->extended_ipc);
+    EXPECT_EQ(3, stats->arrow_batches);
+    EXPECT_EQ(2, stats->dictionary_batches);
+}
+
 TEST_F(OdpsRestReaderTest, TracksPeakDecodedBatchAcrossChunkSlicesSplitsAndProfiles) {
     auto scan = [](RuntimeProfile* profile, std::initializer_list<int64_t> batches) {
         auto body = ipc(batches, true, arrow::Compression::ZSTD);
@@ -620,8 +816,13 @@ TEST_F(OdpsRestReaderTest, TracksPeakDecodedBatchAcrossChunkSlicesSplitsAndProfi
     // IPC contains one non-null INT64 column. A smaller split reuses the first I/O slot.
     RuntimeProfile first("ODPS");
     RuntimeProfile second("ODPS");
+    constexpr auto kPoolPeak = "OdpsPeakArrowPoolBytes";
     scan(&first, {2, 8, 1});
+    ASSERT_NE(nullptr, first.get_counter(kPoolPeak));
+    const auto first_peak = first.get_counter(kPoolPeak)->value();
+    EXPECT_GE(first_peak, 64);
     scan(&first, {3});
+    EXPECT_EQ(first_peak, first.get_counter(kPoolPeak)->value());
     scan(&second, {4});
     constexpr auto kPeak = "OdpsPeakArrowBatchBytes";
     ASSERT_NE(nullptr, first.get_counter(kPeak));
@@ -633,6 +834,54 @@ TEST_F(OdpsRestReaderTest, TracksPeakDecodedBatchAcrossChunkSlicesSplitsAndProfi
     ASSERT_NE(nullptr, peak);
     EXPECT_EQ(48, peak->value());
     EXPECT_EQ(64, peak->max_value());
+    ASSERT_NE(nullptr, merged->get_counter(kPoolPeak));
+    ASSERT_NE(nullptr, second.get_counter(kPoolPeak));
+    EXPECT_EQ(std::max(first_peak, second.get_counter(kPoolPeak)->value()),
+              merged->get_counter(kPoolPeak)->max_value());
+    // The first attempt of each split must not count as a retry on a shared profile.
+    ASSERT_NE(nullptr, merged->get_counter("OdpsHttpRetries"));
+    EXPECT_EQ(0, merged->get_counter("OdpsHttpRetries")->value());
+}
+
+int64_t counter_value(RuntimeProfile& profile, const char* name) {
+    auto* counter = profile.get_counter(name);
+    EXPECT_NE(nullptr, counter) << name;
+    return counter ? counter->value() : -1;
+}
+
+void profile_empty_split(const LocalTunnel& tunnel, RuntimeProfile& profile) {
+    auto scanner = make_scanner(tunnel);
+    ASSERT_TRUE(scanner.ok()) << scanner.status();
+    RuntimeState state;
+    state.set_chunk_size(4096);
+    OdpsScannerTestContext params;
+    ASSERT_TRUE((*scanner)->init(&state, &params).ok());
+    ASSERT_TRUE((*scanner)->do_open(&state).ok());
+    auto chunk = std::make_shared<Chunk>();
+    ASSERT_TRUE((*scanner)->do_get_next(&state, &chunk).is_end_of_file());
+    HdfsScannerProfile counters{};
+    counters.runtime_profile = &profile;
+    (*scanner)->do_update_counter(&counters);
+    EXPECT_EQ((*scanner)->io_time_spent(),
+              counter_value(profile, "OdpsHttpResponseTime") + counter_value(profile, "OdpsHttpBodyReadTime") +
+                      counter_value(profile, "OdpsHttpFinishTime") + counter_value(profile, "OdpsRetryBackoffTime"));
+    EXPECT_GT((*scanner)->io_time_spent(), counter_value(profile, "OdpsRetryBackoffTime"));
+    (*scanner)->do_close(&state);
+}
+
+TEST_F(OdpsRestReaderTest, DistinguishesMissingMetricsFromExplicitZero) {
+    auto metrics = ipc({}, true, arrow::Compression::UNCOMPRESSED, 0,
+                       arrow::key_value_metadata({"rate_limit_duration_us"}, {"0"}));
+    ASSERT_TRUE(metrics.ok()) << metrics.status();
+    LocalTunnel tunnel([&](const auto&, auto, int) {
+        return response("\x02" + *metrics, Framing::LENGTH, 200, "Extended-Arrow-IPC-Enabled: true\r\n");
+    });
+    RuntimeProfile profile("ODPS");
+    ASSERT_NO_FATAL_FAILURE(profile_empty_split(tunnel, profile));
+    EXPECT_EQ(nullptr, profile.get_counter("OdpsServerProcessingTime"));
+    EXPECT_EQ(0, counter_value(profile, "OdpsServerProcessingSamples"));
+    EXPECT_EQ(0, counter_value(profile, "OdpsRateLimitTime"));
+    EXPECT_EQ(1, counter_value(profile, "OdpsRateLimitSamples"));
 }
 
 TEST_F(OdpsRestReaderTest, ProfilesRetryAndMetricsThroughScannerEvenWithoutDataBatches) {
@@ -646,38 +895,23 @@ TEST_F(OdpsRestReaderTest, ProfilesRetryAndMetricsThroughScannerEvenWithoutDataB
         }
         return response("\x02" + *metrics, Framing::LENGTH, 200, "Extended-Arrow-IPC-Enabled: true\r\n");
     });
-    auto scanner = make_scanner(tunnel);
-    ASSERT_TRUE(scanner.ok()) << scanner.status();
-    RuntimeState state;
-    state.set_chunk_size(4096);
-    OdpsScannerTestContext params;
-    ASSERT_TRUE((*scanner)->init(&state, &params).ok());
-    ASSERT_TRUE((*scanner)->do_open(&state).ok());
-    auto chunk = std::make_shared<Chunk>();
-    ASSERT_TRUE((*scanner)->do_get_next(&state, &chunk).is_end_of_file());
     RuntimeProfile profile("ODPS");
-    HdfsScannerProfile scan_profile{};
-    scan_profile.runtime_profile = &profile;
-    (*scanner)->do_update_counter(&scan_profile);
-    auto value = [&](const char* name) {
-        auto* counter = profile.get_counter(name);
-        EXPECT_NE(nullptr, counter) << name;
-        return counter ? counter->value() : -1;
-    };
-    EXPECT_EQ(2, value("OdpsHttpRequests"));
-    EXPECT_EQ(0, value("OdpsArrowFirstBatchTime"));
-    EXPECT_GT(value("OdpsHttpResponseTime"), 0);
-    EXPECT_GT(value("OdpsArrowDecodeTime"), 0);
-    EXPECT_EQ((*scanner)->io_time_spent(), value("OdpsHttpResponseTime") + value("OdpsHttpBodyReadTime") +
-                                                   value("OdpsHttpFinishTime") + value("OdpsRetryBackoffTime"));
-    EXPECT_EQ(0, value("OdpsArrowBatches"));
-    EXPECT_EQ(0, value("OdpsPeakArrowBatchBytes"));
-    EXPECT_EQ(1, value("OdpsMetricsFrames"));
-    EXPECT_EQ(75000, value("OdpsServerProcessingTime"));
-    EXPECT_EQ(6000, value("OdpsRateLimitTime"));
-    EXPECT_GE(value("OdpsRetryBackoffTime"), 100000000);
-    EXPECT_GT((*scanner)->io_time_spent(), value("OdpsRetryBackoffTime"));
-    (*scanner)->do_close(&state);
+    ASSERT_NO_FATAL_FAILURE(profile_empty_split(tunnel, profile));
+    EXPECT_EQ(2, counter_value(profile, "OdpsHttpRequests"));
+    EXPECT_EQ(1, counter_value(profile, "OdpsHttpRetries"));
+    EXPECT_EQ(0, counter_value(profile, "OdpsArrowFirstBatchTime"));
+    EXPECT_GT(counter_value(profile, "OdpsHttpResponseTime"), 0);
+    EXPECT_GT(counter_value(profile, "OdpsArrowDecodeTime"), 0);
+    EXPECT_EQ(0, counter_value(profile, "OdpsArrowBatches"));
+    EXPECT_EQ(1, counter_value(profile, "OdpsExtendedIpcSplits"));
+    EXPECT_EQ(0, counter_value(profile, "OdpsDictionaryBatches"));
+    EXPECT_EQ(0, counter_value(profile, "OdpsPeakArrowBatchBytes"));
+    EXPECT_EQ(1, counter_value(profile, "OdpsMetricsFrames"));
+    EXPECT_EQ(1, counter_value(profile, "OdpsServerProcessingSamples"));
+    EXPECT_EQ(1, counter_value(profile, "OdpsRateLimitSamples"));
+    EXPECT_EQ(75000, counter_value(profile, "OdpsServerProcessingTime"));
+    EXPECT_EQ(6000, counter_value(profile, "OdpsRateLimitTime"));
+    EXPECT_GE(counter_value(profile, "OdpsRetryBackoffTime"), 100000000);
 }
 
 TEST_F(OdpsRestReaderTest, FailedScannerOpenPublishesAttemptsExactlyOnce) {
@@ -702,16 +936,23 @@ TEST_F(OdpsRestReaderTest, FailedScannerOpenPublishesAttemptsExactlyOnce) {
     counters.parquet_lazy_col_skip_rows_counter = counters.parquet_lazy_slot_triggered_counter = unused;
     counters.parquet_lazy_read_count_counter = counters.parquet_lazy_read_timer = unused;
     counters.parquet_lazy_full_trigger_count_counter = unused;
+    counters.parquet_variant_typed_only_rows_counter = unused;
+    counters.parquet_variant_fast_path_fallback_rows_counter = unused;
+    counters.parquet_variant_base_payload_rows_counter = unused;
     ASSERT_TRUE((*scanner)->init(&state, &params).ok());
     ASSERT_TRUE((*scanner)->do_open(&state).is_io_error());
     auto* requests = profile.get_counter("OdpsHttpRequests");
     ASSERT_NE(nullptr, requests);
     EXPECT_EQ(3, requests->value());
+    auto* retries = profile.get_counter("OdpsHttpRetries");
+    ASSERT_NE(nullptr, retries);
+    EXPECT_EQ(2, retries->value());
     EXPECT_EQ(3, counters.app_io_counter->value());
     EXPECT_GE(counters.app_io_timer->value(), 300000000);
     EXPECT_GT(counters.reader_init_timer->value(), 0);
     (*scanner)->close();
     EXPECT_EQ(3, requests->value());
+    EXPECT_EQ(2, retries->value());
 }
 
 TEST_F(OdpsRestReaderTest, SignsDecodedResourceAndRawParametersButEscapesWireValues) {
@@ -759,6 +1000,8 @@ TEST_F(OdpsRestReaderTest, ReadsV1CompressedRowRangesAcrossBatches) {
     expect_rows(**reader, {2, 0, 3});
     expect_eof(**reader);
     EXPECT_EQ(3, stats->arrow_batches);
+    EXPECT_FALSE(stats->extended_ipc);
+    EXPECT_EQ(0, stats->dictionary_batches);
     EXPECT_EQ(1, stats->http_requests);
     EXPECT_EQ(body->size(), stats->body_bytes);
     EXPECT_EQ(1, tunnel.attempts());
@@ -986,6 +1229,8 @@ TEST_F(OdpsRestReaderTest, AccumulatesCompletedMetricsFramesOnceWithoutCountingT
     expect_eof(**reader);
     expect_eof(**reader);
     EXPECT_EQ(3, stats->metrics_frames);
+    EXPECT_EQ(2, stats->server_processing_samples);
+    EXPECT_EQ(1, stats->rate_limit_samples);
     EXPECT_EQ(132000, stats->server_processing_ns);
     EXPECT_EQ(3000, stats->rate_limit_ns);
     EXPECT_EQ(1, stats->arrow_batches);

@@ -23,7 +23,6 @@
 #include <string_view>
 #include <utility>
 
-#include "base/time/timezone_utils.h"
 #include "column/array_column.h"
 #include "column/binary_column.h"
 #include "column/chunk.h"
@@ -378,7 +377,7 @@ TEST(OdpsArrowConverterTest, MaterializesCharDateTimestampAndDecimal) {
     EXPECT_EQ(" a", chunk.get_column_by_slot_id(text.id())->get(0).get_slice().to_string());
     EXPECT_EQ("1969-12-31", chunk.get_column_by_slot_id(date.id())->get(0).get_date().to_string());
     TimestampValue expected;
-    expected.from_unixtime(-1, 999999, TimezoneUtils::local_time_zone());
+    expected.from_unixtime(-1, 999999, cctz::utc_time_zone());
     EXPECT_EQ(expected, chunk.get_column_by_slot_id(time.id())->get(0).get_timestamp());
     EXPECT_EQ(-1234, chunk.get_column_by_slot_id(decimal.id())->get(0).get_int64());
     for (auto* slot : slots) {
@@ -461,37 +460,42 @@ TEST(OdpsArrowConverterTest, MaterializesDatetimeAcrossTimezoneTransitionsAndEpo
                                                                              {arrow::TimeUnit::MILLI, 1000},
                                                                              {arrow::TimeUnit::MICRO, 1000000},
                                                                              {arrow::TimeUnit::NANO, 1000000000}}};
-    const auto zone = TimezoneUtils::local_time_zone();
-    for (const auto& [unit, scale] : units) {
-        SCOPED_TRACE(scale);
-        auto type = arrow::timestamp(unit, "UTC");
-        arrow::TimestampBuilder input(type, arrow::default_memory_pool());
-        ASSERT_TRUE(input.AppendNull().ok());
-        for (const auto epoch_seconds : seconds) {
-            ASSERT_TRUE(input.Append(epoch_seconds * scale + scale - 1).ok());
-        }
-        auto array = input.Finish();
-        ASSERT_TRUE(array.ok()) << array.status();
-        auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("t", type)}), seconds.size() + 1, {*array});
-        for (const int offset : {0, 2, 3, 4}) {
-            SCOPED_TRACE(offset);
-            Chunk chunk;
-            chunk.append_column(ColumnHelper::create_column(slot.type(), true), slot.id());
-            OdpsArrowConverter converter({&slot});
-            const auto size = batch->num_rows() - offset;
-            const auto status = converter.convert(*batch, offset, size, &chunk);
-            ASSERT_TRUE(status.ok()) << status.to_string();
-            const auto& output = chunk.get_column_by_slot_id(slot.id());
-            ASSERT_EQ(size, output->size());
-            for (int i = offset; i < batch->num_rows(); ++i) {
-                SCOPED_TRACE(i);
-                const auto value = output->get(i - offset);
-                if (i == 0) {
-                    EXPECT_TRUE(value.is_null());
-                } else {
-                    TimestampValue expected;
-                    expected.from_unixtime(seconds[i - 1], (scale - 1) * 1000000 / scale, zone);
-                    EXPECT_EQ(expected, value.get_timestamp());
+    for (const char* name : {"UTC", "America/New_York", "Asia/Shanghai"}) {
+        SCOPED_TRACE(name);
+        cctz::time_zone zone;
+        ASSERT_TRUE(cctz::load_time_zone(name, &zone));
+        for (const auto& [unit, scale] : units) {
+            SCOPED_TRACE(scale);
+            auto type = arrow::timestamp(unit, "UTC");
+            arrow::TimestampBuilder input(type, arrow::default_memory_pool());
+            ASSERT_TRUE(input.AppendNull().ok());
+            for (const auto epoch_seconds : seconds) {
+                ASSERT_TRUE(input.Append(epoch_seconds * scale + scale - 1).ok());
+            }
+            auto array = input.Finish();
+            ASSERT_TRUE(array.ok()) << array.status();
+            auto batch =
+                    arrow::RecordBatch::Make(arrow::schema({arrow::field("t", type)}), seconds.size() + 1, {*array});
+            for (const int offset : {0, 2, 3, 4}) {
+                SCOPED_TRACE(offset);
+                Chunk chunk;
+                chunk.append_column(ColumnHelper::create_column(slot.type(), true), slot.id());
+                OdpsArrowConverter converter({&slot}, nullptr, zone);
+                const auto size = batch->num_rows() - offset;
+                const auto status = converter.convert(*batch, offset, size, &chunk);
+                ASSERT_TRUE(status.ok()) << status.to_string();
+                const auto& output = chunk.get_column_by_slot_id(slot.id());
+                ASSERT_EQ(size, output->size());
+                for (int i = offset; i < batch->num_rows(); ++i) {
+                    SCOPED_TRACE(i);
+                    const auto value = output->get(i - offset);
+                    if (i == 0) {
+                        EXPECT_TRUE(value.is_null());
+                    } else {
+                        TimestampValue expected;
+                        expected.from_unixtime(seconds[i - 1], (scale - 1) * 1000000 / scale, zone);
+                        EXPECT_EQ(expected, value.get_timestamp());
+                    }
                 }
             }
         }
@@ -538,7 +542,7 @@ TEST(OdpsArrowConverterTest, RejectsOutOfRangeDatetimeAfterValidRow) {
         ASSERT_TRUE(converter.convert(*batch, 0, 1, &chunk).ok());
         ASSERT_EQ(1, chunk.num_rows());
         TimestampValue expected;
-        expected.from_unixtime(0, 0, TimezoneUtils::local_time_zone());
+        expected.from_unixtime(0, 0, cctz::utc_time_zone());
         EXPECT_EQ(expected, chunk.get_column_by_slot_id(slot.id())->get(0).get_timestamp());
         if (with_id) {
             EXPECT_EQ(7, chunk.get_column_by_slot_id(id.id())->get(0).get_int32());
@@ -616,18 +620,349 @@ TEST(OdpsArrowConverterTest, SkipsHiddenDatesInNullListsWithEmptyAndNonemptyRang
     EXPECT_EQ("1970-01-03", list.elements().get(2).get_date().to_string());
 }
 
-TEST(OdpsArrowConverterTest, RejectsDictionaryBeforeWritingTheChunk) {
+template <typename IndexBuilder>
+static void check_dictionary_slice() {
     SlotDescriptor slot(TSlotDescriptorBuilder().id(0).column_name("s").string_type(16).nullable(true).build());
-    arrow::StringDictionaryBuilder strings;
-    ASSERT_TRUE(strings.Append("value").ok());
-    auto encoded = strings.Finish();
-    ASSERT_TRUE(encoded.ok());
-    auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("s", (*encoded)->type())}), 1, {*encoded});
+    arrow::StringBuilder values;
+    ASSERT_TRUE(values.Append("ignored").ok());
+    ASSERT_TRUE(values.Append(std::string_view("a\0b", 3)).ok());
+    ASSERT_TRUE(values.AppendNull().ok());
+    auto dictionary = values.Finish();
+    ASSERT_TRUE(dictionary.ok());
+    IndexBuilder indices;
+    ASSERT_TRUE(indices.AppendValues({0, -1, 0, 1}).ok());
+    ASSERT_TRUE(indices.AppendNull().ok());
+    ASSERT_TRUE(indices.AppendValues({0, 2}).ok());
+    auto array = indices.Finish();
+    ASSERT_TRUE(array.ok());
+    // Exercise both the Arrow array's own offset and the scanner's chunk offset.
+    auto type = arrow::dictionary((*array)->type(), arrow::utf8());
+    auto encoded = std::make_shared<arrow::DictionaryArray>(type, (*array)->Slice(1), (*dictionary)->Slice(1));
+    auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("s", type)}), 6, {encoded});
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    OdpsArrowConverter converter({&slot}, nullptr, cctz::utc_time_zone(), &pool);
+    Chunk chunk;
+    chunk.append_column(ColumnHelper::create_column(slot.type(), true), slot.id());
+    for (int offset : {0, 4}) {
+        EXPECT_TRUE(converter.convert(*batch, offset, 2, &chunk).is_data_quality_error());
+        EXPECT_EQ(0, chunk.num_rows());
+        EXPECT_EQ(0, pool.bytes_allocated());
+    }
+    auto status = converter.convert(*batch, 1, 4, &chunk);
+    ASSERT_TRUE(status.ok()) << status;
+    const auto& out = chunk.get_column_by_slot_id(0);
+    ASSERT_EQ(4, out->size());
+    EXPECT_EQ(std::string("a\0b", 3), out->get(0).get_slice().to_string());
+    EXPECT_TRUE(out->get(1).is_null()); // NULL dictionary entry
+    EXPECT_TRUE(out->get(2).is_null()); // NULL index
+    EXPECT_EQ(std::string("a\0b", 3), out->get(3).get_slice().to_string());
+    EXPECT_EQ(0, pool.max_memory());
+
+    SlotDescriptor required(TSlotDescriptorBuilder().id(0).column_name("s").string_type(16).nullable(false).build());
+    OdpsArrowConverter strict({&required});
+    Chunk nonnull;
+    nonnull.append_column(ColumnHelper::create_column(required.type(), false), required.id());
+    for (int offset : {2, 3}) {
+        EXPECT_TRUE(strict.convert(*batch, offset, 1, &nonnull).is_data_quality_error());
+        EXPECT_EQ(0, nonnull.num_rows());
+    }
+    ASSERT_TRUE(strict.convert(*batch, 4, 1, &nonnull).ok());
+    EXPECT_EQ(std::string("a\0b", 3), nonnull.get_column_by_slot_id(0)->get(0).get_slice().to_string());
+}
+
+TEST(OdpsArrowConverterTest, DecodesOnlyRequestedDictionarySliceAndRollsBackInvalidIndices) {
+    check_dictionary_slice<arrow::Int8Builder>();
+}
+
+TEST(OdpsArrowConverterTest, DecodesSlicedInt32DictionaryAndRollsBackInvalidIndices) {
+    check_dictionary_slice<arrow::Int32Builder>();
+}
+
+TEST(OdpsArrowConverterTest, ChecksSignedDictionaryIndicesBeforeGatheringStrings) {
+    SlotDescriptor slot(TSlotDescriptorBuilder().id(0).column_name("s").string_type(16).nullable(true).build());
     Chunk chunk;
     chunk.append_column(ColumnHelper::create_column(slot.type(), true), slot.id());
     OdpsArrowConverter converter({&slot});
-    EXPECT_TRUE(converter.convert(*batch, 0, 1, &chunk).is_not_supported());
+    std::vector<int32_t> offsets(257, 0);
+    offsets.back() = 1;
+    auto values = std::make_shared<arrow::StringArray>(256, arrow::Buffer::FromVector(std::move(offsets)),
+                                                       arrow::Buffer::FromString("x"));
+    auto bytes = arrow::Buffer::FromVector<uint8_t>({255});
+    auto convert = [&](const std::shared_ptr<arrow::Array>& indices) {
+        auto type = arrow::dictionary(indices->type(), values->type());
+        auto column = std::make_shared<arrow::DictionaryArray>(type, indices, values);
+        auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("s", type)}), 1, {column});
+        return converter.convert(*batch, 0, 1, &chunk);
+    };
+    EXPECT_TRUE(convert(std::make_shared<arrow::Int8Array>(1, bytes)).is_data_quality_error());
     EXPECT_EQ(0, chunk.num_rows());
+    ASSERT_TRUE(convert(std::make_shared<arrow::UInt8Array>(1, bytes)).ok());
+    EXPECT_EQ("x", chunk.get_column_by_slot_id(0)->get(0).get_slice().to_string());
+}
+
+TEST(OdpsArrowConverterTest, GathersOnlySelectedStringsWithoutExpandingSkewedDictionaries) {
+    // Take would reserve about 2 GiB for 4 KiB of selected strings.
+    constexpr int rows = 4096;
+    constexpr int large = 1 << 20;
+    auto bytes = arrow::Buffer::FromString(std::string(large, 'x') + "a \t");
+    auto strings =
+            std::make_shared<arrow::StringArray>(2, arrow::Buffer::FromVector<int32_t>({0, large, large + 1}), bytes);
+    auto chars = std::make_shared<arrow::LargeStringArray>(2, arrow::Buffer::FromVector<int64_t>({0, large, large + 3}),
+                                                           bytes);
+    auto binary = std::make_shared<arrow::LargeBinaryArray>(
+            2, arrow::Buffer::FromVector<int64_t>({0, large, large + 3}), bytes);
+    auto indices = std::make_shared<arrow::Int8Array>(rows, arrow::Buffer::FromVector(std::vector<int8_t>(rows, 1)));
+    SlotDescriptor s(TSlotDescriptorBuilder().id(0).column_name("s").string_type(16).nullable(true).build());
+    SlotDescriptor c(TSlotDescriptorBuilder().id(1).column_name("c").type(TYPE_CHAR).length(16).nullable(true).build());
+    SlotDescriptor b(TSlotDescriptorBuilder().id(2).column_name("b").type(TYPE_VARBINARY_DESC).nullable(true).build());
+    Chunk chunk;
+    arrow::FieldVector fields;
+    arrow::ArrayVector columns;
+    const arrow::ArrayVector values{strings, chars, binary};
+    for (auto* slot : {&s, &c, &b}) {
+        auto encoded = arrow::DictionaryArray::FromArrays(indices, values[slot->id()]);
+        ASSERT_TRUE(encoded.ok());
+        fields.push_back(arrow::field(std::string(slot->col_name()), (*encoded)->type()));
+        columns.push_back(*encoded);
+        chunk.append_column(ColumnHelper::create_column(slot->type(), true), slot->id());
+    }
+    auto batch = arrow::RecordBatch::Make(arrow::schema(fields), rows, columns);
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    arrow::CappedMemoryPool limited(&pool, 0);
+    OdpsArrowConverter converter({&s, &c, &b}, nullptr, cctz::utc_time_zone(), &limited);
+    auto status = converter.convert(*batch, 0, rows, &chunk);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(0, pool.max_memory());
+    ASSERT_EQ(rows, chunk.num_rows());
+    for (int i = 0; i < rows; ++i) {
+        ASSERT_EQ("a", chunk.get_column_by_slot_id(0)->get(i).get_slice().to_string());
+        ASSERT_EQ("a", chunk.get_column_by_slot_id(1)->get(i).get_slice().to_string());
+        ASSERT_EQ("a \t", chunk.get_column_by_slot_id(2)->get(i).get_slice().to_string());
+    }
+}
+
+TEST(OdpsArrowConverterTest, AvoidsExpandingStringsInsideDictionaryLists) {
+    auto items = std::make_shared<arrow::StringBuilder>();
+    arrow::ListBuilder lists(arrow::default_memory_pool(), items);
+    ASSERT_TRUE(lists.Append().ok());
+    ASSERT_TRUE(items->Append(std::string(32768, 'x')).ok());
+    ASSERT_TRUE(lists.Append().ok());
+    ASSERT_TRUE(items->Append("a").ok());
+    ASSERT_TRUE(lists.AppendNull().ok());
+    auto values = lists.Finish();
+    ASSERT_TRUE(values.ok());
+    arrow::Int8Builder indices;
+    ASSERT_TRUE(indices.AppendValues({1, 2}).ok());
+    ASSERT_TRUE(indices.AppendNull().ok());
+    ASSERT_TRUE(indices.Append(1).ok());
+    auto ids = indices.Finish();
+    ASSERT_TRUE(ids.ok());
+    auto encoded = arrow::DictionaryArray::FromArrays(*ids, *values);
+    ASSERT_TRUE(encoded.ok());
+    auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("a", (*encoded)->type())}), 4, {*encoded});
+    auto type = TypeDescriptor::create_array_type(TYPE_VARCHAR_DESC);
+    SlotDescriptor slot(TSlotDescriptorBuilder().id(0).column_name("a").type(type).nullable(true).build());
+    Chunk chunk;
+    chunk.append_column(ColumnHelper::create_column(slot.type(), true), slot.id());
+    arrow::CappedMemoryPool limited(arrow::default_memory_pool(), 0);
+    OdpsArrowConverter converter({&slot}, nullptr, cctz::utc_time_zone(), &limited);
+    auto status = converter.convert(*batch, 0, 4, &chunk);
+    ASSERT_TRUE(status.ok()) << status;
+    const auto& output = chunk.get_column_by_slot_id(0);
+    ASSERT_EQ(4, output->size());
+    EXPECT_TRUE(output->is_null(1));
+    EXPECT_TRUE(output->is_null(2));
+    const auto& list = down_cast<const ArrayColumn&>(*ColumnHelper::get_data_column(output));
+    ASSERT_EQ(2, list.elements().size());
+    EXPECT_EQ("a", list.elements().get(0).get_slice().to_string());
+    EXPECT_EQ("a", list.elements().get(1).get_slice().to_string());
+}
+
+TEST(OdpsArrowConverterTest, ChecksNestedDictionaryIndicesAndReplacementAcrossChunks) {
+    auto items = std::make_shared<arrow::StringBuilder>();
+    arrow::ListBuilder lists(arrow::default_memory_pool(), items);
+    auto dictionary = [&](std::string_view text) {
+        EXPECT_TRUE(lists.Append().ok());
+        EXPECT_TRUE(items->Append(text).ok());
+        return lists.Finish().ValueOrDie();
+    };
+    auto indices = std::make_shared<arrow::Int8Array>(4, arrow::Buffer::FromVector<int8_t>({0, 1, -1, 0}));
+    auto make_batch = [&](const std::shared_ptr<arrow::Array>& values) {
+        auto type = arrow::dictionary(indices->type(), values->type());
+        auto encoded = std::make_shared<arrow::DictionaryArray>(type, indices, values);
+        return arrow::RecordBatch::Make(arrow::schema({arrow::field("a", type)}), 4, {encoded});
+    };
+    auto type = TypeDescriptor::create_array_type(TYPE_VARCHAR_DESC);
+    SlotDescriptor slot(TSlotDescriptorBuilder().id(0).column_name("a").type(type).nullable(true).build());
+    OdpsArrowConverter converter({&slot});
+    Chunk chunk;
+    chunk.append_column(ColumnHelper::create_column(slot.type(), true), slot.id());
+    std::weak_ptr<arrow::ArrayData> previous;
+    {
+        auto values = dictionary("first");
+        previous = values->data();
+        auto batch = make_batch(values);
+        ASSERT_TRUE(converter.convert(*batch, 0, 1, &chunk).ok());
+        chunk.reset();
+        for (int offset : {1, 2}) {
+            EXPECT_TRUE(converter.convert(*batch, offset, 1, &chunk).is_data_quality_error());
+            EXPECT_EQ(0, chunk.num_rows());
+        }
+    }
+    EXPECT_TRUE(previous.expired());
+    // Invalid UTF-8 in a replacement dictionary must be revalidated even with the same schema.
+    EXPECT_TRUE(converter.convert(*make_batch(dictionary("\xff")), 3, 1, &chunk).is_data_quality_error());
+    EXPECT_EQ(0, chunk.num_rows());
+    ASSERT_TRUE(converter.convert(*make_batch(dictionary("second")), 3, 1, &chunk).ok());
+    const auto& list = down_cast<const ArrayColumn&>(*ColumnHelper::get_data_column(chunk.get_column_by_slot_id(0)));
+    EXPECT_EQ("second", list.elements().get(0).get_slice().to_string());
+}
+
+TEST(OdpsArrowConverterTest, BoundsTimestampDictionaryScratchAndCancelsInsideOneMap) {
+    constexpr int count = 65537;
+    // One 4096-key block needs 32 KiB. Allow Arrow overhead, independent of the map size.
+    constexpr int64_t max_scratch_bytes = 64 * 1024;
+    arrow::TimestampBuilder timestamps(arrow::timestamp(arrow::TimeUnit::NANO), arrow::default_memory_pool());
+    // Equal timestamps at different indices are true duplicates, including across block boundaries.
+    ASSERT_TRUE(timestamps.AppendValues({9999, 1001, 2000, 1001}).ok());
+    arrow::Int32Builder indices;
+    ASSERT_TRUE(indices.Append(2).ok());
+    arrow::Int32Builder values;
+    for (int i = 0; i < count; ++i) {
+        ASSERT_TRUE(indices.Append(i % 3).ok());
+        ASSERT_TRUE(values.Append(i).ok());
+    }
+    auto keys = arrow::DictionaryArray::FromArrays(indices.Finish().ValueOrDie()->Slice(1),
+                                                   timestamps.Finish().ValueOrDie()->Slice(1));
+    ASSERT_TRUE(keys.ok());
+    arrow::Int32Builder offsets;
+    ASSERT_TRUE(offsets.AppendValues({0, count}).ok());
+    auto data = arrow::MapArray::FromArrays(offsets.Finish().ValueOrDie(), *keys, values.Finish().ValueOrDie());
+    ASSERT_TRUE(data.ok());
+    auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("m", (*data)->type())}), 1, {*data});
+    auto type = TypeDescriptor::create_map_type(TypeDescriptor(TYPE_DATETIME), TYPE_INT_DESC);
+    SlotDescriptor slot(TSlotDescriptorBuilder().id(0).column_name("m").type(type).nullable(true).build());
+    Chunk chunk;
+    chunk.append_column(ColumnHelper::create_column(slot.type(), true), slot.id());
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    OdpsArrowConverter converter({&slot}, nullptr, cctz::utc_time_zone(), &pool);
+    auto status = converter.convert(*batch, 0, 1, &chunk, [&] { return pool.max_memory() > 0; });
+    EXPECT_TRUE(status.is_cancelled()) << status;
+    EXPECT_EQ(0, chunk.num_rows());
+    EXPECT_EQ(0, pool.bytes_allocated());
+    EXPECT_LE(pool.max_memory(), max_scratch_bytes);
+    ASSERT_TRUE(converter.convert(*batch, 0, 1, &chunk).ok());
+    const auto& map = down_cast<const MapColumn&>(*ColumnHelper::get_data_column(chunk.get_column_by_slot_id(0)));
+    ASSERT_EQ(2, map.get_map_size(0));
+    EXPECT_EQ(count - 2, map.values().get(0).get_int32());
+    EXPECT_EQ(count - 1, map.values().get(1).get_int32());
+    EXPECT_EQ(0, pool.bytes_allocated());
+    EXPECT_LE(pool.max_memory(), max_scratch_bytes);
+}
+
+TEST(OdpsArrowConverterTest, RollsBackFixedWidthDictionaryOnAllocationFailure) {
+    SlotDescriptor slot(TSlotDescriptorBuilder().id(0).column_name("i").type(TYPE_INT).nullable(true).build());
+    auto values = std::make_shared<arrow::Int32Array>(1, arrow::Buffer::FromVector<int32_t>({42}));
+    auto indices = std::make_shared<arrow::Int8Array>(1, arrow::Buffer::FromVector<int8_t>({0}));
+    auto encoded = arrow::DictionaryArray::FromArrays(indices, values);
+    ASSERT_TRUE(encoded.ok());
+    auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("i", (*encoded)->type())}), 1, {*encoded});
+    Chunk chunk;
+    chunk.append_column(ColumnHelper::create_column(slot.type(), true), slot.id());
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    arrow::CappedMemoryPool limited(&pool, 0);
+    OdpsArrowConverter constrained({&slot}, nullptr, cctz::utc_time_zone(), &limited);
+    auto failed = constrained.convert(*batch, 0, 1, &chunk);
+    EXPECT_TRUE(failed.is_mem_limit_exceeded()) << failed;
+    EXPECT_EQ(0, chunk.num_rows());
+    EXPECT_EQ(0, pool.bytes_allocated());
+}
+
+TEST(OdpsArrowConverterTest, RejectsInvalidDictionaryOffsetsBeforeGather) {
+    SlotDescriptor slot(TSlotDescriptorBuilder().id(0).column_name("s").string_type(16).nullable(true).build());
+    Chunk chunk;
+    chunk.append_column(ColumnHelper::create_column(slot.type(), true), slot.id());
+    OdpsArrowConverter converter({&slot});
+    auto indices = std::make_shared<arrow::Int32Array>(1, arrow::Buffer::FromVector<int32_t>({1}));
+    auto offsets = arrow::Buffer::FromVector<int64_t>({0, 1, INT64_MAX, 2});
+    auto values = std::make_shared<arrow::LargeStringArray>(3, offsets, arrow::Buffer::FromString("ab"));
+    auto encoded = arrow::DictionaryArray::FromArrays(indices, values);
+    ASSERT_TRUE(encoded.ok());
+    auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("s", (*encoded)->type())}), 1, {*encoded});
+    auto status = converter.convert(*batch, 0, 1, &chunk);
+    EXPECT_TRUE(status.is_data_quality_error()) << status;
+    EXPECT_EQ(0, chunk.num_rows());
+}
+
+TEST(OdpsArrowConverterTest, RejectsDictionaryExpansionBeyondArrowOffsetLimit) {
+    // A single 1 MiB entry can exceed INT32_MAX when gathered into a string array.
+    constexpr int rows = 2048;
+    auto values = std::make_shared<arrow::StringArray>(1, arrow::Buffer::FromVector<int32_t>({0, 1 << 20}),
+                                                       arrow::Buffer::FromString(std::string(1 << 20, 'x')));
+    auto indices = std::make_shared<arrow::Int8Array>(rows, arrow::Buffer::FromVector(std::vector<int8_t>(rows, 0)));
+    auto encoded = arrow::DictionaryArray::FromArrays(indices, values);
+    ASSERT_TRUE(encoded.ok());
+    auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("s", (*encoded)->type())}), rows, {*encoded});
+    SlotDescriptor slot(TSlotDescriptorBuilder().id(0).column_name("s").type(TYPE_VARCHAR_DESC).nullable(true).build());
+    Chunk chunk;
+    chunk.append_column(ColumnHelper::create_column(slot.type(), true), slot.id());
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    arrow::CappedMemoryPool limited(&pool, 1024);
+    OdpsArrowConverter converter({&slot}, nullptr, cctz::utc_time_zone(), &limited);
+    auto status = converter.convert(*batch, 0, rows, &chunk);
+    EXPECT_TRUE(status.is_data_quality_error()) << status;
+    EXPECT_EQ(0, pool.max_memory());
+    EXPECT_EQ(0, chunk.num_rows());
+}
+
+TEST(OdpsArrowConverterTest, RejectsNullMapKeyHiddenBehindValidDictionaryIndex) {
+    // The Arrow MAP has no null indices, but its first key decodes to NULL.
+    arrow::DoubleBuilder dictionary;
+    ASSERT_TRUE(dictionary.AppendNull().ok());
+    ASSERT_TRUE(dictionary.Append(0.0).ok());
+    auto key_values = dictionary.Finish();
+    ASSERT_TRUE(key_values.ok());
+    auto indices = std::make_shared<arrow::Int32Array>(2, arrow::Buffer::FromVector<int32_t>({0, 1}));
+    auto keys = arrow::DictionaryArray::FromArrays(indices, *key_values);
+    ASSERT_TRUE(keys.ok());
+    auto offsets = std::make_shared<arrow::Int32Array>(2, arrow::Buffer::FromVector<int32_t>({0, 2}));
+    auto entries = arrow::MapArray::FromArrays(offsets, *keys, indices);
+    ASSERT_TRUE(entries.ok()) << entries.status();
+    auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("m", (*entries)->type())}), 1, {*entries});
+    auto type = TypeDescriptor::create_map_type(TypeDescriptor(TYPE_DOUBLE), TYPE_INT_DESC);
+    SlotDescriptor slot(TSlotDescriptorBuilder().id(0).column_name("m").type(type).nullable(true).build());
+    Chunk chunk;
+    chunk.append_column(ColumnHelper::create_column(slot.type(), true), slot.id());
+    OdpsArrowConverter converter({&slot});
+    auto status = converter.convert(*batch, 0, 1, &chunk);
+    EXPECT_TRUE(status.is_data_quality_error()) << status;
+    EXPECT_EQ(0, chunk.num_rows());
+}
+
+TEST(OdpsArrowConverterTest, DecodesDictionaryChildrenInSlicedList) {
+    auto values = std::make_shared<arrow::DictionaryBuilder<arrow::Int32Type>>();
+    arrow::ListBuilder lists(arrow::default_memory_pool(), values);
+    ASSERT_TRUE(lists.Append().ok());
+    ASSERT_TRUE(values->Append(42).ok());
+    ASSERT_TRUE(lists.Append().ok());
+    ASSERT_TRUE(values->Append(-7).ok());
+    ASSERT_TRUE(values->AppendNull().ok());
+    ASSERT_TRUE(values->Append(42).ok());
+    auto array = lists.Finish();
+    ASSERT_TRUE(array.ok()) << array.status();
+    auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("a", (*array)->type())}), 2, {*array});
+    auto type = TypeDescriptor::create_array_type(TYPE_INT_DESC);
+    SlotDescriptor slot(TSlotDescriptorBuilder().id(0).column_name("a").type(type).nullable(true).build());
+    Chunk chunk;
+    chunk.append_column(ColumnHelper::create_column(slot.type(), true), slot.id());
+    OdpsArrowConverter converter({&slot});
+    auto status = converter.convert(*batch, 1, 1, &chunk);
+    ASSERT_TRUE(status.ok()) << status;
+    const auto& list = down_cast<const ArrayColumn&>(*ColumnHelper::get_data_column(chunk.get_column_by_slot_id(0)));
+    ASSERT_EQ(3, list.elements().size());
+    EXPECT_EQ(-7, list.elements().get(0).get_int32());
+    EXPECT_TRUE(list.elements().get(1).is_null());
+    EXPECT_EQ(42, list.elements().get(2).get_int32());
 }
 
 TEST(OdpsArrowConverterTest, RejectsDecimalV2BeforeWritingTheChunk) {
@@ -918,7 +1253,6 @@ TEST(OdpsArrowConverterTest, DistinguishesDuplicateTimestampKeysFromLossyMapKeyC
     ASSERT_TRUE(values->AppendValues({40, 50, 41}).ok());
     auto entries = maps.Finish();
     ASSERT_TRUE(entries.ok()) << entries.status();
-    auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("m", (*entries)->type())}), 4098, {*entries});
     const auto full_type = TypeDescriptor::create_map_type(TypeDescriptor(TYPE_DATETIME), TYPE_INT_DESC);
     TColumn table_column;
     table_column.__set_column_name("m");
@@ -930,30 +1264,51 @@ TEST(OdpsArrowConverterTest, DistinguishesDuplicateTimestampKeysFromLossyMapKeyC
     ObjectPool pool;
     OdpsTableDescriptor table(table_descriptor, &pool);
 
-    for (bool prune_keys : {false, true}) {
-        auto target = full_type;
-        if (prune_keys) {
-            target.children[0] = TypeDescriptor{TYPE_UNKNOWN};
-        }
-        SlotDescriptor slot(TSlotDescriptorBuilder().id(0).column_name("m").type(target).nullable(true).build());
-        Chunk chunk;
-        chunk.append_column(ColumnHelper::create_column(slot.type(), true), slot.id());
-        OdpsArrowConverter converter({&slot}, &table);
-        auto status = converter.convert(*batch, 0, 4097, &chunk, [] { return false; });
-        EXPECT_TRUE(status.is_data_quality_error()) << status;
-        EXPECT_NE(std::string_view::npos, status.message().find("Distinct ODPS MAP timestamp keys"));
-        EXPECT_EQ(0, chunk.num_rows());
-        status = converter.convert(*batch, 4097, 1, &chunk);
-        EXPECT_TRUE(status.is_data_quality_error()) << status;
-        EXPECT_EQ(0, chunk.num_rows());
+    const auto& map_array = down_cast<arrow::MapArray&>(**entries);
+    arrow::Int32Builder indices;
+    ASSERT_TRUE(indices.AppendValues({0, 1, 2, 3, 4, 5, 6, 7}).ok());
+    auto index_array = indices.Finish();
+    ASSERT_TRUE(index_array.ok());
+    auto encoded_keys = arrow::DictionaryArray::FromArrays(*index_array, map_array.keys());
+    ASSERT_TRUE(encoded_keys.ok());
+    auto encoded = arrow::MapArray::FromArrays(map_array.offsets(), *encoded_keys, map_array.items());
+    ASSERT_TRUE(encoded.ok()) << encoded.status();
+    // Slice the index array and exercise the non-INT32 lookup path.
+    arrow::Int8Builder narrow;
+    ASSERT_TRUE(narrow.AppendValues({0, 0, 1, 2, 3, 4, 5, 6, 7}).ok());
+    auto sliced_indices = narrow.Finish().ValueOrDie()->Slice(1);
+    auto narrow_keys = arrow::DictionaryArray::FromArrays(sliced_indices, map_array.keys());
+    ASSERT_TRUE(narrow_keys.ok());
+    auto narrow_map = arrow::MapArray::FromArrays(map_array.offsets(), *narrow_keys, map_array.items());
+    ASSERT_TRUE(narrow_map.ok());
+    for (const auto& input : {*entries, *encoded, *narrow_map}) {
+        SCOPED_TRACE(input->type()->ToString());
+        auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("m", input->type())}), 4098, {input});
+        for (bool prune_keys : {false, true}) {
+            auto target = full_type;
+            if (prune_keys) {
+                target.children[0] = TypeDescriptor{TYPE_UNKNOWN};
+            }
+            SlotDescriptor slot(TSlotDescriptorBuilder().id(0).column_name("m").type(target).nullable(true).build());
+            Chunk chunk;
+            chunk.append_column(ColumnHelper::create_column(slot.type(), true), slot.id());
+            OdpsArrowConverter converter({&slot}, &table);
+            auto status = converter.convert(*batch, 0, 4097, &chunk, [] { return false; });
+            EXPECT_TRUE(status.is_data_quality_error()) << status;
+            EXPECT_NE(std::string_view::npos, status.message().find("Distinct ODPS MAP timestamp keys"));
+            EXPECT_EQ(0, chunk.num_rows());
+            status = converter.convert(*batch, 4097, 1, &chunk);
+            EXPECT_TRUE(status.is_data_quality_error()) << status;
+            EXPECT_EQ(0, chunk.num_rows());
 
-        status = converter.convert(*batch, 0, 1, &chunk);
-        ASSERT_TRUE(status.ok()) << status;
-        const auto& column = chunk.get_column_by_slot_id(slot.id());
-        const auto& map = down_cast<const MapColumn&>(*ColumnHelper::get_data_column(column.get()));
-        ASSERT_EQ(2, map.get_map_size(0));
-        EXPECT_EQ(11, map.values().get(0).get_int32());
-        EXPECT_EQ(20, map.values().get(1).get_int32());
+            status = converter.convert(*batch, 0, 1, &chunk);
+            ASSERT_TRUE(status.ok()) << status;
+            const auto& column = chunk.get_column_by_slot_id(slot.id());
+            const auto& map = down_cast<const MapColumn&>(*ColumnHelper::get_data_column(column.get()));
+            ASSERT_EQ(2, map.get_map_size(0));
+            EXPECT_EQ(11, map.values().get(0).get_int32());
+            EXPECT_EQ(20, map.values().get(1).get_int32());
+        }
     }
 }
 

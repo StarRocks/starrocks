@@ -913,6 +913,18 @@ StarRocks は 2 種類の RF を提供します：ローカル RF とグロー�
 * **データ型**: boolean
 * **導入バージョン**: v3.2.0
 
+### enable_odps_dict_encoding
+
+* **説明**: ネイティブリーダーで [MaxCompute カタログ](../data_source/catalog/maxcompute_catalog.md) をクエリする際に、拡張 Arrow IPC の使用を要求するかどうかを指定します。辞書エンコードされた列を返すかどうかは MaxCompute Tunnel が決定します。`false` に設定すると、拡張 Arrow IPC の使用を要求しなくなります。ネイティブリーダーは引き続き、受信した辞書エンコード列をデコードできます。この変数は JNI リーダーには影響しません。
+* **デフォルト**: `true`
+* **データ型**: Boolean
+
+### enable_odps_jni_reader
+
+* **説明**: [MaxCompute カタログ](../data_source/catalog/maxcompute_catalog.md) のデータを JNI リーダーで読み取るかどうかを指定します。BE と CN はデフォルトでネイティブリーダーを使用します。`true` に設定すると JNI リーダーを使用します。
+* **デフォルト**: `false`
+* **データ型**: Boolean
+
 ### enable_paimon_function_predicate_pruning
 
 * **説明**: Paimon テーブルの列に関数を適用した述語を、データのプルーニングに使用するかどうか。日付または日時の列に関数を適用した述語、または文字列列に前方一致の関数を適用した述語は、列自体の条件に変換されます。たとえば `year(dt) = 2024` は `dt >= '2024-01-01' AND dt < '2025-01-01'` に変換され、Paimon はこれによりパーティションとファイルをスキップします。対象は `enable_iceberg_function_predicate_pruning` に記載された文字列関数および日付・日時列の関数です。文字列、整数、または日付型のパーティション列のみを参照するその他の決定的な述語、たとえば `concat(y, m, d) = '20260901'` は、各パーティションの値に対して評価され、確実に偽となる場合にのみそのパーティションの split をスキップします。元の述語は引き続き各行に対して評価されます。`false` に設定すると、このようなクエリを従来どおりにプランします。たとえば結果を比較する場合に使用します。

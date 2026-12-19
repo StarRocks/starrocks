@@ -14,15 +14,8 @@
 
 package com.starrocks.connector.odps;
 
-import com.aliyun.odps.table.read.TableBatchReadSession;
 import com.aliyun.odps.table.read.split.InputSplit;
-import com.starrocks.connector.exception.StarRocksConnectorException;
 
-import java.io.ByteArrayOutputStream;
-import java.io.IOException;
-import java.io.ObjectOutputStream;
-import java.io.Serializable;
-import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 
@@ -40,17 +33,15 @@ public class OdpsSplitsInfo {
 
     private final List<InputSplit> splits;
     private final Map<String, String> properties;
-    private final TableBatchReadSession session;
     private final SplitPolicy splitPolicy;
-    private final boolean useNativeReader;
+    private final boolean useJniReader;
 
-    public OdpsSplitsInfo(List<InputSplit> splits, TableBatchReadSession session, SplitPolicy splitPolicy,
-                          Map<String, String> properties, boolean useNativeReader) {
+    public OdpsSplitsInfo(List<InputSplit> splits, SplitPolicy splitPolicy, Map<String, String> properties,
+                          boolean useJniReader) {
         this.splits = splits;
-        this.session = session;
         this.splitPolicy = splitPolicy;
-        this.properties = properties == null ? Map.of() : Map.copyOf(properties);
-        this.useNativeReader = useNativeReader;
+        this.properties = Map.copyOf(properties);
+        this.useJniReader = useJniReader;
     }
 
     public boolean isEmpty() {
@@ -61,10 +52,6 @@ public class OdpsSplitsInfo {
         return splits;
     }
 
-    public TableBatchReadSession getSession() {
-        return session;
-    }
-
     public SplitPolicy getSplitPolicy() {
         return splitPolicy;
     }
@@ -73,23 +60,7 @@ public class OdpsSplitsInfo {
         return properties;
     }
 
-    public boolean useNativeReader() {
-        return useNativeReader;
-    }
-
-    public String getSerializeSession() {
-        try {
-            return serialize(session);
-        } catch (IOException e) {
-            throw new StarRocksConnectorException("Serialize odps read session failed", e);
-        }
-    }
-
-    private String serialize(Serializable object) throws IOException {
-        ByteArrayOutputStream byteArrayOutputStream = new ByteArrayOutputStream();
-        ObjectOutputStream objectOutputStream = new ObjectOutputStream(byteArrayOutputStream);
-        objectOutputStream.writeObject(object);
-        byte[] serializedBytes = byteArrayOutputStream.toByteArray();
-        return Base64.getEncoder().encodeToString(serializedBytes);
+    public boolean useJniReader() {
+        return useJniReader;
     }
 }

@@ -96,15 +96,14 @@ arrow::Status validate(const OdpsReadSplit& split, std::string_view access_id, s
         return arrow::Status::Invalid("Missing or invalid ODPS credentials or session");
     }
     // A catalog supplies the endpoint. Disallow URL userinfo, fragments and query parameters.
-    const size_t host = split.endpoint.find("://");
-    if (!valid_header(split.endpoint) ||
-        (split.endpoint.rfind("http://", 0) != 0 && split.endpoint.rfind("https://", 0) != 0) ||
-        host == std::string::npos || split.endpoint.find_first_of("@?#\\\r\n\t") != std::string::npos ||
-        host + 3 >= split.endpoint.size() || split.endpoint[host + 3] == '/') {
+    const auto& endpoint = split.endpoint;
+    const size_t host = endpoint.starts_with("https://") ? 8 : endpoint.starts_with("http://") ? 7 : 0;
+    if (host == 0 || host >= endpoint.size() || endpoint[host] == '/' || !valid_header(endpoint) ||
+        endpoint.find_first_of("@?#\\") != std::string::npos) {
         return arrow::Status::Invalid("Invalid ODPS Tunnel endpoint");
     }
-    if (!valid_header(split.table_data_resource) || split.table_data_resource.rfind("/api/storage/v1/", 0) != 0 ||
-        split.table_data_resource.find_first_of("?#\r\n") != std::string::npos) {
+    if (!valid_header(split.table_data_resource) || !split.table_data_resource.starts_with("/api/storage/v1/") ||
+        split.table_data_resource.find_first_of("?#") != std::string::npos) {
         return arrow::Status::Invalid("Invalid ODPS v1 resource");
     }
     if (split.index) {
@@ -256,7 +255,7 @@ void collect_metrics(const arrow::Schema& schema, OdpsRestReader::Stats& stats) 
     if (!metadata) {
         return;
     }
-    auto add_duration = [&](const char* name, int64_t& total_ns) {
+    auto add_duration = [&](const char* name, int64_t& total_ns, int64_t& samples) {
         const int index = metadata->FindKey(name);
         if (index < 0) {
             return;
@@ -267,10 +266,11 @@ void collect_metrics(const arrow::Schema& schema, OdpsRestReader::Stats& stats) 
         auto [ptr, ec] = std::from_chars(value.data(), end, us);
         if (ec == std::errc() && ptr == end && us >= 0 && us <= (INT64_MAX - total_ns) / 1000) {
             total_ns += us * 1000;
+            ++samples;
         }
     };
-    add_duration("server_processing_duration_us", stats.server_processing_ns);
-    add_duration("rate_limit_duration_us", stats.rate_limit_ns);
+    add_duration("server_processing_duration_us", stats.server_processing_ns, stats.server_processing_samples);
+    add_duration("rate_limit_duration_us", stats.rate_limit_ns, stats.rate_limit_samples);
 }
 
 } // namespace
@@ -681,6 +681,7 @@ arrow::Result<std::unique_ptr<OdpsRestReader>> OdpsRestReader::open(
         ++stats->http_requests;
         auto opened = open_first_stream(input);
         if (opened.ok()) {
+            stats->extended_ipc = input->extended_ipc();
             std::optional<int64_t> remaining_rows;
             if (!split.index) {
                 remaining_rows = split.count;
@@ -788,6 +789,8 @@ auto OdpsRestReader::next() -> arrow::Result<BatchPtr> {
     }
     if (*batch) {
         _input->record_batch((*batch)->num_rows());
+        // Each stream has a fixed schema. A dictionary can serve many batches or be replaced.
+        if (_reader->stats().num_dictionary_batches > 0) ++stats.dictionary_batches;
     }
     return batch;
 }

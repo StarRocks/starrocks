@@ -1049,6 +1049,18 @@ If a Join (other than Broadcast Join and Replicated Join) has multiple equi-join
 * **Data Type**: boolean
 * **Introduced in**: v3.2.0
 
+### enable_odps_dict_encoding
+
+* **Description**: Whether to request extended Arrow IPC when using the native reader for [MaxCompute catalogs](../data_source/catalog/maxcompute_catalog.md). MaxCompute Tunnel decides whether to return dictionary-encoded columns. Setting this variable to `false` disables the request. The native reader can still decode any dictionary-encoded columns it receives. The JNI reader ignores this variable.
+* **Default**: `true`
+* **Data Type**: Boolean
+
+### enable_odps_jni_reader
+
+* **Description**: Whether to use the JNI reader for [MaxCompute catalogs](../data_source/catalog/maxcompute_catalog.md). By default, BEs and CNs use the native reader. Set this variable to `true` to use the JNI reader.
+* **Default**: `false`
+* **Data Type**: Boolean
+
 ### enable_optimize_skew_join_v1
 
 * **Scope**: Session

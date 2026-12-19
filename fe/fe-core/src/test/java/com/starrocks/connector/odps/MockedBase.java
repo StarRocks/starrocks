@@ -28,7 +28,6 @@ import com.aliyun.odps.account.Account;
 import com.aliyun.odps.account.AliyunAccount;
 import com.aliyun.odps.security.SecurityManager;
 import com.aliyun.odps.table.read.TableBatchReadSession;
-import com.aliyun.odps.table.read.TableReadSessionBuilder;
 import com.aliyun.odps.table.read.impl.batch.TableBatchReadSessionImpl;
 import com.aliyun.odps.table.read.split.InputSplit;
 import com.aliyun.odps.table.read.split.InputSplitAssigner;
@@ -51,7 +50,6 @@ import com.starrocks.qe.VariableMgr;
 import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
-import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -87,8 +85,6 @@ public class MockedBase {
     protected static ConnectorContext context = Mockito.mock(ConnectorContext.class);
     protected static VariableMgr variableMgr = new VariableMgr();
 
-    @Mock
-    static TableReadSessionBuilder mockTableReadSessionBuilder = Mockito.mock(TableReadSessionBuilder.class);
     static TableBatchReadSession tableBatchReadSession = Mockito.mock(TableBatchReadSessionImpl.class);
     static InputSplitAssigner inputSplitAssigner = Mockito.mock(IndexedInputSplitAssigner.class);
 
@@ -152,13 +148,6 @@ public class MockedBase {
         tableSchema.addPartitionColumn(new Column("p2", TypeInfoFactory.STRING));
         when(table.getSchema()).thenReturn(tableSchema);
 
-        when(mockTableReadSessionBuilder.identifier(any())).thenReturn(mockTableReadSessionBuilder);
-        when(mockTableReadSessionBuilder.withSettings(any())).thenReturn(mockTableReadSessionBuilder);
-        when(mockTableReadSessionBuilder.requiredPartitions(any())).thenReturn(mockTableReadSessionBuilder);
-        when(mockTableReadSessionBuilder.requiredDataColumns(any())).thenReturn(mockTableReadSessionBuilder);
-        when(mockTableReadSessionBuilder.withSplitOptions(any())).thenReturn(mockTableReadSessionBuilder);
-
-        when(mockTableReadSessionBuilder.buildBatchReadSession()).thenReturn(tableBatchReadSession);
         when(tableBatchReadSession.getInputSplitAssigner()).thenReturn(inputSplitAssigner);
 
         InputSplit split0 = new IndexedInputSplit("session", 0);

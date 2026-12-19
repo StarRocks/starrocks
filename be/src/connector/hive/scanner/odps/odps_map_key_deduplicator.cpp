@@ -64,7 +64,7 @@ constexpr uint32_t kDroppedEntry = UINT32_MAX;
 // allocated only for the suffix starting at the first affected row.
 struct Duplicates {
     std::span<uint32_t> offsets;
-    const int64_t* timestamps;
+    const std::function<int64_t(size_t)>& timestamp;
     const std::vector<uint32_t>& hashes;
     size_t& peak_bytes;
     size_t first_row = 0;
@@ -78,7 +78,7 @@ struct Duplicates {
 
     Status record(size_t row, uint32_t original, uint32_t replacement) {
         // Nanosecond truncation or a clock rollback can collapse distinct instants into one DATETIME.
-        if (timestamps && timestamps[original - offsets.front()] != timestamps[replacement - offsets.front()]) {
+        if (timestamp && timestamp(original - offsets.front()) != timestamp(replacement - offsets.front())) {
             return Status::DataQualityError("Distinct ODPS MAP timestamp keys map to the same StarRocks DATETIME");
         }
         if (value_indices.empty()) {
@@ -156,11 +156,12 @@ Status hash_keys(const Column& keys, uint32_t begin, uint32_t end, std::vector<u
 } // namespace
 
 Status OdpsMapKeyDeduplicator::apply(MapColumn* map, size_t first_row, const Column* pruned_keys, LogicalType key_type,
-                                     const int64_t* source_timestamps, const CancelCheck& cancelled) {
+                                     const std::function<int64_t(size_t)>& source_timestamp,
+                                     const CancelCheck& cancelled) {
     // All positions refer to the output MAP. Only the pruned key column starts at zero.
     auto& all_offsets = map->offsets_column_raw_ptr()->get_data();
     auto offsets = std::span(all_offsets.data(), all_offsets.size()).subspan(first_row);
-    Duplicates duplicates{offsets, source_timestamps, _hashes, _peak_bytes};
+    Duplicates duplicates{offsets, source_timestamp, _hashes, _peak_bytes};
     const auto& keys = pruned_keys ? *pruned_keys : map->keys();
     const uint32_t key_base = pruned_keys ? offsets.front() : 0;
     const bool floating = key_type == TYPE_FLOAT || key_type == TYPE_DOUBLE;

@@ -24,6 +24,7 @@ import com.starrocks.thrift.TTableType;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.time.ZoneId;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -128,7 +129,9 @@ public class OdpsTable extends Table {
         hdfsTable.setColumns(getColumns().stream().map(Column::toThrift).collect(Collectors.toList()));
         // for be, partition column is equals to data column
         hdfsTable.setPartition_columnsIsSet(false);
-        hdfsTable.setTime_zone(TimeUtils.getSessionTimeZone());
+        // Both readers use this descriptor. Normalize fixed offsets but keep region rules for DST.
+        ZoneId zone = ZoneId.of(TimeUtils.getSessionTimeZone(), TimeUtils.TIME_ZONE_ALIAS_MAP);
+        hdfsTable.setTime_zone(zone.normalized().getId());
         tTableDescriptor.setHdfsTable(hdfsTable);
         return tTableDescriptor;
     }

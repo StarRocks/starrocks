@@ -17,18 +17,21 @@
 #include <absl/strings/ascii.h>
 #include <absl/strings/match.h>
 #include <arrow/api.h>
+#include <arrow/compute/api_vector.h>
+#include <arrow/compute/exec.h>
+#include <arrow/type_traits.h>
 #include <arrow/util/decimal.h>
 
 #include <algorithm>
 #include <array>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <string_view>
 #include <unordered_map>
 
 #include "base/decimal_types.h"
-#include "base/time/timezone_utils.h"
 #include "base/time/tz_offset_cache.h"
 #include "base/utility/defer_op.h"
 #include "column/array_column.h"
@@ -141,17 +144,24 @@ DatetimeAppender datetime_appender(arrow::TimeUnit::type unit) {
     return nullptr;
 }
 
-} // namespace
-
 using CancelCheck = std::function<bool()>;
 constexpr size_t kCancelInterval = 4096;
+
+struct AppendContext {
+    const cctz::time_zone& timezone;
+    arrow::MemoryPool* pool;
+    const CancelCheck& cancelled;
+    std::vector<Slice>& dictionary_slices;
+};
+
+} // namespace
 
 // One node per projected column or nested field. Bind once per schema and append
 // successive slices without repeating type checks or name lookups.
 struct OdpsArrowConverter::ColumnBinding {
     Status bind(const arrow::DataType& source, const TypeDescriptor& target, const Column& column,
                 const TypeDescriptor* table_type);
-    Status append(const arrow::Array& array, size_t offset, size_t rows, Column* column, const CancelCheck& cancelled);
+    Status append(const arrow::Array& array, size_t offset, size_t rows, Column* column, const AppendContext& ctx);
     int64_t scratch_bytes() const;
 
     int column_index = 0;
@@ -162,16 +172,17 @@ private:
                     const TypeDescriptor* table_type);
     Status bind_struct(const arrow::DataType& source, const TypeDescriptor& target, const Column& data,
                        const TypeDescriptor* table_type);
-    Status append_map(const arrow::Array& array, size_t offset, size_t rows, Column* column,
-                      const CancelCheck& cancelled);
+    Status append_dictionary(const arrow::DictionaryArray& encoded, size_t offset, size_t rows, Column* column,
+                             const AppendContext& ctx);
+    Status append_map(const arrow::Array& array, size_t offset, size_t rows, Column* column, const AppendContext& ctx);
     Status append_visible_runs(const arrow::Array& array, size_t offset, size_t rows, Column* data,
-                               const uint8_t* nulls, const CancelCheck& cancelled);
+                               const uint8_t* nulls, const AppendContext& ctx);
     Status append_values(const arrow::Array& array, size_t offset, size_t rows, Column* column, uint8_t* null_data,
-                         const CancelCheck& cancelled);
+                         const AppendContext& ctx);
 
     template <typename ArrowList>
     Status append_list(const ArrowList& array, size_t offset, size_t rows, ArrayColumn* column,
-                       const CancelCheck& cancelled);
+                       const AppendContext& ctx);
 
     template <typename T>
     Status append_decimal(const arrow::Array& array, size_t offset, size_t rows, const uint8_t* null_data,
@@ -181,19 +192,21 @@ private:
     int _precision = 0;
     int _scale = 0;
     DatetimeAppender _append_datetime = nullptr;
-    cctz::time_zone _timezone;
     ConvertFunc _convert = nullptr;
 
     struct MapState {
         MutableColumnPtr pruned_keys;
         OdpsMapKeyDeduplicator dedup;
     };
+    // Values can be shared by many chunks. Never retain a previous batch's buffers.
+    std::weak_ptr<arrow::ArrayData> _validated_dictionary;
     std::unique_ptr<MapState> _map;
     std::vector<ColumnBinding> _children;
 };
 
-OdpsArrowConverter::OdpsArrowConverter(std::vector<SlotDescriptor*> slots, const OdpsTableDescriptor* table)
-        : _slots(std::move(slots)), _table(table) {}
+OdpsArrowConverter::OdpsArrowConverter(std::vector<SlotDescriptor*> slots, const OdpsTableDescriptor* table,
+                                       cctz::time_zone timezone, arrow::MemoryPool* pool)
+        : _slots(std::move(slots)), _table(table), _timezone(timezone), _pool(pool) {}
 
 OdpsArrowConverter::~OdpsArrowConverter() = default;
 
@@ -208,7 +221,7 @@ int64_t OdpsArrowConverter::ColumnBinding::scratch_bytes() const {
 }
 
 int64_t OdpsArrowConverter::scratch_bytes() const {
-    int64_t bytes = 0;
+    int64_t bytes = _dictionary_slices.capacity() * sizeof(Slice);
     for (const auto& binding : _bindings) bytes += binding.scratch_bytes();
     return bytes;
 }
@@ -231,12 +244,13 @@ Status OdpsArrowConverter::convert(const arrow::RecordBatch& batch, int64_t offs
     // A failed append can leave NULL flags, values and nested offsets at different sizes.
     // The scanner may still inspect num_rows() on error.
     CancelableDefer rollback([chunk] { chunk->reset(); });
+    const AppendContext ctx{_timezone, _pool, cancelled, _dictionary_slices};
     for (size_t i = 0; i < _bindings.size(); ++i) {
         auto& binding = _bindings[i];
         ASSIGN_OR_RETURN(auto index, target_index(*chunk, _slots[i]->id()));
         auto* column = chunk->get_column_raw_ptr_by_index(index);
         invalidate_string_views(column);
-        auto status = binding.append(*batch.column(binding.column_index), offset, rows, column, cancelled);
+        auto status = binding.append(*batch.column(binding.column_index), offset, rows, column, ctx);
         if (!status.ok()) return status.clone_and_prepend(_slots[i]->col_name());
     }
     rollback.cancel();
@@ -292,7 +306,7 @@ Status OdpsArrowConverter::ColumnBinding::bind(const arrow::DataType& source, co
         return column.is_nullable() ? Status::OK()
                                     : Status::DataQualityError("Null Arrow column for non-nullable slot");
     case arrow::Type::DICTIONARY:
-        return Status::NotSupported("ODPS native reader does not support dictionary-encoded columns");
+        return bind(*down_cast<const arrow::DictionaryType&>(source).value_type(), target, column, table_type);
     case arrow::Type::BOOL:
         if (_type == TYPE_BOOLEAN) return Status::OK();
         break;
@@ -320,7 +334,6 @@ Status OdpsArrowConverter::ColumnBinding::bind(const arrow::DataType& source, co
         break;
     case arrow::Type::TIMESTAMP:
         if (_type != TYPE_DATETIME) break;
-        _timezone = TimezoneUtils::local_time_zone();
         _append_datetime = datetime_appender(down_cast<const arrow::TimestampType&>(source).unit());
         return _append_datetime ? Status::OK() : Status::DataQualityError("Unexpected ODPS Arrow timestamp unit");
     case arrow::Type::DECIMAL128:
@@ -471,12 +484,136 @@ static bool unpack_bitmap(const uint8_t* bitmap, size_t start, size_t rows, uint
     return any != 0;
 }
 
+static Slice binary_slice(std::string_view value, bool trim) {
+    // The Java reader strips trailing ASCII whitespace from CHAR with the regex \s+$.
+    return Slice(value.data(), trim ? value.find_last_not_of(" \t\n\x0b\f\r") + 1 : value.size());
+}
+
+// Take reserves the dictionary's mean value size times the row count, even when all
+// selected strings are short. Gather only views, then copy once into the SR column.
+template <typename BinaryArray>
+static Status append_dictionary_strings(const arrow::DictionaryArray& encoded, const BinaryArray& values, size_t offset,
+                                        size_t rows, Column* column, bool trim, std::vector<Slice>& slices) {
+    auto* data = ColumnHelper::get_binary_column(column);
+    auto* nullable = column->is_nullable() ? down_cast<NullableColumn*>(column) : nullptr;
+    uint8_t* nulls = nullptr;
+    if (nullable) {
+        auto& flags = nullable->null_column_raw_ptr()->get_data();
+        const size_t start = flags.size();
+        flags.resize(start + rows, 0);
+        nulls = flags.data() + start;
+    }
+    constexpr uint64_t max_bytes =
+            std::min<int64_t>(std::numeric_limits<typename BinaryArray::offset_type>::max() - 1, UINT32_MAX);
+    const int64_t size = values.value_data() ? values.value_data()->size() : 0;
+    const auto& indices = *encoded.indices();
+    const auto& index_type = *indices.type();
+    // raw_values() already includes the Arrow slice offset.
+    const auto* ids = indices.type_id() == arrow::Type::INT32
+                              ? down_cast<const arrow::Int32Array&>(indices).raw_values()
+                              : nullptr;
+    // GetValueIndex reads narrow indices as unsigned. Reject negative signed indices
+    // even when the dictionary is large enough for the reinterpreted value.
+    int64_t index_limit = values.length();
+    if (arrow::is_signed_integer(index_type.id()) && index_type.bit_width() < 64) {
+        index_limit = std::min(index_limit, int64_t{1} << (index_type.bit_width() - 1));
+    }
+    uint64_t bytes = 0;
+    DeferOp clear([&] { slices.clear(); });
+    slices.reserve(rows);
+    for (size_t i = 0; i < rows; ++i) {
+        const bool null_index = encoded.IsNull(offset + i);
+        const int64_t index = null_index ? 0 : (ids ? ids[offset + i] : encoded.GetValueIndex(offset + i));
+        if (!null_index && (index < 0 || index >= index_limit)) {
+            return Status::DataQualityError("Invalid ODPS dictionary index");
+        }
+        if (null_index || values.IsNull(index)) {
+            if (!nullable) return Status::DataQualityError("Unexpected ODPS NULL in non-nullable slot");
+            nulls[i] = 1;
+            nullable->set_has_null(true);
+            slices.emplace_back();
+            continue;
+        }
+        // Structural IPC validation checks only the first and last offsets.
+        const auto begin = values.value_offset(index);
+        const auto end = values.value_offset(index + 1);
+        if (begin < 0 || end < begin || end > size) {
+            return Status::DataQualityError("Invalid ODPS dictionary value offsets");
+        }
+        bytes += end - begin;
+        if (end - begin > INT32_MAX || bytes > max_bytes) {
+            return Status::DataQualityError("ODPS dictionary exceeds binary column capacity");
+        }
+        slices.push_back(begin == end ? Slice() : binary_slice(values.GetView(index), trim));
+    }
+    if (data->get_bytes().size() > UINT32_MAX - bytes) {
+        return Status::DataQualityError("ODPS dictionary exceeds binary column capacity");
+    }
+    data->append_strings(slices.data(), rows);
+    return Status::OK();
+}
+
+static StatusOr<std::shared_ptr<arrow::Array>> take_dictionary(const arrow::Array& array, size_t offset, size_t rows,
+                                                               const AppendContext& ctx) {
+    if (ctx.cancelled && ctx.cancelled()) return Status::Cancelled("ODPS scan cancelled");
+    const auto& encoded = down_cast<const arrow::DictionaryArray&>(array);
+    // DictionaryArray::dictionary() fills a lazy cache. Keep the wrapper local and
+    // read the current batch's dictionary even when its bound schema is unchanged.
+    const std::shared_ptr<const arrow::Array> values = arrow::MakeArray(encoded.data()->dictionary);
+    arrow::compute::ExecContext exec(ctx.pool);
+    auto selected = arrow::compute::Take(*values, *encoded.indices()->Slice(offset, rows),
+                                         arrow::compute::TakeOptions::BoundsCheck(), &exec);
+    if (!selected.ok()) {
+        if (selected.status().IsOutOfMemory()) return Status::MemoryLimitExceeded(selected.status().ToString());
+        return Status::DataQualityError(selected.status().ToString());
+    }
+    return *selected;
+}
+
+Status OdpsArrowConverter::ColumnBinding::append_dictionary(const arrow::DictionaryArray& encoded, size_t offset,
+                                                            size_t rows, Column* column, const AppendContext& ctx) {
+    const auto id = encoded.data()->dictionary->type->id();
+    if (!arrow::is_binary_like(id) && !arrow::is_large_binary_like(id) && !arrow::is_nested(id)) {
+        ASSIGN_OR_RETURN(auto decoded, take_dictionary(encoded, offset, rows, ctx));
+        return append(*decoded, 0, rows, column, ctx);
+    }
+
+    if (ctx.cancelled && ctx.cancelled()) return Status::Cancelled("ODPS scan cancelled");
+    const auto values = arrow::MakeArray(encoded.data()->dictionary);
+    if (arrow::is_binary_like(id)) {
+        return append_dictionary_strings(encoded, down_cast<arrow::BinaryArray&>(*values), offset, rows, column,
+                                         _type == TYPE_CHAR, ctx.dictionary_slices);
+    }
+    if (arrow::is_large_binary_like(id)) {
+        return append_dictionary_strings(encoded, down_cast<arrow::LargeBinaryArray&>(*values), offset, rows, column,
+                                         _type == TYPE_CHAR, ctx.dictionary_slices);
+    }
+    // Take would recursively expand string children. Check the immutable nested values
+    // once per dictionary, but bounds-check each new slice, even when the schema is unchanged.
+    if (_validated_dictionary.lock() != values->data()) {
+        const auto status = values->ValidateFull();
+        if (!status.ok()) return Status::DataQualityError(status.ToString());
+        _validated_dictionary = values->data();
+    }
+    auto checked = arrow::DictionaryArray::FromArrays(encoded.indices()->Slice(offset, rows), values);
+    if (!checked.ok()) return Status::DataQualityError(checked.status().ToString());
+    for (size_t i = offset; i < offset + rows; ++i) {
+        if (ctx.cancelled && ctx.cancelled()) return Status::Cancelled("ODPS scan cancelled");
+        if (encoded.IsNull(i)) {
+            if (!column->append_nulls(1)) return Status::DataQualityError("Unexpected ODPS NULL");
+        } else {
+            RETURN_IF_ERROR(append(*values, encoded.GetValueIndex(i), 1, column, ctx));
+        }
+    }
+    return Status::OK();
+}
+
 Status OdpsArrowConverter::ColumnBinding::append(const arrow::Array& array, size_t offset, size_t rows, Column* column,
-                                                 const CancelCheck& cancelled) {
+                                                 const AppendContext& ctx) {
     // A single parent can contain far more child values than an SR chunk.
-    while (rows > kCancelInterval && cancelled) {
-        RETURN_IF_ERROR(append(array, offset, kCancelInterval, column, cancelled));
-        if (cancelled()) return Status::Cancelled("ODPS scan cancelled");
+    while (rows > kCancelInterval && (ctx.cancelled || array.type_id() == arrow::Type::DICTIONARY)) {
+        RETURN_IF_ERROR(append(array, offset, kCancelInterval, column, ctx));
+        if (ctx.cancelled && ctx.cancelled()) return Status::Cancelled("ODPS scan cancelled");
         offset += kCancelInterval;
         rows -= kCancelInterval;
     }
@@ -487,6 +624,9 @@ Status OdpsArrowConverter::ColumnBinding::append(const arrow::Array& array, size
         column->append_default(rows);
         return Status::OK();
     }
+    if (array.type_id() == arrow::Type::DICTIONARY) {
+        return append_dictionary(down_cast<const arrow::DictionaryArray&>(array), offset, rows, column, ctx);
+    }
     if (array.type_id() == arrow::Type::NA) {
         return column->append_nulls(rows) ? Status::OK() : Status::DataQualityError("Unexpected ODPS NULL");
     }
@@ -496,7 +636,7 @@ Status OdpsArrowConverter::ColumnBinding::append(const arrow::Array& array, size
                 if (array.IsNull(i)) return Status::DataQualityError("Unexpected ODPS NULL in non-nullable slot");
             }
         }
-        return append_values(array, offset, rows, column, nullptr, cancelled);
+        return append_values(array, offset, rows, column, nullptr, ctx);
     }
 
     auto* nullable = down_cast<NullableColumn*>(column);
@@ -511,11 +651,11 @@ Status OdpsArrowConverter::ColumnBinding::append(const arrow::Array& array, size
         if (unpack_bitmap(array.null_bitmap_data(), array.offset() + offset, rows, flags, /*invert=*/true)) {
             nullable->set_has_null(true);
             if (_type == TYPE_ARRAY || _type == TYPE_MAP || _type == TYPE_STRUCT) {
-                return append_visible_runs(array, offset, rows, data, flags, cancelled);
+                return append_visible_runs(array, offset, rows, data, flags, ctx);
             }
         }
     }
-    return append_values(array, offset, rows, data, nulls->get_data().data() + start, cancelled);
+    return append_values(array, offset, rows, data, nulls->get_data().data() + start, ctx);
 }
 
 static bool empty_child_range(const arrow::Array& array, size_t row) {
@@ -538,17 +678,17 @@ static bool empty_child_range(const arrow::Array& array, size_t row) {
 // list or map, so those NULLs can stay in the bulk conversion.
 Status OdpsArrowConverter::ColumnBinding::append_visible_runs(const arrow::Array& array, size_t offset, size_t rows,
                                                               Column* data, const uint8_t* nulls,
-                                                              const CancelCheck& cancelled) {
+                                                              const AppendContext& ctx) {
     size_t first = 0;
     for (size_t i = 0; i < rows; ++i) {
         if (!nulls[i] || empty_child_range(array, offset + i)) continue;
         if (first < i) {
-            RETURN_IF_ERROR(append_values(array, offset + first, i - first, data, nullptr, cancelled));
+            RETURN_IF_ERROR(append_values(array, offset + first, i - first, data, nullptr, ctx));
         }
         data->append_default();
         first = i + 1;
     }
-    return first == rows ? Status::OK() : append_values(array, offset + first, rows - first, data, nullptr, cancelled);
+    return first == rows ? Status::OK() : append_values(array, offset + first, rows - first, data, nullptr, ctx);
 }
 
 namespace {
@@ -594,16 +734,43 @@ static StatusOr<ChildRange> append_offsets(const ArrowList& input, size_t offset
 
 template <typename ArrowList>
 Status OdpsArrowConverter::ColumnBinding::append_list(const ArrowList& array, size_t offset, size_t rows,
-                                                      ArrayColumn* column, const CancelCheck& cancelled) {
+                                                      ArrayColumn* column, const AppendContext& ctx) {
     ASSIGN_OR_RETURN(auto range, append_offsets(array, offset, rows, array.values()->length(),
                                                 column->offsets_column_raw_ptr(), UINT32_MAX));
     return _children[0]
-            .append(*array.values(), range.first, range.count, column->elements_column_raw_ptr(), cancelled)
+            .append(*array.values(), range.first, range.count, column->elements_column_raw_ptr(), ctx)
             .clone_and_prepend("ARRAY element");
 }
 
+// The key append has checked the indices and rejected NULLs. Borrow the Arrow
+// buffers through deduplication instead of materializing all timestamps again.
+static std::function<int64_t(size_t)> timestamp_lookup(const arrow::Array& keys, size_t first) {
+    if (keys.type_id() == arrow::Type::TIMESTAMP) {
+        const auto* values = down_cast<const arrow::TimestampArray&>(keys).raw_values() + first;
+        return [values](size_t pos) { return values[pos]; };
+    }
+    const auto& encoded = down_cast<const arrow::DictionaryArray&>(keys);
+    const auto& dictionary = encoded.data()->dictionary;
+    if (encoded.indices()->type_id() == arrow::Type::INT32 && dictionary->type->id() == arrow::Type::TIMESTAMP) {
+        const auto* indices = encoded.indices()->data()->GetValues<int32_t>(1) + first;
+        const auto* values = dictionary->GetValues<int64_t>(1);
+        return [indices, values](size_t pos) { return values[indices[pos]]; };
+    }
+    // Keep the wrapper local: DictionaryArray::dictionary() populates a lazy cache.
+    return [array = arrow::MakeArray(keys.data()), first](size_t pos) {
+        const auto* current = array.get();
+        int64_t index = first + pos;
+        while (current->type_id() == arrow::Type::DICTIONARY) {
+            const auto& dict = down_cast<const arrow::DictionaryArray&>(*current);
+            index = dict.GetValueIndex(index);
+            current = dict.dictionary().get();
+        }
+        return down_cast<const arrow::TimestampArray&>(*current).Value(index);
+    };
+}
+
 Status OdpsArrowConverter::ColumnBinding::append_map(const arrow::Array& array, size_t offset, size_t rows,
-                                                     Column* column, const CancelCheck& cancelled) {
+                                                     Column* column, const AppendContext& ctx) {
     const auto& entries = down_cast<const arrow::MapArray&>(array);
     auto* map = down_cast<MapColumn*>(column);
     const size_t first_row = map->size();
@@ -617,17 +784,21 @@ Status OdpsArrowConverter::ColumnBinding::append_map(const arrow::Array& array, 
         if (scratch) scratch->reset_column();
     });
     auto* keys = scratch ? scratch : map->keys_column_raw_ptr();
-    RETURN_IF_ERROR(_children[0]
-                            .append(*entries.keys(), range.first, range.count, keys, cancelled)
-                            .clone_and_prepend("MAP key"));
-    RETURN_IF_ERROR(_children[1]
-                            .append(*entries.items(), range.first, range.count, map->values_column_raw_ptr(), cancelled)
-                            .clone_and_prepend("MAP value"));
-    const int64_t* source_timestamps = nullptr;
-    if (range.count > 1 && entries.keys()->type_id() == arrow::Type::TIMESTAMP) {
-        source_timestamps = down_cast<const arrow::TimestampArray*>(entries.keys().get())->raw_values() + range.first;
+    RETURN_IF_ERROR(
+            _children[0].append(*entries.keys(), range.first, range.count, keys, ctx).clone_and_prepend("MAP key"));
+    // Arrow forbids NULL map keys, but a valid dictionary index may point at a NULL entry.
+    if (keys->has_null()) {
+        return Status::DataQualityError("NULL ODPS MAP key");
     }
-    RETURN_IF_ERROR(_map->dedup.apply(map, first_row, scratch, _children[0]._type, source_timestamps, cancelled));
+    RETURN_IF_ERROR(_children[1]
+                            .append(*entries.items(), range.first, range.count, map->values_column_raw_ptr(), ctx)
+                            .clone_and_prepend("MAP value"));
+    // Only equal SR keys need the original instants to detect DST or precision loss.
+    std::function<int64_t(size_t)> source_timestamp;
+    if (_children[0]._type == TYPE_DATETIME && range.count > 1) {
+        source_timestamp = timestamp_lookup(*entries.keys(), range.first);
+    }
+    RETURN_IF_ERROR(_map->dedup.apply(map, first_row, scratch, _children[0]._type, source_timestamp, ctx.cancelled));
     if (scratch) {
         map->keys_column_raw_ptr()->append_default(map->values().size() - map->keys().size());
     }
@@ -756,7 +927,6 @@ static Status append_binary(const ArrowBinary& array, size_t offset, size_t rows
         return Status::DataQualityError("ODPS binary offset outside data buffer");
     }
     if (trim) {
-        // The Java reader strips trailing ASCII whitespace from CHAR with the regex \s+$.
         for (size_t i = offset; i < offset + rows; ++i) {
             if (array.IsNull(i)) {
                 column->append_default();
@@ -766,9 +936,7 @@ static Status append_binary(const ArrowBinary& array, size_t offset, size_t rows
                 array.value_offset(i) > array.value_offset(i + 1)) {
                 return Status::DataQualityError("Invalid ODPS CHAR offsets");
             }
-            auto value = array.GetView(i);
-            const size_t len = value.find_last_not_of(" \t\n\x0b\f\r") + 1;
-            column->append(Slice(value.data(), len));
+            column->append(binary_slice(array.GetView(i), true));
         }
         return Status::OK();
     }
@@ -809,8 +977,7 @@ static Status append_date(const arrow::Date32Array& values, size_t offset, size_
 }
 
 Status OdpsArrowConverter::ColumnBinding::append_values(const arrow::Array& array, size_t offset, size_t rows,
-                                                        Column* column, uint8_t* null_data,
-                                                        const CancelCheck& cancelled) {
+                                                        Column* column, uint8_t* null_data, const AppendContext& ctx) {
     switch (_type) {
     case TYPE_BOOLEAN: {
         auto* values = down_cast<BooleanColumn*>(column);
@@ -824,22 +991,22 @@ Status OdpsArrowConverter::ColumnBinding::append_values(const arrow::Array& arra
     case TYPE_ARRAY: {
         auto* list = down_cast<ArrayColumn*>(column);
         if (array.type_id() == arrow::Type::LIST) {
-            return append_list(down_cast<const arrow::ListArray&>(array), offset, rows, list, cancelled);
+            return append_list(down_cast<const arrow::ListArray&>(array), offset, rows, list, ctx);
         }
         if (array.type_id() == arrow::Type::LARGE_LIST) {
-            return append_list(down_cast<const arrow::LargeListArray&>(array), offset, rows, list, cancelled);
+            return append_list(down_cast<const arrow::LargeListArray&>(array), offset, rows, list, ctx);
         }
-        return append_list(down_cast<const arrow::FixedSizeListArray&>(array), offset, rows, list, cancelled);
+        return append_list(down_cast<const arrow::FixedSizeListArray&>(array), offset, rows, list, ctx);
     }
     case TYPE_MAP:
-        return append_map(array, offset, rows, column, cancelled);
+        return append_map(array, offset, rows, column, ctx);
     case TYPE_STRUCT: {
         const auto& record = down_cast<const arrow::StructArray&>(array);
         auto* output = down_cast<StructColumn*>(column);
         for (size_t i = 0; i < _children.size(); ++i) {
             auto& child = _children[i];
-            auto status = child.append(*record.field(child.column_index), offset, rows, output->field_column_raw_ptr(i),
-                                       cancelled);
+            auto status =
+                    child.append(*record.field(child.column_index), offset, rows, output->field_column_raw_ptr(i), ctx);
             if (!status.ok()) return status.clone_and_prepend(record.type()->field(child.column_index)->name());
         }
         return Status::OK();
@@ -861,7 +1028,7 @@ Status OdpsArrowConverter::ColumnBinding::append_values(const arrow::Array& arra
         return append_date(down_cast<const arrow::Date32Array&>(array), offset, rows, null_data,
                            down_cast<DateColumn*>(column));
     case TYPE_DATETIME:
-        return _append_datetime(down_cast<const arrow::TimestampArray&>(array), offset, rows, null_data, _timezone,
+        return _append_datetime(down_cast<const arrow::TimestampArray&>(array), offset, rows, null_data, ctx.timezone,
                                 down_cast<TimestampColumn*>(column));
     case TYPE_DECIMAL32:
         return append_decimal(array, offset, rows, null_data, down_cast<Decimal32Column*>(column));
