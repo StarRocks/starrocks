@@ -50,6 +50,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -207,6 +208,7 @@ public class ReorderJoinRule extends Rule {
 
                 List<JoinOrder> orderAlgorithms = joinReorderFactory.create(context, multiJoinNode);
                 Optional<OptExpression> newChild = Optional.empty();
+                boolean withoutStatistics = false;
                 for (JoinOrder orderAlgorithm : orderAlgorithms) {
                     newChild = enumerate(orderAlgorithm, context, child, multiJoinNode, false);
                     if (newChild.isEmpty()) {
@@ -216,6 +218,7 @@ public class ReorderJoinRule extends Rule {
                     // and the query plan degenerates to the left deep tree
                     if (Utils.hasUnknownColumnsStats(innerJoinRoot.first) &&
                             (!FeConstants.runningUnitTest || FeConstants.isReplayFromQueryDump)) {
+                        withoutStatistics = true;
                         break;
                     }
                 }
@@ -229,6 +232,14 @@ public class ReorderJoinRule extends Rule {
                     if (numCrossJoins != 0 && prevNumCrossJoins <= numCrossJoins) {
                         continue;
                     }
+                    // Without statistics the left-deep order ranks the atoms by row count alone. In a join graph
+                    // with a cycle that can join a large atom on fewer of its join conjuncts than the written order
+                    // does, and once the written order is replaced here the memo can't choose it anymore.
+                    if (withoutStatistics && joinReorderFactory.keepJoinOrderWithoutStatistics() &&
+                            numCrossJoins >= prevNumCrossJoins &&
+                            joinsLargerAtomOnFewerConjuncts(newChild.get(), child, multiJoinNode)) {
+                        continue;
+                    }
                     if (parent != null) {
                         parent.setChild(childIdx, newChild.get());
                     } else {
@@ -238,6 +249,93 @@ public class ReorderJoinRule extends Rule {
             }
         }
         return input;
+    }
+
+    // The written order is kept only if the atom the reordered tree joins on fewer conjuncts has more than this many
+    // times the rows of every atom the written tree joins on fewer conjuncts. When both orders shortchange atoms of
+    // similar size, neither is clearly safer, so the left-deep order stays.
+    private static final double LARGER_ATOM_ROW_RATIO = 10;
+
+    // Whether the reordered tree joins an atom on fewer of its join conjuncts than the written tree, and that atom
+    // has more than LARGER_ATOM_ROW_RATIO times the rows of every atom the written tree joins on fewer conjuncts
+    // than the reordered one. Only a join graph with a cycle leaves a choice of conjuncts. TPC-DS q24's left-deep
+    // order joins customer_address on c_birth_country = upper(ca_country) alone and brings s_zip = ca_zip with
+    // store a join later, close to a cross product, while the written order joins store first and
+    // customer_address on both conjuncts.
+    private static boolean joinsLargerAtomOnFewerConjuncts(OptExpression reordered, OptExpression written,
+                                                           MultiJoinNode multiJoinNode) {
+        List<OptExpression> atoms = new ArrayList<>(multiJoinNode.getAtoms());
+        List<ColumnRefSet> atomColumns =
+                atoms.stream().map(OptExpression::getOutputColumns).collect(Collectors.toList());
+        Map<ColumnRefOperator, ScalarOperator> expressionMap = multiJoinNode.getExpressionMap();
+        int[] reorderedConjuncts = countConjunctsJoiningAtoms(reordered, atomColumns, expressionMap);
+        int[] writtenConjuncts = countConjunctsJoiningAtoms(written, atomColumns, expressionMap);
+        double largestWeakenedByReorder = -1;
+        double largestWeakenedByWritten = -1;
+        for (int i = 0; i < atoms.size(); i++) {
+            Statistics statistics = atoms.get(i).getStatistics();
+            double rows = statistics == null ? 0 : statistics.getOutputRowCount();
+            if (reorderedConjuncts[i] < writtenConjuncts[i]) {
+                largestWeakenedByReorder = Math.max(largestWeakenedByReorder, rows);
+            } else if (writtenConjuncts[i] < reorderedConjuncts[i]) {
+                largestWeakenedByWritten = Math.max(largestWeakenedByWritten, rows);
+            }
+        }
+        if (largestWeakenedByReorder < 0) {
+            return false;
+        }
+        return largestWeakenedByWritten < 0 ||
+                largestWeakenedByReorder > LARGER_ATOM_ROW_RATIO * largestWeakenedByWritten;
+    }
+
+    // For each atom of the multi join, the number of conjuncts referring to it in the join that joins it first.
+    private static int[] countConjunctsJoiningAtoms(OptExpression tree, List<ColumnRefSet> atomColumns,
+                                                    Map<ColumnRefOperator, ScalarOperator> expressionMap) {
+        Set<OptExpression> atoms = Sets.newIdentityHashSet();
+        atoms.addAll(MultiJoinNode.toMultiJoinNode(tree).getAtoms());
+        int[] counts = new int[atomColumns.size()];
+        countConjunctsJoiningAtoms(tree, atoms, atomColumns, expressionMap, counts);
+        return counts;
+    }
+
+    private static void countConjunctsJoiningAtoms(OptExpression join, Set<OptExpression> atoms,
+                                                   List<ColumnRefSet> atomColumns,
+                                                   Map<ColumnRefOperator, ScalarOperator> expressionMap,
+                                                   int[] counts) {
+        List<ScalarOperator> conjuncts =
+                Lists.newArrayList(Utils.extractConjuncts(((LogicalJoinOperator) join.getOp()).getOnPredicate()));
+        conjuncts.addAll(Utils.extractConjuncts(join.getOp().getPredicate()));
+        for (OptExpression input : join.getInputs()) {
+            if (!atoms.contains(input)) {
+                if (input.getOp() instanceof LogicalJoinOperator) {
+                    countConjunctsJoiningAtoms(input, atoms, atomColumns, expressionMap, counts);
+                }
+                continue;
+            }
+            // A reordered atom can output fewer columns than the original one, but no column of another atom.
+            for (int i = 0; i < atomColumns.size(); i++) {
+                ColumnRefSet columns = atomColumns.get(i);
+                if (columns.isIntersect(input.getOutputColumns())) {
+                    counts[i] = (int) conjuncts.stream()
+                            .filter(conjunct -> usedColumns(conjunct, expressionMap).isIntersect(columns))
+                            .count();
+                    break;
+                }
+            }
+        }
+    }
+
+    // The columns a conjunct uses, including those of the multi join's expressions it refers to.
+    private static ColumnRefSet usedColumns(ScalarOperator conjunct,
+                                            Map<ColumnRefOperator, ScalarOperator> expressionMap) {
+        ColumnRefSet used = conjunct.getUsedColumns().clone();
+        for (ColumnRefOperator column : conjunct.getColumnRefs()) {
+            ScalarOperator expression = expressionMap.get(column);
+            if (expression != null) {
+                used.union(expression.getUsedColumns());
+            }
+        }
+        return used;
     }
 
     @Override
