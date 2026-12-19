@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <stop_token>
+
 #include "compute_env/query/connector_scan_mem_share_arbitrator.h"
 #include "compute_env/workgroup/work_group_fwd.h"
 #include "connector_primitive/connector.h"
@@ -86,6 +88,7 @@ public:
                           ScanNode* scan_node);
 
     ~ConnectorScanOperator() override = default;
+    Status set_finishing(RuntimeState* state) override;
 
     Status do_prepare(RuntimeState* state) override;
     void do_close(RuntimeState* state) override;
@@ -128,6 +131,8 @@ private:
                                                           Morsel& morsel) override;
     void _stash_reusable_chunk_source(RuntimeState* state, int chunk_source_index,
                                       ChunkSourcePtr chunk_source) override;
+
+    std::stop_source _scan_stop;
     mutable ConnectorScanOperatorAdaptiveProcessor* _adaptive_processor;
     bool _enable_adaptive_io_tasks = true;
     // Only the lake prepared-physical-split path uses chunk-source reuse. Cache the flag once so the
@@ -145,8 +150,8 @@ private:
 class ConnectorChunkSource : public ChunkSource {
 public:
     ConnectorChunkSource(ScanOperator* op, RuntimeProfile* runtime_profile, MorselPtr&& morsel,
-                         ConnectorScanNode* scan_node, BalancedChunkBuffer& chunk_buffer,
-                         bool enable_adaptive_io_tasks);
+                         ConnectorScanNode* scan_node, BalancedChunkBuffer& chunk_buffer, bool enable_adaptive_io_tasks,
+                         std::stop_token scan_stop = {});
 
     ~ConnectorChunkSource() override;
 

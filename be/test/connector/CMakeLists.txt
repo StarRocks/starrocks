@@ -97,6 +97,9 @@ add_executable(connector_hive_test
         hive/scanner/hdfs_scanner_json_test.cpp
         hive/scanner/hdfs_scanner_test.cpp
         hive/scanner/jni_scanner_test.cpp
+        hive/scanner/odps/odps_arrow_converter_test.cpp
+        hive/scanner/odps/odps_native_scanner_test.cpp
+        hive/scanner/odps/odps_rest_reader_test.cpp
 )
 target_link_libraries(connector_hive_test ${CONNECTOR_HIVE_TEST_LINK_LIBS} hdfs jvm)
 set_target_properties(connector_hive_test PROPERTIES COMPILE_FLAGS "-fno-access-control")

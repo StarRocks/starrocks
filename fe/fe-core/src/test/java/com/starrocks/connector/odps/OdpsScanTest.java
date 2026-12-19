@@ -23,6 +23,10 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.OdpsTable;
+import com.starrocks.planner.OdpsScanNode;
+import com.starrocks.planner.PlanNodeId;
+import com.starrocks.planner.TupleDescriptor;
+import com.starrocks.planner.TupleId;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
@@ -37,6 +41,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.rule.implementation.OdpsScanImplementationRule;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.sql.plan.PlanFragmentBuilder;
+import com.starrocks.thrift.THdfsScanRange;
 import com.starrocks.thrift.TResultSinkType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.StringType;
@@ -119,12 +124,52 @@ public class OdpsScanTest extends MockedBase {
     public void testOdpsSplitsInfo(@Mocked TableBatchReadSession session) {
         OdpsSplitsInfo splitsInfo =
                 new OdpsSplitsInfo(ImmutableList.of(new IndexedInputSplit("sessionId", 1)), session,
-                        OdpsSplitsInfo.SplitPolicy.SIZE, null);
+                        OdpsSplitsInfo.SplitPolicy.SIZE, Map.of(), false);
         OdpsSplitsInfo.SplitPolicy splitPolicy = splitsInfo.getSplitPolicy();
         String serializeSession = splitsInfo.getSerializeSession();
         List<InputSplit> splits = splitsInfo.getSplits();
         Assertions.assertEquals(OdpsSplitsInfo.SplitPolicy.SIZE, splitPolicy);
+        Assertions.assertFalse(splitsInfo.useNativeReader());
         Assertions.assertEquals(1, splits.size());
         Assertions.assertNotNull(serializeSession);
+    }
+
+    @Test
+    public void testReaderSelectionIsIndependentOfTableDataResource() {
+        OdpsSplitsInfo jni = new OdpsSplitsInfo(List.of(), tableBatchReadSession, OdpsSplitsInfo.SplitPolicy.SIZE,
+                Map.of("table_data_resource", "/api/storage/v1/test"), false);
+        OdpsSplitsInfo nativeScan = new OdpsSplitsInfo(List.of(), tableBatchReadSession, OdpsSplitsInfo.SplitPolicy.SIZE,
+                Map.of(), true);
+        Assertions.assertFalse(jni.useNativeReader());
+        Assertions.assertTrue(nativeScan.useNativeReader());
+    }
+
+    @Test
+    public void testPlannedReaderIsUsedForBothSplitPolicies() {
+        TupleDescriptor tuple = new TupleDescriptor(new TupleId(0));
+        tuple.setTable(odpsTable);
+        when(odpsSplitsInfo.getSerializeSession()).thenReturn("serialized");
+        for (boolean nativeReader : new boolean[] {true, false}) {
+            when(odpsSplitsInfo.useNativeReader()).thenReturn(nativeReader);
+            when(odpsSplitsInfo.getProperties()).thenReturn(
+                    nativeReader ? Map.of("table_data_resource", "/api/storage/v1/test") : Map.of());
+            for (OdpsSplitsInfo.SplitPolicy policy : OdpsSplitsInfo.SplitPolicy.values()) {
+                boolean size = policy == OdpsSplitsInfo.SplitPolicy.SIZE;
+                InputSplit split = size ? new IndexedInputSplit("id", 7) : new RowRangeInputSplit("id", 7, 13);
+                when(odpsSplitsInfo.getSplits()).thenReturn(List.of(split));
+                when(odpsSplitsInfo.getSplitPolicy()).thenReturn(policy);
+                OdpsScanNode node = new OdpsScanNode(new PlanNodeId(1), tuple, "ODPS");
+                node.setupScanRangeLocations(tuple, null, List.of());
+                THdfsScanRange range = node.getScanRangeLocations(0).get(0).getScan_range().getHdfs_scan_range();
+                Assertions.assertEquals(nativeReader, node.getExplainString().contains("ODPS READER: NATIVE"));
+                Assertions.assertEquals(!nativeReader, range.isUse_odps_jni_reader());
+                Map<String, String> params = range.getOdps_split_infos();
+                Assertions.assertEquals(nativeReader, params.containsKey("table_data_resource"));
+                Assertions.assertEquals(!nativeReader, params.containsKey("read_session"));
+                Assertions.assertEquals("id", params.get("session_id"));
+                Assertions.assertEquals("7", params.get(size ? "split_index" : "start_index"));
+                Assertions.assertEquals(size ? null : "13", params.get("num_record"));
+            }
+        }
     }
 }

@@ -16,6 +16,11 @@ package com.starrocks.connector.odps;
 
 import com.aliyun.odps.OdpsException;
 import com.aliyun.odps.TableSchema;
+import com.aliyun.odps.table.enviroment.RemoteEnvironment;
+import com.aliyun.odps.table.read.TableBatchReadSession;
+import com.aliyun.odps.table.read.TableReadSessionBuilder;
+import com.aliyun.odps.table.read.split.InputSplitAssigner;
+import com.aliyun.odps.table.read.split.impl.RowRangeInputSplit;
 import com.google.common.collect.ImmutableList;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.OdpsTable;
@@ -27,6 +32,7 @@ import com.starrocks.connector.ConnectorMetadataRequestContext;
 import com.starrocks.connector.GetRemoteFilesParams;
 import com.starrocks.connector.PartitionInfo;
 import com.starrocks.connector.RemoteFileInfo;
+import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.credential.CloudType;
 import com.starrocks.credential.aliyun.AliyunCloudConfiguration;
 import com.starrocks.qe.ConnectContext;
@@ -45,6 +51,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ExecutionException;
 
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.when;
 
 public class OdpsMetadataTest extends MockedBase {
@@ -181,5 +189,120 @@ public class OdpsMetadataTest extends MockedBase {
         TTableDescriptor thrift = odpsTable.toThrift(null);
         Assertions.assertNotNull(thrift);
     }
-}
 
+    // Exercise the SDK builder, stopping at the network boundary.
+    private TableReadSessionBuilder scanBuilder(TableBatchReadSession session) {
+        return new TableReadSessionBuilder() {
+            @Override
+            public TableBatchReadSession buildBatchReadSession() {
+                return session;
+            }
+        };
+    }
+
+    private OdpsSplitsInfo plan(OdpsMetadata metadata, TableReadSessionBuilder builder, long limit) {
+        GetRemoteFilesParams params = GetRemoteFilesParams.newBuilder().setFieldNames(List.of("c1")).setLimit(limit).build();
+        RemoteFileInfo file = metadata.getRemoteFiles(new OdpsTable("catalog", table), params, builder).get(0);
+        return ((OdpsRemoteFileDesc) file.getFiles().get(0)).getOdpsSplitsInfo();
+    }
+
+    @Test
+    public void testConfiguredTunnelEndpointAndReaderSelection() {
+        Map<String, String> properties = new HashMap<>(context.getProperties());
+        properties.put(OdpsProperties.TUNNEL_ENDPOINT, "https://tunnel.example.com");
+        OdpsMetadata metadata = new OdpsMetadata(odps, "odps", aliyunCloudCredential, new OdpsProperties(properties));
+        ConnectContext ctx = new ConnectContext();
+        try (var ignored = ctx.bindScope(); var discovery = mockConstruction(RemoteEnvironment.class)) {
+            Assertions.assertFalse(ctx.getSessionVariable().isEnableOdpsNativeReader());
+            for (boolean nativeReader : new boolean[] {true, false}) {
+                ctx.getSessionVariable().setEnableOdpsNativeReader(nativeReader);
+                OdpsSplitsInfo info = plan(metadata, scanBuilder(tableBatchReadSession), -1);
+                Assertions.assertEquals(nativeReader, info.useNativeReader());
+                Assertions.assertEquals("https://tunnel.example.com", info.getProperties().get("tunnel_endpoint"));
+                Assertions.assertEquals("pay-as-you-go", info.getProperties().get("quota_name"));
+                Assertions.assertEquals(nativeReader, info.getProperties().containsKey("table_data_resource"));
+            }
+            Assertions.assertTrue(discovery.constructed().isEmpty());
+        }
+    }
+
+    @Test
+    public void testDiscoveredTunnelEndpointIsScopedToNativeScan() {
+        ConnectContext ctx = new ConnectContext();
+        String endpoint = "https://discovered.example.com";
+        try (var ignored = ctx.bindScope();
+                var discovery = mockConstruction(RemoteEnvironment.class, (env, construction) ->
+                        when(env.getTunnelEndpoint("project")).thenReturn(endpoint))) {
+            ctx.getSessionVariable().setEnableOdpsNativeReader(true);
+            TableReadSessionBuilder builder = scanBuilder(tableBatchReadSession);
+            OdpsSplitsInfo info = plan(odpsMetadata, builder, -1);
+            Assertions.assertEquals(2, info.getSplits().size());
+            Assertions.assertEquals(endpoint, builder.getSettings().getTunnelEndpoint().orElseThrow());
+            Assertions.assertEquals("pay-as-you-go", builder.getSettings().getQuotaName().orElseThrow());
+            Assertions.assertEquals(endpoint, info.getProperties().get("tunnel_endpoint"));
+            Assertions.assertTrue(info.getProperties().get("table_data_resource").startsWith("/api/storage/v1/"));
+
+            ctx.getSessionVariable().setEnableOdpsNativeReader(false);
+            OdpsSplitsInfo jni = plan(odpsMetadata, builder, -1);
+            Assertions.assertFalse(jni.useNativeReader());
+            Assertions.assertTrue(builder.getSettings().getTunnelEndpoint().isEmpty());
+            Assertions.assertEquals("", jni.getProperties().get("tunnel_endpoint"));
+            Assertions.assertEquals(1, discovery.constructed().size());
+        }
+    }
+
+    @Test
+    public void testEmptyTunnelEndpointFailsPlanning() {
+        ConnectContext ctx = new ConnectContext();
+        try (var ignored = ctx.bindScope(); var discovery = mockConstruction(RemoteEnvironment.class)) {
+            ctx.getSessionVariable().setEnableOdpsNativeReader(true);
+            StarRocksConnectorException error = Assertions.assertThrows(StarRocksConnectorException.class,
+                    () -> plan(odpsMetadata, scanBuilder(tableBatchReadSession), -1));
+            Assertions.assertTrue(error.getMessage().contains("empty endpoint"));
+        }
+    }
+
+    @Test
+    public void testInvalidSplitOptionsFailBeforeEndpointDiscovery() {
+        ConnectContext ctx = new ConnectContext();
+        try (var ignored = ctx.bindScope(); var discovery = mockConstruction(RemoteEnvironment.class)) {
+            ctx.getSessionVariable().setEnableOdpsNativeReader(true);
+            for (String policy : List.of("unknown", OdpsProperties.ROW_OFFSET)) {
+                Map<String, String> properties = new HashMap<>(context.getProperties());
+                properties.put(OdpsProperties.SPLIT_POLICY, policy);
+                properties.put(OdpsProperties.SPLIT_ROW_COUNT, "0");
+                OdpsMetadata metadata = new OdpsMetadata(odps, "odps", aliyunCloudCredential, new OdpsProperties(properties));
+                StarRocksConnectorException error = Assertions.assertThrows(StarRocksConnectorException.class,
+                        () -> plan(metadata, scanBuilder(tableBatchReadSession), -1));
+                Assertions.assertTrue(error.getMessage().contains(
+                        policy.equals("unknown") ? "unsupported split policy" : "must be positive"));
+            }
+            Assertions.assertTrue(discovery.constructed().isEmpty());
+        }
+    }
+
+    @Test
+    public void testNativeRowRangesIncludeOnlyNonemptySplits() throws IOException {
+        Map<String, String> properties = new HashMap<>(context.getProperties());
+        properties.put(OdpsProperties.TUNNEL_ENDPOINT, "https://tunnel.example.com");
+        properties.put(OdpsProperties.SPLIT_POLICY, OdpsProperties.ROW_OFFSET);
+        properties.put(OdpsProperties.SPLIT_ROW_COUNT, "4");
+        OdpsMetadata metadata = new OdpsMetadata(odps, "odps", aliyunCloudCredential, new OdpsProperties(properties));
+        InputSplitAssigner assigner = mock(InputSplitAssigner.class);
+        when(assigner.getTotalRowCount()).thenReturn(6L);
+        when(assigner.getSplitByRowOffset(0, 4)).thenReturn(new RowRangeInputSplit("id", 0, 4));
+        when(assigner.getSplitByRowOffset(4, 2)).thenReturn(new RowRangeInputSplit("id", 4, 2));
+        ConnectContext ctx = new ConnectContext();
+        try (var ignored = ctx.bindScope()) {
+            ctx.getSessionVariable().setEnableOdpsNativeReader(true);
+            TableBatchReadSession session = mock(TableBatchReadSession.class);
+            when(session.getInputSplitAssigner()).thenReturn(assigner);
+            TableReadSessionBuilder builder = scanBuilder(session);
+            Assertions.assertTrue(plan(metadata, builder, 0).isEmpty());
+            OdpsSplitsInfo info = plan(metadata, builder, 6);
+            Assertions.assertTrue(info.useNativeReader());
+            Assertions.assertEquals(2, info.getSplits().size());
+            Assertions.assertFalse(info.getSplits().contains(null));
+        }
+    }
+}
