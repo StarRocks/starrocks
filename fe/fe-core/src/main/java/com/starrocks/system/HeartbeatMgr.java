@@ -50,6 +50,7 @@ import com.starrocks.common.util.Util;
 import com.starrocks.encryption.KeyMgr;
 import com.starrocks.http.rest.ActionStatus;
 import com.starrocks.http.rest.BootstrapFinishAction.BootstrapResult;
+import com.starrocks.memory.ProcessMemoryStats;
 import com.starrocks.monitor.jvm.JvmStats;
 import com.starrocks.persist.HbPackage;
 import com.starrocks.rpc.ThriftConnectionPool;
@@ -465,6 +466,12 @@ public class HeartbeatMgr extends LeaderDaemon {
                             Version.STARROCKS_VERSION + "-" + Version.STARROCKS_COMMIT_HASH,
                             JvmStats.getJvmHeapUsedPercent(), MachineInfo.getInstance().getCpuCores(),
                             MachineInfo.getInstance().getMacAddress());
+<<<<<<< HEAD
+=======
+                    response.setHeapMemoryRatio(ProcessMemoryStats.getInstance().getHeapMemoryUsedPercent());
+                    response.setRebuildsLakeIndexPayload(true);
+                    return response;
+>>>>>>> eadf480 ([Enhancement] Show the heap memory ratio of each FE in SHOW FRONTENDS (#86977))
                 } else {
                     return new FrontendHbResponse(fe.getNodeName(), "not ready");
                 }
@@ -489,6 +496,12 @@ public class HeartbeatMgr extends LeaderDaemon {
                             result.getReplayedJournal(), System.currentTimeMillis(),
                             result.getFeStartTime(), result.getFeVersion(), result.getHeapUsedPercent(),
                             result.getCpuCores(), result.getMacAddress());
+<<<<<<< HEAD
+=======
+                    response.setHeapMemoryRatio(result.getHeapMemoryRatio());
+                    response.setRebuildsLakeIndexPayload(result.rebuildsLakeIndexPayload());
+                    return response;
+>>>>>>> eadf480 ([Enhancement] Show the heap memory ratio of each FE in SHOW FRONTENDS (#86977))
                 }
             } catch (Exception e) {
                 return new FrontendHbResponse(fe.getNodeName(),
