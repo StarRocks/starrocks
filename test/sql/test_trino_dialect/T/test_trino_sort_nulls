@@ -1,0 +1,8 @@
+-- name: test_trino_sort_nulls
+set sql_dialect='trino';
+set sql_mode='ONLY_FULL_GROUP_BY,SORT_NULLS_TRINO';
+[ORDER]select x from (select 2 as x union all select null as x union all select 1 as x) t order by x;
+[ORDER]select x from (select 2 as x union all select null as x union all select 1 as x) t order by x desc;
+[ORDER]select x from (select 2 as x union all select null as x union all select 1 as x) t order by x nulls first;
+set sql_mode='ONLY_FULL_GROUP_BY';
+[ORDER]select x from (select 2 as x union all select null as x union all select 1 as x) t order by x;
