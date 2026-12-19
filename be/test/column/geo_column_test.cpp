@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "column/array_column.h"
+#include "column/column_builder.h"
 #include "column/column_helper.h"
 #include "column/column_viewer.h"
 #include "column/const_column.h"
@@ -101,6 +102,49 @@ TEST(GeoColumnTest, NullAndEmptyAreDifferent) {
     EXPECT_EQ(empty_collection(), copy->get(1).get_slice().to_string());
     EXPECT_EQ(descriptor(),
               static_cast<const GeoColumn&>(*static_cast<const NullableColumn&>(*copy).data_column()).descriptor());
+}
+
+// ColumnBuilder takes the GEO descriptor explicitly, appends WKB slices and keeps the descriptor in what it builds.
+TEST(GeoColumnTest, ColumnBuilderKeepsDescriptor) {
+    const auto bytes = point();
+    const auto empty = empty_collection();
+    {
+        ColumnBuilder<TYPE_GEOGRAPHY> builder(4, descriptor(GEO_LOGICAL_TYPE_GEOGRAPHY));
+        builder.append(Slice(bytes));
+        builder.append_null();
+        builder.append(Slice(empty), false);
+        auto column = builder.build(false);
+        ASSERT_TRUE(column->is_nullable());
+        ASSERT_EQ(3, column->size());
+        EXPECT_FALSE(column->is_null(0));
+        EXPECT_TRUE(column->is_null(1));
+        EXPECT_FALSE(column->is_null(2));
+        const auto& geo = static_cast<const GeoColumn&>(*static_cast<const NullableColumn&>(*column).data_column());
+        EXPECT_EQ(descriptor(GEO_LOGICAL_TYPE_GEOGRAPHY), geo.descriptor());
+        EXPECT_EQ(bytes, geo.get_wkb(0).to_string());
+        EXPECT_EQ(empty, geo.get_wkb(2).to_string());
+    }
+    {
+        // Without a NULL, build() returns the GeoColumn itself.
+        ColumnBuilder<TYPE_GEOMETRY> builder(1, descriptor(GEO_LOGICAL_TYPE_GEOMETRY));
+        builder.append(Slice(bytes));
+        auto column = builder.build(false);
+        ASSERT_TRUE(column->is_geo());
+        const auto& geo = static_cast<const GeoColumn&>(*column);
+        EXPECT_EQ(descriptor(GEO_LOGICAL_TYPE_GEOMETRY), geo.descriptor());
+        EXPECT_EQ(bytes, geo.get_wkb(0).to_string());
+    }
+    {
+        // build_nullable_column() always wraps, with or without NULLs.
+        ColumnBuilder<TYPE_GEOMETRY> builder(1, descriptor(GEO_LOGICAL_TYPE_GEOMETRY));
+        builder.append(Slice(bytes));
+        auto column = builder.build_nullable_column();
+        ASSERT_TRUE(column->is_nullable());
+        EXPECT_FALSE(column->has_null());
+        EXPECT_EQ(
+                descriptor(GEO_LOGICAL_TYPE_GEOMETRY),
+                static_cast<const GeoColumn&>(*static_cast<const NullableColumn&>(*column).data_column()).descriptor());
+    }
 }
 
 TEST(GeoColumnTest, CopyFilterReplicateAndConst) {
