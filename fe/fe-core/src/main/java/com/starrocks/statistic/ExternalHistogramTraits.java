@@ -66,7 +66,7 @@ final class ExternalHistogramTraits extends HistogramCollectTraits {
                     "group by $columnName ${having}" +
                     "order by $mcvOrder desc limit $topN ) t";
 
-    // On Iceberg the MCVs are nulled in the projection, not excluded in the scan predicate: see
+    // On Iceberg and Delta Lake the MCVs are nulled in the projection, not excluded in the scan predicate: see
     // HistogramStatisticsUtils#mcvNulledColumn. Other tables (Hive) keep the predicate ($MCVExclude), which prunes
     // the partitions holding only MCVs.
     private static final String QUERY_HISTOGRAM_STATISTIC_TEMPLATE =
@@ -219,7 +219,7 @@ final class ExternalHistogramTraits extends HistogramCollectTraits {
                                String columnName, Type columnType) {
         VelocityContext context = buildBaseContext(db, table, catalogName, columnName);
         String quotedColumnName = StatisticUtils.quoting(table, columnName);
-        if (table.isIcebergTable()) {
+        if (table.isIcebergTable() || table.isDeltalakeTable()) {
             context.put("columnKey", HistogramStatisticsUtils.mcvNulledColumn(mostCommonValues, quotedColumnName,
                     columnType));
             context.put("MCVExclude", "");
