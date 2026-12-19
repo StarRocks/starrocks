@@ -1202,6 +1202,8 @@ struct TMergeCommitRequest {
     // "basic" (default when unset) or "bearer"; when "bearer", `passwd` carries the token.
     // Unset is exactly equivalent to "basic", which is what makes a rolling FE/BE upgrade safe.
     10: optional string auth_type;
+    // Label assigned to the BE for this write by an earlier requestMergeCommit.
+    11: optional string previous_label;
 }
 
 struct TMergeCommitResult {
@@ -2680,6 +2682,9 @@ service FrontendService {
     TStreamLoadPutResult streamLoadPut(1: TStreamLoadPutRequest request)
 
     TMergeCommitResult requestMergeCommit(1: TMergeCommitRequest request)
+
+    // Checks the previously assigned task for a pre-execution failure without scheduling a new task.
+    TMergeCommitResult getMergeCommitFailure(1: optional TMergeCommitRequest request)
 
     Status.TStatus snapshotLoaderReport(1: TSnapshotLoaderReportRequest request)
 

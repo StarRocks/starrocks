@@ -45,6 +45,7 @@ import com.starrocks.common.util.RuntimeProfile;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.common.util.concurrent.lock.LockTimeoutException;
 import com.starrocks.http.rest.TransactionResult;
+import com.starrocks.load.InvalidLoadColumnMappingException;
 import com.starrocks.load.Load;
 import com.starrocks.load.LoadConstants;
 import com.starrocks.load.loadv2.LoadErrorUtils;
@@ -62,6 +63,8 @@ import com.starrocks.sql.analyzer.PlannerMetaLocker;
 import com.starrocks.task.LoadEtlTask;
 import com.starrocks.thrift.TLoadInfo;
 import com.starrocks.thrift.TNetworkAddress;
+import com.starrocks.thrift.TStatus;
+import com.starrocks.thrift.TStatusCode;
 import com.starrocks.thrift.TStreamLoadInfo;
 import com.starrocks.thrift.TUniqueId;
 import com.starrocks.transaction.TabletCommitInfo;
@@ -235,6 +238,8 @@ public class MergeCommitTask extends AbstractStreamLoadTask implements Runnable 
     // Cancel handler for the current non-final state; invoked when the task is cancelled in that state.
     // It may be null depending on the current state (e.g. states without meaningful cancel action).
     private volatile TaskStateCancelHandler taskStateCancelHandler = null;
+    // Available before transaction rollback so retries can see the cause as soon as the task fails.
+    private volatile PreExecutionFailure preExecutionFailure;
     // Transaction id; set in {@link #run()} after transaction begins.
     private volatile long txnId = -1;
     // The id of the target table, set once run() resolves it. -1 until then.
@@ -382,6 +387,7 @@ public class MergeCommitTask extends AbstractStreamLoadTask implements Runnable 
             final boolean cancelled = currentState.first == TaskState.CANCELLED;
             String exceptionMsg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
             String abortReason = cancelled ? currentState.second : exceptionMsg;
+            recordPreExecutionFailure(e, abortReason);
             try {
                 if (localTxnId != -1) {
                     // remove callback before abortTransaction(), so that the afterAborted() callback will not be called again
@@ -777,6 +783,43 @@ public class MergeCommitTask extends AbstractStreamLoadTask implements Runnable 
         }
     }
 
+    private record PreExecutionFailure(String reason, boolean invalidColumnMapping) {
+    }
+
+    private void recordPreExecutionFailure(Exception cause, String reason) {
+        this.lock.lock();
+        try {
+            if (taskState == TaskState.PENDING || taskState == TaskState.BEGINNING_TXN || taskState == TaskState.PLANNING) {
+                preExecutionFailure = new PreExecutionFailure(reason, cause instanceof InvalidLoadColumnMappingException);
+            }
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    /** Reads the original task's failure or activity atomically when a BE retries its label. */
+    RequestLoadResult getRetryResult(boolean reportRetryableFailures) {
+        this.lock.lock();
+        try {
+            if (preExecutionFailure != null) {
+                if (!preExecutionFailure.invalidColumnMapping() && !reportRetryableFailures) {
+                    // Let this retry find another task. The final read-only lookup can still report the reason.
+                    return null;
+                }
+                TStatus status = new TStatus(TStatusCode.INTERNAL_ERROR);
+                status.addToError_msgs(preExecutionFailure.reason());
+                return new RequestLoadResult(status, null);
+            }
+            return isActive() ? new RequestLoadResult(new TStatus(TStatusCode.OK), label) : null;
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    boolean belongsTo(MergeCommitJob job) {
+        return completionCallback == job;
+    }
+
     @VisibleForTesting
     void setStateTransitionObserver(StateTransitionObserver observer) {
         this.stateTransitionObserver = observer;
@@ -791,7 +834,8 @@ public class MergeCommitTask extends AbstractStreamLoadTask implements Runnable 
      * @return {@code true} if the task is active, otherwise {@code false}
      */
     public boolean isActive() {
-        if (taskState.isFinalState() || taskState == TaskState.COMMITTING || taskState == TaskState.COMMITTED) {
+        if (preExecutionFailure != null || taskState.isFinalState()
+                || taskState == TaskState.COMMITTING || taskState == TaskState.COMMITTED) {
             return false;
         }
         long execWaitStartTimeMs = loadTimeTrace.execWaitStartTimeMs.get();

@@ -15,6 +15,10 @@
 package com.starrocks.load.batchwrite;
 
 import com.google.common.collect.ImmutableMap;
+import com.starrocks.catalog.LocalTablet;
+import com.starrocks.catalog.MaterializedIndex;
+import com.starrocks.catalog.Replica;
+import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.load.loadv2.LoadJob;
 import com.starrocks.load.streamload.AbstractStreamLoadTask;
@@ -24,6 +28,7 @@ import com.starrocks.load.streamload.StreamLoadKvParams;
 import com.starrocks.load.streamload.StreamLoadMgr;
 import com.starrocks.qe.DefaultCoordinator;
 import com.starrocks.qe.QeProcessorImpl;
+import com.starrocks.schema.MTable;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.system.ComputeNode;
@@ -34,6 +39,8 @@ import com.starrocks.thrift.TReportExecStatusParams;
 import com.starrocks.thrift.TStatus;
 import com.starrocks.thrift.TStatusCode;
 import com.starrocks.thrift.TTabletFailInfo;
+import com.starrocks.transaction.GlobalTransactionMgr;
+import com.starrocks.transaction.TransactionState;
 import com.starrocks.transaction.TransactionStatus;
 import com.starrocks.transaction.TxnStateCallbackFactory;
 import com.starrocks.warehouse.cngroup.CRAcquireContext;
@@ -317,6 +324,181 @@ public class MergeCommitJobTest extends BatchWriteTestBase {
         assertFalse(result.isOk());
         assertEquals(TStatusCode.INTERNAL_ERROR, result.getStatus().getStatus_code());
         assertTrue(result.getStatus().getError_msgs().get(0).contains("Database 'non_existent_db' does not exist"));
+    }
+
+    @Test
+    public void testPlanningFailureIsReportedOnlyToRequestsRetryingTheTask() throws Exception {
+        String table = "merge_commit_missing_columns";
+        starRocksAssert.useDatabase(DB_NAME_1).withTable(new MTable(table, List.of(
+                "product_id INT", "stuck_fr DECIMAL(7,4) NOT NULL", "chain_fr DECIMAL(7,4) NOT NULL")));
+        List<ComputeNode> nodes = allNodes.subList(0, parallel);
+        new Expectations() {
+            {
+                assigner.getBackends(1);
+                result = Optional.of(nodes);
+                times = 2;
+            }
+        };
+
+        StreamLoadKvParams params = new StreamLoadKvParams(Map.of(
+                StreamLoadHttpHeader.HTTP_FORMAT, "csv",
+                StreamLoadHttpHeader.HTTP_COLUMNS, "product_id",
+                StreamLoadHttpHeader.HTTP_ENABLE_BATCH_WRITE, "true"));
+        String warehouse = WarehouseManager.DEFAULT_WAREHOUSE_NAME;
+        StreamLoadInfo info = StreamLoadInfo.fromHttpStreamLoadRequest(null, -1, Optional.empty(), params,
+                CRAcquireContext.of(warehouse));
+        MergeCommitJob job = new MergeCommitJob(1, new TableId(DB_NAME_1, table), warehouse,
+                info, 1000, parallel, params, assigner, executor, txnStateDispatcher);
+        ComputeNode first = nodes.get(0);
+        ComputeNode second = nodes.get(1);
+        RequestLoadResult initial = job.requestLoad("root", first.getId(), first.getHost());
+        assertTrue(initial.isOk());
+        String label = initial.getValue();
+        assertEquals(label, job.requestLoad("root", second.getId(), second.getHost()).getValue());
+        assertEquals(label, job.requestLoad("root", first.getId(), first.getHost(), label).getValue());
+
+        MergeCommitTask task = job.getTask(label);
+        assertNotNull(task);
+        task.setStateTransitionObserver((from, to, reason, hasCancelHandler) -> {
+            if (to == MergeCommitTask.TaskState.ABORTED) {
+                // Retries must see the failure before MergeCommitJob.finish runs.
+                assertMissingColumn(job.requestLoad("root", first.getId(), first.getHost(), label));
+            }
+        });
+        task.run();
+        assertTrue(task.getTxnId() > 0);
+        assertEquals(MergeCommitTask.TaskState.ABORTED, task.getTaskState().first);
+        assertEquals(0, job.numRunningLoads());
+
+        // A fresh request for the same job must not inherit the previous task's error.
+        RequestLoadResult unrelated = job.requestLoad("root", first.getId(), first.getHost());
+        assertTrue(unrelated.isOk());
+        assertNotEquals(label, unrelated.getValue());
+        assertEquals(1, job.numRunningLoads());
+
+        // Both BEs can read the completed task's result, even after another task has been scheduled.
+        assertMissingColumn(job.getPreviousTaskResult(label, first.getId(), true));
+        assertMissingColumn(job.requestLoad("root", second.getId(), second.getHost(), label));
+        assertMissingColumn(job.requestLoad("root", first.getId(), first.getHost(), label));
+        assertNull(job.getPreviousTaskResult(label, allNodes.get(parallel).getId(), true));
+        assertEquals(1, job.numRunningLoads());
+    }
+
+    @Test
+    public void testRequestLoadRetriesAfterTransactionQuotaIsReleased() throws Exception {
+        List<ComputeNode> nodes = allNodes.subList(0, parallel);
+        new Expectations() {
+            {
+                assigner.getBackends(1);
+                result = Optional.of(nodes);
+                times = 2;
+            }
+        };
+
+        ComputeNode backend = nodes.get(0);
+        GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+        long dbId = DATABASE_1.getId();
+        int oldLimit = Config.max_running_txn_num_per_db;
+        long competingTxnId = -1;
+        String failedLabel;
+        try {
+            Config.max_running_txn_num_per_db = 1;
+            competingTxnId = txnMgr.beginTransaction(dbId, List.of(TABLE_1_1.getId()), "merge_commit_quota_holder",
+                    TransactionState.TxnCoordinator.fromThisFE(), TransactionState.LoadJobSourceType.FRONTEND_STREAMING,
+                    60);
+            RequestLoadResult initial = load.requestLoad("root", backend.getId(), backend.getHost());
+            assertTrue(initial.isOk());
+            failedLabel = initial.getValue();
+            MergeCommitTask failedTask = load.getTask(failedLabel);
+            assertNotNull(failedTask);
+            failedTask.run();
+            assertEquals(MergeCommitTask.TaskState.ABORTED, failedTask.getTaskState().first);
+            assertEquals(-1L, failedTask.getTxnId());
+        } finally {
+            Config.max_running_txn_num_per_db = oldLimit;
+            if (competingTxnId > 0) {
+                txnMgr.abortTransaction(dbId, competingTxnId, "Release the transaction quota");
+            }
+        }
+
+        RequestLoadResult diagnostic = load.getPreviousTaskResult(failedLabel, backend.getId(), true);
+        assertNotNull(diagnostic);
+        assertEquals(TStatusCode.INTERNAL_ERROR, diagnostic.getStatus().getStatus_code());
+        assertTrue(diagnostic.getStatus().getError_msgs().get(0).contains("larger than limit 1"));
+
+        RequestLoadResult retry = load.requestLoad("root", backend.getId(), backend.getHost(), failedLabel);
+        assertTrue(retry.isOk());
+        assertNotEquals(failedLabel, retry.getValue());
+        MergeCommitTask retryTask = load.getTask(retry.getValue());
+        assertNotNull(retryTask);
+        executor.manualRun(retryTask);
+        assertEquals(TransactionStatus.VISIBLE, getTxnStatus(retry.getValue()));
+    }
+
+    @Test
+    public void testRequestLoadRetriesAfterAssignedBackendRecovers() throws Exception {
+        ComputeNode peer = allNodes.get(1);
+        boolean wasDecommissioned = peer.isDecommissioned();
+        assertRetryAfterPlanningFailure(() -> peer.setDecommissioned(true),
+                () -> peer.setDecommissioned(wasDecommissioned),
+                String.format("Batch write backend [%s] is not available", peer.getId()));
+    }
+
+    @Test
+    public void testRequestLoadRetriesAfterReplicaQuorumRecovers() throws Exception {
+        MaterializedIndex index = TABLE_1_1.getPartitions().iterator().next().getDefaultPhysicalPartition()
+                .getLatestMaterializedIndices(MaterializedIndex.IndexExtState.ALL).get(0);
+        LocalTablet tablet = (LocalTablet) index.getTablets().get(0);
+        Replica replica = tablet.getImmutableReplicas().get(0);
+        boolean wasBad = replica.isBad();
+        assertRetryAfterPlanningFailure(() -> replica.setBad(true), () -> replica.setBad(wasBad),
+                "Check quorum number failed");
+    }
+
+    private void assertRetryAfterPlanningFailure(Runnable makeUnavailable, Runnable restoreAvailability,
+                                                 String expectedError) throws Exception {
+        List<ComputeNode> nodes = allNodes.subList(0, parallel);
+        new Expectations() {
+            {
+                assigner.getBackends(1);
+                result = Optional.of(nodes);
+                times = 2;
+            }
+        };
+
+        ComputeNode requester = nodes.get(0);
+        RequestLoadResult initial = load.requestLoad("root", requester.getId(), requester.getHost());
+        assertTrue(initial.isOk());
+        String failedLabel = initial.getValue();
+        MergeCommitTask failedTask = load.getTask(failedLabel);
+        assertNotNull(failedTask);
+        try {
+            makeUnavailable.run();
+            failedTask.run();
+        } finally {
+            restoreAvailability.run();
+        }
+
+        assertTrue(failedTask.getTxnId() > 0);
+        assertEquals(MergeCommitTask.TaskState.ABORTED, failedTask.getTaskState().first);
+        RequestLoadResult diagnostic = load.getPreviousTaskResult(failedLabel, requester.getId(), true);
+        assertNotNull(diagnostic);
+        assertEquals(TStatusCode.INTERNAL_ERROR, diagnostic.getStatus().getStatus_code());
+        assertTrue(diagnostic.getStatus().getError_msgs().get(0).contains(expectedError));
+
+        RequestLoadResult retry = load.requestLoad("root", requester.getId(), requester.getHost(), failedLabel);
+        assertTrue(retry.isOk());
+        assertNotEquals(failedLabel, retry.getValue());
+        MergeCommitTask retryTask = load.getTask(retry.getValue());
+        assertNotNull(retryTask);
+        executor.manualRun(retryTask);
+        assertEquals(TransactionStatus.VISIBLE, getTxnStatus(retry.getValue()));
+    }
+
+    private static void assertMissingColumn(RequestLoadResult result) {
+        assertNotNull(result);
+        assertEquals(TStatusCode.INTERNAL_ERROR, result.getStatus().getStatus_code());
+        assertEquals(List.of("Column has no default value. column: stuck_fr"), result.getStatus().getError_msgs());
     }
 
     @Test
