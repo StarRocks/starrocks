@@ -193,8 +193,7 @@ private:
         if (ctx->is_notnull_constant_column(arg_idx)) {
             return true;
         }
-        const std::string message =
-                fmt::format("histogram(): the {} argument must be a non-null constant.", arg_name);
+        const std::string message = fmt::format("histogram(): the {} argument must be a non-null constant.", arg_name);
         ctx->set_error(message.c_str(), false);
         return false;
     }
@@ -306,8 +305,7 @@ private:
 
     void finalize_to_column_with_ndv(FunctionContext* ctx __attribute__((unused)), ConstAggDataPtr __restrict state,
                                      Column* to) const {
-        if (!check_notnull_const_arg(ctx, 2, "sample_ratio") ||
-            !check_notnull_const_arg(ctx, 3, "ndv_estimator")) {
+        if (!check_notnull_const_arg(ctx, 2, "sample_ratio") || !check_notnull_const_arg(ctx, 3, "ndv_estimator")) {
             to->append_default();
             return;
         }
