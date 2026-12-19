@@ -71,18 +71,17 @@ static inline size_t get_utf8_small_index(const Slice& str, uint8_t* small_index
     return n;
 }
 
+// Keep the first max_size characters of str.
 static inline Slice truncate_utf8(const Slice& str, const size_t max_size) {
-    std::vector<size_t> index{};
-    const size_t utf8_length = get_utf8_index(str, &index);
-    size_t actual_size = 0;
-    if (utf8_length > max_size) {
-        // do truncate
-        actual_size = index[max_size];
-    } else {
-        // don't need to truncate
-        actual_size = str.size;
+    // A character takes at least one byte, so a string of at most max_size bytes is never truncated.
+    if (str.size <= max_size) {
+        return str;
     }
-    return {str.data, actual_size};
+    size_t pos = 0;
+    for (size_t n = 0; n < max_size && pos < str.size; n++) {
+        pos += UTF8_BYTE_LENGTH_TABLE[static_cast<unsigned char>(str.data[pos])];
+    }
+    return {str.data, std::min(pos, str.size)};
 }
 
 // table-driven is faster than computing as follow:
