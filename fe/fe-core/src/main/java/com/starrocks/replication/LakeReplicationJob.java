@@ -132,9 +132,17 @@ public class LakeReplicationJob extends ReplicationJob implements GsonPreProcess
                     sendReplicateLakeRemoteStorageTasks();
                     LOG.info("Lake replication job recovered, state: {}, database id: {}, table id: {}, transaction id: {}",
                             super.getState(), super.getDatabaseId(), super.getTableId(), super.getTransactionId());
-                } else if (isAllTaskFinished()) {
-                    commitTransaction();
-                    persistStateChange(ReplicationJobState.COMMITTED);
+                } else {
+                    // A failing callback may be the last task. Check completion before reading its failure.
+                    boolean allFinished = isAllTaskFinished();
+                    String failure = firstReplicateSnapshotFailure;
+                    if (failure != null) {
+                        abortTransaction(failure);
+                        persistStateChange(ReplicationJobState.ABORTED);
+                    } else if (allFinished) {
+                        commitTransaction();
+                        persistStateChange(ReplicationJobState.COMMITTED);
+                    }
                 }
             }
         } catch (Exception e) {
