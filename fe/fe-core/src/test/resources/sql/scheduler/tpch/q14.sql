@@ -92,7 +92,7 @@ PLAN FRAGMENT 0
   RESULT SINK
 
   9:Project
-  |  <slot 31> : 100.0 * 29: sum / 30: sum
+  |  <slot 31> : (100.0 * 29: sum) / 30: sum
   |  
   8:AGGREGATE (merge finalize)
   |  output: sum(29: sum), sum(30: sum)
