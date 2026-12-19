@@ -20,6 +20,7 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.RunMode;
 import com.starrocks.sql.ast.CreateTableStmt;
 import com.starrocks.sql.ast.RangeDistributionDesc;
+import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.AfterAll;
@@ -59,9 +60,13 @@ public class CreateTableAnalyzerTest {
 
     @Test
     public void testDuplicateKeyRejectsExplicitSum() {
-        analyzeFail("CREATE TABLE duplicate_with_sum (id INT, tag INT SUM) DUPLICATE KEY(id)"
-                        + " DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')",
-                "DUP_KEYS table should not specify aggregate type for non-key column[tag]");
+        String sql = "CREATE TABLE test_create_table_db.duplicate_with_sum (id INT, tag INT SUM) DUPLICATE KEY(id)"
+                + " DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')";
+        CreateTableStmt stmt = (CreateTableStmt) SqlParser.parse(sql, connectContext.getSessionVariable().getSqlMode()).get(0);
+        SemanticException exception = assertThrows(SemanticException.class,
+                () -> CreateTableAnalyzer.analyze(stmt, connectContext));
+        Assertions.assertEquals("DUP_KEYS table should not specify aggregate type for non-key column[tag]",
+                exception.getDetailMsg());
     }
 
     @Test

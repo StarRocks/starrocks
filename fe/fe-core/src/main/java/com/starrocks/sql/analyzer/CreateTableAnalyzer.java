@@ -440,6 +440,11 @@ public class CreateTableAnalyzer {
             }
         }
 
+        validateAndApplyOlapKeys(stmt, keysDesc, columnDefs, fromInternalCtas);
+    }
+
+    private static void validateAndApplyOlapKeys(CreateTableStmt stmt, KeysDesc keysDesc,
+                                                 List<ColumnDef> columnDefs, boolean fromInternalCtas) {
         KeysType keysType = keysDesc.getKeysType();
         if (keysType == null) {
             throw new SemanticException("Keys type is null.");
