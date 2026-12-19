@@ -25,6 +25,10 @@
 #include "storage_primitive/range.h"
 #include "storage_primitive/rowid_types.h"
 
+namespace starrocks {
+class ChunkAccumulator;
+} // namespace starrocks
+
 namespace starrocks::pipeline {
 
 // Describes the lifecycle of a single lookup request, regardless of whether
@@ -127,8 +131,8 @@ private:
 
 class NativeLookUpTask final : public LookUpTask {
 public:
-    NativeLookUpTask(LookUpTaskContextPtr ctx, LookUpTabletAdaptorPtr adaptor)
-            : LookUpTask(std::move(ctx)), _tablet_adaptor(std::move(adaptor)) {}
+    NativeLookUpTask(LookUpTaskContextPtr ctx, LookUpTabletAdaptorPtr adaptor, RowPositionDescriptor::Type row_pos_type)
+            : LookUpTask(std::move(ctx)), _tablet_adaptor(std::move(adaptor)), _row_pos_type(row_pos_type) {}
     ~NativeLookUpTask() override = default;
 
     Status process(RuntimeState* state, const ChunkPtr& request_chunk) override;
@@ -147,8 +151,30 @@ private:
     StatusOr<ChunkPtr> _late_materialize_by_row_locators(RuntimeState* state, const std::vector<SlotDescriptor*>& slots,
                                                          const RowLocators& row_locators, const ChunkPtr& chunk);
 
+    // Prepares `adaptor` for the rows of `row_locator` and returns the iterator over them. `pool` keeps what the
+    // adaptor allocates for the read.
+    StatusOr<ChunkIteratorPtr> _open_row_locator(RuntimeState* state, GlobalLateMaterilizationContext* glm_ctx,
+                                                 LookUpTabletAdaptor* adaptor, ObjectPool* pool,
+                                                 const std::vector<SlotDescriptor*>& slots,
+                                                 const RowLocatorTuple& row_locator);
+    // Pushes every row of `iterator` into `accumulator`.
+    Status _drain_row_locator(const ChunkIteratorPtr& iterator, const SparseRange<rowid_t>& row_id_ranges,
+                              ChunkAccumulator* accumulator);
+
+    // Reads the rows of one locator through `adaptor` into `accumulator`.
+    Status _read_row_locator(RuntimeState* state, GlobalLateMaterilizationContext* glm_ctx,
+                             LookUpTabletAdaptor* adaptor, ObjectPool* pool, const std::vector<SlotDescriptor*>& slots,
+                             const RowLocatorTuple& row_locator, ChunkAccumulator* accumulator);
+
+    // Opens every locator on the load segment pool, each with its own adaptor, and starts its read-ahead; then reads
+    // the locators one after another, in locator order, into `accumulator`. Returns the first error in locator order.
+    Status _read_row_locators_in_parallel(RuntimeState* state, GlobalLateMaterilizationContext* glm_ctx,
+                                          const std::vector<SlotDescriptor*>& slots, const RowLocators& row_locators,
+                                          ChunkAccumulator* accumulator);
+
 private:
     LookUpTabletAdaptorPtr _tablet_adaptor;
+    RowPositionDescriptor::Type _row_pos_type;
 };
 
 } // namespace starrocks::pipeline

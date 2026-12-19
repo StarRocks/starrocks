@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <atomic>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <set>
@@ -22,6 +24,7 @@
 
 #include "common/column_id.h"
 #include "exec_primitive/pipeline/scan/scan_morsel.h"
+#include "fs/remote_read_context.h"
 #include "runtime/mem_pool.h"
 #include "storage/delete_predicates.h"
 #include "storage/lake/versioned_tablet.h"
@@ -50,6 +53,20 @@ namespace lake {
 struct PreparedTabletReadState;
 class Rowset;
 class TabletManager;
+
+// Whether a reader of |reader_type| opens segments on the load segment thread pool: a query, under
+// lake_scan_parallel_segment_open while the remote I/O scheduler is on. A global late materialization lookup opens its
+// row locators by the same rule.
+bool should_open_segments_in_parallel(ReaderType reader_type);
+
+// Runs every task on the load segment thread pool, or on this thread when the pool refuses it, and waits for all of
+// them, also when it returns early. The tasks read on behalf of the query of |query_remote_read|, or of the scan
+// running on this thread when it is not set, and charge their memory to the caller's tracker. A task still queued once
+// |is_cancelled| is set, or once the caller's memory tracker is over its limit, does not start its IO, and no task is
+// submitted after the cancel. Returns the first error in task order, or Cancelled when the cancel stopped the
+// submission first.
+Status run_on_load_segment_pool(std::vector<std::function<Status()>>& tasks, const RemoteReadContext& query_remote_read,
+                                const std::atomic<bool>* is_cancelled);
 
 // Set difference lhs - rhs over two sorted, internally non-overlapping sparse ranges. Used by the
 // prepared-split refine path to compute the REFINED coverage (pruned - already-allocated-coarse).
