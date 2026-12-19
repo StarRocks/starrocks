@@ -34,11 +34,18 @@ public class SubqueryRelation extends QueryRelation {
         super(pos);
         this.queryStatement = queryStatement;
         this.assertRows = assertRows;
+<<<<<<< HEAD
         QueryRelation queryRelation = this.queryStatement.getQueryRelation();
         // The order by is meaningless in subquery
         if (!queryRelation.hasLimit()) {
             queryRelation.clearOrder();
         }
+=======
+        this.policyRewriteWrapper = policyRewriteWrapper;
+        this.hiddenOutputColumns = hiddenOutputColumns.stream()
+                .map(c -> c.toLowerCase(Locale.ROOT)).collect(Collectors.toUnmodifiableSet());
+        this.contextObject = contextObject;
+>>>>>>> c6a7f8a6a35... [BugFix][RB-1139] Analyze the ORDER BY of a derived table before dropping it (#73233)
     }
 
     public boolean isAssertRows() {
