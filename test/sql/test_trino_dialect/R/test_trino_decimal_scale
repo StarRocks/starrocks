@@ -1,0 +1,22 @@
+-- name: test_trino_decimal_scale
+set sql_dialect='trino';
+-- result:
+-- !result
+set sql_mode='ONLY_FULL_GROUP_BY,TRINO_DECIMAL_SCALE';
+-- result:
+-- !result
+select cast('21.00' as decimal(10, 2)) / cast('2.00' as decimal(10, 2)), cast('2.00' as decimal(10, 2)) / cast('3.00' as decimal(10, 2)), cast('1.00' as decimal(10, 2)) / 3;
+-- result:
+10.50	0.67	0.33
+-- !result
+select avg(x) from (select cast('1.00' as decimal(10, 2)) as x union all select cast('1.01' as decimal(10, 2)) as x) t;
+-- result:
+1.01
+-- !result
+set sql_mode='ONLY_FULL_GROUP_BY';
+-- result:
+-- !result
+select cast('21.00' as decimal(10, 2)) / cast('2.00' as decimal(10, 2));
+-- result:
+10.50000000
+-- !result
