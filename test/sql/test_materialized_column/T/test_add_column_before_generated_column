@@ -1,0 +1,21 @@
+-- name: test_add_column_before_generated_column
+CREATE DATABASE db_${uuid0};
+USE db_${uuid0};
+CREATE TABLE t (k1 BIGINT NOT NULL, v1 BIGINT NULL, g1 BIGINT NULL AS v1 * 10) PRIMARY KEY (k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 PROPERTIES ("replication_num" = "1", "fast_schema_evolution" = "true");
+INSERT INTO t (k1, v1) VALUES (1, 1), (2, 2), (3, 3);
+
+-- ADD COLUMN (...) places the ordinary column before the generated one; old rows read it as NULL and keep g1
+ALTER TABLE t ADD COLUMN (v2 VARCHAR(32) NULL);
+function: wait_alter_table_finish()
+[ORDER]SELECT column_name FROM information_schema.columns WHERE table_schema = 'db_${uuid0}' AND table_name = 't' ORDER BY ordinal_position;
+SELECT * FROM t ORDER BY k1;
+
+-- new rows, and updates of rows written before the ADD, still compute g1
+INSERT INTO t (k1, v1, v2) VALUES (4, 4, 'd');
+UPDATE t SET v2 = 'b' WHERE k1 = 2;
+UPDATE t SET v1 = 30 WHERE k1 = 3;
+SELECT * FROM t ORDER BY k1;
+
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
