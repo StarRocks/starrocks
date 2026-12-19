@@ -185,6 +185,20 @@ private:
                 false);
     }
 
+    // The trailing arguments are read from the constant columns bound to the function context. The FE only
+    // validates bucket_num, so the sample_ratio / ndv estimator can be a non-constant expression (no column
+    // bound) or a NULL constant. get_const_value() would then dereference a null column or read a NULL datum
+    // as the wrong type, so report a query error instead of corrupting or aborting the backend.
+    static bool check_notnull_const_arg(FunctionContext* ctx, int arg_idx, const char* arg_name) {
+        if (ctx->is_notnull_constant_column(arg_idx)) {
+            return true;
+        }
+        const std::string message =
+                fmt::format("histogram(): the {} argument must be a non-null constant.", arg_name);
+        ctx->set_error(message.c_str(), false);
+        return false;
+    }
+
     // The bucket bounds are derived by walking the retained rows in arrival order, so the state has to be
     // ascending. The documented usage orders the rows before the aggregation, but a single-stage GROUP BY
     // aggregation hands the rows of one group over in whatever order they arrive, so the values of a group
@@ -217,9 +231,18 @@ private:
 
     void finalize_to_column_without_ndv(FunctionContext* ctx __attribute__((unused)), ConstAggDataPtr __restrict state,
                                         Column* to) const {
+        if (!check_notnull_const_arg(ctx, 2, "sample_ratio")) {
+            to->append_default();
+            return;
+        }
         auto bucket_num = ColumnHelper::get_const_value<TYPE_INT>(ctx->get_constant_column(1));
-        [[maybe_unused]] double sample_ratio =
-                1 / ColumnHelper::get_const_value<TYPE_DOUBLE>(ctx->get_constant_column(2));
+        double ratio = ColumnHelper::get_const_value<TYPE_DOUBLE>(ctx->get_constant_column(2));
+        if (!(ratio > 0)) {
+            ctx->set_error("histogram(): the sample_ratio argument must be a positive number.", false);
+            to->append_default();
+            return;
+        }
+        [[maybe_unused]] double sample_ratio = 1 / ratio;
         // bucket_num is a user-supplied constant; FunctionAnalyzer rejects bucket_num <= 0 at FE
         // analysis, so by the time we get here it is always positive. Assert the invariant.
         DCHECK_GT(bucket_num, 0);
@@ -283,8 +306,18 @@ private:
 
     void finalize_to_column_with_ndv(FunctionContext* ctx __attribute__((unused)), ConstAggDataPtr __restrict state,
                                      Column* to) const {
+        if (!check_notnull_const_arg(ctx, 2, "sample_ratio") ||
+            !check_notnull_const_arg(ctx, 3, "ndv_estimator")) {
+            to->append_default();
+            return;
+        }
         auto bucket_num = ColumnHelper::get_const_value<TYPE_INT>(ctx->get_constant_column(1));
-        auto sample_ratio = ColumnHelper::get_const_value<TYPE_DOUBLE>(ctx->get_constant_column(2));
+        double sample_ratio = ColumnHelper::get_const_value<TYPE_DOUBLE>(ctx->get_constant_column(2));
+        if (!(sample_ratio > 0)) {
+            ctx->set_error("histogram(): the sample_ratio argument must be a positive number.", false);
+            to->append_default();
+            return;
+        }
         auto ndv_estimator_name = ColumnHelper::get_const_value<TYPE_VARCHAR>(ctx->get_constant_column(3)).to_string();
         [[maybe_unused]] double sample_factor = 1 / sample_ratio;
         // bucket_num is a user-supplied constant; FunctionAnalyzer rejects bucket_num <= 0 at FE
