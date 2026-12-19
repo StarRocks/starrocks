@@ -137,7 +137,7 @@ public class DeltaLakePartitionRowCountsTest {
         try {
             Assertions.assertEquals(List.of("p=a"), metastore.getPartitionKeys("db", "t"));
         } finally {
-            metastore.releaseCaches();
+            metastore.invalidateAll();
         }
     }
 
