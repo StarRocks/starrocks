@@ -64,6 +64,8 @@ public:
 
     bool is_lambda_function() const override { return true; }
     bool is_lambda_expr_independent() const { return _is_lambda_expr_independent; }
+    // The lambda expression calls a nondeterministic function (rand(), uuid(), now(), ...), as the FE marks it.
+    bool is_nondeterministic() const { return _is_nondeterministic; }
 
     Expr* get_lambda_expr() const { return _children[0]; }
     std::string debug_string() const override;

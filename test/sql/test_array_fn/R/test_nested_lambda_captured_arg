@@ -28,6 +28,38 @@ SELECT array_map(x -> array_map(y -> abs(x) + y + abs(x), [1,2]), [1,2]);
 -- result:
 [[3,4],[5,6]]
 -- !result
+SELECT k, array_map(x -> array_map(y -> 7, [10, 20]), arr) AS r FROM nlc ORDER BY k;
+-- result:
+1	[[7,7],[7,7]]
+2	[]
+3	None
+-- !result
+SELECT array_map(x -> array_map(y -> 1, ['a', 'b']), [1, 2, 3]);
+-- result:
+[[1,1],[1,1],[1,1]]
+-- !result
+SELECT array_map(x -> any_match(y -> true, [1, 2]), [1, 2, 3]);
+-- result:
+[1,1,1]
+-- !result
+SELECT array_length(array_distinct(array_map(x -> rand(), array_generate(1, 100))));
+-- result:
+100
+-- !result
+SELECT array_length(array_distinct(array_map(x -> array_map(y -> y + rand(), [1, 2]), [1, 2, 3])));
+-- result:
+3
+-- !result
+SELECT array_length(array_distinct(array_map(x -> array_map(y -> y + rand(), [1, 2])[1], array_generate(1, 100))));
+-- result:
+100
+-- !result
+SELECT k, array_length(array_distinct(array_map(x -> rand(), arr))) AS n FROM nlc ORDER BY k;
+-- result:
+1	2
+2	0
+3	None
+-- !result
 drop database db_${uuid0};
 -- result:
 -- !result
