@@ -147,6 +147,22 @@ public class ListPartitionPrunerTest {
     }
 
     @Test
+    public void testDecimalPrecisionCastPredicatesRemainForExecution() throws AnalysisException {
+        // A cast to DECIMAL(3, 0) turns 9999 into NULL, so the IS NULL is true in partition 1, which holds no NULL
+        ColumnRefOperator bigintColumn = new ColumnRefOperator(4, IntegerType.BIGINT, "k", true);
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> values = new ConcurrentSkipListMap<>();
+        values.put(new IntLiteral(9999, IntegerType.BIGINT), Sets.newHashSet(1L));
+        values.put(new IntLiteral(999, IntegerType.BIGINT), Sets.newHashSet(2L));
+        Type decimal3 = TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL32, 3, 0);
+        ScalarOperator isNull = new IsNullPredicateOperator(new CastOperator(decimal3, bigintColumn));
+        ListPartitionPruner decimalPruner = new ListPartitionPruner(Map.of(bigintColumn, values),
+                Map.of(bigintColumn, Set.of(3L)), List.of(isNull), null);
+        Assertions.assertNull(decimalPruner.prune());
+        Assertions.assertEquals(List.of(isNull), decimalPruner.getNoEvalConjuncts());
+        Assertions.assertFalse(ListPartitionPruner.canPruneWithConjunct(isNull));
+    }
+
+    @Test
     public void testCharCastFallbackComposesWithAndOr() throws AnalysisException {
         stringColumn = new ColumnRefOperator(3, VarcharType.VARCHAR, "s", true);
         ScalarOperator truncating = new BinaryPredicateOperator(BinaryType.EQ,
