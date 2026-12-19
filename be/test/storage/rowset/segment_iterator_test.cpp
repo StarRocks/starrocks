@@ -1678,6 +1678,19 @@ protected:
     std::vector<SlotDescriptor*> _slots;
 };
 
+TEST_F(ZoneMapTreeTest, TokenizedGinRequiresMatch) {
+    TabletIndex index;
+    const auto* eq = _pool.add(new_column_eq_predicate(get_type_info(TYPE_VARCHAR), 2, "error"));
+    EXPECT_TRUE(Segment::can_use_builtin_inverted_index(index, {eq}));
+
+    index.add_index_properties(INVERTED_INDEX_PARSER_KEY, "English");
+    EXPECT_FALSE(Segment::can_use_builtin_inverted_index(index, {eq}));
+    EXPECT_FALSE(Segment::can_use_builtin_inverted_index(index, {int_eq_expr(0, 1, false)}));
+    const auto* match = match_expr(false);
+    EXPECT_TRUE(Segment::can_use_builtin_inverted_index(index, {match}));
+    EXPECT_TRUE(Segment::can_use_builtin_inverted_index(index, {eq, match}));
+}
+
 // A MATCH keeps every page whatever the zone map holds: not monotonic, it is not evaluated; monotonic, evaluating it
 // on min/max fails. So leaving it out of the zone map tree changes no result.
 TEST_F(ZoneMapTreeTest, MatchKeepsEveryPage) {

@@ -62,7 +62,7 @@ OutPut Exchange Id: 17
 |  6 <-> [6: C_ACCTBAL, DOUBLE, false]
 |  8 <-> [8: C_COMMENT, VARCHAR, false]
 |  38 <-> [38: N_NAME, CHAR, false]
-|  42 <-> [25: L_EXTENDEDPRICE, DOUBLE, false] * 1.0 - [26: L_DISCOUNT, DOUBLE, false]
+|  42 <-> [25: L_EXTENDEDPRICE, DOUBLE, false] * (1.0 - [26: L_DISCOUNT, DOUBLE, false])
 |  cardinality: 5644405
 |  column statistics:
 |  * C_CUSTKEY-->[1.0, 1.49999E7, 0.0, 8.0, 5644405.0] ESTIMATE

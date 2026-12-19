@@ -153,7 +153,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Long
 - 単位：Bytes
 - 変更可能：Yes
-- 説明：外部テーブル（Iceberg）の統計情報収集における主要なスキャンごとのバイト予算です。(パーティション, 列) ごとの各統計スキャンは、開いた split のバイトサイズを累積し、この予算に達すると早期に停止します（ソフト上限：最後の split は予算を超過する場合があります）。これにより、過大な単一パーティションや非パーティションテーブルは、失敗やタイムアウトの代わりに、上限付きの劣化サンプルとして収集されます。`0` 以下の値はこの次元が無制限であることを意味します。1 パーティションは列ごとに独立したスキャンを実行するため、収集する列数に合わせて調整してください。このパラメータと `connector_table_analyze_scan_files_cap`、`connector_table_analyze_scan_rows_cap` をすべて `0` 以下に設定すると、上限付きコスト収集が完全に無効化され、フルスキャンにフォールバックします。`ANALYZE TABLE ... PROPERTIES("scan_bytes_cap" = "...")` によりステートメント単位で上書きできます。
+- 説明：外部テーブル（Iceberg および Delta Lake）の統計情報収集における主要なスキャンごとのバイト予算です。(パーティション, 列) ごとの各統計スキャンは、開いた split のバイトサイズを累積し、この予算に達すると早期に停止します（ソフト上限：最後の split は予算を超過する場合があります）。これにより、過大な単一パーティションや非パーティションテーブルは、失敗やタイムアウトの代わりに、上限付きの劣化サンプルとして収集されます。`0` 以下の値はこの次元が無制限であることを意味します。1 パーティションは列ごとに独立したスキャンを実行するため、収集する列数に合わせて調整してください。このパラメータと `connector_table_analyze_scan_files_cap`、`connector_table_analyze_scan_rows_cap` をすべて `0` 以下に設定すると、上限付きコスト収集が完全に無効化され、フルスキャンにフォールバックします。`ANALYZE TABLE ... PROPERTIES("scan_bytes_cap" = "...")` によりステートメント単位で上書きできます。
 - 導入時期：v4.1
 
 ### `connector_table_analyze_scan_files_cap`
@@ -162,7 +162,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Long
 - 単位：-
 - 変更可能：Yes
-- 説明：外部テーブル（Iceberg）の統計情報収集における副次的なスキャンごとのファイル数予算です。統計スキャンは、この数のファイルを開いた時点で早期に停止し、非常に多数の小さなファイルで構成されるパーティションの収集コストを抑えます。`0` 以下の値はこの次元が無制限であることを意味します。`ANALYZE TABLE ... PROPERTIES("scan_files_cap" = "...")` によりステートメント単位で上書きできます。
+- 説明：外部テーブル（Iceberg および Delta Lake）の統計情報収集における副次的なスキャンごとのファイル数予算です。統計スキャンは、この数のファイルを開いた時点で早期に停止し、非常に多数の小さなファイルで構成されるパーティションの収集コストを抑えます。`0` 以下の値はこの次元が無制限であることを意味します。`ANALYZE TABLE ... PROPERTIES("scan_files_cap" = "...")` によりステートメント単位で上書きできます。
 - 導入時期：v4.1
 
 ### `connector_table_analyze_scan_rows_cap`
@@ -171,7 +171,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Long
 - 単位：-
 - 変更可能：Yes
-- 説明：外部テーブル（Iceberg）の統計情報収集における補助的なスキャンごとの推定行数予算です。統計スキャンは、スキャンした推定行数がこの予算に達した時点で早期に停止します。split ごとの行数は推定しかできない（レコード数はファイル単位で記録され、split 単位ではない）ため、これは主要な制御ではなく補助的なソフト予算です。デフォルト値は `connector_table_query_trigger_analyze_small_table_rows` と揃えられています。`0` 以下の値はこの次元が無制限であることを意味します。`ANALYZE TABLE ... PROPERTIES("scan_rows_cap" = "...")` によりステートメント単位で上書きできます。
+- 説明：外部テーブル（Iceberg および Delta Lake）の統計情報収集における補助的なスキャンごとの推定行数予算です。統計スキャンは、スキャンした推定行数がこの予算に達した時点で早期に停止します。split ごとの行数は推定しかできない（レコード数はファイル単位で記録され、split 単位ではない）ため、これは主要な制御ではなく補助的なソフト予算です。デフォルト値は `connector_table_query_trigger_analyze_small_table_rows` と揃えられています。`0` 以下の値はこの次元が無制限であることを意味します。`ANALYZE TABLE ... PROPERTIES("scan_rows_cap" = "...")` によりステートメント単位で上書きできます。
 - 導入時期：v4.1
 
 ### `connector_table_analyze_query_timeout`
@@ -233,7 +233,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Long
 - 単位：-
 - 変更可能：Yes
-- 説明：外部テーブル（Iceberg）の統計情報スキャンがスキャン上限（`connector_table_analyze_scan_rows_cap`、`connector_table_analyze_scan_files_cap`、`connector_table_analyze_scan_bytes_cap`）で打ち切られる場合に列挙するファイル数の上限を、`connector_table_analyze_scan_files_cap` の倍数で指定します。このようなスキャンは、範囲内のすべてのファイルからファイルパスのハッシュで読み取るファイルを選ぶため、すべてのファイルを列挙する必要があります。ファイル数上限のこの倍数まで列挙すると、FE は列挙を停止し、それまでに列挙したファイルの中から選びます。これにより、ファイル数が非常に多いテーブルでも FE の計画処理の負荷が抑えられます。上限はファイル数上限に連動するため、ファイル数上限を変更しても、列挙したファイルのうち読み取る割合は変わりません。`0` 以下の値、またはファイル数上限が設定されていない場合は無制限です。
+- 説明：外部テーブル（Iceberg および Delta Lake）の統計情報スキャンがスキャン上限（`connector_table_analyze_scan_rows_cap`、`connector_table_analyze_scan_files_cap`、`connector_table_analyze_scan_bytes_cap`）で打ち切られる場合に列挙するファイル数の上限を、`connector_table_analyze_scan_files_cap` の倍数で指定します。このようなスキャンは、範囲内のすべてのファイルからファイルパスのハッシュで読み取るファイルを選ぶため、すべてのファイルを列挙する必要があります。ファイル数上限のこの倍数まで列挙すると、FE は列挙を停止し、それまでに列挙したファイルの中から選びます。これにより、ファイル数が非常に多いテーブルでも FE の計画処理の負荷が抑えられます。上限はファイル数上限に連動するため、ファイル数上限を変更しても、列挙したファイルのうち読み取る割合は変わりません。`0` 以下の値、またはファイル数上限が設定されていない場合は無制限です。
 - 導入時期：-
 
 ### `connector_table_analyze_sample_outlier_budget_ratio`
