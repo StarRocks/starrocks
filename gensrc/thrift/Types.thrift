@@ -709,6 +709,33 @@ struct TPaimonCommitInfo {
     10: optional bool prepare_complete
 }
 
+// One partition value of a Delta Lake data file, in the Delta partition value serialization.
+struct TDeltaLakePartitionValue {
+    1: optional string name
+    2: optional bool is_null
+    3: optional string value
+}
+
+// Statistics of one top-level column of a Delta Lake data file. A bound is unset when it is unknown.
+struct TDeltaLakeColumnStats {
+    1: optional string name
+    2: optional i64 null_count
+    // Bounds as text: integers and decimals in plain notation, dates as yyyy-MM-dd, and strings
+    // truncated to at most 32 characters (a max bound that needs truncation is left out).
+    3: optional string min_value
+    4: optional string max_value
+}
+
+// A data file written by a Delta Lake sink.
+struct TDeltaLakeDataFile {
+    // Path relative to the table location, not URI-encoded.
+    1: optional string path
+    2: optional i64 file_size_in_bytes
+    3: optional i64 record_count
+    4: optional list<TDeltaLakePartitionValue> partition_values
+    5: optional list<TDeltaLakeColumnStats> column_stats
+}
+
 // Extension point for TSinkCommitInfo. DO NOT MODIFY: do not add fields here,
 // and do not rename, renumber or remove it. The field numbers inside are
 // allocated separately, so anything added here collides with them, and
@@ -721,6 +748,7 @@ struct TSinkCommitInfo {
     1: optional TIcebergDataFile iceberg_data_file
     2: optional THiveFileInfo hive_file_info
     3: optional TPaimonCommitInfo paimon_commit_info
+    4: optional TDeltaLakeDataFile delta_lake_data_file
     // ... for other tables sink commit info
 
     100: optional bool is_overwrite;
