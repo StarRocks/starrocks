@@ -34,8 +34,10 @@
 
 #include "storage/rowset/page_io.h"
 
+#include <cstdio>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <string>
 #include <string_view>
 
@@ -70,15 +72,14 @@ Status PageIO::compress_page_body(const BlockCompressionCodec* codec, double min
                                   const compression::ZstdCDict* cdict) {
     size_t uncompressed_size = Slice::compute_total_size(body);
     auto cleanup = MakeScopedCleanup([&]() { compressed_body->clear(); });
-    if (codec != nullptr && codec->exceed_max_input_size(uncompressed_size)) {
-        compressed_body->clear();
+    if (codec == nullptr || uncompressed_size == 0 || codec->exceed_max_input_size(uncompressed_size)) {
         return Status::OK();
     }
-    if (codec != nullptr && uncompressed_size > 0) {
+    Slice compressed_slice;
+    try {
         BlockCompressionOptions compression_options;
         compression_options.lz4_acceleration = config::lz4_acceleration;
         if (use_compression_pool(codec->type())) {
-            Slice compressed_slice;
             // ZSTD always uses the compression pool, so the dictionary write path lives here.
             // A non-null cdict takes the dictionary overload; ZstdBlockCompression ignores
             // BlockCompressionOptions, so nothing is lost by not passing them.
@@ -90,8 +91,9 @@ Status PageIO::compress_page_body(const BlockCompressionCodec* codec, double min
                                                 nullptr, compression_options));
             }
         } else {
-            compressed_body->resize(codec->max_compressed_len(uncompressed_size));
-            Slice compressed_slice(*compressed_body);
+            compressed_slice.size = codec->max_compressed_len(uncompressed_size);
+            compressed_body->resize(compressed_slice.size);
+            compressed_slice = Slice(*compressed_body);
             RETURN_IF_ERROR(codec->compress(body, &compressed_slice, compression_options));
             compressed_body->resize(compressed_slice.get_size());
         }
@@ -102,6 +104,18 @@ Status PageIO::compress_page_body(const BlockCompressionCodec* codec, double min
             cleanup.cancel();
             return Status::OK();
         }
+    } catch (const std::bad_alloc&) {
+        // An enclosing TRY_CATCH_BAD_ALLOC owns tracker cleanup and the memory limit error.
+        if (CurrentThread::is_catched()) {
+            throw;
+        }
+        // Release any heap buffer before allocating the error status, and format without a temporary string.
+        faststring{}.swap(*compressed_body);
+        // Pooled codecs publish the compressed length before copying the result into the page.
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "Page compression allocation failed, input_bytes=%zu, output_slice_bytes=%zu",
+                      uncompressed_size, compressed_slice.size);
+        return Status::MemoryAllocFailed(msg);
     }
     return Status::OK();
 }

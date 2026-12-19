@@ -14,6 +14,8 @@
 
 #include "storage/compaction_task.h"
 
+#include <sys/resource.h>
+
 #include <sstream>
 
 #include "base/debug/trace.h"
@@ -21,8 +23,10 @@
 #include "base/utility/scoped_cleanup.h"
 #include "common/config_compaction_fwd.h"
 #include "common/config_storage_fwd.h"
+#include "common/system/mem_info.h"
 #include "runtime/current_thread.h"
 #include "runtime/mem_tracker.h"
+#include "runtime/runtime_env.h"
 #include "storage/compaction_manager.h"
 #include "storage/rowset/rowset.h"
 #include "storage/rowset/rowset_writer.h"
@@ -143,7 +147,27 @@ void CompactionTask::run() {
     is_finished = true;
     std::string msg = strings::Substitute("compaction finish. status:$0, task info:$1", status.to_string(),
                                           _task_info.to_string());
-    if (!status.ok()) {
+    if (status.code() == TStatusCode::MEM_ALLOC_FAILED) {
+        // Sample only on failure, after the writer has released its buffers.
+        auto soft_limit_bytes = [](auto resource) -> int64_t {
+            struct rlimit limit;
+            if (getrlimit(resource, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY) {
+                return -1;
+            }
+            return static_cast<int64_t>(limit.rlim_cur);
+        };
+        const auto* process = RuntimeEnv::GetInstance()->process_mem_tracker();
+        const auto* compaction = RuntimeEnv::GetInstance()->compaction_mem_tracker();
+        LOG(WARNING) << msg << ", task_peak_bytes:" << (_mem_tracker ? _mem_tracker->peak_consumption() : -1)
+                     << ", compaction_tracked_bytes:" << (compaction ? compaction->consumption() : -1)
+                     << ", compaction_limit_bytes:" << (compaction ? compaction->limit() : -1)
+                     << ", process_rss_bytes:" << MemInfo::process_resident_bytes()
+                     << ", process_tracked_bytes:" << (process ? process->consumption() : -1)
+                     << ", process_limit_bytes:" << (process ? process->limit() : -1)
+                     << ", detected_memory_bytes:" << MemInfo::physical_mem()
+                     << ", rlimit_as_bytes:" << soft_limit_bytes(RLIMIT_AS)
+                     << ", rlimit_data_bytes:" << soft_limit_bytes(RLIMIT_DATA);
+    } else if (!status.ok()) {
         LOG(WARNING) << msg;
     } else {
         LOG(INFO) << msg;
