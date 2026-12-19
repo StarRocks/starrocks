@@ -42,6 +42,7 @@
 #include "column/runtime_type_traits.h"
 #include "column/vectorized_fwd.h"
 #include "common/compiler_util.h"
+#include "formats/parquet/datetime_range.h"
 #include "formats/parquet/schema.h"
 #include "formats/parquet/types.h"
 #include "gutil/casts.h"
@@ -104,6 +105,7 @@ public:
 private:
     int _offset = 0;
     cctz::time_zone _ctz;
+    std::string _timezone;
     bool _as_timestamp_ntz = false;
     TzOffsetCache _offset_cache;
     std::vector<int64_t> _seconds;
@@ -131,6 +133,7 @@ private:
     bool _is_adjusted_to_utc = false;
     int _offset = 0;
     cctz::time_zone _ctz;
+    std::string _timezone;
     int64_t _second_mask = 0;
     TzOffsetCache _offset_cache;
     std::vector<int64_t> _seconds;
@@ -891,6 +894,26 @@ MutableColumnPtr ColumnConverter::create_src_column() {
     return NullableColumn::create(std::move(data_column), NullColumn::create());
 }
 
+// The index of the first non-null value outside [lo, hi], or -1. The first pass has no branch and vectorizes, so
+// a batch whose values are all in range costs one compare per value.
+template <typename T>
+static int64_t first_out_of_range(const T* values, const uint8_t* nulls, size_t size, int64_t lo, int64_t hi) {
+    uint8_t any = 0;
+    for (size_t i = 0; i < size; i++) {
+        any |= static_cast<uint8_t>(nulls[i] == 0) &
+               (static_cast<uint8_t>(values[i] < lo) | static_cast<uint8_t>(values[i] > hi));
+    }
+    if (LIKELY(!any)) {
+        return -1;
+    }
+    for (size_t i = 0; i < size; i++) {
+        if (nulls[i] == 0 && (values[i] < lo || values[i] > hi)) {
+            return static_cast<int64_t>(i);
+        }
+    }
+    return -1;
+}
+
 Status parquet::Int32ToDateConverter::convert(const Column* src, Column* dst) {
     auto* src_nullable_column = ColumnHelper::as_raw_column<NullableColumn>(src);
     // hive only support null column
@@ -916,6 +939,10 @@ Status parquet::Int32ToDateConverter::convert(const Column* src, Column* dst) {
     // Compiler auto-vectorises the broadcast-add.
     for (size_t i = 0; i < size; i++) {
         dst_ptr[i] = src_ptr[i] + epoch;
+    }
+    if (int64_t i = first_out_of_range(src_ptr, src_null_data.data(), size, DATE_MIN_EPOCH_DAYS, DATE_MAX_EPOCH_DAYS);
+        UNLIKELY(i >= 0)) {
+        return date_out_of_range_error(src_ptr[i], false);
     }
     dst_nullable_column->set_has_null(src_nullable_column->has_null());
     return Status::OK();
@@ -973,12 +1000,18 @@ Status parquet::Int32ToDateTimeConverter::convert(const Column* src, Column* dst
         int64_t day = src_null_data[i] ? 0 : src_data[i];
         dst_data[i].set_timestamp(timestamp::from_julian_and_time(day + date::UNIX_EPOCH_JULIAN, 0));
     }
+    if (int64_t i = first_out_of_range(src_data.data(), src_null_data.data(), size, DATE_MIN_EPOCH_DAYS,
+                                       DATE_MAX_EPOCH_DAYS);
+        UNLIKELY(i >= 0)) {
+        return date_out_of_range_error(src_data[i], true);
+    }
     dst_nullable_column->set_has_null(src_nullable_column->has_null());
     return Status::OK();
 }
 
 Status Int96ToDateTimeConverter::init(const std::string& timezone, bool as_timestamp_ntz) {
     _as_timestamp_ntz = as_timestamp_ntz;
+    _timezone = timezone;
     if (!TimezoneUtils::find_cctz_time_zone(timezone, _ctz)) {
         return Status::InternalError(strings::Substitute("can not find cctz time zone $0", timezone));
     }
@@ -1064,12 +1097,47 @@ Status Int96ToDateTimeConverter::convert(const Column* src, Column* dst) {
             fill_dst_fn.operator()<false>();
         }
     }
+    // Fail on a value outside the years 0000-9999, with the offset it was converted with. A day at least one day
+    // inside the range, with a normalized time of day, is in range at any offset (all are under a day), so only a
+    // batch with another value needs the exact check.
+    constexpr int64_t first_safe_day = date::UNIX_EPOCH_JULIAN + DATE_MIN_EPOCH_DAYS + 1;
+    constexpr int64_t last_safe_day = date::UNIX_EPOCH_JULIAN + DATE_MAX_EPOCH_DAYS - 1;
+    constexpr uint64_t nanos_per_day = SECS_PER_DAY * NANOSECS_PER_SEC;
+    uint8_t maybe_out_of_range = 0;
+    for (size_t i = 0; i < size; i++) {
+        int64_t day = src_data[i].hi;
+        maybe_out_of_range |= static_cast<uint8_t>(src_null_data[i] == 0) &
+                              (static_cast<uint8_t>(day < first_safe_day) | static_cast<uint8_t>(day > last_safe_day) |
+                               static_cast<uint8_t>(src_data[i].lo >= nanos_per_day));
+    }
+    if (UNLIKELY(maybe_out_of_range)) {
+        for (size_t i = 0; i < size; i++) {
+            if (src_null_data[i]) {
+                continue;
+            }
+            // normalized as to_timestamp() does
+            constexpr int64_t day_nanos = SECS_PER_DAY * NANOSECS_PER_SEC;
+            int64_t nanos = static_cast<int64_t>(src_data[i].lo);
+            int64_t julian = static_cast<int64_t>(src_data[i].hi) + nanos / day_nanos;
+            nanos %= day_nanos;
+            if (nanos < 0) {
+                --julian;
+                nanos += day_nanos;
+            }
+            int64_t seconds = (julian - date::UNIX_EPOCH_JULIAN) * SECS_PER_DAY + nanos / NANOSECS_PER_SEC;
+            int64_t offset = _as_timestamp_ntz ? 0 : (offsets != nullptr ? offsets[i] : fixed_offset);
+            if (UNLIKELY(datetime_out_of_range(seconds + offset))) {
+                return datetime_out_of_range_error(seconds, !_as_timestamp_ntz, _timezone);
+            }
+        }
+    }
     dst_nullable_column->set_has_null(src_nullable_column->has_null());
     return Status::OK();
 }
 
 Status Int64ToDateTimeConverter::init(const std::string& timezone, const tparquet::SchemaElement& schema_element) {
     DCHECK_EQ(schema_element.type, tparquet::Type::INT64);
+    _timezone = timezone;
     if (schema_element.__isset.logicalType) {
         if (!schema_element.logicalType.__isset.TIMESTAMP) {
             std::stringstream ss;
@@ -1266,6 +1334,28 @@ Status Int64ToDateTimeConverter::convert(const Column* src, Column* dst) {
         }
     } else {
         fill_dst_by_unit.operator()<false, true>();
+    }
+
+    // Fail on a value outside the years 0000-9999 in the zone it was converted to. Nanosecond ticks only span the
+    // years 1677-2262, so they are always in range.
+    if (_second_mask != NANOSECS_PER_SEC) {
+        auto floor_seconds = [&](int64_t ticks) { return ticks / _second_mask - (ticks % _second_mask < 0 ? 1 : 0); };
+        if (offsets == nullptr) {
+            // One offset for the batch: compare the ticks with the first and last in range.
+            int64_t offset = _is_adjusted_to_utc ? fixed_offset : 0;
+            int64_t min_ticks = (DATETIME_MIN_EPOCH_SECONDS - offset) * _second_mask;
+            int64_t max_ticks = (DATETIME_MAX_EPOCH_SECONDS - offset + 1) * _second_mask - 1;
+            if (int64_t i = first_out_of_range(src_data.data(), src_null_data.data(), size, min_ticks, max_ticks);
+                UNLIKELY(i >= 0)) {
+                return datetime_out_of_range_error(floor_seconds(src_data[i]), _is_adjusted_to_utc, _timezone);
+            }
+        } else {
+            for (size_t i = 0; i < size; i++) {
+                if (!src_null_data[i] && UNLIKELY(datetime_out_of_range(floor_seconds(src_data[i]) + offsets[i]))) {
+                    return datetime_out_of_range_error(floor_seconds(src_data[i]), true, _timezone);
+                }
+            }
+        }
     }
 
     dst_nullable_column->set_has_null(src_nullable_column->has_null());
