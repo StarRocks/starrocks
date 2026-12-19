@@ -392,8 +392,53 @@ public class MySqlAndJDBCScanNodeTest {
         JDBCScanNode scanNode = new JDBCScanNode(new PlanNodeId(1), tupleDesc, sqlServerTable);
         scanNode.computeColumnsAndFilters();
         String nodeString = scanNode.getExplainString();
-        Assertions.assertTrue(nodeString.contains("TABLE: table"), nodeString);
-        Assertions.assertTrue(nodeString.contains("FROM table"), nodeString);
+        Assertions.assertTrue(nodeString.contains("TABLE: [table]"), nodeString);
+        Assertions.assertTrue(nodeString.contains("FROM [table]"), nodeString);
+    }
+
+    private JDBCScanNode createScanNode(String jdbcUri, String tableName, Column column) throws DdlException {
+        Map<String, String> properties = Maps.newHashMap();
+        properties.put("user", "user");
+        properties.put("password", "123456");
+        properties.put("jdbc_uri", jdbcUri);
+        properties.put("driver_url", "driver_url");
+        properties.put("checksum", "checksum");
+        properties.put("driver_class", "driver_class");
+        JDBCTable table = new JDBCTable(1, tableName, Collections.singletonList(column), properties);
+        TupleDescriptor tupleDesc = new TupleDescriptor(new TupleId(1));
+        tupleDesc.setTable(table);
+        SlotDescriptor slot = createSlotDescriptor(1, column);
+        tupleDesc.addSlot(slot);
+        JDBCScanNode scanNode = new JDBCScanNode(new PlanNodeId(1), tupleDesc, table);
+        scanNode.getConjuncts().add(new BinaryPredicate(BinaryType.GE,
+                new SlotRef(column.getName(), slot), StringLiteral.create("2026-01-01")));
+        scanNode.computeColumnsAndFilters();
+        return scanNode;
+    }
+
+    @Test
+    public void testSqlServerBracketsNamesWithSpacesAndReservedWords() throws DdlException {
+        JDBCScanNode scanNode = createScanNode("jdbc:sqlserver://localhost:1433;databaseName=testdb",
+                "dbo.Vendas 2026", new Column("Data Atualização", VarcharType.VARCHAR));
+        String nodeString = scanNode.getExplainString();
+        Assertions.assertTrue(nodeString.contains("SELECT [Data Atualização] FROM [dbo].[Vendas 2026] " +
+                "WHERE ([Data Atualização] >= '2026-01-01')"), nodeString);
+
+        scanNode = createScanNode("jdbc:sqlserver://localhost:1433;databaseName=testdb",
+                "dbo.orders", new Column("Key", VarcharType.VARCHAR));
+        nodeString = scanNode.getExplainString();
+        Assertions.assertTrue(nodeString.contains("SELECT [Key] FROM [dbo].[orders] WHERE ([Key] >= '2026-01-01')"),
+                nodeString);
+    }
+
+    @Test
+    public void testPostgreSQLPredicateKeepsTheResolverQuotes() throws DdlException {
+        // PostgresSchemaResolver already quotes the names that are not lowercase.
+        JDBCScanNode scanNode = createScanNode("jdbc:postgresql://localhost:5432/testdb",
+                "public.orders", new Column("\"updatedAt\"", VarcharType.VARCHAR));
+        String nodeString = scanNode.getExplainString();
+        Assertions.assertTrue(nodeString.contains("SELECT \"updatedAt\" FROM \"public\".\"orders\" " +
+                "WHERE (\"updatedAt\" >= '2026-01-01')"), nodeString);
     }
 
     @Test
