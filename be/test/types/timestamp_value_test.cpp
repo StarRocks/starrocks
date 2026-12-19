@@ -17,6 +17,7 @@
 
 #define private public
 
+#include <cmath>
 #include <limits>
 #include <random>
 #include <string>
@@ -55,6 +56,33 @@ TEST(TimestampValueTest, normal) {
         a.from_unix_second(v.to_unix_second());
         LOG(INFO) << "UNIX TIMESTAMP: " << a;
     }
+}
+
+TEST(TimestampValueTest, timeToLiteral) {
+    // [-]HHMMSS
+    ASSERT_EQ(0, timestamp::time_to_literal(0));
+    ASSERT_EQ(10, timestamp::time_to_literal(10));
+    ASSERT_EQ(130, timestamp::time_to_literal(90));
+    ASSERT_EQ(4000, timestamp::time_to_literal(2400));
+    ASSERT_EQ(212102, timestamp::time_to_literal(76862));
+    // 838:59:59, the largest TIME
+    ASSERT_EQ(8385959, timestamp::time_to_literal(3020399));
+
+    ASSERT_EQ(-10, timestamp::time_to_literal(-10));
+    ASSERT_EQ(-130, timestamp::time_to_literal(-90));
+    ASSERT_EQ(-4000, timestamp::time_to_literal(-2400));
+    ASSERT_EQ(-212102, timestamp::time_to_literal(-76862));
+    ASSERT_EQ(-8385959, timestamp::time_to_literal(-3020399));
+
+    // a fraction of a second is dropped
+    ASSERT_EQ(10, timestamp::time_to_literal(10.9));
+    ASSERT_EQ(-10, timestamp::time_to_literal(-10.9));
+    ASSERT_EQ(0, timestamp::time_to_literal(-0.5));
+    // not -0
+    ASSERT_FALSE(std::signbit(timestamp::time_to_literal(-0.5)));
+    // A TIME of more than 2^63 / 10000 hours, which a cast from a large integer can make: the literal must not overflow
+    ASSERT_EQ(1e19, timestamp::time_to_literal(3.6e18));
+    ASSERT_EQ(-1e19, timestamp::time_to_literal(-3.6e18));
 }
 
 TEST(TimestampValueTest, toString) {

@@ -17,8 +17,11 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstring>
 #include <limits>
+#include <optional>
+#include <vector>
 
 #include "base/string/slice.h"
 #include "butil/time.h"
@@ -1958,6 +1961,62 @@ TEST_F(VectorizedCastExprTest, bigintToTime) {
     }
 }
 
+// Casts each value to TIME, one by one: the seconds, or nullopt for NULL.
+template <LogicalType FromType>
+static std::vector<std::optional<double>> cast_to_time(TExprNode expr_node, TPrimitiveType::type from_type,
+                                                       const std::vector<RunTimeCppType<FromType>>& values) {
+    expr_node.child_type = from_type;
+    expr_node.type = gen_type_desc(TPrimitiveType::TIME);
+    std::vector<std::optional<double>> result;
+    for (const auto& value : values) {
+        std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(expr_node));
+        MockVectorizedExpr<FromType> col(expr_node, 1, value);
+        expr->_children.push_back(&col);
+        ColumnPtr ptr = expr->evaluate(nullptr, nullptr);
+        ColumnViewer<TYPE_TIME> viewer(ptr);
+        if (viewer.is_null(0)) {
+            result.emplace_back(std::nullopt);
+        } else {
+            result.emplace_back(viewer.value(0));
+        }
+        expr->_children.clear();
+    }
+    return result;
+}
+
+TEST_F(VectorizedCastExprTest, negativeBigintToTime) {
+    // -21:21:02, -00:00:10, and -00:00:60, whose seconds are not valid
+    auto result = cast_to_time<TYPE_BIGINT>(expr_node, TPrimitiveType::BIGINT, {-212102, -10, -60});
+    std::vector<std::optional<double>> expected{-76862, -10, std::nullopt};
+    ASSERT_EQ(expected, result);
+}
+
+TEST_F(VectorizedCastExprTest, doubleToTime) {
+    // A fraction of a second is dropped. A NaN, an infinity or a number out of the range of int64_t is not a time.
+    auto result = cast_to_time<TYPE_DOUBLE>(
+            expr_node, TPrimitiveType::DOUBLE,
+            {212102.9, -212102.9, std::nan(""), std::numeric_limits<double>::infinity(), 1e30, -1e30});
+    std::vector<std::optional<double>> expected{76862, -76862, std::nullopt, std::nullopt, std::nullopt, std::nullopt};
+    ASSERT_EQ(expected, result);
+}
+
+TEST_F(VectorizedCastExprTest, largeintToTime) {
+    // Out of the range of int64_t: not a time
+    auto result = cast_to_time<TYPE_LARGEINT>(expr_node, TPrimitiveType::LARGEINT,
+                                              {int128_t(-212102), int128_t(1) << 100, -(int128_t(1) << 100)});
+    std::vector<std::optional<double>> expected{-76862, std::nullopt, std::nullopt};
+    ASSERT_EQ(expected, result);
+}
+
+TEST_F(VectorizedCastExprTest, negativeTimeRoundTrip) {
+    // TIME -> BIGINT -> TIME keeps a negative time
+    for (double time : {-76862.0, -10.0, -3020399.0}) {
+        auto literal = timestamp::time_to_literal(time);
+        auto result = cast_to_time<TYPE_BIGINT>(expr_node, TPrimitiveType::BIGINT, {static_cast<int64_t>(literal)});
+        ASSERT_EQ(std::optional<double>(time), result[0]) << time;
+    }
+}
+
 TEST_F(VectorizedCastExprTest, dateToTime) {
     expr_node.child_type = TPrimitiveType::DATE;
     expr_node.type = gen_type_desc(TPrimitiveType::TIME);
@@ -2019,6 +2078,28 @@ TEST_F(VectorizedCastExprTest, timeToInt) {
 
         ASSERT_EQ(212102, d->immutable_data()[0]);
         ASSERT_EQ(212102, d->immutable_data()[1]);
+    }
+}
+
+TEST_F(VectorizedCastExprTest, negativeTimeToInt) {
+    expr_node.child_type = TPrimitiveType::TIME;
+    expr_node.type = gen_type_desc(TPrimitiveType::INT);
+
+    std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(expr_node));
+    expr_node.type = gen_type_desc(expr_node.child_type);
+    // -21:21:02
+    MockVectorizedExpr<TYPE_TIME> col1(expr_node, 2, -76862);
+    expr->_children.push_back(&col1);
+
+    {
+        ColumnPtr ptr = expr->evaluate(nullptr, nullptr);
+
+        // right cast
+        auto d = ColumnHelper::cast_to<TYPE_INT>(ptr);
+        ASSERT_EQ(2, d->size());
+
+        ASSERT_EQ(-212102, d->immutable_data()[0]);
+        ASSERT_EQ(-212102, d->immutable_data()[1]);
     }
 }
 
