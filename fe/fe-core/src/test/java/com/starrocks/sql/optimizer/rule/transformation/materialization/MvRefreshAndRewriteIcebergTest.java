@@ -23,7 +23,7 @@ import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
-import com.starrocks.common.Pair;
+import com.starrocks.common.profile.Tracers;
 import com.starrocks.connector.iceberg.MockIcebergMetadata;
 import com.starrocks.connector.iceberg.MockIcebergTable;
 import com.starrocks.qe.ConnectContext;
@@ -51,7 +51,6 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.stream.Collectors;
 
 @TestMethodOrder(MethodName.class)
@@ -161,9 +160,16 @@ public class MvRefreshAndRewriteIcebergTest extends MVTestBase {
 
     // The reason reaches the query's trace even when the mv is prepared on another thread.
     private void assertSchemaDriftReason(String query, String mvName, String reason) throws Exception {
-        Optional<Pair<String, String>> trace = UtFrameUtils.checkMVRewriteWithTracing(connectContext, query, mvName);
-        Assertions.assertTrue(trace.isPresent(), "mv " + mvName + " is used");
-        Assertions.assertTrue(trace.get().first.contains(reason), trace.get().first);
+        String traceLogMode = connectContext.getSessionVariable().getTraceLogMode();
+        try {
+            connectContext.getSessionVariable().setTraceLogMode("command");
+            PlanTestBase.assertNotContains(getFragmentPlan(query), mvName);
+            String trace = Tracers.printLogs();
+            Assertions.assertTrue(trace.contains(reason), trace);
+        } finally {
+            Tracers.close();
+            connectContext.getSessionVariable().setTraceLogMode(traceLogMode);
+        }
     }
 
     // Serves t_numeric with the column types in `types`, read on every lookup so a test can change them later.
