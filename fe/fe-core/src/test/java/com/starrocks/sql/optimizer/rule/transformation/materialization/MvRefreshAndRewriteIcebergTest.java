@@ -163,9 +163,14 @@ public class MvRefreshAndRewriteIcebergTest extends MVTestBase {
         String traceLogMode = connectContext.getSessionVariable().getTraceLogMode();
         try {
             connectContext.getSessionVariable().setTraceLogMode("command");
-            PlanTestBase.assertNotContains(getFragmentPlan(query), mvName);
-            String trace = Tracers.printLogs();
-            Assertions.assertTrue(trace.contains(reason), trace);
+            Tracers.register(connectContext);
+            Tracers.init(connectContext, "LOGS", "MV");
+            Tracers.enableTraceMode(Tracers.Mode.REASON);
+            // Plan directly so the fragment-plan tracing helper does not reset REASON mode.
+            String plan = UtFrameUtils.getPlanAndFragment(connectContext, query).first;
+            Assertions.assertFalse(plan.contains(mvName), "mv " + mvName + " is used");
+            String reasons = Tracers.printReasons();
+            Assertions.assertTrue(reasons.contains(reason), reasons);
         } finally {
             Tracers.close();
             connectContext.getSessionVariable().setTraceLogMode(traceLogMode);
