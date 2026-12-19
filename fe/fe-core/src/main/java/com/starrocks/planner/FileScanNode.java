@@ -58,14 +58,18 @@ import com.starrocks.common.util.TimeUtils;
 import com.starrocks.fs.FileSystem;
 import com.starrocks.fs.HdfsUtil;
 import com.starrocks.load.BrokerFileGroup;
+import com.starrocks.load.CsvSplitFinder;
 import com.starrocks.load.Load;
 import com.starrocks.load.loadv2.LoadJob;
 import com.starrocks.planner.expression.ExprToThrift;
+import com.starrocks.proto.PGetCsvSplitsResult;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.BrokerDesc;
 import com.starrocks.sql.ast.ImportColumnDesc;
 import com.starrocks.sql.ast.LoadStmt;
+import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.expression.ArithmeticExpr;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprUtils;
@@ -109,6 +113,7 @@ import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.Future;
 import java.util.stream.Collectors;
 
 import static com.starrocks.catalog.DefaultExpr.isValidDefaultFunction;
@@ -118,6 +123,18 @@ public class FileScanNode extends LoadScanNode {
     private static final Logger LOG = LogManager.getLogger(FileScanNode.class);
     private static final TBrokerFileStatusComparator T_BROKER_FILE_STATUS_COMPARATOR
             = new TBrokerFileStatusComparator();
+    /**
+     * Record boundaries are asked for at this fraction of an instance's share. A cut aimed at the end
+     * of a share moves forward to the next boundary, so it then lands at most an eighth of a share
+     * and one record past where it was aimed, instead of up to a whole share.
+     */
+    private static final long BOUNDARIES_PER_INSTANCE_SHARE = 8;
+    /**
+     * Requests for record boundaries a node is sent at once by one plan. Each holds a thread of the
+     * node's load RPC pool, which also serves routine load, for as long as reading its files takes.
+     * Up to this many files per node are each asked about alone; beyond it they share requests.
+     */
+    private static final int MAX_BOUNDARY_REQUESTS_PER_NODE = 4;
 
     public static class TBrokerFileStatusComparator implements Comparator<TBrokerFileStatus> {
         @Override
@@ -188,6 +205,25 @@ public class FileScanNode extends LoadScanNode {
         public Map<String, Expr> exprMap;
         public Map<String, SlotDescriptor> slotDescByName;
         public String timezone;
+    }
+
+    /**
+     * A request for the record boundaries of some files, sent and not yet answered. {@code reply} is
+     * null when the request could not be sent.
+     */
+    private static final class BoundaryRequest {
+        private final List<TBrokerFileStatus> files;
+        private final TNetworkAddress address;
+        private final TBrokerScanRange scanRange;
+        private final Future<PGetCsvSplitsResult> reply;
+
+        private BoundaryRequest(List<TBrokerFileStatus> files, TNetworkAddress address, TBrokerScanRange scanRange,
+                                Future<PGetCsvSplitsResult> reply) {
+            this.files = files;
+            this.address = address;
+            this.scanRange = scanRange;
+            this.reply = reply;
+        }
     }
 
     private List<ParamCreateContext> paramCreateContexts;
@@ -578,6 +614,9 @@ public class FileScanNode extends LoadScanNode {
         // Create locations for file group
         createScanRangeLocations(context, fileStatuses);
 
+        // Where records actually begin, for files whose fields may contain the row delimiter.
+        Map<String, List<Long>> recordBoundaries = findRecordBoundaries(context, fileStatuses);
+
         // Add files to locations with less allocated data
         Pair<TScanRangeLocations, Long> smallestLocations = null;
         long curFileOffset = 0;
@@ -588,14 +627,34 @@ public class FileScanNode extends LoadScanNode {
                     context.fileGroup.getColumnsFromPath());
             int numberOfColumnsFromFile = context.slotDescByName.size() - columnsFromPath.size();
 
+            // Null unless this file's records may straddle an arbitrary offset and we know where
+            // they begin. When alignment is needed but unknown, the file is not split at all -
+            // slower than splitting, but never wrong.
+            List<Long> boundaries = recordBoundaries.get(fileStatus.path);
+            boolean maySplit = fileStatus.isSplitable
+                    && (isFileFormatSupportSplit(formatType, context.fileGroup)
+                            || (boundaries != null
+                                    && requiresRecordAlignedSplits(context.fileGroup, formatType)));
+
             smallestLocations = locationsHeap.poll();
             long leftBytes = fileStatus.size - curFileOffset;
             long rangeBytes = 0;
             // The rest of the file belongs to one range
             boolean isEndOfFile = false;
-            if (smallestLocations.second + leftBytes > bytesPerInstance
-                    && isFileFormatSupportSplit(formatType, context.fileGroup) && fileStatus.isSplitable) {
+            if (smallestLocations.second + leftBytes > bytesPerInstance && maySplit) {
                 rangeBytes = bytesPerInstance - smallestLocations.second;
+                if (boundaries != null) {
+                    // Move the cut forward onto the next record start. curFileOffset is already one,
+                    // by induction from 0, so the range covers whole records at both ends.
+                    long alignedEnd = nextBoundaryAtOrAfter(boundaries, curFileOffset + rangeBytes);
+                    if (alignedEnd <= curFileOffset || alignedEnd >= fileStatus.size) {
+                        rangeBytes = leftBytes;
+                        isEndOfFile = true;
+                        i++;
+                    } else {
+                        rangeBytes = alignedEnd - curFileOffset;
+                    }
+                }
             } else {
                 rangeBytes = leftBytes;
                 isEndOfFile = true;
@@ -605,6 +664,9 @@ public class FileScanNode extends LoadScanNode {
             TBrokerRangeDesc rangeDesc =
                     createBrokerRangeDesc(curFileOffset, fileStatus, formatType, rangeBytes, columnsFromPath,
                             numberOfColumnsFromFile);
+            if (boundaries != null) {
+                rangeDesc.setRecord_aligned(true);
+            }
 
             rangeDesc.setStrip_outer_array(jsonOptions.stripOuterArray);
             rangeDesc.setJsonpaths(jsonOptions.jsonPaths);
@@ -634,6 +696,198 @@ public class FileScanNode extends LoadScanNode {
         }
     }
     
+    /**
+     * Whether a range over this file group may only begin where a record begins.
+     *
+     * <p>With an enclose or an escape character configured, a row delimiter can appear inside a
+     * field, so it no longer marks a record boundary. A range cut at an arbitrary offset then has no
+     * way to find its first record - seeking to the next row delimiter lands inside the field - and
+     * the file is mis-split (issue #65245). Without either character every row delimiter ends a
+     * record and any offset can be recovered locally, which is what the scanner has always assumed.
+     *
+     * <p>This is the exact complement of {@link #isFileFormatSupportSplit} for plain CSV, and names
+     * the condition under which that method refuses to split: these are the files whose boundaries
+     * have to be asked for rather than guessed at. Given them, such a file becomes splittable again
+     * rather than being read as one range.
+     */
+    private boolean requiresRecordAlignedSplits(BrokerFileGroup fileGroup, TFileFormatType format) {
+        if (format != TFileFormatType.FORMAT_CSV_PLAIN) {
+            return false;
+        }
+        return fileGroup.getEnclose() != 0 || fileGroup.getEscape() != 0;
+    }
+
+    /**
+     * Asks backends where records begin in the files of this group that might be split, keyed by
+     * path. Empty when the group needs no alignment, when no file is big enough to be split, or when
+     * the plan will not read its files in full; a file is missing when no backend could tell us,
+     * and is then left whole rather than guessed at.
+     *
+     * <p>Only files larger than one instance's share are asked about. A smaller file is split only
+     * when it happens to land on an already-part-full instance, and reading every small file end to
+     * end to keep that one packing opportunity would cost far more than it saves.
+     *
+     * <p>The requests are spread over the nodes and all sent before any reply is awaited, so the wait
+     * is that of the slowest request rather than of every file in turn. Each file is asked about in a
+     * request of its own unless there are more than {@link #MAX_BOUNDARY_REQUESTS_PER_NODE} per node,
+     * and a request that fails or times out leaves only its own files to be loaded whole.
+     */
+    private Map<String, List<Long>> findRecordBoundaries(ParamCreateContext context,
+                                                         List<TBrokerFileStatus> fileStatuses)
+            throws StarRocksException {
+        Map<String, List<Long>> boundaries = Maps.newHashMap();
+        if (!readsFilesInFull()) {
+            return boundaries;
+        }
+
+        List<TBrokerFileStatus> candidates = Lists.newArrayList();
+        for (TBrokerFileStatus fileStatus : fileStatuses) {
+            TFileFormatType formatType = Load.getFormatType(context.fileGroup.getFileFormat(), fileStatus.path);
+            if (requiresRecordAlignedSplits(context.fileGroup, formatType) && fileStatus.isSplitable
+                    && fileStatus.size > bytesPerInstance) {
+                candidates.add(fileStatus);
+            }
+        }
+        if (candidates.isEmpty()) {
+            return boundaries;
+        }
+
+        // A range is aligned for whoever reads it, and the ranges of one file are spread over every
+        // node. A node too old to know the flag would apply the old rules to an aligned range, so
+        // aligning is only safe once all of them are known to understand it.
+        if (!allNodesReadAlignedRanges()) {
+            LOG.info("not every backend can read record aligned ranges, loading {} files whole instead",
+                    candidates.size());
+            return boundaries;
+        }
+
+        long spacing = Math.max(1, bytesPerInstance / BOUNDARIES_PER_INSTANCE_SHARE);
+        int requestCount = Math.min(candidates.size(), nodes.size() * MAX_BOUNDARY_REQUESTS_PER_NODE);
+        List<List<TBrokerFileStatus>> filesPerRequest = Lists.newArrayListWithCapacity(requestCount);
+        for (int i = 0; i < requestCount; i++) {
+            filesPerRequest.add(Lists.newArrayList());
+        }
+        for (int i = 0; i < candidates.size(); i++) {
+            filesPerRequest.get(i % requestCount).add(candidates.get(i));
+        }
+        List<BoundaryRequest> requests = Lists.newArrayListWithCapacity(requestCount);
+        for (int i = 0; i < requestCount; i++) {
+            requests.add(requestBoundaries(context, nodes.get((nextBe + i) % nodes.size()), filesPerRequest.get(i),
+                    spacing));
+        }
+        for (BoundaryRequest request : requests) {
+            List<List<Long>> offsets = awaitBoundaries(request, spacing);
+            if (offsets != null) {
+                for (int i = 0; i < request.files.size(); i++) {
+                    boundaries.put(request.files.get(i).path, offsets.get(i));
+                }
+            }
+        }
+        if (boundaries.size() < candidates.size()) {
+            LOG.warn("found csv record boundaries for {} of {} files, loading the rest without splitting them",
+                    boundaries.size(), candidates.size());
+        }
+        return boundaries;
+    }
+
+    /**
+     * Whether the plan being made will read its files in full, which is what repays reading each
+     * large one first to find its record boundaries. An EXPLAIN reads nothing, and a query on FILES()
+     * is a look at the data, often under a LIMIT, that would otherwise wait for whole files to be read
+     * before returning a row. Those plans keep one range per file, as when no boundaries can be found.
+     * EXPLAIN ANALYZE runs the statement, so it is planned as the statement would be.
+     *
+     * <p>Only an INSERT from FILES() can be explained. A broker load cannot, and it is planned later,
+     * on the submitter's session, whose explain level is then that of whatever statement it ran last.
+     */
+    private boolean readsFilesInFull() {
+        if (fileScanType == TFileScanType.LOAD) {
+            return true;
+        }
+        if (fileScanType == TFileScanType.FILES_QUERY) {
+            return false;
+        }
+        ConnectContext connectContext = ConnectContext.get();
+        StatementBase.ExplainLevel explainLevel = connectContext == null ? null : connectContext.getExplainLevel();
+        return explainLevel == null || explainLevel == StatementBase.ExplainLevel.ANALYZE;
+    }
+
+    private BoundaryRequest requestBoundaries(ParamCreateContext context, ComputeNode node,
+                                              List<TBrokerFileStatus> files, long spacing) {
+        TNetworkAddress address = new TNetworkAddress(node.getHost(), node.getBrpcPort());
+        TBrokerScanRange scanRange = new TBrokerScanRange();
+        Future<PGetCsvSplitsResult> reply = null;
+        try {
+            scanRange.setParams(context.params);
+            if (brokerDesc.hasBroker()) {
+                FsBroker broker = GlobalStateMgr.getCurrentState().getBrokerMgr()
+                        .getBroker(brokerDesc.getName(), node.getHost());
+                scanRange.addToBroker_addresses(new TNetworkAddress(broker.ip, broker.port));
+            } else {
+                scanRange.addToBroker_addresses(new TNetworkAddress("", 0));
+            }
+            for (TBrokerFileStatus fileStatus : files) {
+                scanRange.addToRanges(wholeFileRange(fileStatus));
+            }
+            reply = CsvSplitFinder.requestSplits(address, scanRange, spacing);
+        } catch (Exception e) {
+            LOG.warn("failed to ask {} for the csv record boundaries of {} files", address.getHostname(),
+                    files.size(), e);
+        }
+        return new BoundaryRequest(files, address, scanRange, reply);
+    }
+
+    /**
+     * The boundaries {@code request} was answered with, one list per file in the same order, or null
+     * when there are none to use and its files are to be loaded whole. Losing them costs parallelism
+     * on those files, not correctness, so a failure does not fail the load; if a file really is
+     * unreadable the scan itself will say so. Being interrupted is different: falling back then would
+     * schedule the whole of large files for a statement nobody is waiting for any more.
+     */
+    private List<List<Long>> awaitBoundaries(BoundaryRequest request, long spacing) throws StarRocksException {
+        if (request.reply == null) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new StarRocksException("interrupted while finding csv record boundaries");
+            }
+            return null;
+        }
+        try {
+            return CsvSplitFinder.awaitSplits(request.reply, request.address, request.scanRange, spacing);
+        } catch (Exception e) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new StarRocksException("interrupted while finding csv record boundaries", e);
+            }
+            LOG.warn("failed to find the csv record boundaries of {} files on {}", request.files.size(),
+                    request.address.getHostname(), e);
+            return null;
+        }
+    }
+
+    private static TBrokerRangeDesc wholeFileRange(TBrokerFileStatus fileStatus) {
+        TBrokerRangeDesc rangeDesc = new TBrokerRangeDesc();
+        rangeDesc.setFile_type(TFileType.FILE_BROKER);
+        rangeDesc.setFormat_type(TFileFormatType.FORMAT_CSV_PLAIN);
+        rangeDesc.setPath(fileStatus.path);
+        rangeDesc.setSplittable(true);
+        rangeDesc.setStart_offset(0);
+        rangeDesc.setSize(fileStatus.size);
+        rangeDesc.setFile_size(fileStatus.size);
+        rangeDesc.setNum_of_columns_from_file(0);
+        rangeDesc.setColumns_from_path(Lists.newArrayList());
+        return rangeDesc;
+    }
+
+    /**
+     * The smallest boundary at or after {@code offset}, or -1 when the offset is past the last one.
+     */
+    private static long nextBoundaryAtOrAfter(List<Long> boundaries, long offset) {
+        int index = Collections.binarySearch(boundaries, offset);
+        if (index < 0) {
+            index = -index - 1;
+        }
+        return index < boundaries.size() ? boundaries.get(index) : -1;
+    }
+
     private boolean isFileFormatSupportSplit(TFileFormatType format, BrokerFileGroup fileGroup) {
         switch (format) {
             case FORMAT_CSV_PLAIN:
@@ -773,6 +1027,23 @@ public class FileScanNode extends LoadScanNode {
             return;
         }
 
+        // Reassignment below can hand a range to a node that was never checked when the ranges were
+        // cut. A record aligned range cannot simply be un-aligned to make it safe: its start offset
+        // and end are already record boundaries, so a backend applying the old rules would discard
+        // the record it starts on and read past its end. So the ranges either move to a node that
+        // understands the flag or they do not move at all, and the load task retries.
+        try {
+            if (hasRecordAlignedRanges() && !allNodesReadAlignedRanges()) {
+                LOG.warn("broker load job {} with txn {} cannot move record aligned ranges: not every backend "
+                        + "understands them. Leaving locations alone for the load task to retry", loadJobId, txnId);
+                return;
+            }
+        } catch (StarRocksException e) {
+            LOG.warn("checking backends for record aligned ranges failed.", e);
+            // Just return, retry by LoadTask
+            return;
+        }
+
         Set<Long> aliveBes = nodes.stream().map(ComputeNode::getId).collect(Collectors.toSet());
         nextBe = 0;
         for (TScanRangeLocations locations : locationsList) {
@@ -805,6 +1076,31 @@ public class FileScanNode extends LoadScanNode {
                     loadJobId, txnId, scanRangeLocation, locations.getLocations().get(0),
                     address, brokerScanRange.getBroker_addresses().get(0));
         }
+    }
+
+    private boolean hasRecordAlignedRanges() {
+        for (TScanRangeLocations locations : locationsList) {
+            for (TBrokerRangeDesc range : locations.getScan_range().getBroker_scan_range().getRanges()) {
+                if (range.isSetRecord_aligned() && range.record_aligned) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether every node a range could be handed to understands the record aligned flag.
+     *
+     * <p>Throws rather than answering false when the check is interrupted, so that a cancelled load
+     * is not mistaken for a cluster that cannot align.
+     */
+    private boolean allNodesReadAlignedRanges() throws StarRocksException {
+        List<TNetworkAddress> brpcAddresses = Lists.newArrayListWithCapacity(nodes.size());
+        for (ComputeNode node : nodes) {
+            brpcAddresses.add(new TNetworkAddress(node.getHost(), node.getBrpcPort()));
+        }
+        return CsvSplitFinder.allSupport(brpcAddresses);
     }
 
 
