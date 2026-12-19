@@ -265,8 +265,10 @@ bool ScalarColumnIterator::_geo_destination_matches(const Column* dst) const {
     if (descriptor == nullptr) {
         return true;
     }
-    const bool invalid = dst->is_constant() || (_reader->is_nullable() && !dst->is_nullable());
-    const auto* geo = invalid ? nullptr : dynamic_cast<const GeoColumn*>(ColumnHelper::get_data_column(dst));
+    if (dst->is_constant() || (_reader->is_nullable() && !dst->is_nullable())) {
+        return false;
+    }
+    const auto* geo = dynamic_cast<const GeoColumn*>(ColumnHelper::get_data_column(dst));
     return geo != nullptr && geo->descriptor().type == *descriptor;
 }
 
