@@ -144,8 +144,9 @@ TEST(GeoColumnTest, ColumnBuilderKeepsDescriptor) {
         auto column = builder.build_nullable_column();
         ASSERT_TRUE(column->is_nullable());
         EXPECT_FALSE(column->has_null());
-        EXPECT_EQ(descriptor(GEO_LOGICAL_TYPE_GEOMETRY),
-                  static_cast<const GeoColumn&>(*static_cast<const NullableColumn&>(*column).data_column()).descriptor());
+        EXPECT_EQ(
+                descriptor(GEO_LOGICAL_TYPE_GEOMETRY),
+                static_cast<const GeoColumn&>(*static_cast<const NullableColumn&>(*column).data_column()).descriptor());
     }
 }
 
