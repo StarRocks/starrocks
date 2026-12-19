@@ -65,6 +65,18 @@ public class ExpressionTest extends PlanTestBase {
                 + "  |  <slot 8> : 7: add + 3: v3\n"));
     }
 
+    // Every nested binary arithmetic operand is parenthesized, as MySQL does; the outermost operation is not.
+    @Test
+    public void testExplainKeepsArithmeticGrouping() throws Exception {
+        String sql = "select (v1 + 1) * 2, v1 * 2 + 1, v1 - (v2 - v3), v1 - v2 - v3, v1 + (v2 + v3) from t0";
+        String plan = getFragmentPlan(sql);
+        assertContains(plan, "<slot 4> : (1: v1 + 1) * 2");
+        assertContains(plan, "<slot 5> : (1: v1 * 2) + 1");
+        assertContains(plan, "<slot 6> : 1: v1 - (2: v2 - 3: v3)");
+        assertContains(plan, "<slot 7> : (1: v1 - 2: v2) - 3: v3");
+        assertContains(plan, "<slot 8> : 1: v1 + (2: v2 + 3: v3)");
+    }
+
     // Different select-list items that translate to equal scalar operators share one output column
     // (QueryTransformer.getOrCreateColumnRefOperator). Repeats of one Expr are already merged by ExpressionMapping,
     // so they do not test it.
@@ -207,9 +219,9 @@ public class ExpressionTest extends PlanTestBase {
                         + "and 2";
         String planFragment = getFragmentPlan(sql);
         Assertions.assertTrue(planFragment.contains("  1:Project\n"
-                + "  |  <slot 4> : CAST(1: v1 * 1: v1 AS DOUBLE) / 6: cast % 6: cast + 6: cast - CAST(1: v1 DIV 1: v1"
-                + " AS DOUBLE)\n"
-                + "  |  <slot 5> : 2: v2 & ~ 1: v1 | 3: v3 ^ 1\n"
+                + "  |  <slot 4> : (((CAST(1: v1 * 1: v1 AS DOUBLE) / 6: cast) % 6: cast) + 6: cast)"
+                + " - CAST(1: v1 DIV 1: v1 AS DOUBLE)\n"
+                + "  |  <slot 5> : (2: v2 & ~ 1: v1) | (3: v3 ^ 1)\n"
                 + "  |  common expressions:\n"
                 + "  |  <slot 6> : CAST(1: v1 AS DOUBLE)\n"));
         Assertions.assertTrue(planFragment.contains("PREDICATES: 1: v1 >= 1, 1: v1 <= 10, 2: v2 > 1, 2: v2 < 10, 3: "
@@ -779,7 +791,7 @@ public class ExpressionTest extends PlanTestBase {
         plan = getFragmentPlan(sql);
         Assertions.assertTrue(plan.contains("common expressions"));
         Assertions.assertTrue(plan.contains(
-                "array_map(<slot 4> -> CAST(<slot 4> AS BIGINT) + 7: multiply + 7: multiply"));
+                "array_map(<slot 4> -> (CAST(<slot 4> AS BIGINT) + 7: multiply) + 7: multiply"));
 
         // with lambda arguments
         sql = "select array_map(x -> x*2 + x*2, [1,3])";
@@ -1785,7 +1797,7 @@ public class ExpressionTest extends PlanTestBase {
     public void testBitNotLargeInt() throws Exception {
         String sql = "select bitnot(cast(power(-2,127) as largeint)+1);";
         String plan = getFragmentPlan(sql);
-        assertContains(plan, "~ CAST(power(-2.0, 127.0) AS LARGEINT) + 1");
+        assertContains(plan, "~ (CAST(power(-2.0, 127.0) AS LARGEINT) + 1)");
     }
 
     @Test
