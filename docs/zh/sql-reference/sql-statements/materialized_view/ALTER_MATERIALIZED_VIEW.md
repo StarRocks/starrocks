@@ -24,6 +24,7 @@ products: [oss, enterprise, cloud, anywhere]
   - `partition_ttl_number`
   - `partition_refresh_number`
   - `partition_refresh_strategy`
+  - `enable_mv_mirror_base_partition`（仅支持单向开启：由 `false` 改为 `true`）
   - `resource_group`
   - `auto_refresh_partitions_limit`
   - `excluded_trigger_tables`
@@ -138,4 +139,10 @@ ALTER MATERIALIZED VIEW order_mv ORDER BY (k2, k1);
 示例 12：为存算分离集群中的物化视图启用 File Bundling（自 v4.2.1 起支持）。同一条语句中只能设置 `file_bundling` 这一个属性。变更以异步作业的方式执行，可以通过 [SHOW ALTER TABLE COLUMN](../table_bucket_part_index/SHOW_ALTER.md) 查看进度。修改 `file_bundling` 的限制与表相同，参见 [CREATE TABLE](../table_bucket_part_index/CREATE_TABLE.md) 中的 `file_bundling` 属性。
 ```SQL
 ALTER MATERIALIZED VIEW order_mv SET ("file_bundling" = "true");
+```
+
+示例 13：为 `date_trunc`（天及更粗粒度）的 PCT Range 分区物化视图开启基表分区边界镜像。该属性一旦开启，不支持通过 `ALTER MATERIALIZED VIEW` 关闭。
+
+```SQL
+ALTER MATERIALIZED VIEW mv1 SET ("enable_mv_mirror_base_partition" = "true");
 ```
