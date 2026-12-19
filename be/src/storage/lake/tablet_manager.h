@@ -329,6 +329,7 @@ public:
     StatusOr<TxnLogPtr> get_txn_log(const std::string& path, bool fill_cache = true);
 
     StatusOr<CombinedTxnLogPtr> get_combined_txn_log(const std::string& path, bool fill_cache = true);
+    StatusOr<CombinedTxnLogPtr> get_combined_txn_log(const std::string& path, const CacheOptions& cache_opts);
 
     StatusOr<TxnLogPtr> get_txn_slog(int64_t tablet_id, int64_t txn_id);
 
