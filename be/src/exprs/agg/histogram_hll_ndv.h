@@ -43,6 +43,13 @@ public:
         state.initialized = true;
         std::vector<Bucket<LT>> buckets;
 
+        // The bucket specification is a user-supplied constant; a non-constant or NULL argument would make
+        // get_constant_column() return null or get_slice() read a NULL datum as a Slice, so reject it here.
+        if (!ctx->is_notnull_constant_column(1)) {
+            ctx->set_error("histogram_hll_ndv: the bucket specification must be a non-null constant.", false);
+            return;
+        }
+
         try {
             simdjson::padded_string padded_buckets_string = ctx->get_constant_column(1)->get(0).get_slice().to_string();
             simdjson::ondemand::parser simdjson_parser;
