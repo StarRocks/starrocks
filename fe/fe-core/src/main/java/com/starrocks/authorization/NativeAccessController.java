@@ -72,9 +72,6 @@ public class NativeAccessController implements AccessController {
     @Override
     public void checkAIProviderAction(ConnectContext context, AIProvider provider, PrivilegeType privilegeType)
             throws AccessDeniedException {
-        if (!PrivilegeType.USAGE.equals(privilegeType) || provider == null) {
-            throw new AccessDeniedException();
-        }
         AuthorizationMgr manager = GlobalStateMgr.getCurrentState().getAuthorizationMgr();
         try {
             PrivilegeCollectionV2 collection = manager.mergePrivilegeCollection(
@@ -88,6 +85,20 @@ public class NativeAccessController implements AccessController {
             LOG.warn("Failed to check action[{}] on AI PROVIDER {}", privilegeType, provider.getName(), e);
             throw new AccessDeniedException();
         }
+    }
+
+    @Override
+    public void checkAIProviderAction(ConnectContext context, String providerName, PrivilegeType privilegeType)
+            throws AccessDeniedException {
+        checkObjectTypeAction(context, privilegeType, ObjectType.AI_PROVIDER,
+                Collections.singletonList(providerName));
+    }
+
+    @Override
+    public void checkAnyActionOnAIProvider(ConnectContext context, String providerName)
+            throws AccessDeniedException {
+        checkAnyActionOnObject(context, ObjectType.AI_PROVIDER,
+                Collections.singletonList(providerName));
     }
 
     @Override

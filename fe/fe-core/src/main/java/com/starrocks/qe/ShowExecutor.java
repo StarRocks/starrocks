@@ -3380,6 +3380,11 @@ public class ShowExecutor {
                 if (matcher != null && !matcher.match(provider.getName())) {
                     continue;
                 }
+                try {
+                    Authorizer.checkAnyActionOnAIProvider(context, provider.getName());
+                } catch (AccessDeniedException e) {
+                    continue;
+                }
                 java.util.Map<String, String> masked = provider.getMaskedParams();
                 String defaultId = mgr.getDefaultProviderId(provider.getType());
                 rows.add(Lists.newArrayList(
