@@ -1838,7 +1838,7 @@ TEST_F(AggregateTest, test_histogram_hll_ndv_invalid_bucket_spec) {
     raw_columns[0] = data_column.get();
     raw_columns[1] = null_column.get();
 
-    hll_ndv_function->update(local_ctx.get(), raw_columns.data(), state->state(), 0);
+    hll_ndv_function->update_batch_single_state(local_ctx.get(), 1, raw_columns.data(), state->state());
     ASSERT_TRUE(local_ctx->has_error());
 }
 
