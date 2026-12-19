@@ -82,7 +82,7 @@ StatusOr<ColumnPtr> geo_coordinate(const Columns& columns) {
     constexpr auto semantics = Type == TYPE_GEOGRAPHY ? WkbCoordinateSemantics::GEOGRAPHY_CRS84
                                                       : WkbCoordinateSemantics::GEOMETRY_CARTESIAN;
     const size_t size = columns[0]->size();
-    if (columns[0]->only_null()) return ColumnHelper::create_const_null_column(size);
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     ASSIGN_OR_RETURN(auto input, geo_viewer<Type>(columns[0]));
     const size_t rows = input.is_constant() ? 1 : size;
     ColumnBuilder<TYPE_DOUBLE> result(rows);
@@ -139,7 +139,7 @@ StatusOr<ColumnPtr> geo_type(const Columns& columns) {
     constexpr auto semantics = Type == TYPE_GEOGRAPHY ? WkbCoordinateSemantics::GEOGRAPHY_CRS84
                                                       : WkbCoordinateSemantics::GEOMETRY_CARTESIAN;
     const size_t size = columns[0]->size();
-    if (columns[0]->only_null()) return ColumnHelper::create_const_null_column(size);
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     ASSIGN_OR_RETURN(auto input, geo_viewer<Type>(columns[0]));
     const size_t rows = input.is_constant() ? 1 : size;
     ColumnBuilder<TYPE_VARCHAR> result(rows);
@@ -306,9 +306,7 @@ StatusOr<ColumnPtr> geo_distance(FunctionContext* context, const Columns& column
                                                       : WkbCoordinateSemantics::GEOMETRY_CARTESIAN;
     constexpr const char* function_name = DWithin ? "ST_DWithin" : "ST_Distance";
     const size_t size = columns[0]->size();
-    if (columns[0]->only_null() || columns[1]->only_null() || (DWithin && columns[2]->only_null())) {
-        return ColumnHelper::create_const_null_column(size);
-    }
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     ASSIGN_OR_RETURN(auto lhs, geo_viewer<Type>(columns[0]));
     ASSIGN_OR_RETURN(auto rhs, geo_viewer<Type>(columns[1]));
     if constexpr (Type == TYPE_GEOMETRY) {
@@ -943,7 +941,7 @@ StatusOr<ColumnPtr> geo_containment_predicate(FunctionContext* context, const Co
     constexpr auto semantics = Type == TYPE_GEOGRAPHY ? WkbCoordinateSemantics::GEOGRAPHY_CRS84
                                                       : WkbCoordinateSemantics::GEOMETRY_CARTESIAN;
     const size_t size = columns[0]->size();
-    if (columns[0]->only_null() || columns[1]->only_null()) return ColumnHelper::create_const_null_column(size);
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     ASSIGN_OR_RETURN(auto lhs, geo_viewer<Type>(columns[0]));
     ASSIGN_OR_RETURN(auto rhs, geo_viewer<Type>(columns[1]));
     if constexpr (Type == TYPE_GEOMETRY) {
@@ -1041,7 +1039,7 @@ StatusOr<ColumnPtr> geo_intersects(FunctionContext* context, const Columns& colu
     constexpr auto semantics = Type == TYPE_GEOGRAPHY ? WkbCoordinateSemantics::GEOGRAPHY_CRS84
                                                       : WkbCoordinateSemantics::GEOMETRY_CARTESIAN;
     const size_t size = columns[0]->size();
-    if (columns[0]->only_null() || columns[1]->only_null()) return ColumnHelper::create_const_null_column(size);
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     ASSIGN_OR_RETURN(auto lhs, geo_viewer<Type>(columns[0]));
     ASSIGN_OR_RETURN(auto rhs, geo_viewer<Type>(columns[1]));
     if constexpr (Type == TYPE_GEOMETRY) {
@@ -1159,7 +1157,7 @@ StatusOr<const PreparedGeoPolygon*> overlay_polygon(const ColumnViewer<TYPE_GEOM
 StatusOr<ColumnPtr> geo_overlay(FunctionContext* context, const Columns& columns, GeoOverlayKind kind) {
     if (context == nullptr) return Status::InvalidArgument("Polygon overlay requires a function context");
     const size_t size = columns[0]->size();
-    if (columns[0]->only_null() || columns[1]->only_null()) return ColumnHelper::create_const_null_column(size);
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     ASSIGN_OR_RETURN(auto left, geo_viewer<TYPE_GEOMETRY>(columns[0]));
     ASSIGN_OR_RETURN(auto right, geo_viewer<TYPE_GEOMETRY>(columns[1]));
     if (!is_geo_compute_compatible(left.column()->descriptor(), right.column()->descriptor())) {
@@ -1206,7 +1204,7 @@ StatusOr<ColumnPtr> geo_buffer(FunctionContext* context, const Columns& columns)
     }
     const size_t size = columns[0]->size();
     if (columns[1]->size() != size) return Status::InvalidArgument("ST_Buffer argument sizes differ");
-    if (columns[0]->only_null() || columns[1]->only_null()) return ColumnHelper::create_const_null_column(size);
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     ASSIGN_OR_RETURN(auto input, geo_viewer<TYPE_GEOMETRY>(columns[0]));
     ASSIGN_OR_RETURN(auto result, create_geometry_result(context));
     const auto* output =
@@ -1260,7 +1258,7 @@ StatusOr<ColumnPtr> geo_simplify(FunctionContext* context, const Columns& column
     }
     const size_t size = columns[0]->size();
     if (columns[1]->size() != size) return Status::InvalidArgument("ST_SimplifyPreserveTopology argument sizes differ");
-    if (columns[0]->only_null() || columns[1]->only_null()) return ColumnHelper::create_const_null_column(size);
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     ASSIGN_OR_RETURN(auto input, geo_viewer<TYPE_GEOMETRY>(columns[0]));
     ASSIGN_OR_RETURN(auto result, create_geometry_result(context));
     const auto* output =
@@ -1421,7 +1419,7 @@ StatusOr<ColumnPtr> geo_measure(FunctionContext* context, const Columns& columns
     constexpr auto semantics = Type == TYPE_GEOGRAPHY ? WkbCoordinateSemantics::GEOGRAPHY_CRS84
                                                       : WkbCoordinateSemantics::GEOMETRY_CARTESIAN;
     const size_t size = columns[0]->size();
-    if (columns[0]->only_null()) return ColumnHelper::create_const_null_column(size);
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     ASSIGN_OR_RETURN(auto input, geo_viewer<Type>(columns[0]));
     const size_t rows = input.is_constant() ? 1 : size;
     const auto* prepared = context == nullptr ? nullptr
@@ -1455,7 +1453,7 @@ StatusOr<ColumnPtr> geo_validity(FunctionContext* context, const Columns& column
     constexpr auto semantics = Type == TYPE_GEOGRAPHY ? WkbCoordinateSemantics::GEOGRAPHY_CRS84
                                                       : WkbCoordinateSemantics::GEOMETRY_CARTESIAN;
     const size_t size = columns[0]->size();
-    if (columns[0]->only_null()) return ColumnHelper::create_const_null_column(size);
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     ASSIGN_OR_RETURN(auto input, geo_viewer<Type>(columns[0]));
     const size_t rows = input.is_constant() ? 1 : size;
     const auto* prepared = context == nullptr ? nullptr
@@ -1502,7 +1500,7 @@ StatusOr<ColumnPtr> geo_centroid(FunctionContext* context, const Columns& column
     constexpr auto semantics = Type == TYPE_GEOGRAPHY ? WkbCoordinateSemantics::GEOGRAPHY_CRS84
                                                       : WkbCoordinateSemantics::GEOMETRY_CARTESIAN;
     const size_t size = columns[0]->size();
-    if (columns[0]->only_null()) return ColumnHelper::create_const_null_column(size);
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     ASSIGN_OR_RETURN(auto input, geo_viewer<Type>(columns[0]));
     const size_t rows = input.is_constant() ? 1 : size;
     const auto* prepared =
@@ -1537,7 +1535,7 @@ StatusOr<ColumnPtr> geo_centroid(FunctionContext* context, const Columns& column
 template <LogicalType OutputType, LogicalType GeoType>
 StatusOr<ColumnPtr> serialize_geo(const Columns& columns, bool text) {
     const size_t size = columns[0]->size();
-    if (columns[0]->only_null()) return ColumnHelper::create_const_null_column(size);
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     ASSIGN_OR_RETURN(const auto input, geo_viewer<GeoType>(columns[0]));
     const size_t rows = input.is_constant() ? 1 : size;
     constexpr auto semantics = GeoType == TYPE_GEOGRAPHY ? WkbCoordinateSemantics::GEOGRAPHY_CRS84
@@ -2347,7 +2345,7 @@ Status GeoFunctions::native_geo_transform_close(FunctionContext* context, Functi
 
 StatusOr<ColumnPtr> GeoFunctions::st_geometry_srid(FunctionContext*, const Columns& columns) {
     const size_t size = columns[0]->size();
-    if (columns[0]->only_null()) return ColumnHelper::create_const_null_column(size);
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     ASSIGN_OR_RETURN(const auto input, geo_viewer<TYPE_GEOMETRY>(columns[0]));
     const auto& srid = input.column()->descriptor().type.srid;
     const size_t rows = input.is_constant() ? 1 : size;
@@ -2372,7 +2370,7 @@ StatusOr<ColumnPtr> GeoFunctions::st_geometry_set_srid(FunctionContext* context,
         return Status::InvalidArgument("ST_SetSRID requires prepared CRS metadata");
     }
     const size_t size = columns[0]->size();
-    if (columns[0]->only_null()) return ColumnHelper::create_const_null_column(size);
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     ASSIGN_OR_RETURN(auto input, geo_viewer<TYPE_GEOMETRY>(columns[0]));
     if (input.column()->descriptor().type.crs != state->source) {
         return Status::InvalidArgument("Source GEOMETRY CRS differs from prepared descriptor");
@@ -2402,7 +2400,7 @@ StatusOr<ColumnPtr> GeoFunctions::st_geometry_transform(FunctionContext* context
         return Status::InvalidArgument("ST_Transform requires prepared CRS metadata");
     }
     const size_t size = columns[0]->size();
-    if (columns[0]->only_null()) return ColumnHelper::create_const_null_column(size);
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
     ASSIGN_OR_RETURN(auto input, geo_viewer<TYPE_GEOMETRY>(columns[0]));
     if (input.column()->descriptor().type.crs != state->source) {
         return Status::InvalidArgument("Source GEOMETRY CRS differs from prepared descriptor");
