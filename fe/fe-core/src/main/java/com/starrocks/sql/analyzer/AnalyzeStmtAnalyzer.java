@@ -129,7 +129,8 @@ public class AnalyzeStmtAnalyzer {
             StatsConstants.EXTERNAL_HISTOGRAM_WEIGHTED_SAMPLE);
 
     public static boolean isSupportedHistogramAnalyzeTableType(Table table) {
-        return table.isNativeTableOrMaterializedView() || table.isHiveTable() || table.isIcebergTable();
+        return table.isNativeTableOrMaterializedView() || table.isHiveTable() || table.isIcebergTable()
+                || table.isDeltalakeTable();
     }
 
     static class AnalyzeStatementAnalyzerVisitor implements AstVisitorExtendInterface<Void, ConnectContext> {
@@ -463,8 +464,9 @@ public class AnalyzeStmtAnalyzer {
                             analyzeTable.getType().name());
                 }
                 // A scheduled external job runs every non-FULL type as a SAMPLE column statistics job: an Iceberg
-                // histogram is collected by a manual ANALYZE only.
-                if (statement instanceof CreateAnalyzeJobStmt && analyzeTable.isIcebergTable()) {
+                // or Delta Lake histogram is collected by a manual ANALYZE only.
+                if (statement instanceof CreateAnalyzeJobStmt
+                        && (analyzeTable.isIcebergTable() || analyzeTable.isDeltalakeTable())) {
                     throw new SemanticException("Can't create a scheduled histogram job on table type is %s, " +
                             "use ANALYZE TABLE ... UPDATE HISTOGRAM", analyzeTable.getType().name());
                 }
@@ -512,6 +514,10 @@ public class AnalyzeStmtAnalyzer {
                     // The snapshot summary's record count instead of listing every partition, and no more than the
                     // rows cap lets the collection read.
                     totalRows = icebergHistogramInputRows(analyzeTable, properties);
+                } else if (analyzeTable.isDeltalakeTable()) {
+                    // Delta has no snapshot summary row count; leave totalRows 0 so the configured (or
+                    // user-supplied) sample ratio is kept instead of listing the whole transaction log here.
+                    totalRows = 0;
                 } else {
                     List<String> partitionNames = GlobalStateMgr.getCurrentState().getMetadataMgr()
                             .listPartitionNames(tableName.getCatalog(), tableName.getDb(),

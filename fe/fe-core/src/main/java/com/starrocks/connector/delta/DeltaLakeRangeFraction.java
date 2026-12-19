@@ -75,10 +75,10 @@ final class DeltaLakeRangeFraction {
         if (comparison == null || partitionColumns.contains(comparison.column)) {
             return null;
         }
-        StructField field = schema.get(comparison.column);
-        if (field == null) {
+        if (schema.indexOf(comparison.column) < 0) {
             return null;
         }
+        StructField field = schema.get(comparison.column);
         double unit = unit(field.getDataType());
         if (Double.isNaN(unit) || Double.isNaN(literal(comparison.value, field.getDataType()))) {
             return null;
