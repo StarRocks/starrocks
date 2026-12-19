@@ -41,8 +41,8 @@
 #include "base/phmap/phmap.h"
 #include "cache/mem_cache/page_handle_fwd.h"
 #include "column/column_hash.h"
+#include "column/column_helper.h"
 #include "column/geo_column.h"
-#include "column/nullable_column.h"
 #include "common/config_rowset_fwd.h"
 #include "common/config_scan_io_fwd.h"
 #include "common/config_storage_fwd.h"
@@ -265,9 +265,9 @@ bool ScalarColumnIterator::_geo_destination_matches(const Column* dst) const {
     if (descriptor == nullptr) {
         return true;
     }
-    const auto* nullable = dynamic_cast<const NullableColumn*>(dst);
-    const auto* geo = dynamic_cast<const GeoColumn*>(nullable != nullptr ? nullable->data_column_raw_ptr() : dst);
-    return geo != nullptr && (nullable != nullptr || !_reader->is_nullable()) && geo->descriptor().type == *descriptor;
+    const bool invalid = dst->is_constant() || (_reader->is_nullable() && !dst->is_nullable());
+    const auto* geo = invalid ? nullptr : dynamic_cast<const GeoColumn*>(ColumnHelper::get_data_column(dst));
+    return geo != nullptr && geo->descriptor().type == *descriptor;
 }
 
 Status ScalarColumnIterator::next_batch(size_t* n, Column* dst) {
