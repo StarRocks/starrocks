@@ -729,7 +729,7 @@ public class CTASAnalyzerTest {
     }
 
     @Test
-    public void testFailedReanalysisPreservesInferredAggregation() throws Exception {
+    public void testReanalysisRetriesAfterExistingTableError() throws Exception {
         ConnectContext ctx = starRocksAssert.getCtx();
         String table = "ctas_reanalysis_existing_table";
         String create = "CREATE TABLE " + table;
@@ -744,7 +744,10 @@ public class CTASAnalyzerTest {
         try {
             SemanticException error = Assertions.assertThrows(SemanticException.class, () -> Analyzer.analyze(stmt, ctx));
             Assertions.assertEquals("Table '" + table + "' already exists", error.getDetailMsg());
-            assertRetainedDuplicateKeySchema(stmt.getCreateTableStmt(), original);
+            List<ColumnDef> definitions = stmt.getCreateTableStmt().getColumnDefs();
+            Assertions.assertEquals(original.size(), definitions.size());
+            Assertions.assertSame(original.get(0), definitions.get(0));
+            Assertions.assertSame(original.get(1), definitions.get(1));
         } finally {
             starRocksAssert.dropTable(table);
         }

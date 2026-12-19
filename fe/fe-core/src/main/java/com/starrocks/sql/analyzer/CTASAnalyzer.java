@@ -159,40 +159,23 @@ public class CTASAnalyzer {
             }
         }
 
-        boolean resetInferredAggregation = reuseColumnDefs && createTableStmt.isOlapEngine()
+        if (reuseColumnDefs && createTableStmt.isOlapEngine()
                 && CatalogMgr.isInternalCatalog(tableNameObject.getCatalog())
-                && keysDesc != null && keysDesc.getKeysType() == KeysType.DUP_KEYS;
-        analyzeCreateTable(createTableStmt, session, resetInferredAggregation);
+                && keysDesc != null && keysDesc.getKeysType() == KeysType.DUP_KEYS) {
+            clearInferredValueAggregation(columnDefs);
+        }
+        CreateTableAnalyzer.analyzeForCtas(createTableStmt, session);
 
         InsertStmt insertStmt = createTableAsSelectStmt.getInsertStmt();
         insertStmt.setQueryStatement(queryStatement);
     }
 
-    private static void analyzeCreateTable(CreateTableStmt createTableStmt, ConnectContext session,
-                                           boolean resetInferredAggregation) {
-        List<ColumnDef> resetColumns = resetInferredAggregation
-                ? clearInferredValueAggregation(createTableStmt.getColumnDefs()) : null;
-        try {
-            CreateTableAnalyzer.analyzeForCtas(createTableStmt, session);
-        } catch (RuntimeException e) {
-            if (resetColumns != null) {
-                resetColumns.forEach(columnDef -> columnDef.setAggregateType(AggregateType.NONE));
-            }
-            throw e;
-        }
-    }
-
-    private static List<ColumnDef> clearInferredValueAggregation(List<ColumnDef> columnDefs) {
-        List<ColumnDef> resetColumns = null;
-        for (ColumnDef columnDef : columnDefs) {
+    private static void clearInferredValueAggregation(List<ColumnDef> columnDefs) {
+        for (int i = 0; i < columnDefs.size(); i++) {
+            ColumnDef columnDef = columnDefs.get(i);
             if (!columnDef.isKey() && columnDef.getAggregateType() == AggregateType.NONE) {
-                if (resetColumns == null) {
-                    resetColumns = Lists.newArrayList();
-                }
-                resetColumns.add(columnDef);
                 columnDef.setAggregateType(null);
             }
         }
-        return resetColumns;
     }
 }
