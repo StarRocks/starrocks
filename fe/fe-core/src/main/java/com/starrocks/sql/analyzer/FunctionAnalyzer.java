@@ -870,6 +870,12 @@ public class FunctionAnalyzer {
             return extractIntegerValue(expr.getChild(0));
         }
 
+        // A LARGEINT outside the BIGINT range is not a usable value: getLongValue() would keep only
+        // its low 64 bits, e.g. reading 2^64 + 2 as 2 and letting it pass the range checks.
+        if (expr instanceof LargeIntLiteral && ((LargeIntLiteral) expr).getValue().bitLength() >= Long.SIZE) {
+            return Optional.empty();
+        }
+
         if (expr instanceof LiteralExpr && expr.getType().isFixedPointType()) {
             return Optional.of(((LiteralExpr) expr).getLongValue());
         }
