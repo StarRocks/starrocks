@@ -90,6 +90,7 @@ import com.starrocks.sql.ast.expression.TimestampArithmeticExpr;
 import com.starrocks.sql.ast.expression.TypeDef;
 import com.starrocks.sql.ast.expression.VarBinaryLiteral;
 import com.starrocks.sql.ast.expression.VariableExpr;
+import com.starrocks.sql.common.UnsupportedException;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.sql.parser.ParsingException;
 import com.starrocks.type.ArrayType;
@@ -280,6 +281,12 @@ public class AstBuilder extends AstVisitor<ParseNode, ParseTreeContext> {
                     ArithmeticBinaryExpression.Operator.MULTIPLY, ArithmeticExpr.Operator.MULTIPLY,
                     ArithmeticBinaryExpression.Operator.DIVIDE, ArithmeticExpr.Operator.DIVIDE,
                     ArithmeticBinaryExpression.Operator.MODULUS, ArithmeticExpr.Operator.MOD);
+
+    // Aggregates produced by Trino2SRFunctionCallTransformer whose _if form applies a FILTER correctly.
+    // approx_count_distinct is not here: its _if form returns NULL when no row passes the filter, where Trino
+    // returns 0, so it takes the filter through its argument instead (see applyFilterToConvertedAggregate).
+    private static final ImmutableSet<String> CONVERTED_AGGREGATION_FUNCTION_IF_SET =
+            ImmutableSet.of(FunctionSet.ANY_VALUE);
 
     private static final ImmutableSet<String> AGGREGATION_FUNCTION_SET =
             ImmutableSet.<String>builder()
@@ -826,7 +833,9 @@ public class AstBuilder extends AstVisitor<ParseNode, ParseTreeContext> {
         String functionName = node.getName().toString();
         Expr convertedFunctionCall = Trino2SRFunctionCallTransformer.convert(node.getName().toString(), arguments);
         if (convertedFunctionCall != null) {
-            callExpr = convertedFunctionCall;
+            callExpr = node.getFilter().isPresent() ?
+                    applyFilterToConvertedAggregate(functionName, convertedFunctionCall, node.getFilter().get(), context) :
+                    convertedFunctionCall;
         } else if (FunctionSet.INFORMATION_FUNCTIONS.contains(functionName)) {
             callExpr = new InformationFunction(node.getName().toString().toUpperCase());
         } else if (AGGREGATION_FUNCTION_SET.contains(functionName)) {
@@ -864,6 +873,8 @@ public class AstBuilder extends AstVisitor<ParseNode, ParseTreeContext> {
                         isStar ? FunctionParams.createStarParam() :
                                 new FunctionParams(isDistinct, arguments, orderByElements));
             }
+        } else if (node.getFilter().isPresent()) {
+            callExpr = buildFilteredAggregate(functionName, arguments, node, context);
         } else {
             callExpr = new FunctionCallExpr(functionName, arguments);
         }
@@ -872,6 +883,53 @@ public class AstBuilder extends AstVisitor<ParseNode, ParseTreeContext> {
         }
         return callExpr;
 
+    }
+
+    // FILTER on an aggregate whose name Trino2SRFunctionCallTransformer converted, e.g. arbitrary -> any_value.
+    // The converted aggregate takes the filter through its _if form, as the aggregates in AGGREGATION_FUNCTION_SET do.
+    // approx_count_distinct instead nulls the argument of the other rows, which it skips:
+    // approx_distinct(x) FILTER (WHERE c) -> approx_count_distinct(if(c, x, NULL)). This keeps Trino's 0 when no
+    // row qualifies, which approx_count_distinct_if would turn into NULL.
+    private Expr applyFilterToConvertedAggregate(String trinoFunctionName, Expr convertedFunctionCall,
+                                                 Expression filter, ParseTreeContext context) {
+        if (convertedFunctionCall instanceof FunctionCallExpr) {
+            FunctionCallExpr functionCallExpr = (FunctionCallExpr) convertedFunctionCall;
+            String functionName = functionCallExpr.getFunctionName();
+            if (CONVERTED_AGGREGATION_FUNCTION_IF_SET.contains(functionName) &&
+                    !functionCallExpr.isDistinct()) {
+                List<Expr> arguments = new ArrayList<>(functionCallExpr.getChildren());
+                arguments.add((Expr) visit(filter, context));
+                return new FunctionCallExpr(functionName + FunctionSet.AGG_STATE_IF_SUFFIX, arguments);
+            }
+            if (functionName.equals(FunctionSet.APPROX_COUNT_DISTINCT) && !functionCallExpr.isDistinct() &&
+                    functionCallExpr.getChildren().size() == 1) {
+                Expr booleanExpr = (Expr) visit(filter, context);
+                return new FunctionCallExpr(functionName, Lists.newArrayList(new FunctionCallExpr(FunctionSet.IF,
+                        Lists.newArrayList(booleanExpr, functionCallExpr.getChild(0), new NullLiteral()))));
+            }
+        }
+        throw unsupportedFilterException(trinoFunctionName);
+    }
+
+    // FILTER on an aggregate that has no correct _if form. max_by/min_by keep the rows that pass the filter by
+    // nulling the ordering key of the other rows: max_by(x, y) FILTER (WHERE c) -> max_by(x, if(c, y, NULL)).
+    // Any other aggregate is rejected rather than run without its filter.
+    private Expr buildFilteredAggregate(String functionName, List<Expr> arguments, FunctionCall node,
+                                        ParseTreeContext context) {
+        boolean isMaxMinBy = functionName.equals(FunctionSet.MAX_BY) || functionName.equals(FunctionSet.MIN_BY);
+        if (isMaxMinBy && arguments.size() >= 2 && !node.isDistinct() && node.getOrderBy().isEmpty()) {
+            Expr booleanExpr = (Expr) visit(node.getFilter().get(), context);
+            List<Expr> filteredArguments = new ArrayList<>(arguments);
+            filteredArguments.set(1, new FunctionCallExpr(FunctionSet.IF,
+                    Lists.newArrayList(booleanExpr, arguments.get(1), new NullLiteral())));
+            return new FunctionCallExpr(functionName, filteredArguments);
+        }
+        throw unsupportedFilterException(functionName);
+    }
+
+    private static UnsupportedException unsupportedFilterException(String functionName) {
+        return unsupportedException("Trino Parser on StarRocks does not support FILTER for aggregate function " +
+                functionName);
     }
 
     private static AnalyticWindow.Type getFrameType(WindowFrame.Type type) {
