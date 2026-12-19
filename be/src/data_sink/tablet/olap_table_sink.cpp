@@ -35,6 +35,7 @@
 #include "data_sink/tablet/olap_table_sink.h"
 
 #include <boost/algorithm/string/predicate.hpp>
+#include <cstring>
 #include <memory>
 #include <numeric>
 #include <sstream>
@@ -50,6 +51,7 @@
 #include "column/binary_column.h"
 #include "column/chunk.h"
 #include "column/column_helper.h"
+#include "column/geo_column.h"
 #include "column/map_column.h"
 #include "column/nullable_column.h"
 #include "column/raw_data_visitor.h"
@@ -84,6 +86,7 @@
 #include "storage/storage_engine.h"
 #include "storage_primitive/flat_json_config.h"
 #include "storage_primitive/tablet_column.h"
+#include "types/geo_wkb.h"
 
 static const uint8_t VALID_SEL_FAILED = 0x0;
 static const uint8_t VALID_SEL_OK = 0x1;
@@ -353,6 +356,10 @@ Status OlapTableSink::prepare(RuntimeState* state) {
             _max_decimalv2_val[i].to_max_decimal(slot->type().precision, slot->type().scale);
             _min_decimalv2_val[i].to_min_decimal(slot->type().precision, slot->type().scale);
             break;
+        case TYPE_GEOGRAPHY:
+        case TYPE_GEOMETRY:
+            _geo_slot_indexes.push_back(i);
+            break;
         case TYPE_CHAR:
         case TYPE_VARCHAR:
         case TYPE_DATE:
@@ -363,6 +370,9 @@ Status OlapTableSink::prepare(RuntimeState* state) {
         default:
             break;
         }
+    }
+    if (!_geo_slot_indexes.empty()) {
+        _geo_const_slots.resize(_output_tuple_desc->slots().size());
     }
     if (_flexible_partial_update) {
         RETURN_IF_ERROR(_prepare_flexible_validation());
@@ -900,6 +910,9 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
                 _output_chunk = std::make_unique<Chunk>();
                 for (size_t i = 0; i < _output_expr_ctxs.size(); ++i) {
                     ASSIGN_OR_RETURN(ColumnPtr tmp, _output_expr_ctxs[i]->evaluate(chunk));
+                    if (!_geo_const_slots.empty()) {
+                        _geo_const_slots[i] = tmp->is_constant();
+                    }
                     MutableColumnPtr output_column = nullptr;
                     if (tmp->only_null()) {
                         // Only null column maybe lost type info
@@ -917,6 +930,14 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
                 chunk->reset_slot_id_to_index();
                 for (size_t i = 0; i < _output_tuple_desc->slots().size(); ++i) {
                     chunk->set_slot_id_to_index(_output_tuple_desc->slots()[i]->id(), i);
+                }
+                for (size_t i : _geo_slot_indexes) {
+                    const auto* slot = _output_tuple_desc->slots()[i];
+                    auto& column = chunk->get_column_by_slot_id(slot->id());
+                    _geo_const_slots[i] = column->is_constant();
+                    if (_geo_const_slots[i]) {
+                        column = ColumnHelper::materialize_const_column(slot->type(), num_rows, std::move(column));
+                    }
                 }
             }
             DCHECK_EQ(chunk->get_slot_id_to_index_map().size(), _output_tuple_desc->slots().size());
@@ -1028,6 +1049,10 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
                 selected_size += (_validate_selection[i] & 0x1);
             }
             _validate_select_idx.resize(selected_size);
+            if (!_geo_slot_indexes.empty() && selected_size != 0) {
+                SCOPED_RAW_TIMER(&_validate_data_ns);
+                RETURN_IF_ERROR(_validate_geo_data(*chunk));
+            }
 
             if (!_ignore_out_of_partition) {
                 if (num_rows_after_validate - _validate_select_idx.size() > 0) {
@@ -1454,6 +1479,47 @@ void OlapTableSink::_validate_decimal(RuntimeState* state, Chunk* chunk, Column*
             }
         }
     }
+}
+
+Status OlapTableSink::_validate_geo_data(const Chunk& chunk) const {
+    for (size_t i : _geo_slot_indexes) {
+        const auto* slot = _output_tuple_desc->slots()[i];
+        const auto* column = chunk.get_column_raw_ptr_by_slot_id(slot->id());
+        const auto* geo = down_cast<const GeoColumn*>(ColumnHelper::get_data_column(column));
+        const auto validate_row = [&](size_t row) -> Status {
+            Status status = validate_geo_wkb_structure(geo->get_wkb(row));
+            if (!status.ok()) {
+                return Status::InvalidArgument(
+                        strings::Substitute("Invalid WKB in GEO column '$0': $1", slot->col_name(), status.message()));
+            }
+            return Status::OK();
+        };
+        if (_geo_const_slots[i]) {
+            // The projection captured the constant before materialization. All selected rows share its value.
+            const auto row = _validate_select_idx.front();
+            if (!column->is_null(row)) {
+                RETURN_IF_ERROR(validate_row(row));
+            }
+            continue;
+        }
+        if (column->has_null()) {
+            const auto* nullable = down_cast<const NullableColumn*>(column);
+            const auto* nulls = nullable->immutable_null_column_data().data();
+            if (std::memchr(nulls, 0, column->size()) == nullptr) {
+                continue;
+            }
+            for (const auto row : _validate_select_idx) {
+                if (!nulls[row]) {
+                    RETURN_IF_ERROR(validate_row(row));
+                }
+            }
+        } else {
+            for (const auto row : _validate_select_idx) {
+                RETURN_IF_ERROR(validate_row(row));
+            }
+        }
+    }
+    return Status::OK();
 }
 
 /// TODO: recursively validate columns for nested columns, including array, map, struct
