@@ -65,6 +65,7 @@
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_writer.h"
 #include "storage/rowset/rowset_writer_context.h"
+#include "storage/snapshot_manager.h"
 #include "storage/storage_engine.h"
 #include "storage/storage_env.h"
 #include "storage/tablet_meta_manager.h"
@@ -635,6 +636,119 @@ TEST_F(EngineStorageMigrationTaskTest, test_migrate_empty_pk_tablet) {
     tablet.reset();
     EngineStorageMigrationTask migration_task(empty_tablet_id, empty_schema_hash, dest_path, false);
     ASSERT_OK(migration_task.execute());
+}
+
+TEST_F(EngineStorageMigrationTaskTest, test_drop_pk_tablet_after_migration) {
+    constexpr int64_t tablet_id = 77778;
+    constexpr int32_t schema_hash = 7778;
+    const auto old_trash_expiry = config::trash_file_expire_time_sec;
+    config::trash_file_expire_time_sec = 86400;
+    DeferOp restore_trash_expiry([&]() { config::trash_file_expire_time_sec = old_trash_expiry; });
+
+    auto* engine = StorageEngine::instance();
+    auto* tablet_manager = engine->tablet_manager();
+    auto tablet = create_pk_tablet(tablet_id, schema_hash);
+    ASSERT_NE(nullptr, tablet);
+    tablet->set_enable_persistent_index(false);
+    auto* disk_a = tablet->data_dir();
+    const auto source_path = tablet->tablet_id_path();
+    const auto source_uid = tablet->tablet_uid();
+    const auto stores = engine->get_stores();
+    const auto dest = std::find_if(stores.begin(), stores.end(), [disk_a](auto* store) { return store != disk_a; });
+    ASSERT_NE(stores.end(), dest);
+    auto* disk_b = *dest;
+
+    int64_t rowset_time;
+    {
+        auto rowset = create_pk_rowset(tablet, {1, 2, 3});
+        rowset_time = rowset->creation_time();
+        ASSERT_OK(tablet->rowset_commit(2, rowset));
+    }
+    tablet->updates()->wait_apply_done();
+    tablet.reset();
+
+    // A same-version migrated rowset must have a later creation time than its source.
+    for (int i = 0; i < 3000 && UnixSeconds() <= rowset_time; ++i) {
+        usleep(10000);
+    }
+    ASSERT_GT(UnixSeconds(), rowset_time);
+    ASSERT_OK(EngineStorageMigrationTask(tablet_id, schema_hash, disk_b, false).execute());
+
+    tablet = tablet_manager->get_tablet(tablet_id);
+    ASSERT_NE(nullptr, tablet);
+    ASSERT_EQ(disk_b, tablet->data_dir());
+    const auto dest_path = tablet->tablet_id_path();
+    const auto dest_uid = tablet->tablet_uid();
+    ASSERT_NE(source_uid, dest_uid);
+    tablet.reset();
+
+    // Drop B before the first sweep, while A is still registered for cleanup under the same tablet ID.
+    ASSERT_OK(tablet_manager->drop_tablet(tablet_id, kMoveFilesToTrash));
+    ASSERT_OK(tablet_manager->start_trash_sweep());
+    EXPECT_FALSE(fs::path_exist(source_path));
+    EXPECT_FALSE(fs::path_exist(dest_path));
+
+    for (auto [disk, uid] : {std::pair{disk_a, source_uid}, std::pair{disk_b, dest_uid}}) {
+        std::vector<std::string> trash_paths;
+        disk->find_tablet_in_trash(tablet_id, &trash_paths);
+        ASSERT_EQ(1, trash_paths.size());
+        auto snapshot = SnapshotManager::instance()->parse_snapshot_meta(
+                fmt::format("{}/{}/meta", trash_paths.front(), schema_hash));
+        ASSERT_OK(snapshot.status());
+        EXPECT_EQ(tablet_id, snapshot->tablet_meta().tablet_id());
+        EXPECT_EQ(uid.hi, snapshot->tablet_meta().tablet_uid().hi());
+        EXPECT_EQ(uid.lo, snapshot->tablet_meta().tablet_uid().lo());
+        EXPECT_EQ(2, snapshot->snapshot_version());
+        EXPECT_EQ(1, snapshot->rowset_metas().size());
+        TabletMeta meta;
+        EXPECT_TRUE(TabletMetaManager::get_tablet_meta(disk, tablet_id, schema_hash, &meta).is_not_found());
+    }
+}
+
+TEST_F(EngineStorageMigrationTaskTest, test_pk_migration_does_not_clean_up_the_wrong_disk) {
+    constexpr int64_t tablet_id = 77779;
+    constexpr int32_t schema_hash = 7779;
+    auto* engine = StorageEngine::instance();
+    auto* tablet_manager = engine->tablet_manager();
+    auto original = create_pk_tablet(tablet_id, schema_hash);
+    ASSERT_NE(nullptr, original);
+    auto* disk_a = original->data_dir();
+    std::vector<DataDir*> other_disks;
+    for (auto* store : engine->get_stores()) {
+        if (store != disk_a) {
+            other_disks.push_back(store);
+        }
+    }
+    ASSERT_GE(other_disks.size(), 2);
+    auto* disk_b = other_disks[0];
+    auto* disk_c = other_disks[1];
+
+    ASSERT_OK(EngineStorageMigrationTask(tablet_id, schema_hash, disk_b, false).execute());
+    ASSERT_OK(EngineStorageMigrationTask(tablet_id, schema_hash, disk_c, false).execute());
+
+    // A still has a reader, so both A and B have shutdown metadata. A migration targeting A must
+    // not use its metadata to justify deleting the newer shutdown tablet on B.
+    auto back_to_a = EngineStorageMigrationTask(tablet_id, schema_hash, disk_a, false).execute();
+    EXPECT_EQ(TStatusCode::RESOURCE_BUSY, back_to_a.code());
+    TabletMeta meta_b;
+    ASSERT_OK(TabletMetaManager::get_tablet_meta(disk_b, tablet_id, schema_hash, &meta_b));
+    EXPECT_EQ(TABLET_SHUTDOWN, meta_b.tablet_state());
+    {
+        auto current = tablet_manager->get_tablet(tablet_id);
+        ASSERT_NE(nullptr, current);
+        EXPECT_EQ(disk_c, current->data_dir());
+    }
+
+    original.reset();
+    ASSERT_OK(tablet_manager->start_trash_sweep());
+    ASSERT_OK(EngineStorageMigrationTask(tablet_id, schema_hash, disk_a, false).execute());
+    {
+        auto current = tablet_manager->get_tablet(tablet_id);
+        ASSERT_NE(nullptr, current);
+        EXPECT_EQ(disk_a, current->data_dir());
+    }
+    ASSERT_OK(tablet_manager->drop_tablet(tablet_id, kMoveFilesToTrash));
+    ASSERT_OK(tablet_manager->start_trash_sweep());
 }
 
 // Verifies that rapid PK tablet re-migration (disk A->B->A) preserves the
