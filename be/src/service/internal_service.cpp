@@ -198,6 +198,14 @@ template <typename T>
 void PInternalServiceImplBase<T>::_transmit_chunk(google::protobuf::RpcController* cntl_base,
                                                   const PTransmitChunkParams* request, PTransmitChunkResult* response,
                                                   google::protobuf::Closure* done) {
+    auto* cntl = static_cast<brpc::Controller*>(cntl_base);
+    // brpc::Controller::latency_us returns the time since bRPC reads the request off the connection. Here it is the
+    // time the request waited for a bRPC worker and then in the query_rpc_pool.
+    if (cntl->server() != nullptr) {
+        // Convert microseconds to nanoseconds
+        response->set_receiver_queue_time(cntl->latency_us() * 1000);
+    }
+
     class WrapClosure : public google::protobuf::Closure {
     public:
         WrapClosure(google::protobuf::Closure* done, PTransmitChunkResult* response)
@@ -233,7 +241,6 @@ void PInternalServiceImplBase<T>::_transmit_chunk(google::protobuf::RpcControlle
     // NOTE: we should give a default value to response to avoid concurrent risk
     // If we don't give response here, stream manager will call done->Run before
     // transmit_data(), which will cause a dirty memory access.
-    auto* cntl = static_cast<brpc::Controller*>(cntl_base);
     auto* req = const_cast<PTransmitChunkParams*>(request);
     Status st;
     st.to_protobuf(response->mutable_status());

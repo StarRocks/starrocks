@@ -938,6 +938,7 @@ public:
         }
         if (response != nullptr) {
             response->mutable_status()->set_status_code(0);
+            response->set_receiver_queue_time(2'000'000);
         }
         done->Run();
     }
@@ -1001,6 +1002,9 @@ TEST_P(SinkBufferStubLimitTest, least_loaded_limits_stubs_per_channel) {
     }
     ASSERT_EQ(0, buffer->_total_in_flight_rpc.load());
     ASSERT_EQ(1, service.num_requests.load());
+    RuntimeProfile profile("sink_buffer");
+    buffer->update_profile(&profile);
+    EXPECT_EQ(2'000'000, profile.get_counter("RpcAvgReceiverQueueTime")->value());
 
     for (int i = 0; i < kHeldRequests; ++i) {
         auto request = make_request(dest_id, port, request_stub);
