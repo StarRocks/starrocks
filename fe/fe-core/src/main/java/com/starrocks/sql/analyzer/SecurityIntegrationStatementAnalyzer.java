@@ -58,7 +58,7 @@ public class SecurityIntegrationStatementAnalyzer {
             securityIntegration.checkProperty();
 
             AuthenticationMgr authenticationMgr = GlobalStateMgr.getCurrentState().getAuthenticationMgr();
-            if (authenticationMgr.getSecurityIntegration(statement.getName()) != null) {
+            if (authenticationMgr.getSecurityIntegration(statement.getName()) != null && !statement.isIfNotExists()) {
                 throw new SemanticException("security integration '" + statement.getName() + "' already exists");
             }
             return null;

@@ -2021,7 +2021,7 @@ privObjectTypePlural
 // ------------------------------------------- Security Integration Statement ----------------------------------------------------
 
 createSecurityIntegrationStatement
-    : CREATE SECURITY INTEGRATION identifier properties
+    : CREATE SECURITY INTEGRATION (IF NOT EXISTS)? identifier properties
     ;
 
 alterSecurityIntegrationStatement
