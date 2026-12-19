@@ -880,7 +880,7 @@ public class SharedDataStorageVolumeMgrTest {
             }
         };
 
-        state.postLoadImageWithRecoveryPolicy();
+        Deencapsulation.invoke(state, "postLoadImage");
 
         Assertions.assertNull(loaded.getStorageVolumeIdOfTable(301L));
         Assertions.assertNull(loaded.getStorageVolumeIdOfTable(302L));
