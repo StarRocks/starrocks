@@ -61,6 +61,7 @@ import org.junit.jupiter.api.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -659,5 +660,60 @@ public class VariableMgrTest {
         Assertions.assertEquals("autocommit", desc.getName());
         Assertions.assertEquals(IntegerType.BIGINT, desc.getType());
         Assertions.assertEquals((long) desc.getValue(), 1);
+    }
+
+    private static SystemVariable rangerClusterVar(SetType type, String value) {
+        return new SystemVariable(type, SessionVariable.RANGER_ACCESS_CLUSTER_NAME, new StringLiteral(value));
+    }
+
+    @Test
+    public void testRangerAccessClusterNameNotChangedThroughVariableMgr() throws Exception {
+        VariableMgr variableMgr = new VariableMgr();
+        SessionVariable session = variableMgr.newSessionVariable();
+        Assertions.assertEquals("", session.getRangerAccessClusterName());
+
+        // Hints, user properties, warehouse variables and HTTP session variables all call setSystemVariable
+        // directly: none of them may set it, not even in a fresh session.
+        DdlException e = assertThrows(DdlException.class,
+                () -> variableMgr.setSystemVariable(session, rangerClusterVar(SetType.SESSION, "gateway-a"), true));
+        Assertions.assertTrue(e.getMessage().contains("can only be set with a SET statement"));
+        Assertions.assertEquals("", session.getRangerAccessClusterName());
+
+        // re-applying the current value is a no-op
+        variableMgr.setSystemVariable(session, rangerClusterVar(SetType.SESSION, ""), true);
+        session.setRangerAccessClusterName("gateway-a");
+        variableMgr.setSystemVariable(session, rangerClusterVar(SetType.SESSION, "gateway-a"), true);
+        Assertions.assertEquals("gateway-a", session.getRangerAccessClusterName());
+
+        // and any change is refused, to another value, to empty and to DEFAULT
+        assertThrows(DdlException.class,
+                () -> variableMgr.setSystemVariable(session, rangerClusterVar(SetType.SESSION, "other"), true));
+        assertThrows(DdlException.class,
+                () -> variableMgr.setSystemVariable(session, rangerClusterVar(SetType.SESSION, ""), true));
+        assertThrows(DdlException.class, () -> variableMgr.setSystemVariable(session,
+                new SystemVariable(SessionVariable.RANGER_ACCESS_CLUSTER_NAME, null), true));
+        Assertions.assertEquals("gateway-a", session.getRangerAccessClusterName());
+    }
+
+    @Test
+    public void testRangerAccessClusterNameSkippedWhenApplyingVariables() throws Exception {
+        VariableMgr variableMgr = new VariableMgr();
+        SessionVariable session = variableMgr.newSessionVariable();
+        Map<String, String> userProperty = new HashMap<>();
+        userProperty.put(SessionVariable.RANGER_ACCESS_CLUSTER_NAME, "from-user-property");
+        userProperty.put(SessionVariable.QUERY_TIMEOUT, "123");
+        variableMgr.applySessionVariable(userProperty, session);
+        Assertions.assertEquals("", session.getRangerAccessClusterName());
+        Assertions.assertEquals(123, session.getQueryTimeoutS());
+    }
+
+    @Test
+    public void testRangerAccessClusterNameNotGlobal() {
+        VariableMgr variableMgr = new VariableMgr();
+        SessionVariable session = variableMgr.newSessionVariable();
+        assertThrows(DdlException.class,
+                () -> variableMgr.setSystemVariable(session, rangerClusterVar(SetType.GLOBAL, "gateway-a"), false));
+        Assertions.assertEquals("", session.getRangerAccessClusterName());
+        Assertions.assertEquals("", variableMgr.newSessionVariable().getRangerAccessClusterName());
     }
 }

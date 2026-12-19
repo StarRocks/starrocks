@@ -27,6 +27,7 @@ import com.starrocks.common.Pair;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
+import com.starrocks.qe.VariableMgr;
 import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
@@ -197,6 +198,11 @@ public class UserProperty {
     private void checkSessionVariable(String sessionKey, String value) throws DdlException {
         if (value.equalsIgnoreCase(EMPTY_VALUE)) {
             return;
+        }
+        // a user property is applied at login, which may not choose the Ranger cluster name: reject it here
+        // instead of storing a value that is then ignored. Journal replay stays tolerant.
+        if (SessionVariable.RANGER_ACCESS_CLUSTER_NAME.equalsIgnoreCase(sessionKey)) {
+            throw new DdlException(VariableMgr.RANGER_ACCESS_CLUSTER_NAME_SET_ONLY_BY_SET);
         }
         // check whether the variable exists
         SystemVariable variable = new SystemVariable(sessionKey, new StringLiteral(value));

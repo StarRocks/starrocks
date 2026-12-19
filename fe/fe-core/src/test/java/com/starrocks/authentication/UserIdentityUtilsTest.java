@@ -41,6 +41,7 @@ import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -198,6 +199,22 @@ public class UserIdentityUtilsTest {
         List<String> tables = withoutSession(() -> InformationSchemaDataSource.generateTablesInfoResponse(request)
                 .getTables_infos().stream().map(TTableInfo::getTable_name).sorted().collect(Collectors.toList()));
         assertEquals(List.of("t_group"), tables);
+    }
+
+    @Test
+    public void testRangerAccessClusterNameReachesTheRpc() throws Exception {
+        // The session's ranger_access_cluster_name is sent with the caller and set on the rebuilt context; a session
+        // without one sends nothing, so the FE serving the RPC uses the cluster name configured for the plugin.
+        ConnectContext session = new ConnectContext();
+        session.setCurrentUserIdentity(new UserIdentity("uiu_native", "%"));
+        TUserIdentity unpinned = UserIdentityUtils.callerToThrift(session);
+        assertFalse(unpinned.isSetRanger_access_cluster_name());
+        assertEquals("", withoutSession(() -> callerOf(unpinned)).getSessionVariable().getRangerAccessClusterName());
+
+        session.getSessionVariable().setRangerAccessClusterName("gw");
+        TUserIdentity pinned = UserIdentityUtils.callerToThrift(session);
+        assertEquals("gw", pinned.getRanger_access_cluster_name());
+        assertEquals("gw", withoutSession(() -> callerOf(pinned)).getSessionVariable().getRangerAccessClusterName());
     }
 
     @Test

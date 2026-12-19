@@ -1765,6 +1765,13 @@ Grouped 执行一次性捕获源版本和 Tablet 范围，在所有选中物理�
 
 每次扫描最多支持 1,024 个分组和 8,192 个根裁剪任务；这两个限制不约束生成的 I/O 子任务数量。Group Execution 容量限制仍然适用。EXPLAIN 显示 grouped 执行以及唯一源、分组和根任务数量。`RangeClipTasks` 对成功打开的根裁剪任务计数一次，不包含子任务；`MorselsCount` 包含根任务和子任务。结合 `PeakIOTasks`、扫描时间、行数和远端读取字节数评估 I/O 并发。普通 Tablet 和 Segment 计数可能包含重复任务读取，不代表全局唯一源数量。此模式不保证加速，也不保证 DISTINCT 聚合使用恒定内存。默认模式仍为 `colocate`。
 
+### ranger_access_cluster_name
+
+* 描述：当前会话的 Apache Ranger 访问请求携带的集群名称。Ranger 审计日志会显示该名称，`accessed-from-cluster` 等策略条件也会匹配它。为空时，请求携带为 Ranger 插件配置的集群名称（`ranger.plugin.starrocks.access.cluster.name`），未配置则为 `starrocks`。只有 FE 参数 `ranger_access_cluster_name_setters` 中列出的登录用户通过 `SET` 语句才能设置该变量，且每个会话只能设置一次。不能通过全局设置、`SET_VAR` 提示、用户属性或 Warehouse 会话变量设置。这样可信网关可以固定会话的访问上下文，客户端无法再修改。
+* 默认值：""
+* 类型：String
+* 引入版本：v4.2
+
 ### resource_group
 
 * **描述**: 此会话指定的 resource group

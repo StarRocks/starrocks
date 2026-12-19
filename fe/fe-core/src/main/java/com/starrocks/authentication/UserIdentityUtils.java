@@ -71,7 +71,8 @@ public class UserIdentityUtils {
     }
 
     /**
-     * The caller of a session as an RPC sends it: its identity, the roles it activated and the groups it belongs to.
+     * The caller of a session as an RPC sends it: its identity, the roles it activated, the groups it belongs to and
+     * the Ranger access cluster name of the session.
      * The FE serving the RPC rebuilds the caller with {@link #setAuthInfoFromThrift(ConnectContext, TUserIdentity)}.
      */
     public static TUserIdentity callerToThrift(ConnectContext context) {
@@ -83,6 +84,10 @@ public class UserIdentityUtils {
         }
         if (context.getGroups() != null && !context.getGroups().isEmpty()) {
             tUserIdent.setGroups(new ArrayList<>(context.getGroups()));
+        }
+        String rangerAccessClusterName = context.getSessionVariable().getRangerAccessClusterName();
+        if (!Strings.isNullOrEmpty(rangerAccessClusterName)) {
+            tUserIdent.setRanger_access_cluster_name(rangerAccessClusterName);
         }
         return tUserIdent;
     }
@@ -111,6 +116,12 @@ public class UserIdentityUtils {
         // to them, as it does for the session itself.
         Set<String> groups = tUserIdent.isSetGroups() ? new HashSet<>(tUserIdent.getGroups()) : new HashSet<>();
         context.setGroups(groups);
+        // Set by the FE that planned the scan for a session that passed the checks of
+        // ranger_access_cluster_name_setters, and taken as sent, like the groups. It is set on the session variable
+        // directly: VariableMgr refuses to change it, and this context is not a session a client can use.
+        if (!Strings.isNullOrEmpty(tUserIdent.getRanger_access_cluster_name())) {
+            context.getSessionVariable().setRangerAccessClusterName(tUserIdent.getRanger_access_cluster_name());
+        }
         if (tUserIdent.isSetCurrent_role_ids()) {
             List<Long> roleIdList = tUserIdent.current_role_ids.getRole_id_list();
             Set<Long> requestedRoleIds = roleIdList != null ? new HashSet<>(roleIdList) : new HashSet<>();

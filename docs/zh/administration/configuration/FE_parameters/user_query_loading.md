@@ -100,6 +100,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 用户可以拥有的最大角色数量，包括通过已授予角色继承的角色。该限制在将角色授予用户时进行检查。
 - 引入版本: v3.0.0
 
+### `ranger_access_cluster_name_setters`
+
+- 默认值: 空字符串
+- 类型: String
+- 单位: -
+- 是否可变: Yes
+- 描述: 允许设置会话变量 `ranger_access_cluster_name` 的登录用户名列表，以逗号分隔，例如可信网关的服务账号。登录用户是会话连接时使用的用户，`EXECUTE AS` 不会改变它。为空时，任何用户都不能设置该变量，所有 Apache Ranger 访问请求都携带为 Ranger 插件配置的集群名称。请在每个 FE 上设置相同的值。从列表中移除某个用户后，该用户将无法再设置该变量，其已设置该变量的会话转发到 Leader FE 的语句也会失败，但这类会话在结束前，本地执行的语句仍使用已设置的值。
+- 引入版本: v4.2
+
 ### `ranger_hive_catalog_prefix_enabled`
 
 - 默认值: false
