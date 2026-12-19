@@ -1283,7 +1283,14 @@ public class AnalyzeMgr implements Writable {
             if (!transactionState.getTableIdList().isEmpty()) {
                 long tableId = transactionState.getTableIdList().get(0);
                 long loadRows = ((InsertTxnCommitAttachment) attachment).getLoadedRows();
-                if (loadRows == 0 && transactionState.getSourceType() == TransactionState.LoadJobSourceType.DELETE) {
+                if (((InsertTxnCommitAttachment) attachment).isUpdate()) {
+                    // UPDATE affected rows contribute to stats health, not estimated table growth.
+                    BasicStatsMeta basicStatsMeta = getTableBasicStatsMeta(tableId);
+                    if (basicStatsMeta != null) {
+                        basicStatsMeta.increaseChangedRows(loadRows);
+                    }
+                } else if (loadRows == 0 &&
+                        transactionState.getSourceType() == TransactionState.LoadJobSourceType.DELETE) {
                     // A push-delete job doesn't report how many rows it removed. Treat the whole table as changed
                     // for the health check, but don't add it to the total row count used by the optimizer.
                     OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
