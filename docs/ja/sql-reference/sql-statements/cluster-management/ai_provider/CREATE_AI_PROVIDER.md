@@ -50,7 +50,7 @@ PROPERTIES (
 
 | パラメータ      | 説明                                                                                                 |
 | --------------- | ---------------------------------------------------------------------------------------------------- |
-| `provider_name` | プロバイダーの名前。`SET ... AS DEFAULT AI PROVIDER` で使用され、`SHOW AI PROVIDERS` に表示されます。 |
+| `provider_name` | プロバイダーの名前。`SET ... AS DEFAULT AI PROVIDER` で使用され、`SHOW AI PROVIDERS` に表示されます。命名規則については、[System limits](../../../System_limit.md) を参照してください。 |
 | `TYPE`          | `embedding` または `chat`。許可されるプロパティと、このプロバイダーがどのタイプのデフォルトになれるかを決定します。 |
 | `COMMENT`       | オプションのコメント文字列。                                                                         |
 | `PROPERTIES`    | `"key" = "value"` 形式の設定。許可されるキーは `TYPE` によって異なります (以下を参照)。それ以外のキーは拒否されます。 |

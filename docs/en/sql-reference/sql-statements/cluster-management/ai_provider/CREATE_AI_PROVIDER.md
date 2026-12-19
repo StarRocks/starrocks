@@ -51,7 +51,7 @@ PROPERTIES (
 
 | Parameter       | Description                                                                                          |
 | --------------- | ---------------------------------------------------------------------------------------------------- |
-| `provider_name` | Name of the provider. Used by `SET ... AS DEFAULT AI PROVIDER` and shown in `SHOW AI PROVIDERS`.     |
+| `provider_name` | Name of the provider. Used by `SET ... AS DEFAULT AI PROVIDER` and shown in `SHOW AI PROVIDERS`. For the naming conventions, see [System limits](../../../System_limit.md). |
 | `TYPE`          | `embedding` or `chat`. Determines which properties are allowed and which per-type default this provider can become. |
 | `COMMENT`       | Optional comment string.                                                                             |
 | `PROPERTIES`    | `"key" = "value"` configuration. Allowed keys depend on `TYPE` (see below). Any other key is rejected. |

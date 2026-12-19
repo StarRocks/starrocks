@@ -217,7 +217,6 @@ public class AIPrivilegeSchemaTest {
 
     @Test
     public void testProviderWildcardRequiresExplicitAllSyntax() throws Exception {
-        createProvider("*");
         createProvider("ai_schema_chat");
         GrantPrivilegeStmt all = grantStatement("USAGE ON ALL AI PROVIDERS");
         PEntryObject wildcard = all.getObjectList().get(0);

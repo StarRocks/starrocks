@@ -49,7 +49,7 @@ PROPERTIES (
 
 | 参数            | 说明                                                                                                |
 | --------------- | --------------------------------------------------------------------------------------------------- |
-| `provider_name` | provider 名称。用于 `SET ... AS DEFAULT AI PROVIDER`，并显示在 `SHOW AI PROVIDERS` 中。              |
+| `provider_name` | provider 名称。用于 `SET ... AS DEFAULT AI PROVIDER`，并显示在 `SHOW AI PROVIDERS` 中。有关命名要求，参见[系统限制](../../../System_limit.md)。 |
 | `TYPE`          | `embedding` 或 `chat`。决定允许哪些属性，以及该 provider 可成为哪个类型的默认值。          |
 | `COMMENT`       | 可选注释。                                                                                          |
 | `PROPERTIES`    | `"key" = "value"` 形式的配置。允许的 key 取决于 `TYPE`（见下）。其它 key 会被拒绝。                  |

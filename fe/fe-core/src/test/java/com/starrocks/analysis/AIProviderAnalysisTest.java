@@ -23,6 +23,7 @@ import com.starrocks.sql.analyzer.AIProviderAnalyzer;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.aiprovider.AlterAIProviderStmt;
 import com.starrocks.sql.ast.aiprovider.CreateAIProviderStmt;
+import com.starrocks.sql.ast.aiprovider.DescAIProviderStmt;
 import com.starrocks.sql.ast.aiprovider.DropAIProviderStmt;
 import com.starrocks.sql.ast.aiprovider.SetDefaultAIProviderStmt;
 import com.starrocks.sql.parser.NodePosition;
@@ -31,6 +32,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.mockito.Mockito.mock;
@@ -329,5 +331,29 @@ public class AIProviderAnalysisTest {
         Assertions.assertThrows(SemanticException.class, () ->
                 AIProviderAnalyzer.analyze(
                         new SetDefaultAIProviderStmt("", NodePosition.ZERO), context()));
+    }
+
+    @Test
+    public void testRejectsInvalidProviderName() {
+        for (String valid : List.of("p1", "_p1", "a".repeat(64))) {
+            Assertions.assertDoesNotThrow(() -> AIProviderAnalyzer.analyze(
+                    new CreateAIProviderStmt(false, valid, "embedding", validEmbedding(), null, NodePosition.ZERO),
+                    context()));
+        }
+        for (String invalid : List.of("*", "1bad", "_", "bad-name", "a".repeat(65))) {
+            Assertions.assertThrows(SemanticException.class, () -> AIProviderAnalyzer.analyze(
+                    new CreateAIProviderStmt(false, invalid, "embedding", validEmbedding(), null, NodePosition.ZERO),
+                    context()));
+            Assertions.assertThrows(SemanticException.class, () -> AIProviderAnalyzer.analyze(
+                    new AlterAIProviderStmt(false, invalid, new LinkedHashMap<>(Map.of("model", "m2")),
+                            NodePosition.ZERO),
+                    context()));
+            Assertions.assertThrows(SemanticException.class, () -> AIProviderAnalyzer.analyze(
+                    new DropAIProviderStmt(false, invalid, NodePosition.ZERO), context()));
+            Assertions.assertThrows(SemanticException.class, () -> AIProviderAnalyzer.analyze(
+                    new SetDefaultAIProviderStmt(invalid, NodePosition.ZERO), context()));
+            Assertions.assertThrows(SemanticException.class, () -> AIProviderAnalyzer.analyze(
+                    new DescAIProviderStmt(invalid, NodePosition.ZERO), context()));
+        }
     }
 }
