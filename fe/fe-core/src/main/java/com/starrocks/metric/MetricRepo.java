@@ -398,6 +398,25 @@ public final class MetricRepo {
     public static LeaderAwareCounterMetricLong COUNTER_LAKE_COMPACTION_FAILED;
     public static LeaderAwareGaugeMetric<Long> GAUGE_LAKE_COMPACTION_RUNNING;
     public static LeaderAwareGaugeMetric<Long> GAUGE_LAKE_COMPACTION_RUNNING_TASKS;
+<<<<<<< HEAD
+=======
+    public static SettableLeaderAwareGaugeMetricLong
+            GAUGE_LAKE_COMPACTION_PARTITION_MAX_CONSECUTIVE_ABNORMAL_COUNT;
+    // Number of finished transactions evicted purely by count (label_keep_max_num) before reaching
+    // label_keep_max_second. A sustained non-zero rate means finished-txn history is being purged by
+    // age-ignoring count pressure, which can break connector re-commit after a savepoint/resume.
+    public static LeaderAwareCounterMetricLong COUNTER_TXN_COUNT_EVICTION;
+    // Number of times a re-commit/probe of an already-evicted transaction was answered from the
+    // terminal-state cache instead of failing with "transaction not found".
+    public static LeaderAwareCounterMetricLong COUNTER_TXN_TERMINAL_CACHE_HIT;
+    // Number of terminal outcomes the terminal-state cache dropped to stay within its cap while they
+    // were still younger than label_keep_max_second.
+    public static LeaderAwareCounterMetricLong COUNTER_TXN_TERMINAL_CACHE_CAPACITY_EVICTION;
+    // Number of failures while cleaning up finished transactions: one for each transaction that could not be
+    // cleaned, and one for each database whose cleanup round was aborted. Every FE cleans its own copy of the
+    // transactions and reports its own failures, so this is not a leader-aware metric.
+    public static LongCounterMetric COUNTER_TXN_CLEANUP_FAILED;
+>>>>>>> fdd0953cc28... [Enhancement] Keep cleaning finished transactions when one of them fails (#72523)
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_ROWS;
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_RECEIVED_BYTES;
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_ERROR_ROWS;
@@ -828,6 +847,21 @@ public final class MetricRepo {
         };
         STARROCKS_METRIC_REGISTER.addMetric(recycleBinDatabaseNum);
 
+        // Finished transactions kept in memory. Most of them are inside the retention window on purpose
+        // (label_keep_max_second, label_keep_max_num), so the value is not zero on a healthy FE: what shows a
+        // cleanup that has stopped or cannot keep up is the value growing past what the retention allows.
+        // Read without any transaction lock, so collecting metrics never waits for a cleanup round.
+        GaugeMetric<Long> txnHistoricalObjectNum = new GaugeMetric<Long>(
+                "historical_object_num", MetricUnit.NOUNIT,
+                "number of historical objects kept in memory, bounded by the retention policy of the module") {
+            @Override
+            public Long getValue() {
+                return GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getFinalStatusTxnNum();
+            }
+        };
+        txnHistoricalObjectNum.addLabel(new MetricLabel("module", "txn"));
+        STARROCKS_METRIC_REGISTER.addMetric(txnHistoricalObjectNum);
+
         // routine load jobs
         for (RoutineLoadJob.JobState state : RoutineLoadJob.JobState.values()) {
             Metric<Long> gauge = new LeaderAwareGaugeMetricLong("routine_load_jobs",
@@ -1173,6 +1207,34 @@ public final class MetricRepo {
             }
         };
         STARROCKS_METRIC_REGISTER.addMetric(GAUGE_LAKE_COMPACTION_RUNNING_TASKS);
+<<<<<<< HEAD
+=======
+        GAUGE_LAKE_COMPACTION_PARTITION_MAX_CONSECUTIVE_ABNORMAL_COUNT =
+                new SettableLeaderAwareGaugeMetricLong(
+                        "lake_compaction_partition_max_consecutive_abnormal_count",
+                        MetricUnit.NOUNIT,
+                        "Maximum number of consecutive abnormal compaction attempts "
+                                + "for any physical partition on the current FE leader.");
+        STARROCKS_METRIC_REGISTER.addMetric(
+                GAUGE_LAKE_COMPACTION_PARTITION_MAX_CONSECUTIVE_ABNORMAL_COUNT);
+        COUNTER_TXN_COUNT_EVICTION = new LeaderAwareCounterMetricLong(
+                "txn_count_eviction", MetricUnit.REQUESTS,
+                "counter of finished transactions evicted by count (label_keep_max_num) before label_keep_max_second");
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_TXN_COUNT_EVICTION);
+        COUNTER_TXN_TERMINAL_CACHE_HIT = new LeaderAwareCounterMetricLong(
+                "txn_terminal_cache_hit", MetricUnit.REQUESTS,
+                "counter of evicted-transaction re-commits/probes answered from the terminal-state cache");
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_TXN_TERMINAL_CACHE_HIT);
+        COUNTER_TXN_TERMINAL_CACHE_CAPACITY_EVICTION = new LeaderAwareCounterMetricLong(
+                "txn_terminal_cache_capacity_eviction", MetricUnit.REQUESTS,
+                "counter of terminal transaction outcomes dropped by the terminal-state cache cap before "
+                        + "label_keep_max_second");
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_TXN_TERMINAL_CACHE_CAPACITY_EVICTION);
+        COUNTER_TXN_CLEANUP_FAILED = new LongCounterMetric("cleanup_failed_total", MetricUnit.OPERATIONS,
+                "total number of failures while cleaning up historical objects");
+        COUNTER_TXN_CLEANUP_FAILED.addLabel(new MetricLabel("module", "txn"));
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_TXN_CLEANUP_FAILED);
+>>>>>>> fdd0953cc28... [Enhancement] Keep cleaning finished transactions when one of them fails (#72523)
         STARROCKS_METRIC_REGISTER.addMetric(COUNTER_PUBLISH_VERSION_DAEMON_LOOP);
         STARROCKS_METRIC_REGISTER.addMetric(COUNTER_LAKE_PUBLISH_BATCH_RETRY);
         COUNTER_ROUTINE_LOAD_ROWS =
