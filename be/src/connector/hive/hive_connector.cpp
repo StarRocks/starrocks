@@ -173,6 +173,11 @@ std::string HiveDataSource::name() const {
 }
 
 Status HiveDataSource::open(RuntimeState* state) {
+#if !WITH_CONNECTOR_KUDU
+    if (_scan_range.__isset.use_kudu_jni_reader && _scan_range.use_kudu_jni_reader) {
+        return Status::NotSupported("Kudu is not included in this build; rebuild with --with-connector-kudu");
+    }
+#endif
     const auto& hdfs_scan_node = _provider->_hdfs_scan_node;
     if (_split_context != nullptr) {
         auto split_context = down_cast<FileScanSplitContext*>(_split_context);

@@ -211,6 +211,7 @@ option(WITH_GLIBC_COMPAT "Build starrocks_be with the glibc compatibility shim, 
 option(WITH_CONNECTOR_BENCHMARK "Build the benchgen-backed benchmark connector" ON)
 option(WITH_CONNECTOR_ELASTICSEARCH "Build the Elasticsearch connector" ON)
 option(WITH_CONNECTOR_JDBC "Build the JDBC connector" ON)
+option(WITH_CONNECTOR_KUDU "Build Kudu catalog support" ON)
 option(WITH_CONNECTOR_MYSQL "Build the MySQL connector" ON)
 
 option(USE_STAROS "Use StarOS to manager tablet info" OFF)
