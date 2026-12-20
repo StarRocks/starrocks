@@ -35,7 +35,6 @@
 #include "base/hash/hash_util.hpp"
 #include "base/phmap/phmap.h"
 #include "geo/geo_exact_arithmetic.h"
-#include "types/geo_wkb.h"
 
 namespace starrocks {
 namespace {
@@ -687,8 +686,6 @@ public:
     }
     Slice bytes;
     size_t position = 0;
-    size_t coordinates = 0;
-    size_t components = 0;
 };
 template <class T>
 void write(std::vector<uint8_t>& output, T value) {
@@ -706,20 +703,9 @@ struct Partition {
     bool finished = false, failed = false, null_parameter = false;
     ArithmeticBounds arithmetic;
     void preflight(Reader& reader, bool child) {
-        const GeoWkbLimits native_limits;
-        if (reader.bytes.size > native_limits.max_bytes)
-            invalid("ST_CoverageSimplify exceeds native WKB payload limit");
-        if (reader.components == native_limits.max_components)
-            invalid("ST_CoverageSimplify exceeds native WKB component limit");
-        ++reader.components;
         auto [little, type] = reader.header();
         if (type != 3 && (type != 6 || child)) invalid("ST_CoverageSimplify requires XY POLYGON/MULTIPOLYGON WKB");
         uint32_t n = reader.number<uint32_t>(little);
-        if (type == 3) {
-            if (n > native_limits.max_components - reader.components)
-                invalid("ST_CoverageSimplify exceeds native WKB component limit");
-            reader.components += n;
-        }
         // Every declared ring/child needs at least its count/header bytes.
         if (n > (reader.bytes.size - reader.position) / (type == 3 ? 4 : 9))
             invalid("ST_CoverageSimplify truncated WKB components");
@@ -729,9 +715,6 @@ struct Partition {
                 continue;
             }
             const uint32_t positions = reader.number<uint32_t>(little);
-            if (positions > native_limits.max_coordinates - reader.coordinates)
-                invalid("ST_CoverageSimplify exceeds native WKB coordinate limit");
-            reader.coordinates += positions;
             arithmetic.positions = std::max(arithmetic.positions, positions);
             if (positions > (reader.bytes.size - reader.position) / 16)
                 invalid("ST_CoverageSimplify truncated WKB ring");

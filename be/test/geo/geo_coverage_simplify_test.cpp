@@ -370,7 +370,7 @@ TEST(GeoCoverageTest, NativeWkbCapabilityAndStructuralLimits) {
     memcpy(declared.data() + 5, &count, sizeof(count));
     auto status = coverage->append(Slice(declared));
     EXPECT_FALSE(status.ok());
-    EXPECT_NE(status.to_string().find("native WKB component limit"), std::string::npos);
+    EXPECT_NE(status.to_string().find("truncated WKB components"), std::string::npos);
     EXPECT_EQ(coverage->kernel_calls(), 0);
 }
 

@@ -23,14 +23,6 @@
 
 namespace starrocks {
 
-// Limits apply to one structural scan, independently of producer-validation metadata.
-struct GeoWkbLimits {
-    size_t max_bytes = 64 * 1024 * 1024;
-    uint32_t max_depth = 64;
-    uint32_t max_components = 1'000'000;
-    uint32_t max_coordinates = 1'000'000;
-};
-
 // No pointers into the input and no decoded coordinate arrays. Safe to retain by value.
 struct GeoWkbInfo {
     uint32_t geometry_type = 0; // OGC 1..7, without ISO Z/M offsets.
@@ -43,7 +35,7 @@ struct GeoWkbInfo {
 // Read ISO WKB without normalizing it. Supports both byte orders and XY/Z/M/ZM.
 // This checks structure, not topology, CRS, coordinate ranges or compute capability.
 // EWKB flags/SRID are deliberately not accepted here: conversion belongs to SQL boundaries.
-// Allocation-free; recursion is capped at 64 even if a caller supplies a larger limit.
-StatusOr<GeoWkbInfo> inspect_geo_wkb(Slice wkb, const GeoWkbLimits& limits = {});
+// Allocation-free and linear in the payload size. Nesting is capped at 64 levels to bound recursion.
+StatusOr<GeoWkbInfo> inspect_geo_wkb(Slice wkb);
 
 } // namespace starrocks

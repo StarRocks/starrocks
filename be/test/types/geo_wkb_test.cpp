@@ -95,51 +95,34 @@ TEST(GeoWkbTest, EveryTruncationIsRejected) {
     EXPECT_FALSE(inspect_geo_wkb(Slice()).ok());
 }
 
-TEST(GeoWkbTest, CountAndPayloadBudgets) {
-    auto point = shape(1, 0, true);
-    GeoWkbLimits limits;
-    limits.max_bytes = point.size() - 1;
-    EXPECT_FALSE(inspect_geo_wkb(Slice(point), limits).ok());
-    limits.max_bytes = point.size();
-    EXPECT_TRUE(inspect_geo_wkb(Slice(point), limits).ok());
-    limits.max_coordinates = 0;
-    EXPECT_FALSE(inspect_geo_wkb(Slice(point), limits).ok());
-    limits.max_coordinates = 1;
-    EXPECT_TRUE(inspect_geo_wkb(Slice(point), limits).ok());
-    limits.max_components = 0;
-    EXPECT_FALSE(inspect_geo_wkb(Slice(point), limits).ok());
+TEST(GeoWkbTest, DeclaredCountsNeedTheirBytes) {
+    // A count is checked against the remaining bytes before any iteration, so a huge declared count fails at once.
     for (uint32_t type = 2; type <= 7; ++type) {
         auto bytes = header(type, true);
         u32(bytes, UINT32_MAX, true);
         EXPECT_FALSE(inspect_geo_wkb(Slice(bytes)).ok());
     }
     auto line = shape(2, 3, true);
-    limits = {};
-    limits.max_coordinates = 1;
-    EXPECT_FALSE(inspect_geo_wkb(Slice(line), limits).ok());
+    EXPECT_TRUE(inspect_geo_wkb(Slice(line)).ok());
+    EXPECT_FALSE(inspect_geo_wkb(Slice(line.data(), line.size() - 1)).ok());
     auto polygon = shape(3, 0, true);
-    limits = {};
-    limits.max_components = 1; // The ring also consumes work.
-    EXPECT_FALSE(inspect_geo_wkb(Slice(polygon), limits).ok());
-    limits.max_components = 2;
-    EXPECT_TRUE(inspect_geo_wkb(Slice(polygon), limits).ok());
+    auto info = inspect_geo_wkb(Slice(polygon));
+    ASSERT_TRUE(info.ok());
+    EXPECT_EQ(2, info->components); // The polygon and its ring.
 }
 
-TEST(GeoWkbTest, NestingLimitAndHardStackBound) {
+TEST(GeoWkbTest, HardStackBound) {
     auto bytes = shape(1, 0, true);
     for (uint32_t depth = 2; depth <= 65; ++depth) {
         auto outer = header(7, true);
         u32(outer, 1, true);
         bytes = outer + bytes;
-        GeoWkbLimits limits;
-        limits.max_depth = depth;
-        EXPECT_EQ(depth <= 64, inspect_geo_wkb(Slice(bytes), limits).ok());
-        limits.max_depth = depth - 1;
-        EXPECT_FALSE(inspect_geo_wkb(Slice(bytes), limits).ok());
+        auto info = inspect_geo_wkb(Slice(bytes));
+        EXPECT_EQ(depth <= 64, info.ok());
+        if (!info.ok()) {
+            EXPECT_EQ("WKB nesting limit exceeded", info.status().message());
+        }
     }
-    GeoWkbLimits limits;
-    limits.max_depth = UINT32_MAX;
-    EXPECT_FALSE(inspect_geo_wkb(Slice(bytes), limits).ok());
 }
 
 TEST(GeoWkbTest, InvalidHeadersChildrenAndTrailingBytes) {
@@ -185,12 +168,7 @@ TEST(GeoWkbTest, ResultOutlivesInput) {
     EXPECT_EQ(GEO_DIMENSION_XYZ, info->dimension);
 }
 
-TEST(GeoWkbTest, HostileBuffersStayWithinBudgets) {
-    GeoWkbLimits limits;
-    limits.max_bytes = 256;
-    limits.max_components = 32;
-    limits.max_coordinates = 32;
-    limits.max_depth = 8;
+TEST(GeoWkbTest, HostileBuffersStayLinearInSize) {
     uint32_t state = 0x9e3779b9;
     for (size_t attempt = 0; attempt < 4096; ++attempt) {
         auto bytes = shape(1 + attempt % 7, attempt % 4, attempt % 2);
@@ -198,10 +176,11 @@ TEST(GeoWkbTest, HostileBuffersStayWithinBudgets) {
             state = state * 1664525 + 1013904223;
             bytes[i] = char(state >> 24);
         }
-        auto info = inspect_geo_wkb(Slice(bytes), limits);
+        auto info = inspect_geo_wkb(Slice(bytes));
         if (info.ok()) {
-            EXPECT_LE(info->components, limits.max_components);
-            EXPECT_LE(info->coordinates, limits.max_coordinates);
+            // Every component needs at least a 4-byte count or header, and every coordinate at least 16 bytes.
+            EXPECT_LE(info->components, bytes.size() / 4);
+            EXPECT_LE(info->coordinates, bytes.size() / 16);
             EXPECT_GE(info->geometry_type, 1);
             EXPECT_LE(info->geometry_type, 7);
         }

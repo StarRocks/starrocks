@@ -14,7 +14,6 @@
 
 #include "types/geo_wkb.h"
 
-#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -22,9 +21,12 @@
 namespace starrocks {
 namespace {
 
+// Bounds the recursion of WkbReader::geometry, not the work: every count is checked against the remaining bytes.
+constexpr uint32_t kMaxWkbDepth = 64;
+
 class WkbReader {
 public:
-    WkbReader(Slice bytes, const GeoWkbLimits& limits);
+    explicit WkbReader(Slice bytes);
 
     StatusOr<GeoWkbInfo> read();
 
@@ -32,20 +34,18 @@ private:
     template <typename T>
     StatusOr<T> number(bool little);
 
-    Status components(uint32_t count);
+    void components(uint32_t count);
     Status coordinates(uint32_t count, uint32_t width);
     Status geometry(uint32_t depth, uint32_t expected_type);
 
     Slice _bytes;
-    const GeoWkbLimits& _limits;
     size_t _offset = 0;
     GeoWkbInfo _info;
 };
 
-WkbReader::WkbReader(Slice bytes, const GeoWkbLimits& limits) : _bytes(bytes), _limits(limits) {}
+WkbReader::WkbReader(Slice bytes) : _bytes(bytes) {}
 
 StatusOr<GeoWkbInfo> WkbReader::read() {
-    if (_bytes.size > _limits.max_bytes) return Status::InvalidArgument("WKB payload limit exceeded");
     RETURN_IF_ERROR(geometry(1, 0));
     if (_offset != _bytes.size) return Status::InvalidArgument("Trailing WKB bytes");
     return _info;
@@ -61,16 +61,11 @@ StatusOr<T> WkbReader::number(bool little) {
     return value;
 }
 
-Status WkbReader::components(uint32_t count) {
-    if (count > _limits.max_components - _info.components)
-        return Status::InvalidArgument("WKB component limit exceeded");
+void WkbReader::components(uint32_t count) {
     _info.components += count;
-    return Status::OK();
 }
 
 Status WkbReader::coordinates(uint32_t count, uint32_t width) {
-    if (count > _limits.max_coordinates - _info.coordinates)
-        return Status::InvalidArgument("WKB coordinate limit exceeded");
     const size_t stride = width * sizeof(double);
     if (count > (_bytes.size - _offset) / stride) return Status::InvalidArgument("Truncated WKB coordinates");
     _info.coordinates += count;
@@ -79,8 +74,8 @@ Status WkbReader::coordinates(uint32_t count, uint32_t width) {
 }
 
 Status WkbReader::geometry(uint32_t depth, uint32_t expected_type) {
-    if (depth > std::min(_limits.max_depth, uint32_t(64))) return Status::InvalidArgument("WKB nesting limit exceeded");
-    RETURN_IF_ERROR(components(1));
+    if (depth > kMaxWkbDepth) return Status::InvalidArgument("WKB nesting limit exceeded");
+    components(1);
     ASSIGN_OR_RETURN(auto order, number<uint8_t>(true));
     if (order > 1) return Status::InvalidArgument("Invalid WKB byte order");
     const bool little = order == 1;
@@ -113,8 +108,8 @@ Status WkbReader::geometry(uint32_t depth, uint32_t expected_type) {
         RETURN_IF_ERROR(coordinates(count, width));
         _info.empty &= count == 0;
     } else if (type == 3) {
-        RETURN_IF_ERROR(components(count));
         if (count > (_bytes.size - _offset) / sizeof(uint32_t)) return Status::InvalidArgument("Truncated WKB rings");
+        components(count);
         for (uint32_t i = 0; i < count; ++i) {
             ASSIGN_OR_RETURN(auto points, number<uint32_t>(little));
             RETURN_IF_ERROR(coordinates(points, width));
@@ -122,8 +117,6 @@ Status WkbReader::geometry(uint32_t depth, uint32_t expected_type) {
         }
     } else {
         // Every child has at least byte-order and type headers. Check before iterating.
-        if (count > _limits.max_components - _info.components)
-            return Status::InvalidArgument("WKB component limit exceeded");
         if (count > (_bytes.size - _offset) / 5) return Status::InvalidArgument("Truncated WKB children");
         for (uint32_t i = 0; i < count; ++i) {
             RETURN_IF_ERROR(geometry(depth + 1, type == 7 ? 0 : dimension * 1000 + type - 3));
@@ -134,8 +127,8 @@ Status WkbReader::geometry(uint32_t depth, uint32_t expected_type) {
 
 } // namespace
 
-StatusOr<GeoWkbInfo> inspect_geo_wkb(Slice wkb, const GeoWkbLimits& limits) {
-    return WkbReader(wkb, limits).read();
+StatusOr<GeoWkbInfo> inspect_geo_wkb(Slice wkb) {
+    return WkbReader(wkb).read();
 }
 
 } // namespace starrocks
