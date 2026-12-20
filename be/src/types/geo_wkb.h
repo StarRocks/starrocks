@@ -90,7 +90,7 @@ StatusOr<GeoWkbInfo> inspect_geo_wkb(Slice wkb, const GeoWkbLimits& limits = {})
 inline Status validate_geo_wkb_structure(Slice wkb) {
     constexpr size_t kTypeOffset = sizeof(uint8_t); // ISO byte order is one byte.
     constexpr size_t kPointSize = kTypeOffset + sizeof(uint32_t) + 2 * sizeof(double);
-    constexpr uint32_t kPointType = 1; // ISO WKB base type for POINT.
+    constexpr auto kPointType = static_cast<uint32_t>(WkbGeometryType::POINT);
     constexpr GeoWkbLimits kLimits;
     // The fast path is only correct if inspect_geo_wkb accepts every such POINT under the default limits.
     static_assert(kLimits.max_bytes >= kPointSize && kLimits.max_depth >= 1 && kLimits.max_components >= 1 &&
