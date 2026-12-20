@@ -22,7 +22,8 @@ namespace starrocks {
 namespace {
 
 // Bounds the recursion of WkbReader::geometry, not the work: every count is checked against the remaining bytes.
-constexpr uint32_t kMaxWkbDepth = 64;
+// Matches WkbCodec, which numbers the root 0 and allows depth 32, so every value accepted here can be decoded.
+constexpr uint32_t kMaxWkbDepth = 33;
 
 class WkbReader {
 public:

@@ -75,8 +75,8 @@ public:
     static Status parse_wkb(const Slice& input, WkbGeometry* output,
                             WkbCoordinateSemantics semantics = WkbCoordinateSemantics::GEOGRAPHY_CRS84);
 
-    // A compute kernel may lower the existing element/allocation limit before
-    // decoding. The limit counts geometry nodes, rings and coordinates together.
+    // A compute kernel may bound the elements it decodes; parse_wkb has no such
+    // bound. The limit counts geometry nodes, rings and coordinates together.
     static Status parse_wkb_bounded(const Slice& input, WkbGeometry* output, size_t max_elements,
                                     WkbCoordinateSemantics semantics);
 

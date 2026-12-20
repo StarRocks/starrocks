@@ -21,6 +21,8 @@
 #include <string>
 #include <vector>
 
+#include "geo/wkb.h"
+
 namespace starrocks {
 namespace {
 
@@ -113,12 +115,16 @@ TEST(GeoWkbTest, DeclaredCountsNeedTheirBytes) {
 
 TEST(GeoWkbTest, HardStackBound) {
     auto bytes = shape(1, 0, true);
-    for (uint32_t depth = 2; depth <= 65; ++depth) {
+    for (uint32_t depth = 2; depth <= 34; ++depth) {
         auto outer = header(7, true);
         u32(outer, 1, true);
         bytes = outer + bytes;
         auto info = inspect_geo_wkb(Slice(bytes));
-        EXPECT_EQ(depth <= 64, info.ok());
+        EXPECT_EQ(depth <= 33, info.ok());
+        WkbGeometry decoded;
+        const auto decoded_status =
+                WkbCodec::parse_wkb(Slice(bytes), &decoded, WkbCoordinateSemantics::GEOMETRY_CARTESIAN);
+        EXPECT_EQ(info.ok(), decoded_status.ok());
         if (!info.ok()) {
             EXPECT_EQ("WKB nesting limit exceeded", info.status().message());
         }

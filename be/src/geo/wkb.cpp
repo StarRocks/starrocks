@@ -29,9 +29,8 @@
 namespace starrocks {
 namespace {
 
+// Bounds the recursion of parsing, validation and WkbGeometry destruction. inspect_geo_wkb accepts the same depth.
 constexpr size_t kMaxNestingDepth = 32;
-constexpr uint32_t kMaxElements = 1'000'000;
-constexpr size_t kMaxInputBytes = 64 * 1024 * 1024;
 
 Status invalid_wkt(const std::string& message) {
     return Status::InvalidArgument("Invalid WKT: " + message);
@@ -51,9 +50,6 @@ public:
     explicit WktParser(std::string_view input) : _input(input) {}
 
     Status parse(WkbGeometry* output) {
-        if (_input.size() > kMaxInputBytes) {
-            return invalid_wkt("input exceeds safety limit");
-        }
         RETURN_IF_ERROR(parse_geometry(0, output));
         skip_spaces();
         if (_position != _input.size()) {
@@ -67,7 +63,6 @@ private:
         if (depth > kMaxNestingDepth) {
             return invalid_wkt("geometry nesting is too deep");
         }
-        RETURN_IF_ERROR(consume_elements(1));
 
         std::string type_name;
         RETURN_IF_ERROR(parse_word(&type_name));
@@ -146,7 +141,6 @@ private:
     Status parse_multipoint(WkbGeometry* output) {
         RETURN_IF_ERROR(expect('('));
         do {
-            RETURN_IF_ERROR(consume_elements(1));
             WkbGeometry child;
             child.type = WkbGeometryType::POINT;
             skip_spaces();
@@ -167,9 +161,6 @@ private:
                 }
             }
             output->children.emplace_back(std::move(child));
-            if (output->children.size() > kMaxElements) {
-                return invalid_wkt("too many MULTIPOINT elements");
-            }
         } while (consume(','));
         return expect(')');
     }
@@ -177,7 +168,6 @@ private:
     Status parse_multilinestring(WkbGeometry* output) {
         RETURN_IF_ERROR(expect('('));
         do {
-            RETURN_IF_ERROR(consume_elements(1));
             WkbGeometry child;
             child.type = WkbGeometryType::LINESTRING;
             skip_spaces();
@@ -197,9 +187,6 @@ private:
                 }
             }
             output->children.emplace_back(std::move(child));
-            if (output->children.size() > kMaxElements) {
-                return invalid_wkt("too many MULTILINESTRING elements");
-            }
         } while (consume(','));
         return expect(')');
     }
@@ -207,7 +194,6 @@ private:
     Status parse_multipolygon(WkbGeometry* output) {
         RETURN_IF_ERROR(expect('('));
         do {
-            RETURN_IF_ERROR(consume_elements(1));
             WkbGeometry child;
             child.type = WkbGeometryType::POLYGON;
             skip_spaces();
@@ -224,9 +210,6 @@ private:
                 RETURN_IF_ERROR(expect(')'));
             }
             output->children.emplace_back(std::move(child));
-            if (output->children.size() > kMaxElements) {
-                return invalid_wkt("too many MULTIPOLYGON elements");
-            }
         } while (consume(','));
         return expect(')');
     }
@@ -237,16 +220,12 @@ private:
             WkbGeometry child;
             RETURN_IF_ERROR(parse_geometry(depth + 1, &child));
             output->children.emplace_back(std::move(child));
-            if (output->children.size() > kMaxElements) {
-                return invalid_wkt("too many GEOMETRYCOLLECTION elements");
-            }
         } while (consume(','));
         return expect(')');
     }
 
     Status parse_ring_list(std::vector<std::vector<WkbCoordinate>>* rings) {
         do {
-            RETURN_IF_ERROR(consume_elements(1));
             RETURN_IF_ERROR(expect('('));
             std::vector<WkbCoordinate> ring;
             RETURN_IF_ERROR(parse_coordinate_list(&ring));
@@ -258,9 +237,6 @@ private:
                 return invalid_wkt("polygon ring is not closed");
             }
             rings->emplace_back(std::move(ring));
-            if (rings->size() > kMaxElements) {
-                return invalid_wkt("too many polygon rings");
-            }
         } while (consume(','));
         return Status::OK();
     }
@@ -270,15 +246,11 @@ private:
             WkbCoordinate coordinate;
             RETURN_IF_ERROR(parse_coordinate(&coordinate));
             coordinates->push_back(coordinate);
-            if (coordinates->size() > kMaxElements) {
-                return invalid_wkt("too many coordinates");
-            }
         } while (consume(','));
         return Status::OK();
     }
 
     Status parse_coordinate(WkbCoordinate* coordinate) {
-        RETURN_IF_ERROR(consume_elements(1));
         RETURN_IF_ERROR(parse_number(&coordinate->x));
         if (_position == _input.size() || !is_space(_input[_position])) {
             return invalid_wkt("expected whitespace between coordinate ordinates at byte " + std::to_string(_position));
@@ -288,14 +260,6 @@ private:
         if (_position < _input.size() && _input[_position] != ',' && _input[_position] != ')') {
             return invalid_wkt("only two-dimensional coordinates are supported");
         }
-        return Status::OK();
-    }
-
-    Status consume_elements(size_t count) {
-        if (count > kMaxElements - _elements) {
-            return invalid_wkt("geometry exceeds element safety limit");
-        }
-        _elements += count;
         return Status::OK();
     }
 
@@ -407,20 +371,14 @@ private:
 
     std::string_view _input;
     size_t _position = 0;
-    size_t _elements = 0;
 };
 
 class WkbReader {
 public:
-    explicit WkbReader(const Slice& input, size_t max_elements = kMaxElements)
-            : _data(reinterpret_cast<const uint8_t*>(input.data)),
-              _size(input.size),
-              _max_elements(std::min<size_t>(max_elements, kMaxElements)) {}
+    WkbReader(const Slice& input, size_t max_elements)
+            : _data(reinterpret_cast<const uint8_t*>(input.data)), _size(input.size), _max_elements(max_elements) {}
 
     Status parse(WkbGeometry* output) {
-        if (_size > kMaxInputBytes) {
-            return invalid_wkb("input exceeds safety limit");
-        }
         RETURN_IF_ERROR(parse_geometry(0, output));
         if (_position != _size) {
             return invalid_wkb("unexpected trailing bytes");
@@ -535,7 +493,8 @@ private:
         }
         RETURN_IF_ERROR(consume_declared_children(count));
         RETURN_IF_ERROR(check_elements(count));
-        output->children.reserve(count);
+        // Nested declarations would each reserve up to the remaining input, which multiplies across levels. Let the
+        // vector grow with the children actually read, so memory stays linear in the input.
         for (uint32_t i = 0; i < count; ++i) {
             WkbGeometry child;
             RETURN_IF_ERROR(parse_geometry(depth + 1, &child));
@@ -651,20 +610,10 @@ private:
     size_t _max_elements;
 };
 
-Status consume_validation_elements(size_t count, size_t* elements) {
-    if (count > kMaxElements - *elements) {
-        return Status::InvalidArgument("geometry exceeds element safety limit");
-    }
-    *elements += count;
-    return Status::OK();
-}
-
-Status validate_geometry(const WkbGeometry& geometry, WkbCoordinateSemantics semantics, size_t depth,
-                         size_t* elements) {
+Status validate_geometry(const WkbGeometry& geometry, WkbCoordinateSemantics semantics, size_t depth) {
     if (depth > kMaxNestingDepth) {
         return Status::InvalidArgument("geometry nesting is too deep");
     }
-    RETURN_IF_ERROR(consume_validation_elements(1, elements));
     if (geometry.empty) {
         if (!geometry.coordinates.empty() || !geometry.rings.empty() || !geometry.children.empty()) {
             return Status::InvalidArgument("EMPTY geometry contains data");
@@ -672,8 +621,7 @@ Status validate_geometry(const WkbGeometry& geometry, WkbCoordinateSemantics sem
         return Status::OK();
     }
 
-    auto validate_coordinates = [elements, semantics](const std::vector<WkbCoordinate>& coordinates) -> Status {
-        RETURN_IF_ERROR(consume_validation_elements(coordinates.size(), elements));
+    auto validate_coordinates = [semantics](const std::vector<WkbCoordinate>& coordinates) -> Status {
         for (const auto& coordinate : coordinates) {
             if (!std::isfinite(coordinate.x) || !std::isfinite(coordinate.y)) {
                 return Status::InvalidArgument("coordinates must be finite");
@@ -701,7 +649,6 @@ Status validate_geometry(const WkbGeometry& geometry, WkbCoordinateSemantics sem
         if (!geometry.coordinates.empty() || geometry.rings.empty() || !geometry.children.empty()) {
             return Status::InvalidArgument("POLYGON must contain at least one ring");
         }
-        RETURN_IF_ERROR(consume_validation_elements(geometry.rings.size(), elements));
         for (const auto& ring : geometry.rings) {
             if (ring.size() < 4 || !(ring.front() == ring.back())) {
                 return Status::InvalidArgument("polygon ring must be closed and contain at least four points");
@@ -726,7 +673,7 @@ Status validate_geometry(const WkbGeometry& geometry, WkbCoordinateSemantics sem
             if (geometry.type == WkbGeometryType::MULTIPOLYGON && child.type != WkbGeometryType::POLYGON) {
                 return Status::InvalidArgument("MULTIPOLYGON child is not a POLYGON");
             }
-            RETURN_IF_ERROR(validate_geometry(child, semantics, depth + 1, elements));
+            RETURN_IF_ERROR(validate_geometry(child, semantics, depth + 1));
         }
         return Status::OK();
     }
@@ -734,8 +681,7 @@ Status validate_geometry(const WkbGeometry& geometry, WkbCoordinateSemantics sem
 }
 
 Status validate_geometry(const WkbGeometry& geometry, WkbCoordinateSemantics semantics) {
-    size_t elements = 0;
-    return validate_geometry(geometry, semantics, 0, &elements);
+    return validate_geometry(geometry, semantics, 0);
 }
 
 void append_uint32(uint32_t value, std::string* output) {
@@ -911,7 +857,7 @@ Status WkbCodec::parse_wkt(std::string_view input, WkbGeometry* output, WkbCoord
 }
 
 Status WkbCodec::parse_wkb(const Slice& input, WkbGeometry* output, WkbCoordinateSemantics semantics) {
-    return parse_wkb_bounded(input, output, kMaxElements, semantics);
+    return parse_wkb_bounded(input, output, std::numeric_limits<size_t>::max(), semantics);
 }
 
 Status WkbCodec::parse_wkb_bounded(const Slice& input, WkbGeometry* output, size_t max_elements,

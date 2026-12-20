@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <string>
@@ -278,7 +279,9 @@ TEST(WkbCodecTest, RoundTripsManyEmptyPointsWithinSharedElementBudget) {
     EXPECT_TRUE(decoded.children.back().empty);
 }
 
-TEST(WkbCodecTest, RejectsCumulativeChildAllocationDeclarations) {
+TEST(WkbCodecTest, NestedChildDeclarationsFailOnTheirFirstChild) {
+    // Declared counts reserve nothing ahead, so a nested declaration that fits the remaining bytes fails on the
+    // first child it cannot read instead of allocating for all of them.
     constexpr uint32_t kInnerChildren = 999'999;
     constexpr size_t kMinimumChildWkbSize = sizeof(uint8_t) + sizeof(uint32_t) + sizeof(uint32_t);
     std::string input;
@@ -289,7 +292,32 @@ TEST(WkbCodecTest, RejectsCumulativeChildAllocationDeclarations) {
     WkbGeometry geometry;
     Status status = WkbCodec::parse_wkb(Slice(input), &geometry);
     EXPECT_FALSE(status.ok());
-    EXPECT_NE(std::string::npos, status.to_string().find("child allocation safety limit"));
+    EXPECT_NE(std::string::npos, status.to_string().find("unsupported geometry type"));
+}
+
+TEST(WkbCodecTest, RoundTripsMoreThanOneMillionCoordinates) {
+    // Above the element cap the codec used to apply, which inspect_geo_wkb never enforced on writes.
+    constexpr uint32_t kPoints = 1'000'001;
+    std::string input;
+    input.reserve(1 + 2 * sizeof(uint32_t) + size_t(kPoints) * 2 * sizeof(double));
+    input.push_back(1);
+    append_uint32_little_endian(static_cast<uint32_t>(WkbGeometryType::LINESTRING), &input);
+    append_uint32_little_endian(kPoints, &input);
+    for (uint32_t i = 0; i < kPoints; ++i) {
+        for (double value : {double(i % 360) - 180, double(i % 180) - 90}) {
+            uint64_t bits;
+            memcpy(&bits, &value, sizeof(bits));
+            for (size_t b = 0; b < sizeof(bits); ++b) input.push_back(static_cast<char>(bits >> (8 * b)));
+        }
+    }
+
+    WkbGeometry geometry;
+    Status status = WkbCodec::parse_wkb(Slice(input), &geometry);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    ASSERT_EQ(kPoints, geometry.coordinates.size());
+    std::string output;
+    ASSERT_TRUE(WkbCodec::to_wkb(geometry, &output).ok());
+    EXPECT_EQ(input, output);
 }
 
 TEST(WkbCodecTest, RejectsMalformedWkt) {
@@ -330,7 +358,7 @@ TEST(WkbCodecTest, RejectsMalformedWkb) {
             from_hex("02"),                                           // invalid byte order
             from_hex("0101000000000000000000f03f"),                   // truncated POINT
             from_hex("0101000020"),                                   // EWKB SRID flag
-            from_hex("010200000041420f00"),                           // element count exceeds safety limit
+            from_hex("010200000041420f00"),                           // coordinate count exceeds input size
             from_hex("010300000040420f00"),                           // polygon ring count exceeds input size
             from_hex("010700000040420f00"),                           // collection count exceeds input size
             from_hex("010400000001000000010200000000000000"),         // MULTIPOINT containing LINESTRING EMPTY

@@ -35,7 +35,7 @@ struct GeoWkbInfo {
 // Read ISO WKB without normalizing it. Supports both byte orders and XY/Z/M/ZM.
 // This checks structure, not topology, CRS, coordinate ranges or compute capability.
 // EWKB flags/SRID are deliberately not accepted here: conversion belongs to SQL boundaries.
-// Allocation-free and linear in the payload size. Nesting is capped at 64 levels to bound recursion.
+// Allocation-free and linear in the payload size. Nesting is capped at 33 levels, root included, as in WkbCodec.
 StatusOr<GeoWkbInfo> inspect_geo_wkb(Slice wkb);
 
 } // namespace starrocks
