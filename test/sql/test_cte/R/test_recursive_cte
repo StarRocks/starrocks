@@ -421,3 +421,44 @@ SELECT employee_id FROM q;
 -- result:
 [REGEX].*Doesn't support multi-level recursive CTE.*
 -- !result
+
+-- name: test_recursive_cte_duplicate_key_ctas
+CREATE DATABASE recursive_ctas_dup_${uuid0};
+-- result:
+-- !result
+USE recursive_ctas_dup_${uuid0};
+-- result:
+-- !result
+SET enable_recursive_cte = true;
+-- result:
+-- !result
+CREATE TABLE recursive_ctas
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES('replication_num'='1')
+AS WITH RECURSIVE r(n) AS (
+    SELECT CAST(1 AS INT)
+    UNION ALL
+    SELECT n + 1 FROM r WHERE n < 3
+)
+SELECT n AS id, CAST(42 AS INT) AS tag FROM r;
+-- result:
+-- !result
+[ORDER]SELECT column_name, data_type, column_key, is_nullable
+FROM information_schema.columns
+WHERE table_schema = DATABASE() AND table_name = 'recursive_ctas'
+ORDER BY ordinal_position;
+-- result:
+id	int	DUP	YES
+tag	int		NO
+-- !result
+[ORDER]SELECT id, tag FROM recursive_ctas ORDER BY id;
+-- result:
+1	42
+2	42
+3	42
+-- !result
+CLEANUP {
+DROP TABLE IF EXISTS default_catalog.recursive_ctas_dup_${uuid0}.recursive_ctas FORCE;
+DROP DATABASE IF EXISTS default_catalog.recursive_ctas_dup_${uuid0} FORCE;
+} END CLEANUP
