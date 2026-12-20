@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "base/coding.h"
 #include "base/string/slice.h"
 #include "common/statusor.h"
 #include "gen_cpp/types.pb.h"
@@ -33,6 +34,34 @@ enum class WkbGeometryType : uint32_t {
     MULTIPOLYGON = 6,
     GEOMETRYCOLLECTION = 7,
 };
+
+// The numeric code of a base geometry type, without ISO Z/M offsets.
+constexpr uint32_t wkb_type_code(WkbGeometryType type) {
+    return static_cast<uint32_t>(type);
+}
+
+// True when code is one of the seven OGC base geometry types, without ISO Z/M offsets.
+constexpr bool is_wkb_geometry_type(uint32_t code) {
+    return code >= static_cast<uint32_t>(WkbGeometryType::POINT) &&
+           code <= static_cast<uint32_t>(WkbGeometryType::GEOMETRYCOLLECTION);
+}
+
+// The type code follows the one-byte byte order (0 big endian, 1 little endian).
+constexpr size_t kWkbTypeOffset = sizeof(uint8_t);
+// Every ISO WKB geometry starts with this header: the byte-order byte and the uint32 type code.
+constexpr size_t kWkbHeaderSize = kWkbTypeOffset + sizeof(uint32_t);
+// An ISO XY POINT is the header followed by two doubles.
+constexpr size_t kWkbXyPointSize = kWkbHeaderSize + 2 * sizeof(double);
+
+// True when wkb has the size and header of an ISO XY POINT in either byte order. inspect_geo_wkb accepts
+// every such payload, including POINT EMPTY (an all-NaN pair). Coordinate values are not checked.
+inline bool is_iso_xy_point(Slice wkb) {
+    if (wkb.size != kWkbXyPointSize) return false;
+    const auto* type = reinterpret_cast<const uint8_t*>(wkb.data) + kWkbTypeOffset;
+    constexpr uint32_t kPoint = wkb_type_code(WkbGeometryType::POINT);
+    return (wkb.data[0] == 1 && decode_fixed32_le(type) == kPoint) ||
+           (wkb.data[0] == 0 && decode_fixed32_be(type) == kPoint);
+}
 
 // Limits apply to one structural scan, independently of producer-validation metadata.
 struct GeoWkbLimits {
