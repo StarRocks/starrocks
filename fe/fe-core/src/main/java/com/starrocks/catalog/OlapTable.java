@@ -343,7 +343,8 @@ public class OlapTable extends Table {
     // Keyed by object: a partition put into the copy later (a bookmark read's) is read at its own version.
     private Reference2LongOpenHashMap<PhysicalPartition> planningVisibleVersions = null;
 
-    // Not persisted. The newest visible version time among the formal partitions when the copy was taken.
+    // Not persisted. The newest visible version time among the formal partitions when the copy was taken, on the
+    // global dict clock: never-loaded partitions are skipped, as in getGlobalDictVersionTime().
     private long planningVisibleVersionTime = 0L;
 
     // Not persisted. Set when an optimizer rule chose what the plan reads by live metadata; see PlanningVersionRecheck.
@@ -626,12 +627,13 @@ public class OlapTable extends Table {
     }
 
     // Records the version of each of the partition's physical partitions and returns their newest visible version
-    // time. A copy of a copy records what its source recorded, not the live version.
+    // time on the global dict clock (see getGlobalDictVersionTime), which planningCopyOlderThan compares a dict's
+    // collected version with. A copy of a copy records what its source recorded, not the live version.
     private long recordVisibleVersions(Partition partition, Reference2LongOpenHashMap<PhysicalPartition> into) {
         long newestVisibleVersionTime = 0L;
         for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
             into.put(physicalPartition, getVisibleVersionForQuery(physicalPartition));
-            newestVisibleVersionTime = Math.max(newestVisibleVersionTime, physicalPartition.getVisibleVersionTime());
+            newestVisibleVersionTime = Math.max(newestVisibleVersionTime, globalDictVersionTime(physicalPartition));
         }
         return newestVisibleVersionTime;
     }
@@ -1861,18 +1863,26 @@ public class OlapTable extends Table {
      * so adding one (dynamic partitioning, automatic partitioning, a new random-bucket sub-partition) adds no value
      * to any column and must not make every dict of the table look out of date. Its first load moves it to
      * PARTITION_INIT_VERSION + 1 and sets its visible version time, so that load still advances this version.
-     * The dict collection and the planner's dict check must both use this method so they agree on the version.
+     * The dict collection and the planner's dict check must both use this method so they agree on the version, and
+     * the planning copy's watermark (planningVisibleVersionTime) must be on the same clock: on a shared-nothing table
+     * the visible version time is the commit time, so a load committed before an empty partition was created can
+     * become visible after a copy was taken, and a watermark that counted the empty partition would then be newer
+     * than a dict collected from that load and wrongly let planningCopyOlderThan accept it.
      */
     public long getGlobalDictVersionTime() {
         long versionTime = 0L;
         for (Partition partition : idToPartition.values()) {
             for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
-                if (physicalPartition.getVisibleVersion() != PhysicalPartition.PARTITION_INIT_VERSION) {
-                    versionTime = Math.max(versionTime, physicalPartition.getVisibleVersionTime());
-                }
+                versionTime = Math.max(versionTime, globalDictVersionTime(physicalPartition));
             }
         }
         return versionTime;
+    }
+
+    // A physical partition's visible version time on the global dict clock: 0 while it was never loaded.
+    private static long globalDictVersionTime(PhysicalPartition physicalPartition) {
+        return physicalPartition.getVisibleVersion() == PhysicalPartition.PARTITION_INIT_VERSION
+                ? 0L : physicalPartition.getVisibleVersionTime();
     }
 
     public Collection<PhysicalPartition> getAllPhysicalPartitions() {
