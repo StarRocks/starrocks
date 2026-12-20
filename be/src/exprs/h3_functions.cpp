@@ -113,8 +113,7 @@ StatusOr<WkbGeometry> h3_parse_geo(const ColumnViewer<TYPE_GEOGRAPHY>& input, si
     const Slice wkb = input.value(row);
     ASSIGN_OR_RETURN(const auto info, inspect_geo_wkb(wkb));
     if (info.dimension != GEO_DIMENSION_XY ||
-        (polygon ? info.geometry_type != WkbGeometryType::POLYGON &&
-                           info.geometry_type != WkbGeometryType::MULTIPOLYGON
+        (polygon ? info.geometry_type != WkbGeometryType::POLYGON && info.geometry_type != WkbGeometryType::MULTIPOLYGON
                  : info.geometry_type != WkbGeometryType::POINT)) {
         return Status::InvalidArgument(polygon ? "H3_PolygonToCells requires XY POLYGON or MULTIPOLYGON"
                                                : "H3_FromGeo requires XY POINT");
