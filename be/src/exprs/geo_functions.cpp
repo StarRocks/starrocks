@@ -58,8 +58,7 @@ bool decode_canonical_xy_point(Slice wkb, WkbCoordinate* point) {
     // Finite canonical XY POINTs survive parse/write without normalization.
     constexpr std::array<uint8_t, 5> kPointHeader = {1, 1, 0, 0, 0};
     static_assert(kPointHeader.size() == kWkbTypeOffset + sizeof(uint32_t));
-    if (wkb.size != kWkbXyPointSize ||
-        std::memcmp(wkb.data, kPointHeader.data(), kPointHeader.size()) != 0) {
+    if (wkb.size != kWkbXyPointSize || std::memcmp(wkb.data, kPointHeader.data(), kPointHeader.size()) != 0) {
         return false;
     }
     std::array<uint64_t, 2> coordinates;
