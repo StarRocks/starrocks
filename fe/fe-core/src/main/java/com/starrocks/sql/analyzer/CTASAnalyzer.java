@@ -20,7 +20,9 @@ import com.starrocks.catalog.TableName;
 import com.starrocks.common.Config;
 import com.starrocks.connector.ConnectorType;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.ColumnDef;
 import com.starrocks.sql.ast.CreateTableAsSelectStmt;
 import com.starrocks.sql.ast.CreateTableStmt;
@@ -99,7 +101,8 @@ public class CTASAnalyzer {
 
         // Recursive CTE execution rewrites and analyzes the same CTAS AST again. Preserve the columns
         // inferred from the original query instead of appending columns derived from the rewritten query.
-        if (createTableStmt.getColumnDefs().isEmpty()) {
+        boolean reuseColumnDefs = !createTableStmt.getColumnDefs().isEmpty();
+        if (!reuseColumnDefs) {
             for (int i = 0; i < allFields.size(); i++) {
                 Field field = allFields.get(i);
                 Type fieldType = field.getType();
@@ -156,10 +159,23 @@ public class CTASAnalyzer {
             }
         }
 
+        if (reuseColumnDefs && createTableStmt.isOlapEngine()
+                && CatalogMgr.isInternalCatalog(tableNameObject.getCatalog())
+                && keysDesc != null && keysDesc.getKeysType() == KeysType.DUP_KEYS) {
+            clearInferredValueAggregation(columnDefs);
+        }
         CreateTableAnalyzer.analyzeForCtas(createTableStmt, session);
 
         InsertStmt insertStmt = createTableAsSelectStmt.getInsertStmt();
         insertStmt.setQueryStatement(queryStatement);
     }
 
+    private static void clearInferredValueAggregation(List<ColumnDef> columnDefs) {
+        for (int i = 0; i < columnDefs.size(); i++) {
+            ColumnDef columnDef = columnDefs.get(i);
+            if (!columnDef.isKey() && columnDef.getAggregateType() == AggregateType.NONE) {
+                columnDef.setAggregateType(null);
+            }
+        }
+    }
 }
