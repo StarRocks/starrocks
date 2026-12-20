@@ -109,6 +109,23 @@ TEST(GeoWkbTest, IsoXyPointMatchesInspection) {
     point[0] = 2;
     EXPECT_FALSE(is_iso_xy_point(Slice(point)));
     EXPECT_FALSE(is_iso_xy_point(Slice()));
+
+    // 21-byte payloads whose header is not an XY POINT, or whose type code is encoded in the other byte order.
+    auto point_sized = [](bool order_little, uint32_t type, bool type_little) {
+        auto out = std::string(1, char(order_little));
+        u32(out, type, type_little);
+        f64(out, 1, order_little);
+        f64(out, 2, order_little);
+        return out;
+    };
+    for (bool little : {false, true}) {
+        ASSERT_EQ(kWkbXyPointSize, point_sized(little, 1, little).size());
+        EXPECT_TRUE(is_iso_xy_point(Slice(point_sized(little, 1, little)))) << little;
+        for (uint32_t type : {0u, 2u, 3u, 4u, 7u, 8u, 1001u, 2001u, 3001u}) {
+            EXPECT_FALSE(is_iso_xy_point(Slice(point_sized(little, type, little)))) << type << " " << little;
+        }
+        EXPECT_FALSE(is_iso_xy_point(Slice(point_sized(little, 1, !little)))) << little;
+    }
 }
 
 TEST(GeoWkbTest, EveryTruncationIsRejected) {
