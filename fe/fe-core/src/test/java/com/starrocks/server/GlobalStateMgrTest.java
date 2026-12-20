@@ -1039,6 +1039,151 @@ public class GlobalStateMgrTest {
         }
     }
 
+    @Test
+    public void testRefreshOthersFeTableSendsRefreshToAlivePeersOnly() throws Exception {
+        GlobalStateMgr state = createRefreshTestGlobalStateMgr(1);
+        try {
+            NodeMgr nodeMgr = state.getNodeMgr();
+            nodeMgr.getFrontends().get("fe3").setAlive(false);
+            Frontend aliveObserver = createFrontend(FrontendNodeType.OBSERVER, "fe4", "127.0.0.4", 9013, 9023);
+            aliveObserver.setAlive(true);
+            Frontend deadObserver = createFrontend(FrontendNodeType.OBSERVER, "fe5", "127.0.0.5", 9014, 9024);
+            deadObserver.setAlive(false);
+            nodeMgr.getFrontends().put("fe4", aliveObserver);
+            nodeMgr.getFrontends().put("fe5", deadObserver);
+            RefreshRpcRecorder recorder = new RefreshRpcRecorder(false);
+            try (MockedStatic<GlobalStateMgr> stateMock =
+                    Mockito.mockStatic(GlobalStateMgr.class, Mockito.CALLS_REAL_METHODS)) {
+                stateMock.when(GlobalStateMgr::getCurrentState).thenReturn(state);
+                state.refreshOthersFeTable(new TableName("c", "d", "t"), List.of("p1", "p2"), true);
+                Assertions.assertEquals(2, recorder.addresses.size());
+                Assertions.assertTrue(recorder.addresses.contains(new TNetworkAddress("127.0.0.2", 9021)));
+                Assertions.assertTrue(recorder.addresses.contains(new TNetworkAddress("127.0.0.4", 9023)));
+                Assertions.assertEquals(2, recorder.requests.size());
+                for (TRefreshTableRequest request : recorder.requests) {
+                    Assertions.assertEquals("c", request.getCatalog_name());
+                    Assertions.assertEquals("d", request.getDb_name());
+                    Assertions.assertEquals("t", request.getTable_name());
+                    Assertions.assertEquals(List.of("p1", "p2"), request.getPartitions());
+                    Assertions.assertFalse(request.isInvalidate_only());
+                }
+            }
+        } finally {
+            shutdownRefreshOtherFeExecutors(state);
+        }
+    }
+
+    @Test
+    public void testRefreshOthersFeTableSkipsAllUnavailablePeers() throws Exception {
+        GlobalStateMgr state = createRefreshTestGlobalStateMgr(1);
+        try {
+            state.getNodeMgr().getFrontends().get("fe2").setAlive(false);
+            state.getNodeMgr().getFrontends().get("fe3").setAlive(false);
+            RefreshRpcRecorder recorder = new RefreshRpcRecorder(false);
+            try (MockedStatic<GlobalStateMgr> stateMock =
+                    Mockito.mockStatic(GlobalStateMgr.class, Mockito.CALLS_REAL_METHODS)) {
+                stateMock.when(GlobalStateMgr::getCurrentState).thenReturn(state);
+                state.refreshOthersFeTable(new TableName("c", "d", "t"), List.of("p1"), true);
+                Assertions.assertTrue(recorder.addresses.isEmpty());
+                Assertions.assertTrue(recorder.requests.isEmpty());
+            }
+        } finally {
+            shutdownRefreshOtherFeExecutors(state);
+        }
+    }
+
+    @Test
+    public void testRefreshOthersFeTableSyncThrowsOnRpcFailure() throws Exception {
+        GlobalStateMgr state = createRefreshTestGlobalStateMgr(1);
+        try {
+            state.getNodeMgr().getFrontends().get("fe3").setAlive(false);
+            RefreshRpcRecorder recorder = new RefreshRpcRecorder(true);
+            try (MockedStatic<GlobalStateMgr> stateMock =
+                    Mockito.mockStatic(GlobalStateMgr.class, Mockito.CALLS_REAL_METHODS)) {
+                stateMock.when(GlobalStateMgr::getCurrentState).thenReturn(state);
+                DdlException exception = assertThrows(DdlException.class,
+                        () -> state.refreshOthersFeTable(new TableName("c", "d", "t"), List.of("p1"), true));
+                Assertions.assertTrue(exception.getMessage().contains("rpc connection failed"));
+                Assertions.assertEquals(1, recorder.addresses.size());
+                Assertions.assertTrue(recorder.addresses.contains(new TNetworkAddress("127.0.0.2", 9021)));
+            }
+        } finally {
+            shutdownRefreshOtherFeExecutors(state);
+        }
+    }
+
+    @Test
+    public void testRefreshOthersFeTableAsyncSkipsUnavailablePeers() throws Exception {
+        GlobalStateMgr state = Mockito.spy(createRefreshTestGlobalStateMgr(1));
+        try {
+            state.getNodeMgr().getFrontends().get("fe3").setAlive(false);
+            RefreshRpcRecorder recorder = new RefreshRpcRecorder(false);
+            mockRefreshGlobalStateOnDispatchThread(state);
+            state.refreshOthersFeTableAsync(new TableName("c", "d", "t"), List.of("p1")).get(5, TimeUnit.SECONDS);
+            Assertions.assertEquals(1, recorder.addresses.size());
+            Assertions.assertTrue(recorder.addresses.contains(new TNetworkAddress("127.0.0.2", 9021)));
+            Assertions.assertEquals(1, recorder.requests.size());
+            Assertions.assertEquals(List.of("p1"), recorder.requests.get(0).getPartitions());
+        } finally {
+            shutdownRefreshOtherFeExecutors(state);
+        }
+    }
+
+    @Test
+    public void testRefreshOthersFeTableAsyncHandlesRpcFailure() throws Exception {
+        GlobalStateMgr state = Mockito.spy(createRefreshTestGlobalStateMgr(1));
+        try {
+            state.getNodeMgr().getFrontends().get("fe3").setAlive(false);
+            RefreshRpcRecorder recorder = new RefreshRpcRecorder(true);
+            mockRefreshGlobalStateOnDispatchThread(state);
+            state.refreshOthersFeTableAsync(new TableName("c", "d", "t"), List.of("p1")).get(5, TimeUnit.SECONDS);
+            Assertions.assertEquals(1, recorder.addresses.size());
+            Assertions.assertTrue(recorder.addresses.contains(new TNetworkAddress("127.0.0.2", 9021)));
+        } finally {
+            shutdownRefreshOtherFeExecutors(state);
+        }
+    }
+
+    // Install the thread-local static mock on the dispatch worker, not the test thread.
+    private void mockRefreshGlobalStateOnDispatchThread(GlobalStateMgr state) throws DdlException {
+        Mockito.doAnswer(invocation -> {
+            try (MockedStatic<GlobalStateMgr> stateMock =
+                    Mockito.mockStatic(GlobalStateMgr.class, Mockito.CALLS_REAL_METHODS)) {
+                stateMock.when(GlobalStateMgr::getCurrentState).thenReturn(state);
+                return invocation.callRealMethod();
+            }
+        }).when(state).refreshOthersFeTable(Mockito.any(), Mockito.anyList(), Mockito.eq(false));
+    }
+
+    private static class RefreshRpcRecorder extends MockUp<ThriftRPCRequestExecutor> {
+        final List<TNetworkAddress> addresses = Collections.synchronizedList(new ArrayList<>());
+        final List<TRefreshTableRequest> requests = Collections.synchronizedList(new ArrayList<>());
+        final boolean fail;
+
+        RefreshRpcRecorder(boolean fail) {
+            this.fail = fail;
+        }
+
+        @Mock
+        @SuppressWarnings("unchecked")
+        public <RESULT, SERVER_CLIENT extends org.apache.thrift.TServiceClient> RESULT call(
+                com.starrocks.rpc.ThriftConnectionPool<SERVER_CLIENT> genericPool,
+                TNetworkAddress address,
+                int timeoutMs,
+                ThriftRPCRequestExecutor.MethodCallable<SERVER_CLIENT, RESULT> callable) throws Exception {
+            addresses.add(address);
+            FrontendService.Client client = Mockito.mock(FrontendService.Client.class);
+            Mockito.when(client.refreshTable(Mockito.any())).thenAnswer(invocation -> {
+                requests.add(invocation.getArgument(0));
+                if (fail) {
+                    throw new RuntimeException("rpc connection failed");
+                }
+                return new TRefreshTableResponse(new TStatus(TStatusCode.OK));
+            });
+            return callable.apply((SERVER_CLIENT) client);
+        }
+    }
+
     private GlobalStateMgr createRefreshTestGlobalStateMgr(int refreshThreadNum) throws Exception {
         int originalThreadNum = Config.refresh_other_fe_rpc_executor_thread_num;
         int originalAsyncThreadNum = Config.refresh_other_fe_dispatch_executor_thread_num;
@@ -1060,10 +1205,12 @@ public class GlobalStateMgrTest {
         Config.refresh_other_fe_dispatch_executor_thread_num = refreshAsyncThreadNum;
         try {
             NodeMgr nodeMgr = new NodeMgr();
-            setFrontends(nodeMgr, List.of(
+            List<Frontend> frontends = List.of(
                     createFrontend(FrontendNodeType.LEADER, "fe1", "127.0.0.1", 9010, 9020),
                     createFrontend(FrontendNodeType.FOLLOWER, "fe2", "127.0.0.2", 9011, 9021),
-                    createFrontend(FrontendNodeType.FOLLOWER, "fe3", "127.0.0.3", 9012, 9022)));
+                    createFrontend(FrontendNodeType.FOLLOWER, "fe3", "127.0.0.3", 9012, 9022));
+            frontends.forEach(fe -> fe.setAlive(true));
+            setFrontends(nodeMgr, frontends);
             setSelfNode(nodeMgr, new Pair<>("127.0.0.1", 9010));
             setRole(nodeMgr, FrontendNodeType.LEADER);
             return new GlobalStateMgr(nodeMgr);
