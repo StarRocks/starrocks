@@ -90,8 +90,7 @@ Status WkbReader::geometry(uint32_t depth, uint32_t expected_type) {
     ASSIGN_OR_RETURN(auto raw, number<uint32_t>(little));
     const uint32_t type = raw % 1000;
     const uint32_t dimension = raw / 1000;
-    if (dimension > 3 || type < wkb_type_code(WkbGeometryType::POINT) ||
-        type > wkb_type_code(WkbGeometryType::GEOMETRYCOLLECTION) || (expected_type != 0 && raw != expected_type))
+    if (dimension > 3 || !is_wkb_geometry_type(type) || (expected_type != 0 && raw != expected_type))
         return Status::InvalidArgument("Unsupported WKB type or invalid MULTI child");
     const GeoDimensionPB dimensions[] = {GEO_DIMENSION_XY, GEO_DIMENSION_XYZ, GEO_DIMENSION_XYM, GEO_DIMENSION_XYZM};
     if (depth == 1) {

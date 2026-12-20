@@ -40,6 +40,12 @@ constexpr uint32_t wkb_type_code(WkbGeometryType type) {
     return static_cast<uint32_t>(type);
 }
 
+// True when code is one of the seven OGC base geometry types, without ISO Z/M offsets.
+constexpr bool is_wkb_geometry_type(uint32_t code) {
+    return code >= static_cast<uint32_t>(WkbGeometryType::POINT) &&
+           code <= static_cast<uint32_t>(WkbGeometryType::GEOMETRYCOLLECTION);
+}
+
 // ISO WKB starts with a one-byte byte order (0 big endian, 1 little endian), then the uint32 type code.
 constexpr size_t kWkbTypeOffset = sizeof(uint8_t);
 // An ISO XY POINT is that header followed by two doubles.
