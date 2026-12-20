@@ -26,6 +26,7 @@ set(EXPR_TEST_FILES
     ai/ai_provider_options_builder_test.cpp
     arithmetic_expr_test.cpp
     arithmetic_operation_test.cpp
+    int_div_by_const_test.cpp
     array_functions_test.cpp
     array_expr_test.cpp
     case_expr_test.cpp
