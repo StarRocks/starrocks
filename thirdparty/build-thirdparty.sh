@@ -1245,29 +1245,6 @@ build_croaringbitmap() {
     ${BUILD_SYSTEM} -j$PARALLEL
     ${BUILD_SYSTEM} install
 }
-#orc
-build_orc() {
-    check_if_source_exist $ORC_SOURCE
-    cd $TP_SOURCE_DIR/$ORC_SOURCE
-    mkdir -p $BUILD_DIR
-    cd $BUILD_DIR
-    rm -rf CMakeCache.txt CMakeFiles/
-    $CMAKE_CMD ../ -DBUILD_JAVA=OFF \
-    -G "${CMAKE_GENERATOR}" \
-    -DPROTOBUF_HOME=$TP_INSTALL_DIR \
-    -DSNAPPY_HOME=$TP_INSTALL_DIR \
-    -DGTEST_HOME=$TP_INSTALL_DIR \
-    -DLZ4_HOME=$TP_INSTALL_DIR \
-    -DLZ4_INCLUDE_DIR=$TP_INSTALL_DIR/include/lz4 \
-    -DZLIB_HOME=$TP_INSTALL_DIR\
-    -DBUILD_LIBHDFSPP=OFF \
-    -DBUILD_CPP_TESTS=OFF \
-    -DCMAKE_INSTALL_PREFIX=$TP_INSTALL_DIR
-
-    ${BUILD_SYSTEM} -j$PARALLEL
-    ${BUILD_SYSTEM} install
-}
-
 #cctz
 build_cctz() {
     check_if_source_exist $CCTZ_SOURCE
