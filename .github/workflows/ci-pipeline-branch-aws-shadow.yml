@@ -567,7 +567,9 @@ jobs:
         run: |
           echo ${{ steps.run_ut.outputs.ECI_ID }}
           echo ">>> Dmesg info:"
-          eci exec ${{ steps.run_ut.outputs.ECI_ID }} bash -c "dmesg -T"
+          # the Pods of AWS may not read the kernel buffer ("dmesg: read kernel buffer failed: Operation not permitted"): it is a diagnostic,
+          # and with `bash -e` its failure ended the step before `eci rm`, so the Pod was never released by it
+          eci exec ${{ steps.run_ut.outputs.ECI_ID }} bash -c "dmesg -T" || true
           eci rm ${{ steps.run_ut.outputs.ECI_ID }} || true
 
       - name: Upload log
