@@ -56,7 +56,7 @@ TEST(GeoColumnTest, RawBytesAndDistinctSemantics) {
         EXPECT_FALSE(column->is_binary());
         auto info = column->inspect_wkb(0);
         ASSERT_TRUE(info.ok());
-        EXPECT_EQ(1, info->geometry_type);
+        EXPECT_EQ(WkbGeometryType::POINT, info->geometry_type);
         EXPECT_FALSE(info->empty);
     }
 }
@@ -147,7 +147,7 @@ TEST(GeoColumnTest, InspectionCloneAndBufferLifetime) {
     column->reset_column();
     EXPECT_EQ(point(), copy->get(0).get_slice().to_string());
     copy.reset();
-    EXPECT_EQ(1, info->geometry_type); // no borrowed WKB pointers
+    EXPECT_EQ(WkbGeometryType::POINT, info->geometry_type); // no borrowed WKB pointers
 }
 
 TEST(GeoColumnTest, InspectionAndDescriptorAfterMutations) {
