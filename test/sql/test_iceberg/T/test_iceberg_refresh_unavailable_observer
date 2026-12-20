@@ -1,0 +1,22 @@
+-- Use two catalog caches over one HMS table so the write does not invalidate the reader.
+-- Register a non-voting observer on a reserved TEST-NET address only during refresh.
+-- name: test_refresh_external_table_unavailable_observer @multi_fe @sequential
+function: create_catalog("writer_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "true"})
+function: create_catalog("reader_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "true"})
+create database writer_${uuid0}.db_${uuid0};
+create table writer_${uuid0}.db_${uuid0}.t (k int);
+insert into writer_${uuid0}.db_${uuid0}.t values (1);
+other_fe: sync;
+other_fe: select count(*) from reader_${uuid0}.db_${uuid0}.t;
+insert into writer_${uuid0}.db_${uuid0}.t values (2);
+other_fe: select count(*) from reader_${uuid0}.db_${uuid0}.t;
+alter system add observer "192.0.2.123:9010";
+refresh external table reader_${uuid0}.db_${uuid0}.t;
+other_fe: select count(*) from reader_${uuid0}.db_${uuid0}.t;
+CLEANUP {
+alter system drop observer "192.0.2.123:9010";
+drop table if exists writer_${uuid0}.db_${uuid0}.t force;
+drop database if exists writer_${uuid0}.db_${uuid0};
+drop catalog if exists reader_${uuid0};
+drop catalog if exists writer_${uuid0};
+} END CLEANUP

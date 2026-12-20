@@ -1,0 +1,49 @@
+-- name: test_refresh_external_table_unavailable_observer @multi_fe @sequential
+function: create_catalog("writer_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "true"})
+-- result:
+None
+-- !result
+function: create_catalog("reader_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "true"})
+-- result:
+None
+-- !result
+create database writer_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+create table writer_${uuid0}.db_${uuid0}.t (k int);
+-- result:
+-- !result
+insert into writer_${uuid0}.db_${uuid0}.t values (1);
+-- result:
+-- !result
+other_fe: sync;
+-- result:
+-- !result
+other_fe: select count(*) from reader_${uuid0}.db_${uuid0}.t;
+-- result:
+1
+-- !result
+insert into writer_${uuid0}.db_${uuid0}.t values (2);
+-- result:
+-- !result
+other_fe: select count(*) from reader_${uuid0}.db_${uuid0}.t;
+-- result:
+1
+-- !result
+alter system add observer "192.0.2.123:9010";
+-- result:
+-- !result
+refresh external table reader_${uuid0}.db_${uuid0}.t;
+-- result:
+-- !result
+other_fe: select count(*) from reader_${uuid0}.db_${uuid0}.t;
+-- result:
+2
+-- !result
+CLEANUP {
+alter system drop observer "192.0.2.123:9010";
+drop table if exists writer_${uuid0}.db_${uuid0}.t force;
+drop database if exists writer_${uuid0}.db_${uuid0};
+drop catalog if exists reader_${uuid0};
+drop catalog if exists writer_${uuid0};
+} END CLEANUP
