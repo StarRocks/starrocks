@@ -88,21 +88,12 @@ StatusOr<GeoWkbInfo> inspect_geo_wkb(Slice wkb, const GeoWkbLimits& limits = {})
 
 // A structural check with the default limits needs no coordinate decoding for an ISO XY POINT.
 inline Status validate_geo_wkb_structure(Slice wkb) {
-    constexpr size_t kTypeOffset = sizeof(uint8_t); // ISO byte order is one byte.
-    constexpr size_t kPointSize = kTypeOffset + sizeof(uint32_t) + 2 * sizeof(double);
-    constexpr auto kPointType = static_cast<uint32_t>(WkbGeometryType::POINT);
     constexpr GeoWkbLimits kLimits;
     // The fast path is only correct if inspect_geo_wkb accepts every such POINT under the default limits.
-    static_assert(kLimits.max_bytes >= kPointSize && kLimits.max_depth >= 1 && kLimits.max_components >= 1 &&
+    static_assert(kLimits.max_bytes >= kWkbXyPointSize && kLimits.max_depth >= 1 && kLimits.max_components >= 1 &&
                           kLimits.max_coordinates >= 1,
                   "the default GeoWkbLimits must admit an ISO XY POINT");
-    if (wkb.size == kPointSize) {
-        const auto* type = reinterpret_cast<const uint8_t*>(wkb.data) + kTypeOffset;
-        if ((wkb.data[0] == 1 && decode_fixed32_le(type) == kPointType) ||
-            (wkb.data[0] == 0 && decode_fixed32_be(type) == kPointType)) {
-            return Status::OK();
-        }
-    }
+    if (is_iso_xy_point(wkb)) return Status::OK();
     return inspect_geo_wkb(wkb, kLimits).status();
 }
 
