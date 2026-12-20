@@ -84,6 +84,33 @@ TEST(GeoWkbTest, AllFamiliesDimensionsAndByteOrders) {
     }
 }
 
+TEST(GeoWkbTest, IsoXyPointMatchesInspection) {
+    for (bool little : {false, true}) {
+        for (uint32_t dimension = 0; dimension < 4; ++dimension) {
+            for (uint32_t type = 1; type <= 7; ++type) {
+                for (bool empty : {false, true}) {
+                    const auto wkb = shape(type, dimension, little, empty);
+                    const bool point = type == wkb_type_code(WkbGeometryType::POINT) && dimension == 0;
+                    EXPECT_EQ(point, is_iso_xy_point(Slice(wkb))) << type << " " << dimension << " " << little;
+                    if (point) {
+                        EXPECT_EQ(kWkbXyPointSize, wkb.size());
+                        auto result = inspect_geo_wkb(Slice(wkb));
+                        ASSERT_TRUE(result.ok()) << result.status();
+                        EXPECT_EQ(WkbGeometryType::POINT, result->geometry_type);
+                        EXPECT_EQ(GEO_DIMENSION_XY, result->dimension);
+                    }
+                }
+            }
+        }
+    }
+    auto point = shape(1, 0, true);
+    EXPECT_FALSE(is_iso_xy_point(Slice(point.data(), point.size() - 1)));
+    EXPECT_FALSE(is_iso_xy_point(Slice(point + '\0')));
+    point[0] = 2;
+    EXPECT_FALSE(is_iso_xy_point(Slice(point)));
+    EXPECT_FALSE(is_iso_xy_point(Slice()));
+}
+
 TEST(GeoWkbTest, EveryTruncationIsRejected) {
     for (uint32_t type = 1; type <= 7; ++type) {
         for (bool little : {false, true}) {

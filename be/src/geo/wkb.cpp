@@ -42,8 +42,7 @@ Status invalid_wkb(const std::string& message) {
 }
 
 bool valid_type(uint32_t type) {
-    return type >= static_cast<uint32_t>(WkbGeometryType::POINT) &&
-           type <= static_cast<uint32_t>(WkbGeometryType::GEOMETRYCOLLECTION);
+    return type >= wkb_type_code(WkbGeometryType::POINT) && type <= wkb_type_code(WkbGeometryType::GEOMETRYCOLLECTION);
 }
 
 class WktParser {
