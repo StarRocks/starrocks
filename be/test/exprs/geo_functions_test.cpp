@@ -3984,7 +3984,8 @@ TEST_F(geographyFunctionsTest, h3FromGeoFixedPointStructureRetainsDiagnostics) {
                     ASSERT_FALSE(actual.ok());
                     EXPECT_EQ(structural.status().code(), actual.status().code());
                     EXPECT_EQ(structural.status().message(), actual.status().message());
-                } else if (structural->dimension != GEO_DIMENSION_XY || structural->geometry_type != 1) {
+                } else if (structural->dimension != GEO_DIMENSION_XY ||
+                           structural->geometry_type != WkbGeometryType::POINT) {
                     ASSERT_FALSE(actual.ok());
                     EXPECT_TRUE(actual.status().is_invalid_argument());
                     EXPECT_EQ("H3_FromGeo requires XY POINT", actual.status().message());

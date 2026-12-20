@@ -23,6 +23,17 @@
 
 namespace starrocks {
 
+// Values match the OGC Simple Features WKB geometry type numbers.
+enum class WkbGeometryType : uint32_t {
+    POINT = 1,
+    LINESTRING = 2,
+    POLYGON = 3,
+    MULTIPOINT = 4,
+    MULTILINESTRING = 5,
+    MULTIPOLYGON = 6,
+    GEOMETRYCOLLECTION = 7,
+};
+
 // Limits apply to one structural scan, independently of producer-validation metadata.
 struct GeoWkbLimits {
     size_t max_bytes = 64 * 1024 * 1024;
@@ -33,7 +44,7 @@ struct GeoWkbLimits {
 
 // No pointers into the input and no decoded coordinate arrays. Safe to retain by value.
 struct GeoWkbInfo {
-    uint32_t geometry_type = 0; // OGC 1..7, without ISO Z/M offsets.
+    WkbGeometryType geometry_type{}; // Without ISO Z/M offsets; 0 only before inspection.
     GeoDimensionPB dimension = GEO_DIMENSION_UNKNOWN;
     uint32_t components = 0;  // Geometries plus polygon rings.
     uint32_t coordinates = 0; // Includes the NaN tuple representing POINT EMPTY.

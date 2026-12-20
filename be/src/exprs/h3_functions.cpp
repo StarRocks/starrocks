@@ -113,7 +113,8 @@ StatusOr<WkbGeometry> h3_parse_geo(const ColumnViewer<TYPE_GEOGRAPHY>& input, si
     const Slice wkb = input.value(row);
     ASSIGN_OR_RETURN(const auto info, inspect_geo_wkb(wkb));
     if (info.dimension != GEO_DIMENSION_XY ||
-        (polygon ? (info.geometry_type != 3 && info.geometry_type != 6) : info.geometry_type != 1)) {
+        (polygon ? info.geometry_type != WkbGeometryType::POLYGON && info.geometry_type != WkbGeometryType::MULTIPOLYGON
+                 : info.geometry_type != WkbGeometryType::POINT)) {
         return Status::InvalidArgument(polygon ? "H3_PolygonToCells requires XY POLYGON or MULTIPOLYGON"
                                                : "H3_FromGeo requires XY POINT");
     }
@@ -148,7 +149,8 @@ StatusOr<H3Point> h3_decode_point(Slice wkb) {
     constexpr size_t kPointWkbSize = kYOffset + sizeof(double);
     const bool known_order = wkb.size == kPointWkbSize && (wkb.data[0] == 0 || wkb.data[0] == 1);
     const bool little_endian = known_order && wkb.data[0] == 1;
-    if (!known_order || read_wkb_number<uint32_t>(wkb.data + kTypeOffset, little_endian) != 1) {
+    constexpr auto kPointType = static_cast<uint32_t>(WkbGeometryType::POINT);
+    if (!known_order || read_wkb_number<uint32_t>(wkb.data + kTypeOffset, little_endian) != kPointType) {
         RETURN_IF_ERROR(inspect_geo_wkb(wkb).status());
         return Status::InvalidArgument("H3_FromGeo requires XY POINT");
     }

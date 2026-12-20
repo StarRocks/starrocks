@@ -74,7 +74,7 @@ TEST(GeoWkbTest, AllFamiliesDimensionsAndByteOrders) {
                     const auto original = bytes;
                     auto result = inspect_geo_wkb(Slice(bytes));
                     ASSERT_TRUE(result.ok()) << result.status();
-                    EXPECT_EQ(type, result->geometry_type);
+                    EXPECT_EQ(type, static_cast<uint32_t>(result->geometry_type));
                     EXPECT_EQ(dims[dimension], result->dimension);
                     EXPECT_EQ(empty, result->empty);
                     EXPECT_EQ(original, bytes);
@@ -180,7 +180,7 @@ TEST(GeoWkbTest, ResultOutlivesInput) {
         return inspect_geo_wkb(Slice(bytes));
     }();
     ASSERT_TRUE(info.ok());
-    EXPECT_EQ(3, info->geometry_type);
+    EXPECT_EQ(WkbGeometryType::POLYGON, info->geometry_type);
     EXPECT_EQ(4, info->coordinates);
     EXPECT_EQ(GEO_DIMENSION_XYZ, info->dimension);
 }
@@ -202,8 +202,8 @@ TEST(GeoWkbTest, HostileBuffersStayWithinBudgets) {
         if (info.ok()) {
             EXPECT_LE(info->components, limits.max_components);
             EXPECT_LE(info->coordinates, limits.max_coordinates);
-            EXPECT_GE(info->geometry_type, 1);
-            EXPECT_LE(info->geometry_type, 7);
+            EXPECT_GE(info->geometry_type, WkbGeometryType::POINT);
+            EXPECT_LE(info->geometry_type, WkbGeometryType::GEOMETRYCOLLECTION);
         }
     }
 }
