@@ -84,6 +84,50 @@ TEST(GeoWkbTest, AllFamiliesDimensionsAndByteOrders) {
     }
 }
 
+TEST(GeoWkbTest, IsoXyPointMatchesInspection) {
+    for (bool little : {false, true}) {
+        for (uint32_t dimension = 0; dimension < 4; ++dimension) {
+            for (uint32_t type = 1; type <= 7; ++type) {
+                for (bool empty : {false, true}) {
+                    const auto wkb = shape(type, dimension, little, empty);
+                    const bool point = type == wkb_type_code(WkbGeometryType::POINT) && dimension == 0;
+                    EXPECT_EQ(point, is_iso_xy_point(Slice(wkb))) << type << " " << dimension << " " << little;
+                    if (point) {
+                        EXPECT_EQ(kWkbXyPointSize, wkb.size());
+                        auto result = inspect_geo_wkb(Slice(wkb));
+                        ASSERT_TRUE(result.ok()) << result.status();
+                        EXPECT_EQ(WkbGeometryType::POINT, result->geometry_type);
+                        EXPECT_EQ(GEO_DIMENSION_XY, result->dimension);
+                    }
+                }
+            }
+        }
+    }
+    auto point = shape(1, 0, true);
+    EXPECT_FALSE(is_iso_xy_point(Slice(point.data(), point.size() - 1)));
+    EXPECT_FALSE(is_iso_xy_point(Slice(point + '\0')));
+    point[0] = 2;
+    EXPECT_FALSE(is_iso_xy_point(Slice(point)));
+    EXPECT_FALSE(is_iso_xy_point(Slice()));
+
+    // 21-byte payloads whose header is not an XY POINT, or whose type code is encoded in the other byte order.
+    auto point_sized = [](bool order_little, uint32_t type, bool type_little) {
+        auto out = std::string(1, char(order_little));
+        u32(out, type, type_little);
+        f64(out, 1, order_little);
+        f64(out, 2, order_little);
+        return out;
+    };
+    for (bool little : {false, true}) {
+        ASSERT_EQ(kWkbXyPointSize, point_sized(little, 1, little).size());
+        EXPECT_TRUE(is_iso_xy_point(Slice(point_sized(little, 1, little)))) << little;
+        for (uint32_t type : {0u, 2u, 3u, 4u, 7u, 8u, 1001u, 2001u, 3001u}) {
+            EXPECT_FALSE(is_iso_xy_point(Slice(point_sized(little, type, little)))) << type << " " << little;
+        }
+        EXPECT_FALSE(is_iso_xy_point(Slice(point_sized(little, 1, !little)))) << little;
+    }
+}
+
 TEST(GeoWkbTest, EveryTruncationIsRejected) {
     for (uint32_t type = 1; type <= 7; ++type) {
         for (bool little : {false, true}) {

@@ -56,9 +56,8 @@ namespace {
 
 bool decode_canonical_xy_point(Slice wkb, WkbCoordinate* point) {
     // Finite canonical XY POINTs survive parse/write without normalization.
-    constexpr std::array<uint8_t, 5> kPointHeader = {1, 1, 0, 0, 0};
-    if (wkb.size != kPointHeader.size() + 2 * sizeof(double) ||
-        std::memcmp(wkb.data, kPointHeader.data(), kPointHeader.size()) != 0) {
+    constexpr std::array<uint8_t, kWkbHeaderSize> kPointHeader = {1, 1, 0, 0, 0};
+    if (wkb.size != kWkbXyPointSize || std::memcmp(wkb.data, kPointHeader.data(), kPointHeader.size()) != 0) {
         return false;
     }
     std::array<uint64_t, 2> coordinates;
@@ -329,12 +328,10 @@ StatusOr<ColumnPtr> geo_distance(FunctionContext* context, const Columns& column
         WkbCoordinate point;
         bool point_sizes = (!lhs.is_constant() || distance_point_coordinates<Type>(lhs, 0, left, &point)) &&
                            (!rhs.is_constant() || distance_point_coordinates<Type>(rhs, 0, right, &point));
-        // ISO POINT WKB: a byte-order byte, uint32 type and two doubles.
-        constexpr size_t kPointWkbSize = 1 + sizeof(uint32_t) + 2 * sizeof(double);
         for (size_t row = 0; point_sizes && row < rows; ++row) {
             if (lhs.is_null(row) || rhs.is_null(row)) continue;
-            point_sizes = (lhs.is_constant() || lhs.value(row).size == kPointWkbSize) &&
-                          (rhs.is_constant() || rhs.value(row).size == kPointWkbSize);
+            point_sizes = (lhs.is_constant() || lhs.value(row).size == kWkbXyPointSize) &&
+                          (rhs.is_constant() || rhs.value(row).size == kWkbXyPointSize);
         }
         if (!point_sizes) return geo_distance<Type, DWithin, false>(context, columns);
     }
