@@ -14,7 +14,15 @@
 
 package com.starrocks.connector.kudu;
 
+import com.starrocks.catalog.Column;
+import com.starrocks.connector.ColumnTypeConverter;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.iceberg.IcebergApiConverter;
+import com.starrocks.type.IntegerType;
+import com.starrocks.type.StructType;
+import org.apache.avro.SchemaBuilder;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
@@ -67,6 +75,49 @@ public class KuduOptionalBuildTest {
     private void assertUnavailable(InvocationTargetException error) {
         assertEquals(StarRocksConnectorException.class.getName(), error.getCause().getClass().getName());
         assertEquals(KuduSupport.UNAVAILABLE_MESSAGE, error.getCause().getMessage());
+    }
+
+    private void assertSchemaConversionWithoutClient(String method) throws Exception {
+        try (URLClassLoader loader = withoutKudu()) {
+            Class<?> conversions = loader.loadClass(SchemaConversions.class.getName());
+            assertEquals(IntegerType.INT.toSql(), conversions.getMethod(method).invoke(null));
+        }
+    }
+
+    @Test
+    public void testIcebergSchemaConversionWithoutClient() throws Exception {
+        assertSchemaConversionWithoutClient("convertIcebergSchema");
+    }
+
+    @Test
+    public void testHudiSchemaConversionWithoutClient() throws Exception {
+        assertSchemaConversionWithoutClient("convertHudiSchema");
+    }
+
+    @Test
+    public void testDeltaSchemaConversionWithoutClient() throws Exception {
+        assertSchemaConversionWithoutClient("convertDeltaSchema");
+    }
+
+    public static class SchemaConversions {
+        public static String convertIcebergSchema() {
+            Schema schema = new Schema(Types.NestedField.optional(1, "id", Types.IntegerType.get()));
+            List<Column> columns = IcebergApiConverter.toFullSchemas(schema);
+            return columns.get(0).getType().toSql();
+        }
+
+        public static String convertHudiSchema() {
+            org.apache.avro.Schema schema = SchemaBuilder.record("hudi_record").fields().requiredInt("id").endRecord();
+            StructType type = (StructType) ColumnTypeConverter.fromHudiType(schema);
+            return type.getFields().get(0).getType().toSql();
+        }
+
+        public static String convertDeltaSchema() {
+            io.delta.kernel.types.StructType schema = new io.delta.kernel.types.StructType()
+                    .add("id", io.delta.kernel.types.IntegerType.INTEGER);
+            StructType type = (StructType) ColumnTypeConverter.fromDeltaLakeType(schema, "none");
+            return type.getFields().get(0).getType().toSql();
+        }
     }
 
     @Test
