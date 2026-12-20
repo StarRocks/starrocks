@@ -92,8 +92,11 @@ inline Status validate_geo_wkb_structure(Slice wkb) {
     constexpr size_t kPointSize = kTypeOffset + sizeof(uint32_t) + 2 * sizeof(double);
     constexpr uint32_t kPointType = 1; // ISO WKB base type for POINT.
     constexpr GeoWkbLimits kLimits;
-    if (kLimits.max_bytes >= kPointSize && kLimits.max_depth >= 1 && kLimits.max_components >= 1 &&
-        kLimits.max_coordinates >= 1 && wkb.size == kPointSize) {
+    // The fast path is only correct if inspect_geo_wkb accepts every such POINT under the default limits.
+    static_assert(kLimits.max_bytes >= kPointSize && kLimits.max_depth >= 1 && kLimits.max_components >= 1 &&
+                          kLimits.max_coordinates >= 1,
+                  "the default GeoWkbLimits must admit an ISO XY POINT");
+    if (wkb.size == kPointSize) {
         const auto* type = reinterpret_cast<const uint8_t*>(wkb.data) + kTypeOffset;
         if ((wkb.data[0] == 1 && decode_fixed32_le(type) == kPointType) ||
             (wkb.data[0] == 0 && decode_fixed32_be(type) == kPointType)) {
