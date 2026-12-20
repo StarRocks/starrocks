@@ -22,11 +22,8 @@
 namespace starrocks {
 namespace {
 
-constexpr uint32_t code(WkbGeometryType type) {
-    return static_cast<uint32_t>(type);
-}
 // MULTIPOINT, MULTILINESTRING and MULTIPOLYGON hold POINT, LINESTRING and POLYGON children.
-constexpr uint32_t kMultiToChild = code(WkbGeometryType::MULTIPOINT) - code(WkbGeometryType::POINT);
+constexpr uint32_t kMultiToChild = wkb_type_code(WkbGeometryType::MULTIPOINT) - wkb_type_code(WkbGeometryType::POINT);
 
 class WkbReader {
 public:
@@ -93,8 +90,7 @@ Status WkbReader::geometry(uint32_t depth, uint32_t expected_type) {
     ASSIGN_OR_RETURN(auto raw, number<uint32_t>(little));
     const uint32_t type = raw % 1000;
     const uint32_t dimension = raw / 1000;
-    if (dimension > 3 || type < code(WkbGeometryType::POINT) || type > code(WkbGeometryType::GEOMETRYCOLLECTION) ||
-        (expected_type != 0 && raw != expected_type))
+    if (dimension > 3 || !is_wkb_geometry_type(type) || (expected_type != 0 && raw != expected_type))
         return Status::InvalidArgument("Unsupported WKB type or invalid MULTI child");
     const GeoDimensionPB dimensions[] = {GEO_DIMENSION_XY, GEO_DIMENSION_XYZ, GEO_DIMENSION_XYM, GEO_DIMENSION_XYZM};
     if (depth == 1) {
@@ -104,7 +100,7 @@ Status WkbReader::geometry(uint32_t depth, uint32_t expected_type) {
         _info.dimension = GEO_DIMENSION_MIXED;
     }
     const uint32_t width = 2 + (dimension == 3 ? 2 : dimension != 0);
-    if (type == code(WkbGeometryType::POINT)) {
+    if (type == wkb_type_code(WkbGeometryType::POINT)) {
         const size_t start = _offset;
         RETURN_IF_ERROR(coordinates(1, width));
         // An all-NaN XY tuple represents POINT EMPTY. Z/M do not change emptiness.
@@ -116,10 +112,10 @@ Status WkbReader::geometry(uint32_t depth, uint32_t expected_type) {
         return Status::OK();
     }
     ASSIGN_OR_RETURN(auto count, number<uint32_t>(little));
-    if (type == code(WkbGeometryType::LINESTRING)) {
+    if (type == wkb_type_code(WkbGeometryType::LINESTRING)) {
         RETURN_IF_ERROR(coordinates(count, width));
         _info.empty &= count == 0;
-    } else if (type == code(WkbGeometryType::POLYGON)) {
+    } else if (type == wkb_type_code(WkbGeometryType::POLYGON)) {
         RETURN_IF_ERROR(components(count));
         if (count > (_bytes.size - _offset) / sizeof(uint32_t)) return Status::InvalidArgument("Truncated WKB rings");
         for (uint32_t i = 0; i < count; ++i) {
@@ -133,8 +129,9 @@ Status WkbReader::geometry(uint32_t depth, uint32_t expected_type) {
             return Status::InvalidArgument("WKB component limit exceeded");
         if (count > (_bytes.size - _offset) / 5) return Status::InvalidArgument("Truncated WKB children");
         for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t child =
-                    type == code(WkbGeometryType::GEOMETRYCOLLECTION) ? 0 : dimension * 1000 + type - kMultiToChild;
+            const uint32_t child = type == wkb_type_code(WkbGeometryType::GEOMETRYCOLLECTION)
+                                           ? 0
+                                           : dimension * 1000 + type - kMultiToChild;
             RETURN_IF_ERROR(geometry(depth + 1, child));
         }
     }
