@@ -143,7 +143,7 @@ struct H3Point {
 // Coordinate checks and messages match WkbCodec::parse_wkb with CRS84 semantics.
 // Producer validation metadata is never trusted.
 StatusOr<H3Point> h3_decode_point(Slice wkb) {
-    constexpr size_t kXOffset = kWkbTypeOffset + sizeof(uint32_t);
+    constexpr size_t kXOffset = kWkbHeaderSize;
     constexpr size_t kYOffset = kXOffset + sizeof(double);
     if (!is_iso_xy_point(wkb)) {
         RETURN_IF_ERROR(inspect_geo_wkb(wkb).status());
@@ -500,7 +500,7 @@ public:
     H3BoundaryWkb() {
         _bytes[0] = 1;
         encode_fixed32_le(_bytes.data() + kWkbTypeOffset, wkb_type_code(WkbGeometryType::POLYGON));
-        encode_fixed32_le(_bytes.data() + kWkbTypeOffset + sizeof(uint32_t), 1);
+        encode_fixed32_le(_bytes.data() + kWkbHeaderSize, 1);
     }
 
     Status encode(const CellBoundary& boundary) {

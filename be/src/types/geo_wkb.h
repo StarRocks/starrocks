@@ -46,10 +46,12 @@ constexpr bool is_wkb_geometry_type(uint32_t code) {
            code <= static_cast<uint32_t>(WkbGeometryType::GEOMETRYCOLLECTION);
 }
 
-// ISO WKB starts with a one-byte byte order (0 big endian, 1 little endian), then the uint32 type code.
+// The type code follows the one-byte byte order (0 big endian, 1 little endian).
 constexpr size_t kWkbTypeOffset = sizeof(uint8_t);
-// An ISO XY POINT is that header followed by two doubles.
-constexpr size_t kWkbXyPointSize = kWkbTypeOffset + sizeof(uint32_t) + 2 * sizeof(double);
+// Every ISO WKB geometry starts with this header: the byte-order byte and the uint32 type code.
+constexpr size_t kWkbHeaderSize = kWkbTypeOffset + sizeof(uint32_t);
+// An ISO XY POINT is the header followed by two doubles.
+constexpr size_t kWkbXyPointSize = kWkbHeaderSize + 2 * sizeof(double);
 
 // True when wkb has the size and header of an ISO XY POINT in either byte order. inspect_geo_wkb accepts
 // every such payload, including POINT EMPTY (an all-NaN pair). Coordinate values are not checked.
