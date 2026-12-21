@@ -8279,10 +8279,12 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
 
         FunctionCallExpr functionCallExpr = new FunctionCallExpr(fullFunctionName,
                 new FunctionParams(false, visit(context.expression(), Expr.class)), pos);
+        // Rewrite the syntax sugars (e.g. boolor_agg -> bool_or) before the OVER clause, as an aggregate call does.
+        functionCallExpr = SyntaxSugars.parse(functionCallExpr);
         if (context.over() != null) {
             return buildOverClause(functionCallExpr, context.over(), pos);
         }
-        return SyntaxSugars.parse(functionCallExpr);
+        return functionCallExpr;
     }
 
     @Override
