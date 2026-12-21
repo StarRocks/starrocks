@@ -112,7 +112,7 @@ public:
 
     static int get_days_after_monday(JulianDate julian);
 
-    static bool is_leap(int year);
+    inline static bool is_leap(int year);
     // For historical reasons, our `is_leap` function treats year 0 as a non-leap year. However, in mathematics and
     // in the Julian representation, year 0 is considered a leap year. Therefore, when performing day shifts based on
     // the Julian representation, year 0 should be treated as a leap year.
@@ -126,7 +126,7 @@ public:
 
     inline static bool check(int year, int month, int day);
 
-    static JulianDate from_date(int year, int month, int day);
+    inline static JulianDate from_date(int year, int month, int day);
 
     // From Date Literal: 20100101
     static JulianDate from_date_literal(uint64_t date_literal);
@@ -309,6 +309,29 @@ JulianDate date::add(JulianDate date, int count) {
         }
         return from_date(year, month, day);
     }
+}
+
+bool date::is_leap(int year) {
+    return ((year % 4) == 0) && ((year % 100 != 0) || ((year % 400) == 0 && year));
+}
+
+JulianDate date::from_date(int year, int month, int day) {
+    JulianDate century;
+    JulianDate julian;
+
+    if (month > 2) {
+        month += 1;
+        year += 4800;
+    } else {
+        month += 13;
+        year += 4799;
+    }
+
+    century = year / 100;
+    julian = year * 365 - 32167;
+    julian += year / 4 - century + century / 4;
+    julian += 7834 * month / 256 + day;
+    return julian;
 }
 
 std::string date::to_string(int year, int month, int day) {

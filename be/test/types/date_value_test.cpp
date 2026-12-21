@@ -17,8 +17,10 @@
 
 #define private public
 
+#include <cstdio>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <type_traits>
 
 #include "types/date_value.h"
@@ -413,6 +415,55 @@ TEST(DateValueTest, to_string_buffer) {
     ASSERT_EQ('#', buf[0]);
 
     ASSERT_EQ(10, DateValue::max_string_length());
+}
+
+// The inline "YYYY-MM-DD" path of from_string() must decide exactly as the general parser does.
+TEST(DateValueTest, from_string_fast_path_matches_general) {
+    auto expect_same = [](const std::string& str) {
+        DateValue fast{0};
+        DateValue general{0};
+        bool fast_ok = fast.from_string(str.data(), str.size());
+        bool general_ok = general.from_string_general(str.data(), str.size());
+        ASSERT_EQ(general_ok, fast_ok) << str;
+        if (general_ok) {
+            ASSERT_EQ(general._julian, fast._julian) << str;
+        }
+    };
+
+    // Every day of a leap and a non-leap year, the century years, and year 0, which is_leap() treats as
+    // a non-leap year; plus the out-of-range months and days around them.
+    char buf[16];
+    for (int year : {0, 1, 4, 99, 100, 1582, 1900, 1970, 2000, 2023, 2024, 2100, 2400, 9999}) {
+        for (int month = 0; month <= 13; ++month) {
+            for (int day = 0; day <= 32; ++day) {
+                snprintf(buf, sizeof(buf), "%04d-%02d-%02d", year, month, day);
+                expect_same(buf);
+                // Every valid date of this shape takes the fast path.
+                JulianDate julian;
+                ASSERT_EQ(date::check(year, month, day), DateValue::parse_ten_byte_date(buf, &julian)) << buf;
+            }
+        }
+    }
+
+    // Other separators, a digit or a non-digit in the wrong place at each position, and other lengths.
+    const std::string base = "2024-02-29";
+    for (char sep : {'/', '.', ' ', 'x', '\0', static_cast<char>(0x80), static_cast<char>(0xff)}) {
+        std::string str = base;
+        str[4] = sep;
+        str[7] = sep;
+        expect_same(str);
+    }
+    for (size_t pos = 0; pos < base.size(); ++pos) {
+        for (char c : {'0', '9', '-', ' ', '/', ':', 'a', static_cast<char>(0x80)}) {
+            std::string str = base;
+            str[pos] = c;
+            expect_same(str);
+        }
+    }
+    for (const char* str : {"", "2024-2-29", " 2024-02-29", "2024-02-29 ", "2024-02-29T", "2024-02-29 01:02:03",
+                            "20240229", "24-02-29", "2024-02-2", "2024-002-29"}) {
+        expect_same(str);
+    }
 }
 
 } // namespace starrocks

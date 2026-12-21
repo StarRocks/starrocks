@@ -38,10 +38,6 @@ static constexpr int quarter_month_day_offset[13] = {
 const DateValue DateValue::MAX_DATE_VALUE{date::MAX_DATE};
 const DateValue DateValue::MIN_DATE_VALUE{date::MIN_DATE};
 
-void DateValue::from_date(int year, int month, int day) {
-    _julian = date::from_date(year, month, day);
-}
-
 int32_t DateValue::to_date_literal() const {
     int year, month, day;
     to_date(&year, &month, &day);
@@ -106,7 +102,7 @@ uint24_t DateValue::to_mysql_date() const {
     return {(uint32_t)(y << 9) | (m << 5) | (d)};
 }
 
-bool DateValue::from_string(const char* date_str, size_t len) {
+bool DateValue::from_string_general(const char* date_str, size_t len) {
     int year, month, day;
     // try to obtain year, month, day.
     if (!date::from_string_to_date(date_str, len, &year, &month, &day)) {

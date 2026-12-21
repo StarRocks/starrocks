@@ -61,6 +61,12 @@ public:
 
     bool from_string(const char* date_str, size_t len);
 
+    // from_string() for everything but its "YYYY-MM-DD" fast path.
+    bool from_string_general(const char* date_str, size_t len);
+
+    // The "YYYY-MM-DD" fast path of from_string(); `str` has ten bytes.
+    static bool parse_ten_byte_date(const char* str, JulianDate* julian);
+
     inline void to_date(int* year, int* month, int* day) const;
 
     bool get_weeks_of_year_with_cache(int* weeks) const;
@@ -137,6 +143,38 @@ DateValue DateValue::from_days_since_unix_epoch(int days_since_unix_epoch) {
     DateValue dv;
     dv._julian = days_since_unix_epoch + date::UNIX_EPOCH_JULIAN;
     return dv;
+}
+
+inline void DateValue::from_date(int year, int month, int day) {
+    _julian = date::from_date(year, month, day);
+}
+
+// Ten bytes shaped like "YYYY-MM-DD" (any non-digit as separator) are the common case and the first
+// shape date::from_string_to_datetime() tries. Parse them inline with the same checks; returns false for
+// anything else, including an invalid month or day, which the general parser then decides as before.
+inline bool DateValue::parse_ten_byte_date(const char* str, JulianDate* julian) {
+    const auto digit = [str](int i) { return static_cast<uint32_t>(static_cast<unsigned char>(str[i])) - '0'; };
+    const uint32_t y0 = digit(0), y1 = digit(1), y2 = digit(2), y3 = digit(3);
+    const uint32_t m0 = digit(5), m1 = digit(6), d0 = digit(8), d1 = digit(9);
+    if (!(y0 <= 9 && y1 <= 9 && y2 <= 9 && y3 <= 9 && m0 <= 9 && m1 <= 9 && d0 <= 9 && d1 <= 9 && digit(4) > 9 &&
+          digit(7) > 9)) {
+        return false;
+    }
+    const int year = y0 * 1000 + y1 * 100 + y2 * 10 + y3;
+    const int month = m0 * 10 + m1;
+    const int day = d0 * 10 + d1;
+    if (month < 1 || month > 12 || day < 1 || day > DAYS_IN_MONTH[date::is_leap(year)][month]) {
+        return false;
+    }
+    *julian = date::from_date(year, month, day);
+    return true;
+}
+
+inline bool DateValue::from_string(const char* date_str, size_t len) {
+    if (len == 10 && parse_ten_byte_date(date_str, &_julian)) {
+        return true;
+    }
+    return from_string_general(date_str, len);
 }
 
 inline int32_t DateValue::to_days_since_unix_epoch() const {
