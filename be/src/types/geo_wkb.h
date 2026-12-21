@@ -86,4 +86,15 @@ struct GeoWkbInfo {
 // Allocation-free; recursion is capped at 64 even if a caller supplies a larger limit.
 StatusOr<GeoWkbInfo> inspect_geo_wkb(Slice wkb, const GeoWkbLimits& limits = {});
 
+// A structural check with the default limits needs no coordinate decoding for an ISO XY POINT.
+inline Status validate_geo_wkb_structure(Slice wkb) {
+    constexpr GeoWkbLimits kLimits;
+    // The fast path is only correct if inspect_geo_wkb accepts every such POINT under the default limits.
+    static_assert(kLimits.max_bytes >= kWkbXyPointSize && kLimits.max_depth >= 1 && kLimits.max_components >= 1 &&
+                          kLimits.max_coordinates >= 1,
+                  "the default GeoWkbLimits must admit an ISO XY POINT");
+    if (is_iso_xy_point(wkb)) return Status::OK();
+    return inspect_geo_wkb(wkb, kLimits).status();
+}
+
 } // namespace starrocks
