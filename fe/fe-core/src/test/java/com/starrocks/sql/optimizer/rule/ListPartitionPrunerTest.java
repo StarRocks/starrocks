@@ -116,6 +116,21 @@ public class ListPartitionPrunerTest {
         pruner = new ListPartitionPruner(columnToPartitionValuesMap, columnToNullPartitions, conjuncts, null, null);
     }
 
+    @Test
+    public void testDoubleInWithNegativeZeroAndWideIntegers() throws AnalysisException {
+        ColumnRefOperator id = new ColumnRefOperator(1, IntegerType.BIGINT, "id", false);
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> values = new ConcurrentSkipListMap<>();
+        values.put(new IntLiteral(0, IntegerType.BIGINT), Set.of(1L));
+        values.put(new IntLiteral(1L << 53, IntegerType.BIGINT), Set.of(2L));
+        values.put(new IntLiteral((1L << 53) + 1, IntegerType.BIGINT), Set.of(3L));
+        values.put(new IntLiteral(1, IntegerType.BIGINT), Set.of(4L));
+        ScalarOperator predicate = new InPredicateOperator(new CastOperator(FloatType.DOUBLE, id, true),
+                ConstantOperator.createDouble(0x1.0p53), ConstantOperator.createDouble(-0.0));
+        ListPartitionPruner listPruner = new ListPartitionPruner(Map.of(id, values), Map.of(id, Set.of()),
+                List.of(predicate), null);
+        Assertions.assertEquals(Set.of(1L, 2L, 3L), Set.copyOf(listPruner.prune()));
+    }
+
     private ListPartitionPruner charPruner(ScalarOperator predicate) {
         ConcurrentNavigableMap<LiteralExpr, Set<Long>> values = new ConcurrentSkipListMap<>();
         values.put(new StringLiteral("hello world"), Sets.newHashSet(1L));

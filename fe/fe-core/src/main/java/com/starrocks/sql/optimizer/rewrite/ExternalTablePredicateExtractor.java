@@ -43,12 +43,16 @@ public class ExternalTablePredicateExtractor {
     private static Set<PrimitiveType> MYSQL_CAST_TYPE = ImmutableSet.of(PrimitiveType.DATE, PrimitiveType.CHAR,
             PrimitiveType.DATETIME, PrimitiveType.DECIMALV2, PrimitiveType.DOUBLE, PrimitiveType.FLOAT, PrimitiveType.JSON);
 
-    private final boolean isMySQL;
+    public enum Dialect {
+        MYSQL, POSTGRESQL, OTHER
+    }
+
+    private final Dialect dialect;
     private List<ScalarOperator> pushedPredicates = new LinkedList<>();
     private List<ScalarOperator> reservedPredicates = new LinkedList<>();
 
-    public ExternalTablePredicateExtractor(boolean isMySQL) {
-        this.isMySQL = isMySQL;
+    public ExternalTablePredicateExtractor(Dialect dialect) {
+        this.dialect = dialect;
     }
 
     public ScalarOperator getPushPredicate() {
@@ -180,7 +184,12 @@ public class ExternalTablePredicateExtractor {
 
         @Override
         public Boolean visitCastOperator(CastOperator op, Void context) {
-            if (!op.isImplicit() && isMySQL && !MYSQL_CAST_TYPE.contains(op.getType().getPrimitiveType())) {
+            // PostgreSQL requires DOUBLE PRECISION, and stripping an implicit cast can change equality.
+            if (dialect == Dialect.POSTGRESQL && op.getType().isDouble()) {
+                return false;
+            }
+            if (!op.isImplicit() && dialect == Dialect.MYSQL &&
+                    !MYSQL_CAST_TYPE.contains(op.getType().getPrimitiveType())) {
                 return false;
             }
             return visitAllChildren(op, context);

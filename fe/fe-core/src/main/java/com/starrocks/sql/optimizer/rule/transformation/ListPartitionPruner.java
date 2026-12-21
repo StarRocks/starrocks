@@ -32,6 +32,7 @@ import com.starrocks.sql.analyzer.ExpressionAnalyzer;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprUtils;
+import com.starrocks.sql.ast.expression.FloatLiteral;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.LiteralExprFactory;
 import com.starrocks.sql.ast.expression.SlotRef;
@@ -808,7 +809,8 @@ public class ListPartitionPruner implements PartitionPruner {
     private ConcurrentNavigableMap<LiteralExpr, Set<Long>> getCastPartitionValueMap(CastOperator castOperator,
                                             ConcurrentNavigableMap<LiteralExpr, Set<Long>> partitionValueMap,
                                             Set<Long> unconverted) {
-        ConcurrentNavigableMap<LiteralExpr, Set<Long>> newPartitionValueMap = new ConcurrentSkipListMap<>();
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> newPartitionValueMap = castOperator.getType().isFloatingPointType()
+                ? new ConcurrentSkipListMap<>(ListPartitionPruner::compareFloatingKeys) : new ConcurrentSkipListMap<>();
 
         for (Map.Entry<LiteralExpr, Set<Long>> entry : partitionValueMap.entrySet()) {
             LiteralExpr key = entry.getKey();
@@ -823,6 +825,15 @@ public class ListPartitionPruner implements PartitionPruner {
             partitions.addAll(entry.getValue());
         }
         return newPartitionValueMap;
+    }
+
+    private static int compareFloatingKeys(LiteralExpr left, LiteralExpr right) {
+        // SQL equality groups both signs of zero, unlike Double.compare in FloatLiteral.
+        if (left instanceof FloatLiteral && right instanceof FloatLiteral &&
+                left.getDoubleValue() == right.getDoubleValue()) {
+            return 0;
+        }
+        return left.compareLiteral(right);
     }
 
     private static ConstantOperator evaluateConstant(ScalarOperator operator) {

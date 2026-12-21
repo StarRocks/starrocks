@@ -38,6 +38,15 @@ public class JDBCIdentifierQuoteTest extends ConnectorPlanTestBase {
     }
 
     @Test
+    public void testPostgreSQLDoubleCastStaysLocal() throws Exception {
+        String plan = getFragmentPlan("select a from jdbc_postgres.partitioned_db0.tbl0 " +
+                "where cast(cast(a as bigint) as double) = cast('9007199254740992' as double) and c = 1");
+        assertContains(plan, "predicates: CAST(CAST(a AS BIGINT) AS DOUBLE) =");
+        assertContains(plan, "WHERE (\"c\" = 1)");
+        Assertions.assertFalse(plan.lines().anyMatch(line -> line.contains("QUERY:") && line.contains("DOUBLE")), plan);
+    }
+
+    @Test
     public void testMySQLIdentifierQuote() throws Exception {
         String sql = "select a, b from jdbc0.partitioned_db0.tbl0";
         String plan = getFragmentPlan(sql);
