@@ -618,6 +618,24 @@ products: [oss, enterprise, cloud, anywhere]
 - 类型：Gauge
 - 描述：当前 FE 上低基数全局字典缓存（`CacheDictManager`）中缓存的字典数据总字节数。由缓存精确统计（非采样），统计的是序列化后的字典数据大小，是实际堆内存占用的下界。该缓存以此字节大小为上界，由配置项 `low_cardinality_dict_cache_max_bytes` 控制。
 
+## `low_cardinality_dict_collect_latency_ms`
+
+- 单位：毫秒
+- 类型：Histogram
+- 描述：当前 FE 每次采集低基数全局字典的耗时，即对该列所在表的 tablet 元数据做一次 `dict_merge` 扫描的耗时，包括失败的采集。耗时随表的 tablet 数增长。每个 FE 各自采集字典，因此需要查看每个 FE。
+
+## `low_cardinality_dict_collect_total`
+
+- 单位：个
+- 类型：Counter
+- 描述：当前 FE 上低基数全局字典采集的总次数，按 `result` 打标签：`collected`（成功构建了字典）、`no_dict`（该列不能使用字典：不是低基数字符串列，或取值数、字节数过多）、`empty`（BE 未返回统计行）、`failed`（采集出错）。每次采集都会扫描表的 tablet 元数据，因此在 tablet 数很多的表上采集频率上升，很可能是查询卡顿的原因。可与 `low_cardinality_dict_invalidate_total` 对照，查看是什么触发了采集。
+
+## `low_cardinality_dict_invalidate_total`
+
+- 单位：个
+- 类型：Counter
+- 描述：当前 FE 上被丢弃的低基数全局字典缓存的总数，按 `reason` 打标签：`out_of_date`（查询规划时发现字典比表的数据旧，例如导入之后）、`removed`（字典被显式删除：导入写入了新的值或使用了旧字典、Schema Change、INSERT OVERWRITE 等分区替换）、`json_subfield`（向表导入时丢弃了 JSON 列子字段的字典）。被丢弃的字典会在下一次查询需要时重新采集。只有 `removed` 计入字典抖动保护（`dict_thrash_guard_threshold`）。
+
 ## `max_disk_io_util_percent`
 
 - 单位：-

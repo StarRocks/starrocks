@@ -35,6 +35,7 @@ import com.starrocks.common.Status;
 import com.starrocks.common.ThreadPoolManager;
 import com.starrocks.memory.MemoryTrackable;
 import com.starrocks.memory.estimate.Estimator;
+import com.starrocks.metric.MetricRepo;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.common.MetaUtils;
@@ -55,6 +56,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 
 import static com.starrocks.statistic.StatisticExecutor.queryDictSync;
 
@@ -150,6 +152,8 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
                         @NonNull ColumnIdentifier columnIdentifier,
                         @NonNull Executor executor) {
                     CompletableFuture<Optional<ColumnDict>> future = CompletableFuture.supplyAsync(() -> {
+                        long startNanos = System.nanoTime();
+                        String collectResult = COLLECT_FAILED;
                         try {
                             long tableId = columnIdentifier.getTableId();
                             ColumnId columnName = columnIdentifier.getColumnName();
@@ -158,12 +162,17 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
                             if (result.second.isGlobalDictError()) {
                                 LOG.debug("{}-{} isn't low cardinality string column", tableId, columnName);
                                 NO_DICT_STRING_COLUMNS.add(columnIdentifier);
+                                collectResult = COLLECT_NO_DICT;
                                 return Optional.empty();
                             } else {
                                 // check TStatisticData is not empty, There may be no such column Statistics in BE
                                 if (!result.first.isEmpty()) {
-                                    return deserializeColumnDict(tableId, columnName, result.first.get(0));
+                                    Optional<ColumnDict> dict = deserializeColumnDict(tableId, columnName,
+                                            result.first.get(0));
+                                    collectResult = dict.isPresent() ? COLLECT_COLLECTED : COLLECT_NO_DICT;
+                                    return dict;
                                 } else {
+                                    collectResult = COLLECT_EMPTY;
                                     return Optional.empty();
                                 }
                             }
@@ -172,6 +181,8 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
                             throw e;
                         } catch (Exception e) {
                             throw new CompletionException(e);
+                        } finally {
+                            recordCollect(collectResult, startNanos);
                         }
                     }, executor);
                     // Rejected columns are also in NO_DICT_STRING_COLUMNS (which short-circuits lookups),
@@ -201,6 +212,41 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
                     ENTRY_OVERHEAD_BYTES + value.map(ColumnDict::getByteSize).orElse(0))
             .executor(ThreadPoolManager.getStatsCacheThread())
             .buildAsync(dictLoader);
+
+    // Label values of low_cardinality_dict_collect_total: a usable dict; a column that cannot have one (not a
+    // low-cardinality string column, too many values or too many bytes); no statistics row from the BE; an error.
+    @VisibleForTesting
+    static final String COLLECT_COLLECTED = "collected";
+    @VisibleForTesting
+    static final String COLLECT_NO_DICT = "no_dict";
+    @VisibleForTesting
+    static final String COLLECT_EMPTY = "empty";
+    @VisibleForTesting
+    static final String COLLECT_FAILED = "failed";
+    // Label values of low_cardinality_dict_invalidate_total: the planner found the dict older than the table's dict
+    // version (a load, a new loaded partition); or removeGlobalDict dropped it (a load that added values, schema
+    // change, partition replacement, invalidate_global_dict). Only "removed" counts toward the thrash guard.
+    @VisibleForTesting
+    static final String INVALIDATE_OUT_OF_DATE = "out_of_date";
+    @VisibleForTesting
+    static final String INVALIDATE_REMOVED = "removed";
+    // Every load into a table drops the dicts of its JSON columns' subfields (removeGlobalDictForJson).
+    @VisibleForTesting
+    static final String INVALIDATE_JSON_SUBFIELD = "json_subfield";
+
+    private static void recordCollect(String result, long startNanos) {
+        if (MetricRepo.hasInit) {
+            MetricRepo.HISTO_LOW_CARDINALITY_DICT_COLLECT_LATENCY_MS.update(
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos));
+            MetricRepo.COUNTER_LOW_CARDINALITY_DICT_COLLECT.getMetric(result).increase(1L);
+        }
+    }
+
+    private static void recordInvalidate(String reason) {
+        if (MetricRepo.hasInit) {
+            MetricRepo.COUNTER_LOW_CARDINALITY_DICT_INVALIDATE.getMetric(reason).increase(1L);
+        }
+    }
 
     private Optional<ColumnDict> deserializeColumnDict(long tableId, ColumnId columnName, TStatisticData statisticData) {
         if (statisticData.dict == null) {
@@ -293,8 +339,12 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
                 LOG.debug("Invalidate column {} dict cache because don't present", columnName);
                 dictStatistics.synchronous().invalidate(columnIdentifier);
             } else if (realResult.get().getVersion() < versionTime) {
-                LOG.debug("Invalidate column {} dict cache because out of date", columnName);
+                // INFO, like "remove dict" below: this is the other way a dict is dropped, and the thrash guard
+                // does not see it.
+                LOG.info("invalidate dict for table:{} column:{} because it is out of date: dict version {} < {}",
+                        tableId, columnName, realResult.get().getVersion(), versionTime);
                 dictStatistics.synchronous().invalidate(columnIdentifier);
+                recordInvalidate(INVALIDATE_OUT_OF_DATE);
             } else {
                 return true;
             }
@@ -359,6 +409,7 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
 
         LOG.info("remove dict for table:{} column:{}", tableId, columnName);
         dictStatistics.synchronous().invalidate(columnIdentifier);
+        recordInvalidate(INVALIDATE_REMOVED);
 
         // A real present->invalidated transition just happened (the containsKey guard above skips the
         // no-op case where the dictionary is already absent). Record it and, if this column keeps
@@ -637,6 +688,7 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
         }
         for (ColumnIdentifier column : toRemove) {
             dictStatistics.synchronous().invalidate(column);
+            recordInvalidate(INVALIDATE_JSON_SUBFIELD);
         }
     }
 
