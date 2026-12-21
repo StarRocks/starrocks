@@ -87,6 +87,9 @@ public final class ScanAppliedConjuncts {
         }
         if (scanStatistics != null && scanStatistics.getStatsSource() == Statistics.StatsSource.ANALYZE_PARTITIONS) {
             // The per-partition ANALYZE rows of this branch do not report their applied conjuncts.
+            if (!(operator instanceof LogicalScanOperator scan)) {
+                return List.of();
+            }
             Predicate<ScalarOperator> applied = ANALYZED_PARTITIONS.resolve(scan, scanStatistics, sessionVariable);
             return applied == null ? List.of() : conjuncts.stream().filter(applied).toList();
         }

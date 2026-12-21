@@ -364,75 +364,6 @@ public class HybridScanStatsPolicyTest {
         assertEquals(0, sources.metadataCalls);
         assertEquals(100, result.scanStatistics().getOutputRowCount(), 0.001);
     }
-<<<<<<< HEAD
-    @Test
-    public void testFileSourceBudgetAndAnalyzedDistribution() {
-        ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
-        FakeSources sources = new FakeSources(metadata(false));
-        sources.partitionPlan = plan(1, () -> {
-            sources.partitionCollectCalls++;
-            return Statistics.buildFrom(metadata(false, List.of(eq)))
-                    .setRowCountGranularity(Statistics.RowCountGranularity.PARTITION).build();
-        });
-        ScanStatsResult result = estimate(request(true, eq), sources);
-        assertEquals(5000, result.scanStatistics().getOutputRowCount());
-        assertEquals(10, result.scanStatistics().getColumnStatistic(C1).getDistinctValuesCount());
-        assertEquals(List.of(eq), result.scanStatistics().getAppliedConjuncts());
-        assertEquals(0, sources.metadataCalls);
-        assertEquals(1, sources.partitionCollectCalls);
-        // paired with the ANALYZE distribution: the bounds of the other conjuncts' columns are asked for
-        assertTrue(sources.fileRequest.predicateColumnBounds());
-
-        // 1,000,000 entries at 20 us are 20 s: over the 1 s scan budget
-        sources.partitionPlan = plan(1_000_000, () -> {
-            throw new AssertionError("An over-budget source must not be collected");
-        });
-        result = estimate(request(true, eq), sources);
-        assertEquals(Statistics.StatsSource.ANALYZE, result.scanStatistics().getStatsSource());
-    }
-
-    @Test
-    public void testInterpolatedPartitionConjunctIsLeftToThePartitionRowsWhenTheyAnswer() {
-        // a range on day(ts) that may keep a day in part. The exact collection declines at the partly kept day; the
-        // estimating one interpolates it.
-        ScalarOperator tsGe = new BinaryPredicateOperator(BinaryType.GE, TS, ConstantOperator.createInt(10));
-        Statistics interpolated = Statistics.buildFrom(metadata(false, List.of(tsGe)))
-                .setEstimatedConjuncts(List.of(tsGe))
-                .setRowCountGranularity(Statistics.RowCountGranularity.PARTITION).build();
-        int[] calls = new int[2];
-        ScanStatsPlan plan = new ScanStatsPlan("key", new ScanStatsWork(0, 1, false), List.of(tsGe), List.of(tsGe),
-                (deadline, interpolate) -> {
-                    calls[interpolate ? 0 : 1]++;
-                    return interpolate ? interpolated : null;
-                });
-
-        // the per-partition ANALYZE rows answer: only the exact count is asked for, and they estimate the range
-        FakeSources sources = new FakeSources(metadata(false));
-        sources.partitionRows = 25;
-        sources.partitionPlan = plan;
-        ScanStatsResult result = estimate(request(true, tsGe, false), sources);
-        assertEquals(25, result.scanStatistics().getOutputRowCount(), 0.001);
-        assertEquals(0, calls[0]);
-        assertEquals(1, calls[1]);
-
-        // they cannot answer (a bound they do not resolve): the interpolated count is absorbed
-        sources = new FakeSources(metadata(false));
-        sources.partitionPlan = plan;
-        result = estimate(request(true, tsGe, false), sources);
-        assertEquals(5000, result.scanStatistics().getOutputRowCount(), 0.001);
-        assertEquals(Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE, result.scanStatistics().getStatsSource());
-        assertEquals(1, calls[0]);
-
-        // a count that is exact anyway stands either way
-        sources = new FakeSources(metadata(false));
-        sources.partitionRows = 25;
-        sources.partitionPlan = plan(1, () -> Statistics.buildFrom(metadata(false, List.of(tsGe)))
-                .setRowCountGranularity(Statistics.RowCountGranularity.PARTITION).build());
-        result = estimate(request(true, tsGe, false), sources);
-        assertEquals(5000, result.scanStatistics().getOutputRowCount(), 0.001);
-    }
-=======
->>>>>>> ecdad05 ([Feature] Count Iceberg scan rows from table metadata and retire the file-level source (#87640))
 
     @Test
     public void testZeroBudgetDoesNotPrepareFileSource() {
@@ -533,31 +464,6 @@ public class HybridScanStatsPolicyTest {
         sources.hasAnalyze = false;
         assertEquals(7, estimate(request(true), sources).scanStatistics().getColumnStatistic(TS)
                 .getDistinctValuesCount(), 0.001);
-    }
-
-    @Test
-    public void testBudgetIsReadWhenTheFileSourceStarts() {
-        // the budget is read when the collection starts, after the ANALYZE statistics are looked up
-        ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
-        FakeSources sources = new FakeSources(metadata(false));
-        sources.partitionPlan = plan(1, () -> {
-            sources.partitionCollectCalls++;
-            return Statistics.buildFrom(metadata(false, List.of(eq)))
-                    .setRowCountGranularity(Statistics.RowCountGranularity.PARTITION).build();
-        });
-        Config.external_scan_stats_planning_budget_ms = 0;
-        sources.onAnalyzed = () -> Config.external_scan_stats_planning_budget_ms = 1000;
-        estimate(request(true, eq), sources);
-        assertEquals(1, sources.partitionCollectCalls);
-
-        FakeSources off = new FakeSources(metadata(false));
-        off.partitionPlan = plan(1, () -> {
-            throw new AssertionError("the file-level source was turned off before it started");
-        });
-        Config.external_scan_stats_planning_budget_ms = 1000;
-        off.onAnalyzed = () -> Config.external_scan_stats_planning_budget_ms = 0;
-        estimate(request(true, eq), off);
-        assertEquals(null, off.fileRequest);
     }
 
     @Test

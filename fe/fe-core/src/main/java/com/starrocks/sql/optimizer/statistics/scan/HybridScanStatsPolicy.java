@@ -113,34 +113,6 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
                 metadata.getRowCountGranularity() == Statistics.RowCountGranularity.PARTITION);
     }
 
-<<<<<<< HEAD
-    // Whether the per-partition ANALYZE rows can estimate the scan predicate, asked at most once per scan.
-    private static final class PartitionRows {
-        private final ScanStatsRequest request;
-        private final ScanStatsSources sources;
-        private final Statistics analyzed;
-        private final PartitionSourceRanges ranges;
-        private Boolean cannotAnswer;
-
-        PartitionRows(ScanStatsRequest request, ScanStatsSources sources, Statistics analyzed,
-                      PartitionSourceRanges ranges) {
-            this.request = request;
-            this.sources = sources;
-            this.analyzed = analyzed;
-            this.ranges = ranges;
-        }
-
-        boolean cannotAnswer() {
-            if (cannotAnswer == null) {
-                cannotAnswer = request.predicate() == null
-                        || Double.isNaN(sources.analyzedPartitionRows(request, analyzed, ranges));
-            }
-            return cannotAnswer;
-        }
-    }
-
-=======
->>>>>>> ecdad05 ([Feature] Count Iceberg scan rows from table metadata and retire the file-level source (#87640))
     // `applied`: the conjuncts applied exactly. A partition-granular count applies them exactly whatever the
     // transform, so an applied conjunct on a transformed column counts as absorbed there too.
     static boolean hasPartitionConjunctNotAbsorbed(ScanStatsRequest request, List<ScalarOperator> applied,
