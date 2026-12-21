@@ -272,6 +272,11 @@ public enum ErrorCode {
             "Access denied; User %s matches more than one LDAP user when ignoring case. " +
                     "The conflicting user names are in the FE log; an administrator must remove all " +
                     "but one of them, or set authentication_ldap_case_insensitive = false"),
+    ERR_ACCESS_DENIED_DML_UNDER_POLICY(5210, new byte[] {'4', '2', '0', '0', '0'},
+            "Access denied; %s is not allowed on table %s because a %s policy on it applies to this user"),
+    ERR_ACCESS_DENIED_INSERT_UNDER_UNCHECKABLE_POLICY(5211, new byte[] {'4', '2', '0', '0', '0'},
+            "Access denied; INSERT is not allowed on table %s: the row access policy on it that applies to this user "
+                    + "cannot be checked on the rows an INSERT writes, as %s"),
 
     /**
      * 5300 - 5399: Lock and Transaction

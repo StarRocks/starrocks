@@ -279,6 +279,25 @@ For External Catalog, you can reuse external services (such as Hive Service) for
    - When the property is not set, the catalog follows the FE configuration item `ranger_hive_catalog_prefix_enabled` (default `false`). Catalogs that do not set `ranger.plugin.hive.service.name` ignore this property.
    - The separator between the catalog name and the database name is the FE configuration item `ranger_hive_catalog_prefix_separator` (default `_`). It is global because every catalog that shares one Ranger Service must use the same separator.
 
+## Masking and row-level filter policies on writes
+
+A masking or row-level filter policy that applies to a user on a table also governs the INSERT, UPDATE, DELETE, and MERGE INTO statements the user runs on that table. This applies to tables in the default catalog and in external catalogs.
+
+| Policy on the target table | INSERT | UPDATE | DELETE | MERGE INTO |
+| -------------------------- | ------ | ------ | ------ | ---------- |
+| Masking | Refused | Refused | Refused | Refused |
+| Row-level filter | Each written row is checked against the filter | Refused | Deletes only the rows the filter lets the user see | Refused |
+
+- An INSERT under a row-level filter fails on the first row that the filter does not keep, including a row for which the filter evaluates to NULL, and writes no rows.
+- Under a row-level filter, the following INSERT statements are refused because they can change rows that already exist:
+  - INSERT OVERWRITE.
+  - INSERT into a Primary Key, Unique Key, or Aggregate table.
+  - INSERT into any table other than a Duplicate Key, Iceberg, or Hive table.
+- An INSERT is also refused when its row-level filter reads other tables (contains a subquery) or reads an AUTO_INCREMENT column, because these cannot be checked on the rows before they are written.
+- A DELETE under a row-level filter is refused on a Duplicate Key, Aggregate, or Unique Key table, because such a DELETE removes rows by its conditions without reading them.
+- The tables that UPDATE ... FROM, DELETE ... USING, MERGE INTO ... USING, and their subqueries read are filtered and masked as they are in a query.
+- A refused statement returns error 5210 or 5211.
+
 ## What to do next
 
 After adding a StarRocks Service, you can click the service to create access control policies for the service and assign different permissions to different users or user groups. When users access StarRocks data, access control will be implemented based on these policies.

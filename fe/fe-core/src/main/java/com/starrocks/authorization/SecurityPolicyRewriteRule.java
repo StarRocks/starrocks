@@ -14,12 +14,20 @@
 
 package com.starrocks.authorization;
 
+import com.google.common.collect.MapMaker;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.TableName;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.analyzer.Authorizer;
 import com.starrocks.sql.ast.AstTraverser;
+import com.starrocks.sql.ast.DeleteStmt;
+import com.starrocks.sql.ast.InsertStmt;
+import com.starrocks.sql.ast.MergeIntoStmt;
+import com.starrocks.sql.ast.MergeWhenClause;
+import com.starrocks.sql.ast.MergeWhenMatchedUpdateClause;
+import com.starrocks.sql.ast.MergeWhenNotMatchedInsertClause;
+import com.starrocks.sql.ast.ParseNode;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.Relation;
 import com.starrocks.sql.ast.SelectList;
@@ -27,6 +35,7 @@ import com.starrocks.sql.ast.SelectListItem;
 import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.TableRelation;
+import com.starrocks.sql.ast.UpdateStmt;
 import com.starrocks.sql.ast.ViewRelation;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.SlotRef;
@@ -36,17 +45,108 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 public class SecurityPolicyRewriteRule {
+    /**
+     * The INSERT, UPDATE, DELETE and MERGE INTO statements markRelationsForRewrite marked: their target is subject to
+     * the user's security policies (DmlTargetPolicyCheck, DeleteAnalyzer, InsertPlanner). The target is not a relation
+     * before analysis, and AST nodes take no new state after parsing, so the mark is kept here, by identity. The keys
+     * are weak: a statement is forgotten once nothing refers to it any more.
+     */
+    private static final Set<StatementBase> DML_TARGETS_UNDER_POLICY =
+            Collections.newSetFromMap(new MapMaker().weakKeys().makeMap());
+
     public static void markRelationsForRewrite(StatementBase statement) {
-        new AstTraverser<Void, Void>() {
-            @Override
-            public Void visitRelation(Relation relation, Void context) {
-                relation.setNeedRewrittenByPolicy(true);
-                return null;
+        new PolicyRelationMarker().visit(statement);
+    }
+
+    /**
+     * Whether markRelationsForRewrite marked this INSERT, UPDATE, DELETE or MERGE INTO, i.e. it comes from a client
+     * and its target is subject to its user's security policies. Statements the FE runs on its own are not marked.
+     */
+    public static boolean isTargetUnderPolicy(StatementBase statement) {
+        return statement != null && DML_TARGETS_UNDER_POLICY.contains(statement);
+    }
+
+    /**
+     * Marks every relation it reaches. An UPDATE, DELETE or MERGE INTO has no QueryStatement before analysis (the
+     * analyzer builds it), so the default traversal reaches none of its relations: visit what the user wrote,
+     * which the analyzers reuse as is in the query they build. An INSERT, UPDATE, DELETE or MERGE INTO is marked
+     * itself for its target (isTargetUnderPolicy).
+     */
+    private static class PolicyRelationMarker extends AstTraverser<Void, Void> {
+        @Override
+        public Void visitRelation(Relation relation, Void context) {
+            relation.setNeedRewrittenByPolicy(true);
+            return null;
+        }
+
+        @Override
+        public Void visitInsertStatement(InsertStmt statement, Void context) {
+            // The query an INSERT writes is analyzed as is: the default traversal marks its relations.
+            DML_TARGETS_UNDER_POLICY.add(statement);
+            return super.visitInsertStatement(statement, context);
+        }
+
+        @Override
+        public Void visitUpdateStatement(UpdateStmt statement, Void context) {
+            DML_TARGETS_UNDER_POLICY.add(statement);
+            if (statement.getQueryStatement() == null) {
+                visitAll(statement.getCommonTableExpressions());
+                visitAll(statement.getFromRelations());
+                visitIfPresent(statement.getWherePredicate());
+                if (statement.getAssignments() != null) {
+                    statement.getAssignments().forEach(a -> visitIfPresent(a.getExpr()));
+                }
             }
-        }.visit(statement);
+            return super.visitUpdateStatement(statement, context);
+        }
+
+        @Override
+        public Void visitDeleteStatement(DeleteStmt statement, Void context) {
+            DML_TARGETS_UNDER_POLICY.add(statement);
+            if (statement.getQueryStatement() == null) {
+                visitAll(statement.getCommonTableExpressions());
+                visitAll(statement.getUsingRelations());
+                visitIfPresent(statement.getWherePredicate());
+            }
+            return super.visitDeleteStatement(statement, context);
+        }
+
+        @Override
+        public Void visitMergeIntoStatement(MergeIntoStmt statement, Void context) {
+            DML_TARGETS_UNDER_POLICY.add(statement);
+            if (statement.getQueryStatement() == null) {
+                visitIfPresent(statement.getSourceRelation());
+                visitIfPresent(statement.getMergeCondition());
+                if (statement.getWhenClauses() != null) {
+                    for (MergeWhenClause clause : statement.getWhenClauses()) {
+                        visitIfPresent(clause.getOptionalCondition());
+                        if (clause instanceof MergeWhenMatchedUpdateClause update && update.getAssignments() != null) {
+                            update.getAssignments().forEach(a -> visitIfPresent(a.getExpr()));
+                        } else if (clause instanceof MergeWhenNotMatchedInsertClause insert
+                                && insert.getValues() != null) {
+                            insert.getValues().forEach(this::visitIfPresent);
+                        }
+                    }
+                }
+            }
+            return super.visitMergeIntoStatement(statement, context);
+        }
+
+        private void visitIfPresent(ParseNode node) {
+            if (node != null) {
+                visit(node);
+            }
+        }
+
+        private void visitAll(List<? extends ParseNode> nodes) {
+            if (nodes != null) {
+                nodes.forEach(this::visit);
+            }
+        }
     }
 
     public static QueryStatement buildView(ConnectContext context, Relation relation, TableName tableName) {

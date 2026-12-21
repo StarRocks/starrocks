@@ -15,18 +15,19 @@
 package com.starrocks.sql;
 
 import com.starrocks.authorization.NativeAccessController;
+import com.starrocks.authorization.SecurityPolicyRewriteRule;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
+import com.starrocks.common.ErrorCode;
+import com.starrocks.common.ErrorReportException;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.common.util.concurrent.lock.LockManager;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.Authorizer;
-import com.starrocks.sql.ast.AstTraverser;
-import com.starrocks.sql.ast.Relation;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
@@ -62,6 +63,7 @@ public class WholePhaseLockPolicyTest extends PlanTestBase {
     private static final String MAP_DB = "test_policy_lock_map";
     private static final String GUARDED = "test.t_policy_lock";
     private static final String VIEW = "test.v_policy_lock";
+    private static final String GUARDED_PK = "test.t_policy_lock_pk";
 
     private final Set<String> pruned = new CopyOnWriteArraySet<>();
     private final List<String> prunedWithoutLock = new CopyOnWriteArrayList<>();
@@ -74,6 +76,8 @@ public class WholePhaseLockPolicyTest extends PlanTestBase {
         starRocksAssert.useDatabase("test").withTable("CREATE TABLE " + GUARDED + " (k1 BIGINT, v1 BIGINT) "
                 + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
         starRocksAssert.withView("CREATE VIEW " + VIEW + " AS SELECT k1, v1 FROM " + GUARDED);
+        starRocksAssert.withTable("CREATE TABLE " + GUARDED_PK + " (k1 BIGINT, v1 BIGINT) "
+                + "PRIMARY KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
     }
 
     @BeforeEach
@@ -85,7 +89,7 @@ public class WholePhaseLockPolicyTest extends PlanTestBase {
         new MockUp<NativeAccessController>() {
             @Mock
             public Expr getRowAccessPolicy(Invocation invocation, ConnectContext context, TableName tableName) {
-                if (!"t_policy_lock".equalsIgnoreCase(tableName.getTbl())) {
+                if (!tableName.getTbl().toLowerCase().startsWith("t_policy_lock")) {
                     return invocation.proceed(context, tableName);
                 }
                 return SqlParser.parseSqlToExpr("EXISTS (SELECT 1 FROM " + MAP_DB + ".t_map m WHERE m.k = k1)",
@@ -121,19 +125,16 @@ public class WholePhaseLockPolicyTest extends PlanTestBase {
         connectContext.getSessionVariable().setCboUseDBLock(cboUseDBLock);
     }
 
-    /** Plans the way a client statement is planned: ConnectProcessor marks every relation for the policy rewrite. */
+    /**
+     * Plans the way a client statement is planned: ConnectProcessor marks every relation for the policy rewrite, and
+     * the target of an INSERT, UPDATE, DELETE or MERGE INTO.
+     */
     private static String planWithPolicies(String sql) throws Exception {
         connectContext.setQueryId(UUIDUtil.genUUID());
         connectContext.setExecutionId(UUIDUtil.toTUniqueId(connectContext.getQueryId()));
         connectContext.setThreadLocalInfo();
         StatementBase stmt = SqlParser.parse(sql, connectContext.getSessionVariable()).get(0);
-        new AstTraverser<Void, Void>() {
-            @Override
-            public Void visitRelation(Relation relation, Void context) {
-                relation.setNeedRewrittenByPolicy(true);
-                return null;
-            }
-        }.visit(stmt);
+        SecurityPolicyRewriteRule.markRelationsForRewrite(stmt);
         ExecPlan execPlan = StatementPlanner.plan(stmt, connectContext);
         return execPlan.getExplainString(TExplainLevel.NORMAL);
     }
@@ -167,6 +168,26 @@ public class WholePhaseLockPolicyTest extends PlanTestBase {
     @Test
     public void testRowAccessPolicyTableIsLockedForALocalInsert() throws Exception {
         assertPolicyTablePlannedUnderTheLock("INSERT INTO test.t0 SELECT k1, v1, v1 FROM " + GUARDED);
+    }
+
+    /** A DELETE reads its target through the policy (DeleteAnalyzer): what the policy reads is locked too. */
+    @Test
+    public void testRowAccessPolicyTableIsLockedForADeleteUnderThePolicy() throws Exception {
+        assertPolicyTablePlannedUnderTheLock("DELETE FROM " + GUARDED_PK + " WHERE v1 = 1");
+    }
+
+    /**
+     * An INSERT into the guarded table cannot be checked row by row against a policy that reads another table: it
+     * is refused, with the reason, rather than planned without the policy or failing in the planner.
+     */
+    @Test
+    public void testInsertUnderAPolicyThatReadsAnotherTableIsRefused() {
+        Throwable refused = Assertions.assertThrows(Throwable.class,
+                () -> planWithPolicies("INSERT INTO " + GUARDED + " VALUES (1, 1)"));
+
+        Assertions.assertTrue(refused instanceof ErrorReportException e
+                && e.getErrorCode() == ErrorCode.ERR_ACCESS_DENIED_INSERT_UNDER_UNCHECKABLE_POLICY,
+                String.valueOf(refused));
     }
 
     /**
