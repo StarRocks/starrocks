@@ -17,10 +17,14 @@ package com.starrocks.qe.feedback.analyzer;
 import com.google.common.base.Predicates;
 import com.google.common.collect.Maps;
 import com.starrocks.common.FeConstants;
+import com.starrocks.common.InternalErrorCode;
 import com.starrocks.common.Pair;
+import com.starrocks.common.Status;
 import com.starrocks.metric.Metric;
 import com.starrocks.metric.MetricLabel;
 import com.starrocks.metric.MetricRepo;
+import com.starrocks.proto.PQueryStatistics;
+import com.starrocks.qe.RowBatch;
 import com.starrocks.qe.StmtExecutor;
 import com.starrocks.qe.feedback.NodeExecStats;
 import com.starrocks.qe.feedback.OperatorTuningGuides;
@@ -32,10 +36,12 @@ import com.starrocks.qe.feedback.guide.StreamingAggTuningGuide;
 import com.starrocks.qe.feedback.skeleton.ScanNode;
 import com.starrocks.qe.feedback.skeleton.SkeletonBuilder;
 import com.starrocks.qe.feedback.skeleton.SkeletonNode;
+import com.starrocks.qe.feedback.skeleton.StreamingAggNode;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.plan.DistributedEnvPlanTestBase;
 import com.starrocks.sql.plan.ExecPlan;
+import com.starrocks.thrift.TStatusCode;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -66,8 +72,10 @@ class PlanTuningAnalyzerTest extends DistributedEnvPlanTestBase {
         return 0L;
     }
 
+    // Forcing pre-aggregation on a streaming agg that barely reduces rows locally builds a near-complete
+    // hash table in every instance and can run the BE out of memory, so no guide may be generated.
     @Test
-    void testStreamingAnalyzer() throws Exception {
+    void testStreamingAnalyzerDoesNotForcePreaggregation() throws Exception {
         String sql = "select count(*) from lineitem group by l_shipmode";
         ExecPlan execPlan = getExecPlan(sql);
         OptExpression root = execPlan.getPhysicalPlan();
@@ -81,7 +89,24 @@ class PlanTuningAnalyzerTest extends DistributedEnvPlanTestBase {
         Pair<SkeletonNode, Map<Integer, SkeletonNode>> pair = skeletonBuilder.buildSkeleton(root);
         OperatorTuningGuides tuningGuides = new OperatorTuningGuides(UUID.randomUUID(), 50);
         PlanTuningAnalyzer.getInstance().analyzePlan(execPlan.getPhysicalPlan(), pair.second, tuningGuides);
-        Assertions.assertTrue(tuningGuides.getTuningGuides(2).get(0) instanceof StreamingAggTuningGuide);
+        Assertions.assertNull(tuningGuides.getTuningGuides(2));
+    }
+
+    // Shape of a pre-aggregation pushed below a join on a large fact table: the streaming agg passes
+    // almost every row through (10.713B -> 10.712B) while the blocking agg ends with 129.745M groups.
+    @Test
+    void testStreamingAnalyzerNoGuideWhenGroupKeysSpreadAcrossInstances() throws Exception {
+        String sql = "select count(*) from lineitem group by l_shipmode";
+        NodeExecStats localAgg = new NodeExecStats(1, 10713000000L, 10712000000L, 0, 0, 0);
+        NodeExecStats globalAgg = new NodeExecStats(3, 10712000000L, 129745000L, 0, 0, 0);
+        Assertions.assertNull(analyzeAgg(sql, localAgg, globalAgg).getTuningGuides(2));
+    }
+
+    private static void addStreamingAggGuide(Pair<SkeletonNode, Map<Integer, SkeletonNode>> pair,
+                                             OperatorTuningGuides tuningGuides) {
+        StreamingAggNode node = (StreamingAggNode) pair.second.values().stream()
+                .filter(n -> n instanceof StreamingAggNode).findFirst().orElseThrow();
+        tuningGuides.addTuningGuide(node.getNodeId(), node.getOperatorId(), new StreamingAggTuningGuide(node));
     }
 
     private OperatorTuningGuides analyzeAgg(String sql, NodeExecStats localAgg, NodeExecStats globalAgg)
@@ -117,14 +142,13 @@ class PlanTuningAnalyzerTest extends DistributedEnvPlanTestBase {
         Assertions.assertNull(analyzeAgg(sql, localAgg, globalAgg).getTuningGuides(2));
     }
 
-    // The predicate drops almost nothing, so the guide must still be produced.
+    // The predicate drops almost nothing; no guide is produced either way.
     @Test
-    void testStreamingAnalyzerStillFiresWhenHavingKeepsMostGroups() throws Exception {
+    void testStreamingAnalyzerNoGuideWhenHavingKeepsMostGroups() throws Exception {
         String sql = "select count(*) as c from lineitem group by l_shipmode having count(*) > 315";
         NodeExecStats localAgg = new NodeExecStats(1, 3000000000L, 2000000000L, 0, 0, 0);
         NodeExecStats globalAgg = new NodeExecStats(3, 500000, 7, 3, 0, 0);
-        Assertions.assertTrue(analyzeAgg(sql, localAgg, globalAgg)
-                .getTuningGuides(2).get(0) instanceof StreamingAggTuningGuide);
+        Assertions.assertNull(analyzeAgg(sql, localAgg, globalAgg).getTuningGuides(2));
     }
 
     @Test
@@ -139,7 +163,7 @@ class PlanTuningAnalyzerTest extends DistributedEnvPlanTestBase {
         Pair<SkeletonNode, Map<Integer, SkeletonNode>> aggPair =
                 new SkeletonBuilder(aggExecStats).buildSkeleton(aggExecPlan.getPhysicalPlan());
         OperatorTuningGuides aggGuides = new OperatorTuningGuides(UUID.randomUUID(), 50);
-        PlanTuningAnalyzer.getInstance().analyzePlan(aggExecPlan.getPhysicalPlan(), aggPair.second, aggGuides);
+        addStreamingAggGuide(aggPair, aggGuides);
 
         long aggBefore = getMetricValue("plan_advisor_guide_generated_total", PlanAdvisorMetrics.AGG_OPERATOR_TYPE);
         PlanTuningAdvisor.getInstance().putTuningGuides(aggSql, aggPair.first, aggGuides);
@@ -178,7 +202,7 @@ class PlanTuningAnalyzerTest extends DistributedEnvPlanTestBase {
         Pair<SkeletonNode, Map<Integer, SkeletonNode>> pair =
                 new SkeletonBuilder(execStats).buildSkeleton(execPlan.getPhysicalPlan());
         OperatorTuningGuides tuningGuides = new OperatorTuningGuides(UUID.randomUUID(), 50);
-        PlanTuningAnalyzer.getInstance().analyzePlan(execPlan.getPhysicalPlan(), pair.second, tuningGuides);
+        addStreamingAggGuide(pair, tuningGuides);
         PlanTuningAdvisor.getInstance().putTuningGuides(sql, pair.first, tuningGuides);
 
         long appliedBefore = getMetricValue("plan_advisor_guide_applied_total", PlanAdvisorMetrics.AGG_OPERATOR_TYPE);
@@ -194,6 +218,47 @@ class PlanTuningAnalyzerTest extends DistributedEnvPlanTestBase {
         usedTuningGuides.addOptimizedRecord(connectContext.getQueryId(), usedTuningGuides.getOriginalTimeCost() - 1);
         long durationAfter = MetricRepo.COUNTER_PLAN_ADVISOR_OPTIMIZATION_DURATION_MS_TOTAL.getValue();
         Assertions.assertEquals(durationBefore + 1, durationAfter);
+    }
+
+    // A tuned query that fails (e.g. runs out of memory) must not be counted as an optimized run, and
+    // the guides it used must be dropped and blacklisted instead of being reused by later executions.
+    @Test
+    void testFailedTunedQueryDiscardsTuningGuides() throws Exception {
+        PlanTuningAdvisor.getInstance().clearAllAdvisor();
+
+        String sql = "select count(*) from lineitem group by l_shipmode";
+        StatementBase stmt = UtFrameUtils.parseStmtWithNewParser(sql, connectContext);
+        StmtExecutor executor = new StmtExecutor(connectContext, stmt);
+        connectContext.setExecutor(executor);
+
+        ExecPlan execPlan = getExecPlan(sql);
+        Map<Integer, NodeExecStats> execStats = Maps.newHashMap();
+        execStats.put(1, new NodeExecStats(1, 3000000000L, 2000000000L, 0, 0, 0));
+        execStats.put(3, new NodeExecStats(3, 500000, 7, 0, 0, 0));
+        Pair<SkeletonNode, Map<Integer, SkeletonNode>> pair =
+                new SkeletonBuilder(execStats).buildSkeleton(execPlan.getPhysicalPlan());
+        OperatorTuningGuides tuningGuides = new OperatorTuningGuides(UUID.randomUUID(), 50000);
+        addStreamingAggGuide(pair, tuningGuides);
+        PlanTuningAdvisor.getInstance().putTuningGuides(sql, pair.first, tuningGuides);
+
+        ExecPlan tunedPlan = getExecPlan(sql);
+        Assertions.assertSame(tuningGuides,
+                PlanTuningAdvisor.getInstance().getOperatorTuningGuides(connectContext.getQueryId()));
+
+        RowBatch failedBatch = new RowBatch();
+        failedBatch.setStatus(new Status(TStatusCode.MEM_LIMIT_EXCEEDED, "Memory of process exceed limit"));
+        failedBatch.setInternalErrorCode(InternalErrorCode.INTERNAL_ERR);
+        failedBatch.setQueryStatistics(new PQueryStatistics());
+        executor.processQueryStatisticsFromResult(failedBatch, tunedPlan, false);
+
+        Assertions.assertEquals(0, tuningGuides.optimizedQueryCount());
+        Assertions.assertNull(PlanTuningAdvisor.getInstance().getOperatorTuningGuides(connectContext.getQueryId()));
+        Assertions.assertEquals(0, PlanTuningAdvisor.getInstance().getAdvisorSize());
+
+        // The pattern is blacklisted, so the same guides are not accepted again.
+        PlanTuningAdvisor.getInstance().putTuningGuides(sql, pair.first, tuningGuides);
+        Assertions.assertEquals(0, PlanTuningAdvisor.getInstance().getAdvisorSize());
+        PlanTuningAdvisor.getInstance().clearAllAdvisor();
     }
 
     @Test

@@ -2309,7 +2309,7 @@ public class StmtExecutor {
      * The query result batch will piggyback query statistics in it
      */
     @VisibleForTesting
-    void processQueryStatisticsFromResult(RowBatch batch, ExecPlan execPlan, boolean isOutfileQuery) {
+    public void processQueryStatisticsFromResult(RowBatch batch, ExecPlan execPlan, boolean isOutfileQuery) {
         if (batch != null && parsedStmt.getOrigStmt() != null && parsedStmt.getOrigStmt().getOrigStmt() != null) {
             statisticsForAuditLog = batch.getQueryStatistics();
             if (!isOutfileQuery) {
@@ -2318,11 +2318,20 @@ public class StmtExecutor {
                 context.getState().setOk(statisticsForAuditLog.returnedRows, 0, "");
             }
 
+            // A failed batch is still passed here so its statistics reach the audit log, but its
+            // elapsed time and exec stats must not feed the plan advisor.
+            boolean queryFailed = batch.getStatus() != null && batch.getInternalErrorCode() != null;
+            if (queryFailed) {
+                discardTuningGuidesOfFailedQuery();
+            }
+
             if (null == statisticsForAuditLog) {
                 return;
             }
 
-            analyzePlanWithExecStats(execPlan);
+            if (!queryFailed) {
+                analyzePlanWithExecStats(execPlan);
+            }
             // Arrow Flight SQL and OUTFILE queries do not deliver result rows to the client through
             // the normal row batches (the responseRowBatch path in the result loop is skipped for
             // both), so context.returnRows is never accumulated from batch sizes for them. Take the
@@ -2355,6 +2364,21 @@ public class StmtExecutor {
                 entity.counterScanFinishedTotal.increase(1L);
             }
         }
+    }
+
+    // A query that failed while running with tuning guides must neither count as an optimized run (its
+    // shorter elapsed time would make the guides look useful) nor keep reusing those guides: they may be
+    // the cause, e.g. a forced pre-aggregation that runs out of memory. Drop and blacklist them.
+    private void discardTuningGuidesOfFailedQuery() {
+        OperatorTuningGuides usedTuningGuides =
+                PlanTuningAdvisor.getInstance().getOperatorTuningGuides(context.getQueryId());
+        if (usedTuningGuides == null) {
+            return;
+        }
+        PlanTuningAdvisor.getInstance().deleteTuningGuides(usedTuningGuides.getOriginalQueryId(), true);
+        PlanTuningAdvisor.getInstance().removeOptimizedQueryRecord(context.getQueryId());
+        LOG.warn("Query {} failed with tuning guides of query {}, discard and blacklist them",
+                DebugUtil.printId(context.getQueryId()), usedTuningGuides.getOriginalQueryId());
     }
 
     private void analyzePlanWithExecStats(ExecPlan execPlan) {

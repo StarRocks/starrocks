@@ -29,7 +29,12 @@ public class PlanTuningAnalyzer {
     private final List<Analyzer> analyzerList;
 
     private PlanTuningAnalyzer() {
-        analyzerList = ImmutableList.of(StreamingAggTuningAnalyzer.getInstance(), JoinTuningAnalyzer.getInstance());
+        // StreamingAggTuningAnalyzer is intentionally not registered. A streaming agg that barely reduces
+        // rows locally while the blocking agg reduces them a lot means the group keys are spread across
+        // instances; the adaptive mode already falls back to pass-through for it, and forcing
+        // pre-aggregation there makes every instance build a hash table of nearly all groups without the
+        // streaming memory limit, which can run the BE out of memory.
+        analyzerList = ImmutableList.of(JoinTuningAnalyzer.getInstance());
     }
 
     public static PlanTuningAnalyzer getInstance() {
