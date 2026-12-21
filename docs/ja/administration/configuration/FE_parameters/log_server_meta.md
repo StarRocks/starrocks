@@ -1241,6 +1241,18 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：IANA 名で SSL 暗号スイートをホワイトリストに登録するための、正規表現をサポートするコンマ区切りリスト。ホワイトリストとブラックリストの両方が設定されている場合、ブラックリストが優先されます。
 - 導入時期：v4.0
 
+:::product oss enterprise anywhere
+### `ssl_named_groups`
+
+- デフォルト：Empty string
+- タイプ：String
+- 単位：-
+- 変更可能：No
+- 説明：FE が MySQL プロトコル接続と HTTPS 接続で受け入れる鍵交換グループのコンマ区切りリスト（例：`secp384r1,secp521r1`）。空の場合はデフォルトのグループが使われます。FE の JVM で有効なグループのうち、有限体（ffdhe）グループ以外を指定でき、設定すると FE は DHE 鍵交換を拒否します。それ以外のグループがリストに含まれている場合、またはサーバー証明書の EC 鍵の曲線がリストに含まれていない場合、FE は起動しません。詳細は [FE ノードの TLS 強化](../../user_privs/tls_hardening.md) を参照してください。
+- 導入時期：-
+
+:::
+
 ### `task_runs_concurrency`
 
 - デフォルト：4

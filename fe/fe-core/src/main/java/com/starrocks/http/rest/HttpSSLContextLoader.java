@@ -16,10 +16,13 @@ package com.starrocks.http.rest;
 
 import com.google.common.base.Strings;
 import com.starrocks.common.Config;
+import com.starrocks.common.util.TlsKeyExchange;
 import com.starrocks.http.SslUtil;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.SslProvider;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import java.io.FileInputStream;
 import java.io.InputStream;
@@ -29,6 +32,8 @@ import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLServerSocketFactory;
 
 public class HttpSSLContextLoader {
+    private static final Logger LOG = LogManager.getLogger(HttpSSLContextLoader.class);
+
     private static SslContext sslContext;
     private static boolean initialized = false;
 
@@ -43,6 +48,7 @@ public class HttpSSLContextLoader {
     }
 
     private static SslContext createSSLContext() throws Exception {
+        TlsKeyExchange.Settings settings = TlsKeyExchange.fromConfig();
         KeyStore keyStore = KeyStore.getInstance("JKS");
         try (InputStream keyStoreIS = new FileInputStream(Config.ssl_keystore_location)) {
             if (Strings.isNullOrEmpty(Config.ssl_keystore_password)) {
@@ -50,6 +56,7 @@ public class HttpSSLContextLoader {
             }
             keyStore.load(keyStoreIS, Config.ssl_keystore_password.toCharArray());
         }
+        TlsKeyExchange.checkServerCertificates(keyStore, settings);
         KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
         if (Config.ssl_key_password == null) {
             throw new IllegalArgumentException("SSL key password (Config.ssl_key_password) cannot be null.");
@@ -59,6 +66,11 @@ public class HttpSSLContextLoader {
         String[] supportedCiphers = ((SSLServerSocketFactory) SSLServerSocketFactory.getDefault())
                 .getSupportedCipherSuites();
         String[] filteredCiphers = SslUtil.filterCipherSuites(supportedCiphers);
-        return SslContextBuilder.forServer(kmf).sslProvider(SslProvider.JDK).ciphers(Arrays.asList(filteredCiphers)).build();
+        SslContext context = SslContextBuilder.forServer(kmf)
+                .sslProvider(SslProvider.JDK)
+                .ciphers(Arrays.asList(filteredCiphers))
+                .build();
+        LOG.info("TLS key exchange of the HTTPS port: {}", settings);
+        return TlsKeyExchange.wrap(context, settings);
     }
 }
