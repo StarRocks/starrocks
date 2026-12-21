@@ -596,7 +596,7 @@ public class SelectAnalyzer {
                         expression, AIFunctionUsageAnalyzer.PlacementContext.WINDOW_FUNCTION));
     }
 
-    private void analyzeWhere(Expr whereClause, AnalyzeState analyzeState, Scope scope) {
+    void analyzeWhere(Expr whereClause, AnalyzeState analyzeState, Scope scope) {
         if (whereClause == null) {
             return;
         }

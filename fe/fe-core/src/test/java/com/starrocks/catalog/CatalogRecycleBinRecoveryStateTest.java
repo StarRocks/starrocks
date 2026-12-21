@@ -202,6 +202,9 @@ public class CatalogRecycleBinRecoveryStateTest {
         ExternalOlapTable externalOlap = new ExternalOlapTable();
         externalOlap.setId(id++);
         externalOlap.setName("external_olap");
+        externalOlap.setIndexMeta(id, "external_olap", List.of(new Column("k", IntegerType.INT)), 0, 0, (short) 1,
+                TStorageType.COLUMN, KeysType.DUP_KEYS);
+        externalOlap.setBaseIndexMetaId(id);
         externalOlap.setState(OlapTableState.SCHEMA_CHANGE);
         Table external = new Table(id, "external_mysql", Table.TableType.MYSQL, List.of());
         for (Table table : List.of(externalOlap, external)) {
