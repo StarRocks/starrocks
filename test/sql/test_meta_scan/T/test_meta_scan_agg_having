@@ -1,0 +1,13 @@
+-- name: test_meta_scan_agg_having
+create table t_meta_having (
+    k int NULL,
+    v int NULL
+) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num' = '1');
+insert into t_meta_having values (1, 10), (2, 20), (3, 30);
+select count(*) from t_meta_having [_META_];
+select count(*) from t_meta_having [_META_] having count(*) > 100;
+select count(*) from t_meta_having [_META_] having count(*) > 1;
+select max(v) from t_meta_having [_META_] having max(v) > 100;
+select max(v) from t_meta_having [_META_] having max(v) > 10;
+select max(v), min(v) from t_meta_having [_META_] having max(v) > 100;
+select max(v), min(v) from t_meta_having [_META_] having min(v) < 20;
