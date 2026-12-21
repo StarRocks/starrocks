@@ -36,6 +36,9 @@ package com.starrocks.catalog;
 
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.common.util.ParseUtil;
+import com.starrocks.persist.image.ProtoLists;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.SyncMaterializedViewDefinitionPB;
 import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.sql.analyzer.AstToSQLBuilder;
 import com.starrocks.sql.analyzer.SemanticException;
@@ -260,5 +263,20 @@ public final class SyncMaterializedViewDefinition {
         }
         String name = ((FunctionCallExpr) parent).getFunctionName();
         return FunctionSet.TIME_SLICE.equalsIgnoreCase(name) || FunctionSet.DATE_SLICE.equalsIgnoreCase(name);
+    }
+
+    public static SyncMaterializedViewDefinition fromProto(SyncMaterializedViewDefinitionPB pb) {
+        return new SyncMaterializedViewDefinition(pb.getColumnExprSqlMap(), pb.getSourceColumnNamesList(),
+                pb.hasWhereClauseSql() ? pb.getWhereClauseSql() : null);
+    }
+
+    public SyncMaterializedViewDefinitionPB toProto() {
+        SyncMaterializedViewDefinitionPB.Builder builder = SyncMaterializedViewDefinitionPB.newBuilder()
+                .putAllColumnExprSql(ProtoMaps.withoutNullValues(columnExprSql))
+                .addAllSourceColumnNames(ProtoLists.nonNullValues(sourceColumnNames));
+        if (whereClauseSql != null) {
+            builder.setWhereClauseSql(whereClauseSql);
+        }
+        return builder.build();
     }
 }
