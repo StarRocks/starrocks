@@ -407,6 +407,27 @@ class StatisticUtilsTest extends PlanTestBase {
         Assertions.assertEquals(StatisticUtils.HASHED_COLUMN_NAME_PREFIX.length() + 32, hashed.length());
     }
 
+    @Test
+    void testToStoredPartitionName() {
+        int max = StatisticUtils.EXTERNAL_PARTITION_NAME_PK_MAX_BYTES;
+        Assertions.assertEquals("p=1", StatisticUtils.toStoredPartitionName("p=1"));
+
+        String atLimit = "p=" + "x".repeat(max - 2);
+        Assertions.assertEquals(atLimit, StatisticUtils.toStoredPartitionName(atLimit));
+
+        // a longer name is stored as its hash: 32 hex chars, no prefix
+        String overLimit = atLimit + "x";
+        String hashed = StatisticUtils.toStoredPartitionName(overLimit);
+        Assertions.assertTrue(hashed.matches("[0-9a-f]{32}"), hashed);
+        Assertions.assertEquals(hashed, StatisticUtils.toStoredPartitionName(overLimit));
+        Assertions.assertNotEquals(hashed, StatisticUtils.toStoredPartitionName(atLimit + "y"));
+
+        // counted in UTF-8 bytes, like the BE does
+        String multiByte = "p=" + "é".repeat(24);
+        Assertions.assertTrue(multiByte.length() <= max);
+        Assertions.assertTrue(StatisticUtils.toStoredPartitionName(multiByte).matches("[0-9a-f]{32}"));
+    }
+
     // A short name that looks like a stored hash must not share a row with the long name it was hashed from.
     @Test
     void testShortNameWithHashPrefixIsHashed() {
@@ -433,5 +454,7 @@ class StatisticUtilsTest extends PlanTestBase {
         Assertions.assertEquals(longName, StatisticUtils.toStoredColumnName(longName));
         Assertions.assertEquals(longName, StatisticUtils.toStoredHistogramColumnName(longName));
         Assertions.assertEquals(prefixed, StatisticUtils.toStoredColumnName(prefixed));
+        String longPartition = "p=" + "x".repeat(StatisticUtils.EXTERNAL_PARTITION_NAME_PK_MAX_BYTES);
+        Assertions.assertEquals(longPartition, StatisticUtils.toStoredPartitionName(longPartition));
     }
 }
