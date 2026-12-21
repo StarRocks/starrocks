@@ -187,13 +187,8 @@ public class IcebergFormatV4ReadTest extends TableTestBase {
     public void testRowCountFromParquetManifests() {
         TestTables.TestTable table = tableWithDv("tv4_rows", 4);
         IcebergMetadata metadata = newMetadata();
-<<<<<<< HEAD
-        // 10 + 6 rows on both statistics paths, minus the 4 rows the deletion vector deletes.
-        Assertions.assertEquals(12.0, tableStatistics(metadata, table, false).getOutputRowCount(), 0.001);
-=======
         // 10 + 6 rows, 4 deleted by the DV: subtracted over the partitions of a summary only.
         Assertions.assertEquals(16.0, tableStatistics(metadata, table, false).getOutputRowCount(), 0.001);
->>>>>>> 5098ea1b5ac... [Feature][RB-1306] Count Iceberg scan rows from table metadata and retire the file-level source (#74578)
         Assertions.assertEquals(12.0, tableStatistics(metadata, table, true).getOutputRowCount(), 0.001);
     }
 
@@ -218,13 +213,8 @@ public class IcebergFormatV4ReadTest extends TableTestBase {
                 f0614, List.of(f0614 + "-dv.puffin"),
                 "/path/to/tv3_to_v4-0615.parquet", List.of(),
                 f0616.location(), List.of(f0616.location() + "-dv.puffin")), plannedFiles(metadata, table, null));
-<<<<<<< HEAD
-        // 10 + 6 + 5 rows, minus the 5 rows the two deletion vectors delete.
-        Assertions.assertEquals(16.0, tableStatistics(metadata, table, false).getOutputRowCount(), 0.001);
-=======
         // 10 + 6 + 5 rows, 4 + 1 deleted.
         Assertions.assertEquals(21.0, tableStatistics(metadata, table, false).getOutputRowCount(), 0.001);
->>>>>>> 5098ea1b5ac... [Feature][RB-1306] Count Iceberg scan rows from table metadata and retire the file-level source (#74578)
         Assertions.assertEquals(16.0, tableStatistics(metadata, table, true).getOutputRowCount(), 0.001);
     }
 
