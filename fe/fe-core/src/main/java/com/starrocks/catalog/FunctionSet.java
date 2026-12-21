@@ -444,7 +444,6 @@ public class FunctionSet {
     public static final String ORTHOGONAL_BITMAP_DIFFERENCE = "orthogonal_bitmap_difference";
     public static final String BITMAP_INTERSECT_COUNT_EACH_COLUMN = "bitmap_intersect_count_each_column";
     public static final String BITMAP_DIFFERENCE_COUNT_EACH_COLUMN = "bitmap_difference_count_each_column";
-
     public static final String BITMAP_DICT = "bitmap_dict";
     public static final String BITMAP_FROM_BINARY = "bitmap_from_binary";
     public static final String EXCHANGE_BYTES = "exchange_bytes";
@@ -1537,23 +1536,18 @@ public class FunctionSet {
             addBuiltin(AggregateFunction.createBuiltin(INTERSECT_COUNT,
                     Lists.newArrayList(BitmapType.BITMAP, t, t), IntegerType.BIGINT, VarcharType.VARCHAR, true,
                     true, false, true));
-            // INTERSECT
             addBuiltin(AggregateFunction.createBuiltin(ORTHOGONAL_BITMAP_INTERSECT,
                     Lists.newArrayList(BitmapType.BITMAP, t, t), BitmapType.BITMAP, VarcharType.VARCHAR, true,
                     true, false, true));
-            // ORTHOGONAL_BITMAP_DIFFERENCE
             addBuiltin(AggregateFunction.createBuiltin(ORTHOGONAL_BITMAP_DIFFERENCE,
                     Lists.newArrayList(BitmapType.BITMAP, t, t), BitmapType.BITMAP, VarcharType.VARCHAR, true,
                     true, false, true));
-            // BITMAP_INTERSECT_COUNT_EACH_COLUMN
             addBuiltin(AggregateFunction.createBuiltin(BITMAP_INTERSECT_COUNT_EACH_COLUMN,
                     Lists.newArrayList(BitmapType.BITMAP, t, t), ArrayType.ARRAY_BIGINT, VarcharType.VARCHAR, true,
                     true, false, true));
-            // BITMAP_DIFFERENCE_COUNT_EACH_COLUMN
             addBuiltin(AggregateFunction.createBuiltin(BITMAP_DIFFERENCE_COUNT_EACH_COLUMN,
                     Lists.newArrayList(BitmapType.BITMAP, t, t), ArrayType.ARRAY_BIGINT, VarcharType.VARCHAR, true,
                     true, false, true));
-
         }
 
         // MULTI_DISTINCT_COUNT

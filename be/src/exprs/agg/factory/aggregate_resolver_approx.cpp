@@ -35,19 +35,23 @@ struct HLLUnionBuilder {
 
             resolver->add_aggregate_mapping_variadic<lt, TYPE_OBJECT, IntersectCountState>(
                     "orthogonal_bitmap_intersect", false,
-                    AggregateFactory::MakeOrthogonalBitmapIntersectAggregateFunction<lt>());
+                    AggregateFactory::MakeKeyedBitmapIntersectAggregateFunction<lt,
+                                                                                BitmapIntersectResult::INTERSECT>());
 
             resolver->add_aggregate_mapping_variadic<lt, TYPE_OBJECT, IntersectCountState>(
                     "orthogonal_bitmap_difference", false,
-                    AggregateFactory::MakeOrthogonalBitmapDifferenceAggregateFunction<lt>());
+                    AggregateFactory::MakeKeyedBitmapIntersectAggregateFunction<lt,
+                                                                                BitmapIntersectResult::DIFFERENCE>());
 
             resolver->add_aggregate_mapping_variadic<lt, TYPE_ARRAY, IntersectCountState>(
                     "bitmap_intersect_count_each_column", false,
-                    AggregateFactory::MakeBitmapIntersectCountEachColumnAggregateFunction<lt>());
+                    AggregateFactory::MakeKeyedBitmapIntersectAggregateFunction<
+                            lt, BitmapIntersectResult::INTERSECT_COUNT_EACH>());
 
             resolver->add_aggregate_mapping_variadic<lt, TYPE_ARRAY, IntersectCountState>(
                     "bitmap_difference_count_each_column", false,
-                    AggregateFactory::MakeBitmapDifferenceCountEachColumnAggregateFunction<lt>());
+                    AggregateFactory::MakeKeyedBitmapIntersectAggregateFunction<
+                            lt, BitmapIntersectResult::DIFFERENCE_COUNT_EACH>());
 
             resolver->add_aggregate_mapping<lt, TYPE_BIGINT, HyperLogLog>(
                     "ndv", kWithoutWindow, AggregateFactory::MakeHllNdvAggregateFunction<lt>());

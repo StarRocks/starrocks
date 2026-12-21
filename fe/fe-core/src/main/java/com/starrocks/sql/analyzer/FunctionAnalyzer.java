@@ -15,6 +15,7 @@
 package com.starrocks.sql.analyzer;
 
 import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
@@ -98,6 +99,13 @@ import java.util.stream.Collectors;
 public class FunctionAnalyzer {
     public static final Pattern HAS_TIME_PART = Pattern.compile("^.*[HhIiklrSsT]+.*$");
     private static final Set<String> SUPPORTED_TGT_TYPES = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
+    // Aggregate functions taking (bitmap_column, column_to_filter, filter_value...).
+    private static final Set<String> BITMAP_INTERSECT_FUNCTIONS = ImmutableSet.of(
+            FunctionSet.INTERSECT_COUNT,
+            FunctionSet.ORTHOGONAL_BITMAP_INTERSECT,
+            FunctionSet.ORTHOGONAL_BITMAP_DIFFERENCE,
+            FunctionSet.BITMAP_INTERSECT_COUNT_EACH_COLUMN,
+            FunctionSet.BITMAP_DIFFERENCE_COUNT_EACH_COLUMN);
 
     static {
         SUPPORTED_TGT_TYPES.addAll(Lists.newArrayList("HLL_8", "HLL_6", "HLL_4"));
@@ -559,31 +567,27 @@ public class FunctionAnalyzer {
                     functionCallExpr.getPos());
         }
 
-        if (fnName.getFunction().equals(FunctionSet.INTERSECT_COUNT)
-                || fnName.getFunction().equals(FunctionSet.ORTHOGONAL_BITMAP_INTERSECT)
-                || fnName.getFunction().equals(FunctionSet.ORTHOGONAL_BITMAP_DIFFERENCE)
-                || fnName.getFunction().equals(FunctionSet.BITMAP_INTERSECT_COUNT_EACH_COLUMN)
-                || fnName.getFunction().equals(FunctionSet.BITMAP_DIFFERENCE_COUNT_EACH_COLUMN)) {
+        if (BITMAP_INTERSECT_FUNCTIONS.contains(fnName)) {
             if (functionCallExpr.getChildren().size() <= 2) {
-                throw new SemanticException(fnName.getFunction() + "(bitmap_column, column_to_filter, filter_values) " +
+                throw new SemanticException(fnName + "(bitmap_column, column_to_filter, filter_values) " +
                         "function requires at least three parameters", functionCallExpr.getPos());
             }
 
             Type inputType = functionCallExpr.getChild(0).getType();
             if (!inputType.isBitmapType()) {
                 throw new SemanticException(
-                        fnName.getFunction() +  "function first argument should be of BITMAP getType(), but was " + inputType,
+                        fnName + " function first argument should be of BITMAP getType(), but was " + inputType,
                         functionCallExpr.getChild(0).getPos());
             }
 
             if (functionCallExpr.getChild(1).isConstant()) {
-                throw new SemanticException(fnName.getFunction() + " function filter_values arg must be column",
+                throw new SemanticException(fnName + " function filter_values arg must be column",
                         functionCallExpr.getChild(1).getPos());
             }
 
             for (int i = 2; i < functionCallExpr.getChildren().size(); i++) {
                 if (!functionCallExpr.getChild(i).isConstant()) {
-                    throw new SemanticException(fnName.getFunction() + " function filter_values arg must be constant",
+                    throw new SemanticException(fnName + " function filter_values arg must be constant",
                             functionCallExpr.getChild(i).getPos());
                 }
             }

@@ -126,23 +126,7 @@ public:
         }
     }
 
-    // calculate the intersection for _bitmaps's bitmap values
-    int64_t intersect_count() const {
-        if (_bitmaps.empty()) {
-            return 0;
-        }
-
-        BitmapValue result;
-        auto it = _bitmaps.begin();
-        result |= it->second;
-        it++;
-        for (; it != _bitmaps.end(); it++) {
-            result &= it->second;
-        }
-
-        return result.cardinality();
-    }
-
+    // the intersection of _bitmaps's bitmap values
     BitmapValue intersect() const {
         BitmapValue result;
         if (_bitmaps.empty()) {
@@ -158,12 +142,12 @@ public:
         return result;
     }
 
-    BitmapValue get_bitmap(const T& key) const {
+    int64_t intersect_count() const { return intersect().cardinality(); }
+
+    // the bitmap of a filter value, or nullptr if it is not a filter value
+    const BitmapValue* find(const T& key) const {
         auto it = _bitmaps.find(key);
-        if (it == _bitmaps.end()) {
-            return BitmapValue();
-        }
-        return it->second;
+        return it == _bitmaps.end() ? nullptr : &it->second;
     }
 
     // the serialize size
