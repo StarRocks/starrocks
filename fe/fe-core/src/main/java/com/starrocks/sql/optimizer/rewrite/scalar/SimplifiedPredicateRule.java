@@ -194,7 +194,8 @@ public class SimplifiedPredicateRule extends BottomUpScalarOperatorRewriteRule {
         // If the operator has constant WHEN TRUE, the following WHEN/ELSE is meaningless
         // E.g. CASE WHEN random() > 1 THEN 1 WHEN TRUE THEN 2 ELSE 10 END
         // ---> CASE WHEN random() > 1 THEN 1 ELSE 2 END
-        for (int i = 0; i < operator.getWhenClauseSize(); ++i) {
+        // A WHEN TRUE only always matches when the case value is TRUE: CASE FALSE WHEN TRUE ... never takes it
+        for (int i = 0; caseOp.isConstantTrue() && i < operator.getWhenClauseSize(); ++i) {
             if (operator.getWhenClause(i).isConstantTrue()) {
                 for (int j = i; j < operator.getWhenClauseSize(); j++) {
                     removeArgumentsSet.add(2 * j + whenStart);

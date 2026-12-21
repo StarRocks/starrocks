@@ -1,0 +1,10 @@
+-- name: test_simple_case_when_true_case_value
+CREATE TABLE t_case_true (k INT, v1 INT, v2 INT, v3 INT)
+DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
+PROPERTIES("replication_num" = "1");
+INSERT INTO t_case_true VALUES (1, 10, 20, 1), (2, 11, 21, 2), (3, NULL, NULL, NULL);
+SELECT k, CASE 1 = 2 WHEN TRUE THEN v1 ELSE v2 END FROM t_case_true ORDER BY k;
+SELECT k, CASE 1 = 2 WHEN v3 = 1 THEN 'x' WHEN TRUE THEN 'y' ELSE 'z' END FROM t_case_true ORDER BY k;
+SELECT k, CASE 1 = 1 WHEN v3 = 1 THEN 'x' WHEN TRUE THEN 'y' ELSE 'z' END FROM t_case_true ORDER BY k;
+SELECT k, CASE v3 > 1 WHEN TRUE THEN 'gt' ELSE 'le' END FROM t_case_true ORDER BY k;
+SELECT k FROM t_case_true WHERE CASE 1 = 2 WHEN TRUE THEN v1 > 0 ELSE v2 > 20 END ORDER BY k;
