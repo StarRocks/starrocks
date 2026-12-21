@@ -747,6 +747,12 @@ Latency metrics expose percentile series such as `merge_commit_request_latency_9
 
 ## `metadata_mem_bytes (Deprecated)`
 
+## `mv_sync_inactive_count`
+
+- Unit: Count
+- Type: Gauge
+- Description: Current number of inactive synchronous materialized views in the cluster, that is, those for which SHOW MATERIALIZED VIEWS reports `is_active` as `false`, with label `state`: `definition_changed` (drop the materialized view and create it again) or `unresolvable` (loads into the base table fail until the materialized view is dropped). Both series are always emitted, with the value `0` when no materialized view is in that state. For details, see [CREATE MATERIALIZED VIEW](../../../../sql-reference/sql-statements/materialized_view/CREATE_MATERIALIZED_VIEW.md).
+
 ## `network_receive_bytes`
 
 - Unit: Bytes

@@ -515,8 +515,10 @@ message MaterializedIndexMetaPB {
   optional int64 db_id = 12;
   optional string view_define_sql = 13;
   optional bool is_colocate_mv_index = 14;
+  // No longer written: a synchronous MV is restored from define_stmt. Kept so the number is not reused.
   SyncMaterializedViewDefinitionPB sync_mv_definition = 15;
   optional int64 sync_mv_required_txn_id = 16;
+  SyncMvDefinitionRecordPB sync_mv_record = 17;
 }
 
 message OriginStatementInfoPB {
@@ -586,6 +588,13 @@ message FileTablePB {
 }
 
 // Synchronous MV executable definition, independent of its original DDL.
+// The sql_mode a synchronous MV was created under, and the type each derived column had then.
+message SyncMvDefinitionRecordPB {
+  optional int64 sql_mode = 1;
+  // Lower-cased column name -> recorded type.
+  map<string, string> result_types = 2;
+}
+
 message SyncMaterializedViewDefinitionPB {
   map<string, string> column_expr_sql = 1;
   repeated string source_column_names = 2;

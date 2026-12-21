@@ -15,6 +15,7 @@
 package com.starrocks.sql.ast;
 
 import com.google.common.collect.Lists;
+import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.parser.NodePosition;
 
@@ -40,6 +41,8 @@ public class CreateSyncMVStmt extends DdlStmt {
     private final Map<String, String> properties;
 
     private final QueryStatement queryStatement;
+    // The sql_mode the statement was parsed with, before any SET_VAR hint is merged in.
+    private final long sqlMode;
     /**
      * origin stmt: select k1, k2, v1, sum(v2) from base_table group by k1, k2, v1
      * mvColumnItemList: [k1: {name: k1, isKey: true, aggType: null, isAggregationTypeImplicit: false},
@@ -62,14 +65,24 @@ public class CreateSyncMVStmt extends DdlStmt {
     public static String WHERE_PREDICATE_COLUMN_NAME = "__WHERE_PREDICATION";
 
     public CreateSyncMVStmt(TableRef mvTableRef, QueryStatement queryStatement, Map<String, String> properties) {
+        this(mvTableRef, queryStatement, properties, SqlModeHelper.MODE_DEFAULT);
+    }
+
+    public CreateSyncMVStmt(TableRef mvTableRef, QueryStatement queryStatement, Map<String, String> properties,
+                            long sqlMode) {
         super(NodePosition.ZERO);
         this.mvTableRef = mvTableRef;
         this.queryStatement = queryStatement;
         this.properties = properties;
+        this.sqlMode = sqlMode;
     }
 
     public QueryStatement getQueryStatement() {
         return queryStatement;
+    }
+
+    public long getSqlMode() {
+        return sqlMode;
     }
 
     public void setIsReplay(boolean isReplay) {
