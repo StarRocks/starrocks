@@ -201,6 +201,30 @@ TEST_F(ReplicationSchemaUtilsTest, StructuralDifferenceIncludesValuesAndCurrentP
     EXPECT_NE(std::string::npos, message.find("is_nullable=present:false->present:true"));
 }
 
+TEST_F(ReplicationSchemaUtilsTest, ColumnCompressionDifferencesAreReportedIndividually) {
+    auto* column = history()->mutable_column(1);
+    column->set_use_zstd_compression(true);
+    auto status = build();
+    ASSERT_TRUE(status.is_not_supported());
+    EXPECT_NE(std::string::npos, status.to_string().find("use_zstd_compression=present:true->absent:false"));
+
+    column->clear_use_zstd_compression();
+    column->set_zstd_compression_page_size(8192);
+    status = build();
+    ASSERT_TRUE(status.is_not_supported());
+    EXPECT_NE(std::string::npos, status.to_string().find("zstd_compression_page_size=present:8192->absent:0"));
+}
+
+TEST_F(ReplicationSchemaUtilsTest, GeoDifferenceIsReportedWithoutExposingCrs) {
+    source.mutable_schema()->mutable_column(1)->mutable_geo()->set_crs("current_secret");
+    target.mutable_schema()->mutable_column(1)->mutable_geo()->set_crs("current_secret");
+    history()->mutable_column(1)->mutable_geo()->set_crs("historical_secret");
+    const auto status = build();
+    ASSERT_TRUE(status.is_not_supported());
+    EXPECT_NE(std::string::npos, status.to_string().find("geo=changed(present->present;redacted)"));
+    EXPECT_EQ(std::string::npos, status.to_string().find("secret"));
+}
+
 TEST_F(ReplicationSchemaUtilsTest, AggregationPresenceAndCaseAreNotNormalized) {
     history()->mutable_column(1)->set_aggregation("none");
     auto status = build();

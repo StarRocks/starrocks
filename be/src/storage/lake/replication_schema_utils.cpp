@@ -190,11 +190,17 @@ private:
         SCALAR_DIFFERENCE(has_bitmap_index)
         SCALAR_DIFFERENCE(visible)
         SCALAR_DIFFERENCE(is_auto_increment)
+        SCALAR_DIFFERENCE(use_zstd_compression)
+        SCALAR_DIFFERENCE(zstd_compression_page_size)
 #undef SCALAR_DIFFERENCE
         if (!MessageDifferencer::Equivalent(a.agg_state_desc(), b.agg_state_desc())) {
             add(path + "agg_state_desc",
                 fmt::format("changed({}->{};redacted)", a.has_agg_state_desc() ? "present" : "absent",
                             b.has_agg_state_desc() ? "present" : "absent"));
+        }
+        if (!MessageDifferencer::Equivalent(a.geo(), b.geo())) {
+            add(path + "geo", fmt::format("changed({}->{};redacted)", a.has_geo() ? "present" : "absent",
+                                          b.has_geo() ? "present" : "absent"));
         }
         if (a.children_columns_size() != b.children_columns_size()) {
             add(path + "children_columns.size",
