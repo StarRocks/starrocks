@@ -426,7 +426,11 @@ public class StatisticsCollectJobFactory {
         // get updated partitions
         Set<String> updatedPartitions = StatisticUtils.getUpdatedPartitionNames(table, statisticsUpdateTime);
         LOG.info("[ExternalStats] create full job | table={} partitions={}",
-                table.getName(), updatedPartitions);
+                table.getName(), StatisticUtils.summarizeNamesForLog(updatedPartitions));
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("[ExternalStats] create full job | table={} all partitions={}",
+                    table.getName(), updatedPartitions);
+        }
         allTableJobMap.add(buildExternalStatisticsCollectJob(job.getCatalogName(), db, table,
                 updatedPartitions == null ? null : Lists.newArrayList(updatedPartitions),
                 columnNames, columnTypes, StatsConstants.AnalyzeType.FULL, job.getScheduleType(), Maps.newHashMap()));
@@ -438,7 +442,11 @@ public class StatisticsCollectJobFactory {
         // get updated partitions
         Set<String> updatedPartitions = StatisticUtils.getUpdatedPartitionNames(table, statisticsUpdateTime);
         LOG.info("[ExternalStats] create sample job | table={} partitions={}",
-                table.getName(), updatedPartitions);
+                table.getName(), StatisticUtils.summarizeNamesForLog(updatedPartitions));
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("[ExternalStats] create sample job | table={} all partitions={}",
+                    table.getName(), updatedPartitions);
+        }
         allTableJobMap.add(buildExternalStatisticsCollectJob(job.getCatalogName(), db, table,
                 null, columnNames, columnTypes, StatsConstants.AnalyzeType.SAMPLE, job.getScheduleType(),
                 Maps.newHashMap()));
