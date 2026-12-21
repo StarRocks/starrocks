@@ -93,6 +93,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
@@ -111,6 +114,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -1134,6 +1138,25 @@ public class GlobalTransactionMgrTest {
         Assertions.assertThrows(CommitRateExceededException.class,
                 () -> globalTransactionMgr.commitAndPublishTransaction(db, 1001,
                 Collections.emptyList(), Collections.emptyList(), 10, null));
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {0, 60000})
+    @Timeout(10)
+    public void testCancellationRecheckedOnCommitRetry(long delayMs) throws Exception {
+        Database db = new Database(10, "db0");
+        GlobalTransactionMgr mgr = spy(new GlobalTransactionMgr(GlobalStateMgr.getCurrentState()));
+        doReturn(new TransactionState()).when(mgr).getTransactionState(db.getId(), 1001L);
+        AtomicBoolean cancelled = new AtomicBoolean();
+        Mockito.doAnswer(invocation -> {
+            cancelled.set(true);
+            throw new CommitRateExceededException(1001L, System.currentTimeMillis() + delayMs);
+        }).doReturn(new VisibleStateWaiter(new TransactionState())).when(mgr)
+                .commitTransaction(db.getId(), 1001L, List.of(), List.of(), null);
+        StarRocksException error = Assertions.assertThrows(StarRocksException.class, () ->
+                mgr.retryCommitOnRateLimitExceeded(db, 1001L, List.of(), List.of(), null, 120000, cancelled::get));
+        Assertions.assertTrue(error.getMessage().contains("cancelled before commit"), error.getMessage());
+        Mockito.verify(mgr).commitTransaction(db.getId(), 1001L, List.of(), List.of(), null);
     }
 
     // Like retryCommitOnRateLimitExceeded, the interruptible retry commits once the commit rate limit allows it.

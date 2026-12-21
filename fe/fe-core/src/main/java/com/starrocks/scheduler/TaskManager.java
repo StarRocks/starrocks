@@ -486,6 +486,7 @@ public class TaskManager implements MemoryTrackable {
     // Keep the task definitions registered. Serialize cancellation with dispatch so that a run
     // cannot move from pending to running between the two checks.
     public boolean cancelTaskRuns(List<Long> taskIds, String reason) {
+        List<TaskRun> runningRuns = Lists.newArrayList();
         if (!taskRunManager.tryTaskRunLock()) {
             return false;
         }
@@ -507,13 +508,23 @@ public class TaskManager implements MemoryTrackable {
                 }
                 TaskRun running = taskRunScheduler.getRunningTaskRun(taskId);
                 if (running != null && !running.getStatus().getState().isFinishState()) {
-                    taskRunManager.killRunningTaskRun(running, true, reason);
+                    runningRuns.add(running);
                 }
             }
-            return true;
+            // Publish the request to every worker before the first potentially blocking notification.
+            for (TaskRun run : runningRuns) {
+                run.kill(reason);
+                ConnectContext ctx = run.getRunCtx();
+                StmtExecutor executor = ctx == null ? null : ctx.getExecutor();
+                if (executor != null) {
+                    executor.markCancelled();
+                }
+            }
         } finally {
             taskRunManager.taskRunUnlock();
         }
+        taskRunManager.finishCancellation(runningRuns, reason);
+        return true;
     }
 
     public SubmitResult executeTask(String taskName) {

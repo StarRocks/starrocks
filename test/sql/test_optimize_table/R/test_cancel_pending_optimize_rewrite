@@ -1,0 +1,51 @@
+-- name: test_cancel_pending_optimize_rewrite @multi_fe @sequential
+[UC]function: old_concurrency=execute_sql("ADMIN SHOW FRONTEND CONFIG LIKE 'task_runs_concurrency'", True)["result"][0][2]
+[UC]function: old_online=execute_sql("ADMIN SHOW FRONTEND CONFIG LIKE 'enable_online_optimize_table'", True)["result"][0][2]
+CREATE DATABASE db_${uuid0};
+-- result:
+-- !result
+USE db_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t (k INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num"="1");
+-- result:
+-- !result
+other_fe: sync;
+-- result:
+-- !result
+other_fe: SET enable_evaluate_schema_scan_rule = true;
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("enable_online_optimize_table"="false");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("task_runs_concurrency"="0");
+-- result:
+-- !result
+ALTER TABLE t DISTRIBUTED BY HASH(k) BUCKETS 2;
+-- result:
+-- !result
+LOOP {
+    PROPERTY: {"timeout": 60, "interval": 1, "desc": "wait for the pending rewrite"}
+    pending=SELECT count(*) FROM information_schema.task_runs WHERE `DATABASE` = 'db_${uuid0}' AND TASK_NAME LIKE 'optimize-%' AND STATE = 'PENDING';
+    CHECK: int(${pending}) == 1
+} END LOOP
+
+[UC]rewrite_id=SELECT QUERY_ID FROM information_schema.task_runs WHERE `DATABASE` = 'db_${uuid0}' AND TASK_NAME LIKE 'optimize-%' AND STATE = 'PENDING';
+[UC]function: job_id=execute_sql("SHOW ALTER TABLE OPTIMIZE", True)["result"][0][0]
+other_fe: CANCEL ALTER TABLE OPTIMIZE FROM t;
+-- result:
+-- !result
+other_fe: SELECT STATE, ERROR_CODE, ERROR_MESSAGE = 'Cancelled by OPTIMIZE job ${job_id}', FINISH_TIME >= CREATE_TIME FROM information_schema.task_runs WHERE QUERY_ID = '${rewrite_id}';
+-- result:
+FAILED	-1	1	1
+-- !result
+function: other_fe_execute_sql("EXPLAIN SELECT STATE, ERROR_CODE, ERROR_MESSAGE = 'Cancelled by OPTIMIZE job ${job_id}', FINISH_TIME >= CREATE_TIME FROM information_schema.task_runs WHERE QUERY_ID = '${rewrite_id}'")["result"].upper().find("SCAN SCHEMA") == -1
+-- result:
+True
+-- !result
+CLEANUP {
+    ADMIN SET FRONTEND CONFIG ("task_runs_concurrency"="${old_concurrency}");
+    ADMIN SET FRONTEND CONFIG ("enable_online_optimize_table"="${old_online}");
+    DROP DATABASE IF EXISTS db_${uuid0} FORCE;
+} END CLEANUP

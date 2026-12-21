@@ -61,11 +61,12 @@ public class SqlTaskRunProcessorTest {
         task.setDefinition("INSERT INTO t SELECT 1");
         TaskRun run = TaskRunBuilder.newBuilder(task).build();
         run.initStatus(UUID.randomUUID().toString(), System.currentTimeMillis());
-        run.kill();
+        String reason = "Cancelled by OPTIMIZE job 100";
+        run.kill(reason);
         ConnectContext previous = ConnectContext.get();
         try {
             Assertions.assertEquals(Constants.TaskRunState.FAILED, run.executeTaskRun());
-            Assertions.assertEquals("TaskRun killed before SQL execution", run.getStatus().getErrorMessage());
+            Assertions.assertEquals(reason, run.getStatus().getErrorMessage());
         } finally {
             ConnectContext.set(previous);
         }

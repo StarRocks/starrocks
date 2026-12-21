@@ -1905,9 +1905,14 @@ public class StmtExecutor {
         return subStmtExecutors;
     }
 
-    // Because this is called by other thread
-    public void cancel(String cancelledMessage) {
+    // Publish cancellation without waiting on the coordinator's deployment lock. The caller must
+    // still call cancel() to stop dispatched work once it has released the task scheduler lock.
+    public void markCancelled() {
         cancelled = true;
+    }
+
+    public void cancel(String cancelledMessage) {
+        markCancelled();
         if (parsedStmt instanceof DeleteStmt && ((DeleteStmt) parsedStmt).shouldHandledByDeleteHandler()) {
             DeleteStmt deleteStmt = (DeleteStmt) parsedStmt;
             long jobId = deleteStmt.getJobId();
@@ -4186,18 +4191,14 @@ public class StmtExecutor {
                 } else {
                     attachment = new InsertTxnCommitAttachment(loadedRows);
                 }
-                // A rewrite can be cancelled after the coordinator reported success but before commit.
-                // Let the normal INSERT failure path abort its transaction in that case too.
-                if (context.isOptimizeRewrite() && isCancelled()) {
-                    throw new StarRocksException("OPTIMIZE rewrite cancelled before commit");
-                }
-                VisibleStateWaiter visibleWaiter = transactionMgr.retryCommitOnRateLimitExceeded(
-                        database,
-                        transactionId,
-                        TabletCommitInfo.fromThrift(coord.getCommitInfos()),
-                        TabletFailInfo.fromThrift(coord.getFailInfos()),
-                        attachment,
-                        jobDeadLineMs - System.currentTimeMillis());
+                List<TabletCommitInfo> commitInfos = TabletCommitInfo.fromThrift(coord.getCommitInfos());
+                List<TabletFailInfo> failInfos = TabletFailInfo.fromThrift(coord.getFailInfos());
+                long remainingMs = jobDeadLineMs - System.currentTimeMillis();
+                VisibleStateWaiter visibleWaiter = context.isOptimizeRewrite()
+                        ? transactionMgr.retryCommitOnRateLimitExceeded(database, transactionId, commitInfos, failInfos,
+                                attachment, remainingMs, this::isCancelled)
+                        : transactionMgr.retryCommitOnRateLimitExceeded(database, transactionId, commitInfos, failInfos,
+                                attachment, remainingMs);
 
                 // A shadow rewrite runs on the alter scheduler thread that runs every other alter job of its kind,
                 // and its job checks a committed rewrite again on later ticks. Waiting until the INSERT deadline
