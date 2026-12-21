@@ -1,0 +1,39 @@
+-- name: test_short_circuit_limit_offset @no_arrow_flight_sql
+set enable_short_circuit=true;
+-- result:
+-- !result
+CREATE TABLE sc_limit (c1 int, c2 int) PRIMARY KEY(c1) DISTRIBUTED BY HASH(c1) BUCKETS 4 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+insert into sc_limit values (1, 1), (2, 2), (3, 3), (6, 6), (7, 7), (8, 8);
+-- result:
+-- !result
+select * from sc_limit where c1 = 6 limit 1;
+-- result:
+6	6
+-- !result
+select * from sc_limit where c1 = 6 limit 1 offset 1;
+-- result:
+-- !result
+select * from sc_limit where c1 = 6 limit 0;
+-- result:
+-- !result
+select * from sc_limit where c1 in (1, 7) limit 5 offset 2;
+-- result:
+-- !result
+select * from sc_limit where c1 in (1, 7, 8) limit 3;
+-- result:
+1	1
+7	7
+8	8
+-- !result
+select * from sc_limit where c1 in (1, 7, 8) limit 1 offset 3;
+-- result:
+-- !result
+select * from sc_limit where c1 in (1, 4, 5) limit 1;
+-- result:
+1	1
+-- !result
+set enable_short_circuit=false;
+-- result:
+-- !result
