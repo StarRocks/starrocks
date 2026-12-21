@@ -83,21 +83,46 @@ show_compute_nodes(){
     timeout 15 mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -u root --skip-column-names --batch -e 'SHOW COMPUTE NODES;'
 }
 
-parse_confval_from_cn_conf()
-{
-    # a naive script to grep given confkey from cn conf file
-    # assume conf format: ^\s*<key>\s*=\s*<value>\s*$
-    local confkey=$1
-    local confvalue=`grep "\<$confkey\>" $CN_CONFIG | grep -v '^\s*#' | sed 's|^\s*'$confkey'\s*=\s*\(.*\)\s*$|\1|g'`
-    echo "$confvalue"
-}
+# Mirror start_backend.sh in a subshell so cn.conf exports cannot change the entrypoint's environment.
+read_heartbeat_port()
+(
+    curdir=$STARROCKS_HOME/bin
+    source "$STARROCKS_HOME/bin/common.sh" || exit 1
+    export_shared_envvars
+    export_env_from_conf "$CN_CONFIG"
+
+    local line value rest name
+    line=`grep -E '^[[:space:]]*heartbeat_service_port[[:space:]]*=' "$CN_CONFIG" | tail -n 1`
+    if [[ -z "$line" ]] ; then
+        echo "$HEARTBEAT_PORT"
+        exit 0
+    fi
+
+    rest=${line#*=}
+    value=
+    while [[ "$rest" == *'${'* ]] ; do
+        value+=${rest%%'${'*}
+        rest=${rest#*'${'}
+        [[ "$rest" == *'}'* ]] || exit 1
+        name=${rest%%'}'*}
+        rest=${rest#*'}'}
+        [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ && -n "${!name+set}" ]] || exit 1
+        value+=${!name}
+    done
+    value+=$rest
+
+    value=${value#"${value%%[![:space:]]*}"}
+    value=${value%"${value##*[![:space:]]}"}
+    [[ "$value" =~ ^[0-9]+$ ]] && (( 10#$value >= 1 && 10#$value <= 65535 )) || exit 1
+    echo $(( 10#$value ))
+)
 
 collect_env_info()
 {
-    # heartbeat_port from conf file
-    local heartbeat_port=`parse_confval_from_cn_conf "heartbeat_service_port"`
-    if [[ "x$heartbeat_port" != "x" ]] ; then
-        HEARTBEAT_PORT=$heartbeat_port
+    # The registration is matched by host and heartbeat port, so the port must be the one CN uses.
+    if ! HEARTBEAT_PORT=`read_heartbeat_port` ; then
+        log_stderr "Invalid or unresolved heartbeat_service_port in $CN_CONFIG"
+        exit 1
     fi
 
     if [[ "x$HOST_TYPE" == "xIP" ]] ; then
@@ -108,29 +133,106 @@ collect_env_info()
 
 }
 
+# Prints the warehouse of the compute node registered as $MY_SELF:$HEARTBEAT_PORT.
+# Columns are looked up by name, and the host and the heartbeat port must both match.
+# Prints nothing if FE has no WarehouseName column (shared-nothing mode).
+# Returns 0 if the node is registered, 1 if it is not, and 2 if FE could not be queried.
+lookup_self_warehouse()
+{
+    local svc=$1
+    local nodes
+
+    nodes=`timeout 15 mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -u root --batch -e 'SHOW COMPUTE NODES;'` || return 2
+    # FE prints no header when there are no compute nodes.
+    if [[ "x$nodes" == "x" ]] ; then
+        return 1
+    fi
+
+    echo "$nodes" | awk -F '\t' -v host="$MY_SELF" -v port="$HEARTBEAT_PORT" '
+        NR == 1 {
+            for (i = 1; i <= NF; i++) col[$i] = i
+            if (!("IP" in col) || !("HeartbeatPort" in col)) { status = 2; exit }
+            next
+        }
+        $col["IP"] == host && $col["HeartbeatPort"] == port {
+            print ("WarehouseName" in col) ? $col["WarehouseName"] : ""
+            status = 0
+            exit
+        }
+        BEGIN { status = 1 }
+        END { exit status }'
+}
+
+# Usage: is_target_warehouse <registered warehouse> <target warehouse>
+is_target_warehouse()
+{
+    # Shared-nothing FE has no WarehouseName column; every node is in default_warehouse there.
+    [[ "$1" == "$2" || ( "x$1" == "x" && "$2" == "default_warehouse" ) ]]
+}
+
 add_self()
 {
     local svc=$1
     start=`date +%s`
     local timeout=$PROBE_TIMEOUT
+    local target=${KUBE_STARROCKS_MULTI_WAREHOUSE:-default_warehouse}
+    local registered=
+    local ret=
+
+    # SHOW COMPUTE NODES returns the name without SQL identifier or string quotes.
+    target=${target#"${target%%[![:space:]]*}"}
+    target=${target%"${target##*[![:space:]]}"}
+    case "$target" in
+        \`*\`|\'*\'|\"*\") target=${target:1:-1} ;;
+    esac
+    if [[ -z "$target" || "$target" == *'`'* ]] ; then
+        log_stderr "Invalid warehouse name in KUBE_STARROCKS_MULTI_WAREHOUSE"
+        return 1
+    fi
 
     while true
     do
-        log_stderr "Add myself ($MY_SELF:$HEARTBEAT_PORT) into FE ..."
-        # if KUBE_STARROCKS_MULTI_WAREHOUSE environment variable is set, add compute node to the specified warehouse
-        if  [[ "x$KUBE_STARROCKS_MULTI_WAREHOUSE" != "x" ]] ; then
-            timeout 15 mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -u root --skip-column-names --batch -e \
-              "CREATE WAREHOUSE IF NOT EXISTS $KUBE_STARROCKS_MULTI_WAREHOUSE;"
-            timeout 15 mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -u root --skip-column-names --batch -e \
-              "ALTER SYSTEM ADD COMPUTE NODE \"$MY_SELF:$HEARTBEAT_PORT\" INTO WAREHOUSE $KUBE_STARROCKS_MULTI_WAREHOUSE;"
-        else
-            timeout 15 mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -u root --skip-column-names --batch -e \
-              "ALTER SYSTEM ADD COMPUTE NODE \"$MY_SELF:$HEARTBEAT_PORT\";"
+        registered=`lookup_self_warehouse $svc`
+        ret=$?
+
+        if [[ $ret -eq 0 ]] && is_target_warehouse "$registered" "$target" ; then
+            log_stderr "Found myself ($MY_SELF:$HEARTBEAT_PORT) in warehouse $target"
+            break
         fi
 
-        memlist=`show_compute_nodes $svc`
-        if echo "$memlist" | grep -q -w "$MY_SELF" &>/dev/null ; then
-            break;
+        if [[ $ret -eq 0 ]] ; then
+            # After Pod IP reuse, starting CN would revive the old warehouse's record even if ADD failed.
+            log_stderr "$MY_SELF:$HEARTBEAT_PORT is registered in warehouse '$registered', not $target. Drop the stale record ..."
+            if [[ "x$registered" == "x" ]] ; then
+                timeout 15 mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -u root --skip-column-names --batch -e \
+                  "ALTER SYSTEM DROP COMPUTE NODE \"$MY_SELF:$HEARTBEAT_PORT\";"
+            else
+                timeout 15 mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -u root --skip-column-names --batch -e \
+                  "ALTER SYSTEM DROP COMPUTE NODE \"$MY_SELF:$HEARTBEAT_PORT\" FROM WAREHOUSE \`$registered\`;"
+            fi
+        elif [[ $ret -eq 1 ]] ; then
+            log_stderr "Add myself ($MY_SELF:$HEARTBEAT_PORT) into FE ..."
+            # ADD omits CNGROUP, so warehouses that require an explicit CN group are not supported.
+            if  [[ "x$KUBE_STARROCKS_MULTI_WAREHOUSE" != "x" ]] ; then
+                timeout 15 mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -u root --skip-column-names --batch -e \
+                  "CREATE WAREHOUSE IF NOT EXISTS \`$target\`;"
+                timeout 15 mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -u root --skip-column-names --batch -e \
+                  "ALTER SYSTEM ADD COMPUTE NODE \"$MY_SELF:$HEARTBEAT_PORT\" INTO WAREHOUSE \`$target\`;"
+            else
+                timeout 15 mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -u root --skip-column-names --batch -e \
+                  "ALTER SYSTEM ADD COMPUTE NODE \"$MY_SELF:$HEARTBEAT_PORT\";"
+            fi
+        else
+            log_stderr "Failed to list compute nodes from FE, retry ..."
+        fi
+
+        # Check the result of an ADD right away, as before.
+        if [[ $ret -eq 1 ]] ; then
+            registered=`lookup_self_warehouse $svc`
+            if [[ $? -eq 0 ]] && is_target_warehouse "$registered" "$target" ; then
+                log_stderr "Found myself ($MY_SELF:$HEARTBEAT_PORT) in warehouse $target"
+                break
+            fi
         fi
 
         let "expire=start+timeout"
