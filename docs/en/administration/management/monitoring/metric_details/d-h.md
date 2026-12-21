@@ -485,6 +485,14 @@ For more information on how to build a monitoring service for your StarRocks clu
   - Memory outside the Java heap, such as direct buffers and Metaspace, is not counted.
   - The value is `0` until the first garbage collection of the old generation after the FE starts, and `-1` if the JVM does not report the values it is calculated from.
 
+## `historical_object_num`
+
+- Unit: Count
+- Type: Gauge
+- Labels:
+  - `module` (`txn`)
+- Description: Number of historical objects that the FE keeps in memory. With `module="txn"`, it is the number of finished (`VISIBLE` or `ABORTED`) transactions. A finished transaction is kept under the retention policy until the periodic cleanup removes it: once it is older than `label_keep_max_second`, or when its database holds more than `label_keep_max_num` transactions. The value is therefore not zero on a healthy FE. A value that keeps growing from one cleanup round to the next indicates that the cleanup cannot keep up or has stopped.
+
 ## `hive_write_bytes`
 
 - Unit: Bytes
