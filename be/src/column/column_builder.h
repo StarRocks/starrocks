@@ -117,6 +117,8 @@ public:
     // Same result as build_nullable_column(), without its copy: mutate() clones both columns while
     // enable_cow_optimization is off (the default), although the builder is their only owner. This hands them over
     // instead, and leaves the builder empty; do not use it afterwards.
+    // Only the columns themselves are handed over: their subcolumns still go through mutate(), so a VARIANT column's
+    // subcolumns are copied as before. A JSON column built here has none, since it only gets flat columns on reads.
     MutableColumnPtr release_nullable_column() && {
         return NullableColumn::create(_release<DataColumn>(_column), _release<NullColumn>(_null_column));
     }
