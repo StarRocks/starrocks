@@ -4939,6 +4939,19 @@ public class Config extends ConfigBase {
     public static boolean ssl_force_secure_transport = false;
 
     /**
+     * Comma-separated key exchange groups that the FE MySQL and HTTPS listeners accept, such as
+     * secp384r1,secp521r1. Empty keeps the JDK defaults. The list takes the groups that the JVM enables, except
+     * the finite field (ffdhe) groups: a list also refuses DHE, because the JDK TLS cannot limit DHE to selected
+     * groups.
+     * Static: the FE checks the list against the server certificate when it builds the TLS context at startup;
+     * a runtime change would skip that check.
+     */
+    @ConfField(comment = "Comma-separated key exchange groups that the FE MySQL and HTTPS listeners accept, " +
+            "such as secp384r1,secp521r1. Empty keeps the JDK defaults. Groups that the JVM enables, " +
+            "except ffdhe groups; a list also refuses DHE.")
+    public static String ssl_named_groups = "";
+
+    /**
      * ignore check db status when show proc '/catalog/catalog_name'
      */
     @ConfField(mutable = true)
