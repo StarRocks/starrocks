@@ -944,6 +944,44 @@ Paimon テーブルのスキーマを表示するには、次のいずれかの�
    SELECT count(*) FROM <table_name> LIMIT 10;
    ```
 
+### Paimon ベクトルインデックスを検索する
+
+StarRocks は Paimon の Lumina ベクトルグローバルインデックスを使用して、単一テーブルのベクトル Top-N クエリを高速化できます。
+
+#### 利用条件
+
+- **テーブルプロパティ**: 主キーを持たない Append-Only の Paimon テーブル（`main` ブランチ）で、`'data-evolution.enabled' = 'true'` および `'row-tracking.enabled' = 'true'` が設定されていること。
+- **列の型**: ベクトル列は非 NULL の `ARRAY<FLOAT>` であり、要素も非 NULL であること。
+- **インデックスのカバレッジ**: クエリ対象のスナップショット（パーティションフィルタ指定時は選択されたパーティション）が、`lumina` グローバルインデックス（`bruteforce` または `diskann`、`rawf32` エンコーディング、タグ拡張なし）で完全にカバーされ、距離メトリックとベクトル次元がクエリと一致していること。
+- **クエリ構文**: 定数のクエリベクトルと明示的な `LIMIT` を指定し、次のいずれかで並び替えること。
+  - `APPROX_L2_DISTANCE(...) ASC`
+  - `APPROX_COSINE_SIMILARITY(...) DESC`
+  - `APPROX_INNER_PRODUCT(...) DESC`
+
+#### クエリ例
+
+```SQL
+SELECT id, APPROX_L2_DISTANCE(embedding, CAST([1, 2, 3, 4] AS ARRAY<FLOAT>)) AS distance
+FROM documents
+ORDER BY distance
+LIMIT 10;
+```
+
+#### フィルタ条件付き検索
+
+`WHERE` 句では、**パーティション列**または **BTree グローバルインデックスで完全にカバーされた列**に対して、比較演算子、`IN`、`IS [NOT] NULL`、およびそれらの `AND` 組み合わせを指定できます。
+
+- パーティションフィルタは対象パーティションを事前に絞り込みます。
+- BTree フィルタはベクトル検索の前に候補行を絞り込みます。
+- 未対応の述語を含むクエリは、自動的に通常スキャンへフォールバックします。
+
+#### 実行モードとフォールバック
+
+セッション変数 `paimon_global_index_mode` で実行モードを制御できます。
+
+- `auto`（デフォルト）: インデックスが利用できない場合や回復可能なエラーが発生した場合、同じスナップショットの通常スキャンに自動でフォールバックします。
+- `distributed`: 分散インデックス実行を強制し、失敗した場合はエラーを返します。
+
 ### 計画されたスキャンサイズの確認
 
 この機能は v4.2.1 以降でサポートされています。

@@ -1901,6 +1901,7 @@ public class PlanFragmentBuilder {
             paimonScanNode.setScanOptimizeOption(node.getScanOptimizeOption());
             paimonScanNode.computeStatistics(optExpression.getStatistics());
             paimonScanNode.setTvrVersionRange(node.getTvrVersionRange());
+            paimonScanNode.setVectorSearchQuery(node.getVectorSearchQuery());
             currentExecGroup.add(paimonScanNode, true);
             try {
                 // set predicate
@@ -2350,6 +2351,7 @@ public class PlanFragmentBuilder {
             }
 
             metadataScanNode.setLimit(node.getLimit());
+            metadataScanNode.setDataCacheOptions(node.getDataCacheOptions());
 
             tupleDescriptor.computeMemLayout();
             registerScanNode(node, metadataScanNode, context);
