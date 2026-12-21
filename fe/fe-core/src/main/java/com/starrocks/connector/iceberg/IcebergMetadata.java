@@ -83,6 +83,7 @@ import com.starrocks.connector.iceberg.procedure.RewriteDataFilesProcedure;
 import com.starrocks.connector.metadata.MetadataTableType;
 import com.starrocks.connector.share.iceberg.IcebergTablePayload;
 import com.starrocks.connector.share.iceberg.SerializableTable;
+import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
 import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
@@ -111,7 +112,6 @@ import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
 import com.starrocks.sql.optimizer.statistics.Statistics;
-import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.statistic.AnalyzeMgr;
 import com.starrocks.statistic.StatisticUtils;
@@ -2969,50 +2969,20 @@ public class IcebergMetadata implements ConnectorMetadata {
     }
 
     @Override
-    public ScanStatsPlan planFileStatistics(ScanStatsRequest request) {
+    public Statistics metadataCount(ScanStatsRequest request) {
         if (!properties.enableGetTableStatsFromExternalMetadata() || request.versionRange() == null
                 || request.versionRange().isEmpty() || !request.versionRange().end().isPresent()
                 || request.isIncrementalRead() || request.limit() >= 0) {
             return null;
         }
-        try (IcebergPlanningIoStats.Scope ignored = enterTableIo(request.table())) {
-            IcebergTable icebergTable = (IcebergTable) request.table();
-            long snapshotId = request.versionRange().end().get();
-            ScanStatsPlan plan = IcebergFileStatsSource.plan(request,
-                    IcebergFileStatsSource.ManifestEntries.of(icebergCatalog), statisticProvider,
-                    fieldIds -> statsKeptByManifestCache(icebergTable, snapshotId, fieldIds));
-            if (plan == null) {
-                return null;
-            }
-            return new ScanStatsPlan(plan.cacheKey(), plan.work(), plan.appliedConjuncts(),
-                    plan.interpolableConjuncts(), guardedCollect(request, plan.collector()));
+        try (IcebergPlanningIoStats.Scope ignored = enterTableIo(request.table());
+                Timer timer = Tracers.watchScope(EXTERNAL, IcebergMetadataCount.TRACE)) {
+            return IcebergMetadataCount.count(request, (IcebergTable) request.table(), statisticProvider,
+                    ConnectorMetadataSummaryStore.get());
         } catch (RuntimeException e) {
-            LOG.warn("Failed to plan Iceberg file-level statistics; using the cheaper statistics sources", e);
+            LOG.warn("Failed to count Iceberg rows from table metadata; using the other statistics sources", e);
             return null;
         }
-    }
-
-    // A file-level statistics collection under the table's planning I/O and trace, failing into "not collected".
-    private ScanStatsPlan.Collector guardedCollect(ScanStatsRequest request, ScanStatsPlan.Collector collector) {
-        return (deadline, interpolate) -> {
-            try (IcebergPlanningIoStats.Scope scope = enterTableIo(request.table());
-                    Timer timer = Tracers.watchScope(EXTERNAL, "ICEBERG.fileStats")) {
-                return collector.collect(deadline, interpolate);
-            } catch (RuntimeException e) {
-                LOG.warn("Failed to collect Iceberg file-level statistics; using the cheaper statistics sources", e);
-                return null;
-            }
-        };
-    }
-
-    // The columns of `fieldIds` whose statistics every manifest entry the file-level statistics read keeps: all of
-    // them without a manifest cache, as every manifest is then read from storage.
-    private Set<Integer> statsKeptByManifestCache(IcebergTable icebergTable, long snapshotId, Set<Integer> fieldIds) {
-        TableScan scan = newSnapshotTableScan(icebergTable, snapshotId, ConnectContext.get());
-        if (!(scan instanceof StarRocksIcebergTableScan starRocksScan)) {
-            return fieldIds;
-        }
-        return starRocksScan.statsColumnIdsServedFromCache(fieldIds);
     }
 
     private Statistics getTableStatisticsInternal(OptimizerContext session,
@@ -3034,9 +3004,9 @@ public class IcebergMetadata implements ConnectorMetadata {
                 version.start() != null && version.start().isPresent();
 
         // -------- path selection --------
-        // The file-level statistics of a whole-table snapshot (manifest entries, within the planning budget, with
-        // column bounds under enable_iceberg_column_statistics) are a separate source the scan statistics policy tries
-        // first (planFileStatistics). This connector-level estimate is what remains when that source cannot answer:
+        // The metadata count of a whole-table snapshot (enable_iceberg_metadata_count) is a separate source the scan
+        // statistics policy tries first (metadataCount). This connector-level estimate is what remains when it is off
+        // or cannot answer:
         //
         // B. Incremental delta: the delta's own rows need its data files (a merged or compacted manifest mixes old and
         //    new entries), and planning them is not bounded nor kept out of memory. Leave it to ANALYZE or the
@@ -3058,7 +3028,7 @@ public class IcebergMetadata implements ConnectorMetadata {
     }
 
     // -------------------------------------------------------------------------
-    // Path C: whole-table snapshot, manifest-pruned (the connector estimate when the file-level source cannot answer).
+    // Path C: whole-table snapshot, manifest-pruned (the connector estimate when the metadata count cannot answer).
     //
     // Trade-off: manifest-level partition pruning (filterManifests) is coarser than file-level
     // — a matching manifest contributes its FULL row count even if the predicate doesn't match

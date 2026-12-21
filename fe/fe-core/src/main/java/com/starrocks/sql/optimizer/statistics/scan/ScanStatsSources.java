@@ -57,6 +57,14 @@ public interface ScanStatsSources {
     }
 
     /**
+     * The row count of the scan from the format's table-level metadata only (a partition summary or the manifest
+     * list), with the partition conjuncts it applies; null when the format has none or it cannot answer this scan.
+     */
+    default Statistics metadataCount(ScanStatsRequest request) {
+        return null;
+    }
+
+    /**
      * The planning budget of the scan's file-level metadata source in milliseconds: 0 turns the source off, a
      * negative value sets no limit. A format with its own configuration overrides this.
      */

@@ -16,7 +16,6 @@ package com.starrocks.server;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.DeltaLakeTable;
-import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
@@ -114,13 +113,16 @@ class MetadataScanStatsSources implements ScanStatsSources {
     }
 
     @Override
+    public Statistics metadataCount(ScanStatsRequest request) {
+        return metadataMgr.getOptionalMetadata(request.catalogName())
+                .map(metadata -> metadata.metadataCount(request)).orElse(null);
+    }
+
+    @Override
     public long fileSourceBudgetMs(ScanStatsRequest request) {
         if (request.table() instanceof DeltaLakeTable) {
             // Delta keeps its own budget (default -1, no limit).
             return Config.delta_lake_scan_stats_planning_budget_ms;
-        }
-        if (request.table() instanceof IcebergTable) {
-            return ScanStatsSwitches.configuredIcebergFileSourceBudgetMs();
         }
         if (request.table() instanceof PaimonTable) {
             // Paimon keeps its own budget (default -1, no limit): its split count was not bounded before.

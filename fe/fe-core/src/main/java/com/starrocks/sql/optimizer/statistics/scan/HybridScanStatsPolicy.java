@@ -21,98 +21,89 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
 /**
- * Plans the row count of a scan from the table version's own metadata even when the table has ANALYZE statistics,
- * and takes from ANALYZE only what metadata cannot measure: the value distribution (NDV, histogram, average size).
+ * Plans the row count of an Iceberg scan from the table version's own metadata, counted over the partitions of a
+ * background summary or over the manifests of the manifest list ({@code enable_iceberg_metadata_count}), even when
+ * the table has ANALYZE statistics, and takes from ANALYZE only what the count cannot measure: the value distribution
+ * (NDV, histogram, average size).
  * <p>
- * Table metadata describes the version being read and is planned with the scan predicate, so it needs no freshness
- * checks and applies partition conjuncts exactly where the format can. ANALYZE describes the table as of its last
- * collection and as a whole. The per-partition ANALYZE row count is therefore not used.
+ * The count describes the version being read and owns each partition conjunct it reports applied; every other
+ * conjunct is left whole to the optimizer, so none is applied twice. A count over whole manifests that leaves a
+ * partition conjunct to the optimizer goes to the per-partition ANALYZE rows of {@link AnalyzeScanStatsPolicy}.
  * <p>
  * Everything else follows {@link AnalyzeScanStatsPolicy}: tables other than Iceberg, incremental reads, the
- * statistics blacklist, single-table queries with {@code disable_table_stats_from_metadata_for_single_table}, tables
- * without ANALYZE statistics, a connector that returns no metadata statistics (for example with
- * {@code enable_get_stats_from_external_metadata} off), metadata coarser than partitions
- * ({@link Statistics#isPartitionGranularRowCount()}) for a scan with a predicate, and a scan whose predicate has a
- * conjunct on a partition source column that the metadata row count does not include exactly.
- * <p>
- * A partition column predicate is either absorbed exactly by the metadata (an identity partition equality over the
- * planned files) or estimated by the per-partition ANALYZE rows of the analyze policy; the metadata row count of the
- * pruned partitions is never combined with a whole-table distribution of the column, which describes other rows.
- * <p>
- * A partition that the predicate keeps only in part (a few hours of a day partition) is estimated by the per-partition
- * ANALYZE rows when they can answer the predicate: the metadata is then asked for an exact count only, which stops at
- * the first partly kept partition. When they cannot (a bound they do not resolve, such as a sub-second timestamp),
- * the metadata's estimate ({@link Statistics#getEstimatedConjuncts()}, the partly kept partitions interpolated over
- * their range) is absorbed like an exact count instead of falling back to a whole-table selectivity.
+ * statistics blacklist, a scan with no count (the switch off, a limit, no snapshot, a failed count), and a
+ * single-table query with {@code disable_table_stats_from_metadata_for_single_table} when the count does not come
+ * from the partition summary.
  */
 public class HybridScanStatsPolicy implements ScanStatsPolicy {
     private final AnalyzeScanStatsPolicy fallback = new AnalyzeScanStatsPolicy();
 
     @Override
     public ScanStatsResult estimate(ScanStatsRequest request, ScanStatsSources sources, boolean metadataBlocked) {
-        // Only Iceberg reports a per-file row count; another format's metadata would be read and thrown away.
         ScanStatsSwitches switches = ScanStatsSwitches.read(request, metadataBlocked);
-        if (!request.table().isIcebergTable() || switches.incrementalRead() || !switches.metadataAllowed()) {
-            return fallback.estimate(request, sources, switches);
+        if (request.table().isIcebergTable() && !switches.incrementalRead() && !switches.metadataBlocked()
+                && ScanStatsSwitches.metadataCountEnabled(request)) {
+            Statistics count = sources.metadataCount(request);
+            // a single-table query that keeps the default statistics without metadata takes the count only from the
+            // partition summary, which costs nothing to read once it is built
+            if (count != null && (!switches.singleTableDefault()
+                    || count.getRowCountGranularity() == Statistics.RowCountGranularity.PARTITION)) {
+                Statistics analyzed = sources.analyzed(request);
+                // a count over whole manifests leaves a partition conjunct (a range inside day partitions) to the
+                // optimizer; the per-partition ANALYZE rows of the analyze policy estimate it better than the
+                // whole-table distribution would
+                if (count.getRowCountGranularity() != Statistics.RowCountGranularity.PARTITION
+                        && !AnalyzeScanStatsPolicy.lacksAnalyzeStatistics(analyzed)
+                        && hasPartitionConjunctNotAbsorbed(request, count, false)) {
+                    return fallback.estimate(request, sources, switches);
+                }
+                return countWithAnalyzedDistribution(request, sources, count, analyzed);
+            }
         }
-        Statistics analyzed = sources.analyzed(request);
-        if (AnalyzeScanStatsPolicy.lacksAnalyzeStatistics(analyzed)) {
-            return fallback.estimate(request, sources, switches);
-        }
-        PartitionSourceRanges ranges = new PartitionSourceRanges(request, sources);
-        PartitionRows partitionRows = new PartitionRows(request, sources, analyzed, ranges);
-        // A partition count the check below would reject is not worth reading the manifests for. An estimate for a
-        // partly kept partition is only wanted when the per-partition ANALYZE rows cannot estimate it. The bounds of the
-        // other conjuncts' columns over the counted files narrow the ANALYZE distribution to the counted rows.
-        ScanStatsRequest fileRequest = request.withPredicateColumnBounds();
-        Statistics metadata = new FileStatsCollectionRunner(fileRequest, switches,
-                sources.fileSourceBudgetMs(fileRequest))
-                .collect(() -> sources.fileMetadata(fileRequest),
-                        applied -> !hasPartitionConjunctNotAbsorbed(request, applied, true),
-                        partitionRows::cannotAnswer);
-        if (metadata == null) {
-            metadata = sources.connectorMetadata(request);
-        }
-        if (metadata == null || metadata.getStatsSource() != Statistics.StatsSource.TABLE_METADATA
-                || Double.isNaN(metadata.getOutputRowCount())
-                || (!metadata.isPartitionGranularRowCount() && request.predicate() != null)) {
-            // A row count of coarser units (whole manifests) cannot tell the partitions inside one unit apart, where
-            // the per-partition ANALYZE rows can. Without a predicate it counts the whole snapshot, which is current
-            // where the ANALYZE row count is as of its collection.
-            return fallback.estimate(request, sources, switches);
-        }
-        if (hasPartitionConjunctNotAbsorbed(request, metadata,
-                !metadata.getEstimatedConjuncts().isEmpty() && partitionRows.cannotAnswer())) {
-            // The metadata only pruned by it (whole day partitions for an hour range or an IN list, the NULL partition
-            // for IS NULL, a bucket) or only interpolated it where the per-partition ANALYZE rows can estimate it:
-            // its selectivity inside the kept partitions is for those rows to estimate, as the analyze policy does.
-            // The metadata row count with a whole-table distribution would apply it twice.
-            return fallback.estimate(request, sources, switches);
-        }
-        List<String> decisions = new ArrayList<>();
-        decisions.add(metadata.getEstimatedConjuncts().isEmpty()
-                ? "table metadata row count with the ANALYZE value distribution"
-                : "table metadata row count, partly kept partitions interpolated, with the ANALYZE value distribution");
-        Map<String, Pair<Double, Double>> columnRanges = ranges.get();
-        // the ANALYZE times are read only when the metadata has NDVs of its own to weigh against ANALYZE's
-        Statistics merged = ScanStatsCombiner.metadataWithAnalyzedDistribution(metadata, analyzed, request.columns(),
-                columnRanges == null ? Map.of() : columnRanges,
-                metadata.getVersionDistinctValues().isEmpty() ? Map.of() : sources.analyzedAtMillis(request));
-        // Like other metadata statistics, the dump records them as planned: replay serves them back as they are.
-        return new ScanStatsResult(merged, merged, false, decisions);
+        return fallback.estimate(request, sources, switches);
     }
 
-    // A partition-granular source reports exactly applied conditions (identity, aligned transforms) apart from those
-    // it interpolated (getEstimatedConjuncts), which are absorbed only when `absorbEstimated`. Legacy file statistics
-    // report interpolated transform ranges as applied without telling them apart: accept only identity conditions from
-    // that path. A conjunct derived only to help pruning is never estimated, so it does not count.
+    // The metadata count owns each partition conjunct it reports applied and leaves every other conjunct whole to the
+    // optimizer (its rows are not narrowed by them at all), so the count is combined as it is: no conjunct is applied
+    // twice. Without ANALYZE statistics the count stands alone.
+    private static ScanStatsResult countWithAnalyzedDistribution(ScanStatsRequest request, ScanStatsSources sources,
+                                                                 Statistics count, Statistics analyzed) {
+        if (AnalyzeScanStatsPolicy.lacksAnalyzeStatistics(analyzed)) {
+            Statistics alone = ScanStatsCombiner.withVersionDistinctValues(count);
+            if (analyzed != null && analyzed.getColumnStatistics().values().stream()
+                    .anyMatch(statistic -> statistic.getHistogram() != null)) {
+                // only histograms (UPDATE HISTOGRAM): kept, scaled once to the count; the count's granularity, applied
+                // conjuncts and version NDVs stay
+                Statistics withHistograms = Statistics.buildFrom(alone)
+                        .addColumnStatistics(ScanStatsCombiner.withAnalyzedHistograms(alone, analyzed)
+                                .getColumnStatistics())
+                        .setStatsSource(Statistics.StatsSource.TABLE_METADATA_WITH_ANALYZE).build();
+                return new ScanStatsResult(withHistograms, withHistograms, false,
+                        List.of("table metadata count with ANALYZE histograms"));
+            }
+            return new ScanStatsResult(alone, alone, false, List.of("table metadata count"));
+        }
+        // a failed read leaves the ranges unknown, as on the other paths
+        Map<String, Pair<Double, Double>> columnRanges = new PartitionSourceRanges(request, sources).get();
+        // the columns without ANALYZE statistics keep the NDV read for the version, as without ANALYZE at all
+        Statistics merged = ScanStatsCombiner.metadataWithAnalyzedDistribution(
+                ScanStatsCombiner.withVersionDistinctValues(count), analyzed, request.columns(),
+                columnRanges == null ? Map.of() : columnRanges,
+                count.getVersionDistinctValues().isEmpty() ? Map.of() : sources.analyzedAtMillis(request));
+        return new ScanStatsResult(merged, merged, false,
+                List.of("table metadata count with the ANALYZE value distribution"));
+    }
+
+    // A partition-granular count reports exactly applied conditions (identity, aligned transforms) apart from those it
+    // interpolated (getEstimatedConjuncts), which are absorbed only when `absorbEstimated`. A count over manifests is
+    // credited with its identity conditions only. A conjunct derived only to help pruning is never estimated, so it
+    // does not count.
     static boolean hasPartitionConjunctNotAbsorbed(ScanStatsRequest request, Statistics metadata,
                                                    boolean absorbEstimated) {
         List<ScalarOperator> applied = !metadata.hasReportedAppliedConjuncts() ? List.of()
@@ -122,6 +113,7 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
                 metadata.getRowCountGranularity() == Statistics.RowCountGranularity.PARTITION);
     }
 
+<<<<<<< HEAD
     // Whether the per-partition ANALYZE rows can estimate the scan predicate, asked at most once per scan.
     private static final class PartitionRows {
         private final ScanStatsRequest request;
@@ -147,6 +139,8 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
         }
     }
 
+=======
+>>>>>>> ecdad05 ([Feature] Count Iceberg scan rows from table metadata and retire the file-level source (#87640))
     // `applied`: the conjuncts applied exactly. A partition-granular count applies them exactly whatever the
     // transform, so an applied conjunct on a transformed column counts as absorbed there too.
     static boolean hasPartitionConjunctNotAbsorbed(ScanStatsRequest request, List<ScalarOperator> applied,

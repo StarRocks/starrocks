@@ -189,7 +189,8 @@ public final class IcebergManifestConjuncts {
         return decided ? Truth.TRUE : Truth.UNKNOWN;
     }
 
-    private Truth truth(ManifestFile manifest, int conjunct) {
+    /** Whether the {@code conjunct}-th accepted conjunct keeps every row of the manifest, none, or not known. */
+    Truth truth(ManifestFile manifest, int conjunct) {
         PartitionSpec spec = nativeTable.specs().get(manifest.partitionSpecId());
         if (spec == null) {
             return Truth.UNKNOWN;
