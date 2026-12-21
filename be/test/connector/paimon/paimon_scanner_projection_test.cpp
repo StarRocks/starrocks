@@ -128,6 +128,30 @@ TEST_F(PaimonScannerProjectionTest, varchar_is_read_as_string) {
     }
 }
 
+TEST_F(PaimonScannerProjectionTest, char_preserves_multibyte_utf8_values) {
+    auto type = arrow::utf8();
+    auto array = arrow::ArrayFromJSON(type, R"(["中", "😀", "a", null, ""])");
+    for (int length : {1, 2}) {
+        SlotDescriptor slot(1, "v", TypeDescriptor::create_char_type(length));
+        HdfsScannerContext context;
+        PaimonScanner scanner;
+        prepare(&scanner, &context, &slot, type, array);
+        for (int row = 0; row < array->length(); ++row) {
+            ChunkPtr chunk;
+            ASSERT_TRUE(scanner.do_get_next(nullptr, &chunk).ok());
+            ASSERT_EQ(1, chunk->num_rows()) << "length=" << length << " row=" << row;
+            auto value = chunk->get_column_by_slot_id(1)->get(0);
+            if (array->IsNull(row)) {
+                ASSERT_TRUE(value.is_null());
+            } else {
+                ASSERT_EQ(std::static_pointer_cast<arrow::StringArray>(array)->GetString(row),
+                          value.get_slice().to_string());
+            }
+        }
+        ASSERT_EQ(array->length(), scanner._app_stats.raw_rows_read);
+    }
+}
+
 TEST_F(PaimonScannerProjectionTest, string_read_preserves_large_external_values) {
     const int characters = TypeDescriptor::MAX_VARCHAR_LENGTH / 3 + 1;
     std::string text;
