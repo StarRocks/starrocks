@@ -38,6 +38,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -65,9 +66,12 @@ final class IcebergPartitionSummary implements ConnectorMetadataSummary {
     private static final long MIN_COUNT_BYTES = 64L << 10;
     // the estimated heap of an entry of the deletion vector index, apart from the path
     private static final long DV_ENTRY_BYTES = 96;
-    // the estimated heap of the two bounds of a range source, and of a partition's map entry and live array slots
+    // the estimated heap of the two bounds of a range source, and of a partition's map entry, key object and
+    // live array slots
     private static final long BOUND_BYTES = 64;
-    private static final long PARTITION_ENTRY_BYTES = 64;
+    private static final long PARTITION_ENTRY_BYTES = 112;
+    // the headers of a string, a buffer or an array around the bytes of a variable-length value
+    private static final long VARIABLE_VALUE_BYTES = 56;
     private static final long MAX_COUNT_BYTES = 4L << 20;
     private static final List<String> DATA_PROJECTION = ImmutableList.of("file_path", "partition", "record_count");
     private static final List<String> DATA_PROJECTION_WITH_BOUNDS = ImmutableList.of("file_path", "partition",
@@ -327,8 +331,10 @@ final class IcebergPartitionSummary implements ConnectorMetadataSummary {
             types.add(type);
             comparators.add(Comparators.forType(type));
         }
-        // the estimated heap of a new partition, sampled from the first new one of the manifest
+        // the estimated heap of a new partition, past the values of its key: sampled from the first new one of the
+        // manifest. The values are charged per partition, as variable-length ones differ from key to key.
         long partitionBytes = -1;
+        long[] fixedValueBytes = null;
         try (ManifestReader<DataFile> reader = ManifestFiles.read(manifest, table.io(), table.specs())
                 .select(sources.isEmpty() ? DATA_PROJECTION : DATA_PROJECTION_WITH_BOUNDS)) {
             for (DataFile file : reader) {
@@ -342,11 +348,14 @@ final class IcebergPartitionSummary implements ConnectorMetadataSummary {
                     StructLike key = file.copyWithoutStats().partition();
                     counts = new Counts(sources.size());
                     if (partitionBytes < 0) {
-                        // the key and its counts, the bounds of each range source, the map entry and live arrays
-                        partitionBytes = Estimator.estimate(key) + Estimator.estimate(counts)
+                        // the array of the key's values and its counts, the bounds of each range source, the map
+                        // entry and live arrays: its partition type is shared by every partition
+                        partitionBytes = Estimator.estimate(new Object[key.size()]) + Estimator.estimate(counts)
                                 + sources.size() * BOUND_BYTES + PARTITION_ENTRY_BYTES;
+                        fixedValueBytes = new long[key.size()];
+                        Arrays.fill(fixedValueBytes, -1);
                     }
-                    charge(bytes, partitionBytes, maxBytes);
+                    charge(bytes, partitionBytes + valueBytes(key, fixedValueBytes), maxBytes);
                     map.put(key, counts);
                 }
                 counts.rows += file.recordCount();
@@ -363,6 +372,31 @@ final class IcebergPartitionSummary implements ConnectorMetadataSummary {
         } catch (IOException e) {
             throw new UncheckedIOException("failed to read manifest " + manifest.path(), e);
         }
+    }
+
+    // The heap of the values of a partition key: a string or binary value by its length, any other by a sample of its
+    // field taken once
+    static long valueBytes(StructLike key, long[] fixedValueBytes) {
+        long total = 0;
+        for (int i = 0; i < key.size(); i++) {
+            Object value = key.get(i, Object.class);
+            if (value == null) {
+                continue;
+            }
+            if (value instanceof CharSequence chars) {
+                total += VARIABLE_VALUE_BYTES + 2L * chars.length();
+            } else if (value instanceof ByteBuffer buffer) {
+                total += VARIABLE_VALUE_BYTES + buffer.remaining();
+            } else if (value instanceof byte[] array) {
+                total += VARIABLE_VALUE_BYTES + array.length;
+            } else {
+                if (fixedValueBytes[i] < 0) {
+                    fixedValueBytes[i] = Estimator.estimate(value);
+                }
+                total += fixedValueBytes[i];
+            }
+        }
+        return total;
     }
 
     private static void charge(long[] bytes, long more, long maxBytes) {
