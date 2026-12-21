@@ -24,14 +24,9 @@ import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-<<<<<<< HEAD
-=======
-import org.mockito.Mockito;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
->>>>>>> 7a2b480 ([BugFix] Collect external partitions committed while an incremental analyze runs, and bound partition lists in stats logs (#87598))
 
 class StatisticUtilsTest extends PlanTestBase {
 
@@ -48,8 +43,6 @@ class StatisticUtilsTest extends PlanTestBase {
     }
 
     @Test
-<<<<<<< HEAD
-=======
     public void testSummarizeNamesForLogIsBounded() {
         Assertions.assertEquals("null", StatisticUtils.summarizeNamesForLog(null));
         Assertions.assertEquals("0 []", StatisticUtils.summarizeNamesForLog(List.of()));
@@ -67,14 +60,6 @@ class StatisticUtilsTest extends PlanTestBase {
     }
 
     @Test
-    public void testHistogramNeedsAGroupableColumn() {
-        // the most common values are grouped by the column
-        Assertions.assertTrue(StatisticUtils.isUnsupportedHistogramColumnType(VariantType.VARIANT));
-        Assertions.assertFalse(StatisticUtils.isUnsupportedHistogramColumnType(IntegerType.BIGINT));
-    }
-
-    @Test
->>>>>>> 7a2b480 ([BugFix] Collect external partitions committed while an incremental analyze runs, and bound partition lists in stats logs (#87598))
     void alterSystemTableReplicationNumIfNecessary() {
         // 1. Has sufficient backends
         new MockUp<SystemInfoService>() {
