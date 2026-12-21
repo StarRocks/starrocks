@@ -684,8 +684,7 @@ public class PartitionSelector {
         }
 
         try {
-            // TODO: support to prune extra inputCells.
-            return getPartitionsByQuerying(olapTable, listPartitionInfo, sql);
+            return getPartitionsByQuerying(olapTable, listPartitionInfo, sql, isDropPartitionCondition, inputCells);
         } catch (Exception e) {
             LOG.warn("Get partitions from information_schema.partition_meta querying failed: " + e.getMessage());
             throw new SemanticException("Get partitions from information_schema.partition_meta querying failed:\n " + sql);
@@ -944,10 +943,17 @@ public class PartitionSelector {
 
     /**
      * Use `information_schema.partitions_meta` to filter selected partition names by using whereExpr.
+     *
+     * <p>The query cannot evaluate every partition. It checks only the first value of a list partition, and it does
+     * not know the input cells of a partition that does not exist yet (for example, a new partition of an mv refresh).
+     * A drop condition does not select these partitions, so they are not dropped. A retention condition keeps them,
+     * because a partition that a retention condition does not select is dropped or not refreshed.
      */
     private static List<Long> getPartitionsByQuerying(OlapTable olapTable,
                                                       ListPartitionInfo listPartitionInfo,
-                                                      String sql) {
+                                                      String sql,
+                                                      boolean isDropPartitionCondition,
+                                                      Map<Long, PCell> inputCells) {
         List<TResultBatch> batch = SimpleExecutor.getRepoExecutor().executeDQL(sql);
         List<String> partitionNames = deserializeLookupResult(batch);
         // multi items in the single partition is not supported yet since `JSON_QUERY_TEMPLATE` is constructed the first element.
@@ -963,11 +969,21 @@ public class PartitionSelector {
                 .map(Map.Entry::getKey)
                 .forEach(excludedPartitionIds::add);
         // ensure all partition names are existed
-        return partitionNames.stream()
+        List<Long> result = partitionNames.stream()
                 .map(olapTable::getPartition)
                 .map(Partition::getId)
                 .filter(id -> !excludedPartitionIds.contains(id))
-                .collect(Collectors.toList());
+                .collect(Collectors.toCollection(Lists::newArrayList));
+        if (!isDropPartitionCondition) {
+            result.addAll(excludedPartitionIds);
+            if (inputCells != null) {
+                // An input cell without a partition in the table is not in partitions_meta.
+                inputCells.keySet().stream()
+                        .filter(id -> olapTable.getPartition(id) == null)
+                        .forEach(result::add);
+            }
+        }
+        return result;
     }
 
     private static List<String> deserializeLookupResult(List<TResultBatch> batches) {

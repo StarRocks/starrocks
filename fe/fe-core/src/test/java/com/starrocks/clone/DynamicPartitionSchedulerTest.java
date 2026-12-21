@@ -15,6 +15,7 @@
 package com.starrocks.clone;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Lists;
 import com.google.common.collect.Range;
 import com.google.common.collect.Sets;
 import com.starrocks.catalog.Database;
@@ -30,11 +31,13 @@ import com.starrocks.common.util.DynamicPartitionUtil;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.SimpleExecutor;
 import com.starrocks.qe.StmtExecutor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.CreateMaterializedViewStatement;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.parser.SqlParser;
+import com.starrocks.thrift.TResultBatch;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.StarRocksTestBase;
 import com.starrocks.utframe.UtFrameUtils;
@@ -761,6 +764,33 @@ public class DynamicPartitionSchedulerTest extends StarRocksTestBase {
         Set<String> expectedPartitionNames = Sets.newHashSet("p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10");
         System.out.println(visiblePartitionNames);
         Assertions.assertEquals(expectedPartitionNames, visiblePartitionNames);
+    }
+
+    @Test
+    public void testPartitionConditionTTLKeepsMultiValueListPartitionWithoutFEEvaluation() throws Exception {
+        // The FE has no constant evaluation for length, so the scheduler queries partitions_meta. This mock selects
+        // no partition. The query does not check partitions with more than one value, so p1 must be kept. p2 has one
+        // value, and the query did not select it, so TTL drops it.
+        new MockUp<SimpleExecutor>() {
+            @Mock
+            public List<TResultBatch> executeDQL(String sql) {
+                return Lists.newArrayList();
+            }
+        };
+        starRocksAssert.withTable("create table list_par_ttl_unevaluated(\n" +
+                " k1 string,\n" +
+                " k2 string)\n" +
+                " partition by list(k1)\n" +
+                " (partition p1 values in('a','c'),\n" +
+                "  partition p2 values in('d'))\n" +
+                " distributed by hash(k1)\n" +
+                "  PROPERTIES (\"partition_retention_condition\" = \"length(k1) > 0\");");
+
+        OlapTable olapTable = (OlapTable) starRocksAssert.getTable("test", "list_par_ttl_unevaluated");
+        Assertions.assertEquals(2, olapTable.getVisiblePartitions().size());
+
+        GlobalStateMgr.getCurrentState().getDynamicPartitionScheduler().runOnceForTest();
+        Assertions.assertEquals(Sets.newHashSet("p1"), olapTable.getVisiblePartitionNames());
     }
 
     @Test

@@ -16,6 +16,7 @@ package com.starrocks.scheduler;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.ListPartitionInfo;
@@ -25,6 +26,7 @@ import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.catalog.Table;
 import com.starrocks.mv.pct.BaseToMVPartitionMapping;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.SimpleExecutor;
 import com.starrocks.scheduler.mv.pct.MVPCTRefreshProcessor;
 import com.starrocks.scheduler.mv.pct.PCTRefreshScope;
 import com.starrocks.scheduler.persist.MVTaskRunExtraMessage;
@@ -38,6 +40,7 @@ import com.starrocks.sql.optimizer.rule.transformation.materialization.MVTestBas
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.sql.plan.PlanTestBase;
 import com.starrocks.thrift.TExplainLevel;
+import com.starrocks.thrift.TResultBatch;
 import com.starrocks.utframe.LockProbe;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Invocation;
@@ -1347,6 +1350,32 @@ public class PCTRefreshListPartitionOlapTest extends MVTestBase {
             MaterializedView mv = starRocksAssert.getMv("test", "mv1");
             refreshMV("test", mv);
             starRocksAssert.dropMaterializedView("mv1");
+        });
+    }
+
+    @Test
+    public void testRefreshMVKeepsPartitionsThatRetentionQueryCannotEvaluate() {
+        // concat has an FE constant function, but the evaluator does not fold a call that mixes VARCHAR and CHAR
+        // arguments. The retention condition then queries partitions_meta. The new mv partitions do not exist yet, so
+        // the query cannot evaluate them. The refresh must create them.
+        new MockUp<SimpleExecutor>() {
+            @Mock
+            public List<TResultBatch> executeDQL(String sql) {
+                return Lists.newArrayList();
+            }
+        };
+        starRocksAssert.withTable(T1, () -> {
+            starRocksAssert.withMaterializedView("create materialized view mv_ttl_unevaluated\n" +
+                    "partition by province \n" +
+                    "distributed by random \n" +
+                    "REFRESH DEFERRED MANUAL \n" +
+                    "PROPERTIES ('partition_retention_condition' = " +
+                    "'concat(province, CAST(\\'x\\' AS CHAR(1))) != \\'\\'')\n" +
+                    "as select * from t1;");
+            MaterializedView mv = starRocksAssert.getMv("test", "mv_ttl_unevaluated");
+            refreshMV("test", mv);
+            Assertions.assertEquals(2, mv.getVisiblePartitions().size());
+            starRocksAssert.dropMaterializedView("mv_ttl_unevaluated");
         });
     }
 
