@@ -733,6 +733,48 @@ public class HistogramStatisticsTest {
     }
 
     @Test
+    public void testCoalesceJoinOnMcvUpperBound() {
+        // Given l.k holding 600 x 2, 300 x 1 and 100 NULL over 1000 rows, collected with one MCV as {2: 600}
+        // plus a [1, 1] bucket, and r.k holding 600 x 3 and 400 x 2, collected as the MCV {3: 600} plus a [2, 2]
+        // bucket
+        // CASE WHEN l JOIN r ON COALESCE(l.k, 0) = r.k is estimated THEN the upper bound 2 of the coalesce bucket
+        // is an MCV, so only its MCV rows match: 600 x 400 = 240000 rows, not another 300 x 400 from the
+        // bucket END
+
+        final double leftRowCount = 1000;
+        final double rightRowCount = 1000;
+        final double expectedRowCount = 240_000;
+
+        final ColumnRefOperator leftKey = new ColumnRefOperator(0, IntegerType.INT, "l.k", true);
+        final ColumnRefOperator rightKey = new ColumnRefOperator(1, IntegerType.INT, "r.k", true);
+        final ColumnRefOperator coalescedKey = new ColumnRefOperator(2, IntegerType.INT, "coalesce", true);
+        final ColumnStatistic leftKeyStatistic = new ColumnStatistic(1, 2, 0.1, 4, 2,
+                new Histogram(List.of(new Bucket(1, 1, 300L, 300L)), Map.of("2", 600L)),
+                ColumnStatistic.StatisticType.ESTIMATE);
+        final ColumnStatistic rightKeyStatistic = new ColumnStatistic(2, 3, 0, 4, 2,
+                new Histogram(List.of(new Bucket(2, 2, 400L, 400L)), Map.of("3", 600L)),
+                ColumnStatistic.StatisticType.ESTIMATE);
+
+        final Statistics leftStatistics = Statistics.builder()
+                .setOutputRowCount(leftRowCount)
+                .addColumnStatistic(leftKey, leftKeyStatistic)
+                .build();
+        final CallOperator coalesce = new CallOperator(FunctionSet.COALESCE, IntegerType.INT,
+                Lists.newArrayList(leftKey, ConstantOperator.createInt(0)));
+        final Statistics crossJoinStatistics = Statistics.builder()
+                .setOutputRowCount(leftRowCount * rightRowCount)
+                .addColumnStatistic(coalescedKey, ExpressionStatisticCalculator.calculate(coalesce, leftStatistics))
+                .addColumnStatistic(rightKey, rightKeyStatistic)
+                .build();
+        UtFrameUtils.createDefaultCtx().getSessionVariable().setCboEnableHistogramJoinEstimation(true);
+
+        final Statistics actual = PredicateStatisticsCalculator.statisticsCalculate(
+                new BinaryPredicateOperator(BinaryType.EQ, coalescedKey, rightKey), crossJoinStatistics);
+
+        Assertions.assertEquals(expectedRowCount, actual.getOutputRowCount(), 0.001);
+    }
+
+    @Test
     public void testUpdateHistWithJoin() {
         // no intersection.
         List<Bucket> bucketListLeft = new ArrayList<>();

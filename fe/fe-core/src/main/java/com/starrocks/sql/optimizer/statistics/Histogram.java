@@ -14,6 +14,8 @@
 
 package com.starrocks.sql.optimizer.statistics;
 
+import com.starrocks.common.util.DateUtils;
+import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.statistic.StatisticUtils;
 
@@ -51,8 +53,28 @@ public class Histogram {
             return new Histogram(List.of(
                     new Bucket(Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY, nonMcvRows, 0L)), mcv);
         }
-        long upperRepeats = estimateUpperRepeats(minValue, maxValue, nonMcvRows, distinctValues, mcv.size());
+        long upperRepeats = isMcvValue(maxValue, mcv)
+                ? 0L
+                : estimateUpperRepeats(minValue, maxValue, nonMcvRows, distinctValues, mcv.size());
         return new Histogram(List.of(new Bucket(minValue, maxValue, nonMcvRows, upperRepeats)), mcv);
+    }
+
+    private static boolean isMcvValue(double value, Map<String, Long> mcv) {
+        return mcv.keySet().stream()
+                .map(Histogram::mcvKeyToDouble)
+                .anyMatch(key -> key.isPresent() && key.get() == value);
+    }
+
+    private static Optional<Double> mcvKeyToDouble(String key) {
+        try {
+            return Optional.of(Double.parseDouble(key));
+        } catch (NumberFormatException ignored) {
+        }
+        try {
+            return Optional.of((double) Utils.getLongFromDateTime(DateUtils.parseDatTimeString(key)));
+        } catch (RuntimeException ignored) {
+            return Optional.empty();
+        }
     }
 
     // Nothing records how the non-MCV rows spread over the bucket, so assume they spread evenly over the distinct

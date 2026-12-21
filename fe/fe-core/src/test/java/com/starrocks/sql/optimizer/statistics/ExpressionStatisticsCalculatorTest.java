@@ -2840,7 +2840,7 @@ public class ExpressionStatisticsCalculatorTest {
         Assertions.assertEquals(actual.getMinValue(), bucket.getLower(), 0.001);
         Assertions.assertEquals(actual.getMaxValue(), bucket.getUpper(), 0.001);
         Assertions.assertEquals(700L, bucket.getCount()); // 1000 - (100 + 200)
-        Assertions.assertEquals(700L, bucket.getUpperRepeats()); // NDV 2 - 2 MCVs leaves one value for all 700
+        Assertions.assertEquals(0L, bucket.getUpperRepeats());
         final Map<String, Long> mcv = actual.getHistogram().getMCV();
         Assertions.assertEquals(2, mcv.size());
         Assertions.assertEquals(100L, mcv.get(convertTzMcvKey(dt1, fromTz, toTz)));
