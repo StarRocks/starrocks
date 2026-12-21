@@ -28,8 +28,14 @@ function: assert_stats_source('select * from iceberg_stats_source_${uuid0}.icebe
 function: wait_plan_contains('costs select * from iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1', 'stats source: TABLE_METADATA_WITH_ANALYZE')
 function: assert_stats_source('select * from iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1', 't1', 'TABLE_METADATA_WITH_ANALYZE')
 
--- Case 3: with metadata stats disabled for single-table queries, hybrid falls back to the ANALYZE statistics.
+-- Case 3: with metadata stats disabled for single-table queries, a single-table query still takes the row count from
+-- the background partition summary once it is built (it costs nothing to read): wait until it is.
 set disable_table_stats_from_metadata_for_single_table = true;
+function: wait_plan_contains('costs select * from iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1', 'stats source: TABLE_METADATA_WITH_ANALYZE')
+function: assert_stats_source('select * from iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1', 't1', 'TABLE_METADATA_WITH_ANALYZE')
+
+-- Case 4: without the metadata count, hybrid falls back to the ANALYZE statistics.
+set enable_iceberg_metadata_count = false;
 function: assert_stats_source('select * from iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1', 't1', 'ANALYZE')
 
 drop table iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1 force;

@@ -328,6 +328,11 @@ public class UnifiedMetadata implements ConnectorMetadata, DelegatingConnectorMe
     }
 
     @Override
+    public Statistics metadataCount(ScanStatsRequest request) {
+        return metadataOfTable(request.table()).metadataCount(request);
+    }
+
+    @Override
     public Map<String, Pair<Double, Double>> getPartitionSourceColumnRanges(Table table, TvrVersionRange version) {
         return metadataOfTable(table).getPartitionSourceColumnRanges(table, version);
     }
