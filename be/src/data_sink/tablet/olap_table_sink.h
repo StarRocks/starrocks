@@ -259,7 +259,6 @@ private:
     TupleDescriptor* _output_tuple_desc = nullptr;
     std::vector<ExprContext*> _output_expr_ctxs;
     std::vector<size_t> _geo_slot_indexes;
-    std::vector<bool> _geo_const_slots;
 
     // number of senders used to insert into OlapTable, if we only support single node insert,
     // all data from select should collectted and then send to OlapTable.

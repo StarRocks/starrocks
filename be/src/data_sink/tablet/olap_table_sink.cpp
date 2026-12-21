@@ -370,9 +370,6 @@ Status OlapTableSink::prepare(RuntimeState* state) {
             break;
         }
     }
-    if (!_geo_slot_indexes.empty()) {
-        _geo_const_slots.resize(_output_tuple_desc->slots().size());
-    }
     if (_flexible_partial_update) {
         RETURN_IF_ERROR(_prepare_flexible_validation());
     }
@@ -909,9 +906,6 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
                 _output_chunk = std::make_unique<Chunk>();
                 for (size_t i = 0; i < _output_expr_ctxs.size(); ++i) {
                     ASSIGN_OR_RETURN(ColumnPtr tmp, _output_expr_ctxs[i]->evaluate(chunk));
-                    if (!_geo_const_slots.empty()) {
-                        _geo_const_slots[i] = tmp->is_constant();
-                    }
                     MutableColumnPtr output_column = nullptr;
                     if (tmp->only_null()) {
                         // Only null column maybe lost type info
@@ -933,8 +927,7 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
                 for (size_t i : _geo_slot_indexes) {
                     const auto* slot = _output_tuple_desc->slots()[i];
                     auto& column = chunk->get_column_by_slot_id(slot->id());
-                    _geo_const_slots[i] = column->is_constant();
-                    if (_geo_const_slots[i]) {
+                    if (column->is_constant()) {
                         column = ColumnHelper::materialize_const_column(slot->type(), num_rows, std::move(column));
                     }
                 }
@@ -1493,11 +1486,9 @@ Status OlapTableSink::_validate_geo_data(const Chunk& chunk) const {
             }
             return Status::OK();
         };
-        if (_geo_const_slots[i]) {
-            // The projection captured the constant before materialization. All selected rows share its value.
-            const auto row = _validate_select_idx.front();
-            if (!column->is_null(row)) {
-                RETURN_IF_ERROR(validate_row(row));
+        if (column->is_constant()) {
+            if (!column->is_null(0)) {
+                RETURN_IF_ERROR(validate_row(0));
             }
             continue;
         }
