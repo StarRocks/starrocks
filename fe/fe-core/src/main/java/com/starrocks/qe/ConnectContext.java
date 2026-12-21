@@ -227,6 +227,7 @@ public class ConnectContext {
     protected boolean isStatisticsContext = false;
 
     protected boolean isMetadataContext = false;
+    private MetadataRequestBinding metadataRequest;
     protected boolean needQueued = true;
 
     protected DumpInfo dumpInfo;
@@ -1396,6 +1397,32 @@ public class ConnectContext {
 
     public void setMetadataContext(boolean metadataContext) {
         isMetadataContext = metadataContext;
+    }
+
+    private record MetadataRequestBinding(String token, Object request) {
+    }
+
+    // The internal SQL carries only the token. A request belongs to this child, never its parent.
+    public AutoCloseable bindMetadataRequest(String token, Object request) {
+        Preconditions.checkState(isMetadataContext() && metadataRequest == null,
+                "Metadata request requires an unbound metadata context");
+        Preconditions.checkArgument(!Strings.isNullOrEmpty(token) && request != null);
+        var binding = new MetadataRequestBinding(token, request);
+        metadataRequest = binding;
+        return () -> {
+            if (metadataRequest == binding) {
+                metadataRequest = null;
+            }
+        };
+    }
+
+    public <T> T requireMetadataRequest(String token, Class<T> type) {
+        var binding = metadataRequest;
+        if (!isMetadataContext() || binding == null || !binding.token().equals(token)
+                || !type.isInstance(binding.request())) {
+            throw new IllegalArgumentException("Missing or mismatched internal metadata request");
+        }
+        return type.cast(binding.request());
     }
 
     public boolean isNeedQueued() {
