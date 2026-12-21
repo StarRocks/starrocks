@@ -937,49 +937,12 @@ public class ListPartitionPruner implements PartitionPruner {
             case LT:
             case GE:
             case GT:
-                NavigableMap<LiteralExpr, Set<Long>> rangeValueMap = null;
-                LiteralExpr firstKey = partitionValueMap.firstKey();
-                LiteralExpr lastKey = partitionValueMap.lastKey();
-                boolean upperInclusive = false;
-                boolean lowerInclusive = false;
-                LiteralExpr upperBoundKey = null;
-                LiteralExpr lowerBoundKey = null;
-
+                NavigableMap<LiteralExpr, Set<Long>> rangeValueMap;
                 if (type == BinaryType.LE || type == BinaryType.LT) {
-                    // SlotRef <[=] Literal
-                    if (literal.compareLiteral(firstKey) < 0) {
-                        return Sets.newHashSet();
-                    }
-                    if (type == BinaryType.LE) {
-                        upperInclusive = true;
-                    }
-                    if (literal.compareLiteral(lastKey) <= 0) {
-                        upperBoundKey = literal;
-                    } else {
-                        upperBoundKey = lastKey;
-                        upperInclusive = true;
-                    }
-                    lowerBoundKey = firstKey;
-                    lowerInclusive = true;
+                    rangeValueMap = partitionValueMap.headMap(literal, type == BinaryType.LE);
                 } else {
-                    // SlotRef >[=] Literal
-                    if (literal.compareLiteral(lastKey) > 0) {
-                        return Sets.newHashSet();
-                    }
-                    if (type == BinaryType.GE) {
-                        lowerInclusive = true;
-                    }
-                    if (literal.compareLiteral(firstKey) >= 0) {
-                        lowerBoundKey = literal;
-                    } else {
-                        lowerBoundKey = firstKey;
-                        lowerInclusive = true;
-                    }
-                    upperBoundKey = lastKey;
-                    upperInclusive = true;
+                    rangeValueMap = partitionValueMap.tailMap(literal, type == BinaryType.GE);
                 }
-
-                rangeValueMap = partitionValueMap.subMap(lowerBoundKey, lowerInclusive, upperBoundKey, upperInclusive);
                 for (Set<Long> partitions : rangeValueMap.values()) {
                     if (partitions != null) {
                         matches.addAll(partitions);

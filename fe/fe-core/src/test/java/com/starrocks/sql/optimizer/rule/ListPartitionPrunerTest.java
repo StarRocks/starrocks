@@ -131,6 +131,27 @@ public class ListPartitionPrunerTest {
         Assertions.assertEquals(Set.of(1L, 2L, 3L), Set.copyOf(listPruner.prune()));
     }
 
+    @Test
+    public void testSignedZeroRangeEndpoints() throws AnalysisException {
+        Assertions.assertEquals(Set.of(1L, 2L), pruneZeroRange("-1", BinaryType.GE, 0.0));
+        Assertions.assertEquals(Set.of(), pruneZeroRange("-1", BinaryType.GT, 0.0));
+        Assertions.assertEquals(Set.of(1L, 2L), pruneZeroRange("1", BinaryType.LE, -0.0));
+        Assertions.assertEquals(Set.of(), pruneZeroRange("1", BinaryType.LT, -0.0));
+    }
+
+    private Set<Long> pruneZeroRange(String other, BinaryType type, double bound) throws AnalysisException {
+        ColumnRefOperator column = new ColumnRefOperator(1, VarcharType.VARCHAR, "s", false);
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> values = new ConcurrentSkipListMap<>();
+        values.put(new StringLiteral("-0"), Set.of(1L));
+        values.put(new StringLiteral("0"), Set.of(2L));
+        values.put(new StringLiteral(other), Set.of(3L));
+        ScalarOperator predicate = new BinaryPredicateOperator(type, new CastOperator(FloatType.DOUBLE, column),
+                ConstantOperator.createDouble(bound));
+        ListPartitionPruner listPruner = new ListPartitionPruner(Map.of(column, values), Map.of(column, Set.of()),
+                List.of(predicate), null);
+        return Set.copyOf(listPruner.prune());
+    }
+
     private ListPartitionPruner charPruner(ScalarOperator predicate) {
         ConcurrentNavigableMap<LiteralExpr, Set<Long>> values = new ConcurrentSkipListMap<>();
         values.put(new StringLiteral("hello world"), Sets.newHashSet(1L));

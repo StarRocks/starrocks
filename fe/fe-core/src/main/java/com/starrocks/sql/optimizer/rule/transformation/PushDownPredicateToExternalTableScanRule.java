@@ -32,7 +32,6 @@ import com.starrocks.sql.optimizer.operator.pattern.Pattern;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ExternalTablePredicateExtractor;
-import com.starrocks.sql.optimizer.rewrite.ExternalTablePredicateExtractor.Dialect;
 import com.starrocks.sql.optimizer.rule.RuleType;
 
 import java.util.ArrayList;
@@ -64,7 +63,8 @@ public class PushDownPredicateToExternalTableScanRule extends TransformationRule
         ScalarOperator predicate = Utils.compoundAnd(lfo.getPredicate(), operator.getPredicate());
         ScalarOperator scanPredicate = operator.getPredicate();
         ScalarOperator filterPredicate = lfo.getPredicate();
-        ExternalTablePredicateExtractor extractor = new ExternalTablePredicateExtractor(getDialect(operator));
+        ExternalTablePredicateExtractor extractor = new ExternalTablePredicateExtractor(
+                        operator.getOpType() == OperatorType.LOGICAL_MYSQL_SCAN || isMySQLCompatibleJDBC(operator));
         extractor.extract(predicate);
         ScalarOperator pushedPredicate = extractor.getPushPredicate();
         ScalarOperator reservedPredicate = extractor.getReservePredicate();
@@ -124,18 +124,11 @@ public class PushDownPredicateToExternalTableScanRule extends TransformationRule
         }
     }
 
-    private Dialect getDialect(Operator operator) {
-        if (operator.getOpType() == OperatorType.LOGICAL_MYSQL_SCAN) {
-            return Dialect.MYSQL;
-        }
+    private boolean isMySQLCompatibleJDBC(Operator operator) {
         if (operator.getOpType() != OperatorType.LOGICAL_JDBC_SCAN) {
-            return Dialect.OTHER;
+            return false;
         }
         JDBCTable table = (JDBCTable) ((LogicalJDBCScanOperator) operator).getTable();
-        if (table.isMySQLCompatible()) {
-            return Dialect.MYSQL;
-        }
-        String uri = table.getJdbcUri();
-        return uri != null && uri.startsWith("jdbc:postgres") ? Dialect.POSTGRESQL : Dialect.OTHER;
+        return table.isMySQLCompatible();
     }
 }
