@@ -1879,6 +1879,15 @@ public class QueryAnalyzer {
             List<String> names = node.getFunctionParams().getExprsNames();
             String[] namesArray = null;
             if (names != null && !names.isEmpty()) {
+                // A repeated name (start => 1, start => 2) matches no signature, so report it as the scalar
+                // function path does instead of as an unknown table function
+                Set<String> seenNames = new HashSet<>();
+                for (String name : names) {
+                    if (!seenNames.add(name)) {
+                        throw new SemanticException(String.format("%s() duplicate parameter '%s'",
+                                node.getFunctionName().getFunction(), name));
+                    }
+                }
                 namesArray = names.toArray(String[]::new);
             }
             Function fn = ExprUtils.getBuiltinFunction(node.getFunctionName().getFunction(), argTypes, namesArray,
