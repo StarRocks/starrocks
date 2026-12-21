@@ -1,0 +1,37 @@
+-- name: test_orthogonal_bitmap_functions
+CREATE TABLE t_ortho (
+    g INT,
+    k INT,
+    s VARCHAR(10),
+    v BITMAP BITMAP_UNION
+) AGGREGATE KEY(g, k, s)
+DISTRIBUTED BY HASH(g, k) BUCKETS 3
+PROPERTIES ("replication_num" = "1");
+
+insert into t_ortho select 1, 1, 'a', to_bitmap(1);
+insert into t_ortho select 1, 2, 'b', bitmap_agg(x) from table(generate_series(1, 10)) t(x);
+insert into t_ortho select 1, 3, 'c', bitmap_agg(x) from table(generate_series(1, 100)) t(x);
+insert into t_ortho select 2, 1, 'a', bitmap_from_string('5,6,200');
+insert into t_ortho select 2, 2, 'b', bitmap_from_string('6,7');
+insert into t_ortho select 2, 0, 'z', NULL;
+
+set new_planner_agg_stage = 1;
+select bitmap_to_string(orthogonal_bitmap_intersect(v, k, 1, 2)) from t_ortho;
+select bitmap_count(orthogonal_bitmap_difference(v, k, 2, 1)) from t_ortho;
+select bitmap_count(orthogonal_bitmap_difference(v, k, 1)) from t_ortho;
+select bitmap_intersect_count_each_column(v, k, 2, 1, 3) from t_ortho;
+select bitmap_difference_count_each_column(v, k, 2, 1, 3) from t_ortho;
+select bitmap_intersect_count_each_column(v, k, 1) from t_ortho;
+select bitmap_difference_count_each_column(v, s, 'b', 'a', 'c') from t_ortho;
+select g, bitmap_to_string(orthogonal_bitmap_difference(v, k, 2, 1)), bitmap_intersect_count_each_column(v, k, 2, 1, 3), bitmap_difference_count_each_column(v, k, 2, 1, 3) from t_ortho group by g order by g;
+
+set new_planner_agg_stage = 2;
+select bitmap_to_string(orthogonal_bitmap_intersect(v, k, 1, 2)) from t_ortho;
+select bitmap_count(orthogonal_bitmap_difference(v, k, 2, 1)) from t_ortho;
+select bitmap_count(orthogonal_bitmap_difference(v, k, 1)) from t_ortho;
+select bitmap_intersect_count_each_column(v, k, 2, 1, 3) from t_ortho;
+select bitmap_difference_count_each_column(v, k, 2, 1, 3) from t_ortho;
+select bitmap_intersect_count_each_column(v, k, 1) from t_ortho;
+select bitmap_difference_count_each_column(v, s, 'b', 'a', 'c') from t_ortho;
+select g, bitmap_to_string(orthogonal_bitmap_difference(v, k, 2, 1)), bitmap_intersect_count_each_column(v, k, 2, 1, 3), bitmap_difference_count_each_column(v, k, 2, 1, 3) from t_ortho group by g order by g;
+select bitmap_intersect_count_each_column(v, k, 2, 1, 3) from t_ortho where g = 3;
