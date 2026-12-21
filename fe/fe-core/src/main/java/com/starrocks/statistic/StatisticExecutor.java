@@ -927,7 +927,7 @@ public class StatisticExecutor {
                 }
 
                 commitExternalColumnStatsMeta(db, table, statsJob.getCatalogName(), statsJob.getColumnNames(),
-                        columnsToCommit, commitAnalyzeType, updateTimeOf(analyzeStatus),
+                        columnsToCommit, commitAnalyzeType, updateTimeOf(statsJob, analyzeStatus),
                         statsJob.getProperties(), sampledPartitions, fullCoveragePartitions, allPartitionSize,
                         collectedPartitionsByColumn, requestedPartitionCountByColumn, partialFullCommit,
                         statsJob instanceof ExternalFullStatisticsCollectJob estimatingJob
@@ -937,9 +937,15 @@ public class StatisticExecutor {
         }
     }
 
-    // A failed job never got an end time; its metadata is still stamped with when the attempt ended.
-    private static LocalDateTime updateTimeOf(AnalyzeStatus analyzeStatus) {
-        return analyzeStatus.getEndTime() == null ? LocalDateTime.now() : analyzeStatus.getEndTime();
+    // The time the committed statistics are current as of. It must not be later than when the job read its
+    // partition list: the next incremental run collects only partitions modified after this time, so a partition
+    // committed while the job was queued or running, absent from its list, would otherwise never be collected.
+    // Stamping earlier only makes the next run re-collect partitions changed in that window.
+    static LocalDateTime updateTimeOf(StatisticsCollectJob statsJob, AnalyzeStatus analyzeStatus) {
+        if (statsJob instanceof ExternalFullStatisticsCollectJob externalJob) {
+            return externalJob.getCreateTime();
+        }
+        return analyzeStatus.getStartTime() == null ? LocalDateTime.now() : analyzeStatus.getStartTime();
     }
 
     // Durably records ColumnStatsMeta for `columnNamesToCommit` and refreshes the connector stats cache.

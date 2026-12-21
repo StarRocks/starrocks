@@ -45,7 +45,6 @@ import org.apache.iceberg.Schema;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -569,7 +568,7 @@ public class ExternalSampleStatisticsCollectJob extends ExternalFullStatisticsCo
     private void commitDirectValueColumnsFully(List<String> directValueColumnNames) {
         try {
             new StatisticExecutor().commitExternalColumnStatsMeta(db, table, getCatalogName(), columnNames,
-                    directValueColumnNames, StatsConstants.AnalyzeType.SAMPLE, LocalDateTime.now(), properties,
+                    directValueColumnNames, StatsConstants.AnalyzeType.SAMPLE, getCreateTime(), properties,
                     Collections.emptySet(), getAllPartitionsHashValue(), getAllPartitionSize(), true);
         } catch (Exception e) {
             LOG.warn("Failed to eagerly commit ColumnStatsMeta for direct-value partition columns {} on table {}",

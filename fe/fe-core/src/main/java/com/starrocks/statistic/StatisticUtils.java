@@ -103,6 +103,32 @@ import static com.starrocks.sql.optimizer.Utils.getLongFromDateTime;
 public class StatisticUtils {
     private static final Logger LOG = LogManager.getLogger(StatisticUtils.class);
 
+    // How many names a log line shows from a partition list. A table can have tens of thousands of partitions,
+    // and a whole list on one line makes it megabytes long; the full list is logged at DEBUG instead.
+    static final int LOG_NAMES_LIMIT = 10;
+
+    // Renders a name list for a log line as its size and its first LOG_NAMES_LIMIT names, e.g.
+    // "3 [p1, p2, p3]" or "5000 [p1, ..., p10, ...]". "null" stands for "no list" (e.g. the whole table).
+    public static String summarizeNamesForLog(Collection<String> names) {
+        if (names == null) {
+            return "null";
+        }
+        StringBuilder sb = new StringBuilder().append(names.size()).append(" [");
+        int i = 0;
+        for (String name : names) {
+            if (i == LOG_NAMES_LIMIT) {
+                sb.append(", ...");
+                break;
+            }
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append(name);
+            i++;
+        }
+        return sb.append(']').toString();
+    }
+
     private static final List<String> COLLECT_DATABASES_BLACKLIST = ImmutableList.<String>builder()
             .add(StatsConstants.STATISTICS_DB_NAME)
             .add("starrocks_monitor")
