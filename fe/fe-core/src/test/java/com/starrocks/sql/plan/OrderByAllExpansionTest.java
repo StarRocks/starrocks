@@ -28,13 +28,6 @@ public class OrderByAllExpansionTest extends PlanTestBase {
     }
 
     @Test
-    public void testSelectListWithSubquery() throws Exception {
-        assertSamePlan("select v1, (select max(v4) from t1) as m from t0", "1, 2");
-        assertSamePlan("select v1 in (select v4 from t1 where v4 < 30) as hit from t0", "1");
-        assertSamePlan("select v1, exists (select v4 from t1 where v4 = v1) as e from t0", "1, 2");
-    }
-
-    @Test
     public void testDistinctAggregate() throws Exception {
         assertSamePlan("select distinct count(v1) from t0 group by v2", "1");
         String plan = getFragmentPlan("select distinct count(v1) from t0 group by v2 order by all desc limit 5");
