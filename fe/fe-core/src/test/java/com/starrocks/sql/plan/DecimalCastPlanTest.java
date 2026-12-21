@@ -44,6 +44,10 @@ public class DecimalCastPlanTest extends PlanTestNoneDBBase {
         starRocksAssert.withTable("CREATE TABLE decimal_struct_target (id INT, " +
                 "s STRUCT<b DECIMAL(3, 0), a DECIMAL(5, 0)>) " +
                 "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1')");
+        starRocksAssert.withTable("CREATE TABLE decimal_list (id INT, k BIGINT) DUPLICATE KEY(id) " +
+                "PARTITION BY LIST(k) (PARTITION p9999 VALUES IN ('9999'), PARTITION p999 VALUES IN ('999'), " +
+                "PARTITION p5 VALUES IN ('5')) " +
+                "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1')");
     }
 
     private List<TExprNode> projectCasts(String sql) throws Exception {
@@ -176,6 +180,25 @@ public class DecimalCastPlanTest extends PlanTestNoneDBBase {
         try {
             sv.setSqlMode(sqlMode | SqlModeHelper.MODE_ERROR_IF_OVERFLOW);
             assertContains(getFragmentPlan(sql), "array_min");
+        } finally {
+            sv.setSqlMode(sqlMode);
+        }
+    }
+
+    @Test
+    public void testListPartitionPruningFollowsThePrecisionCheck() throws Exception {
+        // CAST(9999 AS DECIMAL(3, 0)) is NULL, so partition p9999 is pruned
+        assertContains(getFragmentPlan("SELECT * FROM decimal_list WHERE CAST(k AS DECIMAL(3, 0)) > 0"),
+                "partitions=2/3");
+        assertContains(getFragmentPlan("SELECT * FROM decimal_list WHERE CAST(k AS DECIMAL(3, 0)) = 999"),
+                "partitions=1/3");
+        SessionVariable sv = connectContext.getSessionVariable();
+        long sqlMode = sv.getSqlMode();
+        try {
+            // where the BE raises an error for it instead
+            sv.setSqlMode(sqlMode | SqlModeHelper.MODE_ERROR_IF_OVERFLOW);
+            assertContains(getFragmentPlan("SELECT * FROM decimal_list WHERE CAST(k AS DECIMAL(3, 0)) > 0"),
+                    "partitions=3/3");
         } finally {
             sv.setSqlMode(sqlMode);
         }

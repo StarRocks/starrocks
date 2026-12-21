@@ -58,6 +58,36 @@ select cast('99999' as decimal(3, 0));
 set enable_decimal_cast_precision_check = true;
 -- result:
 -- !result
+create table lp (id int, k bigint) duplicate key(id) partition by list(k) (partition p9999 values in ('9999'), partition p999 values in ('999'), partition p5 values in ('5'), partition pnull values in (null)) distributed by hash(id) buckets 1 properties ('replication_num'='1');
+-- result:
+-- !result
+insert into lp values (1, 9999), (2, 999), (3, 5), (4, null);
+-- result:
+-- !result
+select id from lp where cast(k as decimal(3, 0)) > 0 order by id;
+-- result:
+2
+3
+-- !result
+select id from lp where cast(k as decimal(3, 0)) != 5 order by id;
+-- result:
+2
+-- !result
+select id from lp where cast(k as decimal(3, 0)) in (999, 5) order by id;
+-- result:
+2
+3
+-- !result
+select id from lp where cast(k as decimal(3, 0)) <=> null order by id;
+-- result:
+1
+4
+-- !result
+select id from lp where cast(k as decimal(3, 0)) is null order by id;
+-- result:
+1
+4
+-- !result
 set sql_mode = 'ERROR_IF_OVERFLOW';
 -- result:
 -- !result
@@ -79,6 +109,10 @@ select cast('99999' as decimal(3, 0));
 [REGEX].*The type cast from string to decimal overflows.*
 -- !result
 select array_min(cast([9999] as array<decimal(3, 0)>));
+-- result:
+[REGEX].*The type cast from other types to decimal overflows.*
+-- !result
+select id from lp where cast(k as decimal(3, 0)) > 0 order by id;
 -- result:
 [REGEX].*The type cast from other types to decimal overflows.*
 -- !result

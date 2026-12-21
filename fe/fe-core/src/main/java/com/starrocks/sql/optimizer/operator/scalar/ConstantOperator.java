@@ -818,7 +818,7 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
                 & (SqlModeHelper.MODE_ALLOW_THROW_EXCEPTION | SqlModeHelper.MODE_FORBID_INVALID_DATE)) != 0;
     }
 
-    private static boolean isErrorIfOverflow() {
+    public static boolean isErrorIfOverflow() {
         ConnectContext ctx = ConnectContext.get();
         return ctx != null && SqlModeHelper.check(ctx.getSessionVariable().getSqlMode(),
                 SqlModeHelper.MODE_ERROR_IF_OVERFLOW);

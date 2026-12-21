@@ -23,6 +23,8 @@ import com.starrocks.catalog.Function;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.ListPartitionInfo;
 import com.starrocks.common.AnalysisException;
+import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.ast.expression.DateLiteral;
 import com.starrocks.sql.ast.expression.DecimalLiteral;
@@ -204,14 +206,81 @@ public class ListPartitionPrunerTest {
         Assertions.assertEquals(List.of(isNull), decimalPruner.getNoEvalConjuncts());
         Assertions.assertFalse(ListPartitionPruner.canPruneWithConjunct(isNull));
 
-        // The precision check is what keeps it: the same comparison through an implicit cast, which keeps every
-        // value, can still prune
+        // A comparison of the cast column follows the precision check on the partition values, so it prunes
+        // (testDecimalPrecisionCastPrunesValuesPastPrecisionAsNull); one on a cast constant doesn't
         ConstantOperator decimal999 = ConstantOperator.createDecimal(new BigDecimal("999"), decimal3);
         ScalarOperator explicitEq = BinaryPredicateOperator.eq(new CastOperator(decimal3, bigintColumn), decimal999);
-        ScalarOperator implicitEq =
-                BinaryPredicateOperator.eq(new CastOperator(decimal3, bigintColumn, true), decimal999);
-        Assertions.assertFalse(ListPartitionPruner.canPruneWithConjunct(explicitEq));
-        Assertions.assertTrue(ListPartitionPruner.canPruneWithConjunct(implicitEq));
+        Assertions.assertTrue(ListPartitionPruner.canPruneWithConjunct(explicitEq));
+        ScalarOperator castConstant = BinaryPredicateOperator.eq(bigintColumn,
+                new CastOperator(decimal3, ConstantOperator.createBigint(9999)));
+        Assertions.assertFalse(ListPartitionPruner.canPruneWithConjunct(castConstant));
+    }
+
+    @Test
+    public void testDecimalPrecisionCastPrunesValuesPastPrecisionAsNull() throws AnalysisException {
+        // An explicit cast to DECIMAL(3, 0) turns 9999 (partition 1) into NULL, so partition 1 is pruned as the NULL
+        // partition 4 is, and the predicate is exact
+        ColumnRefOperator bigintColumn = new ColumnRefOperator(4, IntegerType.BIGINT, "k", true);
+        Type decimal3 = decimal3();
+        ScalarOperator cast = new CastOperator(decimal3, bigintColumn);
+
+        ScalarOperator eq = BinaryPredicateOperator.eq(cast, decimal3("999"));
+        ScalarOperator gt = BinaryPredicateOperator.gt(cast, decimal3("0"));
+        ScalarOperator ne = BinaryPredicateOperator.ne(cast, decimal3("5"));
+        ScalarOperator in = new InPredicateOperator(false, cast, decimal3("999"), decimal3("5"));
+        ScalarOperator eqForNull = new BinaryPredicateOperator(BinaryType.EQ_FOR_NULL, cast,
+                ConstantOperator.createNull(decimal3));
+        Map<ScalarOperator, Set<Long>> expected = Map.of(eq, Set.of(2L), gt, Set.of(2L, 3L), ne, Set.of(2L),
+                in, Set.of(2L, 3L), eqForNull, Set.of(1L, 4L));
+        for (Map.Entry<ScalarOperator, Set<Long>> entry : expected.entrySet()) {
+            ListPartitionPruner p = bigintPruner(bigintColumn, entry.getKey());
+            Assertions.assertEquals(entry.getValue(), new HashSet<>(p.prune()), entry.getKey().toString());
+            Assertions.assertTrue(p.getNoEvalConjuncts().isEmpty(), entry.getKey().toString());
+        }
+
+        // An implicit cast keeps 9999, as does an explicit one with the check turned off
+        ScalarOperator implicitGt = BinaryPredicateOperator.gt(new CastOperator(decimal3, bigintColumn, true),
+                decimal3("0"));
+        Assertions.assertEquals(Set.of(1L, 2L, 3L), new HashSet<>(bigintPruner(bigintColumn, implicitGt).prune()));
+        ConnectContext context = new ConnectContext();
+        context.setThreadLocalInfo();
+        try {
+            context.getSessionVariable().setEnableDecimalCastPrecisionCheck(false);
+            Assertions.assertEquals(Set.of(1L, 2L, 3L), new HashSet<>(bigintPruner(bigintColumn, gt).prune()));
+            context.getSessionVariable().setEnableDecimalCastPrecisionCheck(true);
+
+            // With ERROR_IF_OVERFLOW the BE raises an error for 9999: partition 1 is kept, and so is the predicate
+            context.getSessionVariable().setSqlMode(SqlModeHelper.MODE_ERROR_IF_OVERFLOW);
+            ListPartitionPruner errorPruner = bigintPruner(bigintColumn, gt);
+            Assertions.assertEquals(Set.of(1L, 2L, 3L), new HashSet<>(errorPruner.prune()));
+            Assertions.assertEquals(List.of(gt), errorPruner.getNoEvalConjuncts());
+        } finally {
+            ConnectContext.remove();
+        }
+
+        // The BE rounds a DOUBLE by its binary value, which the partition values don't follow: no pruning
+        ColumnRefOperator doubleColumn = new ColumnRefOperator(5, FloatType.DOUBLE, "d", true);
+        ScalarOperator doubleGt = BinaryPredicateOperator.gt(new CastOperator(decimal3, doubleColumn),
+                decimal3("0"));
+        Assertions.assertFalse(ListPartitionPruner.canPruneWithConjunct(doubleGt));
+    }
+
+    private static Type decimal3() {
+        return TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL32, 3, 0);
+    }
+
+    private static ConstantOperator decimal3(String value) {
+        return ConstantOperator.createDecimal(new BigDecimal(value), decimal3());
+    }
+
+    // k = 9999 in partition 1, 999 in 2, 5 in 3 and NULL in 4
+    private static ListPartitionPruner bigintPruner(ColumnRefOperator bigintColumn, ScalarOperator conjunct) {
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> values = new ConcurrentSkipListMap<>();
+        values.put(new IntLiteral(9999, IntegerType.BIGINT), Sets.newHashSet(1L));
+        values.put(new IntLiteral(999, IntegerType.BIGINT), Sets.newHashSet(2L));
+        values.put(new IntLiteral(5, IntegerType.BIGINT), Sets.newHashSet(3L));
+        return new ListPartitionPruner(Map.of(bigintColumn, values), Map.of(bigintColumn, Set.of(4L)),
+                List.of(conjunct), null);
     }
 
     @Test
