@@ -2040,7 +2040,7 @@ public class ExpressionAnalyzer {
             }
             Dictionary dictionary = GlobalStateMgr.getCurrentState().getDictionaryMgr().getDictionaryByName(dictionaryName);
 
-            if (!node.getSkipStateCheck()) {
+            if (!node.getSkipStateCheck() && (session == null || !session.isSkipDictionaryStateCheck())) {
                 if (dictionary.getState() == Dictionary.DictionaryState.CANCELLED) {
                     throw new SemanticException("dictionary: " + dictionaryName + " is in CANCELLED state");
                 }

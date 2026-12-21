@@ -879,6 +879,7 @@ public class RestoreJob extends AbstractJob {
         if (!status.ok()) {
             return;
         }
+        resolveRestoredSyncMvDefinitions(db);
 
         LOG.info("finished to prepare meta. begin to make snapshot. {}", this);
 
@@ -955,6 +956,7 @@ public class RestoreJob extends AbstractJob {
             MaterializedIndexMeta indexMeta = origIndexMetaIdToMeta.get(entry.getKey());
             indexMeta.setIndexMetaIdForRestore(newIdxMetaId);
             indexMeta.setSchemaId(newIdxMetaId);
+            indexMeta.setDbId(db.getId());
             indexMetaIdToMeta.put(newIdxMetaId, indexMeta);
             indexNameToMetaId.put(entry.getValue(), newIdxMetaId);
         }
@@ -1207,6 +1209,23 @@ public class RestoreJob extends AbstractJob {
         }
     }
 
+    // The restored synchronous MVs resolve in the target database, once the restored functions they may call exist.
+    // Only the restored tables change, so the other tables of the database stay available.
+    protected void resolveRestoredSyncMvDefinitions(Database db) {
+        List<Long> tableIds = restoredTbls.stream().map(Table::getId).collect(Collectors.toList());
+        Locker locker = new Locker();
+        locker.lockTablesWithIntensiveDbLock(db.getId(), tableIds, LockType.WRITE);
+        try {
+            for (Table tbl : restoredTbls) {
+                if (tbl instanceof OlapTable olapTable) {
+                    olapTable.resolveSyncMvDefinitions();
+                }
+            }
+        } finally {
+            locker.unLockTablesWithIntensiveDbLock(db.getId(), tableIds, LockType.WRITE);
+        }
+    }
+
     protected void addRestorePartitionsAndTables(Database db) {
         Locker locker = new Locker();
         locker.lockDatabase(db.getId(), LockType.WRITE);
@@ -1226,9 +1245,6 @@ public class RestoreJob extends AbstractJob {
                     status = new Status(ErrCode.COMMON_ERROR, "Table " + tbl.getName()
                             + " already exist in db: " + db.getOriginName());
                     return;
-                }
-                if (tbl instanceof OlapTable olapTable) {
-                    olapTable.analyzeRollupIndexMetasBestEffort();
                 }
             }
         } finally {
@@ -1567,11 +1583,19 @@ public class RestoreJob extends AbstractJob {
             for (Table restoreTbl : restoredTbls) {
                 db.registerTableUnlocked(restoreTbl);
                 if (restoreTbl instanceof OlapTable olapTable) {
-                    olapTable.analyzeRollupIndexMetasBestEffort();
+                    olapTable.getIndexMetaIdToMeta().values().forEach(meta -> meta.setDbId(db.getId()));
                 }
                 // modify tablet inverted index
                 for (Partition restorePart : restoreTbl.getPartitions()) {
                     modifyInvertedIndex((OlapTable) restoreTbl, restorePart);
+                }
+            }
+            // As on the leader, the views resolve once every restored table is registered: a definition can read
+            // another restored table, for example through dict_mapping. The functions the restore added were
+            // replayed before this entry.
+            for (Table restoreTbl : restoredTbls) {
+                if (restoreTbl instanceof OlapTable olapTable) {
+                    olapTable.resolveSyncMvDefinitions();
                 }
             }
         } finally {

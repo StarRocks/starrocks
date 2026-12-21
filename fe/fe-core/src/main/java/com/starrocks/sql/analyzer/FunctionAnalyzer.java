@@ -1109,7 +1109,12 @@ public class FunctionAnalyzer {
 
         // get fn from meta functions
         FunctionName functionName = FunctionName.createFnName(node.getFnName().toString());
-        return ScalarOperatorEvaluator.INSTANCE.getMetaFunction(functionName, argumentTypes);
+        fn = ScalarOperatorEvaluator.INSTANCE.getMetaFunction(functionName, argumentTypes);
+        if (fn != null && session.isSyncMvDefinitionContext()) {
+            throw new SemanticException(String.format("FE metadata function %s is not allowed in a synchronous " +
+                    "materialized view definition", fnName), node.getPos());
+        }
+        return fn;
     }
 
     /**

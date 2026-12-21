@@ -43,7 +43,7 @@ import com.starrocks.catalog.RandomDistributionInfo;
 import com.starrocks.catalog.RangeDistributionInfo;
 import com.starrocks.catalog.RangePartitionInfo;
 import com.starrocks.catalog.SinglePartitionInfo;
-import com.starrocks.catalog.SyncMaterializedViewDefinition;
+import com.starrocks.catalog.SyncMvDefinitionRecord;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TabletMeta;
 import com.starrocks.common.Config;
@@ -66,11 +66,10 @@ import com.starrocks.persist.proto.MaterializedIndexMetaPB;
 import com.starrocks.persist.proto.OlapTableCorePB;
 import com.starrocks.persist.proto.TablePB;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.KeysType;
-import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.optimizer.statistics.IMinMaxStatsMgr;
-import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.thrift.TPersistentIndexType;
 import com.starrocks.thrift.TStorageMedium;
 import com.starrocks.thrift.TStorageType;
@@ -292,26 +291,23 @@ public class CatalogTableProtoTest {
     }
 
     @Test
-    public void testSyncMvDefinitionAndRequiredTxnId() throws Exception {
+    public void testSyncMvRecordAndRequiredTxnId() throws Exception {
         OlapTable source = newLakeTable(KeysType.DUP_KEYS);
         long rollupId = 700021L;
         Column key = new Column("c0", IntegerType.BIGINT);
-        Column derived = new Column("derived", IntegerType.BIGINT);
-        derived.setDefineExpr(SqlParser.parseSqlToExpr("c0 + 2", 0));
+        Column derived = new Column("mv_derived", IntegerType.BIGINT);
         source.setIndexMeta(rollupId, "rollup", List.of(key, derived), 0, 0, (short) 1,
                 TStorageType.COLUMN, KeysType.DUP_KEYS);
         MaterializedIndexMeta meta = source.getIndexMetaByMetaId(rollupId);
-        Expr where = SqlParser.parseSqlToExpr("c0 > 0", 0);
-        SyncMaterializedViewDefinition definition = SyncMaterializedViewDefinition.capture(meta.getSchema(), where);
-        meta.setSyncMvDefinition(definition);
+        meta.setSyncMvRecord(new SyncMvDefinitionRecord(SqlModeHelper.MODE_PIPES_AS_CONCAT,
+                Map.of("mv_derived", "DECIMAL128(38,4)")));
         meta.setSyncMvRequiredTxnId(73001L);
 
         for (Table restored : List.of(viaProto(source), viaV2(source))) {
             MaterializedIndexMeta rollup = ((OlapTable) restored).getIndexMetaByMetaId(rollupId);
             Assertions.assertEquals(73001L, rollup.getSyncMvRequiredTxnId());
-            Assertions.assertNotNull(rollup.getSyncMvDefinition());
-            Assertions.assertEquals(definition.projectionSql(derived), rollup.getSyncMvDefinition().projectionSql(derived));
-            Assertions.assertEquals(where, rollup.getWhereClause());
+            Assertions.assertEquals(SqlModeHelper.MODE_PIPES_AS_CONCAT, rollup.getSyncMvRecord().getSqlMode());
+            Assertions.assertEquals("DECIMAL128(38,4)", rollup.getSyncMvRecord().getResultType("MV_DERIVED"));
         }
     }
 
