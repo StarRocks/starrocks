@@ -37,7 +37,7 @@ TEST_F(VectorizedDecimalCastExprTimeTest, testCastFromDateToDecimal32p9s0Normal)
     test_cast_all<TYPE_DATE, TYPE_DECIMAL32>(test_cases);
 }
 
-TEST_F(VectorizedDecimalCastExprTimeTest, testCastFromDateToDecimal32p9s2Normal) {
+TEST_F(VectorizedDecimalCastExprTimeTest, testCastFromDateToDecimal32p9s2PastPrecision) {
     // More digits than the target's precision: NULL
     CastTestCaseArray past_precision = {
             {-1, -1, "1989-06-19", 9, 2, "", "true"}, {-1, -1, "1995-03-24", 9, 2, "", "true"},
@@ -231,7 +231,7 @@ TEST_F(VectorizedDecimalCastExprTimeTest, testCastFromDateToDecimal128p38s18Norm
     test_cast_all<TYPE_DATE, TYPE_DECIMAL128>(test_cases);
 }
 
-TEST_F(VectorizedDecimalCastExprTimeTest, testCastFromDateToDecimal128p35s30Normal) {
+TEST_F(VectorizedDecimalCastExprTimeTest, testCastFromDateToDecimal128p35s30PastPrecision) {
     // More digits than the target's precision: NULL
     CastTestCaseArray past_precision = {
             {-1, -1, "1984-01-20", 35, 30, "", "true"}, {-1, -1, "1987-06-17", 35, 30, "", "true"},

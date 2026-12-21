@@ -1448,12 +1448,7 @@ private:
     template <OverflowMode overflow_mode, bool check_precision>
     ColumnPtr _cast_to_decimal(const ColumnPtr& column) const {
         const TypeDescriptor& to_type = this->type();
-        if constexpr (FromType == TYPE_VARIANT) {
-            using Cast = std::conditional_t<check_precision, DecimalFromCheckingPrecision<overflow_mode>,
-                                            DecimalFrom<overflow_mode>>;
-            return VectorizedUnaryFunction<Cast>::template evaluate<FromType, ToType>(column, to_type.precision,
-                                                                                      to_type.scale);
-        } else if constexpr (lt_is_decimal<FromType>) {
+        if constexpr (lt_is_decimal<FromType>) {
             if constexpr (check_precision) {
                 return VectorizedDecimalCastFunction<DecimalToDecimalCheckingPrecision, overflow_mode>::
                         template evaluate<FromType, ToType>(column, to_type.precision, to_type.scale);

@@ -57,6 +57,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -202,6 +203,15 @@ public class ListPartitionPrunerTest {
         Assertions.assertNull(decimalPruner.prune());
         Assertions.assertEquals(List.of(isNull), decimalPruner.getNoEvalConjuncts());
         Assertions.assertFalse(ListPartitionPruner.canPruneWithConjunct(isNull));
+
+        // The precision check is what keeps it: the same comparison through an implicit cast, which keeps every
+        // value, can still prune
+        ConstantOperator decimal999 = ConstantOperator.createDecimal(new BigDecimal("999"), decimal3);
+        ScalarOperator explicitEq = BinaryPredicateOperator.eq(new CastOperator(decimal3, bigintColumn), decimal999);
+        ScalarOperator implicitEq =
+                BinaryPredicateOperator.eq(new CastOperator(decimal3, bigintColumn, true), decimal999);
+        Assertions.assertFalse(ListPartitionPruner.canPruneWithConjunct(explicitEq));
+        Assertions.assertTrue(ListPartitionPruner.canPruneWithConjunct(implicitEq));
     }
 
     @Test

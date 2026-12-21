@@ -50,6 +50,8 @@ import java.time.LocalDateTime;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class FoldConstantsRuleTest {
     private final FoldConstantsRule rule = new FoldConstantsRule();
@@ -213,6 +215,26 @@ public class FoldConstantsRuleTest {
         // An implicit cast keeps the values, for the sink to check
         ScalarOperator implicit = rule.apply(new CastOperator(new ArrayType(decimal3), input, true), null);
         assertEquals(ConstantOperator.createDecimal(new BigDecimal("9999"), decimal3), implicit.getChild(0));
+    }
+
+    @Test
+    public void arrayFunctionKeepsDecimalCastLeftToTheBe() {
+        // An explicit cast of 9999 to DECIMAL(3, 0) still here was left for the BE (with ERROR_IF_OVERFLOW it raises
+        // an error): array_min must not fold the INT elements under it
+        Type decimal3 = TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL32, 3, 0);
+        ArrayOperator input = new ArrayOperator(new ArrayType(IntegerType.INT), false,
+                Lists.newArrayList(ConstantOperator.createInt(9999)));
+        ScalarOperator cast = new CastOperator(new ArrayType(decimal3), input);
+        ScalarOperator result = rule.apply(new CallOperator("array_min", decimal3, List.of(cast)), null);
+        assertTrue(isArrayMin(result), result.toString());
+        // An implicit cast keeps the values, so the elements are folded as before
+        ScalarOperator implicit = new CastOperator(new ArrayType(decimal3), input, true);
+        ScalarOperator folded = rule.apply(new CallOperator("array_min", decimal3, List.of(implicit)), null);
+        assertFalse(isArrayMin(folded), folded.toString());
+    }
+
+    private static boolean isArrayMin(ScalarOperator operator) {
+        return operator instanceof CallOperator && "array_min".equals(((CallOperator) operator).getFnName());
     }
 
     @Test

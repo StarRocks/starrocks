@@ -147,4 +147,37 @@ public class DecimalCastPlanTest extends PlanTestNoneDBBase {
             sv.setSqlMode(sqlMode);
         }
     }
+
+    @Test
+    public void testPrecisionCheckCanBeTurnedOff() throws Exception {
+        SessionVariable sv = connectContext.getSessionVariable();
+        boolean check = sv.isEnableDecimalCastPrecisionCheck();
+        try {
+            sv.setEnableDecimalCastPrecisionCheck(false);
+            // The explicit cast checks only the range of the storage type again
+            String insert = "INSERT INTO decimal_target SELECT id, CAST(n AS DECIMAL(5, 2)) FROM decimal_source";
+            List<TExprNode> casts = projectCasts(insert);
+            Assertions.assertFalse(casts.isEmpty(), insert);
+            Assertions.assertTrue(casts.stream().noneMatch(TExprNode::isCast_decimal_check_precision), insert);
+            // and a constant keeps its value
+            assertContains(getFragmentPlan("SELECT CAST('9999' AS DECIMAL(3, 0))"), "9999");
+        } finally {
+            sv.setEnableDecimalCastPrecisionCheck(check);
+        }
+    }
+
+    @Test
+    public void testArrayFunctionOfCastLeftToTheBeIsNotFolded() throws Exception {
+        // With ERROR_IF_OVERFLOW the cast of 9999 to DECIMAL(3, 0) is left for the BE to raise its error, so
+        // array_min doesn't fold the elements under it either
+        String sql = "SELECT array_min(CAST([9999] AS ARRAY<DECIMAL(3, 0)>))";
+        SessionVariable sv = connectContext.getSessionVariable();
+        long sqlMode = sv.getSqlMode();
+        try {
+            sv.setSqlMode(sqlMode | SqlModeHelper.MODE_ERROR_IF_OVERFLOW);
+            assertContains(getFragmentPlan(sql), "array_min");
+        } finally {
+            sv.setSqlMode(sqlMode);
+        }
+    }
 }

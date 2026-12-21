@@ -634,16 +634,19 @@ struct DecimalNonDecimalCast<overflow_mode, DecimalType, VariantType, DecimalLTG
     using DecimalCppType = RunTimeCppType<DecimalType>;
     using DecimalColumnType = RunTimeColumnType<DecimalType>;
 
-    static inline ColumnPtr decimal_from(const ColumnPtr& column, int precision, int scale) {
-        return _decimal_from(column, precision, scale, false);
+    static inline ColumnPtr decimal_from(const ColumnPtr& column, int precision, int scale,
+                                         const uint8_t* input_nulls = nullptr) {
+        return _decimal_from(column, precision, scale, input_nulls, false);
     }
 
     // An explicit cast, which also gives NULL, or an error, for a value with more digits than the precision
-    static inline ColumnPtr decimal_from_checking_precision(const ColumnPtr& column, int precision, int scale) {
-        return _decimal_from(column, precision, scale, true);
+    static inline ColumnPtr decimal_from_checking_precision(const ColumnPtr& column, int precision, int scale,
+                                                            const uint8_t* input_nulls = nullptr) {
+        return _decimal_from(column, precision, scale, input_nulls, true);
     }
 
-    static inline ColumnPtr _decimal_from(const ColumnPtr& column, int precision, int scale, bool check_precision) {
+    static inline ColumnPtr _decimal_from(const ColumnPtr& column, int precision, int scale, const uint8_t* input_nulls,
+                                          bool check_precision) {
         const auto num_rows = column->size();
         typename DecimalColumnType::MutablePtr result = DecimalColumnType::create(precision, scale, num_rows);
         auto result_data = &ColumnHelper::cast_to_raw<DecimalType>(result.get())->get_data().front();
@@ -658,6 +661,14 @@ struct DecimalNonDecimalCast<overflow_mode, DecimalType, VariantType, DecimalLTG
 
         const auto variant_column = ColumnHelper::cast_to_raw<VariantType>(column);
         for (auto i = 0; i < num_rows; ++i) {
+            // The value under a NULL row is not looked at: it may not convert, or not fit the precision
+            if (is_null_input_row(input_nulls, i)) {
+                if constexpr (check_overflow<overflow_mode>) {
+                    has_null = true;
+                    nulls[i] = DATUM_NULL;
+                }
+                continue;
+            }
             const size_t variant_row = column->is_constant() ? 0 : i;
             VariantRowRef row_ref;
             VariantRowValue variant_buffer;

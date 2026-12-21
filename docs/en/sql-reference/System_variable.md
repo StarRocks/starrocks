@@ -737,6 +737,13 @@ Used for MySQL client compatibility. No practical usage.
 * **Default**: true
 * **Introduced in**: v3.5.1
 
+### enable_decimal_cast_precision_check
+
+* **Description**: Whether an explicit `CAST` to `DECIMAL(p, s)` checks the precision `p`. When enabled, a value with more than `p` digits, which the storage type of the DECIMAL could still hold, becomes NULL, as a value past the range of the storage type does. With the SQL mode `ERROR_IF_OVERFLOW`, the cast raises an overflow error instead. This also applies to the DECIMAL elements of an ARRAY, MAP or STRUCT in an explicit cast. For example, `CAST('99999' AS DECIMAL(3, 0))` returns NULL, and `CAST(1234567.89 AS DECIMAL(5, 2))` returns NULL. The implicit cast that adapts a value to its column in INSERT or a load is not affected: a value with too many digits still fails the column's range check. Set it to `false` to check only the range of the storage type, as before, in which case such a cast returns the value unchanged.
+* **Default**: true
+* **Data Type**: boolean
+* **Introduced in**: -
+
 ### enable_delta_lake_function_predicate_pruning
 
 * **Description**: Whether a predicate on a function of a Delta Lake column can skip data files. StarRocks converts such a predicate into a condition on the column itself, for example `year(dt) = 2024` into `dt >= '2024-01-01' AND dt < '2025-01-01'`, so that files are skipped through partition values and file column statistics, and Parquet row groups are skipped through their column statistics. It applies to the string and date/datetime-column functions listed for `enable_iceberg_function_predicate_pruning`. The original predicate is still evaluated on the rows. Set it to `false` to plan such queries as before, for example to compare results.

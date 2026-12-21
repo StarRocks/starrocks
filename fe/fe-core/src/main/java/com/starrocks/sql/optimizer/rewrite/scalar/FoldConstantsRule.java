@@ -92,7 +92,10 @@ public class FoldConstantsRule extends BottomUpScalarOperatorRewriteRule {
                                                    Function<List<ScalarOperator>, ScalarOperator> cb) {
         Preconditions.checkArgument(call.getArguments().size() == 1);
         ScalarOperator arg0 = call.getChild(0);
-        if (arg0 instanceof CastOperator && arg0.getChild(0) instanceof ArrayOperator) {
+        // A cast that checks the precision of a DECIMAL and is still here was left for the BE (a FLOAT or DOUBLE
+        // element, or ERROR_IF_OVERFLOW): its elements are not those of the array, so it is not unwrapped
+        if (arg0 instanceof CastOperator && arg0.getChild(0) instanceof ArrayOperator
+                && !((CastOperator) arg0).checksDecimalPrecision()) {
             arg0 = call.getChild(0).getChild(0);
         }
         if (arg0.isConstantNull()) {
