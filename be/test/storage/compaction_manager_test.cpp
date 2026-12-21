@@ -18,7 +18,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
+#include <cstdint>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -36,6 +39,34 @@
 #include "testutil/assert.h"
 
 namespace starrocks {
+
+TEST(CompactionManagerStatusTest, releases_task_lock_before_counting_candidates) {
+    using namespace std::chrono_literals;
+    CompactionManager manager;
+    std::string status;
+    std::promise<void> started;
+
+    // Release the candidate lock before either future is destroyed, even on early exit.
+    std::future<void> request;
+    std::future<uint16_t> count;
+    {
+        // Simulate pick_candidate() holding the candidate lock while the HTTP request reads the status.
+        std::lock_guard candidates_lock(manager._candidates_mutex);
+        request = std::async(std::launch::async, [&] {
+            started.set_value();
+            manager.get_running_status(&status);
+        });
+        started.get_future().wait();
+        EXPECT_EQ(std::future_status::timeout, request.wait_for(100ms));
+
+        // A task count lookup must still make progress.
+        count = std::async(std::launch::async, [&] { return manager.running_tasks_num(); });
+        EXPECT_EQ(std::future_status::ready, count.wait_for(5s));
+    }
+    EXPECT_EQ(0, count.get());
+    request.get();
+    EXPECT_NE(std::string::npos, status.find("\"candidate_num\": 0"));
+}
 
 class CompactionManagerTest : public testing::Test {
 public:
