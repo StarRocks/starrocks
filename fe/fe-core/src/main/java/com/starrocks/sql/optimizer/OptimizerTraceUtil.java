@@ -141,6 +141,12 @@ public class OptimizerTraceUtil {
         logMVRewrite(mvName, format, objects);
     }
 
+    // Records on the caller's tracer, since async MV preparation workers have their own thread-local tracer.
+    public static void logMVRewriteFailReason(Tracers tracers, String mvName, String format, Object... objects) {
+        String str = MessageFormatter.arrayFormat(format, objects).getMessage();
+        Tracers.reasoning(tracers, Tracers.Module.MV, "MV rewrite fail for {}: {} ", mvName, str);
+    }
+
     /**
      * Used for mv rewrite reason log, the log would be print into the query profile.
      */
