@@ -1,0 +1,25 @@
+-- name: test_skew_value_datetime_on_int_column
+CREATE TABLE t_skew_dt (
+  k INT NOT NULL,
+  v INT NULL
+) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 3 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_skew_dt SELECT generate_series, generate_series FROM TABLE(generate_series(1, 30));
+-- result:
+-- !result
+SELECT count(*) FROM t_skew_dt a JOIN [skew|a.k(DATETIME '2024-01-15 10:20:30')] t_skew_dt b ON a.k = b.k;
+-- result:
+E: (1064, "Getting analyzing error. Detail message: Cannot cast '2024-01-15 10:20:30' from DATETIME to INT.")
+-- !result
+SELECT count(*) FROM t_skew_dt a JOIN [skew|a.k(DATETIME '2024-01-15T10:20:30.123456')] t_skew_dt b ON a.k = b.k;
+-- result:
+E: (1064, "Getting analyzing error. Detail message: Cannot cast '2024-01-15 10:20:30.123456' from DATETIME to INT.")
+-- !result
+SELECT count(*) FROM t_skew_dt a JOIN [skew|a.k(1, 2)] t_skew_dt b ON a.k = b.k;
+-- result:
+30
+-- !result
+DROP TABLE t_skew_dt;
+-- result:
+-- !result
