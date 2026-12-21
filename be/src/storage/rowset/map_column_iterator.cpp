@@ -270,13 +270,24 @@ Status MapColumnIterator::get_element_range_vec(const SparseRange<>& range, MapC
 
 StatusOr<std::vector<std::pair<int64_t, int64_t>>> MapColumnIterator::get_io_range_vec(const SparseRange<>& range,
                                                                                        Column* dst) {
+    // `dst` is nullptr when the ranges are collected for IO coalescing; the offsets then go to a scratch column, and
+    // the keys and values iterators get nullptr too.
     MapColumn* map_column = nullptr;
-    if (dst->is_nullable()) {
+    MapColumn::MutablePtr scratch;
+    if (dst == nullptr) {
+        // MapColumn requires nullable keys and values; only the offsets are filled here.
+        scratch = MapColumn::create(NullableColumn::create(UInt8Column::create(), NullColumn::create()),
+                                    NullableColumn::create(UInt8Column::create(), NullColumn::create()),
+                                    UInt32Column::create());
+        map_column = scratch.get();
+    } else if (dst->is_nullable()) {
         auto* nullable_column = down_cast<NullableColumn*>(dst);
         map_column = down_cast<MapColumn*>(nullable_column->data_column().get());
     } else {
         map_column = down_cast<MapColumn*>(dst);
     }
+    Column* keys = dst != nullptr ? map_column->keys_column_raw_ptr() : nullptr;
+    Column* values = dst != nullptr ? map_column->values_column_raw_ptr() : nullptr;
 
     std::vector<std::pair<int64_t, int64_t>> res;
     if (_nulls != nullptr) {
@@ -288,11 +299,11 @@ StatusOr<std::vector<std::pair<int64_t, int64_t>>> MapColumnIterator::get_io_ran
     size_t read_rows = 0;
     RETURN_IF_ERROR(get_element_range_vec(range, map_column, false /* seek */, element_read_range, read_rows));
     if (_access_keys) {
-        ASSIGN_OR_RETURN(auto vec, _keys->get_io_range_vec(element_read_range, dst));
+        ASSIGN_OR_RETURN(auto vec, _keys->get_io_range_vec(element_read_range, keys));
         res.insert(res.end(), vec.begin(), vec.end());
     }
     if (_access_values) {
-        ASSIGN_OR_RETURN(auto vec, _values->get_io_range_vec(element_read_range, dst));
+        ASSIGN_OR_RETURN(auto vec, _values->get_io_range_vec(element_read_range, values));
         res.insert(res.end(), vec.begin(), vec.end());
     }
     return res;
