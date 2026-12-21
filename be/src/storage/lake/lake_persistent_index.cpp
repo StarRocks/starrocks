@@ -990,7 +990,11 @@ bool LakePersistentIndex::sstables_match(const PersistentIndexSstableMetaPB& sst
         PersistentIndexSstableMetaPB fileset_meta;
         sstable_fileset->get_all_sstable_pbs(&fileset_meta);
         for (const auto& sstable_pb : fileset_meta.sstables()) {
-            if (i >= sstable_meta.sstables_size() || sstable_meta.sstables(i).filename() != sstable_pb.filename()) {
+            if (i == sstable_meta.sstables_size()) {
+                // The rest were flushed after |sstable_meta| was written.
+                return true;
+            }
+            if (sstable_meta.sstables(i).filename() != sstable_pb.filename()) {
                 return false;
             }
             i++;

@@ -2428,6 +2428,16 @@ Status PrimaryKeyManager::check_meta_version(const Tablet& tablet, int64_t base_
         return Status::OK();
     } else {
         auto& index = index_entry->value();
+        auto sstables_differ = [&] {
+            if (base_metadata == nullptr || !base_metadata->enable_persistent_index() ||
+                base_metadata->persistent_index_type() != PersistentIndexTypePB::CLOUD_NATIVE) {
+                return false;
+            }
+            // sstables_match() reads the index proper, which the index guard covers. Released before the entry
+            // can be removed below.
+            auto guard = index.fetch_guard();
+            return !index.sstables_match(base_metadata->sstable_meta());
+        };
         if (index.data_version() > base_version) {
             // return error, and ignore this publish later
             _index_cache.release(index_entry);
@@ -2442,9 +2452,7 @@ Status PrimaryKeyManager::check_meta_version(const Tablet& tablet, int64_t base_
             if (!_index_cache.remove(index_entry)) {
                 return Status::InternalError("lake primary index cache ref mismatch");
             }
-        } else if (base_metadata != nullptr && base_metadata->enable_persistent_index() &&
-                   base_metadata->persistent_index_type() == PersistentIndexTypePB::CLOUD_NATIVE &&
-                   !index.sstables_match(base_metadata->sstable_meta())) {
+        } else if (sstables_differ()) {
             // The index has the base version but not its sstables. A publish that reaches a node after the version
             // it publishes was already written there (FE resends a batch whose reply it never got) and finds
             // neither the version's metadata nor the index cached applies the txns again, so the index it builds

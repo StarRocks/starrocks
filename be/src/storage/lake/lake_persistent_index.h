@@ -245,9 +245,10 @@ public:
     Status apply_opcompaction(const TabletMetadataPtr& metadata, const TxnLogPB_OpCompaction& op_compaction,
                               bool* applied = nullptr);
 
-    // Whether a loaded index holds exactly the sstables of |sstable_meta|, in the same order. True when the index is
-    // not loaded. Between publishes the index holds the sstables its last commit() wrote, so a mismatch means the
-    // index was not built from the metadata it is compared with.
+    // Whether a loaded index starts with exactly the sstables of |sstable_meta|, in the same order. True when the index
+    // is not loaded. The index may hold more sstables after those: a flush that no metadata recorded yet, e.g. one
+    // made by a failed tablet merge attempt that its retry carries. A missing or different sstable means the index
+    // was not built from the metadata it is compared with. The caller holds fetch_guard().
     bool sstables_match(const PersistentIndexSstableMetaPB& sstable_meta) const;
 
     // Write the sstables into |builder|'s metadata. |wait_inflight_flushes|: wait for the async flushes
