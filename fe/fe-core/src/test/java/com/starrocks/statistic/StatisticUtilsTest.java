@@ -41,6 +41,7 @@ import org.mockito.Mockito;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 class StatisticUtilsTest extends PlanTestBase {
 
