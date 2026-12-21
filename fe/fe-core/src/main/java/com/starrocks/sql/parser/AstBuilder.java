@@ -9347,7 +9347,13 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         } else if (ctx.string() != null) {
             alias = ((StringLiteral) visit(ctx.string())).getStringValue();
         }
-        FunctionCallExpr functionCallExpr = (FunctionCallExpr) visit(ctx.functionCall());
+        // functionCall also covers window functions (OVER), which are an AnalyticExpr, not a
+        // FunctionCallExpr; a window function is not an aggregate measure
+        ParseNode measure = visit(ctx.functionCall());
+        if (!(measure instanceof FunctionCallExpr functionCallExpr)) {
+            throw new ParsingException("Measure expression in PIVOT must use aggregate function",
+                    createPos(ctx.functionCall()));
+        }
         return new PivotAggregation(functionCallExpr, alias, createPos(ctx));
     }
 
