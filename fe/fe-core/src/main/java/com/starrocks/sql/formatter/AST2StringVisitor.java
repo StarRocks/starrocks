@@ -25,6 +25,15 @@ import com.starrocks.catalog.TableName;
 import com.starrocks.common.util.ParseUtil;
 import com.starrocks.common.util.PrintableMap;
 import com.starrocks.common.util.SqlCredentialRedactor;
+<<<<<<< HEAD
+=======
+import com.starrocks.common.util.SqlUtils;
+import com.starrocks.epack.authorization.ObjectTypeEPack;
+import com.starrocks.epack.sql.ast.AstVisitorEPack;
+import com.starrocks.epack.sql.ast.CreatePasswordPolicyStmt;
+import com.starrocks.epack.sql.ast.CreatePolicyStmt;
+import com.starrocks.epack.sql.ast.PolicyType;
+>>>>>>> f644210bbca... [BugFix][RB-508] Keep INSERT PROPERTIES in the SQL a pipe runs for each task (#71210)
 import com.starrocks.mysql.privilege.AuthPlugin;
 import com.starrocks.sql.ast.AlterStorageVolumeStmt;
 import com.starrocks.sql.ast.AlterUserStmt;
@@ -1053,6 +1062,15 @@ public class AST2StringVisitor implements AstVisitorExtendInterface<String, Void
                     .map(x -> '`' + x + '`')
                     .collect(Collectors.joining(","));
             sb.append("(").append(columns).append(") ");
+        }
+
+        if (options.isPrintInsertProperties() && !insert.getProperties().isEmpty()) {
+            // The SQL is parsed again, so escape backslashes as well as quotes
+            String properties = insert.getProperties().entrySet().stream()
+                    .map(e -> "'" + SqlUtils.escapeSqlString(e.getKey()) + "' = '"
+                            + SqlUtils.escapeSqlString(e.getValue()) + "'")
+                    .collect(Collectors.joining(", "));
+            sb.append("PROPERTIES (").append(properties).append(") ");
         }
 
         // source
