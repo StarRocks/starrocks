@@ -35,7 +35,6 @@
 #include "data_sink/tablet/olap_table_sink.h"
 
 #include <boost/algorithm/string/predicate.hpp>
-#include <cstring>
 #include <memory>
 #include <numeric>
 #include <sstream>
@@ -924,13 +923,6 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
                 for (size_t i = 0; i < _output_tuple_desc->slots().size(); ++i) {
                     chunk->set_slot_id_to_index(_output_tuple_desc->slots()[i]->id(), i);
                 }
-                for (size_t i : _geo_slot_indexes) {
-                    const auto* slot = _output_tuple_desc->slots()[i];
-                    auto& column = chunk->get_column_by_slot_id(slot->id());
-                    if (column->is_constant()) {
-                        column = ColumnHelper::materialize_const_column(slot->type(), num_rows, std::move(column));
-                    }
-                }
             }
             DCHECK_EQ(chunk->get_slot_id_to_index_map().size(), _output_tuple_desc->slots().size());
         }
@@ -1486,18 +1478,9 @@ Status OlapTableSink::_validate_geo_data(const Chunk& chunk) const {
             }
             return Status::OK();
         };
-        if (column->is_constant()) {
-            if (!column->is_null(0)) {
-                RETURN_IF_ERROR(validate_row(0));
-            }
-            continue;
-        }
         if (column->has_null()) {
             const auto* nullable = down_cast<const NullableColumn*>(column);
             const auto* nulls = nullable->immutable_null_column_data().data();
-            if (std::memchr(nulls, 0, column->size()) == nullptr) {
-                continue;
-            }
             for (const auto row : _validate_select_idx) {
                 if (!nulls[row]) {
                     RETURN_IF_ERROR(validate_row(row));

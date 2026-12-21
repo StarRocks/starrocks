@@ -2416,7 +2416,7 @@ TEST_F(OlapTableSinkGeoIngestTest, ValidatesSelectedRowsAfterConstantChunk) {
             EXPECT_EQ(1, _geo_sender->sends);
             EXPECT_EQ(2, _geo_sender->rows_sent);
 
-            auto constant = geo_chunk({point, point, point}, false, true);
+            auto constant = geo_chunk({point, point, point}, false, projections);
             ASSERT_OK(_geo_sink->send_chunk(_geo_state.get(), constant.get()));
             EXPECT_EQ(2, _geo_sender->sends);
             EXPECT_EQ(5, _geo_sender->rows_sent);
@@ -2444,33 +2444,6 @@ TEST_F(OlapTableSinkGeoIngestTest, ValidatesOnceAfterAutomaticPartitionRetry) {
         EXPECT_FALSE(status.ok());
         EXPECT_NE(std::string_view::npos, status.message().find("WKB"));
         EXPECT_EQ(0, _geo_sender->sends);
-    }
-}
-
-TEST_F(OlapTableSinkGeoIngestTest, DirectInputCanMaterializeGeoConstants) {
-    ASSERT_NO_FATAL_FAILURE(open_geo_sink({TYPE_GEOMETRY}, false));
-    constexpr size_t kRows = 8;
-    const auto wkb = geo_input(1, false);
-    for (auto value : {std::optional<std::string>(wkb), std::optional<std::string>()}) {
-        auto chunk = geo_chunk(std::vector<std::optional<std::string>>(kRows, value), !value, true);
-        if (!value) {
-            chunk->update_column(ColumnHelper::create_const_null_column(kRows), (*_geo_slots)[2]->id());
-        }
-        ASSERT_OK(_geo_sink->send_chunk(_geo_state.get(), chunk.get()));
-        const auto* output = sent_geo(*chunk, false);
-        ASSERT_EQ(kRows, output->size());
-        EXPECT_TRUE(output->is_nullable());
-        EXPECT_FALSE(output->is_constant());
-        const auto* data = ColumnHelper::get_data_column(output);
-        ASSERT_TRUE(data->is_geo());
-        const auto* geo = down_cast<const GeoColumn*>(data);
-        EXPECT_EQ((*_geo_slots)[2]->type().geo_type.value(), geo->descriptor().type);
-        for (size_t row = 0; row < kRows; ++row) {
-            EXPECT_EQ(!value, output->is_null(row));
-            if (value) {
-                EXPECT_EQ(*value, geo->get_wkb(row).to_string());
-            }
-        }
     }
 }
 
