@@ -3194,6 +3194,11 @@ void TabletUpdatesTest::test_clone_clears_stale_primary_key_meta(bool enable_per
         return delvecs->size();
     };
 
+    // rowset_commit() does not wait for the apply, and dropping the tablet stops applying the remaining versions.
+    // Wait until versions 2..6 are applied, so their delvecs and persistent index meta are in the store.
+    std::vector<RowsetSharedPtr> applied_rowsets;
+    ASSERT_OK(stale->updates()->get_applied_rowsets(6, &applied_rowsets));
+
     // Drop it with kKeepMetaAndFiles and remove its files: the tablet is gone from the tablet map, but all its
     // primary key meta stays in the meta store, as with a replica that failed to load. The tablet header also
     // stays here, unlike after `meta_tool --operation=delete_meta --schema_hash=...`; the clone overwrites it
@@ -3264,6 +3269,9 @@ TEST_F(TabletUpdatesTest, create_tablet_from_snapshot_refuses_live_tablet) {
         ASSERT_TRUE(tablet0->rowset_commit(i + 2, create_rowset(tablet0, keys0)).ok());
     }
     ASSERT_EQ(4, tablet0->updates()->max_version());
+    // Wait for the applies, which add meta logs, so the meta does not change while the test compares it.
+    std::vector<RowsetSharedPtr> applied_rowsets;
+    ASSERT_OK(tablet0->updates()->get_applied_rowsets(4, &applied_rowsets));
     auto store = tablet0->data_dir();
     std::string header_before;
     ASSERT_OK(TabletMetaManager::get_json_meta(store, tablet0->tablet_id(), tablet0->schema_hash(), &header_before));
