@@ -1572,6 +1572,12 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
                 : PartitionUtil.normalizePartitionName(partitionName, table.getPartitionColumnNames(), nullValues);
     }
 
+    // The partition_name the rows of a partition are written under: storedPartitionName, hashed when it is too long
+    // for the key (StatisticUtils#toStoredPartitionName).
+    public static String partitionNameKey(Table table, String partitionName) {
+        return StatisticUtils.toStoredPartitionName(storedPartitionName(table, partitionName, resolveNullValues(table)));
+    }
+
     // A partition name as a SQL string literal.
     @VisibleForTesting
     static String partitionNameLiteral(Table table, String partitionName, Collection<String> nullValues) {
@@ -2029,9 +2035,11 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
 
             List<String> params = Lists.newArrayList();
             List<Expr> row = Lists.newArrayList();
+            // Only the key written is hashed: the job and its queries keep addressing the partition by its name.
+            String keyPartitionName = StatisticUtils.toStoredPartitionName(data.getPartitionName());
 
             params.add("'" + hashedTableUuid + "'");
-            params.add("'" + StringEscapeUtils.escapeSql(data.getPartitionName()) + "'");
+            params.add("'" + StringEscapeUtils.escapeSql(keyPartitionName) + "'");
             params.add("'" + StringEscapeUtils.escapeSql(data.getColumnName()) + "'");
             params.add("'" + catalogName + "'");
             params.add("'" + db.getOriginName() + "'");
@@ -2045,7 +2053,7 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
             params.add("now()");
             // int
             row.add(new StringLiteral(hashedTableUuid)); // table id, wait to byte
-            row.add(new StringLiteral(data.getPartitionName()));
+            row.add(new StringLiteral(keyPartitionName));
             row.add(new StringLiteral(data.getColumnName())); // column name, 20 byte
             row.add(new StringLiteral(catalogName));
             row.add(new StringLiteral(db.getOriginName()));
