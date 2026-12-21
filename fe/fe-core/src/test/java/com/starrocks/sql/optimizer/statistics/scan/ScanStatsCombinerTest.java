@@ -89,6 +89,27 @@ public class ScanStatsCombinerTest {
                 COLUMNS, Map.of()).getColumnStatistic(C1).getDistinctValuesCount(), 0.001);
     }
 
+    // Without ANALYZE statistics the version NDV is set on its unknown column, capped at the rows; nothing else is.
+    @Test
+    public void testVersionNdvWithoutAnalyze() {
+        Statistics puffin = Statistics.buildFrom(metadata(10000, ColumnStatistic.unknown()))
+                .setVersionDistinctValues(Map.of(C1, new Statistics.VersionNdv(800, 2000))).build();
+        ColumnStatistic column = ScanStatsCombiner.withVersionDistinctValues(puffin).getColumnStatistic(C1);
+        assertFalse(column.isUnknown());
+        assertEquals(800, column.getDistinctValuesCount(), 0.001);
+        assertEquals(Double.NEGATIVE_INFINITY, column.getMinValue(), 0.001);
+        assertEquals(Double.POSITIVE_INFINITY, column.getMaxValue(), 0.001);
+        assertEquals(IntegerType.INT.getTypeSize(), column.getAverageRowSize(), 0.001);
+
+        Statistics exact = Statistics.buildFrom(metadata(300, ColumnStatistic.unknown()))
+                .setVersionDistinctValues(Map.of(C1, Statistics.VersionNdv.exact(800))).build();
+        assertEquals(300, ScanStatsCombiner.withVersionDistinctValues(exact).getColumnStatistic(C1)
+                .getDistinctValuesCount(), 0.001);
+        // no version NDV: unchanged
+        Statistics none = metadata(10000, ColumnStatistic.unknown());
+        assertTrue(ScanStatsCombiner.withVersionDistinctValues(none).getColumnStatistic(C1).isUnknown());
+    }
+
     @Test
     public void testHistogramCountsFollowTheMetadataRowCount() {
         // the table grew 100x with the same distribution and value range

@@ -19,14 +19,27 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.HudiTable;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.OdpsTable;
+import com.starrocks.catalog.Table;
+import com.starrocks.common.VectorIndexParams;
 import com.starrocks.common.tvr.TvrTableSnapshot;
+import com.starrocks.connector.iceberg.IcebergMORParams;
+import com.starrocks.connector.iceberg.IcebergTableMORParams;
+import com.starrocks.connector.paimon.PaimonVectorSearchQuery;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
+import com.starrocks.sql.optimizer.operator.logical.LogicalDeltaLakeScanOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalFileScanOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalFlussScanOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalHiveScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalHudiScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalIcebergScanOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalMetadataScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOdpsScanOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalPaimonScanOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalTableFunctionTableScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
@@ -321,5 +334,81 @@ public class PruneHDFSScanColumnRuleTest {
         Map<ColumnRefOperator, Column> transferMap = scanOperator.getColRefToColumnMetaMap();
         Assertions.assertEquals(transferMap.size(), 1);
         Assertions.assertEquals(transferMap.get(intColumnOperator).getName(), "id");
+    }
+
+    @Test
+    public void transformAllSupportedScansPreservesState(@Mocked Table table,
+                                                        @Mocked OptimizerContext context,
+                                                        @Mocked TaskContext taskContext,
+                                                        @Mocked IcebergMORParams morParams,
+                                                        @Mocked IcebergTableMORParams tableMorParams) {
+        new Expectations() {
+            {
+                context.getTaskContext();
+                result = taskContext;
+                taskContext.getRequiredColumns();
+                result = new ColumnRefSet(List.of(intColumnOperator));
+                context.getSessionVariable().isEnableCountStarOptimization();
+                result = true;
+            }
+        };
+        List<LogicalScanOperator.Builder> builders = List.of(
+                new LogicalHiveScanOperator.Builder(), new LogicalIcebergScanOperator.Builder(),
+                new LogicalHudiScanOperator.Builder(), new LogicalDeltaLakeScanOperator.Builder(),
+                new LogicalFileScanOperator.Builder(), new LogicalPaimonScanOperator.Builder(),
+                new LogicalOdpsScanOperator.Builder(), new LogicalTableFunctionTableScanOperator.Builder(),
+                new LogicalMetadataScanOperator.Builder(), new LogicalFlussScanOperator.Builder());
+        var predicate = ConstantOperator.createBoolean(true);
+        var version = TvrTableSnapshot.empty();
+        var vector = new PaimonVectorSearchQuery("embedding", VectorIndexParams.MetricsType.L2_DISTANCE,
+                List.of(1.0f, 2.0f), 5);
+        for (var builder : builders) {
+            builder.setTable(table);
+            builder.setColRefToColumnMetaMap(scanColumnMap);
+            builder.setTableVersionRange(version);
+            builder.setLimit(7);
+            builder.setPredicate(predicate);
+            if (builder instanceof LogicalPaimonScanOperator.Builder paimonBuilder) {
+                paimonBuilder.setVectorSearchQuery(vector);
+            }
+            LogicalScanOperator original = (LogicalScanOperator) builder.build();
+            original.getScanOptimizeOption().setCanUseAnyColumn(true);
+            original.getScanOptimizeOption().setCanUseMinMaxOpt(true);
+            original.getScanOptimizeOption().setUsePartitionColumnValueOnly(true);
+            original.getScanOptimizeOption().setCanUseCountOpt(true);
+            if (original instanceof LogicalIcebergScanOperator iceberg) {
+                iceberg.setMORParam(morParams);
+                iceberg.setTableFullMORParams(tableMorParams);
+            }
+            if (original instanceof LogicalMetadataScanOperator metadata) {
+                metadata.setTransformed(true);
+            }
+            var transformed = new PruneHDFSScanColumnRule().transform(new OptExpression(original), context);
+            Assertions.assertEquals(1, transformed.size());
+            LogicalScanOperator pruned = (LogicalScanOperator) transformed.get(0).getOp();
+            Assertions.assertEquals(original.getClass(), pruned.getClass());
+            Assertions.assertEquals(Map.of(intColumnOperator, scanColumnMap.get(intColumnOperator)),
+                    pruned.getColRefToColumnMetaMap());
+            Assertions.assertSame(table, pruned.getTable());
+            Assertions.assertEquals(7, pruned.getLimit());
+            Assertions.assertEquals(predicate, pruned.getPredicate());
+            Assertions.assertSame(version, pruned.getTvrVersionRange());
+            Assertions.assertNotSame(original.getScanOptimizeOption(), pruned.getScanOptimizeOption());
+            Assertions.assertTrue(original.getScanOptimizeOption().getCanUseAnyColumn());
+            Assertions.assertFalse(pruned.getScanOptimizeOption().getCanUseAnyColumn());
+            Assertions.assertTrue(pruned.getScanOptimizeOption().getCanUseMinMaxOpt());
+            Assertions.assertTrue(pruned.getScanOptimizeOption().getUsePartitionColumnValueOnly());
+            Assertions.assertTrue(pruned.getScanOptimizeOption().getCanUseCountOpt());
+            if (pruned instanceof LogicalPaimonScanOperator paimon) {
+                Assertions.assertEquals(vector, paimon.getVectorSearchQuery());
+            }
+            if (pruned instanceof LogicalIcebergScanOperator iceberg) {
+                Assertions.assertSame(morParams, iceberg.getMORParam());
+                Assertions.assertSame(tableMorParams, iceberg.getTableFullMORParams());
+            }
+            if (pruned instanceof LogicalMetadataScanOperator metadata) {
+                Assertions.assertTrue(metadata.isTransformed());
+            }
+        }
     }
 }

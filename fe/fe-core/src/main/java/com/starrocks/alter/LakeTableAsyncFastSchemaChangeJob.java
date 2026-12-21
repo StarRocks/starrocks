@@ -294,7 +294,8 @@ public class LakeTableAsyncFastSchemaChangeJob extends LakeTableAlterMetaJobBase
             // invalidation after the in-place range flip. Mirrors SplitTabletJob's reshard flip.
             table.lastSchemaUpdateTime.set(System.nanoTime());
         }
-        table.rebuildFullSchema();
+        // The new MV schemas carry no define expressions when they come from the journal.
+        table.resolveSyncMvDefinitions();
 
         // If modified columns are already done, inactive related mv
         AlterMVJobExecutor.inactiveRelatedMaterializedViewsRecursive(table, droppedOrModifiedColumns);

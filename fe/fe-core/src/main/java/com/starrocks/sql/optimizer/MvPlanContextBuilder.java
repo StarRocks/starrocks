@@ -18,6 +18,7 @@ import com.google.common.collect.Lists;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.MvPlanContext;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.sql.analyzer.CreateSyncMVStmtAnalyzer;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -44,7 +45,12 @@ public class MvPlanContextBuilder {
         // NPE in the planning.
         List<MvPlanContext> results = Lists.newArrayList();
         ConnectContext.ContextScope scope = ConnectContext.enterOnlyReadIcebergCacheScope(ConnectContext.get());
-        ConnectContext connectContext = scope.getContext();
+        // The plan of a synchronous MV is built in the fixed context of its definition, so the session that
+        // happens to build it does not change it.
+        ConnectContext connectContext = mv.getRefreshScheme().isSync()
+                ? CreateSyncMVStmtAnalyzer.buildDefinitionContext(mv.getIndexMetaByMetaId(mv.getBaseIndexMetaId()),
+                        scope.getContext())
+                : scope.getContext();
         try (scope; var guard = connectContext.bindScope()) {
             Optional.ofNullable(doGetOptimizePlan(() -> mvOptimizer.optimize(mv, connectContext), isThrowException))
                     .map(results::add);

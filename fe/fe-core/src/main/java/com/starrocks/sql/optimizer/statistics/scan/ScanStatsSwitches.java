@@ -40,13 +40,21 @@ public record ScanStatsSwitches(boolean incrementalRead,
     static ScanStatsSwitches read(ScanStatsRequest request, boolean metadataBlocked) {
         // read for every scan, also where a policy did not look at it before: a context without a session (or
         // without its variables) has none of its switches set
-        OptimizerContext session = request.session();
-        SessionVariable variables = session == null ? null : session.getSessionVariable();
         return new ScanStatsSwitches(request.isIncrementalRead(),
                 metadataBlocked,
-                variables != null && variables.disableTableStatsFromMetadataForSingleTable()
-                        && session.getSourceTablesCount() == 1,
+                singleTableDefault(request),
                 request.limit() >= 0);
+    }
+
+    /**
+     * {@code disable_table_stats_from_metadata_for_single_table} is set and the query reads a single table: without
+     * ANALYZE statistics the scan keeps the default statistics.
+     */
+    public static boolean singleTableDefault(ScanStatsRequest request) {
+        OptimizerContext session = request.session();
+        SessionVariable variables = session == null ? null : session.getSessionVariable();
+        return variables != null && variables.disableTableStatsFromMetadataForSingleTable()
+                && session.getSourceTablesCount() == 1;
     }
 
     /**
@@ -58,23 +66,25 @@ public record ScanStatsSwitches(boolean incrementalRead,
     }
 
     /**
-     * {@code iceberg_scan_stats_planning_budget_ms}, the planning budget of the Iceberg file-level metadata source.
+     * {@code iceberg_scan_stats_planning_budget_ms}, the planning budget of the Iceberg metadata count.
      * The legacy {@code external_scan_stats_planning_budget_ms} still applies while the Iceberg one is at its default,
      * so a configuration that sets only the old name keeps its meaning.
      */
-    public static long configuredIcebergFileSourceBudgetMs() {
+    public static long configuredIcebergPlanningBudgetMs() {
         long iceberg = Config.iceberg_scan_stats_planning_budget_ms;
         return iceberg != Config.DEFAULT_ICEBERG_SCAN_STATS_BUDGET_MS ? iceberg
                 : Config.external_scan_stats_planning_budget_ms;
     }
 
+    /** {@code enable_iceberg_metadata_count}: an Iceberg scan counts its rows from table-level metadata only. */
+    static boolean metadataCountEnabled(ScanStatsRequest request) {
+        OptimizerContext session = request.session();
+        SessionVariable variables = session == null ? null : session.getSessionVariable();
+        return variables != null && variables.enableIcebergMetadataCount();
+    }
+
     /** Whether the file-level metadata source must not run for this scan, whatever its budget. */
     boolean fileSourceOff() {
         return limited || incrementalRead;
-    }
-
-    /** Whether table-format metadata may stand in for missing ANALYZE statistics. */
-    boolean metadataAllowed() {
-        return !metadataBlocked && !singleTableDefault;
     }
 }

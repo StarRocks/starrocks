@@ -931,8 +931,8 @@ public abstract class LakeOnlineRewriteJobBase
                     // WAITING_TXN as the FIRST action -- before the catalog install -- so the live job can
                     // never sit at PENDING against a durable WAITING_TXN entry, nor make the finally delete
                     // shards the durable entry already references. persistStateChange assigns jobState again
-                    // after the applier returns (a harmless no-op). The install does not fail: its only input that
-                    // can throw, a synchronous materialized view's definition, was checked by beforeShadowBuild.
+                    // after the applier returns (a harmless no-op). The install does not fail: a synchronous
+                    // materialized view whose definition does not resolve is registered as unusable.
                     this.jobState = JobState.WAITING_TXN;
                     registerShadowIndexMeta(committedTable);
                     addShadowTabletsToInvertedIndex(committedTable);

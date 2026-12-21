@@ -604,6 +604,9 @@ import static java.util.stream.Collectors.toList;
 public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<ParseNode> {
     private final long sqlMode;
 
+    // The sql_mode the lexer read the text with, without the sql_mode of SET_VAR hints.
+    private final long baseSqlMode;
+
     private boolean caseInsensitive;
 
     private final IdentityHashMap<ParserRuleContext, List<HintNode>> hintMap;
@@ -644,6 +647,7 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
 
     protected AstBuilder(long sqlMode, boolean caseInsensitive, IdentityHashMap<ParserRuleContext, List<HintNode>> hintMap) {
         this.hintMap = hintMap;
+        this.baseSqlMode = sqlMode;
         long hintSqlMode = 0L;
         for (Map.Entry<ParserRuleContext, List<HintNode>> entry : hintMap.entrySet()) {
             for (HintNode hint : entry.getValue()) {
@@ -2404,7 +2408,7 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
                 throw new ParsingException(PARSER_ERROR_MSG.forbidClauseInMV("SYNC refresh type", "DISTRIBUTION BY"),
                         distributionDesc.getPos());
             }
-            return new CreateSyncMVStmt(tableRef, queryStatement, properties);
+            return new CreateSyncMVStmt(tableRef, queryStatement, properties, baseSqlMode);
         }
         if (refreshSchemeDesc instanceof AsyncRefreshSchemeDesc) {
             AsyncRefreshSchemeDesc asyncRefreshSchemeDesc = (AsyncRefreshSchemeDesc) refreshSchemeDesc;
@@ -8664,6 +8668,10 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
                 exprSize--;
             }
             for (OrderByElement orderByElement : orderByElements) {
+                if (orderByElement.isOrderByAll()) {
+                    throw new ParsingException(format("ORDER BY ALL is not supported in the ORDER BY of %s",
+                            functionName), orderByElement.getPos());
+                }
                 Expr by = orderByElement.getExpr();
                 if (by instanceof IntLiteral) {
                     long ordinal = ((IntLiteral) by).getLongValue();
@@ -8753,6 +8761,12 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         List<OrderByElement> orderByElements = new ArrayList<>();
         if (context.ORDER() != null) {
             orderByElements = visit(context.sortItem(), OrderByElement.class);
+            for (OrderByElement orderByElement : orderByElements) {
+                if (orderByElement.isOrderByAll()) {
+                    throw new ParsingException("ORDER BY ALL is not supported in the OVER clause of a window function",
+                            orderByElement.getPos());
+                }
+            }
         }
         List<Expr> partitionExprs = visit(context.partition, Expr.class);
 
@@ -9347,7 +9361,13 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         } else if (ctx.string() != null) {
             alias = ((StringLiteral) visit(ctx.string())).getStringValue();
         }
-        FunctionCallExpr functionCallExpr = (FunctionCallExpr) visit(ctx.functionCall());
+        // functionCall also covers window functions (OVER), which are an AnalyticExpr, not a
+        // FunctionCallExpr; a window function is not an aggregate measure
+        ParseNode measure = visit(ctx.functionCall());
+        if (!(measure instanceof FunctionCallExpr functionCallExpr)) {
+            throw new ParsingException("Measure expression in PIVOT must use aggregate function",
+                    createPos(ctx.functionCall()));
+        }
         return new PivotAggregation(functionCallExpr, alias, createPos(ctx));
     }
 

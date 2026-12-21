@@ -536,12 +536,15 @@ public class SchemaChangeHandlerWithMVTest extends TestWithFeService {
             Assertions.assertEquals(jobsBefore,
                     GlobalStateMgr.getCurrentState().getSchemaChangeHandler().getAlterJobsV2().size());
 
-            // Control: a type the BITMAP index supports is not rejected by this check.
-            DDLStmtExecutor.execute(parseAndAnalyzeStmt(
-                    "alter table " + tbl + " add column mv_z BIGINT"), connectContext);
-            Assertions.assertEquals(jobsBefore + 1,
+            // Control: a type the BITMAP index supports passes this check, and the base column is then rejected
+            // because it would hide the MV's derived mv_z.
+            e = Assertions.assertThrows(Exception.class, () -> DDLStmtExecutor.execute(parseAndAnalyzeStmt(
+                    "alter table " + tbl + " add column mv_z BIGINT"), connectContext));
+            Assertions.assertFalse(e.getMessage().contains("bitmap index"), e.getMessage());
+            Assertions.assertTrue(e.getMessage().contains(
+                    "column mv_z would hide column mv_z of synchronous materialized view " + mv), e.getMessage());
+            Assertions.assertEquals(jobsBefore,
                     GlobalStateMgr.getCurrentState().getSchemaChangeHandler().getAlterJobsV2().size());
-            waitAlterJobDone(GlobalStateMgr.getCurrentState().getSchemaChangeHandler().getAlterJobsV2());
         } finally {
             try {
                 starRocksAssert.dropMaterializedView(mv);

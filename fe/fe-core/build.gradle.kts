@@ -22,6 +22,11 @@ plugins {
     id("com.baidu.jprotobuf") version "1.2.1"
 }
 
+val kuduDependencyScope = providers.gradleProperty("kudu.dependency.scope").orElse("compile").get()
+require(kuduDependencyScope in setOf("compile", "provided")) {
+    "kudu.dependency.scope must be compile or provided"
+}
+
 java {
     sourceCompatibility = JavaVersion.VERSION_17
     targetCompatibility = JavaVersion.VERSION_17
@@ -228,9 +233,6 @@ dependencies {
     // Registers Parquet with Iceberg's InternalData: format-version 4 manifests are Parquet files.
     implementation("org.apache.iceberg:iceberg-parquet")
     implementation("org.apache.ivy:ivy")
-    implementation("org.apache.kudu:kudu-client") {
-        exclude(group = "io.netty", module = "netty-handler")
-    }
     implementation("org.apache.logging.log4j:log4j-1.2-api")
     implementation("org.apache.logging.log4j:log4j-api")
     implementation("org.apache.logging.log4j:log4j-core")
@@ -340,6 +342,20 @@ dependencies {
     implementation("com.github.vertical-blank:sql-formatter:2.0.4")
     implementation("at.yawk.lz4:lz4-java")
     // dependency sync end
+
+    // Keep this outside the sync block so the optional runtime dependency is preserved.
+    val kuduClient = "org.apache.kudu:kudu-client:${project.ext["kudu.version"]}"
+    compileOnly(kuduClient) {
+        exclude(group = "io.netty", module = "netty-handler")
+    }
+    testImplementation(kuduClient) {
+        exclude(group = "io.netty", module = "netty-handler")
+    }
+    if (kuduDependencyScope == "compile") {
+        runtimeOnly(kuduClient) {
+            exclude(group = "io.netty", module = "netty-handler")
+        }
+    }
 
     // extra dependencies pom.xml does not have
     implementation("com.starrocks:jprotobuf-starrocks:${project.ext["jprotobuf-starrocks.version"]}")
@@ -563,6 +579,8 @@ tasks.named<ProcessResources>("processTestResources") {
 // Configure test task
 tasks.test {
     useJUnitPlatform()
+    // Isolated-classloader tests need the application classpath, not the Gradle worker JAR.
+    systemProperty("starrocks.test.class.path", classpath.asPath)
     maxParallelForks = (project.findProperty("fe_ut_parallel") as String? ?: "16").toInt()
 
     // Don't reuse JVM processes for tests

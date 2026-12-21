@@ -39,7 +39,9 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 class StatisticUtilsTest extends PlanTestBase {
 
@@ -57,6 +59,23 @@ class StatisticUtilsTest extends PlanTestBase {
         }
         UtFrameUtils.addMockBackend(123);
         UtFrameUtils.addMockBackend(124);
+    }
+
+    @Test
+    public void testSummarizeNamesForLogIsBounded() {
+        Assertions.assertEquals("null", StatisticUtils.summarizeNamesForLog(null));
+        Assertions.assertEquals("0 []", StatisticUtils.summarizeNamesForLog(List.of()));
+        Assertions.assertEquals("2 [p0, p1]", StatisticUtils.summarizeNamesForLog(List.of("p0", "p1")));
+
+        List<String> many = new ArrayList<>();
+        for (int i = 0; i < 55_000; i++) {
+            many.add("par_col=" + i);
+        }
+        String summary = StatisticUtils.summarizeNamesForLog(many);
+        Assertions.assertTrue(summary.startsWith("55000 [par_col=0, par_col=1, "), summary);
+        Assertions.assertTrue(summary.endsWith("par_col=9, ...]"), summary);
+        Assertions.assertFalse(summary.contains("par_col=10"), summary);
+        Assertions.assertTrue(summary.length() < 200, summary);
     }
 
     @Test
@@ -407,6 +426,27 @@ class StatisticUtilsTest extends PlanTestBase {
         Assertions.assertEquals(StatisticUtils.HASHED_COLUMN_NAME_PREFIX.length() + 32, hashed.length());
     }
 
+    @Test
+    void testToStoredPartitionName() {
+        int max = StatisticUtils.EXTERNAL_PARTITION_NAME_PK_MAX_BYTES;
+        Assertions.assertEquals("p=1", StatisticUtils.toStoredPartitionName("p=1"));
+
+        String atLimit = "p=" + "x".repeat(max - 2);
+        Assertions.assertEquals(atLimit, StatisticUtils.toStoredPartitionName(atLimit));
+
+        // a longer name is stored as its hash: 32 hex chars, no prefix
+        String overLimit = atLimit + "x";
+        String hashed = StatisticUtils.toStoredPartitionName(overLimit);
+        Assertions.assertTrue(hashed.matches("[0-9a-f]{32}"), hashed);
+        Assertions.assertEquals(hashed, StatisticUtils.toStoredPartitionName(overLimit));
+        Assertions.assertNotEquals(hashed, StatisticUtils.toStoredPartitionName(atLimit + "y"));
+
+        // counted in UTF-8 bytes, like the BE does
+        String multiByte = "p=" + "é".repeat(24);
+        Assertions.assertTrue(multiByte.length() <= max);
+        Assertions.assertTrue(StatisticUtils.toStoredPartitionName(multiByte).matches("[0-9a-f]{32}"));
+    }
+
     // A short name that looks like a stored hash must not share a row with the long name it was hashed from.
     @Test
     void testShortNameWithHashPrefixIsHashed() {
@@ -433,5 +473,7 @@ class StatisticUtilsTest extends PlanTestBase {
         Assertions.assertEquals(longName, StatisticUtils.toStoredColumnName(longName));
         Assertions.assertEquals(longName, StatisticUtils.toStoredHistogramColumnName(longName));
         Assertions.assertEquals(prefixed, StatisticUtils.toStoredColumnName(prefixed));
+        String longPartition = "p=" + "x".repeat(StatisticUtils.EXTERNAL_PARTITION_NAME_PK_MAX_BYTES);
+        Assertions.assertEquals(longPartition, StatisticUtils.toStoredPartitionName(longPartition));
     }
 }

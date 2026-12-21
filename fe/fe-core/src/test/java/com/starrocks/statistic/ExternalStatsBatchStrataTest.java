@@ -299,6 +299,31 @@ public class ExternalStatsBatchStrataTest extends PlanTestNoneDBBase {
                 StatsConstants.ScheduleType.ONCE, Maps.newHashMap(), all);
     }
 
+    // The strata read the rows under the names they were written under: a long name hashed, a NULL value spelled out.
+    @Test
+    public void testStrataSqlUsesStoredPartitionNames() {
+        String longName = "p=" + "x".repeat(StatisticUtils.EXTERNAL_PARTITION_NAME_PK_MAX_BYTES);
+        ExternalSampleStatisticsCollectJob job = sampleJob(List.of("r0", longName), List.of("r0", longName));
+        job.setStrata(List.of(longName), new ExternalSampleStatisticsCollectJob.PartitionSizes(
+                Map.of("r0", 100L, longName, 500L), true));
+        String sql = job.buildStrataSQL(List.of(job.columnNames.get(0)));
+        String hashed = StatisticUtils.toStoredPartitionName(longName);
+        assertContains(sql, "partition_name IN ('" + hashed + "')");
+        assertContains(sql, "partition_name IN ('r0', '" + hashed + "')");
+        Assertions.assertFalse(sql.contains(longName), sql);
+
+        Table hiveTable = connectContext.getGlobalStateMgr().getMetadataMgr().getTable(connectContext, "hive0",
+                "partitioned_db", "t1");
+        Database hiveDb = connectContext.getGlobalStateMgr().getMetadataMgr().getDb(connectContext, "hive0",
+                "partitioned_db");
+        List<String> partitions = List.of("par_col=0", "par_col=__HIVE_DEFAULT_PARTITION__");
+        ExternalSampleStatisticsCollectJob hiveJob = new ExternalSampleStatisticsCollectJob("hive0", hiveDb,
+                hiveTable, partitions, columnsOf(hiveTable), typesOf(hiveTable), StatsConstants.AnalyzeType.SAMPLE,
+                StatsConstants.ScheduleType.ONCE, Maps.newHashMap(), partitions);
+        assertContains(hiveJob.buildStrataSQL(List.of(hiveJob.columnNames.get(0))),
+                "partition_name IN ('par_col=0', 'par_col=NULL')");
+    }
+
     @Test
     public void testStratifiedEstimate() throws Exception {
         List<String> all = List.of("r0", "r1", "r2", "r3", "o");
