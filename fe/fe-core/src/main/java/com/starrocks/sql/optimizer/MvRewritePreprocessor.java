@@ -570,8 +570,6 @@ public class MvRewritePreprocessor {
         return MVPlanValidationResult.valid();
     }
 
-<<<<<<< HEAD
-=======
     /**
      * Why the mv can no longer answer queries on its external base tables, or null. Such a table can change a column's
      * type (e.g. an Iceberg INT -> BIGINT promote) without a new snapshot, so the mv stays fresh and active until a
@@ -615,28 +613,6 @@ public class MvRewritePreprocessor {
         return null;
     }
 
-    /**
-     * Return an invalid result if the given plan contexts are non-empty and none of them is a valid mv plan,
-     * otherwise null (meaning the plan contexts do not rule the mv out).
-     */
-    private static MVPlanValidationResult checkPlanContexts(ConnectContext connectContext,
-                                                            MaterializedView mv,
-                                                            List<MvPlanContext> planContexts) {
-        if (CollectionUtils.isEmpty(planContexts) ||
-                planContexts.stream().anyMatch(MvPlanContext::isValidMvPlan)) {
-            return null;
-        }
-        logMVPrepare(connectContext, "MV {} has no valid plan from {} plan contexts",
-                mv.getName(), planContexts.size());
-        String message = planContexts.stream()
-                .map(MvPlanContext::getInvalidReason)
-                .collect(Collectors.joining(";"));
-        OptimizerTraceUtil.logMVRewriteFailReason(mv.getName(), message);
-        return MVPlanValidationResult.invalid(MVPlanValidationResult.Reason.UNSUPPORTED_DEFINITION,
-                "no valid plan: " + message);
-    }
-
->>>>>>> f26ab3f ([BugFix] Skip MV rewrite when an external base column's type changed (#87474))
     private List<MaterializedViewWrapper> chooseBestRelatedMVsByCorrelations(Set<Table> queryTables,
                                                                              Set<MaterializedViewWrapper> validMVs,
                                                                              OptExpression queryOptExpression,
