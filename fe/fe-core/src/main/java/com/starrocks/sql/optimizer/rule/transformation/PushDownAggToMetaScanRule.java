@@ -24,6 +24,11 @@ import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.Type;
 import com.starrocks.common.Pair;
+<<<<<<< HEAD
+=======
+import com.starrocks.sql.analyzer.SemanticException;
+import com.starrocks.sql.ast.expression.ExprUtils;
+>>>>>>> 4e14578 ([BugFix] Keep HAVING when pushing a [_META_] aggregation down to the meta scan (#87462))
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
@@ -98,6 +103,11 @@ public class PushDownAggToMetaScanRule extends TransformationRule {
         }
 
         LogicalMetaScanOperator metaScan = (LogicalMetaScanOperator) input.inputAt(0).inputAt(0).getOp();
+        // A meta scan reads per-tablet meta values, not rows, so it cannot evaluate a predicate on the table
+        // columns. Fail instead of pushing down aggregates whose meta values would ignore the predicate.
+        if (metaScan.getPredicate() != null) {
+            throw new SemanticException("[_META_] scan does not support filter predicates");
+        }
         return metaScan.getAggColumnIdToColumns().isEmpty();
     }
 
@@ -210,8 +220,17 @@ public class PushDownAggToMetaScanRule extends TransformationRule {
                 .setAggColumnIdToColumns(aggColumnIdToColumns)
                 .build();
 
-        LogicalAggregationOperator newAggOperator = new LogicalAggregationOperator(
-                agg.getType(), agg.getGroupingKeys(), newAggCalls);
+        // keep the HAVING predicate, limit and projection of the aggregation, they still refer to its outputs
+        LogicalAggregationOperator newAggOperator = LogicalAggregationOperator.builder()
+                .setType(agg.getType())
+                .setSplit(!agg.getType().isGlobal())
+                .setGroupingKeys(agg.getGroupingKeys())
+                .setPartitionByColumns(agg.getGroupingKeys())
+                .setAggregations(newAggCalls)
+                .setPredicate(agg.getPredicate())
+                .setLimit(agg.getLimit())
+                .setProjection(agg.getProjection())
+                .build();
         // all used columns from aggCalls are from newMetaScan, we can remove the old project directly.
         return Lists.newArrayList(OptExpression.create(newAggOperator, OptExpression.create(newMetaScan)));
     }

@@ -23,6 +23,7 @@ import com.starrocks.common.FeConstants;
 import com.starrocks.common.PatternMatcher;
 import com.starrocks.planner.ScanNode;
 import com.starrocks.planner.SchemaScanNode;
+import com.starrocks.sql.analyzer.SemanticException;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -540,6 +541,27 @@ public class ScanTest extends PlanTestBase {
                 "     <id 9> : min_v2\n" +
                 "     <id 10> : count_v3\n" +
                 "     <id 11> : rows_v1");
+    }
+
+    @Test
+    public void testMetaAggregateKeepsHaving() throws Exception {
+        String plan = getFragmentPlan("select count(*) from t0 [_META_] having count(*) > 100");
+        assertContains(plan, "0:MetaScan");
+        assertContains(plan, "having: 4: count > 100");
+
+        plan = getFragmentPlan("select max(v1), min(v2) from t0 [_META_] having max(v1) > 100");
+        assertContains(plan, "0:MetaScan");
+        assertContains(plan, "having: 4: max > 100");
+
+        // the HAVING predicate on max(v1) must not be pushed down to the meta scan as v1 > 100
+        plan = getFragmentPlan("select max(v1) from t0 [_META_] having max(v1) > 100");
+        assertContains(plan, "0:MetaScan");
+        assertContains(plan, "having: 4: max > 100");
+        assertNotContains(plan, "1: v1 > 100");
+
+        // a meta scan cannot filter rows: a WHERE predicate on it is an error, not silently ignored
+        Assertions.assertThrows(SemanticException.class,
+                () -> getFragmentPlan("select max(v1) from t0 [_META_] where v1 > 100"));
     }
 
     @Test
