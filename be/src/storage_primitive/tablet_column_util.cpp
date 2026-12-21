@@ -33,27 +33,10 @@
 #include "storage_primitive/tablet_column_type_utils.h"
 #include "types/agg_state_desc.h"
 #include "types/collection.h"
+#include "types/geo_type_descriptor.h"
 
 namespace starrocks {
 
-// Old version StarRocks use `TColumnType` to save type info, convert it into `TTypeDesc`.
-// NOTE: This is only used for some legacy UT
-void convert_to_new_version(TColumn* tcolumn) {
-    if (!tcolumn->__isset.type_desc) {
-        tcolumn->__set_index_len(tcolumn->column_type.index_len);
-
-        TScalarType scalar_type;
-        scalar_type.__set_type(tcolumn->column_type.type);
-        scalar_type.__set_len(tcolumn->column_type.len);
-        scalar_type.__set_precision(tcolumn->column_type.precision);
-        scalar_type.__set_scale(tcolumn->column_type.scale);
-
-        tcolumn->type_desc.types.resize(1);
-        tcolumn->type_desc.types.back().__set_type(TTypeNodeType::SCALAR);
-        tcolumn->type_desc.types.back().__set_scalar_type(scalar_type);
-        tcolumn->__isset.type_desc = true;
-    }
-}
 static StorageAggregateType t_aggregation_type_to_field_aggregation_method(TAggregationType::type agg_type) {
     switch (agg_type) {
     case TAggregationType::NONE:
@@ -94,6 +77,7 @@ static void init_column_pb_for_sub_field(ColumnPB* field) {
 // In thrift, types and index will be used together to present one type.
 // After this function returned, index will point to the next position to be parsed.
 static Status type_desc_to_pb(const std::vector<TTypeNode>& types, int* index, ColumnPB* column_pb) {
+    const bool is_nested = *index != 0;
     const TTypeNode& curr_type_node = types[*index];
     ++(*index);
     switch (curr_type_node.type) {
@@ -101,6 +85,19 @@ static Status type_desc_to_pb(const std::vector<TTypeNode>& types, int* index, C
         auto& scalar = curr_type_node.scalar_type;
 
         LogicalType field_type = thrift_to_type(scalar.type);
+        if (is_geo_type(field_type)) {
+            if (is_nested) {
+                return Status::NotSupported("Nested native geo columns are not supported");
+            }
+            if (!scalar.__isset.geo) {
+                return Status::InvalidArgument("Missing GEO descriptor");
+            }
+            const auto geo = GeoTypeDescriptor::from_thrift(scalar.geo);
+            *column_pb->mutable_geo() = geo.to_protobuf();
+        }
+        if (field_type == TYPE_FILE) {
+            return Status::NotSupported("Native FILE column persistence is not supported");
+        }
         column_pb->set_type(logical_type_to_string(field_type));
         column_pb->set_length(get_tablet_column_field_length_by_type(field_type, scalar.len));
         column_pb->set_index_length(column_pb->length());
@@ -213,6 +210,14 @@ Status t_column_to_pb_column(int32_t unique_id, const TColumn& t_column, ColumnP
     }
     if (t_column.__isset.is_bloom_filter_column) {
         column_pb->set_is_bf_column(t_column.is_bloom_filter_column);
+    }
+    // single throat for both classic and lake schema conversion. Guarded by
+    // __isset and only set when true so non-compression dict columns stay byte-identical.
+    if (t_column.__isset.zstd_compression_page_size && t_column.zstd_compression_page_size > 0) {
+        column_pb->set_zstd_compression_page_size(t_column.zstd_compression_page_size);
+    }
+    if (t_column.__isset.use_zstd_compression && t_column.use_zstd_compression) {
+        column_pb->set_use_zstd_compression(true);
     }
     // agg state type desc
     if (t_column.__isset.agg_state_desc) {

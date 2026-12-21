@@ -16,6 +16,7 @@
 
 #ifdef FIU_ENABLE
 
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <memory>
@@ -28,7 +29,7 @@
 #include "base/statusor.h"
 #include "fiu/fiu-control.h"
 #include "fiu/fiu.h"
-#include "gen_cpp/internal_service.pb.h"
+#include "gen_cpp/failpoint.pb.h"
 
 namespace starrocks::failpoint {
 
@@ -46,10 +47,49 @@ public:
     PFailPointInfo to_pb() const;
 
 protected:
+    // Blocks until setMode() moves _mode_generation past |gen|, or |timeout_second| elapses
+    // (|timeout_second| <= 0 falls back to the failpoint layer's default).
+    // ALWAYS returns false -- a released pause continues normally and never injects.
+    bool wait_until_released(uint64_t gen, int32_t timeout_second);
+
+    // Disarm a pause that reached its timeout, but ONLY if it is still the mode installed as of
+    // |gen|. An unconditional disarm would race an operator who re-armed the failpoint in the window
+    // between the wait expiring and the disarm landing, silently replacing their new mode with
+    // DISABLE. Returns true if this call disarmed it.
+    bool disarm_expired_pause(uint64_t gen);
+
     std::string _name;
     mutable std::shared_mutex _mu;
     PFailPointTriggerMode _trigger_mode;
     std::atomic_int _n_times = 0;
+
+    // Bumped by setMode(). A pausing thread reads it together with the mode under _mu, so a
+    // setMode() that races that read is observed as "already changed" instead of being waited for.
+    std::atomic<uint64_t> _mode_generation = 0;
+    // Deliberately std, NOT bthread, primitives -- this looks like the wrong choice for a failpoint
+    // that can sit in a brpc handler, so the reason matters:
+    //
+    // shouldFail() is reached through libfiu's external callback, from inside fiu_fail(). fiu_fail
+    // increments a __thread recursion counter and takes a pthread_rwlock read lock BEFORE invoking
+    // the callback, and releases both after it returns (libfiu/fiu.c:286,295,350). A bthread that
+    // parks here yields its worker and can resume on a DIFFERENT pthread, so the counter would be
+    // incremented on one worker and decremented on another -- leaving the first worker permanently
+    // above the recursion threshold, which silently disables EVERY failpoint on it for the life of
+    // the process -- and the rwlock would be unlocked by a thread that never took it (UB).
+    // Blocking the pthread keeps both balanced.
+    //
+    // The cost is that a paused failpoint pins its thread: park more brpc handlers than the worker
+    // pool has threads and ADMIN DISABLE FAILPOINT cannot be served until the pause times out. That
+    // is bounded and visible; the bthread alternative is silent and permanent.
+    //
+    // The wait also has its own mutex so shouldFail() can drop _mu before blocking: blocking while
+    // holding _mu (even shared) would deadlock setMode(), and therefore the release RPC.
+    // Lock order is always _mu -> _pause_mu.
+    std::mutex _pause_mu;
+    std::condition_variable _pause_cv;
+
+    std::atomic<int64_t> _trigger_count = 0;
+    std::atomic<int64_t> _paused_thread_count = 0;
 };
 
 class ScopedFailPoint : public FailPoint {
@@ -68,8 +108,6 @@ public:
 private:
     FailPoint* _sfp = nullptr;
 };
-
-// @TODO need PausableFailPoint?
 
 using FailPointPtr = std::shared_ptr<FailPoint>;
 
@@ -98,47 +136,65 @@ public:
 };
 
 // This class ONLY used in failpoint testing
-// This primitive is useful in scenarios where the B thread must wait for at least one
-// A thread to reach a synchronization point, but subsequent A threads should not be blocked
-// once B has arrived or the first A has been released.
+// The first A thread to arrive waits until B arrives; later A threads are never blocked.
+// If B arrives before any A, it does not wait for A: it is remembered, and the first A then passes without waiting.
+// B must never wait for A, because the B side can run on the same thread before the A side (e.g. a global runtime
+// filter taken from the cache while the fragment instance is being prepared, before its drivers are prepared).
 class OneToAnyBarrier {
 public:
     OneToAnyBarrier() = default;
     ~OneToAnyBarrier() = default;
 
-    void arrive_A() {
-        bool first = false;
+    // Waits for B without a limit. Returns true unless the wait timed out.
+    bool arrive_A() { return arrive_A(std::chrono::nanoseconds::max()); }
+
+    // Waits for B at most `timeout`. Returns false if the wait timed out.
+    bool arrive_A(std::chrono::nanoseconds timeout) {
         {
             std::lock_guard<std::mutex> lock(m_);
-            if (!a_triggered_) {
+            if (a_triggered_ || b_arrived_) {
                 a_triggered_ = true;
-                first = true;
+                return true;
             }
+            a_triggered_ = true;
         }
-        cv_.notify_all();
-
-        if (first) {
+        if (timeout == std::chrono::nanoseconds::max()) {
             sem_B_.acquire();
+            return true;
         }
+        return sem_B_.try_acquire_for(timeout);
     }
 
     void arrive_B() {
+        bool release = false;
         {
-            std::unique_lock<std::mutex> lock(m_);
-            cv_.wait(lock, [&] { return a_triggered_; });
+            std::lock_guard<std::mutex> lock(m_);
+            if (b_arrived_) {
+                return;
+            }
+            b_arrived_ = true;
+            release = a_triggered_;
         }
-
-        sem_B_.release();
+        if (release) {
+            sem_B_.release();
+        }
     }
 
 private:
     std::mutex m_;
-    std::condition_variable cv_;
     std::counting_semaphore<1> sem_B_{0};
     bool a_triggered_{};
+    bool b_arrived_{};
 };
 
 bool init_failpoint_from_conf(const std::string& conf_file);
+
+// Lift PUpdateFailPointStatusRequest's request-level pause discriminator into the trigger mode that
+// gets stored. Lives here rather than inline in the brpc handler so it can be unit-tested, and so
+// there is exactly one place that knows the request encoding. Uses only
+// gen_cpp/failpoint.pb.h, which this header already includes, so it does not breach the
+// be/src/base layering rule.
+PFailPointTriggerMode trigger_mode_from_request(const PUpdateFailPointStatusRequest& request);
 
 } // namespace starrocks::failpoint
 #endif

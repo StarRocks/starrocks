@@ -58,13 +58,16 @@ import com.starrocks.thrift.TStatusCode;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 /**
  * Routine load task scheduler is a function which allocate task to be.
@@ -81,9 +84,20 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
     private static final long BACKEND_SLOT_UPDATE_INTERVAL_MS = 10000; // 10s
     private static final long SLOT_FULL_SLEEP_MS = 10000; // 10s
     private static final long POLL_TIMEOUT_SEC = 10; // 10s
+    // a classic task that is not due yet is checked again every second
+    private static final long CLASSIC_REQUEUE_DELAY_MS = 1000;
+    // a coordinated task is put back when it is due, since its interval can be sub-second
+    private static final long MIN_REQUEUE_DELAY_MS = 10;
+    // a coordinated round that is not due yet is checked again after at most this long, as it may become due earlier
+    @VisibleForTesting
+    static final long COORDINATED_DUE_CHECK_MS = 500;
 
     private final RoutineLoadMgr routineLoadManager;
     private final LinkedBlockingQueue<RoutineLoadTaskInfo> needScheduleTasksQueue = Queues.newLinkedBlockingQueue();
+    // wakes the scheduler that waits for a free task slot; counts the wake-ups so that none is missed
+    private final Object slotsFreed = new Object();
+    private long slotsFreedCount = 0;
+    private volatile long lastSlotFullLogMs = 0;
     // Not final: shutdownNow() in onStopped() interrupts the delay-scheduler / dispatch pool
     // so their worker threads exit promptly on demotion; both are rebuilt by start() on
     // re-election.
@@ -105,17 +119,9 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
 
     @Override
     public synchronized void start() {
-        // Refuse to overlap with a previous worker that did not drain. The previous {@link
-        // #onStopped()} both shutdownNow()s and awaitTermination()s; if a pool is shutdown but
-        // not terminated we still have live workers from the previous leader session.
-        if (scheduledExecutorService.isShutdown() && !scheduledExecutorService.isTerminated()) {
-            throw new IllegalStateException(
-                    "RoutineLoadTaskScheduler scheduledExecutorService has not terminated; refuse to restart");
-        }
-        if (threadPool.isShutdown() && !threadPool.isTerminated()) {
-            throw new IllegalStateException(
-                    "RoutineLoadTaskScheduler threadPool has not terminated; refuse to restart");
-        }
+        // The re-activation cleanliness gate verifies both pools terminated before start() runs (onStopped
+        // awaits their termination and only then clears isRunning), so there is no restart guard here -
+        // just rebuild any pool a previous demotion shut down.
         if (scheduledExecutorService.isShutdown()) {
             scheduledExecutorService = Executors.newSingleThreadScheduledExecutor();
         }
@@ -126,9 +132,13 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
     }
 
     @Override
-    protected void runAfterLeaseValid() {
+    protected void runAfterLeaseValid() throws InterruptedException {
         try {
             process();
+        } catch (InterruptedException e) {
+            // Rethrow so the LeaderDaemon loop's interrupt handling breaks promptly on stop; the
+            // catch(Throwable) below would otherwise swallow it and dead-letter process()'s rethrow.
+            throw e;
         } catch (Throwable e) {
             LOG.warn("Failed to process one round of RoutineLoadTaskScheduler", e);
         }
@@ -136,51 +146,51 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
 
     @Override
     protected void onStopped() {
-        // shutdownNow() interrupts the delay-scheduler / dispatch workers so they exit even
-        // if blocked on metadata locks. Wait boundedly for both pools to actually terminate so
-        // a subsequent start() does not rebuild and run new workers in parallel with the old
-        // ones - that would race on routineLoadManager state and BE slot accounting. If a pool
-        // does not terminate within the timeout, start() will refuse to restart this scheduler.
-        scheduledExecutorService.shutdownNow();
-        threadPool.shutdownNow();
-        long timeoutMs = Config.leader_demotion_drain_timeout_sec * 1000L;
-        long deadline = System.currentTimeMillis() + timeoutMs;
-        awaitTermination("scheduledExecutorService", scheduledExecutorService, deadline);
-        awaitTermination("threadPool", threadPool, deadline);
-        // Clear AFTER both pools have terminated: a delay-runnable scheduled by the previous
-        // leader can fire mid-onStopped() and call needScheduleTasksQueue.put() before the
-        // interrupt from shutdownNow() lands. Clearing before the pools drain would leave any
-        // such stale put in the queue, where the next leader would poll it as if it were its
-        // own work.
-        // The task queue holds RoutineLoadTaskInfo refs that are leader-session bookkeeping;
-        // RoutineLoadMgr re-divides routine load jobs into tasks when the next leader activates.
+        // Shut down both dispatch pools and wait until they actually terminate, so this worker does not
+        // clear isRunning (at the tail of loop()) until they are quiescent - the re-activation gate reads
+        // isRunning as the single quiescence signal. Only after both terminate do we clear the
+        // leader-session bookkeeping: a delay-runnable could otherwise re-put to needScheduleTasksQueue
+        // after a premature clear, and BE slot counts must be reset from a clean state (clearBeTaskSlot).
+        shutdownNowAndAwaitTermination("RoutineLoadTaskScheduler.scheduledExecutorService", scheduledExecutorService);
+        shutdownNowAndAwaitTermination("RoutineLoadTaskScheduler.threadPool", threadPool);
+        // The task queue holds RoutineLoadTaskInfo refs that are leader-session bookkeeping. Dropping
+        // them is safe because RoutineLoadScheduler.onStopped() restores every RUNNING job to its
+        // durable NEED_SCHEDULE state, so the next leader re-divides those jobs into fresh tasks
+        // (only NEED_SCHEDULE jobs are divided - a job left RUNNING would never regain its tasks).
         // The slot watermark is reset so the next leader re-queries BE slot capacity.
         needScheduleTasksQueue.clear();
         lastBackendSlotUpdateTime = -1;
+        // Reset BE task-slot accounting from a clean state (updateBeTaskSlot() never resets an
+        // already-known node's count, so a slot taken but not released across a demote/re-elect cycle
+        // would otherwise leak as "no available be slot").
+        routineLoadManager.clearBeTaskSlot();
     }
 
-    private static void awaitTermination(String name, java.util.concurrent.ExecutorService pool, long deadlineMs) {
-        long remainingMs = Math.max(1L, deadlineMs - System.currentTimeMillis());
-        try {
-            if (!pool.awaitTermination(remainingMs, TimeUnit.MILLISECONDS)) {
-                LOG.error("RoutineLoadTaskScheduler {} did not terminate within drain timeout", name);
-            }
-        } catch (InterruptedException ie) {
-            Thread.currentThread().interrupt();
-            LOG.warn("Interrupted while waiting for RoutineLoadTaskScheduler {} to terminate", name);
-        }
-    }
-
-    private void process() throws InterruptedException {
+    // Package-private so same-package tests can verify interrupt propagation without reflection.
+    void process() throws InterruptedException {
         updateBackendSlotIfNecessary();
 
+        long freedBefore;
+        synchronized (slotsFreed) {
+            freedBefore = slotsFreedCount;
+        }
         int idleSlotNum = routineLoadManager.getClusterIdleSlotNum();
         // scheduler will be blocked when there is no slot for task in cluster
         if (idleSlotNum <= 0) {
-            LOG.warn("no available be slot to scheduler tasks, wait for {} seconds to scheduler again, " +
-                            "you can set max_routine_load_task_num_per_be bigger in fe.conf, current value is {}",
-                    SLOT_FULL_SLEEP_MS / 1000, Config.max_routine_load_task_num_per_be);
-            Thread.sleep(SLOT_FULL_SLEEP_MS);
+            long now = System.currentTimeMillis();
+            if (now - lastSlotFullLogMs >= SLOT_FULL_SLEEP_MS) {
+                lastSlotFullLogMs = now;
+                LOG.warn("no available be slot to scheduler tasks, wait for {} seconds to scheduler again, " +
+                                "you can set max_routine_load_task_num_per_be bigger in fe.conf, current value is {}",
+                        SLOT_FULL_SLEEP_MS / 1000, Config.max_routine_load_task_num_per_be);
+            }
+            // A coordinated round gives its slots back as soon as its instances finish, and wakes the scheduler then;
+            // the rounds that wait for slots take them at once rather than when the wait ends.
+            synchronized (slotsFreed) {
+                if (slotsFreedCount == freedBefore) {
+                    slotsFreed.wait(SLOT_FULL_SLEEP_MS);
+                }
+            }
             return;
         }
 
@@ -191,32 +201,82 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
                 return;
             }
 
-            if (routineLoadTaskInfo.getTimeToExecuteMs() > System.currentTimeMillis()) {
+            long now = System.currentTimeMillis();
+            if (routineLoadTaskInfo.getTimeToExecuteMs() > now) {
                 // delay adding to queue to avoid endless loop
-                delayPutToQueue(routineLoadTaskInfo, null);
+                long dueInMs = routineLoadTaskInfo.getTimeToExecuteMs() - now;
+                delayPutToQueue(routineLoadTaskInfo, null, routineLoadTaskInfo.isCoordinated()
+                        ? Math.min(dueInMs, COORDINATED_DUE_CHECK_MS) : dueInMs);
                 return;
             }
 
             // try to delay scheduling this task for scheduleInterval, to void too many failure
-            if (System.currentTimeMillis() - routineLoadTaskInfo.getLastScheduledTime() <
-                    routineLoadTaskInfo.getTaskScheduleIntervalMs()) {
+            long sinceLastScheduledMs = now - routineLoadTaskInfo.getLastScheduledTime();
+            if (sinceLastScheduledMs < routineLoadTaskInfo.getTaskScheduleIntervalMs()) {
                 // delay adding to queue to avoid endless loop
-                delayPutToQueue(routineLoadTaskInfo, null);
+                delayPutToQueue(routineLoadTaskInfo, null,
+                        routineLoadTaskInfo.getTaskScheduleIntervalMs() - sinceLastScheduledMs);
                 return;
             }
 
             submitToSchedule(routineLoadTaskInfo);
+        } catch (InterruptedException e) {
+            // Propagate so the LeaderDaemon loop breaks promptly when the scheduler is being
+            // stopped (e.g. on leader demotion) instead of swallowing the cancel and re-polling.
+            throw e;
         } catch (Exception e) {
-            LOG.warn("Taking routine load task from queue has been interrupted", e);
+            LOG.warn("Failed to take/schedule routine load task from queue", e);
             return;
         }
     }
 
-    private synchronized void delayPutToQueue(RoutineLoadTaskInfo routineLoadTaskInfo, String msg) {
+    /**
+     * Runs {@code call} on the threads that run the routine load tasks and coordinated rounds; the future fails when the
+     * scheduler is stopped.
+     */
+    <T> CompletableFuture<T> supplyAsync(Supplier<T> call) {
+        try {
+            return CompletableFuture.supplyAsync(call, threadPool);
+        } catch (RejectedExecutionException e) {
+            return CompletableFuture.failedFuture(e);
+        }
+    }
+
+    /**
+     * Runs {@code task} on the threads that run the routine load tasks and coordinated rounds; returns false when the
+     * scheduler is stopped.
+     */
+    boolean tryExecute(Runnable task) {
+        try {
+            threadPool.execute(task);
+            return true;
+        } catch (RejectedExecutionException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Called when a coordinated round gave its task slots back: a scheduler waiting for a free slot schedules again
+     * now.
+     */
+    public void onSlotsFreed() {
+        synchronized (slotsFreed) {
+            slotsFreedCount++;
+            slotsFreed.notifyAll();
+        }
+    }
+
+    private void delayPutToQueue(RoutineLoadTaskInfo routineLoadTaskInfo, String msg) {
+        delayPutToQueue(routineLoadTaskInfo, msg, routineLoadTaskInfo.getTaskScheduleIntervalMs());
+    }
+
+    private synchronized void delayPutToQueue(RoutineLoadTaskInfo routineLoadTaskInfo, String msg, long dueInMs) {
+        long delayMs = routineLoadTaskInfo.isCoordinated()
+                ? Math.max(dueInMs, MIN_REQUEUE_DELAY_MS) : CLASSIC_REQUEUE_DELAY_MS;
         if (msg != null) {
             routineLoadTaskInfo.setMsg(msg, true);
         }
-        if (isStopped() || scheduledExecutorService.isShutdown()) {
+        if (isStopRequested() || scheduledExecutorService.isShutdown()) {
             LOG.info("RoutineLoadTaskScheduler is stopped, skip delayPutToQueue for task {}",
                     routineLoadTaskInfo.getId());
             return;
@@ -229,17 +289,18 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
                     Thread.currentThread().interrupt();
                     LOG.warn("put task to queue failed", exception);
                 }
-            }, 1L, TimeUnit.SECONDS);
+            }, delayMs, TimeUnit.MILLISECONDS);
         } catch (RejectedExecutionException e) {
             // Race with onStopped(): scheduler was shut down between the guard above and
-            // schedule(). Safe to drop - the next leader will re-divide the routine load.
+            // schedule(). Safe to drop - RoutineLoadScheduler.onStopped() restores the job to
+            // NEED_SCHEDULE, so the next leader re-divides it into fresh tasks.
             LOG.info("RoutineLoadTaskScheduler scheduler shut down, drop delayPutToQueue for task {}",
                     routineLoadTaskInfo.getId());
         }
     }
 
     private void submitToSchedule(RoutineLoadTaskInfo routineLoadTaskInfo) {
-        if (isStopped() || threadPool.isShutdown()) {
+        if (isStopRequested() || threadPool.isShutdown()) {
             LOG.info("RoutineLoadTaskScheduler is stopped, skip submitToSchedule for task {}",
                     routineLoadTaskInfo.getId());
             return;
@@ -272,10 +333,15 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
         }
 
         try {
-            // for kafka/pulsar routine load, readyToExecute means there is new data in kafka/pulsar stream
-            if (!routineLoadTaskInfo.readyToExecute()) {
-                String msg = String.format("there is no new data in %s, wait for %d seconds to schedule again",
-                        routineLoadTaskInfo.dataSourceType(), routineLoadTaskInfo.getTaskScheduleIntervalMs() / 1000);
+            // for kafka/pulsar routine load, readyToSchedule means there is new data in kafka/pulsar stream, or that
+            // the job was behind when this coordinated round was created
+            if (!routineLoadTaskInfo.readyToSchedule()) {
+                String msg = routineLoadTaskInfo.isCoordinated()
+                        ? String.format("there is no new data in %s, wait for %d ms to check again",
+                                routineLoadTaskInfo.dataSourceType(), routineLoadTaskInfo.getTaskScheduleIntervalMs())
+                        : String.format("there is no new data in %s, wait for %d seconds to schedule again",
+                                routineLoadTaskInfo.dataSourceType(),
+                                routineLoadTaskInfo.getTaskScheduleIntervalMs() / 1000);
                 // The job keeps up with source.
                 routineLoadManager.getJob(routineLoadTaskInfo.getJobId()).updateSubstateStable();
                 delayPutToQueue(routineLoadTaskInfo, msg);
@@ -298,31 +364,71 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
             return;
         }
 
-        // allocate BE slot for this task.
-        // this should be done before txn begin, or the txn may be begun successfully but failed to be allocated.
-        if (!allocateTaskToBe(routineLoadTaskInfo)) {
-            // allocate failed, push it back to the queue to wait next scheduling
-            delayPutToQueue(routineLoadTaskInfo,
-                    String.format("failed to allocate be slot, wait for %s second to schedule again, " +
-                                    "you can set max_routine_load_task_num_per_be bigger in fe.conf, " +
-                                    "current value is %d",
-                            routineLoadTaskInfo.getTaskScheduleIntervalMs() / 1000,
-                            Config.max_routine_load_task_num_per_be));
+        // A round that began its txn but could not plan its coordinated execution runs in the classic way with that txn.
+        // It comes back here only when it waited for the round before it to commit, see mayRunClassic.
+        if (routineLoadTaskInfo.isCoordinated() && routineLoadTaskInfo.getTxnId() == -1L) {
+            CoordinatedRoundExecutor round =
+                    new CoordinatedRoundExecutor((KafkaTaskInfo) routineLoadTaskInfo, routineLoadManager);
+            if (round.canRunCoordinated()) {
+                // like a classic task, take the slots before the txn begins
+                if (!round.allocateInstances()) {
+                    delayPutToQueue(routineLoadTaskInfo, String.format("failed to allocate be slot, wait for %d ms "
+                                    + "to schedule again, you can set max_routine_load_task_num_per_be bigger in "
+                                    + "fe.conf, current value is %d",
+                            routineLoadTaskInfo.getTaskScheduleIntervalMs(), Config.max_routine_load_task_num_per_be));
+                    return;
+                }
+                beginTxn(routineLoadTaskInfo, round::releaseInstances);
+                if (round.plan()) {
+                    routineLoadTaskInfo.setExecutionPath(RoutineLoadExecutionMode.COORDINATED);
+                    routineLoadTaskInfo.getJob().getCoordinatedRoundState()
+                            .onRoundScheduled(RoutineLoadExecutionMode.COORDINATED, round.getInstanceNum());
+                    round.execute();
+                    return;
+                }
+                // the round runs in the classic way with the txn that has begun
+                round.releaseInstances();
+                routineLoadTaskInfo.setInstanceNodeIds(Collections.emptyList());
+            }
+        }
+        if (!mayRunClassic(routineLoadTaskInfo)) {
             return;
         }
 
-        // begin txn
-        try {
-            routineLoadTaskInfo.beginTxn();
-        } catch (Exception e) {
-            releaseBeSlot(routineLoadTaskInfo);
-            // exception happens, PAUSE the job
-            routineLoadManager.getJob(routineLoadTaskInfo.getJobId()).updateState(JobState.PAUSED,
-                    new ErrorReason(InternalErrorCode.CREATE_TASKS_ERR,
-                            "failed to begin txn for task :" + e.getMessage()));
-            LOG.warn(new LogBuilder(LogKey.ROUTINE_LOAD_TASK, routineLoadTaskInfo.getId()).add("error_msg",
-                    "begin task txn encounter exception: " + e.getMessage()).build());
-            throw e;
+        // allocate BE slot for this task.
+        // this should be done before txn begin, or the txn may be begun successfully but failed to be allocated.
+        long beId = allocateTaskToBe(routineLoadTaskInfo);
+        if (beId == RoutineLoadTaskInfo.INVALID_BE_ID) {
+            String msg = String.format("failed to allocate be slot, wait for %s second to schedule again, " +
+                            "you can set max_routine_load_task_num_per_be bigger in fe.conf, " +
+                            "current value is %d",
+                    routineLoadTaskInfo.getTaskScheduleIntervalMs() / 1000,
+                    Config.max_routine_load_task_num_per_be);
+            if (routineLoadTaskInfo.getTxnId() != -1L) {
+                // a coordinated round whose plan failed already began its txn; the abort retries it later
+                GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().abortTransaction(
+                        routineLoadTaskInfo.getJob().getDbId(), routineLoadTaskInfo.getTxnId(), msg);
+                return;
+            }
+            // allocate failed, push it back to the queue to wait next scheduling
+            delayPutToQueue(routineLoadTaskInfo, msg);
+            return;
+        }
+        // Hand the slot to the task only if the task is still in its job: a PAUSE, STOP or reschedule while the task
+        // was being scheduled dropped it from the job, which released only the slots its tasks held then, so this
+        // slot would never be released.
+        if (!routineLoadTaskInfo.getJob().runIfTaskInJob(routineLoadTaskInfo, () -> routineLoadTaskInfo.setBeId(beId))) {
+            routineLoadManager.releaseBeTaskSlot(routineLoadTaskInfo.getWarehouseId(), routineLoadTaskInfo.getJobId(), beId);
+            LOG.warn(new LogBuilder(LogKey.ROUTINE_LOAD_TASK, routineLoadTaskInfo.getId())
+                    .add("job_id", routineLoadTaskInfo.getJobId())
+                    .add("be_id", beId)
+                    .add("error_msg", "task has been abandoned when allocating be slot, release the slot")
+                    .build());
+            return;
+        }
+
+        if (routineLoadTaskInfo.getTxnId() == -1L) {
+            beginTxn(routineLoadTaskInfo, () -> releaseBeSlot(routineLoadTaskInfo));
         }
 
         // create thrift object
@@ -346,6 +452,11 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
                             new ErrorReason(e.getInternalErrorCode(), "failed to create task: " + e.getMessage()));
             throw e;
         }
+
+        // Counted once it runs, as a coordinated round is once planned: a task that found no free slot goes back to the
+        // queue and comes here again.
+        routineLoadTaskInfo.setExecutionPath(RoutineLoadExecutionMode.CLASSIC);
+        routineLoadTaskInfo.getJob().getCoordinatedRoundState().onRoundScheduled(RoutineLoadExecutionMode.CLASSIC, 1);
 
         try {
             long startTime = System.currentTimeMillis();
@@ -380,13 +491,66 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
         routineLoadTaskInfo.setMsg("task submitted to execute", false);
     }
 
+    /**
+     * Whether the round may run in the classic way now. A coordinated job's round can start from where the round before
+     * it stopped before that round commits. Its coordinated execution waits for that commit, but in the classic way its
+     * BE commits the txn on its own: committing first would move the progress past the round before it, whose data
+     * would be lost if that round then aborted. So such a round runs in the classic way only once the round before it
+     * committed, and waits in the queue until then, keeping the txn it may have begun. If the round before it aborted,
+     * the round cannot run: it aborts the txn it began, which starts the job over from the committed progress, and
+     * without a txn it was dropped from the job already.
+     */
+    private boolean mayRunClassic(RoutineLoadTaskInfo routineLoadTaskInfo) throws StarRocksException {
+        CompletableFuture<Boolean> previous = routineLoadTaskInfo.getPreviousRoundCommitted();
+        if (previous == null || Boolean.TRUE.equals(previous.getNow(null))) {
+            return true;
+        }
+        if (routineLoadTaskInfo.isRoundDoomed()) {
+            if (routineLoadTaskInfo.getTxnId() != -1L) {
+                GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().abortTransaction(
+                        routineLoadTaskInfo.getJob().getDbId(), routineLoadTaskInfo.getTxnId(),
+                        CoordinatedRoundExecutor.PREVIOUS_ROUND_ABORTED);
+            }
+            return false;
+        }
+        delayPutToQueue(routineLoadTaskInfo, "wait for the round before it to commit", COORDINATED_DUE_CHECK_MS);
+        return false;
+    }
+
+    // Begins the txn of the task. On failure, releases the task's slots, pauses the job and rethrows.
+    private void beginTxn(RoutineLoadTaskInfo routineLoadTaskInfo, Runnable releaseSlots) throws Exception {
+        try {
+            routineLoadTaskInfo.beginTxn();
+        } catch (Exception e) {
+            releaseSlots.run();
+            // exception happens, PAUSE the job
+            routineLoadManager.getJob(routineLoadTaskInfo.getJobId()).updateState(JobState.PAUSED,
+                    new ErrorReason(InternalErrorCode.CREATE_TASKS_ERR,
+                            "failed to begin txn for task :" + e.getMessage()));
+            LOG.warn(new LogBuilder(LogKey.ROUTINE_LOAD_TASK, routineLoadTaskInfo.getId()).add("error_msg",
+                    "begin task txn encounter exception: " + e.getMessage()).build());
+            throw e;
+        }
+    }
+
     private void releaseBeSlot(RoutineLoadTaskInfo routineLoadTaskInfo) {
-        // release the BE slot
-        routineLoadManager.releaseBeTaskSlot(
-                routineLoadTaskInfo.getWarehouseId(), routineLoadTaskInfo.getJobId(), routineLoadTaskInfo.getBeId());
-        // set beId to INVALID_BE_ID to avoid release slot repeatedly,
-        // when job set to paused/cancelled, the slot will be release again if beId is not INVALID_BE_ID
-        routineLoadTaskInfo.setBeId(RoutineLoadTaskInfo.INVALID_BE_ID);
+        // Release the BE slot only if the task is still in its job. A job that dropped the task meanwhile (PAUSE,
+        // STOP, reschedule or a renew) released the slot then, and releasing it again would count the BE as running
+        // fewer tasks than it does.
+        boolean released = routineLoadTaskInfo.getJob().runIfTaskInJob(routineLoadTaskInfo, () -> {
+            routineLoadManager.releaseBeTaskSlot(
+                    routineLoadTaskInfo.getWarehouseId(), routineLoadTaskInfo.getJobId(), routineLoadTaskInfo.getBeId());
+            // set beId to INVALID_BE_ID to avoid release slot repeatedly,
+            // when job set to paused/cancelled, the slot will be release again if beId is not INVALID_BE_ID
+            routineLoadTaskInfo.setBeId(RoutineLoadTaskInfo.INVALID_BE_ID);
+        });
+        if (!released) {
+            LOG.info(new LogBuilder(LogKey.ROUTINE_LOAD_TASK, routineLoadTaskInfo.getId())
+                    .add("job_id", routineLoadTaskInfo.getJobId())
+                    .add("be_id", routineLoadTaskInfo.getBeId())
+                    .add("msg", "task has left the job, which released its be slot")
+                    .build());
+        }
     }
 
     private void updateBackendSlotIfNecessary() {
@@ -437,9 +601,9 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
     // try to allocate a task to BE which has idle slot.
     // 1. First is to check if the previous allocated BE is available. If yes, allocate task to previous BE.
     // 2. If not, try to find a better one with most idle slots.
-    // return true if allocate successfully. return false if failed.
-    // throw exception if unrecoverable errors happen.
-    private boolean allocateTaskToBe(RoutineLoadTaskInfo routineLoadTaskInfo) {
+    // return the id of the BE whose slot was taken, or INVALID_BE_ID if no BE has an idle slot.
+    // the caller hands the slot to the task.
+    private long allocateTaskToBe(RoutineLoadTaskInfo routineLoadTaskInfo) {
         if (routineLoadTaskInfo.getPreviousBeId() != -1L) {
             if (routineLoadManager.takeNodeById(routineLoadTaskInfo.getWarehouseId(),
                     routineLoadTaskInfo.getJobId(), routineLoadTaskInfo.getPreviousBeId()) != -1L) {
@@ -450,25 +614,23 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
                             .add("msg", "task use the previous be id")
                             .build());
                 }
-                routineLoadTaskInfo.setBeId(routineLoadTaskInfo.getPreviousBeId());
-                return true;
+                return routineLoadTaskInfo.getPreviousBeId();
             }
         }
 
         // the previous BE is not available, try to find a better one
         long beId = routineLoadManager.takeBeTaskSlot(routineLoadTaskInfo.getWarehouseId(), routineLoadTaskInfo.getJobId());
         if (beId < 0) {
-            return false;
+            return RoutineLoadTaskInfo.INVALID_BE_ID;
         }
 
-        routineLoadTaskInfo.setBeId(beId);
         if (LOG.isDebugEnabled()) {
             LOG.debug(new LogBuilder(LogKey.ROUTINE_LOAD_TASK, routineLoadTaskInfo.getId())
                     .add("job_id", routineLoadTaskInfo.getJobId())
-                    .add("be_id", routineLoadTaskInfo.getBeId())
+                    .add("be_id", beId)
                     .add("msg", "task has been allocated to be")
                     .build());
         }
-        return true;
+        return beId;
     }
 }

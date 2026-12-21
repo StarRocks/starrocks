@@ -15,8 +15,11 @@
 package com.starrocks.alter.reshard.presplit;
 
 import com.starrocks.catalog.Column;
+import com.starrocks.common.Config;
 import com.starrocks.load.BrokerFileGroup;
 import com.starrocks.sql.ast.BrokerDesc;
+import com.starrocks.sql.ast.ImportColumnDesc;
+import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.thrift.TBrokerFileStatus;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.VarcharType;
@@ -33,6 +36,7 @@ import java.nio.file.Files;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 class BrokerLoadRowGroupStatisticsProviderTest {
 
@@ -74,22 +78,89 @@ class BrokerLoadRowGroupStatisticsProviderTest {
     }
 
     @Test
-    void nonIdentityFileGroupFallsBackToDataTier() throws Exception {
-        // A per-group SET/explicit-column-list (like WHERE / columns_from_path / negative / hadoop
-        // funcs) maps or filters the sort key, so the raw footer column diverges from the loaded
-        // value. The meta path must reject it before reading footers (reusing the data tier's guard)
-        // and fall back rather than emit skewed boundaries -- this is the shape composite keys reached
-        // once the up-front composite gate was removed.
-        Path parquetPath = writeBigintParquet(/*rowCount=*/ 8, /*valueOffset=*/ 0L);
-        BrokerFileGroup nonIdentityGroup = Mockito.mock(BrokerFileGroup.class);
-        Mockito.when(nonIdentityGroup.getFileFormat()).thenReturn("parquet");
-        Mockito.when(nonIdentityGroup.getColumnExprList())
-                .thenReturn(List.of(Mockito.mock(com.starrocks.sql.ast.ImportColumnDesc.class)));
+    void identityColumnListWithDisjointPathColumnProducesStatistics() throws Exception {
+        // COLUMNS (sort_key, dt) COLUMNS FROM PATH AS (dt): the sort key is still read verbatim from
+        // the file, so its footer statistics describe exactly the values the load inserts. The meta
+        // tier must read them rather than defer -- this is the ordinary partition-directory load.
+        Path parquetPath = writeBigintParquet(/*rowCount=*/ 32, /*valueOffset=*/ 0L);
+        BrokerFileGroup pathColumnGroup = Mockito.mock(BrokerFileGroup.class);
+        Mockito.when(pathColumnGroup.getFileFormat()).thenReturn("parquet");
+        Mockito.when(pathColumnGroup.getColumnsFromPath()).thenReturn(List.of("dt"));
+        Mockito.when(pathColumnGroup.getColumnExprList()).thenReturn(List.of(
+                new ImportColumnDesc("sort_key"), new ImportColumnDesc("dt")));
 
         SampleRequest request = bigintSampleRequest(
-                List.of(nonIdentityGroup), List.of(List.of(brokerFileStatus(parquetPath))));
+                List.of(pathColumnGroup), List.of(List.of(brokerFileStatus(parquetPath))));
+
+        List<RowGroupStatistics> rowGroupStatistics = provider.fetch(request);
+
+        Assertions.assertFalse(rowGroupStatistics.isEmpty());
+        Assertions.assertEquals(32L, totalRowCount(rowGroupStatistics));
+    }
+
+    @Test
+    void aKeyCarriedAsAnExpressionFallsBackToDataTier() throws Exception {
+        // The hook projects the sort key from a path column: no footer carries the directory name.
+        SampleRequest request = mappedSampleRequest(List.of(parquetFileGroup()),
+                List.of(List.of(brokerFileStatus(writeBigintParquet(/*rowCount=*/ 8, /*valueOffset=*/ 0L)))),
+                Map.of(), Map.of("sort_key", "`sort_key`"), null, null);
 
         Assertions.assertThrows(MetaTierUnavailableException.class, () -> provider.fetch(request));
+    }
+
+    @Test
+    void aKeyCarriedAsAConstantFallsBackToDataTier() throws Exception {
+        // The load fills the sort key with its default, whatever the file holds under that name.
+        SampleRequest request = mappedSampleRequest(List.of(parquetFileGroup()),
+                List.of(List.of(brokerFileStatus(writeBigintParquet(/*rowCount=*/ 8, /*valueOffset=*/ 0L)))),
+                Map.of("sort_key", "'7'"), Map.of(), null, null);
+
+        Assertions.assertThrows(MetaTierUnavailableException.class, () -> provider.fetch(request));
+    }
+
+    @Test
+    void aWhereClauseFallsBackToDataTier() throws Exception {
+        // A footer describes every row of the file, including the rows the WHERE leaves out.
+        SampleRequest request = mappedSampleRequest(List.of(parquetFileGroup()),
+                List.of(List.of(brokerFileStatus(writeBigintParquet(/*rowCount=*/ 8, /*valueOffset=*/ 0L)))),
+                Map.of(), Map.of(), "`sort_key` > 0", null);
+
+        Assertions.assertThrows(MetaTierUnavailableException.class, () -> provider.fetch(request));
+    }
+
+    @Test
+    void setOnANonKeyColumnStillReadsFooters() throws Exception {
+        // SET (d = upper(d)) changes no key column, so the footers still describe the keys the load writes.
+        BrokerFileGroup setGroup = parquetFileGroup();
+        Mockito.when(setGroup.getColumnExprList()).thenReturn(List.of(
+                new ImportColumnDesc("sort_key"), new ImportColumnDesc("d", Mockito.mock(Expr.class))));
+        SampleRequest request = mappedSampleRequest(List.of(setGroup),
+                List.of(List.of(brokerFileStatus(writeBigintParquet(/*rowCount=*/ 32, /*valueOffset=*/ 0L)))),
+                Map.of(), Map.of(), null, null);
+
+        Assertions.assertEquals(32L, totalRowCount(provider.fetch(request)));
+    }
+
+    @Test
+    void aDataTierOnlyFormatDeclineLeavesTheFootersReadable() throws Exception {
+        // One FILES call cannot read these files as the load does, but each footer reader can.
+        BrokerFileGroup orcGroup = Mockito.mock(BrokerFileGroup.class);
+        Mockito.when(orcGroup.getFileFormat()).thenReturn("orc");
+        SampleRequest parquetNextToOrc = mappedSampleRequest(List.of(parquetFileGroup(), orcGroup),
+                List.of(List.of(brokerFileStatus(writeBigintParquet(/*rowCount=*/ 8, /*valueOffset=*/ 0L))),
+                        List.of(brokerFileStatus(writeBigintOrc(/*rowCount=*/ 16, /*valueOffset=*/ 0L)))),
+                Map.of(), Map.of(), null, "the load reads its files in more than one format");
+
+        Assertions.assertEquals(24L, totalRowCount(provider.fetch(parquetNextToOrc)));
+
+        // FORMAT AS 'csv' on a .parquet file: the load reads it as Parquet.
+        BrokerFileGroup csvGroup = Mockito.mock(BrokerFileGroup.class);
+        Mockito.when(csvGroup.getFileFormat()).thenReturn("csv");
+        SampleRequest csvOnParquet = mappedSampleRequest(List.of(csvGroup),
+                List.of(List.of(brokerFileStatus(writeBigintParquet(/*rowCount=*/ 8, /*valueOffset=*/ 0L)))),
+                Map.of(), Map.of(), null, "a file is read in another format than its data description declares");
+
+        Assertions.assertEquals(8L, totalRowCount(provider.fetch(csvOnParquet)));
     }
 
     @Test
@@ -224,6 +295,54 @@ class BrokerLoadRowGroupStatisticsProviderTest {
         Assertions.assertThrows(MetaTierUnavailableException.class, () -> provider.fetch(request));
     }
 
+    @Test
+    void serialAndParallelFooterReadsProduceIdenticalStatistics() throws Exception {
+        // Broker Load shares the INSERT-from-FILES concurrent footer reader, so reading footers
+        // concurrently must not change the result: same aggregated row count and same row-group
+        // count whether parallelism is 1 (serial) or > 1 (concurrent), across file groups.
+        List<BrokerFileGroup> fileGroups = List.of(parquetFileGroup(), parquetFileGroup());
+        List<List<TBrokerFileStatus>> fileStatuses = List.of(
+                List.of(brokerFileStatus(writeBigintParquet(16, 0L)),
+                        brokerFileStatus(writeBigintParquet(24, 1000L))),
+                List.of(brokerFileStatus(writeBigintParquet(40, 2000L))));
+
+        int saved = Config.tablet_pre_split_meta_tier_footer_read_parallelism;
+        try {
+            Config.tablet_pre_split_meta_tier_footer_read_parallelism = 1;
+            List<RowGroupStatistics> serial = provider.fetch(bigintSampleRequest(fileGroups, fileStatuses));
+            Config.tablet_pre_split_meta_tier_footer_read_parallelism = 8;
+            List<RowGroupStatistics> parallel = provider.fetch(bigintSampleRequest(fileGroups, fileStatuses));
+
+            Assertions.assertEquals(80L, totalRowCount(parallel));
+            Assertions.assertEquals(totalRowCount(serial), totalRowCount(parallel));
+            Assertions.assertEquals(serial.size(), parallel.size(),
+                    "same row-group count regardless of parallelism");
+        } finally {
+            Config.tablet_pre_split_meta_tier_footer_read_parallelism = saved;
+        }
+    }
+
+    @Test
+    void unreadableFileInParallelReadFallsBackToDataTier() throws Exception {
+        // A missing file among valid ones: the concurrent footer read must preserve the
+        // MetaTierUnavailableException signal so the pipeline falls back to the data tier.
+        Path good = writeBigintParquet(16, 0L);
+        Path missing = new Path(tempDirectory.resolve("broker-missing.parquet").toUri());
+        TBrokerFileStatus missingStatus = new TBrokerFileStatus(
+                missing.toString(), false, 1L, true);
+
+        int saved = Config.tablet_pre_split_meta_tier_footer_read_parallelism;
+        Config.tablet_pre_split_meta_tier_footer_read_parallelism = 8;   // force the parallel path
+        try {
+            SampleRequest request = bigintSampleRequest(
+                    List.of(parquetFileGroup()),
+                    List.of(List.of(brokerFileStatus(good), missingStatus)));
+            Assertions.assertThrows(MetaTierUnavailableException.class, () -> provider.fetch(request));
+        } finally {
+            Config.tablet_pre_split_meta_tier_footer_read_parallelism = saved;
+        }
+    }
+
     private Path writeBigintParquet(int rowCount, long valueOffset) throws IOException {
         return PresplitTestSupport.writeParquetFixture(
                 tempDirectory,
@@ -260,6 +379,22 @@ class BrokerLoadRowGroupStatisticsProviderTest {
                 /*seed=*/ 0L);
     }
 
+    /** A one-column {@code sort_key} request over a scan context carrying the mapping the hook resolved. */
+    private SampleRequest mappedSampleRequest(
+            List<BrokerFileGroup> fileGroups, List<List<TBrokerFileStatus>> fileStatusesPerGroup,
+            Map<String, String> constants, Map<String, String> expressions, String where, String dataTierDecline) {
+        BrokerDesc brokerDesc = Mockito.mock(BrokerDesc.class);
+        Mockito.when(brokerDesc.hasBroker()).thenReturn(false);
+        Mockito.when(brokerDesc.getProperties()).thenReturn(new HashMap<>());
+        return new SampleRequest(
+                new BrokerLoadScanContext(brokerDesc, fileGroups, fileStatusesPerGroup,
+                        Mockito.mock(ComputeResource.class), "UTC", List.of(), constants, expressions, List.of(),
+                        SampleSessionSemantics.NONE, where, List.of(), List.of(), dataTierDecline, List.of()),
+                List.of(new Column("sort_key", IntegerType.BIGINT)),
+                Long.MAX_VALUE,
+                /*seed=*/ 0L);
+    }
+
     private SampleRequest compositeSampleRequest(
             List<BrokerFileGroup> fileGroups, List<List<TBrokerFileStatus>> fileStatusesPerGroup) {
         BrokerDesc brokerDesc = Mockito.mock(BrokerDesc.class);
@@ -282,5 +417,22 @@ class BrokerLoadRowGroupStatisticsProviderTest {
 
     private static long totalRowCount(List<RowGroupStatistics> rowGroupStatistics) {
         return rowGroupStatistics.stream().mapToLong(RowGroupStatistics::getRowCount).sum();
+    }
+
+    @Test
+    void generatedSortKeyColumnFallsBackToDataTier() {
+        // No footer describes a generated column; a same-named file column would not be the loaded value.
+        BrokerDesc brokerDesc = Mockito.mock(BrokerDesc.class);
+        Mockito.when(brokerDesc.hasBroker()).thenReturn(false);
+        Mockito.when(brokerDesc.getProperties()).thenReturn(new HashMap<>());
+        SampleRequest request = new SampleRequest(
+                new BrokerLoadScanContext(brokerDesc, List.of(parquetFileGroup()),
+                        List.of(List.of(new TBrokerFileStatus("s3://b/x.parquet", false, 1L, true))),
+                        Mockito.mock(ComputeResource.class), "UTC"),
+                List.of(PresplitTestSupport.activityMonth()), Long.MAX_VALUE, /*seed=*/ 0L);
+
+        MetaTierUnavailableException thrown =
+                Assertions.assertThrows(MetaTierUnavailableException.class, () -> provider.fetch(request));
+        Assertions.assertTrue(thrown.getMessage().contains("generated column"), thrown.getMessage());
     }
 }

@@ -16,13 +16,22 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <memory>
+#include <numeric>
+#include <random>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "base/testutil/assert.h"
 #include "base/utility/defer_op.h"
+#include "column/binary_column.h"
 #include "column/column_helper.h"
+#include "column/container_resource.h"
 #include "column/datum_tuple.h"
 #include "column/nullable_column.h"
 #include "column/sorting/sort_helper.h"
@@ -30,6 +39,7 @@
 #include "column/sorting/sorting.h"
 #include "column/vectorized_fwd.h"
 #include "common/config_exec_fwd.h"
+#include "common/config_local_io_fwd.h"
 #include "common/object_pool.h"
 #include "compute_env/sorting/data_segment.h"
 #include "compute_env/sorting/merge.h"
@@ -491,11 +501,11 @@ public:
         _chunk_2 = std::make_shared<Chunk>(std::move(columns2), map);
         _chunk_3 = std::make_shared<Chunk>(std::move(columns3), map);
 
-        _expr_cust_key = std::make_unique<ColumnRef>(TypeDescriptor(TYPE_INT), 0);     // refer to cust_key
-        _expr_nation = std::make_unique<ColumnRef>(TypeDescriptor(TYPE_VARCHAR), 1);   // refer to nation
-        _expr_region = std::make_unique<ColumnRef>(TypeDescriptor(TYPE_VARCHAR), 2);   // refer to region
-        _expr_mkt_sgmt = std::make_unique<ColumnRef>(TypeDescriptor(TYPE_VARCHAR), 3); // refer to mkt_sgmt
-        _expr_constant = std::make_unique<ColumnRef>(TypeDescriptor(TYPE_SMALLINT),
+        _expr_cust_key = std::make_unique<ColumnRef>(TYPE_INT_DESC, 0);     // refer to cust_key
+        _expr_nation = std::make_unique<ColumnRef>(TYPE_VARCHAR_DESC, 1);   // refer to nation
+        _expr_region = std::make_unique<ColumnRef>(TYPE_VARCHAR_DESC, 2);   // refer to region
+        _expr_mkt_sgmt = std::make_unique<ColumnRef>(TYPE_VARCHAR_DESC, 3); // refer to mkt_sgmt
+        _expr_constant = std::make_unique<ColumnRef>(TYPE_SMALLINT_DESC,
                                                      4); // refer to constant value
     }
 
@@ -635,41 +645,218 @@ TEST_F(ChunksSorterTest, full_sort_incremental) {
     EXPECT_EQ(permutation, result);
 }
 
-// NOTE: this test case runs too slow
-// TEST_F(ChunksSorterTest, full_sort_chunk_overflow) {
-//     std::vector<bool> is_asc{true};
-//     std::vector<bool> is_null_first{true};
-//     auto expr_varchar = std::make_unique<ColumnRef>(TypeDescriptor(TYPE_VARCHAR), 0);
-//     std::vector<ExprContext*> sort_exprs{new ExprContext(expr_varchar.get())};
-//     DeferOp defer([&]() { clear_sort_exprs(sort_exprs); });
+// Build a VARCHAR column from |values| whose BinaryColumn has 64-bit offsets. A nullable column gets |num_nulls| NULLs
+// appended after the values; appending keeps the offsets 64-bit.
+static MutableColumnPtr build_large_offsets_varchar_column(const std::vector<std::string>& values, bool nullable,
+                                                           size_t num_nulls = 0) {
+    auto data = BinaryColumn::create();
+    for (const auto& value : values) {
+        data->append(Slice(value));
+    }
+    ColumnTestHelper::force_large_offsets(data.get());
+    if (!nullable) {
+        return data;
+    }
+    MutableColumnPtr column = NullableColumn::create(std::move(data), NullColumn::create(values.size(), 0));
+    EXPECT_TRUE(column->append_nulls(num_nulls));
+    return column;
+}
 
-//     std::string big_string(1024, 'a');
-//     MutableColumnPtr big_column   = ColumnHelper::create_column(TypeDescriptor(TYPE_VARCHAR), false);
-//     for (int i = 0; i < 1024; i++) {
-//         big_column->append_datum(Datum(Slice(big_string)));
-//     }
-//     Columns columns{big_column};
-//     Chunk::SlotHashMap slots;
-//     slots[0] = 0;
-//     ChunkPtr big_chunk = std::make_shared<Chunk>(columns, slots);
-//     ChunksSorterFullSort sorter(_runtime_state.get(), &sort_exprs, &is_asc, &is_null_first, "");
+static std::vector<std::string> varchar_column_values(const Column& column) {
+    std::vector<std::string> result;
+    for (size_t i = 0; i < column.size(); ++i) {
+        Datum datum = column.get(i);
+        result.push_back(datum.is_null() ? "NULL" : datum.get_slice().to_string());
+    }
+    return result;
+}
 
-//     // Update until overflow
-//     size_t total_bytes = 0;
-//     while (total_bytes < Column::MAX_CAPACITY_LIMIT) {
-//         total_bytes += big_column->byte_size();
-//         std::cerr << "total bytes: " << total_bytes << std::endl;
-//         sorter.update(_runtime_state.get(), big_chunk);
-//     }
-//     ASSERT_OK(sorter.done(_runtime_state.get()));
-//     std::vector<ChunkPtr> output = consume_pages_from_sorter(sorter);
-//     size_t output_bytes = 0;
-//     for (auto& output_chunk : output) {
-//         ASSERT_TRUE(output_chunk->has_large_column());
-//         output_bytes += output_chunk->get_column_by_index(0)->byte_size();
-//     }
-//     ASSERT_EQ(total_bytes, output_bytes);
-// }
+static const BinaryColumn* binary_data_column(const Column* column) {
+    const Column* data = ColumnHelper::get_data_column(column);
+    EXPECT_TRUE(data->is_binary());
+    return down_cast<const BinaryColumn*>(data);
+}
+
+// The full sorter used to convert a BinaryColumn whose payload crossed 4GB to LargeBinaryColumn before sorting. Now
+// it sorts and materializes the BinaryColumn as is, with 64-bit offsets, so check the sort and permute primitives on
+// such a column, both as the source and as the destination of the permutation.
+TEST_F(ChunksSorterTest, sort_binary_column_with_large_offsets) {
+    const std::vector<std::string> values{"delta", "alpha", "echo", "", "charlie", "bravo"};
+    for (bool nullable : {false, true}) {
+        for (bool use_german_string : {false, true}) {
+            SCOPED_TRACE(fmt::format("nullable={}, use_german_string={}", nullable, use_german_string));
+            Chunk::SlotHashMap slot_map{{0, 0}};
+            ChunkPtr chunk = std::make_shared<Chunk>(
+                    Columns{build_large_offsets_varchar_column(values, nullable, nullable ? 1 : 0)}, slot_map);
+            ASSERT_TRUE(binary_data_column(chunk->get_column_raw_ptr_by_index(0))->get_offset().is_large());
+
+            std::atomic<bool> cancel{false};
+            SortDescs sort_desc(std::vector<bool>{true}, std::vector<bool>{true});
+            sort_desc.use_german_string = use_german_string;
+            SmallPermutation perm = create_small_permutation(chunk->num_rows());
+            ASSERT_OK(sort_and_tie_columns(cancel, chunk->columns(), sort_desc, perm));
+
+            auto sorted = chunk->clone_empty_with_slot(chunk->num_rows());
+            auto* sorted_data =
+                    down_cast<BinaryColumn*>(ColumnHelper::get_data_column(sorted->get_column_raw_ptr_by_index(0)));
+            ColumnTestHelper::force_large_offsets(sorted_data);
+            materialize_by_permutation_single(sorted.get(), chunk, perm);
+            ASSERT_TRUE(sorted_data->get_offset().is_large());
+
+            std::vector<std::string> expected{"", "alpha", "bravo", "charlie", "delta", "echo"};
+            if (nullable) {
+                expected.insert(expected.begin(), "NULL");
+            }
+            EXPECT_EQ(expected, varchar_column_values(*sorted->get_column_by_index(0)));
+        }
+    }
+}
+
+// Run ChunksSorterFullSort end to end over input whose BinaryColumn has 64-bit offsets. concat_chunks appends them
+// into a fresh BinaryColumn with 32-bit offsets, and get_next hands its output on without downgrade(), so the output
+// must stay a sorted BinaryColumn.
+TEST_F(ChunksSorterTest, full_sort_binary_column_with_large_offsets) {
+    auto expr_varchar = std::make_unique<ColumnRef>(TYPE_VARCHAR_DESC, 0);
+    std::vector<bool> is_asc{true};
+    std::vector<bool> is_null_first{true};
+    std::vector<ExprContext*> sort_exprs{new ExprContext(expr_varchar.get())};
+    DeferOp defer([&]() { clear_sort_exprs(sort_exprs, _runtime_state.get()); });
+    ASSERT_OK(ExprExecutor::prepare(sort_exprs, _runtime_state.get()));
+    ASSERT_OK(ExprExecutor::open(sort_exprs, _runtime_state.get()));
+
+    auto pool = std::make_unique<ObjectPool>();
+    ChunksSorterFullSort sorter(_runtime_state.get(), &sort_exprs, &is_asc, &is_null_first, "", 1024000, 16777216, {});
+    sorter.setup_runtime(_runtime_state.get(), pool->add(new RuntimeProfile("", false)),
+                         pool->add(new MemTracker(1L << 62, "", nullptr)));
+
+    Chunk::SlotHashMap slot_map{{0, 0}};
+    const std::vector<std::pair<std::vector<std::string>, size_t>> inputs{
+            {{"delta", "alpha"}, 0}, {{"echo", ""}, 1}, {{"charlie", "bravo"}, 0}};
+    for (const auto& [values, num_nulls] : inputs) {
+        auto column = build_large_offsets_varchar_column(values, true, num_nulls);
+        ASSERT_OK(sorter.update(_runtime_state.get(), std::make_shared<Chunk>(Columns{std::move(column)}, slot_map)));
+    }
+    ASSERT_OK(sorter.done(_runtime_state.get()));
+
+    std::vector<std::string> result;
+    for (const auto& output : consume_pages_from_sorter(sorter)) {
+        binary_data_column(output->get_column_raw_ptr_by_index(0));
+        auto values = varchar_column_values(*output->get_column_by_index(0));
+        result.insert(result.end(), values.begin(), values.end());
+    }
+    std::vector<std::string> expected{"NULL", "", "alpha", "bravo", "charlie", "delta", "echo"};
+    EXPECT_EQ(expected, result);
+}
+
+// Run ChunksSorterTopn over input whose BinaryColumn has 64-bit offsets. With max_buffered_rows = 1 every update()
+// sorts at once: the first one materializes the initial run in _hybrid_sort_first_time, and the later ones merge the
+// new rows into it in _merge_sort_common. get_next hands the output on without downgrade(), so it must stay a sorted
+// BinaryColumn.
+TEST_F(ChunksSorterTest, topn_binary_column_with_large_offsets) {
+    auto expr_varchar = std::make_unique<ColumnRef>(TYPE_VARCHAR_DESC, 0);
+    std::vector<bool> is_asc{true};
+    std::vector<bool> is_null_first{true};
+    std::vector<ExprContext*> sort_exprs{new ExprContext(expr_varchar.get())};
+    DeferOp defer([&]() { clear_sort_exprs(sort_exprs, _runtime_state.get()); });
+    ASSERT_OK(ExprExecutor::prepare(sort_exprs, _runtime_state.get()));
+    ASSERT_OK(ExprExecutor::open(sort_exprs, _runtime_state.get()));
+
+    auto pool = std::make_unique<ObjectPool>();
+    constexpr size_t kLimit = 4;
+    constexpr size_t kMaxBufferedRows = 1;
+    ChunksSorterTopn sorter(_runtime_state.get(), &sort_exprs, &is_asc, &is_null_first, "", 0, kLimit,
+                            TTopNType::ROW_NUMBER, kMaxBufferedRows);
+    sorter.setup_runtime(_runtime_state.get(), pool->add(new RuntimeProfile("", false)),
+                         pool->add(new MemTracker(1L << 62, "", nullptr)));
+
+    Chunk::SlotHashMap slot_map{{0, 0}};
+    const std::vector<std::pair<std::vector<std::string>, size_t>> inputs{
+            {{"delta", "bravo", "foxtrot"}, 0}, {{"echo", "charlie"}, 0}, {{"golf", "alpha"}, 1}};
+    for (const auto& [values, num_nulls] : inputs) {
+        auto column = build_large_offsets_varchar_column(values, true, num_nulls);
+        ASSERT_OK(sorter.update(_runtime_state.get(), std::make_shared<Chunk>(Columns{std::move(column)}, slot_map)));
+    }
+    ASSERT_OK(sorter.done(_runtime_state.get()));
+
+    std::vector<std::string> result;
+    for (const auto& output : consume_pages_from_sorter(sorter)) {
+        binary_data_column(output->get_column_raw_ptr_by_index(0));
+        auto values = varchar_column_values(*output->get_column_by_index(0));
+        result.insert(result.end(), values.begin(), values.end());
+    }
+    std::vector<std::string> expected{"NULL", "alpha", "bravo", "charlie"};
+    EXPECT_EQ(expected, result);
+}
+
+// A VARCHAR topn filter built from values, then overrun by NULLs sorted first: the updater has to drop the slice bounds
+// it built, taking update_to_empty_and_not_null for ROW_NUMBER (open interval, NULLs are not kept) and
+// update_to_all_null for RANK (close interval, only NULLs are kept). Both run under the slice lock.
+TEST_F(ChunksSorterTest, topn_varchar_runtime_filter_overrun_by_nulls_first) {
+    for (auto topn_type : {TTopNType::ROW_NUMBER, TTopNType::RANK}) {
+        auto expr_varchar = std::make_unique<ColumnRef>(TYPE_VARCHAR_DESC, 0);
+        std::vector<bool> is_asc{true};
+        std::vector<bool> is_null_first{true};
+        std::vector<ExprContext*> sort_exprs{new ExprContext(expr_varchar.get())};
+        DeferOp defer([&]() { clear_sort_exprs(sort_exprs, _runtime_state.get()); });
+        ASSERT_OK(ExprExecutor::prepare(sort_exprs, _runtime_state.get()));
+        ASSERT_OK(ExprExecutor::open(sort_exprs, _runtime_state.get()));
+
+        auto pool = std::make_unique<ObjectPool>();
+        constexpr size_t kLimit = 2;
+        constexpr size_t kMaxBufferedRows = 1;
+        ChunksSorterTopn sorter(_runtime_state.get(), &sort_exprs, &is_asc, &is_null_first, "", 0, kLimit, topn_type,
+                                kMaxBufferedRows);
+        sorter.setup_runtime(_runtime_state.get(), pool->add(new RuntimeProfile("", false)),
+                             pool->add(new MemTracker(1L << 62, "", nullptr)));
+
+        Chunk::SlotHashMap slot_map{{0, 0}};
+        ASSERT_OK(sorter.update(
+                _runtime_state.get(),
+                std::make_shared<Chunk>(
+                        Columns{build_large_offsets_varchar_column({"bravo", "charlie", "delta"}, true)}, slot_map)));
+        auto* filters = sorter.runtime_filters(pool.get());
+        ASSERT_TRUE(filters != nullptr);
+        ASSERT_EQ(1, filters->size());
+        auto* rf = down_cast<MinMaxRuntimeFilter<TYPE_VARCHAR>*>(filters->back());
+        ASSERT_FALSE(rf->is_empty_range());
+        ASSERT_TRUE(rf->has_null());
+
+        ASSERT_OK(sorter.update(
+                _runtime_state.get(),
+                std::make_shared<Chunk>(Columns{build_large_offsets_varchar_column({"echo"}, true, 2)}, slot_map)));
+        filters = sorter.runtime_filters(pool.get());
+        ASSERT_TRUE(filters != nullptr);
+        ASSERT_EQ(rf, filters->back());
+        ASSERT_TRUE(rf->is_empty_range());
+        ASSERT_EQ(topn_type == TTopNType::RANK, rf->has_null());
+    }
+}
+
+// _partial_sort checks the concatenated and the sorted chunk with capacity_limit_reached(), which replaced
+// upgrade_if_overflow(). It must accept a BinaryColumn whose payload exceeds 4GB: only the row count is limited. The
+// column borrows a 1-byte buffer and is never read, so nothing close to 4GB is allocated.
+TEST_F(ChunksSorterTest, binary_column_over_4g_within_capacity_limit) {
+    const bool old_zero_copy = config::enable_zero_copy_from_page_cache;
+    config::enable_zero_copy_from_page_cache = true;
+    DeferOp restore_zero_copy([old_zero_copy] { config::enable_zero_copy_from_page_cache = old_zero_copy; });
+
+    // Copy the limit: ASSERT_GT binds its arguments by reference, which would odr-use the in-class static member.
+    const uint64_t capacity_limit = Column::MAX_CAPACITY_LIMIT;
+    const uint64_t element_size = (capacity_limit / 2) + 1;
+    auto owner = std::make_shared<std::string>("x");
+    ContainerResource resource(owner, owner->data(), 2 * element_size);
+    BinaryColumn::Offsets offsets;
+    offsets.emplace_back(0);
+    offsets.emplace_back(element_size);
+    offsets.emplace_back(2 * element_size);
+    auto column = BinaryColumn::create(std::move(resource), std::move(offsets));
+    ASSERT_TRUE(column->get_offset().is_large());
+    ASSERT_GT(column->get_immutable_bytes().size(), capacity_limit);
+
+    Chunk::SlotHashMap slot_map{{0, 0}};
+    Chunk chunk(Columns{std::move(column)}, slot_map);
+    ASSERT_OK(chunk.capacity_limit_reached());
+}
 
 TEST_F(ChunksSorterTest, topn_sort_limit_prune) {
     {
@@ -1124,7 +1311,7 @@ static void reset_permutation(SmallPermutation& permutation, int n) {
 
 TEST_F(ChunksSorterTest, stable_sort) {
     constexpr int N = 7;
-    TypeDescriptor type_desc = TypeDescriptor(TYPE_INT);
+    TypeDescriptor type_desc = TYPE_INT_DESC;
     MutableColumnPtr col1 = ColumnHelper::create_column(type_desc, false);
     MutableColumnPtr col2 = ColumnHelper::create_column(type_desc, false);
     Columns columns{col1, col2};
@@ -1164,8 +1351,8 @@ void pack_nullable(Chunk* chunk) {
 }
 
 TEST_F(ChunksSorterTest, get_filter_test) {
-    auto c0 = std::make_unique<ColumnRef>(TypeDescriptor(TYPE_INT), 0);
-    auto c1 = std::make_unique<ColumnRef>(TypeDescriptor(TYPE_INT), 1);
+    auto c0 = std::make_unique<ColumnRef>(TYPE_INT_DESC, 0);
+    auto c1 = std::make_unique<ColumnRef>(TYPE_INT_DESC, 1);
     ObjectPool pool;
 
     std::vector<ExprContext*> sort_exprs;
@@ -1176,12 +1363,8 @@ TEST_F(ChunksSorterTest, get_filter_test) {
 
     ChunkUniquePtr merged_chunk = std::make_unique<Chunk>();
     {
-        auto c0_merged = Int32Column::create();
-        c0_merged->append(3);
-        c0_merged->append(10);
-        auto c1_merged = Int32Column::create();
-        c1_merged->append(5);
-        c1_merged->append(0);
+        auto c0_merged = ColumnTestHelper::build_column<int32_t>({3, 10});
+        auto c1_merged = ColumnTestHelper::build_column<int32_t>({5, 0});
         merged_chunk->append_column(std::move(c0_merged), 0);
         merged_chunk->append_column(std::move(c1_merged), 1);
     }
@@ -1241,7 +1424,7 @@ TEST_F(ChunksSorterTest, get_filter_test) {
 }
 
 TEST_F(ChunksSorterTest, column_incremental_sort) {
-    TypeDescriptor type_desc = TypeDescriptor(TYPE_INT);
+    TypeDescriptor type_desc = TYPE_INT_DESC;
     MutableColumnPtr nullable_column = ColumnHelper::create_column(type_desc, true);
 
     // sort empty column
@@ -1355,12 +1538,7 @@ TEST_F(ChunksSorterTest, test_compare_column) {
     rhs_values.emplace_back(int32_t(1));
 
     // get filter array x < 1
-    TypeDescriptor type_desc = TypeDescriptor(TYPE_INT);
-    MutableColumnPtr nullable_column = ColumnHelper::create_column(type_desc, true);
-
-    nullable_column->append_datum(Datum(1));
-    nullable_column->append_datum(Datum(2));
-    nullable_column->append_nulls(2);
+    auto nullable_column = ColumnTestHelper::build_nullable_column<int32_t>({1, 2, 0, 0}, {0, 0, 1, 1});
 
     cmp_vector.resize(nullable_column->size());
 
@@ -1476,6 +1654,328 @@ TEST_F(ChunksSorterTest, test_nan) {
     };
     auto greater = [&](auto lhs, auto rhs) { return cmp(lhs, rhs) > 0; };
     ::pdqsort(begin, end, greater);
+}
+
+TEST_F(ChunksSorterTest, test_topn_filter_short_circuit) {
+    auto expr_int = std::make_unique<ColumnRef>(TypeDescriptor(TYPE_INT), 0);
+    std::vector<bool> is_asc{true};
+    std::vector<bool> is_null_first{true};
+    std::vector<ExprContext*> sort_exprs{new ExprContext(expr_int.get())};
+    DeferOp defer([&]() { clear_sort_exprs(sort_exprs, _runtime_state.get()); });
+    ASSERT_OK(ExprExecutor::prepare(sort_exprs, _runtime_state.get()));
+    ASSERT_OK(ExprExecutor::open(sort_exprs, _runtime_state.get()));
+
+    RuntimeProfile profile("test_topn_filter_short_circuit");
+    MemTracker mem_tracker(1L << 62, "test_topn_filter_short_circuit", nullptr);
+
+    ChunksSorterTopn sorter(_runtime_state.get(), &sort_exprs, &is_asc, &is_null_first, "",
+                            /*offset=*/0, /*limit=*/10, TTopNType::ROW_NUMBER, ChunksSorterTopn::kDefaultMaxBufferRows,
+                            ChunksSorterTopn::kDefaultMaxBufferBytes,
+                            /*max_buffered_chunks=*/1);
+    sorter.setup_runtime(_runtime_state.get(), &profile, &mem_tracker);
+
+    Chunk::SlotHashMap slot_map{{0, 0}};
+
+    // Feed chunk 1 with 100 rows [10..109]
+    {
+        std::vector<int32_t> data(100);
+        std::iota(data.begin(), data.end(), 10);
+        ChunkPtr chunk = std::make_shared<Chunk>(Columns{ColumnTestHelper::build_column(data)}, slot_map);
+        ASSERT_OK(sorter.update(_runtime_state.get(), chunk));
+    }
+
+    // Feed 5 chunks of 100 rows each with values [500..599] (include_num == 0 on every chunk)
+    for (int c = 0; c < 5; ++c) {
+        std::vector<int32_t> data(100);
+        std::iota(data.begin(), data.end(), 500);
+        ChunkPtr chunk = std::make_shared<Chunk>(Columns{ColumnTestHelper::build_column(data)}, slot_map);
+        ASSERT_OK(sorter.update(_runtime_state.get(), chunk));
+    }
+
+    // Feed chunk 7 with 10 rows [0..9]
+    {
+        std::vector<int32_t> data(10);
+        std::iota(data.begin(), data.end(), 0);
+        ChunkPtr chunk = std::make_shared<Chunk>(Columns{ColumnTestHelper::build_column(data)}, slot_map);
+        ASSERT_OK(sorter.update(_runtime_state.get(), chunk));
+    }
+
+    ASSERT_OK(sorter.done(_runtime_state.get()));
+
+    ChunkPtr result = consume_page_from_sorter(sorter);
+    ASSERT_NE(nullptr, result);
+    ASSERT_EQ(10, result->num_rows());
+    for (int i = 0; i < 10; ++i) {
+        EXPECT_EQ(i, result->get(i).get(0).get_int32());
+    }
+
+    auto* sort_filter_rows = profile.get_counter("SortFilterRows");
+    ASSERT_NE(nullptr, sort_filter_rows);
+    EXPECT_EQ(500, sort_filter_rows->value());
+}
+
+TEST_F(ChunksSorterTest, test_topn_randomized_differential) {
+    constexpr size_t kLimit = 10;
+    const std::vector<std::pair<TTopNType::type, size_t>> configs = {
+            {TTopNType::ROW_NUMBER, 0},
+            {TTopNType::ROW_NUMBER, 5},
+            {TTopNType::RANK, 0},
+    };
+
+    Chunk::SlotHashMap slot_map{{0, 0}};
+
+    for (const auto& [topn_type, offset] : configs) {
+        auto expr_int = std::make_unique<ColumnRef>(TypeDescriptor(TYPE_INT), 0);
+        std::vector<bool> is_asc{true};
+        std::vector<bool> is_null_first{true};
+        std::vector<ExprContext*> sort_exprs{new ExprContext(expr_int.get())};
+        DeferOp defer([&]() { clear_sort_exprs(sort_exprs, _runtime_state.get()); });
+        ASSERT_OK(ExprExecutor::prepare(sort_exprs, _runtime_state.get()));
+        ASSERT_OK(ExprExecutor::open(sort_exprs, _runtime_state.get()));
+
+        RuntimeProfile profile("test_randomized");
+        MemTracker mem_tracker(1L << 62, "test_randomized", nullptr);
+
+        ChunksSorterTopn sorter(_runtime_state.get(), &sort_exprs, &is_asc, &is_null_first, "", offset, kLimit,
+                                topn_type, ChunksSorterTopn::kDefaultMaxBufferRows,
+                                ChunksSorterTopn::kDefaultMaxBufferBytes,
+                                /*max_buffered_chunks=*/1);
+        sorter.setup_runtime(_runtime_state.get(), &profile, &mem_tracker);
+
+        // Generate 20 random chunks:
+        // Include chunks above threshold, chunks with boundary duplicates, and general random chunks.
+        std::mt19937 rng(42 + static_cast<int>(topn_type) * 10 + offset);
+        std::vector<int32_t> all_values;
+        constexpr size_t kNumChunks = 20;
+
+        for (size_t c = 0; c < kNumChunks; ++c) {
+            size_t chunk_rows = 50;
+            std::vector<int32_t> chunk_data(chunk_rows);
+            if (c % 4 == 1) {
+                // Entirely above threshold
+                std::uniform_int_distribution<int32_t> high_dist(10000, 20000);
+                for (size_t r = 0; r < chunk_rows; ++r) {
+                    chunk_data[r] = high_dist(rng);
+                }
+            } else if (c % 4 == 2) {
+                // Duplicate boundary ties around small range [10..25]
+                std::uniform_int_distribution<int32_t> tie_dist(10, 25);
+                for (size_t r = 0; r < chunk_rows; ++r) {
+                    chunk_data[r] = tie_dist(rng);
+                }
+            } else {
+                // Wide distribution
+                std::uniform_int_distribution<int32_t> wide_dist(0, 500);
+                for (size_t r = 0; r < chunk_rows; ++r) {
+                    chunk_data[r] = wide_dist(rng);
+                }
+            }
+            all_values.insert(all_values.end(), chunk_data.begin(), chunk_data.end());
+            ChunkPtr chunk = std::make_shared<Chunk>(Columns{ColumnTestHelper::build_column(chunk_data)}, slot_map);
+            ASSERT_OK(sorter.update(_runtime_state.get(), chunk));
+        }
+
+        ASSERT_OK(sorter.done(_runtime_state.get()));
+
+        // Expected sorted output from std::stable_sort
+        std::stable_sort(all_values.begin(), all_values.end());
+
+        std::vector<int32_t> expected;
+        if (topn_type == TTopNType::ROW_NUMBER) {
+            size_t start = offset;
+            size_t end = std::min(start + kLimit, all_values.size());
+            for (size_t i = start; i < end; ++i) {
+                expected.push_back(all_values[i]);
+            }
+        } else {
+            // RANK with offset == 0:
+            // Includes all rows whose value is <= all_values[kLimit - 1]
+            ASSERT_GE(all_values.size(), kLimit);
+            int32_t boundary_val = all_values[kLimit - 1];
+            for (int32_t v : all_values) {
+                if (v <= boundary_val) {
+                    expected.push_back(v);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        ChunkPtr result = consume_page_from_sorter(sorter);
+        ASSERT_NE(nullptr, result);
+        ASSERT_EQ(expected.size(), result->num_rows());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_EQ(expected[i], result->get(i).get(0).get_int32())
+                    << "Mismatch at index " << i << " for topn_type=" << topn_type << " offset=" << offset;
+        }
+    }
+}
+
+template <typename T>
+static void verify_integral_column_compare_type() {
+    const std::vector<T> boundary_vals = {
+            std::numeric_limits<T>::min(),
+            static_cast<T>(std::numeric_limits<T>::min() + 1),
+            static_cast<T>(0),
+            static_cast<T>(1),
+            static_cast<T>(std::numeric_limits<T>::max() - 1),
+            std::numeric_limits<T>::max(),
+    };
+    const std::vector<size_t> lengths = {0, 1, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65};
+    const std::vector<int> zero_pcts = {0, 5, 12, 25, 50, 90, 100};
+
+    std::mt19937_64 rng(0x9E3779B97F4A7C15ULL ^ sizeof(T));
+    for (size_t len : lengths) {
+        std::vector<T> data(len);
+        for (size_t i = 0; i < len; ++i) {
+            data[i] = boundary_vals[(i + (rng() % boundary_vals.size())) % boundary_vals.size()];
+        }
+        auto col = FixedLengthColumn<T>::create();
+        col->get_data().assign(data.begin(), data.end());
+
+        for (int zero_pct : zero_pcts) {
+            CompareVector init_cmp(len);
+            for (size_t i = 0; i < len; ++i) {
+                int r = static_cast<int>((i * 37 + zero_pct) % 100);
+                init_cmp[i] = (r < zero_pct) ? int8_t{0} : ((i & 1) ? int8_t{-1} : int8_t{1});
+            }
+
+            for (T rhs : boundary_vals) {
+                for (int sort_order : {1, -1}) {
+                    CompareVector expected = init_cmp;
+                    int expected_zeros = 0;
+                    for (size_t i = 0; i < len; ++i) {
+                        if (expected[i] == 0) {
+                            int c = (data[i] < rhs) ? -1 : (data[i] > rhs ? 1 : 0);
+                            expected[i] = static_cast<int8_t>(sort_order >= 0 ? c : -c);
+                        }
+                        if (expected[i] == 0) {
+                            ++expected_zeros;
+                        }
+                    }
+
+                    CompareVector actual = init_cmp;
+                    int actual_zeros = compare_column(col, actual, Datum(rhs), SortDesc(sort_order, 1));
+                    ASSERT_EQ(expected_zeros, actual_zeros);
+                    ASSERT_EQ(expected, actual);
+
+                    CompareVector actual_multi = init_cmp;
+                    Buffer<Datum> rhs_buf{Datum(rhs)};
+                    SortDescs descs;
+                    descs.descs.emplace_back(sort_order == 1, true);
+                    compare_columns(Columns{col}, actual_multi, rhs_buf, descs);
+                    ASSERT_EQ(expected, actual_multi);
+                }
+            }
+        }
+    }
+}
+
+TEST_F(ChunksSorterTest, test_compare_integral_column_simd_boundaries_and_tails) {
+    verify_integral_column_compare_type<int8_t>();
+    verify_integral_column_compare_type<uint8_t>();
+    verify_integral_column_compare_type<int16_t>();
+    verify_integral_column_compare_type<uint16_t>();
+    verify_integral_column_compare_type<int32_t>();
+    verify_integral_column_compare_type<uint32_t>();
+    verify_integral_column_compare_type<int64_t>();
+    verify_integral_column_compare_type<uint64_t>();
+
+    // Multi-column compare_columns with NullableColumn followed by Int64Column
+    auto col0 = ColumnTestHelper::build_nullable_column<int32_t>({10, 10, 10, 20, 0, 0, 10, 10, 10, 30},
+                                                                 {0, 0, 0, 0, 1, 1, 0, 0, 0, 0});
+    auto col1 = ColumnTestHelper::build_column<int64_t>({1, 2, 3, 99, 5, 2, 2, 1, 2, 0});
+    CompareVector cmp(10, 0);
+    Buffer<Datum> rhs_values{Datum(int32_t(10)), Datum(int64_t(2))};
+    SortDescs descs(std::vector<bool>{true, true}, std::vector<bool>{true, true});
+    compare_columns(Columns{col0, col1}, cmp, rhs_values, descs);
+    // Rows 0,1,2,6,7,8 have col0 == 10 (tie on col0), refined by col1 vs 2:
+    // row 0: 1 < 2 -> -1
+    // row 1: 2 == 2 -> 0
+    // row 2: 3 > 2 -> 1
+    // row 3: col0=20 > 10 -> 1
+    // row 4,5: col0=NULL < 10 (null_first=true, asc=true) -> -1
+    // row 6: 2 == 2 -> 0
+    // row 7: 1 < 2 -> -1
+    // row 8: 2 == 2 -> 0
+    // row 9: col0=30 > 10 -> 1
+    CompareVector expected_cmp = {-1, 0, 1, 1, -1, -1, 0, -1, 0, 1};
+    EXPECT_EQ(expected_cmp, cmp);
+}
+
+TEST_F(ChunksSorterTest, test_topn_multi_segment_mixed_selectivity) {
+    auto expr_int = std::make_unique<ColumnRef>(TypeDescriptor(TYPE_BIGINT), 0);
+    std::vector<bool> is_asc{true};
+    std::vector<bool> is_null_first{true};
+    std::vector<ExprContext*> sort_exprs{new ExprContext(expr_int.get())};
+    DeferOp defer([&]() { clear_sort_exprs(sort_exprs, _runtime_state.get()); });
+    ASSERT_OK(ExprExecutor::prepare(sort_exprs, _runtime_state.get()));
+    ASSERT_OK(ExprExecutor::open(sort_exprs, _runtime_state.get()));
+
+    RuntimeProfile profile("test_topn_multi_segment_mixed_selectivity");
+    MemTracker mem_tracker(1L << 62, "test_topn_multi_segment_mixed_selectivity", nullptr);
+
+    // Use max_buffered_chunks = 4 and chunk_size = 64 so each update of a 64-row chunk stays a separate raw chunk
+    const int old_chunk_size = _runtime_state->chunk_size();
+    _runtime_state->set_chunk_size(64);
+    DeferOp restore_chunk_size([&]() { _runtime_state->set_chunk_size(old_chunk_size); });
+
+    ChunksSorterTopn sorter(_runtime_state.get(), &sort_exprs, &is_asc, &is_null_first, "",
+                            /*offset=*/0, /*limit=*/16, TTopNType::ROW_NUMBER, ChunksSorterTopn::kDefaultMaxBufferRows,
+                            ChunksSorterTopn::kDefaultMaxBufferBytes,
+                            /*max_buffered_chunks=*/4);
+    sorter.setup_runtime(_runtime_state.get(), &profile, &mem_tracker);
+
+    Chunk::SlotHashMap slot_map{{0, 0}};
+    std::vector<int64_t> all_expected;
+
+    auto make_chunk = [&](const std::vector<int64_t>& vals) {
+        all_expected.insert(all_expected.end(), vals.begin(), vals.end());
+        return std::make_shared<Chunk>(Columns{ColumnTestHelper::build_column<int64_t>(vals)}, slot_map);
+    };
+
+    // First batch of 4 chunks (initializes _merged_runs with top 16 = [100..115])
+    for (int c = 0; c < 4; ++c) {
+        std::vector<int64_t> vals(64);
+        std::iota(vals.begin(), vals.end(), 100 + c * 100);
+        ASSERT_OK(sorter.update(_runtime_state.get(), make_chunk(vals)));
+    }
+
+    // Second batch of 4 chunks with mixed per-segment selectivity against [100..115]:
+    // Segment 0: 0% qualifying ([5000..5063])
+    // Segment 1: partial qualifying (8 rows < 100, 8 rows in [100..115], 48 rows > 115)
+    // Segment 2: 0% qualifying ([6000..6063])
+    // Segment 3: 100% qualifying ([0..63])
+    {
+        std::vector<int64_t> seg0(64), seg1(64), seg2(64), seg3(64);
+        std::iota(seg0.begin(), seg0.end(), 5000);
+        for (int i = 0; i < 64; ++i) {
+            if (i < 8) {
+                seg1[i] = 50 + i; // smaller than min (100)
+            } else if (i < 16) {
+                seg1[i] = 105 + (i - 8); // between min (100) and max (115)
+            } else {
+                seg1[i] = 2000 + i; // larger than max (115)
+            }
+        }
+        std::iota(seg2.begin(), seg2.end(), 6000);
+        std::iota(seg3.begin(), seg3.end(), 0);
+
+        ASSERT_OK(sorter.update(_runtime_state.get(), make_chunk(seg0)));
+        ASSERT_OK(sorter.update(_runtime_state.get(), make_chunk(seg1)));
+        ASSERT_OK(sorter.update(_runtime_state.get(), make_chunk(seg2)));
+        ASSERT_OK(sorter.update(_runtime_state.get(), make_chunk(seg3)));
+    }
+
+    ASSERT_OK(sorter.done(_runtime_state.get()));
+    std::stable_sort(all_expected.begin(), all_expected.end());
+
+    ChunkPtr result = consume_page_from_sorter(sorter);
+    ASSERT_NE(nullptr, result);
+    ASSERT_EQ(16, result->num_rows());
+    for (int i = 0; i < 16; ++i) {
+        EXPECT_EQ(all_expected[i], result->get(i).get(0).get_int64()) << " at index " << i;
+    }
 }
 
 } // namespace starrocks

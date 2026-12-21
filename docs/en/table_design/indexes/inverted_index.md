@@ -3,6 +3,7 @@ displayed_sidebar: docs
 toc_max_heading_level: 4
 sidebar_position: 50
 description: "How to create and use full-text inverted indexes in StarRocks (from v3.3) to accelerate text keyword searches and LIKE queries by indexing individual words."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 import Beta from '../../_assets/commonMarkdown/_beta.mdx'
@@ -29,7 +30,7 @@ During full-text searches, StarRocks can locate index entries containing the sea
 
 ### Create full-text inverted index
 
-Before creating a full-text inverted index, you need to enable FE configuration item `enable_experimental_gin`.
+In v4.2.0, you must enable the FE configuration item `enable_experimental_gin` before you create a full-text inverted index. From v4.2.1 onwards, this configuration item is removed and this step is not needed.
 
 ```sql
 ADMIN SET FRONTEND CONFIG ("enable_experimental_gin" = "true");
@@ -105,6 +106,9 @@ When a full-text inverted index column is enabled with tokenization (`parser` = 
 - `<col_name> (NOT) MATCH_ALL 'keyword1, keyword2'`
 
 Here, keyword must be a string literal; expressions are not supported.
+
+For a nullable indexed column, rows whose value is `NULL` are not returned by `NOT MATCH`, `NOT MATCH_ANY`, or `NOT MATCH_ALL`.
+
 1. Create a table and insert a few rows of test data.
 
       ```SQL
@@ -172,6 +176,8 @@ Here, keyword must be a string literal; expressions are not supported.
     MySQL [example_db]> SELECT * FROM t WHERE t.value MATCH "starrocks ";
     Empty set (0.02 sec)
     ```
+
+- For a built-in inverted index (`imp_lib` = `builtin`) with `parser` = `english`, `_` in a `MATCH` keyword matches exactly one character. The English parser keeps only letters and digits in a word, so a word never contains `_`. For example, `MATCH "c_che"` matches the words `cache` and `c4che`. With the other parsers, `_` matches only the character `_` itself.
 
 - If English or multilingual tokenization is used to construct the full-text inverted index, uppercase English words are converted to lowercase when the full-text inverted index is actually stored. Therefore, during queries, keywords need to be lowercase instead of uppercase to utilize the full-text inverted index to locate data rows.
 

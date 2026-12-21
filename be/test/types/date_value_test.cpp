@@ -18,6 +18,7 @@
 #define private public
 
 #include <cstring>
+#include <limits>
 #include <type_traits>
 
 #include "types/date_value.h"
@@ -263,6 +264,34 @@ TEST(DateValueTest, calculate) {
     }
 }
 
+// An offset that leaves [0000-01-01, 9999-12-31] must give an invalid date (NULL in SQL), never a
+// wrapped date that happens to fall back inside the range.
+TEST(DateValueTest, add_out_of_range) {
+    const DateValue base = DateValue::create(2020, 1, 1);
+    // These used to come back as valid dates: the month count had no upper bound (from_date() then
+    // overflowed on a year past 9999), and 7 * 613566757 wrapped to +3 days in 32 bits.
+    ASSERT_FALSE(base.add<TimeUnit::MONTH>(141206412).is_valid());
+    ASSERT_FALSE(base.add<TimeUnit::QUARTER>(47068804).is_valid());
+    ASSERT_FALSE(base.add<TimeUnit::WEEK>(613566757).is_valid());
+    for (int count : {std::numeric_limits<int>::max(), std::numeric_limits<int>::min()}) {
+        ASSERT_FALSE(base.add<TimeUnit::DAY>(count).is_valid()) << count;
+        ASSERT_FALSE(base.add<TimeUnit::WEEK>(count).is_valid()) << count;
+        ASSERT_FALSE(base.add<TimeUnit::MONTH>(count).is_valid()) << count;
+        ASSERT_FALSE(base.add<TimeUnit::QUARTER>(count).is_valid()) << count;
+        ASSERT_FALSE(base.add<TimeUnit::YEAR>(count).is_valid()) << count;
+    }
+
+    // Both sides of the upper and lower bounds.
+    ASSERT_EQ("9999-12-31", DateValue::create(9999, 1, 31).add<TimeUnit::MONTH>(11).to_string());
+    ASSERT_EQ("9999-12-01", DateValue::create(9999, 12, 1).add<TimeUnit::MONTH>(0).to_string());
+    ASSERT_FALSE(DateValue::create(9999, 12, 1).add<TimeUnit::MONTH>(1).is_valid());
+    ASSERT_FALSE(DateValue::create(9999, 12, 31).add<TimeUnit::DAY>(1).is_valid());
+    ASSERT_FALSE(DateValue::create(9999, 12, 31).add<TimeUnit::WEEK>(1).is_valid());
+    ASSERT_EQ("0000-01-01", DateValue::create(0, 12, 1).add<TimeUnit::MONTH>(-11).to_string());
+    ASSERT_FALSE(DateValue::create(0, 1, 1).add<TimeUnit::MONTH>(-1).is_valid());
+    ASSERT_FALSE(DateValue::create(0, 1, 1).add<TimeUnit::DAY>(-1).is_valid());
+}
+
 TEST(DateValueTest, cast) {
     DateValue dv;
     dv.from_date(2004, 3, 31);
@@ -288,6 +317,22 @@ TEST(DateValueTest, weekday) {
     ASSERT_EQ(6, dv.weekday()); // Saturday
     dv.from_date(2020, 6, 7);
     ASSERT_EQ(0, dv.weekday()); // Sunday
+}
+
+// The vectorized function framework evaluates the data column of a NullableColumn as a whole, so
+// DateValue methods are fed the arbitrary payload sitting under the null flags as well. weekday()
+// must stay inside [0, 6] for any julian value, otherwise trunc_to_week() reads out of bounds.
+TEST(DateValueTest, weekday_out_of_range_julian) {
+    for (int32_t julian : {std::numeric_limits<int32_t>::min(), -100000000, -8, -7, -6, -5, -4, -3, -2, -1, 0,
+                           std::numeric_limits<int32_t>::max()}) {
+        DateValue dv{julian};
+        int weekday = dv.weekday();
+        ASSERT_GE(weekday, 0) << "julian=" << julian;
+        ASSERT_LE(weekday, 6) << "julian=" << julian;
+
+        // must not read out of bounds of the day-of-week table
+        dv.trunc_to_week();
+    }
 }
 
 TEST(DateValueTest, test_trunc_to_month) {

@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "计算等宽直方图的桶。"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # equiwidth_bucket
@@ -23,9 +24,11 @@ equiwidth_bucket(value, min, max, buckets)
 
 ## 示例
 
-```SQL
-MYSQL > select r, equiwidth_bucket(r, 0, 10, 20) as x from table(generate_series(0, 10)) as s(r);
+```sql
+select r, equiwidth_bucket(r, 0, 10, 20) as x from table(generate_series(0, 10)) as s(r);
+```
 
+```plaintext
 0	0
 1	1
 2	2

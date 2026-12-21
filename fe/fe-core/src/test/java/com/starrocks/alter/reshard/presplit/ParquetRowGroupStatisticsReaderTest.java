@@ -22,6 +22,7 @@ import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.TypeFactory;
 import com.starrocks.type.VarcharType;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.Path;
 import org.apache.parquet.format.ColumnOrder;
 import org.apache.parquet.format.TypeDefinedOrder;
@@ -37,6 +38,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
@@ -45,6 +47,21 @@ class ParquetRowGroupStatisticsReaderTest {
 
     @TempDir
     java.nio.file.Path tempDirectory;
+
+    @Test
+    void footerIoFailureSignalsDataTierFallback() {
+        Path missingPath = new Path(tempDirectory.resolve("missing.parquet").toUri());
+        FileStatus missingFile = new FileStatus(
+                1L, false, 0, 0L, 0L, missingPath);
+
+        MetaTierUnavailableException failure = Assertions.assertThrows(MetaTierUnavailableException.class,
+                () -> ParquetRowGroupStatisticsReader.read(
+                        missingFile, new Configuration(),
+                        List.of(new Column("sort_key", IntegerType.BIGINT)), null));
+
+        Assertions.assertTrue(failure.getMessage().contains("failed to read Parquet footer"));
+        Assertions.assertInstanceOf(IOException.class, failure.getCause());
+    }
 
     @Test
     void readsBigintStatisticsAcrossWholeFile() throws Exception {
@@ -716,6 +733,111 @@ class ParquetRowGroupStatisticsReaderTest {
                 ParquetRowGroupStatisticsReader.read(
                         PresplitTestSupport.statusOf(parquetPath), new Configuration(),
                         List.of(new Column("event_ts", IntegerType.BIGINT)), null));
+    }
+
+    @Test
+    void varcharStatisticsKeepNonUtf8BytesExactly() throws Exception {
+        // A UTF8-annotated BINARY column can still hold bytes that are not valid UTF-8. The footer
+        // min/max must reach the boundary as the exact stored bytes, not as a decoded-and-replaced
+        // string.
+        byte[] minBytes = {(byte) 0x85, (byte) 0xD6};
+        byte[] maxBytes = {(byte) 0xF8, 0x41};
+        assertTenantBounds(PresplitTestSupport.varcharColumn("tenant"), minBytes, maxBytes, minBytes, maxBytes);
+    }
+
+    @Test
+    void charStatisticsKeepRawByteAndCutAtNul() throws Exception {
+        // CHAR keeps the bytes before the first NUL; a non-UTF-8 byte there is kept as is.
+        byte[] expected = {(byte) 0x85};
+        assertTenantBounds(new Column("tenant", TypeFactory.createCharType(16)),
+                new byte[] {(byte) 0x85, 0x00, 0x62}, new byte[] {(byte) 0x85, 0x00, 0x63}, expected, expected);
+    }
+
+    @Test
+    void varcharStatisticsKeepValidUtf8Bytes() throws Exception {
+        byte[] minBytes = "caf\u00e9-a".getBytes(StandardCharsets.UTF_8); // "café-a"
+        byte[] maxBytes = "caf\u00e9-b".getBytes(StandardCharsets.UTF_8); // "café-b"
+        assertTenantBounds(PresplitTestSupport.varcharColumn("tenant"), minBytes, maxBytes, minBytes, maxBytes);
+    }
+
+    /**
+     * Writes one row group of a UTF8-annotated BINARY column {@code tenant} holding {@code minWritten} and
+     * {@code maxWritten}, reads its footer statistics for {@code column}, and checks the bounds' exact bytes.
+     */
+    private void assertTenantBounds(Column column, byte[] minWritten, byte[] maxWritten,
+                                    byte[] expectedMin, byte[] expectedMax) throws Exception {
+        Path parquetPath = writeParquet(
+                "message schema { required binary tenant (UTF8); }",
+                /*rowCount=*/ 2,
+                (group, rowIndex) -> group.append("tenant",
+                        Binary.fromConstantByteArray(rowIndex == 0 ? minWritten : maxWritten)));
+
+        List<RowGroupStatistics> stats = ParquetRowGroupStatisticsReader.read(
+                PresplitTestSupport.statusOf(parquetPath), new Configuration(), List.of(column), null);
+
+        Assertions.assertEquals(1, stats.size());
+        Assertions.assertArrayEquals(expectedMin, stats.get(0).getMinTuple().getValues().get(0).getBytesValue());
+        Assertions.assertArrayEquals(expectedMax, stats.get(0).getMaxTuple().getValues().get(0).getBytesValue());
+    }
+
+    @Test
+    void readsDatetimeStatisticsForUtf8StringColumn() throws Exception {
+        // Some Parquet exports store timestamps as UTF8 strings. The footer min/max are the
+        // lexicographically min/max strings; for canonical ISO-8601 text ("yyyy-MM-dd HH:mm:ss")
+        // that equals chronological order, so a BINARY(UTF8) column backs a DATETIME sort key.
+        // toVariant coerces each bound with the same Variant.of the data tier applies to a
+        // projected string, rendering the canonical datetime boundary text.
+        Path parquetPath = writeParquet(
+                "message schema { required binary event_ts (UTF8); }",
+                /*rowCount=*/ 3,
+                (group, rowIndex) -> group.append("event_ts", String.format("2025-%02d-01 12:30:00", rowIndex + 1)));
+
+        List<RowGroupStatistics> stats = ParquetRowGroupStatisticsReader.read(
+                PresplitTestSupport.statusOf(parquetPath), new Configuration(),
+                List.of(new Column("event_ts", DateType.DATETIME)), null);
+
+        Assertions.assertEquals(1, stats.size());
+        Assertions.assertFalse(stats.get(0).isTruncated());
+        Assertions.assertEquals("2025-01-01 12:30:00",
+                stats.get(0).getMinTuple().getValues().get(0).getStringValue());
+        Assertions.assertEquals("2025-03-01 12:30:00",
+                stats.get(0).getMaxTuple().getValues().get(0).getStringValue());
+    }
+
+    @Test
+    void readsDateStatisticsForUtf8StringColumn() throws Exception {
+        // Same string-backed footer path into a StarRocks DATE sort key: the lexicographic
+        // "yyyy-MM-dd" min/max render as canonical date boundaries.
+        Path parquetPath = writeParquet(
+                "message schema { required binary event_day (UTF8); }",
+                /*rowCount=*/ 3,
+                (group, rowIndex) -> group.append("event_day", String.format("2025-%02d-01", rowIndex + 1)));
+
+        List<RowGroupStatistics> stats = ParquetRowGroupStatisticsReader.read(
+                PresplitTestSupport.statusOf(parquetPath), new Configuration(),
+                List.of(new Column("event_day", DateType.DATE)), null);
+
+        Assertions.assertEquals(1, stats.size());
+        Assertions.assertEquals("2025-01-01",
+                stats.get(0).getMinTuple().getValues().get(0).getStringValue());
+        Assertions.assertEquals("2025-03-01",
+                stats.get(0).getMaxTuple().getValues().get(0).getStringValue());
+    }
+
+    @Test
+    void unparseableStringForDatetimeSortKeyFallsBackToDataTier() throws Exception {
+        // A UTF8 string that is not a parseable datetime: DateVariant's parseStrictDateTime throws
+        // IllegalArgumentException, which convertBlock wraps as MetaTierUnavailableException so the
+        // pipeline falls back to the exact data tier (which coerces the same value at query time).
+        Path parquetPath = writeParquet(
+                "message schema { required binary event_ts (UTF8); }",
+                /*rowCount=*/ 2,
+                (group, rowIndex) -> group.append("event_ts", "not-a-datetime-" + rowIndex));
+
+        Assertions.assertThrows(MetaTierUnavailableException.class, () ->
+                ParquetRowGroupStatisticsReader.read(
+                        PresplitTestSupport.statusOf(parquetPath), new Configuration(),
+                        List.of(new Column("event_ts", DateType.DATETIME)), null));
     }
 
     @Test

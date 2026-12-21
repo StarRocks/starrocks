@@ -30,6 +30,7 @@ namespace starrocks {
 class WritableFile;
 class RandomAccessFile;
 class Tablet;
+class ThreadPool;
 
 namespace lake {
 class TabletManager;
@@ -111,6 +112,9 @@ public:
     // Must be called when iterator end.
     Status status();
 
+    // Run pipelined reads on `pool` instead of the global pk_index_execution_thread_pool.
+    void TEST_set_read_pool(ThreadPool* pool) { _read_pool = pool; }
+
 private:
     inline static const size_t EACH_ROW_SIZE = 8; // 8 bytes
 
@@ -158,6 +162,7 @@ private:
     size_t _next_segment_to_serve = 0;            // index into _segment_sizes
     std::deque<InFlightChunk> _in_flight;         // FIFO of in-flight sub-chunks
     bool _pipelined = false;                      // true after a successful prepare_segments
+    ThreadPool* _read_pool = nullptr;             // test override for the read pool
 };
 
 // rows mapper file's name for lake table
@@ -169,8 +174,7 @@ private:
 StatusOr<std::string> lake_rows_mapper_filename(lake::TabletManager* mgr, int64_t tablet_id,
                                                 const std::string& lcrm_file);
 
-// Create a new mapper file. Always returns a remote (.lcrm) location, independent of
-// config::enable_pk_index_parallel_execution.
+// Create a new mapper file. Always returns a remote (.lcrm) location.
 StatusOr<std::string> new_lake_rows_mapper_filename(lake::TabletManager* mgr, int64_t tablet_id, int64_t txn_id);
 
 // rows mapper file's name for local table

@@ -14,11 +14,16 @@
 
 package com.starrocks.sql.plan;
 
+import com.google.gson.GsonBuilder;
 import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.planner.OlapScanNode;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.analyzer.SemanticException;
+import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
+import com.starrocks.sql.optimizer.dump.QueryDumpSerializer;
 import com.starrocks.sql.optimizer.rule.tree.lowcardinality.DecodeCollector;
 import com.starrocks.sql.optimizer.rule.tree.lowcardinality.DecodeInfo;
 import com.starrocks.sql.optimizer.statistics.CachedStatisticStorage;
@@ -37,6 +42,8 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class LowCardinalityTest2 extends PlanTestBase {
     @BeforeAll
@@ -200,7 +207,6 @@ public class LowCardinalityTest2 extends PlanTestBase {
         connectContext.getSessionVariable().setSqlMode(2);
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
         connectContext.getSessionVariable().setCboCteReuse(false);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
         connectContext.getSessionVariable().setEnableEliminateAgg(false);
         connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(false);
     }
@@ -209,7 +215,29 @@ public class LowCardinalityTest2 extends PlanTestBase {
     public static void afterClass() {
         connectContext.getSessionVariable().setSqlMode(0);
         connectContext.getSessionVariable().setEnableLowCardinalityOptimize(false);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(false);
+    }
+
+    // Query-dump capture path: enabling the dump makes buildPlan install a real QueryDumpInfo (shouldDumpQuery()
+    // true), so the low-cardinality rewrite captures the accepted global dict into the dump. The mock dict manager
+    // supplies the dict here. Exercises DecodeCollector capture + LowCardinalityRewriteRule commit + the
+    // QueryDumpSerializer global_dict section.
+    @Test
+    public void testCaptureGlobalDictIntoQueryDump() throws Exception {
+        connectContext.getSessionVariable().setEnableQueryDump(true);
+        try {
+            getFragmentPlan("select S_ADDRESS, count(*) from supplier_nullable group by S_ADDRESS");
+            QueryDumpInfo dumpInfo = (QueryDumpInfo) connectContext.getDumpInfo();
+            Assertions.assertTrue(dumpInfo.getTableGlobalDictMap().values().stream()
+                            .anyMatch(m -> m.containsKey("S_ADDRESS")),
+                    "low-cardinality rewrite should capture S_ADDRESS's global dict into the dump");
+            String json = new GsonBuilder()
+                    .registerTypeAdapter(QueryDumpInfo.class, new QueryDumpSerializer())
+                    .create().toJson(dumpInfo, QueryDumpInfo.class);
+            Assertions.assertTrue(json.contains("global_dict"),
+                    "serialized dump should carry a global_dict section, json:\n" + json);
+        } finally {
+            connectContext.getSessionVariable().setEnableQueryDump(false);
+        }
     }
 
     @Test
@@ -1036,9 +1064,14 @@ public class LowCardinalityTest2 extends PlanTestBase {
         sql = "select count(*) from supplier where if(S_ADDRESS = 'kks',cast(S_COMMENT as boolean), false) " +
                 "and S_COMMENT not like '%kks%'";
         plan = getFragmentPlan(sql);
-        assertContains(plan, "  1:SELECT\n" +
+        assertContains(plan, "  2:SELECT\n" +
                 "  |  predicates: if(DictDecode(12: S_ADDRESS, [<place-holder> = 'kks']), " +
                 "DictDecode(13: S_COMMENT, [CAST(<place-holder> AS BOOLEAN)]), FALSE)\n" +
+                "  |  \n" +
+                "  1:Project\n" +
+                "  |  <slot 11> : 1\n" +
+                "  |  <slot 12> : 12: S_ADDRESS\n" +
+                "  |  <slot 13> : 13: S_COMMENT\n" +
                 "  |  \n" +
                 "  0:OlapScanNode\n" +
                 "     TABLE: supplier\n" +
@@ -1256,6 +1289,66 @@ public class LowCardinalityTest2 extends PlanTestBase {
         assertContains(plan, "if(<place-holder> = 'a', 'A', 'B')");
         assertContains(plan, "if(<place-holder> IS NULL, '-', <place-holder>)");
         assertNotContains(plan, "if(if(");
+    }
+
+    @Test
+    public void testNestedDictExprKeepsIntermediateDict() throws Exception {
+        // The outer expression is not NULL-sensitive, but the inner CASE result has dictionary codes
+        // of its own (BE builds them from the CASE define). Folding the outer IF onto S_ADDRESS would
+        // make the fragment that receives the CASE codes after the exchange look them up in a mapping
+        // built for S_ADDRESS codes ("Dict Decode failed"), so the IF must stay over the CASE dict.
+        String sql = "select distinct if(subq.x = subq.x, subq.x, '-') as y "
+                + "from (select distinct case when S_ADDRESS = 'a' then 'A' else 'B' end as x "
+                + "from supplier_nullable) subq";
+        String plan = getVerboseExplain(sql);
+        assertContains(plan, "if(<place-holder> = 'a', 'A', 'B')");
+        assertContains(plan, "if(<place-holder> = <place-holder>, <place-holder>, '-')");
+        assertNotContains(plan, "if(if(");
+    }
+
+    @Test
+    public void testAggregateOverDerivedDictKeepsIntermediateDict() throws Exception {
+        // max over a derived dict: the aggregate wrapper is still stripped from the define, but the
+        // mapping is defined over the derived (upper) dict instead of being folded onto S_ADDRESS.
+        String sql = "select max(x) from (select distinct upper(S_ADDRESS) as x from supplier_nullable) t";
+        String plan = getVerboseExplain(sql);
+        assertContains(plan, "Global Dict Exprs:\n" +
+                "    12: DictDefine(11: S_ADDRESS, [upper(<place-holder>)])\n" +
+                "    13: DictDefine(upper, [<place-holder>])");
+        assertNotContains(plan, "max(<place-holder>)");
+    }
+
+    @Test
+    public void testAliasChainOverDerivedDictStaysFolded() throws Exception {
+        // An alias (identity define) shares the codes of its source, so folding through it is safe
+        // and the plan keeps the flat DictDefine over the base column.
+        String sql = "select distinct upper(y) from (select x as y from (select S_ADDRESS as x " +
+                "from supplier_nullable) a) b";
+        String plan = getVerboseExplain(sql);
+        assertContains(plan, "DictDefine(10: S_ADDRESS, [upper(<place-holder>)])");
+    }
+
+    @Test
+    public void testDictMappingGroupByNumericResultHasNoDictRange() throws Exception {
+        connectContext.getSessionVariable().setNewPlanerAggStage(2);
+        try {
+            // A dict-mapping group-by key that returns a number yields the expression's values,
+            // not dict codes, so the dict-size range must not be used as its min/max.
+            String sql = "select count(*) from supplier group by "
+                    + "case when S_ADDRESS = 'a' then 1001 when S_ADDRESS = 'b' then 1002 else 1003 end";
+            String plan = getVerboseExplain(sql);
+            assertContains(plan, "group by: [9: case, SMALLINT, true]");
+            assertContains(plan, "9 <-> DictDecode(");
+            assertNotContains(plan, "group by min-max stats");
+
+            sql = "select count(*) from supplier group by cast(S_ADDRESS as int)";
+            plan = getVerboseExplain(sql);
+            assertContains(plan, "group by: [9: cast, INT, true]");
+            assertContains(plan, "9 <-> DictDecode(");
+            assertNotContains(plan, "group by min-max stats");
+        } finally {
+            connectContext.getSessionVariable().setNewPlanerAggStage(0);
+        }
     }
 
     @Test
@@ -1737,7 +1830,7 @@ public class LowCardinalityTest2 extends PlanTestBase {
             String sql = "with v1 as( select S_ADDRESS a, count(*) b from supplier group by S_ADDRESS) " +
                     "select x1.a, x1.b from v1 x1 join v1 x2 on x1.a=x2.a";
             String plan = getThriftPlan(sql);
-            Assertions.assertFalse(
+            Assertions.assertTrue(
                     plan.contains("query_global_dicts:[TGlobalDict(columnId:28, strings:[6D 6F 63 6B], ids:[1]"));
         } finally {
             connectContext.getSessionVariable().setCboCteReuse(cboCteReuse);
@@ -1846,7 +1939,7 @@ public class LowCardinalityTest2 extends PlanTestBase {
 
         new Expectations(dictManager) {
             {
-                dictManager.hasGlobalDict(anyLong, ColumnId.create("S_ADDRESS"), anyLong);
+                dictManager.hasGlobalDict((OlapTable) any, ColumnId.create("S_ADDRESS"), anyLong);
                 result = true;
                 dictManager.getGlobalDict(anyLong, ColumnId.create("S_ADDRESS"));
                 result = Optional.empty();
@@ -1981,15 +2074,17 @@ public class LowCardinalityTest2 extends PlanTestBase {
         assertContains(plan, "  Global Dict Exprs:\n" +
                 "    27: DictDefine(26: S_ADDRESS, [lower(<place-holder>)])");
 
+        // min/max over a derived dict are defined over that dict (they carry its codes), not folded
+        // onto S_ADDRESS
         assertContains(plan, "  Global Dict Exprs:\n" +
-                "    32: DictDefine(25: S_ADDRESS, [concat(<place-holder>, '1')])\n" +
-                "    33: DictDefine(26: S_ADDRESS, [concat(<place-holder>, '2')])\n" +
+                "    32: DictDefine(concat, [<place-holder>])\n" +
+                "    33: DictDefine(concat, [<place-holder>])\n" +
                 "    34: DictDefine(25: S_ADDRESS, [upper(<place-holder>)])\n" +
                 "    27: DictDefine(26: S_ADDRESS, [lower(<place-holder>)])\n" +
                 "    28: DictDefine(25: S_ADDRESS, [concat(<place-holder>, '1')])\n" +
                 "    29: DictDefine(26: S_ADDRESS, [concat(<place-holder>, '2')])\n" +
-                "    30: DictDefine(25: S_ADDRESS, [upper(<place-holder>)])\n" +
-                "    31: DictDefine(26: S_ADDRESS, [lower(<place-holder>)])\n");
+                "    30: DictDefine(34: upper, [<place-holder>])\n" +
+                "    31: DictDefine(27: lower, [<place-holder>])\n");
     }
 
     @Test
@@ -2008,15 +2103,17 @@ public class LowCardinalityTest2 extends PlanTestBase {
         assertContains(plan, "  Global Dict Exprs:\n" +
                 "    27: DictDefine(26: S_ADDRESS, [lower(<place-holder>)])");
 
+        // min/max over a derived dict are defined over that dict (they carry its codes), not folded
+        // onto S_ADDRESS
         assertContains(plan, "  Global Dict Exprs:\n" +
-                "    32: DictDefine(25: S_ADDRESS, [concat(<place-holder>, '1')])\n" +
-                "    33: DictDefine(26: S_ADDRESS, [concat(<place-holder>, '2')])\n" +
+                "    32: DictDefine(concat, [<place-holder>])\n" +
+                "    33: DictDefine(concat, [<place-holder>])\n" +
                 "    34: DictDefine(25: S_ADDRESS, [upper(<place-holder>)])\n" +
                 "    27: DictDefine(26: S_ADDRESS, [lower(<place-holder>)])\n" +
                 "    28: DictDefine(25: S_ADDRESS, [concat(<place-holder>, '1')])\n" +
                 "    29: DictDefine(26: S_ADDRESS, [concat(<place-holder>, '2')])\n" +
-                "    30: DictDefine(25: S_ADDRESS, [upper(<place-holder>)])\n" +
-                "    31: DictDefine(26: S_ADDRESS, [lower(<place-holder>)])\n");
+                "    30: DictDefine(34: upper, [<place-holder>])\n" +
+                "    31: DictDefine(27: lower, [<place-holder>])\n");
     }
 
     @Test
@@ -2075,9 +2172,12 @@ public class LowCardinalityTest2 extends PlanTestBase {
                 "   FROM (select distinct upper(S_ADDRESS) c from supplier) t_a_0) t_a_1;";
 
         String plan = getVerboseExplain(sql);
+        // lower() over the derived upper() dict stays over that dict instead of being folded onto
+        // S_ADDRESS as lower(upper(...)): the fragment above the exchange evaluates it on upper's codes
         assertContains(plan, "Global Dict Exprs:\n" +
                 "    12: DictDefine(11: S_ADDRESS, [upper(<place-holder>)])\n" +
-                "    13: DictDefine(11: S_ADDRESS, [lower(upper(<place-holder>))])");
+                "    13: DictDefine(12: upper, [lower(<place-holder>)])");
+        assertNotContains(plan, "lower(upper(");
     }
 
     @Test
@@ -2174,19 +2274,51 @@ public class LowCardinalityTest2 extends PlanTestBase {
         String plan = getFragmentPlan(sql);
         assertContains(plan, "RESULT SINK\n" +
                 "\n" +
-                "  12:Decode\n" +
-                "  |  <dict id 59> : <string id 40>\n" +
-                "  |  <dict id 60> : <string id 42>\n" +
-                "  |  <dict id 61> : <string id 43>\n" +
+                "  14:Decode\n" +
+                "  |  <dict id 65> : <string id 40>\n" +
+                "  |  <dict id 66> : <string id 42>\n" +
+                "  |  <dict id 67> : <string id 43>\n" +
+                "  |  <dict id 56> : <string id 48>\n" +
+                "  |  <dict id 57> : <string id 39>\n" +
+                "  |  <dict id 58> : <string id 44>\n" +
+                "  |  <dict id 59> : <string id 45>\n" +
+                "  |  <dict id 60> : <string id 46>\n" +
+                "  |  <dict id 61> : <string id 47>\n" +
                 "  |  \n" +
                 "  0:UNION\n" +
                 "  |  \n" +
-                "  |----11:Decode\n" +
-                "  |    |  <dict id 62> : <string id 29>\n" +
+                "  |----13:Project\n" +
+                "  |    |  <slot 29> : 29: case\n" +
+                "  |    |  <slot 35> : 35: ifnull\n" +
+                "  |    |  <slot 62> : 62: cast\n" +
+                "  |    |  <slot 63> : 63: cast\n" +
+                "  |    |  <slot 64> : 64: cast\n" +
+                "  |    |  <slot 75> : 1\n" +
+                "  |    |  <slot 76> : 2\n" +
+                "  |    |  <slot 77> : 2\n" +
+                "  |    |  <slot 78> : 1\n" +
+                "  |    |  <slot 79> : 2\n" +
+                "  |    |  <slot 80> : 2\n" +
                 "  |    |  \n" +
-                "  |    10:EXCHANGE\n" +
+                "  |    12:Decode\n" +
+                "  |    |  <dict id 68> : <string id 29>\n" +
+                "  |    |  \n" +
+                "  |    11:EXCHANGE\n" +
                 "  |    \n" +
-                "  5:EXCHANGE\n");
+                "  6:Project\n" +
+                "  |  <slot 15> : 15: concat\n" +
+                "  |  <slot 21> : 21: round\n" +
+                "  |  <slot 50> : 50: c_user\n" +
+                "  |  <slot 51> : 51: c_dept\n" +
+                "  |  <slot 52> : 52: c_par\n" +
+                "  |  <slot 69> : 1\n" +
+                "  |  <slot 70> : 1\n" +
+                "  |  <slot 71> : 1\n" +
+                "  |  <slot 72> : 2\n" +
+                "  |  <slot 73> : 1\n" +
+                "  |  <slot 74> : 1\n" +
+                "  |  \n" +
+                "  5:EXCHANGE");
     }
 
     @Test
@@ -2281,7 +2413,7 @@ public class LowCardinalityTest2 extends PlanTestBase {
                 "   SELECT REVERSE(S_ADDRESS) x1, CONCAT(S_COMMENT, '1') y1, S_SUPPKEY FROM supplier_nullable) x " +
                 "GROUP BY S_SUPPKEY ";
         String plan = getVerboseExplain(sql);
-        assertContains(plan, "17: DictDefine(13: S_ADDRESS, [reverse(<place-holder>)])");
+        assertContains(plan, "17: DictDefine(REVERSE, [<place-holder>])");
         assertContains(plan, "15: DictDefine(13: S_ADDRESS, [reverse(<place-holder>)])");
     }
 
@@ -2414,6 +2546,62 @@ public class LowCardinalityTest2 extends PlanTestBase {
         assertContains(plan, "  9:Decode\n" +
                 "  |  <dict id 12> : <string id 3>\n" +
                 "  |  <dict id 13> : <string id 9>");
+    }
+
+    @Test
+    public void testMinWithPartialTopN() throws Exception {
+        assertStringAggregateWithPartialTopN("min");
+    }
+
+    @Test
+    public void testMaxWithPartialTopN() throws Exception {
+        assertStringAggregateWithPartialTopN("max");
+    }
+
+    private void assertStringAggregateWithPartialTopN(String aggregate) throws Exception {
+        int previousAggStage = connectContext.getSessionVariable().getNewPlannerAggStage();
+        long previousTopNLimit = connectContext.getSessionVariable().getCboPushDownTopNLimit();
+        int previousTopNMode = connectContext.getSessionVariable().getTopNPushDownAggMode();
+        StatisticStorage previousStorage = connectContext.getGlobalStateMgr().getStatisticStorage();
+        boolean previousRunningUnitTest = FeConstants.runningUnitTest;
+        try {
+            FeConstants.runningUnitTest = true;
+            connectContext.getSessionVariable().setNewPlanerAggStage(2);
+            connectContext.getSessionVariable().setCboPushDownTopNLimit(1000);
+            connectContext.getSessionVariable().setEnablePreAggTopNPushDown(0);
+            CachedStatisticStorage storage = new CachedStatisticStorage();
+            connectContext.getGlobalStateMgr().setStatisticStorage(storage);
+            for (boolean nullable : List.of(false, true)) {
+                String tableName = "dict_aggregate_topn";
+                starRocksAssert.withTable("CREATE TABLE " + tableName + " (k BIGINT, v VARCHAR(100) " +
+                        (nullable ? "NULL" : "NOT NULL") + ") DUPLICATE KEY(k) " +
+                        "DISTRIBUTED BY HASH(k) BUCKETS 2 PROPERTIES (\"replication_num\"=\"1\")");
+                try {
+                    OlapTable table = getOlapTable(tableName);
+                    setTableStatistics(table, 10000);
+                    storage.addColumnStatistic(table, "k", ColumnStatistic.builder().setMinValue(0).setMaxValue(999)
+                            .setNullsFraction(0).setAverageRowSize(8).setDistinctValuesCount(1000).build());
+                    storage.addColumnStatistic(table, "v", ColumnStatistic.builder().setNullsFraction(nullable ? 0.1 : 0)
+                            .setAverageRowSize(3).setDistinctValuesCount(2).build());
+                    String sql = "SELECT k, " + aggregate + "(v) FROM " + tableName +
+                            " GROUP BY k ORDER BY k LIMIT 50";
+                    String plan = getVerboseExplain(sql);
+                    assertContains(plan, "dict_col=v", "AGGREGATE (update serialize)", "AGGREGATE (merge finalize)");
+                    int localTopN = plan.lastIndexOf("TOP-N");
+                    int localAggregate = plan.indexOf("AGGREGATE (update serialize)");
+                    Assertions.assertTrue(localTopN > plan.indexOf("TOP-N"), plan);
+                    Assertions.assertTrue(localTopN < localAggregate, plan);
+                } finally {
+                    starRocksAssert.dropTable(tableName);
+                }
+            }
+        } finally {
+            FeConstants.runningUnitTest = previousRunningUnitTest;
+            connectContext.getGlobalStateMgr().setStatisticStorage(previousStorage);
+            connectContext.getSessionVariable().setNewPlanerAggStage(previousAggStage);
+            connectContext.getSessionVariable().setCboPushDownTopNLimit(previousTopNLimit);
+            connectContext.getSessionVariable().setEnablePreAggTopNPushDown(previousTopNMode);
+        }
     }
 
     @Test
@@ -2798,8 +2986,8 @@ public class LowCardinalityTest2 extends PlanTestBase {
                     "  |  equal join conjunct: [2: c_user, VARCHAR, true] = [14: c_user, VARCHAR, true]\n" +
                     "  |  equal join conjunct: [3: c_dept, VARCHAR, true] = [15: c_dept, VARCHAR, true]\n" +
                     "  |  build runtime filters:\n" +
-                    "  |  - filter_id = 0, build_expr = (14: c_user), remote = false\n" +
-                    "  |  - filter_id = 1, build_expr = (15: c_dept), remote = false\n" +
+                    "  |  - filter_id = 0, build_expr = (14: c_user), remote = true\n" +
+                    "  |  - filter_id = 1, build_expr = (15: c_dept), remote = true\n" +
                     "  |  output columns: 2, 15\n" +
                     "  |  cardinality: 1\n" +
                     "  |  \n" +
@@ -2855,14 +3043,17 @@ public class LowCardinalityTest2 extends PlanTestBase {
                     "  |  analytic partition by: [2: c_user, VARCHAR, true], [3: c_dept, VARCHAR, true]\n" +
                     "  |  offset: 0\n" +
                     "  |  cardinality: 1\n" +
-                    "  |  probe runtime filters:\n" +
-                    "  |  - filter_id = 0, probe_expr = (2: c_user)\n" +
-                    "  |  - filter_id = 1, probe_expr = (3: c_dept)\n" +
                     "  |  \n" +
                     "  1:EXCHANGE\n" +
                     "     distribution type: SHUFFLE\n" +
                     "     partition exprs: [2: c_user, VARCHAR, true], [3: c_dept, VARCHAR, true]\n" +
                     "     cardinality: 1");
+            // Both filters now cross the exchange and land on the scan, which is what actually
+            // evaluates them; the probe columns are exactly the analytic partition-by columns,
+            // so pruning here removes whole window partitions and cannot change a surviving row.
+            assertContains(plan, "     probe runtime filters:\n" +
+                    "     - filter_id = 0, probe_expr = (2: c_user), partition_exprs = (2: c_user,3: c_dept)\n" +
+                    "     - filter_id = 1, probe_expr = (3: c_dept), partition_exprs = (2: c_user,3: c_dept)");
 
         } finally {
             FeConstants.runningUnitTest = false;
@@ -3077,7 +3268,80 @@ public class LowCardinalityTest2 extends PlanTestBase {
                 "  |      [30, INT, true] | [31, INT, true] | [33, INT, true]\n" +
                 "  |  child exprs:\n" +
                 "  |      [29: c_user, INT, true] | [32: cast, INT, true] | [29: c_user, INT, true]\n" +
-                "  |      [35: expr, INT, true] | [34: expr, INT, false] | [36: expr, INT, true]", plan);
+                "  |      [34: expr, INT, true] | [35: expr, INT, false] | [36: expr, INT, true]", plan);
+    }
+
+    @Test
+    public void testUnionWithConstantFromOuterJoinNullSide() throws Exception {
+        // t.x is the constant 'zzz' below the join, but the RIGHT JOIN outputs NULL for it on unmatched rows.
+        // The union must take t.x from the join instead of the dictionary code of 'zzz'.
+        String sql = """
+                  SELECT C_USER FROM low_card_t1
+                  UNION ALL
+                  SELECT t.x FROM (SELECT DISTINCT 'zzz' AS x) t RIGHT JOIN supplier ON S_ADDRESS > 'a'
+                  """;
+        String plan = getVerboseExplain(sql);
+        assertContains(plan, "  0:UNION\n" +
+                "  |  output exprs:\n" +
+                "  |      [23, VARCHAR, true]\n" +
+                "  |  child exprs:\n" +
+                "  |      [12: cast, VARCHAR, true]\n" +
+                "  |      [14: expr, VARCHAR, true]");
+        assertContains(plan, "  9:Project\n" +
+                "  |  output columns:\n" +
+                "  |  14 <-> [14: expr, VARCHAR, true]\n" +
+                "  |  hasNullableGenerateChild: true\n" +
+                "  |  cardinality: 1\n" +
+                "  |  \n" +
+                "  8:NESTLOOP JOIN\n" +
+                "  |  join op: LEFT OUTER JOIN");
+    }
+
+    @Test
+    public void testUnionSameChildColumnPartiallyMergeable() throws Exception {
+        // C_USER feeds BOTH union output positions:
+        //   position 0: C_USER / C_DEPT     -> both have a dictionary, the merge succeeds
+        //   position 1: C_USER / CAST(int)  -> the cast has no dictionary, the merge fails
+        // The failed position forces C_USER to be decoded before the union, so position 0 must not
+        // stay dictionary encoded either - otherwise the left branch feeds a VARCHAR into an INT
+        // dict-code slot and the BE aborts in FixedLengthColumnBase<int>::append.
+        // Both sides of every position use the same type on purpose: any type mismatch makes the
+        // planner wrap the children in casts, which gives each position its own column ref.
+        String sql = """
+                  SELECT * FROM (
+                    SELECT C_USER a, C_USER b FROM low_card_t1
+                    UNION ALL
+                    SELECT C_DEPT, CAST(cpc AS VARCHAR(50)) FROM low_card_t1
+                  ) t
+                  """;
+        String plan = getVerboseExplain(sql);
+        // Neither position is dictionary encoded, and both branches feed the union strings.
+        assertContains(plan, "  0:UNION\n" +
+                "  |  output exprs:\n" +
+                "  |      [24, VARCHAR(50), true] | [25, VARCHAR(50), true]\n" +
+                "  |  child exprs:\n" +
+                "  |      [2: c_user, VARCHAR(50), true] | [2: c_user, VARCHAR(50), true]\n" +
+                "  |      [14: c_dept, VARCHAR(50), true] | [23: cast, VARCHAR(50), true]", plan);
+    }
+
+    @Test
+    public void testUnionSameChildColumnFullyMergeable() throws Exception {
+        // Same shape as testUnionSameChildColumnPartiallyMergeable, except that every position can
+        // merge its dictionaries. Giving up on a position must not spread when nothing failed.
+        String sql = """
+                  SELECT * FROM (
+                    SELECT C_USER a, C_USER b FROM low_card_t1
+                    UNION ALL
+                    SELECT C_DEPT, C_PAR FROM low_card_t1
+                  ) t
+                  """;
+        String plan = getVerboseExplain(sql);
+        assertContains(plan, "  0:UNION\n" +
+                "  |  output exprs:\n" +
+                "  |      [28, INT, true] | [29, INT, true]\n" +
+                "  |  child exprs:\n" +
+                "  |      [25: c_user, INT, true] | [25: c_user, INT, true]\n" +
+                "  |      [26: c_dept, INT, true] | [27: c_par, INT, true]", plan);
     }
 
     @Test
@@ -3142,16 +3406,16 @@ public class LowCardinalityTest2 extends PlanTestBase {
                   """;
         String plan = getVerboseExplain(sql);
         assertContains(plan, "  Global Dict Exprs:\n" +
-                "    36: DictDefine(35: c_user, [upper(<place-holder>)])\n" +
-                "    37: DictDefine(35: c_user, [<place-holder>])\n" +
+                "    37: DictDefine(35: c_user, [upper(<place-holder>)])\n" +
+                "    38: DictDefine(35: c_user, [<place-holder>])\n" +
                 "\n" +
-                "  10:Decode\n" +
-                "  |  <dict id 36> : <string id 34>\n" +
+                "  11:Decode\n" +
+                "  |  <dict id 37> : <string id 34>\n" +
                 "  |  cardinality: 1\n" +
                 "  |  \n" +
-                "  9:Project\n" +
+                "  10:Project\n" +
                 "  |  output columns:\n" +
-                "  |  36 <-> DictDefine([37: c_user, INT, true], [upper[(<place-holder>); args: VARCHAR; result: " +
+                "  |  37 <-> DictDefine([38: c_user, INT, true], [upper[(<place-holder>); args: VARCHAR; result: " +
                 "VARCHAR; args nullable: true; result nullable: true]])\n" +
                 "  |  cardinality: 1", plan);
     }
@@ -3266,5 +3530,240 @@ public class LowCardinalityTest2 extends PlanTestBase {
             connectContext.getSessionVariable().setEnableSplitWindowSkewToUnion(false);
             connectContext.getGlobalStateMgr().setStatisticStorage(prevStorage);
         }
+    }
+
+    @Test
+    void testUnionAllConstantInputsOnly() throws Exception {
+        String sql = """
+                select c_user, "abc", null const FROM low_card_t1 as s
+                UNION ALL
+                select c_mr, null, null FROM low_card_t2;
+                """;
+        String plan = getVerboseExplain(sql);
+        assertContains(plan, "9:Decode\n" +
+                "  |  <dict id 28> : <string id 24>\n" +
+                "  |  <dict id 30> : <string id 23>\n" +
+                "  |  cardinality: 2\n" +
+                "  |  \n" +
+                "  0:UNION\n" +
+                "  |  output exprs:\n" +
+                "  |      [30, INT, true] | [28, INT, true] | [25, BOOLEAN, true]\n" +
+                "  |  child exprs:\n" +
+                "  |      [26: c_user, INT, true] | [31: expr, INT, false] | [13: expr, BOOLEAN, true]\n" +
+                "  |      [29: cast, INT, true] | [32: expr, INT, true] | [20: expr, BOOLEAN, true]", plan);
+        String thrift = getThriftPlan(sql);
+        Assertions.assertTrue(thrift.contains("TGlobalDict(columnId:28"), thrift);
+    }
+
+    @Test
+    void unionAllDictificationWithAggregateUnionRewriteWithDictMapping() throws Exception {
+        boolean prevConfig = Config.push_down_non_grouped_aggregate_below_union;
+        try {
+            Config.push_down_non_grouped_aggregate_below_union = true;
+            String sql = """
+                     SELECT
+                       max(source), min(source), count(source), sum(length(source)),
+                       max(value), min(value), count(value), sum(length(value))
+                     FROM (
+                         SELECT 'test_table_1' as source, c_user as value FROM low_card_t1
+                         UNION ALL
+                         SELECT 'test_table_2' as source, c_mr as value FROM low_card_t2
+                     ) T;
+                    """;
+
+            String plan = getFragmentPlan(sql);
+            // Aggregate is not pushed
+            assertContains(plan, "  10:AGGREGATE (update serialize)\n" +
+                    "  |  output: max(34: expr), min(34: expr), count(34: expr), sum(22: length), max(36: c_user)," +
+                    " min(36: c_user), count(36: c_user), sum(23: length)\n" +
+                    "  |  group by: \n" +
+                    "  |  \n" +
+                    "  9:Project\n" +
+                    "  |  <slot 22> : DictDecode(34: expr, [length(<place-holder>)])\n" +
+                    "  |  <slot 23> : DictDecode(36: c_user, [length(<place-holder>)])\n" +
+                    "  |  <slot 34> : 34: expr\n" +
+                    "  |  <slot 36> : 36: c_user\n" +
+                    "  |  \n" +
+                    "  0:UNION", plan);
+        } finally {
+            Config.push_down_non_grouped_aggregate_below_union = prevConfig;
+        }
+    }
+
+    @Test
+    void unionAllDictificationWithAggregateUnionRewriteWithoutDictMapping() throws Exception {
+        boolean prevConfig = Config.push_down_non_grouped_aggregate_below_union;
+        try {
+            Config.push_down_non_grouped_aggregate_below_union = true;
+            String sql = """
+                     SELECT max(source), min(source), count(source), max(value), min(value), count(value)
+                     FROM (
+                         SELECT 'test_table_1' as source, c_user as value FROM low_card_t1
+                         UNION ALL
+                         SELECT 'test_table_2' as source, c_mr as value FROM low_card_t2
+                     ) T;
+                    """;
+
+            String plan = getFragmentPlan(sql);
+            // update stage is pushed below the union, merge stage is above it.
+            assertContains(plan, "  11:AGGREGATE (merge serialize)\n" +
+                    "  |  output: max(33: max), min(34: min), count(24: count), max(35: max), min(36: min), count(27: count)\n" +
+                    "  |  group by: \n" +
+                    "  |  \n" +
+                    "  0:UNION", plan);
+        } finally {
+            Config.push_down_non_grouped_aggregate_below_union = prevConfig;
+        }
+    }
+
+    @Test
+    void testPredicateOnlyDictDecodeWithProjection() throws Exception {
+        String sql = """
+              WITH T1 AS ( SELECT C_USER, C_DEPT FROM low_card_t1) [MATERIALIZED]
+              SELECT C_DEPT FROM T1 WHERE C_USER = "str"
+                """;
+        String plan = getVerboseExplain(sql);
+        assertContains(plan, "Global Dict Exprs:\n" +
+                "    16: DictDefine(14: c_user, [<place-holder>])\n" +
+                "    17: DictDefine(15: c_dept, [<place-holder>])\n" +
+                "\n" +
+                "  5:Decode\n" +
+                "  |  <dict id 17> : <string id 13>\n" +
+                "  |  cardinality: 1\n" +
+                "  |  \n" +
+                "  4:Project\n" +
+                "  |  output columns:\n" +
+                "  |  17 <-> [17: c_dept, INT, true]\n" +
+                "  |  cardinality: 1\n" +
+                "  |  \n" +
+                "  3:SELECT\n" +
+                "  |  predicates: DictDecode(16: c_user, [<place-holder> = 'str'])\n" +
+                "  |  cardinality: 1", plan);
+    }
+
+    // Every column a dict expression of a CTE producer's fragment refers to must be read or computed in that fragment;
+    // otherwise it was inherited from the fragment holding the CTE anchor. The FE check in
+    // PlanFragment.toThrift only rejects dict expressions in a fragment without any dict, so a producer with dicts of
+    // its own hides such a leak; check the plan text instead. Returns the number of CTE producers.
+    private static int assertCteProducersOnlyCarryTheirOwnDictExprs(String plan) {
+        int producers = 0;
+        for (String fragment : plan.split("(?=PLAN FRAGMENT )")) {
+            if (!fragment.contains("MultiCastDataSinks")) {
+                continue;
+            }
+            producers++;
+            int start = fragment.indexOf("Global Dict Exprs:");
+            if (start < 0) {
+                continue;
+            }
+            int end = fragment.indexOf("\n\n", start);
+            String exprs = fragment.substring(start, end < 0 ? fragment.length() : end);
+            String rest = fragment.substring(0, start) + (end < 0 ? "" : fragment.substring(end));
+            // "<id>: DictDefine(<column id>: <column>, ...)": the fragment uses the expression if it reads the column or
+            // refers to the expression's own id, e.g. in a Decode node ("<dict id <id>>") or as a slot ("[<id>: ")
+            Matcher matcher = Pattern.compile("(\\d+): Dict\\w+\\((?:\\d+: )?(\\w+)").matcher(exprs);
+            while (matcher.find()) {
+                String id = matcher.group(1);
+                String column = matcher.group(2);
+                Assertions.assertTrue(Pattern.compile("\\b" + column + "\\b|dict id " + id + ">|\\[" + id + ": ")
+                                .matcher(rest).find(),
+                        "CTE producer carries a dict expression on " + column + " that it does not use:\n" + fragment);
+            }
+        }
+        return producers;
+    }
+
+    @Test
+    public void testCteProducersOnlyCarryTheirOwnDictExprs() throws Exception {
+        // The shapes that make a CTE producer, with and without a dict of the producer's own (which hides a leaked
+        // dict expression from the FE check), in one- and two-phase aggregation.
+        List<String> sqls = List.of(
+                // an explicit WITH referenced twice
+                "with c as (select S_COMMENT, max(S_NAME) n from supplier group by S_COMMENT) " +
+                        "select upper(S_ADDRESS) from supplier join c on supplier.S_COMMENT = c.S_COMMENT union all " +
+                        "select lower(S_ADDRESS) from supplier join c on supplier.S_NAME = c.n",
+                // nested CTEs: the inner producer must not inherit the outer producer's dict columns either
+                "with a as (select S_COMMENT, S_NAME from supplier where S_SUPPKEY > 1), " +
+                        "b as (select max(S_COMMENT) m from a union all select min(S_NAME) from a) " +
+                        "select S_ADDRESS from supplier where S_COMMENT in (select m from b) union all " +
+                        "select S_PHONE from supplier where S_NAME in (select m from b)",
+                // NOT IN builds its CTE by itself
+                "select S_ADDRESS not in (select S_COMMENT from supplier group by S_COMMENT), " +
+                        "S_ADDRESS = (select max(S_COMMENT) from supplier) from supplier",
+                // the producer outputs dict columns that the consumers compute on
+                "with c as (select S_ADDRESS, S_COMMENT from supplier where S_SUPPKEY > 1) " +
+                        "select upper(S_ADDRESS) from c where S_COMMENT = 'a' union all select lower(S_COMMENT) from c");
+        SessionVariable sv = connectContext.getSessionVariable();
+        boolean cteReuse = sv.isCboCteReuse();
+        double cteReuseRatio = sv.getCboCTERuseRatio();
+        int aggStage = sv.getNewPlannerAggStage();
+        sv.setCboCteReuse(true);
+        sv.setCboCTERuseRatio(0);
+        try {
+            for (int stage : List.of(1, 2)) {
+                sv.setNewPlanerAggStage(stage);
+                for (String sql : sqls) {
+                    String plan = getVerboseExplain(sql);
+                    Assertions.assertTrue(assertCteProducersOnlyCarryTheirOwnDictExprs(plan) > 0,
+                            "no CTE producer for " + sql + "\n" + plan);
+                    Assertions.assertTrue(plan.contains("Dict"), "no dict optimization for " + sql + "\n" + plan);
+                    getThriftPlan(sql);
+                }
+            }
+        } finally {
+            sv.setCboCteReuse(cteReuse);
+            sv.setCboCTERuseRatio(cteReuseRatio);
+            sv.setNewPlanerAggStage(aggStage);
+        }
+    }
+
+    // A CTE whose consumers are self-joined with a shuffle join on its string columns (TPC-DS Q47/Q57 shape):
+    // the shuffle join decodes the consumer columns, but that must not stop the CTE producer from keeping the
+    // columns dict-encoded through its aggregate and analytic functions.
+    @Test
+    public void testCTEConsumerShuffleJoinKeepsProducerEncoded() throws Exception {
+        String sql = """
+                WITH v1 AS (
+                  SELECT c_dept, c_user, d_date, sum(cpc) s,
+                    avg(sum(cpc)) OVER (PARTITION BY c_dept, c_user) avg_s,
+                    rank() OVER (PARTITION BY c_dept, c_user ORDER BY d_date) rn
+                  FROM low_card_t1
+                  GROUP BY c_dept, c_user, d_date
+                )
+                SELECT /*+ SET_VAR(cbo_cte_reuse=true, cbo_cte_reuse_rate_v2=0) */
+                  v1.c_dept, v1.c_user, v1.s, v2.s, v3.s
+                FROM v1 JOIN [shuffle] v1 v2
+                  ON v1.c_dept = v2.c_dept AND v1.c_user = v2.c_user AND v1.rn = v2.rn + 1
+                JOIN [shuffle] v1 v3
+                  ON v1.c_dept = v3.c_dept AND v1.c_user = v3.c_user AND v1.rn = v3.rn - 1
+                ORDER BY v1.c_dept, v1.c_user
+                LIMIT 100
+                """;
+        String plan = getFragmentPlan(sql);
+        assertContains(plan, "  6:Decode\n" +
+                "  |  <dict id 59> : <string id 2>\n" +
+                "  |  <dict id 60> : <string id 3>\n" +
+                "  |  \n" +
+                "  5:Project");
+        assertContains(plan, "  3:ANALYTIC\n" +
+                "  |  functions: [, rank(), ]\n" +
+                "  |  partition by: 60: c_dept, 59: c_user");
+        assertContains(plan, "  |  analytic partition by: 60: c_dept, 59: c_user");
+        assertContains(plan, "  |  group by: 60: c_dept, 59: c_user, 1: d_date");
+    }
+
+    // A CTE consumer column that is decoded at the CTE produce must not leave the other UNION ALL branch, whose
+    // dictionary was merged with the producer column, dict-encoded.
+    @Test
+    public void testCTEProduceDecodeWithUnionMergedDict() throws Exception {
+        String sql = """
+                WITH v AS (SELECT S_ADDRESS FROM supplier GROUP BY S_ADDRESS)
+                SELECT /*+ SET_VAR(cbo_cte_reuse=true, cbo_cte_reuse_rate_v2=0) */ u.S_ADDRESS
+                FROM (SELECT S_ADDRESS FROM v UNION ALL SELECT S_ADDRESS FROM supplier) u
+                JOIN [shuffle] v b ON u.S_ADDRESS = b.S_ADDRESS
+                """;
+        // plan validation rejects a UNION whose branches disagree on the column type
+        getVerboseExplain(sql);
+        getThriftPlan(sql);
     }
 }

@@ -18,6 +18,7 @@
 #include <memory>
 #include <vector>
 
+#include "common/statusor.h"
 #include "storage/olap_common.h"
 
 namespace starrocks {
@@ -37,6 +38,13 @@ public:
     //virtual StatusOr<std::vector<SegmentSharedPtr>> get_segments() = 0;
     virtual std::vector<SegmentSharedPtr> get_segments() = 0;
 
+    // Like get_segments(), but surfaces a segment-load failure as a non-OK Status instead of
+    // silently returning an empty vector. Local rowsets load segments eagerly in load() and never
+    // fail here, so the default just wraps get_segments(); lake rowsets override this to propagate
+    // the real (retryable) load status. See issue #75203: the swallowed error left a scan-split
+    // iterator uninitialized and crashed the CN.
+    virtual StatusOr<std::vector<SegmentSharedPtr>> get_segments_checked() { return get_segments(); }
+
     // get_segments() with the nullptr placeholders removed. A null entry appears only for a lake rowset
     // when experimental_lake_ignore_lost_segment dropped a physically-missing segment (local rowsets
     // never produce nulls). Use this from consumers that just iterate the segments and do NOT need
@@ -45,6 +53,18 @@ public:
     // handle the null slots themselves.
     std::vector<SegmentSharedPtr> get_non_null_segments() {
         std::vector<SegmentSharedPtr> segments = get_segments();
+        segments.erase(std::remove(segments.begin(), segments.end(), nullptr), segments.end());
+        return segments;
+    }
+
+    // get_segments_checked() with the nullptr placeholders removed: the checked counterpart of
+    // get_non_null_segments() for consumers that must not mistake a failed load for an empty rowset.
+    StatusOr<std::vector<SegmentSharedPtr>> get_non_null_segments_checked() {
+        auto segments_or = get_segments_checked();
+        if (!segments_or.ok()) {
+            return segments_or.status();
+        }
+        std::vector<SegmentSharedPtr> segments = std::move(segments_or).value();
         segments.erase(std::remove(segments.begin(), segments.end(), nullptr), segments.end());
         return segments;
     }

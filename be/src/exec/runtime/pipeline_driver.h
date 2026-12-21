@@ -409,7 +409,7 @@ public:
     // EventScheduler::add_blocked_driver (source/sink with covered_wakeups() != 0).
     void verify_block_reason_covered();
 
-    bool local_prepare_is_done() const { return _local_prepare_is_done; }
+    bool local_prepare_is_done() const { return _local_prepare_is_done.load(std::memory_order_acquire); }
 
 protected:
     PipelineDriver();
@@ -446,6 +446,7 @@ protected:
 
     // used in event scheduler
     void _update_global_rf_timer();
+    void _unschedule_global_rf_timer() noexcept;
 
     // Helper function to build readable string with option to use raw operator names
     std::string _build_readable_string(bool use_raw_name) const;

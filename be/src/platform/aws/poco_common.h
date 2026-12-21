@@ -52,6 +52,13 @@ bool isHTTPS(const Poco::URI& uri);
 
 void setTimeouts(Poco::Net::HTTPClientSession& session, const ConnectionTimeouts& timeouts);
 
+// Apply only the per-request timeouts, leaving keep-alive to the pool. See the definition.
+void apply_request_timeouts(Poco::Net::HTTPClientSession& session, const ConnectionTimeouts& timeouts);
+
+// True if an idle pooled session must not be reused: its socket is readable (or in error) although no request is
+// outstanding, which means the server has closed it (FIN / TLS close_notify) or sent unexpected bytes.
+bool is_peer_closed_while_idle(Poco::Net::HTTPClientSession& session);
+
 HTTPSessionPtr makeHTTPSessionImpl(const std::string& host, Poco::UInt16 port, bool https, bool keep_alive);
 
 PooledHTTPSessionPtr makeHTTPSession(const Poco::URI& uri, const ConnectionTimeouts& timeouts, bool resolve_host);

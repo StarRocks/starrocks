@@ -37,6 +37,7 @@ package com.starrocks.task;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.starrocks.alter.AlterJobV2;
+import com.starrocks.alter.LakeTableIndexFastPathJobBase;
 import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.LocalTablet;
@@ -105,6 +106,11 @@ public class AlterReplicaTask extends AgentTask implements Runnable {
     // SchemaChangeHandler::do_process_add_index_only on BE.
     private boolean onlyAddIndex = false;
     private List<com.starrocks.thrift.TOlapTableIndex> indexesToAdd;
+    // New schema id/version FE allocated for the ADD INDEX fast path. Sent to BE
+    // so it stamps them onto the tablet metadata schema, invalidating every by-id
+    // schema cache so future loads / compaction build the new index. 0 = unset.
+    private long newIndexSchemaId = 0;
+    private long newIndexSchemaVersion = 0;
 
     // DROP INDEX fast-path flags (lake only). When onlyDropIndex is true, BE
     // writes an OpDropIndex TxnLog; publish applies tombstones into IDG.
@@ -330,6 +336,10 @@ public class AlterReplicaTask extends AgentTask implements Runnable {
             if (indexesToAdd != null && !indexesToAdd.isEmpty()) {
                 req.setIndexes_to_add(indexesToAdd);
             }
+            if (newIndexSchemaId > 0) {
+                req.setNew_index_schema_id(newIndexSchemaId);
+                req.setNew_index_schema_version(newIndexSchemaVersion);
+            }
         }
         if (onlyDropIndex) {
             req.setOnly_drop_index(true);
@@ -354,6 +364,16 @@ public class AlterReplicaTask extends AgentTask implements Runnable {
     }
 
     /**
+     * Carry the new schema id/version FE allocated for the ADD INDEX fast path.
+     * BE stamps them onto the tablet metadata schema so all by-id schema caches
+     * miss and future loads / compaction build the newly-added index.
+     */
+    public void setNewIndexSchema(long schemaId, long schemaVersion) {
+        this.newIndexSchemaId = schemaId;
+        this.newIndexSchemaVersion = schemaVersion;
+    }
+
+    /**
      * Enable the DROP INDEX fast path on this task. Used by
      * LakeTableDropIndexJob. Same null-handling contract as
      * {@link #setOnlyAddIndex(List)}.
@@ -361,6 +381,20 @@ public class AlterReplicaTask extends AgentTask implements Runnable {
     public void setOnlyDropIndex(List<com.starrocks.thrift.TDropIndexInfo> drops) {
         this.onlyDropIndex = true;
         this.dropIndexes = drops;
+    }
+
+    /**
+     * A lake index fast-path request (base tablet == new tablet) is resent only to a node that still reports the
+     * fast path. The node may have been restarted on an older binary after the job dispatched this task; such a
+     * node ignores only_add_index / only_drop_index, rewrites the tablet into itself and duplicates its rows. The
+     * job cancels once that node's heartbeat says it lacks the fast path.
+     */
+    @Override
+    public boolean shouldResend(long currentTimeMillis) {
+        if (!super.shouldResend(currentTimeMillis)) {
+            return false;
+        }
+        return !(onlyAddIndex || onlyDropIndex) || LakeTableIndexFastPathJobBase.canSendFastPathRequest(backendId);
     }
 
     /*

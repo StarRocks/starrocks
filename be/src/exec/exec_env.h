@@ -59,8 +59,6 @@ class LoadPathMgr;
 class LoadStreamMgr;
 class LookUpDispatcherMgr;
 class StreamContextMgr;
-class TransactionMgr;
-class BatchWriteMgr;
 class ProcessMetricsRegistry;
 class StorageEngine;
 class TableMetricsManager;
@@ -70,7 +68,6 @@ class ResultBufferMgr;
 class ResultQueueMgr;
 class SchemaScannerFactory;
 class WebPageHandler;
-class StreamLoadExecutor;
 class RuntimeFilterCache;
 class ProfileReportWorker;
 
@@ -131,16 +128,13 @@ public:
     BaseLoadPathMgr* load_path_mgr();
     LoadStreamMgr* load_stream_mgr();
     StreamContextMgr* stream_context_mgr();
-    TransactionMgr* transaction_mgr() { return _transaction_mgr; }
-    BatchWriteMgr* batch_write_mgr() { return _batch_write_mgr; }
-
-    StreamLoadExecutor* stream_load_executor() { return _stream_load_executor; }
     const ExecutionEnv& execution_services() const { return _execution_services; }
     const PlatformServices& platform_services() const { return _platform_services; }
     const RpcServices& rpc_services() const { return _rpc_services; }
     const LakeServices& lake_services() const { return _lake_services; }
     const RuntimeServices& runtime_services() const { return _runtime_services; }
     const AgentServices& agent_services() const { return _agent_services; }
+    const AIServices& ai_services() const { return _ai_services; }
     const QueryExecutionServices& query_execution_services() const { return _query_execution_services; }
     const AdminServices& admin_services() const { return _admin_services; }
 
@@ -180,12 +174,7 @@ private:
     ComputeEnv* _compute_env = nullptr;
     std::unique_ptr<SchemaScannerFactory> _schema_scanner_factory;
 
-    TransactionMgr* _transaction_mgr = nullptr;
-    BatchWriteMgr* _batch_write_mgr = nullptr;
-
     [[maybe_unused]] StorageEngine* _storage_engine = nullptr;
-
-    StreamLoadExecutor* _stream_load_executor = nullptr;
 
     connector::ConnectorSinkSpillExecutor* _connector_sink_spill_executor = nullptr;
 
@@ -201,6 +190,7 @@ private:
     LakeServices _lake_services;
     RuntimeServices _runtime_services;
     AgentServices _agent_services;
+    AIServices _ai_services;
     QueryExecutionServices _query_execution_services;
     AdminServices _admin_services;
 };

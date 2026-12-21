@@ -14,19 +14,24 @@
 
 #include <gtest/gtest.h>
 
+#include <random>
+
 #include "base/testutil/assert.h"
 #include "column/array_column.h"
 #include "column/chunk.h"
 #include "column/chunk_factory.h"
 #include "column/fixed_length_column.h"
 #include "column/nullable_column.h"
+#include "common/config_compaction_fwd.h"
 #include "common/config_vector_index_fwd.h"
 #include "fs/bundle_file.h"
 #include "fs/fs_factory.h"
 #include "fs/fs_util.h"
 #include "gutil/walltime.h"
+#include "runtime/mem_tracker.h"
 #include "storage/chunk_helper.h"
 #include "storage/index/index_descriptor.h"
+#include "storage/index/vector/vector_index_cache.h"
 #include "storage/index/vector/vector_index_reader.h"
 #include "storage/index/vector/vector_index_reader_factory.h"
 #include "storage/index/vector/vector_index_writer.h"
@@ -40,6 +45,7 @@
 #include "storage/rowset/segment_file_info.h"
 #include "storage/rowset/segment_writer.h"
 #include "storage/tablet_schema.h"
+#include "storage_primitive/storage_stats.h"
 
 #ifdef WITH_TENANN
 #include "storage/index/vector/tenann/tenann_index_utils.h"
@@ -405,6 +411,52 @@ TEST_F(SharedDataTabletWriterVITest, test_horizontal_writer_vi_via_location_prov
     writer->close();
 }
 
+// The vector index goes to its own .vi file, so its buffered input must not count toward the segment size:
+// the same rows split into as many segments with or without the index, each close to max_segment_file_size.
+TEST_F(SharedDataTabletWriterVITest, test_horizontal_writer_segment_size_excludes_vector_index_buffer) {
+    constexpr int64_t kMaxSegmentFileSize = 1L << 20;
+    ConfigResetGuard<int64_t> segment_size_guard(&config::max_segment_file_size, kMaxSegmentFileSize);
+    // Building the index does not change the estimate; skip it to keep the test fast.
+    ConfigResetGuard<int32_t> threshold_guard(&config::config_vector_index_default_build_threshold, INT32_MAX);
+
+    auto write_segments = [&](const TabletSchemaPB& schema_pb, int64_t txn_id) {
+        auto tablet_schema = TabletSchema::create(schema_pb);
+        auto writer = std::make_unique<HorizontalGeneralTabletWriter>(_tablet_mgr.get(), kTabletId, tablet_schema,
+                                                                      txn_id, /*is_compaction=*/true);
+        CHECK_OK(writer->open());
+        // Random floats do not compress, so the file size tracks the estimate closely.
+        std::mt19937 rng(42);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        auto schema = ChunkHelper::convert_schema(tablet_schema);
+        int32_t key = 0;
+        for (int c = 0; c < 300; ++c) {
+            auto chunk = ChunkFactory::new_chunk(schema, 1024);
+            for (int i = 0; i < 1024; ++i) {
+                chunk->get_column_raw_ptr_by_index(0)->append_datum(Datum(key++));
+                DatumArray arr{Datum(dist(rng)), Datum(dist(rng)), Datum(dist(rng))};
+                chunk->get_column_raw_ptr_by_index(1)->append_datum(Datum(arr));
+            }
+            CHECK_OK(writer->write(*chunk));
+        }
+        CHECK_OK(writer->finish());
+        std::vector<SegmentFileInfo> segments = writer->segments();
+        writer->close();
+        return segments;
+    };
+
+    auto plain_schema_pb = create_vi_schema_pb();
+    plain_schema_pb.clear_table_indices();
+    auto plain_segments = write_segments(plain_schema_pb, 3001);
+    auto vi_segments = write_segments(create_vi_schema_pb(), 3002);
+
+    ASSERT_GE(plain_segments.size(), 3);
+    EXPECT_LE(vi_segments.size(), plain_segments.size() + 1);
+    for (size_t i = 0; i + 1 < vi_segments.size(); ++i) {
+        ASSERT_TRUE(vi_segments[i].size.has_value());
+        EXPECT_GE(*vi_segments[i].size, kMaxSegmentFileSize * 8 / 10) << "segment " << i;
+    }
+}
+
 // A bundle-file segment must now build its vector index (previously bundle segments skipped it
 // entirely and relied on compaction to rewrite them first). The .vi is named with the tablet id
 // via gen_vector_index_filename so tablets sharing one bundle never collide; here a single writer
@@ -600,7 +652,6 @@ TEST_F(SharedDataTabletWriterVITest, test_segment_writer_vi_fallback_to_index_de
 #ifdef WITH_TENANN
 
 // Test reading a vector index file from shared-data path using VectorIndexReaderFactory with FileSystem.
-// This verifies the FS-aware create_from_file overload works correctly.
 TEST_F(SharedDataVectorIndexTest, test_vector_index_read_shared_data_path) {
     // Set threshold low enough so that 5 rows triggers index build
     ConfigResetGuard<int32_t> threshold_guard(&config::config_vector_index_default_build_threshold, 1);
@@ -626,20 +677,18 @@ TEST_F(SharedDataVectorIndexTest, test_vector_index_read_shared_data_path) {
     ASSERT_OK(vector_index_writer->finish(&index_size));
     ASSERT_GT(index_size, 0);
 
-    // Read vector index using FS-aware factory
     const auto& empty_meta = std::map<std::string, std::string>{};
-    ASSIGN_OR_ABORT(auto meta, get_vector_meta(tablet_index, empty_meta));
-    auto index_meta = std::make_shared<tenann::IndexMeta>(std::move(meta));
-
-    std::shared_ptr<VectorIndexReader> reader;
-    ASSERT_OK(VectorIndexReaderFactory::create_from_file(vector_index_path, index_meta, &reader, _fs.get()));
-    ASSERT_NE(reader, nullptr);
-
-    // init_searcher with FileSystem should succeed
-    ASSERT_OK(reader->init_searcher(*index_meta, vector_index_path, _fs.get()));
+    MemTracker cache_tracker(-1, "shared_data_vector_index_reader_test");
+    VectorIndexCache cache(/*capacity=*/64 * 1024 * 1024, &cache_tracker);
+    VectorIndexReaderFactory factory(cache);
+    FileInfo vi_file{.path = vector_index_path, .fs = _fs};
+    OlapReaderStatistics stats;
+    ASSIGN_OR_ABORT(auto result, factory.create_and_init(vi_file, tablet_index, empty_meta, {.stats = stats}));
+    ASSERT_EQ(VectorIndexReaderInitResult::kReady, result.state);
+    ASSERT_NE(result.reader, nullptr);
 }
 
-// Test that reading an empty mark .vi file via FS-aware path returns EmptyIndexReader.
+// Test that reading an empty mark .vi file via FS-aware path falls back.
 TEST_F(SharedDataVectorIndexTest, test_vector_index_read_empty_mark_shared_data_path) {
     ConfigResetGuard<int32_t> threshold_guard(&config::config_vector_index_default_build_threshold, 100);
 
@@ -656,28 +705,30 @@ TEST_F(SharedDataVectorIndexTest, test_vector_index_read_empty_mark_shared_data_
     ASSERT_OK(wfile->append(IndexDescriptor::mark_word));
     ASSERT_OK(wfile->close());
 
-    // Read via FS-aware factory — should detect empty mark
     const auto& empty_meta = std::map<std::string, std::string>{};
-    ASSIGN_OR_ABORT(auto meta, get_vector_meta(tablet_index, empty_meta));
-    auto index_meta = std::make_shared<tenann::IndexMeta>(std::move(meta));
-
-    std::shared_ptr<VectorIndexReader> reader;
-    ASSERT_OK(VectorIndexReaderFactory::create_from_file(vector_index_path, index_meta, &reader, _fs.get()));
-    ASSERT_NE(reader, nullptr);
-
-    // EmptyIndexReader.init_searcher returns NotSupported
-    auto status = reader->init_searcher(*index_meta, vector_index_path, _fs.get());
-    ASSERT_TRUE(status.is_not_supported());
+    MemTracker cache_tracker(-1, "shared_data_vector_index_reader_test");
+    VectorIndexCache cache(/*capacity=*/64 * 1024 * 1024, &cache_tracker);
+    VectorIndexReaderFactory factory(cache);
+    FileInfo vi_file{.path = vector_index_path, .fs = _fs};
+    OlapReaderStatistics stats;
+    ASSIGN_OR_ABORT(auto result, factory.create_and_init(vi_file, tablet_index, empty_meta, {.stats = stats}));
+    ASSERT_EQ(VectorIndexReaderInitResult::kFallback, result.state);
+    ASSERT_EQ(nullptr, result.reader);
 }
 
-// Test that FS-aware create_from_file returns NotFound for non-existent path.
+// A missing .vi file is an expected brute-force fallback, not an initialization error.
 TEST_F(SharedDataVectorIndexTest, test_vector_index_read_not_found) {
     std::string non_existent_path = _test_dir + "/data/non_existent.vi";
-    auto index_meta = std::make_shared<tenann::IndexMeta>();
-
-    std::shared_ptr<VectorIndexReader> reader;
-    auto status = VectorIndexReaderFactory::create_from_file(non_existent_path, index_meta, &reader, _fs.get());
-    ASSERT_TRUE(status.is_not_found());
+    auto tablet_index = create_tablet_index();
+    const auto& empty_meta = std::map<std::string, std::string>{};
+    MemTracker cache_tracker(-1, "shared_data_vector_index_reader_test");
+    VectorIndexCache cache(/*capacity=*/64 * 1024 * 1024, &cache_tracker);
+    VectorIndexReaderFactory factory(cache);
+    FileInfo vi_file{.path = non_existent_path, .fs = _fs};
+    OlapReaderStatistics stats;
+    ASSIGN_OR_ABORT(auto result, factory.create_and_init(vi_file, tablet_index, empty_meta, {.stats = stats}));
+    ASSERT_EQ(VectorIndexReaderInitResult::kFallback, result.state);
+    ASSERT_EQ(nullptr, result.reader);
 }
 
 #endif // WITH_TENANN

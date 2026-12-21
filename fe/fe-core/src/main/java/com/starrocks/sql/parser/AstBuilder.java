@@ -100,6 +100,7 @@ import com.starrocks.sql.ast.AlterSystemStmt;
 import com.starrocks.sql.ast.AlterTableAutoIncrementClause;
 import com.starrocks.sql.ast.AlterTableClause;
 import com.starrocks.sql.ast.AlterTableCommentClause;
+import com.starrocks.sql.ast.AlterTableDictColumnsClause;
 import com.starrocks.sql.ast.AlterTableModifyDefaultBucketsClause;
 import com.starrocks.sql.ast.AlterTableOperationClause;
 import com.starrocks.sql.ast.AlterTableStmt;
@@ -203,6 +204,7 @@ import com.starrocks.sql.ast.DropResourceGroupStmt;
 import com.starrocks.sql.ast.DropResourceStmt;
 import com.starrocks.sql.ast.DropRoleStmt;
 import com.starrocks.sql.ast.DropRollupClause;
+import com.starrocks.sql.ast.DropSnapshotStmt;
 import com.starrocks.sql.ast.DropStatsStmt;
 import com.starrocks.sql.ast.DropStorageVolumeStmt;
 import com.starrocks.sql.ast.DropTableStmt;
@@ -428,6 +430,7 @@ import com.starrocks.sql.ast.TabletGroupList;
 import com.starrocks.sql.ast.TabletList;
 import com.starrocks.sql.ast.TagOptions;
 import com.starrocks.sql.ast.TaskName;
+import com.starrocks.sql.ast.TransferLeaderClause;
 import com.starrocks.sql.ast.TruncatePartitionClause;
 import com.starrocks.sql.ast.TruncateTablePartitionStmt;
 import com.starrocks.sql.ast.TruncateTableStmt;
@@ -506,6 +509,7 @@ import com.starrocks.sql.ast.feedback.AddPlanAdvisorStmt;
 import com.starrocks.sql.ast.feedback.ClearPlanAdvisorStmt;
 import com.starrocks.sql.ast.feedback.DelPlanAdvisorStmt;
 import com.starrocks.sql.ast.feedback.ShowPlanAdvisorStmt;
+import com.starrocks.sql.ast.group.AlterGroupProviderStmt;
 import com.starrocks.sql.ast.group.CreateGroupProviderStmt;
 import com.starrocks.sql.ast.group.DropGroupProviderStmt;
 import com.starrocks.sql.ast.group.ShowCreateGroupProviderStmt;
@@ -568,7 +572,6 @@ import org.apache.commons.collections4.ListUtils;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.StringUtils;
 
-import java.io.StringWriter;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.text.ParseException;
@@ -581,7 +584,6 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -953,12 +955,28 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         return listPartitionDesc;
     }
 
+    /**
+     * A partition expression reaches us through the generic functionCall rule, but not every function
+     * call comes back as a FunctionCallExpr: the DATE_FUNCTIONS family (date_add, adddate, date_sub,
+     * subdate, days_sub) is rewritten into a TimestampArithmeticExpr while it is being parsed. Casting
+     * blindly leaked a ClassCastException to the client, so reject those the same way the RANGE(...)
+     * partition path already does.
+     */
+    private FunctionCallExpr getPartitionFunctionCallExpr(ParseNode node, NodePosition pos) {
+        if (!(node instanceof FunctionCallExpr)) {
+            String exprSql = node instanceof Expr ? ExprToSql.toSql((Expr) node) : String.valueOf(node);
+            throw new ParsingException(PARSER_ERROR_MSG.unsupportedExprWithInfo(exprSql, "PARTITION BY"), pos);
+        }
+        return (FunctionCallExpr) node;
+    }
+
     private PartitionDesc getPartitionDesc(com.starrocks.sql.parser.StarRocksParser.PartitionDescContext context,
                                            List<ColumnDef> columnDefs) {
         List<PartitionDesc> partitionDescList = new ArrayList<>();
         // for automatic partition
         if (context.functionCall() != null) {
-            FunctionCallExpr functionCallExpr = (FunctionCallExpr) visit(context.functionCall());
+            FunctionCallExpr functionCallExpr =
+                    getPartitionFunctionCallExpr(visit(context.functionCall()), createPos(context));
             String functionName = functionCallExpr.getFunctionName();
             // except date_trunc, time_slice use generated column as partition column
             if (!FunctionSet.DATE_TRUNC.equals(functionName) && !FunctionSet.TIME_SLICE.equals(functionName)
@@ -1027,7 +1045,8 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
                         Identifier identifier = (Identifier) visit(partitionExpr.identifier());
                         multiDescList.add(identifier);
                     } else if (partitionExpr.functionCall() != null) {
-                        FunctionCallExpr expr = (FunctionCallExpr) visit(partitionExpr.functionCall());
+                        FunctionCallExpr expr =
+                                getPartitionFunctionCallExpr(visit(partitionExpr.functionCall()), createPos(context));
                         multiDescList.add(expr);
                     } else {
                         throw new ParsingException("Partition column list is empty", createPos(context));
@@ -1075,6 +1094,15 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
             String functionName = functionCallExpr.getFunctionName().toLowerCase();
             List<Expr> paramsExpr = functionCallExpr.getParams().exprs();
             if (PARTITION_FUNCTIONS.contains(functionName)) {
+                // A partition function with no arguments, or substr / substring without the 2 or 3
+                // arguments it takes (e.g. RANGE(substr(k))), must surface a clean "unsupported
+                // expression" error instead of a raw IndexOutOfBoundsException from paramsExpr.get(0)
+                // below or from PartitionExprAnalyzer.
+                boolean isSubstr = functionName.equals(FunctionSet.SUBSTR) || functionName.equals(FunctionSet.SUBSTRING);
+                if (paramsExpr.isEmpty() || (isSubstr && paramsExpr.size() != 2 && paramsExpr.size() != 3)) {
+                    throw new ParsingException(
+                            PARSER_ERROR_MSG.unsupportedExprWithInfo(ExprToSql.toSql(expr), "PARTITION BY"), pos);
+                }
                 Expr firstExpr = paramsExpr.get(0);
                 if (firstExpr instanceof SlotRef) {
                     columnList.add(((SlotRef) firstExpr).getColumnName());
@@ -1086,9 +1114,22 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
                 throw new ParsingException(PARSER_ERROR_MSG.unsupportedExprWithInfo(ExprToSql.toSql(expr), "PARTITION BY"), pos);
             }
             if (functionName.equals(FunctionSet.FROM_UNIXTIME) || functionName.equals(FunctionSet.FROM_UNIXTIME_MS)) {
-                if (hasCast || paramsExpr.size() > 1) {
+                // from_unixtime(ts[, format[, time_zone]]) -- from_unixtime_ms() has only the
+                // one-argument overload, so extra arguments there would resolve to nothing the BE can
+                // run. The format and the time zone must be written out: a partition value has to be
+                // computable at load time, and the checks that license range pruning -- that the
+                // format lays the fields out biggest-first and that the zone is not mid-rollback --
+                // can only read a literal.
+                int maxParams = functionName.equals(FunctionSet.FROM_UNIXTIME) ? 3 : 1;
+                if (hasCast || paramsExpr.size() > maxParams) {
                     throw new ParsingException(PARSER_ERROR_MSG.unsupportedExprWithInfo(ExprToSql.toSql(expr), "PARTITION BY"),
                             pos);
+                }
+                for (int i = 1; i < paramsExpr.size(); i++) {
+                    if (!(paramsExpr.get(i) instanceof StringLiteral literal) || literal.getValue().isEmpty()) {
+                        throw new ParsingException(
+                                PARSER_ERROR_MSG.unsupportedExprWithInfo(ExprToSql.toSql(expr), "PARTITION BY"), pos);
+                    }
                 }
             }
         }
@@ -1646,6 +1687,7 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
     public ParseNode visitRefreshTableStatement(com.starrocks.sql.parser.StarRocksParser.RefreshTableStatementContext context) {
         QualifiedName qualifiedName = getQualifiedName(context.qualifiedName());
         NodePosition tablePos = createPos(context.qualifiedName().start, context.qualifiedName().stop);
+        checkTableNameParts(qualifiedName, tablePos);
         TableRef tableRef = new TableRef(normalizeName(qualifiedName), null, tablePos);
         List<String> partitionNames = null;
         if (context.string() != null) {
@@ -1857,8 +1899,10 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         QualifiedName qualifiedName = getQualifiedName(context.qualifiedName());
         TableRef tableRef = new TableRef(normalizeName(qualifiedName), null, createPos(context));
 
+        // INTEGER_VALUE() is an empty list, never null, when no job ids are given. Keep the list
+        // null in that case so the handler cancels all unfinished jobs of the table.
         List<Long> alterJobIdList = null;
-        if (context.INTEGER_VALUE() != null) {
+        if (!context.INTEGER_VALUE().isEmpty()) {
             alterJobIdList = context.INTEGER_VALUE()
                     .stream().map(ParseTree::getText).map(Long::parseLong).collect(toList());
         }
@@ -2678,6 +2722,11 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         return res;
     }
 
+    // the branch named by FOR VERSION AS OF in a DML statement, or null for the main branch
+    private String getWriteBranch(com.starrocks.sql.parser.StarRocksParser.WriteBranchContext context) {
+        return context == null ? null : ((Identifier) visit(context)).getValue();
+    }
+
     @Override
     public ParseNode visitUpdateStatement(com.starrocks.sql.parser.StarRocksParser.UpdateStatementContext context) {
         List<CTERelation> ctes = null;
@@ -2688,6 +2737,7 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         TableRef tableRef = new TableRef(normalizeName(qualifiedName), null, createPos(context));
         List<ColumnAssignment> assignments = visit(context.assignmentList().assignment(), ColumnAssignment.class);
         List<Relation> fromRelations = null;
+        List<Boolean> fromRelationLaterals = null;
         if (context.fromClause() instanceof com.starrocks.sql.parser.StarRocksParser.DualContext) {
             ValuesRelation valuesRelation = ValuesRelation.newDualRelation(createPos(context.fromClause()));
             fromRelations = Lists.newArrayList(valuesRelation);
@@ -2696,10 +2746,12 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
                     (com.starrocks.sql.parser.StarRocksParser.FromContext) context.fromClause();
             if (fromContext.relations() != null) {
                 fromRelations = visit(fromContext.relations().relation(), Relation.class);
+                fromRelationLaterals = lateralFlags(fromContext.relations());
             }
         }
         Expr where = context.where != null ? (Expr) visit(context.where) : null;
-        UpdateStmt ret = new UpdateStmt(tableRef, assignments, fromRelations, where, ctes, createPos(context));
+        UpdateStmt ret = new UpdateStmt(tableRef, assignments, fromRelations, fromRelationLaterals, where, ctes,
+                getWriteBranch(context.writeBranch()), createPos(context));
         if (context.explainDesc() != null) {
             ret.setIsExplain(true, getExplainType(context.explainDesc()));
             if (StatementBase.ExplainLevel.ANALYZE.equals(ret.getExplainLevel())) {
@@ -2723,9 +2775,11 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         }
         TableRef tableRef = new TableRef(normalizeName(qualifiedName), partitionNames, createPos(context));
         List<Relation> usingRelations = context.using != null ? visit(context.using.relation(), Relation.class) : null;
+        List<Boolean> usingRelationLaterals = context.using != null ? lateralFlags(context.using) : null;
         Expr where = context.where != null ? (Expr) visit(context.where) : null;
         DeleteStmt ret =
-                new DeleteStmt(tableRef, partitionNames, usingRelations, where, ctes, createPos(context));
+                new DeleteStmt(tableRef, partitionNames, usingRelations, usingRelationLaterals, where, ctes,
+                        getWriteBranch(context.writeBranch()), createPos(context));
         if (context.explainDesc() != null) {
             ret.setIsExplain(true, getExplainType(context.explainDesc()));
             if (StatementBase.ExplainLevel.ANALYZE.equals(ret.getExplainLevel())) {
@@ -2749,8 +2803,8 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         }
         Expr mergeCondition = (Expr) visit(context.mergeCondition);
         List<MergeWhenClause> whenClauses = visit(context.mergeWhenClause(), MergeWhenClause.class);
-        MergeIntoStmt ret = new MergeIntoStmt(tableRef, targetAlias, sourceRelation, sourceAlias,
-                mergeCondition, whenClauses, createPos(context));
+        MergeIntoStmt ret = new MergeIntoStmt(tableRef, getWriteBranch(context.writeBranch()), targetAlias,
+                sourceRelation, sourceAlias, mergeCondition, whenClauses, createPos(context));
         if (context.explainDesc() != null) {
             ret.setIsExplain(true, getExplainType(context.explainDesc()));
             if (StatementBase.ExplainLevel.ANALYZE.equals(ret.getExplainLevel())) {
@@ -3946,13 +4000,12 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
     public ParseNode visitShowProfilelistStatement(
             com.starrocks.sql.parser.StarRocksParser.ShowProfilelistStatementContext context) {
         StarRocksParser.ShowPredicateClausesContext showPredicateClauses = context.showPredicateClauses();
-        int limit = -1;
-        if (showPredicateClauses != null && showPredicateClauses.limitElement() != null) {
-            LimitElement limitElement = (LimitElement) visit(showPredicateClauses.limitElement());
-            limit = (int) limitElement.getLimit();
-        }
-        ShowProfilelistStmt showProfilelistStmt = new ShowProfilelistStmt(limit, createPos(context));
+        ShowProfilelistStmt showProfilelistStmt = new ShowProfilelistStmt(-1, createPos(context));
         showProfilelistStmt.markSelfPredicateOrderLimit(false, false, true);
+        // The LIMIT may be a user variable (LIMIT @v), whose value the analyzer fills in, so it is read at execution
+        if (showPredicateClauses != null && showPredicateClauses.limitElement() != null) {
+            showProfilelistStmt.setLimitElement((LimitElement) visit(showPredicateClauses.limitElement()));
+        }
         visitShowPredicateClauses(showPredicateClauses, showProfilelistStmt);
         return showProfilelistStmt;
     }
@@ -3961,13 +4014,12 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
     public ParseNode visitShowRunningQueriesStatement(
             com.starrocks.sql.parser.StarRocksParser.ShowRunningQueriesStatementContext context) {
         StarRocksParser.ShowPredicateClausesContext showPredicateClauses = context.showPredicateClauses();
-        int limit = -1;
-        if (showPredicateClauses != null && showPredicateClauses.limitElement() != null) {
-            LimitElement limitElement = (LimitElement) visit(showPredicateClauses.limitElement());
-            limit = (int) limitElement.getLimit();
-        }
-        ShowRunningQueriesStmt showRunningQueriesStmt = new ShowRunningQueriesStmt(limit, createPos(context));
+        ShowRunningQueriesStmt showRunningQueriesStmt = new ShowRunningQueriesStmt(-1, createPos(context));
         showRunningQueriesStmt.markSelfPredicateOrderLimit(false, false, true);
+        // The LIMIT may be a user variable (LIMIT @v), whose value the analyzer fills in, so it is read at execution
+        if (showPredicateClauses != null && showPredicateClauses.limitElement() != null) {
+            showRunningQueriesStmt.setLimitElement((LimitElement) visit(showPredicateClauses.limitElement()));
+        }
         visitShowPredicateClauses(showPredicateClauses, showRunningQueriesStmt);
         return showRunningQueriesStmt;
     }
@@ -4069,9 +4121,7 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         NodePosition pos = createPos(context);
         StarRocksParser.ShowPredicateClausesContext showPredicateClauses = context.showPredicateClauses();
         LimitElement limit = getLimitFrom(context.showPredicateClauses());
-        ShowWarningStmt showWarningStmt = new ShowWarningStmt(limit, pos);
-
-        showWarningStmt.markSelfPredicateOrderLimit(false, false, true);
+        ShowWarningStmt showWarningStmt = new ShowWarningStmt(limit, context.ERRORS() != null, pos);
         visitShowPredicateClauses(showPredicateClauses, showWarningStmt);
         return showWarningStmt;
     }
@@ -4381,6 +4431,16 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
     public ParseNode visitDropRepositoryStatement(
             com.starrocks.sql.parser.StarRocksParser.DropRepositoryStatementContext context) {
         return new DropRepositoryStmt(((Identifier) visit(context.identifier())).getValue(), createPos(context));
+    }
+
+    // ----------------------------------------------- Snapshot Statement ----------------------------------------------
+
+    @Override
+    public ParseNode visitDropSnapshotStatement(
+            com.starrocks.sql.parser.StarRocksParser.DropSnapshotStatementContext context) {
+        String snapshotName = ((Identifier) visit(context.snapshotName)).getValue();
+        String repoName = ((Identifier) visit(context.repoName)).getValue();
+        return new DropSnapshotStmt(snapshotName, repoName, context.FORCE() != null, createPos(context));
     }
 
     // -------------------------------- Sql BlackList And WhiteList Statement ------------------------------------------
@@ -4945,6 +5005,65 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         return new ModifyStorageVolumePropertiesClause(getCaseSensitivePropertyList(context.propertyList()), createPos(context));
     }
 
+    // ---------------------------------------- AI Provider Statement ---------------------------------------
+    @Override
+    public ParseNode visitCreateAIProviderStatement(
+            com.starrocks.sql.parser.StarRocksParser.CreateAIProviderStatementContext context) {
+        String name = ((Identifier) visit(context.aiProviderName)).getValue();
+        String type = ((Identifier) visit(context.providerType)).getValue();
+        Map<String, String> properties = getCaseSensitiveProperties(context.properties());
+        String comment = context.comment() == null
+                ? null
+                : ((StringLiteral) visit(context.comment().string())).getStringValue();
+        return new com.starrocks.sql.ast.aiprovider.CreateAIProviderStmt(
+                context.IF() != null, name, type, properties, comment, createPos(context));
+    }
+
+    @Override
+    public ParseNode visitAlterAIProviderStatement(
+            com.starrocks.sql.parser.StarRocksParser.AlterAIProviderStatementContext context) {
+        String name = ((Identifier) visit(context.identifierOrString())).getValue();
+        Map<String, String> properties = getCaseSensitivePropertyList(context.propertyList());
+        return new com.starrocks.sql.ast.aiprovider.AlterAIProviderStmt(
+                context.IF() != null, name, properties, createPos(context));
+    }
+
+    @Override
+    public ParseNode visitDropAIProviderStatement(
+            com.starrocks.sql.parser.StarRocksParser.DropAIProviderStatementContext context) {
+        String name = ((Identifier) visit(context.identifierOrString())).getValue();
+        return new com.starrocks.sql.ast.aiprovider.DropAIProviderStmt(
+                context.IF() != null, name, createPos(context));
+    }
+
+    @Override
+    public ParseNode visitShowAIProvidersStatement(
+            com.starrocks.sql.parser.StarRocksParser.ShowAIProvidersStatementContext context) {
+        String pattern = null;
+        if (context.pattern != null) {
+            pattern = ((StringLiteral) visit(context.pattern)).getValue();
+        }
+        String typeFilter = null;
+        if (context.providerType != null) {
+            typeFilter = ((Identifier) visit(context.providerType)).getValue();
+        }
+        return new com.starrocks.sql.ast.aiprovider.ShowAIProvidersStmt(pattern, typeFilter, createPos(context));
+    }
+
+    @Override
+    public ParseNode visitDescAIProviderStatement(
+            com.starrocks.sql.parser.StarRocksParser.DescAIProviderStatementContext context) {
+        String name = ((Identifier) visit(context.identifierOrString())).getValue();
+        return new com.starrocks.sql.ast.aiprovider.DescAIProviderStmt(name, createPos(context));
+    }
+
+    @Override
+    public ParseNode visitSetDefaultAIProviderStatement(
+            com.starrocks.sql.parser.StarRocksParser.SetDefaultAIProviderStatementContext context) {
+        String name = ((Identifier) visit(context.identifierOrString())).getValue();
+        return new com.starrocks.sql.ast.aiprovider.SetDefaultAIProviderStmt(name, createPos(context));
+    }
+
     // ----------------------------------------------- FailPoint Statement -----------------------------------------------------
 
     @Override
@@ -4976,6 +5095,8 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
                             "Invalid PROBABILITY value %f, it should be in range [0, 1]", probability));
                 }
                 return new UpdateFailPointStatusStatement(failpointName, probability, backendList, createPos(ctx));
+            } else if (ctx.PAUSE() != null) {
+                return UpdateFailPointStatusStatement.pauseStatement(failpointName, backendList, createPos(ctx));
             }
             return new UpdateFailPointStatusStatement(failpointName, true, backendList, createPos(ctx));
         } else {
@@ -5101,6 +5222,14 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         List<String> clusters =
                 context.string().stream().map(c -> ((StringLiteral) visit(c)).getStringValue()).collect(toList());
         return new ModifyFrontendAddressClause(clusters.get(0), clusters.get(1), createPos(context));
+    }
+
+    @Override
+    public ParseNode visitTransferLeaderClause(
+            com.starrocks.sql.parser.StarRocksParser.TransferLeaderClauseContext context) {
+        String hostPort = ((StringLiteral) visit(context.string())).getStringValue();
+        boolean force = context.FORCE() != null;
+        return new TransferLeaderClause(hostPort, force, createPos(context));
     }
 
     @Override
@@ -5401,7 +5530,8 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
             }
         }
 
-        return new AddColumnClause(columnDef, columnPosition, rollupName, properties, createPos(context));
+        return new AddColumnClause(columnDef, columnPosition, rollupName, properties,
+                context.ifNotExists().IF() != null, createPos(context));
     }
 
     @Override
@@ -5453,7 +5583,19 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
                 }
             }
         }
-        return new AddColumnsClause(columnDefs, rollupName, getCaseSensitiveProperties(context.properties()), createPos(context));
+        return new AddColumnsClause(columnDefs, rollupName, properties,
+                context.ifNotExists().IF() != null, createPos(context));
+    }
+
+    @Override
+    public ParseNode visitAlterTableDictColumnsClause(
+            com.starrocks.sql.parser.StarRocksParser.AlterTableDictColumnsClauseContext context) {
+        boolean enable = context.ENABLE() != null;
+        java.util.List<String> columns = new java.util.ArrayList<>();
+        for (com.starrocks.sql.parser.StarRocksParser.IdentifierContext id : context.identifier()) {
+            columns.add(getIdentifierName(id));
+        }
+        return new AlterTableDictColumnsClause(enable, columns, createPos(context));
     }
 
     @Override
@@ -6239,29 +6381,52 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         return selectHints;
     }
 
+    // FROM a, b, LATERAL c: a cross join for each comma, lateral when LATERAL follows the comma
+    private Relation relationsToJoinRelation(com.starrocks.sql.parser.StarRocksParser.RelationsContext context) {
+        List<com.starrocks.sql.parser.StarRocksParser.RelationContext> relationContexts = context.relation();
+        Relation relation = (Relation) visit(relationContexts.get(0));
+        for (int i = 1; i < relationContexts.size(); i++) {
+            com.starrocks.sql.parser.StarRocksParser.RelationContext relationContext = relationContexts.get(i);
+            relation = new JoinRelation(null, relation, (Relation) visit(relationContext), null,
+                    isLateralRelation(context, relationContext));
+        }
+        return relation;
+    }
+
+    // for each relation of FROM a, b, LATERAL c, whether LATERAL comes before it
+    private static List<Boolean> lateralFlags(com.starrocks.sql.parser.StarRocksParser.RelationsContext context) {
+        return context.relation().stream()
+                .map(relationContext -> isLateralRelation(context, relationContext))
+                .collect(Collectors.toList());
+    }
+
+    private static boolean isLateralRelation(com.starrocks.sql.parser.StarRocksParser.RelationsContext context,
+                                             com.starrocks.sql.parser.StarRocksParser.RelationContext relationContext) {
+        ParseTree previous = context.getChild(context.children.indexOf(relationContext) - 1);
+        return previous instanceof TerminalNode &&
+                ((TerminalNode) previous).getSymbol().getType() == com.starrocks.sql.parser.StarRocksLexer.LATERAL;
+    }
+
     @Override
     public ParseNode visitQuerySpecification(com.starrocks.sql.parser.StarRocksParser.QuerySpecificationContext context) {
         Relation from = null;
         List<SelectListItem> selectItems = visit(context.selectItem(), SelectListItem.class);
 
-        if (context.fromClause() instanceof com.starrocks.sql.parser.StarRocksParser.DualContext) {
+        com.starrocks.sql.parser.StarRocksParser.FromContext fromContext =
+                context.fromClause() instanceof com.starrocks.sql.parser.StarRocksParser.FromContext
+                        ? (com.starrocks.sql.parser.StarRocksParser.FromContext) context.fromClause() : null;
+        // SELECT * reads the columns of a FROM clause: without one (FROM DUAL or no FROM at all) it would
+        // expand to the hidden column of the single dual row and return a made-up NULL
+        if (fromContext == null || fromContext.relations() == null) {
             for (SelectListItem item : selectItems) {
                 if (item.isStar()) {
                     throw new ParsingException(PARSER_ERROR_MSG.noTableUsed(), item.getPos());
                 }
             }
-        } else {
-            com.starrocks.sql.parser.StarRocksParser.FromContext fromContext =
-                    (com.starrocks.sql.parser.StarRocksParser.FromContext) context.fromClause();
+        }
+        if (fromContext != null) {
             if (fromContext.relations() != null) {
-                List<Relation> relations = visit(fromContext.relations().relation(), Relation.class);
-                Iterator<Relation> iterator = relations.iterator();
-                Relation relation = iterator.next();
-                while (iterator.hasNext()) {
-                    Relation next = iterator.next();
-                    relation = new JoinRelation(null, relation, next, null, false);
-                }
-                from = relation;
+                from = relationsToJoinRelation(fromContext.relations());
             }
 
             if (fromContext.pivotClause() != null) {
@@ -6387,12 +6552,22 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
 
     @Override
     public ParseNode visitRollup(com.starrocks.sql.parser.StarRocksParser.RollupContext context) {
+        if (context.expressionList() == null) {
+            // the grammar accepts an empty list, but ROLLUP needs at least one grouping column
+            throw new ParsingException("ROLLUP () needs at least one expression",
+                    createPos(context));
+        }
         List<Expr> groupingExprs = visit(context.expressionList().expression(), Expr.class);
         return new GroupByClause(new ArrayList<>(groupingExprs), GroupByClause.GroupingType.ROLLUP, createPos(context));
     }
 
     @Override
     public ParseNode visitCube(com.starrocks.sql.parser.StarRocksParser.CubeContext context) {
+        if (context.expressionList() == null) {
+            // the grammar accepts an empty list, but CUBE needs at least one grouping column
+            throw new ParsingException("CUBE () needs at least one expression",
+                    createPos(context));
+        }
         List<Expr> groupingExprs = visit(context.expressionList().expression(), Expr.class);
         return new GroupByClause(new ArrayList<>(groupingExprs), GroupByClause.GroupingType.CUBE, createPos(context));
     }
@@ -6550,17 +6725,7 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
 
     @Override
     public ParseNode visitParenthesizedRelation(com.starrocks.sql.parser.StarRocksParser.ParenthesizedRelationContext context) {
-        if (context.relations().relation().size() == 1) {
-            return visit(context.relations().relation().get(0));
-        } else {
-            List<Relation> relations = visit(context.relations().relation(), Relation.class);
-            Iterator<Relation> iterator = relations.iterator();
-            Relation relation = iterator.next();
-            while (iterator.hasNext()) {
-                relation = new JoinRelation(null, relation, iterator.next(), null, false);
-            }
-            return relation;
-        }
+        return relationsToJoinRelation(context.relations());
     }
 
     @Override
@@ -7699,6 +7864,16 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
     }
 
     @Override
+    public ParseNode visitAlterGroupProviderStatement(
+            com.starrocks.sql.parser.StarRocksParser.AlterGroupProviderStatementContext context) {
+        String name = ((Identifier) visit(context.identifier())).getValue();
+        // Case-sensitive like CREATE GROUP PROVIDER: property values (DNs, filters, passwords) must not be
+        // folded. The list may legally be empty here - the analyzer turns that into a readable error.
+        Map<String, String> properties = getProperties(context.property(), false);
+        return new AlterGroupProviderStmt(name, properties, createPos(context));
+    }
+
+    @Override
     public ParseNode visitShowCreateGroupProviderStatement(
             com.starrocks.sql.parser.StarRocksParser.ShowCreateGroupProviderStatementContext context) {
         String name = ((Identifier) visit(context.identifier())).getValue();
@@ -8115,8 +8290,8 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
     @Override
     public ParseNode visitOdbcFunctionCallExpression(
             com.starrocks.sql.parser.StarRocksParser.OdbcFunctionCallExpressionContext context) {
-        FunctionCallExpr functionCallExpr = (FunctionCallExpr) visit(context.functionCall());
-        OdbcScalarFunctionCall odbcScalarFunctionCall = new OdbcScalarFunctionCall(functionCallExpr);
+        Expr function = (Expr) visit(context.functionCall());
+        OdbcScalarFunctionCall odbcScalarFunctionCall = new OdbcScalarFunctionCall(function);
         return odbcScalarFunctionCall.mappingFunction();
     }
 
@@ -8280,12 +8455,14 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         }
 
         if (ArithmeticExpr.isArithmeticExpr(functionName)) {
-            if (context.expression().size() < 1) {
+            // Every function here is a binary operator: with any other number of arguments the extra ones would be
+            // dropped, or the missing operand left null.
+            if (context.expression().size() != 2) {
                 throw new ParsingException(PARSER_ERROR_MSG.wrongNumOfArgs(functionName), pos);
             }
 
             Expr e1 = (Expr) visit(context.expression(0));
-            Expr e2 = context.expression().size() > 1 ? (Expr) visit(context.expression(1)) : null;
+            Expr e2 = (Expr) visit(context.expression(1));
             return new ArithmeticExpr(ArithmeticExpr.getArithmeticOperator(functionName), e1, e2, pos);
         }
 
@@ -8355,6 +8532,9 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
                 exprs.add(e1);
                 addArgumentUseTypeInt(e2, exprs);
                 addArgumentUseTypeInt(e3, exprs);
+            } else {
+                // keep the arguments, so that function lookup reports the signature the user wrote
+                exprs = visit(context.expression(), Expr.class);
             }
             return new FunctionCallExpr(fullFunctionName, exprs, pos);
         }
@@ -8376,10 +8556,12 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
 
         FunctionCallExpr functionCallExpr = new FunctionCallExpr(fullFunctionName,
                 new FunctionParams(false, visit(context.expression(), Expr.class)), pos);
+        // Rewrite the syntax sugars (e.g. boolor_agg -> bool_or) before the OVER clause, as an aggregate call does.
+        functionCallExpr = SyntaxSugars.parse(functionCallExpr);
         if (context.over() != null) {
             return buildOverClause(functionCallExpr, context.over(), pos);
         }
-        return SyntaxSugars.parse(functionCallExpr);
+        return functionCallExpr;
     }
 
     @Override
@@ -8507,6 +8689,16 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
                     isStar ? FunctionParams.createStarParam() : new FunctionParams(isDistinct, exprs, orderByElements),
                     pos);
 
+        } else if (isGroupConcat) {
+            // There is no group_concat_if. group_concat drops a row when any of its value arguments is NULL, so
+            // group_concat(x, y) FILTER (WHERE c) is group_concat(if(c, x, NULL), y). Only the first value is
+            // wrapped, so the predicate is evaluated once per row even when it is non-deterministic; the other
+            // values, the separator and the ORDER BY items are kept as they are (RB-1116)
+            Expr booleanExpr = (Expr) visit(context.filter().expression());
+            exprs.set(0, new FunctionCallExpr(FunctionSet.IF,
+                    Lists.newArrayList(booleanExpr, exprs.get(0), new NullLiteral()), pos));
+            functionCallExpr = new FunctionCallExpr(functionName,
+                    new FunctionParams(isDistinct, exprs, orderByElements), pos);
         } else {
             // convert agg filter to agg_if
             boolean isCountFunc = functionName.equalsIgnoreCase(FunctionSet.COUNT);
@@ -8838,20 +9030,7 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
 
     @Override
     public ParseNode visitString(com.starrocks.sql.parser.StarRocksParser.StringContext context) {
-        String quotedString;
-        NodePosition pos = createPos(context);
-        if (context.SINGLE_QUOTED_TEXT() != null) {
-            quotedString = context.SINGLE_QUOTED_TEXT().getText();
-            // For support mysql embedded quotation
-            // In a single-quoted string, two single-quotes are combined into one single-quote
-            quotedString = quotedString.substring(1, quotedString.length() - 1).replace("''", "'");
-        } else {
-            quotedString = context.DOUBLE_QUOTED_TEXT().getText();
-            // For support mysql embedded quotation
-            // In a double-quoted string, two double-quotes are combined into one double-quote
-            quotedString = quotedString.substring(1, quotedString.length() - 1).replace("\"\"", "\"");
-        }
-        return new StringLiteral(escapeBackSlash(quotedString), pos);
+        return new StringLiteral(AstBuilderUtils.decodeStringLiteral(context.getStart().getText()), createPos(context));
     }
 
     @Override
@@ -8863,48 +9042,6 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
             quotedText = context.BINARY_DOUBLE_QUOTED_TEXT().getText();
         }
         return new VarBinaryLiteral(quotedText.substring(2, quotedText.length() - 1), createPos(context));
-    }
-
-    private static String escapeBackSlash(String str) {
-        StringWriter writer = new StringWriter();
-        int strLen = str.length();
-        for (int i = 0; i < strLen; ++i) {
-            char c = str.charAt(i);
-            if (c == '\\' && (i + 1) < strLen) {
-                switch (str.charAt(i + 1)) {
-                    case 'n':
-                        writer.append('\n');
-                        break;
-                    case 't':
-                        writer.append('\t');
-                        break;
-                    case 'r':
-                        writer.append('\r');
-                        break;
-                    case 'b':
-                        writer.append('\b');
-                        break;
-                    case '0':
-                        writer.append('\0'); // Ascii null
-                        break;
-                    case 'Z': // ^Z must be escaped on Win32
-                        writer.append('\032');
-                        break;
-                    case '_':
-                    case '%':
-                        writer.append('\\'); // remember prefix for wildcard
-                        /* Fall through */
-                    default:
-                        writer.append(str.charAt(i + 1));
-                        break;
-                }
-                i++;
-            } else {
-                writer.append(c);
-            }
-        }
-
-        return writer.toString();
     }
 
     @Override
@@ -9089,6 +9226,10 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
             }
             expr = new MapExpr(AnyMapType.ANY_MAP, exprs); // key expr, value expr.
         }
+        if (expr == null) {
+            // the grammar accepts an empty lambda body, as in (x) -> ()
+            throw new ParsingException("The body of a lambda function cannot be empty", createPos(context));
+        }
         arguments.add(expr); // put lambda body to the first argument
         for (int i = 0; i < names.size(); ++i) {
             arguments.add(new LambdaArgument(names.get(i)));
@@ -9206,7 +9347,13 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         } else if (ctx.string() != null) {
             alias = ((StringLiteral) visit(ctx.string())).getStringValue();
         }
-        FunctionCallExpr functionCallExpr = (FunctionCallExpr) visit(ctx.functionCall());
+        // functionCall also covers window functions (OVER), which are an AnalyticExpr, not a
+        // FunctionCallExpr; a window function is not an aggregate measure
+        ParseNode measure = visit(ctx.functionCall());
+        if (!(measure instanceof FunctionCallExpr functionCallExpr)) {
+            throw new ParsingException("Measure expression in PIVOT must use aggregate function",
+                    createPos(ctx.functionCall()));
+        }
         return new PivotAggregation(functionCallExpr, alias, createPos(ctx));
     }
 
@@ -9274,7 +9421,8 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         List<PartitionDesc> partitionDescList = new ArrayList<>();
         com.starrocks.sql.parser.StarRocksParser.IdentifierListContext identifierListContext = context.identifierList();
         if (context.functionCall() != null) {
-            FunctionCallExpr functionCallExpr = (FunctionCallExpr) visit(context.functionCall());
+            FunctionCallExpr functionCallExpr =
+                    getPartitionFunctionCallExpr(visit(context.functionCall()), createPos(context));
             String functionName = functionCallExpr.getFunctionName();
             // except date_trunc, time_slice, str_to_date use generated column as partition column
             if (!FunctionSet.DATE_TRUNC.equals(functionName) && !FunctionSet.TIME_SLICE.equals(functionName)
@@ -9298,7 +9446,8 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
                         Identifier identifier = (Identifier) visit(partitionExpr.identifier());
                         multiDescList.add(identifier);
                     } else if (partitionExpr.functionCall() != null) {
-                        FunctionCallExpr expr = (FunctionCallExpr) visit(partitionExpr.functionCall());
+                        FunctionCallExpr expr =
+                                getPartitionFunctionCallExpr(visit(partitionExpr.functionCall()), createPos(context));
                         multiDescList.add(expr);
                     } else {
                         throw new ParsingException("Partition column list is empty", createPos(context));
@@ -9484,8 +9633,8 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         } else if (context.IMMEDIATE() != null) {
             refreshMoment = RefreshSchemeClause.RefreshMoment.IMMEDIATE;
         }
-        // SCHEDULE is the preferred keyword; ASYNC is kept as a synonym for compatibility.
-        if (context.ASYNC() != null || context.SCHEDULE() != null) {
+        // SCHEDULE / ON_CHANGE are the preferred keywords; ASYNC is the legacy synonym for both.
+        if (context.ASYNC() != null || context.SCHEDULE() != null || context.ON_CHANGE() != null) {
             boolean defineStartTime = false;
             if (context.START() != null) {
                 NodePosition timePos = createPos(context.string());
@@ -9854,6 +10003,15 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         }
     }
 
+    // Hierarchy: catalog.database.table. TableRef only keeps the first part as catalog and the
+    // last two parts as database and table, so a longer name would silently drop the middle parts.
+    private static void checkTableNameParts(QualifiedName qualifiedName, NodePosition pos) {
+        int size = qualifiedName.getParts().size();
+        if (size < 1 || size > 3) {
+            throw new ParsingException(PARSER_ERROR_MSG.invalidTableFormat(qualifiedName.toString()), pos);
+        }
+    }
+
     private TableName qualifiedNameToTableName(QualifiedName qualifiedName) {
         // Hierarchy: catalog.database.table
         List<String> parts = qualifiedName.getParts();
@@ -10081,7 +10239,7 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
             } else {
                 key = metaKeyContext.getText();
             }
-            String alias = ((Identifier) visit(itemContext.alias)).getValue();
+            String alias = itemContext.alias == null ? key : ((Identifier) visit(itemContext.alias)).getValue();
             items.add(new ImportMetadataStmt.Item(key, alias, createPos(itemContext)));
         }
         return new ImportMetadataStmt(items, createPos(context));

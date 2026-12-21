@@ -38,6 +38,8 @@ import com.google.common.collect.Maps;
 import com.google.gson.Gson;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.credential.CloudConfiguration;
+import com.starrocks.persist.proto.FunctionPB;
+import com.starrocks.persist.proto.ScalarFunctionPB;
 import com.starrocks.sql.ast.CreateFunctionStmt;
 import com.starrocks.sql.ast.HdfsURI;
 import com.starrocks.thrift.TFunction;
@@ -47,6 +49,7 @@ import com.starrocks.type.Type;
 import org.apache.logging.log4j.util.Strings;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -68,6 +71,10 @@ public class ScalarFunction extends Function {
     private boolean isolationType = true;
     @SerializedName(value = "content")
     private String content;
+    // For Python UDFs: user-provided Arrow Flight worker service URL. When set, the BE connects to
+    // this external worker instead of spawning a local one. The user owns its lifecycle/isolation.
+    @SerializedName(value = "serviceUrl")
+    private String serviceUrl;
 
     // Only used for serialization
     protected ScalarFunction() {
@@ -104,6 +111,49 @@ public class ScalarFunction extends Function {
         closeFnSymbol = other.closeFnSymbol;
         isolationType = other.isolationType;
         content = other.content;
+        serviceUrl = other.serviceUrl;
+    }
+
+    @Override
+    protected void fillProtoVariant(FunctionPB.Builder builder) {
+        ScalarFunctionPB.Builder scalar = ScalarFunctionPB.newBuilder().setIsolated(isolationType);
+        if (symbolName != null) {
+            scalar.setSymbolName(symbolName);
+        }
+        if (prepareFnSymbol != null) {
+            scalar.setPrepareFnSymbol(prepareFnSymbol);
+        }
+        if (closeFnSymbol != null) {
+            scalar.setCloseFnSymbol(closeFnSymbol);
+        }
+        if (content != null) {
+            scalar.setContent(content);
+        }
+        if (serviceUrl != null) {
+            scalar.setServiceUrl(serviceUrl);
+        }
+        builder.setKind(FunctionPB.Kind.SCALAR).setScalar(scalar);
+    }
+
+    void fillFromVariantProto(ScalarFunctionPB pb) {
+        if (pb.hasSymbolName()) {
+            symbolName = pb.getSymbolName();
+        }
+        if (pb.hasPrepareFnSymbol()) {
+            prepareFnSymbol = pb.getPrepareFnSymbol();
+        }
+        if (pb.hasCloseFnSymbol()) {
+            closeFnSymbol = pb.getCloseFnSymbol();
+        }
+        if (pb.hasIsolated()) {
+            isolationType = pb.getIsolated();
+        }
+        if (pb.hasContent()) {
+            content = pb.getContent();
+        }
+        if (pb.hasServiceUrl()) {
+            serviceUrl = pb.getServiceUrl();
+        }
     }
 
     public static ScalarFunction createVectorizedBuiltin(long fid,
@@ -185,6 +235,8 @@ public class ScalarFunction extends Function {
         newFn.setId(this.getId());
         newFn.setUserVisible(this.isUserVisible());
         newFn.setAggStateDesc(this.getAggStateDesc());
+        newFn.setArgNames(this.getArgNames() == null ? null : Arrays.asList(this.getArgNames()));
+        newFn.setDefaultNamedArgs(this.getDefaultNamedArgs());
         return newFn;
     }
 
@@ -224,6 +276,14 @@ public class ScalarFunction extends Function {
         this.content = content;
     }
 
+    public void setServiceUrl(String serviceUrl) {
+        this.serviceUrl = serviceUrl;
+    }
+
+    public String getServiceUrl() {
+        return serviceUrl;
+    }
+
     @Override
     public String toSql(boolean ifNotExists) {
         StringBuilder sb = new StringBuilder();
@@ -257,6 +317,9 @@ public class ScalarFunction extends Function {
         if (!Strings.isEmpty(getInputType())) {
             props.put(CreateFunctionStmt.INPUT_TYPE, getInputType());
         }
+        if (!Strings.isEmpty(getServiceUrl())) {
+            props.put(CreateFunctionStmt.SERVICE_URL_KEY, getServiceUrl());
+        }
         // Default isolation is isolated (true); only emit the property when explicitly shared.
         if (!isolationType) {
             props.put(CreateFunctionStmt.ISOLATION_KEY, CreateFunctionStmt.ISOLATION_SHARED);
@@ -279,6 +342,9 @@ public class ScalarFunction extends Function {
         fn.setIsolated(isolationType);
         if (content != null) {
             fn.setContent(content);
+        }
+        if (serviceUrl != null) {
+            fn.setService_url(serviceUrl);
         }
         return fn;
     }
@@ -317,6 +383,7 @@ public class ScalarFunction extends Function {
         boolean isolation;
         String inputType;
         String content;
+        String serviceUrl;
 
         private ScalarFunctionBuilder(TFunctionBinaryType binaryType) {
             this.binaryType = binaryType;
@@ -371,6 +438,11 @@ public class ScalarFunction extends Function {
             return this;
         }
 
+        public ScalarFunction.ScalarFunctionBuilder serviceUrl(String serviceUrl) {
+            this.serviceUrl = serviceUrl;
+            return this;
+        }
+
         public ScalarFunction build() {
             ScalarFunction scalarFunction = new ScalarFunction(name, argTypes, retType, hasVarArgs);
             scalarFunction.setBinaryType(binaryType);
@@ -378,6 +450,7 @@ public class ScalarFunction extends Function {
             scalarFunction.setIsolationType(isolation);
             scalarFunction.setInputType(inputType);
             scalarFunction.setContent(content);
+            scalarFunction.setServiceUrl(serviceUrl);
             if (objectFile != null) {
                 scalarFunction.setLocation(new HdfsURI(objectFile));
             }

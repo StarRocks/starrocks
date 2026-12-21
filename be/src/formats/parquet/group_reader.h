@@ -40,6 +40,7 @@
 #include "gen_cpp/parquet_types.h"
 #include "runtime/descriptors.h"
 #include "storage_primitive/range.h"
+#include "storage_primitive/runtime_filter_predicate.h"
 
 namespace starrocks {
 class RandomAccessFile;
@@ -81,7 +82,7 @@ struct GroupReaderParam {
 
     // Non-owning pointer to the scanner context. Provides access to all
     // context-derived fields (partition columns, not-existed slots, options,
-    // global dicts, etc.) without copying them into every GroupReaderParam.
+    // etc.) without copying them into every GroupReaderParam.
     // Always non-null when used from FileReader; may be null in unit tests.
     // Non-const because unit tests need to populate the context fields after
     // construction; GroupReader treats it as read-only by convention.
@@ -182,10 +183,19 @@ private:
     //    conjuncts (conditional).  Returns true if rows survive.
     StatusOr<bool> _evaluate_variant_predicates(const Range<uint64_t>& r, RowGroupScanState& state);
 
+    // 4.1 Probe join runtime filters against decoded rows, ANDing into chunk_filter
+    //     so non-matching rows are dropped before lazy columns are materialized.
+    //     Returns true if rows survive.
+    StatusOr<bool> _evaluate_runtime_filters(const Range<uint64_t>& r, RowGroupScanState& state);
+
     // 5. Apply combined chunk_filter, compute post-filter range (internal),
     //    and backfill lazy physical columns + lazy variant sources.
     //    Returns true if rows survive filtering; false to skip this range.
     StatusOr<bool> _filter_and_backfill_lazy(const Range<uint64_t>& r, RowGroupScanState& state);
+
+    // Build the subset of scan_ctx->runtime_filter_preds that this row group can
+    // actually serve. Called once per row group after column classification.
+    void _setup_runtime_filter_predicates();
 
     // 6. Emit output: variant projections → physical columns into destination chunk.
     Status _emit_output_columns(RowGroupScanState& state, ChunkPtr* chunk, size_t* row_count);
@@ -194,11 +204,14 @@ private:
 
     // row group meta
     const tparquet::RowGroup* _row_group_metadata = nullptr;
+    int _row_group_number = 0;
     int64_t _row_group_first_row = 0;
     SkipRowsContextPtr _skip_rows_ctx;
 
     // column readers for column chunk in row group
     std::unordered_map<SlotId, std::unique_ptr<ColumnReader>> _column_readers;
+    // Own the initial-default values the FixedValueColumnReaders of not existed columns point into.
+    std::vector<ColumnPtr> _not_existed_default_columns;
 
     // Column materialization layer over ColumnReaders. Predicate classification
     // still lives in GroupReader until the next refactor steps.
@@ -210,6 +223,23 @@ private:
     // dict value is empty after conjunct eval, file group can be skipped
     bool _is_group_filtered = false;
 
+    // ── Join runtime filter pushdown ───────────────────────────────────────
+    // Per-row-group subset of scan_ctx->runtime_filter_preds, holding only the
+    // predicates whose probe column this row group can supply. The subset is
+    // required for correctness -- RuntimeFilterPredicates::evaluate() looks up every
+    // predicate's column, so a predicate we cannot serve must not be in the list, and
+    // which columns exist differs per file after schema evolution. The predicate
+    // objects themselves are shared with the scanner context; only this container
+    // (which carries the adaptive-sampling state) is per-GroupReader.
+    RuntimeFilterPredicates _rf_predicates;
+    // Probe columns, in predicate order. `is_active` selects where the decoded column
+    // comes from: the active chunk, or an on-demand materialize_slot() lazy read.
+    struct RuntimeFilterProbeColumn {
+        SlotId slot_id;
+        bool is_active;
+    };
+    std::vector<RuntimeFilterProbeColumn> _rf_probe_columns;
+
     // param for read row group
     const GroupReaderParam& _param;
 
@@ -218,8 +248,6 @@ private:
     ColumnReaderOptions _column_reader_opts;
 
     int64_t _end_offset = 0;
-
-    bool _global_dict_applied_in_group = false;
 
     SparseRange<uint64_t> _range;
     SparseRangeIterator<uint64_t> _range_iter;

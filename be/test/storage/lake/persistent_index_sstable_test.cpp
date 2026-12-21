@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <ctime>
 #include <map>
 #include <set>
@@ -121,6 +122,153 @@ TEST_F(PersistentIndexSstableTest, test_generate_sst_seek_and_check) {
         ASSERT_TRUE(exp_val == cur_val);
     }
     delete iter;
+}
+
+// Delta-encoding the index block keeps every lookup result and shrinks the resident index block. The keys share a
+// long prefix, like a composite primary key whose leading columns have few distinct values.
+TEST_F(PersistentIndexSstableTest, test_index_block_restart_interval) {
+    const int N = 50000;
+    auto key_of = [](int i) { return fmt::format("shard07_rev{:08}_type_gamma_event_{:032X}", i / 10, i * 2); };
+    auto build = [&](int restart_interval, const std::string& filename) {
+        sstable::Options options;
+        options.index_block_restart_interval = restart_interval;
+        ASSIGN_OR_ABORT(auto file, fs::new_writable_file(lake::join_path(kTestDir, filename)));
+        sstable::TableBuilder builder(options, file.get());
+        for (int i = 0; i < N; i++) {
+            IndexValue val(i);
+            CHECK_OK(builder.Add(Slice(key_of(i)), Slice(val.v, 8)));
+        }
+        CHECK_OK(builder.Finish());
+        return builder.FileSize();
+    };
+    const uint64_t full_size = build(1, "restart_1.sst");
+    const uint64_t delta_size = build(16, "restart_16.sst");
+    ASSIGN_OR_ABORT(auto full_file, fs::new_random_access_file(lake::join_path(kTestDir, "restart_1.sst")));
+    ASSIGN_OR_ABORT(auto delta_file, fs::new_random_access_file(lake::join_path(kTestDir, "restart_16.sst")));
+    sstable::Options read_options;
+    std::unique_ptr<sstable::Table> full;
+    std::unique_ptr<sstable::Table> delta;
+    ASSERT_OK(sstable::Table::Open(read_options, full_file.get(), full_size, full));
+    ASSERT_OK(sstable::Table::Open(read_options, delta_file.get(), delta_size, delta));
+    // The index keys are separators shortened to the first byte that differs from the next block, so only part of
+    // each entry is a shared prefix. Expect at least 20% fewer bytes.
+    EXPECT_LT(delta->index_block_memory_usage() * 5, full->index_block_memory_usage() * 4);
+
+    // Every key present, plus a key in each gap and past both ends, which must all miss.
+    std::vector<std::string> keys;
+    for (int i = 0; i < N; i++) {
+        keys.push_back(key_of(i));
+        keys.push_back(fmt::format("shard07_rev{:08}_type_gamma_event_{:032X}", i / 10, i * 2 + 1));
+    }
+    keys.emplace_back("shard06");
+    keys.emplace_back("shard08");
+    std::sort(keys.begin(), keys.end());
+    std::vector<Slice> slices(keys.begin(), keys.end());
+    std::set<size_t> all;
+    for (size_t i = 0; i < keys.size(); i++) {
+        all.insert(i);
+    }
+    std::vector<std::string> full_values(keys.size());
+    std::vector<std::string> delta_values(keys.size());
+    sstable::ReadOptions ropts;
+    ASSERT_OK(full->MultiGet(ropts, slices.data(), all.begin(), all.end(), &full_values));
+    ASSERT_OK(delta->MultiGet(ropts, slices.data(), all.begin(), all.end(), &delta_values));
+    size_t found = 0;
+    for (size_t i = 0; i < keys.size(); i++) {
+        ASSERT_EQ(full_values[i], delta_values[i]) << keys[i];
+        found += !delta_values[i].empty();
+    }
+    ASSERT_EQ(N, found);
+
+    // Seek and a full scan go through the same index block.
+    std::unique_ptr<sstable::Iterator> iter(delta->NewIterator(ropts));
+    for (int i = 0; i < N; i += 997) {
+        iter->Seek(fmt::format("shard07_rev{:08}_type_gamma_event_{:032X}", i / 10, i * 2 - 1));
+        ASSERT_TRUE(iter->Valid());
+        ASSERT_EQ(key_of(i), iter->key().to_string());
+    }
+    int scanned = 0;
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+        ASSERT_EQ(key_of(scanned), iter->key().to_string());
+        scanned++;
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(N, scanned);
+}
+
+// The memtable flush and the tombstone writer follow enable_pk_index_sstable_index_block_prefix_compression.
+TEST_F(PersistentIndexSstableTest, test_index_block_restart_interval_config) {
+    const int N = 50000;
+    std::vector<std::string> keys;
+    phmap::btree_map<std::string, IndexValueWithVer, std::less<>> map;
+    for (int i = 0; i < N; i++) {
+        keys.push_back(fmt::format("shard07_rev{:08}_type_gamma_event_{:032X}", i / 10, i));
+        map.emplace(keys.back(), std::make_pair(100, IndexValue(i)));
+    }
+    std::vector<Slice> slices(keys.begin(), keys.end());
+    std::unique_ptr<Cache> cache(new_lru_cache(100));
+    int file_seq = 0;
+    auto index_block_bytes = [&](bool prefix_compression, bool tombstone) {
+        const bool old = config::enable_pk_index_sstable_index_block_prefix_compression;
+        config::enable_pk_index_sstable_index_block_prefix_compression = prefix_compression;
+        DeferOp restore([&]() { config::enable_pk_index_sstable_index_block_prefix_compression = old; });
+        const std::string filename =
+                fmt::format("restart_config_{}_{}_{}.sst", prefix_compression, tombstone, file_seq++);
+        ASSIGN_OR_ABORT(auto wf, fs::new_writable_file(lake::join_path(kTestDir, filename)));
+        uint64_t filesize = 0;
+        PersistentIndexSstableRangePB range_pb;
+        if (tombstone) {
+            CHECK_OK(PersistentIndexSstable::build_tombstone_sstable(slices.data(), slices.size(), 100, wf.get(),
+                                                                     &filesize, &range_pb));
+        } else {
+            CHECK_OK(PersistentIndexSstable::build_sstable(map, wf.get(), &filesize, &range_pb));
+        }
+        CHECK_OK(wf->close());
+        ASSIGN_OR_ABORT(auto rf, fs::new_random_access_file(lake::join_path(kTestDir, filename)));
+        PersistentIndexSstablePB sstable_pb;
+        sstable_pb.set_filename(filename);
+        sstable_pb.set_filesize(filesize);
+        sstable_pb.mutable_range()->CopyFrom(range_pb);
+        sstable_pb.mutable_fileset_id()->CopyFrom(UniqueId::gen_uid().to_proto());
+        auto sst = std::make_unique<PersistentIndexSstable>();
+        CHECK_OK(sst->init(std::move(rf), sstable_pb, cache.get()));
+        return sst->index_block_memory_usage();
+    };
+    // Off by default: every index key is stored whole, as before.
+    EXPECT_FALSE(config::enable_pk_index_sstable_index_block_prefix_compression);
+    EXPECT_EQ(1, PersistentIndexSstable::index_block_restart_interval());
+    EXPECT_LT(index_block_bytes(true, false) * 5, index_block_bytes(false, false) * 4);
+    EXPECT_LT(index_block_bytes(true, true) * 5, index_block_bytes(false, true) * 4);
+}
+
+TEST_F(PersistentIndexSstableTest, test_sample_data_keys_returns_complete_keys) {
+    constexpr int kNumKeys = 10000;
+    const std::string filename = "test_sample_data_keys.sst";
+    ASSIGN_OR_ABORT(auto file, fs::new_writable_file(lake::join_path(kTestDir, filename)));
+    phmap::btree_map<std::string, IndexValueWithVer, std::less<>> entries;
+    for (int i = 0; i < kNumKeys; ++i) {
+        entries.emplace(fmt::format("sample_key_{:016X}", i), std::make_pair(100, IndexValue(i)));
+    }
+
+    uint64_t file_size = 0;
+    PersistentIndexSstableRangePB range;
+    ASSERT_OK(PersistentIndexSstable::build_sstable(entries, file.get(), &file_size, &range));
+
+    ASSIGN_OR_ABORT(auto read_file, fs::new_random_access_file(lake::join_path(kTestDir, filename)));
+    PersistentIndexSstablePB sstable_pb;
+    sstable_pb.set_filename(filename);
+    sstable_pb.set_filesize(file_size);
+    sstable_pb.mutable_range()->CopyFrom(range);
+    auto sstable = std::make_unique<PersistentIndexSstable>();
+    ASSERT_OK(sstable->init(std::move(read_file), sstable_pb, nullptr, false));
+
+    std::vector<std::string> samples;
+    // Empty bounds are unbounded on that side, i.e. sample the whole table.
+    ASSERT_OK(sstable->sample_data_keys(&samples, Slice(), Slice(), 1));
+    ASSERT_FALSE(samples.empty());
+    for (const auto& sample : samples) {
+        EXPECT_NE(entries.end(), entries.find(sample)) << "sampled an index separator rather than a data key";
+    }
 }
 
 TEST_F(PersistentIndexSstableTest, test_merge) {
@@ -692,7 +840,7 @@ TEST_F(PersistentIndexSstableTest, test_metric_sst_open_read_error) {
 TEST_F(PersistentIndexSstableTest, test_sst_open_retry_after_clear_corrupted_cache) {
     auto location_provider = std::make_shared<FixedLocationProvider>(kTestDir);
     auto metadata = std::make_shared<TabletMetadata>();
-    TabletManager tablet_mgr(location_provider, 1024);
+    TabletManager tablet_mgr(location_provider, 1024, 1024);
     metadata->set_id(10001);
     ASSERT_OK(fs::create_directories(lake::join_path(kTestDir, lake::kSegmentDirectoryName)));
 
@@ -713,6 +861,9 @@ TEST_F(PersistentIndexSstableTest, test_sst_open_retry_after_clear_corrupted_cac
     });
     SyncPoint::GetInstance()->SetCallBack("PersistentIndexSstable::drop_corrupted_cache",
                                           [](void* arg) { *(Status*)arg = Status::OK(); });
+    std::vector<FileInfo> reopened;
+    SyncPoint::GetInstance()->SetCallBack("PersistentIndexSstable::open_sstable_file",
+                                          [&](void* arg) { reopened.push_back(*static_cast<FileInfo*>(arg)); });
     SyncPoint::GetInstance()->EnableProcessing();
 
     auto sst = std::make_unique<PersistentIndexSstable>();
@@ -724,12 +875,66 @@ TEST_F(PersistentIndexSstableTest, test_sst_open_retry_after_clear_corrupted_cac
 
     SyncPoint::GetInstance()->ClearCallBack("PersistentIndexSstable::init:table_open_error");
     SyncPoint::GetInstance()->ClearCallBack("PersistentIndexSstable::drop_corrupted_cache");
+    SyncPoint::GetInstance()->ClearCallBack("PersistentIndexSstable::open_sstable_file");
     SyncPoint::GetInstance()->DisableProcessing();
     config::lake_clear_corrupted_cache_data = old;
 
     ASSERT_OK(st);
+    // The file opened again after the cache drop carries the recorded size too.
+    ASSERT_EQ(1, reopened.size());
+    ASSERT_EQ(path, reopened[0].path);
+    ASSERT_EQ(static_cast<int64_t>(filesize), reopened[0].size.value_or(-1));
 }
 #endif // USE_STAROS && !BUILD_FORMAT_LIB
+
+// Every open of a PK index sstable hands the size recorded in the metadata to the filesystem. Without
+// it a shared-data read looks the size up, which is a synchronous HEAD request to the object storage
+// when the star cache does not hold the size; multi_get opens the file once per call.
+TEST_F(PersistentIndexSstableTest, test_open_sstable_file_passes_recorded_size) {
+    const std::string filename = "open_passes_recorded_size.sst";
+    const std::string path = lake::join_path(kTestDir, filename);
+    uint64_t filesize = 0;
+    build_test_sst(path, &filesize);
+    ASSERT_GT(filesize, 0);
+
+    std::vector<FileInfo> opened;
+    SyncPoint::GetInstance()->SetCallBack("PersistentIndexSstable::open_sstable_file",
+                                          [&](void* arg) { opened.push_back(*static_cast<FileInfo*>(arg)); });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([]() {
+        SyncPoint::GetInstance()->ClearCallBack("PersistentIndexSstable::open_sstable_file");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+
+    std::unique_ptr<Cache> cache(new_lru_cache(1024));
+    PersistentIndexSstablePB sstable_pb;
+    sstable_pb.set_filename(filename);
+    sstable_pb.set_filesize(filesize);
+    ASSIGN_OR_ABORT(auto sst, PersistentIndexSstable::new_sstable(sstable_pb, path, cache.get()));
+
+    std::string key_str = fmt::format("key_{:04d}", 3);
+    Slice key(key_str);
+    KeyIndexSet key_indexes{0};
+    std::vector<IndexValue> values(1, IndexValue(NullIndexValue));
+    KeyIndexSet found;
+    ASSERT_OK(sst->multi_get(&key, key_indexes, -1, values.data(), &found));
+    ASSERT_EQ(1, found.size());
+    ASSERT_EQ(IndexValue(3), values[0]);
+
+    // One open by new_sstable and one by multi_get, both with the recorded size.
+    ASSERT_EQ(2, opened.size());
+    for (const auto& info : opened) {
+        ASSERT_EQ(path, info.path);
+        ASSERT_EQ(static_cast<int64_t>(filesize), info.size.value_or(-1));
+    }
+
+    // A size that is not positive is unknown: the file is opened without one and reads as before.
+    ASSIGN_OR_ABORT(auto rf, PersistentIndexSstable::open_sstable_file(RandomAccessFileOptions(), path, 0));
+    ASSERT_EQ(3, opened.size());
+    ASSERT_FALSE(opened.back().size.has_value());
+    ASSIGN_OR_ABORT(auto size, rf->get_size());
+    ASSERT_EQ(static_cast<int64_t>(filesize), size);
+}
 
 TEST_F(PersistentIndexSstableTest, test_metric_sst_multiget_read_error) {
     const std::string path = lake::join_path(kTestDir, "metric_multiget_error.sst");
@@ -805,6 +1010,78 @@ TEST_F(PersistentIndexSstableTest, test_multiget_retry_after_clear_corrupted_cac
     ASSERT_EQ(IndexValue(0), values[0]);
 }
 #endif // USE_STAROS && !BUILD_FORMAT_LIB
+
+// Flip a few bytes inside the first data block (data blocks start at file offset 0),
+// keeping the file tail (filter/index blocks and footer) intact so Table::Open still
+// succeeds and the corruption is only hit when the data block itself is read.
+static void corrupt_sst_data_block(const std::string& path) {
+    ASSIGN_OR_ABORT(auto rf, fs::new_random_access_file(path));
+    ASSIGN_OR_ABORT(auto file_size, rf->get_size());
+    std::string content(file_size, '\0');
+    ASSERT_OK(rf->read_at_fully(0, content.data(), file_size));
+    for (size_t i = 16; i < 24 && i < content.size(); i++) {
+        content[i] ^= 0xff;
+    }
+    WritableFileOptions opts;
+    opts.mode = FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE;
+    ASSIGN_OR_ABORT(auto wf, FileSystem::Default()->new_writable_file(opts, path));
+    ASSERT_OK(wf->append(Slice(content)));
+    ASSERT_OK(wf->close());
+}
+
+// A data block whose bytes were tampered with must surface as Corruption via the block
+// checksum, not be misparsed (the "bad block type" failure mode) or silently return
+// wrong index values.
+TEST_F(PersistentIndexSstableTest, test_multiget_detects_corrupted_data_block) {
+    bool old_verify = config::lake_pk_index_sst_verify_checksum;
+    config::lake_pk_index_sst_verify_checksum = true;
+    const std::string path = lake::join_path(kTestDir, "multiget_corrupted_block.sst");
+    uint64_t filesize = 0;
+    build_test_sst(path, &filesize);
+    corrupt_sst_data_block(path);
+
+    auto sst = std::make_unique<PersistentIndexSstable>();
+    ASSIGN_OR_ABORT(auto rf, fs::new_random_access_file(path));
+    PersistentIndexSstablePB sstable_pb;
+    sstable_pb.set_filename("multiget_corrupted_block.sst");
+    sstable_pb.set_filesize(filesize);
+    ASSERT_OK(sst->init(std::move(rf), sstable_pb, nullptr));
+
+    std::string key_str = fmt::format("key_{:04d}", 0);
+    Slice key(key_str);
+    KeyIndexSet key_indexes{0};
+    std::vector<IndexValue> values(1, IndexValue(NullIndexValue));
+    KeyIndexSet found;
+    auto st = sst->multi_get(&key, key_indexes, -1, values.data(), &found);
+    ASSERT_TRUE(st.is_corruption()) << st;
+    config::lake_pk_index_sst_verify_checksum = old_verify;
+}
+
+// The tablet-split sampling path (sample_data_keys) seeks real data blocks to fetch
+// the sampled keys; a tampered data block must fail as Corruption instead of feeding
+// wrong keys into the split points. The first separator always maps to the first data
+// block (sample_keys_in_range emits index 0 unconditionally), which is the block
+// corrupt_sst_data_block tampers with, so the failure is deterministic.
+TEST_F(PersistentIndexSstableTest, test_sample_data_keys_detects_corrupted_data_block) {
+    bool old_verify = config::lake_pk_index_sst_verify_checksum;
+    config::lake_pk_index_sst_verify_checksum = true;
+    const std::string path = lake::join_path(kTestDir, "sample_corrupted_block.sst");
+    uint64_t filesize = 0;
+    build_test_sst(path, &filesize);
+    corrupt_sst_data_block(path);
+
+    auto sst = std::make_unique<PersistentIndexSstable>();
+    ASSIGN_OR_ABORT(auto rf, fs::new_random_access_file(path));
+    PersistentIndexSstablePB sstable_pb;
+    sstable_pb.set_filename("sample_corrupted_block.sst");
+    sstable_pb.set_filesize(filesize);
+    ASSERT_OK(sst->init(std::move(rf), sstable_pb, nullptr));
+
+    std::vector<std::string> keys;
+    auto st = sst->sample_data_keys(&keys, Slice(), Slice(), /*max_samples=*/4);
+    ASSERT_TRUE(st.is_corruption()) << st;
+    config::lake_pk_index_sst_verify_checksum = old_verify;
+}
 
 // Tombstones are stored as (rssid=UINT32_MAX, rowid=UINT32_MAX) so that the
 // 64-bit packed value equals NullIndexValue on the way out. When the owning
@@ -934,9 +1211,9 @@ TEST_F(PersistentIndexSstableTest, test_multi_get_preserves_tombstones_with_shar
 namespace {
 
 // Wraps an underlying SeekableInputStream and reports synthetic IO statistics so a
-// shared-nothing UT can drive the local-disk vs remote breakdown that production
-// gets from starlet's CacheFs. Every successful read_at_fully contributes its byte
-// count to one bucket, selected by the mode passed at construction.
+// shared-nothing UT can drive the local-disk vs remote breakdown that production gets
+// from starlet's CacheFs. Every successful read contributes its byte count to one
+// bucket, selected by the mode passed at construction.
 class FakeStatsInputStream : public io::SeekableInputStreamWrapper {
 public:
     enum Mode { kAllLocal, kAllRemote };
@@ -979,39 +1256,6 @@ private:
     int64_t _io_count{0};
 };
 
-// Simulates the rare `_rf`-swap case where the second snapshot sees smaller counters
-// than the first (e.g., when retry-after-corruption replaces the underlying file).
-// First snapshot call returns inflated values; every subsequent call returns all zero.
-// `multi_get` must clamp the resulting negative delta to zero before incrementing the
-// trace metric — otherwise the metric would record a negative number.
-class SwappingStatsInputStream : public io::SeekableInputStreamWrapper {
-public:
-    static constexpr int64_t kInflatedBefore = 1 << 20;
-
-    explicit SwappingStatsInputStream(std::shared_ptr<io::SeekableInputStream> inner)
-            : io::SeekableInputStreamWrapper(inner.get(), kDontTakeOwnership), _inner(std::move(inner)) {}
-
-    Status read_at_fully(int64_t offset, void* out, int64_t count) override {
-        return _inner->read_at_fully(offset, out, count);
-    }
-    StatusOr<int64_t> read(void* data, int64_t count) override { return _inner->read(data, count); }
-
-    io::IoStatsSnapshot get_io_stats_snapshot() const override {
-        io::IoStatsSnapshot snap;
-        if (_call_count++ == 0) {
-            snap.bytes_read_local_disk = kInflatedBefore;
-            snap.bytes_read_remote = kInflatedBefore;
-            snap.io_count_local_disk = kInflatedBefore;
-            snap.io_count_remote = kInflatedBefore;
-        }
-        return snap;
-    }
-
-private:
-    std::shared_ptr<io::SeekableInputStream> _inner;
-    mutable int _call_count = 0;
-};
-
 // Trace stores counters keyed by `const char*` (pointer comparison), and the
 // literal we pass here may not share an address with the one inside
 // persistent_index_sstable.cpp across translation units. Match by string value
@@ -1025,16 +1269,29 @@ int64_t find_trace_metric(const std::map<const char*, int64_t>& metrics, std::st
     return 0;
 }
 
+// multi_get reads through a handle it opens itself, so the only way to give it a stream with
+// NumericStatistics is to swap that handle at the sync point right after it is opened. Returns
+// the DeferOp that tears the callback down.
+void install_fake_stats_handle(FakeStatsInputStream::Mode mode) {
+    SyncPoint::GetInstance()->SetCallBack("PersistentIndexSstable::multi_get:opened_file", [mode](void* arg) {
+        auto* rf = static_cast<std::unique_ptr<RandomAccessFile>*>(arg);
+        auto fake = std::make_shared<FakeStatsInputStream>((*rf)->stream(), mode);
+        *rf = std::make_unique<RandomAccessFile>(fake, (*rf)->filename());
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+}
+
+void clear_fake_stats_handle() {
+    SyncPoint::GetInstance()->ClearCallBack("PersistentIndexSstable::multi_get:opened_file");
+    SyncPoint::GetInstance()->DisableProcessing();
+}
+
+// Drive multi_get against a handle whose stream reports every read in one bucket, and assert the
+// trace counters break the misses down into that bucket and leave the other at zero. Without this
+// the four sstable_io_* increments have no positive-path coverage at all: every other test runs on
+// a POSIX file whose snapshot is all zeroes, so deleting them outright would still pass.
 void run_multi_get_io_breakdown_case(const std::string& test_dir, const std::string& filename,
                                      FakeStatsInputStream::Mode mode) {
-    // Force the non-parallel `multi_get` code path so the read goes through the wrapped `_rf`
-    // we inject below. With parallel execution on (the default), multi_get opens a fresh
-    // RandomAccessFile via `fs::new_random_access_file` and bypasses our fake entirely; that
-    // production-only branch exercises the same snapshot helper against the real starlet
-    // stream and is out of scope for a shared-nothing UT.
-    bool saved_parallel = config::enable_pk_index_parallel_execution;
-    config::enable_pk_index_parallel_execution = false;
-    DeferOp restore_parallel([&] { config::enable_pk_index_parallel_execution = saved_parallel; });
     constexpr int kN = 256; // big enough that MultiGet actually reads data blocks from the file
     ASSIGN_OR_ABORT(auto wf, fs::new_writable_file(lake::join_path(test_dir, filename)));
     phmap::btree_map<std::string, IndexValueWithVer, std::less<>> map;
@@ -1047,10 +1304,6 @@ void run_multi_get_io_breakdown_case(const std::string& test_dir, const std::str
     ASSERT_OK(wf->close());
 
     ASSIGN_OR_ABORT(auto read_file, fs::new_random_access_file(lake::join_path(test_dir, filename)));
-    auto inner_stream = read_file->stream();
-    auto fake_stream = std::make_shared<FakeStatsInputStream>(inner_stream, mode);
-    auto wrapped_file = std::make_unique<RandomAccessFile>(fake_stream, read_file->filename());
-
     auto sst = std::make_unique<PersistentIndexSstable>();
     std::unique_ptr<Cache> cache(new_lru_cache(1024));
     PersistentIndexSstablePB sstable_pb;
@@ -1058,7 +1311,7 @@ void run_multi_get_io_breakdown_case(const std::string& test_dir, const std::str
     sstable_pb.set_filesize(filesize);
     sstable_pb.mutable_range()->CopyFrom(range_pb);
     sstable_pb.mutable_fileset_id()->CopyFrom(UniqueId::gen_uid().to_proto());
-    ASSERT_OK(sst->init(std::move(wrapped_file), sstable_pb, cache.get()));
+    ASSERT_OK(sst->init(std::move(read_file), sstable_pb, cache.get()));
 
     std::vector<std::string> key_str(kN);
     std::vector<Slice> keys(kN);
@@ -1070,6 +1323,9 @@ void run_multi_get_io_breakdown_case(const std::string& test_dir, const std::str
         keys[i] = Slice(key_str[i]);
         key_indexes.insert(i);
     }
+
+    install_fake_stats_handle(mode);
+    DeferOp clear_callback([&] { clear_fake_stats_handle(); });
 
     scoped_refptr<Trace> trace(new Trace);
     {
@@ -1086,7 +1342,7 @@ void run_multi_get_io_breakdown_case(const std::string& test_dir, const std::str
     int64_t remote_count = find_trace_metric(metrics, "sstable_io_count_remote");
 
     // The sstable layer must have missed its in-memory block cache at least once for
-    // the new counters to mean anything; otherwise the case isn't exercising the path.
+    // the counters to mean anything; otherwise the case isn't exercising the path.
     ASSERT_GT(miss_cnt, 0) << "MultiGet didn't trigger any sstable block file reads";
 
     if (mode == FakeStatsInputStream::kAllRemote) {
@@ -1186,73 +1442,6 @@ TEST_F(PersistentIndexSstableTest, test_io_stats_snapshot_default_zeroed) {
     EXPECT_EQ(0, snap.prefetch_pending_ns);
 }
 
-// `multi_get`'s retry-after-corruption path can replace the underlying file mid-call.
-// When that happens the after-snapshot reads a fresh, all-zero counter set while
-// before-snapshot still holds the prior file's running totals — the naive delta is
-// negative. SwappingStatsInputStream simulates this by returning inflated values on
-// the first snapshot call and zero on subsequent calls. The trace metrics must stay
-// non-negative; without the `std::max<int64_t>(0, …)` clamp they would record the
-// negative delta directly via TraceMetrics::Increment (plain int64 add, no floor).
-TEST_F(PersistentIndexSstableTest, test_multi_get_io_breakdown_clamps_negative_delta) {
-    bool saved_parallel = config::enable_pk_index_parallel_execution;
-    config::enable_pk_index_parallel_execution = false;
-    DeferOp restore_parallel([&] { config::enable_pk_index_parallel_execution = saved_parallel; });
-
-    constexpr int kN = 16;
-    const std::string filename = "io_breakdown_clamp.sst";
-    ASSIGN_OR_ABORT(auto wf, fs::new_writable_file(lake::join_path(kTestDir, filename)));
-    phmap::btree_map<std::string, IndexValueWithVer, std::less<>> map;
-    for (int i = 0; i < kN; ++i) {
-        map.emplace(fmt::format("clamp_key_{:08d}", i), std::make_pair(int64_t(1), IndexValue(i)));
-    }
-    uint64_t filesize = 0;
-    PersistentIndexSstableRangePB range_pb;
-    ASSERT_OK(PersistentIndexSstable::build_sstable(map, wf.get(), &filesize, &range_pb));
-    ASSERT_OK(wf->close());
-
-    ASSIGN_OR_ABORT(auto read_file, fs::new_random_access_file(lake::join_path(kTestDir, filename)));
-    auto fake_stream = std::make_shared<SwappingStatsInputStream>(read_file->stream());
-    auto wrapped_file = std::make_unique<RandomAccessFile>(fake_stream, read_file->filename());
-
-    auto sst = std::make_unique<PersistentIndexSstable>();
-    std::unique_ptr<Cache> cache(new_lru_cache(1024));
-    PersistentIndexSstablePB sstable_pb;
-    sstable_pb.set_filename(filename);
-    sstable_pb.set_filesize(filesize);
-    sstable_pb.mutable_range()->CopyFrom(range_pb);
-    sstable_pb.mutable_fileset_id()->CopyFrom(UniqueId::gen_uid().to_proto());
-    ASSERT_OK(sst->init(std::move(wrapped_file), sstable_pb, cache.get()));
-
-    std::vector<std::string> key_str(kN);
-    std::vector<Slice> keys(kN);
-    std::vector<IndexValue> values(kN, IndexValue(NullIndexValue));
-    KeyIndexSet key_indexes;
-    KeyIndexSet found;
-    for (int i = 0; i < kN; ++i) {
-        key_str[i] = fmt::format("clamp_key_{:08d}", i);
-        keys[i] = Slice(key_str[i]);
-        key_indexes.insert(i);
-    }
-
-    scoped_refptr<Trace> trace(new Trace);
-    {
-        ADOPT_TRACE(trace.get());
-        ASSERT_OK(sst->multi_get(keys.data(), key_indexes, -1, values.data(), &found));
-    }
-    ASSERT_EQ(found.size(), static_cast<size_t>(kN));
-
-    auto metrics = trace->metrics()->Get();
-    // Inflated-before minus zero-after would be roughly -kInflatedBefore per counter
-    // if the clamp were removed. We assert non-negative — any positive residual
-    // (e.g., from MultiGet's own reads on the inner stream) is acceptable because
-    // SwappingStatsInputStream doesn't track real reads at all; it just produces
-    // a deterministic before>after pair.
-    EXPECT_GE(find_trace_metric(metrics, "sstable_io_local_disk_bytes"), 0);
-    EXPECT_GE(find_trace_metric(metrics, "sstable_io_remote_bytes"), 0);
-    EXPECT_GE(find_trace_metric(metrics, "sstable_io_count_local_disk"), 0);
-    EXPECT_GE(find_trace_metric(metrics, "sstable_io_count_remote"), 0);
-}
-
 namespace {
 
 // Minimal seekable stream whose `get_io_stats_snapshot()` returns a recognizable
@@ -1313,6 +1502,281 @@ TEST_F(PersistentIndexSstableTest, test_io_stats_snapshot_wrapper_forwarding) {
         BundleSeekableInputStream w(sentinel, 0 /*offset*/, 1 /*size*/);
         EXPECT_EQ(SentinelSeekableStream::kSentinel, w.get_io_stats_snapshot().bytes_read_local_disk);
     }
+}
+
+// Tablet split samples the PK index for its boundaries, and a tablet born of an earlier split reads
+// the SSTs its parent wrote -- they stay shared until MERGE rewrites them privately. So the budget
+// has to be filled from inside the caller's own window: a table-wide density puts almost nothing
+// there, which is exactly what leaves a narrow child without enough boundaries to split again.
+TEST_F(PersistentIndexSstableTest, test_sample_data_keys_scoped_to_range) {
+    // Enough keys that the index spans many blocks: the whole point is the contrast between a
+    // window-scoped density and a table-wide one, and both need room to differ.
+    const int N = 40000;
+    const std::string filename = "test_sample_data_keys_in_range.sst";
+    ASSIGN_OR_ABORT(auto file, fs::new_writable_file(lake::join_path(kTestDir, filename)));
+    phmap::btree_map<std::string, IndexValueWithVer, std::less<>> map;
+    for (int i = 0; i < N; i++) {
+        map.emplace(fmt::format("test_key_{:016X}", i), std::make_pair(100, IndexValue(i)));
+    }
+    uint64_t filesize = 0;
+    PersistentIndexSstableRangePB range_pb;
+    ASSERT_OK(PersistentIndexSstable::build_sstable(map, file.get(), &filesize, &range_pb));
+
+    auto sst = std::make_unique<PersistentIndexSstable>();
+    ASSIGN_OR_ABORT(auto read_file, fs::new_random_access_file(lake::join_path(kTestDir, filename)));
+    std::unique_ptr<Cache> cache_ptr(new_lru_cache(1024 * 1024));
+    PersistentIndexSstablePB sstable_pb;
+    sstable_pb.set_filename(filename);
+    sstable_pb.set_filesize(filesize);
+    sstable_pb.mutable_range()->CopyFrom(range_pb);
+    sstable_pb.mutable_fileset_id()->CopyFrom(UniqueId::gen_uid().to_proto());
+    ASSERT_OK(sst->init(std::move(read_file), sstable_pb, cache_ptr.get()));
+
+    // A window over a tenth of the keys, the shape a child tablet has after one split.
+    const std::string seek_key = fmt::format("test_key_{:016X}", N / 2);
+    const std::string stop_key = fmt::format("test_key_{:016X}", N / 2 + N / 10);
+    constexpr size_t kMaxSamples = 16;
+    auto count_in_window = [&](const std::vector<std::string>& keys) {
+        return static_cast<size_t>(std::count_if(
+                keys.begin(), keys.end(), [&](const std::string& key) { return key >= seek_key && key < stop_key; }));
+    };
+
+    std::vector<std::string> window_samples;
+    ASSERT_OK(sst->sample_data_keys(&window_samples, Slice(seek_key), Slice(stop_key), kMaxSamples));
+    ASSERT_LE(window_samples.size(), kMaxSamples);
+    for (const auto& key : window_samples) {
+        EXPECT_GE(key, seek_key);
+    }
+    // A separator below stop_key can resolve to the first key of the following block, which may sit
+    // past it; that is the one sample allowed to overshoot, and the split path filters it anyway.
+    EXPECT_LE(window_samples.size() - count_in_window(window_samples), 1u);
+    EXPECT_GE(count_in_window(window_samples), 4u);
+
+    // The same budget spent over the whole table barely reaches the window.
+    std::vector<std::string> table_samples;
+    ASSERT_OK(sst->sample_data_keys(&table_samples, Slice(), Slice(), kMaxSamples));
+    ASSERT_LE(table_samples.size(), kMaxSamples);
+    EXPECT_GT(count_in_window(window_samples), count_in_window(table_samples));
+
+    // A window past the last key holds no data keys at all: the only index entry at or after it is
+    // the trailing short successor, which seeks past the end of the table.
+    std::vector<std::string> beyond_samples;
+    const std::string beyond_key = fmt::format("test_key_{:016X}", N + 1000);
+    ASSERT_OK(sst->sample_data_keys(&beyond_samples, Slice(beyond_key), Slice(), kMaxSamples));
+    EXPECT_TRUE(beyond_samples.empty());
+}
+
+// multi_get decodes every found value into one reused IndexValuesWithVerPB. Interleave keys whose values hold two
+// versions, one version and a tombstone, so anything carried over from the previous key's value would show up as a
+// wrong rss_rowid, a wrong version match or a tombstone read back as live.
+TEST_F(PersistentIndexSstableTest, test_multi_get_reuses_value_message_across_keys) {
+    const int N = 30;
+    const std::string filename = "test_multi_get_reuses_value_message.sst";
+    ASSIGN_OR_ABORT(auto file, fs::new_writable_file(lake::join_path(kTestDir, filename)));
+    sstable::Options options;
+    sstable::TableBuilder builder(options, file.get());
+    std::vector<std::string> key_str(N);
+    for (int i = 0; i < N; i++) {
+        key_str[i] = fmt::format("reuse_{:016X}", i);
+        IndexValuesWithVerPB value_pb;
+        auto add_value = [&](int64_t version, uint32_t rssid, uint32_t rowid) {
+            auto* value = value_pb.add_values();
+            value->set_version(version);
+            value->set_rssid(rssid);
+            value->set_rowid(rowid);
+        };
+        if (i % 3 == 0) {
+            // Two versions, newest first.
+            add_value(200, 2, i);
+            add_value(100, 1, i);
+        } else if (i % 3 == 1) {
+            add_value(100, 1, i);
+        } else {
+            add_value(100, UINT32_MAX, UINT32_MAX);
+        }
+        ASSERT_OK(builder.Add(Slice(key_str[i]), Slice(value_pb.SerializeAsString())));
+    }
+    ASSERT_OK(builder.Finish());
+    PersistentIndexSstableRangePB range_pb;
+    auto [start_key, end_key] = builder.KeyRange();
+    range_pb.set_start_key(start_key.to_string());
+    range_pb.set_end_key(end_key.to_string());
+    const uint64_t filesize = builder.FileSize();
+    ASSERT_OK(file->close());
+
+    auto sst = std::make_unique<PersistentIndexSstable>();
+    ASSIGN_OR_ABORT(auto read_file, fs::new_random_access_file(lake::join_path(kTestDir, filename)));
+    std::unique_ptr<Cache> cache_ptr;
+    cache_ptr.reset(new_lru_cache(1024));
+    PersistentIndexSstablePB sstable_pb;
+    sstable_pb.set_filename(filename);
+    sstable_pb.set_filesize(filesize);
+    sstable_pb.mutable_range()->CopyFrom(range_pb);
+    sstable_pb.mutable_fileset_id()->CopyFrom(UniqueId::gen_uid().to_proto());
+    ASSERT_OK(sst->init(std::move(read_file), sstable_pb, cache_ptr.get()));
+
+    std::vector<Slice> keys(N);
+    KeyIndexSet key_indexes;
+    for (int i = 0; i < N; i++) {
+        keys[i] = Slice(key_str[i]);
+        key_indexes.insert(i);
+    }
+    auto rss_rowid = [](uint32_t rssid, uint32_t rowid) { return (static_cast<uint64_t>(rssid) << 32) | rowid; };
+
+    // The newest value of every key.
+    {
+        std::vector<IndexValue> values(N, IndexValue(NullIndexValue));
+        KeyIndexSet found;
+        ASSERT_OK(sst->multi_get(keys.data(), key_indexes, -1, values.data(), &found));
+        ASSERT_EQ(key_indexes, found);
+        for (int i = 0; i < N; i++) {
+            const uint64_t expected = i % 3 == 0 ? rss_rowid(2, i) : (i % 3 == 1 ? rss_rowid(1, i) : NullIndexValue);
+            ASSERT_EQ(expected, values[i].get_value()) << "key " << i;
+        }
+    }
+    // Only the two-version keys hold a version-200 entry.
+    {
+        std::vector<IndexValue> values(N, IndexValue(NullIndexValue));
+        KeyIndexSet found;
+        ASSERT_OK(sst->multi_get(keys.data(), key_indexes, 200, values.data(), &found));
+        for (int i = 0; i < N; i++) {
+            ASSERT_EQ(i % 3 == 0, found.count(i) > 0) << "key " << i;
+            if (i % 3 == 0) {
+                ASSERT_EQ(rss_rowid(2, i), values[i].get_value()) << "key " << i;
+            }
+        }
+    }
+    // Every key holds a version-100 entry: the older one of the two-version keys, the only one elsewhere.
+    {
+        std::vector<IndexValue> values(N, IndexValue(NullIndexValue));
+        KeyIndexSet found;
+        ASSERT_OK(sst->multi_get(keys.data(), key_indexes, 100, values.data(), &found));
+        ASSERT_EQ(key_indexes, found);
+        for (int i = 0; i < N; i++) {
+            const uint64_t expected = i % 3 == 2 ? NullIndexValue : rss_rowid(1, i);
+            ASSERT_EQ(expected, values[i].get_value()) << "key " << i;
+        }
+    }
+}
+
+// MultiGet reads the clock for one key in Table::kMultiGetTimingSampleInterval, and only when a trace will report
+// the time: one at random among the first kInterval keys, then every kInterval-th. The counts it adds to the trace
+// stay exact: every probe is found in the block already open, rejected by the bloom filter, or reads a block.
+TEST_F(PersistentIndexSstableTest, test_multi_get_times_sampled_keys_only) {
+    constexpr int kTableKeys = 4096;
+    constexpr size_t kInterval = sstable::Table::kMultiGetTimingSampleInterval;
+    const std::string filename = "test_multi_get_times_sampled_keys_only.sst";
+    auto key_of = [](int n) { return fmt::format("sampled_key_{:08d}", n); };
+    ASSIGN_OR_ABORT(auto wf, fs::new_writable_file(lake::join_path(kTestDir, filename)));
+    phmap::btree_map<std::string, IndexValueWithVer, std::less<>> map;
+    for (int i = 0; i < kTableKeys; ++i) {
+        // Even numbers only: the odd ones are absent keys inside the table's range.
+        map.emplace(key_of(2 * i), std::make_pair(int64_t(1), IndexValue(i)));
+    }
+    uint64_t filesize = 0;
+    PersistentIndexSstableRangePB range_pb;
+    ASSERT_OK(PersistentIndexSstable::build_sstable(map, wf.get(), &filesize, &range_pb));
+    ASSERT_OK(wf->close());
+
+    ASSIGN_OR_ABORT(auto read_file, fs::new_random_access_file(lake::join_path(kTestDir, filename)));
+    auto sst = std::make_unique<PersistentIndexSstable>();
+    std::unique_ptr<Cache> cache(new_lru_cache(1024 * 1024));
+    PersistentIndexSstablePB sstable_pb;
+    sstable_pb.set_filename(filename);
+    sstable_pb.set_filesize(filesize);
+    sstable_pb.mutable_range()->CopyFrom(range_pb);
+    sstable_pb.mutable_fileset_id()->CopyFrom(UniqueId::gen_uid().to_proto());
+    ASSERT_OK(sst->init(std::move(read_file), sstable_pb, cache.get()));
+
+    // Positions, within each lookup, of the keys MultiGet timed.
+    std::vector<size_t> timed;
+    SyncPoint::GetInstance()->SetCallBack("sstable::Table::MultiGet:timed_probe",
+                                          [&](void* arg) { timed.push_back(*static_cast<size_t*>(arg)); });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp clear_callback([] {
+        SyncPoint::GetInstance()->ClearCallBack("sstable::Table::MultiGet:timed_probe");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+
+    // Looks up the keys numbered `numbers` under `trace` (none if nullptr) and returns how many were found.
+    auto multi_get = [&](const std::vector<int>& numbers, Trace* trace) {
+        std::vector<std::string> key_str;
+        for (int n : numbers) {
+            key_str.push_back(key_of(n));
+        }
+        std::vector<Slice> keys(key_str.begin(), key_str.end());
+        std::vector<IndexValue> values(keys.size(), IndexValue(NullIndexValue));
+        KeyIndexSet key_indexes;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            key_indexes.insert(i);
+        }
+        KeyIndexSet found;
+        if (trace != nullptr) {
+            ADOPT_TRACE(trace);
+            CHECK_OK(sst->multi_get(keys.data(), key_indexes, -1, values.data(), &found));
+        } else {
+            CHECK_OK(sst->multi_get(keys.data(), key_indexes, -1, values.data(), &found));
+        }
+        return found.size();
+    };
+    auto probes_in = [](const std::map<const char*, int64_t>& metrics) {
+        return find_trace_metric(metrics, "continue_block_read_cnt") +
+               find_trace_metric(metrics, "sst_bloom_filter_rows") +
+               find_trace_metric(metrics, "read_block_hit_cache_cnt") +
+               find_trace_metric(metrics, "read_block_miss_cache_cnt");
+    };
+
+    // Absent keys, as in an upsert of new primary keys: the bloom filter rejects nearly all of them and none is
+    // found in an open block, so every key picked for timing reaches the end of the loop and is timed.
+    std::vector<int> absent;
+    for (int i = 0; i < 1000; ++i) {
+        absent.push_back(2 * i + 1);
+    }
+    {
+        scoped_refptr<Trace> trace(new Trace);
+        ASSERT_EQ(0, multi_get(absent, trace.get()));
+        ASSERT_FALSE(timed.empty());
+        EXPECT_LT(timed.front(), kInterval);
+        for (size_t j = 1; j < timed.size(); ++j) {
+            EXPECT_EQ(timed[j - 1] + kInterval, timed[j]);
+        }
+        EXPECT_GE(timed.back() + kInterval, absent.size());
+        auto metrics = trace->metrics()->Get();
+        EXPECT_EQ(absent.size(), probes_in(metrics));
+        EXPECT_EQ(0, find_trace_metric(metrics, "continue_block_read_cnt"));
+        EXPECT_GT(find_trace_metric(metrics, "sst_bloom_filter_rows"), 900);
+        for (std::string_view name : {"multiget_t1_us", "multiget_t2_us", "multiget_t3_us"}) {
+            auto it = std::find_if(metrics.begin(), metrics.end(),
+                                   [&](const auto& kv) { return kv.first != nullptr && name == kv.first; });
+            ASSERT_TRUE(it != metrics.end()) << name;
+            EXPECT_GE(it->second, 0) << name;
+        }
+    }
+
+    // Present keys: most are found in the block already open and leave the loop before its timed end, so only some
+    // of the keys picked for timing show up, all kInterval apart.
+    std::vector<int> present;
+    for (int i = 0; i < kTableKeys; ++i) {
+        present.push_back(2 * i);
+    }
+    {
+        timed.clear();
+        scoped_refptr<Trace> trace(new Trace);
+        ASSERT_EQ(present.size(), multi_get(present, trace.get()));
+        EXPECT_LE(timed.size(), (present.size() + kInterval - 1) / kInterval);
+        for (size_t pos : timed) {
+            EXPECT_EQ(timed.front() % kInterval, pos % kInterval);
+        }
+        auto metrics = trace->metrics()->Get();
+        EXPECT_EQ(present.size(), probes_in(metrics));
+        EXPECT_GT(find_trace_metric(metrics, "continue_block_read_cnt"), 0);
+        EXPECT_EQ(0, find_trace_metric(metrics, "sst_bloom_filter_rows"));
+    }
+
+    // Without a trace nothing would report the time, so no key is timed.
+    timed.clear();
+    ASSERT_EQ(0, multi_get(absent, nullptr));
+    EXPECT_TRUE(timed.empty());
 }
 
 } // namespace starrocks::lake

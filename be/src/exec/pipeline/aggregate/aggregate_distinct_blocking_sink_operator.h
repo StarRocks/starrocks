@@ -37,7 +37,9 @@ public:
     ~AggregateDistinctBlockingSinkOperator() override = default;
 
     bool has_output() const override { return false; }
-    bool need_input() const override { return !is_finished(); }
+    bool need_input() const override {
+        return !is_finished() && !(_output_new_keys && _aggregator->is_chunk_buffer_full());
+    }
     bool is_finished() const override { return _is_finished || _aggregator->is_finished(); }
     Status set_finishing(RuntimeState* state) override;
 
@@ -49,6 +51,7 @@ public:
     Status push_chunk(RuntimeState* state, const ChunkPtr& chunk) override;
     Status reset_state(RuntimeState* state, const std::vector<ChunkPtr>& refill_chunks) override;
     AggregatorPtr& aggregator() { return _aggregator; }
+    void set_may_output_new_keys(bool v) { _may_output_new_keys = v; }
 
 protected:
     // It is used to perform aggregation algorithms shared by
@@ -63,6 +66,11 @@ private:
     // Whether prev operator has no output
     bool _is_finished = false;
     std::atomic<int64_t>& _shared_limit_countdown;
+    // Set by the factory when the plan allows outputting keys while consuming input (see may_output_new_keys).
+    bool _may_output_new_keys = false;
+    // Each new key goes to the aggregator's chunk buffer as soon as it is inserted; the source reads that buffer
+    // and the hash set itself is never read back.
+    bool _output_new_keys = false;
 };
 
 class AggregateDistinctBlockingSinkOperatorFactory final : public OperatorFactory {
@@ -83,14 +91,19 @@ public:
     }
     void close(RuntimeState* state) override { OperatorFactory::close(state); }
     OperatorPtr create(int32_t degree_of_parallelism, int32_t driver_sequence) override {
-        return std::make_shared<AggregateDistinctBlockingSinkOperator>(
+        auto op = std::make_shared<AggregateDistinctBlockingSinkOperator>(
                 _aggregator_factory->get_or_create(driver_sequence), this, _id, _plan_node_id, driver_sequence,
                 _aggregator_factory->get_shared_limit_countdown());
+        op->set_may_output_new_keys(_may_output_new_keys);
+        return op;
     }
 
     AggregatorFactoryPtr& aggregator_factory() { return _aggregator_factory; }
+    // The pipeline shape allows emitting keys before the input ends: no query cache and no per-bucket processing.
+    void set_may_output_new_keys(bool v) { _may_output_new_keys = v; }
 
 private:
     AggregatorFactoryPtr _aggregator_factory = nullptr;
+    bool _may_output_new_keys = false;
 };
 } // namespace starrocks::pipeline

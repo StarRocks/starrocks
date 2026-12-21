@@ -67,10 +67,6 @@ namespace bthread {
 class Executor;
 }
 
-namespace starrocks::lake {
-class LocalPkIndexManager;
-} // namespace starrocks::lake
-
 namespace starrocks {
 
 class DataDir;
@@ -164,8 +160,6 @@ public:
     DataDir* get_store(const std::string& path);
     DataDir* get_store(int64_t path_hash);
 
-    DataDir* get_persistent_index_store(int64_t tablet_id);
-
     uint32_t available_storage_medium_type_count() { return _available_storage_medium_type_count; }
 
     virtual Status set_cluster_id(int32_t cluster_id);
@@ -257,10 +251,6 @@ public:
 
     UpdateManager* update_manager() { return _update_manager.get(); }
 
-#ifdef USE_STAROS
-    lake::LocalPkIndexManager* local_pk_index_manager() { return _local_pk_index_manager.get(); }
-#endif
-
     bool check_rowset_id_in_unused_rowsets(const RowsetId& rowset_id);
 
     RowsetId next_rowset_id() { return _rowset_id_generator->next_id(); };
@@ -323,8 +313,6 @@ public:
 
     bool is_as_cn() { return !_options.need_write_cluster_id; }
 
-    bool enable_light_pk_compaction_publish();
-
 protected:
     static StorageEngine* _s_instance;
 
@@ -335,6 +323,7 @@ protected:
 private:
     // Friend class for testing
     friend class StorageEngineCompactionTest;
+    friend class StorageEngineCacheExpireTest;
     friend class TabletUpdatesTest;
 
     // Instance should be inited from `static open()`
@@ -363,9 +352,11 @@ private:
 
     // All these xxx_callback() functions are for Background threads
     // update cache expire thread
+    void _expire_caches(int64_t vector_cache_now);
     void* _update_cache_expire_thread_callback(void* arg);
     // update cache evict thread
     void* _update_cache_evict_thread_callback(void* arg);
+    void* _lake_metacache_adjust_thread_callback(void* arg);
 
     // unused rowset monitor thread
     void* _unused_rowset_monitor_thread_callback(void* arg);
@@ -384,11 +375,6 @@ private:
     void* _pk_index_major_compaction_thread_callback(void* arg);
 
     void* _pk_dump_thread_callback(void* arg);
-
-#ifdef USE_STAROS
-    // local pk index of SHARED_DATA gc/evict function
-    void* _local_pk_index_shared_data_gc_evict_thread_callback(void* arg);
-#endif
 
     bool _check_and_run_manual_compaction_task();
 
@@ -438,6 +424,8 @@ private:
     // thread to expire update cache;
     std::thread _update_cache_expire_thread;
     std::thread _update_cache_evict_thread;
+    // thread to shrink and regrow the lake metadata caches with the process memory usage
+    std::thread _lake_metacache_adjust_thread;
     std::thread _unused_rowset_monitor_thread;
     // thread to monitor snapshot expiry
     std::thread _garbage_sweeper_thread;
@@ -459,8 +447,6 @@ private:
     std::thread _pk_index_major_compaction_thread;
     // thread to generate pk dump
     std::thread _pk_dump_thread;
-    // thread to gc/evict local pk index in sharded_data
-    std::thread _local_pk_index_shared_data_gc_evict_thread;
 
     // threads to clean all file descriptor not actively in use
     std::thread _fd_cache_clean_thread;
@@ -531,10 +517,6 @@ private:
     std::priority_queue<std::pair<std::chrono::steady_clock::time_point, int64_t>,
                         std::vector<std::pair<std::chrono::steady_clock::time_point, int64_t>>, std::greater<>>
             _schedule_apply_tasks;
-
-#ifdef USE_STAROS
-    std::unique_ptr<lake::LocalPkIndexManager> _local_pk_index_manager;
-#endif
 };
 
 /// Load min_garbage_sweep_interval and max_garbage_sweep_interval from config,

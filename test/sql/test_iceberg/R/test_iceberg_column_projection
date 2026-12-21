@@ -1,6 +1,7 @@
 -- name: test_iceberg_column_projection
-create external catalog iceberg_sql_test_${uuid0} PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hive", "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}","enable_iceberg_metadata_cache"="true");
+function: create_catalog("iceberg_sql_test_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "true"})
 -- result:
+None
 -- !result
 create database iceberg_sql_test_${uuid0}.iceberg_db_${uuid0};
 -- result:
@@ -29,11 +30,11 @@ select c1 from t_col_proj order by c1;
 2
 3
 -- !result
-select distinct regexp_extract(line, '(projectedFieldNames=\\[[^]]+\\])', 1)
+select distinct regexp_extract(line, 'ProjectedFieldNames: (\\[[^]]+\\])', 1)
 from (select line from table(unnest(split(get_query_profile(last_query_id()),"\n"))) t(line)) v
-where v.line like '%projectedFieldNames=%';
+where v.line like '%ProjectedFieldNames:%';
 -- result:
-projectedFieldNames=[c1]
+[c1]
 -- !result
 select c1, c3 from t_col_proj order by c1;
 -- result:
@@ -41,11 +42,11 @@ select c1, c3 from t_col_proj order by c1;
 2	200
 3	300
 -- !result
-select distinct regexp_extract(line, '(projectedFieldNames=\\[[^]]+\\])', 1)
+select distinct regexp_extract(line, 'ProjectedFieldNames: (\\[[^]]+\\])', 1)
 from (select line from table(unnest(split(get_query_profile(last_query_id()),"\n"))) t(line)) v
-where v.line like '%projectedFieldNames=%';
+where v.line like '%ProjectedFieldNames:%';
 -- result:
-projectedFieldNames=[c1, c3]
+[c1, c3]
 -- !result
 select c1, c2, c3, c4 from t_col_proj order by c1;
 -- result:
@@ -53,11 +54,11 @@ select c1, c2, c3, c4 from t_col_proj order by c1;
 2	c	200	d
 3	e	300	f
 -- !result
-select distinct regexp_extract(line, '(projectedFieldNames=\\[[^]]+\\])', 1)
+select distinct regexp_extract(line, 'ProjectedFieldNames: (\\[[^]]+\\])', 1)
 from (select line from table(unnest(split(get_query_profile(last_query_id()),"\n"))) t(line)) v
-where v.line like '%projectedFieldNames=%';
+where v.line like '%ProjectedFieldNames:%';
 -- result:
-projectedFieldNames=[c1, c2, c3, c4]
+[c1, c2, c3, c4]
 -- !result
 select c4 from t_col_proj order by c4;
 -- result:
@@ -65,11 +66,11 @@ b
 d
 f
 -- !result
-select distinct regexp_extract(line, '(projectedFieldNames=\\[[^]]+\\])', 1)
+select distinct regexp_extract(line, 'ProjectedFieldNames: (\\[[^]]+\\])', 1)
 from (select line from table(unnest(split(get_query_profile(last_query_id()),"\n"))) t(line)) v
-where v.line like '%projectedFieldNames=%';
+where v.line like '%ProjectedFieldNames:%';
 -- result:
-projectedFieldNames=[c4]
+[c4]
 -- !result
 select c2, c4 from t_col_proj order by c2;
 -- result:
@@ -77,11 +78,11 @@ a	b
 c	d
 e	f
 -- !result
-select distinct regexp_extract(line, '(projectedFieldNames=\\[[^]]+\\])', 1)
+select distinct regexp_extract(line, 'ProjectedFieldNames: (\\[[^]]+\\])', 1)
 from (select line from table(unnest(split(get_query_profile(last_query_id()),"\n"))) t(line)) v
-where v.line like '%projectedFieldNames=%';
+where v.line like '%ProjectedFieldNames:%';
 -- result:
-projectedFieldNames=[c2, c4]
+[c2, c4]
 -- !result
 select c1 from t_col_proj where c3 > 0 order by c1;
 -- result:
@@ -89,11 +90,11 @@ select c1 from t_col_proj where c3 > 0 order by c1;
 2
 3
 -- !result
-select distinct regexp_extract(line, '(projectedFieldNames=\\[[^]]+\\])', 1)
+select distinct regexp_extract(line, 'ProjectedFieldNames: (\\[[^]]+\\])', 1)
 from (select line from table(unnest(split(get_query_profile(last_query_id()),"\n"))) t(line)) v
-where v.line like '%projectedFieldNames=%';
+where v.line like '%ProjectedFieldNames:%';
 -- result:
-projectedFieldNames=[c1, c3]
+[c1, c3]
 -- !result
 drop table t_col_proj force;
 -- result:

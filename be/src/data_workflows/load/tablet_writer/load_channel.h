@@ -16,6 +16,7 @@
 
 #include <bthread/mutex.h>
 
+#include <ctime>
 #include <memory>
 #include <ostream>
 #include <unordered_map>
@@ -25,6 +26,7 @@
 #include "column/vectorized_fwd.h"
 #include "common/compiler_util.h"
 #include "common/status.h"
+#include "common/statusor.h"
 #include "common/tracer_fwd.h"
 #include "data_workflows/load/tablet_writer/tablets_channel.h"
 #include "gen_cpp/InternalService_types.h"
@@ -89,7 +91,8 @@ public:
     void add_chunks(const PTabletWriterAddChunksRequest& request, PTabletWriterAddBatchResult* response);
 
     void add_segment(brpc::Controller* cntl, const PTabletWriterAddSegmentRequest* request,
-                     PTabletWriterAddSegmentResult* response, google::protobuf::Closure* done);
+                     PTabletWriterAddSegmentResult* response, google::protobuf::Closure* done,
+                     const timespec& deadline);
 
     void cancel(const std::string& reason);
 
@@ -107,6 +110,10 @@ public:
 
     std::shared_ptr<TabletsChannel> get_tablets_channel(const TabletsChannelKey& key);
 
+    // Used only by segment replication; other channel lookups keep their existing lock behavior.
+    StatusOr<std::shared_ptr<TabletsChannel>> get_tablets_channel_until(const TabletsChannelKey& key,
+                                                                        const timespec& deadline);
+
     MemTracker* mem_tracker() { return _mem_tracker.get(); }
 
     Span get_span() { return _span; }
@@ -122,7 +129,12 @@ private:
     void _add_chunk(Chunk* chunk, const MonotonicStopWatch* watch, const PTabletWriterAddChunkRequest& request,
                     PTabletWriterAddBatchResult* response);
     Status _build_chunk_meta(const ChunkPB& pb_chunk);
-    Status _deserialize_chunk(const ChunkPB& pchunk, Chunk& chunk, faststring* uncompressed_buffer);
+    // Deserializes the chunk of `request`: with the meta of the channel's first chunk, or for a chunk that holds
+    // only some of the load's columns (PTabletWriterAddChunkRequest.flexible_column_subset) with its own.
+    Status _deserialize_request_chunk(const PTabletWriterAddChunkRequest& request, Chunk& chunk,
+                                      faststring* uncompressed_buffer);
+    Status _deserialize_chunk(const serde::ProtobufChunkMeta& meta, const ChunkPB& pchunk, Chunk& chunk,
+                              faststring* uncompressed_buffer);
     bool _should_enable_profile();
     std::vector<std::shared_ptr<TabletsChannel>> _get_all_channels();
     Status _update_and_serialize_profile(std::string* serialized_profile, bool print_profile);
@@ -140,8 +152,12 @@ private:
     std::atomic<bool> _has_chunk_meta;
     mutable bthread::Mutex _chunk_meta_lock;
     serde::ProtobufChunkMeta _chunk_meta;
+    // The type of every slot of _record_desc, for the chunks that hold only some of them. Built under
+    // _chunk_meta_lock by the first such chunk.
+    std::atomic<bool> _has_slot_types{false};
+    std::unordered_map<SlotId, TypeDescriptor> _slot_types;
     std::shared_ptr<OlapTableSchemaParam> _schema;
-    std::unique_ptr<RowDescriptor> _row_desc;
+    std::unique_ptr<RecordDescriptor> _record_desc;
 
     std::unique_ptr<MemTracker> _mem_tracker;
     std::atomic<time_t> _last_updated_time;

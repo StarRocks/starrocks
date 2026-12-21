@@ -17,19 +17,26 @@ package com.starrocks.sql.optimizer.transformer;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
+import com.starrocks.catalog.Index;
+import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.SqlFunction;
+import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
+import com.starrocks.common.Pair;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.ExpressionAnalyzer;
+import com.starrocks.sql.analyzer.IntervalSeconds;
 import com.starrocks.sql.analyzer.RelationFields;
 import com.starrocks.sql.analyzer.RelationId;
 import com.starrocks.sql.analyzer.ResolvedField;
 import com.starrocks.sql.analyzer.Scope;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.AstVisitorExtendInterface;
+import com.starrocks.sql.ast.IndexDef;
 import com.starrocks.sql.ast.ParseNode;
 import com.starrocks.sql.ast.QueryRelation;
 import com.starrocks.sql.ast.QueryStatement;
@@ -109,12 +116,17 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
 import com.starrocks.sql.optimizer.operator.scalar.SubqueryOperator;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter;
+import com.starrocks.sql.parser.NodePosition;
+import com.starrocks.type.DateType;
 import com.starrocks.type.FunctionType;
+import com.starrocks.type.IntegerType;
 import com.starrocks.type.InvalidType;
 import com.starrocks.type.JsonType;
+import com.starrocks.type.Type;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -563,7 +575,80 @@ public final class SqlToScalarOperatorTranslator {
 
             Function fn = ExprUtils.getTimestampArithmeticFunction(node);
             Preconditions.checkNotNull(fn, "TimestampArithmeticExpr must resolve to a function");
-            return new CallOperator(fn.getFunctionName().getFunction(), node.getType(), arguments, fn);
+            String fnName = fn.getFunctionName().getFunction();
+            ScalarOperator fractionalSeconds = splitFractionalSeconds(fnName, node.getType(), arguments, node.getPos());
+            if (fractionalSeconds != null) {
+                return fractionalSeconds;
+            }
+            return new CallOperator(fnName, node.getType(), arguments, fn);
+        }
+
+        // seconds_add and seconds_sub take the amount as an INT, so `ts + INTERVAL '0.5' SECOND` would add NULL and
+        // `ts + INTERVAL 1.5 SECOND` one second. A constant amount that is a decimal, a floating point number or a
+        // string is added as whole seconds and microseconds instead:
+        // `ts + INTERVAL 1.5 SECOND` is `microseconds_add(seconds_add(ts, 1), 500000)`.
+        // Returns null if the call is not such an interval, and then it is built as it is.
+        private static ScalarOperator splitFractionalSeconds(String fnName, Type returnType,
+                                                             List<ScalarOperator> arguments, NodePosition pos) {
+            boolean add = FunctionSet.SECONDS_ADD.equals(fnName);
+            if (!add && !FunctionSet.SECONDS_SUB.equals(fnName)) {
+                return null;
+            }
+            ScalarOperator amount = arguments.get(1);
+            if (!amount.isConstantRef() && amount.isConstant()) {
+                // A constant expression, as in `TIMESTAMPADD(SECOND, 0.25 + 0.25, ts)`, is folded here. Later on the
+                // amount is cast to INT before constants are folded, which would drop the fraction.
+                ScalarOperatorRewriter rewriter = new ScalarOperatorRewriter();
+                amount = rewriter.rewrite(rewriter.rewrite(amount, ScalarOperatorRewriter.DEFAULT_TYPE_CAST_RULE),
+                        ScalarOperatorRewriter.FOLD_CONSTANT_RULES);
+            }
+            BigDecimal seconds = constantSeconds(amount);
+            if (seconds == null) {
+                return null;
+            }
+            int[] wholeSecondsAndMicroseconds = IntervalSeconds.split(seconds, pos);
+            if (wholeSecondsAndMicroseconds == null) {
+                return null;
+            }
+            int wholeSeconds = wholeSecondsAndMicroseconds[0];
+            int wholeMicroseconds = wholeSecondsAndMicroseconds[1];
+
+            String microsecondsFn = add ? FunctionSet.MICROSECONDS_ADD : FunctionSet.MICROSECONDS_SUB;
+            Type[] argTypes = {DateType.DATETIME, IntegerType.INT};
+            ScalarOperator result = arguments.get(0);
+            if (wholeSeconds != 0 || wholeMicroseconds == 0) {
+                result = new CallOperator(fnName, returnType,
+                        Lists.newArrayList(result, ConstantOperator.createInt(wholeSeconds)),
+                        ExprUtils.getBuiltinFunction(fnName, argTypes, Function.CompareMode.IS_IDENTICAL));
+            }
+            if (wholeMicroseconds != 0) {
+                result = new CallOperator(microsecondsFn, returnType,
+                        Lists.newArrayList(result, ConstantOperator.createInt(wholeMicroseconds)),
+                        ExprUtils.getBuiltinFunction(microsecondsFn, argTypes, Function.CompareMode.IS_IDENTICAL));
+            }
+            return result;
+        }
+
+        // The value of a constant decimal, floating point or string amount, or null for any other amount (also for a
+        // string that is not a number, which is left to the cast to INT of the function argument)
+        private static BigDecimal constantSeconds(ScalarOperator amount) {
+            if (!(amount instanceof ConstantOperator) || ((ConstantOperator) amount).isNull()) {
+                return null;
+            }
+            ConstantOperator constant = (ConstantOperator) amount;
+            Type type = constant.getType();
+            try {
+                if (type.isDecimalOfAnyVersion()) {
+                    return constant.getDecimal();
+                } else if (type.isStringType()) {
+                    return new BigDecimal(constant.getVarchar().trim());
+                } else if (type.isFloatingPointType()) {
+                    return BigDecimal.valueOf(constant.getDouble());
+                }
+            } catch (NumberFormatException e) {
+                return null;
+            }
+            return null;
         }
 
         private LogicalPlan getSubqueryPlan(QueryStatement queryStatement) {
@@ -584,6 +669,15 @@ public final class SqlToScalarOperatorTranslator {
             if (!(node.getChild(node.getNumberOfColumns()) instanceof Subquery)) {
                 throw new SemanticException("multi-column IN predicate is only supported for subquery expressions");
 
+            }
+            // like the single-column IN: a subquery on the left side would be translated without a plan builder
+            // and failed with a NullPointerException
+            List<Expr> lhsSubQueries = Lists.newArrayList();
+            for (int i = 0; i < node.getNumberOfColumns(); ++i) {
+                node.getChild(i).collect(Subquery.class, lhsSubQueries);
+            }
+            if (!lhsSubQueries.isEmpty()) {
+                throw new SemanticException("Subquery in left-side child of in-predicate is not supported");
             }
             QueryStatement queryStatement = ((Subquery) node.getChild(node.getNumberOfColumns())).getQueryStatement();
             LogicalPlan subqueryPlan = getSubqueryPlan(queryStatement);
@@ -706,7 +800,7 @@ public final class SqlToScalarOperatorTranslator {
                     .toArray(ScalarOperator[]::new);
 
             if (LikePredicate.Operator.LIKE.equals(node.getOp())) {
-                return new LikePredicateOperator(LikePredicateOperator.LikeType.LIKE, children);
+                return new LikePredicateOperator(LikePredicateOperator.LikeType.LIKE, node.hasExplicitEscape(), children);
             } else {
                 return new LikePredicateOperator(LikePredicateOperator.LikeType.REGEXP, children);
             }
@@ -720,7 +814,37 @@ public final class SqlToScalarOperatorTranslator {
                     .map(child -> visit(child, context.clone(node)))
                     .toArray(ScalarOperator[]::new);
             MatchExpr.MatchOperator matchOperator = node.getMatchOperator();
-            return new MatchExprOperator(matchOperator, children);
+            return new MatchExprOperator(matchOperator, resolveMatchGinProperties(children[0]), children);
+        }
+
+        /**
+         * Returns the properties of the GIN index on the base column a MATCH reads, so the BE can evaluate
+         * the MATCH row by row (with the index's tokenizer) wherever the scan cannot answer it from the
+         * index. Returns null when the operand is not a scanned base column (e.g. a CTE output), leaving
+         * the MATCH to be answered by the index as before. A base column without a GIN index can never
+         * answer a MATCH, so that is rejected here instead of failing on the BE.
+         */
+        private Map<String, String> resolveMatchGinProperties(ScalarOperator left) {
+            if (!(left instanceof ColumnRefOperator) || columnRefFactory == null) {
+                return null;
+            }
+            Pair<Table, Column> tableAndColumn = columnRefFactory.getTableAndColumn((ColumnRefOperator) left);
+            if (tableAndColumn == null || tableAndColumn.first == null || tableAndColumn.second == null) {
+                return null;
+            }
+            Column column = tableAndColumn.second;
+            if (tableAndColumn.first instanceof OlapTable) {
+                List<Index> indexes = ((OlapTable) tableAndColumn.first).getIndexes();
+                if (indexes != null) {
+                    for (Index index : indexes) {
+                        if (index.getIndexType() == IndexDef.IndexType.GIN && index.getColumns().stream()
+                                .anyMatch(id -> id.equalsIgnoreCase(column.getColumnId()))) {
+                            return index.getProperties() == null ? Map.of() : Map.copyOf(index.getProperties());
+                        }
+                    }
+                }
+            }
+            throw new SemanticException("MATCH requires a GIN index on column '" + column.getName() + "'");
         }
 
         @Override

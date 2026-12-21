@@ -255,17 +255,23 @@ Status RowsMapperIterator::_maybe_submit_next() {
 
     _in_flight.push_back(std::move(chunk));
 
-    auto* pool = RuntimeEnv::GetInstance()->pk_index_execution_thread_pool();
+    auto* pool = _read_pool != nullptr ? _read_pool : RuntimeEnv::GetInstance()->pk_index_execution_thread_pool();
     if (pool == nullptr) {
         // Pool unavailable — execute inline so the promise is always satisfied.
         promise->set_value(rf_raw->read_at_fully(off, data_raw, bytes));
         return Status::OK();
     }
-    auto submit_st = pool->submit_func([promise, rf_raw, data_raw, off, bytes]() {
-        promise->set_value(rf_raw->read_at_fully(off, data_raw, bytes));
-    });
+    // ThreadPool::shutdown() drops queued tasks and calls cancel() on them instead of run(). The
+    // canceller resolves the future with an error; otherwise the promise would be destroyed unset
+    // and future.get() would throw std::future_error (broken promise).
+    auto task = std::make_shared<CancellableRunnable>(
+            [promise, rf_raw, data_raw, off, bytes]() {
+                promise->set_value(rf_raw->read_at_fully(off, data_raw, bytes));
+            },
+            [promise]() { promise->set_value(Status::Aborted("rows mapper read dropped by thread pool shutdown")); });
+    auto submit_st = pool->submit(std::move(task));
     if (!submit_st.ok()) {
-        // submit_func failed — execute inline so the promise still resolves
+        // submit failed — execute inline so the promise still resolves
         // (otherwise `next_values` would block forever waiting on it).
         promise->set_value(rf_raw->read_at_fully(off, data_raw, bytes));
     }
@@ -377,13 +383,11 @@ Status RowsMapperIterator::status() {
 }
 
 StatusOr<std::string> new_lake_rows_mapper_filename(lake::TabletManager* mgr, int64_t tablet_id, int64_t txn_id) {
-    // Always store the rows mapper on remote storage (.lcrm), independent of
-    // config::enable_pk_index_parallel_execution.
+    // Always store the rows mapper on remote storage (.lcrm).
     // WHY: The mapper file must be reachable by whichever compute node publishes the
     // compaction, and remote storage (S3/HDFS) guarantees shared access without file
     // replication. Keeping this unconditional avoids a class of local-vs-remote mismatch
-    // bugs (writer picks .crm while the publisher looks for .lcrm, or vice versa) when the
-    // config is toggled between the write and publish phases.
+    // bugs (writer picks .crm while the publisher looks for .lcrm, or vice versa).
     // TRADEOFF: Slower I/O (~50-200ms) than local .crm, accepted for correctness and
     // multi-node accessibility.
     return mgr->lcrm_location(tablet_id, lake::gen_lcrm_filename(txn_id));

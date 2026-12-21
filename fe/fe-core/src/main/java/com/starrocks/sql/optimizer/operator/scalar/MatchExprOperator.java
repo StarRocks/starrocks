@@ -22,14 +22,24 @@ import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.type.BooleanType;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 public class MatchExprOperator extends ArgsScalarOperator {
     private MatchExpr.MatchOperator matchOperator = MatchExpr.MatchOperator.MATCH;
+    // Properties of the GIN index on the matched base column (null when the column is not traced to one).
+    // Not part of equality: it is derived from the matched column, which the arguments already compare.
+    private Map<String, String> ginProperties;
 
     public MatchExprOperator(MatchExpr.MatchOperator matchOperator, ScalarOperator... arguments) {
         this(Lists.newArrayList(arguments));
         this.matchOperator = matchOperator;
+    }
+
+    public MatchExprOperator(MatchExpr.MatchOperator matchOperator, Map<String, String> ginProperties,
+                             ScalarOperator... arguments) {
+        this(matchOperator, arguments);
+        this.ginProperties = ginProperties;
     }
 
     public MatchExprOperator(List<ScalarOperator> arguments) {
@@ -41,6 +51,10 @@ public class MatchExprOperator extends ArgsScalarOperator {
 
     public MatchExpr.MatchOperator getMatchOperator() {
         return matchOperator;
+    }
+
+    public Map<String, String> getGinProperties() {
+        return ginProperties;
     }
 
     @Override
@@ -117,6 +131,7 @@ public class MatchExprOperator extends ArgsScalarOperator {
         this.arguments.forEach(p -> newArguments.add(p.clone()));
         operator.arguments = newArguments;
         operator.matchOperator = matchOperator;
+        operator.ginProperties = ginProperties;
         return operator;
     }
 }

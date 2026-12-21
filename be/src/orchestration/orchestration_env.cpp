@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "common/config_exec_env_fwd.h"
+#include "common/config_runtime_fwd.h"
 #include "common/logging.h"
 #include "common/process_exit.h"
 #include "common/system/master_info.h"
@@ -44,8 +45,9 @@ OrchestrationEnv::~OrchestrationEnv() {
     destroy();
 }
 
-Status OrchestrationEnv::init(ExecEnv* exec_env, MetricRegistry* metrics) {
+Status OrchestrationEnv::init(ExecEnv* exec_env, MetricRegistry* metrics, StreamLoadExecutor* stream_load_executor) {
     DCHECK(exec_env != nullptr);
+    DCHECK(stream_load_executor != nullptr);
     _exec_env = exec_env;
 
     _fragment_mgr = std::make_unique<FragmentMgr>(exec_env, metrics);
@@ -64,9 +66,9 @@ Status OrchestrationEnv::init(ExecEnv* exec_env, MetricRegistry* metrics) {
             };
     RETURN_IF_ERROR(exec_env->compute_env()->init_profile_report_worker(std::move(profile_report_worker_options)));
 
-    _runtime_filter_worker =
-            std::make_unique<RuntimeFilterWorker>(&exec_env->runtime_services(), &exec_env->rpc_services(),
-                                                  exec_env->query_pool_mem_tracker(), _fragment_mgr.get());
+    _runtime_filter_worker = std::make_unique<RuntimeFilterWorker>(
+            &exec_env->runtime_services(), &exec_env->rpc_services(), exec_env->query_pool_mem_tracker(),
+            _fragment_mgr.get(), config::runtime_filter_worker_thread_num);
     _runtime_filter_worker_started = true;
     exec_env->set_runtime_filter_services(_runtime_filter_worker.get(), _runtime_filter_worker.get());
 
@@ -75,13 +77,14 @@ Status OrchestrationEnv::init(ExecEnv* exec_env, MetricRegistry* metrics) {
             metrics, [this] { return _runtime_filter_worker == nullptr ? nullptr : _runtime_filter_worker->metrics(); },
             [this] { return _runtime_filter_worker == nullptr ? 0 : _runtime_filter_worker->queue_size(); });
 
-    _external_scan_context_mgr = std::make_unique<ExternalScanContextMgr>(exec_env, metrics, _fragment_mgr.get());
+    _external_scan_context_mgr = std::make_unique<ExternalScanContextMgr>(exec_env, metrics);
     _external_scan_orchestrator =
             std::make_unique<ExternalScanOrchestrator>(exec_env, _external_scan_context_mgr.get());
 
     _stream_load_orchestrator = std::make_unique<StreamLoadOrchestrator>(exec_env, _fragment_mgr.get());
 
-    _routine_load_task_executor = std::make_unique<RoutineLoadTaskExecutor>(exec_env, _stream_load_orchestrator.get());
+    _routine_load_task_executor =
+            std::make_unique<RoutineLoadTaskExecutor>(exec_env, _stream_load_orchestrator.get(), stream_load_executor);
     RETURN_IF_ERROR(_routine_load_task_executor->init(metrics));
     _routine_load_task_executor_started = true;
 

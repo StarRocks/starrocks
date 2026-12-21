@@ -18,6 +18,7 @@
 
 #include "base/compression/block_compression.h"
 #include "base/string/faststring.h"
+#include "base/testutil/sync_point.h"
 #include "base/time/time.h"
 #include "base/uid_util.h"
 #include "column/chunk.h"
@@ -54,19 +55,16 @@ Status DataStreamRecvr::SenderQueue::_build_chunk_meta(const ChunkPB& pb_chunk) 
     size_t column_index = 0;
     _chunk_meta.types.resize(pb_chunk.is_nulls().size());
     std::set<SlotId> hit_flags;
-    for (auto tuple_desc : _recvr->_row_desc.tuple_descriptors()) {
-        const std::vector<SlotDescriptor*>& slots = tuple_desc->slots();
-        phmap::flat_hash_map<SlotId, TypeDescriptor> slot_id_to_type;
-        std::for_each(slots.begin(), slots.end(), [&](SlotDescriptor* slot) {
-            slot_id_to_type.insert({slot->id(), slot->type()});
-        });
-        for (const auto& kv : _chunk_meta.slot_id_to_index) {
-            auto iter = slot_id_to_type.find(kv.first);
-            if (iter != slot_id_to_type.end()) {
-                _chunk_meta.types[kv.second] = iter->second;
-                ++column_index;
-                hit_flags.insert(kv.first);
-            }
+    phmap::flat_hash_map<SlotId, TypeDescriptor> slot_id_to_type;
+    for (const auto* slot : _recvr->_record_desc.slots()) {
+        slot_id_to_type.insert({slot->id(), slot->type()});
+    }
+    for (const auto& kv : _chunk_meta.slot_id_to_index) {
+        auto iter = slot_id_to_type.find(kv.first);
+        if (iter != slot_id_to_type.end()) {
+            _chunk_meta.types[kv.second] = iter->second;
+            ++column_index;
+            hit_flags.insert(kv.first);
         }
     }
 
@@ -638,12 +636,20 @@ Status DataStreamRecvr::PipelineSenderQueue::try_to_build_chunk_meta(const PTran
     if (_is_chunk_meta_built) {
         return Status::OK();
     }
+    // add_chunks() has checked _is_cancelled, but the receiver can be closed and its fragment torn down from here on.
+    TEST_SYNC_POINT("DataStreamRecvr::PipelineSenderQueue::try_to_build_chunk_meta:before_lock");
 
     ScopedTimer<MonotonicStopWatch> wait_timer(metrics.wait_lock_timer);
     std::lock_guard<Mutex> l(_lock);
     wait_timer.stop();
 
     if (_is_chunk_meta_built) {
+        return Status::OK();
+    }
+    // The receiver may have been closed since add_chunks() checked _is_cancelled, and then its fragment
+    // (with the descriptors behind _recvr->_record_desc) may be freed at any time. Closing cancels this queue
+    // before it takes _lock, so the cancellation is seen here, while the fragment is still alive.
+    if (_is_cancelled) {
         return Status::OK();
     }
 
@@ -714,6 +720,10 @@ Status DataStreamRecvr::PipelineSenderQueue::add_chunks(const PTransmitChunkPara
     }
 
     RETURN_IF_ERROR(try_to_build_chunk_meta(request, metrics));
+    if (!use_pass_through && !_is_chunk_meta_built) {
+        // Cancelled before the chunk meta was built: there is no meta to deserialize the chunks with.
+        return Status::OK();
+    }
 
     size_t total_chunk_bytes = 0;
     _is_pipeline_level_shuffle = request.has_is_pipeline_level_shuffle() && request.is_pipeline_level_shuffle();

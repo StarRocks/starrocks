@@ -127,6 +127,13 @@ public:
         return Status::OK();
     }
 
+    bool visit_bitmap_seek_values(const std::function<void(const void*)>& visit) const override {
+        for (auto value : _values) {
+            visit(&value);
+        }
+        return true;
+    }
+
     Status seek_inverted_index(const std::string& column_name, InvertedIndexIterator* iterator,
                                roaring::Roaring* row_bitmap) const override {
 #ifndef __APPLE__
@@ -314,6 +321,14 @@ public:
             }
         }
         return Status::OK();
+    }
+
+    bool visit_bitmap_seek_values(const std::function<void(const void*)>& visit) const override {
+        for (const std::string& s : _zero_padded_strs) {
+            Slice padded_value(s);
+            visit(&padded_value);
+        }
+        return true;
     }
 
     Status seek_inverted_index(const std::string& column_name, InvertedIndexIterator* iterator,
@@ -722,6 +737,9 @@ ColumnPredicate* new_column_in_predicate_generic(const TypeInfoPtr& type_info, C
     case TYPE_BINARY:
     case TYPE_VARBINARY:
     case TYPE_MAX_VALUE:
+    case TYPE_GEOGRAPHY:
+    case TYPE_GEOMETRY:
+    case TYPE_FILE:
     case TYPE_INT256:
         return nullptr;
         // No default to ensure newly added enumerator will be handled.

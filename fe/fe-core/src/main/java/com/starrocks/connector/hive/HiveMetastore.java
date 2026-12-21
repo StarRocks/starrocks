@@ -16,6 +16,7 @@ package com.starrocks.connector.hive;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.Table;
@@ -39,6 +40,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -206,7 +208,8 @@ public class HiveMetastore implements IHiveMetastore {
         Map<List<String>, Partition> partitionValuesToPartition = partitions.stream()
                 .collect(Collectors.toMap(
                         org.apache.hadoop.hive.metastore.api.Partition::getValues,
-                        partition -> HiveMetastoreApiConverter.toPartition(partition.getSd(), partition.getParameters())));
+                        partition -> HiveMetastoreApiConverter.toPartition(partition.getSd(), partition.getParameters(),
+                                partition.getCreateTime())));
 
         ImmutableMap.Builder<String, Partition> resultBuilder = ImmutableMap.builder();
         for (Map.Entry<String, List<String>> entry : partitionNameToPartitionValues.entrySet()) {
@@ -246,7 +249,13 @@ public class HiveMetastore implements IHiveMetastore {
         List<String> dataColumns = table.getSd().getCols().stream()
                 .map(FieldSchema::getName)
                 .collect(toImmutableList());
-        List<ColumnStatisticsObj> statisticsObjs = client.getTableColumnStats(dbName, tblName, dataColumns);
+        List<ColumnStatisticsObj> statisticsObjs;
+        try {
+            statisticsObjs = client.getTableColumnStats(dbName, tblName, dataColumns);
+        } catch (Exception e) {
+            LOG.warn("Failed to get table column statistics on [{}.{}], degrade to empty statistics", dbName, tblName, e);
+            statisticsObjs = ImmutableList.of();
+        }
         if (statisticsObjs.isEmpty() && Config.enable_reuse_spark_column_statistics) {
             // Try to use spark unpartitioned table column stats
             try {
@@ -319,8 +328,22 @@ public class HiveMetastore implements IHiveMetastore {
                 .collect(toImmutableMap(Map.Entry::getKey, entry -> entry.getValue().getRowNums()));
 
         ImmutableMap.Builder<String, HivePartitionStats> resultBuilder = ImmutableMap.builder();
-        Map<String, List<ColumnStatisticsObj>> partitionNameToColumnStatsObj =
-                client.getPartitionColumnStats(dbName, tblName, partitionNames, dataColumns);
+        Map<String, List<ColumnStatisticsObj>> partitionNameToColumnStatsObj;
+        // Partitions whose column statistics could not be fetched. They degrade to empty column statistics.
+        Set<String> columnStatsFetchFailed;
+        try {
+            partitionNameToColumnStatsObj = client.getPartitionColumnStats(dbName, tblName, partitionNames, dataColumns);
+            columnStatsFetchFailed = ImmutableSet.of();
+        } catch (HiveMetaClient.PartitionColumnStatsException e) {
+            LOG.warn("Failed to get column statistics of {} partitions on [{}.{}], degrade them to empty statistics",
+                    e.getUnfetchedPartitions().size(), dbName, tblName);
+            partitionNameToColumnStatsObj = e.getFetchedStats();
+            columnStatsFetchFailed = e.getUnfetchedPartitions();
+        } catch (Exception e) {
+            LOG.warn("Failed to get partition column statistics on [{}.{}], degrade to empty statistics", dbName, tblName, e);
+            partitionNameToColumnStatsObj = ImmutableMap.of();
+            columnStatsFetchFailed = ImmutableSet.copyOf(partitionNames);
+        }
 
         Map<String, Map<String, HiveColumnStats>> partitionColumnStats = HiveMetastoreApiConverter
                 .toPartitionColumnStatistics(partitionNameToColumnStatsObj, partitionRowNums);
@@ -329,7 +352,8 @@ public class HiveMetastore implements IHiveMetastore {
             HiveCommonStats commonStats = partitionCommonStats.get(partitionName);
             Map<String, HiveColumnStats> columnStatistics = partitionColumnStats
                     .getOrDefault(partitionName, ImmutableMap.of());
-            resultBuilder.put(partitionName, new HivePartitionStats(commonStats, columnStatistics));
+            resultBuilder.put(partitionName, new HivePartitionStats(commonStats, columnStatistics,
+                    columnStatsFetchFailed.contains(partitionName)));
         }
 
         return resultBuilder.build();

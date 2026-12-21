@@ -187,6 +187,7 @@ public class ScalarType extends Type implements Cloneable {
             case PERCENTILE:
             case JSON:
             case VARIANT:
+            case FILE:
             case FUNCTION:
                 stringBuilder.append(type.toString().toLowerCase());
                 break;
@@ -305,8 +306,8 @@ public class ScalarType extends Type implements Cloneable {
 
     @Override
     public boolean isSupported() {
-        // BINARY and UNKNOWN_TYPE is unsupported
-        return type != PrimitiveType.BINARY && type != PrimitiveType.UNKNOWN_TYPE;
+        // BINARY and UNKNOWN_TYPE is unsupported; GEO and FILE are read-only external types with no DDL/storage.
+        return type != PrimitiveType.BINARY && type != PrimitiveType.UNKNOWN_TYPE && !isGeoType() && !isFileType();
     }
 
     @Override
@@ -323,6 +324,9 @@ public class ScalarType extends Type implements Cloneable {
     public boolean matchesType(Type t) {
         if (t.isPseudoType()) {
             return t.matchesType(this);
+        }
+        if (isGeoType()) {
+            return equals(t);
         }
         if (isDecimalV2() && t.isDecimalV2()) {
             return true;
@@ -355,6 +359,9 @@ public class ScalarType extends Type implements Cloneable {
         if (type.isDecimalV2Type() || type.isDecimalV3Type()) {
             return precision == other.precision && scale == other.scale;
         }
+        if (isGeoType()) {
+            return Objects.equals(getGeoDescriptor(), other.getGeoDescriptor());
+        }
         return true;
     }
 
@@ -364,6 +371,9 @@ public class ScalarType extends Type implements Cloneable {
         result = 31 * result + Objects.hashCode(type);
         result = 31 * result + precision;
         result = 31 * result + scale;
+        if (isGeoType()) {
+            result = 31 * result + Objects.hashCode(getGeoDescriptor());
+        }
         return result;
     }
 
@@ -431,5 +441,13 @@ public class ScalarType extends Type implements Cloneable {
                 break;
         }
         return stringBuilder.toString();
+    }
+
+    /**
+     * The semantic descriptor of a native GEO type; {@link GeoType} carries it. Null for other types and for
+     * a GEO type read back from FE metadata, where the descriptor is not persisted.
+     */
+    public GeoTypeDescriptor getGeoDescriptor() {
+        return null;
     }
 }

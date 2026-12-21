@@ -29,8 +29,10 @@ import com.starrocks.connector.ConnectorSinkSortScope;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.IcebergApiConverter;
 import com.starrocks.connector.iceberg.IcebergCatalogType;
+import com.starrocks.connector.iceberg.IcebergPartitionSourceRanges;
 import com.starrocks.connector.iceberg.IcebergTableOperation;
 import com.starrocks.connector.iceberg.cost.IcebergMetricsReporter;
+import com.starrocks.connector.iceberg.procedure.AddEqualityDeleteFilesProcedure;
 import com.starrocks.connector.iceberg.procedure.AddFilesProcedure;
 import com.starrocks.connector.iceberg.procedure.CherryPickSnapshotProcedure;
 import com.starrocks.connector.iceberg.procedure.ExpireSnapshotsProcedure;
@@ -40,6 +42,8 @@ import com.starrocks.connector.iceberg.procedure.RemoveOrphanFilesProcedure;
 import com.starrocks.connector.iceberg.procedure.RewriteDataFilesProcedure;
 import com.starrocks.connector.iceberg.procedure.RewriteManifestsProcedure;
 import com.starrocks.connector.iceberg.procedure.RollbackToSnapshotProcedure;
+import com.starrocks.connector.iceberg.procedure.RollbackToTimestampProcedure;
+import com.starrocks.connector.iceberg.procedure.SetCurrentSnapshotProcedure;
 import com.starrocks.persist.ColumnIdExpr;
 import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.expression.ExprToThrift;
@@ -60,6 +64,7 @@ import com.starrocks.thrift.TColumn;
 import com.starrocks.thrift.TCompressedPartitionMap;
 import com.starrocks.thrift.THdfsPartition;
 import com.starrocks.thrift.TIcebergPartitionInfo;
+import com.starrocks.thrift.TIcebergSchema;
 import com.starrocks.thrift.TIcebergTable;
 import com.starrocks.thrift.TPartitionMap;
 import com.starrocks.thrift.TSortOrder;
@@ -87,8 +92,11 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -98,23 +106,34 @@ import java.util.stream.Collectors;
 import static com.starrocks.connector.iceberg.IcebergApiConverter.getBucketSourceIdWithBucketNum;
 import static com.starrocks.connector.iceberg.IcebergCatalogProperties.ICEBERG_CATALOG_TYPE;
 import static com.starrocks.server.CatalogMgr.ResourceMappingCatalog.getResourceMappingCatalogName;
+import static com.starrocks.server.CatalogMgr.ResourceMappingCatalog.isResourceMappingCatalog;
 import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT;
 import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT_DEFAULT;
 
 public class IcebergTable extends Table {
+    public static final Set<TableWriteTrait> WRITE_TRAITS = Collections.unmodifiableSet(EnumSet.of(
+            TableWriteTrait.DATA_FILE_SINK, TableWriteTrait.PIPELINE_SINK, TableWriteTrait.TABLE_SINK_FRAGMENT,
+            TableWriteTrait.HIVE_STYLE_STATIC_PARTITION, TableWriteTrait.EXTERNAL_WRITE_TARGET,
+            TableWriteTrait.CONNECTOR_SINK_OVERWRITE, TableWriteTrait.INTERNAL_CATALOG_UNSUPPORTED,
+            TableWriteTrait.NO_LOAD_TRANSACTION));
+
     private static final Logger LOG = LogManager.getLogger(IcebergTable.class);
 
     private static final String PARQUET_FORMAT = "parquet";
     public static final String DATA_SEQUENCE_NUMBER = "$data_sequence_number";
     public static final String SPEC_ID = "$spec_id";
+    // spec id plus partition values of the file a row comes from; NULL for a file of an unpartitioned spec
+    public static final String PARTITION_KEY = "$partition_key";
     public static final String EQUALITY_DELETE_TABLE_COMMENT = "equality_delete_table_comment";
     public static final String ROW_ID = "_row_id";
     public static final String LAST_UPDATED_SEQUENCE_NUMBER = "_last_updated_sequence_number";
     public static final String FILE_PATH = MetadataColumns.FILE_PATH.name();
     public static final String ROW_POSITION = MetadataColumns.ROW_POSITION.name();
+    // rows of the table a row read by a weighted statistics sample stands for; 1 outside such a sample
+    public static final String SAMPLE_WEIGHT = "$sample_weight";
 
     public static final Set<String> ICEBERG_META_COLUMNS = Set.of(
-            DATA_SEQUENCE_NUMBER, SPEC_ID, ROW_ID, LAST_UPDATED_SEQUENCE_NUMBER, FILE_PATH, ROW_POSITION
+            DATA_SEQUENCE_NUMBER, SPEC_ID, ROW_ID, LAST_UPDATED_SEQUENCE_NUMBER, FILE_PATH, ROW_POSITION, SAMPLE_WEIGHT
     );
 
     private String catalogName;
@@ -128,6 +147,10 @@ public class IcebergTable extends Table {
     private Map<String, String> icebergProperties = Maps.newHashMap();
 
     private org.apache.iceberg.Table nativeTable; // actual iceberg table
+    // Per-query read view of a targeted snapshot for time travel; null means an ordinary read of the
+    // current table state. Bundles the snapshot schema and the partition specs its manifests reference
+    // so the two are always pinned and dropped together.
+    private transient SnapshotReadView readView;
     private List<Column> partitionColumns;
     private Optional<Boolean> hasBucketProperties = Optional.empty();
     private final AtomicLong partitionIdGen = new AtomicLong(0L);
@@ -173,7 +196,9 @@ public class IcebergTable extends Table {
     @Override
     public String getUUID() {
         if (CatalogMgr.isExternalCatalog(catalogName)) {
-            String uuid = ((BaseTable) getNativeTable()).operations().current().uuid();
+            org.apache.iceberg.Table nativeTable = getNativeTable();
+            String uuid = nativeTable instanceof BaseTable
+                    ? ((BaseTable) nativeTable).operations().current().uuid() : null;
             return String.join(".", catalogName, catalogDBName, catalogTableName,
                     uuid == null ? "" : uuid);
         } else {
@@ -184,9 +209,8 @@ public class IcebergTable extends Table {
     @Override
     public List<Column> getPartitionColumns() {
         if (partitionColumns == null) {
-            List<PartitionField> partitionFields = this.getNativeTable().spec().fields();
-            Schema schema = this.getNativeTable().schema();
-            partitionColumns = partitionFields.stream().map(partitionField ->
+            Schema schema = getReadSchema();
+            partitionColumns = readSchemaPartitionFields().stream().map(partitionField ->
                     getColumn(getPartitionSourceName(schema, partitionField))).collect(Collectors.toList());
         }
         return partitionColumns;
@@ -198,13 +222,13 @@ public class IcebergTable extends Table {
 
     public List<Column> getPartitionColumnsIncludeTransformed() {
         List<Column> allPartitionColumns = new ArrayList<>();
-        for (PartitionField field : getNativeTable().spec().fields()) {
+        Schema schema = getReadSchema();
+        // readSchemaPartitionFields() guarantees the source column resolves, so no null check.
+        for (PartitionField field : readSchemaPartitionFields()) {
             if (!field.transform().isIdentity() && hasPartitionTransformedEvolution()) {
                 continue;
             }
-            String baseColumnName = nativeTable.schema().findColumnName(field.sourceId());
-            Column partitionCol = getColumn(baseColumnName);
-            allPartitionColumns.add(partitionCol);
+            allPartitionColumns.add(getColumn(schema.findColumnName(field.sourceId())));
         }
         return allPartitionColumns;
     }
@@ -212,7 +236,7 @@ public class IcebergTable extends Table {
     public boolean isAllPartitionColumnsAlwaysIdentity() {
         // now we are sure we have never applied transformation,
         // we check if all partition columns are identity.
-        for (PartitionField field : getNativeTable().spec().fields()) {
+        for (PartitionField field : getReadSpec().fields()) {
             if (!field.transform().isIdentity()) {
                 return false;
             }
@@ -220,9 +244,34 @@ public class IcebergTable extends Table {
         return true;
     }
 
+    // True when every data file holds a single value of the column: every partition spec the read can meet
+    // partitions on it by identity. Checking only the read spec is not enough, since files written under an
+    // older spec (for example month(c) before identity(c)) still hold many values of c.
+    public boolean isIdentityPartitionColumnInAllSpecs(String columnName) {
+        Types.NestedField field = getReadSchema().caseInsensitiveFindField(columnName);
+        if (field == null) {
+            return false;
+        }
+        Map<Integer, PartitionSpec> specsById = readView != null ? readView.specsById : null;
+        if (specsById == null) {
+            specsById = getNativeTable().specs();
+        }
+        if (specsById.isEmpty()) {
+            return false;
+        }
+        for (PartitionSpec spec : specsById.values()) {
+            boolean identity = spec.fields().stream()
+                    .anyMatch(f -> f.sourceId() == field.fieldId() && f.transform().isIdentity());
+            if (!identity) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public PartitionField getPartitionField(String partitionColumnName) {
-        List<PartitionField> allPartitionFields = getNativeTable().spec().fields();
-        Schema schema = this.getNativeTable().schema();
+        List<PartitionField> allPartitionFields = getReadSpec().fields();
+        Schema schema = getReadSchema();
         for (PartitionField field : allPartitionFields) {
             if (getPartitionSourceName(schema, field).equalsIgnoreCase(partitionColumnName)) {
                 return field;
@@ -257,12 +306,15 @@ public class IcebergTable extends Table {
             fieldIdToIndex.put(fields.get(i).fieldId(), i);
         }
 
-        // Keep the returned indexes aligned with sortOrder.fields() order.
+        // Keep the returned indexes aligned with sortOrder.fields() order: callers pair indexes.get(i) with
+        // sortOrder.fields().get(i). A sort field whose source is not a top-level column (e.g. a struct subfield)
+        // ends the list, since skipping it would shift every later direction and null order onto the wrong column.
         for (SortField sortField : sortOrder.fields()) {
             Integer idx = fieldIdToIndex.get(sortField.sourceId());
-            if (idx != null) {
-                indexes.add(idx);
+            if (idx == null) {
+                break;
             }
+            indexes.add(idx);
         }
 
         return indexes;
@@ -272,8 +324,8 @@ public class IcebergTable extends Table {
     //  in the same partition column.
     // day(dt) -> identity dt
     public boolean hasPartitionTransformedEvolution() {
-        return (!isV2Format() && getNativeTable().spec().fields().stream().anyMatch(field -> field.transform().isVoid())) ||
-                (isV2Format() && getNativeTable().spec().specId() > 0);
+        return (!isV2Format() && getReadSpec().fields().stream().anyMatch(field -> field.transform().isVoid())) ||
+                (isV2Format() && getReadSpec().specId() > 0);
     }
 
     public boolean isV2Format() {
@@ -319,11 +371,58 @@ public class IcebergTable extends Table {
 
     @Override
     public boolean isUnPartitioned() {
-        return ((BaseTable) getNativeTable()).operations().current().spec().isUnpartitioned();
+        return getReadSpec().isUnpartitioned();
     }
 
     public boolean isPartitioned() {
         return !isUnPartitioned();
+    }
+
+    @Override
+    public Map<String, Double> getPartitionColumnGranules() {
+        return IcebergPartitionSourceRanges.granules(this);
+    }
+
+    @Override
+    public Set<String> getIdentityPartitionColumnNames() {
+        Set<String> identity = null;
+        Schema schema = getReadSchema();
+        for (PartitionSpec spec : getNativeTable().specs().values()) {
+            Set<String> names = new HashSet<>();
+            for (PartitionField field : spec.fields()) {
+                String name = schema.findColumnName(field.sourceId());
+                if (name != null && field.transform().isIdentity()) {
+                    names.add(name.toLowerCase(Locale.ROOT));
+                }
+            }
+            if (identity == null) {
+                identity = names;
+            } else {
+                identity.retainAll(names);
+            }
+        }
+        return identity == null ? Set.of() : identity;
+    }
+
+    // What was written since ANALYZE comes from the snapshot history, not from the analyzed partitions' names.
+    @Override
+    public Set<String> getPartitionSummaryMergeableColumnNames() {
+        return getIdentityPartitionColumnNames();
+    }
+
+    @Override
+    public Set<String> getPartitionSourceColumnNames() {
+        Set<String> names = new HashSet<>();
+        Schema schema = getReadSchema();
+        for (PartitionSpec spec : getNativeTable().specs().values()) {
+            for (PartitionField field : spec.fields()) {
+                String name = schema.findColumnName(field.sourceId());
+                if (name != null && !field.transform().isVoid()) {
+                    names.add(name.toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+        return names;
     }
 
     public List<String> getPartitionColumnNames() {
@@ -332,7 +431,7 @@ public class IcebergTable extends Table {
     }
 
     public List<String> getPartitionColumnNamesWithTransform() {
-        PartitionSpec partitionSpec = getNativeTable().spec();
+        PartitionSpec partitionSpec = getReadSpec();
         return IcebergApiConverter.toPartitionFields(partitionSpec, false);
     }
 
@@ -392,12 +491,17 @@ public class IcebergTable extends Table {
         List<BucketProperty> bucketProperties = new ArrayList<>();
         List<Pair<Integer, Integer>> bucketSourceIdWithBucketNums = getBucketSourceIdWithBucketNum(getNativeTable().spec());
 
+        Schema schema = getReadSchema();
         for (Pair<Integer, Integer> bucket : bucketSourceIdWithBucketNums) {
-            Column column = getColumn(nativeTable.schema().findColumnName(bucket.first));
+            Column column = getColumn(schema.findColumnName(bucket.first));
             if (!bucketPropertySupported(column.getType())) {
                 continue;
             }
-            bucketProperties.add(new BucketProperty(TBucketFunction.MURMUR3_X86_32, bucket.second, column));
+            // Iceberg buckets a uuid by its 16 bytes, but StarRocks reads it as a 36-char string, so the BE
+            // must parse the string back to bytes before hashing when it shuffles the other side.
+            TBucketFunction func = schema.findField(bucket.first).type() instanceof Types.UUIDType
+                    ? TBucketFunction.MURMUR3_X86_32_UUID : TBucketFunction.MURMUR3_X86_32;
+            bucketProperties.add(new BucketProperty(func, bucket.second, column));
         }
 
         return bucketProperties;
@@ -440,6 +544,109 @@ public class IcebergTable extends Table {
         return nativeTable;
     }
 
+    // Immutable read view a time-travel query pins on its per-query IcebergTable copy: the targeted
+    // snapshot's schema and the partition specs its manifests reference, keyed by spec id. A branch read
+    // pins the current schema and no specs, so it keeps the current spec.
+    private static class SnapshotReadView {
+        private final Schema schema;
+        private final Map<Integer, PartitionSpec> specsById;
+
+        SnapshotReadView(Schema schema, Map<Integer, PartitionSpec> specsById) {
+            this.schema = schema;
+            this.specsById = specsById;
+        }
+    }
+
+    // Return a per-query copy bound to the given read metadata (a targeted snapshot's schema and the
+    // partition specs its manifests reference, for time travel), with the StarRocks full schema
+    // rebuilt from the read schema.
+    public IcebergTable withReadMetadata(Schema readSchema, Map<Integer, PartitionSpec> readSpecsById) {
+        IcebergTable table = new IcebergTable(id, name, catalogName, resourceName, catalogDBName, catalogTableName,
+                comment, IcebergApiConverter.toFullSchemas(readSchema, getNativeTable()), getNativeTable(),
+                icebergProperties);
+        table.readView = new SnapshotReadView(readSchema, readSpecsById);
+        table.setUniqueConstraints(getUniqueConstraints());
+        table.setForeignKeyConstraints(getForeignKeyConstraints());
+        table.metricsReporter = metricsReporter;
+        return table;
+    }
+
+    // Pin the source table's read view on a table the planner derives from it over the same native table
+    // (the equality-delete rewrite builds such tables), so a time-travel read keeps the snapshot schema in
+    // the derived scans and their descriptors. Only for a freshly built, not yet shared table.
+    public void inheritReadView(IcebergTable source) {
+        this.readView = source.readView;
+    }
+
+    /**
+     * A private copy of a table published in an internal database (ENGINE=ICEBERG from a resource), for one
+     * query to plan and run on. The published object is shared by every query and read without the meta lock,
+     * and a query writes to the table it plans on: it loads the native table lazily, installs its own metrics
+     * reporter, fills the partition caches and clears the native table when it ends. On the copy those stay
+     * with the query. The native table is handed over as it is -- possibly still unloaded, in which case the
+     * copy loads it for itself -- and the related MVs and constraints are shared, since the planner only reads
+     * them.
+     */
+    public IcebergTable copyForQuery() {
+        IcebergTable table = new IcebergTable(id, name, catalogName, resourceName, catalogDBName, catalogTableName,
+                comment, fullSchema, nativeTable, icebergProperties);
+        table.createTime = createTime;
+        table.relatedMaterializedViews = relatedMaterializedViews;
+        table.setUniqueConstraints(getUniqueConstraints());
+        table.setForeignKeyConstraints(getForeignKeyConstraints());
+        return table;
+    }
+
+    /**
+     * A resource-mapping table is one object shared by every query, and it is planned without the meta lock
+     * ({@link #isMetaLockTarget}), so a query plans on a private copy ({@link #copyForQuery}). A catalog table is
+     * resolved per query already.
+     */
+    @Override
+    public Table forQueryPlanning() {
+        return isResourceMappingCatalog(getCatalogName()) ? copyForQuery() : this;
+    }
+
+    // Read-spec partition fields whose source column exists in the read schema. Time travel uses the
+    // targeted snapshot's spec (see getReadSpec), so partition fields added by later spec evolution
+    // are not exposed; ordinary reads keep the current spec.
+    private List<PartitionField> readSchemaPartitionFields() {
+        Schema schema = getReadSchema();
+        return getReadSpec().fields().stream()
+                .filter(field -> schema.findColumnName(field.sourceId()) != null)
+                .filter(IcebergApiConverter::isKnownPartitionTransform)
+                .collect(Collectors.toList());
+    }
+
+    // The Iceberg schema this table instance is read with: the targeted snapshot's schema for a
+    // time-travel read (bound via withReadMetadata), otherwise the current table schema.
+    public Schema getReadSchema() {
+        return readView != null ? readView.schema : getNativeTable().schema();
+    }
+
+    // The partition spec this table instance is read with. For a time-travel read this is derived
+    // from the target snapshot's manifests: a single spec is the snapshot's partitioning; multiple
+    // specs (mixed partitioning within the snapshot) are treated as unpartitioned so table-level
+    // partition-metadata optimizations are disabled and correctness is preserved (scan planning still
+    // uses each file's own spec). Ordinary reads use the current table spec.
+    public PartitionSpec getReadSpec() {
+        Map<Integer, PartitionSpec> specsById = readView != null ? readView.specsById : null;
+        if (specsById == null) {
+            return getNativeTable().spec();
+        }
+        if (specsById.size() == 1) {
+            return specsById.values().iterator().next();
+        }
+        return PartitionSpec.unpartitioned();
+    }
+
+    // True when this is a time-travel read that pinned an explicit snapshot read view via
+    // withReadMetadata. Lets callers tell a time-travel read (keep the snapshot schema/spec) from an
+    // ordinary read of the current table state.
+    public boolean isTimeTravelRead() {
+        return readView != null;
+    }
+
     @Override
     public TTableDescriptor toThrift(List<DescriptorTable.ReferencedPartitionInfo> partitions) {
         Preconditions.checkNotNull(partitions);
@@ -448,14 +655,14 @@ public class IcebergTable extends Table {
         tIcebergTable.setLocation(getNativeTable().location());
 
         List<TColumn> tColumns = Lists.newArrayList();
-        Schema iceSchema = nativeTable.schema();
+        Schema iceSchema = getReadSchema();
         for (Column column : getBaseSchema()) {
             TColumn tc = column.toThrift();
             // Per Iceberg spec, the read path should ONLY use initial-default to backfill
             // missing columns in historical files. write-default is irrelevant for reads.
             Types.NestedField field = iceSchema.findField(column.getName());
             if (field != null) {
-                String initialDefault = IcebergApiConverter.toInitialDefaultValueString(field);
+                String initialDefault = IcebergApiConverter.toReadInitialDefaultValueString(field);
                 if (initialDefault != null) {
                     tc.setDefault_value(initialDefault);
                 } else {
@@ -468,10 +675,17 @@ public class IcebergTable extends Table {
         }
         tIcebergTable.setColumns(tColumns);
 
-        tIcebergTable.setIceberg_schema(IcebergApiConverter.getTIcebergSchema(nativeTable.schema()));
+        TIcebergSchema tIcebergSchema = IcebergApiConverter.getTIcebergSchema(iceSchema);
+        IcebergApiConverter.setMappedNames(tIcebergSchema, getNativeTable().properties());
+        tIcebergTable.setIceberg_schema(tIcebergSchema);
         tIcebergTable.setPartition_column_names(getPartitionColumnNames());
         if (comment == null || !comment.equals(EQUALITY_DELETE_TABLE_COMMENT)) {
-            List<String> exprStr = IcebergApiConverter.toPartitionFields(nativeTable.spec(), true);
+            // Resolve partition source names against the read schema so the generated
+            // expressions match the column names in fullSchema.
+            List<PartitionField> partitionFields = readSchemaPartitionFields();
+            List<String> exprStr = partitionFields.stream()
+                    .map(field -> IcebergApiConverter.toPartitionField(iceSchema, field, true))
+                    .collect(Collectors.toList());
             List<Expr> partitionExprs = exprStr.stream()
                     .map(expr -> {
                         if (expr.startsWith(FeConstants.ICEBERG_TRANSFORM_EXPRESSION_PREFIX + "void")) {
@@ -525,11 +739,11 @@ public class IcebergTable extends Table {
             }
             List<TIcebergPartitionInfo> partitionInfos = Lists.newArrayList();
             for (int i = 0; i < partitionExprs.size(); i++) {
+                PartitionField field = partitionFields.get(i);
                 TIcebergPartitionInfo partInfo = new TIcebergPartitionInfo();
-                partInfo.setSource_column_name(nativeTable.schema()
-                        .findColumnName(nativeTable.spec().fields().get(i).sourceId()));
-                partInfo.setPartition_column_name(nativeTable.spec().fields().get(i).name());
-                partInfo.setTransform_expr(nativeTable.spec().fields().get(i).transform().toString());
+                partInfo.setSource_column_name(iceSchema.findColumnName(field.sourceId()));
+                partInfo.setPartition_column_name(field.name());
+                partInfo.setTransform_expr(field.transform().toString());
                 partInfo.setPartition_expr(ExprToThrift.treeToThrift(partitionExprs.get(i)));
                 partitionInfos.add(partInfo);
             }
@@ -604,6 +818,19 @@ public class IcebergTable extends Table {
         return tTableDescriptor;
     }
 
+    /**
+     * Not a lock target, even when it lives in an internal database (ENGINE=ICEBERG from a resource). The data
+     * is in the Iceberg catalog, and ALTER TABLE rejects the table, so its definition is never rewritten. What
+     * a query does write -- the native table it loads, the metrics reporter, the partition caches, the
+     * clearMetadata at the end -- goes to the per-query copy the analyzer swaps in ({@link #copyForQuery}),
+     * never to the published object. Planning, which reaches the catalog for manifests and statistics, runs
+     * without the lock.
+     */
+    @Override
+    public boolean isMetaLockTarget() {
+        return false;
+    }
+
     @Override
     public boolean isSupported() {
         return true;
@@ -619,11 +846,6 @@ public class IcebergTable extends Table {
     public boolean isParquetFormat() {
         return getNativeTable().properties().getOrDefault(DEFAULT_FILE_FORMAT, DEFAULT_FILE_FORMAT_DEFAULT)
                 .equalsIgnoreCase(PARQUET_FORMAT);
-    }
-
-    @Override
-    public boolean supportPreCollectMetadata() {
-        return true;
     }
 
     @Override
@@ -661,9 +883,12 @@ public class IcebergTable extends Table {
             case EXPIRE_SNAPSHOTS -> ExpireSnapshotsProcedure.getInstance();
             case REMOVE_ORPHAN_FILES -> RemoveOrphanFilesProcedure.getInstance();
             case ROLLBACK_TO_SNAPSHOT -> RollbackToSnapshotProcedure.getInstance();
+            case ROLLBACK_TO_TIMESTAMP -> RollbackToTimestampProcedure.getInstance();
+            case SET_CURRENT_SNAPSHOT -> SetCurrentSnapshotProcedure.getInstance();
             case REWRITE_DATA_FILES -> RewriteDataFilesProcedure.getInstance();
             case REWRITE_MANIFESTS -> RewriteManifestsProcedure.getInstance();
             case ADD_FILES -> AddFilesProcedure.getInstance();
+            case ADD_EQUALITY_DELETE_FILES -> AddEqualityDeleteFilesProcedure.getInstance();
             default -> throw new StarRocksConnectorException("Unsupported table operation %s", op);
         };
     }
@@ -756,5 +981,10 @@ public class IcebergTable extends Table {
             return new IcebergTable(id, srTableName, catalogName, resourceName, catalogDBName, catalogTableName,
                     comment, fullSchema, nativeTable, icebergProperties);
         }
+    }
+
+    @Override
+    public Set<TableWriteTrait> getWriteTraits() {
+        return WRITE_TRAITS;
     }
 }

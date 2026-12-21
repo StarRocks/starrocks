@@ -15,6 +15,7 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <memory>
 #include <random>
 
@@ -28,6 +29,7 @@
 #include "exprs/mock_vectorized_expr.h"
 #include "exprs/string_functions.h"
 #include "runtime/runtime_state.h"
+#include "testutil/column_test_helper.h"
 #include "types/type_descriptor.h"
 
 namespace starrocks {
@@ -130,9 +132,7 @@ PARALLEL_TEST(VecStringFunctionsTest, substringleftTest) {
 }
 
 PARALLEL_TEST(VecStringFunctionsTest, substrConstASCIITest) {
-    auto str = BinaryColumn::create();
-    str->append("123456789");
-    str->append("");
+    auto str = ColumnTestHelper::build_column<Slice>({"123456789", ""});
     std::vector<std::tuple<int, int, std::string>> cases = {
             {1, 2, "12"},          {1, 0, ""},   {2, 100, "23456789"}, {9, 1, "9"},
             {9, 100, "9"},         {10, 1, ""},  {-9, 1, "1"},         {-9, 9, "123456789"},
@@ -159,10 +159,32 @@ PARALLEL_TEST(VecStringFunctionsTest, substrConstASCIITest) {
     }
 }
 
-PARALLEL_TEST(VecStringFunctionsTest, substrConstZhTest) {
+PARALLEL_TEST(VecStringFunctionsTest, substrTruncatedUtf8TailTest) {
+    // a lead byte at the tail that claims more bytes than remain must not extend the result past the input
     auto str = BinaryColumn::create();
-    str->append("壹贰叁肆伍陆柒捌玖");
-    str->append("");
+    str->append(Slice("A\xF0", 2));
+    str->append(Slice("\xE4\xBD", 2));
+    str->append("壹贰");
+
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+    auto state = std::make_unique<SubstrState>();
+    ctx->set_function_state(FunctionContext::FRAGMENT_LOCAL, state.get());
+    state->is_const = true;
+    state->pos = 1;
+    state->len = 2;
+    starrocks::Columns columns;
+    columns.emplace_back(str);
+
+    ColumnPtr result = StringFunctions::substring(ctx.get(), columns).value();
+    auto* binary = down_cast<const BinaryColumn*>(result.get());
+    ASSERT_EQ(3, binary->size());
+    ASSERT_EQ(Slice("A\xF0", 2), binary->get_slice(0));
+    ASSERT_EQ(Slice("\xE4\xBD", 2), binary->get_slice(1));
+    ASSERT_EQ("壹贰", binary->get_slice(2).to_string());
+}
+
+PARALLEL_TEST(VecStringFunctionsTest, substrConstZhTest) {
+    auto str = ColumnTestHelper::build_column<Slice>({"壹贰叁肆伍陆柒捌玖", ""});
 
     std::vector<std::tuple<int, int, std::string>> cases = {
             {1, 2, "壹贰"},
@@ -322,10 +344,8 @@ PARALLEL_TEST(VecStringFunctionsTest, substringConstTest) {
     Columns columns;
 
     auto str = BinaryColumn::create();
-    auto pos = Int32Column::create();
-    auto len = Int32Column::create();
-    pos->append(5);
-    len->append(2);
+    auto pos = ColumnTestHelper::build_column<int32_t>({5});
+    auto len = ColumnTestHelper::build_column<int32_t>({2});
 
     for (int j = 0; j < 20; ++j) {
         str->append("test" + std::to_string(j));
@@ -350,10 +370,8 @@ PARALLEL_TEST(VecStringFunctionsTest, substringNullTest) {
     std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
     Columns columns;
 
-    auto pos = Int32Column::create();
-    auto len = Int32Column::create();
-    pos->append(5);
-    len->append(2);
+    auto pos = ColumnTestHelper::build_column<int32_t>({5});
+    auto len = ColumnTestHelper::build_column<int32_t>({2});
 
     ColumnBuilder<TYPE_VARCHAR> b(config::vector_chunk_size);
 
@@ -510,13 +528,7 @@ PARALLEL_TEST(VecStringFunctionsTest, nullOrEmpty) {
     std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
     Columns columns;
 
-    auto str = BinaryColumn::create();
-    str->append("");
-    str->append(" ");
-    str->append("hello");
-    str->append("starrocks");
-    str->append("111");
-    str->append(".");
+    auto str = ColumnTestHelper::build_column<Slice>({"", " ", "hello", "starrocks", "111", "."});
     str->append_default();
 
     columns.emplace_back(str);
@@ -612,12 +624,7 @@ PARALLEL_TEST(VecStringFunctionsTest, splitConst2) {
     Columns columns;
 
     auto delim_const = ConstColumn::create(BinaryColumn::create());
-    auto str_binary_column = BinaryColumn::create();
-
-    str_binary_column->append("a,b,c");
-    str_binary_column->append("aa,bb,cc");
-    str_binary_column->append("eeeeeeeeee");
-    str_binary_column->append(",");
+    auto str_binary_column = ColumnTestHelper::build_column<Slice>({"a,b,c", "aa,bb,cc", "eeeeeeeeee", ","});
 
     delim_const->append_datum(",");
     columns.clear();
@@ -671,12 +678,7 @@ PARALLEL_TEST(VecStringFunctionsTest, splitChinese) {
         Columns columns;
 
         auto delim_const = ConstColumn::create(BinaryColumn::create());
-        auto str_binary_column = BinaryColumn::create();
-
-        str_binary_column->append("a地 区b");
-        str_binary_column->append("");
-        str_binary_column->append("地sh北j 京 g");
-        str_binary_column->append(",");
+        auto str_binary_column = ColumnTestHelper::build_column<Slice>({"a地 区b", "", "地sh北j 京 g", ","});
 
         delim_const->append_datum("");
         columns.clear();
@@ -732,13 +734,10 @@ PARALLEL_TEST(VecStringFunctionsTest, splitChinese) {
     }
 }
 
-TypeDescriptor array_type(const LogicalType& child_type);
-
 PARALLEL_TEST(VecStringFunctionsTest, str_to_map_v1) {
     // input array<string>
     int chunk_size = 7;
-    TypeDescriptor TYPE_ARRAY_VARCHAR = array_type(TYPE_VARCHAR);
-    auto array_str_null = ColumnHelper::create_column(TYPE_ARRAY_VARCHAR, true);
+    auto array_str_null = ColumnHelper::create_column(TYPE_ARRAY_VARCHAR_DESC, true);
     // []
     // NULL
     // ['NULL']
@@ -751,20 +750,16 @@ PARALLEL_TEST(VecStringFunctionsTest, str_to_map_v1) {
     array_str_null->append_datum(Datum(DatumArray{Datum("ab:b"), Datum("ab:b"), Datum("")}));
 
     std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
-    TypeDescriptor string_type_desc = TypeDescriptor::create_varchar_type(10);
-    auto string_column = ColumnHelper::create_column(string_type_desc, true);
-    string_column->append_datum("a:b,c:d");
-    string_column->append_datum("a:1,b:2");
+    auto string_column = ColumnTestHelper::build_nullable_column<Slice>({"a:b,c:d", "a:1,b:2"});
 
-    auto array_str_notnull = ColumnHelper::create_column(TYPE_ARRAY_VARCHAR, false);
-    array_str_notnull->append_datum(Datum(DatumArray{}));
-    array_str_notnull->append_datum(Datum(DatumArray{Datum("中国:shang海")}));
-    array_str_notnull->append_datum(Datum(DatumArray{Datum()}));
-    array_str_notnull->append_datum(Datum(DatumArray{Datum("ab:b"), Datum("ab:b"), Datum("")}));
-    array_str_notnull->append_datum(
-            Datum(DatumArray{Datum("a:b"), Datum("a:b中囸"), Datum("道c:d过’"), Datum("道c:d过")}));
-    array_str_notnull->append_datum(Datum(DatumArray{Datum("a:c:b:d"), Datum(""), Datum("")}));
-    array_str_notnull->append_datum(Datum(DatumArray{Datum("ab:b"), Datum("ab:b"), Datum("")}));
+    auto array_str_notnull = ColumnTestHelper::build_array_column<Slice>(TYPE_ARRAY_VARCHAR_DESC, false,
+                                                                         {{},
+                                                                          {"中国:shang海"},
+                                                                          {std::nullopt},
+                                                                          {"ab:b", "ab:b", ""},
+                                                                          {"a:b", "a:b中囸", "道c:d过’", "道c:d过"},
+                                                                          {"a:c:b:d", "", ""},
+                                                                          {"ab:b", "ab:b", ""}});
 
     ColumnPtr only_null = ColumnHelper::create_const_null_column(chunk_size);
 
@@ -779,9 +774,7 @@ PARALLEL_TEST(VecStringFunctionsTest, str_to_map_v1) {
     map_delimiter_builder_nullable.append("");
     map_delimiter_builder_nullable.append_null();
     ColumnPtr map_delimiter_nullable = map_delimiter_builder_nullable.build_nullable_column();
-    auto delimiter_column = ColumnHelper::create_column(string_type_desc, true);
-    delimiter_column->append_datum(",");
-    delimiter_column->append_datum(",");
+    auto delimiter_column = ColumnTestHelper::build_nullable_column<Slice>({",", ","});
 
     auto map_delimiter_builder_notnull = ColumnBuilder<TYPE_VARCHAR>(chunk_size);
     map_delimiter_builder_notnull.append(":");
@@ -793,16 +786,13 @@ PARALLEL_TEST(VecStringFunctionsTest, str_to_map_v1) {
     map_delimiter_builder_notnull.append("");
     ColumnPtr map_delimiter_notnull = map_delimiter_builder_notnull.build(false);
 
-    auto empty_col = BinaryColumn::create();
-    empty_col->append_datum("");
+    auto empty_col = ColumnTestHelper::build_column<Slice>({""});
     auto delim_const_empty = ConstColumn::create(empty_col, chunk_size);
 
-    auto ch_col = BinaryColumn::create();
-    ch_col->append_datum("中");
+    auto ch_col = ColumnTestHelper::build_column<Slice>({"中"});
     auto delim_const_ch = ConstColumn::create(ch_col, chunk_size);
 
-    auto const_col = BinaryColumn::create();
-    const_col->append_datum(":");
+    auto const_col = ColumnTestHelper::build_column<Slice>({":"});
     auto delim_const = ConstColumn::create(const_col, chunk_size);
 
     {
@@ -1238,17 +1228,8 @@ PARALLEL_TEST(VecStringFunctionsTest, endsWithNullTest) {
 PARALLEL_TEST(VecStringFunctionsTest, appendTrailingCharIfAbsentTest) {
     std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
     Columns columns;
-    auto str = BinaryColumn::create();
-    auto pad = BinaryColumn::create();
-
-    str->append("qwer");
-    pad->append("r");
-
-    str->append("qwe");
-    pad->append("r");
-
-    str->append("");
-    pad->append("r");
+    auto str = ColumnTestHelper::build_column<Slice>({"qwer", "qwe", ""});
+    auto pad = ColumnTestHelper::build_column<Slice>({"r", "r", "r"});
 
     columns.emplace_back(str);
     columns.emplace_back(pad);
@@ -1265,14 +1246,8 @@ PARALLEL_TEST(VecStringFunctionsTest, appendTrailingCharIfAbsentTest) {
 PARALLEL_TEST(VecStringFunctionsTest, appendTrailingCharIfAbsentNullTest) {
     std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
     Columns columns;
-    auto str = BinaryColumn::create();
-    auto pad = BinaryColumn::create();
-
-    str->append("qwer");
-    pad->append("rw");
-
-    str->append("qwe");
-    pad->append("er");
+    auto str = ColumnTestHelper::build_column<Slice>({"qwer", "qwe"});
+    auto pad = ColumnTestHelper::build_column<Slice>({"rw", "er"});
 
     columns.emplace_back(str);
     columns.emplace_back(pad);
@@ -1288,14 +1263,8 @@ PARALLEL_TEST(VecStringFunctionsTest, appendTrailingCharIfAbsentNullTest) {
 PARALLEL_TEST(VecStringFunctionsTest, appendTrailingCharIfAbsentUTF8Test) {
     std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
     Columns columns;
-    auto str = BinaryColumn::create();
-    auto pad = BinaryColumn::create();
-
-    str->append("中国");
-    pad->append("a");
-
-    str->append("北京");
-    pad->append("b");
+    auto str = ColumnTestHelper::build_column<Slice>({"中国", "北京"});
+    auto pad = ColumnTestHelper::build_column<Slice>({"a", "b"});
 
     columns.emplace_back(str);
     columns.emplace_back(pad);
@@ -1312,14 +1281,8 @@ PARALLEL_TEST(VecStringFunctionsTest, appendTrailingCharIfAbsentUTF8Test) {
 PARALLEL_TEST(VecStringFunctionsTest, appendTrailingCharIfAbsentUTF8NullTest) {
     std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
     Columns columns;
-    auto str = BinaryColumn::create();
-    auto pad = BinaryColumn::create();
-
-    str->append("中国");
-    pad->append("国");
-
-    str->append("北京");
-    pad->append("京");
+    auto str = ColumnTestHelper::build_column<Slice>({"中国", "北京"});
+    auto pad = ColumnTestHelper::build_column<Slice>({"国", "京"});
 
     columns.emplace_back(str);
     columns.emplace_back(pad);
@@ -1506,11 +1469,7 @@ PARALLEL_TEST(VecStringFunctionsTest, caseToggleTest) {
 PARALLEL_TEST(VecStringFunctionsTest, asciiTest) {
     std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
     Columns columns;
-    auto str = BinaryColumn::create();
-
-    str->append("qwer");
-    str->append("qwe");
-    str->append("");
+    auto str = ColumnTestHelper::build_column<Slice>({"qwer", "qwe", ""});
 
     columns.emplace_back(str);
 
@@ -1527,14 +1486,7 @@ PARALLEL_TEST(VecStringFunctionsTest, asciiTest) {
 PARALLEL_TEST(VecStringFunctionsTest, charTest) {
     std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
     Columns columns;
-    auto str = Int32Column::create();
-
-    str->append(65);
-    str->append(66);
-    str->append(97);
-    str->append(98);
-    str->append(33);
-    str->append(126);
+    auto str = ColumnTestHelper::build_column<int32_t>({65, 66, 97, 98, 33, 126});
 
     columns.emplace_back(str);
 
@@ -1549,12 +1501,8 @@ PARALLEL_TEST(VecStringFunctionsTest, inetAtonInvalidIPv4Test) {
     std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
 
     Columns columns;
-    auto input_column = BinaryColumn::create();
-    input_column->append("999.999.999.999");
-    input_column->append("abc.def.ghi.jkl");
-    input_column->append("192.168.1.1.1");
-    input_column->append("192.168.1");
-    input_column->append("");
+    auto input_column = ColumnTestHelper::build_column<Slice>(
+            {"999.999.999.999", "abc.def.ghi.jkl", "192.168.1.1.1", "192.168.1", ""});
     columns.emplace_back(input_column);
 
     auto result = StringFunctions::inet_aton(ctx.get(), columns).value();
@@ -1570,10 +1518,7 @@ PARALLEL_TEST(VecStringFunctionsTest, inetAtonValidIPv4Test) {
     std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
 
     Columns columns;
-    auto input_column = BinaryColumn::create();
-    input_column->append("192.168.1.1");
-    input_column->append("0.0.0.0");
-    input_column->append("255.255.255.255");
+    auto input_column = ColumnTestHelper::build_column<Slice>({"192.168.1.1", "0.0.0.0", "255.255.255.255"});
     columns.emplace_back(input_column);
 
     auto result = StringFunctions::inet_aton(ctx.get(), columns).value();
@@ -1806,35 +1751,9 @@ PARALLEL_TEST(VecStringFunctionsTest, concatWs1Test) {
 PARALLEL_TEST(VecStringFunctionsTest, findInSetTest) {
     std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
     Columns columns;
-    auto str = BinaryColumn::create();
-    auto strlist = BinaryColumn::create();
-
-    str->append("b");
-    strlist->append("a,b,c");
-
-    str->append("bc");
-    strlist->append("ab,cd,bc");
-
-    str->append("bc");
-    strlist->append("abc,bcd,efg");
-
-    str->append("abc,");
-    strlist->append("abc,bcd,efg");
-
-    str->append("");
-    strlist->append("abc");
-
-    str->append("");
-    strlist->append(",abc");
-
-    str->append("abc");
-    strlist->append("abc");
-
-    str->append("bc");
-    strlist->append("abc");
-
-    str->append("bc");
-    strlist->append("abc");
+    auto str = ColumnTestHelper::build_column<Slice>({"b", "bc", "bc", "abc,", "", "", "abc", "bc", "bc"});
+    auto strlist = ColumnTestHelper::build_column<Slice>(
+            {"a,b,c", "ab,cd,bc", "abc,bcd,efg", "abc,bcd,efg", "abc", ",abc", "abc", "abc", "abc"});
 
     columns.emplace_back(str);
     columns.emplace_back(strlist);
@@ -1885,7 +1804,7 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpExtractNullablePattern) {
     context->set_constant_columns(columns);
 
     ASSERT_TRUE(
-            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = StringFunctions::regexp_extract(context, columns).value();
 
@@ -1902,7 +1821,7 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpExtractNullablePattern) {
     }
 
     ASSERT_TRUE(
-            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                     .ok());
 }
 
@@ -1930,7 +1849,7 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpExtractOnlyNullPattern) {
     context->set_constant_columns(columns);
 
     ASSERT_TRUE(
-            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = StringFunctions::regexp_extract(context, columns).value();
     for (int i = 0; i < length; ++i) {
@@ -1938,7 +1857,7 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpExtractOnlyNullPattern) {
     }
 
     ASSERT_TRUE(
-            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                     .ok());
 }
 
@@ -1969,7 +1888,7 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpExtractConstPattern) {
     context->set_constant_columns(columns);
 
     ASSERT_TRUE(
-            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = StringFunctions::regexp_extract(context, columns).value();
     auto v = ColumnHelper::cast_to<TYPE_VARCHAR>(result);
@@ -1979,7 +1898,7 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpExtractConstPattern) {
     }
 
     ASSERT_TRUE(
-            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                     .ok());
 }
 
@@ -2013,7 +1932,7 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpExtract) {
     context->set_constant_columns(columns);
 
     ASSERT_TRUE(
-            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = StringFunctions::regexp_extract(context, columns).value();
     auto v = ColumnHelper::cast_to<TYPE_VARCHAR>(result);
@@ -2023,7 +1942,7 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpExtract) {
     }
 
     ASSERT_TRUE(
-            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                     .ok());
 }
 
@@ -2060,7 +1979,7 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpReplaceNullablePattern) {
     context->set_constant_columns(columns);
 
     ASSERT_TRUE(
-            StringFunctions::regexp_replace_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+            StringFunctions::regexp_replace_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = StringFunctions::regexp_replace(context, columns).value();
     auto v = ColumnHelper::cast_to<TYPE_VARCHAR>(ColumnHelper::as_raw_column<NullableColumn>(result)->data_column());
@@ -2069,7 +1988,7 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpReplaceNullablePattern) {
     ASSERT_TRUE(result->is_null(1));
 
     ASSERT_TRUE(
-            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                     .ok());
 }
 
@@ -2100,7 +2019,7 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpReplaceOnlyNullPattern) {
     context->set_constant_columns(columns);
 
     ASSERT_TRUE(
-            StringFunctions::regexp_replace_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+            StringFunctions::regexp_replace_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = StringFunctions::regexp_replace(context, columns).value();
 
@@ -2108,7 +2027,7 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpReplaceOnlyNullPattern) {
     ASSERT_TRUE(result->is_null(1));
 
     ASSERT_TRUE(
-            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                     .ok());
 }
 
@@ -2139,7 +2058,7 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpReplaceConstPattern) {
     context->set_constant_columns(columns);
 
     ASSERT_TRUE(
-            StringFunctions::regexp_replace_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+            StringFunctions::regexp_replace_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = StringFunctions::regexp_replace(context, columns).value();
     auto v = ColumnHelper::as_column<BinaryColumn>(result);
@@ -2149,12 +2068,13 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpReplaceConstPattern) {
     }
 
     ASSERT_TRUE(
-            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                     .ok());
 
     // Test Binary input data
     {
-        FunctionContext::FunctionStateScope scope = FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL;
+        FunctionContext::FunctionStateScope scope =
+                FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL;
         std::unique_ptr<FunctionContext> ctx0(FunctionContext::create_test_context());
         int binary_size = 10;
         std::unique_ptr<char[]> binary_datas = std::make_unique<char[]>(binary_size);
@@ -2199,7 +2119,7 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpReplace) {
     context->set_constant_columns(columns);
 
     ASSERT_TRUE(
-            StringFunctions::regexp_replace_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+            StringFunctions::regexp_replace_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = StringFunctions::regexp_replace(context, columns).value();
     auto v = ColumnHelper::as_column<BinaryColumn>(result);
@@ -2209,7 +2129,7 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpReplace) {
     }
 
     ASSERT_TRUE(
-            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                     .ok());
 }
 
@@ -2241,7 +2161,7 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpReplaceWithEmptyPattern) {
     context->set_constant_columns(columns);
 
     ASSERT_TRUE(
-            StringFunctions::regexp_replace_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+            StringFunctions::regexp_replace_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = StringFunctions::regexp_replace(context, columns).value();
     auto v = ColumnHelper::as_column<BinaryColumn>(result);
@@ -2251,7 +2171,7 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpReplaceWithEmptyPattern) {
     }
 
     ASSERT_TRUE(
-            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                     .ok());
 }
 
@@ -3082,8 +3002,7 @@ static void test_left_and_right_const(
     for (auto& c : cases) {
         auto [len, left_expect, right_expect] = c;
         Columns columns;
-        auto len_col = Int32Column::create();
-        len_col->append(len);
+        auto len_col = ColumnTestHelper::build_column<int32_t>({len});
         columns.emplace_back(str_col);
         columns.emplace_back(ConstColumn::create(len_col, 1));
         auto substr_state = std::make_unique<SubstrState>();
@@ -3109,10 +3028,7 @@ static void test_left_and_right_const(
 }
 
 PARALLEL_TEST(VecStringFunctionsTest, leftAndRightConstASCIITest) {
-    auto str_col = BinaryColumn::create();
-    str_col->append("");
-    str_col->append("a");
-    str_col->append("ABCDEFG_HIJKLMN");
+    auto str_col = ColumnTestHelper::build_column<Slice>({"", "a", "ABCDEFG_HIJKLMN"});
 
     std::vector<std::tuple<int, std::vector<std::string>, std::vector<std::string>>> cases = {
             {0, {"", "", ""}, {"", "", ""}},
@@ -3130,11 +3046,8 @@ PARALLEL_TEST(VecStringFunctionsTest, leftAndRightConstASCIITest) {
 }
 
 PARALLEL_TEST(VecStringFunctionsTest, leftAndRightConstUtf8Test) {
-    auto str_col = BinaryColumn::create();
-    str_col->append("");
-    str_col->append("a");
-    str_col->append("三十年众生牛马，六十年诸佛龙象");
-    str_col->append("a三b十c年d众e生f牛g马");
+    auto str_col =
+            ColumnTestHelper::build_column<Slice>({"", "a", "三十年众生牛马，六十年诸佛龙象", "a三b十c年d众e生f牛g马"});
 
     std::vector<std::tuple<int, std::vector<std::string>, std::vector<std::string>>> cases = {
             {0, {"", "", "", ""}, {"", "", "", ""}},
@@ -3342,26 +3255,8 @@ PARALLEL_TEST(VecStringFunctionsTest, substrNotConstUtf8Test) {
 PARALLEL_TEST(VecStringFunctionsTest, strcmpTest) {
     std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
     Columns columns;
-    auto lhs = BinaryColumn::create();
-    auto rhs = BinaryColumn::create();
-
-    lhs->append("");
-    rhs->append("");
-
-    lhs->append("");
-    rhs->append("text1");
-
-    lhs->append("text2");
-    rhs->append("");
-
-    lhs->append("text1");
-    rhs->append("text1");
-
-    lhs->append("text1");
-    rhs->append("text2");
-
-    lhs->append("text2");
-    rhs->append("text1");
+    auto lhs = ColumnTestHelper::build_column<Slice>({"", "", "text2", "text1", "text1", "text2"});
+    auto rhs = ColumnTestHelper::build_column<Slice>({"", "text1", "", "text1", "text2", "text1"});
 
     columns.emplace_back(lhs);
     columns.emplace_back(rhs);
@@ -3404,6 +3299,44 @@ PARALLEL_TEST(VecStringFunctionsTest, strposTest) {
 
     for (size_t i = 0; i < haystacks.size(); ++i) {
         ASSERT_EQ(expected[i], v->get_data()[i]) << "Failed for input: " << haystacks[i] << ", " << needles[i];
+    }
+}
+
+PARALLEL_TEST(VecStringFunctionsTest, strposInstanceIntMinTest) {
+    // std::abs(INT32_MIN) is undefined and returns INT32_MIN again, so the old
+    // `int abs_instance = std::abs(instance_value)` stayed negative, passed the
+    // `abs_instance <= positions.size()` bounds check, and then indexed
+    // positions[positions.size() - abs_instance] -- a size_t subtraction that ADDS 2^31.
+    // With 4-byte elements that reads 2^33 bytes past the vector.
+    //
+    // The boundary either side of the occurrence count is asserted too: a fix that merely
+    // stops the crash but shifts the comparison by one would still pass on INT32_MIN alone.
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+
+    Columns columns;
+    auto haystack = BinaryColumn::create();
+    auto needle = BinaryColumn::create();
+    auto instance = Int32Column::create();
+
+    // "aaa" contains "a" at 1, 2 and 3.
+    std::vector<int32_t> instances = {std::numeric_limits<int32_t>::min(), -4, -3, -1, 1, 3,
+                                      std::numeric_limits<int32_t>::max()};
+    std::vector<int64_t> expected = {0, 0, 1, 3, 1, 3, 0};
+
+    for (int32_t inst : instances) {
+        haystack->append("aaa");
+        needle->append("a");
+        instance->append(inst);
+    }
+    columns.emplace_back(haystack);
+    columns.emplace_back(needle);
+    columns.emplace_back(instance);
+
+    ColumnPtr result = StringFunctions::strpos_instance(ctx.get(), columns).value();
+    ASSERT_EQ(instances.size(), result->size());
+    auto v = ColumnHelper::cast_to<TYPE_BIGINT>(result);
+    for (size_t i = 0; i < instances.size(); ++i) {
+        ASSERT_EQ(expected[i], v->get_data()[i]) << "Failed for instance " << instances[i];
     }
 }
 
@@ -3545,12 +3478,12 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpExtractAllPatternZero) {
     context->set_constant_columns(columns);
 
     ASSERT_TRUE(
-            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = StringFunctions::regexp_extract_all(context, columns).value();
 
     ASSERT_TRUE(
-            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                     .ok());
 
     for (int i = 0; i < sizeof(strs) / sizeof(strs[0]); ++i) {
@@ -3585,12 +3518,12 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpExtractAllConstPatternZero) {
     context->set_constant_columns(columns);
 
     ASSERT_TRUE(
-            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = StringFunctions::regexp_extract_all(context, columns).value();
 
     ASSERT_TRUE(
-            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                     .ok());
 
     for (int i = 0; i < sizeof(res) / sizeof(res[0]); ++i) {
@@ -3622,12 +3555,12 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpExtractAllConstZero) {
     context->set_constant_columns(columns);
 
     ASSERT_TRUE(
-            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = StringFunctions::regexp_extract_all(context, columns).value();
 
     ASSERT_TRUE(
-            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                     .ok());
 
     for (int i = 0; i < sizeof(strs) / sizeof(strs[0]); ++i) {
@@ -3665,12 +3598,12 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpExtractAllNullableGroupPattern) {
     context->set_constant_columns(columns);
 
     ASSERT_TRUE(
-            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = StringFunctions::regexp_extract_all(context, columns).value();
 
     ASSERT_TRUE(
-            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                     .ok());
 
     for (int i = 0; i < sizeof(strs) / sizeof(strs[0]); ++i) {
@@ -3705,12 +3638,12 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpExtractAllPattern) {
     context->set_constant_columns(columns);
 
     ASSERT_TRUE(
-            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = StringFunctions::regexp_extract_all(context, columns).value();
 
     ASSERT_TRUE(
-            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                     .ok());
 
     for (int i = 0; i < sizeof(strs) / sizeof(strs[0]); ++i) {
@@ -3746,10 +3679,10 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpExtractAllNullablePattern1) {
     context->set_constant_columns(columns);
 
     ASSERT_TRUE(
-            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
     auto result = StringFunctions::regexp_extract_all(context, columns).value();
     ASSERT_TRUE(
-            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                     .ok());
 
     for (int i = 0; i < sizeof(strs) / sizeof(strs[0]); ++i) {
@@ -3787,12 +3720,12 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpExtractAllNullablePattern2) {
     context->set_constant_columns(columns);
 
     ASSERT_TRUE(
-            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = StringFunctions::regexp_extract_all(context, columns).value();
 
     ASSERT_TRUE(
-            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                     .ok());
 
     for (int i = 0; i < sizeof(strs) / sizeof(strs[0]); ++i) {
@@ -3824,7 +3757,7 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpExtractAllOnlyNullPattern) {
     context->set_constant_columns(columns);
 
     ASSERT_TRUE(
-            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = StringFunctions::regexp_extract_all(context, columns).value();
     for (int i = 0; i < length; ++i) {
@@ -3832,7 +3765,7 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpExtractAllOnlyNullPattern) {
     }
 
     ASSERT_TRUE(
-            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                     .ok());
 }
 
@@ -3863,12 +3796,12 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpExtractAllConstPattern) {
     context->set_constant_columns(columns);
 
     ASSERT_TRUE(
-            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = StringFunctions::regexp_extract_all(context, columns).value();
 
     ASSERT_TRUE(
-            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                     .ok());
 
     for (int i = 0; i < sizeof(res) / sizeof(res[0]); ++i) {
@@ -3900,12 +3833,12 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpExtractAllConst) {
     context->set_constant_columns(columns);
 
     ASSERT_TRUE(
-            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+            StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 
     auto result = StringFunctions::regexp_extract_all(context, columns).value();
 
     ASSERT_TRUE(
-            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+            StringFunctions::regexp_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                     .ok());
 
     for (int i = 0; i < sizeof(strs) / sizeof(strs[0]); ++i) {
@@ -3916,9 +3849,7 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpExtractAllConst) {
 PARALLEL_TEST(VecStringFunctionsTest, crc32Test) {
     std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
     Columns columns;
-    auto str = BinaryColumn::create();
-    str->append("starrocks");
-    str->append("STARROCKS");
+    auto str = ColumnTestHelper::build_column<Slice>({"starrocks", "STARROCKS"});
     columns.emplace_back(str);
 
     ASSERT_TRUE(StringFunctions::crc32(ctx.get(), columns).ok());
@@ -3951,12 +3882,13 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpSplitTest) {
 
         context->set_constant_columns(columns);
 
-        ASSERT_TRUE(StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL)
-                            .ok());
+        ASSERT_TRUE(
+                StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+                        .ok());
         auto result = StringFunctions::regexp_split(context, columns).value();
 
         ASSERT_TRUE(StringFunctions::regexp_close(context,
-                                                  FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+                                                  FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                             .ok());
 
         for (int i = 0; i < sizeof(res) / sizeof(res[0]); ++i) {
@@ -3990,12 +3922,13 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpSplitTest) {
 
         context->set_constant_columns(columns);
 
-        ASSERT_TRUE(StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL)
-                            .ok());
+        ASSERT_TRUE(
+                StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+                        .ok());
         auto result = StringFunctions::regexp_split(context, columns).value();
 
         ASSERT_TRUE(StringFunctions::regexp_close(context,
-                                                  FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+                                                  FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                             .ok());
 
         for (int i = 0; i < sizeof(res) / sizeof(res[0]); ++i) {
@@ -4028,12 +3961,13 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpSplitTest) {
 
         context->set_constant_columns(columns);
 
-        ASSERT_TRUE(StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL)
-                            .ok());
+        ASSERT_TRUE(
+                StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+                        .ok());
         auto result = StringFunctions::regexp_split(context, columns).value();
 
         ASSERT_TRUE(StringFunctions::regexp_close(context,
-                                                  FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+                                                  FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                             .ok());
 
         for (int i = 0; i < sizeof(res) / sizeof(res[0]); ++i) {
@@ -4077,12 +4011,13 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpSplitTest) {
 
         context->set_constant_columns(columns);
 
-        ASSERT_TRUE(StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL)
-                            .ok());
+        ASSERT_TRUE(
+                StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+                        .ok());
         auto result = StringFunctions::regexp_split(context, columns).value();
 
         ASSERT_TRUE(StringFunctions::regexp_close(context,
-                                                  FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+                                                  FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                             .ok());
 
         for (int i = 0; i < sizeof(res) / sizeof(res[0]); ++i) {
@@ -4114,12 +4049,13 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpSplitTest) {
 
         context->set_constant_columns(columns);
 
-        ASSERT_TRUE(StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL)
-                            .ok());
+        ASSERT_TRUE(
+                StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+                        .ok());
         auto result = StringFunctions::regexp_split(context, columns).value();
 
         ASSERT_TRUE(StringFunctions::regexp_close(context,
-                                                  FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+                                                  FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                             .ok());
 
         for (int i = 0; i < sizeof(res) / sizeof(res[0]); ++i) {
@@ -4155,12 +4091,13 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpSplitTest) {
 
         context->set_constant_columns(columns);
 
-        ASSERT_TRUE(StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL)
-                            .ok());
+        ASSERT_TRUE(
+                StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+                        .ok());
         auto result = StringFunctions::regexp_split(context, columns).value();
 
         ASSERT_TRUE(StringFunctions::regexp_close(context,
-                                                  FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+                                                  FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                             .ok());
 
         for (int i = 0; i < sizeof(res) / sizeof(res[0]); ++i) {
@@ -4193,12 +4130,13 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpSplitTest) {
 
         context->set_constant_columns(columns);
 
-        ASSERT_TRUE(StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL)
-                            .ok());
+        ASSERT_TRUE(
+                StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+                        .ok());
         auto result = StringFunctions::regexp_split(context, columns).value();
 
         ASSERT_TRUE(StringFunctions::regexp_close(context,
-                                                  FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+                                                  FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                             .ok());
 
         for (int i = 0; i < sizeof(res) / sizeof(res[0]); ++i) {
@@ -4237,12 +4175,13 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpSplitTest) {
 
         context->set_constant_columns(columns);
 
-        ASSERT_TRUE(StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL)
-                            .ok());
+        ASSERT_TRUE(
+                StringFunctions::regexp_extract_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+                        .ok());
         auto result = StringFunctions::regexp_split(context, columns).value();
 
         ASSERT_TRUE(StringFunctions::regexp_close(context,
-                                                  FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
+                                                  FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                             .ok());
 
         for (int i = 0; i < sizeof(res) / sizeof(res[0]); ++i) {
@@ -4352,8 +4291,8 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpPositionTest) {
 
     context->set_constant_columns(columns);
 
-    ASSERT_TRUE(
-            StringFunctions::regexp_position_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+    ASSERT_TRUE(StringFunctions::regexp_position_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+                        .ok());
 
     auto result = StringFunctions::regexp_position(context, columns).value();
     ASSERT_TRUE(result->is_nullable());
@@ -4372,7 +4311,7 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpPositionTest) {
     }
 
     ASSERT_TRUE(
-            StringFunctions::regexp_position_close(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+            StringFunctions::regexp_position_close(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 }
 
 PARALLEL_TEST(VecStringFunctionsTest, regexpPositionInvalidRegex) {
@@ -4380,20 +4319,10 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpPositionInvalidRegex) {
     auto context = ctx.get();
 
     Columns columns;
-    auto str = BinaryColumn::create();
-    auto pattern = BinaryColumn::create();
-    auto pos = Int32Column::create();
-    auto occurrence = Int32Column::create();
-
-    str->append("hello");
-    pattern->append("[");
-    pos->append(1);
-    occurrence->append(1);
-
-    str->append("world");
-    pattern->append("(");
-    pos->append(1);
-    occurrence->append(1);
+    auto str = ColumnTestHelper::build_column<Slice>({"hello", "world"});
+    auto pattern = ColumnTestHelper::build_column<Slice>({"[", "("});
+    auto pos = ColumnTestHelper::build_column<int32_t>({1, 1});
+    auto occurrence = ColumnTestHelper::build_column<int32_t>({1, 1});
 
     columns.push_back(str);
     columns.push_back(pattern);
@@ -4414,16 +4343,15 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpPositionInvalidRegex) {
 }
 
 PARALLEL_TEST(VecStringFunctionsTest, regexpCountTest) {
-    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+    // regexp_count_prepare runs under FRAGMENT_LOCAL and validates get_num_args() == 2, so the
+    // test context must carry the two (str, pattern) argument types.
+    std::unique_ptr<FunctionContext> ctx(
+            FunctionContext::create_test_context({TYPE_VARCHAR_DESC, TYPE_VARCHAR_DESC}, TYPE_BIGINT_DESC));
     auto context = ctx.get();
 
     {
-        auto str_col = BinaryColumn::create();
-        str_col->append("abc123def456");
-        str_col->append("test.com test.net test.org");
-        str_col->append("a b  c   d");
-        str_col->append("ababababab");
-        str_col->append("");
+        auto str_col = ColumnTestHelper::build_column<Slice>(
+                {"abc123def456", "test.com test.net test.org", "a b  c   d", "ababababab", ""});
 
         // Create nullable column for testing NULL input
         auto null_col = NullColumn::create();
@@ -4439,26 +4367,14 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpCountTest) {
         Columns columns = {nullable_str_col, pattern_col};
         context->set_constant_columns(columns);
 
-        ASSERT_TRUE(
-                StringFunctions::regexp_count_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
         auto result = StringFunctions::regexp_count(context, columns).value();
-        ASSERT_TRUE(StringFunctions::regexp_close(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
 
-        ASSERT_EQ(result->size(), 5);
-        ASSERT_EQ(result->get(0).get_int64(), 6);
-        ASSERT_EQ(result->get(1).get_int64(), 0);
-        ASSERT_EQ(result->get(2).get_int64(), 0);
-        ASSERT_EQ(result->get(3).get_int64(), 0);
-        ASSERT_TRUE(result->is_null(4));
+        ASSERT_EQ("[6, 0, 0, 0, NULL]", result->debug_string());
     }
 
     // Dynamic regex pattern test
     {
-        auto str_col = BinaryColumn::create();
-        str_col->append("abc123def456");
-        str_col->append("abc");
-        str_col->append("ABC");
-
+        auto str_col = ColumnTestHelper::build_column<Slice>({"abc123def456", "abc", "ABC"});
         auto pattern_col = BinaryColumn::create();
         pattern_col->append("[a-z]"); // checks lowercase
         pattern_col->append("[A-Z]"); // checks uppercase
@@ -4468,18 +4384,12 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpCountTest) {
 
         auto result = StringFunctions::regexp_count(context, columns).value();
 
-        ASSERT_EQ(result->size(), 3);
-        ASSERT_EQ(result->get(0).get_int64(), 6);
-        ASSERT_EQ(result->get(1).get_int64(), 0);
-        ASSERT_EQ(result->get(2).get_int64(), 0);
+        ASSERT_EQ("[6, 0, 0]", result->debug_string());
     }
 
     // Special characters test
     {
-        auto str_col = BinaryColumn::create();
-        str_col->append("a,b,c,d,e");
-        str_col->append("a.b.c.d.e");
-
+        auto str_col = ColumnTestHelper::build_column<Slice>({"a,b,c,d,e", "a.b.c.d.e"});
         auto pattern_col = BinaryColumn::create();
         pattern_col->append(",");   // checks comma
         pattern_col->append("\\."); // checks dot
@@ -4488,22 +4398,13 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpCountTest) {
 
         auto result = StringFunctions::regexp_count(context, columns).value();
 
-        ASSERT_EQ(result->size(), 2);
-        ASSERT_EQ(result->get(0).get_int64(), 4);
-        ASSERT_EQ(result->get(1).get_int64(), 4);
+        ASSERT_EQ("[4, 4]", result->debug_string());
     }
 
     // Empty and invalid pattern test
     {
-        auto str_col = BinaryColumn::create();
-        str_col->append("abc");
-        str_col->append("abc");
-        str_col->append("abc");
-
-        auto pattern_col = BinaryColumn::create();
-        pattern_col->append("");
-        pattern_col->append("(a");
-        pattern_col->append("a");
+        auto str_col = ColumnTestHelper::build_column<Slice>({"abc", "abc", "abc"});
+        auto pattern_col = ColumnTestHelper::build_column<Slice>({"", "(a", "a"});
 
         auto null_col = NullColumn::create();
         null_col->append(0);
@@ -4514,50 +4415,30 @@ PARALLEL_TEST(VecStringFunctionsTest, regexpCountTest) {
         Columns columns = {str_col, nullable_pattern};
 
         auto result = StringFunctions::regexp_count(context, columns).value();
-        ASSERT_EQ(result->size(), 3);
-        ASSERT_TRUE(result->is_null(0));
-        ASSERT_TRUE(result->is_null(1));
-        ASSERT_TRUE(result->is_null(2));
+        ASSERT_EQ("[NULL, NULL, NULL]", result->debug_string());
     }
 
     {
-        auto str_col = BinaryColumn::create();
-        str_col->append("ababababab");
-        str_col->append("aaaaaaaaaa");
-        str_col->append("abababa");
-
-        auto pattern_col = BinaryColumn::create();
-        pattern_col->append("ab");
-        pattern_col->append("a");
-        pattern_col->append("aba");
+        auto str_col = ColumnTestHelper::build_column<Slice>({"ababababab", "aaaaaaaaaa", "abababa"});
+        auto pattern_col = ColumnTestHelper::build_column<Slice>({"ab", "a", "aba"});
 
         Columns columns = {str_col, pattern_col};
 
         auto result = StringFunctions::regexp_count(context, columns).value();
 
-        ASSERT_EQ(result->size(), 3);
-        ASSERT_EQ(result->get(0).get_int64(), 5);
-        ASSERT_EQ(result->get(1).get_int64(), 10);
-        ASSERT_EQ(result->get(2).get_int64(), 2);
+        ASSERT_EQ("[5, 10, 2]", result->debug_string());
     }
 
     // Unicode characters test
     {
-        auto str_col = BinaryColumn::create();
-        str_col->append("AbCdExCeF");
-        str_col->append("1a 2b 14m");
-
-        auto pattern_col = BinaryColumn::create();
-        pattern_col->append("C");
-        pattern_col->append("\\d+");
+        auto str_col = ColumnTestHelper::build_column<Slice>({"AbCdExCeF", "1a 2b 14m"});
+        auto pattern_col = ColumnTestHelper::build_column<Slice>({"C", "\\d+"});
 
         Columns columns = {str_col, pattern_col};
 
         auto result = StringFunctions::regexp_count(context, columns).value();
 
-        ASSERT_EQ(result->size(), 2);
-        ASSERT_EQ(result->get(0).get_int64(), 2);
-        ASSERT_EQ(result->get(1).get_int64(), 3);
+        ASSERT_EQ("[2, 3]", result->debug_string());
     }
 }
 
@@ -4629,6 +4510,122 @@ PARALLEL_TEST(VecStringFunctionsTest, initcapTest) {
     ASSERT_TRUE(error_result.status().is_invalid_argument());
     // Verify specific error message logic (covers Substitute and ToHex lines)
     ASSERT_NE(std::string(error_result.status().message()).find("Invalid UTF-8 sequence"), std::string::npos);
+}
+
+namespace {
+
+// Evaluates replace(str, ptn, rpl) with a constant pattern and replacement, the shape a
+// literal `replace(col, 'a', 'b')` produces.
+std::vector<std::string> eval_replace_const(const std::vector<std::string>& strs, const std::string& ptn,
+                                            const std::string& rpl) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+
+    auto str = BinaryColumn::create();
+    for (const auto& s : strs) {
+        str->append(s);
+    }
+    auto ptn_data = BinaryColumn::create();
+    ptn_data->append(ptn);
+    auto rpl_data = BinaryColumn::create();
+    rpl_data->append(rpl);
+
+    Columns columns{std::move(str), ConstColumn::create(std::move(ptn_data), strs.size()),
+                    ConstColumn::create(std::move(rpl_data), strs.size())};
+    ctx->set_constant_columns(columns);
+    CHECK(StringFunctions::replace_prepare(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+
+    ColumnPtr result = StringFunctions::replace(ctx.get(), columns).value();
+    const auto* data = ColumnHelper::get_data_column(result.get());
+    const auto* values = down_cast<const BinaryColumn*>(ColumnHelper::get_data_column(
+            result->is_constant() ? ColumnHelper::as_raw_column<ConstColumn>(result)->data_column().get() : data));
+
+    std::vector<std::string> out;
+    for (size_t i = 0; i < strs.size(); i++) {
+        out.emplace_back(values->get_slice(result->is_constant() ? 0 : i).to_string());
+    }
+    CHECK(StringFunctions::replace_close(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+    return out;
+}
+
+} // namespace
+
+PARALLEL_TEST(VecStringFunctionsTest, replaceRewriteShapes) {
+    using Strings = std::vector<std::string>;
+    // no match, equal-length, longer and shorter replacements, deletion, a replacement that
+    // contains the pattern (which must not be rescanned), and overlapping matches
+    EXPECT_EQ(Strings({"hello"}), eval_replace_const({"hello"}, "xyz", "!"));
+    EXPECT_EQ(Strings({"heXXo"}), eval_replace_const({"hello"}, "l", "X"));
+    EXPECT_EQ(Strings({"heLLLLo"}), eval_replace_const({"hello"}, "l", "LL"));
+    EXPECT_EQ(Strings({"heo"}), eval_replace_const({"hello"}, "l", ""));
+    EXPECT_EQ(Strings({"aaaaaa"}), eval_replace_const({"aaa"}, "a", "aa"));
+    EXPECT_EQ(Strings({"ba"}), eval_replace_const({"aaa"}, "aa", "b"));
+    EXPECT_EQ(Strings({"abb"}), eval_replace_const({"ab"}, "b", "bb"));
+    EXPECT_EQ(Strings({""}), eval_replace_const({""}, "a", "b"));
+    EXPECT_EQ(Strings({"xb", "bx", "bb"}), eval_replace_const({"ab", "ba", "bb"}, "a", "x"));
+}
+
+PARALLEL_TEST(VecStringFunctionsTest, replacePerRowEmptyPattern) {
+    // an empty pattern matches nothing, whether it arrives as a constant or per row
+    EXPECT_EQ(std::vector<std::string>({"hello"}), eval_replace_const({"hello"}, "", "-"));
+
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+    auto str = BinaryColumn::create();
+    str->append("hello");
+    str->append("world");
+    auto ptn = BinaryColumn::create();
+    ptn->append("");
+    ptn->append("o");
+    auto rpl = BinaryColumn::create();
+    rpl->append("-");
+    rpl->append("0");
+
+    Columns columns{std::move(str), std::move(ptn), std::move(rpl)};
+    ctx->set_constant_columns(columns);
+    ASSERT_TRUE(StringFunctions::replace_prepare(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+
+    ColumnPtr result = StringFunctions::replace(ctx.get(), columns).value();
+    const auto* v = down_cast<const BinaryColumn*>(ColumnHelper::get_data_column(result.get()));
+    EXPECT_EQ("hello", v->get_slice(0).to_string());
+    EXPECT_EQ("w0rld", v->get_slice(1).to_string());
+    ASSERT_TRUE(StringFunctions::replace_close(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+}
+
+PARALLEL_TEST(VecStringFunctionsTest, replaceNullableInput) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+
+    auto str = BinaryColumn::create();
+    for (const auto* s : {"aXa", "bXb", "cXc"}) {
+        str->append(s);
+    }
+    auto null = NullColumn::create();
+    null->append(0);
+    null->append(1);
+    null->append(0);
+
+    auto ptn = BinaryColumn::create();
+    ptn->append("X");
+    auto rpl = BinaryColumn::create();
+    rpl->append("--");
+
+    Columns columns{NullableColumn::create(std::move(str), std::move(null)), ConstColumn::create(std::move(ptn), 3),
+                    ConstColumn::create(std::move(rpl), 3)};
+    ctx->set_constant_columns(columns);
+    ASSERT_TRUE(StringFunctions::replace_prepare(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+
+    ColumnPtr result = StringFunctions::replace(ctx.get(), columns).value();
+    ASSERT_TRUE(result->is_nullable());
+    EXPECT_TRUE(result->is_null(1));
+    const auto* v = down_cast<const BinaryColumn*>(ColumnHelper::get_data_column(result.get()));
+    EXPECT_EQ("a--a", v->get_slice(0).to_string());
+    EXPECT_EQ("c--c", v->get_slice(2).to_string());
+    ASSERT_TRUE(StringFunctions::replace_close(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+}
+
+PARALLEL_TEST(VecStringFunctionsTest, replaceManyMatches) {
+    // Every character matches and the replacement is longer: the in-place variant of this
+    // loop shifted the whole remaining tail once per match.
+    EXPECT_EQ(std::vector<std::string>({std::string(8192, 'b')}),
+              eval_replace_const({std::string(4096, 'a')}, "a", "bb"));
 }
 
 } // namespace starrocks

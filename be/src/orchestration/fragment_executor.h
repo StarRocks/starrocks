@@ -27,19 +27,32 @@
 #include "runtime/exec_env_fwd.h"
 
 namespace starrocks {
+class BatchWriteMgr;
 class RuntimeState;
 
 namespace orchestration {
 
+class RoutineLoadTaskExecutor;
+
 class FragmentExecutor {
 public:
-    FragmentExecutor();
+    explicit FragmentExecutor(BatchWriteMgr* batch_write_mgr = nullptr);
+    void set_batch_write_mgr(BatchWriteMgr* batch_write_mgr) { _batch_write_mgr = batch_write_mgr; }
+    // Set for the fragments that the FE deploys, unlike the fragment of a classic routine load task, which the task
+    // prepares itself. The fragments of routine load rounds in the coordinated mode consume Kafka scan ranges with it.
+    void set_routine_load_task_executor(RoutineLoadTaskExecutor* routine_load_task_executor) {
+        _routine_load_task_executor = routine_load_task_executor;
+    }
 
     Status prepare(ExecEnv* exec_env, const TExecPlanFragmentParams& common_request,
                    const TExecPlanFragmentParams& unique_request);
     Status execute(ExecEnv* exec_env);
 
-    static Status append_incremental_scan_ranges(ExecEnv* exec_env, const TExecPlanFragmentParams& request,
+    // Exposes the prepared FragmentContext so a BE-local caller (stream load) can
+    // install a finish callback before execute(). Valid only after prepare() succeeds.
+    pipeline::FragmentContextPtr fragment_ctx() const { return _fragment_ctx; }
+
+    static Status append_incremental_scan_ranges(ExecEnv* exec_env, TExecPlanFragmentParams&& request,
                                                  TExecPlanFragmentResult* response);
 
     // Register the partition_value of each scan range into its HiveTableDescriptor's
@@ -52,6 +65,17 @@ public:
     // _prepare_exec_plan / append_incremental_scan_ranges, not this entry point.
     static Status add_scan_ranges_partition_values(RuntimeState* runtime_state,
                                                    const std::vector<TScanRangeParams>& scan_ranges);
+
+    // Returns true if this output sink type terminates the query plan, so the fragment must
+    // classify its QueryContext via set_final_sink(). The sink operators of such fragments
+    // report audit statistics through QueryContext::final_query_statistic(), which requires
+    // (and DCHECKs) the final-sink classification. In particular, every sink type that
+    // decomposes to a ConnectorSinkOperator (Iceberg / Hive / table-function file sinks)
+    // must be listed.
+    //
+    // Exposed here so unit tests can pin the contract; the production caller is
+    // _prepare_pipeline_driver.
+    static bool is_final_sink_type(TDataSinkType::type type);
 
     Status prepare_global_state(ExecEnv* exec_env, const TExecPlanFragmentParams& common_request);
     void _fail_cleanup(bool fragment_has_registed);
@@ -77,11 +101,15 @@ private:
     Status _prepare_global_dict(const pipeline::UnifiedExecPlanFragmentParams& request);
     Status _prepare_pipeline_driver(ExecEnv* exec_env, const pipeline::UnifiedExecPlanFragmentParams& request);
     Status _prepare_stream_load_pipe(ExecEnv* exec_env, const pipeline::UnifiedExecPlanFragmentParams& request);
+    void _prepare_routine_load_rows_count(const pipeline::UnifiedExecPlanFragmentParams& request);
+    Status _prepare_kafka_scan_ranges(const pipeline::UnifiedExecPlanFragmentParams& request);
 
     std::unordered_map<int32_t, pipeline::ExecutionGroupPtr> _colocate_exec_groups;
     bool _is_in_colocate_exec_group(PlanNodeId plan_node_id);
 
     int64_t _fragment_start_time = 0;
+    BatchWriteMgr* _batch_write_mgr = nullptr;
+    RoutineLoadTaskExecutor* _routine_load_task_executor = nullptr;
     pipeline::QueryContextManager* _query_ctx_mgr = nullptr;
     pipeline::QueryContext* _query_ctx = nullptr;
     // Pin the QueryContext alive for at least as long as `_fragment_ctx`.

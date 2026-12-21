@@ -28,7 +28,10 @@ import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.qe.ShowExecutor;
 import com.starrocks.qe.ShowResultSet;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.RunMode;
 import com.starrocks.sql.ast.CreateMaterializedViewStatement;
+import com.starrocks.sql.ast.HashDistributionDesc;
+import com.starrocks.sql.ast.RandomDistributionDesc;
 import com.starrocks.sql.ast.RangeDistributionDesc;
 import com.starrocks.sql.ast.ShowStmt;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
@@ -163,6 +166,43 @@ public class MaterializedViewAnalyzerTest {
     }
 
     @Test
+    public void testCreatePartitionedMvOnExternalTableReferencedWithUpperCase() throws Exception {
+        // Hive/Glue-backed tables are named in lower case; the query may spell them otherwise.
+        String[] froms = {
+                "iceberg0.partitioned_db.T1",
+                "iceberg0.PARTITIONED_DB.t1",
+                "(SELECT id, data, date FROM iceberg0.partitioned_db.T1) s",
+                "hive0.partitioned_db.T1",
+        };
+        for (String from : froms) {
+            boolean iceberg = from.contains("iceberg0");
+            String partCol = iceberg ? "date" : "par_col";
+            String cols = iceberg ? "id, data, date" : "c1, c2, par_col";
+            String mvName = "mv_upper_case_ref";
+            starRocksAssert.useDatabase("test")
+                    .withMaterializedView("CREATE MATERIALIZED VIEW test." + mvName + "\n" +
+                            "PARTITION BY " + partCol + "\n" +
+                            "DISTRIBUTED BY HASH(" + (iceberg ? "id" : "c1") + ") BUCKETS 10\n" +
+                            "REFRESH DEFERRED MANUAL\n" +
+                            "AS SELECT " + cols + " FROM " + from);
+            MaterializedView mv = (MaterializedView) starRocksAssert.getTable("test", mvName);
+            Assertions.assertNotNull(mv, from);
+            Assertions.assertFalse(mv.getPartitionExprMaps().isEmpty(), from);
+            starRocksAssert.dropMaterializedView(mvName);
+        }
+
+        String windowMv = "CREATE MATERIALIZED VIEW test.mv_upper_case_window\n" +
+                "PARTITION BY date\n" +
+                "DISTRIBUTED BY HASH(id) BUCKETS 10\n" +
+                "REFRESH DEFERRED MANUAL\n" +
+                "AS SELECT id, date, row_number() over (%s) AS rn FROM iceberg0.partitioned_db.T1";
+        starRocksAssert.withMaterializedView(String.format(windowMv, "partition by date order by id"));
+        starRocksAssert.dropMaterializedView("mv_upper_case_window");
+        analyzeFail(String.format(windowMv, "order by id"),
+                "should contain the partition column date of materialized view");
+    }
+
+    @Test
     public void testCreateIcebergTable2WithAdaptive() throws Exception {
         String mvName = "iceberg_parttbl_mv1";
         starRocksAssert.useDatabase("test")
@@ -219,7 +259,7 @@ public class MaterializedViewAnalyzerTest {
                 .withMaterializedView("CREATE MATERIALIZED VIEW `mv1` (a comment \"a1\", b comment \"b2\", c)\n" +
                         "COMMENT \"MATERIALIZED_VIEW\"\n" +
                         "DISTRIBUTED BY HASH(a) BUCKETS 12\n" +
-                        "REFRESH ASYNC\n" +
+                        "REFRESH ON_CHANGE\n" +
                         "PROPERTIES (\n" +
                         "\"compression\" = \"zstd\",\n" +
                         "\"replication_num\" = \"1\",\n" +
@@ -394,7 +434,7 @@ public class MaterializedViewAnalyzerTest {
 
             // Not supported
             String mvSql = "CREATE MATERIALIZED VIEW denorm_mv_root_order\n" +
-                    "REFRESH ASYNC " +
+                    "REFRESH ON_CHANGE " +
                     "PARTITION BY date_trunc('day', sequence_timestamp)\n" +
                     "PROPERTIES(\n" +
                     "  \"partition_refresh_number\" = \"4\")\n" +
@@ -411,7 +451,7 @@ public class MaterializedViewAnalyzerTest {
 
             // Not supported: with subquery
             mvSql = "CREATE MATERIALIZED VIEW denorm_mv_root_order\n" +
-                    "REFRESH ASYNC \n" +
+                    "REFRESH ON_CHANGE \n" +
                     "PARTITION BY date_trunc('day', sequence_timestamp)\n" +
                     "PROPERTIES(\n" + "  \"partition_refresh_number\" = \"4\")\n" +
                     "AS\n" +
@@ -429,7 +469,7 @@ public class MaterializedViewAnalyzerTest {
 
             // Supported: with subquery
             mvSql = "CREATE MATERIALIZED VIEW denorm_mv_root_order\n" +
-                    "REFRESH ASYNC \n" +
+                    "REFRESH ON_CHANGE \n" +
                     "PARTITION BY date_trunc('day', sequence_timestamp)\n" +
                     "PROPERTIES(\n" + "  \"partition_refresh_number\" = \"4\")\n" +
                     "AS\n" +
@@ -445,7 +485,7 @@ public class MaterializedViewAnalyzerTest {
 
             // Not supported: with CTE
             mvSql = "CREATE MATERIALIZED VIEW denorm_mv_root_order\n" +
-                    "REFRESH ASYNC \n" +
+                    "REFRESH ON_CHANGE \n" +
                     "PARTITION BY date_trunc('day', sequence_timestamp)\n" +
                     "PROPERTIES(\n" + "  \"partition_refresh_number\" = \"4\")\n" +
                     "AS\n" +
@@ -464,7 +504,7 @@ public class MaterializedViewAnalyzerTest {
 
             // Supported: with CTE
             mvSql = "CREATE MATERIALIZED VIEW denorm_mv_root_order\n" +
-                    "REFRESH ASYNC \n" +
+                    "REFRESH ON_CHANGE \n" +
                     "PARTITION BY date_trunc('day', sequence_timestamp)\n" +
                     "PROPERTIES(\n" + "  \"partition_refresh_number\" = \"4\")\n" +
                     "AS\n" +
@@ -554,6 +594,7 @@ public class MaterializedViewAnalyzerTest {
     @Test
     public void testCreateMVForceRange() throws Exception {
         boolean oldEnableRangeDistribution = Config.enable_range_distribution;
+        boolean oldEnableMvRangeDistribution = Config.enable_mv_range_distribution;
         Config.enable_range_distribution = false;
         try {
             // set default config for async mvs
@@ -576,13 +617,22 @@ public class MaterializedViewAnalyzerTest {
                 starRocksAssert.getCtx().getSessionVariable().setEnableRangeDistribution(false);
             }
 
-            // 3. Set Config to true: should be range distribution even if session variable is false
+            // 3. Set Config to true: a materialized view also needs enable_mv_range_distribution,
+            // so the table-level config alone selects nothing.
             Config.enable_range_distribution = true;
             CreateMaterializedViewStatement stmt3 = (CreateMaterializedViewStatement) analyzeSuccess(sql);
-            Assertions.assertTrue(stmt3.getDistributionDesc() instanceof RangeDistributionDesc);
+            Assertions.assertFalse(stmt3.getDistributionDesc() instanceof RangeDistributionDesc);
+
+            // 4. Set both configs to true: the config-driven default only takes effect in shared-data
+            // mode (range distribution is shared-data only), so the outcome tracks the current run mode.
+            Config.enable_mv_range_distribution = true;
+            CreateMaterializedViewStatement stmt4 = (CreateMaterializedViewStatement) analyzeSuccess(sql);
+            Assertions.assertEquals(RunMode.isSharedDataMode(),
+                    stmt4.getDistributionDesc() instanceof RangeDistributionDesc);
 
         } finally {
             Config.enable_range_distribution = oldEnableRangeDistribution;
+            Config.enable_mv_range_distribution = oldEnableMvRangeDistribution;
         }
     }
 
@@ -629,5 +679,33 @@ public class MaterializedViewAnalyzerTest {
         String sql = "create materialized view mv_on_iceberg_view refresh manual as " +
                 "SELECT id, data, date FROM `iceberg0`.`view_db`.`iceberg_view` as a;";
         analyzeFail(sql, "Create/Rebuild materialized view do not support the table type: ICEBERG_VIEW");
+    }
+
+    /**
+     * Report the distribution the DDL asked for only when it differs from the one the MV gets: a
+     * reconstructed DDL already names the key columns and must stay quiet.
+     */
+    @Test
+    public void testDescribeReplacedDistribution() {
+        List<String> keyColumns = Arrays.asList("__ROW_ID__", "id");
+
+        Assertions.assertEquals("DISTRIBUTED BY HASH(id)",
+                MaterializedViewAnalyzer.MaterializedViewAnalyzerVisitor.describeReplacedDistribution(
+                        new HashDistributionDesc(8, Lists.newArrayList("id")), keyColumns));
+        Assertions.assertEquals("DISTRIBUTED BY RANDOM",
+                MaterializedViewAnalyzer.MaterializedViewAnalyzerVisitor.describeReplacedDistribution(
+                        new RandomDistributionDesc(), keyColumns));
+        Assertions.assertEquals("DISTRIBUTED BY HASH(id, __ROW_ID__)",
+                MaterializedViewAnalyzer.MaterializedViewAnalyzerVisitor.describeReplacedDistribution(
+                        new HashDistributionDesc(8, Lists.newArrayList("id", "__ROW_ID__")), keyColumns),
+                "a different column order is a different distribution");
+
+        Assertions.assertNull(MaterializedViewAnalyzer.MaterializedViewAnalyzerVisitor.describeReplacedDistribution(
+                new HashDistributionDesc(8, Lists.newArrayList("__ROW_ID__", "id")), keyColumns));
+        Assertions.assertNull(MaterializedViewAnalyzer.MaterializedViewAnalyzerVisitor.describeReplacedDistribution(
+                new HashDistributionDesc(8, Lists.newArrayList("__row_id__", "ID")), keyColumns),
+                "column names are case-insensitive");
+        Assertions.assertNull(MaterializedViewAnalyzer.MaterializedViewAnalyzerVisitor.describeReplacedDistribution(
+                new RangeDistributionDesc(), keyColumns));
     }
 }

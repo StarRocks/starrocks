@@ -24,6 +24,8 @@
 #include <tenann/factory/index_factory.h>
 #endif
 
+#include "base/failpoint/fail_point.h"
+#include "base/hash/crc32c.h"
 #include "base/testutil/assert.h"
 #include "base/utility/defer_op.h"
 #include "column/column_helper.h"
@@ -31,8 +33,13 @@
 #include "fs/fs_memory.h"
 #include "gutil/walltime.h"
 #include "runtime/mem_pool.h"
+#include "runtime/mem_tracker.h"
 #include "storage/index/index_descriptor.h"
 #include "storage/index/vector/tenann/tenann_index_utils.h"
+#include "storage/index/vector/vector_index_builder_factory.h"
+#include "storage/index/vector/vector_index_cache.h"
+#include "storage/index/vector/vector_index_file_footer.h"
+#include "storage/index/vector/vector_index_file_writer.h"
 #include "storage/index/vector/vector_index_writer.h"
 #include "storage/rowset/bitmap_index_reader.h"
 #include "storage/rowset/bitmap_index_writer.h"
@@ -74,6 +81,13 @@ protected:
     // Drives 11 rows through the writer. Caller picks expectations based on whether
     // they configured the index to land above or below the build threshold.
     void append_test_data(VectorIndexWriter* vector_index_writer) {
+        auto array_column = make_test_array_column();
+        CHECK_OK(vector_index_writer->append(*array_column));
+        ASSERT_EQ(vector_index_writer->size(), 11);
+    }
+
+    // 11 rows of 3-dim vectors.
+    static ColumnPtr make_test_array_column() {
         auto element = FixedLengthColumn<float>::create();
         element->append(1);
         element->append(2);
@@ -92,9 +106,17 @@ protected:
             offsets->append((i + 2) * 3);
         }
 
-        auto array_column = ArrayColumn::create(std::move(nullable_column), std::move(offsets));
-        CHECK_OK(vector_index_writer->append(*array_column));
-        ASSERT_EQ(vector_index_writer->size(), 11);
+        return ArrayColumn::create(std::move(nullable_column), std::move(offsets));
+    }
+
+    VectorIndexFileState file_state(const std::string& path) {
+        auto file = _fs->new_random_access_file(path);
+        CHECK(file.ok()) << file.status();
+        auto size = (*file)->get_size();
+        CHECK(size.ok()) << size.status();
+        auto state = check_vector_index_file(file->get(), *size);
+        CHECK(state.ok()) << state.status();
+        return *state;
     }
 
     // Threshold met: a real .vi file (or stub mark_word under WITH_TENANN=OFF) is produced.
@@ -137,6 +159,74 @@ protected:
         CHECK_OK(data_res);
         ASSERT_EQ(data_res.value(), IndexDescriptor::mark_word);
     }
+
+#ifdef WITH_TENANN
+    void check_hnsw_quantized_cosine_end_to_end(const char* quantizer, uint32_t rows) {
+        const std::string old_backend = config::vector_index_cosine_backend;
+        DeferOp restore([old_backend] { config::vector_index_cosine_backend = old_backend; });
+        config::vector_index_cosine_backend = "l2";
+
+        constexpr uint32_t kDim = 8;
+        auto tablet_index = prepare_tablet_index();
+        tablet_index->add_common_properties("index_type", "hnsw");
+        tablet_index->add_common_properties("dim", std::to_string(kDim));
+        tablet_index->add_common_properties("is_vector_normed", "false");
+        tablet_index->add_common_properties("metric_type", "cosine_similarity");
+        tablet_index->add_common_properties("index_build_threshold", "0");
+        tablet_index->add_index_properties("efconstruction", "40");
+        tablet_index->add_index_properties("m", "16");
+        tablet_index->add_index_properties("quantizer", quantizer);
+        if (std::string_view(quantizer) == "pq") {
+            tablet_index->add_index_properties("m_pq", "2");
+            tablet_index->add_index_properties("nbits_pq", "4");
+        }
+
+        auto path = test_vector_index_dir + "/" + quantizer + "_cosine_" + vector_index_name;
+        std::unique_ptr<VectorIndexWriter> writer;
+        VectorIndexWriter::create(tablet_index, path, true, &writer);
+        ASSERT_OK(writer->init());
+
+        std::mt19937 rng(/*seed=*/42);
+        std::uniform_real_distribution<float> dist(0.1f, 1.0f);
+        auto element = FixedLengthColumn<float>::create();
+        auto offsets = UInt32Column::create();
+        offsets->append(0);
+        std::vector<float> first_row(kDim);
+        for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t d = 0; d < kDim; ++d) {
+                const float value = dist(rng);
+                if (r == 0) first_row[d] = value;
+                element->append(value);
+            }
+            offsets->append((r + 1) * kDim);
+        }
+        auto null_column = NullColumn::create(element->size(), 0);
+        auto nullable_column = NullableColumn::create(std::move(element), std::move(null_column));
+        auto array_column = ArrayColumn::create(std::move(nullable_column), std::move(offsets));
+        ASSERT_OK(writer->append(*array_column));
+
+        uint64_t size = 0;
+        ASSERT_OK(writer->finish(&size));
+        ASSERT_GT(size, 0u);
+        ASSERT_TRUE(fs::path_exist(path));
+
+        ASSIGN_OR_ABORT(auto meta, get_vector_meta(tablet_index, {}));
+        EXPECT_EQ("inner_product", resolve_vector_index_cosine_backend(meta));
+        auto searcher = tenann::AnnSearcherFactory::CreateSearcherFromMeta(meta);
+        searcher->ReadIndex(path);
+        ASSERT_TRUE(searcher->is_index_loaded());
+
+        tenann::PrimitiveSeqView query{.data = reinterpret_cast<uint8_t*>(first_row.data()),
+                                       .size = kDim,
+                                       .elem_type = tenann::PrimitiveType::kFloatType};
+        std::vector<int64_t> result(5, -1);
+        std::vector<float> scores(5, 0.0f);
+        searcher->AnnSearch(query, result.size(), result.data(), reinterpret_cast<uint8_t*>(scores.data()));
+        EXPECT_NE(result[0], -1) << quantizer << " cosine search returned no hit";
+        EXPECT_GT(scores[0], 0.8f) << quantizer;
+        EXPECT_LE(scores[0], 1.0f) << quantizer;
+    }
+#endif
 };
 
 TEST_F(VectorIndexWriterTest, test_write_vector_index) {
@@ -183,6 +273,109 @@ TEST_F(VectorIndexWriterTest, test_write_vector_index) {
 // in segment_iterator); vacuum sees no vector_index_id recorded in segment_meta and
 // has nothing to delete.
 #ifdef WITH_TENANN
+
+namespace {
+
+// Owns a private VectorIndexCache and installs it as the tenann global cache, so
+// build-path assertions don't depend on whatever other tests in this binary left
+// in the global slot.
+class ScopedGlobalIndexCache {
+public:
+    ScopedGlobalIndexCache()
+            : _tracker(std::make_unique<MemTracker>(-1, "vector_index_build_cache_test")),
+              _cache(std::make_unique<VectorIndexCache>(size_t{1} << 30, _tracker.get())),
+              _saved(tenann::GetGlobalIndexCache()) {
+        tenann::SetGlobalIndexCache(_cache.get());
+    }
+
+    ~ScopedGlobalIndexCache() {
+        tenann::SetGlobalIndexCache(_saved);
+        _cache.reset();
+    }
+
+    // The probe handle is released here, before ~VectorIndexCache runs.
+    bool cached(const std::string& path) const {
+        tenann::IndexCacheHandle handle;
+        return _cache->Lookup(tenann::CacheKey(path), &handle);
+    }
+
+private:
+    std::unique_ptr<MemTracker> _tracker;
+    std::unique_ptr<VectorIndexCache> _cache;
+    tenann::IndexCache* _saved;
+};
+
+// index_build_threshold=0 forces the builder to run on the 11 rows append_test_data writes.
+void configure_hnsw(const std::shared_ptr<TabletIndex>& index) {
+    index->add_common_properties("index_type", "hnsw");
+    index->add_common_properties("dim", "3");
+    index->add_common_properties("is_vector_normed", "false");
+    index->add_common_properties("metric_type", "l2_distance");
+    index->add_common_properties("index_build_threshold", "0");
+    index->add_index_properties("efconstruction", "40");
+    index->add_index_properties("m", "16");
+    index->add_search_properties("efsearch", "40");
+}
+
+} // namespace
+
+// Default: the build path must leave the cache alone, so a load or compaction cannot
+// evict the query working set with indexes nobody has queried yet.
+TEST_F(VectorIndexWriterTest, build_leaves_index_cache_empty_by_default) {
+    ScopedGlobalIndexCache cache;
+    config::enable_vector_index_cache_on_build = false;
+
+    auto tablet_index = prepare_tablet_index();
+    configure_hnsw(tablet_index);
+
+    auto index_path = test_vector_index_dir + "/" + vector_index_name;
+    write_vector_index(index_path, tablet_index);
+
+    EXPECT_FALSE(cache.cached(index_path));
+}
+
+// Opted in: the freshly built index is inserted under its file path -- the same key
+// TenANNReader::init_searcher looks up -- so the first query after build is a warm hit.
+TEST_F(VectorIndexWriterTest, build_populates_index_cache_when_enabled) {
+    ScopedGlobalIndexCache cache;
+    config::enable_vector_index_cache_on_build = true;
+    DeferOp restore([] { config::enable_vector_index_cache_on_build = false; });
+
+    auto tablet_index = prepare_tablet_index();
+    configure_hnsw(tablet_index);
+
+    auto index_path = test_vector_index_dir + "/" + vector_index_name;
+    write_vector_index(index_path, tablet_index);
+
+    EXPECT_TRUE(cache.cached(index_path));
+}
+
+TEST_F(VectorIndexWriterTest, resolve_cosine_backend_by_index_shape) {
+    const std::string old_backend = config::vector_index_cosine_backend;
+    DeferOp restore([old_backend] { config::vector_index_cosine_backend = old_backend; });
+
+    tenann::IndexMeta hnsw_meta;
+    hnsw_meta.SetIndexType(tenann::IndexType::kFaissHnsw);
+    hnsw_meta.index_params()[index::vector::QUANTIZER] = static_cast<int>(tenann::ScalarQuantizerType::kFlat);
+
+    tenann::IndexMeta ivfpq_meta;
+    ivfpq_meta.SetIndexType(tenann::IndexType::kFaissIvfPq);
+
+    config::vector_index_cosine_backend = "l2";
+    EXPECT_EQ(resolve_vector_index_cosine_backend(hnsw_meta), "l2");
+    EXPECT_EQ(resolve_vector_index_cosine_backend(ivfpq_meta), "l2");
+
+    for (auto quantizer :
+         {tenann::ScalarQuantizerType::kSQ4, tenann::ScalarQuantizerType::kSQ8, tenann::ScalarQuantizerType::kPQ}) {
+        hnsw_meta.index_params()[index::vector::QUANTIZER] = static_cast<int>(quantizer);
+        EXPECT_EQ(resolve_vector_index_cosine_backend(hnsw_meta), "inner_product");
+    }
+
+    config::vector_index_cosine_backend = "inner_product";
+    hnsw_meta.index_params()[index::vector::QUANTIZER] = static_cast<int>(tenann::ScalarQuantizerType::kFlat);
+    EXPECT_EQ(resolve_vector_index_cosine_backend(hnsw_meta), "inner_product");
+    EXPECT_EQ(resolve_vector_index_cosine_backend(ivfpq_meta), "inner_product");
+}
 
 // --- B1 quantizer property tests ---
 // These tests intentionally avoid asserting on individual parsed-meta fields
@@ -251,6 +444,80 @@ TEST_F(VectorIndexWriterTest, hnsw_sq8_end_to_end) {
     std::vector<int64_t> result(3, -1);
     searcher->AnnSearch(q, /*k=*/3, result.data());
     EXPECT_NE(result[0], -1) << "SQ8 search returned no hit";
+}
+
+TEST_F(VectorIndexWriterTest, hnsw_sq8_inner_product_end_to_end) {
+    auto tablet_index = prepare_tablet_index();
+    tablet_index->add_common_properties("index_type", "hnsw");
+    tablet_index->add_common_properties("dim", "3");
+    tablet_index->add_common_properties("is_vector_normed", "false");
+    tablet_index->add_common_properties("metric_type", "inner_product");
+    tablet_index->add_common_properties("index_build_threshold", "0");
+    tablet_index->add_index_properties("efconstruction", "40");
+    tablet_index->add_index_properties("m", "16");
+    tablet_index->add_index_properties("quantizer", "sq8");
+
+    auto path = test_vector_index_dir + "/sq8_ip_" + vector_index_name;
+    write_vector_index(path, tablet_index);
+
+    ASSIGN_OR_ABORT(auto meta, get_vector_meta(tablet_index, {}));
+    auto searcher = tenann::AnnSearcherFactory::CreateSearcherFromMeta(meta);
+    searcher->ReadIndex(path);
+    ASSERT_TRUE(searcher->is_index_loaded());
+
+    std::vector<float> query{1.0f, 2.0f, 3.0f};
+    tenann::PrimitiveSeqView q{.data = reinterpret_cast<uint8_t*>(query.data()),
+                               .size = 3,
+                               .elem_type = tenann::PrimitiveType::kFloatType};
+    std::vector<int64_t> result(3, -1);
+    std::vector<float> scores(3, 0.0f);
+    searcher->AnnSearch(q, result.size(), result.data(), reinterpret_cast<uint8_t*>(scores.data()));
+    EXPECT_EQ(result[0], 10);
+    EXPECT_GT(scores[0], 60.0f);
+}
+
+TEST_F(VectorIndexWriterTest, hnsw_sq8_cosine_end_to_end) {
+    check_hnsw_quantized_cosine_end_to_end("sq8", 64);
+}
+
+TEST_F(VectorIndexWriterTest, hnsw_sq4_cosine_end_to_end) {
+    check_hnsw_quantized_cosine_end_to_end("sq4", 64);
+}
+
+TEST_F(VectorIndexWriterTest, hnsw_pq_cosine_end_to_end) {
+    // PQ training needs (1 << nbits_pq) * 100 rows. The helper uses nbits_pq=4.
+    check_hnsw_quantized_cosine_end_to_end("pq", 2000);
+}
+
+TEST_F(VectorIndexWriterTest, hnsw_pq_accepts_16_bits) {
+    auto tablet_index = prepare_tablet_index();
+    tablet_index->add_common_properties("index_type", "hnsw");
+    tablet_index->add_common_properties("dim", "8");
+    tablet_index->add_common_properties("is_vector_normed", "false");
+    tablet_index->add_common_properties("metric_type", "l2_distance");
+    tablet_index->add_common_properties("index_build_threshold", "0");
+    tablet_index->add_index_properties("efconstruction", "40");
+    tablet_index->add_index_properties("m", "16");
+    tablet_index->add_index_properties("quantizer", "pq");
+    tablet_index->add_index_properties("m_pq", "2");
+    tablet_index->add_index_properties("nbits_pq", "16");
+
+    std::unique_ptr<VectorIndexWriter> writer;
+    VectorIndexWriter::create(tablet_index, test_vector_index_dir + "/pq16.vi", true, &writer);
+    ASSERT_OK(writer->init());
+
+    auto element = FixedLengthColumn<float>::create();
+    for (int i = 0; i < 8; ++i) {
+        element->append(static_cast<float>(i));
+    }
+    auto null_column = NullColumn::create(element->size(), 0);
+    auto nullable_column = NullableColumn::create(std::move(element), std::move(null_column));
+    auto offsets = UInt32Column::create();
+    offsets->append(0);
+    offsets->append(8);
+    auto array_column = ArrayColumn::create(std::move(nullable_column), std::move(offsets));
+
+    ASSERT_OK(writer->append(*array_column));
 }
 
 TEST_F(VectorIndexWriterTest, hnsw_pq_end_to_end) {
@@ -913,6 +1180,231 @@ TEST_F(AdaptiveEfSearchTest, apply_no_rewrite_when_effective_equals_user) {
     EXPECT_EQ("100", meta.search_params()[starrocks::index::vector::EF_SEARCH].get<std::string>());
 }
 
+#endif // WITH_TENANN
+
+#ifdef WITH_TENANN
+namespace {
+// Arms a registered failpoint for its lifetime.
+class ScopedFailPointArm {
+public:
+    explicit ScopedFailPointArm(const std::string& name) {
+        _fp = failpoint::FailPointRegistry::GetInstance()->get(name);
+        CHECK(_fp != nullptr) << "failpoint is not registered: " << name;
+        set_mode(FailPointTriggerModeType::ENABLE);
+    }
+    ~ScopedFailPointArm() { set_mode(FailPointTriggerModeType::DISABLE); }
+
+private:
+    void set_mode(FailPointTriggerModeType mode) {
+        PFailPointTriggerMode trigger_mode;
+        trigger_mode.set_mode(mode);
+        _fp->setMode(trigger_mode);
+    }
+    failpoint::FailPoint* _fp = nullptr;
+};
+
+std::shared_ptr<TabletIndex> hnsw_index_that_builds(std::shared_ptr<TabletIndex> tablet_index) {
+    tablet_index->add_common_properties("index_type", "hnsw");
+    tablet_index->add_common_properties("dim", "3");
+    tablet_index->add_common_properties("is_vector_normed", "false");
+    tablet_index->add_common_properties("metric_type", "l2_distance");
+    tablet_index->add_common_properties("index_build_threshold", "0");
+    tablet_index->add_index_properties("efconstruction", "40");
+    tablet_index->add_index_properties("m", "16");
+    tablet_index->add_search_properties("efsearch", "40");
+    return tablet_index;
+}
+} // namespace
+// A committed .vi ends with a footer that holds the content length and the CRC-32C of the content.
+TEST_F(VectorIndexWriterTest, committed_vi_ends_with_a_footer) {
+    const auto path = test_vector_index_dir + "/footer.vi";
+    write_vector_index(path, hnsw_index_that_builds(prepare_tablet_index()));
+    ASSIGN_OR_ABORT(auto file, _fs->new_random_access_file(path));
+    ASSIGN_OR_ABORT(auto bytes, file->read_all());
+    ASSERT_GT(bytes.size(), VectorIndexFileFooter::kSize);
+    const size_t content_length = bytes.size() - VectorIndexFileFooter::kSize;
+    EXPECT_EQ(VectorIndexFileFooter::kMagic, std::string_view(bytes).substr(bytes.size() - 4));
+    auto footer = VectorIndexFileFooter::decode(std::string_view(bytes).substr(content_length));
+    ASSERT_TRUE(footer.has_value());
+    EXPECT_EQ(content_length, footer->content_length);
+    EXPECT_EQ(crc32c::Value(bytes.data(), content_length), footer->content_crc32c);
+    EXPECT_EQ(VectorIndexFileState::kComplete, file_state(path));
+}
+
+// The magic names the footer version. A footer with a magic this version does not know -- a later layout -- counts as
+// no footer, so the file is loaded and kept as before; a known footer whose length does not match is incomplete.
+TEST_F(VectorIndexWriterTest, footer_with_an_unknown_magic_counts_as_no_footer) {
+    const std::string content = "index bytes";
+    auto write = [&](const std::string& name, const std::string& bytes) {
+        const auto path = test_vector_index_dir + "/" + name;
+        ASSIGN_OR_ABORT(auto wf, _fs->new_writable_file(path));
+        CHECK_OK(wf->append(bytes));
+        CHECK_OK(wf->close());
+        return path;
+    };
+    auto footer = VectorIndexFileFooter{.content_length = content.size()}.encode();
+    EXPECT_EQ(VectorIndexFileState::kComplete, file_state(write("v1.vi", content + footer)));
+    EXPECT_EQ(VectorIndexFileState::kIncomplete, file_state(write("short.vi", content.substr(1) + footer)));
+    footer.replace(VectorIndexFileFooter::kSize - 4, 4, "VIF2");
+    EXPECT_EQ(VectorIndexFileState::kNoFooter, file_state(write("v2.vi", content + footer)));
+}
+
+// Every index is longer than a footer, so a shorter file is an interrupted write -- of the empty-index mark too --
+// unless it is that mark.
+TEST_F(VectorIndexWriterTest, file_shorter_than_a_footer_is_incomplete_unless_it_is_the_empty_mark) {
+    auto write = [&](const std::string& name, const std::string& bytes) {
+        const auto path = test_vector_index_dir + "/" + name;
+        ASSIGN_OR_ABORT(auto wf, _fs->new_writable_file(path));
+        CHECK_OK(wf->append(bytes));
+        CHECK_OK(wf->close());
+        return path;
+    };
+    EXPECT_EQ(VectorIndexFileState::kEmptyMark, file_state(write("mark.vi", IndexDescriptor::mark_word)));
+    EXPECT_EQ(VectorIndexFileState::kIncomplete,
+              file_state(write("cut_mark.vi", IndexDescriptor::mark_word.substr(0, 6))));
+    EXPECT_EQ(VectorIndexFileState::kIncomplete, file_state(write("one_byte.vi", "x")));
+    EXPECT_EQ(VectorIndexFileState::kIncomplete,
+              file_state(write("mark_sized.vi", std::string(IndexDescriptor::mark_word.size(), 'x'))));
+}
+
+namespace {
+// Counts close() calls: on an object store, closing is what commits the file.
+class CountingWritableFile final : public WritableFile {
+public:
+    explicit CountingWritableFile(int* closes) : _closes(closes) {}
+    Status append(const Slice& data) override {
+        _size += data.size;
+        return Status::OK();
+    }
+    Status appendv(const Slice* data, size_t cnt) override {
+        for (size_t i = 0; i < cnt; ++i) _size += data[i].size;
+        return Status::OK();
+    }
+    Status pre_allocate(uint64_t) override { return Status::OK(); }
+    Status close() override {
+        ++*_closes;
+        return Status::OK();
+    }
+    Status flush(FlushMode) override { return Status::OK(); }
+    Status sync() override { return Status::OK(); }
+    uint64_t size() const override { return _size; }
+    const std::string& filename() const override { return _name; }
+
+private:
+    int* _closes;
+    uint64_t _size = 0;
+    const std::string _name = "counting.vi";
+};
+} // namespace
+
+// A build that fails is dropped without closing its file, so an object store never commits the empty or partial .vi;
+// one that succeeds closes it once, after the footer.
+TEST_F(VectorIndexWriterTest, only_a_finished_build_closes_the_vi) {
+    auto tablet_index = hnsw_index_that_builds(prepare_tablet_index());
+    auto build = [&](bool fail, int* closes, uint64_t* size) {
+        auto file = std::make_unique<CountingWritableFile>(closes);
+        auto* raw = file.get();
+        VectorIndexFileWriter file_writer(std::move(file));
+        ASSIGN_OR_ABORT(auto builder, VectorIndexBuilderFactory::create_index_builder(tablet_index, "counting.vi",
+                                                                                      TEN_ANN, true, 1, &file_writer));
+        ASSERT_OK(builder->init());
+        ASSERT_OK(builder->add(*make_test_array_column(), 0));
+        if (fail) {
+            ScopedFailPointArm arm("vector_index_build_failed");
+            ASSERT_FALSE(builder->flush().ok());
+        } else {
+            ASSERT_OK(builder->flush());
+            ASSERT_OK(builder->close());
+        }
+        *size = raw->size();
+    };
+
+    int closes = 0;
+    uint64_t size = 0;
+    build(/*fail=*/true, &closes, &size);
+    EXPECT_EQ(0, closes);
+    EXPECT_EQ(0, size);
+
+    build(/*fail=*/false, &closes, &size);
+    EXPECT_EQ(1, closes);
+    EXPECT_GT(size, VectorIndexFileFooter::kSize);
+}
+
+namespace {
+// Behaves like a file on an object store (OutputStreamAdapter over S3): flush() commits it like close(), and nothing
+// can be appended afterwards.
+class ObjectStoreWritableFile final : public WritableFile {
+public:
+    explicit ObjectStoreWritableFile(std::string* committed) : _committed(committed) {}
+    Status append(const Slice& data) override {
+        if (_closed) return Status::InternalError("stream already closed");
+        _buffer.append(data.data, data.size);
+        return Status::OK();
+    }
+    Status appendv(const Slice* data, size_t cnt) override {
+        for (size_t i = 0; i < cnt; ++i) RETURN_IF_ERROR(append(data[i]));
+        return Status::OK();
+    }
+    Status pre_allocate(uint64_t) override { return Status::NotSupported("pre_allocate"); }
+    Status close() override {
+        if (!_closed) *_committed = _buffer;
+        _closed = true;
+        return Status::OK();
+    }
+    Status flush(FlushMode) override { return close(); }
+    Status sync() override { return close(); }
+    uint64_t size() const override { return _buffer.size(); }
+    const std::string& filename() const override { return _name; }
+
+private:
+    std::string* _committed;
+    std::string _buffer;
+    bool _closed = false;
+    const std::string _name = "object_store.vi";
+};
+} // namespace
+
+// tenann's IVF-PQ writer flushes the file once the index is written. On an object store a flush commits it, so the
+// footer must still make it into the committed object.
+TEST_F(VectorIndexWriterTest, ivfpq_vi_on_an_object_store_ends_with_a_footer) {
+    auto tablet_index = prepare_tablet_index();
+    tablet_index->add_common_properties("index_type", "ivfpq");
+    tablet_index->add_common_properties("dim", "3");
+    tablet_index->add_common_properties("is_vector_normed", "false");
+    tablet_index->add_common_properties("metric_type", "l2_distance");
+    tablet_index->add_common_properties("index_build_threshold", "0");
+    tablet_index->add_index_properties("nlist", "1");
+    tablet_index->add_index_properties("nbits", "8");
+    tablet_index->add_index_properties("m_ivfpq", "3");
+
+    // 300 rows: enough to train a 256-centroid PQ codebook.
+    auto elements = NullableColumn::create(FixedLengthColumn<float>::create(), NullColumn::create());
+    auto offsets = UInt32Column::create();
+    offsets->append(0);
+    for (int i = 0; i < 300; ++i) {
+        for (int d = 0; d < 3; ++d) {
+            elements->append_datum(Datum(static_cast<float>(i * 3 + d) * 0.37f));
+        }
+        offsets->append((i + 1) * 3);
+    }
+    auto vectors = ArrayColumn::create(std::move(elements), std::move(offsets));
+
+    std::string committed;
+    VectorIndexFileWriter file_writer(std::make_unique<ObjectStoreWritableFile>(&committed));
+    ASSIGN_OR_ABORT(auto builder, VectorIndexBuilderFactory::create_index_builder(tablet_index, "object_store.vi",
+                                                                                  TEN_ANN, true, 1, &file_writer));
+    ASSERT_OK(builder->init());
+    ASSERT_OK(builder->add(*vectors, 0));
+    ASSERT_OK(builder->flush());
+    ASSERT_OK(builder->close());
+
+    ASSERT_GT(committed.size(), VectorIndexFileFooter::kSize);
+    const size_t content_length = committed.size() - VectorIndexFileFooter::kSize;
+    auto footer = VectorIndexFileFooter::decode(std::string_view(committed).substr(content_length));
+    ASSERT_TRUE(footer.has_value());
+    EXPECT_EQ(content_length, footer->content_length);
+    EXPECT_EQ(crc32c::Value(committed.data(), content_length), footer->content_crc32c);
+}
 #endif // WITH_TENANN
 
 } // namespace starrocks

@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "テーブルにデータを挿入またはテーブルをデータで上書きします。"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # INSERT
@@ -47,7 +48,7 @@ description: "テーブルにデータを挿入またはテーブルをデータ
 | BY NAME       | ソースと宛先のカラムを名前で一致させます。**`column_name` と `BY NAME` を両方指定することはできません。** 指定しない場合、宛先カラムは宛先カラム名に関係なく、ソースカラムに順番に1対1でマッピングされます。  |
 | PROPERTIES    | INSERTジョブのプロパティ。各プロパティはキーと値のペアでなければなりません。サポートされているプロパティについては、[PROPERTIES](#properties) を参照してください。 |
 | expression    | カラムに値を割り当てる式。                |
-| DEFAULT       | カラムにデフォルト値を割り当てます。                         |
+| DEFAULT       | カラムにデフォルト値を割り当てます。 StarRocks のネイティブテーブルに対する `INSERT ... VALUES` では、NULL 許容カラムのデフォルト値が `NULL` または未指定の場合、`DEFAULT` は SQL の `NULL` を挿入します。 |
 | query         | 結果が宛先テーブルにロードされるクエリステートメント。StarRocksがサポートする任意のSQLステートメントを使用できます。 |
 | FILES()       | テーブル関数 [FILES()](../../sql-functions/table-functions/files.md)。この関数を使用して、リモートストレージにデータをアンロードできます。 |
 
@@ -58,8 +59,9 @@ INSERTステートメントはv3.4.0以降、PROPERTIESの設定をサポート�
 | Property         | Description                                                  |
 | ---------------- | ------------------------------------------------------------ |
 | timeout          | INSERTジョブのタイムアウト時間。単位: 秒。INSERTのタイムアウト時間はセッション内またはグローバルにセッション変数 `insert_timeout` を使用して設定することもできます。 |
-| strict_mode      | INSERT from FILES() を使用してデータをロードする際にストリクトモードを有効にするかどうか。 有効な値: `true` (デフォルト) および `false`。ストリクトモードが有効な場合、システムは適格な行のみをロードします。不適格な行をフィルタリングし、不適格な行の詳細を返します。詳細については、[Strict mode](../../../loading/load_concept/strict_mode.md) を参照してください。INSERT from FILES() のストリクトモードは、セッション内またはグローバルにセッション変数 `enable_insert_strict` を使用して有効にすることもできます。 |
+| strict_mode      | INSERT from FILES() を使用してデータをロードする際にストリクトモードを有効にするかどうか。 有効な値: `true` (デフォルト) および `false`。ストリクトモードが有効な場合、システムは適格な行のみをロードします。不適格な行をフィルタリングし、不適格な行の詳細を返します。詳細については、[Strict mode](../../../loading/strict_mode.md) を参照してください。INSERT from FILES() のストリクトモードは、セッション内またはグローバルにセッション変数 `enable_insert_strict` を使用して有効にすることもできます。 |
 | max_filter_ratio | INSERT from FILES() の最大エラー許容率。データ品質が不十分なためにフィルタリングされるデータレコードの最大比率です。不適格なデータレコードの比率がこの閾値に達すると、ジョブは失敗します。デフォルト値: `0`。範囲: [0, 1]。INSERT from FILES() の最大エラー許容率は、セッション内またはグローバルにセッション変数 `insert_max_filter_ratio` を使用して設定することもできます。 |
+| merge_condition  | 更新が有効になるかどうかを判断する条件として使用する列の名前。ソースレコードから宛先レコードへの更新は、指定された列でソースレコードが宛先レコードよりも大きいか等しい値を持つ場合にのみ有効になります。このプロパティは主キーテーブルでのみサポートされ、v3.5.8、v4.0.1、および v4.1.0 以降でサポートされています。主キー列を条件として指定することはできません。詳細については、[条件付き更新](../../../loading/Load_to_Primary_Key_tables.md#条件付き更新) を参照してください。 |
 
 :::note
 
@@ -97,7 +99,7 @@ v3.4.0以降、StarRocksはパーティションテーブルに対するINSERT O
 
 パーティションテーブル全体を上書きする場合、新しいデータレコードは対応するパーティションのデータを置き換えます。関与していないパーティションがある場合、それらはそのまま残され、切り捨てられたり削除されたりしません。そして、新しいデータレコードが存在しないパーティションに対応する場合、システムはそのパーティションを作成します。
 
-Dynamic Overwriteセマンティクスはデフォルトでは無効です。有効にするには、システム変数 `dynamic_overwrite` を `true` に設定する必要があります。
+動的上書きはデフォルトでは無効です。`dynamic_overwrite` を `true` に設定すると、StarRocks のネイティブテーブルで動的上書きが有効になります。v4.2.1 以降、Paimon のパーティションテーブルに対して `PARTITION` 句を省略した `INSERT OVERWRITE` を実行する場合も、この変数で動的上書きを有効にできます。Iceberg テーブルへの `INSERT OVERWRITE` では、この変数に関係なく、常に新しいデータが書き込まれたパーティションのみが上書きされます。
 
 現在のセッションでDynamic Overwriteを有効にする:
 
@@ -128,6 +130,35 @@ SELECT * FROM source_wiki_edit;
 - Dynamic Overwrite は、混合式に基づくパーティションをサポートします。
 
 ## Example
+
+### ネイティブ GEO 列への挿入（実験的）
+
+[実験的なネイティブ GEO テーブル](../table_bucket_part_index/CREATE_TABLE.md)では、`VARCHAR` に格納された WKT や `VARBINARY` に格納された WKB を挿入する場合は、明示的なコンストラクターを使用します。`GEOMETRY` 値の CRS は、ASCII 英字の大文字と小文字を区別せずに挿入先と一致する必要があります。先頭のゼロは区別されます。文字列やバイナリ値からの暗黙のキャスト、および 2 つの GEO 型間の暗黙のキャストはサポートされません。
+
+テストクラスターでは、FE の起動前に `fe.conf` で `enable_experimental_geo_table` を `true` に設定します。この例は `default_catalog` 内のデータベースで実行します。`DEFAULT NULL` の明示の有無にかかわらず、`DEFAULT` は SQL の `NULL` を書き込みます。
+
+```sql
+CREATE TABLE locations (
+    id BIGINT NOT NULL, location GEOGRAPHY NULL, shape GEOMETRY('EPSG:03857') NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+
+INSERT INTO locations (id, location, shape)
+VALUES (1, ST_GeogFromText('POINT (1 2)'),
+           ST_GeomFromText('POINT (1000 2000)', 'EpSg:03857'));
+INSERT INTO locations (id, location, shape) VALUES (2, DEFAULT, DEFAULT);
+```
+
+`INSERT SELECT` では、読み取り元と挿入先の列で GEO 型と CRS を含む記述子が一致する場合、ネイティブ GEO 値をそのままコピーできます。次の例では、`location` と `shape` を `locations_copy` にコピーします。
+
+```sql
+CREATE TABLE locations_copy (
+    id BIGINT NOT NULL, location GEOGRAPHY NULL, shape GEOMETRY('EPSG:03857') NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+
+INSERT INTO locations_copy (id, location, shape)
+SELECT id, location, shape
+FROM locations;
+```
 
 ### Example 1: 一般的な使用法
 

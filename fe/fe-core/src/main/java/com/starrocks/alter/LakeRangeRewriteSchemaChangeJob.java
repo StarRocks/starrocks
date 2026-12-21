@@ -18,17 +18,12 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Sets;
 import com.google.gson.annotations.SerializedName;
-import com.starrocks.alter.reshard.TabletReshardUtils;
 import com.starrocks.alter.reshard.presplit.BoundaryPlanner;
-import com.starrocks.alter.reshard.presplit.BoundaryPlannerResult;
-import com.starrocks.alter.reshard.presplit.DefaultPreSplitPipeline;
-import com.starrocks.alter.reshard.presplit.Estimates;
 import com.starrocks.alter.reshard.presplit.InternalPartitionScanContext;
 import com.starrocks.alter.reshard.presplit.ReservoirSampler;
 import com.starrocks.alter.reshard.presplit.SampleRequest;
 import com.starrocks.alter.reshard.presplit.SampleSet;
 import com.starrocks.alter.reshard.presplit.Sampler;
-import com.starrocks.alter.reshard.presplit.TabletPreSplitCoordinator;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.MaterializedIndexMeta;
@@ -37,11 +32,9 @@ import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.catalog.TabletInvertedIndex;
 import com.starrocks.catalog.TabletMeta;
-import com.starrocks.catalog.TabletRange;
 import com.starrocks.catalog.Tuple;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
-import com.starrocks.common.Range;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.ParseUtil;
 import com.starrocks.server.GlobalStateMgr;
@@ -101,6 +94,12 @@ public class LakeRangeRewriteSchemaChangeJob extends LakeOnlineRewriteJobBase {
     @SerializedName(value = "shadowShortKeyColumnCount")
     private short shadowShortKeyColumnCount;
 
+    // The colocate_with value the flip sets on the table, or null to leave the property unchanged. Set when the
+    // property names no colocate columns and the new routing key is longer than the group's colocate columns: such a
+    // property stands for the whole routing key (see SchemaChangeHandler#pinnedColocateWith).
+    @SerializedName(value = "pinnedColocateWith")
+    private String pinnedColocateWith;
+
     // Sampling seam. Production samples a partition's base by the new sort key via a SQL sub-query
     // (needs a backend); tests inject a stub returning a canned SampleSet. Not serialized.
     private transient Sampler sampler;
@@ -126,6 +125,7 @@ public class LakeRangeRewriteSchemaChangeJob extends LakeOnlineRewriteJobBase {
         this.newSortKeyUniqueIds = other.newSortKeyUniqueIds == null ? null : new ArrayList<>(other.newSortKeyUniqueIds);
         this.newSortKeyColumns = other.newSortKeyColumns == null ? null : new ArrayList<>(other.newSortKeyColumns);
         this.shadowShortKeyColumnCount = other.shadowShortKeyColumnCount;
+        this.pinnedColocateWith = other.pinnedColocateWith;
     }
 
     public void setNewSchema(List<Column> newSchema) {
@@ -170,6 +170,15 @@ public class LakeRangeRewriteSchemaChangeJob extends LakeOnlineRewriteJobBase {
         this.shadowShortKeyColumnCount = shadowShortKeyColumnCount;
     }
 
+    public void setPinnedColocateWith(String pinnedColocateWith) {
+        this.pinnedColocateWith = pinnedColocateWith;
+    }
+
+    @VisibleForTesting
+    String getPinnedColocateWith() {
+        return pinnedColocateWith;
+    }
+
     /**
      * Inject the sampler used by {@link #planPartitionShadow}. Tests use this to bypass the real SQL
      * sample sub-query (which needs a backend); production leaves it null so {@link #getSampler}
@@ -206,33 +215,61 @@ public class LakeRangeRewriteSchemaChangeJob extends LakeOnlineRewriteJobBase {
                 "new sort key columns are not set");
     }
 
-    /**
-     * Plan one partition's K-tablet shadow layout lock-free: choose {@code K} from the base data size
-     * and the active compute-node count, sample by the new sort key, plan the boundaries, and build the
-     * shadow {@link MaterializedIndex} via the StarOS createShards RPC. NO db lock is held here.
-     */
+    /** Applies the colocate prefix rule to the new routing columns; a no-op outside a range colocate group. */
     @Override
-    protected void planPartitionShadow(PendingPartitionPlan plan, OlapTable table, String dbName)
-            throws AlterCancelException {
-        int activeComputeNodeCount = TabletReshardUtils.computeNodeCount(computeResource);
-        int requestedTabletCount = chooseTabletCount(plan.partitionDataSize, activeComputeNodeCount);
-        List<Tuple> boundaries = planBoundaries(table, dbName, plan.tableName, plan.partitionName,
-                plan.physicalPartitionId, plan.partitionDataSize, requestedTabletCount);
-        // K may collapse to 1 (sampling failure / no-distinction): a single full-range tablet.
-        int shadowTabletCount = boundaries.size() + 1;
-        List<TabletRange> ranges = buildTabletRanges(boundaries);
-        MaterializedIndex shadowIndex;
+    protected void checkShadowColocatePrefix(OlapTable table) throws AlterCancelException {
         try {
-            shadowIndex = LakeTableAlterJobV2Builder.buildRangeShadowIndex(
-                    dbId, table, plan.physicalPartition, shadowIndexMetaId, shadowTabletCount, ranges,
-                    plan.shardGroupId, computeResource);
+            SchemaChangeHandler.checkRangeColocatePrefix(table,
+                    SchemaChangeHandler.newRangeRoutingColumns(newSchema, newKeysType, newSortKeyIdxes));
         } catch (DdlException e) {
-            throw new AlterCancelException("failed to build shadow index for partition "
-                    + plan.physicalPartitionId + ": " + e.getMessage());
+            throw new AlterCancelException(e.getMessage());
         }
-        plan.boundaries = boundaries;
-        plan.shadowTabletCount = shadowTabletCount;
-        plan.shadowIndex = shadowIndex;
+    }
+
+    @Override
+    protected List<Column> getShadowSchema() {
+        return newSchema;
+    }
+
+    @Override
+    protected KeysType getShadowKeysType() {
+        return newKeysType;
+    }
+
+    @Override
+    protected List<Integer> getShadowSortKeyIdxes() {
+        return newSortKeyIdxes;
+    }
+
+    @Override
+    protected List<Integer> getShadowSortKeyUniqueIds() {
+        return newSortKeyUniqueIds;
+    }
+
+    @Override
+    protected short getShadowShortKeyColumnCount() {
+        return shadowShortKeyColumnCount;
+    }
+
+    @Override
+    protected String shadowKindLabel() {
+        return "range-rewrite";
+    }
+
+    @Override
+    protected String rangeJobLogPrefix() {
+        return "range-rewrite schema change job";
+    }
+
+    @Override
+    protected List<Column> getShadowRangeColumns() {
+        return newSortKeyColumns;
+    }
+
+    @Override
+    protected SampleSet sampleShadowSortKey(OlapTable table, String dbName, PendingPartitionPlan plan)
+            throws StarRocksException {
+        return sampleByNewSortKey(table, dbName, plan.tableName, plan.partitionName, plan.partitionDataSize);
     }
 
     /**
@@ -258,52 +295,13 @@ public class LakeRangeRewriteSchemaChangeJob extends LakeOnlineRewriteJobBase {
         table.rebuildFullSchema();
     }
 
-    /**
-     * Choose {@code K} from the partition's base data size and the active compute-node count.
-     * {@link TabletPreSplitCoordinator#selectTabletCount} clamps to {@code [2, maxSplitCount]}, so the
-     * requested count is always {@code >= 2}; the actual effective K may still collapse to 1 in
-     * {@link #planBoundaries} when the sample shows no useful distinction.
-     */
-    private int chooseTabletCount(long partitionDataSize, int activeComputeNodeCount) {
-        Estimates estimates = new Estimates(partitionDataSize, 0L);
-        return TabletPreSplitCoordinator.selectTabletCount(estimates, activeComputeNodeCount);
-    }
-
-    /**
-     * Sample the partition by the new sort key and plan {@code K-1} boundaries. A sampling failure or
-     * a no-distinction sample (empty sample / all-equal keys → planner NO_SPLIT) degrades to an empty
-     * boundary list = a single full-range tablet (K=1 fallback). All inputs are captured snapshots so
-     * this runs lock-free (the sampler itself re-acquires a read lock for its SQL round-trip).
-     */
-    private List<Tuple> planBoundaries(OlapTable table, String dbName, String tableName, String partitionName,
-                                       long physicalPartitionId, long partitionDataSize,
-                                       int requestedTabletCount) {
-        try {
-            SampleSet sampleSet = sampleByNewSortKey(table, dbName, tableName, partitionName, partitionDataSize);
-            if (sampleSet.isEmpty()) {
-                return List.of();
-            }
-            BoundaryPlannerResult planResult =
-                    BoundaryPlanner.planRowQuantileBoundaries(sampleSet, requestedTabletCount, newSortKeyColumns);
-            if (planResult.isNoSplit()) {
-                return List.of();
-            }
-            return planResult.getBoundaries();
-        } catch (StarRocksException | RuntimeException e) {
-            // Sampling / planning failure must not fail the alter: fall back to a single full-range
-            // shadow tablet (the rewrite still re-sorts by the new key; it just isn't split).
-            LOG.warn("range-rewrite schema change job {}: sampling/planning failed for partition {}, "
-                    + "falling back to a single full-range shadow tablet", jobId, physicalPartitionId, e);
-            return List.of();
-        }
-    }
-
     @VisibleForTesting
     public List<Tuple> planBoundariesForTest(OlapTable table, String dbName, String tableName, String partitionName,
                                              long physicalPartitionId, long partitionDataSize,
                                              int requestedTabletCount) {
-        return planBoundaries(table, dbName, tableName, partitionName, physicalPartitionId, partitionDataSize,
-                requestedTabletCount);
+        PendingPartitionPlan plan = new PendingPartitionPlan(physicalPartitionId, null, 0L, partitionName,
+                partitionDataSize, tableName, null);
+        return planBoundaries(table, dbName, plan, requestedTabletCount);
     }
 
     private SampleSet sampleByNewSortKey(OlapTable table, String dbName, String tableName, String partitionName,
@@ -361,6 +359,16 @@ public class LakeRangeRewriteSchemaChangeJob extends LakeOnlineRewriteJobBase {
         if (sourceColumnNames.contains(column.getName())) {
             return backquoted;
         }
+        // A MODIFY-prefixed sort-key column -- e.g. an integer key widen -- has no source column under
+        // its prefixed name, but its unprefixed origin is still present in the base. Sample the ACTUAL
+        // source values cast to the new (wider) type, NOT a constant default: sampling the default would
+        // make this column non-distinguishing and collapse the boundaries.
+        String originName = Column.removeNamePrefix(column.getName());
+        if (sourceColumnNames.contains(originName)) {
+            return "CAST(" + ParseUtil.backquote(originName) + " AS " + column.getType().toSql()
+                    + ") AS " + backquoted;
+        }
+        // A genuinely-added key column: no source value, so materialize its constant default.
         // Backslash must be escaped before the double quote, or a trailing backslash in the
         // default would swallow the closing quote and a mid-string backslash would be silently
         // reinterpreted by the StarRocks string-literal lexer.
@@ -371,21 +379,6 @@ public class LakeRangeRewriteSchemaChangeJob extends LakeOnlineRewriteJobBase {
     }
 
     /**
-     * Tile {@code (-inf, +inf)} with one {@link TabletRange} per tablet given the {@code K-1}
-     * sorted boundaries: {@code (-inf, c1), [c1, c2), ..., [c_{K-1}, +inf)}. An empty boundary list
-     * yields a single full-range tablet (K=1 case).
-     */
-    @VisibleForTesting
-    static List<TabletRange> buildTabletRanges(List<Tuple> boundaries) {
-        if (boundaries.isEmpty()) {
-            List<TabletRange> singleRange = new ArrayList<>(1);
-            singleRange.add(new TabletRange(Range.all()));
-            return singleRange;
-        }
-        return DefaultPreSplitPipeline.buildTabletRanges(boundaries);
-    }
-
-    /**
      * Non-generated column names the rewrite INSERT selects: the newSchema columns present in the base
      * (origin) index schema. For a sort-key reorder or keyness flip the column set is unchanged, so this
      * is a no-op re-projection in the new order; for a DROP it yields the surviving columns; for an ADD
@@ -393,8 +386,11 @@ public class LakeRangeRewriteSchemaChangeJob extends LakeOnlineRewriteJobBase {
      */
     @Override
     protected List<String> rewriteSelectColumnNames(@NotNull OlapTable table) {
+        // Select each surviving column by its UNPREFIXED name: an unchanged column selects itself; a
+        // MODIFY-prefixed type change (e.g. a key widen) selects its unprefixed origin, which
+        // InsertPlanner.fillShadowColumns then casts to the (wider) shadow-column type.
         return survivingColumns(table).stream()
-                .map(column -> ParseUtil.backquote(column.getName()))
+                .map(column -> ParseUtil.backquote(Column.removeNamePrefix(column.getName())))
                 .collect(Collectors.toList());
     }
 
@@ -418,7 +414,12 @@ public class LakeRangeRewriteSchemaChangeJob extends LakeOnlineRewriteJobBase {
     }
 
     /**
-     * The non-generated newSchema columns present in the base (origin) index schema, in newSchema order.
+     * The non-generated newSchema columns whose value comes from the base (origin) index schema, in
+     * newSchema order. A column qualifies when its name -- with any {@code __starrocks_shadow_} prefix
+     * removed -- is present in the base schema: an unchanged column (no prefix), or a MODIFY-prefixed
+     * type change (e.g. an integer key widen) whose unprefixed origin still exists in the base and whose
+     * value is a cast of that origin. A genuinely-added ({@code __starrocks_shadow_}-prefixed) column has
+     * no unprefixed origin in the base and is excluded (it is default-materialized, not selected).
      */
     private List<Column> survivingColumns(@NotNull OlapTable table) {
         Set<String> baseNames = table.getSchemaByIndexMetaId(originIndexMetaId).stream()
@@ -426,7 +427,7 @@ public class LakeRangeRewriteSchemaChangeJob extends LakeOnlineRewriteJobBase {
                 .collect(Collectors.toCollection(() -> Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER)));
         return newSchema.stream()
                 .filter(column -> !column.isGeneratedColumn())
-                .filter(column -> baseNames.contains(column.getName()))
+                .filter(column -> baseNames.contains(Column.removeNamePrefix(column.getName())))
                 .collect(Collectors.toList());
     }
 
@@ -437,11 +438,16 @@ public class LakeRangeRewriteSchemaChangeJob extends LakeOnlineRewriteJobBase {
      * (base) index, and promote the shadow index to NORMAL as the new base. Then rename the shadow index
      * to the origin name, repoint {@code baseIndexMetaId} at the shadow meta (so the table-level schema /
      * keysType / sortKeyIdxes / range distribution all follow, since the range distribution columns are
-     * derived from the base index sort key), rebuild the full schema, and reset the table to NORMAL.
+     * derived from the base index sort key), rebuild the full schema, set the pinned colocate_with if there is one,
+     * and reset the table to NORMAL.
      */
     @Override
     protected void visualiseShadowIndex(@NotNull OlapTable table) {
         TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
+
+        // Invalidate lock-free plans first: they read the versions their copies recorded and resolve the layout later,
+        // so a plan that finds the new index has to fail validation and be planned again.
+        table.lastSchemaUpdateTime.set(System.nanoTime());
 
         for (PhysicalPartition physicalPartition : table.getPhysicalPartitions()) {
             PartitionRewriteState partitionState = partitionStates.get(physicalPartition.getId());
@@ -494,6 +500,8 @@ public class LakeRangeRewriteSchemaChangeJob extends LakeOnlineRewriteJobBase {
             table.setBaseIndexMetaId(shadowIndexMetaId);
         }
         table.rebuildFullSchema();
+        SchemaChangeHandler.applyPinnedColocateWith(table, pinnedColocateWith,
+                "range-rewrite schema change job " + jobId);
 
         table.setState(OlapTable.OlapTableState.NORMAL);
     }
@@ -558,6 +566,7 @@ public class LakeRangeRewriteSchemaChangeJob extends LakeOnlineRewriteJobBase {
             this.newSortKeyUniqueIds = other.newSortKeyUniqueIds;
             this.newSortKeyColumns = other.newSortKeyColumns;
             this.shadowShortKeyColumnCount = other.shadowShortKeyColumnCount;
+            this.pinnedColocateWith = other.pinnedColocateWith;
         }
         super.replay(replayedJob);
     }

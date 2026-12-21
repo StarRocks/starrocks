@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "StarRocks 3.5 リリースノート: Iceberg ビュー作成、OAuth 2.0/JWT 認証、複数パーティション列マテリアライズドビュー。"
+products: [oss]
 ---
 
 # StarRocks version 3.5
@@ -26,6 +27,100 @@ description: "StarRocks 3.5 リリースノート: Iceberg ビュー作成、OAu
 - StarRocks を v3.5.2 以降にアップグレードした後、v3.5.0 および v3.5.1 にダウングレードしないでください。そうすると FE がクラッシュします。
 
 :::
+
+## 3.5.21
+
+リリース日: 2026年8月28日
+
+### 動作変更
+
+- 3.5.20 で行われた、Iceberg REST の vended-credential テーブルをキャッシュしその認証情報を更新し続ける変更を取り消しました。`branch-3.5` では、この改修によって REST メタデータの更新が Planner がトランザクション公開にも必要とするロックを保持している間に実行され得るようになり、応答の遅い Iceberg REST カタログに対する `INSERT OVERWRITE` トランザクションが数秒間 `COMMITTED` のまま `VISIBLE` にならない問題が発生していました。このキャッシュ動作は 4.x 系列では維持されます。 [#77039](https://github.com/StarRocks/starrocks/pull/77039)
+- 主キーテーブル上の GIN（転置）インデックスは、カラムモードの部分更新後に正しいセグメントから読み取るようになり、変更されていないベースセグメントの古いインデックスデータを返さなくなりました。 [#76271](https://github.com/StarRocks/starrocks/pull/76271)
+- Leader FE へ転送されたステートメントの監査ログは、Follower 側の未解決の名前ではなく、Leader が解決した完全修飾のテーブル関係（CTE を除く）を記録するようになりました。 [#76387](https://github.com/StarRocks/starrocks/pull/76387)
+- `ARRAY` / `MAP` コンストラクタ式は、展開後のサイズが 4 GB を超える結果を、静かにラップアラウンドして破損した値を返す代わりに、拒否するようになりました。 [#76419](https://github.com/StarRocks/starrocks/pull/76419)
+- OAuth2 クライアントクレデンシャルを使用する Iceberg REST カタログは、長期間の失敗の後にバックグラウンドのトークン更新セッションを自己修復するようになり、カタログがアクセストークンを永続的に更新できなくなることがなくなりました。 [#76457](https://github.com/StarRocks/starrocks/pull/76457)
+- External Scan のコンテキスト（例えば放棄された Spark/Flink コネクタの読み取り）は、期限切れとして回収される際にパイプラインフラグメントを正しくキャンセルするようになり、実行され続けることがなくなりました。 [#76535](https://github.com/StarRocks/starrocks/pull/76535)
+- External Scan の実行計画（Spark/Flink コネクタの読み取り）は `query_delivery_timeout` を設定するようになり、`QueryContext` が二度と到達しないフラグメントを無期限に待ち続けることがなくなりました。 [#76536](https://github.com/StarRocks/starrocks/pull/76536)
+- 整数配列に対する `array_difference()` は、`BIGINT` へ拡張する前に 32 ビット精度でオーバーフローしなくなり、実際の差分が `INT` の範囲外になる場合の誤った結果を修正しました。 [#76569](https://github.com/StarRocks/starrocks/pull/76569)
+- 非定数の除数を持つ除算式（例: `10 DIV c`）は単調であるとは見なされなくなり、ZoneMap ベースのプルーニングが空または誤った結果を返す問題を修正しました。 [#76744](https://github.com/StarRocks/starrocks/pull/76744)
+- 設定された圧縮コーデックは、フラット化された JSON、`ARRAY`、`MAP`、`STRUCT` 列の合成 null/offset サブカラムにも適用されるようになり、常に非圧縮の生ページとして書き込まれることがなくなりました。 [#76949](https://github.com/StarRocks/starrocks/pull/76949)
+- ロードのクォーラム選定において、`DECOMMISSION` 状態のレプリカがロードのプライマリとして選ばれなくなりました。 [#77035](https://github.com/StarRocks/starrocks/pull/77035)
+- 論理ウィンドウ演算子を再構築するオプティマイザルールは `inputIsBinary` フラグを保持するようになり、ランキングウィンドウの事前集約に対するバイナリ入力マージ最適化が維持されるようになりました。 [#77058](https://github.com/StarRocks/starrocks/pull/77058)
+
+### 改善点
+
+- マテリアライズドビューを手動で `INACTIVE` から `ACTIVE` に設定した場合、全パーティションのリフレッシュを強制しなくなりました。スキーマ変更時にはメタデータバージョンマップのみがクリアされます。 [#57371](https://github.com/StarRocks/starrocks/pull/57371)
+- 大きな列容量制限チェックのエラーメッセージを改善しました。ユーザー向けエラーから内部診断情報（生ポインタ、オペレータダンプ）を削除し、共有ステータス文字列内の誤字も修正しました。 [#76303](https://github.com/StarRocks/starrocks/pull/76303)
+
+### バグ修正
+
+以下の問題を修正しました。
+
+- 循環したビュー定義への対策を追加しました。参照の循環（`v1` -> `v2` -> `v1`）を閉じる `ALTER VIEW` は、後続の `SELECT` が無限に再帰して `StackOverflowError` でクラッシュする代わりに、明確なエラーで拒否されるようになりました。 [#75033](https://github.com/StarRocks/starrocks/pull/75033)
+- NULL でない定数の ELSE 分岐を持つ CASE 式を通した集約のプッシュダウンを禁止し、そのルールが発火した際にプランニングが中断する（`IllegalStateException`）問題を修正しました。 [#75037](https://github.com/StarRocks/starrocks/pull/75037)
+- `CTEAnchor` の子が `ValueOperator` の場合に正しくプルーニングされるようになりました。 [#64491](https://github.com/StarRocks/starrocks/pull/64491)
+- Paimon の述語変換を修正しました。AND で結合された述語は、変換全体が null を返す代わりに、変換可能な not-null 分岐を保持するようになりました。 [#66038](https://github.com/StarRocks/starrocks/pull/66038)
+- Arrow Flight の Prepared Statement のスキーマが、実際の `NOT NULL` 定義に関わらずすべてのビュー列を nullable として報告する問題を修正しました。また、`GROUP BY ROLLUP` / `CUBE` / `GROUPING SETS` のキー列に対して誤った nullability を生成する関連の回帰も修正しました。 [#75684](https://github.com/StarRocks/starrocks/pull/75684) [#76149](https://github.com/StarRocks/starrocks/pull/76149)
+- 統計情報に関する 2 つの問題を修正しました。OR 述語の統計情報推定で、実際の値に関わらず統合後の `nullsFraction` が常に `1` にクランプされる問題、および列の永続化された min/max が空文字列の場合に `ERROR_IF_OVERFLOW` 下で列統計情報キャッシュのロードが失敗する問題です。 [#75864](https://github.com/StarRocks/starrocks/pull/75864) [#76684](https://github.com/StarRocks/starrocks/pull/76684)
+- bRPC のスタブキャッシュにおけるタイマーリークを修正しました。この問題は時間の経過とともにメモリリークを引き起こしていました。 [#75973](https://github.com/StarRocks/starrocks/pull/75973)
+- `UNNEST` 出力の Struct プルーニングは、出力自身のサブフィールドグループではなく、入力配列のサブフィールドグループを使用するようになり、BE がマテリアライズする Struct 型と FE が宣言する型の不一致を修正しました。 [#76002](https://github.com/StarRocks/starrocks/pull/76002)
+- リクエストが別の FE に転送される際に、Arrow Flight の Prepared Statement 転送が誤った action-type 文字列を送信していた問題を修正しました。この問題により、ロードバランサー配下で Prepared Statement を使用するすべての ADBC クライアントが失敗していました。 [#76310](https://github.com/StarRocks/starrocks/pull/76310)
+- Hive の `getTable()` は、`get_table_req()` にフォールバックする前に再接続するようになり、Hive Metastore カタログ経由で Iceberg テーブルをクエリする際に発生する断続的な `out of sequence response` / `Unknown table` エラーを修正しました。 [#76456](https://github.com/StarRocks/starrocks/pull/76456)
+- カタログ削除の存在チェックを書き込みロック下でアトミックにし、同じカタログに対する 2 つの削除が並行して実行された際に、check-then-act の競合によって冗長な削除レコードが永続化される問題を修正しました。 [#76778](https://github.com/StarRocks/starrocks/pull/76778)
+- `PipeObservable` が遅延した Sink 通知に対して Sink イベントではなく Source イベントを発行する問題を修正しました。この問題により Driver が `OUTPUT_FULL` でブロックされ応答しなくなることがありました。 [#76782](https://github.com/StarRocks/starrocks/pull/76782)
+- `dictionary_get()` は、入力列のキャッシュされた `has_null` フラグが古くなっている場合に、NULL でないキーを誤って拒否しなくなりました。 [#76881](https://github.com/StarRocks/starrocks/pull/76881)
+- Arrow Flight SQL に不足していた `arrow-compression` モジュールを追加し、圧縮された Arrow IPC を使用するクライアント向けの LZ4/ZSTD コーデックサポートを復元しました。 [#76921](https://github.com/StarRocks/starrocks/pull/76921)
+- spill が有効な状態でメモリ負荷が高い場合に、ストリーミング事前集約で OOM が発生する問題を修正しました。 [#76702](https://github.com/StarRocks/starrocks/pull/76702)
+- `Set` 演算子は colocate 実行グループに配置されなくなり、そのブランチが通常の local-exchange sink（グループ実行用の sink ではなく）によって終端されることに起因するハングを修正しました。 [#77025](https://github.com/StarRocks/starrocks/pull/77025)
+- `LIMIT` 付きの集約に対して、クエリキャッシュが不完全な Tablet 単位の結果を保存しないようにし、キャッシュから誤った結果が返されることを防ぎました。 [#77066](https://github.com/StarRocks/starrocks/pull/77066)
+- insert-overwrite の失敗が、並行して削除されたテーブルに対してジャーナル記録されなくなり、ジャーナルリプレイ時の FE クラッシュを修正しました。 [#77212](https://github.com/StarRocks/starrocks/pull/77212)
+- チェックポイントスレッドが作成したスレッドプールが、メトリクスレジストリに登録されなくなりました。 [#77367](https://github.com/StarRocks/starrocks/pull/77367)
+- `java-extensions` のリーダーライブラリで test-scope の jar を同梱しないようにしました。 [#77752](https://github.com/StarRocks/starrocks/pull/77752)
+- `TabletInvertedIndex` の書き込みロックの外で tablet の backend ID を解決するようにし、マテリアライズドビューのリフレッシュ／insert-overwrite のコミットと tablet の強制削除との間で発生する FE のデッドロックを修正しました。 [#78102](https://github.com/StarRocks/starrocks/pull/78102)
+- 複数の BE/CN のクラッシュを修正しました。グレースフルシャットダウン中に `SinkBuffer` が破棄された後に保留中の brpc クロージャが実行されることによるクラッシュ、空の物理分割 tablet に対する `SparseRangeIterator::has_more()` の null ポインタクラッシュ、`PipelineDriver` のデストラクタでスケジュールされていないグローバル runtime filter タイマーによる `bad_weak_ptr` アボート、不完全なネストされた lake スキーマにおけるネイティブ Parquet リーダーの SIGSEGV、バッファ拡張をまたぐ複数文字の CSV 区切り文字による heap-use-after-free、`SimdJsonConverter` で生の JSON 値のエラーメッセージを構築する際の heap-buffer-overflow です。 [#73202](https://github.com/StarRocks/starrocks/pull/73202) [#75985](https://github.com/StarRocks/starrocks/pull/75985) [#76252](https://github.com/StarRocks/starrocks/pull/76252) [#76455](https://github.com/StarRocks/starrocks/pull/76455) [#76718](https://github.com/StarRocks/starrocks/pull/76718) [#76752](https://github.com/StarRocks/starrocks/pull/76752)
+- 複数の依存関係の CVE を修正しました。脆弱な jQuery 1.4.2 を同梱していた未使用の `avro-ipc` 依存関係を除外し、Netty を 4.1.136.Final にアップグレードし、脆弱な Jetty jar を除外して pgjdbc を 42.7.12 にアップグレードし、Apache Thrift を 0.24.0 にアップグレードし、Apache HttpCore を 5.4.3 にアップグレードしました。 [#76270](https://github.com/StarRocks/starrocks/pull/76270) [#76555](https://github.com/StarRocks/starrocks/pull/76555) [#76783](https://github.com/StarRocks/starrocks/pull/76783) [#76922](https://github.com/StarRocks/starrocks/pull/76922) [#77753](https://github.com/StarRocks/starrocks/pull/77753)
+
+## 3.5.20
+
+リリース日: 2026年7月23日
+
+### 動作変更
+
+- Iceberg REST カタログに対する `CREATE DATABASE IF NOT EXISTS` は、データベースが既に存在する場合でもエラーを返さず、正常に成功するようになりました。 [#75017](https://github.com/StarRocks/starrocks/pull/75017)
+- vended credentials を使用する Iceberg REST カタログでは、`Table` オブジェクトをキャッシュし、アクセス時に認証情報を更新するようになりました。これにより、従来のようにキャッシュをバイパスして `getTable()` 呼び出しごとに REST カタログまたは Lake Formation から再取得することがなくなり、AWS の `Rate exceeded` エラーが発生する可能性を低減します。 [#75431](https://github.com/StarRocks/starrocks/pull/75431)
+- GIN 転置インデックスで高速化された `NOT MATCH` 条件は、`NULL` 値を持つ行を返さないようになり、SQL の三値論理（three-valued logic）のセマンティクスに準拠しました。 [#75578](https://github.com/StarRocks/starrocks/pull/75578)
+
+### 改善点
+
+- FE メトリクス `txn_max_committed_pending_publish_ms` を追加しました。このデータベース単位のゲージメトリクスは、コミット済みトランザクションが公開待ちとなっている最長時間を報告し、バージョン公開の停滞や遅延の診断に役立ちます。 [#75025](https://github.com/StarRocks/starrocks/pull/75025)
+- `Analytor` において、ウィンドウ関数集約中に列が拡張（widen）される場合でもクエリメモリ制限を適用し、メモリ使用量が無制限に増加しないようにしました。 [#75821](https://github.com/StarRocks/starrocks/pull/75821)
+- `array_length()` および `cardinality()` が使用する配列列のオフセットのみを読み取るパスから不要な rowid 単位のシークを削除しました。 [#75861](https://github.com/StarRocks/starrocks/pull/75861)
+
+### バグ修正
+
+以下の問題を修正しました。
+
+- 複数の誤った結果を返す問題を修正しました。`EliminateSortColumnWithEqualityPredicateRule` が並行実行時にグローバル `LIMIT` を削除してしまう問題、`SplitJoinORToUnionRule` が null-safe-equal（`<=>`）を使用した `JOIN ON p1 OR p2` で重複行を生成する問題、JIT コード生成で `2^64` 以上の `LARGEINT` リテラルが 64 ビットに切り詰められる問題、すべての非 NULL 入力配列が空の場合に `array_map` / `transform` が `NULL` 行を静かに破棄する問題、Exchange フラグメント間でネストされた辞書式が一貫して再構築されず dict デコードに失敗する問題、および `_` ワイルドカードを含む `LIKE` パターンが GIN 転置インデックスで誤った行を返す問題。 [#74983](https://github.com/StarRocks/starrocks/pull/74983) [#75038](https://github.com/StarRocks/starrocks/pull/75038) [#75137](https://github.com/StarRocks/starrocks/pull/75137) [#75141](https://github.com/StarRocks/starrocks/pull/75141) [#75246](https://github.com/StarRocks/starrocks/pull/75246) [#75551](https://github.com/StarRocks/starrocks/pull/75551)
+- Join の並べ替え時の列プルーニングで、述語から参照されている列が削除され `missing statistic of col` のプランニングエラーが発生する問題、および `JoinTuningGuide` が Join の再構築時に `predicateCommonOperators` を失い、プラン検証に失敗する問題を修正しました。 [#74791](https://github.com/StarRocks/starrocks/pull/74791) [#75773](https://github.com/StarRocks/starrocks/pull/75773)
+- 同期マテリアライズドビュー／Rollup リライトで、クエリが同じベース列を複数回集約（例: `min(c)` と `max(c)`）した場合に Rollup 列が失われる問題、および非同期マテリアライズドビューリライトで Iceberg ベーステーブルの `rollback_to_snapshot` 後に古い結果が返される問題を修正しました。 [#75528](https://github.com/StarRocks/starrocks/pull/75528) [#75924](https://github.com/StarRocks/starrocks/pull/75924)
+- `PARTITION-TOP-N` が partition-by 列を存在しない辞書スロットへ書き換え、`slot_id not found` エラーで失敗する問題を修正しました。 [#75956](https://github.com/StarRocks/starrocks/pull/75956)
+- `SECURITY INVOKER` ビューの保存済み定義に CTE が含まれる場合、ビューのテーブル収集時に NPE が発生する問題を修正しました。 [#74813](https://github.com/StarRocks/starrocks/pull/74813)
+- `DROP PERSISTENT INDEX`、`RestoreJob` のリストア後処理、および関連するロックなし経路における FE メタデータロックの競合を 3 件修正しました。 [#74968](https://github.com/StarRocks/starrocks/pull/74968)
+- FE の EOS キャンセルと BE のステージ 2 デプロイの競合により、正常終了したクエリがキャンセル済みとして扱われる問題を修正しました。 [#75009](https://github.com/StarRocks/starrocks/pull/75009)
+- `ApplyTuningGuideRule` が、以前のリライトで不変の入力リストを持つ `OptExpression` が生成された場合に `UnsupportedOperationException` をスローする問題を修正しました。 [#70785](https://github.com/StarRocks/starrocks/pull/70785)
+- BE/CN のクラッシュに関する複数の問題を修正しました。パイプライン開始前にキャンセル RPC が到着した場合の `driver_executor` の NULL、spill partition-sort-sink のキャンセル処理における use-after-free、DOP>1 のスキュー指定ウィンドウ関数で `OrderedPartitionExchanger` に発生する heap-use-after-free、ビルド側列の NULL 属性不一致による `NLJoin` のクラッシュ、`UNNEST` 出力における `StructColumn` のフィールド数不一致、コンパクション中に flat-JSON 列が `NOT NULL` から nullable に変更された際のクラッシュループ、`NLJoinProbeOperator` におけるメモリ割り当て例外の未処理、主キー自動インクリメントの部分更新適用時のクラッシュ、およびスキャン述語プッシュダウン中に `array_map` ラムダ内の述語を書き換える際のクラッシュ。 [#75030](https://github.com/StarRocks/starrocks/pull/75030) [#75140](https://github.com/StarRocks/starrocks/pull/75140) [#75279](https://github.com/StarRocks/starrocks/pull/75279) [#75343](https://github.com/StarRocks/starrocks/pull/75343) [#75445](https://github.com/StarRocks/starrocks/pull/75445) [#75680](https://github.com/StarRocks/starrocks/pull/75680) [#75788](https://github.com/StarRocks/starrocks/pull/75788) [#76119](https://github.com/StarRocks/starrocks/pull/76119) [#76380](https://github.com/StarRocks/starrocks/pull/76380)
+- `histogram()` が `bucket_num` に 0 以下の値を指定した場合に明確なエラーを返さずクラッシュ（または誤ってバケット化）する問題、および `bar()` が負または非常に大きな `width` 引数によって文字列を無制限に拡張し、BE メモリを使い果たす問題を修正しました。 [#75041](https://github.com/StarRocks/starrocks/pull/75041) [#75143](https://github.com/StarRocks/starrocks/pull/75143)
+- 配列列に対して `unnest` を使用するクエリが `query_mem_limit` を超えた際、該当クエリのみ失敗するのではなく BE 全体が OOM により終了する問題を修正しました。 [#75179](https://github.com/StarRocks/starrocks/pull/75179)
+- `information_schema.task_runs` の `TASK_NAME` / `QUERY_ID` 述語検索における二次 SQL インジェクションの脆弱性を修正しました。 [#75520](https://github.com/StarRocks/starrocks/pull/75520)
+- `SHOW CREATE ROUTINE LOAD` が最初の load-desc 句の前に不要なカンマを出力する問題、および `jsonpaths` の値がエスケープされず、生成された DDL を実行できない問題を修正しました。 [#75522](https://github.com/StarRocks/starrocks/pull/75522) [#75755](https://github.com/StarRocks/starrocks/pull/75755)
+- Shared-data（Lake）環境において、`SHOW PARTITIONS` および `information_schema.partitions_meta` が各物理パーティション固有のバケット数ではなく、テーブルレベルのデフォルト値を報告する問題を修正しました。 [#75734](https://github.com/StarRocks/starrocks/pull/75734)
+- `jackson-databind` および Netty をアップグレードし、複数の依存ライブラリに存在する CVE を修正しました。 [#75373](https://github.com/StarRocks/starrocks/pull/75373) [#76555](https://github.com/StarRocks/starrocks/pull/76555)
+- `markTabletsForceDelete` における `TabletInvertedIndex` の書き込みロック取得をバッチ化し、多数の Tablet を一括強制削除する際のロック競合を削減しました。 [#75616](https://github.com/StarRocks/starrocks/pull/75616)
+- insert-overwrite パスにおける tablet inverted index の書き込みをバッチ化しました。 [#75923](https://github.com/StarRocks/starrocks/pull/75923)
+- ロード時の spill がリモートストレージを使用しなかった場合、不要なリモート `clear_parent_path` 呼び出しをスキップするようにしました。 [#76224](https://github.com/StarRocks/starrocks/pull/76224)
+- `ParquetScanner` において欠落列の NULL パディングサイズが一致しない問題を修正し、パディングされた行数が Parquet/Arrow バッチ全体ではなく、実際のバッチチャンクサイズと一致するようにしました。 [#75981](https://github.com/StarRocks/starrocks/pull/75981)
+- 修正済みバージョンと併せて同梱されていた古い BouncyCastle、OkHttp 2.x、Tomcat などの脆弱で古い推移的依存ライブラリを削除しました。 [#76097](https://github.com/StarRocks/starrocks/pull/76097)
+
 
 ## 3.5.19
 
@@ -978,8 +1073,8 @@ description: "StarRocks 3.5 リリースノート: Iceberg ビュー作成、OAu
 ### データレイク分析
 
 - **[Beta]** Hive Metastore 統合による Iceberg Catalog での Iceberg ビューの作成サポートしました。また、ALTER VIEW 文を使って Iceberg ビューの SQL 方言の追加・変更が可能になり、外部システムとの互換性が向上しました。[#56120](https://github.com/StarRocks/starrocks/pull/56120)
-- [Iceberg REST Catalog](https://docs.starrocks.io/ja/docs/data_source/catalog/iceberg/iceberg_catalog/#rest) におけるネストされた名前空間をサポートしました。[#58016](https://github.com/StarRocks/starrocks/pull/58016)
-- [Iceberg REST Catalog](https://docs.starrocks.io/ja/docs/data_source/catalog/iceberg/iceberg_catalog/#rest) にて、`IcebergAwsClientFactory` を使用して AWS クライアントを作成できる、Vended Credential をサポートしました。[#58296](https://github.com/StarRocks/starrocks/pull/58296)
+- [Iceberg REST Catalog](../data_source/catalog/iceberg/iceberg.md#rest) におけるネストされた名前空間をサポートしました。[#58016](https://github.com/StarRocks/starrocks/pull/58016)
+- [Iceberg REST Catalog](../data_source/catalog/iceberg/iceberg.md#rest) にて、`IcebergAwsClientFactory` を使用して AWS クライアントを作成できる、Vended Credential をサポートしました。[#58296](https://github.com/StarRocks/starrocks/pull/58296)
 - Parquet Reader が Bloom Filter を使用したデータフィルタリングをサポートしました。[#56445](https://github.com/StarRocks/starrocks/pull/56445)
 - Parquet 形式の Hive/Iceberg テーブルに対し、クエリ実行時に低カーディナリティ列のグローバル辞書を自動生成する機能をサポートしました。[#55167](https://github.com/StarRocks/starrocks/pull/55167)
 
@@ -987,20 +1082,20 @@ description: "StarRocks 3.5 リリースノート: Iceberg ビュー作成、OAu
 
 - 統計情報の最適化：
   - Table Sample をサポート。物理ファイルのデータブロックをサンプリングすることで、統計の精度とクエリ性能を改善。[#52787](https://github.com/StarRocks/starrocks/issues/52787)
-  - [クエリで使用される述語列を記録し](https://docs.starrocks.io/ja/docs/using_starrocks/Cost_based_optimizer/#predicate-column)、対象列に対して効率的な統計情報収集を可能に。[#53204](https://github.com/StarRocks/starrocks/issues/53204)
+  - [クエリで使用される述語列を記録し](../using_starrocks/Cost_based_optimizer.md#predicate-column)、対象列に対して効率的な統計情報収集を可能に。[#53204](https://github.com/StarRocks/starrocks/issues/53204)
   - パーティション単位でのカーディナリティ推定をサポート。システムビュー `_statistics_.column_statistics` を使用して各パーティションの NDV を記録。[#51513](https://github.com/StarRocks/starrocks/pull/51513)
-  - [複数列に対する Joint NDV の収集](https://docs.starrocks.io/ja/docs/using_starrocks/Cost_based_optimizer/#%E8%A4%87%E6%95%B0%E5%88%97%E3%81%AE%E5%85%B1%E5%90%8C%E7%B5%B1%E8%A8%88)をサポートし、列間に相関がある場合の CBO 最適化精度を向上。[#56481](https://github.com/StarRocks/starrocks/pull/56481) [#56715](https://github.com/StarRocks/starrocks/pull/56715) [#56766](https://github.com/StarRocks/starrocks/pull/56766) [#56836](https://github.com/StarRocks/starrocks/pull/56836)
+  - [複数列に対する Joint NDV の収集](../using_starrocks/Cost_based_optimizer.md#%E8%A4%87%E6%95%B0%E5%88%97%E3%81%AE%E5%85%B1%E5%90%8C%E7%B5%B1%E8%A8%88)をサポートし、列間に相関がある場合の CBO 最適化精度を向上。[#56481](https://github.com/StarRocks/starrocks/pull/56481) [#56715](https://github.com/StarRocks/starrocks/pull/56715) [#56766](https://github.com/StarRocks/starrocks/pull/56766) [#56836](https://github.com/StarRocks/starrocks/pull/56836)
   - ヒストグラムを使用した Join ノードのカーディナリティと in_predicate の選択性推定をサポートし、データ偏り時の精度を改善。[#57874](https://github.com/StarRocks/starrocks/pull/57874)
-  - [Query Feedback](https://docs.starrocks.io/ja/docs/using_starrocks/query_feedback/) を最適化。同一構造で異なるパラメータ値を持つクエリを同一グループに分類し、実行計画の最適化に役立つ情報を共有。[#58306](https://github.com/StarRocks/starrocks/pull/58306)
+  - [Query Feedback](../using_starrocks/query_feedback.md) を最適化。同一構造で異なるパラメータ値を持つクエリを同一グループに分類し、実行計画の最適化に役立つ情報を共有。[#58306](https://github.com/StarRocks/starrocks/pull/58306)
 - 特定のシナリオで Bloom Filter に代わる最適化手段として Runtime Bitset Filter をサポート。[#57157](https://github.com/StarRocks/starrocks/pull/57157)
 - Join Runtime Filter のストレージレイヤへのプッシュダウンをサポート。[#55124](https://github.com/StarRocks/starrocks/pull/55124)
 - Pipeline Event Scheduler をサポート。[#54259](https://github.com/StarRocks/starrocks/pull/54259)
 
 ### パーティション管理
 
-- [時間関数に基づいた式パーティションのマージ](https://docs.starrocks.io/ja/docs/table_design/data_distribution/expression_partitioning/#%E5%BC%8F%E3%83%91%E3%83%BC%E3%83%86%E3%82%A3%E3%82%B7%E3%83%A7%E3%83%B3%E3%81%AE%E3%83%9E%E3%83%BC%E3%82%B8)を ALTER TABLE で実行可能にし、ストレージ効率とクエリ性能を改善。[#56840](https://github.com/StarRocks/starrocks/pull/56840)
+- [時間関数に基づいた式パーティションのマージ](../table_design/data_distribution/expression_partitioning.md#%E5%BC%8F%E3%83%91%E3%83%BC%E3%83%86%E3%82%A3%E3%82%B7%E3%83%A7%E3%83%B3%E3%81%AE%E3%83%9E%E3%83%BC%E3%82%B8)を ALTER TABLE で実行可能にし、ストレージ効率とクエリ性能を改善。[#56840](https://github.com/StarRocks/starrocks/pull/56840)
 - List パーティションテーブルおよびマテリアライズドビューに対するパーティションの TTL をサポートし、`partition_retention_condition` プロパティを設定することで柔軟なパーティション削除ポリシーを実現。[#53117](https://github.com/StarRocks/starrocks/issues/53117)
-- [一般的なパーティション式に基づいた複数パーティションの削除](https://docs.starrocks.io/ja/docs/sql-reference/sql-statements/table_bucket_part_index/ALTER_TABLE/#%E3%83%91%E3%83%BC%E3%83%86%E3%82%A3%E3%82%B7%E3%83%A7%E3%83%B3%E3%81%AE%E5%89%8A%E9%99%A4)を ALTER TABLE で実行可能に。[#53118](https://github.com/StarRocks/starrocks/pull/53118)
+- [一般的なパーティション式に基づいた複数パーティションの削除](../sql-reference/sql-statements/table_bucket_part_index/ALTER_TABLE.md#%E3%83%91%E3%83%BC%E3%83%86%E3%82%A3%E3%82%B7%E3%83%A7%E3%83%B3%E3%81%AE%E5%89%8A%E9%99%A4)を ALTER TABLE で実行可能に。[#53118](https://github.com/StarRocks/starrocks/pull/53118)
 
 ### クラスタ管理
 
@@ -1008,10 +1103,10 @@ description: "StarRocks 3.5 リリースノート: Iceberg ビュー作成、OAu
 
 ### セキュリティと認証
 
-- MySQL プロトコルに基づいた [SSL 暗号化接続](https://docs.starrocks.io/ja/docs/administration/user_privs/ssl_authentication/)をサポート。[#54877](https://github.com/StarRocks/starrocks/pull/54877)
+- MySQL プロトコルに基づいた [SSL 暗号化接続](../administration/user_privs/ssl_authentication.md)をサポート。[#54877](https://github.com/StarRocks/starrocks/pull/54877)
 - 外部認証との統合強化：
-  - [OAuth 2.0](https://docs.starrocks.io/ja/docs/administration/user_privs/authentication/oauth2_authentication/) と [JSON Web Token（JWT）](https://docs.starrocks.io/ja/docs/administration/user_privs/authentication/jwt_authentication/)を使用して StarRocks ユーザーを作成可能に。
-  - [Security Integration](https://docs.starrocks.io/ja/docs/administration/user_privs/authentication/security_integration/) 機能を導入し、LDAP、OAuth 2.0、JWT との認証統合を簡素化。[#55846](https://github.com/StarRocks/starrocks/pull/55846)
+  - [OAuth 2.0](../administration/user_privs/authentication/oauth2_authentication.md) と [JSON Web Token（JWT）](../administration/user_privs/authentication/jwt_authentication.md)を使用して StarRocks ユーザーを作成可能に。
+  - [Security Integration](../administration/user_privs/authentication/security_integration.md) 機能を導入し、LDAP、OAuth 2.0、JWT との認証統合を簡素化。[#55846](https://github.com/StarRocks/starrocks/pull/55846)
 - Group Provider をサポート。LDAP、OS、ファイルからユーザーグループ情報を取得し、認証・認可に利用可能。関数 `current_group()` を使って所属グループを確認できます。[#56670](https://github.com/StarRocks/starrocks/pull/56670)
 
 ### マテリアライズドビュー
@@ -1022,14 +1117,14 @@ description: "StarRocks 3.5 リリースノート: Iceberg ビュー作成、OAu
 ### ロードとアンロード
 
 - JSON 解析エラーが発生した場合、`pause_on_json_parse_error` プロパティを `true` に設定することで Routine Load ジョブを一時停止可能に。[#56062](https://github.com/StarRocks/starrocks/pull/56062)
-- **[Beta]** [複数の SQL 文を含むトランザクション](https://docs.starrocks.io/ja/docs/loading/SQL_transaction/)（現時点では INSERT のみ対応）をサポート。トランザクションの開始・適用・取り消しにより、複数のロード操作に ACID 特性を提供。[#53978](https://github.com/StarRocks/starrocks/issues/53978)
+- **[Beta]** [複数の SQL 文を含むトランザクション](../loading/SQL_transaction.md)（現時点では INSERT のみ対応）をサポート。トランザクションの開始・適用・取り消しにより、複数のロード操作に ACID 特性を提供。[#53978](https://github.com/StarRocks/starrocks/issues/53978)
 
 ### 関数
 
 - セッションおよびグローバルレベルでシステム変数 `lower_upper_support_utf8` を導入し、`upper()` や `lower()` などの大文字・小文字変換関数が UTF-8（特に非 ASCII 文字）をより適切に扱えるように改善。[#56192](https://github.com/StarRocks/starrocks/pull/56192)
 - 新しい関数を追加：
-  - [`field()`](https://docs.starrocks.io/ja/docs/sql-reference/sql-functions/string-functions/field/) [#55331](https://github.com/StarRocks/starrocks/pull/55331)
-  - [`ds_theta_count_distinct()`](https://docs.starrocks.io/ja/docs/sql-reference/sql-functions/aggregate-functions/ds_theta_count_distinct/) [#56960](https://github.com/StarRocks/starrocks/pull/56960)
-  - [`array_flatten()`](https://docs.starrocks.io/ja/docs/sql-reference/sql-functions/array-functions/array_flatten/) [#50080](https://github.com/StarRocks/starrocks/pull/50080)
-  - [`inet_aton()`](https://docs.starrocks.io/ja/docs/sql-reference/sql-functions/string-functions/inet_aton/) [#51883](https://github.com/StarRocks/starrocks/pull/51883)
-  - [`percentile_approx_weight()`](https://docs.starrocks.io/ja/docs/sql-reference/sql-functions/aggregate-functions/percentile_approx_weight/) [#57410](https://github.com/StarRocks/starrocks/pull/57410)
+  - [`field()`](../sql-reference/sql-functions/string-functions/field.md) [#55331](https://github.com/StarRocks/starrocks/pull/55331)
+  - [`ds_theta_count_distinct()`](../sql-reference/sql-functions/aggregate-functions/ds_theta_count_distinct.md) [#56960](https://github.com/StarRocks/starrocks/pull/56960)
+  - [`array_flatten()`](../sql-reference/sql-functions/array-functions/array_flatten.md) [#50080](https://github.com/StarRocks/starrocks/pull/50080)
+  - [`inet_aton()`](../sql-reference/sql-functions/string-functions/inet_aton.md) [#51883](https://github.com/StarRocks/starrocks/pull/51883)
+  - [`percentile_approx_weight()`](../sql-reference/sql-functions/aggregate-functions/percentile_approx_weight.md) [#57410](https://github.com/StarRocks/starrocks/pull/57410)

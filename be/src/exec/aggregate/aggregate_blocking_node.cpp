@@ -47,7 +47,6 @@ StatusOr<pipeline::OpFactories> AggregateBlockingNode::_decompose_to_pipeline(pi
                                                                               bool per_bucket_optimize) {
     using namespace pipeline;
 
-    auto workgroup = context->fragment_context()->workgroup();
     auto degree_of_parallelism = context->source_operator(ops_with_sink)->degree_of_parallelism();
     auto spill_channel_factory = std::make_shared<SpillProcessChannelFactory>(degree_of_parallelism);
     if (std::is_same_v<SinkFactory, SpillableAggregateBlockingSinkOperatorFactory> ||
@@ -187,7 +186,7 @@ StatusOr<pipeline::OpFactories> AggregateBlockingNode::decompose_to_pipeline(
             enable_agg_spill = false;
         }
         if (enable_agg_spill && has_group_by_keys) {
-            if (runtime_state()->enable_spill_partitionwise_agg()) {
+            if (runtime_state()->spill_partitionwise_agg() || !_group_by_keys_support_orderby()) {
                 ASSIGN_OR_RETURN(
                         ops_with_source,
                         (_decompose_to_pipeline<AggregatorFactory, SpillablePartitionWiseAggregateSourceOperatorFactory,

@@ -34,13 +34,18 @@
 
 #pragma once
 
+#include <functional>
+#include <memory>
 #include <roaring/roaring.hh>
+#include <unordered_set>
+#include <vector>
 
 #include "base/concurrency/once.h"
 #include "column/column_helper.h"
 #include "common/status.h"
 #include "fs/fs.h"
 #include "gen_cpp/segment.pb.h"
+#include "io/seekable_input_stream.h"
 #include "storage/rowset/indexed_column_reader.h"
 #include "storage_primitive/bitmap_index_iterator.h"
 #include "storage_primitive/range.h"
@@ -81,13 +86,20 @@ public:
 
     int32_t gram_num() const { return _gram_num; }
 
+    // REQUIRES: the index data has been successfully `load()`ed into memory. Known without loading the ngram index.
+    int64_t ngram_bitmap_nums() const { return _ngram_bitmap_nums; }
+
+    // Loads the roots of the ngram dictionary and of its bitmaps, which load() leaves to the first lookup that needs
+    // them: only a wildcard query does, and the other lookups should not wait for their pages. Thread-safe; only the
+    // first successful call reads anything. A no-op without an ngram index.
     // REQUIRES: the index data has been successfully `load()`ed into memory.
-    int64_t ngram_bitmap_nums() const {
-        if (_ngram_bitmap_column_reader != nullptr) {
-            return _ngram_bitmap_column_reader->num_values();
-        }
-        return 0;
-    }
+    Status load_ngram(const IndexReadOptions& opts);
+
+    bool ngram_loaded() const { return invoked(_ngram_load_once); }
+
+    // Called with the bytes load_ngram() adds to mem_usage(), so that the owner of the reader can count them as well.
+    // Set before any lookup.
+    void set_ngram_load_callback(std::function<void(size_t)> callback) { _on_ngram_load = std::move(callback); }
 
     const TypeInfoPtr& type_info() { return _typeinfo; }
 
@@ -101,11 +113,17 @@ public:
         if (_bitmap_column_reader != nullptr) {
             size += _bitmap_column_reader->mem_usage();
         }
-        if (_ngram_dict_column_reader != nullptr) {
-            size += _ngram_dict_column_reader->mem_usage();
+        if (_ngram_dict_meta != nullptr) {
+            size += _ngram_dict_meta->SpaceUsedLong() + _ngram_bitmap_meta->SpaceUsedLong();
         }
-        if (_ngram_bitmap_column_reader != nullptr) {
-            size += _ngram_bitmap_column_reader->mem_usage();
+        // The ngram readers are set once, by load_ngram().
+        if (ngram_loaded()) {
+            if (_ngram_dict_column_reader != nullptr) {
+                size += _ngram_dict_column_reader->mem_usage();
+            }
+            if (_ngram_bitmap_column_reader != nullptr) {
+                size += _ngram_bitmap_column_reader->mem_usage();
+            }
         }
         return size;
     }
@@ -116,15 +134,22 @@ private:
     void _reset();
 
     Status _do_load(const IndexReadOptions& opts, const BitmapIndexPB& meta);
+    Status _do_load_ngram(const IndexReadOptions& opts);
 
     int32_t _gram_num;
 
     OnceFlag _load_once;
+    OnceFlag _ngram_load_once;
     TypeInfoPtr _typeinfo;
     std::unique_ptr<IndexedColumnReader> _dict_column_reader;
     std::unique_ptr<IndexedColumnReader> _bitmap_column_reader;
     std::unique_ptr<IndexedColumnReader> _ngram_dict_column_reader;
     std::unique_ptr<IndexedColumnReader> _ngram_bitmap_column_reader;
+    // The metas of the ngram columns, set by load() for load_ngram().
+    std::unique_ptr<IndexedColumnMetaPB> _ngram_dict_meta;
+    std::unique_ptr<IndexedColumnMetaPB> _ngram_bitmap_meta;
+    int64_t _ngram_bitmap_nums = 0;
+    std::function<void(size_t)> _on_ngram_load;
     bool _has_null = false;
     // if _owned_mem_tracker == false, means there is a parent class holding BitmapIndexReader and
     // the memory usage of BitmapIndexReader is tracked by the parent class.
@@ -135,18 +160,18 @@ class SegmentBitmapIndexIterator : public BitmapIndexIterator {
 public:
     using DictPredicate = std::function<StatusOr<ColumnPtr>(const Column&)>;
 
-    SegmentBitmapIndexIterator(BitmapIndexReader* reader, std::unique_ptr<IndexedColumnIterator> dict_iter,
-                               std::unique_ptr<IndexedColumnIterator> bitmap_iter,
-                               std::unique_ptr<IndexedColumnIterator> ngram_dict_iter,
-                               std::unique_ptr<IndexedColumnIterator> ngram_bitmap_iter, bool has_null,
-                               rowid_t num_bitmap)
+    // |opts| are the options the ngram iterators are created with, on the first lookup that needs them.
+    SegmentBitmapIndexIterator(BitmapIndexReader* reader, const IndexReadOptions& opts,
+                               std::unique_ptr<IndexedColumnIterator> dict_iter,
+                               std::unique_ptr<IndexedColumnIterator> bitmap_iter, bool has_null, rowid_t num_bitmap,
+                               std::shared_ptr<bool> file_missing = nullptr)
             : _reader(reader),
+              _opts(opts),
               _dict_column_iter(std::move(dict_iter)),
               _bitmap_column_iter(std::move(bitmap_iter)),
-              _ngram_dict_column_iter(std::move(ngram_dict_iter)),
-              _ngram_bitmap_column_iter(std::move(ngram_bitmap_iter)),
               _has_null(has_null),
-              _num_bitmap(num_bitmap) {}
+              _num_bitmap(num_bitmap),
+              _file_missing(std::move(file_missing)) {}
 
     // Virtual so subclasses can hang extra owned state (e.g. a transient
     // BitmapIndexReader + RandomAccessFile backing an Index Delta Group
@@ -162,6 +187,8 @@ public:
     SegmentBitmapIndexIterator& operator=(const SegmentBitmapIndexIterator&) = delete;
 
     bool has_null_bitmap() const override { return _has_null; }
+
+    bool is_file_missing() const override { return _file_missing != nullptr && *_file_missing; }
 
     rowid_t num_dictionaries() const;
 
@@ -216,15 +243,53 @@ public:
 
     rowid_t current_ordinal() const override { return _current_rowid; }
 
+    // Fetches the pages through |file|, which must be the file the iterator reads, ahead of the reads. A page the memory
+    // page cache holds is not fetched when |use_page_cache| is set, since the read takes it from there. Not set by
+    // default: the iterator then prefetches nothing.
+    // Whether prefetch_dictionary_page() and prefetch_bitmap_pages() may ask for anything.
+    bool prefetch_enabled() const { return _prefetch_file != nullptr && !_prefetch_disabled; }
+
+    void enable_prefetch(io::SeekableInputStream* file, bool use_page_cache, OlapReaderStatistics* stats) {
+        _prefetch_file = file;
+        _prefetch_use_page_cache = use_page_cache;
+        _prefetch_stats = stats;
+    }
+    void prefetch_dictionary_page(const void* value) override;
+    void prefetch_bitmap_pages(const SparseRange<>& ordinals) override;
+
 private:
+    // Bitmap pages asked for at most per prefetch_bitmap_pages() call: a long ordinal range is read one page after
+    // another anyway, and its first pages are what the read waits for first.
+    static constexpr size_t kMaxPrefetchBitmapPages = 64;
+
+    void _prefetch_page(const PagePointer& page);
+
+    // Loads the ngram index of the reader and creates the ngram iterators, once. Fails if the index has none.
+    Status _init_ngram_iterators() const;
+
+    // kMaxPrefetchBitmapPages; tests lower it, since an index with that many bitmap pages is too large for them.
+    size_t _max_prefetch_bitmap_pages = kMaxPrefetchBitmapPages;
+
     BitmapIndexReader* _reader;
+    IndexReadOptions _opts;
     std::unique_ptr<IndexedColumnIterator> _dict_column_iter;
     std::unique_ptr<IndexedColumnIterator> _bitmap_column_iter;
-    std::unique_ptr<IndexedColumnIterator> _ngram_dict_column_iter;
-    std::unique_ptr<IndexedColumnIterator> _ngram_bitmap_column_iter;
+    // Created by _init_ngram_iterators().
+    mutable std::unique_ptr<IndexedColumnIterator> _ngram_dict_column_iter;
+    mutable std::unique_ptr<IndexedColumnIterator> _ngram_bitmap_column_iter;
     bool _has_null;
     rowid_t _num_bitmap;
     rowid_t _current_rowid{0};
+    std::shared_ptr<bool> _file_missing;
+
+    io::SeekableInputStream* _prefetch_file = nullptr;
+    bool _prefetch_use_page_cache = false;
+    OlapReaderStatistics* _prefetch_stats = nullptr;
+    // Set once the file refuses to fill its cache in the background: it will not start to.
+    bool _prefetch_disabled = false;
+    // Offsets of the pages already asked for: lookups of nearby values or ordinals often share a page.
+    std::unordered_set<uint64_t> _prefetched_pages;
+    std::vector<std::shared_ptr<io::CacheWarmHandle>> _prefetch_handles;
 };
 
 } // namespace starrocks

@@ -18,20 +18,38 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
+import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.load.loadv2.LoadJob;
+import com.starrocks.planner.TableFunctionTableSink;
+import com.starrocks.proto.PCancelPlanFragmentRequest;
+import com.starrocks.proto.PCancelPlanFragmentResult;
+import com.starrocks.proto.PExecPlanFragmentResult;
 import com.starrocks.qe.DefaultCoordinator;
+import com.starrocks.qe.SessionVariable;
+import com.starrocks.qe.SimpleScheduler;
 import com.starrocks.qe.scheduler.dag.FragmentInstanceExecState;
+import com.starrocks.rpc.ConfigurableSerDesFactory;
+import com.starrocks.rpc.PExecPlanFragmentRequest;
+import com.starrocks.rpc.RpcException;
+import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.ast.SystemVariable;
+import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.system.ComputeNode;
 import com.starrocks.task.LoadEtlTask;
 import com.starrocks.thrift.FrontendServiceVersion;
+import com.starrocks.thrift.TDataSinkType;
+import com.starrocks.thrift.TExecPlanFragmentParams;
 import com.starrocks.thrift.TReportExecStatusParams;
 import com.starrocks.thrift.TSinkCommitInfo;
 import com.starrocks.thrift.TStatus;
 import com.starrocks.thrift.TStatusCode;
 import com.starrocks.thrift.TTabletCommitInfo;
 import com.starrocks.thrift.TTabletFailInfo;
+import com.starrocks.thrift.TUniqueId;
 import mockit.Mock;
 import mockit.MockUp;
+import org.apache.thrift.TDeserializer;
+import org.apache.thrift.TException;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Disabled;
@@ -42,12 +60,16 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
+
+import static com.starrocks.utframe.MockedBackend.MockPBackendService;
 
 public class JoinTest extends SchedulerTestBase {
 
@@ -229,6 +251,86 @@ public class JoinTest extends SchedulerTestBase {
     }
 
     @Test
+    public void testProfileWaitAfterCancelUsesProfileTimeout() throws Exception {
+        String sql = "insert into lineitem select * from lineitem";
+        DefaultCoordinator scheduler = startScheduling(sql);
+
+        int savedProfileTimeout = connectContext.getSessionVariable().getProfileTimeout();
+        boolean savedEnableProfile = connectContext.getSessionVariable().isEnableProfile();
+        try {
+            // With the profile enabled the cancel path deliberately keeps the latch held so it can still
+            // collect the profile of the fragments that failed.
+            connectContext.getSessionVariable().setEnableProfile(true);
+            setProfileTimeout(0);
+
+            scheduler.cancel("Cancel by test");
+            Assertions.assertFalse(scheduler.isDone());
+            Assertions.assertTrue(scheduler.join(300));
+            Assertions.assertTrue(scheduler.isDone());
+            Assertions.assertTrue(scheduler.getExecStatus().isCancelled());
+        } finally {
+            setProfileTimeout(savedProfileTimeout);
+            connectContext.getSessionVariable().setEnableProfile(savedEnableProfile);
+        }
+    }
+
+    private void setProfileTimeout(int timeoutSecond) throws Exception {
+        GlobalStateMgr.getCurrentState().getVariableMgr().setSystemVariable(
+                connectContext.getSessionVariable(),
+                new SystemVariable(SessionVariable.PROFILE_TIMEOUT, new IntLiteral(timeoutSecond)), true);
+    }
+
+    @Test
+    public void testSummarizeUnreportedInstances() throws Exception {
+        String sql = "insert into lineitem select * from lineitem";
+        DefaultCoordinator scheduler = startScheduling(sql);
+
+        // Nothing has reported yet, so every deployed instance is still pending.
+        DefaultCoordinator.UnreportedInstanceSummary summary = scheduler.summarizeUnreportedInstances();
+        Assertions.assertEquals(scheduler.getExecutionDAG().getExecutions().size(), summary.total());
+
+        // Each entry must name the worker that owns the instance, that is what makes the log actionable.
+        Set<String> expectedWorkers = scheduler.getExecutionDAG().getExecutions().stream()
+                .map(execState -> String.valueOf(execState.getWorker().getId()))
+                .collect(Collectors.toSet());
+        for (String description : summary.sample()) {
+            int at = description.indexOf('@');
+            int stateStart = description.indexOf('(');
+            Assertions.assertTrue(at > 0 && stateStart > at, description);
+            Assertions.assertTrue(expectedWorkers.contains(description.substring(at + 1, stateStart)), description);
+        }
+
+        // The per-worker breakdown is what the log leans on when the fan-out is too wide to name, so it
+        // must account for every pending instance.
+        Assertions.assertEquals(summary.total(),
+                summary.pendingPerWorker().values().stream().mapToLong(Long::longValue).sum());
+        Assertions.assertTrue(expectedWorkers.containsAll(
+                summary.pendingPerWorker().keySet().stream().map(String::valueOf).collect(Collectors.toSet())));
+
+        // A done report retires its instance, so it must drop out of the list.
+        FragmentInstanceExecState reported = scheduler.getExecutionDAG().getExecutions().iterator().next();
+        TReportExecStatusParams request = new TReportExecStatusParams(FrontendServiceVersion.V1);
+        request.setBackend_num(reported.getIndexInJob())
+                .setDone(true)
+                .setStatus(new TStatus(TStatusCode.OK))
+                .setFragment_instance_id(reported.getInstanceId());
+        scheduler.updateFragmentExecStatus(request);
+
+        Assertions.assertEquals(summary.total() - 1, scheduler.summarizeUnreportedInstances().total());
+
+        // Keep the expensive formatted descriptions bounded even if the profile latch contains a wide fan-out.
+        QueryRuntimeProfile queryProfile = Deencapsulation.getField(scheduler, "queryProfile");
+        List<TUniqueId> wideFanOut = new ArrayList<>();
+        for (int i = 0; i < 25; i++) {
+            wideFanOut.add(new TUniqueId(0, i));
+        }
+        queryProfile.attachInstances(wideFanOut);
+        summary = scheduler.summarizeUnreportedInstances();
+        Assertions.assertEquals(wideFanOut.size(), summary.total());
+        Assertions.assertEquals(20, summary.sample().size());
+    }
+
+    @Test
     public void testUpdateExecStatusConcurrently() throws Exception {
         String sql = "insert into lineitem select a.* from lineitem a join lineitem b on a.L_ORDERKEY=b.L_ORDERKEY";
         DefaultCoordinator scheduler = startScheduling(sql);
@@ -261,6 +363,130 @@ public class JoinTest extends SchedulerTestBase {
             FragmentInstanceExecState execState = scheduler.getExecutionDAG().getExecution(indexInJob);
             System.out.println(execState.getState());
             Assertions.assertTrue(execState.getState() == FragmentInstanceExecState.State.FINISHED);
+        }
+    }
+
+    private static void reportCancelled(DefaultCoordinator scheduler, FragmentInstanceExecState execution) {
+        TReportExecStatusParams request = new TReportExecStatusParams(FrontendServiceVersion.V1);
+        request.setBackend_num(execution.getIndexInJob())
+                .setDone(true)
+                .setStatus(new TStatus(TStatusCode.CANCELLED))
+                .setFragment_instance_id(execution.getInstanceId());
+        scheduler.updateFragmentExecStatus(request);
+    }
+
+    // One instance of the root fragment writes the files, the instances of the other fragment scan lineitem.
+    private static final String UNLOAD_SQL = "insert into files(\"path\" = \"hdfs://127.0.0.1:9000/unload/\", " +
+            "\"format\" = \"csv\", \"single\" = \"true\") select * from lineitem";
+
+    private static boolean isTableFunctionTableSink(FragmentInstanceExecState execution) {
+        return execution.getFragmentInstance().getExecFragment().getPlanFragment().getSink()
+                instanceof TableFunctionTableSink;
+    }
+
+    private static FragmentInstanceExecState getTableFunctionTableSink(DefaultCoordinator scheduler) {
+        List<FragmentInstanceExecState> sinks = scheduler.getExecutionDAG().getExecutions().stream()
+                .filter(JoinTest::isTableFunctionTableSink)
+                .collect(Collectors.toList());
+        Assertions.assertEquals(1, sinks.size());
+        return sinks.get(0);
+    }
+
+    @Test
+    public void testWaitForTableFunctionTableSinksToStopAfterCancel() throws Exception {
+        DefaultCoordinator scheduler = startScheduling(UNLOAD_SQL);
+        FragmentInstanceExecState sink = getTableFunctionTableSink(scheduler);
+        Assertions.assertTrue(scheduler.getExecutionDAG().getExecutions().stream()
+                .anyMatch(execution -> !isTableFunctionTableSink(execution)));
+
+        // A cancel only asks the backends to stop: until the sink reports its final status, it may still commit
+        // files or roll them back.
+        scheduler.cancel("Cancel by test");
+        Assertions.assertFalse(scheduler.waitForTableFunctionTableSinksToStop(10));
+
+        // the scan instances touch no file of the sink, so they are not waited for although they never report
+        reportCancelled(scheduler, sink);
+        Assertions.assertTrue(scheduler.waitForTableFunctionTableSinksToStop(10));
+    }
+
+    @Test
+    public void testWaitForTableFunctionTableSinksToStopOnlyOnFinalReport() throws Exception {
+        DefaultCoordinator scheduler = startScheduling(UNLOAD_SQL);
+        FragmentInstanceExecState sink = getTableFunctionTableSink(scheduler);
+
+        scheduler.cancel("Cancel by test");
+        Assertions.assertFalse(scheduler.waitForTableFunctionTableSinksToStop(10));
+
+        // a backend that misses heartbeats may still write to the storage, for example behind a network partition
+        new MockUp<ComputeNode>() {
+            @Mock
+            public long getLastMissingHeartbeatTime() {
+                return Long.MAX_VALUE;
+            }
+        };
+        Assertions.assertFalse(scheduler.waitForTableFunctionTableSinksToStop(10));
+
+        // A new start time of the backend proves nothing either: a backend that restarted right before the deployment
+        // runs the instance in its new process, and reports the new start time only with its first heartbeat.
+        new MockUp<ComputeNode>() {
+            @Mock
+            public long getLastStartTime() {
+                return Long.MAX_VALUE;
+            }
+        };
+        Assertions.assertFalse(scheduler.waitForTableFunctionTableSinksToStop(10));
+
+        reportCancelled(scheduler, sink);
+        Assertions.assertTrue(scheduler.waitForTableFunctionTableSinksToStop(10));
+    }
+
+    @Test
+    public void testWaitForTableFunctionTableSinksToStopAfterUnknownDeployment() throws Exception {
+        String protocol = connectContext.getSessionVariable().getThriftPlanProtocol();
+        Set<TUniqueId> cancelledInstances = ConcurrentHashMap.newKeySet();
+        setBackendService(new MockPBackendService() {
+            @Override
+            public Future<PExecPlanFragmentResult> execPlanFragmentAsync(PExecPlanFragmentRequest request) {
+                TExecPlanFragmentParams params = new TExecPlanFragmentParams();
+                try {
+                    TDeserializer deserializer = ConfigurableSerDesFactory.getTDeserializer(protocol);
+                    deserializer.deserialize(params, request.getSerializedRequest());
+                } catch (TException e) {
+                    throw new RuntimeException(e);
+                }
+                if (!params.getFragment().isSetOutput_sink() ||
+                        params.getFragment().getOutput_sink().getType() != TDataSinkType.TABLE_FUNCTION_TABLE_SINK) {
+                    return super.execPlanFragmentAsync(request);
+                }
+                // the backend may have started the sink, but the answer to its deployment is lost
+                return CompletableFuture.failedFuture(new RuntimeException("connection reset by peer"));
+            }
+
+            @Override
+            public Future<PCancelPlanFragmentResult> cancelPlanFragmentAsync(PCancelPlanFragmentRequest request) {
+                cancelledInstances.add(new TUniqueId(request.finstId.hi, request.finstId.lo));
+                return super.cancelPlanFragmentAsync(request);
+            }
+        });
+
+        DefaultCoordinator scheduler = getScheduler(UNLOAD_SQL);
+        Assertions.assertThrows(RpcException.class, scheduler::exec);
+        FragmentInstanceExecState sink = getTableFunctionTableSink(scheduler);
+        try {
+            // the cancel of the failed statement sends nothing to the sink, whose state is FAILED
+            Assertions.assertEquals(FragmentInstanceExecState.State.FAILED, sink.getState());
+            Assertions.assertFalse(cancelledInstances.contains(sink.getInstanceId()));
+
+            // so the wait asks the backend to stop the sink, and goes on until the sink reports
+            Assertions.assertFalse(scheduler.waitForTableFunctionTableSinksToStop(10));
+            Assertions.assertTrue(cancelledInstances.contains(sink.getInstanceId()));
+
+            reportCancelled(scheduler, sink);
+            Assertions.assertTrue(scheduler.waitForTableFunctionTableSinksToStop(10));
+        } finally {
+            long backendId = sink.getWorker().getId();
+            SimpleScheduler.removeFromBlocklist(backendId);
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> !SimpleScheduler.isInBlocklist(backendId));
         }
     }
 }

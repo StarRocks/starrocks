@@ -19,6 +19,8 @@ import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
+import com.starrocks.alter.MaterializedViewHandler;
+import com.starrocks.alter.reshard.TabletReshardUtils;
 import com.starrocks.catalog.CatalogUtils;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ColumnBuilder;
@@ -51,7 +53,7 @@ import com.starrocks.connector.iceberg.IcebergPartitionUtils;
 import com.starrocks.connector.iceberg.IcebergTableOperation;
 import com.starrocks.connector.iceberg.procedure.IcebergTableProcedure;
 import com.starrocks.connector.iceberg.procedure.NamedArgument;
-import com.starrocks.lake.LakeTable;
+import com.starrocks.lake.LakeTableHelper;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
@@ -66,6 +68,7 @@ import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.AlterClause;
 import com.starrocks.sql.ast.AlterMaterializedViewStatusClause;
 import com.starrocks.sql.ast.AlterTableAutoIncrementClause;
+import com.starrocks.sql.ast.AlterTableDictColumnsClause;
 import com.starrocks.sql.ast.AlterTableModifyDefaultBucketsClause;
 import com.starrocks.sql.ast.AlterTableOperationClause;
 import com.starrocks.sql.ast.AstVisitorExtendInterface;
@@ -237,6 +240,8 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
         } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_BF_COLUMNS)
                 || properties.containsKey(PropertyAnalyzer.PROPERTIES_BF_FPP)) {
             // do nothing, these 2 properties will be analyzed when creating alter job
+        } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_ZSTD_COMPRESSION_COLUMNS)) {
+            // do nothing, this property will be analyzed when creating alter job (compression dict)
         } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_WRITE_QUORUM)) {
             if (WriteQuorum.findTWriteQuorumByName(properties.get(PropertyAnalyzer.PROPERTIES_WRITE_QUORUM)) == null) {
                 ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
@@ -314,10 +319,10 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
                                 " must be bool type(false/true)");
             }
 
-            if (!table.isCloudNativeTable()) {
+            if (!table.isCloudNativeTableOrMaterializedView()) {
                 ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
                         "Property " + PropertyAnalyzer.PROPERTIES_FILE_BUNDLING +
-                                " only support cloud native table");
+                                " only support cloud native table or materialized view");
             }
 
             boolean fileBundling = properties.get(
@@ -336,7 +341,7 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
                                 "(both split and aggregate). Please wait until old metadata versions are vacuumed");
             }
 
-            if (!((LakeTable) olapTable).checkLakeRollupAllowFileBundling()) {
+            if (!LakeTableHelper.checkLakeRollupAllowFileBundling(olapTable)) {
                 ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
                         "Property " + PropertyAnalyzer.PROPERTIES_FILE_BUNDLING +
                                 " cannot be updated now because this table contains LakeRollup created in old version." +
@@ -371,14 +376,25 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
             PropertyAnalyzer.analyzeEnableLoadProfile(properties);
         } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_COLLECT_ON_FIRST_LOAD)) {
             PropertyAnalyzer.analyzeEnableStatisticCollectOnFirstLoad(properties);
+        } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_AUTO_COLLECT)) {
+            PropertyAnalyzer.parseBooleanStrictly(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_AUTO_COLLECT,
+                    properties.get(PropertyAnalyzer.PROPERTIES_ENABLE_STATISTIC_AUTO_COLLECT));
+        } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG)) {
+            if (!table.isCloudNativeTable()) {
+                ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
+                        "Property " + PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG +
+                                " can only be set for cloud native tables");
+            }
+            PropertyAnalyzer.parseBooleanStrictly(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG,
+                    properties.get(PropertyAnalyzer.PROPERTIES_ENABLE_TABLET_WRITE_LOG));
         } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_BASE_COMPACTION_FORBIDDEN_TIME_RANGES)) {
             if (table instanceof OlapTable) {
                 OlapTable olapTable = (OlapTable) table;
                 if (olapTable.getKeysType() == KeysType.PRIMARY_KEYS
-                        || olapTable.isCloudNativeTableOrMaterializedView()) {
+                        && !olapTable.isCloudNativeTableOrMaterializedView()) {
                     ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
                             "Property " + PropertyAnalyzer.PROPERTIES_BASE_COMPACTION_FORBIDDEN_TIME_RANGES +
-                                    " not support primary keys table or cloud native table");
+                                    " not support shared-nothing primary keys table");
                 }
             }
             PropertyAnalyzer.analyzeBaseCompactionForbiddenTimeRanges(properties);
@@ -434,9 +450,7 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
         } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ENABLE)) {
             // Allow setting flat_json.enable to true or false
             PropertyAnalyzer.analyzeFlatJsonEnabled(properties);
-        } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR) ||
-                properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR) ||
-                properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX)) {
+        } else if (PropertyAnalyzer.containsFlatJsonTuningProperty(properties)) {
             if (table instanceof OlapTable) {
                 OlapTable olapTable = (OlapTable) table;
                 if (olapTable.getFlatJsonConfig() != null && olapTable.getFlatJsonConfig().getFlatJsonEnable()) {
@@ -446,6 +460,8 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
                         PropertyAnalyzer.analyzeFlatJsonSparsityFactor(properties);
                     } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX)) {
                         PropertyAnalyzer.analyzeFlatJsonColumnMax(properties);
+                    } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS)) {
+                        PropertyAnalyzer.analyzeFlatJsonZeroNullSlots(properties);
                     }
                 } else {
                     ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
@@ -495,6 +511,13 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
             } catch (AnalysisException e) {
                 ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR, e.getMessage());
             }
+        } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_TABLET_RESHARD_TARGET_SIZE)) {
+            if (!(table instanceof OlapTable) || !((OlapTable) table).isRangeDistribution()) {
+                ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
+                        PropertyAnalyzer.TABLET_RESHARD_TARGET_SIZE_RANGE_ONLY_MSG);
+            }
+            PropertyAnalyzer.analyzeTableTabletReshardTargetSize(
+                    properties.get(PropertyAnalyzer.PROPERTIES_TABLET_RESHARD_TARGET_SIZE), true);
         } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_DATACACHE_ENABLE)) {
             if (!properties.get(PropertyAnalyzer.PROPERTIES_DATACACHE_ENABLE).equalsIgnoreCase("true") &&
                     !properties.get(PropertyAnalyzer.PROPERTIES_DATACACHE_ENABLE).equalsIgnoreCase("false")) {
@@ -586,6 +609,13 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
                 int idx = columnNames.indexOf(column);
                 if (idx == -1) {
                     throw new SemanticException("Unknown column '%s' does not exist", column);
+                }
+                // Sort key columns are encoded on the BE via an order-preserving KeyCoder; reject
+                // types without one (JSON/complex/floating-point/metric/variant/TIME) so ALTER ...
+                // ORDER BY fails cleanly instead of crashing the BE short-key encoder on rewrite.
+                if (!columnDefs.get(idx).getType().canDistributedBy()) {
+                    throw new SemanticException("Sort key column[" + column + "] type not supported: "
+                            + columnDefs.get(idx).getType().toSql());
                 }
                 sortKeyIdxes.add(idx);
             }
@@ -744,8 +774,17 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
         return null;
     }
 
+    // Only SchemaChangeHandler skips the columns that already exist. A connector runs the ADD as written, so a rerun
+    // would fail there; reject IF NOT EXISTS on tables other than native tables.
+    private void checkAddColumnIfNotExistsSupported(boolean ifNotExists, AlterClause clause) {
+        if (ifNotExists && !table.isOlapOrCloudNativeTable()) {
+            throw new SemanticException("ADD COLUMN IF NOT EXISTS is only supported for native tables", clause.getPos());
+        }
+    }
+
     @Override
     public Void visitAddColumnClause(AddColumnClause clause, ConnectContext context) {
+        checkAddColumnIfNotExistsSupported(clause.isIfNotExists(), clause);
         ColumnDef columnDef = clause.getColumnDef();
         if (columnDef == null) {
             throw new SemanticException("No column definition in add column clause.");
@@ -754,7 +793,7 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
             if (table.isOlapOrCloudNativeTable() && ((OlapTable) table).getKeysType() == KeysType.PRIMARY_KEYS) {
                 columnDef.setAggregateType(AggregateType.REPLACE);
             }
-            ColumnDefAnalyzer.analyze(columnDef, true);
+            ColumnDefAnalyzer.analyze(columnDef, table.isOlapOrCloudNativeTable());
         } catch (AnalysisException e) {
             throw new SemanticException(PARSER_ERROR_MSG.invalidColumnDef(e.getMessage()), columnDef.getPos());
         }
@@ -777,6 +816,8 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
                     new RelationFields(table.getBaseSchema().stream().map(col -> new Field(col.getName(), col.getType(),
                                     tableName, null))
                             .collect(Collectors.toList()))), context);
+            AIFunctionUsageAnalyzer.verifyNoAIFunctions(
+                    expr, AIFunctionUsageAnalyzer.PlacementContext.GENERATED_COLUMN_EXPRESSION);
 
             // check if contain aggregation
             List<FunctionCallExpr> funcs = Lists.newArrayList();
@@ -848,6 +889,7 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
 
     @Override
     public Void visitAddColumnsClause(AddColumnsClause clause, ConnectContext context) {
+        checkAddColumnIfNotExistsSupported(clause.isIfNotExists(), clause);
         List<ColumnDef> columnDefs = clause.getColumnDefs();
         if (columnDefs == null || columnDefs.isEmpty()) {
             throw new SemanticException("Columns is empty in add columns clause.");
@@ -859,7 +901,7 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
                 if (table.isOlapOrCloudNativeTable() && ((OlapTable) table).getKeysType() == KeysType.PRIMARY_KEYS) {
                     colDef.setAggregateType(AggregateType.REPLACE);
                 }
-                ColumnDefAnalyzer.analyze(colDef, true);
+                ColumnDefAnalyzer.analyze(colDef, table.isOlapOrCloudNativeTable());
             } catch (AnalysisException e) {
                 throw new SemanticException(PARSER_ERROR_MSG.invalidColumnDef(e.getMessage()), colDef.getPos());
             }
@@ -877,6 +919,8 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
                         new RelationFields(table.getBaseSchema().stream().map(col -> new Field(col.getName(), col.getType(),
                                         tableName, null))
                                 .collect(Collectors.toList()))), context);
+                AIFunctionUsageAnalyzer.verifyNoAIFunctions(
+                        expr, AIFunctionUsageAnalyzer.PlacementContext.GENERATED_COLUMN_EXPRESSION);
 
                 // check if contain aggregation
                 List<FunctionCallExpr> funcs = Lists.newArrayList();
@@ -946,6 +990,27 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
     }
 
     @Override
+    public Void visitAlterTableDictColumnsClause(AlterTableDictColumnsClause clause, ConnectContext context) {
+        if (!table.isOlapTable() && !table.isCloudNativeTable()) {
+            throw new SemanticException("DISABLE/ENABLE DICTIONARY only supports OLAP tables");
+        }
+        if (clause.getColumns() == null || clause.getColumns().isEmpty()) {
+            throw new SemanticException("DISABLE/ENABLE DICTIONARY requires at least one column");
+        }
+        for (String colName : clause.getColumns()) {
+            Column column = table.getColumn(colName);
+            if (column == null) {
+                throw new SemanticException("Column: " + colName + " does not exist in table " + table.getName());
+            }
+            if (!column.getType().isStringType()) {
+                throw new SemanticException("Column: " + colName + " is not a string column; low-cardinality " +
+                        "dictionary only applies to string columns");
+            }
+        }
+        return null;
+    }
+
+    @Override
     public Void visitDropColumnClause(DropColumnClause clause, ConnectContext context) {
         if (Strings.isNullOrEmpty(clause.getColName())) {
             throw new SemanticException(PARSER_ERROR_MSG.invalidColFormat(clause.getColName()));
@@ -974,11 +1039,12 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
             throw new SemanticException(PARSER_ERROR_MSG.invalidColFormat(columnName));
         }
 
-        if (!table.isOlapTable() && !table.isCloudNativeTable()) {
-            throw new SemanticException("Add field only support olap table");
+        if (!table.isOlapTable() && !table.isCloudNativeTable() && !table.isIcebergTable()) {
+            throw new SemanticException("Add field only support olap table and iceberg table");
         }
 
-        Column baseColumn = ((OlapTable) table).getBaseColumn(columnName);
+        Column baseColumn = table.isIcebergTable() ? table.getColumn(columnName)
+                : ((OlapTable) table).getBaseColumn(columnName);
         StructFieldDesc fieldDesc = clause.getFieldDesc();
         StructFieldDescAnalyzer.analyze(fieldDesc, baseColumn, false);
         return null;
@@ -991,11 +1057,12 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
             throw new SemanticException(PARSER_ERROR_MSG.invalidColFormat(columnName));
         }
 
-        if (!table.isOlapTable() && !table.isCloudNativeTable()) {
-            throw new SemanticException("Drop field only support olap table");
+        if (!table.isOlapTable() && !table.isCloudNativeTable() && !table.isIcebergTable()) {
+            throw new SemanticException("Drop field only support olap table and iceberg table");
         }
 
-        Column baseColumn = ((OlapTable) table).getBaseColumn(columnName);
+        Column baseColumn = table.isIcebergTable() ? table.getColumn(columnName)
+                : ((OlapTable) table).getBaseColumn(columnName);
         StructFieldDesc fieldDesc = new StructFieldDesc(clause.getFieldName(), clause.getNestedParentFieldNames(), null, null);
         StructFieldDescAnalyzer.analyze(fieldDesc, baseColumn, true);
         return null;
@@ -1025,7 +1092,7 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
                     }
                 }
             }
-            ColumnDefAnalyzer.analyze(columnDef, true);
+            ColumnDefAnalyzer.analyze(columnDef, table.isOlapOrCloudNativeTable());
         } catch (AnalysisException e) {
             throw new SemanticException(PARSER_ERROR_MSG.invalidColumnDef(e.getMessage()), columnDef.getPos());
         }
@@ -1048,6 +1115,8 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
                     new RelationFields(table.getBaseSchema().stream().map(col -> new Field(col.getName(), col.getType(),
                                     tableName, null))
                             .collect(Collectors.toList()))), context);
+            AIFunctionUsageAnalyzer.verifyNoAIFunctions(
+                    expr, AIFunctionUsageAnalyzer.PlacementContext.GENERATED_COLUMN_EXPRESSION);
 
             // check if contain aggregation
             List<FunctionCallExpr> funcs = Lists.newArrayList();
@@ -1122,6 +1191,9 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
         }
 
         FeNameFormat.checkColumnName(clause.getNewColName());
+        if (table != null && table.isNativeTableOrMaterializedView()) {
+            FeNameFormat.checkVirtualColumnNameNotUsed(clause.getNewColName());
+        }
         return null;
     }
 
@@ -1269,8 +1341,9 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
                     throw new SemanticException("Duplicate ORDER BY column '" + sk + "'");
                 }
                 // A range rollup's ORDER BY columns become its range sort-key (tablet-boundary) columns, so
-                // they must be sortable -- reject JSON and other non-distributable types, mirroring base-table
-                // and rollup key validation (createRangeRollupJob re-derives key flags from these columns).
+                // they must be encodable as a key on the BE -- reject JSON/complex/floating-point/metric/
+                // variant and TIME (all excluded by canDistributedBy()), mirroring base-table and rollup
+                // key validation (createRangeRollupJob re-derives key flags from these columns).
                 Column sortKeyColumn = table.getColumn(sk);
                 if (sortKeyColumn != null && !sortKeyColumn.getType().canDistributedBy()) {
                     throw new SemanticException("ORDER BY column '" + sk + "' has non-sortable type '"
@@ -1278,6 +1351,45 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
                 }
             }
         }
+        // For a shared-data range-distribution rollup, the online rewrite writes only the rollup's own
+        // columns and cannot supply a value for base columns the rollup omits. Reject the two shapes it
+        // cannot build correctly, mirroring the DROP-key-column guards (a partition column cannot be
+        // dropped; a generated column's dependency cannot be dropped -- see visitDropColumnClause):
+        //   (a) a rollup omitting a partition column (for an automatic/expression partition column, the
+        //       expression's source columns, from which the hidden partition column is recomputed);
+        //   (b) a rollup generated column whose referenced columns are not all included -- else it would be
+        //       recomputed from unavailable (NULL) inputs and silently persist a wrong value.
+        if (table instanceof OlapTable && MaterializedViewHandler.isRangeRollupRoutable((OlapTable) table)) {
+            OlapTable olapTable = (OlapTable) table;
+            Set<String> rollupColumnNames = columnNames.stream()
+                    .map(name -> name.toLowerCase(Locale.ROOT)).collect(Collectors.toSet());
+            for (Column partitionColumn : olapTable.getPartitionColumns()) {
+                if (partitionColumn.isGeneratedColumn()) {
+                    for (SlotRef ref : partitionColumn.getGeneratedColumnRef(olapTable.getIdToColumn())) {
+                        if (!rollupColumnNames.contains(ref.getColumnName().toLowerCase(Locale.ROOT))) {
+                            throw new SemanticException("Range-distribution rollup must contain partition column "
+                                    + "source '" + ref.getColumnName() + "'");
+                        }
+                    }
+                } else if (!rollupColumnNames.contains(partitionColumn.getName().toLowerCase(Locale.ROOT))) {
+                    throw new SemanticException("Range-distribution rollup must contain partition column '"
+                            + partitionColumn.getName() + "'");
+                }
+            }
+            for (String columnName : columnNames) {
+                Column column = olapTable.getColumn(columnName);
+                if (column != null && column.isGeneratedColumn()) {
+                    for (SlotRef ref : column.getGeneratedColumnRef(olapTable.getIdToColumn())) {
+                        if (!rollupColumnNames.contains(ref.getColumnName().toLowerCase(Locale.ROOT))) {
+                            throw new SemanticException("Range-distribution rollup generated column '"
+                                    + column.getName() + "' references '" + ref.getColumnName()
+                                    + "' which must also be in the rollup");
+                        }
+                    }
+                }
+            }
+        }
+
         clause.setBaseRollupName(Strings.emptyToNull(clause.getBaseRollupName()));
         return null;
     }
@@ -1378,7 +1490,8 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
         Map<String, String> copiedProperties = clause.getProperties() == null ? Maps.newHashMap()
                 : Maps.newHashMap(clause.getProperties());
         try {
-            long tabletReshardTargetSize = PropertyAnalyzer.analyzeTabletReshardTargetSize(copiedProperties, true);
+            long tabletReshardTargetSize = PropertyAnalyzer.analyzeTabletReshardTargetSize(copiedProperties, true,
+                    ((OlapTable) table).getTabletReshardTargetSize());
             clause.setTabletReshardTargetSize(tabletReshardTargetSize);
         } catch (Exception e) {
             throw new SemanticException(e.getMessage(), e);
@@ -1395,6 +1508,13 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
     public Void visitMergeTabletClause(MergeTabletClause clause, ConnectContext context) {
         if (!table.isCloudNativeTableOrMaterializedView()) {
             throw new SemanticException("Merge tablet only support cloud native tables");
+        }
+
+        // A merge of this shape cannot attribute the rows of a segment its sources share, and fails at
+        // publish for good rather than at submission. Say so here, where the user is looking.
+        if (TabletReshardUtils.tabletMergeUnsupported((OlapTable) table)) {
+            throw new SemanticException("Merge tablet is not supported on a range-distributed primary key table "
+                    + "whose ORDER BY differs from the primary key");
         }
 
         if (clause.getPartitionNames() != null && clause.getTabletGroupList() != null) {
@@ -1427,7 +1547,8 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
         Map<String, String> copiedProperties = clause.getProperties() == null ? Maps.newHashMap()
                 : Maps.newHashMap(clause.getProperties());
         try {
-            long tabletReshardTargetSize = PropertyAnalyzer.analyzeTabletReshardTargetSize(copiedProperties, true);
+            long tabletReshardTargetSize = PropertyAnalyzer.analyzeTabletReshardTargetSize(copiedProperties, true,
+                    ((OlapTable) table).getTabletReshardTargetSize());
             clause.setTabletReshardTargetSize(tabletReshardTargetSize);
         } catch (Exception e) {
             throw new SemanticException(e.getMessage(), e);
@@ -1562,9 +1683,8 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
                         rangePartitionInfo.getPartitionColumnsSize(), cloneProperties);
                 if (!existPartitionNameSet.contains(singleRangePartitionDesc.getPartitionName())) {
                     if (singleRangePartitionDesc.isSystem()) {
-                        long enclosingId = rangePartitionInfo.getEnclosingPartitionId(
-                                table.getIdToColumn(), singleRangePartitionDesc,
-                                addPartitionClause.isTempPartition());
+                        long enclosingId = getEnclosingPartitionId(olapTable, rangePartitionInfo,
+                                singleRangePartitionDesc, addPartitionClause.isTempPartition());
                         if (enclosingId >= 0) {
                             Partition enclosingPartition = olapTable.getPartition(enclosingId);
                             if (enclosingPartition != null && rangePartitionNames != null) {
@@ -1612,6 +1732,34 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
             rangePartitionNames.clear();
             rangePartitionNames.addAll(deduped);
         }
+    }
+
+    /**
+     * The partition that takes a system desc's place because its range encloses the desc's, or -1: a formal
+     * partition, or a temporary partition of the same INSERT OVERWRITE (txn&lt;txn_id&gt;_&lt;name&gt;).
+     *
+     * <p>Another job's temporary partition is private to it, which loads it and swaps it in when it commits: handing
+     * it to this request would let a concurrent INSERT OVERWRITE of the same partition write into it and swap it in
+     * while its owner is still loading. Such an overwrite gets a temporary partition of its own instead, which
+     * checkAndCreateRange lets share the range. One overwrite keeps one temporary partition per range, though. A desc
+     * takes the name of the formal partition that holds its range, so once a REPLACE PARTITION with
+     * use_temp_partition_name renames that partition, the overwrite's next request for the range brings another name,
+     * and both temporary partitions would be swapped in at commit. A request that runs at the same time as the rename
+     * can still add a second one, which OlapTable.checkReplaceMatchPartitions then refuses to swap in.
+     */
+    private static long getEnclosingPartitionId(OlapTable olapTable, RangePartitionInfo rangePartitionInfo,
+                                                SingleRangePartitionDesc desc, boolean isTemp) throws DdlException {
+        if (!isTemp) {
+            return rangePartitionInfo.getEnclosingPartitionId(olapTable.getIdToColumn(), desc, false);
+        }
+        String txnPrefix = CatalogUtils.extractTxnPrefix(desc.getPartitionName());
+        if (txnPrefix == null) {
+            return -1;
+        }
+        return rangePartitionInfo.getEnclosingPartitionId(olapTable.getIdToColumn(), desc, true, partitionId -> {
+            Partition partition = olapTable.getPartition(partitionId);
+            return partition != null && partition.getName().startsWith(txnPrefix);
+        });
     }
 
     private List<SingleRangePartitionDesc> convertMultiRangePartitionDescToSingleRangePartitionDescs(
@@ -1899,6 +2047,12 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
             }
         }
         clause.setAnalyzedArgs(constantArgs);
+
+        // add_equality_delete_files registers every file under its location; a WHERE clause would be silently ignored
+        if (clause.getWhere() != null &&
+                icebergTableProcedure.getOperation() == IcebergTableOperation.ADD_EQUALITY_DELETE_FILES) {
+            throw new SemanticException("WHERE is not supported for %s", icebergTableProcedure.getProcedureName());
+        }
 
         if (clause.getWhere() != null && icebergTableProcedure.getOperation() == IcebergTableOperation.REWRITE_DATA_FILES) {
             ColumnRefFactory columnRefFactory = new ColumnRefFactory();

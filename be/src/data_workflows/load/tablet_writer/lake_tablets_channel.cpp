@@ -17,6 +17,7 @@
 #include <bthread/mutex.h>
 #include <fmt/format.h>
 
+#include <atomic>
 #include <limits>
 #include <unordered_map>
 #include <unordered_set>
@@ -28,6 +29,7 @@
 #include "column/chunk.h"
 #include "common/compiler_util.h"
 #include "common/config_ingest_fwd.h"
+#include "common/flexible_partial_update.h"
 #include "common/runtime_profile.h"
 #include "common/statusor.h"
 #include "common/system/backend_options.h"
@@ -48,9 +50,11 @@
 #include "storage/lake/delta_writer.h"
 #include "storage/lake/delta_writer_finish_mode.h"
 #include "storage/lake/lake_proto_normalizer.h"
+#include "storage/lake/tablet_manager.h"
 #include "storage/memtable.h"
 #include "storage/memtable_flush_executor.h"
 #include "storage/storage_engine.h"
+#include "storage_primitive/flat_json_config.h"
 #include "storage_primitive/tablet_info.h"
 
 namespace starrocks {
@@ -92,7 +96,13 @@ public:
 
     void abort() override;
 
-    void abort(const std::vector<int64_t>& tablet_ids, const std::string& reason) override { return abort(); }
+    // A lake tablet has a single writer, so there is nothing to abort per tablet: the whole channel
+    // goes down. Record `reason` first, so requests rejected afterwards report it instead of a
+    // generic "writer closed" error.
+    void abort(const std::vector<int64_t>& tablet_ids, const std::string& reason) override {
+        cancel(reason);
+        return abort();
+    }
 
     void update_profile() override;
 
@@ -141,6 +151,10 @@ private:
                     writer_global_dicts->find(item.first) != writer_global_dicts->end()) {
                     info->add_valid_dict_cache_columns(item.first);
                     info->add_valid_dict_collected_version(writer_global_dicts->at(item.first).version);
+                    const auto& identity = writer_global_dicts->at(item.first).content_identity;
+                    if (identity.has_value()) {
+                        info->add_valid_dict_content_identities(*identity);
+                    }
                 } else {
                     info->add_invalid_dict_cache_columns(item.first);
                 }
@@ -163,6 +177,32 @@ private:
                 } else {
                     update_status(st);
                 }
+            }
+        }
+
+        // NOT thread-safe
+        // Hands the load coordinator shard infos so it writes each partition's combined txn log without
+        // a starmgr RPC, even when it owns no tablet of the partition. See TabletManager::borrow_shard_info.
+        //
+        // Groups |logs| by partition and adds ONE shard info per partition: that of the first tablet in
+        // the partition this node owns. One is enough only because all tablets of a partition share the
+        // same storage location and access info (the partition directory and its storage volume). The
+        // combined txn log already depends on that: it is one file for the whole partition, written under
+        // the directory of one of its tablets (the coordinator anchors on the tablet handed over here)
+        // and read by publish under the directory of each tablet it publishes.
+        void add_shard_infos(lake::TabletManager* tablet_mgr, const std::vector<TxnLogPtr>& logs) {
+            std::unordered_set<int64_t> partitions;
+            for (const auto& log : logs) {
+                if (partitions.count(log->partition_id()) > 0) {
+                    continue;
+                }
+                // Empty when this node only helped write the tablet (multi-node write) without owning it.
+                auto info = tablet_mgr->export_shard_info(log->tablet_id());
+                if (info.empty()) {
+                    continue;
+                }
+                partitions.insert(log->partition_id());
+                _response->mutable_lake_tablet_data()->add_shard_infos(std::move(info));
             }
         }
 
@@ -242,6 +282,8 @@ private:
     static bool _is_data_file_bundle_enabled(const PTabletWriterOpenRequest& params);
 
     static bool _is_multi_statements_txn(const PTabletWriterOpenRequest& params);
+    // See TOlapTableSink.enable_multi_node_write: this CN receives only part of each tablet's rows.
+    static bool _is_multi_node_write(const PTabletWriterOpenRequest& params);
 
     Status log_and_error_tablet_not_found(int64_t tablet_id, const PUniqueId& id, std::string_view signature) const;
 
@@ -311,6 +353,9 @@ private:
     int64_t _txn_id = -1;
     int64_t _index_id = -1;
     std::shared_ptr<OlapTableSchemaParam> _schema;
+    // Flexible partial update: set once this channel received entries of the per-load column-set dictionary
+    // and took its registry reference (released in the destructor).
+    std::atomic<bool> _cset_dict_retained{false};
 
     std::vector<Sender> _senders;
 
@@ -340,6 +385,10 @@ private:
     bool _is_incremental_channel{false};
     lake::DeltaWriterFinishMode _finish_mode{lake::DeltaWriterFinishMode::kWriteTxnLog};
     TxnLogCollector _txn_log_collector;
+
+    // Wakes whoever is parked in `_txn_log_collector.wait()` with |reason|, for the paths that
+    // end the load without every sender's eos arriving.
+    void _release_txn_log_waiters(const Status& reason);
 
     // combined_txn_log collection strategy, latched from the open RPC's
     // `lake_tablet_params.enable_per_partition_coordinator` (FE-controlled,
@@ -409,6 +458,9 @@ LakeTabletsChannel::LakeTabletsChannel(lake::TabletManager* tablet_manager, cons
 
 LakeTabletsChannel::~LakeTabletsChannel() {
     _mem_pool.reset();
+    if (_cset_dict_retained.load()) {
+        FlexiblePartialUpdateRegistry::instance()->release(_txn_id);
+    }
 }
 
 Status LakeTabletsChannel::open(const PTabletWriterOpenRequest& params, PTabletWriterOpenResult* result,
@@ -529,6 +581,33 @@ void LakeTabletsChannel::add_chunk(Chunk* chunk, const PTabletWriterAddChunkRequ
         response->mutable_status()->set_status_code(TStatusCode::INVALID_ARGUMENT);
         response->mutable_status()->add_error_msgs("out-of-order packet");
         return;
+    }
+
+    // Flexible partial update: the sender ships every entry of the load's per-row column-set dictionary with
+    // the first request whose rows use it. Merge the entries into this node's registry (keyed by _txn_id)
+    // before the rows are written: the delta writers decode the set-ids when their memtables flush, which
+    // can happen during any write. Senders ship overlapping ranges in any order; merge() extends the
+    // dictionary and rejects entries that disagree with it.
+    if (request.has_column_set_dict() && request.column_set_dict().sets_size() > 0) {
+        const auto& dict_pb = request.column_set_dict();
+        std::vector<std::vector<std::string>> sets;
+        sets.reserve(dict_pb.sets_size());
+        for (const auto& set_pb : dict_pb.sets()) {
+            sets.emplace_back(set_pb.column_names().begin(), set_pb.column_names().end());
+        }
+        // Hold a reference for the life of this channel (released in the destructor) so the entry outlives
+        // every writer that reads it; requests of several senders may arrive concurrently, so take it once.
+        if (!_cset_dict_retained.exchange(true)) {
+            FlexiblePartialUpdateRegistry::instance()->retain(_txn_id);
+        }
+        auto st = dict_pb.first_set_id() < 0
+                          ? Status::InvalidArgument("negative first_set_id in the column-set dictionary")
+                          : FlexiblePartialUpdateRegistry::instance()->get_or_create(_txn_id)->merge(
+                                    static_cast<size_t>(dict_pb.first_set_id()), sets);
+        if (!st.ok()) {
+            st.to_protobuf(response->mutable_status());
+            return;
+        }
     }
 
     auto res = _create_write_context(chunk, request, response);
@@ -830,9 +909,15 @@ void LakeTabletsChannel::add_chunk(Chunk* chunk, const PTabletWriterAddChunkRequ
                         RuntimeMetrics::instance()->lake_txn_log_collect_orphan_partition_total.increment(orphan_count);
                     }
                     context->add_txn_logs(my_logs);
+                    if (config::lake_shard_info_cache_ttl_sec > 0) {
+                        context->add_shard_infos(_tablet_manager, my_logs);
+                    }
                 } else {
                     // Legacy path: sender 0 takes every log.
                     context->add_txn_logs(all_logs);
+                    if (config::lake_shard_info_cache_ttl_sec > 0) {
+                        context->add_shard_infos(_tablet_manager, all_logs);
+                    }
                 }
             }
             // else: woke up but post-snap shows I'm not the coordinator;
@@ -910,6 +995,10 @@ bool LakeTabletsChannel::_is_multi_statements_txn(const PTabletWriterOpenRequest
            params.lake_tablet_params().is_multi_statements_txn();
 }
 
+bool LakeTabletsChannel::_is_multi_node_write(const PTabletWriterOpenRequest& params) {
+    return params.has_lake_tablet_params() && params.lake_tablet_params().multi_node_write();
+}
+
 Status LakeTabletsChannel::_create_delta_writers(const PTabletWriterOpenRequest& params, bool is_incremental) {
     int64_t schema_id = 0;
     std::vector<SlotDescriptor*>* slots = nullptr;
@@ -939,6 +1028,9 @@ Status LakeTabletsChannel::_create_delta_writers(const PTabletWriterOpenRequest&
                 GlobalDictsWithVersion<GlobalDictMap> dict;
                 dict.dict = std::move(global_dict);
                 dict.version = slot.has_global_dict_version() ? slot.global_dict_version() : 0;
+                if (slot.has_global_dict_content_identity()) {
+                    dict.content_identity = slot.global_dict_content_identity();
+                }
                 _global_dicts.emplace(std::string(slot.col_name()), std::move(dict));
             }
         }
@@ -947,6 +1039,32 @@ Status LakeTabletsChannel::_create_delta_writers(const PTabletWriterOpenRequest&
     std::vector<int64_t> tablet_ids;
     tablet_ids.reserve(params.tablets_size());
     bool multi_stmt = _is_multi_statements_txn(params);
+    bool multi_node_write = _is_multi_node_write(params);
+    // The table's flat_json.* properties travel with the load (see TOlapTableSink.flat_json_config), so
+    // the writer does not depend on this node's tablet metadata cache, which holds nothing for a tablet
+    // that has never published (light_weight_tablet_creation). Absent when the table sets none.
+    std::shared_ptr<FlatJsonConfig> flat_json_config;
+    if (params.has_lake_tablet_params() && params.lake_tablet_params().has_flat_json_config()) {
+        flat_json_config = std::make_shared<FlatJsonConfig>();
+        flat_json_config->update(params.lake_tablet_params().flat_json_config());
+    }
+    bool enable_tablet_write_log =
+            params.has_lake_tablet_params() && params.lake_tablet_params().enable_tablet_write_log();
+    if (multi_node_write) {
+        // Under multi-node write several CNs write the same tablet in one transaction, so each of them
+        // produces a PARTIAL txn log. Two FE-side preconditions make that safe, and both are cheap to
+        // re-check here: without combined txn logs (write_txn_log true means THIS node writes its own
+        // file) every writer would target the same `{tablet}_{txn}.log` path and silently clobber the
+        // others, and without file bundling the folded rowset could mix segments that carry a bundle
+        // offset with segments that do not, which publish rejects. Fail the load rather than write
+        // data that cannot be published -- or, worse, that publishes short.
+        if (params.lake_tablet_params().write_txn_log()) {
+            return Status::NotSupported("multi-node write requires combined txn log");
+        }
+        if (!params.lake_tablet_params().enable_data_file_bundling()) {
+            return Status::NotSupported("multi-node write requires file bundling");
+        }
+    }
     for (const PTabletWithPartition& tablet : params.tablets()) {
         BundleWritableFileContext* bundle_writable_file_context = nullptr;
         // Enable bundle write for both single-statement and multi-statement transactions.
@@ -978,12 +1096,16 @@ Status LakeTabletsChannel::_create_delta_writers(const PTabletWriterOpenRequest&
                                               .set_mem_tracker(_mem_tracker)
                                               .set_schema_id(schema_id)
                                               .set_partial_update_mode(params.partial_update_mode())
+                                              .set_flexible_partial_update(params.flexible_partial_update())
                                               .set_column_to_expr_value(&_column_to_expr_value)
                                               .set_load_id(params.id())
                                               .set_profile(_profile)
                                               .set_bundle_writable_file_context(bundle_writable_file_context)
                                               .set_global_dicts(&_global_dicts)
                                               .set_is_multi_statements_txn(multi_stmt)
+                                              .set_multi_node_write(multi_node_write)
+                                              .set_flat_json_config(flat_json_config)
+                                              .set_enable_tablet_write_log(enable_tablet_write_log)
                                               .build());
         mutable_delta_writers()->emplace(tablet.tablet_id(), std::move(writer));
         tablet_ids.emplace_back(tablet.tablet_id());
@@ -1009,6 +1131,7 @@ void LakeTabletsChannel::abort() {
     for (auto& it : _delta_writers) {
         it.second->close();
     }
+    _release_txn_log_waiters(Status::Cancelled("tablet channel aborted"));
 }
 
 void LakeTabletsChannel::cancel(const std::string& reason) {
@@ -1017,6 +1140,21 @@ void LakeTabletsChannel::cancel(const std::string& reason) {
     for (auto& it : _delta_writers) {
         it.second->cancel(cancel_status);
     }
+    _release_txn_log_waiters(cancel_status);
+}
+
+// In combined-txn-log mode the elected coordinator parks in `_txn_log_collector.wait()` until
+// every sender's eos has been processed, and only that makes `close_channel` -- and with it
+// `notify()` -- happen. A cancelled load has no more eos coming, so without this the coordinator
+// waits out `request.timeout_ms()`, which is `insert_timeout`: four hours by default. It holds
+// the closure of its tablet_writer_add_chunks for all of it, so the connection is never recycled
+// and the BE cannot finish brpc's Server::Join() on exit.
+void LakeTabletsChannel::_release_txn_log_waiters(const Status& reason) {
+    if (_finish_mode != lake::DeltaWriterFinishMode::kDontWriteTxnLog) {
+        return;
+    }
+    _txn_log_collector.update_status(reason);
+    _txn_log_collector.notify();
 }
 
 StatusOr<std::unique_ptr<LakeTabletsChannel::WriteContext>> LakeTabletsChannel::_create_write_context(

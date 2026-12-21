@@ -1,6 +1,8 @@
--- name: test_external_table_join_feedback
-create external catalog iceberg_catalog_${uuid0} PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hive", "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}","enable_iceberg_metadata_cache"="true");
+-- name: test_external_table_join_feedback @sequential
+-- Plan Advisor state is shared by sessions on the same FE.
+function: create_catalog("iceberg_catalog_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}", "enable_iceberg_metadata_cache": "true"})
 -- result:
+None
 -- !result
 create database iceberg_catalog_${uuid0}.iceberg_db_${uuid0};
 -- result:
@@ -40,9 +42,6 @@ set enable_plan_analyzer=true;
 use iceberg_catalog_${uuid0}.iceberg_db_${uuid0};
 -- result:
 -- !result
-set low_cardinality_optimize_on_lake = false;
--- result:
--- !result
 set catalog default_catalog;
 -- result:
 -- !result
@@ -61,7 +60,7 @@ truncate plan advisor;
 -- result:
 [REGEX]Clear all plan advisor in FE*
 -- !result
-drop table iceberg_catalog_${uuid0}.iceberg_db_${uuid0}.c1_skew;
+drop table iceberg_catalog_${uuid0}.iceberg_db_${uuid0}.c1_skew force;
 -- result:
 -- !result
 drop database iceberg_catalog_${uuid0}.iceberg_db_${uuid0};
@@ -70,3 +69,9 @@ drop database iceberg_catalog_${uuid0}.iceberg_db_${uuid0};
 drop catalog iceberg_catalog_${uuid0};
 -- result:
 -- !result
+CLEANUP {
+drop table if exists iceberg_catalog_${uuid0}.iceberg_db_${uuid0}.c1_skew force;
+drop database if exists iceberg_catalog_${uuid0}.iceberg_db_${uuid0};
+set catalog default_catalog;
+drop catalog if exists iceberg_catalog_${uuid0};
+} END CLEANUP

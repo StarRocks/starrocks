@@ -20,6 +20,7 @@ import com.staros.client.StarClientException;
 import com.staros.proto.FileCacheInfo;
 import com.staros.proto.FilePathInfo;
 import com.staros.proto.FileStoreInfo;
+import com.starrocks.catalog.CatalogRecycleBin;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.DistributionInfo;
@@ -62,6 +63,11 @@ import mockit.Mock;
 import mockit.MockUp;
 import mockit.Mocked;
 import org.apache.commons.lang3.reflect.FieldUtils;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -83,13 +89,19 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.starrocks.connector.share.credential.CloudConfigurationConstants.AWS_S3_ACCESS_KEY;
 import static com.starrocks.connector.share.credential.CloudConfigurationConstants.AWS_S3_ENDPOINT;
+import static com.starrocks.connector.share.credential.CloudConfigurationConstants.AWS_S3_EXTERNAL_ID;
+import static com.starrocks.connector.share.credential.CloudConfigurationConstants.AWS_S3_IAM_ROLE_ARN;
 import static com.starrocks.connector.share.credential.CloudConfigurationConstants.AWS_S3_REGION;
 import static com.starrocks.connector.share.credential.CloudConfigurationConstants.AWS_S3_SECRET_KEY;
 import static com.starrocks.connector.share.credential.CloudConfigurationConstants.AWS_S3_USE_AWS_SDK_DEFAULT_BEHAVIOR;
+import static com.starrocks.connector.share.credential.CloudConfigurationConstants.AWS_S3_USE_INSTANCE_PROFILE;
+import static com.starrocks.connector.share.credential.CloudConfigurationConstants.AWS_S3_USE_WEB_IDENTITY_TOKEN_FILE;
 
 public class SharedDataStorageVolumeMgrTest {
     @Mocked
@@ -814,6 +826,127 @@ public class SharedDataStorageVolumeMgrTest {
         Assertions.assertEquals(storageVolumeToTables, svm1.storageVolumeToTables);
         Assertions.assertEquals(dbToStorageVolume, svm1.dbToStorageVolume);
         Assertions.assertEquals(tableToStorageVolume, svm1.tableToStorageVolume);
+    }
+
+    @Test
+    public void testPostLoadImageRemovesStaleTableBindings() throws Exception {
+        SharedDataStorageVolumeMgr source = new SharedDataStorageVolumeMgr();
+        Map<String, String> params = Map.of(AWS_S3_REGION, "region", AWS_S3_ENDPOINT, "endpoint",
+                AWS_S3_USE_AWS_SDK_DEFAULT_BEHAVIOR, "true");
+        String staleVolumeId = source.createStorageVolume("stale", "S3", List.of("s3://abc"),
+                params, Optional.empty(), "");
+        String retainedVolumeId = source.createStorageVolume("retained", "S3", List.of("s3://abc"),
+                params, Optional.empty(), "");
+
+        GlobalStateMgr state = new GlobalStateMgr(new NodeMgr());
+        LocalMetastore metastore = state.getLocalMetastore();
+        CatalogRecycleBin recycleBin = state.getRecycleBin();
+        Database db = new Database(100L, "live_db");
+        metastore.unprotectCreateDb(db);
+        LakeTable live = new LakeTable(101L, "tbl", List.of(), KeysType.DUP_KEYS,
+                new SinglePartitionInfo(), new HashDistributionInfo());
+        LakeTable temporary = new LakeTable(102L, "tbl", List.of(), KeysType.DUP_KEYS,
+                new SinglePartitionInfo(), new HashDistributionInfo());
+        temporary.setSessionId(UUID.randomUUID());
+        db.registerTableUnlocked(live);
+        db.registerTableUnlocked(temporary);
+        LakeTable recycled = new LakeTable(103L, "recycled", List.of(), KeysType.DUP_KEYS,
+                new SinglePartitionInfo(), new HashDistributionInfo());
+        recycleBin.recycleTable(db.getId(), recycled, true);
+        Database droppedDb = new Database(200L, "dropped_db");
+        LakeTable recycledInDroppedDb = new LakeTable(201L, "recycled", List.of(), KeysType.DUP_KEYS,
+                new SinglePartitionInfo(), new HashDistributionInfo());
+        recycleBin.recycleTable(droppedDb.getId(), recycledInDroppedDb, true);
+        recycleBin.recycleDatabase(droppedDb, Set.of(recycledInDroppedDb.getName()), true);
+        LakeTable recycledWithoutDb = new LakeTable(202L, "orphaned", List.of(), KeysType.DUP_KEYS,
+                new SinglePartitionInfo(), new HashDistributionInfo());
+        recycleBin.recycleTable(300L, recycledWithoutDb, false);
+        Set<Long> retainedIds = Set.of(live.getId(), temporary.getId(), recycled.getId(), recycledInDroppedDb.getId(),
+                recycledWithoutDb.getId());
+        for (Long tableId : retainedIds) {
+            source.replayBindTableToStorageVolume(retainedVolumeId, tableId);
+        }
+        source.replayBindDbToStorageVolume(retainedVolumeId, db.getId());
+        source.replayBindTableToStorageVolume(staleVolumeId, 301L);
+        source.replayBindTableToStorageVolume(retainedVolumeId, 302L);
+
+        UtFrameUtils.PseudoImage image = new UtFrameUtils.PseudoImage();
+        source.save(image.getImageWriter());
+        SharedDataStorageVolumeMgr loaded = new SharedDataStorageVolumeMgr();
+        SRMetaBlockReader reader = image.getMetaBlockReader();
+        loaded.load(reader);
+        reader.close();
+        Assertions.assertThrows(IllegalStateException.class, () -> loaded.removeStorageVolume("stale"));
+        Deencapsulation.setField(state, "storageVolumeMgr", loaded);
+        new MockUp<LakeTable>() {
+            @Mock
+            public void onReload() {
+            }
+        };
+
+        state.postLoadImageWithRecoveryPolicy();
+
+        Assertions.assertNull(loaded.getStorageVolumeIdOfTable(301L));
+        Assertions.assertNull(loaded.getStorageVolumeIdOfTable(302L));
+        Assertions.assertFalse(loaded.storageVolumeToTables.containsKey(staleVolumeId));
+        Assertions.assertEquals(retainedIds, loaded.storageVolumeToTables.get(retainedVolumeId));
+        for (Long tableId : retainedIds) {
+            Assertions.assertEquals(retainedVolumeId, loaded.getStorageVolumeIdOfTable(tableId));
+        }
+        Assertions.assertEquals(Set.of(db.getId()), loaded.storageVolumeToDbs.get(retainedVolumeId));
+        Assertions.assertEquals(retainedVolumeId, loaded.getStorageVolumeIdOfDb(db.getId()));
+        loaded.removeStorageVolume("stale");
+        Assertions.assertFalse(loaded.exists("stale"));
+        Assertions.assertThrows(IllegalStateException.class, () -> loaded.removeStorageVolume("retained"));
+
+        // The next checkpoint retains the cleaned maps, and repeating post-load cleanup is harmless.
+        UtFrameUtils.PseudoImage checkpoint = new UtFrameUtils.PseudoImage();
+        loaded.save(checkpoint.getImageWriter());
+        SharedDataStorageVolumeMgr checkpointLoaded = new SharedDataStorageVolumeMgr();
+        SRMetaBlockReader checkpointReader = checkpoint.getMetaBlockReader();
+        checkpointLoaded.load(checkpointReader);
+        checkpointReader.close();
+        checkpointLoaded.removeStaleTableBindings(metastore, recycleBin.getAllTableIds());
+        Assertions.assertEquals(loaded.storageVolumeToTables, checkpointLoaded.storageVolumeToTables);
+        Assertions.assertEquals(loaded.tableToStorageVolume, checkpointLoaded.tableToStorageVolume);
+    }
+
+    @Test
+    public void testCleanupLogsAffectedStorageVolumeIds() {
+        SharedDataStorageVolumeMgr manager = new SharedDataStorageVolumeMgr();
+        manager.replayBindTableToStorageVolume("stale-volume-a", 90101L);
+        manager.replayBindTableToStorageVolume("stale-volume-a", 90102L);
+        manager.replayBindTableToStorageVolume("stale-volume-b", 90103L);
+        manager.replayBindTableToStorageVolume("retained-volume", 90104L);
+        LocalMetastore metastore = new GlobalStateMgr(new NodeMgr()).getLocalMetastore();
+
+        List<String> messages = new CopyOnWriteArrayList<>();
+        AbstractAppender appender = new AbstractAppender("storage-volume-cleanup-log-capture", null, null) {
+            @Override
+            public void append(LogEvent event) {
+                messages.add(event.getMessage().getFormattedMessage());
+            }
+        };
+        Logger logger = (Logger) LogManager.getLogger(StorageVolumeMgr.class);
+        Level oldLevel = logger.getLevel();
+        appender.start();
+        logger.addAppender(appender);
+        logger.setLevel(Level.INFO);
+        try {
+            manager.removeStaleTableBindings(metastore, Set.of(90104L));
+            manager.removeStaleTableBindings(metastore, Set.of(90104L));
+        } finally {
+            logger.setLevel(oldLevel);
+            logger.removeAppender(appender);
+            appender.stop();
+        }
+
+        Assertions.assertEquals(1, messages.size());
+        String message = messages.get(0);
+        Assertions.assertTrue(message.startsWith("Removed 3 stale table bindings from storage volumes "));
+        Assertions.assertTrue(message.contains("stale-volume-a"));
+        Assertions.assertTrue(message.contains("stale-volume-b"));
+        Assertions.assertFalse(message.contains("retained-volume"));
     }
 
     @Test
@@ -1663,5 +1796,236 @@ public class SharedDataStorageVolumeMgrTest {
         Assertions.assertFalse(svm.hasStorageVolumeBindAsVirtualGroup(notExistedGroupId));
 
         svm.removeStorageVolume(storageVolumeName);
+    }
+
+    // ------------------------------------------------------------------
+    // ALTER STORAGE VOLUME credential switching.
+    //
+    // ALTER merges properties into the existing set (StorageVolume.setCloudConfiguration),
+    // and AwsCloudCredential.toFileStoreInfo() picks the first match in the order
+    //   sdk_default > instance_profile > web_identity > access_key/secret_key
+    // persisting only that one credential case. The tests below pin that behavior so a
+    // change to either the merge or the ordering is caught here.
+    // ------------------------------------------------------------------
+
+    private static Map<String, String> baseParams() {
+        Map<String, String> params = new HashMap<>();
+        params.put(AWS_S3_REGION, "region");
+        params.put(AWS_S3_ENDPOINT, "endpoint");
+        params.put(AWS_S3_USE_AWS_SDK_DEFAULT_BEHAVIOR, "false");
+        params.put(AWS_S3_USE_INSTANCE_PROFILE, "false");
+        return params;
+    }
+
+    private static Map<String, String> webIdentityParams(String iamRoleArn, String externalId) {
+        Map<String, String> params = baseParams();
+        params.put(AWS_S3_USE_WEB_IDENTITY_TOKEN_FILE, "true");
+        if (iamRoleArn != null) {
+            params.put(AWS_S3_IAM_ROLE_ARN, iamRoleArn);
+            params.put(AWS_S3_EXTERNAL_ID, externalId);
+        }
+        return params;
+    }
+
+    private static Map<String, String> instanceProfileParams() {
+        Map<String, String> params = baseParams();
+        params.put(AWS_S3_USE_INSTANCE_PROFILE, "true");
+        return params;
+    }
+
+    private static Map<String, String> accessKeyParams() {
+        Map<String, String> params = baseParams();
+        params.put(AWS_S3_ACCESS_KEY, "ak");
+        params.put(AWS_S3_SECRET_KEY, "sk");
+        return params;
+    }
+
+    private static StorageVolumeMgr createVolume(String svName, Map<String, String> params)
+            throws AlreadyExistsException, DdlException {
+        StorageVolumeMgr svm = new SharedDataStorageVolumeMgr();
+        svm.createStorageVolume(svName, "S3", Arrays.asList("s3://abc"), params, Optional.empty(), "");
+        return svm;
+    }
+
+    /**
+     * Reads the volume back through StarOS, so the returned map is re-synthesized from the
+     * persisted credential case rather than echoed from the FE-side param map.
+     */
+    private static Map<String, String> reloadParams(StorageVolumeMgr svm, String svName) {
+        return svm.getStorageVolumeByName(svName).getProperties();
+    }
+
+    private static void alter(StorageVolumeMgr svm, String svName, Map<String, String> params)
+            throws DdlException, MetaNotFoundException {
+        svm.updateStorageVolume(svName, null, null, params, Optional.empty(), "");
+    }
+
+    @Test
+    public void testAlterWebIdentityUpdatesRoleArnAndExternalId()
+            throws AlreadyExistsException, DdlException, MetaNotFoundException {
+        String svName = "sv_wi_update";
+        StorageVolumeMgr svm = createVolume(svName, webIdentityParams("arn:aws:iam::111:role/old", "old-ext"));
+
+        Map<String, String> update = new HashMap<>();
+        update.put(AWS_S3_IAM_ROLE_ARN, "arn:aws:iam::222:role/new");
+        update.put(AWS_S3_EXTERNAL_ID, "new-ext");
+        alter(svm, svName, update);
+
+        Map<String, String> params = reloadParams(svm, svName);
+        Assertions.assertEquals("true", params.get(AWS_S3_USE_WEB_IDENTITY_TOKEN_FILE));
+        Assertions.assertEquals("arn:aws:iam::222:role/new", params.get(AWS_S3_IAM_ROLE_ARN));
+        Assertions.assertEquals("new-ext", params.get(AWS_S3_EXTERNAL_ID));
+    }
+
+    @Test
+    public void testAlterWebIdentityClearsRoleArnAndExternalId()
+            throws AlreadyExistsException, DdlException, MetaNotFoundException {
+        String svName = "sv_wi_clear";
+        StorageVolumeMgr svm = createVolume(svName, webIdentityParams("arn:aws:iam::111:role/old", "old-ext"));
+
+        Map<String, String> update = new HashMap<>();
+        update.put(AWS_S3_IAM_ROLE_ARN, "");
+        update.put(AWS_S3_EXTERNAL_ID, "");
+        alter(svm, svName, update);
+
+        Map<String, String> params = reloadParams(svm, svName);
+        Assertions.assertEquals("true", params.get(AWS_S3_USE_WEB_IDENTITY_TOKEN_FILE));
+        Assertions.assertEquals("", params.get(AWS_S3_IAM_ROLE_ARN));
+        Assertions.assertEquals("", params.get(AWS_S3_EXTERNAL_ID));
+    }
+
+    /**
+     * Setting only the lower-precedence method's properties succeeds but does not switch the
+     * credential, and the supplied properties are not persisted at all.
+     */
+    @Test
+    public void testAlterDoesNotSwitchFromWebIdentityToAccessKeyWithoutDisablingIt()
+            throws AlreadyExistsException, DdlException, MetaNotFoundException {
+        String svName = "sv_wi_to_ak";
+        StorageVolumeMgr svm = createVolume(svName, webIdentityParams(null, null));
+
+        Map<String, String> update = new HashMap<>();
+        update.put(AWS_S3_ACCESS_KEY, "ak");
+        update.put(AWS_S3_SECRET_KEY, "sk");
+        alter(svm, svName, update);
+
+        Map<String, String> params = reloadParams(svm, svName);
+        Assertions.assertEquals("true", params.get(AWS_S3_USE_WEB_IDENTITY_TOKEN_FILE));
+        Assertions.assertFalse(params.containsKey(AWS_S3_ACCESS_KEY));
+        Assertions.assertFalse(params.containsKey(AWS_S3_SECRET_KEY));
+    }
+
+    @Test
+    public void testAlterDoesNotSwitchFromInstanceProfileToWebIdentityWithoutDisablingIt()
+            throws AlreadyExistsException, DdlException, MetaNotFoundException {
+        String svName = "sv_ip_to_wi";
+        StorageVolumeMgr svm = createVolume(svName, instanceProfileParams());
+
+        Map<String, String> update = new HashMap<>();
+        update.put(AWS_S3_USE_WEB_IDENTITY_TOKEN_FILE, "true");
+        alter(svm, svName, update);
+
+        Map<String, String> params = reloadParams(svm, svName);
+        Assertions.assertEquals("true", params.get(AWS_S3_USE_INSTANCE_PROFILE));
+        // The readback synthesizes "false" from the instance-profile branch, overwriting the
+        // value that was just set.
+        Assertions.assertEquals("false", params.get(AWS_S3_USE_WEB_IDENTITY_TOKEN_FILE));
+    }
+
+    @Test
+    public void testAlterSwitchesFromWebIdentityToAccessKeyWhenDisabled()
+            throws AlreadyExistsException, DdlException, MetaNotFoundException {
+        String svName = "sv_wi_to_ak_ok";
+        StorageVolumeMgr svm = createVolume(svName, webIdentityParams(null, null));
+
+        Map<String, String> update = new HashMap<>();
+        update.put(AWS_S3_USE_WEB_IDENTITY_TOKEN_FILE, "false");
+        update.put(AWS_S3_ACCESS_KEY, "ak");
+        update.put(AWS_S3_SECRET_KEY, "sk");
+        alter(svm, svName, update);
+
+        Map<String, String> params = reloadParams(svm, svName);
+        Assertions.assertEquals("false", params.get(AWS_S3_USE_WEB_IDENTITY_TOKEN_FILE));
+        Assertions.assertEquals("ak", params.get(AWS_S3_ACCESS_KEY));
+        Assertions.assertEquals("sk", params.get(AWS_S3_SECRET_KEY));
+    }
+
+    @Test
+    public void testAlterSwitchesFromInstanceProfileToWebIdentityWhenDisabled()
+            throws AlreadyExistsException, DdlException, MetaNotFoundException {
+        String svName = "sv_ip_to_wi_ok";
+        StorageVolumeMgr svm = createVolume(svName, instanceProfileParams());
+
+        Map<String, String> update = new HashMap<>();
+        update.put(AWS_S3_USE_INSTANCE_PROFILE, "false");
+        update.put(AWS_S3_USE_WEB_IDENTITY_TOKEN_FILE, "true");
+        update.put(AWS_S3_IAM_ROLE_ARN, "arn:aws:iam::333:role/hop");
+        alter(svm, svName, update);
+
+        Map<String, String> params = reloadParams(svm, svName);
+        Assertions.assertEquals("false", params.get(AWS_S3_USE_INSTANCE_PROFILE));
+        Assertions.assertEquals("true", params.get(AWS_S3_USE_WEB_IDENTITY_TOKEN_FILE));
+        Assertions.assertEquals("arn:aws:iam::333:role/hop", params.get(AWS_S3_IAM_ROLE_ARN));
+    }
+
+    /**
+     * Web Identity outranks Access Key and Secret Key, so enabling it is enough to switch.
+     */
+    @Test
+    public void testAlterSwitchesFromAccessKeyToWebIdentityWithSingleProperty()
+            throws AlreadyExistsException, DdlException, MetaNotFoundException {
+        String svName = "sv_ak_to_wi";
+        StorageVolumeMgr svm = createVolume(svName, accessKeyParams());
+
+        Map<String, String> update = new HashMap<>();
+        update.put(AWS_S3_USE_WEB_IDENTITY_TOKEN_FILE, "true");
+        alter(svm, svName, update);
+
+        Map<String, String> params = reloadParams(svm, svName);
+        Assertions.assertEquals("true", params.get(AWS_S3_USE_WEB_IDENTITY_TOKEN_FILE));
+        Assertions.assertFalse(params.containsKey(AWS_S3_ACCESS_KEY));
+    }
+
+    /**
+     * iam_role_arn is not a use_* property, so it survives the merge and is applied to the
+     * method the volume switches to.
+     */
+    @Test
+    public void testAlterCarriesRoleArnOverToTheNewMethod()
+            throws AlreadyExistsException, DdlException, MetaNotFoundException {
+        String svName = "sv_wi_role_residue";
+        StorageVolumeMgr svm = createVolume(svName, webIdentityParams("arn:aws:iam::444:role/leftover", "leftover-ext"));
+
+        Map<String, String> update = new HashMap<>();
+        update.put(AWS_S3_USE_INSTANCE_PROFILE, "true");
+        update.put(AWS_S3_USE_WEB_IDENTITY_TOKEN_FILE, "false");
+        alter(svm, svName, update);
+
+        Map<String, String> params = reloadParams(svm, svName);
+        Assertions.assertEquals("true", params.get(AWS_S3_USE_INSTANCE_PROFILE));
+        Assertions.assertEquals("false", params.get(AWS_S3_USE_WEB_IDENTITY_TOKEN_FILE));
+        // The leftover role became the role that Instance Profile assumes.
+        Assertions.assertEquals("arn:aws:iam::444:role/leftover", params.get(AWS_S3_IAM_ROLE_ARN));
+        Assertions.assertEquals("leftover-ext", params.get(AWS_S3_EXTERNAL_ID));
+    }
+
+    @Test
+    public void testAlterClearingRoleArnAvoidsCarryOver()
+            throws AlreadyExistsException, DdlException, MetaNotFoundException {
+        String svName = "sv_wi_role_cleared";
+        StorageVolumeMgr svm = createVolume(svName, webIdentityParams("arn:aws:iam::444:role/leftover", "leftover-ext"));
+
+        Map<String, String> update = new HashMap<>();
+        update.put(AWS_S3_USE_INSTANCE_PROFILE, "true");
+        update.put(AWS_S3_USE_WEB_IDENTITY_TOKEN_FILE, "false");
+        update.put(AWS_S3_IAM_ROLE_ARN, "");
+        update.put(AWS_S3_EXTERNAL_ID, "");
+        alter(svm, svName, update);
+
+        Map<String, String> params = reloadParams(svm, svName);
+        Assertions.assertEquals("true", params.get(AWS_S3_USE_INSTANCE_PROFILE));
+        // Instance profile without a role is stored as a profile credential, which carries no
+        // role fields at all.
+        Assertions.assertFalse(params.containsKey(AWS_S3_IAM_ROLE_ARN));
     }
 }

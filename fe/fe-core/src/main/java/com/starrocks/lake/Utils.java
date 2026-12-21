@@ -14,25 +14,35 @@
 
 package com.starrocks.lake;
 
+import com.baidu.jprotobuf.pbrpc.utils.TalkTimeoutController;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
 import com.staros.proto.ShardInfo;
 import com.starrocks.alter.reshard.PublishTabletsInfo;
 import com.starrocks.alter.reshard.ReshardingTablet;
 import com.starrocks.alter.reshard.TabletReshardJobMgr;
 import com.starrocks.catalog.MaterializedIndex;
+import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PhysicalPartition;
+import com.starrocks.catalog.Table;
 import com.starrocks.catalog.Tablet;
+import com.starrocks.catalog.TabletMeta;
 import com.starrocks.catalog.TabletRange;
+import com.starrocks.common.Config;
 import com.starrocks.common.NoAliveBackendException;
 import com.starrocks.common.StarRocksException;
+import com.starrocks.common.util.concurrent.lock.BlockingCallValidator;
 import com.starrocks.lake.vector.VectorIndexBuildScheduler;
+import com.starrocks.proto.AbortTxnRequest;
 import com.starrocks.proto.AggregatePublishVersionRequest;
 import com.starrocks.proto.ComputeNodePB;
+import com.starrocks.proto.ParentTabletPublishInfoPB;
 import com.starrocks.proto.PublishLogVersionBatchRequest;
 import com.starrocks.proto.PublishLogVersionResponse;
 import com.starrocks.proto.PublishVersionRequest;
 import com.starrocks.proto.PublishVersionResponse;
+import com.starrocks.proto.ReshardingTabletInfoPB;
 import com.starrocks.proto.TabletRangePB;
 import com.starrocks.proto.TabletStatPB;
 import com.starrocks.proto.TxnInfoPB;
@@ -56,6 +66,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Future;
@@ -116,13 +127,24 @@ public class Utils {
     public static void publishVersion(@NotNull List<Tablet> tablets, TxnInfoPB txnInfo, long baseVersion,
                                       long newVersion, ComputeResource computeResource, boolean useAggregatePublish)
             throws NoAliveBackendException, RpcException {
+        publishVersion(tablets, txnInfo, baseVersion, newVersion, computeResource, useAggregatePublish, false);
+    }
+
+    /**
+     * @param isRetryPublish see {@link Utils#publishVersionBatch}; true when an earlier attempt of this publish
+     *        was sent and did not finish.
+     */
+    public static void publishVersion(@NotNull List<Tablet> tablets, TxnInfoPB txnInfo, long baseVersion,
+                                      long newVersion, ComputeResource computeResource, boolean useAggregatePublish,
+                                      boolean isRetryPublish)
+            throws NoAliveBackendException, RpcException {
         // Collect async vector index build infos reported by BE and enqueue them into the
         // scheduler. Callers of this simplified overload (lake alter/rollup/schema-change
         // paths) would otherwise drop those infos and the newly published versions would
         // stay unbuilt until the next normal publish or leader recoveryScan.
         List<VectorIndexBuildInfoPB> vectorIndexBuildInfos = new ArrayList<>();
-        publishVersion(tablets, txnInfo, baseVersion, newVersion, null, computeResource,
-                null, useAggregatePublish, vectorIndexBuildInfos);
+        publishVersion(tablets, txnInfo, baseVersion, newVersion, null, null, computeResource,
+                null, useAggregatePublish, vectorIndexBuildInfos, false, isRetryPublish);
         VectorIndexBuildScheduler.onPublishComplete(vectorIndexBuildInfos, /* fromCompaction= */ false);
     }
 
@@ -146,7 +168,7 @@ public class Utils {
      *         in which case the caller should leave the job at
      *         {@code FINISHED_REWRITING} so the operator can retry.
      */
-    public static boolean noOpPublishForForceSkip(long jobId, String reason, long watershedTxnId, long watershedGtid,
+    public static boolean noOpPublishForForceSkip(long jobId, String reason, long watershedTxnId, long commitGtid,
                                                   Map<Long, Long> commitVersionMap,
                                                   Map<Long, List<Tablet>> tabletsByPartition,
                                                   ComputeResource computeResource, boolean useAggregatePublish) {
@@ -162,12 +184,8 @@ public class Utils {
                 if (commitVersion == null) {
                     continue;
                 }
-                TxnInfoPB txnInfo = new TxnInfoPB();
-                txnInfo.txnId = watershedTxnId;
-                txnInfo.combinedTxnLog = false;
-                txnInfo.commitTime = System.currentTimeMillis() / 1000;
-                txnInfo.txnType = TxnTypePB.TXN_NORMAL;
-                txnInfo.gtid = watershedGtid;
+                TxnInfoPB txnInfo = TxnInfoHelper.forJobPublish(watershedTxnId, TxnTypePB.TXN_NORMAL,
+                        System.currentTimeMillis(), commitGtid);
                 txnInfo.noOpPublish = true;
                 publishVersion(tablets, txnInfo, commitVersion - 1, commitVersion, computeResource,
                         useAggregatePublish);
@@ -177,6 +195,88 @@ public class Utils {
             LOG.error("Fail to no-op publish for force-cancel of alter job {}: {}", jobId, e.getMessage());
             return false;
         }
+    }
+
+    /**
+     * Aborts the transaction {@code txnInfo} on {@code tabletIds} with cleanup: for each tablet, BE deletes the
+     * tablet's txn log of that transaction and the data files the log references. Only for a transaction that will
+     * never be published, since what it deletes is exactly what a publish would install.
+     *
+     * <p>Best effort: one request per node, responses not awaited. A tablet goes to its node in {@code nodeOfTablet}
+     * while that node is alive, which costs no lookup. The other tablets are looked up once, together, in batches
+     * ({@link WarehouseManager#getAllComputeNodeIdsAssignToTablets}). A tablet left without an alive node keeps its
+     * files, and so do the tablets of a batch that fails and of the batches after it: a cancel runs this on the alter
+     * scheduler thread under the job's lock, so it waits for one StarMgr timeout at most.
+     */
+    public static void abortTxnWithCleanup(Collection<Long> tabletIds, Map<Long, Long> nodeOfTablet,
+                                           TxnInfoPB txnInfo, ComputeResource computeResource) {
+        SystemInfoService clusterInfo = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
+        Map<ComputeNode, List<Long>> tabletsByNode = new HashMap<>();
+        List<Long> unplaced = new ArrayList<>();
+        for (Long tabletId : tabletIds) {
+            ComputeNode node = aliveNode(clusterInfo, nodeOfTablet.get(tabletId));
+            if (node != null) {
+                tabletsByNode.computeIfAbsent(node, k -> new ArrayList<>()).add(tabletId);
+            } else {
+                unplaced.add(tabletId);
+            }
+        }
+        int skipped = 0;
+        if (!unplaced.isEmpty()) {
+            Map<Long, List<Long>> assigned = null;
+            try {
+                assigned = GlobalStateMgr.getCurrentState().getWarehouseMgr()
+                        .getAllComputeNodeIdsAssignToTablets(computeResource, unplaced);
+            } catch (RuntimeException e) {
+                LOG.debug("fail to look up the nodes to abort txn {} on {} tablet(s)", txnInfo.txnId,
+                        unplaced.size(), e);
+            }
+            for (Long tabletId : unplaced) {
+                List<Long> nodeIds = assigned == null ? null : assigned.get(tabletId);
+                ComputeNode node = nodeIds == null ? null : nodeIds.stream()
+                        .map(nodeId -> aliveNode(clusterInfo, nodeId))
+                        .filter(Objects::nonNull)
+                        .findFirst()
+                        .orElse(null);
+                if (node == null) {
+                    skipped++;
+                } else {
+                    tabletsByNode.computeIfAbsent(node, k -> new ArrayList<>()).add(tabletId);
+                }
+            }
+        }
+        if (skipped > 0) {
+            LOG.warn("skip aborting txn {} on {} of {} tablet(s): no alive compute node is assigned to them",
+                    txnInfo.txnId, skipped, tabletIds.size());
+        }
+        for (Map.Entry<ComputeNode, List<Long>> entry : tabletsByNode.entrySet()) {
+            sendAbortTxnWithCleanup(entry.getKey(), entry.getValue(), txnInfo);
+        }
+    }
+
+    /**
+     * Sends {@code node} one request to abort {@code txnInfo} on {@code tabletIds} with cleanup; the response is not
+     * awaited. See {@link #abortTxnWithCleanup}.
+     */
+    public static void sendAbortTxnWithCleanup(ComputeNode node, List<Long> tabletIds, TxnInfoPB txnInfo) {
+        AbortTxnRequest request = new AbortTxnRequest();
+        request.tabletIds = tabletIds;
+        request.txnInfos = Lists.newArrayList(txnInfo);
+        request.skipCleanup = false;
+        try {
+            BrpcProxy.getLakeService(node.getHost(), node.getBrpcPort()).abortTxn(request);
+        } catch (Throwable e) {
+            LOG.warn("fail to send abort of txn {} for {} tablet(s) to node {}: {}", txnInfo.txnId,
+                    tabletIds.size(), node.getId(), e.getMessage());
+        }
+    }
+
+    private static ComputeNode aliveNode(SystemInfoService clusterInfo, Long nodeId) {
+        if (nodeId == null) {
+            return null;
+        }
+        ComputeNode node = clusterInfo.getBackendOrComputeNode(nodeId);
+        return node != null && node.isAlive() ? node : null;
     }
 
     public static void publishVersionBatch(@NotNull List<Tablet> tablets, List<TxnInfoPB> txnInfos,
@@ -200,6 +300,28 @@ public class Utils {
                                            Map<Long, TabletStatPB> tabletStats,
                                            List<VectorIndexBuildInfoPB> vectorIndexBuildInfos)
             throws NoAliveBackendException, RpcException {
+        publishVersionBatch(tablets, txnInfos, baseVersion, newVersion, compactionScores, tabletRanges, nodeToTablets,
+                computeResource, tabletStats, vectorIndexBuildInfos, false);
+    }
+
+    /**
+     * @param isRetryPublish see {@code PublishVersionRequest.is_retry_publish}: true when an earlier attempt of
+     *        this publish was sent and did not finish. It makes each tablet read the new version from storage on a
+     *        metacache miss, one read per tablet that is pure waste on a first attempt.
+     */
+    public static void publishVersionBatch(@NotNull List<Tablet> tablets, List<TxnInfoPB> txnInfos,
+                                           long baseVersion, long newVersion,
+                                           Map<Long, Double> compactionScores,
+                                           Map<Long, TabletRange> tabletRanges,
+                                           Map<ComputeNode, List<Long>> nodeToTablets,
+                                           ComputeResource computeResource,
+                                           Map<Long, TabletStatPB> tabletStats,
+                                           List<VectorIndexBuildInfoPB> vectorIndexBuildInfos,
+                                           boolean isRetryPublish)
+            throws NoAliveBackendException, RpcException {
+        // The brpc send is asynchronous, but this method waits for every response before
+        // returning, so the wait is what a lock would be held across.
+        BlockingCallValidator.validateNotUnderLock("lake-publish");
         WarehouseManager warehouseManager = GlobalStateMgr.getCurrentState().getWarehouseMgr();
         if (!warehouseManager.isResourceAvailable(computeResource)) {
             LOG.warn("publish version operation should be successful even if the warehouse is not exist, " +
@@ -214,9 +336,13 @@ public class Utils {
 
         // Pre-compute once per batch so per-node requests can slice cheaply.
         Map<Long, Long> batchBuiltVersions = buildTabletBuiltVersionsFromTablets(tablets);
+        boolean enableTabletWriteLog = tabletWriteLogEnabled(tablets);
 
         List<Future<PublishVersionResponse>> responseList = Lists.newArrayListWithCapacity(nodeToPublishTabletsInfo.size());
         List<ComputeNode> nodeList = Lists.newArrayListWithCapacity(nodeToPublishTabletsInfo.size());
+        // Read once so every per-node request of one batch carries the same deadline even if the
+        // config is changed while the batch is being built.
+        long timeoutMs = Config.lake_publish_version_timeout_ms;
         for (Map.Entry<ComputeNode, PublishTabletsInfo> entry : nodeToPublishTabletsInfo.entrySet()) {
             ComputeNode node = entry.getKey();
             PublishTabletsInfo publishTabletInfo = entry.getValue();
@@ -224,7 +350,8 @@ public class Utils {
             request.baseVersion = baseVersion;
             request.newVersion = newVersion;
             request.tabletIds = publishTabletInfo.getTabletIds(); // todo: limit the number of Tablets sent to a single node
-            request.timeoutMs = LakeService.TIMEOUT_PUBLISH_VERSION;
+            request.timeoutMs = timeoutMs;
+            request.isRetryPublish = isRetryPublish;
             request.txnInfos = txnInfos;
             if (!rebuildPindexTabletIds.isEmpty()) {
                 request.rebuildPindexTabletIds = rebuildPindexTabletIds;
@@ -232,8 +359,13 @@ public class Utils {
             request.reshardingTabletInfos = publishTabletInfo.getReshardingTablets();
             request.tabletBuiltVersions = sliceTabletBuiltVersions(batchBuiltVersions,
                     publishTabletInfo.getTabletIds());
+            request.enableTabletWriteLog = enableTabletWriteLog;
 
             LakeService lakeService = BrpcProxy.getLakeService(node.getHost(), node.getBrpcPort());
+            // @ProtobufRPC can only carry a compile-time constant, so the configured timeout is applied
+            // per call. It has to match the deadline the request carries: a shorter brpc wait would make
+            // FE give up while the node is still publishing. The override is consumed by this one call.
+            TalkTimeoutController.setTalkTimeout(timeoutMs);
             Future<PublishVersionResponse> future = lakeService.publishVersion(request);
             responseList.add(future);
             nodeList.add(node);
@@ -291,14 +423,50 @@ public class Utils {
                                       boolean useAggregatePublish,
                                       List<VectorIndexBuildInfoPB> vectorIndexBuildInfos)
             throws NoAliveBackendException, RpcException {
+        publishVersion(tablets, txnInfo, baseVersion, newVersion, compactionScores, tabletRanges, computeResource,
+                tabletStats, useAggregatePublish, vectorIndexBuildInfos, false);
+    }
+
+    /**
+     * @param preferSharedInitialMetadata see
+     *        {@link Utils#createSubRequestForAggregatePublish}. Meaningful only on the aggregate path:
+     *        the shared version-1 layout exists only for `file_bundling` tables, which always publish
+     *        with useAggregatePublish set.
+     */
+    public static void publishVersion(@NotNull List<Tablet> tablets, TxnInfoPB txnInfo, long baseVersion,
+                                      long newVersion, Map<Long, Double> compactionScores,
+                                      Map<Long, TabletRange> tabletRanges, ComputeResource computeResource,
+                                      Map<Long, TabletStatPB> tabletStats,
+                                      boolean useAggregatePublish,
+                                      List<VectorIndexBuildInfoPB> vectorIndexBuildInfos,
+                                      boolean preferSharedInitialMetadata)
+            throws NoAliveBackendException, RpcException {
+        publishVersion(tablets, txnInfo, baseVersion, newVersion, compactionScores, tabletRanges, computeResource,
+                tabletStats, useAggregatePublish, vectorIndexBuildInfos, preferSharedInitialMetadata, false);
+    }
+
+    /**
+     * @param isRetryPublish see {@link Utils#publishVersionBatch}; true when an earlier attempt of this publish
+     *        was sent and did not finish.
+     */
+    public static void publishVersion(@NotNull List<Tablet> tablets, TxnInfoPB txnInfo, long baseVersion,
+                                      long newVersion, Map<Long, Double> compactionScores,
+                                      Map<Long, TabletRange> tabletRanges, ComputeResource computeResource,
+                                      Map<Long, TabletStatPB> tabletStats,
+                                      boolean useAggregatePublish,
+                                      List<VectorIndexBuildInfoPB> vectorIndexBuildInfos,
+                                      boolean preferSharedInitialMetadata,
+                                      boolean isRetryPublish)
+            throws NoAliveBackendException, RpcException {
         List<TxnInfoPB> txnInfos = Lists.newArrayList(txnInfo);
         if (!useAggregatePublish) {
             publishVersionBatch(tablets, txnInfos, baseVersion, newVersion,
                     compactionScores, tabletRanges, null, computeResource, tabletStats,
-                    vectorIndexBuildInfos);
+                    vectorIndexBuildInfos, isRetryPublish);
         } else {
             aggregatePublishVersion(tablets, txnInfos, baseVersion, newVersion, compactionScores,
-                    tabletRanges, null, computeResource, tabletStats, vectorIndexBuildInfos);
+                    tabletRanges, null, computeResource, tabletStats, vectorIndexBuildInfos,
+                    preferSharedInitialMetadata, isRetryPublish);
         }
     }
 
@@ -347,11 +515,110 @@ public class Utils {
         return computeNode;
     }
 
+    /**
+     * Whether this aggregate request publishes an UNSHARE compaction -- the publish that retires a
+     * split's parent view, and therefore the one that must not be handed parent metadata to build.
+     *
+     * <p>The marker comes from the persisted transaction attachment rather than the scheduler's
+     * in-memory job map, so it stays correct when a committed UNSHARE transaction is published by a new
+     * FE leader.
+     *
+     * <p>Read across every batch already in the request, not only the one being added. One request can
+     * be filled twice ({@code PublishVersionDaemon#aggregatePublishWithCarryForward}), both batches
+     * share a single {@code parentTabletPublishInfos} list, and the carry-forward batch carries
+     * synthetic {@code TXN_EMPTY} infos that do not repeat the marker -- so a per-batch answer would let
+     * the second batch re-attach the parent view the first one correctly withheld.
+     */
+    @VisibleForTesting
+    static boolean publishesUnshareCompaction(List<TxnInfoPB> txnInfos, List<PublishVersionRequest> publishReqs) {
+        return Optional.ofNullable(txnInfos).orElseGet(List::<TxnInfoPB>of).stream()
+                .anyMatch(txnInfo -> Boolean.TRUE.equals(txnInfo.isUnshareCompaction()))
+                || Optional.ofNullable(publishReqs).orElseGet(List::<PublishVersionRequest>of).stream()
+                .flatMap(req -> Optional.ofNullable(req.getTxnInfos()).orElseGet(List::<TxnInfoPB>of).stream())
+                .anyMatch(txnInfo -> Boolean.TRUE.equals(txnInfo.isUnshareCompaction()));
+    }
+
+    /**
+     * Whether every tablet of {@code partition} resolves its {@code baseVersion} metadata from the
+     * single partition-shared initial-metadata object (tablet id 0) instead of its own per-tablet key.
+     * Sent to the BE as {@code PublishVersionRequest.prefer_shared_initial_metadata} so the
+     * publish does not have to discover the layout by probing a key that was never written. The BE
+     * applies it to that request's base-version reads only and caches nothing, so a wrong answer
+     * costs one request rather than correctness.
+     *
+     * <p>Every clause is load-bearing:
+     * <ul>
+     * <li>Only version 1 is ever shared. DDL writes that object once at partition creation; every
+     *     later version is written per tablet or into a bundle.</li>
+     * <li>{@code file_bundling} is what makes DDL write it ({@code LocalMetastore#buildPartitions}),
+     *     and it is the only creation switch this predicate keys on. A partition that has the shared layout
+     *     for any other reason reports false and keeps the BE's unhinted fallback, which resolves it
+     *     correctly at the cost of one probe per tablet.</li>
+     * <li>DDL never writes it for a range-distribution table, whose tablets each carry their own
+     *     range. A range partition created with the shared object before that still finds it
+     *     through the unhinted fallback.</li>
+     * <li>A non-zero {@code metadataSwitchVersion} means the partition predates the switch to
+     *     bundling, so its version 1 is per-tablet even though the table is bundling now.</li>
+     * <li>The object is named after tablet id 0 with no index discriminator, and all indexes of a
+     *     physical partition share one storage path, so DDL only writes it for a single-index
+     *     partition and the alter jobs never write it. Counting over {@code ALL} rather than
+     *     {@code VISIBLE} is deliberate: a schema-change / rollup shadow index is invisible to
+     *     {@code VISIBLE} exactly while its own tablets are reading their per-tablet version-1
+     *     metadata, and handing them the base index's object would return the wrong schema.</li>
+     * </ul>
+     */
+    public static boolean preferSharedInitialMetadata(OlapTable table, PhysicalPartition partition,
+                                                            long baseVersion) {
+        return table != null
+                && partition != null
+                && baseVersion == PhysicalPartition.PARTITION_INIT_VERSION
+                && table.isCloudNativeTableOrMaterializedView()
+                && Boolean.TRUE.equals(table.isFileBundling())
+                && !table.isRangeDistribution()
+                && partition.getMetadataSwitchVersion() == 0
+                && partition.getLatestMaterializedIndices(MaterializedIndex.IndexExtState.ALL).size() == 1;
+    }
+
     public static void createSubRequestForAggregatePublish(@NotNull List<Tablet> tablets, List<TxnInfoPB> txnInfos,
                                                            long baseVersion, long newVersion,
                                                            Map<ComputeNode, List<Long>> nodeToTablets,
                                                            ComputeResource computeResource,
                                                            AggregatePublishVersionRequest request)
+            throws NoAliveBackendException, RpcException {
+        createSubRequestForAggregatePublish(tablets, txnInfos, baseVersion, newVersion, nodeToTablets, computeResource,
+                request, false);
+    }
+
+    /**
+     * @param preferSharedInitialMetadata see
+     *        {@code PublishVersionRequest.prefer_shared_initial_metadata}. Only a publish that reads
+     *        the partition's EXISTING tablets at baseVersion may pass true: the normal-load path, and
+     *        tablet reshard (split / merge), which reads the old tablets. The rollup and schema-change
+     *        jobs publish shadow-index tablets that keep their own per-tablet version-1 metadata and
+     *        must leave it false.
+     */
+    public static void createSubRequestForAggregatePublish(@NotNull List<Tablet> tablets, List<TxnInfoPB> txnInfos,
+                                                           long baseVersion, long newVersion,
+                                                           Map<ComputeNode, List<Long>> nodeToTablets,
+                                                           ComputeResource computeResource,
+                                                           AggregatePublishVersionRequest request,
+                                                           boolean preferSharedInitialMetadata)
+            throws NoAliveBackendException, RpcException {
+        createSubRequestForAggregatePublish(tablets, txnInfos, baseVersion, newVersion, nodeToTablets, computeResource,
+                request, preferSharedInitialMetadata, false);
+    }
+
+    /**
+     * @param isRetryPublish see {@link Utils#publishVersionBatch}; set on every sub-request, so each node checks
+     *        its own tablets.
+     */
+    public static void createSubRequestForAggregatePublish(@NotNull List<Tablet> tablets, List<TxnInfoPB> txnInfos,
+                                                           long baseVersion, long newVersion,
+                                                           Map<ComputeNode, List<Long>> nodeToTablets,
+                                                           ComputeResource computeResource,
+                                                           AggregatePublishVersionRequest request,
+                                                           boolean preferSharedInitialMetadata,
+                                                           boolean isRetryPublish)
             throws NoAliveBackendException, RpcException {
         WarehouseManager warehouseManager = GlobalStateMgr.getCurrentState().getWarehouseMgr();
         if (!warehouseManager.isResourceAvailable(computeResource)) {
@@ -368,18 +635,23 @@ public class Utils {
 
         // Pre-compute once per batch so per-node requests can slice cheaply.
         Map<Long, Long> batchBuiltVersions = buildTabletBuiltVersionsFromTablets(tablets);
+        boolean enableTabletWriteLog = tabletWriteLogEnabled(tablets);
 
         List<ComputeNodePB> computeNodes = new ArrayList<>();
         List<PublishVersionRequest> publishReqs = new ArrayList<>();
+        // Read once, as in publishVersionBatch: the aggregator applies each sub-request's own deadline.
+        long timeoutMs = Config.lake_publish_version_timeout_ms;
         for (Map.Entry<ComputeNode, PublishTabletsInfo> entry : nodeToPublishTabletsInfo.entrySet()) {
             PublishTabletsInfo publishTabletInfo = entry.getValue();
             PublishVersionRequest singleReq = new PublishVersionRequest();
             singleReq.setBaseVersion(baseVersion);
             singleReq.setNewVersion(newVersion);
             singleReq.setTabletIds(publishTabletInfo.getTabletIds());
-            singleReq.setTimeoutMs(LakeService.TIMEOUT_PUBLISH_VERSION);
+            singleReq.setTimeoutMs(timeoutMs);
+            singleReq.isRetryPublish = isRetryPublish;
             singleReq.setTxnInfos(txnInfos);
             singleReq.setEnableAggregatePublish(true);
+            singleReq.setPreferSharedInitialMetadata(preferSharedInitialMetadata);
 
             if (!rebuildPindexTabletIds.isEmpty()) {
                 singleReq.setRebuildPindexTabletIds(rebuildPindexTabletIds);
@@ -388,9 +660,17 @@ public class Utils {
             singleReq.setReshardingTabletInfos(publishTabletInfo.getReshardingTablets());
             singleReq.setTabletBuiltVersions(sliceTabletBuiltVersions(batchBuiltVersions,
                     publishTabletInfo.getTabletIds()));
+            singleReq.setEnableTabletWriteLog(enableTabletWriteLog);
 
             ComputeNodePB computeNodePB = new ComputeNodePB();
-            computeNodePB.setHost(entry.getKey().getHost());
+            // Send the resolved IP, not the hostname: the aggregator turns each entry into a brpc
+            // stub via LakeServiceBrpcStubCache::get_stub(), whose cache key is the resolved
+            // EndPoint, so a hostname there costs one getaddrinfo per sub-request per publish with
+            // no caching on the BE side. FE serves the IP from DnsCache instead. Same convention as
+            // the query/load path (see ExecutionDAG#getBrpcIpAddress, PR #32062). getIP() returns the
+            // hostname only for a node it has not resolved yet, which degrades to the previous
+            // behavior.
+            computeNodePB.setHost(entry.getKey().getIP());
             computeNodePB.setBrpcPort(entry.getKey().getBrpcPort());
             // Record the node id so that the aggregator-selection step later can prefer
             // an aggregator that already owns at least one tablet in the batch. Without
@@ -411,6 +691,47 @@ public class Utils {
 
         request.setComputeNodes(computeNodes);
         request.setPublishReqs(publishReqs);
+
+        boolean unsharePublish = publishesUnshareCompaction(txnInfos, publishReqs);
+        // Cheapest question first: building publishedTabletIds walks every tablet in the batch, and on a
+        // cluster with no split in flight there is nothing for it to answer. Finished jobs linger in the
+        // job map for three days and would otherwise make every publish pay for them.
+        if (!unsharePublish && GlobalStateMgr.getCurrentState().getTabletReshardJobMgr().hasLiveSplitJob()) {
+            // Both halves are needed. A cross publish carries its children in reshardingTabletInfos and
+            // NOT in tabletIds (PublishTabletsInfo#addReshardingTablet only fills the former), so reading
+            // tabletIds alone would never see a split family complete -- and the version that installs
+            // the children is exactly the one a query pinned to the parent still has to be able to read.
+            Set<Long> publishedTabletIds = new HashSet<>();
+            for (PublishVersionRequest publishReq : publishReqs) {
+                if (publishReq == null) {
+                    continue;
+                }
+                publishedTabletIds.addAll(Optional.ofNullable(publishReq.getTabletIds()).orElseGet(List::of));
+                for (ReshardingTabletInfoPB reshardingInfo :
+                        Optional.ofNullable(publishReq.getReshardingTabletInfos()).orElseGet(List::of)) {
+                    if (reshardingInfo.splittingTabletInfo != null
+                            && reshardingInfo.splittingTabletInfo.getNewTabletIds() != null) {
+                        publishedTabletIds.addAll(reshardingInfo.splittingTabletInfo.getNewTabletIds());
+                    } else if (reshardingInfo.identicalTabletInfo != null) {
+                        publishedTabletIds.add(reshardingInfo.identicalTabletInfo.getNewTabletId());
+                    }
+                }
+            }
+            if (request.parentTabletPublishInfos == null) {
+                request.parentTabletPublishInfos = new ArrayList<>();
+            }
+            // aggregatePublishWithCarryForward fills one request from two batches, and a parent can be
+            // named by both, so later batches dedupe against what the earlier one already added.
+            Set<Long> existingParents = request.parentTabletPublishInfos.stream()
+                    .map(ParentTabletPublishInfoPB::getParentTabletId)
+                    .collect(java.util.stream.Collectors.toSet());
+            for (ParentTabletPublishInfoPB parentInfo : GlobalStateMgr.getCurrentState().getTabletReshardJobMgr()
+                    .collectParentPublishInfos(publishedTabletIds)) {
+                if (existingParents.add(parentInfo.getParentTabletId())) {
+                    request.parentTabletPublishInfos.add(parentInfo);
+                }
+            }
+        }
 
         if (nodeToTablets != null) {
             for (Map.Entry<ComputeNode, PublishTabletsInfo> entry : nodeToPublishTabletsInfo.entrySet()) {
@@ -437,6 +758,9 @@ public class Utils {
                                                           Map<Long, TabletStatPB> tabletStats,
                                                           List<VectorIndexBuildInfoPB> vectorIndexBuildInfos)
             throws NoAliveBackendException, RpcException {
+        // The brpc send is asynchronous, but this method waits for every response before
+        // returning, so the wait is what a lock would be held across.
+        BlockingCallValidator.validateNotUnderLock("lake-publish");
         WarehouseManager warehouseManager = GlobalStateMgr.getCurrentState().getWarehouseMgr();
         if (computeResource == null || !warehouseManager.isResourceAvailable(computeResource)) {
             LOG.warn("publish version operation should be successful even if the warehouse is not exist, " +
@@ -457,6 +781,9 @@ public class Utils {
         }
 
         LakeService lakeService = BrpcProxy.getLakeService(aggregatorNode.getHost(), aggregatorNode.getBrpcPort());
+        // Same per-call override as the non-aggregate path, see publishVersionBatch. The aggregator waits
+        // for every sub-request, each of which carries this same timeout, so FE must not wait for less.
+        TalkTimeoutController.setTalkTimeout(Config.lake_publish_version_timeout_ms);
         Future<PublishVersionResponse> future = lakeService.aggregatePublishVersion(request);
 
         try {
@@ -534,10 +861,49 @@ public class Utils {
                                                Map<Long, TabletStatPB> tabletStats,
                                                List<VectorIndexBuildInfoPB> vectorIndexBuildInfos)
             throws NoAliveBackendException, RpcException {
+        aggregatePublishVersion(tablets, txnInfos, baseVersion, newVersion, compactionScores, tabletRanges,
+                nodeToTablets, computeResource, tabletStats, vectorIndexBuildInfos, false);
+    }
+
+    /**
+     * @param preferSharedInitialMetadata see
+     *        {@link Utils#createSubRequestForAggregatePublish}; only the normal-load and tablet-reshard
+     *        publish paths may pass true.
+     */
+    public static void aggregatePublishVersion(@NotNull List<Tablet> tablets, List<TxnInfoPB> txnInfos,
+                                               long baseVersion, long newVersion,
+                                               Map<Long, Double> compactionScores,
+                                               Map<Long, TabletRange> tabletRanges,
+                                               Map<ComputeNode, List<Long>> nodeToTablets,
+                                               ComputeResource computeResource,
+                                               Map<Long, TabletStatPB> tabletStats,
+                                               List<VectorIndexBuildInfoPB> vectorIndexBuildInfos,
+                                               boolean preferSharedInitialMetadata)
+            throws NoAliveBackendException, RpcException {
+        aggregatePublishVersion(tablets, txnInfos, baseVersion, newVersion, compactionScores, tabletRanges,
+                nodeToTablets, computeResource, tabletStats, vectorIndexBuildInfos, preferSharedInitialMetadata, false);
+    }
+
+    /**
+     * @param isRetryPublish see {@link Utils#publishVersionBatch}; true when an earlier attempt of this publish
+     *        was sent and did not finish.
+     */
+    public static void aggregatePublishVersion(@NotNull List<Tablet> tablets, List<TxnInfoPB> txnInfos,
+                                               long baseVersion, long newVersion,
+                                               Map<Long, Double> compactionScores,
+                                               Map<Long, TabletRange> tabletRanges,
+                                               Map<ComputeNode, List<Long>> nodeToTablets,
+                                               ComputeResource computeResource,
+                                               Map<Long, TabletStatPB> tabletStats,
+                                               List<VectorIndexBuildInfoPB> vectorIndexBuildInfos,
+                                               boolean preferSharedInitialMetadata,
+                                               boolean isRetryPublish)
+            throws NoAliveBackendException, RpcException {
         AggregatePublishVersionRequest request = new AggregatePublishVersionRequest();
         try {
             createSubRequestForAggregatePublish(tablets, txnInfos, baseVersion, newVersion,
-                                                nodeToTablets, computeResource, request);
+                                                nodeToTablets, computeResource, request,
+                                                preferSharedInitialMetadata, isRetryPublish);
             sendAggregatePublishVersionRequest(request, baseVersion, computeResource, compactionScores,
                                                tabletRanges, tabletStats, vectorIndexBuildInfos);
         } catch (Exception e) {
@@ -558,6 +924,9 @@ public class Utils {
     public static void publishLogVersionBatch(@NotNull List<Tablet> tablets, List<TxnInfoPB> txns, List<Long> versions,
                                               ComputeResource computeResource)
             throws NoAliveBackendException, RpcException {
+        // The brpc send is asynchronous, but this method waits for every response before
+        // returning, so the wait is what a lock would be held across.
+        BlockingCallValidator.validateNotUnderLock("lake-publish");
         Map<ComputeNode, List<Long>> nodeToTablets = new HashMap<>();
 
         WarehouseManager warehouseManager = GlobalStateMgr.getCurrentState().getWarehouseMgr();
@@ -616,6 +985,23 @@ public class Utils {
         }
 
         return Optional.of(node.getWarehouseId());
+    }
+
+    // Whether the table of |tablets| set enable_tablet_write_log. Every tablet of one publish belongs to one table, so
+    // the first tablet answers for the batch: one lookup per publish, not one per tablet. A tablet the inverted index
+    // no longer knows, or a table dropped in between, reads as false and leaves the decision to the CN's config.
+    private static boolean tabletWriteLogEnabled(List<Tablet> tablets) {
+        if (tablets.isEmpty()) {
+            return false;
+        }
+        TabletMeta tabletMeta =
+                GlobalStateMgr.getCurrentState().getTabletInvertedIndex().getTabletMeta(tablets.get(0).getId());
+        if (tabletMeta == null) {
+            return false;
+        }
+        Table table = GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(tabletMeta.getDbId(), tabletMeta.getTableId());
+        return table instanceof OlapTable olapTable && olapTable.enableTabletWriteLog();
     }
 
     // Build a per-batch map of tabletId -> vectorIndexBuiltVersion from the Tablet objects

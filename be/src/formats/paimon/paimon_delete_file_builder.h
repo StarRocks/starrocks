@@ -28,20 +28,21 @@ public:
     explicit PaimonDeleteFileBuilder(FileSystem* fs) : _fs(fs) {}
     ~PaimonDeleteFileBuilder() = default;
     StatusOr<DeletionBitmapPtr> build(const TPaimonDeletionFile& paimon_deletion_file);
+    // Bytes read from the deletion file by build(); it reads the file system directly, not the DataCache.
+    int64_t bytes_read() const { return _bytes_read; }
 
 private:
-    uint32_t swap_endian32(uint32_t val) {
-        return ((val << 24) & 0xFF000000) | ((val << 8) & 0x00FF0000) | ((val >> 8) & 0x0000FF00) |
-               ((val >> 24) & 0x000000FF);
-    }
-
     FileSystem* _fs;
+    int64_t _bytes_read = 0;
 
     // Structure of a deletion file is: 1 byte version num + n * {4 bytes deletion vector length + 4 bytes magic num
     // + (length - 4) bytes bitmap + 4 bytes CRC num}, n is equal to num of data files
-    const int32_t MAGIC_NUMBER = 1581511376;
-    const int32_t MAGIC_NUMBER_LENGTH = 4;
-    const int32_t BITMAP_SIZE_LENGTH = 4;
+    static constexpr int32_t MAGIC_NUMBER = 1581511376;
+    static constexpr int32_t MAGIC_NUMBER_64 = 1681511377;
+    static constexpr int32_t MAGIC_NUMBER_LENGTH = 4;
+    static constexpr int32_t BITMAP_SIZE_LENGTH = 4;
+    static constexpr int32_t CRC_LENGTH = 4;
+    static constexpr int32_t MIN_SERIALIZED_BITMAP_LENGTH = 8;
 };
 
 } // namespace starrocks::formats

@@ -52,7 +52,7 @@ public:
     // stale version, then incremental rowsets in the version range from the cached version till required version
     // should be read out and merged with the cache result, here from_version is cached version.
     void set_from_version(int64_t from_version) { _from_version = from_version; }
-    int64_t from_version() { return _from_version; }
+    int64_t from_version() const { return _from_version; }
 
     void set_rowsets(const std::vector<BaseRowsetSharedPtr>& rowsets) { _rowsets = &rowsets; }
     void set_delta_rowsets(std::vector<BaseRowsetSharedPtr>&& delta_rowsets) {
@@ -101,6 +101,7 @@ using Morsels = std::vector<MorselPtr>;
 class ScanMorsel : public ScanMorselX {
 public:
     ScanMorsel(int32_t plan_node_id, const TScanRange& scan_range);
+    ScanMorsel(int32_t plan_node_id, TScanRange&& scan_range);
     ScanMorsel(int32_t plan_node_id, const TScanRangeParams& scan_range);
     ~ScanMorsel() override;
 
@@ -131,9 +132,14 @@ public:
 
     static void build_scan_morsels(int node_id, const std::vector<TScanRangeParams>& scan_ranges,
                                    bool accept_empty_scan_ranges, pipeline::Morsels* morsels, bool* has_more_morsel);
+    // Moves each scan range into its morsel instead of copying it.
+    static void build_scan_morsels(int node_id, std::vector<TScanRangeParams>&& scan_ranges,
+                                   bool accept_empty_scan_ranges, pipeline::Morsels* morsels, bool* has_more_morsel);
     static bool has_more_scan_ranges(const std::vector<TScanRangeParams>& scan_ranges);
 
 private:
+    void _init_owner();
+
     std::unique_ptr<TScanRange> _scan_range;
     ScanSplitContextPtr _split_context = nullptr;
     bool _has_owner_id = false;

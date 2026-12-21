@@ -14,12 +14,14 @@
 
 #include "data_workflows/load/tablet_writer/load_channel.h"
 
+#include <cerrno>
 #include <memory>
 
 #include "base/compression/block_compression.h"
 #include "base/container/lru_cache.h"
 #include "base/string/faststring.h"
 #include "base/testutil/sync_point.h"
+#include "column/serde/encode_level.h"
 #include "common/config_exec_flow_fwd.h"
 #include "common/config_ingest_fwd.h"
 #include "common/runtime_profile.h"
@@ -47,6 +49,18 @@
     } while (false)
 
 namespace starrocks {
+
+namespace {
+// Encode-level bits this BE can decode in the ChunkPB of an incoming tablet sink chunk.
+//
+// This is both what open() advertises to the sender and what _deserialize_chunk() is willing to
+// apply, which is what keeps the two from ever disagreeing: a sender only sets a bit we advertised,
+// and we only honor a bit we would have advertised. enable_load_chunk_all_null_encoding is
+// immutable for the life of the process precisely so that this stays true mid-load.
+int supported_chunk_encode_level() {
+    return config::enable_load_chunk_all_null_encoding ? serde::ENCODE_ALL_NULL : 0;
+}
+} // namespace
 
 LoadChannel::LoadChannel(LoadChannelMgr* mgr, LakeTabletManager* lake_tablet_mgr, DiagnoseDaemon* diagnose_daemon,
                          BrpcStubCache* brpc_stub_cache, const UniqueId& load_id, int64_t txn_id,
@@ -128,8 +142,8 @@ void LoadChannel::open(const LoadChannelOpenContext& open_context) {
             _schema = std::make_shared<OlapTableSchemaParam>();
             RETURN_RESPONSE_IF_ERROR(_schema->init(request.schema()), response);
         }
-        if (_row_desc == nullptr) {
-            _row_desc = std::make_unique<RowDescriptor>(_schema->tuple_desc());
+        if (_record_desc == nullptr) {
+            _record_desc = std::make_unique<RecordDescriptor>(_schema->tuple_desc());
         }
         auto it = _tablets_channels.find(key);
         if (it == _tablets_channels.end()) {
@@ -175,6 +189,9 @@ void LoadChannel::open(const LoadChannelOpenContext& open_context) {
     if (config::enable_load_colocate_mv) {
         response->set_is_repeated_chunk(true);
     }
+    // Tell the sender which encode-level bits it may use. Always set, including 0: an unset field
+    // is how the sender recognizes a BE that predates the negotiation and can only read level 0.
+    response->set_supported_chunk_encode_level(supported_chunk_encode_level());
     int64_t cost_ms = (MonotonicNanos() - start_time_ns) / 1000000;
     _check_and_log_timeout_rpc("tablet writer open", cost_ms, request.timeout_ms());
 }
@@ -210,9 +227,7 @@ void LoadChannel::add_chunk(const PTabletWriterAddChunkRequest& request, PTablet
     faststring uncompressed_buffer;
     Chunk chunk;
     if (request.has_chunk()) {
-        auto& pchunk = request.chunk();
-        RETURN_RESPONSE_IF_ERROR(_build_chunk_meta(pchunk), response);
-        RETURN_RESPONSE_IF_ERROR(_deserialize_chunk(pchunk, chunk, &uncompressed_buffer), response);
+        RETURN_RESPONSE_IF_ERROR(_deserialize_request_chunk(request, chunk, &uncompressed_buffer), response);
         _add_chunk(&chunk, nullptr, request, response);
     } else {
         _add_chunk(nullptr, nullptr, request, response);
@@ -248,9 +263,7 @@ void LoadChannel::add_chunks(const PTabletWriterAddChunksRequest& req, PTabletWr
 
         if (i == 0 && request.has_chunk()) {
             chunk = std::make_unique<Chunk>();
-            auto& pchunk = request.chunk();
-            RETURN_RESPONSE_IF_ERROR(_build_chunk_meta(pchunk), response);
-            RETURN_RESPONSE_IF_ERROR(_deserialize_chunk(pchunk, *chunk, &uncompressed_buffer), response);
+            RETURN_RESPONSE_IF_ERROR(_deserialize_request_chunk(request, *chunk, &uncompressed_buffer), response);
         }
         _add_chunk(chunk.get(), &watch, request, response);
 
@@ -273,11 +286,19 @@ void LoadChannel::add_chunks(const PTabletWriterAddChunksRequest& req, PTabletWr
 }
 
 void LoadChannel::add_segment(brpc::Controller* cntl, const PTabletWriterAddSegmentRequest* request,
-                              PTabletWriterAddSegmentResult* response, google::protobuf::Closure* done) {
+                              PTabletWriterAddSegmentResult* response, google::protobuf::Closure* done,
+                              const timespec& deadline) {
     ClosureGuard closure_guard(done);
     _num_segment++;
     TabletsChannelKey key(request->id(), request->sink_id(), request->index_id());
-    auto channel = get_tablets_channel(key);
+    auto channel_or = get_tablets_channel_until(key, deadline);
+    if (!channel_or.ok()) {
+        const auto& st = channel_or.status();
+        LOG(WARNING) << st << ", tablet_id: " << request->tablet_id();
+        st.to_protobuf(response->mutable_status());
+        return;
+    }
+    auto channel = std::move(channel_or).value();
     if (channel == nullptr) {
         LOG(WARNING) << "cannot find the tablets channel associated with the key " << key.to_string();
         response->mutable_status()->set_status_code(TStatusCode::INTERNAL_ERROR);
@@ -292,7 +313,7 @@ void LoadChannel::add_segment(brpc::Controller* cntl, const PTabletWriterAddSegm
         return;
     }
 
-    local_tablets_channel->add_segment(cntl, request, response, done);
+    local_tablets_channel->add_segment(cntl, request, response, done, deadline);
     closure_guard.release();
 }
 
@@ -339,6 +360,20 @@ void LoadChannel::_remove_tablets_channel(const TabletsChannelKey& key) {
     }
 }
 
+StatusOr<std::shared_ptr<TabletsChannel>> LoadChannel::get_tablets_channel_until(const TabletsChannelKey& key,
+                                                                                 const timespec& deadline) {
+    const int rc = bthread_mutex_timedlock(_lock.native_handler(), &deadline);
+    if (rc != 0) {
+        auto message = fmt::format(
+                "failed to acquire LoadChannel::_lock for segment replication, txn_id: {}, channel: {}, error code: {}",
+                _txn_id, key.to_string(), rc);
+        return rc == ETIMEDOUT ? Status::TimedOut(message) : Status::InternalError(message);
+    }
+    std::lock_guard l(_lock, std::adopt_lock);
+    auto it = _tablets_channels.find(key);
+    return it != _tablets_channels.end() ? it->second : nullptr;
+}
+
 std::shared_ptr<TabletsChannel> LoadChannel::get_tablets_channel(const TabletsChannelKey& key) {
     std::lock_guard l(_lock);
     auto it = _tablets_channels.find(key);
@@ -357,22 +392,50 @@ Status LoadChannel::_build_chunk_meta(const ChunkPB& pb_chunk) {
     if (_has_chunk_meta.load(std::memory_order_acquire)) {
         return Status::OK();
     }
-    if (_row_desc == nullptr) {
+    if (_record_desc == nullptr) {
         return Status::InternalError(fmt::format("load channel not open yet, load id: {}", _load_id.to_string()));
     }
-    StatusOr<serde::ProtobufChunkMeta> res = serde::build_protobuf_chunk_meta(*_row_desc, pb_chunk);
+    StatusOr<serde::ProtobufChunkMeta> res = serde::build_protobuf_chunk_meta(*_record_desc, pb_chunk);
     if (!res.ok()) return res.status();
     _chunk_meta = std::move(res).value();
     _has_chunk_meta.store(true, std::memory_order_release);
     return Status::OK();
 }
 
-Status LoadChannel::_deserialize_chunk(const ChunkPB& pchunk, Chunk& chunk, faststring* uncompressed_buffer) {
+Status LoadChannel::_deserialize_request_chunk(const PTabletWriterAddChunkRequest& request, Chunk& chunk,
+                                               faststring* uncompressed_buffer) {
+    const ChunkPB& pchunk = request.chunk();
+    if (!request.flexible_column_subset()) {
+        RETURN_IF_ERROR(_build_chunk_meta(pchunk));
+        return _deserialize_chunk(_chunk_meta, pchunk, chunk, uncompressed_buffer);
+    }
+    // Flexible partial update: each chunk holds its own subset of the load's columns, so each is read with the
+    // meta it carries. The types come from the schema of the channel, like those of the first chunk's meta.
+    if (!_has_slot_types.load(std::memory_order_acquire)) {
+        std::lock_guard l(_chunk_meta_lock);
+        if (!_has_slot_types.load(std::memory_order_acquire)) {
+            if (_record_desc == nullptr) {
+                return Status::InternalError(
+                        fmt::format("load channel not open yet, load id: {}", _load_id.to_string()));
+            }
+            for (const SlotDescriptor* slot : _record_desc->slots()) {
+                _slot_types.emplace(slot->id(), slot->type());
+            }
+            _has_slot_types.store(true, std::memory_order_release);
+        }
+    }
+    ASSIGN_OR_RETURN(auto meta, serde::build_protobuf_chunk_meta(_slot_types, pchunk));
+    return _deserialize_chunk(meta, pchunk, chunk, uncompressed_buffer);
+}
+
+Status LoadChannel::_deserialize_chunk(const serde::ProtobufChunkMeta& meta, const ChunkPB& pchunk, Chunk& chunk,
+                                       faststring* uncompressed_buffer) {
     COUNTER_UPDATE(_deserialize_chunk_count, 1);
     SCOPED_TIMER(_deserialize_chunk_timer);
     if (pchunk.compress_type() == CompressionTypePB::NO_COMPRESSION) {
         TRY_CATCH_BAD_ALLOC({
-            serde::ProtobufChunkDeserializer des(_chunk_meta);
+            serde::ProtobufChunkDeserializer des(meta, &pchunk, supported_chunk_encode_level(),
+                                                 /*all_null_negotiated=*/true);
             StatusOr<Chunk> res = des.deserialize(pchunk.data());
             if (!res.ok()) return res.status();
             chunk = std::move(res).value();
@@ -390,7 +453,8 @@ Status LoadChannel::_deserialize_chunk(const ChunkPB& pchunk, Chunk& chunk, fast
         {
             TRY_CATCH_BAD_ALLOC({
                 std::string_view buff(reinterpret_cast<const char*>(uncompressed_buffer->data()), uncompressed_size);
-                serde::ProtobufChunkDeserializer des(_chunk_meta);
+                serde::ProtobufChunkDeserializer des(meta, &pchunk, supported_chunk_encode_level(),
+                                                     /*all_null_negotiated=*/true);
                 StatusOr<Chunk> res = Status::OK();
                 TRY_CATCH_BAD_ALLOC(res = des.deserialize(buff));
                 if (!res.ok()) return res.status();

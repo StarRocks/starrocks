@@ -58,6 +58,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.OptionalLong;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 
@@ -137,6 +139,24 @@ public interface IcebergCatalog extends MemoryTrackable {
     void renameTable(ConnectContext context, String dbName, String tblName, String newTblName) throws StarRocksConnectorException;
 
     Table getTable(ConnectContext context, String dbName, String tableName) throws StarRocksConnectorException;
+
+    /**
+     * The table as the catalog serves it now, never from a table cache: for a caller that needs what the
+     * catalog vends at this moment, such as a running scan whose vended credentials are about to expire.
+     */
+    default Table getTableUncached(ConnectContext context, String dbName, String tableName)
+            throws StarRocksConnectorException {
+        return getTable(context, dbName, tableName);
+    }
+
+    /**
+     * When {@code table}, as getTable returned it, was loaded from the catalog, or empty if unknown. Without a
+     * table cache it was loaded for the query being planned, at about {@code nowMs}.
+     */
+    default OptionalLong tableLoadedAtMs(ConnectContext context, String dbName, String tableName, Table table,
+                                         long nowMs) {
+        return OptionalLong.of(nowMs);
+    }
 
     default boolean tableExists(ConnectContext context, String dbName, String tableName) throws StarRocksConnectorException {
         try {
@@ -266,6 +286,16 @@ public interface IcebergCatalog extends MemoryTrackable {
     default void invalidateCache(String dbName, String tableName) {
     }
 
+    /** Releases clients and threads owned by this catalog; called when its connector shuts down. */
+    default void shutdown() {
+    }
+
+    // The columns of `columnNames` (in `schema`) whose file statistics a scan of `table` serves from the manifest
+    // cache, so requesting them costs neither a manifest re-read nor cache memory. None without a manifest cache.
+    default Set<String> statsColumnsKeptByManifestCache(Table table, Schema schema, Set<String> columnNames) {
+        return Set.of();
+    }
+
     default StarRocksIcebergTableScan getTableScan(Table table, StarRocksIcebergTableScanContext srScanContext) {
         return new StarRocksIcebergTableScan(
                 table,
@@ -347,6 +377,11 @@ public interface IcebergCatalog extends MemoryTrackable {
                                     UNPARTITIONED_EQUALITY_DELETE_FILE_COUNT_COLUMN_INDEX,
                                     EMPTY_PARTITION_NAME);
                             partition = new Partition(lastUpdated, version);
+                            partition.setRecordCount(readPartitionLong(row, UNPARTITIONED_RECORD_COUNT_COLUMN_INDEX));
+                            partition.setPositionDeleteRecordCount(
+                                    readPartitionLong(row, UNPARTITIONED_POSITION_DELETE_RECORD_COUNT_COLUMN_INDEX));
+                            partition.setEqualityDeleteRecordCount(
+                                    readPartitionLong(row, UNPARTITIONED_EQUALITY_DELETE_RECORD_COUNT_COLUMN_INDEX));
                             break;
                         }
                     }
@@ -405,6 +440,14 @@ public interface IcebergCatalog extends MemoryTrackable {
                                     PARTITION_EQUALITY_DELETE_FILE_COUNT_COLUMN_INDEX,
                                     partitionName);
                             Partition partition = new Partition(lastUpdated, version, specId);
+                            partition.setRecordCount(readPartitionLong(row, PARTITION_RECORD_COUNT_COLUMN_INDEX));
+                            partition.setPositionDeleteRecordCount(
+                                    readPartitionLong(row, PARTITION_POSITION_DELETE_RECORD_COUNT_COLUMN_INDEX));
+                            partition.setEqualityDeleteRecordCount(
+                                    readPartitionLong(row, PARTITION_EQUALITY_DELETE_RECORD_COUNT_COLUMN_INDEX));
+                            partition.setDataFileCount(readPartitionNumber(row, PARTITION_FILE_COUNT_COLUMN_INDEX));
+                            partition.setDataFileSizeInBytes(
+                                    readPartitionNumber(row, PARTITION_TOTAL_DATA_FILE_SIZE_COLUMN_INDEX));
                             partitionMap.put(partitionName, partition);
                         }
                     }
@@ -414,6 +457,33 @@ public interface IcebergCatalog extends MemoryTrackable {
             }
         }
         return partitionMap;
+    }
+
+    // Reads a long column (e.g. record_count, *_delete_record_count) from a PARTITIONS metadata-table row.
+    // Returns -1 (unknown) on any absence/error, so callers degrade gracefully rather than failing.
+    private long readPartitionLong(StructLike row, int columnIndex) {
+        if (row == null) {
+            return -1;
+        }
+        try {
+            Long recordCount = row.get(columnIndex, Long.class);
+            return recordCount == null ? -1 : recordCount;
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    // file_count is an int column and total_data_file_size_in_bytes a long one; read either as a long.
+    private long readPartitionNumber(StructLike row, int columnIndex) {
+        if (row == null) {
+            return -1;
+        }
+        try {
+            Number value = row.get(columnIndex, Number.class);
+            return value == null ? -1 : value.longValue();
+        } catch (Exception e) {
+            return -1;
+        }
     }
 
     private long getPartitionLastUpdatedTime(IcebergTable icebergTable, StructLike row,

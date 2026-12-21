@@ -15,6 +15,7 @@
 #include "orchestration/fragment_executor.h"
 
 #include <optional>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -24,31 +25,34 @@
 #include "common/config_exec_flow_fwd.h"
 #include "common/config_exec_fwd.h"
 #include "common/runtime_profile.h"
+#include "common/util/thrift_util.h"
 #include "compute_env/compute_env.h"
 #include "compute_env/data_stream/data_stream_mgr.h"
 #include "compute_env/global_dict/fragment_dict_state.h"
+#include "compute_env/load/load_stream_mgr.h"
 #include "compute_env/load/stream_context_mgr.h"
 #include "compute_env/load/stream_load_context.h"
 #include "compute_env/load/stream_load_context_handle.h"
+#include "compute_env/load/stream_load_metrics.h"
+#include "compute_env/load/stream_load_pipe_attachment.h"
 #include "compute_env/pipeline/driver_limiter.h"
+#include "compute_env/query/query_remote_read.h"
 #include "compute_env/workgroup/pipeline_executor_set.h"
 #include "compute_env/workgroup/work_group.h"
 #include "compute_env/workgroup/work_group_manager.h"
 #include "connector_primitive/data_source_provider.h"
-#include "exec/batch_write/batch_write_mgr.h"
+#include "data_sink/exchange/data_stream_sender.h"
+#include "data_workflows/load/batch_write/batch_write_mgr.h"
 #include "exec/capture_version_node.h"
 #include "exec/cross_join_node.h"
-#include "exec/data_sinks/data_stream_sender.h"
-#include "exec/data_sinks/result_sink.h"
-#include "exec/data_sinks/tablet_sink.h"
 #include "exec/exchange_node.h"
 #include "exec/exec_env.h"
 #include "exec/exec_factory.h"
 #include "exec/hash_join_node.h"
 #include "exec/lookup_node.h"
-#include "exec/olap_scan_node.h"
 #include "exec/pipeline/adaptive/collect_stats_event.h"
 #include "exec/pipeline/fragment_context.h"
+#include "exec/pipeline/fragment_context_cancel.h"
 #include "exec/pipeline/pipeline_builder.h"
 #include "exec/pipeline/pipeline_builder_operators.h"
 #include "exec/pipeline/pipeline_driver_instantiator.h"
@@ -67,10 +71,15 @@
 #include "exec_primitive/pipeline/pipeline_fwd.h"
 #include "exec_primitive/pipeline/primitives/driver_executor.h"
 #include "exec_primitive/pipeline/scan/scan_morsel.h"
+#include "exec_primitive/runtime_filter/runtime_filter_helper.h"
+#include "exec_primitive/runtime_filter/runtime_filter_probe.h"
 #include "gutil/casts.h"
 #include "gutil/map_util.h"
+#include "orchestration/routine_load_task_executor.h"
 #include "runtime/descriptors.h"
 #include "runtime/descriptors_ext.h"
+#include "runtime/fragment_attachment.h"
+#include "runtime/kafka_scan_range_report.h"
 #include "runtime/runtime_filter_query_lifecycle.h"
 
 namespace starrocks::orchestration {
@@ -84,7 +93,7 @@ using WorkGroupPtr = workgroup::WorkGroupPtr;
 using PipelineGroupMap = std::unordered_map<SourceOperatorFactory*, std::vector<Pipeline*>>;
 
 /// FragmentExecutor.
-FragmentExecutor::FragmentExecutor() {
+FragmentExecutor::FragmentExecutor(BatchWriteMgr* batch_write_mgr) : _batch_write_mgr(batch_write_mgr) {
     _fragment_start_time = MonotonicNanos();
 }
 
@@ -352,10 +361,10 @@ int FragmentExecutor::_calc_query_expired_seconds(const UnifiedExecPlanFragmentP
 
 // Mark every scan whose output is reduced by a row-filtering operator (a SELECT carrying a residual
 // predicate that could not be pushed into the scan) sitting ABOVE it but below the TopN limit. An ANN
-// top-k scan consumes this so its filter resolver uses the exact brute-force path instead of a
-// segment-level k-limit that would under-return. This observes the real execution tree (not a planner
-// heuristic), so it stays correct regardless of how single-column predicates are placed. A TopN resets
-// the marker: a filter above the limit is applied post-limit and cannot break completeness.
+// top-k scan consumes this so its filter resolver can apply the configured underfill fallback policy.
+// This observes the real execution tree (not a planner heuristic), so the marker stays accurate
+// regardless of how single-column predicates are placed. A TopN resets the marker: a filter above the
+// limit is applied post-limit and cannot affect the scan's top-k completeness.
 static void mark_filtered_above_scans(ExecNode* node, bool saw_filter) {
     switch (node->type()) {
     case TPlanNodeType::SORT_NODE:
@@ -375,41 +384,6 @@ static void mark_filtered_above_scans(ExecNode* node, bool saw_filter) {
     for (auto* child : node->children()) {
         mark_filtered_above_scans(child, saw_filter);
     }
-}
-
-static void collect_non_broadcast_rf_ids(const ExecNode* node, std::unordered_set<int32_t>& filter_ids) {
-    for (const auto* child : node->children()) {
-        collect_non_broadcast_rf_ids(child, filter_ids);
-    }
-    if (node->type() == TPlanNodeType::HASH_JOIN_NODE) {
-        const auto* join_node = down_cast<const HashJoinNode*>(node);
-        if (join_node->distribution_mode() != TJoinDistributionMode::BROADCAST) {
-            for (const auto* rf : join_node->build_runtime_filters()) {
-                filter_ids.insert(rf->filter_id());
-            }
-        }
-    }
-}
-
-static std::unordered_set<int32_t> collect_broadcast_join_right_offsprings(
-        const ExecNode* node, BroadcastJoinRightOffsprings& broadcast_join_right_offsprings) {
-    std::vector<std::unordered_set<int32_t>> offsprings_per_child;
-    std::unordered_set<int32_t> offsprings;
-    offsprings_per_child.reserve(node->children().size());
-    for (const auto* child : node->children()) {
-        auto child_offspring = collect_broadcast_join_right_offsprings(child, broadcast_join_right_offsprings);
-        offsprings.insert(child_offspring.begin(), child_offspring.end());
-        offsprings_per_child.push_back(std::move(child_offspring));
-    }
-    offsprings.insert(node->id());
-    if (node->type() == TPlanNodeType::HASH_JOIN_NODE) {
-        const auto* join_node = down_cast<const HashJoinNode*>(node);
-        if (join_node->distribution_mode() == TJoinDistributionMode::BROADCAST &&
-            join_node->can_generate_global_runtime_filter()) {
-            broadcast_join_right_offsprings.insert(offsprings_per_child[1].begin(), offsprings_per_child[1].end());
-        }
-    }
-    return offsprings;
 }
 
 Status FragmentExecutor::add_scan_ranges_partition_values(RuntimeState* runtime_state,
@@ -488,13 +462,6 @@ Status FragmentExecutor::_prepare_exec_plan(ExecEnv* exec_env, const UnifiedExec
     RETURN_IF_ERROR(ExecFactory::create_tree(runtime_state, obj_pool, _fragment_ctx->tplan(), desc_tbl,
                                              &_fragment_ctx->plan()));
     ExecNode* plan = _fragment_ctx->plan();
-    std::unordered_set<int32_t> filter_ids;
-    collect_non_broadcast_rf_ids(plan, filter_ids);
-    runtime_state->set_non_broadcast_rf_ids(std::move(filter_ids));
-    BroadcastJoinRightOffsprings broadcast_join_right_offsprings_map;
-    collect_broadcast_join_right_offsprings(plan, broadcast_join_right_offsprings_map);
-    runtime_state->set_broadcast_join_right_offsprings(std::move(broadcast_join_right_offsprings_map));
-    plan->push_down_join_runtime_filter_recursively(runtime_state);
     std::vector<TupleSlotMapping> empty_mappings;
     plan->push_down_tuple_slot_mappings(runtime_state, empty_mappings);
     runtime_state->set_fragment_root_id(plan->id());
@@ -561,6 +528,8 @@ Status FragmentExecutor::_prepare_exec_plan(ExecEnv* exec_env, const UnifiedExec
 
         if (scan_ranges_per_driver_seq.empty()) {
             _fragment_ctx->set_enable_cache(false);
+        } else {
+            _fragment_ctx->set_has_per_driver_scan_ranges();
         }
 
         bool should_compute_cache_key_prefix = _fragment_ctx->enable_cache() &&
@@ -653,6 +622,59 @@ Status FragmentExecutor::_prepare_exec_plan(ExecEnv* exec_env, const UnifiedExec
 
 Status FragmentExecutor::_prepare_stream_load_pipe(ExecEnv* exec_env, const UnifiedExecPlanFragmentParams& request) {
     const TExecPlanFragmentParams& unique_request = request.unique();
+    if (request.common().query_options.query_type == TQueryType::LOAD) {
+        std::vector<std::unique_ptr<FragmentAttachment>> attachments;
+        auto bind_pipes = [&](const std::vector<TScanRangeParams>& scan_ranges) -> Status {
+            for (const auto& scan_range : scan_ranges) {
+                if (!scan_range.scan_range.__isset.broker_scan_range) {
+                    continue;
+                }
+                const auto& broker_range = scan_range.scan_range.broker_scan_range;
+                // Channel and merge-commit inputs are prepared below with StreamLoadContextHandle.
+                if (broker_range.__isset.channel_id) {
+                    continue;
+                }
+                // Kafka scan ranges get their pipes registered and attached later, by _prepare_kafka_scan_ranges.
+                if (broker_range.__isset.kafka_scan_range) {
+                    continue;
+                }
+                for (const auto& range : broker_range.ranges) {
+                    if (range.file_type != TFileType::FILE_STREAM) {
+                        continue;
+                    }
+                    auto pipe = exec_env->load_stream_mgr()->get(range.load_id);
+                    if (pipe == nullptr) {
+                        auto status = Status::InternalError("Invalid or outdated load id " + print_id(range.load_id));
+                        for (const auto& attachment : attachments) {
+                            attachment->close(status);
+                        }
+                        return status;
+                    }
+                    attachments.emplace_back(std::make_unique<StreamLoadPipeAttachment>(std::move(pipe)));
+                }
+            }
+            return Status::OK();
+        };
+        for (const auto& [node_id, scan_ranges] : unique_request.params.per_node_scan_ranges) {
+            if (request.per_driver_seq_scan_ranges_of_node(node_id).empty()) {
+                RETURN_IF_ERROR(bind_pipes(scan_ranges));
+            }
+        }
+        if (unique_request.params.__isset.node_to_per_driver_seq_scan_ranges) {
+            for (const auto& [node_id, per_driver_ranges] : unique_request.params.node_to_per_driver_seq_scan_ranges) {
+                for (const auto& [driver_seq, scan_ranges] : per_driver_ranges) {
+                    RETURN_IF_ERROR(bind_pipes(scan_ranges));
+                }
+            }
+        }
+        // FE creates one input mode per fragment: existing BE-local pipes or channel inputs.
+        // Channel-only fragments fall through to StreamLoadContextHandle preparation below.
+        if (!attachments.empty()) {
+            _fragment_ctx->set_fragment_attachments(std::move(attachments));
+            return Status::OK();
+        }
+    }
+
     if (!unique_request.params.__isset.node_to_per_driver_seq_scan_ranges) {
         return Status::OK();
     }
@@ -703,13 +725,14 @@ Status FragmentExecutor::_prepare_stream_load_pipe(ExecEnv* exec_env, const Unif
                         broker_scan_range.__isset.enable_batch_write && broker_scan_range.enable_batch_write;
                 StreamLoadContext* ctx = nullptr;
                 if (is_batch_write) {
-                    auto* batch_write_mgr = exec_env->batch_write_mgr();
-                    ASSIGN_OR_RETURN(ctx, BatchWriteMgr::create_and_register_pipe(
-                                                  exec_env, batch_write_mgr, db_name, table_name,
-                                                  broker_scan_range.batch_write_parameters, label, txn_id, load_id,
-                                                  broker_scan_range.batch_write_interval_ms));
+                    if (_batch_write_mgr == nullptr) {
+                        return Status::ServiceUnavailable("Batch write manager is unavailable");
+                    }
+                    ASSIGN_OR_RETURN(ctx, _batch_write_mgr->create_and_register_pipe(
+                                                  db_name, table_name, broker_scan_range.batch_write_parameters, label,
+                                                  txn_id, load_id, broker_scan_range.batch_write_interval_ms));
                     fragment_attachments.emplace_back(std::make_unique<StreamLoadContextHandle>(
-                            ctx, [batch_write_mgr](StreamLoadContext* context) {
+                            ctx, [batch_write_mgr = _batch_write_mgr](StreamLoadContext* context) {
                                 batch_write_mgr->unregister_stream_load_pipe(context);
                             }));
                 } else {
@@ -733,6 +756,123 @@ Status FragmentExecutor::_prepare_stream_load_pipe(ExecEnv* exec_env, const Unif
 
     success = true;
     _fragment_ctx->set_fragment_attachments(std::move(fragment_attachments));
+    return Status::OK();
+}
+
+// Like a classic routine load task (finish_stream_load), each instance of a routine load round in the coordinated mode
+// that finishes successfully counts the rows its sink loaded in the stream load metrics of the BE. That is the instance
+// that reads the Kafka scan ranges, or the one after the exchange when the round shuffles the rows to their sinks; an
+// instance without a sink loads no row. The fragment of a classic task, which the task prepares without the routine
+// load task executor, counts its rows in finish_stream_load instead.
+// It leaves the received bytes out, as a classic routine load task does: finish_stream_load counts
+// total_receive_bytes, which only an HTTP stream load sets.
+// Unlike a classic task, it counts the rows before the max_filter_ratio check. FE applies that check to the whole
+// round, one transaction, after every instance finished, so an instance cannot know its outcome. A round the check
+// rejects pauses its job, so its rows count at most once per pause, and the default ratio of 1 rejects none.
+// Checking each instance on its own instead could leave out rows of rounds that commit.
+void FragmentExecutor::_prepare_routine_load_rows_count(const UnifiedExecPlanFragmentParams& request) {
+    const auto& query_options = request.common().query_options;
+    if (_routine_load_task_executor == nullptr || !query_options.__isset.load_job_type ||
+        query_options.load_job_type != TLoadJobType::ROUTINE_LOAD) {
+        return;
+    }
+    _fragment_ctx->set_finish_cb([](pipeline::FragmentContext* fragment_ctx) {
+        if (!fragment_ctx->final_status().ok()) {
+            return;
+        }
+        StreamLoadMetrics::instance()->stream_load_rows_total.increment(
+                fragment_ctx->runtime_state()->num_rows_load_sink());
+    });
+}
+
+// A routine load round in the coordinated mode reads each Kafka scan range from a stream load pipe that this BE fills
+// by consuming the partitions of the scan range.
+Status FragmentExecutor::_prepare_kafka_scan_ranges(const UnifiedExecPlanFragmentParams& request) {
+    const TPlanFragmentExecParams& params = request.unique().params;
+    std::vector<const TBrokerScanRange*> kafka_scan_ranges;
+    auto collect_kafka_scan_ranges = [&kafka_scan_ranges](const std::vector<TScanRangeParams>& scan_ranges) {
+        for (const auto& scan_range : scan_ranges) {
+            const TScanRange& range = scan_range.scan_range;
+            if (range.__isset.broker_scan_range && range.broker_scan_range.__isset.kafka_scan_range) {
+                kafka_scan_ranges.push_back(&range.broker_scan_range);
+            }
+        }
+    };
+    for (const auto& [node_id, scan_ranges] : params.per_node_scan_ranges) {
+        collect_kafka_scan_ranges(scan_ranges);
+    }
+    if (params.__isset.node_to_per_driver_seq_scan_ranges) {
+        for (const auto& [node_id, per_driver_scan_ranges] : params.node_to_per_driver_seq_scan_ranges) {
+            for (const auto& [driver_seq, scan_ranges] : per_driver_scan_ranges) {
+                collect_kafka_scan_ranges(scan_ranges);
+            }
+        }
+    }
+    if (kafka_scan_ranges.empty()) {
+        return Status::OK();
+    }
+    if (_routine_load_task_executor == nullptr) {
+        return Status::ServiceUnavailable("Routine load task executor is unavailable for kafka scan ranges");
+    }
+    // Like a classic routine load task, the instance names the Kafka topic and the partitions it consumes, each with
+    // the offset it consumes from, as the source of its rejected records instead of its pipes. The scan ranges of a
+    // round share the topic of its job.
+    std::map<int32_t, int64_t> partition_begin_offset;
+    for (const TBrokerScanRange* scan_range : kafka_scan_ranges) {
+        const auto& begin_offsets = scan_range->kafka_scan_range.partition_begin_offset;
+        partition_begin_offset.insert(begin_offsets.begin(), begin_offsets.end());
+    }
+    _fragment_ctx->runtime_state()->set_routine_load_source_info(RoutineLoadTaskExecutor::kafka_source_info(
+            kafka_scan_ranges.front()->kafka_scan_range.topic, partition_begin_offset));
+
+    std::vector<std::unique_ptr<FragmentAttachment>> fragment_attachments;
+    std::vector<StreamLoadContext*> contexts;
+    bool success = false;
+    DeferOp defer_op([&] {
+        if (!success) {
+            const auto status = Status::Cancelled("Failed to prepare kafka scan ranges");
+            for (const auto& attachment : fragment_attachments) {
+                if (attachment != nullptr) {
+                    attachment->close(status);
+                }
+            }
+        }
+    });
+
+    for (const TBrokerScanRange* scan_range : kafka_scan_ranges) {
+        ASSIGN_OR_RETURN(auto* ctx, _routine_load_task_executor->prepare_kafka_scan_range(*scan_range));
+        // The attachment takes its own reference, which the fragment drops when it closes the attachment.
+        fragment_attachments.emplace_back(std::make_unique<StreamLoadContextHandle>(ctx, nullptr));
+        StreamLoadContext::release(ctx);
+        contexts.push_back(ctx);
+    }
+    success = true;
+    // Hand the pipes over to the fragment before any consumption starts: a consumption that fails cancels the
+    // fragment, which cancels its attachments, and must not race with installing them.
+    _fragment_ctx->append_fragment_attachments(std::move(fragment_attachments));
+
+    auto report = std::make_shared<KafkaScanRangeReport>();
+    _fragment_ctx->runtime_state()->set_kafka_scan_range_report(report);
+    // The query context owns the fragment context, so it is locked first and released last: a fragment context must
+    // not outlive its query context. A query context being destroyed releases its fragment contexts only within its
+    // destructor, so the fragment context is not locked once the query context cannot be.
+    std::weak_ptr<pipeline::QueryContext> weak_query_ctx = _query_ctx_hold;
+    std::weak_ptr<pipeline::FragmentContext> weak_fragment_ctx = _fragment_ctx;
+    auto cancel_fragment = [weak_query_ctx, weak_fragment_ctx](const Status& status) {
+        auto query_ctx = weak_query_ctx.lock();
+        if (query_ctx == nullptr) {
+            return;
+        }
+        auto fragment_ctx = weak_fragment_ctx.lock();
+        if (fragment_ctx != nullptr) {
+            pipeline::cancel_fragment_context(fragment_ctx.get(), status);
+        }
+    };
+    // The contexts stay alive with the attachments the fragment now owns. Once a consumption has started, a failure
+    // to start the next one fails the prepare, which destroys the fragment and cancels the started ones with it.
+    for (auto* ctx : contexts) {
+        RETURN_IF_ERROR(_routine_load_task_executor->start_kafka_scan_range(ctx, report, cancel_fragment));
+    }
     return Status::OK();
 }
 
@@ -767,6 +907,27 @@ static void create_adaptive_group_initialize_events(RuntimeState* state, WorkGro
     }
 }
 
+bool FragmentExecutor::is_final_sink_type(TDataSinkType::type type) {
+    switch (type) {
+    case TDataSinkType::RESULT_SINK:
+    case TDataSinkType::OLAP_TABLE_SINK:
+    case TDataSinkType::MULTI_OLAP_TABLE_SINK:
+    case TDataSinkType::MEMORY_SCRATCH_SINK:
+    case TDataSinkType::ICEBERG_TABLE_SINK:
+    case TDataSinkType::ICEBERG_DELETE_SINK:
+    case TDataSinkType::ICEBERG_ROW_DELTA_SINK:
+    case TDataSinkType::HIVE_TABLE_SINK:
+    case TDataSinkType::PAIMON_TABLE_SINK:
+    case TDataSinkType::TABLE_FUNCTION_TABLE_SINK:
+    case TDataSinkType::EXPORT_SINK:
+    case TDataSinkType::BLACKHOLE_TABLE_SINK:
+    case TDataSinkType::DICTIONARY_CACHE_SINK:
+        return true;
+    default:
+        return false;
+    }
+}
+
 Status FragmentExecutor::_prepare_pipeline_driver(ExecEnv* exec_env, const UnifiedExecPlanFragmentParams& request) {
     const auto degree_of_parallelism = _calc_dop(exec_env, request);
     const auto& fragment = request.common().fragment;
@@ -788,15 +949,11 @@ Status FragmentExecutor::_prepare_pipeline_driver(ExecEnv* exec_env, const Unifi
     std::unique_ptr<DataSink> datasink;
     if (request.isset_output_sink()) {
         const auto& tsink = request.output_sink();
-        if (tsink.type == TDataSinkType::RESULT_SINK || tsink.type == TDataSinkType::OLAP_TABLE_SINK ||
-            tsink.type == TDataSinkType::MULTI_OLAP_TABLE_SINK || tsink.type == TDataSinkType::MEMORY_SCRATCH_SINK ||
-            tsink.type == TDataSinkType::ICEBERG_TABLE_SINK || tsink.type == TDataSinkType::HIVE_TABLE_SINK ||
-            tsink.type == TDataSinkType::EXPORT_SINK || tsink.type == TDataSinkType::BLACKHOLE_TABLE_SINK ||
-            tsink.type == TDataSinkType::DICTIONARY_CACHE_SINK) {
+        if (is_final_sink_type(tsink.type)) {
             _query_ctx->set_final_sink();
         }
         RETURN_IF_ERROR(DataSink::create_data_sink(runtime_state, tsink, fragment.output_exprs, params,
-                                                   request.sender_id(), plan->row_desc(), &datasink));
+                                                   request.sender_id(), plan->record_desc(), &datasink));
         RETURN_IF_ERROR(datasink->decompose_data_sink_to_pipeline(&context, runtime_state, std::move(exec_ops), request,
                                                                   tsink, fragment.output_exprs));
     }
@@ -840,6 +997,10 @@ Status FragmentExecutor::_prepare_pipeline_driver(ExecEnv* exec_env, const Unifi
         }
     });
 
+    // Pipeline preparation determines total_dop. Reserve the budget before allocating drivers and operators.
+    ASSIGN_OR_RETURN(auto driver_token,
+                     exec_env->compute_env()->driver_limiter()->try_acquire(_fragment_ctx->total_dop()));
+
     // collect unready pipeline groups and instantiate ready drivers
     PipelineGroupMap unready_pipeline_groups;
     _fragment_ctx->iterate_pipeline([&unready_pipeline_groups, fragment_ctx = _fragment_ctx.get()](Pipeline* pipeline) {
@@ -856,11 +1017,8 @@ Status FragmentExecutor::_prepare_pipeline_driver(ExecEnv* exec_env, const Unifi
         create_adaptive_group_initialize_events(runtime_state, _wg.get(), std::move(unready_pipeline_groups));
     }
 
-    // Acquire driver token to avoid overload
-    ASSIGN_OR_RETURN(auto driver_token,
-                     exec_env->compute_env()->driver_limiter()->try_acquire(_fragment_ctx->total_dop()));
+    // Keep the reservation local during instantiation so cancellation cannot release it prematurely.
     _fragment_ctx->set_driver_token(std::move(driver_token));
-
     return Status::OK();
 }
 
@@ -973,7 +1131,7 @@ Status FragmentExecutor::prepare(ExecEnv* exec_env, const TExecPlanFragmentParam
             LOG(WARNING) << "Prepare fragment failed: " << print_id(request.common().params.query_id)
                          << " fragment_instance_id=" << print_id(request.fragment_instance_id())
                          << " backend_num=" << request.backend_num();
-            VLOG_QUERY << "Prepare fragment failed fragment=" << request.common().fragment;
+            VLOG_QUERY << "Prepare fragment failed fragment=" << thrift_plan_debug_string(request.common().fragment);
         }
     });
 
@@ -995,6 +1153,8 @@ Status FragmentExecutor::prepare(ExecEnv* exec_env, const TExecPlanFragmentParam
 
         auto mem_tracker = _fragment_ctx->runtime_state()->instance_mem_tracker();
         SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(mem_tracker);
+        // The tablet metadata, schemas and indexes read to plan the scans are this query's remote reads.
+        ScopedRemoteReadContext remote_read_scope(query_remote_read_context(_fragment_ctx->runtime_state()));
 
         RETURN_IF_ERROR(_prepare_global_dict(request));
         RETURN_IF_ERROR(_prepare_exec_plan(exec_env, request));
@@ -1004,9 +1164,13 @@ Status FragmentExecutor::prepare(ExecEnv* exec_env, const TExecPlanFragmentParam
 
         auto mem_tracker = _fragment_ctx->runtime_state()->instance_mem_tracker();
         SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(mem_tracker);
+        ScopedRemoteReadContext remote_read_scope(query_remote_read_context(_fragment_ctx->runtime_state()));
 
         RETURN_IF_ERROR(_prepare_pipeline_driver(exec_env, request));
         RETURN_IF_ERROR(_prepare_stream_load_pipe(exec_env, request));
+        // before the Kafka scan ranges start to be consumed, whose failure fails the fragment
+        _prepare_routine_load_rows_count(request);
+        RETURN_IF_ERROR(_prepare_kafka_scan_ranges(request));
     }
 
     FAIL_POINT_TRIGGER_EXECUTE(fragment_prepare_sleep, { sleep(2); });
@@ -1064,11 +1228,12 @@ void FragmentExecutor::_fail_cleanup(bool fragment_has_registed) {
     }
 }
 
-Status FragmentExecutor::append_incremental_scan_ranges(ExecEnv* exec_env, const TExecPlanFragmentParams& request,
+Status FragmentExecutor::append_incremental_scan_ranges(ExecEnv* exec_env, TExecPlanFragmentParams&& request,
                                                         TExecPlanFragmentResult* response) {
     DCHECK(!request.__isset.fragment);
     DCHECK(request.__isset.params);
-    const TPlanFragmentExecParams& params = request.params;
+    // The scan ranges are moved into the morsels below.
+    TPlanFragmentExecParams& params = request.params;
     const TUniqueId& query_id = params.query_id;
     const TUniqueId& instance_id = params.fragment_instance_id;
 
@@ -1088,7 +1253,7 @@ Status FragmentExecutor::append_incremental_scan_ranges(ExecEnv* exec_env, const
     std::unordered_set<int> notify_ids;
     std::vector<int32_t> closed_scan_nodes;
 
-    for (const auto& [node_id, scan_ranges] : params.per_node_scan_ranges) {
+    for (auto& [node_id, scan_ranges] : params.per_node_scan_ranges) {
         if (scan_ranges.size() == 0) continue;
         auto iter = fragment_ctx->morsel_queue_factories().find(node_id);
         if (iter == fragment_ctx->morsel_queue_factories().end()) {
@@ -1106,7 +1271,7 @@ Status FragmentExecutor::append_incremental_scan_ranges(ExecEnv* exec_env, const
         RETURN_IF_ERROR(FragmentExecutor::add_scan_ranges_partition_values(runtime_state, scan_ranges));
         pipeline::Morsels morsels;
         bool has_more_morsel = false;
-        pipeline::ScanMorsel::build_scan_morsels(node_id, scan_ranges, true, &morsels, &has_more_morsel);
+        pipeline::ScanMorsel::build_scan_morsels(node_id, std::move(scan_ranges), true, &morsels, &has_more_morsel);
         RETURN_IF_ERROR(morsel_queue_factory->append_morsels(0, std::move(morsels)));
         morsel_queue_factory->set_has_more_scan_ranges(has_more_morsel);
         notify_ids.insert(node_id);
@@ -1117,7 +1282,7 @@ Status FragmentExecutor::append_incremental_scan_ranges(ExecEnv* exec_env, const
     }
 
     if (params.__isset.node_to_per_driver_seq_scan_ranges) {
-        for (const auto& [node_id, per_driver_scan_ranges] : params.node_to_per_driver_seq_scan_ranges) {
+        for (auto& [node_id, per_driver_scan_ranges] : params.node_to_per_driver_seq_scan_ranges) {
             auto iter = fragment_ctx->morsel_queue_factories().find(node_id);
             if (iter == fragment_ctx->morsel_queue_factories().end()) {
                 return Status::InternalError(
@@ -1132,12 +1297,13 @@ Status FragmentExecutor::append_incremental_scan_ranges(ExecEnv* exec_env, const
             }
 
             bool has_more_morsel = has_more_per_driver_seq_scan_ranges(per_driver_scan_ranges);
-            for (const auto& [driver_seq, scan_ranges] : per_driver_scan_ranges) {
+            for (auto& [driver_seq, scan_ranges] : per_driver_scan_ranges) {
                 if (scan_ranges.size() == 0) continue;
                 RETURN_IF_ERROR(FragmentExecutor::add_scan_ranges_partition_values(runtime_state, scan_ranges));
                 pipeline::Morsels morsels;
                 [[maybe_unused]] bool local_has_more;
-                pipeline::ScanMorsel::build_scan_morsels(node_id, scan_ranges, true, &morsels, &local_has_more);
+                pipeline::ScanMorsel::build_scan_morsels(node_id, std::move(scan_ranges), true, &morsels,
+                                                         &local_has_more);
                 RETURN_IF_ERROR(morsel_queue_factory->append_morsels(driver_seq, std::move(morsels)));
             }
             morsel_queue_factory->set_has_more_scan_ranges(has_more_morsel);
@@ -1153,12 +1319,34 @@ Status FragmentExecutor::append_incremental_scan_ranges(ExecEnv* exec_env, const
         }
     }
 
-    // notify all source
+    // notify all source, and report the complete runtime filters that have arrived at these scans
+    std::vector<TScanRuntimeFilterSummary> rf_summaries;
+    std::set<std::pair<int32_t, int32_t>> summarized;
     fragment_ctx->iterate_pipeline([&](Pipeline* pipeline) {
-        if (notify_ids.contains(pipeline->source_operator_factory()->plan_node_id())) {
-            pipeline->source_operator_factory()->observes().notify_source_observers();
+        auto* source = pipeline->source_operator_factory();
+        int32_t node_id = source->plan_node_id();
+        if (!notify_ids.contains(node_id)) {
+            return;
+        }
+        source->observes().notify_source_observers();
+        const RuntimeFilterProbeCollector* collector = source->get_runtime_bloom_filters();
+        if (collector == nullptr) {
+            return;
+        }
+        for (const auto& [filter_id, desc] : collector->descriptors()) {
+            if (!summarized.emplace(node_id, filter_id).second) {
+                continue;
+            }
+            TScanRuntimeFilterSummary summary;
+            if (RuntimeFilterHelper::summarize_scan_runtime_filter(*desc, &summary)) {
+                summary.__set_node_id(node_id);
+                rf_summaries.emplace_back(std::move(summary));
+            }
         }
     });
+    if (!rf_summaries.empty()) {
+        response->__set_runtime_filter_summaries(std::move(rf_summaries));
+    }
 
     return Status::OK();
 }

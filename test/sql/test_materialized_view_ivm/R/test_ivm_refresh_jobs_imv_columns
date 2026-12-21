@@ -1,12 +1,7 @@
 -- name: test_ivm_refresh_jobs_imv_columns
-create external catalog mv_iceberg_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
 set catalog mv_iceberg_${uuid0};
 -- result:
@@ -72,6 +67,10 @@ function: assert_query_contains("SELECT (count(*) >= 1) FROM information_schema.
 None
 -- !result
 function: assert_query_contains("SELECT (count(*) >= 1) FROM information_schema.materialized_view_refresh_jobs WHERE TABLE_SCHEMA='db_${uuid0}' AND TABLE_NAME='test_mv1' AND IMV_SOURCE_PINNED_SNAPSHOT_ID_MAP IS NOT NULL AND IMV_SOURCE_PINNED_SNAPSHOT_ID_MAP LIKE '%t1%'", "1")
+-- result:
+None
+-- !result
+function: assert_query_contains("SELECT (SELECT regexp_extract(IMV_SOURCE_PINNED_SNAPSHOT_ID_MAP, '\"([^\"]+)\":', 1) FROM information_schema.materialized_view_refresh_jobs WHERE TABLE_SCHEMA='db_${uuid0}' AND TABLE_NAME='test_mv1' AND IMV_SOURCE_PINNED_SNAPSHOT_ID_MAP IS NOT NULL LIMIT 1) = (SELECT regexp_extract(IMV_SOURCE_VERSION_RANGE, '\"([^\"]+)\":', 1) FROM information_schema.materialized_view_refresh_jobs WHERE TABLE_SCHEMA='db_${uuid0}' AND TABLE_NAME='test_mv1' AND IMV_SOURCE_VERSION_RANGE IS NOT NULL LIMIT 1)", "1")
 -- result:
 None
 -- !result

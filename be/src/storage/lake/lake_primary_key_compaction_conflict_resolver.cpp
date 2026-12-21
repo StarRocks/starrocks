@@ -14,12 +14,16 @@
 
 #include "storage/lake/lake_primary_key_compaction_conflict_resolver.h"
 
+#include <algorithm>
+
+#include "common/config_lake_fwd.h"
 #include "storage/chunk_helper.h"
 #include "storage/lake/filenames.h"
 #include "storage/lake/lake_delvec_loader.h"
+#include "storage/lake/primary_key_manager.h"
 #include "storage/lake/rowset.h"
 #include "storage/lake/types_fwd.h"
-#include "storage/lake/update_manager.h"
+#include "storage/pk_vector_chunk_size.h"
 #include "storage/rows_mapper.h"
 #include "storage/tablet_schema.h"
 
@@ -28,9 +32,9 @@ namespace starrocks::lake {
 StatusOr<FileInfo> LakePrimaryKeyCompactionConflictResolver::filename() const {
     FileInfo info;
     // The rows mapper (.lcrm) is always stored on remote storage (S3/HDFS) and tracked in the
-    // txn log, so any compute node can read it during publish without file replication. The
-    // caller only reaches this resolver via light publish, which is gated on has_lcrm_file(),
-    // so _lcrm_file.name() is guaranteed non-empty here.
+    // txn log, so any compute node can read it during publish without file replication.
+    // publish_primary_compaction only builds this resolver for a compaction whose txn log
+    // records the mapper, so _lcrm_file.name() is guaranteed non-empty here.
     // PERFORMANCE: Use the size from metadata (_lcrm_file.size) to avoid a ~10-50ms get_size()
     // HEAD request to S3/HDFS per mapper file.
     ASSIGN_OR_RETURN(info.path, lake_rows_mapper_filename(_tablet_mgr, _rowset->tablet_id(), _lcrm_file.name()));
@@ -60,7 +64,8 @@ Status LakePrimaryKeyCompactionConflictResolver::segment_iterator(
                                    const std::function<void(uint32_t, const DelVectorPtr&, uint32_t)>&)>& handler) {
     OlapReaderStatistics stats;
     auto pkey_schema = generate_pkey_schema();
-    ASSIGN_OR_RETURN(auto segment_iters, _rowset->get_each_segment_iterator(pkey_schema, false, &stats));
+    ASSIGN_OR_RETURN(auto segment_iters,
+                     _rowset->get_each_segment_iterator(pkey_schema, false, &stats, get_pk_vector_chunk_size()));
     RETURN_ERROR_IF_FALSE(segment_iters.size() == _rowset->num_segments());
     // init delvec loader
     LakeIOOptions lake_io_opts{.fill_data_cache = true, .skip_disk_cache = false};
@@ -78,7 +83,10 @@ Status LakePrimaryKeyCompactionConflictResolver::segment_iterator(
     params.base_version = _base_version;
     params.new_version = _metadata->version();
     params.delvec_loader = delvec_loader.get();
-    params.index = _index;
+    params.replace_rows = [this](uint32_t rssid, uint32_t rowid_start, const std::vector<uint32_t>& replace_indexes,
+                                 const Column& pks) {
+        return _index->replace(rssid, rowid_start, replace_indexes, pks);
+    };
     return handler(params, segment_iters, [&](uint32_t rssid, const DelVectorPtr& dv, uint32_t num_dels) {
         (*_segment_id_to_add_dels)[rssid] += num_dels;
         _delvecs->emplace_back(rssid, dv);
@@ -88,10 +96,25 @@ Status LakePrimaryKeyCompactionConflictResolver::segment_iterator(
 Status LakePrimaryKeyCompactionConflictResolver::segment_iterator(
         const std::function<Status(const CompactConflictResolveParams&, const std::vector<SegmentPtr>&,
                                    const std::function<void(uint32_t, const DelVectorPtr&, uint32_t)>&)>& handler) {
-    // load all segments
+    // This "without read data" path never touches segment data -- it only needs each output
+    // segment's row count, which execute_without_update_index otherwise reads from the tablet
+    // metadata via output_segment_num_rows(). Opening every output segment's footer just to fetch
+    // num_rows is pure overhead on a large compaction, so skip it on the default path and leave
+    // `segments` empty (the handler then derives all row counts from metadata).
+    //
+    // Fall back to loading the segments (the pre-optimization behavior) when either:
+    //   - experimental_lake_ignore_lost_segment is on -- a null slot is the sole signal that an output
+    //     segment is physically missing, which the handler must tolerate; or
+    //   - the metadata is missing num_rows for some output segment -- e.g. a compaction txn log written
+    //     by an older BE during a rolling upgrade; the segment footer then supplies the row count.
+    const auto output_num_rows = output_segment_num_rows();
+    const bool metadata_missing_num_rows = std::any_of(output_num_rows.begin(), output_num_rows.end(),
+                                                       [](uint32_t n) { return n == kUnknownSegmentNumRows; });
     std::vector<SegmentPtr> segments;
-    RETURN_IF_ERROR(_rowset->load_segments(&segments, true /* file cache*/));
-    RETURN_ERROR_IF_FALSE(segments.size() == _rowset->num_segments());
+    if (config::experimental_lake_ignore_lost_segment || metadata_missing_num_rows) {
+        RETURN_IF_ERROR(_rowset->load_segments(&segments, true /* file cache*/));
+        RETURN_ERROR_IF_FALSE(segments.size() == _rowset->num_segments());
+    }
     // init delvec loader
     LakeIOOptions lake_io_opts{.fill_data_cache = true, .skip_disk_cache = false};
 
@@ -107,7 +130,10 @@ Status LakePrimaryKeyCompactionConflictResolver::segment_iterator(
     params.base_version = _base_version;
     params.new_version = _metadata->version();
     params.delvec_loader = delvec_loader.get();
-    params.index = _index;
+    params.replace_rows = [this](uint32_t rssid, uint32_t rowid_start, const std::vector<uint32_t>& replace_indexes,
+                                 const Column& pks) {
+        return _index->replace(rssid, rowid_start, replace_indexes, pks);
+    };
     return handler(params, segments, [&](uint32_t rssid, const DelVectorPtr& dv, uint32_t num_dels) {
         (*_segment_id_to_add_dels)[rssid] += num_dels;
         _delvecs->emplace_back(rssid, dv);

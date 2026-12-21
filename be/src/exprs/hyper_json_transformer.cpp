@@ -23,6 +23,7 @@
 
 #include "column/column_helper.h"
 #include "column/const_column.h"
+#include "column/flat_json/flat_json_internal.h"
 #include "column/flat_json/json_flattener.h"
 #include "column/flat_json/json_merger.h"
 #include "column/json_column.h"
@@ -73,7 +74,8 @@ void HyperJsonTransformer::init_read_task(const std::vector<std::string>& paths,
 #ifdef NDEBUG
                 break; // must only one
 #endif
-            } else if (_src_paths[j].starts_with(_dst_paths[i] + ".")) {
+            } else if (_dst_paths[i].empty() || _src_paths[j].starts_with(_dst_paths[i] + ".")) {
+                // the root ("$") contains every flat path
                 merges.emplace_back(j);
             }
         }
@@ -87,17 +89,20 @@ void HyperJsonTransformer::init_read_task(const std::vector<std::string>& paths,
             mk.src_index.emplace_back(equals[0]);
             mk.dst_index = i;
             if (_dst_types[i] != _src_types[equals[0]]) {
-                mk.need_cast = true;
-                SlotDescriptor source_slot(i, "mock_solt", TypeDescriptor(_src_types[equals[0]]));
-                ColumnRef* col_ref = _pool.add(new ColumnRef(&source_slot));
-                mk.cast_expr = VectorizedCastExprFactory::from_type(TypeDescriptor(_src_types[equals[0]]),
-                                                                    TypeDescriptor(_dst_types[i]), col_ref, &_pool);
+                _init_conversion(&mk, i, _src_types[equals[0]], false);
             }
-        } else if (!merges.empty()) {
-            check_dst.emplace(i);
+        } else if (!merges.empty() || (_dst_paths[i].empty() && has_remain)) {
+            // the root is rebuilt from every flat path and the remain, even when only the remain was read
             if (_dst_types[i] != TYPE_JSON && !is_string_type(_dst_types[i])) {
+                // The paths below hold objects, which read as NULL in this type. The path can hold a value of
+                // another kind in other rows, which the remain keeps (a compaction can flatten the paths below
+                // a key that another input kept in its remain): extract it from the remain below.
+                if (!has_remain || _dst_paths[i].empty()) {
+                    check_dst.emplace(i);
+                }
                 continue;
             }
+            check_dst.emplace(i);
             auto& mk = _merge_tasks.emplace_back();
             mk.is_merge = true;
             mk.src_index = merges;
@@ -182,7 +187,9 @@ void HyperJsonTransformer::init_read_task(const std::vector<std::string>& paths,
                 mk.src_index.emplace_back(paths.size());
             }
             mk.merger = std::make_unique<JsonMerger>(p, t, has_remain);
-            mk.merger->set_root_path(_dst_paths[mk.dst_index]);
+            if (!_dst_paths[mk.dst_index].empty()) {
+                mk.merger->set_root_path(_dst_paths[mk.dst_index]);
+            }
             mk.merger->set_output_nullable(true);
         }
     }
@@ -218,11 +225,7 @@ void HyperJsonTransformer::init_compaction_task(const std::vector<std::string>& 
                 mk.src_index.emplace_back(j);
                 mk.dst_index = i;
                 if (_dst_types[i] != _src_types[j]) {
-                    mk.need_cast = true;
-                    SlotDescriptor source_slot(i, "mock_solt", TypeDescriptor(_src_types[j]));
-                    ColumnRef* col_ref = _pool.add(new ColumnRef(&source_slot));
-                    mk.cast_expr = VectorizedCastExprFactory::from_type(TypeDescriptor(_src_types[j]),
-                                                                        TypeDescriptor(_dst_types[i]), col_ref, &_pool);
+                    _init_conversion(&mk, i, _src_types[j], true);
                 }
                 break;
             }
@@ -327,8 +330,35 @@ Status HyperJsonTransformer::trans(const Columns& columns) {
     return Status::OK();
 }
 
+void HyperJsonTransformer::_init_conversion(MergeTask* task, int dst_index, LogicalType src_type, bool compaction) {
+    task->need_cast = true;
+    if (compaction && src_type == TYPE_JSON && flat_json::JSON_EXTRACT_FUNC.contains(_dst_types[dst_index])) {
+        // A compaction types a JSON sub-column by the value stats of its values (JsonValueStatsPB); extract each
+        // value as loading it would have, which the stats guarantee to be exact, rather than casting it.
+        task->from_json = true;
+        return;
+    }
+    if (_dst_types[dst_index] == TYPE_JSON && flat_json::JSON_MERGE_FUNC.contains(src_type)) {
+        // A cast to JSON parses a VARCHAR that looks like JSON text ("[1,2]" becomes an array) and renders
+        // LARGEINT differently; rebuild each value the way JsonMerger does instead.
+        task->to_json = true;
+        task->src_type = src_type;
+        return;
+    }
+    SlotDescriptor source_slot(dst_index, "mock_solt", TypeDescriptor(src_type));
+    ColumnRef* col_ref = _pool.add(new ColumnRef(&source_slot));
+    task->cast_expr = VectorizedCastExprFactory::from_type(TypeDescriptor(src_type),
+                                                           TypeDescriptor(_dst_types[dst_index]), col_ref, &_pool);
+}
+
 Status HyperJsonTransformer::_equals(const MergeTask& task, const Columns& columns) {
     DCHECK(task.src_index.size() == 1);
+    if (task.to_json) {
+        return _to_json(task, columns[task.src_index[0]]);
+    }
+    if (task.from_json) {
+        return _from_json(task, columns[task.src_index[0]]);
+    }
     if (task.need_cast) {
         auto& col = columns[task.src_index[0]];
         return _cast(task, col);
@@ -358,6 +388,39 @@ Status HyperJsonTransformer::_cast(const MergeTask& task, const ColumnPtr& col) 
         DCHECK_EQ(_dst_columns[task.dst_index]->is_nullable(), res->is_nullable());
         _dst_columns[task.dst_index].swap(res);
     }
+    return Status::OK();
+}
+
+Status HyperJsonTransformer::_to_json(const MergeTask& task, const ColumnPtr& col) {
+    DCHECK(task.to_json);
+    auto res = flat_json::flat_column_to_json(col, task.src_type);
+    res->set_delete_state(col->delete_state());
+    _dst_columns[task.dst_index] = std::move(res);
+    return Status::OK();
+}
+
+Status HyperJsonTransformer::_from_json(const MergeTask& task, const ColumnPtr& col) {
+    DCHECK(task.from_json);
+    const auto extract = flat_json::JSON_EXTRACT_FUNC.at(_dst_types[task.dst_index]);
+    auto res = ColumnHelper::create_column(TypeDescriptor(_dst_types[task.dst_index]), true);
+    auto* dst = down_cast<NullableColumn*>(res.get());
+    dst->reserve(col->size());
+    if (!col->only_null()) {
+        const auto* json = down_cast<const JsonColumn*>(ColumnHelper::get_data_column(col.get()));
+        for (size_t row = 0; row < col->size(); row++) {
+            if (col->is_null(row)) {
+                dst->append_nulls(1);
+                continue;
+            }
+            auto v = json->get_object(col->is_constant() ? 0 : row)->to_vslice();
+            extract(&v, dst);
+        }
+    } else {
+        dst->append_nulls(col->size());
+    }
+    dst->update_has_null();
+    res->set_delete_state(col->delete_state());
+    _dst_columns[task.dst_index] = std::move(res);
     return Status::OK();
 }
 

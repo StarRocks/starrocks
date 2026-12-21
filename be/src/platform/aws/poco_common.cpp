@@ -15,6 +15,7 @@
 #include "platform/aws/poco_common.h"
 
 #include <Poco/Exception.h>
+#include <Poco/Net/Socket.h>
 #include <fmt/format.h>
 
 #include <cstdint>
@@ -22,6 +23,8 @@
 #include <mutex>
 #include <sstream>
 #include <unordered_map>
+
+#include "common/logging.h"
 
 namespace starrocks::poco {
 
@@ -37,6 +40,53 @@ bool isHTTPS(const Poco::URI& uri) {
 void setTimeouts(Poco::Net::HTTPClientSession& session, const ConnectionTimeouts& timeouts) {
     session.setTimeout(timeouts.connection_timeout, timeouts.send_timeout, timeouts.receive_timeout);
     session.setKeepAliveTimeout(timeouts.http_keep_alive_timeout);
+}
+
+// Poco's own send/receive default, read from a freshly constructed session rather than hardcoded
+// so it cannot drift from the bundled Poco version.
+static const Poco::Timespan& poco_default_timeout() {
+    static const Poco::Timespan kDefault = [] {
+        Poco::Net::HTTPClientSession probe;
+        return probe.getReceiveTimeout();
+    }();
+    return kDefault;
+}
+
+void apply_request_timeouts(Poco::Net::HTTPClientSession& session, const ConnectionTimeouts& timeouts) {
+    // Sessions are pooled per endpoint, not per client, and clients that share an endpoint do not
+    // share a timeout: a RENAME_FILE client carries object_storage_rename_file_request_timeout_ms
+    // while an ordinary request carries object_storage_request_timeout_ms, which can also be
+    // changed to unset at runtime. So this has to leave the session in the state THIS request asked
+    // for, never in whatever state the previous borrower left behind -- skipping the call when a
+    // request has no timeout would let it inherit another client's.
+    //
+    // A negative value means "unset" and Poco gives no defined meaning to a negative Timespan, so
+    // restore Poco's default in that case. Zero is meaningful: it disables the timeout and must be
+    // passed through just like it is on the Curl path.
+    const Poco::Timespan& send =
+            timeouts.send_timeout.totalMicroseconds() >= 0 ? timeouts.send_timeout : poco_default_timeout();
+    const Poco::Timespan& receive =
+            timeouts.receive_timeout.totalMicroseconds() >= 0 ? timeouts.receive_timeout : poco_default_timeout();
+    session.setTimeout(timeouts.connection_timeout, send, receive);
+
+    // Keep-alive is deliberately not touched: ConnectionTimeouts default-initializes
+    // http_keep_alive_timeout to zero and PocoHttpClient never sets it, so writing it through
+    // would work against the pool, which exists to reuse connections.
+}
+
+bool is_peer_closed_while_idle(Poco::Net::HTTPClientSession& session) {
+    if (!session.connected()) {
+        return false;
+    }
+    try {
+        return session.socket().poll(Poco::Timespan(0),
+                                     Poco::Net::Socket::SELECT_READ | Poco::Net::Socket::SELECT_ERROR);
+    } catch (const Poco::Exception&) {
+        // SocketImpl::poll reports its failures as Poco exceptions: InvalidSocketException, or what SocketImpl::error
+        // raises (NetException, IOException, ...) when epoll_create, epoll_ctl or epoll_wait fails. Treat the session
+        // as unusable and reconnect. Anything else, e.g. std::bad_alloc, is left to the caller.
+        return true;
+    }
 }
 
 std::string getCurrentExceptionMessage() {
@@ -119,6 +169,19 @@ PooledHTTPSessionPtr HTTPSessionPools::getSession(const Poco::URI& uri, const Co
     }
 
     auto session = pool->get(timeouts.connection_timeout.totalMicroseconds());
+    // A pooled session is reused, so whatever the previous caller left on it is still in
+    // effect -- apply this request's timeouts before handing it out. Without this the send and
+    // receive timeouts computed from ClientConfiguration were dropped here, and a read that
+    // stopped receiving waited out Poco's built-in default instead of the configured value.
+    apply_request_timeouts(*session, timeouts);
+    // S3 closes idle keep-alive connections (TLS close_notify + FIN) while they sit in the pool, leaving
+    // the pooled socket in CLOSE_WAIT until it is reused. Writing the next request into one of those wastes an
+    // attempt (and, if the server never answers, a receive timeout) before the SDK retries. Reset it so
+    // sendRequest() opens a fresh connection instead.
+    if (is_peer_closed_while_idle(*session)) {
+        VLOG(2) << "Reconnecting pooled HTTP session to " << host << ":" << port << ", closed by the server while idle";
+        session->reset();
+    }
     session->attachSessionData({});
 
     return session;

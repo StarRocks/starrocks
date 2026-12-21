@@ -95,7 +95,6 @@ Status DataDir::init(bool read_only) {
     RETURN_IF_ERROR_WITH_WARN(_init_data_dir(), "_init_data_dir failed");
     RETURN_IF_ERROR_WITH_WARN(_init_tmp_dir(), "_init_tmp_dir failed");
     RETURN_IF_ERROR_WITH_WARN(_init_meta(read_only), "_init_meta failed");
-    RETURN_IF_ERROR_WITH_WARN(init_persistent_index_dir(), "_init_persistent_index_dir failed");
 
     _state = DiskState::ONLINE;
     return Status::OK();
@@ -109,13 +108,6 @@ Status DataDir::_init_data_dir() {
     std::string data_path = _path + DATA_PREFIX;
     auto st = _fs->create_dir_recursive(data_path);
     LOG_IF(ERROR, !st.ok()) << "failed to create data directory " << data_path;
-    return st;
-}
-
-Status DataDir::init_persistent_index_dir() {
-    std::string persistent_index_path = get_persistent_index_path();
-    auto st = _fs->create_dir_recursive(persistent_index_path);
-    LOG_IF(ERROR, !st.ok()) << "failed to create persistent directory " << persistent_index_path;
     return st;
 }
 

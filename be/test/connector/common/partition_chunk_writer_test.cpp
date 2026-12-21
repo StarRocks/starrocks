@@ -20,9 +20,11 @@
 
 #include <future>
 #include <limits>
+#include <set>
 
 #include "base/concurrency/await.h"
 #include "base/testutil/assert.h"
+#include "base/utility/defer_op.h"
 #include "column/array_column.h"
 #include "column/chunk_factory.h"
 #include "column/map_column.h"
@@ -82,6 +84,9 @@ protected:
         _local_spill_dir_mgr.reset();
         (void)FileSystem::Default()->delete_dir_recursive(kLocalSpillDir);
     }
+
+    // Defined below, once the mock writer/helper types it needs are declared
+    void test_sorted_spill_with_null(bool is_asc, bool is_null_first, const std::vector<std::string>& expected);
 
     constexpr static const char* const kLocalSpillDir = "./partition_chunk_writer_local_spill";
     ObjectPool _pool;
@@ -388,19 +393,23 @@ TEST_F(PartitionChunkWriterTest, spill_writer_for_complex_types) {
     Status status;
 
     parquet::Utils::SlotDesc c1{"c1", TypeDescriptor::from_logical_type(LogicalType::TYPE_ARRAY)};
-    c1.type.children.push_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+    c1.type.children.push_back(TYPE_INT_DESC);
 
     parquet::Utils::SlotDesc c2{"c2", TypeDescriptor::from_logical_type(LogicalType::TYPE_MAP)};
-    c2.type.children.push_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_VARCHAR));
-    c2.type.children.push_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+    c2.type.children.push_back(TYPE_VARCHAR_DESC);
+    c2.type.children.push_back(TYPE_INT_DESC);
 
     parquet::Utils::SlotDesc c3{"c3", TypeDescriptor::from_logical_type(LogicalType::TYPE_STRUCT)};
-    c3.type.children.push_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_VARCHAR));
-    c3.type.children.push_back(TypeDescriptor::from_logical_type(LogicalType::TYPE_INT));
+    c3.type.children.push_back(TYPE_VARCHAR_DESC);
+    c3.type.children.push_back(TYPE_INT_DESC);
     c3.type.field_names.emplace_back("c3_name");
     c3.type.field_names.emplace_back("c3_age");
 
-    parquet::Utils::SlotDesc slot_descs[] = {c1, c2, c3, {""}};
+    // ARRAY<TIME>: TIME has no storage type and is spilled as DOUBLE.
+    parquet::Utils::SlotDesc c4{"c4", TypeDescriptor::from_logical_type(LogicalType::TYPE_ARRAY)};
+    c4.type.children.push_back(TypeDescriptor(TYPE_TIME));
+
+    parquet::Utils::SlotDesc slot_descs[] = {c1, c2, c3, c4, {""}};
     TupleDescriptor* tuple_desc = parquet::Utils::create_tuple_descriptor(_runtime_state.get(), &_pool, slot_descs);
 
     // Create partition writer
@@ -520,6 +529,15 @@ TEST_F(PartitionChunkWriterTest, spill_writer_for_complex_types) {
                 nullable_column->resize(4);
             }
 
+            // Fill ARRAY<TIME>: [1.5,2.5], [], [3.5], []
+            {
+                auto* times_col = chunk->get_column_raw_ptr_by_index(3);
+                times_col->append_datum(Datum(DatumArray{Datum(1.5), Datum(2.5)}));
+                times_col->append_datum(Datum(DatumArray{}));
+                times_col->append_datum(Datum(DatumArray{Datum(3.5)}));
+                times_col->append_datum(Datum(DatumArray{}));
+            }
+
             auto st = partition_writer->write(chunk);
             EXPECT_TRUE(st.ok());
             EXPECT_GT(partition_writer->get_written_bytes(), 0);
@@ -551,6 +569,18 @@ TEST_F(PartitionChunkWriterTest, spill_writer_for_complex_types) {
         EXPECT_EQ(writer_helper->written_rows(), 0);
         // Each chunk has 4 rows, 3 chunks in total
         EXPECT_EQ(writer_helper->result_rows(), 12);
+
+        // The TIME values come back unchanged.
+        std::multiset<double> times;
+        for (const auto& result : writer_helper->result_chunks()) {
+            for (size_t i = 0; i < result->num_rows(); ++i) {
+                Datum time_array = result->get_column_by_index(3)->get(i); // get_array() refers into this Datum
+                for (const Datum& t : time_array.get_array()) {
+                    times.insert(t.get_double());
+                }
+            }
+        }
+        EXPECT_EQ(std::multiset<double>({1.5, 1.5, 1.5, 2.5, 2.5, 2.5, 3.5, 3.5, 3.5}), times);
     }
 
     std::filesystem::remove_all(fs_base_path);
@@ -1304,6 +1334,185 @@ TEST_F(PartitionChunkWriterTest, test_buffer_partition_writer_profile_metrics) {
     }
 
     std::filesystem::remove_all(fs_base_path);
+}
+
+// An Iceberg sort order may sort a column descending (IcebergTable.java fills TSortOrder.is_ascs from the
+// table's sort fields), and the sorted write spills one sorted run per block and merges them back with a heap
+// merge iterator. The run sort and the merge must agree on which end the NULLs go to, otherwise the merged
+// file is not sorted at all.
+void PartitionChunkWriterTest::test_sorted_spill_with_null(bool is_asc, bool is_null_first,
+                                                           const std::vector<std::string>& expected) {
+    std::string fs_base_path = "base_path";
+    std::filesystem::create_directories(fs_base_path + "/c1");
+    DeferOp cleanup([&]() { std::filesystem::remove_all(fs_base_path); });
+
+    // c2 is TIME (no storage type, sorted and spilled as DOUBLE), derived from c1 so each row's TIME can be checked.
+    parquet::Utils::SlotDesc slot_descs[] = {{"c1", TYPE_VARCHAR_DESC}, {"c2", TypeDescriptor(TYPE_TIME)}, {""}};
+    TupleDescriptor* tuple_desc = parquet::Utils::create_tuple_descriptor(_runtime_state.get(), &_pool, slot_descs);
+    auto time_of = [](const std::string& c1) { return (c1[0] == 'c' ? 3600 : 0) + (c1.back() - '0') + 0.25; };
+
+    auto writer_helper = WriterHelper::instance();
+    writer_helper->reset();
+    bool commited = false;
+    Status status;
+
+    auto mock_writer_factory = std::make_shared<MockFileWriterFactory>();
+    auto location_provider = std::make_shared<LocationProvider>(fs_base_path, "ffffff", 0, 0, "parquet");
+    EXPECT_CALL(*mock_writer_factory, create(::testing::_)).WillRepeatedly([](const std::string&) {
+        WriterAndStream ws;
+        ws.writer = std::make_unique<MockWriter>();
+        ws.stream = std::make_unique<Stream>(std::make_unique<MockFile>(), nullptr, nullptr);
+        return ws;
+    });
+
+    auto sort_ordering = std::make_shared<SortOrdering>();
+    sort_ordering->sort_key_idxes = {0};
+    sort_ordering->sort_descs.descs.emplace_back(is_asc, is_null_first);
+    const size_t max_file_size = 1073741824; // 1GB
+    auto partition_chunk_writer_ctx = std::make_shared<SpillPartitionChunkWriterContext>(
+            SpillPartitionChunkWriterContext{{mock_writer_factory, location_provider, max_file_size, false},
+                                             nullptr,
+                                             _runtime_state.get(),
+                                             _spill_executor.get(),
+                                             tuple_desc,
+                                             nullptr,
+                                             sort_ordering});
+    auto partition_chunk_writer_factory =
+            std::make_unique<SpillPartitionChunkWriterFactory>(partition_chunk_writer_ctx);
+    ASSERT_OK(partition_chunk_writer_factory->init());
+    std::vector<int8_t> partition_field_null_list;
+    auto partition_writer = std::dynamic_pointer_cast<SpillPartitionChunkWriter>(
+            partition_chunk_writer_factory->create("c1", partition_field_null_list));
+    auto commit_callback = [&commited](const CommitResult& r) { commited = true; };
+    auto error_handler = [&status](const Status& s) { status = s; };
+    auto poller = MockPoller();
+    partition_writer->set_io_poller(&poller);
+    partition_writer->set_commit_callback(commit_callback);
+    partition_writer->set_error_handler(error_handler);
+    EXPECT_OK(partition_writer->init());
+
+    // One spilled block per chunk, each holding both NULL and non-NULL rows
+    for (size_t i = 0; i < 3; ++i) {
+        ChunkPtr chunk = RuntimeChunkHelper::new_chunk(*tuple_desc, 3);
+        std::string suffix = std::to_string(3 - i);
+        auto* column = chunk->get_column_raw_ptr_by_index(0);
+        column->append_datum(Slice("ccc" + suffix));
+        column->append_nulls(1);
+        column->append_datum(Slice("aaa" + suffix));
+        auto* time_column = chunk->get_column_raw_ptr_by_index(1);
+        time_column->append_datum(Datum(time_of("ccc" + suffix)));
+        time_column->append_nulls(1);
+        time_column->append_datum(Datum(time_of("aaa" + suffix)));
+
+        EXPECT_OK(partition_writer->write(chunk));
+        EXPECT_OK(partition_writer->flush());
+        EXPECT_OK(partition_writer->wait_flush());
+        Awaitility().timeout(3 * 1000 * 1000).interval(300 * 1000).until([partition_writer]() {
+            return partition_writer->_spilling_bytes_usage.load(std::memory_order_relaxed) == 0;
+        });
+        EXPECT_OK(status);
+    }
+
+    // Merge the spilled blocks
+    EXPECT_OK(partition_writer->finish());
+    Awaitility().timeout(3 * 1000 * 1000).interval(300 * 1000).until([&]() { return partition_writer->is_finished(); });
+    EXPECT_EQ(commited, true);
+    EXPECT_OK(status);
+    ASSERT_EQ(writer_helper->result_chunks().size(), 1);
+
+    auto result_chunk = writer_helper->result_chunks()[0];
+    auto column = result_chunk->get_column_by_index(0);
+    std::vector<std::string> actual;
+    for (size_t i = 0; i < column->size(); ++i) {
+        auto datum = column->get(i);
+        actual.emplace_back(datum.is_null() ? "NULL" : datum.get_slice().to_string());
+        auto time = result_chunk->get_column_by_index(1)->get(i);
+        ASSERT_EQ(datum.is_null(), time.is_null()) << "row " << i;
+        if (!time.is_null()) {
+            EXPECT_EQ(time_of(actual.back()), time.get_double()) << "row " << i;
+        }
+    }
+    EXPECT_EQ(expected, actual);
+}
+
+TEST_F(PartitionChunkWriterTest, sorted_spill_desc_null_last) {
+    test_sorted_spill_with_null(false, false, {"ccc3", "ccc2", "ccc1", "aaa3", "aaa2", "aaa1", "NULL", "NULL", "NULL"});
+}
+
+TEST_F(PartitionChunkWriterTest, sorted_spill_desc_null_first) {
+    test_sorted_spill_with_null(false, true, {"NULL", "NULL", "NULL", "ccc3", "ccc2", "ccc1", "aaa3", "aaa2", "aaa1"});
+}
+
+TEST_F(PartitionChunkWriterTest, sorted_spill_asc_null_first) {
+    test_sorted_spill_with_null(true, true, {"NULL", "NULL", "NULL", "aaa1", "aaa2", "aaa3", "ccc1", "ccc2", "ccc3"});
+}
+
+// VARIANT has no storage type: a sorted write fails at partition writer init and an unsorted one never spills,
+// instead of crashing.
+TEST_F(PartitionChunkWriterTest, variant_column_is_not_sorted_or_spilled) {
+    std::string fs_base_path = "base_path";
+    std::filesystem::create_directories(fs_base_path + "/c1");
+    DeferOp cleanup([&]() { std::filesystem::remove_all(fs_base_path); });
+    auto writer_helper = WriterHelper::instance();
+    auto make_factory = [&](TupleDescriptor* tuple_desc, std::shared_ptr<SortOrdering> sort_ordering) {
+        auto mock_writer_factory = std::make_shared<MockFileWriterFactory>();
+        EXPECT_CALL(*mock_writer_factory, create(_)).WillRepeatedly([](const std::string&) {
+            WriterAndStream ws;
+            ws.writer = std::make_unique<MockWriter>();
+            ws.stream = std::make_unique<Stream>(std::make_unique<MockFile>(), nullptr, nullptr);
+            return ws;
+        });
+        auto location_provider = std::make_shared<LocationProvider>(fs_base_path, "ffffff", 0, 0, "parquet");
+        return std::make_shared<SpillPartitionChunkWriterFactory>(std::make_shared<SpillPartitionChunkWriterContext>(
+                SpillPartitionChunkWriterContext{{mock_writer_factory, location_provider, 1073741824, false},
+                                                 nullptr,
+                                                 _runtime_state.get(),
+                                                 _spill_executor.get(),
+                                                 tuple_desc,
+                                                 nullptr,
+                                                 std::move(sort_ordering)}));
+    };
+    auto sort_by_c1 = std::make_shared<SortOrdering>();
+    sort_by_c1->sort_key_idxes = {0};
+    sort_by_c1->sort_descs.descs.emplace_back(true, false);
+
+    // c2 is ARRAY<VARIANT>: a nested VARIANT is found too.
+    parquet::Utils::SlotDesc c2{"c2", TypeDescriptor::from_logical_type(LogicalType::TYPE_ARRAY)};
+    c2.type.children.push_back(TypeDescriptor(TYPE_VARIANT));
+    parquet::Utils::SlotDesc slot_descs[] = {{"c1", TYPE_INT_DESC}, c2, {""}};
+    TupleDescriptor* tuple_desc = parquet::Utils::create_tuple_descriptor(_runtime_state.get(), &_pool, slot_descs);
+    // Sorted: the sink inits fine, so a statement that writes no rows succeeds; a partition's writer fails at init.
+    {
+        auto factory = make_factory(tuple_desc, sort_by_c1);
+        ASSERT_OK(factory->init());
+        Status st = factory->create("c1", std::vector<int8_t>())->init();
+        ASSERT_TRUE(st.is_not_supported()) << st;
+        EXPECT_NE(std::string::npos, st.message().find("c2"));
+    }
+    // Unsorted: every flush commits the file instead of switching to spilling.
+    {
+        writer_helper->reset();
+        Status status;
+        auto poller = MockPoller();
+        auto factory = make_factory(tuple_desc, nullptr);
+        ASSERT_OK(factory->init());
+        auto writer = factory->create("c1", std::vector<int8_t>());
+        writer->set_io_poller(&poller);
+        writer->set_commit_callback([](const CommitResult&) {});
+        writer->set_error_handler([&status](const Status& s) { status = s; });
+        ASSERT_OK(writer->init());
+        for (int32_t i = 0; i < 3; ++i) {
+            ChunkPtr chunk = RuntimeChunkHelper::new_chunk(*tuple_desc, 1);
+            chunk->get_column_raw_ptr_by_index(0)->append_datum(Datum(i));
+            chunk->get_column_raw_ptr_by_index(1)->append_nulls(1);
+            ASSERT_OK(writer->write(chunk));
+            ASSERT_OK(writer->flush());
+        }
+        ASSERT_OK(writer->finish());
+        ASSERT_OK(status);
+        EXPECT_EQ(3, writer_helper->result_rows());
+        EXPECT_EQ(writer_helper->result_chunks().size(), 3);
+    }
 }
 
 } // namespace

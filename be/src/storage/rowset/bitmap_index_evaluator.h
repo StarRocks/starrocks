@@ -45,6 +45,10 @@ struct BitmapContext {
     /// and therefore do not modify the related PredicateTree, which may cause the address to change.
 
     std::unordered_map<const PredicateBaseNode*, bool> is_node_support_bitmap;
+    // A node is "fully covered" iff every leaf predicate in its subtree can use a bitmap index. Only a
+    // fully-covered subtree has an exact (not merely superset) bitmap, which is the precondition for
+    // erasing predicates that sit under an OR node. See BitmapIndexSeeker for how this gates erasure.
+    std::unordered_map<const PredicateBaseNode*, bool> is_node_fully_covered;
     // It ensures that `compound_node_to_context[node]` can be accessed after `is_node_support_bitmap[node]` is true.
     std::unordered_map<const PredicateBaseNode*, CompoundNodeContext> compound_node_to_context;
 
@@ -61,17 +65,26 @@ public:
 
     Status init(BitmapIndexIteratorSupplier&& supplier);
 
-    Status evaluate(SparseRange<>& dst_scan_range, PredicateTree& dst_pred_tree);
+    // With |prefetch|, the pages the lookups read are asked for all at once before they are read, instead of being
+    // fetched one after another: first the dictionary pages of the EQ and IN values, then, once the dictionary lookups
+    // have found their ordinals, the pages of the bitmaps they selected. The iterators must have been created with
+    // IndexReadOptions::prefetch_bitmap_index_pages for this to do anything.
+    Status evaluate(SparseRange<>& dst_scan_range, PredicateTree& dst_pred_tree, bool prefetch = false);
 
     void close();
 
     bool has_bitmap_index() const { return _has_bitmap_index; }
 
 private:
+    void _prefetch_dictionary_pages();
+    void _prefetch_bitmap_pages();
+
     friend struct BitmapIndexInitializer;
     friend struct BitmapIndexSeeker;
     friend struct BitmapIndexRetriver;
     friend struct BitmapIndexPredicateEraser;
+    friend struct BitmapIndexDictionaryPrefetcher;
+    friend struct BitmapIndexBitmapPrefetcher;
 
     const Schema& _schema;
     const PredicateTree& _pred_tree;

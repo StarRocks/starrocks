@@ -19,6 +19,7 @@
 #include <libdivide.h>
 
 #include <algorithm>
+#include <memory>
 #include <string_view>
 #include <unordered_map>
 
@@ -227,6 +228,19 @@ int64_t iceberg_hours_since_epoch(const TimestampValue& timestamp) {
     return floor_div_microseconds(iceberg_microseconds_since_epoch(timestamp), USECS_PER_HOUR);
 }
 
+// Iceberg year/month ordinals floor toward the period start, unlike date_diff which truncates toward zero.
+int64_t iceberg_years_since_epoch(const DateValue& date) {
+    int year, month, day;
+    date.to_date(&year, &month, &day);
+    return year - 1970;
+}
+
+int64_t iceberg_months_since_epoch(const DateValue& date) {
+    int year, month, day;
+    date.to_date(&year, &month, &day);
+    return (year - 1970) * 12LL + month - 1;
+}
+
 template <typename TransformFn>
 StatusOr<ColumnPtr> evaluate_iceberg_timestamptz_transform(FunctionContext* context, const Columns& columns,
                                                            TransformFn transform_fn) {
@@ -261,6 +275,16 @@ StatusOr<ColumnPtr> evaluate_iceberg_timestamptz_transform(FunctionContext* cont
     return result.build(ColumnHelper::is_all_const(columns));
 }
 
+// A conversion near the DATETIME bounds can leave the 0000..9999 range, e.g.
+// convert_tz('9999-12-31 23:00:00', '-05:00', 'UTC'); return NULL instead of an invalid DATETIME.
+void append_valid_or_null(ColumnBuilder<TYPE_DATETIME>& result, const TimestampValue& ts) {
+    if (ts.is_valid()) {
+        result.append(ts);
+    } else {
+        result.append_null();
+    }
+}
+
 } // namespace
 
 StatusOr<ColumnPtr> TimeFunctions::convert_tz_general(FunctionContext* context, const Columns& columns) {
@@ -292,7 +316,7 @@ StatusOr<ColumnPtr> TimeFunctions::convert_tz_general(FunctionContext* context, 
         if (TimezoneUtils::timezone_offsets(from_format, to_format, &offset)) {
             TimestampValue ts = TimestampValue::create(year, month, day, hour, minute, second, usec);
             ts.from_unix_second(ts.to_unix_second() + offset, usec);
-            result.append(ts);
+            append_valid_or_null(result, ts);
             continue;
         }
 
@@ -311,7 +335,7 @@ StatusOr<ColumnPtr> TimeFunctions::convert_tz_general(FunctionContext* context, 
         TimestampValue ts;
         ts.from_timestamp(ts_value2.year(), ts_value2.month(), ts_value2.day(), ts_value2.hour(), ts_value2.minute(),
                           ts_value2.second(), ts_value2.microsecond());
-        result.append(ts);
+        append_valid_or_null(result, ts);
     }
 
     return result.build(ColumnHelper::is_all_const(columns));
@@ -323,6 +347,16 @@ StatusOr<ColumnPtr> TimeFunctions::convert_tz_const(FunctionContext* context, co
 
     auto size = columns[0]->size();
     ColumnBuilder<TYPE_DATETIME> result(size);
+
+    // Thread-private (no shared/atomic state, so no cross-core contention under a high degree
+    // of parallelism) cache of the currently-valid DST offset window for `from`/`to`. Real-world
+    // timestamp columns are almost always time-clustered within a scanned chunk, so most
+    // consecutive rows land in the same window and skip cctz's transition search entirely. See
+    // base/time/tz_offset_cache.h.
+    auto* thread_state = context->get_or_create_thread_state<ConvertTzThreadState>(
+            [] { return std::make_unique<ConvertTzThreadState>(); });
+    TzOffsetCache& cache = thread_state->cache;
+
     for (int row = 0; row < size; ++row) {
         if (time_viewer.is_null(row)) {
             result.append_null();
@@ -330,27 +364,21 @@ StatusOr<ColumnPtr> TimeFunctions::convert_tz_const(FunctionContext* context, co
         }
 
         auto datetime_value = time_viewer.value(row);
-
         int year, month, day, hour, minute, second, usec;
         datetime_value.to_timestamp(&year, &month, &day, &hour, &minute, &second, &usec);
-        DateTimeValue ts_value(TIME_DATETIME, year, month, day, hour, minute, second, usec);
 
-        int64_t timestamp;
-        // TODO find a better approach to replace datetime_value.unix_timestamp
-        if (!ts_value.unix_timestamp(&timestamp, from)) {
-            result.append_null();
-            continue;
-        }
-        DateTimeValue ts_value2;
-        // TODO find a better approach to replace datetime_value.from_unixtime
-        if (!ts_value2.from_unixtime(timestamp, ts_value.microsecond(), to)) {
-            result.append_null();
-            continue;
-        }
+        // civil_as_utc_sec is StarRocks' own (non-cctz) calendar arithmetic reinterpreting these
+        // wall-clock fields as literal UTC seconds -- computed once here and handed to the cache
+        // so its hot/common path never has to build or do arithmetic on a cctz::civil_second
+        // (cctz's civil_second operators normalize through cctz::detail::impl::n_min, which
+        // dwarfs everything else in this loop once cache misses become rare).
+        int64_t civil_as_utc_sec = datetime_value.to_unix_second();
+        int64_t unix_sec = cache.unix_for_civil(civil_as_utc_sec, year, month, day, hour, minute, second, from);
+        int64_t offset = cache.offset_for_unix(unix_sec, to);
+
         TimestampValue ts;
-        ts.from_timestamp(ts_value2.year(), ts_value2.month(), ts_value2.day(), ts_value2.hour(), ts_value2.minute(),
-                          ts_value2.second(), ts_value2.microsecond());
-        result.append(ts);
+        ts.from_unix_second(unix_sec + offset, usec);
+        append_valid_or_null(result, ts);
     }
 
     return result.build(ColumnHelper::is_all_const(columns));
@@ -736,7 +764,8 @@ long TimeFunctions::compute_daynr(uint year, uint month, uint day) {
         delsum -= static_cast<long>(static_cast<int>(month) * 4 + 23) / 10;
     }
     temp = ((y / 100 + 1) * 3) / 4;
-    DCHECK(delsum + static_cast<int>(y) / 4 - temp >= 0);
+    // The result is negative for a year before 0000 (an out-of-range datetime leaked by e.g. convert_tz or
+    // str_to_date); callers only use it for week arithmetic, so let it through instead of aborting the BE.
     return (delsum + static_cast<int>(y) / 4 - temp);
 }
 
@@ -945,14 +974,21 @@ template <TimeUnit UNIT>
 TimestampValue timestamp_add(TimestampValue tsv, int count) {
     return tsv.add<UNIT>(count);
 }
+
+template <TimeUnit UNIT>
+TimestampValue timestamp_sub(TimestampValue tsv, int count) {
+    // Negate in 64 bits: -INT_MIN does not fit in an int.
+    return tsv.add<UNIT>(-static_cast<int64_t>(count));
+}
+
 #define DEFINE_TIME_ADD_FN(FN, UNIT)                                                                               \
     DEFINE_BINARY_FUNCTION_WITH_IMPL(FN##Impl, timestamp, value) { return timestamp_add<UNIT>(timestamp, value); } \
                                                                                                                    \
     DEFINE_TIME_CALC_FN(FN, TYPE_DATETIME, TYPE_INT, TYPE_DATETIME);
 
-#define DEFINE_TIME_SUB_FN(FN, UNIT)                                                                                \
-    DEFINE_BINARY_FUNCTION_WITH_IMPL(FN##Impl, timestamp, value) { return timestamp_add<UNIT>(timestamp, -value); } \
-                                                                                                                    \
+#define DEFINE_TIME_SUB_FN(FN, UNIT)                                                                               \
+    DEFINE_BINARY_FUNCTION_WITH_IMPL(FN##Impl, timestamp, value) { return timestamp_sub<UNIT>(timestamp, value); } \
+                                                                                                                   \
     DEFINE_TIME_CALC_FN(FN, TYPE_DATETIME, TYPE_INT, TYPE_DATETIME);
 
 #define DEFINE_TIME_ADD_AND_SUB_FN(FN_PREFIX, UNIT) \
@@ -1222,10 +1258,10 @@ DEFINE_BINARY_FUNCTION_WITH_IMPL(years_diffImpl, l, r) {
                minute * 100'000'000LL + second * 1'000'000LL + usec;
     };
 
-    if (year >= 0) {
+    if (year > 0) {
         year -= (func(month1, day1, hour1, minute1, second1, usec1) <
                  func(month2, day2, hour2, minute2, second2, usec2));
-    } else {
+    } else if (year < 0) {
         year += (func(month1, day1, hour1, minute1, second1, usec1) >
                  func(month2, day2, hour2, minute2, second2, usec2));
     }
@@ -1303,9 +1339,9 @@ DEFINE_BINARY_FUNCTION_WITH_IMPL(months_diffImpl, l, r) {
                second * 1'000'000LL + usec;
     };
 
-    if (month >= 0) {
+    if (month > 0) {
         month -= (func(day1, hour1, minute1, second1, usec1) < func(day2, hour2, minute2, second2, usec2));
-    } else {
+    } else if (month < 0) {
         month += (func(day1, hour1, minute1, second1, usec1) > func(day2, hour2, minute2, second2, usec2));
     }
 
@@ -1596,6 +1632,14 @@ StatusOr<ColumnPtr> TimeFunctions::to_unix_for_now_32(FunctionContext* context, 
 /*
  * definition for from_unix operators
  */
+TzOffsetCache& TimeFunctions::_thread_offset_cache(FunctionContext* context, const cctz::time_zone& tz) {
+    TzOffsetCache& cache = context->get_or_create_thread_state<ConvertTzThreadState>(
+                                          [] { return std::make_unique<ConvertTzThreadState>(); })
+                                   ->cache;
+    cache.bind(tz);
+    return cache;
+}
+
 template <LogicalType TIMESTAMP_TYPE>
 StatusOr<ColumnPtr> TimeFunctions::_t_from_unix_to_datetime(FunctionContext* context, const Columns& columns) {
     DCHECK_EQ(columns.size(), 1);
@@ -1605,6 +1649,7 @@ StatusOr<ColumnPtr> TimeFunctions::_t_from_unix_to_datetime(FunctionContext* con
 
     auto size = columns[0]->size();
     ColumnBuilder<TYPE_VARCHAR> result(size);
+    TzOffsetCache& offset_cache = _thread_offset_cache(context, context->state()->timezone_obj());
     for (int row = 0; row < size; ++row) {
         if (data_column.is_null(row)) {
             result.append_null();
@@ -1618,10 +1663,7 @@ StatusOr<ColumnPtr> TimeFunctions::_t_from_unix_to_datetime(FunctionContext* con
         }
 
         DateTimeValue dtv;
-        if (!dtv.from_unixtime(date, context->state()->timezone_obj())) {
-            result.append_null();
-            continue;
-        }
+        dtv.from_unixtime_with_offset(date, 0, offset_cache.offset_in_bound_zone(date));
         char buf[64];
         dtv.to_string(buf);
         result.append(Slice(buf));
@@ -1640,6 +1682,7 @@ StatusOr<ColumnPtr> TimeFunctions::_t_from_unix_to_datetime_ms(FunctionContext* 
 
     auto size = columns[0]->size();
     ColumnBuilder<TYPE_VARCHAR> result(size);
+    TzOffsetCache& offset_cache = _thread_offset_cache(context, context->state()->timezone_obj());
     for (int row = 0; row < size; ++row) {
         if (data_column.is_null(row)) {
             result.append_null();
@@ -1653,10 +1696,7 @@ StatusOr<ColumnPtr> TimeFunctions::_t_from_unix_to_datetime_ms(FunctionContext* 
         }
 
         DateTimeValue dtv;
-        if (!dtv.from_unixtime(date, context->state()->timezone_obj())) {
-            result.append_null();
-            continue;
-        }
+        dtv.from_unixtime_with_offset(date, 0, offset_cache.offset_in_bound_zone(date));
         char buf[64];
         dtv.to_string(buf);
         result.append(Slice(buf));
@@ -1700,10 +1740,7 @@ StatusOr<ColumnPtr> TimeFunctions::hour_from_unixtime(FunctionContext* context, 
     DCHECK_EQ(columns.size(), 1);
     RETURN_IF_COLUMNS_ONLY_NULL(columns);
 
-    static const auto epoch =
-            std::chrono::time_point_cast<cctz::sys_seconds>(std::chrono::system_clock::from_time_t(0));
-
-    auto ctz = context->state()->timezone_obj();
+    TzOffsetCache& offset_cache = _thread_offset_cache(context, context->state()->timezone_obj());
     auto size = columns[0]->size();
     ColumnViewer<TYPE_BIGINT> data_column(columns[0]);
     ColumnBuilder<TYPE_TINYINT> result(size);
@@ -1719,9 +1756,7 @@ StatusOr<ColumnPtr> TimeFunctions::hour_from_unixtime(FunctionContext* context, 
             continue;
         }
 
-        cctz::time_point<cctz::sys_seconds> t = epoch + cctz::seconds(date);
-        int offset = ctz.lookup(t).offset;
-        int hour = impl_hour_from_unixtime(date + offset);
+        int hour = impl_hour_from_unixtime(date + offset_cache.offset_in_bound_zone(date));
         result.append(hour);
     }
     return result.build(ColumnHelper::is_all_const(columns));
@@ -1837,6 +1872,7 @@ StatusOr<ColumnPtr> TimeFunctions::_t_from_unix_with_format_general(FunctionCont
 
     auto size = columns[0]->size();
     ColumnBuilder<TYPE_VARCHAR> result(size);
+    TzOffsetCache& offset_cache = _thread_offset_cache(context, context->state()->timezone_obj());
     for (int row = 0; row < size; ++row) {
         if (data_column.is_null(row) || format_column.is_null(row)) {
             result.append_null();
@@ -1851,10 +1887,7 @@ StatusOr<ColumnPtr> TimeFunctions::_t_from_unix_with_format_general(FunctionCont
         }
 
         DateTimeValue dtv;
-        if (!dtv.from_unixtime(date, context->state()->timezone_obj())) {
-            result.append_null();
-            continue;
-        }
+        dtv.from_unixtime_with_offset(date, 0, offset_cache.offset_in_bound_zone(date));
         // use lambda to avoid adding method for TimeFunctions.
         if (format.size > DEFAULT_DATE_FORMAT_LIMIT) {
             result.append_null();
@@ -1885,6 +1918,7 @@ StatusOr<ColumnPtr> TimeFunctions::_t_from_unix_with_format_const(std::string& f
 
     auto size = columns[0]->size();
     ColumnBuilder<TYPE_VARCHAR> result(size);
+    TzOffsetCache& offset_cache = _thread_offset_cache(context, context->state()->timezone_obj());
     for (int row = 0; row < size; ++row) {
         if (data_column.is_null(row) || format_content.empty()) {
             result.append_null();
@@ -1898,10 +1932,7 @@ StatusOr<ColumnPtr> TimeFunctions::_t_from_unix_with_format_const(std::string& f
         }
 
         DateTimeValue dtv;
-        if (!dtv.from_unixtime(date, context->state()->timezone_obj())) {
-            result.append_null();
-            continue;
-        }
+        dtv.from_unixtime_with_offset(date, 0, offset_cache.offset_in_bound_zone(date));
 
         char buf[128];
         if (!dtv.to_format_string((const char*)format_content.c_str(), format_content.size(), buf)) {
@@ -1980,6 +2011,9 @@ StatusOr<ColumnPtr> TimeFunctions::_t_from_unix_with_format_timezone_const(const
 
     auto size = columns[0]->size();
     ColumnBuilder<TYPE_VARCHAR> result(size);
+    cctz::time_zone timezone_obj;
+    TimezoneUtils::find_cctz_time_zone(timezone_content, timezone_obj);
+    TzOffsetCache& offset_cache = _thread_offset_cache(context, timezone_obj);
     for (int row = 0; row < size; ++row) {
         if (data_column.is_null(row) || format_content.empty() || timezone_content.empty()) {
             result.append_null();
@@ -1992,14 +2026,8 @@ StatusOr<ColumnPtr> TimeFunctions::_t_from_unix_with_format_timezone_const(const
             continue;
         }
 
-        cctz::time_zone timezone_obj;
-        TimezoneUtils::find_cctz_time_zone(timezone_content, timezone_obj);
-
         DateTimeValue dtv;
-        if (!dtv.from_unixtime(date, timezone_obj)) {
-            result.append_null();
-            continue;
-        }
+        dtv.from_unixtime_with_offset(date, 0, offset_cache.offset_in_bound_zone(date));
 
         char buf[128];
         if (!dtv.to_format_string((const char*)format_content.c_str(), format_content.size(), buf)) {
@@ -2221,6 +2249,8 @@ StatusOr<ColumnPtr> TimeFunctions::_unixtime_to_datetime(FunctionContext* contex
 
     ColumnViewer<TIMESTAMP_TYPE> timestamp_viewer(columns[0]);
     ColumnBuilder<TYPE_DATETIME> result(size);
+    TzOffsetCache* offset_cache =
+            conv_ctx->timezone_aware ? &_thread_offset_cache(context, conv_ctx->session_timezone) : nullptr;
 
     if (conv_ctx->scale_is_const) {
         auto conversion_func = conv_ctx->active_conversion_func;
@@ -2235,7 +2265,8 @@ StatusOr<ColumnPtr> TimeFunctions::_unixtime_to_datetime(FunctionContext* contex
 
             TimestampValue result_timestamp;
             if (conv_ctx->timezone_aware) {
-                result_timestamp.from_unixtime(seconds, microseconds, conv_ctx->session_timezone);
+                result_timestamp.from_unixtime_with_offset(seconds, microseconds,
+                                                           offset_cache->offset_in_bound_zone(seconds));
             } else {
                 result_timestamp.from_unix_second(seconds, microseconds);
             }
@@ -2278,7 +2309,8 @@ StatusOr<ColumnPtr> TimeFunctions::_unixtime_to_datetime(FunctionContext* contex
 
             TimestampValue result_timestamp;
             if (conv_ctx->timezone_aware) {
-                result_timestamp.from_unixtime(seconds, microseconds, conv_ctx->session_timezone);
+                result_timestamp.from_unixtime_with_offset(seconds, microseconds,
+                                                           offset_cache->offset_in_bound_zone(seconds));
             } else {
                 result_timestamp.from_unix_second(seconds, microseconds);
             }
@@ -3349,14 +3381,11 @@ Status TimeFunctions::date_trunc_close(FunctionContext* context, FunctionContext
 }
 
 DEFINE_UNARY_FN_WITH_IMPL(iceberg_years_since_epoch_dateImpl, v) {
-    int y, m, d;
-    ((DateValue)v).to_date(&y, &m, &d);
-    auto ts = TimestampValue::create(y, m, d, 0, 0, 0, 0);
-    return years_diff_v2Impl::apply<TimestampValue, TimestampValue, int64_t>(ts, TimeFunctions::unix_epoch);
+    return iceberg_years_since_epoch((DateValue)v);
 }
 
 DEFINE_UNARY_FN_WITH_IMPL(iceberg_years_since_epoch_datetimeImpl, v) {
-    return years_diff_v2Impl::apply<TimestampValue, TimestampValue, int64_t>(v, TimeFunctions::unix_epoch);
+    return iceberg_years_since_epoch((DateValue)v);
 }
 
 StatusOr<ColumnPtr> TimeFunctions::iceberg_years_since_epoch_date(FunctionContext* context,
@@ -3374,19 +3403,16 @@ StatusOr<ColumnPtr> TimeFunctions::iceberg_years_since_epoch_datetime(FunctionCo
 StatusOr<ColumnPtr> TimeFunctions::iceberg_timestamptz_years_since_epoch_datetime(FunctionContext* context,
                                                                                   const starrocks::Columns& columns) {
     return evaluate_iceberg_timestamptz_transform(context, columns, [](const TimestampValue& timestamp) {
-        return years_diff_v2Impl::apply<TimestampValue, TimestampValue, int64_t>(timestamp, TimeFunctions::unix_epoch);
+        return iceberg_years_since_epoch((DateValue)timestamp);
     });
 }
 
 DEFINE_UNARY_FN_WITH_IMPL(iceberg_months_since_epoch_dateImpl, v) {
-    int y, m, d;
-    ((DateValue)v).to_date(&y, &m, &d);
-    auto ts = TimestampValue::create(y, m, d, 0, 0, 0, 0);
-    return months_diff_v2Impl::apply<TimestampValue, TimestampValue, int64_t>(ts, TimeFunctions::unix_epoch);
+    return iceberg_months_since_epoch((DateValue)v);
 }
 
 DEFINE_UNARY_FN_WITH_IMPL(iceberg_months_since_epoch_datetimeImpl, v) {
-    return months_diff_v2Impl::apply<TimestampValue, TimestampValue, int64_t>(v, TimeFunctions::unix_epoch);
+    return iceberg_months_since_epoch((DateValue)v);
 }
 
 StatusOr<ColumnPtr> TimeFunctions::iceberg_months_since_epoch_date(FunctionContext* context,
@@ -3404,7 +3430,7 @@ StatusOr<ColumnPtr> TimeFunctions::iceberg_months_since_epoch_datetime(FunctionC
 StatusOr<ColumnPtr> TimeFunctions::iceberg_timestamptz_months_since_epoch_datetime(FunctionContext* context,
                                                                                    const starrocks::Columns& columns) {
     return evaluate_iceberg_timestamptz_transform(context, columns, [](const TimestampValue& timestamp) {
-        return months_diff_v2Impl::apply<TimestampValue, TimestampValue, int64_t>(timestamp, TimeFunctions::unix_epoch);
+        return iceberg_months_since_epoch((DateValue)timestamp);
     });
 }
 
@@ -3451,6 +3477,38 @@ StatusOr<ColumnPtr> TimeFunctions::iceberg_timestamptz_hours_since_epoch_datetim
                                                                                   const starrocks::Columns& columns) {
     return evaluate_iceberg_timestamptz_transform(
             context, columns, [](const TimestampValue& timestamp) { return iceberg_hours_since_epoch(timestamp); });
+}
+
+StatusOr<ColumnPtr> TimeFunctions::iceberg_timestamptz_identity_datetime(FunctionContext* context,
+                                                                         const starrocks::Columns& columns) {
+    DCHECK_EQ(columns.size(), 1);
+
+    auto datetime_viewer = ColumnViewer<TYPE_DATETIME>(columns[0]);
+    auto size = columns[0]->size();
+    ColumnBuilder<TYPE_DATETIME> result(size);
+    bool use_utc_fast_path =
+            should_use_iceberg_timestamptz_utc_fast_path(get_iceberg_timestamptz_session_timezone(context));
+
+    for (int row = 0; row < size; ++row) {
+        if (datetime_viewer.is_null(row)) {
+            result.append_null();
+            continue;
+        }
+        if (use_utc_fast_path) {
+            result.append(datetime_viewer.value(row));
+            continue;
+        }
+        TimestampValue normalized_timestamp;
+        if (!normalize_iceberg_timestamptz_to_utc(context, datetime_viewer.value(row), &normalized_timestamp) ||
+            !normalized_timestamp.is_valid()) {
+            return Status::InvalidArgument(
+                    fmt::format("Iceberg timestamptz value '{}' cannot be represented in UTC within DATETIME range",
+                                datetime_viewer.value(row).to_string()));
+        }
+        result.append(normalized_timestamp);
+    }
+
+    return result.build(ColumnHelper::is_all_const(columns));
 }
 
 // used as start point of time_slice.

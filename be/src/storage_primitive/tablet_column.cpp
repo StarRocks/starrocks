@@ -52,6 +52,7 @@ TabletColumn::TabletColumn(const TabletColumn& rhs)
           _aggregation(rhs._aggregation),
           _type(rhs._type),
           _index_length(rhs._index_length),
+          _zstd_compression_page_size(rhs._zstd_compression_page_size),
           _precision(rhs._precision),
           _scale(rhs._scale),
           _extended_info(rhs._extended_info ? std::make_unique<ExtendedColumnInfo>(*rhs._extended_info) : nullptr),
@@ -71,6 +72,7 @@ TabletColumn::TabletColumn(TabletColumn&& rhs) noexcept
           _aggregation(rhs._aggregation),
           _type(rhs._type),
           _index_length(rhs._index_length),
+          _zstd_compression_page_size(rhs._zstd_compression_page_size),
           _precision(rhs._precision),
           _scale(rhs._scale),
           _extended_info(std::move(rhs._extended_info)),
@@ -83,10 +85,6 @@ TabletColumn::TabletColumn(TabletColumn&& rhs) noexcept
 
 TabletColumn::TabletColumn(const ColumnPB& column) {
     init_from_pb(column);
-}
-
-TabletColumn::TabletColumn(const TColumn& column) {
-    init_from_thrift(column);
 }
 
 TabletColumn::~TabletColumn() {
@@ -105,6 +103,7 @@ void TabletColumn::swap(TabletColumn* rhs) {
     swap(_precision, rhs->_precision);
     swap(_scale, rhs->_scale);
     swap(_flags, rhs->_flags);
+    swap(_zstd_compression_page_size, rhs->_zstd_compression_page_size);
     swap(_extra_fields, rhs->_extra_fields);
     swap(_agg_state_desc, rhs->_agg_state_desc);
     swap(_extended_info, rhs->_extended_info);
@@ -126,6 +125,9 @@ void TabletColumn::init_from_pb(const ColumnPB& column) {
     _unique_id = column.unique_id();
     _col_name.assign(column.name());
     _type = string_to_logical_type(column.type());
+    if (column.has_geo()) {
+        set_geo_descriptor(GeoTypeDescriptor::from_protobuf(column.geo()));
+    }
 
     // NOTE(alvin): Change _type to format v2 type to have TableColumn has only storage V2 format.
     bool is_format_v1 = TypeUtils::specific_type_of_format_v1(_type);
@@ -152,6 +154,8 @@ void TabletColumn::init_from_pb(const ColumnPB& column) {
     _set_flag(kHasPrecisionShift, column.has_precision());
     _set_flag(kHasScaleShift, column.has_frac());
     _set_flag(kHasAutoIncrementShift, column.is_auto_increment());
+    _set_flag(kUseZstdCompressionShift, column.use_zstd_compression());
+    _zstd_compression_page_size = column.zstd_compression_page_size();
 
     if (column.has_precision()) {
         DCHECK_LE(column.precision(), UINT8_MAX);
@@ -183,21 +187,22 @@ void TabletColumn::init_from_pb(const ColumnPB& column) {
     }
 }
 
-void TabletColumn::init_from_thrift(const TColumn& tcolumn) {
-    _unique_id = tcolumn.col_unique_id;
+Status TabletColumn::init_from_thrift(const TColumn& tcolumn) {
     ColumnPB column_pb;
-    auto shared_tcolumn_desc = std::make_shared<TColumn>(tcolumn);
-    convert_to_new_version(shared_tcolumn_desc.get());
-
-    WARN_IF_ERROR(t_column_to_pb_column(_unique_id, *shared_tcolumn_desc, &column_pb),
-                  "failed to covert TColumn to ColumnPB");
+    RETURN_IF_ERROR(t_column_to_pb_column(tcolumn.col_unique_id, tcolumn, &column_pb));
     init_from_pb(column_pb);
+    return Status::OK();
 }
 
 void TabletColumn::to_schema_pb(ColumnPB* column) const {
     column->mutable_name()->assign(_col_name.data(), _col_name.size());
     column->set_unique_id(_unique_id);
     column->set_type(logical_type_to_string(_type));
+    if (const auto* geo = geo_descriptor(); geo != nullptr) {
+        *column->mutable_geo() = geo->to_protobuf();
+    } else {
+        column->clear_geo();
+    }
     column->set_is_key(is_key());
     column->set_is_nullable(is_nullable());
     column->set_is_auto_increment(is_auto_increment());
@@ -213,6 +218,14 @@ void TabletColumn::to_schema_pb(ColumnPB* column) const {
     column->set_length(_length);
     column->set_index_length(_index_length);
     column->set_is_bf_column(is_bf_column());
+    // only set when true so non-compression dict columns serialize byte-identically
+    // (proto2 optional default false).
+    if (_zstd_compression_page_size > 0) {
+        column->set_zstd_compression_page_size(static_cast<int32_t>(_zstd_compression_page_size));
+    }
+    if (use_zstd_compression()) {
+        column->set_use_zstd_compression(true);
+    }
     column->set_aggregation(get_string_by_aggregation_type(_aggregation));
     column->set_has_bitmap_index(has_bitmap_index());
     for (int i = 0; i < subcolumn_count(); i++) {
@@ -266,7 +279,11 @@ bool operator==(const TabletColumn& a, const TabletColumn& b) {
     }
     if (a._length != b._length) return false;
     if (a._index_length != b._index_length) return false;
-    return true;
+    if (a._zstd_compression_page_size != b._zstd_compression_page_size) return false;
+    const auto* a_geo = a.geo_descriptor();
+    const auto* b_geo = b.geo_descriptor();
+    if ((a_geo == nullptr) != (b_geo == nullptr)) return false;
+    return a_geo == nullptr || *a_geo == *b_geo;
 }
 
 bool operator!=(const TabletColumn& a, const TabletColumn& b) {

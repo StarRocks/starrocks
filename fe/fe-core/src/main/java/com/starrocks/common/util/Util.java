@@ -38,6 +38,7 @@ import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.Column;
 import com.starrocks.common.AnalysisException;
+import com.starrocks.common.Config;
 import com.starrocks.common.TimeoutException;
 import com.starrocks.http.WebUtils;
 import com.starrocks.qe.ConnectContext;
@@ -46,6 +47,7 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.GrantRevokePrivilegeObjects;
 import com.starrocks.type.ArrayType;
+import com.starrocks.type.GeoType;
 import com.starrocks.type.MapType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
@@ -56,7 +58,6 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.BufferedReader;
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -74,7 +75,6 @@ import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Predicate;
 import java.util.zip.Adler32;
-import java.util.zip.DeflaterOutputStream;
 
 import static com.starrocks.authorization.ObjectType.CASE_INSENSITIVE_NAMES;
 
@@ -113,6 +113,7 @@ public class Util {
         TYPE_STRING_MAP.put(PrimitiveType.JSON, "json");
         TYPE_STRING_MAP.put(PrimitiveType.VARBINARY, "varbinary(%d)");
         TYPE_STRING_MAP.put(PrimitiveType.VARIANT, "variant");
+        TYPE_STRING_MAP.put(PrimitiveType.FILE, "file");
     }
 
     private static class CmdWorker extends Thread {
@@ -270,6 +271,9 @@ public class Util {
                             TYPE_STRING_MAP.get(primitiveType), 
                             ((ScalarType) type).getScalarPrecision(),
                             ((ScalarType) type).getScalarScale());
+                case GEOMETRY:
+                case GEOGRAPHY:
+                    return type.toSql();
                 default:
                     return TYPE_STRING_MAP.get(primitiveType);
             }
@@ -351,7 +355,7 @@ public class Util {
     public static boolean checkColumnSupported(List<Column> columns) {
         for (Column column : columns) {
             Type type = column.getType();
-            if (!checkTypeSupported(type)) {
+            if (!(Config.enable_experimental_geo_table && type instanceof GeoType) && !checkTypeSupported(type)) {
                 throw new SemanticException("Type:%s of column:%s does not support",
                         column.getType().toString(), column.getName());
             }
@@ -495,11 +499,8 @@ public class Util {
     }
 
     public static byte[] compress(byte[] input) throws IOException {
-        ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
-        try (DeflaterOutputStream dos = new DeflaterOutputStream(outputStream)) {
-            dos.write(input);
-        }
-        return outputStream.toByteArray();
+        // Off-heap, so that compressing large payloads does not hold the GC locker; see OffHeapDeflate.
+        return OffHeapDeflate.zlib(input);
     }
 
     public static ConnectContext getOrCreateInnerContext() {

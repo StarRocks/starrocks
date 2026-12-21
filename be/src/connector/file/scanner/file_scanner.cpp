@@ -52,7 +52,6 @@ FileScanner::FileScanner(starrocks::RuntimeState* state, starrocks::RuntimeProfi
           _profile(profile),
           _params(params),
           _counter(counter),
-          _row_desc(nullptr),
 
           _file_format_str("UNKNOWN"),
           _schema_only(schema_only) {
@@ -67,6 +66,14 @@ void FileScanner::close() {
     if (!_schema_only) {
         ExprExecutor::close(_dest_expr_ctx, _state);
     }
+    // A pipe holds everything the load received once its producer finished it, or once the scanner read the end mark
+    // of its format. A reader that stops before either, or a pipe that another reader counted already, adds nothing.
+    for (const auto& pipe : _stream_load_pipes) {
+        if (_state != nullptr && (_read_to_format_end || pipe->finished()) && pipe->claim_received_bytes()) {
+            _state->update_num_bytes_received_from_stream(pipe->total_appended_bytes());
+        }
+    }
+    _stream_load_pipes.clear();
 }
 
 Status FileScanner::init_expr_ctx() {
@@ -92,8 +99,6 @@ Status FileScanner::init_expr_ctx() {
 
         _src_slot_descriptors.emplace_back(it->second);
     }
-
-    _row_desc = std::make_unique<RowDescriptor>(_state->desc_tbl(), std::vector<TupleId>{_params.src_tuple_id});
 
     // destination
     _dest_tuple_desc = _state->desc_tbl().get_tuple_descriptor(_params.dest_tuple_id);
@@ -167,12 +172,11 @@ Status FileScanner::open() {
 
 void FileScanner::fill_columns_from_path(starrocks::ChunkPtr& chunk, int slot_start,
                                          const std::vector<std::string>& columns_from_path, int size) {
-    auto varchar_type = TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH);
     // fill column with partition values.
     for (int i = 0; i < columns_from_path.size(); ++i) {
         auto slot_desc = _src_slot_descriptors.at(i + slot_start);
         if (slot_desc == nullptr) continue;
-        auto col = ColumnHelper::create_column(varchar_type, slot_desc->is_nullable());
+        auto col = ColumnHelper::create_column(TYPE_VARCHAR_DESC, slot_desc->is_nullable());
         const std::string& column_from_path = columns_from_path[i];
         Slice s(column_from_path.c_str(), column_from_path.size());
         col->append_value_multiple_times(&s, size);
@@ -332,6 +336,7 @@ Status FileScanner::create_sequential_file(const TBrokerRangeDesc& range_desc, c
             range_desc.load_id.printTo(ss);
             return Status::InternalError(std::string(ss.str()));
         }
+        _stream_load_pipes.push_back(pipe);
         auto stream = std::make_shared<StreamLoadPipeInputStream>(std::move(pipe));
         src_file = std::make_shared<SequentialFile>(std::move(stream), "stream-load-pipe");
         break;

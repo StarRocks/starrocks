@@ -102,6 +102,10 @@ PipelineDriver::PipelineDriver()
           _driver_id(0) {}
 
 PipelineDriver::~PipelineDriver() noexcept {
+    // Queued or blocked drivers abandoned when the driver executor is closed during shutdown are
+    // destroyed without going through finalize(), so unschedule the global runtime-filter timer here
+    // as well; otherwise the timer thread may run a task whose owning shared_ptr is already gone.
+    _unschedule_global_rf_timer();
     if (_workgroup != nullptr) {
         _workgroup->decr_num_running_drivers();
     }
@@ -229,7 +233,14 @@ Status PipelineDriver::prepare(RuntimeState* runtime_state) {
                 if (!desc->skip_wait()) {
                     _global_rf_descriptors.emplace_back(desc);
 #ifdef FIU_ENABLE
-                    FAIL_POINT_TRIGGER_EXECUTE(global_runtime_filter_sync_A, { desc->barrier.arrive_A(); });
+                    // Bounded, so that a filter that never reaches this descriptor cannot hang the fragment prepare.
+                    FAIL_POINT_TRIGGER_EXECUTE(global_runtime_filter_sync_A, {
+                        if (!desc->barrier.arrive_A(std::chrono::seconds(10))) {
+                            LOG(WARNING) << "global_runtime_filter_sync_A: the runtime filter did not arrive in 10s, "
+                                            "filter_id="
+                                         << desc->filter_id();
+                        }
+                    });
 #endif
                     auto* observer = this->observer();
                     DCHECK(observer != nullptr || !runtime_state->enable_event_scheduler());
@@ -333,7 +344,7 @@ Status PipelineDriver::prepare_local_state(RuntimeState* runtime_state) {
         op->set_local_prepare_time(time_spent);
     }
 
-    _local_prepare_is_done = true;
+    _local_prepare_is_done.store(true, std::memory_order_release);
 
     return Status::OK();
 }
@@ -457,10 +468,11 @@ StatusOr<DriverState> PipelineDriver::process(RuntimeState* runtime_state, int w
 
                         if (UNLIKELY(config::pipeline_enable_large_column_checker)) {
                             if (capacity_exceed || maybe_chunk.value()->has_capacity_limit_reached()) {
+                                LOG(WARNING) << "Large column detected after " << i << "-th operator "
+                                             << curr_op->get_name() << " in " << to_readable_string();
                                 return Status::CapacityLimitExceed(
-                                        fmt::format("Large column detected at "
-                                                    "after {}-th operator {} in {}",
-                                                    i, curr_op->get_name(), to_readable_string()));
+                                        "Large column detected, please reduce rows per batch or the size of "
+                                        "string/array values");
                             }
                         }
 
@@ -651,7 +663,7 @@ bool PipelineDriver::dependencies_block() {
 }
 
 void PipelineDriver::runtime_report_action() {
-    if (is_finished()) {
+    if (is_finished() || !local_prepare_is_done()) {
         return;
     }
 
@@ -884,11 +896,7 @@ void PipelineDriver::finalize(RuntimeState* runtime_state, DriverState state) {
 
     _update_driver_level_timer();
 
-    if (_global_rf_timer != nullptr) {
-        if (_pipeline_timer_context != nullptr) {
-            _pipeline_timer_context->unschedule_and_join(_global_rf_timer.get());
-        }
-    }
+    _unschedule_global_rf_timer();
 
     if (_driver_observer != nullptr) {
         _driver_observer->on_driver_finished(runtime_state);
@@ -937,6 +945,16 @@ void PipelineDriver::_update_global_rf_timer() {
     _global_rf_timer = std::move(timer);
     timespec abstime = butil::nanoseconds_from_now(_global_rf_wait_timeout_ns);
     WARN_IF_ERROR(_pipeline_timer_context->schedule(_global_rf_timer.get(), abstime), "schedule:");
+}
+
+void PipelineDriver::_unschedule_global_rf_timer() noexcept {
+    // Move the task out first so it stays alive while we synchronize with a callback that may already
+    // be running on the timer thread but has not yet taken its shared_from_this() reference. Otherwise
+    // doRun() could observe a zero use_count and throw std::bad_weak_ptr.
+    auto task = std::move(_global_rf_timer);
+    if (task != nullptr && _pipeline_timer_context != nullptr) {
+        _pipeline_timer_context->unschedule_and_join(task.get());
+    }
 }
 
 std::string PipelineDriver::_build_readable_string(bool use_raw_name) const {
@@ -1122,6 +1140,10 @@ void PipelineDriver::_update_scan_statistics(RuntimeState* state) {
             if (state->enable_collect_table_level_scan_stats()) {
                 _query_runtime_state->update_scan_stats(table_id, scan_rows, scan_bytes);
             }
+        }
+        if (state->enable_collect_table_level_scan_stats()) {
+            _query_runtime_state->update_per_scan_stats(scan->get_scan_plan_node_id(),
+                                                        scan->take_scan_audit_counters());
         }
     }
 }

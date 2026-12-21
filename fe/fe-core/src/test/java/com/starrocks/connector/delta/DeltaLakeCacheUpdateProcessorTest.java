@@ -102,6 +102,49 @@ public class DeltaLakeCacheUpdateProcessorTest {
         Assertions.assertTrue(table instanceof DeltaLakeTable);
     }
 
+    // A table read only through server-side prepared statements must enter the background refresh set too.
+    @Test
+    public void testPreparedStatementMarksTableAccessed(@Mocked ConnectContext connectContext) {
+        new Expectations() {
+            {
+                ConnectContext.get();
+                result = connectContext;
+                minTimes = 0;
+
+                connectContext.getCommand();
+                result = MysqlCommand.COM_STMT_EXECUTE;
+                minTimes = 0;
+            }
+        };
+
+        new MockUp<DeltaLakeMetastore>() {
+            @mockit.Mock
+            public DeltaLakeSnapshot getLatestSnapshot(String dbName, String tableName) {
+                return new DeltaLakeSnapshot("db1", "table1", null, null,
+                        new MetastoreTable("db1", "table1", "s3://bucket/path/to/table",
+                                123));
+            }
+        };
+
+        new MockUp<DeltaUtils>() {
+            @mockit.Mock
+            public DeltaLakeTable convertDeltaSnapshotToSRTable(String catalog, DeltaLakeSnapshot snapshot) {
+                return new DeltaLakeTable(1, "delta0", "db1", "table1",
+                        Lists.newArrayList(), Lists.newArrayList("ts"), null, null,
+                        new MetastoreTable("db1", "table1", "s3://bucket/path/to/table",
+                                123));
+            }
+        };
+
+        DeltaLakeCacheUpdateProcessor deltaLakeCacheUpdateProcessor =
+                new DeltaLakeCacheUpdateProcessor(cachingDeltaLakeMetastore);
+        cachingDeltaLakeMetastore.getTable("db1", "table1");
+
+        Assertions.assertTrue(deltaLakeCacheUpdateProcessor.getCachedTableNames().
+                contains(DatabaseTableName.of("db1", "table1")),
+                "COM_STMT_EXECUTE did not record the table access");
+    }
+
     @Test
     public void testRefreshTableBackground(@Mocked ConnectContext connectContext) throws InterruptedException {
         new Expectations() {

@@ -3,6 +3,7 @@ displayed_sidebar: docs
 description: "How to create and use full-text inverted indexes in StarRocks to accelerate text keyword searches by indexing individual words."
 toc_max_heading_level: 4
 sidebar_position: 50
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 import Beta from '../../_assets/commonMarkdown/_beta.mdx'
@@ -29,7 +30,7 @@ StarRocks 将其底层数据存储在按列组织的数据文件中。每个数�
 
 ### 创建全文倒排索引
 
-在创建全文倒排索引之前，需要启用 FE 配置项 `enable_experimental_gin`。
+在 v4.2.0 中，创建全文倒排索引之前，需要启用 FE 配置项 `enable_experimental_gin`。自 v4.2.1 起，该配置项已移除，无需此步骤。
 
 ```sql
 ADMIN SET FRONTEND CONFIG ("enable_experimental_gin" = "true");
@@ -105,6 +106,9 @@ ALTER TABLE t DROP index idx;
 - `<col_name> (NOT) MATCH_ALL 'keyword1, keyword2'`
 
 其中，keyword 必须为字符串字面量，不支持表达式。
+
+对于可为空的索引列，值为 `NULL` 的行不会出现在 `NOT MATCH`、`NOT MATCH_ANY` 和 `NOT MATCH_ALL` 的查询结果中。
+
 1. 创建一个表并插入几行测试数据。
 
       ```SQL
@@ -173,6 +177,8 @@ ALTER TABLE t DROP index idx;
     MySQL [example_db]> SELECT * FROM t WHERE t.value MATCH "starrocks ";
     Empty set (0.02 sec)
     ```
+
+- 对于内置实现（`imp_lib` = `builtin`）且 `parser` 为 `english` 的倒排索引，`MATCH` 关键词中的 `_` 匹配任意单个字符。英文分词后的词只包含字母和数字，不会含有 `_`。例如，`MATCH "c_che"` 可以匹配 `cache` 和 `c4che`。使用其他分词器时，`_` 只匹配字符 `_` 本身。
 
 - 如果使用英文或多语言分词构建全文倒排索引，存储时会将大写英文单词转换为小写。因此，在使用`MATCH`查询时，关键词需要是小写而不是大写，以利用全文倒排索引定位数据行。
 

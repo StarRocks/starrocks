@@ -19,6 +19,7 @@ set(EXECUTABLE_OUTPUT_PATH "${BUILD_DIR}/src/runtime")
 
 set(RUNTIME_SRCS
     byte_buffer.cpp
+    paimon_cpp_library.cpp
     message_body_sink.cpp
     current_thread.cpp
     chunk_accumulator.cpp
@@ -26,6 +27,7 @@ set(RUNTIME_SRCS
     descriptors.cpp
     descriptors_ext.cpp
     runtime_state.cpp
+    kafka_scan_range_report.cpp
     mem_tracker.cpp
     mem_pool.cpp
     runtime_filter.cpp
@@ -45,6 +47,7 @@ set(RUNTIME_SRCS
     memory/mem_chunk_allocator.cpp
     memory/memory_allocator.cpp
     memory/memory_lock.cpp
+    memory/jemalloc_conf_updater.cpp
     exception_stack.cpp
     prof/heap_prof.cpp
     serde/chunk_encode_context.cpp

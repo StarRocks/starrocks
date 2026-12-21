@@ -26,7 +26,9 @@ import com.starrocks.catalog.combinator.AggStateUtils;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.sql.analyzer.Field;
 import com.starrocks.sql.analyzer.SemanticException;
+import com.starrocks.sql.ast.AstTraverser;
 import com.starrocks.sql.ast.CreateMaterializedViewStatement;
 import com.starrocks.sql.ast.GroupByClause;
 import com.starrocks.sql.ast.JoinOperator;
@@ -61,6 +63,7 @@ import org.apache.commons.collections4.CollectionUtils;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -194,22 +197,23 @@ public class IVMAnalyzer {
      * - If incremental refresh is supported, the result must not be none.
      */
     public Optional<IVMAnalyzeResult> rewrite(MaterializedView.RefreshMode refreshMode) {
-        return rewriteInternal(refreshMode, null, refreshMode.isIncremental());
+        return rewriteInternal(refreshMode, null);
     }
 
     public Optional<IVMAnalyzeResult> rewriteForRefresh(MaterializedView.RefreshMode refreshMode,
                                                         int pinnedEncodeRowIdVersion) {
-        return rewriteInternal(refreshMode, pinnedEncodeRowIdVersion, false);
+        return rewriteInternal(refreshMode, pinnedEncodeRowIdVersion);
     }
 
     private Optional<IVMAnalyzeResult> rewriteInternal(MaterializedView.RefreshMode refreshMode,
-                                                       Integer pinnedVersion, boolean runTrial) {
+                                                       Integer pinnedVersion) {
         if (!refreshMode.isIncremental() && !refreshMode.isAuto()) {
             return Optional.empty();
         }
         this.pinnedEncodeRowIdVersion = pinnedVersion;
 
         try {
+            pinColumnNames(queryStatement);
             QueryRelation queryRelation = queryStatement.getQueryRelation();
             // A query that computes its own __ROW_ID__ (e.g. an aggregate's encode(group_by_keys)) uses
             // QUERY_COMPUTED; an append-only scan without one relies on storage AUTO_INCREMENT.
@@ -217,16 +221,10 @@ public class IVMAnalyzer {
             RowIdStrategy strategy = hasComputedRowId
                     ? RowIdStrategy.QUERY_COMPUTED
                     : RowIdStrategy.AUTO_INCREMENT;
-            // Trial-rewrite catches drift the analyzer-level checks can't: e.g. a new logical
-            // operator without a matching IvmDelta*Rule, or a combinator's metadata that no
-            // longer matches the BE state-union path. CREATE only; refresh builds the real plan next.
-            if (runTrial) {
-                IvmTrialRewriter.runTrial(connectContext, statement, queryStatement);
-            }
             IVMAnalyzeResult result = IVMAnalyzeResult.of(queryStatement, strategy, refreshMode);
             return Optional.of(result);
         } catch (SemanticException e) {
-            // Already has a self-describing message (rewriteImpl or IvmTrialRewriter). Don't re-wrap.
+            // Already has a self-describing message from rewriteImpl. Don't re-wrap.
             if (refreshMode.isIncremental()) {
                 throw e;
             }
@@ -236,6 +234,51 @@ public class IVMAnalyzer {
                 throw new SemanticException("Failed to rewrite the query for IVM: %s", e.getMessage());
             }
             return Optional.empty();
+        }
+    }
+
+    // The rewritten query is analyzed again, which names an unaliased item after its analyzed expression: table names
+    // spelled out, aggregates replaced by their state merges. Pin the name the user's query gave it.
+    private static void pinColumnNames(QueryStatement queryStatement) {
+        new AstTraverser<Void, Void>() {
+            @Override
+            public Void visitSelect(SelectRelation select, Void context) {
+                pinItemNames(select);
+                return super.visitSelect(select, context);
+            }
+        }.visit(queryStatement);
+    }
+
+    // Matched by position, since two items can share one expression. A star's fields come from the relation it reads,
+    // so it spans the fields up to the next item's.
+    private static void pinItemNames(SelectRelation select) {
+        List<SelectListItem> items = select.getSelectList().getItems();
+        List<Field> fields = select.getRelationFields().getAllFields();
+        List<String> names = new ArrayList<>(items.size());
+        int position = 0;
+        for (int i = 0; i < items.size(); i++) {
+            SelectListItem item = items.get(i);
+            if (item.isStar()) {
+                Expr nextItemExpr = items.stream().skip(i + 1).filter(other -> !other.isStar())
+                        .map(SelectListItem::getExpr).findFirst().orElse(null);
+                while (position < fields.size() && fields.get(position).getOriginExpression() != nextItemExpr) {
+                    position++;
+                }
+                names.add(null);
+                continue;
+            }
+            if (position == fields.size() || fields.get(position).getOriginExpression() != item.getExpr()) {
+                return;
+            }
+            names.add(fields.get(position++).getName());
+        }
+        if (position != fields.size()) {
+            return;
+        }
+        for (int i = 0; i < items.size(); i++) {
+            if (items.get(i).getAlias() == null && names.get(i) != null) {
+                items.get(i).setAlias(names.get(i));
+            }
         }
     }
 
@@ -438,7 +481,7 @@ public class IVMAnalyzer {
 
             // A metric-state union's finalize is the identity (the merged state IS the result), so
             // the select item itself becomes the state column — no separate hidden copy. The refresh
-            // side finds it via IvmRewriter.bindStateColumnsForAggregate.
+            // side finds it via IvmRewriter.bindMvColumnsForAggregate.
             if (isCollapsibleUnionAggregate(aggFuncExpr, bareAggregateItems)) {
                 collapsedInfos.add(aggFunctionInfo);
                 substitutionMap.put(aggFuncExpr, intermediateAggFuncExpr);
@@ -454,6 +497,7 @@ public class IVMAnalyzer {
 
         // Build the row ID from the group keys, normalized like the refresh aggregate (see normalizeGroupKeys).
         List<Expr> rowIdKeys = normalizeGroupKeys(groupByExprs);
+        validateRowIdKeyTypes(rowIdKeys);
         int encodeRowIdVersion = (pinnedEncodeRowIdVersion != null)
                 ? IvmOpUtils.getEncodeRowIdVersionChecked(pinnedEncodeRowIdVersion)
                 : IvmOpUtils.deduceEncodeRowIdVersion(rowIdKeys);
@@ -515,6 +559,20 @@ public class IVMAnalyzer {
         return ExprSubstitutionVisitor.rewrite(expr, substitutionMap);
     }
 
+    // encode_fingerprint_sha256 dispatches on APPLY_FOR_ALL_SCALAR_TYPE, so a complex key contributes no
+    // bytes at all -- not even a null marker -- and every value of it hashes to the same row id.
+    private static void validateRowIdKeyTypes(List<Expr> rowIdKeys) {
+        for (Expr key : rowIdKeys) {
+            Type type = key.getType();
+            if (type != null && !type.isScalarType()) {
+                throw new SemanticException(
+                        "IVMAnalyzer does not support complex type %s as a group by / distinct key, but got: %s. "
+                                + "Such a key is encoded into the mv's row id, which supports scalar types only.",
+                        type.toSql(), key.toString());
+            }
+        }
+    }
+
     private static void validateAggregateFunctionInWhitelist(FunctionCallExpr aggFuncExpr, String aggFuncName) {
         Predicate<Type[]> rule = IVM_SUPPORTED_AGG_FUNCTIONS.get(aggFuncName.toLowerCase());
         if (rule == null) {
@@ -540,7 +598,7 @@ public class IVMAnalyzer {
             String mode = properties.get(PropertyAnalyzer.PROPERTIES_MV_REFRESH_MODE);
             MaterializedView.RefreshMode parsed;
             try {
-                parsed = MaterializedView.RefreshMode.valueOf(mode.toUpperCase());
+                parsed = MaterializedView.RefreshMode.valueOf(mode.toUpperCase(Locale.ROOT));
             } catch (IllegalArgumentException e) {
                 throw new SemanticException("Invalid refresh_mode: " + mode +
                         ". Only INCREMENTAL, PCT are supported.");

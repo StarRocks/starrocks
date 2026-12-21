@@ -16,12 +16,14 @@ package com.starrocks.sql.plan;
 
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
+import com.starrocks.common.util.RuntimeProfile;
 import org.apache.commons.lang3.StringUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -203,56 +205,41 @@ public class TracerTest extends PlanTestBase {
     }
 
     @Test
-    public void testTracerForkPrepareCollectMetaPattern() throws Exception {
-        // Replicates the exact fork/merge orchestration used by PrepareCollectMetaTask.execute():
-        // 1. outer scope on owner thread ("EXTERNAL.parallel_prepare_metadata")
-        // 2. fork per parallel task → submit to executor
-        // 3. join all futures
-        // 4. merge all forks back
-        // 5. shutdown executor in finally
+    public void testReadProfileWhileMergingFromAnotherThread() throws Exception {
+        // A background thread (like DeployScanRangesTask) merges forks into the owner while the
+        // query thread builds the profile; the read side must not race with mergeFrom().
         Tracers.register(connectContext);
-        Tracers.init(Tracers.Mode.TIMER, Tracers.Module.BASE, false, false);
+        Tracers.init(Tracers.Mode.TIMER, Tracers.Module.BASE, true, false);
         Tracers owner = Tracers.get();
 
-        int numTasks = 4;
-        ExecutorService executor = Executors.newFixedThreadPool(numTasks);
+        int numMerges = 2000;
+        CountDownLatch readerStarted = new CountDownLatch(1);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
         try {
-            try (Timer ignored = Tracers.watchScope(Tracers.Module.BASE,
-                    "BASE.parallel_prepare_metadata")) {
-                List<Tracers> forks = new ArrayList<>(numTasks);
-                Future<?>[] futures = new Future[numTasks];
-                for (int i = 0; i < numTasks; i++) {
+            Future<?> merger = executor.submit(() -> {
+                readerStarted.await();
+                for (int i = 0; i < numMerges; i++) {
                     Tracers forked = owner.fork(true);
-                    forks.add(forked);
-                    String scopeName = "BASE.processSplit.table" + i;
-                    futures[i] = executor.submit(() -> {
-                        try (Timer t = Tracers.watchScope(forked, Tracers.Module.BASE,
-                                scopeName)) {
-                            // simulate metadata preparation work
-                        }
-                        return null;
-                    });
+                    // a new scope name per merge so that mergeFrom() inserts a new cell
+                    try (Timer ignored = Tracers.watchScope(forked, Tracers.Module.BASE, "BASE.deploy" + i)) {
+                        // simulate deploy work
+                    }
+                    owner.mergeFrom(forked);
                 }
-                for (Future<?> f : futures) {
-                    f.get();
-                }
-                for (Tracers f : forks) {
-                    owner.mergeFrom(f);
-                }
-            }
+                return null;
+            });
+            readerStarted.countDown();
+            do {
+                Tracers.toRuntimeProfile(new RuntimeProfile("Planner"));
+                Tracers.getSpecifiedTimer("BASE.deploy0");
+            } while (!merger.isDone());
+            merger.get();
         } finally {
             executor.shutdown();
         }
 
         String output = Tracers.printScopeTimer();
-        // Outer scope present and wrapping the parallel work
-        Assertions.assertTrue(output.contains("BASE.parallel_prepare_metadata"),
-                "Expected outer scope in output but got: " + output);
-        // Each of the 4 forks has its own per-table scope in the merged output
-        for (int i = 0; i < numTasks; i++) {
-            Assertions.assertTrue(output.contains("BASE.processSplit.table" + i),
-                    "Expected per-table scope table" + i + " in output but got: " + output);
-        }
+        Assertions.assertTrue(output.contains("BASE.deploy" + (numMerges - 1)), output);
         Tracers.close();
     }
 }

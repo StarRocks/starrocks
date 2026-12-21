@@ -34,11 +34,13 @@
 
 package com.starrocks.qe;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.starrocks.authentication.AuthenticationException;
 import com.starrocks.authentication.AuthenticationProvider;
 import com.starrocks.authentication.UserIdentityUtils;
 import com.starrocks.authentication.UserProperty;
+import com.starrocks.authorization.SecurityPolicyRewriteRule;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.Table;
@@ -79,24 +81,24 @@ import com.starrocks.server.WarehouseManager;
 import com.starrocks.service.FrontendOptions;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.analyzer.AstToSQLBuilder;
+import com.starrocks.sql.analyzer.Authorizer;
 import com.starrocks.sql.analyzer.SemanticException;
-import com.starrocks.sql.ast.AstTraverser;
+import com.starrocks.sql.ast.CreateTableAsSelectStmt;
 import com.starrocks.sql.ast.DmlStmt;
 import com.starrocks.sql.ast.ExecuteStmt;
 import com.starrocks.sql.ast.OriginStatement;
 import com.starrocks.sql.ast.PrepareStmt;
 import com.starrocks.sql.ast.QueryStatement;
-import com.starrocks.sql.ast.Relation;
 import com.starrocks.sql.ast.SetStmt;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.NullLiteral;
+import com.starrocks.sql.ast.warehouse.SetWarehouseStmt;
 import com.starrocks.sql.common.AuditEncryptionChecker;
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.LargeInPredicateException;
 import com.starrocks.sql.common.StarRocksPlannerException;
-import com.starrocks.sql.formatter.FormatOptions;
 import com.starrocks.sql.parser.ParsingException;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.staros.StarMgrServer;
@@ -136,6 +138,14 @@ public class ConnectProcessor {
     private ByteBuffer packetBuf;
 
     protected StmtExecutor executor = null;
+    // Set only by callers that audit a statement another executor ran; see setScanStatsExecutor.
+    private StmtExecutor scanStatsExecutor = null;
+    // Whether StmtExecutor.execute() was entered for the statement currently being processed.
+    // execute() owns the session diagnostics area: it clears the previous statement's entries on
+    // entry and records its own failure on exit. The failure paths below must therefore do that
+    // work themselves only when execute() was never reached. The executor field above cannot
+    // answer this, because it is assigned before execute() is called. Reset wherever executor is.
+    private boolean executeInvoked = false;
 
     public ConnectProcessor(ConnectContext context) {
         this.ctx = context;
@@ -155,6 +165,8 @@ public class ConnectProcessor {
                     if (!warehouseMgr.warehouseExists(newWarehouseName)) {
                         throw new StarRocksException(ErrorCode.ERR_UNKNOWN_WAREHOUSE, newWarehouseName);
                     }
+                    // the same privilege as SET WAREHOUSE: USAGE on the target, none for the default warehouse
+                    Authorizer.check(new SetWarehouseStmt(newWarehouseName), ctx);
                     ctx.setCurrentWarehouse(newWarehouseName);
                 } else {
                     ctx.getState().setError("not supported command");
@@ -180,6 +192,13 @@ public class ConnectProcessor {
     private void handleChangeUser() throws IOException {
         if (!MysqlProto.changeUser(ctx, packetBuf)) {
             LOG.warn("Failed to execute command `Change user`.");
+            // MysqlProto.changeUser answers a rejected COM_CHANGE_USER itself, leaving the error
+            // on the state (an unsupported authentication mode, or a database that cannot be
+            // opened for the new user), and returns before resetConnectionSession() drops the
+            // buffer. Replace the diagnostics area here so SHOW ERRORS reports that rejection, and
+            // so the previous user's diagnostics do not survive an attempt to hand this connection
+            // to somebody else.
+            replaceDiagnosticsForCommand();
             return;
         }
         handleResetConnection();
@@ -202,6 +221,11 @@ public class ConnectProcessor {
         ctx.getSerializer().setCapability(ctx.getCapability());
         // reset session variable
         ctx.resetSessionVariable();
+        // drop the previous logical session's diagnostics: COM_CHANGE_USER re-authenticates a
+        // different user on this same ConnectContext, and the statements that preserve the
+        // diagnostics area (SHOW, SET, transaction control) would otherwise let the new user
+        // read the previous user's warnings
+        ctx.clearWarnings();
     }
 
     public static long getThreadAllocatedBytes(long threadId) {
@@ -266,6 +290,7 @@ public class ConnectProcessor {
         ctx.getAuditEventBuilder().setEventType(EventType.AFTER_QUERY)
                 .setState(ctx.getState().toString())
                 .setErrorCode(ctx.getNormalizedErrorCode())
+                .setErrorMessage(auditedErrorMessage(ctx.getState().getErrorMessage(), origStmt))
                 .setQueryTime(elapseMs)
                 .setReturnRows(ctx.getReturnRows())
                 .setStmtId(ctx.getStmtId())
@@ -363,8 +388,10 @@ public class ConnectProcessor {
         }
 
         ctx.getAuditEventBuilder().setFeIp(FrontendOptions.getLocalHostAddress());
-        ctx.getAuditEventBuilder().setQueriedRelations(
-                AnalyzerUtils.collectAllTableAndViewRelationNamesForAudit(parsedStmt));
+        List<String> queriedRelations = queriedRelationsForAudit(executor, parsedStmt);
+        ctx.getAuditEventBuilder().setQueriedRelations(queriedRelations);
+        ctx.getAuditEventBuilder().setScanStats(scanStatsForAudit(scanStatsExecutor != null ? scanStatsExecutor : executor,
+                parsedStmt, statistics, queriedRelations));
 
         ctx.getAuditEventBuilder().setStmt(formatStmt(origStmt, parsedStmt));
 
@@ -376,11 +403,24 @@ public class ConnectProcessor {
         GlobalStateMgr.getCurrentState().getAuditEventProcessor().handleAuditEvent(auditEvent);
     }
 
+    // The statement is redacted with the "key" = value context still in hand, but a parser error
+    // quotes the offending token on its own, where nothing marks it as a credential: for
+    // PROPERTIES ("aws.s3.secret_key" = AKIA...) the statement is audited as *** while the message
+    // would carry the key verbatim. Drop the message instead of recording a secret.
+    static String auditedErrorMessage(String errorMessage, String origStmt) {
+        if (Strings.isNullOrEmpty(errorMessage) || !Config.enable_audit_sql) {
+            return "";
+        }
+        if (origStmt != null && !origStmt.equals(SqlCredentialRedactor.redact(origStmt))) {
+            return "";
+        }
+        return errorMessage;
+    }
+
     private String formatStmt(String origStmt, StatementBase parsedStmt) {
         if (!Config.enable_audit_sql) {
             return "?";
         }
-        boolean needEncrypt = AuditEncryptionChecker.needEncrypt(parsedStmt);
         if (parsedStmt == null) {
             // invalid sql, record the original statement to avoid audit log can't replay
             // but redact sensitive credentials first
@@ -388,19 +428,16 @@ public class ConnectProcessor {
                 return "this is a desensitized invalid sql";
             }
             return SqlCredentialRedactor.redact(origStmt);
+        } else if (Config.enable_sql_desensitize_in_log) {
+            return AstToSQLBuilder.toDesensitizedSQL(parsedStmt);
         } else if (AuditEncryptionChecker.needEncrypt(parsedStmt)) {
             return SqlCredentialRedactor.redact(origStmt);
-        } else if (Config.enable_sql_desensitize_in_log) {
-            // Some information like username, password in the stmt should not be printed.
-            return AstToSQLBuilder.toSQL(parsedStmt, FormatOptions.allEnable()
-                            .setColumnSimplifyTableName(false)
-                            .setHideCredential(needEncrypt)
-                            .setEnableDigest(Config.enable_sql_desensitize_in_log))
-                    .orElse("this is a desensitized sql");
         } else {
             // Always redact credentials as defense in depth - raw SQL may contain
-            // credentials that AuditEncryptionChecker does not yet recognize
-            return SqlCredentialRedactor.redact(LogUtil.removeLineSeparator(origStmt));
+            // credentials that AuditEncryptionChecker does not yet recognize.
+            // Redact before the line separators are removed: without its line break, a "--" comment
+            // can take in the next line, and the redactor skips comments.
+            return LogUtil.removeLineSeparator(SqlCredentialRedactor.redact(origStmt));
         }
     }
 
@@ -459,18 +496,90 @@ public class ConnectProcessor {
         return null;
     }
 
-    private void setStmtFailure(Throwable e, String auditSql) {
+    private List<String> getQueriedRelationsFromLeader(StmtExecutor stmtExecutor) {
+        if (stmtExecutor == null || !stmtExecutor.getIsForwardToLeaderOrInit(false)) {
+            return null;
+        }
+        LeaderOpExecutor leaderOpExecutor = stmtExecutor.getLeaderOpExecutor();
+        if (leaderOpExecutor == null) {
+            return null;
+        }
+        TMasterOpResult leaderResult = leaderOpExecutor.getResult();
+        if (leaderResult != null && leaderResult.isSetQueried_relations()) {
+            return leaderResult.getQueried_relations();
+        }
+        return null;
+    }
+
+    // A follower that forwards the statement never analyzes it locally, so its own parse tree
+    // still carries CTE aliases and unqualified names. Prefer the relations the Leader resolved
+    // after analyze (shipped back via TMasterOpResult); only fall back to local collection when
+    // the statement ran locally or the Leader did not provide them (e.g. an older version).
+    // Package-private (would otherwise be private) so ConnectProcessorTest can exercise it directly.
+    @VisibleForTesting
+    // The ScanStats audit JSON of a query, DML or CTAS: the one the Leader built when the statement was forwarded,
+    // else built from the executor that ran it.
+    private String scanStatsForAudit(StmtExecutor stmtExecutor, StatementBase parsedStmt, PQueryStatistics statistics,
+                                     List<String> queriedRelations) {
+        if (stmtExecutor == null || !(ctx.getState().isQuery() || parsedStmt instanceof DmlStmt ||
+                parsedStmt instanceof CreateTableAsSelectStmt)) {
+            return null;
+        }
+        if (stmtExecutor.getIsForwardToLeaderOrInit(false)) {
+            LeaderOpExecutor leaderOpExecutor = stmtExecutor.getLeaderOpExecutor();
+            TMasterOpResult leaderResult = leaderOpExecutor == null ? null : leaderOpExecutor.getResult();
+            return leaderResult != null && leaderResult.isSetAudit_scan_stats() ? leaderResult.getAudit_scan_stats()
+                    : null;
+        }
+        return stmtExecutor.getScanStatsForAuditLog(statistics, scanStatsAttemptState(stmtExecutor),
+                queriedRelations != null && !queriedRelations.isEmpty());
+    }
+
+    /**
+     * The executor whose ScanStats an audit reports, for a caller that audits a statement without being the
+     * processor that ran it (task runs).
+     */
+    public void setScanStatsExecutor(StmtExecutor scanStatsExecutor) {
+        this.scanStatsExecutor = scanStatsExecutor;
+    }
+
+    // The state of the attempt a statement ended with, from how the statement ended.
+    private ScanStatsRecorder.AttemptState scanStatsAttemptState(StmtExecutor stmtExecutor) {
+        if (ctx.getState().getStateType() != QueryState.MysqlStateType.ERR) {
+            return ScanStatsRecorder.AttemptState.OK;
+        }
+        if (ctx.getState().getErrType() == QueryState.ErrType.EXEC_TIME_OUT) {
+            return ScanStatsRecorder.AttemptState.TIMEOUT;
+        }
+        if (stmtExecutor.isCancelled()) {
+            return ScanStatsRecorder.AttemptState.CANCELLED;
+        }
+        return ScanStatsRecorder.AttemptState.ERR;
+    }
+
+    List<String> queriedRelationsForAudit(StmtExecutor stmtExecutor, StatementBase parsedStmt) {
+        List<String> relationsFromLeader = getQueriedRelationsFromLeader(stmtExecutor);
+        if (relationsFromLeader != null) {
+            return relationsFromLeader;
+        }
+        return AnalyzerUtils.collectAllTableAndViewRelationNamesForAudit(parsedStmt);
+    }
+
+    private void setStmtFailure(Throwable e, String auditSql, StatementBase parsedStmt) {
         if (e instanceof AnalysisException || e instanceof ErrorReportException
                 || e instanceof SemanticException
                 || (e instanceof StarRocksPlannerException
                 && ((StarRocksPlannerException) e).getType() == ErrorType.USER_ERROR)) {
             LOG.info("Process one statement failed. SQL: {}, error: {}",
-                    SqlCredentialRedactor.redact(auditSql), e.getMessage());
+                    LogUtil.redactSqlForLog(auditSql, parsedStmt),
+                    LogUtil.desensitizeMessage(e));
             ctx.getState().setError(e.getMessage());
             ctx.getState().setErrType(QueryState.ErrType.ANALYSIS_ERR);
             return;
         }
-        LOG.warn("Process one statement failed. SQL: {}", SqlCredentialRedactor.redact(auditSql), e);
+        LOG.warn("Process one statement failed. SQL: {}",
+                LogUtil.redactSqlForLog(auditSql, parsedStmt),
+                LogUtil.desensitize(e));
         ctx.getState().setError(e.getMessage());
         ctx.getState().setErrType(QueryState.ErrType.INTERNAL_ERR);
     }
@@ -485,7 +594,7 @@ public class ConnectProcessor {
     }
 
     private void auditStmtFailure(Throwable e, StatementBase parsedStmt, String auditSql) {
-        setStmtFailure(e, auditSql);
+        setStmtFailure(e, auditSql, parsedStmt);
         auditCurrentStmt(auditSql, parsedStmt);
     }
 
@@ -503,8 +612,10 @@ public class ConnectProcessor {
 
     private void resetStmtExecutionContext(boolean refreshQueryId) {
         executor = null;
+        executeInvoked = false;
         ctx.setExecutor(null);
         ctx.setQueryDetail(null);
+        ctx.setResourceGroup(null);
         ctx.getState().reset();
         ctx.resetReturnRows();
         ctx.setStartTime();
@@ -522,6 +633,7 @@ public class ConnectProcessor {
 
     private void resetStmtRetryContext() {
         executor = null;
+        executeInvoked = false;
         ctx.setExecutor(null);
         ctx.getState().reset();
         ctx.resetReturnRows();
@@ -562,6 +674,7 @@ public class ConnectProcessor {
             if (authenticationProvider == null) {
                 ErrorReport.report("Unknown authentication method");
                 ctx.getState().setErrType(QueryState.ErrType.ANALYSIS_ERR);
+                recordPreExecutionFailureDiagnostics();
                 return true;
             }
             authenticationProvider.checkLoginSuccess(ctx.getConnectionId(), ctx.getAccessControlContext());
@@ -573,6 +686,7 @@ public class ConnectProcessor {
                 ErrorReport.report(ErrorCode.ERR_ACCESS_DENIED, authenticationException.getMessage());
             }
             ctx.getState().setErrType(QueryState.ErrType.ANALYSIS_ERR);
+            recordPreExecutionFailureDiagnostics();
             return true;
         } catch (Throwable e) {
             auditStmtFailureForStmt(e, parsedStmt, originStmt);
@@ -586,18 +700,12 @@ public class ConnectProcessor {
             executor = new StmtExecutor(ctx, parsedStmt);
             ctx.setExecutor(executor);
 
-            //Build View SQL without Policy Rewrite
-            new AstTraverser<Void, Void>() {
-                @Override
-                public Void visitRelation(Relation relation, Void context) {
-                    relation.setNeedRewrittenByPolicy(true);
-                    return null;
-                }
-            }.visit(parsedStmt);
+            SecurityPolicyRewriteRule.markRelationsForRewrite(parsedStmt);
 
             if (ctx.getQueryDetail() == null) {
                 executor.addRunningQueryDetail(parsedStmt);
             }
+            executeInvoked = true;
             executor.execute();
         } catch (LargeInPredicateException e) {
             // we will retry this sql later, so don't audit here
@@ -679,10 +787,14 @@ public class ConnectProcessor {
             }
         } catch (AnalysisException e) {
             if (!parseSucceeded) {
-                LOG.warn("Failed to parse SQL: " + SqlCredentialRedactor.redact(originStmt) + ", because.", e);
+                LOG.warn("Failed to parse SQL: " + LogUtil.redactSqlForLog(originStmt, null)
+                        + ", because.", LogUtil.desensitize(e));
             }
             ctx.getState().setError(e.getMessage());
             ctx.getState().setErrType(QueryState.ErrType.ANALYSIS_ERR);
+            if (!executeInvoked) {
+                recordPreExecutionFailureDiagnostics();
+            }
             // if parse failed, audit stmts together once
             if (!parseSucceeded) {
                 auditAfterExec(originStmt, null, null, null);
@@ -690,10 +802,13 @@ public class ConnectProcessor {
         } catch (Throwable e) {
             // Catch all throwable.
             // If reach here, maybe StarRocks bug.
-            LOG.warn("Process one query failed. SQL: " + SqlCredentialRedactor.redact(originStmt) +
-                    ", because unknown reason: ", e);
+            LOG.warn("Process one query failed. SQL: " + LogUtil.redactSqlForLog(originStmt, null) +
+                    ", because unknown reason: ", LogUtil.desensitize(e));
             ctx.getState().setError(e.getMessage());
             ctx.getState().setErrType(QueryState.ErrType.INTERNAL_ERR);
+            if (!executeInvoked) {
+                recordPreExecutionFailureDiagnostics();
+            }
             // for safety
             if (!parseSucceeded) {
                 auditAfterExec(originStmt, null, null, null);
@@ -704,6 +819,33 @@ public class ConnectProcessor {
                 // custom_query_id session is temporary, should be cleared after query finished
                 ctx.getSessionVariable().setCustomQueryId("");
             }
+        }
+    }
+
+    // A statement rejected before StmtExecutor.execute() (parse failure, explicit-transaction
+    // validation, authentication re-check, COM_STMT_EXECUTE with an unknown statement id or
+    // malformed parameters) never reaches the execute() logic that clears the previous
+    // statement's diagnostics and records the failure into the session buffer. Do both
+    // here so SHOW WARNINGS does not return stale entries after such a failure and SHOW ERRORS
+    // mirrors the ERR packet, following MySQL diagnostics-area semantics.
+    private void recordPreExecutionFailureDiagnostics() {
+        ctx.clearWarnings();
+        ctx.addWarning(QueryWarning.fromErrorState(ctx.getState()));
+    }
+
+    // COM_INIT_DB, COM_FIELD_LIST, a rejected COM_CHANGE_USER and a command code that is unknown
+    // or unsupported are answered without ever building a StmtExecutor, so they never reach the
+    // execute() logic that owns the session diagnostics area. They own it here instead: the
+    // previous statement's entries are dropped, and the error that went into the ERR packet, when
+    // there is one, is recorded so SHOW ERRORS keeps mirroring what the client received. COM_PING,
+    // COM_QUIT, COM_STMT_CLOSE and COM_STMT_RESET are left alone because they report no error of
+    // their own, and clearing on them would drop a load's warnings behind a connection pool's
+    // liveness check.
+    private void replaceDiagnosticsForCommand() {
+        if (ctx.getState().isError()) {
+            recordPreExecutionFailureDiagnostics();
+        } else {
+            ctx.clearWarnings();
         }
     }
 
@@ -794,8 +936,18 @@ public class ConnectProcessor {
             return;
         }
 
+        // Both ids below come from a MetadataMgr resolution, so for an external catalog both are minted by the
+        // connector. The lock is not merely harmless overhead there: the two id spaces are not partitioned, so
+        // a collision makes COM_FIELD_LIST on a Hive table take IS + READ on an unrelated internal one and
+        // stall DDL against it. Nothing it would protect is FE-owned -- the schema comes from the connector
+        // cache, which is replaced wholesale and never takes the Locker -- and the revalidation below is
+        // already internal-catalog only. Fail-closed via Table#isMetaLockTarget, so a resource-mapping table,
+        // which lives in an internal database and is rewritten in place under this lock, keeps it.
+        boolean needLock = table.isMetaLockTarget();
         Locker locker = new Locker();
-        locker.lockTableWithIntensiveDbLock(db.getId(), table.getId(), LockType.READ);
+        if (needLock) {
+            locker.lockTableWithIntensiveDbLock(db.getId(), table.getId(), LockType.READ);
+        }
         try {
             // Revalidate by name to detect concurrent DROP/RENAME between unlocked lookup
             // and lock acquisition. The table id is stable, so id-based revalidation would
@@ -820,7 +972,9 @@ public class ConnectProcessor {
         } catch (StarRocksConnectorException e) {
             LOG.error("errors happened when getting table {}", tableName, e);
         } finally {
-            locker.unLockTableWithIntensiveDbLock(db.getId(), table.getId(), LockType.READ);
+            if (needLock) {
+                locker.unLockTableWithIntensiveDbLock(db.getId(), table.getId(), LockType.READ);
+            }
         }
         ctx.getState().setEof();
     }
@@ -849,6 +1003,7 @@ public class ConnectProcessor {
         PrepareStmtContext prepareCtx = ctx.getPreparedStmt(String.valueOf(stmtId));
         if (null == prepareCtx) {
             ctx.getState().setError("msg: Not Found prepared statement, stmtName: " + stmtId);
+            recordPreExecutionFailureDiagnostics();
             return;
         }
         int numParams = prepareCtx.getStmt().getParameters().size();
@@ -917,6 +1072,7 @@ public class ConnectProcessor {
             if (enableAudit && isQuery) {
                 executor.addRunningQueryDetail(executeStmt);
                 needAddFinishQueryDetail = true;
+                executeInvoked = true;
                 executor.execute();
                 executor.addFinishedQueryDetail();
                 needAddFinishQueryDetail = false;
@@ -924,6 +1080,7 @@ public class ConnectProcessor {
                 // Clear query detail. Otherwise, after collecting the profile, it will be mistakenly added to ctx.queryDetail,
                 // which still belongs to the previous query.
                 ctx.setQueryDetail(null);
+                executeInvoked = true;
                 executor.execute();
             }
 
@@ -937,6 +1094,12 @@ public class ConnectProcessor {
             LOG.warn("Process one query failed because unknown reason: ", e);
             ctx.getState().setError(e.getMessage());
             ctx.getState().setErrType(QueryState.ErrType.INTERNAL_ERR);
+            // same contract as handleQuery: a COM_STMT_EXECUTE rejected before
+            // StmtExecutor.execute() ran (malformed parameters, etc.) must replace the previous
+            // statement's diagnostics with its own error; execute() records its own failures.
+            if (!executeInvoked) {
+                recordPreExecutionFailureDiagnostics();
+            }
             if (enableAudit && executeStmt != null) {
                 if (needAddFinishQueryDetail && executor != null) {
                     executor.addFinishedQueryDetail();
@@ -953,9 +1116,57 @@ public class ConnectProcessor {
     }
 
     private void handleStmtClose() {
-        int stmtId = packetBuf.getInt();
+        int stmtId = MysqlCodec.readInt4(packetBuf);
         ctx.removePreparedStmt(String.valueOf(stmtId));
         ctx.getState().setStateType(QueryState.MysqlStateType.NOOP);
+    }
+
+    /**
+     * A connection whose handshake was answered before the login completed - an OAuth2 user whose
+     * token arrives later through the browser callback - may ping, quit or re-authenticate, and
+     * nothing else: until the token is there, {@code checkLoginSuccess} refuses every other command
+     * with the same error the first statement would get (the authorization URL). Without this,
+     * such a connection could switch databases, list columns or probe which databases exist,
+     * because only the statement commands checked. Those keep their own check inside
+     * {@link #handleQuery} / {@link #handleExecute}, which also records the refusal in the audit log.
+     */
+    private boolean refusedUntilLoggedIn(MysqlCommand command) {
+        switch (command) {
+            // Allowed while the login is pending: a client keeps the connection alive with PING
+            // while the user is in the browser, may give up with QUIT, and CHANGE_USER is itself a
+            // new authentication.
+            case COM_QUIT:
+            case COM_PING:
+            case COM_CHANGE_USER:
+                return false;
+            // Not exempt, just checked elsewhere: the statement commands run the same
+            // checkLoginSuccess inside handleQuery / handleExecute (validateStmtBeforeExecution),
+            // where the refusal is also written to the audit log. Checking here too would only
+            // report it twice.
+            case COM_QUERY:
+            case COM_STMT_PREPARE:
+            case COM_STMT_EXECUTE:
+                return false;
+            // Everything else - COM_INIT_DB, COM_FIELD_LIST, COM_STMT_RESET / CLOSE, ... - asks now.
+            default:
+                break;
+        }
+        AuthenticationProvider provider = ctx.getAuthenticationProvider();
+        if (provider == null) {
+            return false;
+        }
+        try {
+            provider.checkLoginSuccess(ctx.getConnectionId(), ctx.getAccessControlContext());
+            return false;
+        } catch (AuthenticationException e) {
+            if (e.getErrorCode() != null) {
+                ErrorReport.report(e.getErrorCode(), e.getMessage());
+            } else {
+                ErrorReport.report(ErrorCode.ERR_ACCESS_DENIED, e.getMessage());
+            }
+            ctx.getState().setErrType(QueryState.ErrType.ANALYSIS_ERR);
+            return true;
+        }
     }
 
     private static boolean isNull(byte[] bitmap, int position) {
@@ -969,6 +1180,7 @@ public class ConnectProcessor {
             ErrorReport.report(ErrorCode.ERR_UNKNOWN_COM_ERROR);
             ctx.getState().setError("Unknown command(" + command + ")");
             LOG.debug("Unknown MySQL protocol command");
+            replaceDiagnosticsForCommand();
             return;
         }
         ctx.setCommand(command);
@@ -977,9 +1189,15 @@ public class ConnectProcessor {
         ctx.setResourceGroup(null);
         ctx.resetErrorCode();
 
+        if (refusedUntilLoggedIn(command)) {
+            replaceDiagnosticsForCommand();
+            return;
+        }
+
         switch (command) {
             case COM_INIT_DB:
                 handleInitDb();
+                replaceDiagnosticsForCommand();
                 break;
             case COM_QUIT:
                 handleQuit();
@@ -997,6 +1215,7 @@ public class ConnectProcessor {
                 break;
             case COM_FIELD_LIST:
                 handleFieldList();
+                replaceDiagnosticsForCommand();
                 break;
             case COM_CHANGE_USER:
                 handleChangeUser();
@@ -1013,6 +1232,7 @@ public class ConnectProcessor {
             default:
                 ctx.getState().setError("Unsupported command(" + command + ")");
                 LOG.debug("Unsupported command: {}", command);
+                replaceDiagnosticsForCommand();
                 break;
         }
     }
@@ -1267,14 +1487,7 @@ public class ConnectProcessor {
             List<StatementBase> stmts = SqlParser.parse(request.getSql(), ctx.getSessionVariable());
             ctx.setMultiStmt(stmts.size() > 1);
             StatementBase statement = stmts.get(idx);
-            //Build View SQL without Policy Rewrite
-            new AstTraverser<Void, Void>() {
-                @Override
-                public Void visitRelation(Relation relation, Void context) {
-                    relation.setNeedRewrittenByPolicy(true);
-                    return null;
-                }
-            }.visit(statement);
+            SecurityPolicyRewriteRule.markRelationsForRewrite(statement);
             statement.setOrigStmt(new OriginStatement(request.getSql(), idx));
 
             executor = doProxyExecute(result, request, statement, requestFE);
@@ -1333,6 +1546,26 @@ public class ConnectProcessor {
                 result.setAudit_statistics(AuditStatisticsUtil.toThrift(audit));
             }
         }
+
+        // Ship the relations the Leader resolved after analyze so the follower logs accurate
+        // QueriedRelations instead of falling back to its own unanalyzed parse tree (which still holds
+        // CTE aliases / unqualified names). Read from ctx.getExecutor() -- the executor that ran --
+        // rather than the local `executor`, which is null when doProxyExecute threw; this also covers
+        // ArrowFlightSql, which overrides doProxyExecute but reaches it only through this method.
+        // When an executor ran, set the field even if the relation list is empty (collectAll is
+        // null-safe) so an empty result means "leader resolved no relations", distinct from an unset
+        // field -- an older leader, or no executor at all -- which makes the follower fall back.
+        StmtExecutor executedStmt = ctx.getExecutor();
+        if (executedStmt != null) {
+            List<String> queriedRelations =
+                    AnalyzerUtils.collectAllTableAndViewRelationNamesForAudit(executedStmt.getParsedStmt());
+            result.setQueried_relations(queriedRelations);
+            String scanStats = scanStatsForAudit(executedStmt, executedStmt.getParsedStmt(),
+                    executedStmt.getQueryStatisticsForAuditLog(), queriedRelations);
+            if (scanStats != null) {
+                result.setAudit_scan_stats(scanStats);
+            }
+        }
         return result;
     }
 
@@ -1369,12 +1602,16 @@ public class ConnectProcessor {
         ctx.getState().reset();
         ctx.setMultiStmt(false);
         executor = null;
+        executeInvoked = false;
 
         packetBuf = req.byteBuffer();
 
         final MysqlChannel channel = ctx.getMysqlChannel();
         channel.setSequenceId(req.packageId());
         channel.accSequenceId();
+        if (req.compressedSequenceId() >= 0) {
+            channel.setCompressedSequenceId(req.compressedSequenceId() + 1);
+        }
 
         dispatch();
 
@@ -1390,6 +1627,7 @@ public class ConnectProcessor {
         ctx.getState().reset();
         ctx.setMultiStmt(false);
         executor = null;
+        executeInvoked = false;
 
         // reset sequence id of MySQL protocol
         final MysqlChannel channel = ctx.getMysqlChannel();

@@ -88,6 +88,54 @@ TEST_F(VectorizedFunctionCallExprTest, mathPiExprTest) {
     ExprExecutor::close(expr_ctxs, &_runtime_state);
 }
 
+// rand() returns a new value per call: a conjunct holding it anywhere must be evaluated per row (see
+// HiveDataSource::_decompose_conjunct_ctxs), while a deterministic call over the same children must not be flagged.
+TEST_F(VectorizedFunctionCallExprTest, containsRandomValue) {
+    auto make_fn = [](const std::string& name, int64_t fid) {
+        TFunction function;
+        TFunctionName functionName;
+        functionName.__set_db_name("db");
+        functionName.__set_function_name(name);
+        function.__set_name(functionName);
+        function.__set_binary_type(TFunctionBinaryType::BUILTIN);
+        function.__set_arg_types(std::vector<TTypeDesc>{});
+        function.__set_has_var_args(false);
+        function.__set_fid(fid);
+        return function;
+    };
+
+    TExprNode rand_node = expr_node;
+    rand_node.__set_fn(make_fn("rand", 10300));
+    VectorizedFunctionCallExpr rand_expr(rand_node);
+
+    TExprNode mod_node = expr_node;
+    mod_node.__set_fn(make_fn("mod", 10252));
+    VectorizedFunctionCallExpr with_rand(mod_node);
+    MockVectorizedExpr<TYPE_INT> col1(expr_node, 5, 10);
+    with_rand.add_child(&col1);
+    with_rand.add_child(&rand_expr);
+
+    VectorizedFunctionCallExpr without_rand(mod_node);
+    MockVectorizedExpr<TYPE_INT> col2(expr_node, 5, 10);
+    MockVectorizedExpr<TYPE_INT> col3(expr_node, 5, 3);
+    without_rand.add_child(&col2);
+    without_rand.add_child(&col3);
+
+    ExprContext with_rand_ctx(&with_rand);
+    ExprContext without_rand_ctx(&without_rand);
+    std::vector<ExprContext*> expr_ctxs = {&with_rand_ctx, &without_rand_ctx};
+    ASSERT_OK(ExprExecutor::prepare(expr_ctxs, &_runtime_state));
+
+    ASSERT_TRUE(rand_expr.returns_random_value());
+    ASSERT_TRUE(rand_expr.contains_random_value());
+    ASSERT_FALSE(with_rand.returns_random_value());
+    ASSERT_TRUE(with_rand.contains_random_value());
+    ASSERT_FALSE(without_rand.contains_random_value());
+    ASSERT_FALSE(col1.contains_random_value());
+
+    ExprExecutor::close(expr_ctxs, &_runtime_state);
+}
+
 TEST_F(VectorizedFunctionCallExprTest, mathModExprTest) {
     TFunction function;
     TFunctionName functionName;
@@ -453,6 +501,43 @@ TEST_F(NgramBloomFilterPushdownTest, InvalidUtf8NeedleDisablesIndex) {
     // Invalid UTF-8 needle: helper short-circuits with index_useful=false and
     // returns true so the page is not filtered out by the bloom filter.
     EXPECT_TRUE(expr.ngram_bloom_filter(&exprContext, bf.get(), opts));
+
+    ExprExecutor::close(expr_ctxs, &_runtime_state);
+}
+
+TEST_F(NgramBloomFilterPushdownTest, ZeroGramNumDisablesIndex) {
+    TExprNode varchar_node = make_typed_node(TPrimitiveType::VARCHAR);
+    TExprNode int_node = make_typed_node(TPrimitiveType::INT);
+    TExprNode parent_node = build_ngram_call_node();
+
+    VectorizedFunctionCallExpr expr(parent_node);
+    MockColumnExpr haystack(varchar_node, BinaryColumn::create());
+    MockConstVectorizedExpr<TYPE_VARCHAR> needle(varchar_node, "legacy-ngram-index");
+    MockConstVectorizedExpr<TYPE_INT> gram_num(int_node, 3);
+    expr.add_child(&haystack);
+    expr.add_child(&needle);
+    expr.add_child(&gram_num);
+
+    ExprContext expr_context(&expr);
+    std::vector<ExprContext*> expr_ctxs = {&expr_context};
+    ASSERT_OK(ExprExecutor::prepare(expr_ctxs, &_runtime_state));
+    ASSERT_OK(ExprExecutor::open(expr_ctxs, &_runtime_state));
+
+    NgramBloomFilterReaderOptions opts;
+    opts.index_gram_num = 3;
+    opts.index_case_sensitive = false;
+    std::unique_ptr<BloomFilter> bf;
+    ASSERT_OK(BloomFilter::create(BLOCK_BLOOM_FILTER, &bf));
+    ASSERT_OK(bf->init(16, 0.05, HashStrategyPB::HASH_MURMUR3_X64_64));
+
+    // Populate the expression-local cache from a valid rowset first. The
+    // empty bloom filter makes the valid 3-gram probe reject the page.
+    EXPECT_FALSE(expr.ngram_bloom_filter(&expr_context, bf.get(), opts));
+
+    // A later legacy rowset must still leave the page unpruned, rather than
+    // using the ngrams cached for the earlier valid rowset.
+    opts.index_gram_num = 0;
+    EXPECT_TRUE(expr.ngram_bloom_filter(&expr_context, bf.get(), opts));
 
     ExprExecutor::close(expr_ctxs, &_runtime_state);
 }

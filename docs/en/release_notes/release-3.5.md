@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "StarRocks 3.5 release notes: Iceberg view creation, OAuth 2.0 and JWT authentication with Security Integration, multi-partition-column materialized views,..."
+products: [oss]
 ---
 
 # StarRocks version 3.5
@@ -26,6 +27,99 @@ description: "StarRocks 3.5 release notes: Iceberg view creation, OAuth 2.0 and 
 - After upgrading StarRocks to v3.5.2 or later, DO NOT downgrade it to v3.5.0 & v3.5.1, otherwise it will cause FE crash.
 
 :::
+
+## 3.5.21
+
+Release date: August 28, 2026
+
+### Behavior Changes
+
+- Reverted the 3.5.20 change that cached Iceberg REST vended-credential tables and kept their credentials fresh: on `branch-3.5`, that caching caused `INSERT OVERWRITE` transactions against a slow Iceberg REST catalog to stay `COMMITTED` but not `VISIBLE` for several seconds, because a REST metadata refresh could now run while the planner held a lock that transaction publishing also needs. The caching behavior remains in place on the 4.x line. [#77039](https://github.com/StarRocks/starrocks/pull/77039)
+- GIN (inverted) indexes on Primary Key tables now read from the correct segment after a column-mode partial update, instead of serving stale index data from the unmodified base segment. [#76271](https://github.com/StarRocks/starrocks/pull/76271)
+- Audit logs for statements forwarded to the leader FE now record the leader-resolved, fully qualified table relations (with CTEs excluded), instead of the follower's unresolved names. [#76387](https://github.com/StarRocks/starrocks/pull/76387)
+- `ARRAY`/`MAP` constructor expressions now reject a result whose flattened size exceeds 4 GB instead of silently wrapping around and returning corrupted values. [#76419](https://github.com/StarRocks/starrocks/pull/76419)
+- Iceberg REST catalogs using OAuth2 client-credentials now self-heal their background token-refresh session after a prolonged failure, instead of leaving the catalog permanently unable to refresh its access token. [#76457](https://github.com/StarRocks/starrocks/pull/76457)
+- External scan contexts (for example, an abandoned Spark/Flink connector read) now properly cancel their pipeline fragments when reaped as expired, instead of leaving them running. [#76535](https://github.com/StarRocks/starrocks/pull/76535)
+- External scan plans (Spark/Flink connector reads) now set `query_delivery_timeout`, so their `QueryContext` no longer waits indefinitely for fragments that will never arrive. [#76536](https://github.com/StarRocks/starrocks/pull/76536)
+- `array_difference()` on integer arrays no longer overflows in 32-bit precision before widening to `BIGINT`, fixing incorrect results when the true difference falls outside the `INT` range. [#76569](https://github.com/StarRocks/starrocks/pull/76569)
+- Division expressions with a non-constant divisor (for example, `10 DIV c`) are no longer treated as monotonic, fixing incorrect ZoneMap-based pruning that could return an empty or wrong result. [#76744](https://github.com/StarRocks/starrocks/pull/76744)
+- The configured compression codec now applies to the synthetic null/offset sub-columns of flat JSON, `ARRAY`, `MAP`, and `STRUCT` columns, instead of always writing them as uncompressed raw pages. [#76949](https://github.com/StarRocks/starrocks/pull/76949)
+- Load quorum selection no longer picks a replica in `DECOMMISSION` state as the load primary. [#77035](https://github.com/StarRocks/starrocks/pull/77035)
+- Optimizer rules that rebuild a logical window operator now preserve its `inputIsBinary` flag, keeping the binary-input merge optimization for ranking-window pre-aggregation intact. [#77058](https://github.com/StarRocks/starrocks/pull/77058)
+
+### Improvements
+
+- Materialized views no longer force a full-partition refresh when manually set from `INACTIVE` to `ACTIVE`; only the metadata version map is cleared during a schema change. [#57371](https://github.com/StarRocks/starrocks/pull/57371)
+- Improved error messages for large-column-capacity-limit checks by removing internal diagnostics (raw pointers, operator dumps) from the user-facing error, and fixed a typo in the shared status string. [#76303](https://github.com/StarRocks/starrocks/pull/76303)
+
+### Bug fixes
+
+The following issues have been fixed:
+
+- Guarded against cyclic view definitions: an `ALTER VIEW` that closes a reference cycle (`v1` -> `v2` -> `v1`) is now rejected with a clear error instead of causing a later `SELECT` to recurse forever and crash with `StackOverflowError`. [#75033](https://github.com/StarRocks/starrocks/pull/75033)
+- Forbade pushing an aggregate down through a CASE expression that has a non-null constant ELSE branch, fixing a planning abort (`IllegalStateException`) that could occur once the rule fired. [#75037](https://github.com/StarRocks/starrocks/pull/75037)
+- `CTEAnchor` now prunes correctly when its child is a `ValueOperator`. [#64491](https://github.com/StarRocks/starrocks/pull/64491)
+- Fixed predicate conversion for Paimon: an AND-combined predicate now retains its convertible not-null branch instead of the whole conversion returning null. [#66038](https://github.com/StarRocks/starrocks/pull/66038)
+- The Arrow Flight prepared-statement schema no longer reports every view column as nullable regardless of its actual `NOT NULL` definition, and a related regression that produced wrong nullability for `GROUP BY ROLLUP`/`CUBE`/`GROUPING SETS` key columns has also been fixed. [#75684](https://github.com/StarRocks/starrocks/pull/75684) [#76149](https://github.com/StarRocks/starrocks/pull/76149)
+- Fixed two statistics bugs: an OR-predicate statistics estimate that always clamped the merged `nullsFraction` to `1` regardless of the real value, and a column-statistics cache load failure under `ERROR_IF_OVERFLOW` when a column's persisted min/max is an empty string. [#75864](https://github.com/StarRocks/starrocks/pull/75864) [#76684](https://github.com/StarRocks/starrocks/pull/76684)
+- Fixed a bRPC stub cache timer leak that leaked memory over time. [#75973](https://github.com/StarRocks/starrocks/pull/75973)
+- `UNNEST` output struct pruning now uses its input array's subfield group instead of the output's own, fixing a mismatch between the struct type BE materializes and the one FE declares. [#76002](https://github.com/StarRocks/starrocks/pull/76002)
+- Fixed Arrow Flight Prepared Statement forwarding sending the wrong action-type string when a request is forwarded to a different FE, which caused every ADBC client using prepared statements behind a load balancer to fail. [#76310](https://github.com/StarRocks/starrocks/pull/76310)
+- Hive `getTable()` now reconnects before falling back to `get_table_req()`, fixing an intermittent `out of sequence response` / `Unknown table` error when querying an Iceberg table through a Hive metastore catalog. [#76456](https://github.com/StarRocks/starrocks/pull/76456)
+- Made catalog-drop existence checks atomic under the write lock, fixing a check-then-act race that could persist a redundant drop record when two drops of the same catalog ran concurrently. [#76778](https://github.com/StarRocks/starrocks/pull/76778)
+- Fixed `PipeObservable` emitting a source event instead of a sink event on a deferred sink notification, which could leave a driver blocked on `OUTPUT_FULL` unresponsive. [#76782](https://github.com/StarRocks/starrocks/pull/76782)
+- `dictionary_get()` no longer rejects a non-NULL key when its input column's cached `has_null` flag is stale. [#76881](https://github.com/StarRocks/starrocks/pull/76881)
+- Added the missing `arrow-compression` module for Arrow Flight SQL, restoring LZ4/ZSTD codec support for compressed Arrow IPC clients. [#76921](https://github.com/StarRocks/starrocks/pull/76921)
+- Fixed an OOM in streaming pre-aggregation under memory pressure with spill enabled. [#76702](https://github.com/StarRocks/starrocks/pull/76702)
+- `Set` operators are no longer placed in colocate execution groups, fixing a hang caused by their branches being terminated by a plain local-exchange sink instead of a grouped-execution sink. [#77025](https://github.com/StarRocks/starrocks/pull/77025)
+- Stopped the query cache from storing incomplete per-tablet results for an aggregation with a `LIMIT`, which could return wrong results from the cache. [#77066](https://github.com/StarRocks/starrocks/pull/77066)
+- An insert-overwrite failure is no longer journaled against a table that was concurrently dropped, fixing an FE crash on journal replay. [#77212](https://github.com/StarRocks/starrocks/pull/77212)
+- Checkpoint-thread-created thread pools are no longer registered in the metrics registry. [#77367](https://github.com/StarRocks/starrocks/pull/77367)
+- Stopped shipping test-scope jars in the `java-extensions` reader libraries. [#77752](https://github.com/StarRocks/starrocks/pull/77752)
+- Resolved tablet backend IDs outside the `TabletInvertedIndex` write lock, fixing an FE deadlock between materialized-view refresh/insert-overwrite commit and tablet force-delete. [#78102](https://github.com/StarRocks/starrocks/pull/78102)
+- Several BE/CN crashes: a crash during graceful shutdown when a pending brpc closure ran after `SinkBuffer` was destroyed; a null-pointer crash in `SparseRangeIterator::has_more()` on an empty physical-split tablet; a `bad_weak_ptr` abort from an unscheduled global runtime-filter timer in `PipelineDriver`'s destructor; a SIGSEGV in the native Parquet reader on an incomplete nested lake schema; a heap-use-after-free with a multi-character CSV delimiter that straddles a buffer expansion; and a heap-buffer-overflow building the error message for a raw JSON value in `SimdJsonConverter`. [#73202](https://github.com/StarRocks/starrocks/pull/73202) [#75985](https://github.com/StarRocks/starrocks/pull/75985) [#76252](https://github.com/StarRocks/starrocks/pull/76252) [#76455](https://github.com/StarRocks/starrocks/pull/76455) [#76718](https://github.com/StarRocks/starrocks/pull/76718) [#76752](https://github.com/StarRocks/starrocks/pull/76752)
+- Several dependency CVEs: excluded an unused `avro-ipc` dependency that bundled a vulnerable jQuery 1.4.2; bumped Netty to 4.1.136.Final; excluded vulnerable Jetty jars and bumped pgjdbc to 42.7.12; bumped Apache Thrift to 0.24.0; and bumped Apache HttpCore to 5.4.3. [#76270](https://github.com/StarRocks/starrocks/pull/76270) [#76555](https://github.com/StarRocks/starrocks/pull/76555) [#76783](https://github.com/StarRocks/starrocks/pull/76783) [#76922](https://github.com/StarRocks/starrocks/pull/76922) [#77753](https://github.com/StarRocks/starrocks/pull/77753)
+
+## 3.5.20
+
+Release date: July 23, 2026
+
+### Behavior Changes
+
+- `CREATE DATABASE IF NOT EXISTS` on Iceberg REST catalogs now succeeds silently when the database already exists, instead of raising an error. [#75017](https://github.com/StarRocks/starrocks/pull/75017)
+- Iceberg REST catalogs with vended credentials now cache `Table` objects and keep their credentials refreshed on access, instead of bypassing the cache and re-fetching from the REST catalog/Lake Formation on every `getTable()` call, which could trigger AWS `Rate exceeded` errors. [#75431](https://github.com/StarRocks/starrocks/pull/75431)
+- GIN inverted-index-accelerated `NOT MATCH` predicates no longer return rows with a `NULL` value, matching SQL three-valued-logic semantics. [#75578](https://github.com/StarRocks/starrocks/pull/75578)
+
+### Improvements
+
+- Added the FE metric `txn_max_committed_pending_publish_ms`, a per-database gauge reporting the longest time a committed transaction has been pending publish, to help diagnose stuck or lagging version publishing. [#75025](https://github.com/StarRocks/starrocks/pull/75025)
+- Enforced the query memory limit when a column is upgraded (widened) during window-function aggregation in `Analytor`, instead of letting it grow unbounded. [#75821](https://github.com/StarRocks/starrocks/pull/75821)
+- Removed useless per-rowid seeks in the array-column offsets-only read path used by `array_length()`/`cardinality()`. [#75861](https://github.com/StarRocks/starrocks/pull/75861)
+
+### Bug fixes
+
+The following issues have been fixed:
+
+- Several wrong-result issues: `EliminateSortColumnWithEqualityPredicateRule` dropping the global `LIMIT` under concurrency; `SplitJoinORToUnionRule` producing duplicate rows for a null-safe-equal (`<=>`) `JOIN ON p1 OR p2`; JIT codegen truncating `LARGEINT` literals `>= 2^64` to 64 bits; `array_map`/`transform` silently dropping `NULL` rows when all non-null input arrays were empty; nested dictionary expressions rebuilt inconsistently across exchange fragments causing dict-decode failures; and a `LIKE` pattern with the `_` wildcard returning wrong rows on a GIN inverted index. [#74983](https://github.com/StarRocks/starrocks/pull/74983) [#75038](https://github.com/StarRocks/starrocks/pull/75038) [#75137](https://github.com/StarRocks/starrocks/pull/75137) [#75141](https://github.com/StarRocks/starrocks/pull/75141) [#75246](https://github.com/StarRocks/starrocks/pull/75246) [#75551](https://github.com/StarRocks/starrocks/pull/75551)
+- Join-reorder column pruning could drop a column still referenced by a predicate, causing a `missing statistic of col` planning error, and `JoinTuningGuide` could lose `predicateCommonOperators` when rebuilding a join, failing plan validation. [#74791](https://github.com/StarRocks/starrocks/pull/74791) [#75773](https://github.com/StarRocks/starrocks/pull/75773)
+- Sync materialized view/rollup rewrite could lose a rollup column when a query aggregated the same base column twice (e.g. `min(c)` and `max(c)`), and async materialized view rewrite could serve stale results after an Iceberg base table's `rollback_to_snapshot`. [#75528](https://github.com/StarRocks/starrocks/pull/75528) [#75924](https://github.com/StarRocks/starrocks/pull/75924)
+- `PARTITION-TOP-N` could rewrite its partition-by column to a dictionary slot that no longer existed, failing with a `slot_id not found` error. [#75956](https://github.com/StarRocks/starrocks/pull/75956)
+- An NPE collecting view tables when a `SECURITY INVOKER` view's stored definition contains a CTE. [#74813](https://github.com/StarRocks/starrocks/pull/74813)
+- Three FE metadata-lock correctness races around `DROP PERSISTENT INDEX`, `RestoreJob` post-restore handling, and related unlocked paths. [#74968](https://github.com/StarRocks/starrocks/pull/74968)
+- A race between FE EOS-cancel and BE stage-2 deploy could mark a fully successful query as canceled. [#75009](https://github.com/StarRocks/starrocks/pull/75009)
+- `ApplyTuningGuideRule` could throw `UnsupportedOperationException` when an earlier rewrite produced an `OptExpression` with an immutable input list. [#70785](https://github.com/StarRocks/starrocks/pull/70785)
+- BE/CN crashes: a null `driver_executor` when a cancel RPC arrives before pipeline start; a use-after-free in the spill partition-sort-sink cancel path; a heap-use-after-free in `OrderedPartitionExchanger` for a skew-hinted window function at DOP>1; an `NLJoin` crash from a build-side column nullability mismatch; a `StructColumn` field-count mismatch in `UNNEST` output; a crash loop reading a flat-JSON column that changed from `NOT NULL` to nullable during compaction; an uncaught memory-allocation exception in `NLJoinProbeOperator`; a crash in primary-key auto-increment partial-update apply; and a crash rewriting predicates inside an `array_map` lambda during scan-predicate pushdown. [#75030](https://github.com/StarRocks/starrocks/pull/75030) [#75140](https://github.com/StarRocks/starrocks/pull/75140) [#75279](https://github.com/StarRocks/starrocks/pull/75279) [#75343](https://github.com/StarRocks/starrocks/pull/75343) [#75445](https://github.com/StarRocks/starrocks/pull/75445) [#75680](https://github.com/StarRocks/starrocks/pull/75680) [#75788](https://github.com/StarRocks/starrocks/pull/75788) [#76119](https://github.com/StarRocks/starrocks/pull/76119) [#76380](https://github.com/StarRocks/starrocks/pull/76380)
+- `histogram()` crashed (or silently mis-bucketed values) on a non-positive `bucket_num` instead of raising a clear error, and `bar()` could grow an unbounded string for a negative or huge `width` argument, exhausting BE memory. [#75041](https://github.com/StarRocks/starrocks/pull/75041) [#75143](https://github.com/StarRocks/starrocks/pull/75143)
+- A query using `unnest` over array columns could exceed `query_mem_limit` and get the BE OOM-killed instead of failing just that query. [#75179](https://github.com/StarRocks/starrocks/pull/75179)
+- A second-order SQL injection in the `information_schema.task_runs` `TASK_NAME`/`QUERY_ID` predicate lookup. [#75520](https://github.com/StarRocks/starrocks/pull/75520)
+- `SHOW CREATE ROUTINE LOAD` could emit a spurious leading comma before the first load-desc clause, and an unescaped `jsonpaths` value, producing non-runnable DDL. [#75522](https://github.com/StarRocks/starrocks/pull/75522) [#75755](https://github.com/StarRocks/starrocks/pull/75755)
+- Shared-data (lake) `SHOW PARTITIONS` and `information_schema.partitions_meta` reported every physical partition's bucket count as the table-level default instead of its own bucket count. [#75734](https://github.com/StarRocks/starrocks/pull/75734)
+- Several dependency CVEs by upgrading `jackson-databind` and Netty. [#75373](https://github.com/StarRocks/starrocks/pull/75373) [#76555](https://github.com/StarRocks/starrocks/pull/76555)
+- Batched `TabletInvertedIndex` write-lock acquisition in `markTabletsForceDelete`, reducing lock churn when force-deleting many tablets at once. [#75616](https://github.com/StarRocks/starrocks/pull/75616)
+- Batched tablet inverted-index writes in the insert-overwrite path. [#75923](https://github.com/StarRocks/starrocks/pull/75923)
+- Skipped an unnecessary remote `clear_parent_path` call when a load spill never used remote storage. [#76224](https://github.com/StarRocks/starrocks/pull/76224)
+- A null-padding size mismatch for missing columns in `ParquetScanner` so padded rows match the actual per-batch chunk size instead of the whole Parquet/Arrow batch size. [#75981](https://github.com/StarRocks/starrocks/pull/75981)
+- Vulnerable, stale transitive dependencies (old BouncyCastle, OkHttp 2.x, Tomcat, and others) that previously shipped alongside their fixed counterparts. [#76097](https://github.com/StarRocks/starrocks/pull/76097)
 
 ## 3.5.19
 
@@ -977,8 +1071,8 @@ Release Date: June 13, 2025
 ### Data Lake Analytics
 
 - **[Beta]** Supports creating Iceberg views in the Iceberg Catalog with Hive Metastore integration. And supports adding or modifying the dialect of the Iceberg view using the ALTER VIEW statement for better syntax compatibility with external systems. [#56120](https://github.com/StarRocks/starrocks/pull/56120)
-- Supports nested namespace for [Iceberg REST Catalog](https://docs.starrocks.io/docs/data_source/catalog/iceberg/iceberg_catalog/#rest). [#58016](https://github.com/StarRocks/starrocks/pull/58016)
-- Supports using `IcebergAwsClientFactory` to create AWS clients in [Iceberg REST Catalog](https://docs.starrocks.io/docs/data_source/catalog/iceberg/iceberg_catalog/#rest) to offer vended credentials. [#58296](https://github.com/StarRocks/starrocks/pull/58296)
+- Supports nested namespace for Iceberg REST Catalog. [#58016](https://github.com/StarRocks/starrocks/pull/58016)
+- Supports using `IcebergAwsClientFactory` to create AWS clients in Iceberg REST Catalog to offer vended credentials. [#58296](https://github.com/StarRocks/starrocks/pull/58296)
 - Parquet Reader supports filtering data with Bloom Filter. [#56445](https://github.com/StarRocks/starrocks/pull/56445)
 - Supports automatically creating global dictionaries for low-cardinality columns in Parquet-formatted Hive/Iceberg tables during queries. [#55167](https://github.com/StarRocks/starrocks/pull/55167) 
 
@@ -986,20 +1080,20 @@ Release Date: June 13, 2025
 
 - Statistics optimization:
   - Supports Table Sample. Improved statistics accuracy and query performance by sampling data blocks in physical files. [#52787](https://github.com/StarRocks/starrocks/issues/52787)
-  - Supports [recording the predicate columns in queries](https://docs.starrocks.io/docs/using_starrocks/Cost_based_optimizer/#predicate-column) for targeted statistics collection. [#53204](https://github.com/StarRocks/starrocks/issues/53204)
+  - Supports [recording the predicate columns in queries](../using_starrocks/Cost_based_optimizer.md#predicate-column) for targeted statistics collection. [#53204](https://github.com/StarRocks/starrocks/issues/53204)
   - Supports partition-level cardinality estimation. The system reuses the system-defined view `_statistics_.column_statistics` to record the NDV of each partition. [#51513](https://github.com/StarRocks/starrocks/pull/51513)
-  - Supports [multi-column Joint NDV collection](https://docs.starrocks.io/docs/using_starrocks/Cost_based_optimizer/#multi-column-joint-statistics) to optimize the query plan generated by CBO in the scenario where columns correlate with each other.  [#56481](https://github.com/StarRocks/starrocks/pull/56481) [#56715](https://github.com/StarRocks/starrocks/pull/56715) [#56766](https://github.com/StarRocks/starrocks/pull/56766) [#56836](https://github.com/StarRocks/starrocks/pull/56836)
+  - Supports [multi-column Joint NDV collection](../using_starrocks/Cost_based_optimizer.md#multi-column-joint-statistics) to optimize the query plan generated by CBO in the scenario where columns correlate with each other.  [#56481](https://github.com/StarRocks/starrocks/pull/56481) [#56715](https://github.com/StarRocks/starrocks/pull/56715) [#56766](https://github.com/StarRocks/starrocks/pull/56766) [#56836](https://github.com/StarRocks/starrocks/pull/56836)
   - Supports using histograms to estimate the Join node cardinality and in_predicate selectivity, thus improving the estimation accuracy in data skew. [#57874](https://github.com/StarRocks/starrocks/pull/57874) [#57639](https://github.com/StarRocks/starrocks/pull/57639)
-  - Optimized [Query Feedback](https://docs.starrocks.io/docs/using_starrocks/query_feedback/). Queries with the identical structure but different parameter values will be categorized as the same type and share the same tuning guide for plan execution optimization. [#58306](https://github.com/StarRocks/starrocks/pull/58306)
+  - Optimized [Query Feedback](../using_starrocks/query_feedback.md). Queries with the identical structure but different parameter values will be categorized as the same type and share the same tuning guide for plan execution optimization. [#58306](https://github.com/StarRocks/starrocks/pull/58306)
 - Supports Runtime Bitset Filter as an alternative for optimization to Bloom Filter in specific scenarios. [#57157](https://github.com/StarRocks/starrocks/pull/57157)
 - Supports pushing down Join Runtime Filter to the storage layer. [#55124](https://github.com/StarRocks/starrocks/pull/55124)
 - Supports Pipeline Event Scheduler. [#54259](https://github.com/StarRocks/starrocks/pull/54259)
 
 ### Partition Management
 
-- Supports using ALTER TABLE to [merge expression partitions based on time functions](https://docs.starrocks.io/docs/table_design/data_distribution/expression_partitioning/#merge-expression-partitions) for optimized storage efficiency and query performance. [#56840](https://github.com/StarRocks/starrocks/pull/56840)
+- Supports using ALTER TABLE to [merge expression partitions based on time functions](../table_design/data_distribution/expression_partitioning.md#merge-expression-partitions) for optimized storage efficiency and query performance. [#56840](https://github.com/StarRocks/starrocks/pull/56840)
 - Supports partition Time-to-live (TTL) for List-partitioned tables and materialized views. And supports the property `partition_retention_condition` in tables and materialized views to allow users to set data retention strategies for list partitions, thus achieving more flexible partition deletion strategies. [#53117](https://github.com/StarRocks/starrocks/issues/53117)
-- Supports using ALTER TABLE to [delete partitions specified by common partition expressions](https://docs.starrocks.io/docs/sql-reference/sql-statements/table_bucket_part_index/ALTER_TABLE/#drop-partitions), allowing users to flexibly delete partitions in batches. [#53118](https://github.com/StarRocks/starrocks/pull/53118)
+- Supports using ALTER TABLE to [delete partitions specified by common partition expressions](../sql-reference/sql-statements/table_bucket_part_index/ALTER_TABLE.md#drop-partitions), allowing users to flexibly delete partitions in batches. [#53118](https://github.com/StarRocks/starrocks/pull/53118)
 
 ### Cluster Management
 
@@ -1007,11 +1101,11 @@ Release Date: June 13, 2025
 
 ### Security and Authentication
 
-- Supports secure [connections encrypted by SSL](https://docs.starrocks.io/zh/docs/administration/user_privs/ssl_authentication/) based on the MySQL protocol. [#54877](https://github.com/StarRocks/starrocks/pull/54877)
+- Supports secure [connections encrypted by SSL](../administration/user_privs/ssl_authentication.md) based on the MySQL protocol. [#54877](https://github.com/StarRocks/starrocks/pull/54877)
 - Enhanced authentication using external systems:
-  - Supports creating StarRocks users with [OAuth 2.0](https://docs.starrocks.io/docs/administration/user_privs/authentication/oauth2_authentication/) and [JSON Web Token (JWT)](https://docs.starrocks.io/docs/administration/user_privs/authentication/jwt_authentication/).
-  - Supports [Security Integration](https://docs.starrocks.io/docs/administration/user_privs/authentication/security_integration/) to simplify the authentication process with external systems. Security Integration supports LDAP, OAuth 2.0, and JWT. [#55846](https://github.com/StarRocks/starrocks/pull/55846)
-- Supports [Group Provider](https://docs.starrocks.io/docs/administration/user_privs/group_provider/) to obtain the user group information from external authentication services. The group information can then be used in authentication and authorization. Group Provider supports acquiring group information from LDAP, operating systems, or files. Users can query the user group they belong to using the function `current_group()`. [#56670](https://github.com/StarRocks/starrocks/pull/56670) 
+  - Supports creating StarRocks users with [OAuth 2.0](../administration/user_privs/authentication/oauth2_authentication.md) and [JSON Web Token (JWT)](../administration/user_privs/authentication/jwt_authentication.md).
+  - Supports [Security Integration](../administration/user_privs/authentication/security_integration.md) to simplify the authentication process with external systems. Security Integration supports LDAP, OAuth 2.0, and JWT. [#55846](https://github.com/StarRocks/starrocks/pull/55846)
+- Supports [Group Provider](../administration/user_privs/group_provider.md) to obtain the user group information from external authentication services. The group information can then be used in authentication and authorization. Group Provider supports acquiring group information from LDAP, operating systems, or files. Users can query the user group they belong to using the function `current_group()`. [#56670](https://github.com/StarRocks/starrocks/pull/56670) 
 
 ### Materialized Views
 
@@ -1021,14 +1115,14 @@ Release Date: June 13, 2025
 ### Loading and Unloading
 
 - Supports pausing Routine Load jobs on JSON parse errors by setting the property `pause_on_json_parse_error` to `true`. [#56062](https://github.com/StarRocks/starrocks/pull/56062)
-- **[Beta]** Supports [transactions with multiple SQL statements](https://docs.starrocks.io/docs/loading/SQL_transaction/) (currently, only INSERT is supported). Users can start, apply, or undo a transaction to guarantee the ACID (atomicity, consistency, isolation, and durability) properties of multiple loading operations. [#53978](https://github.com/StarRocks/starrocks/issues/53978)
+- **[Beta]** Supports [transactions with multiple SQL statements](../loading/SQL_transaction.md) (currently, only INSERT is supported). Users can start, apply, or undo a transaction to guarantee the ACID (atomicity, consistency, isolation, and durability) properties of multiple loading operations. [#53978](https://github.com/StarRocks/starrocks/issues/53978)
 
 ### Functions
 
 - Introduced the system variable `lower_upper_support_utf8` on the session and global level, enhancing the support for UTF-8 strings (especially non-ASCII characters) in case conversion functions such as `upper()` and `lower()`. [#56192](https://github.com/StarRocks/starrocks/pull/56192)
 - Added new functions:
-  - [`field()`](https://docs.starrocks.io/docs/sql-reference/sql-functions/string-functions/field/) [#5533](https://github.com/StarRocks/starrocks/pull/55331)
-  - [`ds_theta_count_distinct()`](https://docs.starrocks.io/docs/sql-reference/sql-functions/aggregate-functions/ds_theta_count_distinct/) [#56960](https://github.com/StarRocks/starrocks/pull/56960)
-  - [`array_flatten()`](https://docs.starrocks.io/docs/sql-reference/sql-functions/array-functions/array_flatten/) [#50080](https://github.com/StarRocks/starrocks/pull/50080)
-  - [`inet_aton()`](https://docs.starrocks.io/docs/sql-reference/sql-functions/string-functions/inet_aton/) [#51883](https://github.com/StarRocks/starrocks/pull/51883)
-  - [`percentile_approx_weight()`](https://docs.starrocks.io/docs/sql-reference/sql-functions/aggregate-functions/percentile_approx_weight/) [#57410](https://github.com/StarRocks/starrocks/pull/57410)
+  - [`field()`](../sql-reference/sql-functions/string-functions/field.md) [#5533](https://github.com/StarRocks/starrocks/pull/55331)
+  - [`ds_theta_count_distinct()`](../sql-reference/sql-functions/aggregate-functions/ds_theta_count_distinct.md) [#56960](https://github.com/StarRocks/starrocks/pull/56960)
+  - [`array_flatten()`](../sql-reference/sql-functions/array-functions/array_flatten.md) [#50080](https://github.com/StarRocks/starrocks/pull/50080)
+  - [`inet_aton()`](../sql-reference/sql-functions/string-functions/inet_aton.md) [#51883](https://github.com/StarRocks/starrocks/pull/51883)
+  - [`percentile_approx_weight()`](../sql-reference/sql-functions/aggregate-functions/percentile_approx_weight.md) [#57410](https://github.com/StarRocks/starrocks/pull/57410)

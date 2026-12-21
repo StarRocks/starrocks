@@ -1,36 +1,33 @@
 -- name: testParquetCountStarOpt
-shell: ossutil64 mkdir oss://${oss_bucket}/test_parquet_count_star_opt/${uuid0}/array_data_only >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_parquet_count_star_opt/${uuid0}/array_data_only > /dev/null
 -- result:
 0
 
 -- !result
-shell: ossutil64 mkdir oss://${oss_bucket}/test_parquet_count_star_opt/${uuid0}/map_data_only >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_parquet_count_star_opt/${uuid0}/map_data_only > /dev/null
 -- result:
 0
 
 -- !result
-shell: ossutil64 mkdir oss://${oss_bucket}/test_parquet_count_star_opt/${uuid0}/struct_data_only >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_parquet_count_star_opt/${uuid0}/struct_data_only > /dev/null
 -- result:
 0
 
 -- !result
-shell: ossutil64 cp --force ../be/test/exec/test_data/parquet_scanner/array_data_only.parquet oss://${oss_bucket}/test_parquet_count_star_opt/${uuid0}/array_data_only/array_data_only.parquet | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/parquet_scanner/array_data_only.parquet ${storage_root}/test_parquet_count_star_opt/${uuid0}/array_data_only/array_data_only.parquet > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 1,959. OK num: 1(upload 1 files).
 -- !result
-shell: ossutil64 cp --force ../be/test/exec/test_data/parquet_scanner/map_data_only.parquet oss://${oss_bucket}/test_parquet_count_star_opt/${uuid0}/map_data_only/map_data_only.parquet | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/parquet_scanner/map_data_only.parquet ${storage_root}/test_parquet_count_star_opt/${uuid0}/map_data_only/map_data_only.parquet > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 3,192. OK num: 1(upload 1 files).
 -- !result
-shell: ossutil64 cp --force ../be/test/exec/test_data/parquet_scanner/struct_data_only.parquet oss://${oss_bucket}/test_parquet_count_star_opt/${uuid0}/struct_data_only/struct_data_only.parquet | grep -Pv "(average|elapsed)"
+shell: ${storage_cli} cp --force ../be/test/exec/test_data/parquet_scanner/struct_data_only.parquet ${storage_root}/test_parquet_count_star_opt/${uuid0}/struct_data_only/struct_data_only.parquet > /dev/null
 -- result:
 0
 
-Succeed: Total num: 1, size: 3,415. OK num: 1(upload 1 files).
 -- !result
 CREATE EXTERNAL TABLE array_data_only
 (
@@ -39,8 +36,9 @@ CREATE EXTERNAL TABLE array_data_only
 ENGINE=file
 PROPERTIES 
 (
-    "path" = "oss://${oss_bucket}/test_parquet_count_star_opt/${uuid0}/array_data_only/", 
-    "format" = "parquet"
+    "path" = "${storage_root}/test_parquet_count_star_opt/${uuid0}/array_data_only/", 
+    "format" = "parquet",
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -72,8 +70,9 @@ CREATE EXTERNAL TABLE map_data_only
 ENGINE=file
 PROPERTIES 
 (
-    "path" = "oss://${oss_bucket}/test_parquet_count_star_opt/${uuid0}/map_data_only/", 
-    "format" = "parquet"
+    "path" = "${storage_root}/test_parquet_count_star_opt/${uuid0}/map_data_only/", 
+    "format" = "parquet",
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -100,8 +99,9 @@ CREATE EXTERNAL TABLE struct_data_only
 ENGINE=file
 PROPERTIES 
 (
-    "path" = "oss://${oss_bucket}/test_parquet_count_star_opt/${uuid0}/struct_data_only/", 
-    "format" = "parquet"
+    "path" = "${storage_root}/test_parquet_count_star_opt/${uuid0}/struct_data_only/", 
+    "format" = "parquet",
+    ${storage_props}
 );
 -- result:
 -- !result
@@ -119,7 +119,7 @@ select count(*) from struct_data_only;
 -- result:
 73
 -- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_parquet_count_star_opt/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_parquet_count_star_opt/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
 -- result:
 0
 

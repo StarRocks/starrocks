@@ -46,6 +46,7 @@ set(STORAGE_FILES
     segment_flush_executor.cpp
     segment_replicate_executor.cpp
     metadata_util.cpp
+    non_closing_chunk_iterator.cpp
     kv_store.cpp
     local_tablet_reader.cpp
     olap_server.cpp
@@ -55,6 +56,7 @@ set(STORAGE_FILES
     query/olap_dynamic_morsel_queue.cpp
     query/olap_fixed_morsel_queue.cpp
     query/olap_morsel_queue.cpp
+    query/range_group_task.cpp
     query/split_morsel_queue.cpp
     query/split_scan_morsel.cpp
     protobuf_file.cpp
@@ -92,6 +94,7 @@ set(STORAGE_FILES
     rowset/binary_plain_page.cpp
     rowset/bitmap_index_reader.cpp
     rowset/bitmap_index_writer.cpp
+    rowset/bitshuffle_block_decoder.cpp
     rowset/bitshuffle_page.cpp
     rowset/bitshuffle_wrapper.cpp
     rowset/column_iterator.cpp
@@ -132,6 +135,8 @@ set(STORAGE_FILES
     rowset/parsed_page.cpp
     rowset/zone_map_index.cpp
     rowset/segment_iterator.cpp
+    rowset/read_ahead_budget.cpp
+    rowset/segment_prefetch_window.cpp
     rowset/options.cpp
     rowset/segment_options.cpp
     rowset/rowid_range_option.cpp
@@ -143,7 +148,6 @@ set(STORAGE_FILES
     chunk_helper.cpp
     chunk_variant_helper.cpp
     runtime_filter_predicate.cpp
-    convert_helper.cpp
     delete_predicates.cpp
     predicate_parser.cpp
     row_store_encoder.cpp
@@ -158,9 +162,12 @@ set(STORAGE_FILES
     lake_meta_reader.cpp
     olap_meta_reader.cpp
     seek_tuple.cpp
+    sort_key_bounds.cpp
+    sort_key_sampler.cpp
     unique_iterator.cpp
     delta_writer.cpp
     memtable.cpp
+    flexible_row_merger.cpp
     base_compaction.cpp
     cumulative_compaction.cpp
     compaction.cpp
@@ -185,7 +192,9 @@ set(STORAGE_FILES
     lake/compaction_policy.cpp
     lake/compaction_scheduler.cpp
     lake/compaction_task.cpp
+    lake/cross_publish_context.cpp
     lake/compaction_task_context.cpp
+    lake/combined_txn_log_writer.cpp
     lake/tablet_parallel_compaction_manager.cpp
     lake/horizontal_compaction_task.cpp
     lake/delta_writer.cpp
@@ -195,12 +204,15 @@ set(STORAGE_FILES
     lake/general_tablet_writer.cpp
     lake/pk_tablet_writer.cpp
     lake/pk_tablet_sst_writer.cpp
+    lake/pk_tablet_unsort_sst_writer.cpp
     lake/primary_key_compaction_policy.cpp
     lake/tablet_reshard_helper.cpp
     lake/tablet_splitter.cpp
+    lake/tablet_merge_admission.cpp
     lake/tablet_merger.cpp
-    lake/tablet_merger_split_family.cpp
+    lake/tablet_virtual_merge.cpp
     lake/tablet_reshard.cpp
+    lake/replication_schema_utils.cpp
     lake/replication_txn_manager.cpp
     lake/lake_replication_txn_manager.cpp
     lake/lake_proto_normalizer.cpp
@@ -217,18 +229,19 @@ set(STORAGE_FILES
     lake/tablet_manager.cpp
     lake/tablet_reader.cpp
     lake/tablet_range_helper.cpp
+    lake/multi_node_write_txn_log.cpp
     lake/sst_seek_range.cpp
     lake/transactions.cpp
     lake/metadata_iterator.cpp
-    lake/update_manager.cpp
+    lake/primary_key_manager.cpp
     lake/rowset_update_state.cpp
     lake/segment_pk_iterator.cpp
     lake/meta_file.cpp
-    lake/lake_primary_index.cpp
     lake/versioned_tablet.cpp
     lake/vertical_compaction_task.cpp
     lake/cloud_native_index_compaction_task.cpp
     lake/metacache.cpp
+    lake/metacache_adjuster.cpp
     lake/lake_primary_key_recover.cpp
     lake/spill_mem_table_sink.cpp
     lake/tablet_retain_info.cpp
@@ -259,17 +272,14 @@ set(STORAGE_FILES
     binlog_builder.cpp
     binlog_manager.cpp
     binlog_reader.cpp
-    lake/update_compaction_state.cpp
     lake/txn_log_applier.cpp
-    lake/lake_local_persistent_index.cpp
     persistent_index_compaction_manager.cpp
     persistent_index_load_executor.cpp
-    lake/local_pk_index_manager.cpp
     persistent_index_tablet_loader.cpp
-    lake/lake_local_persistent_index_tablet_loader.cpp
     lake/lake_persistent_index.cpp
+    lake/parallel_task_runner.cpp
+    parallel_upsert_context.cpp
     lake/persistent_index_memtable.cpp
-    lake/local_pk_index_manager.cpp
     lake/persistent_index_sstable.cpp
     lake/lake_primary_key_compaction_conflict_resolver.cpp
     lake/column_mode_partial_update_handler.cpp
@@ -287,7 +297,7 @@ set(STORAGE_FILES
     index/inverted/clucene/clucene_inverted_writer.cpp
     index/inverted/clucene/clucene_inverted_reader.cpp
     index/inverted/clucene/match_operator.cpp
-    index/vector/empty_index_reader.cpp
+    index/inverted/gin_row_matcher.cpp
     index/vector/vector_index_cache.cpp
     index/vector/vector_index_cache_metrics.cpp
     index/vector/vector_index_builder_factory.cpp
@@ -304,6 +314,8 @@ set(STORAGE_FILES
     index/inverted/builtin/builtin_inverted_writer.cpp
     index/inverted/builtin/builtin_inverted_reader.cpp
     index/inverted/builtin/builtin_inverted_index_iterator.cpp
+    index/inverted/builtin/builtin_gin_tokenizer.cpp
+    index/inverted/builtin/builtin_gin_wildcard.cpp
     index/inverted/builtin/builtin_simple_analyzer.cpp
     manual_compaction.cpp
     rowset/unique_rowset_id_generator.cpp
@@ -321,3 +333,4 @@ ADD_BE_LIB(Storage
 )
 
 target_link_libraries(Storage PUBLIC StorageBase StoragePrimitive ExecPrimitive ComputeEnv Platform Cache)
+target_link_libraries(Storage PRIVATE Runtime)

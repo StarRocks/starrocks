@@ -14,6 +14,9 @@
 
 #pragma once
 
+#include <cstddef>
+#include <limits>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -30,8 +33,14 @@
 
 namespace starrocks {
 
+struct RangeGroupTask;
 class RuntimeProfile;
 class RuntimeState;
+
+namespace lake {
+struct PreparedSegmentReadState;
+struct PreparedTabletReadState;
+} // namespace lake
 
 class ColumnPredicate;
 struct RowidRangeOption;
@@ -50,6 +59,9 @@ struct TabletReaderParams {
     enum class RangeEndOperation { LT = 0, LE, EQ };
 
     TabletReaderParams();
+
+    // Immutable query ownership clip, independent of the query range union.
+    std::shared_ptr<const RangeGroupTask> grouped_range_task;
 
     ReaderType reader_type = READER_QUERY;
 
@@ -88,6 +100,15 @@ struct TabletReaderParams {
 
     RowidRangeOptionPtr rowid_range_option = nullptr;
     ShortKeyRangesOptionPtr short_key_ranges_option = nullptr;
+    std::shared_ptr<lake::PreparedTabletReadState> prepared_tablet_read_state = nullptr;
+    std::shared_ptr<lake::PreparedTabletReadState> classic_tablet_read_state = nullptr;
+    std::shared_ptr<lake::PreparedSegmentReadState> prepared_segment_read_state = nullptr;
+    size_t prepared_rowset_index = std::numeric_limits<size_t>::max();
+    size_t prepared_segment_index = std::numeric_limits<size_t>::max();
+    bool refine_initial_coarse_split_and_append_refined_tasks = false;
+    // Per-scan decision that this lake scan should take the prepared physical split scan path. Set by the
+    // lake scan connector in a follow-up; defaults off, so this path is inert until the connector wires it.
+    bool enable_prepared_physical_split_scan = false;
 
     bool sorted_by_keys_per_tablet = false;
     RuntimeScanRangePruner runtime_range_pruner;
@@ -111,8 +132,8 @@ struct TabletReaderParams {
     bool enable_join_runtime_filter_pushdown = false;
     bool enable_predicate_col_late_materialize = false;
     // Set by the scan source (OlapChunkSource / LakeDataSource) when a predicate for this scan is
-    // evaluated ABOVE the segment iterator; routes vector-filter queries to exact brute-force so a
-    // segment-level ANN k-limit cannot under-return. See design doc §7.
+    // evaluated ABOVE the segment iterator. The vector filter resolver uses this fact to route to
+    // exact brute-force when the top-k underfill fallback is enabled. See design doc §7.
     bool has_predicate_above_iterator = false;
 
 public:

@@ -33,6 +33,12 @@ public:
 
     size_t merged_rows() const override { return _child->merged_rows(); }
 
+    OlapReaderStatistics* set_read_stats(OlapReaderStatistics* stats) override { return _child->set_read_stats(stats); }
+    Status start_read_ahead(bool* started) override { return _child->start_read_ahead(started); }
+    size_t read_ahead_blocks() const override { return _child->read_ahead_blocks(); }
+    bool read_ahead_done() const override { return _child->read_ahead_done(); }
+    bool read_ahead_cached() const override { return _child->read_ahead_cached(); }
+
     Status init_encoded_schema(ColumnIdToGlobalDictMap& dict_maps) override {
         RETURN_IF_ERROR(ChunkIterator::init_encoded_schema(dict_maps));
         return _child->init_encoded_schema(dict_maps);
@@ -109,7 +115,7 @@ Status ProjectionIterator::do_get_next(Chunk* chunk) {
                 // does not deref a moved-from ColumnPtr.
                 ColumnPtr empty = input_columns[k]->clone_empty();
                 if (sid >= 0) {
-                    chunk->append_vector_column(std::move(input_columns[k]), f, sid);
+                    chunk->append_or_update_column(std::move(input_columns[k]), f, sid);
                 } else {
                     chunk->append_column(std::move(input_columns[k]), f);
                 }

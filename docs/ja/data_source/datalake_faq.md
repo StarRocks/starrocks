@@ -1,6 +1,8 @@
 ---
+sidebar_position: 50
 displayed_sidebar: docs
 description: "StarRocks データレイク分析の catalog 設定とクエリ問題に関する FAQ と解決策。"
+products: [oss, enterprise, anywhere]
 ---
 
 # データレイク FAQ
@@ -39,13 +41,13 @@ HDFS クラスターに保存されているデータファイルにアクセス
 
 この問題を解決するために、次のいずれかの解決策を使用できます。
 
-- **[推奨]** [Data Cache](../data_source/data_cache.md) 機能を有効にします。これにより、外部ストレージシステムから StarRocks クラスターの BEs または CNs にデータを自動的にキャッシュすることで、遅い HDFS DataNode がクエリに与える影響を排除します。
+- **[推奨]** [Data Cache](./data_cache/data_cache.md) 機能を有効にします。これにより、外部ストレージシステムから StarRocks クラスターの BEs または CNs にデータを自動的にキャッシュすることで、遅い HDFS DataNode がクエリに与える影響を排除します。
 - **[推奨]** HDFS クライアントと DataNode 間のタイムアウト時間を短縮します。この解決策は、Data Cache が遅い HDFS DataNode の問題を解決できない場合に適しています。
 - [Hedged Read](https://hadoop.apache.org/docs/r2.8.3/hadoop-project-dist/hadoop-common/release/2.4.0/RELEASENOTES.2.4.0.html) 機能を有効にします。この機能を有効にすると、ブロックからの読み取りが遅い場合、StarRocks は新しい読み取りを開始し、元の読み取りと並行して実行し、異なるブロックレプリカに対して読み取ります。2 つの読み取りのいずれかが返された場合、もう一方の読み取りはキャンセルされます。**Hedged Read 機能は読み取りを高速化するのに役立ちますが、Java 仮想マシン (JVM) のヒープメモリ消費量を大幅に増加させます。そのため、物理マシンのメモリ容量が小さい場合は、Hedged Read 機能を有効にしないことをお勧めします。**
 
 #### [推奨] Data Cache
 
-[Data Cache](../data_source/data_cache.md) を参照してください。
+[Data Cache](./data_cache/data_cache.md) を参照してください。
 
 #### [推奨] HDFS クライアントと DataNode 間のタイムアウト時間を短縮
 
@@ -107,3 +109,23 @@ HDFS クラスターで Hedged Read 機能を有効にして設定するには�
 proc_profile_mem_enable=false
 proc_profile_cpu_enable=false
 ```
+
+## Hive への書き込みで /tmp/starrocks の容量が増えるのはなぜですか？ViewFS ではどう設定しますか？
+
+`/tmp/starrocks` は、HDFS または ViewFS 上の Hive テーブルに書き込むときのデフォルトの一時ディレクトリです。StarRocks はここにファイルを書き、コミット時にテーブルまたはパーティションのディレクトリへ移動します。大量の書き込みや複数の同時書き込みがあると、容量を多く使います。この `/tmp` は HDFS または ViewFS 上にあり、FE や BE のローカルディスクではありません。
+
+StarRocks は書き込みが終わると一時ディレクトリの削除を試みます。途中でプロセスが終了したり、削除に失敗したりすると、ファイルが残る場合があります。削除する前に、そのディレクトリを使う書き込みが終了しているか確認してください。
+
+ViewFS では、`/tmp` とテーブルのディレクトリが同じマウントポイントの下にあるかも確認してください。どちらも `viewfs://cluster/` で始まっていても、異なる HDFS 名前空間を指す場合があります。この場合、マウント間のリネームができず、コミットが失敗することがあります。
+
+書き込みの前に次を設定すると、一時ディレクトリをテーブル内に置けます。
+
+```SQL
+SET hive_temp_staging_dir = '.sr_staging';
+```
+
+テーブルが `viewfs://cluster/warehouse/db/table` にあれば、一時ファイルは `viewfs://cluster/warehouse/db/table/.sr_staging/<UUID>/` に保存されます。共有の `/tmp/starrocks` の使用量を減らし、そのディレクトリとテーブルが異なる ViewFS マウントにある問題も避けられます。パーティションに別の location が設定されている場合は、そこへのリネームが可能かも確認してください。一時データの量は変わらず、保存先が変わるだけです。別のパスも指定できますが、その場所でファイルを作成、リネーム、削除する権限が必要です。
+
+`.sr_staging` を使う場合、非パーティションテーブルへの `INSERT OVERWRITE` には[相対ステージングパスの修正](https://github.com/StarRocks/starrocks/pull/67615)を含むバージョンが必要です。この修正では同時書き込みの問題は解消されません。同じテーブルへの上書きと別の書き込みを同時に実行しないでください。Hive や Spark からの書き込みも含め、別の書き込みの一時ファイルがテーブルとともに移動または削除されるおそれがあります。
+
+この `SET` は現在の接続にのみ有効です。新しい接続で再試行する場合は、その接続でも設定してください。

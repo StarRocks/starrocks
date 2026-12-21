@@ -18,6 +18,8 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.HashBasedTable;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
+import com.starrocks.alter.reshard.presplit.Estimates;
+import com.starrocks.alter.reshard.presplit.InsertPreSplitHook;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.MaterializedIndex.IndexExtState;
@@ -31,6 +33,7 @@ import com.starrocks.catalog.Table;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.DdlException;
+import com.starrocks.common.util.DynamicPartitionUtil;
 import com.starrocks.common.util.concurrent.lock.AutoCloseableLock;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
@@ -69,8 +72,10 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -98,6 +103,10 @@ import static com.starrocks.load.InsertOverwriteJobState.OVERWRITE_FAILED;
 //     partitions are matched by NAME in doCommit(), so the later swap replaces the
 //     earlier job's just-committed partitions, equivalent to running the two
 //     statements serially in commit order.
+// A dynamic overwrite finds its source partitions by name at commit and loads into
+// temporary partitions of its own (txn<txn_id>_<name>), which may hold the same range
+// as another job's (see RangePartitionInfo.tempRangeIndex), so concurrent dynamic
+// overwrites of one partition both succeed too, the last commit winning.
 // No interleaving corrupts metadata: the swap always runs under the table WRITE lock
 // and re-resolves partitions at commit time.
 public class InsertOverwriteJobRunner {
@@ -111,6 +120,10 @@ public class InsertOverwriteJobRunner {
     private final long dbId;
     private final long tableId;
     private final String postfix;
+    // What the optimizer estimated this statement writes. A boundary source that derives boundaries
+    // without sampling reads no data, so it has no sample to learn the input size from and takes it
+    // from here.
+    private final Estimates outputEstimates;
 
     // execution stat
     private long createPartitionElapse;
@@ -118,6 +131,11 @@ public class InsertOverwriteJobRunner {
     private TransactionState transactionState;
 
     public InsertOverwriteJobRunner(InsertOverwriteJob job, ConnectContext context, StmtExecutor stmtExecutor) {
+        this(job, context, stmtExecutor, Estimates.ZERO);
+    }
+
+    public InsertOverwriteJobRunner(InsertOverwriteJob job, ConnectContext context, StmtExecutor stmtExecutor,
+                                    Estimates outputEstimates) {
         this.job = job;
         this.context = context;
         this.stmtExecutor = stmtExecutor;
@@ -125,6 +143,7 @@ public class InsertOverwriteJobRunner {
         this.dbId = job.getTargetDbId();
         this.tableId = job.getTargetTableId();
         this.postfix = "_" + job.getJobId();
+        this.outputEstimates = outputEstimates;
         this.createPartitionElapse = 0;
         this.insertElapse = 0;
     }
@@ -135,6 +154,8 @@ public class InsertOverwriteJobRunner {
         this.dbId = job.getTargetDbId();
         this.tableId = job.getTargetTableId();
         this.postfix = "_" + job.getJobId();
+        // Replay has no plan to estimate from, and it never loads data, so there is nothing to size.
+        this.outputEstimates = Estimates.ZERO;
         this.createPartitionElapse = 0;
         this.insertElapse = 0;
     }
@@ -194,10 +215,55 @@ public class InsertOverwriteJobRunner {
     private void doLoad() throws Exception {
         Preconditions.checkState(job.getJobState() == InsertOverwriteJobState.OVERWRITE_RUNNING);
         createTempPartitions();
+        preSplitStaticOverwriteTempPartitions();
+        preSplitDynamicOverwriteTempPartitions();
         prepareInsert();
         executeInsert();
         doCommit();
         transferTo(InsertOverwriteJobState.OVERWRITE_SUCCESS);
+    }
+
+    Estimates getOutputEstimates() {
+        return outputEstimates;
+    }
+
+    void preSplitDynamicOverwriteTempPartitions() {
+        if (job.isDynamicOverwrite() && job.getTxnId() > 0) {
+            InsertPreSplitHook.maybeRunDynamicOverwritePreSplit(insertStmt, context, job.getTxnId());
+        }
+    }
+
+    void preSplitStaticOverwriteTempPartitions() {
+        try {
+            if (job.isDynamicOverwrite() || job.getTmpPartitionIds() == null || job.getTmpPartitionIds().isEmpty()) {
+                return;
+            }
+            Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbId);
+            if (db == null) {
+                return;
+            }
+            List<String> temporaryPartitionNames;
+            try (AutoCloseableLock ignored = new AutoCloseableLock(
+                    new Locker(), db.getId(), Lists.newArrayList(tableId), LockType.READ)) {
+                OlapTable targetTable = checkAndGetTable(db, tableId);
+                temporaryPartitionNames = job.getTmpPartitionIds().stream()
+                        .map(targetTable::getPartition)
+                        .filter(Objects::nonNull)
+                        .map(Partition::getName)
+                        .toList();
+            }
+            if (temporaryPartitionNames.size() != job.getTmpPartitionIds().size()) {
+                return;
+            }
+            InsertPreSplitHook.maybeRunStaticOverwritePreSplit(
+                    insertStmt, context, job.getSourcePartitionNames(), temporaryPartitionNames,
+                    getOutputEstimates());
+        } catch (Throwable unexpected) {
+            // Pre-split is opportunistic. A catalog race or coordinator failure must never turn a
+            // valid INSERT OVERWRITE into a failed load after its temporary partitions were cloned.
+            LOG.warn("Sample-Based Tablet Pre-Split (static INSERT OVERWRITE) failed; "
+                    + "proceeding without pre-split", unexpected);
+        }
     }
 
     public void replayStateChange(InsertOverwriteStateChangeInfo info) {
@@ -285,7 +351,9 @@ public class InsertOverwriteJobRunner {
         try {
             OlapTable targetTable;
             targetTable = checkAndGetTable(db, tableId);
-            if (targetTable.getState() != OlapTable.OlapTableState.NORMAL) {
+            if (targetTable.getState() != OlapTable.OlapTableState.NORMAL
+                    && !(targetTable.getState() == OlapTable.OlapTableState.TABLET_RESHARD
+                        && targetTable.isCloudNativeTableOrMaterializedView() && targetTable.isRangeDistribution())) {
                 throw new DmlException("table state is %s, please wait to insert overwrite until table state is normal",
                         targetTable.getState());
             }
@@ -389,10 +457,22 @@ public class InsertOverwriteJobRunner {
         } else {
             throw new RuntimeException("Unsupported partitionDesc");
         }
-        for (String partitionName : partitionNames) {
-            Partition partition = olapTable.getPartition(partitionName);
-            if (!sourcePartitionIds.contains(partition.getId())) {
-                sourcePartitionIds.add(partition.getId());
+        // addPartitions released its lock: a DROP TABLE / DROP PARTITION may have landed since, so collect the ids
+        // under the target's lock and fail with a clear error instead of an NPE.
+        try (AutoCloseableLock ignore = new AutoCloseableLock(new Locker(), db.getId(), Lists.newArrayList(olapTable.getId()),
+                LockType.READ)) {
+            if (db.getTable(olapTable.getId()) != olapTable) {
+                throw new DmlException("table %s was dropped concurrently", olapTable.getName());
+            }
+            for (String partitionName : partitionNames) {
+                Partition partition = olapTable.getPartition(partitionName);
+                if (partition == null) {
+                    throw new DmlException("partition %s of table %s was dropped concurrently",
+                            partitionName, olapTable.getName());
+                }
+                if (!sourcePartitionIds.contains(partition.getId())) {
+                    sourcePartitionIds.add(partition.getId());
+                }
             }
         }
     }
@@ -495,6 +575,10 @@ public class InsertOverwriteJobRunner {
             List<String> partitionNamesToDrop = new ArrayList<>();
             if (job.getTmpPartitionIds() != null) {
                 for (long pid : job.getTmpPartitionIds()) {
+                    // A temp partition that was already swapped in keeps its id and is live now, so leave it alone.
+                    if (!targetTable.isTempPartition(pid)) {
+                        continue;
+                    }
                     LOG.info("drop temp partition:{}", pid);
                     Partition partition = targetTable.getPartition(pid);
                     if (partition != null) {
@@ -562,32 +646,35 @@ public class InsertOverwriteJobRunner {
 
     /**
      * Get temp partitions for dynamic overwrite during GC.
-     * Handles three scenarios:
-     * 1. Normal execution: get temp partition names from TransactionState
-     * 2. After FE restart: identify temp partitions by prefix "txn{txnId}_"
-     * 3. Cancelled before prepare: no temp partitions to clean up
+     * Combines names recorded in transaction state with a catalog prefix scan. The latter is needed
+     * both after FE restart and when pre-split created a temporary partition before the BE reported it
+     * through the dynamic-partition RPC.
      */
-    private List<String> getDynamicOverwriteTempPartitions(OlapTable targetTable) {
-        List<String> tmpPartitionNames = Lists.newArrayList();
-        if (insertStmt != null && job.getTxnId() > 0) {
-            // Normal execution: get temp partition names from TransactionState
-            tmpPartitionNames = getTempPartitionNamesFromTxnState();
-        } else if (job.getTxnId() > 0) {
-            // After FE restart: identify temp partitions by prefix "txn{txnId}_"
-            String tempPartitionPrefix = "txn" + job.getTxnId() + "_";
-            tmpPartitionNames = targetTable.getTempPartitions().stream()
-                    .map(Partition::getName)
-                    .filter(name -> name.startsWith(tempPartitionPrefix))
-                    .collect(Collectors.toList());
-            LOG.info("dynamic overwrite job {} (FE restarted) drop temp partitions with prefix '{}': {}",
-                    job.getJobId(), tempPartitionPrefix, tmpPartitionNames);
-        } else {
-            // Cancelled before prepare: no temp partitions to clean up
+    List<String> getDynamicOverwriteTempPartitions(OlapTable targetTable) {
+        if (job.getTxnId() <= 0) {
             LOG.info("dynamic overwrite job {} cancelled before prepare phase, no temp partitions to clean up",
                     job.getJobId());
+            return List.of();
         }
 
-        return tmpPartitionNames;
+        Set<String> tmpPartitionNames = new LinkedHashSet<>();
+        if (insertStmt != null) {
+            try {
+                tmpPartitionNames.addAll(getTempPartitionNamesFromTxnState());
+            } catch (Exception e) {
+                LOG.warn("failed to get temp partitions from transaction {} for dynamic overwrite job {}",
+                        job.getTxnId(), job.getJobId(), e);
+            }
+        }
+
+        String tempPartitionPrefix = "txn" + job.getTxnId() + "_";
+        targetTable.getTempPartitions().stream()
+                .map(Partition::getName)
+                .filter(name -> name.startsWith(tempPartitionPrefix))
+                .forEach(tmpPartitionNames::add);
+        LOG.info("dynamic overwrite job {} drop temp partitions with prefix '{}': {}",
+                job.getJobId(), tempPartitionPrefix, tmpPartitionNames);
+        return new ArrayList<>(tmpPartitionNames);
     }
 
     // Wait until the load transaction of a dynamic overwrite job is no longer running,
@@ -645,6 +732,9 @@ public class InsertOverwriteJobRunner {
         try {
             if (job.getTmpPartitionIds() != null) {
                 for (long pid : job.getTmpPartitionIds()) {
+                    if (!targetTable.isTempPartition(pid)) {
+                        continue;
+                    }
                     LOG.info("drop temp partition:{}", pid);
                     Partition partition = targetTable.getPartition(pid);
                     if (partition != null) {
@@ -675,11 +765,12 @@ public class InsertOverwriteJobRunner {
             throw new DmlException("insert overwrite commit failed because locking db:%s failed", dbId);
         }
         try {
-            // try exception to release write lock finally
             final OlapTable targetTable = checkAndGetTable(db, tableId);
-            if (targetTable.getState() != OlapTable.OlapTableState.NORMAL) {
+            OlapTable.OlapTableState state = targetTable.getState();
+            // Promoting a temporary partition preserves the physical IDs used by its reshard job.
+            if (state != OlapTable.OlapTableState.NORMAL && state != OlapTable.OlapTableState.TABLET_RESHARD) {
                 throw new DmlException("table state is %s, please wait to insert overwrite until table state is normal",
-                        targetTable.getState());
+                        state);
             }
             tmpTargetTable = targetTable;
             List<String> sourcePartitionNames = job.getSourcePartitionNames();
@@ -688,7 +779,7 @@ public class InsertOverwriteJobRunner {
                 for (Long partitionId : job.getSourcePartitionIds()) {
                     Partition partition = targetTable.getPartition(partitionId);
                     if (partition == null) {
-                        throw new DmlException("Partition id:%s does not exist in table id:%s", partitionId, tableId);
+                        throw sourcePartitionMissing(targetTable, "id " + partitionId);
                     } else {
                         sourcePartitionNames.add(partition.getName());
                     }
@@ -709,6 +800,9 @@ public class InsertOverwriteJobRunner {
                     .collect(Collectors.toList());
             sourcePartitionNames.forEach(name -> {
                 Partition partition = targetTable.getPartition(name);
+                if (partition == null) {
+                    throw sourcePartitionMissing(targetTable, "'" + name + "'");
+                }
                 for (PhysicalPartition subPartition : partition.getSubPartitions()) {
                     for (MaterializedIndex index : subPartition.getAllMaterializedIndices(IndexExtState.ALL)) {
                         sourceTablets.addAll(index.getTablets());
@@ -773,6 +867,9 @@ public class InsertOverwriteJobRunner {
                         stats.setSourceRows(sumSourceRows);
                     }
                     LOG.info("dynamic overwrite job {} replace tmpPartitionNames:{}", job.getJobId(), tmpPartitionNames);
+                    // replaceMatchPartitions swaps by name only; refuse a swap that would leave two formal
+                    // partitions with overlapping ranges, which reads and later loads cannot tell apart
+                    targetTable.checkReplaceMatchPartitions(tmpPartitionNames);
                     ensureTempPartitionsVisible(targetTable, tmpPartitionIds);
                 } else {
                     ensureTempPartitionsVisible(targetTable, tmpPartitionIds);
@@ -791,13 +888,14 @@ public class InsertOverwriteJobRunner {
             final List<String> finalTmpPartitionNames = tmpPartitionNames;
             GlobalStateMgr.getCurrentState().getEditLog().logInsertOverwriteStateChange(info, wal -> {
                 replacePartition(targetTable, finalSourcePartitionNames, finalTmpPartitionNames);
+                dropUnusedDynamicOverwriteTempPartitions(targetTable);
             });
 
             targetTable.lastSchemaUpdateTime.set(System.nanoTime());
         } catch (Exception e) {
             LOG.warn("replace partitions failed when insert overwrite into dbId:{}, tableId:{}",
                     job.getTargetDbId(), job.getTargetTableId(), e);
-            throw new DmlException("replace partitions failed", e);
+            throw new DmlException("%s", e, buildReplacePartitionsFailedMessage(e));
         } finally {
             locker.unLockTableWithIntensiveDbLock(db.getId(), tableId, LockType.WRITE);
         }
@@ -890,6 +988,33 @@ public class InsertOverwriteJobRunner {
         }
     }
 
+    // Nothing stops a source partition from disappearing between prepare() and the swap: DROP PARTITION,
+    // RENAME PARTITION and the partition TTL / dynamic partition schedulers do not wait for a running
+    // INSERT OVERWRITE. The hint tells the user where to look instead of surfacing a NullPointerException.
+    private static DmlException sourcePartitionMissing(OlapTable targetTable, String partitionDesc) {
+        String message = String.format("partition %s of table '%s' no longer exists. Check whether it was dropped " +
+                "or renamed while the INSERT OVERWRITE was running", partitionDesc, targetTable.getName());
+        if (DynamicPartitionUtil.isTTLPartitionTable(targetTable)
+                || DynamicPartitionUtil.isDynamicPartitionTable(targetTable)) {
+            message += ". The table has partition TTL or dynamic partition configured, so also check whether " +
+                    "the partition is still within the retention range";
+        }
+        return new DmlException(message);
+    }
+
+    private static String buildReplacePartitionsFailedMessage(Throwable throwable) {
+        String detail = null;
+        for (Throwable current = throwable; current != null; current = current.getCause()) {
+            if (current.getMessage() != null && !current.getMessage().isEmpty()) {
+                detail = current.getMessage();
+            }
+        }
+        if (detail == null) {
+            return "replace partitions failed";
+        }
+        return "replace partitions failed: " + detail;
+    }
+
     private void replacePartition(OlapTable targetTable,
                                   List<String> sourcePartitionNames,
                                   List<String> tmpPartitionNames) {
@@ -902,6 +1027,30 @@ public class InsertOverwriteJobRunner {
             }
         } else {
             targetTable.replacePartition(dbId, sourcePartitionNames.get(0), tmpPartitionNames.get(0));
+        }
+    }
+
+    /**
+     * Sampling and the actual load use separate source snapshots. If rows for a sampled partition
+     * disappear before the load starts, its pre-created temporary partition is never registered in
+     * transaction state and therefore is not promoted. Drop every transaction-scoped temporary
+     * partition left after the successful replacement.
+     */
+    void dropUnusedDynamicOverwriteTempPartitions(OlapTable targetTable) {
+        if (!job.isDynamicOverwrite() || job.getTxnId() <= 0) {
+            return;
+        }
+        String tempPartitionPrefix = "txn" + job.getTxnId() + "_";
+        List<String> unusedPartitionNames = targetTable.getTempPartitions().stream()
+                .map(Partition::getName)
+                .filter(name -> name.startsWith(tempPartitionPrefix))
+                .toList();
+        for (String partitionName : unusedPartitionNames) {
+            targetTable.dropTempPartition(partitionName, true);
+        }
+        if (!unusedPartitionNames.isEmpty()) {
+            LOG.info("dynamic overwrite job {} dropped unused pre-split temp partitions: {}",
+                    job.getJobId(), unusedPartitionNames);
         }
     }
 
@@ -920,6 +1069,7 @@ public class InsertOverwriteJobRunner {
                     .map(partitionId -> targetTable.getPartition(partitionId).getName())
                     .toList();
             replacePartition(targetTable, job.getSourcePartitionNames(), tmpPartitionNames);
+            dropUnusedDynamicOverwriteTempPartitions(targetTable);
         } finally {
             locker.unLockTableWithIntensiveDbLock(db.getId(), tableId, LockType.WRITE);
         }
@@ -983,6 +1133,7 @@ public class InsertOverwriteJobRunner {
         if (partitionIds == null) {
             return;
         }
+        List<Partition> partitions = new ArrayList<>(partitionIds.size());
         for (Long partitionId : partitionIds) {
             if (partitionId == null) {
                 continue;
@@ -991,15 +1142,16 @@ public class InsertOverwriteJobRunner {
             if (partition == null) {
                 throw new DmlException("temp partition id:%s does not exist", partitionId);
             }
-            if (hasCommittedNotVisible(partitionId)) {
+            partitions.add(partition);
+        }
+
+        Set<Long> unpublishedPartitionIds =
+                PartitionUtils.getPartitionsWithCommittedNotVisibleTxn(dbId, tableId, partitions);
+        for (Partition partition : partitions) {
+            if (unpublishedPartitionIds.contains(partition.getId())) {
                 throw new DmlException("temp partition %s still has committed transactions not visible",
                         partition.getName());
             }
         }
-    }
-
-    protected boolean hasCommittedNotVisible(long partitionId) {
-        return GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
-                .existCommittedTxns(dbId, tableId, partitionId);
     }
 }

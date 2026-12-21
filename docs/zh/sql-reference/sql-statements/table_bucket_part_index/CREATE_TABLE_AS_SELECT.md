@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 description: "CREATE TABLE AS SELECT 创建新表并使用查询结果填充，支持同步和异步模式。"
 keywords: ['CTAS']
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # CREATE TABLE AS SELECT
@@ -50,7 +51,7 @@ CREATE TABLE AS SELECT（简称 CTAS）语句可用于同步或异步查询原�
 | **参数**          | **必填** | **描述**                                                     |
 | ----------------- | -------- | ------------------------------------------------------------ |
 | TEMPORARY         | 否       | 创建临时表。从 v3.3.1 版本开始，StarRocks 支持在 Default Catalog 中创建临时表。更多信息，请参见 [临时表](../../../table_design/StarRocks_table_design.md#临时表)。目前，StarRocks 不支持通过 SUBMIT TASK 发起异步任务创建临时表。 |
-| column_name       | 否       | 新表的列名。您无需指定列类型。StarRocks 会自动选择合适的列类型，并将 FLOAT 和 DOUBLE 转换为 DECIMAL(38,9)；将 CHAR、VARCHAR 和 STRING 转换为 VARCHAR(65533)。 |
+| column_name       | 否       | 新表的列名。您无需指定列类型。StarRocks 会自动选择合适的列类型，并将 FLOAT 和 DOUBLE 转换为 DECIMAL(38,9)；将 CHAR、VARCHAR 和 STRING 转换为保留其声明长度的 VARCHAR（STRING 等同于 VARCHAR(65533)）。没有声明长度的字符串表达式（例如 `concat()` 的结果）会转换为 VARCHAR(1048576)。 |
 | index_definition  | 否       | 自 3.1.8 开始支持为新表创建 Bitmap 索引，语法是 `INDEX index_name (col_name[, col_name, ...]) [USING BITMAP] [COMMENT '']`。有关参数说明和使用限制，请参见 [Bitmap 索引](../../../table_design/indexes/Bitmap_index.md)。|
 | key_desc          | 否       | 语法是 `key_type (<col_name1> [, <col_name2>, ...])`。<br />**参数**：<ul><li>`key_type`：新表的 Key 类型。有效值：`DUPLICATE KEY` 和 `PRIMARY KEY`。默认值：`DUPLICATE KEY`。</li><li> `col_name`：组成 Key 的列。</li></ul>|
 | COMMENT           | 否       | 新表注释。                                                   |
@@ -62,9 +63,9 @@ CREATE TABLE AS SELECT（简称 CTAS）语句可用于同步或异步查询原�
 
 ## 注意事项
 
-- 使用 CTAS 语句创建的新表需满足如下条件：
-  - `ENGINE` 类型为 `OLAP`。
+- Paimon CTAS 自 v4.2.1 起支持。Paimon CTAS 的目标表必须位于 Paimon Catalog。若目标位于 Unified Catalog，StarRocks 会在建表前报错。目标表名省略 catalog 或数据库时，使用会话中的当前 catalog 或数据库。支持的选项和失败时的行为请参见 [Paimon CTAS](../../../data_source/catalog/paimon_catalog.md#create-table-as-select)。
 
+- OLAP 目标表采用以下默认设置。
   - 表类型默认为明细表，您也可以在 `key_desc` 中指定为主键表。
 
   - 排序列为前三列且这三列类型的存储空间不能超过 36 个字节。
@@ -85,21 +86,21 @@ CREATE TABLE AS SELECT（简称 CTAS）语句可用于同步或异步查询原�
 
 ```SQL
 CREATE TABLE order_new
-AS SELECT * FROM order;
+AS SELECT * FROM `order`;
 ```
 
 示例二：同步查询原表 `order`中的 `k1`、`k2` 和 `k3` 列并根据查询结果创建新表 `order_new`，然后将查询结果插入到新表中，并指定新表中列的名称为 `a`、`b` 和 `c`。
 
 ```SQL
 CREATE TABLE order_new (a, b, c)
-AS SELECT k1, k2, k3 FROM order;
+AS SELECT k1, k2, k3 FROM `order`;
 ```
 
 或
 
 ```SQL
 CREATE TABLE order_new
-AS SELECT k1 AS a, k2 AS b, k3 AS c FROM order;
+AS SELECT k1 AS a, k2 AS b, k3 AS c FROM `order`;
 ```
 
 示例三：同步查询原表 `employee`中 `salary` 列的最大值并根据查询结果创建新表 `employee_new` ，然后将查询结果插入到新表中，并指定新表中列名为 `salary_new`。
@@ -255,4 +256,18 @@ ERROR_MESSAGE: NULL
 
 ```SQL
 SELECT * FROM order_statistics;
+```
+
+### 实验性原生 GEO 列
+
+在隔离的存算一体或存算分离测试集群中，启动 FE 前将 [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) 设为 `true`。原生 GEO CTAS 支持在永久内部 OLAP `DUPLICATE KEY` 表中创建可空的标量 `GEOGRAPHY` 和 `GEOMETRY` 值列。请将支持的键列放在首位，GEO 列不能用于键、分区或分桶。
+
+```sql
+CREATE TABLE places
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ('replication_num' = '1')
+AS SELECT 1 AS id,
+          ST_GeogFromText('POINT (1 2)') AS location,
+          ST_GeomFromText('POINT (3 4)', 'EPSG:3857') AS shape;
 ```

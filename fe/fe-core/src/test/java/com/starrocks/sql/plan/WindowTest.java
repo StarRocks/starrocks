@@ -16,8 +16,12 @@ package com.starrocks.sql.plan;
 
 import com.starrocks.common.FeConstants;
 import com.starrocks.planner.AnalyticEvalNode;
+import com.starrocks.sql.StatementPlanner;
 import com.starrocks.sql.analyzer.SemanticException;
+import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.utframe.StarRocksAssert;
+import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -53,6 +57,26 @@ public class WindowTest extends PlanTestBase {
                 ");");
     }
 
+    // StarRocks/starrocks#84288: LAG / LEAD on VARBINARY or TIME failed with a NullPointerException ("No assignment
+    // from VARBINARY(32) to BITMAP") while the lookup tried the BITMAP signature. There is no such signature and
+    // LAG / LEAD never cast their first argument, so the lookup has to end in "No matching function".
+    @Test
+    public void testLeadLagOnVarbinaryOrTime() throws Exception {
+        starRocksAssert.withTable("create table t84288 (k int, b varbinary(32)) duplicate key(k) " +
+                "distributed by hash(k) buckets 1 properties ('replication_num' = '1')");
+        String time = "timediff('2020-01-01 00:00:10', '2020-01-01 00:00:00')";
+        for (String fn : List.of("lag(b)", "lag(b, 1)", "lag(b, 1, NULL)", "lag(b, 1, x'00')",
+                "lead(b)", "lead(b, 1)", "lead(b, 1, NULL)", "lead(b, 1, x'00')",
+                "lag(" + time + ")", "lead(" + time + ", 1, NULL)")) {
+            String sql = "select k, " + fn + " over (order by k) from t84288";
+            SemanticException e = assertThrows(SemanticException.class, () -> getVerboseExplain(sql), sql);
+            assertContains(e.getMessage(), "No matching function with signature: " + fn.substring(0, 4));
+        }
+        // FIRST_VALUE casts its argument and keeps working
+        assertContains(getVerboseExplain("select k, first_value(b) over (order by k) from t84288"), "result: VARCHAR");
+        starRocksAssert.dropTable("t84288");
+    }
+
     @Test
     public void testLagWindowFunction() throws Exception {
         String sql = "select lag(id_datetime, 1, '2020-01-01') over(partition by t1c) from test_all_type;";
@@ -74,6 +98,44 @@ public class WindowTest extends PlanTestBase {
         sql = "select lag(null, 1,1) OVER () from t0";
         plan = getFragmentPlan(sql);
         assertContains(plan, "functions: [, lag(NULL, 1, 1), ]");
+    }
+
+    @Test
+    public void testSubqueryInWindowPartitionByAndOrderBy() throws Exception {
+        // The subquery has to be planned as an Apply/join below the window. Leaving it as a SubqueryOperator
+        // makes the FE emit a TExprNode without a node_type, which the BE rejects.
+        String sql = "select dense_rank() over (order by abs((select max(v1) from t0)))";
+        assertNotContains(getThriftPlan(sql), "node_type:null");
+        assertContains(getFragmentPlan(sql), "ANALYTIC\n" +
+                "  |  functions: [, dense_rank(), ]\n" +
+                "  |  order by: 8: abs ASC");
+
+        sql = "select dense_rank() over (partition by (select max(v1) from t0)) from t1";
+        assertNotContains(getThriftPlan(sql), "node_type:null");
+        assertContains(getFragmentPlan(sql), "partition by: 8: max");
+
+        // A subquery used directly as the order by expression used to fail analysis with
+        // "slot type shouldn't be invalid", because it was translated to an INVALID-typed operator.
+        sql = "select row_number() over (order by (select max(v1) from t0)) from t1";
+        assertNotContains(getThriftPlan(sql), "node_type:null");
+        assertContains(getFragmentPlan(sql), "order by: 8: max ASC");
+    }
+
+    @Test
+    public void testQuantifiedSubqueryInWindowPartitionByAndOrderBy() throws Exception {
+        // A quantified/existential subquery is planned together with its predicate, because that predicate is
+        // what becomes the Apply. Planning its Subquery child on its own dereferenced a null OptExprBuilder.
+        String sql = "select row_number() over (partition by v4 in (select v1 from t0) order by v4) from t1";
+        assertNotContains(getThriftPlan(sql), "node_type:null");
+        assertContains(getFragmentPlan(sql), "ANALYTIC");
+
+        sql = "select row_number() over (order by v4 not in (select v1 from t0)) from t1";
+        assertNotContains(getThriftPlan(sql), "node_type:null");
+        assertContains(getFragmentPlan(sql), "ANALYTIC");
+
+        sql = "select row_number() over (partition by exists (select v1 from t0) order by v4) from t1";
+        assertNotContains(getThriftPlan(sql), "node_type:null");
+        assertContains(getFragmentPlan(sql), "ANALYTIC");
     }
 
     @Test
@@ -586,6 +648,61 @@ public class WindowTest extends PlanTestBase {
     }
 
     @Test
+    public void testRankingWindowWithNonPositivePredicateNotPushDown() throws Exception {
+        FeConstants.runningUnitTest = true;
+        // Ranking window functions start from 1, so these predicates keep no row at all. Pushing them down
+        // used to build a PARTITION-TOP-N with `partition limit: 0`, which crashes the BE when it creates
+        // the per-partition sorter, or a TopN with `limit 0`, which throws from LogicalTopNOperator.
+        for (String predicate : List.of("rk <= 0", "rk = 0", "rk < 0", "rk <= -3")) {
+            String sql = "select * from (\n" +
+                    "    select *, " +
+                    "        row_number() over (partition by v3 order by v2) as rk " +
+                    "    from t0\n" +
+                    ") sub_t0\n" +
+                    "where " + predicate + ";";
+            String plan = getFragmentPlan(sql);
+            assertNotContains(plan, "PARTITION-TOP-N");
+            assertContains(plan, ":SELECT");
+
+            // Without partition by there is no PARTITION-TOP-N, the pushdown used to fail the planner instead.
+            sql = "select * from (\n" +
+                    "    select *, " +
+                    "        row_number() over (order by v2) as rk " +
+                    "    from t0\n" +
+                    ") sub_t0\n" +
+                    "where " + predicate + ";";
+            plan = getFragmentPlan(sql);
+            assertNotContains(plan, "TOP-N");
+            assertContains(plan, ":SELECT");
+        }
+
+        for (String predicate : List.of("rk <= 0", "rk = 0", "rk < 0", "rk <= -3")) {
+            String sql = "select * from (\n" +
+                    "    select *, " +
+                    "        rank() over (partition by v3 order by v2) as rk " +
+                    "    from t0\n" +
+                    ") sub_t0\n" +
+                    "where " + predicate + ";";
+            String plan = getFragmentPlan(sql);
+            assertNotContains(plan, "PARTITION-TOP-N");
+        }
+
+        // A positive bound still gets pushed down.
+        String sql = "select * from (\n" +
+                "    select *, " +
+                "        row_number() over (partition by v3 order by v2) as rk " +
+                "    from t0\n" +
+                ") sub_t0\n" +
+                "where rk <= 1;";
+        assertContains(getFragmentPlan(sql), "  1:PARTITION-TOP-N\n" +
+                "  |  partition by: 3: v3 \n" +
+                "  |  partition limit: 1\n" +
+                "  |  order by: <slot 3> 3: v3 ASC, <slot 2> 2: v2 ASC\n" +
+                "  |  offset: 0");
+        FeConstants.runningUnitTest = false;
+    }
+
+    @Test
     public void testRankingWindowWithPartitionLimitPushDown() throws Exception {
         FeConstants.runningUnitTest = true;
         {
@@ -1040,6 +1157,88 @@ public class WindowTest extends PlanTestBase {
                     "order by rk limit 4;";
             String plan = getFragmentPlan(sql);
             assertNotContains(plan, "PARTITION-TOP-N");
+        }
+        FeConstants.runningUnitTest = false;
+    }
+
+    @Test
+    public void testRankingWindowPreAggNotInSameSortGroup() throws Exception {
+        FeConstants.runningUnitTest = true;
+        // The agg window and the rank window have the same partition expressions as a SET, but they do
+        // not share a sort group, so the pre-Agg optimization must be skipped instead of hitting an
+        // assertion. The plain rank push-down still applies, hence a PARTITION-TOP-N without pre agg.
+        // NOTE: the agg window has to be listed first, otherwise the rank window does not end up on
+        // top of it and neither push-down rule matches the plan shape.
+
+        // Partition expressions in a different order: WindowTransformer groups sort columns by an
+        // ordered prefix, so the two windows land in different sort groups.
+        {
+            String sql = "select * from (\n" +
+                    "    select *, " +
+                    "        sum(v3) over (partition by v3, v2) as _sum, " +
+                    "        row_number() over (partition by v2, v3 order by v1) as rk " +
+                    "    from t0\n" +
+                    ") sub_t0\n" +
+                    "where rk <= 4;";
+            String plan = getFragmentPlan(sql);
+            assertContains(plan, "  4:PARTITION-TOP-N\n" +
+                    "  |  partition by: 2: v2 , 3: v3 \n" +
+                    "  |  partition limit: 4\n" +
+                    "  |  order by: <slot 2> 2: v2 ASC, <slot 3> 3: v3 ASC, <slot 1> 1: v1 ASC\n" +
+                    "  |  offset: 0");
+            assertNotContains(plan, "pre agg functions");
+        }
+        // Same, through PushDownLimitRankingWindowRule.
+        {
+            String sql = "select * from (\n" +
+                    "    select *, " +
+                    "        sum(v3) over (partition by v3, v2) as _sum, " +
+                    "        row_number() over (partition by v2, v3 order by v1) as rk " +
+                    "    from t0\n" +
+                    ") sub_t0\n" +
+                    "order by rk limit 4;";
+            String plan = getFragmentPlan(sql);
+            assertContains(plan, "  4:PARTITION-TOP-N\n" +
+                    "  |  partition by: 2: v2 , 3: v3 \n" +
+                    "  |  partition limit: 4\n" +
+                    "  |  order by: <slot 2> 2: v2 ASC, <slot 3> 3: v3 ASC, <slot 1> 1: v1 ASC\n" +
+                    "  |  offset: 0");
+            assertNotContains(plan, "pre agg functions");
+        }
+        // A hash-partitioned window is never placed in a sort group at all.
+        {
+            String sql = "select * from (\n" +
+                    "    select *, " +
+                    "        sum(v3) over ([hash] partition by v3) as _sum, " +
+                    "        row_number() over (partition by v3 order by v2) as rk " +
+                    "    from t0\n" +
+                    ") sub_t0\n" +
+                    "where rk <= 4;";
+            String plan = getFragmentPlan(sql);
+            assertContains(plan, "  3:PARTITION-TOP-N\n" +
+                    "  |  partition by: 3: v3 \n" +
+                    "  |  partition limit: 4\n" +
+                    "  |  order by: <slot 3> 3: v3 ASC, <slot 2> 2: v2 ASC\n" +
+                    "  |  offset: 0");
+            assertNotContains(plan, "pre agg functions");
+        }
+        // The query reported in issue #76711: window_partition_mode=2 makes the agg window
+        // hash-partitioned while the rank window stays sort-based.
+        {
+            String sql = "select /*+ SET_VAR(window_partition_mode=2) */ * from (\n" +
+                    "    select *, " +
+                    "        sum(v3) over (partition by v3) as _sum, " +
+                    "        row_number() over (partition by v3 order by v2) as rk " +
+                    "    from t0\n" +
+                    ") sub_t0\n" +
+                    "where rk = 1;";
+            String plan = getFragmentPlan(sql);
+            assertContains(plan, "  3:PARTITION-TOP-N\n" +
+                    "  |  partition by: 3: v3 \n" +
+                    "  |  partition limit: 1\n" +
+                    "  |  order by: <slot 3> 3: v3 ASC, <slot 2> 2: v2 ASC\n" +
+                    "  |  offset: 0");
+            assertNotContains(plan, "pre agg functions");
         }
         FeConstants.runningUnitTest = false;
     }
@@ -1836,6 +2035,67 @@ public class WindowTest extends PlanTestBase {
                 "  |  \n" +
                 "  1:SORT\n" +
                 "  |  order by: <slot 1> 1: v1 ASC, <slot 2> 2: v2 DESC");
+    }
+
+    @Test
+    public void testFirstLastValueReverseKeepsDecimalType() throws Exception {
+        String decimal64Slice = "ret_type:TTypeDesc(types:[TTypeNode(type:SCALAR, " +
+                "scalar_type:TScalarType(type:DECIMAL64, precision:10, scale:2))])";
+        String decimal128Slice = "ret_type:TTypeDesc(types:[TTypeNode(type:SCALAR, " +
+                "scalar_type:TScalarType(type:DECIMAL128, precision:38, scale:10))])";
+        String[] sqls = {
+                "select first_value(id_decimal ignore nulls) over (partition by t1c order by id_datetime" +
+                        " rows between current row and unbounded following) from test_all_type",
+                "select first_value(id_decimal) over (partition by t1c order by id_datetime" +
+                        " rows between 1 preceding and unbounded following) from test_all_type",
+                "select last_value(id_decimal ignore nulls) over (partition by t1c order by id_datetime" +
+                        " rows between current row and unbounded following) from test_all_type",
+        };
+        for (String sql : sqls) {
+            String plan = getThriftPlan(sql);
+            assertContains(plan, decimal64Slice);
+            assertNotContains(plan, "precision:-1");
+        }
+
+        String sql = "select first_value(case when t1c = 14 then cast(id_decimal as decimal(38, 10)) end ignore nulls)" +
+                " over (partition by t1b order by id_datetime, t1c" +
+                " rows between current row and unbounded following) from test_all_type";
+        String plan = getThriftPlan(sql);
+        assertContains(plan, "fn:TFunction(name:TFunctionName(function_name:last_value)");
+        assertContains(plan, decimal128Slice);
+        assertNotContains(plan, "precision:-1");
+
+        sql = "select first_value([id_decimal] ignore nulls) over (partition by t1c order by id_datetime" +
+                " rows between current row and unbounded following) from test_all_type";
+        plan = getThriftPlan(sql);
+        assertContains(plan, "fn:TFunction(name:TFunctionName(function_name:last_value)");
+        // BE builds the result column from ret_type; the array argument keeps the analyzer's signature.
+        assertContains(plan, "ret_type:TTypeDesc(types:[TTypeNode(type:ARRAY), TTypeNode(type:SCALAR, " +
+                "scalar_type:TScalarType(type:DECIMAL64, precision:10, scale:2))])");
+    }
+
+    @Test
+    public void testFirstLastValueReverseIsStableAcrossReplanning() throws Exception {
+        // INSERT OVERWRITE and MV refresh plan the same analyzed statement more than once. Reversing the
+        // window must not rename the function in the AST, or the second plan reverses it back.
+        String[] sqls = {
+                "select v1, v2, first_value(v3 ignore nulls) over (partition by v1 order by v2" +
+                        " rows between current row and unbounded following) from t0",
+                "select v1, v2, last_value(v3) over (partition by v1 order by v2" +
+                        " rows between current row and unbounded following) from t0",
+        };
+        String[] expects = {
+                "functions: [, last_value(3: v3), ]",
+                "functions: [, first_value(3: v3), ]",
+        };
+        for (int i = 0; i < sqls.length; i++) {
+            StatementBase stmt = UtFrameUtils.parseStmtWithNewParser(sqls[i], connectContext);
+            String first = StatementPlanner.plan(stmt, connectContext).getExplainString(TExplainLevel.NORMAL);
+            String second = StatementPlanner.plan(stmt, connectContext).getExplainString(TExplainLevel.NORMAL);
+            assertContains(first, expects[i]);
+            assertContains(first, "order by: 2: v2 DESC");
+            Assertions.assertEquals(first, second);
+        }
     }
 
     @Test

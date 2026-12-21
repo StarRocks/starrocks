@@ -47,7 +47,6 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
-import org.apache.commons.lang.exception.ExceptionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -132,10 +131,8 @@ public class HudiMetadata implements ConnectorMetadata {
             table = hmsOps.getTable(dbName, tblName);
         } catch (Exception e) {
             LOG.error("Failed to get hudi table [{}.{}.{}]", catalogName, dbName, tblName, e);
-            Throwable ce = ExceptionUtils.getRootCause(e);
-            String errMsg = ce != null ? ce.getMessage() : e.getMessage();
-            throw new StarRocksConnectorException(String.format("Failed to get hudi table %s.%s.%s. %s",
-                    catalogName, dbName, tblName, errMsg), e);
+            throw new StarRocksConnectorException(
+                    String.format("Failed to get hudi table %s.%s.%s", catalogName, dbName, tblName), e);
         }
 
         return table;
@@ -197,6 +194,12 @@ public class HudiMetadata implements ConnectorMetadata {
         if (!properties.enableGetTableStatsFromExternalMetadata()) {
             return StatisticsUtils.buildDefaultStatistics(columns.keySet());
         }
+        if (partitionKeys == null && !table.isUnPartitioned()) {
+            // No partition keys for a partitioned table: the scan's kept partitions are not those of the conjuncts
+            // the statistics would report, and counting every partition could list the whole table while planning
+            // (StatisticsCalculator#computeHMSTableScanNode). No statistics: the caller falls back to the default.
+            return null;
+        }
 
         Statistics statistics = null;
         List<ColumnRefOperator> columnRefOperators = Lists.newArrayList(columns.keySet());
@@ -236,6 +239,17 @@ public class HudiMetadata implements ConnectorMetadata {
         } else {
             cacheUpdateProcessor.ifPresent(processor -> processor.refreshTable(srDbName, table, onlyCachedPartitions));
         }
+    }
+
+    /**
+     * Drops this table from both cache levels instead of reloading it, as HiveMetadata does: the table, its
+     * partitions, statistics and file lists. No remote I/O and no per-table refresh lock, so concurrent INSERTs
+     * reading the same source do not queue behind each other's metastore load; planning loads what it reads.
+     */
+    @Override
+    public void invalidateTableForRead(String srDbName, Table table) {
+        hmsOps.invalidateTable(table.getCatalogDBName(), table.getCatalogTableName());
+        cacheUpdateProcessor.ifPresent(processor -> processor.invalidateTableForRead(table));
     }
 
     @Override

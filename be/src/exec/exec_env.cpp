@@ -42,26 +42,23 @@
 #include "common/logging.h"
 #include "common/metrics/process_metrics_registry.h"
 #include "common/process_exit.h"
-#include "common/thread/priority_thread_pool.hpp"
-#include "common/thread/threadpool.h"
+#include "compute_env/ai/ai_executor.h"
 #include "compute_env/compute_env.h"
 #include "compute_env/load/stream_context_mgr.h"
 #include "compute_env/pipeline/driver_limiter.h"
 #include "compute_env/workgroup/scan_executor.h"
 #include "compute_env/workgroup/work_group_manager.h"
 #include "connector/common/connector_sink_executor.h"
-#include "exec/batch_write/batch_write_mgr.h"
 #include "exec/lookup_stream_mgr.h"
 #include "exec/pipeline/query_context.h"
 #include "exec/runtime/query_context_manager.h"
 #include "exec/schema_scanner_factory.h"
 #include "exec/schema_scanner_factory_adapter.h"
-#include "exec/stream_load/stream_load_executor.h"
-#include "exec/stream_load/transaction_mgr.h"
 #include "exec_primitive/pipeline/primitives/driver_executor.h"
 #include "exprs/udf/python/env.h"
 #include "gutil/strings/join.h"
 #include "gutil/strings/substitute.h"
+#include "platform/llm/ai_metrics.h"
 #include "platform/platform_env.h"
 #include "runtime/mem_tracker.h"
 #include "runtime/runtime_filter_cache.h"
@@ -106,6 +103,7 @@ void ExecEnv::_refresh_service_contexts() {
     _execution_services.load_rowset_thread_pool = runtime_env->load_rowset_thread_pool();
     _execution_services.load_segment_thread_pool = runtime_env->load_segment_thread_pool();
     _execution_services.put_combined_txn_log_thread_pool = runtime_env->put_combined_txn_log_thread_pool();
+    _execution_services.load_sink_close_thread_pool = runtime_env->load_sink_close_thread_pool();
     _execution_services.pipeline_prepare_pool = runtime_env->pipeline_prepare_pool();
     _execution_services.pipeline_sink_io_pool = runtime_env->pipeline_sink_io_pool();
     _execution_services.query_rpc_pool = runtime_env->query_rpc_pool();
@@ -141,9 +139,6 @@ void ExecEnv::_refresh_service_contexts() {
     _runtime_services.load_path_mgr = load_path_mgr();
     _runtime_services.load_stream_mgr = load_stream_mgr();
     _runtime_services.stream_context_mgr = stream_context_mgr();
-    _runtime_services.transaction_mgr = _transaction_mgr;
-    _runtime_services.batch_write_mgr = _batch_write_mgr;
-    _runtime_services.stream_load_executor = _stream_load_executor;
     _runtime_services.runtime_filter_sender = _runtime_filter_sender;
     _runtime_services.runtime_filter_query_lifecycle = _runtime_filter_query_lifecycle;
     _runtime_services.runtime_filter_cache = _runtime_filter_cache;
@@ -159,9 +154,19 @@ void ExecEnv::_refresh_service_contexts() {
 
     _agent_services.agent_server = _agent_server;
 
+    auto* ai_executor = _compute_env == nullptr ? nullptr : _compute_env->ai_executor();
+    _ai_services.config_source = ai_executor == nullptr ? nullptr : ai_executor->config_source();
+    _ai_services.admission_controller = ai_executor == nullptr ? nullptr : ai_executor->admission_controller();
+    _ai_services.http_client = ai_executor == nullptr ? nullptr : ai_executor->http_client();
+    _ai_services.completion_executor = ai_executor == nullptr ? nullptr : ai_executor->completion_executor();
+    _ai_services.clock = ai_executor == nullptr ? nullptr : ai_executor->clock();
+    _ai_services.random = ai_executor == nullptr ? nullptr : ai_executor->random();
+    _ai_services.metrics = ai_executor == nullptr ? nullptr : AIMetrics::instance();
+
     _query_execution_services.execution = &_execution_services;
     _query_execution_services.rpc = &_rpc_services;
     _query_execution_services.runtime = &_runtime_services;
+    _query_execution_services.ai = &_ai_services;
     _query_execution_services.process_metrics =
             _process_metrics_registry == nullptr ? nullptr : _process_metrics_registry->root_registry();
 
@@ -211,21 +216,6 @@ Status ExecEnv::init(ProcessMetricsRegistry* process_metrics_registry, RuntimeEn
     // query_context_mgr keeps slotted map with 64 slot to reduce contention
     _query_context_mgr = new pipeline::QueryContextManager(6);
     RETURN_IF_ERROR(_query_context_mgr->init(process_metrics));
-
-    _stream_load_executor = new StreamLoadExecutor(this);
-    _transaction_mgr = new TransactionMgr(this);
-
-    std::unique_ptr<ThreadPool> batch_write_thread_pool;
-    RETURN_IF_ERROR(ThreadPoolBuilder("batch_write")
-                            .set_min_threads(config::merge_commit_thread_pool_num_min)
-                            .set_max_threads(config::merge_commit_thread_pool_num_max)
-                            .set_max_queue_size(config::merge_commit_thread_pool_queue_size)
-                            .set_idle_timeout(MonoDelta::FromMilliseconds(10000))
-                            .build(&batch_write_thread_pool));
-    auto batch_write_executor =
-            std::make_unique<bthreads::ThreadPoolExecutor>(batch_write_thread_pool.release(), kTakesOwnership);
-    _batch_write_mgr = new BatchWriteMgr(std::move(batch_write_executor));
-    RETURN_IF_ERROR(_batch_write_mgr->init(process_metrics));
 
     _connector_sink_spill_executor = new connector::ConnectorSinkSpillExecutor();
     RETURN_IF_ERROR(_connector_sink_spill_executor->init());
@@ -293,12 +283,6 @@ void ExecEnv::stop() {
         _lookup_dispatcher_mgr->close();
     }
 
-    if (_batch_write_mgr) {
-        start = MonotonicMillis();
-        _batch_write_mgr->stop();
-        component_times.emplace_back("batch_write_mgr", MonotonicMillis() - start);
-    }
-
     start = MonotonicMillis();
     PythonEnvManager::getInstance().close();
     component_times.emplace_back("PythonEnvManager", MonotonicMillis() - start);
@@ -329,14 +313,11 @@ void ExecEnv::clear_query_contexts() {
 }
 
 void ExecEnv::destroy() {
-    delete_and_null(_transaction_mgr);
-    delete_and_null(_stream_load_executor);
     delete_and_null(_connector_sink_spill_executor);
     delete_and_null(_query_context_mgr);
 
     delete_and_null(_runtime_filter_cache);
     delete_and_null(_lookup_dispatcher_mgr);
-    delete_and_null(_batch_write_mgr);
     _table_metrics_mgr = nullptr;
     _process_metrics_registry = nullptr;
     _compute_env = nullptr;

@@ -18,6 +18,7 @@
 
 #include "base/simd/simd.h"
 #include "column/column.h"
+#include "column/column_helper.h"
 #include "column/nullable_column.h"
 #include "runtime/current_thread.h"
 
@@ -190,6 +191,35 @@ public:
     // this information should be updated as well.
     virtual void reset_state_for_contraction(FunctionContext* ctx, AggDataPtr __restrict state, size_t count) const {}
 
+    // For window functions evaluated in streaming mode whose look-back is bounded but data-dependent.
+    // Returns the earliest input row position, in the analytor's local column coordinates, that this function may still
+    // read for subsequent rows. The analytor may evict any buffered row strictly before the minimum such position across
+    // all its functions.
+    // Returns std::nullopt when the function imposes no retention requirement beyond the operator's frame-based bound.
+    virtual std::optional<int64_t> get_min_retained_position(FunctionContext* ctx,
+                                                             ConstAggDataPtr __restrict state) const {
+        return std::nullopt;
+    }
+
+    // Whether `is_window_result_ready` below can ever return false for this function. The analytor
+    // collects the functions that answer true once during prepare, so the per-row readiness check
+    // costs nothing for the functions (and the queries) that never wait.
+    // Must be overridden together with `is_window_result_ready`.
+    virtual bool needs_window_result_ready_check() const { return false; }
+
+    // For streaming window evaluation whose result can depend on data not yet in the physical frame
+    // (e.g. `lead ... IGNORE NULLS`). Return false to keep `_current_row_position` unmoved until more
+    // input arrives or the partition is known complete. Default true: the physical frame is enough.
+    // The state is mutable so implementations can memoize scan progress across calls.
+    // On success, ready_end may extend the caller's exclusive ready-row bound, in local column
+    // coordinates. The caller initializes it to current_row + 1; it is meaningful only on success.
+    virtual bool is_window_result_ready(FunctionContext* ctx, AggDataPtr __restrict state, const Columns& columns,
+                                        int64_t partition_start, int64_t available_end, int64_t frame_start,
+                                        int64_t frame_end, bool partition_is_complete,
+                                        int64_t* ready_end = nullptr) const {
+        return true;
+    }
+
     virtual std::string get_name() const = 0;
 
     // State management methods:
@@ -302,6 +332,16 @@ public:
     // There may be other operators which may change immediate state's nullable between multi stage aggregate,
     // so even for non-nullable aggregate function, we still need to support nullable immediate input.
     virtual bool support_nullable_immediate_input() const { return false; }
+
+    // Whether this aggregate never emits a NULL result, even over a nullable input or an empty window frame
+    // (e.g. count, bitmap_union_count). Declared per-function; the analytic executor uses it to materialize a
+    // non-nullable result column. NOTE: this is NOT the same as the AggNonNullPred wrapper -- sum/avg/max/min
+    // use that wrapper too yet still return NULL over an empty frame -- so each such function opts in itself.
+    virtual bool is_result_non_nullable() const { return false; }
+
+    // Whether a state, once it holds a value, ignores every later update/merge (e.g. any_value keeps the first
+    // value it sees). The aggregator then feeds such a function only the rows that created a new group.
+    virtual bool is_first_value_only() const { return false; }
 
     // Contains a loop with calls to "merge" function.
     // You can collect arguments into array "states"
@@ -560,6 +600,54 @@ public:
             static_cast<const Derived*>(this)->finalize_to_column(ctx, agg_states[i] + state_offset, to);
         }
     }
+};
+
+// For an aggregate function whose update() folds one value of its first argument into the state. Derived implements
+//     void update_value(FunctionContext* ctx, const Column** columns, AggDataPtr __restrict state,
+//                       const Value& value) const;
+// and gets update() and the batch updates from here; columns are there for the other arguments. update() reads the value through
+// GetContainer::get_data(column, row), which unwraps the column with virtual calls for every row; the batch updates
+// unwrap it once per batch. Their callers materialize a constant first argument, so it is never a ConstColumn there.
+template <LogicalType LT, typename State, typename Derived>
+class UnaryAggregateFunctionBatchHelper : public AggregateFunctionBatchHelper<State, Derived> {
+public:
+    // The type update_value() reads its first argument as, for a wrapper that unwraps the column itself.
+    static constexpr LogicalType unary_input_type = LT;
+
+    void update(FunctionContext* ctx, const Column** columns, AggDataPtr __restrict state,
+                size_t row_num) const override {
+        _derived().update_value(ctx, columns, state, GetContainer<LT>::get_data(columns[0], row_num));
+    }
+
+    void update_batch(FunctionContext* ctx, size_t chunk_size, size_t state_offset, const Column** columns,
+                      AggDataPtr* states) const override {
+        DCHECK(!columns[0]->is_constant());
+        const auto& datas = GetContainer<LT>::get_data(columns[0]);
+        for (size_t i = 0; i < chunk_size; ++i) {
+            _derived().update_value(ctx, columns, states[i] + state_offset, datas[i]);
+        }
+    }
+
+    void update_batch_selectively(FunctionContext* ctx, size_t chunk_size, size_t state_offset, const Column** columns,
+                                  AggDataPtr* states, const Filter& filter) const override {
+        DCHECK(!columns[0]->is_constant());
+        const auto& datas = GetContainer<LT>::get_data(columns[0]);
+        agg_selective::for_each_selected(filter, chunk_size, [&](size_t i) {
+            _derived().update_value(ctx, columns, states[i] + state_offset, datas[i]);
+        });
+    }
+
+    void update_batch_single_state(FunctionContext* ctx, size_t chunk_size, const Column** columns,
+                                   AggDataPtr __restrict state) const override {
+        DCHECK(!columns[0]->is_constant());
+        const auto& datas = GetContainer<LT>::get_data(columns[0]);
+        for (size_t i = 0; i < chunk_size; ++i) {
+            _derived().update_value(ctx, columns, state, datas[i]);
+        }
+    }
+
+private:
+    const Derived& _derived() const { return static_cast<const Derived&>(*this); }
 };
 
 using AggregateFunctionPtr = const AggregateFunction*;

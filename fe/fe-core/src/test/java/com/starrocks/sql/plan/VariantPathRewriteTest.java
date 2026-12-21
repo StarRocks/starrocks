@@ -17,17 +17,22 @@ package com.starrocks.sql.plan;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ColumnAccessPath;
 import com.starrocks.catalog.Table;
+import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.rule.tree.VariantPathRewriteRule;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.TypeFactory;
 import com.starrocks.type.VariantType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 public class VariantPathRewriteTest extends ConnectorPlanTestBase {
+    private static final int MAX_LEN = TypeFactory.getOlapMaxVarcharLength();
+
     private static final String VARIANT_TABLE = "iceberg0.unpartitioned_db.variant_t0";
+    private static final String DOTTED_VARIANT_TABLE = "iceberg0.unpartitioned_db.variant_dotted_t0";
 
     @Test
     public void testProjectionRewrite() throws Exception {
@@ -39,6 +44,15 @@ public class VariantPathRewriteTest extends ConnectorPlanTestBase {
 
         String verbose = getVerboseExplain(sql);
         assertContains(verbose, "ExtendedColumnAccessPath: [/v(bigint(20))/a(bigint(20))/b(bigint(20))]");
+    }
+
+    @Test
+    public void testIsVariantNull() throws Exception {
+        String plan = getFragmentPlan("select is_variant_null(variant_query(v, '$.a')) from " + VARIANT_TABLE);
+        assertContains(plan, "is_variant_null");
+        // is_variant_null returns false for SQL NULL, so a NULL argument must not be folded into a NULL result.
+        plan = getFragmentPlan("select is_variant_null(NULL) from " + VARIANT_TABLE);
+        assertContains(plan, "is_variant_null");
     }
 
     @Test
@@ -96,6 +110,26 @@ public class VariantPathRewriteTest extends ConnectorPlanTestBase {
 
         String verbose = getVerboseExplain(sql);
         assertContains(verbose, "ExtendedColumnAccessPath: [/v(bigint(20))/profile(bigint(20))/rank(bigint(20))]");
+    }
+
+    @Test
+    public void testCastVariantQueryNotRewrittenWhenAllowThrowException() throws Exception {
+        connectContext.getSessionVariable().setEnableVariantPathRewrite(true);
+        long prevSqlMode = connectContext.getSessionVariable().getSqlMode();
+        connectContext.getSessionVariable().setSqlMode(prevSqlMode | SqlModeHelper.MODE_ALLOW_THROW_EXCEPTION);
+        try {
+            // A virtual column converts leniently, so a strict CAST stays an expression that can raise.
+            String sql = "select cast(variant_query(v, '$.profile.rank') as int) from " + VARIANT_TABLE;
+            String verbose = getVerboseExplain(sql);
+            assertContains(verbose, "variant_query");
+            assertNotContains(verbose, "ExtendedColumnAccessPath");
+
+            // get_variant_* returns NULL on a failed conversion in either mode, so it is still rewritten.
+            verbose = getVerboseExplain("select get_variant_int(v, '$.a.b') from " + VARIANT_TABLE);
+            assertContains(verbose, "ExtendedColumnAccessPath: [/v(bigint(20))/a(bigint(20))/b(bigint(20))]");
+        } finally {
+            connectContext.getSessionVariable().setSqlMode(prevSqlMode);
+        }
     }
 
     @Test
@@ -164,7 +198,8 @@ public class VariantPathRewriteTest extends ConnectorPlanTestBase {
         String verbose = getVerboseExplain(sql);
         assertContains(verbose, "ColumnAccessPath:");
         assertContains(verbose, "/v(bigint(20))/metrics(bigint(20))/views(bigint(20))");
-        assertContains(verbose, "/v(varchar)/profile(varchar)/department(varchar)");
+        assertContains(verbose, "/v(varchar(" + MAX_LEN
+                + "))/profile(varchar(" + MAX_LEN + "))/department(varchar(" + MAX_LEN + "))");
     }
 
     @Test
@@ -234,7 +269,7 @@ public class VariantPathRewriteTest extends ConnectorPlanTestBase {
         try {
             String sql = "select get_variant_int(v, '$.a.b'), get_variant_string(v, '$.c') from " + VARIANT_TABLE;
             String plan = getVerboseExplain(sql);
-            assertContains(plan, "ColumnAccessPath: [/v/a/b(bigint(20)), /v/c(varchar)]");
+            assertContains(plan, "ColumnAccessPath: [/v/a/b(bigint(20)), /v/c(varchar(" + MAX_LEN + "))]");
 
             sql = "select get_variant_int(v, '$.a'), get_variant_string(v, '$.a') from " + VARIANT_TABLE;
             plan = getVerboseExplain(sql);
@@ -259,7 +294,7 @@ public class VariantPathRewriteTest extends ConnectorPlanTestBase {
             sql = "select get_variant_int(v, 'a.b'), get_variant_string(v, '$.\"profile.name\".first') from "
                     + VARIANT_TABLE;
             plan = getVerboseExplain(sql);
-            assertContains(plan, "ColumnAccessPath: [/v/\"profile.name\"/first(varchar), /v/a/b(bigint(20))]");
+            assertContains(plan, "ColumnAccessPath: [/v/\"profile.name\"/first(varchar(" + MAX_LEN + ")), /v/a/b(bigint(20))]");
 
             sql = "select variant_query(v, '$.a.b'), get_variant_string(v, '$.a.b') from " + VARIANT_TABLE;
             plan = getVerboseExplain(sql);
@@ -299,6 +334,36 @@ public class VariantPathRewriteTest extends ConnectorPlanTestBase {
         Assertions.assertNotNull(extendedColumn);
         Assertions.assertEquals("v_new.a", extendedColumn.getName());
         Assertions.assertEquals("v", extendedColumn.getPhysicalName());
+    }
+
+    /**
+     * The extended column's identity is the flat string columnId + "." + fields, and it is split apart
+     * again on "." -- by pathFromColumn, and independently by the backend, which rebuilds it with
+     * ColumnAccessPath::linear_path(). A column name carrying a "." is cut in the wrong place, so the
+     * access path names whatever column the first segment happens to be. On the JSON side the same
+     * defect was measured on a cluster as a silent read of a sibling column.
+     *
+     * Both entry points have to decline: visitCall reaches createColumnAccessExpression through
+     * rewriteVariantFunction, and visitCastOperator reaches it directly. The guard lives in that shared
+     * method for exactly that reason.
+     */
+    @Test
+    public void testSkipRewriteWhenTheVariantColumnNameCannotSurviveTheLinearPath() throws Exception {
+        connectContext.getSessionVariable().setEnableVariantPathRewrite(true);
+
+        // visitCall -> rewriteVariantFunction -> createColumnAccessExpression
+        String plan = getVerboseExplain("select get_variant_int(`v.a`, '$.b') from " + DOTTED_VARIANT_TABLE);
+        Assertions.assertFalse(plan.contains("ExtendedColumnAccessPath"), plan);
+
+        // visitCastOperator -> createColumnAccessExpression, bypassing rewriteVariantFunction
+        plan = getVerboseExplain("select cast(variant_query(`v.a`, '$.b') as bigint) from " + DOTTED_VARIANT_TABLE);
+        Assertions.assertFalse(plan.contains("ExtendedColumnAccessPath"), plan);
+
+        // A name that round trips still gets the rewrite through both entries.
+        plan = getVerboseExplain("select get_variant_int(v, '$.a.b') from " + VARIANT_TABLE);
+        Assertions.assertTrue(plan.contains("ExtendedColumnAccessPath"), plan);
+        plan = getVerboseExplain("select cast(variant_query(v, '$.profile.rank') as bigint) from " + VARIANT_TABLE);
+        Assertions.assertTrue(plan.contains("ExtendedColumnAccessPath"), plan);
     }
 
 }

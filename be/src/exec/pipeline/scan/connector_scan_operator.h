@@ -91,7 +91,7 @@ public:
     void do_close(RuntimeState* state) override;
     ChunkSourcePtr create_chunk_source(MorselPtr morsel, int32_t chunk_source_index) override;
 
-    connector::ConnectorType connector_type();
+    connector::ConnectorType connector_type() const;
 
     void attach_chunk_source(int32_t source_index) override;
     void detach_chunk_source(int32_t source_index) override;
@@ -121,8 +121,25 @@ public:
 
 private:
     int64_t _adjust_scan_mem_limit(int64_t old_chunk_source_mem_bytes, int64_t new_chunk_source_mem_bytes);
+    bool _can_reuse_chunk_source_for(Morsel& morsel) const override;
+    void _record_reusable_chunk_source_event(ReusableChunkSourceEvent event) override;
+    bool _is_empty_slot_for_new_morsel(int chunk_source_index) const override;
+    ReusableChunkSourceLookup _take_reusable_chunk_source(RuntimeState* state, int chunk_source_index,
+                                                          Morsel& morsel) override;
+    void _stash_reusable_chunk_source(RuntimeState* state, int chunk_source_index,
+                                      ChunkSourcePtr chunk_source) override;
     mutable ConnectorScanOperatorAdaptiveProcessor* _adaptive_processor;
     bool _enable_adaptive_io_tasks = true;
+    // Only the lake prepared-physical-split path uses chunk-source reuse. Cache the flag once so the
+    // per-morsel reuse hot path (slot classification lock, dynamic_cast) is skipped when it is off,
+    // keeping the flag-off scan path identical to the pre-optimization behavior.
+    bool _prepared_split_reuse_enabled = false;
+    std::vector<ChunkSourcePtr> _reusable_chunk_sources;
+    RuntimeProfile::Counter* _chunk_source_reuse_candidate_counter = nullptr;
+    RuntimeProfile::Counter* _chunk_source_reuse_hit_counter = nullptr;
+    RuntimeProfile::Counter* _chunk_source_reuse_miss_counter = nullptr;
+    RuntimeProfile::Counter* _chunk_source_reuse_stale_close_counter = nullptr;
+    RuntimeProfile::Counter* _chunk_source_reuse_failure_counter = nullptr;
 };
 
 class ConnectorChunkSource : public ChunkSource {
@@ -138,8 +155,13 @@ public:
     const std::string get_custom_coredump_msg() const override;
 
     bool reach_limit() override { return _limit != -1 && _reach_limit.load(); }
-
-    uint64_t avg_row_mem_bytes() const;
+    bool has_reusable_state() const override;
+    bool can_reuse_with(Morsel& morsel) const override;
+    Status reuse(RuntimeState* state, MorselPtr&& morsel) override;
+    void release_for_reuse(RuntimeState* state) override;
+    bool is_waiting_for_input() const override {
+        return _input_waiting != nullptr && _input_waiting->load(std::memory_order_acquire);
+    }
 
 protected:
     virtual bool _reach_eof() const { return _limit != -1 && _chunk_rows_read >= _limit; }
@@ -151,7 +173,11 @@ protected:
 private:
     Status _read_chunk(RuntimeState* state, ChunkPtr* chunk) override;
     Status _report_split_source_morsel_finished_once();
+    Status _publish_generated_split_tasks(RuntimeState* state);
+    bool _should_publish_generated_split_tasks_after_open() const;
+    void _reset_reuse_state(RuntimeState* state, MorselPtr&& morsel);
     void _update_catalog_metrics();
+    void _wait_for_input();
 
     ConnectorScanOperatorIOTasksMemLimiter* _get_io_tasks_mem_limiter() const;
 
@@ -170,10 +196,19 @@ private:
     bool _is_split_source_morsel = false;
     bool _split_source_morsel_reported = false;
     uint64_t _chunk_rows_read = 0;
-    uint64_t _chunk_mem_bytes = 0;
+    // Exponentially weighted size of the chunks this chunk source has produced, i.e. how big a
+    // chunk from it has been lately. It replaces a cumulative `sum(bytes) / sum(rows)` average over
+    // the whole lifetime, which was doubly damped: it never forgot, and it was weighted by rows, so
+    // chunks packed with narrow rows dominated. Over the ~250 chunks a large row group produces, a
+    // chunk ten times the running mean moved that average by under 4%; here it moves this by ~110%.
+    int64_t _recent_chunk_mem_bytes = 0;
     int64_t _request_mem_tracker_bytes = 0;
     int64_t _mem_alloc_failed_count = 0;
     bool _enable_adaptive_io_tasks = true;
+    // Set while the source waits for its input (connector::DataSource::wait_for_input), and cleared by the callback
+    // that wakes the operator, which owns a reference since it may run after the source is gone. Only a data source
+    // that can wait for its input has one.
+    std::shared_ptr<std::atomic<bool>> _input_waiting;
 };
 
 } // namespace pipeline

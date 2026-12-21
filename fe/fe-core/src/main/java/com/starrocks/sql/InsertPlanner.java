@@ -14,11 +14,13 @@
 
 package com.starrocks.sql;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Stopwatch;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.starrocks.alter.SchemaChangeHandler;
+import com.starrocks.alter.reshard.presplit.PreSplitEstimates;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.Database;
@@ -28,9 +30,13 @@ import com.starrocks.catalog.MaterializedIndexMeta;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.MysqlTable;
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.PaimonTable;
+import com.starrocks.catalog.Partition;
+import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableFunctionTable;
 import com.starrocks.catalog.TableName;
+import com.starrocks.catalog.TableWriteTrait;
 import com.starrocks.common.Config;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
@@ -38,7 +44,11 @@ import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
+import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.iceberg.IcebergApiConverter;
 import com.starrocks.connector.iceberg.IcebergRowLineageUtils;
+import com.starrocks.connector.paimon.PaimonSinkExtra;
+import com.starrocks.connector.paimon.PaimonUtils;
 import com.starrocks.load.Load;
 import com.starrocks.planner.BlackHoleTableSink;
 import com.starrocks.planner.DataSink;
@@ -47,6 +57,7 @@ import com.starrocks.planner.HiveTableSink;
 import com.starrocks.planner.IcebergTableSink;
 import com.starrocks.planner.MysqlTableSink;
 import com.starrocks.planner.OlapTableSink;
+import com.starrocks.planner.PaimonTableSink;
 import com.starrocks.planner.PlanFragment;
 import com.starrocks.planner.SlotDescriptor;
 import com.starrocks.planner.TableFunctionTableSink;
@@ -57,6 +68,7 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.AnalyzeState;
 import com.starrocks.sql.analyzer.ExpressionAnalyzer;
 import com.starrocks.sql.analyzer.Field;
+import com.starrocks.sql.analyzer.IndexAnalyzer;
 import com.starrocks.sql.analyzer.PlannerMetaLocker;
 import com.starrocks.sql.analyzer.RelationFields;
 import com.starrocks.sql.analyzer.RelationId;
@@ -72,6 +84,7 @@ import com.starrocks.sql.ast.ValuesRelation;
 import com.starrocks.sql.ast.expression.CastExpr;
 import com.starrocks.sql.ast.expression.DefaultValueExpr;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.SlotRef;
@@ -111,6 +124,8 @@ import com.starrocks.sql.optimizer.transformer.RelationTransformer;
 import com.starrocks.sql.optimizer.transformer.SqlToScalarOperatorTranslator;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.sql.plan.PlanFragmentBuilder;
+import com.starrocks.sql.plan.PlanningVersionRecheck;
+import com.starrocks.thrift.TPaimonOverwriteMode;
 import com.starrocks.thrift.TPartialUpdateMode;
 import com.starrocks.thrift.TResultSinkType;
 import com.starrocks.type.IntegerType;
@@ -123,9 +138,11 @@ import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -143,6 +160,23 @@ public class InsertPlanner {
     private boolean forceReplicatedStorage = false;
     private boolean useOptimisticLock;
     private PlannerMetaLocker plannerMetaLocker;
+    /**
+     * Non-null on the optimistic path: the live tables the statement's copies were made from, revalidated
+     * after planning. Handed in by {@link StatementPlanner} when it took the snapshot under the lock it was
+     * already holding; otherwise taken at the top of {@link #plan}.
+     */
+    private Set<OlapTable> originalOlapTables;
+    /**
+     * The target table as the statement carried it in, so planning can hand the statement back unchanged.
+     * See {@link #plan} for why that matters.
+     */
+    private Table originalInsertTarget;
+    /**
+     * The version every attempt's copies are validated against. Taken from the snapshot when
+     * {@link StatementPlanner} made one, because it has to predate those copies -- between the snapshot and
+     * here the lock is already released and the authorization check has run.
+     */
+    private Long planStartTime;
 
     private List<Column> outputBaseSchema;
     private List<Column> outputFullSchema;
@@ -154,8 +188,16 @@ public class InsertPlanner {
     }
 
     public InsertPlanner(PlannerMetaLocker plannerMetaLocker, boolean optimisticLock) {
+        this(plannerMetaLocker, optimisticLock, null);
+    }
+
+    public InsertPlanner(PlannerMetaLocker plannerMetaLocker, boolean optimisticLock,
+                         StatementPlanner.PlanningSnapshot snapshot) {
         this.useOptimisticLock = optimisticLock;
         this.plannerMetaLocker = plannerMetaLocker;
+        this.originalOlapTables = snapshot == null ? null : snapshot.originalOlapTables();
+        this.originalInsertTarget = snapshot == null ? null : snapshot.originalWriteTarget();
+        this.planStartTime = snapshot == null ? null : snapshot.planStartTime();
     }
 
     private enum GenColumnDependency {
@@ -189,6 +231,63 @@ public class InsertPlanner {
             return GenColumnDependency.NONE_DEPEND_ON_TARGET_COLUMNS;
         }
         return GenColumnDependency.PARTIALLY_DEPEND_ON_TARGET_COLUMNS;
+    }
+
+    // A column-subset INSERT into a primary key table only needs the partial update machinery when
+    // its rows may land on existing rows. If no transaction has ever committed to any target
+    // partition there are no existing rows, so the INSERT can be a plain insert that fills the
+    // missing columns with their defaults and skips the publish-time segment rewrite. "Never
+    // committed" is read off the partition's nextVersion, which only advances when a transaction is
+    // assigned its version at commit. The value read here is an optimistic snapshot: the commit
+    // re-checks it under the transaction manager lock (see DatabaseTransactionMgr), so a writer that
+    // got in between cannot have its columns overwritten by the filled defaults.
+    private static boolean canPlanAsPlainInsertOnEmptyPartitions(InsertStmt insertStmt, OlapTable olapTable,
+                                                                 ConnectContext session) {
+        // INSERT OVERWRITE keeps the partial update, both as parsed and after InsertOverwriteJobRunner has
+        // rewritten it onto its temporary partitions (overwrite cleared, isFromOverwrite set) for the
+        // plan that actually runs.
+        if (insertStmt.isOverwrite() || insertStmt.isFromOverwrite() || insertStmt.isShadowRewrite()
+                || insertStmt.getTargetColumnNames() == null) {
+            return false;
+        }
+        // Inside an explicit transaction (BEGIN ... COMMIT) an earlier statement of the same
+        // transaction may already have written rows to these partitions. Those rows are not
+        // committed, so nextVersion cannot show them, and the commit re-check could not catch the
+        // overwrite either; the explicit-transaction path also builds its own commit attachment.
+        // Keep the partial update there: ExplicitTxnStatementValidator already governs it.
+        if (session.getTxnId() != 0) {
+            return false;
+        }
+        Set<String> mentionedColumns = insertStmt.getTargetColumnNames().stream()
+                .map(String::toLowerCase).collect(Collectors.toSet());
+        for (Column column : olapTable.getBaseSchema()) {
+            if (mentionedColumns.contains(column.getName().toLowerCase()) || column.isGeneratedColumn()) {
+                continue;
+            }
+            // The plain insert path must be able to fill the column itself. An auto increment column
+            // is left to the partial update path, which has its own handling for it; a NOT NULL
+            // column without a default cannot be filled at all.
+            if (column.isAutoIncrement()) {
+                return false;
+            }
+            if (column.getDefaultValueType() == Column.DefaultValueType.NULL && !column.isAllowNull()) {
+                return false;
+            }
+        }
+        // An automatic-partition table may have no partition yet: the ones this load creates start at
+        // the initial version, and the commit check covers whatever it actually wrote to.
+        for (Long partitionId : insertStmt.getTargetPartitionIds()) {
+            Partition partition = olapTable.getPartition(partitionId);
+            if (partition == null) {
+                return false;
+            }
+            for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
+                if (physicalPartition.getNextVersion() != PhysicalPartition.PARTITION_INIT_VERSION + 1) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     private static boolean checkIfUseColumnUpsertMode(ConnectContext session,
@@ -272,16 +371,132 @@ public class InsertPlanner {
         }
     }
 
+    /**
+     * On the optimistic path the statement is planned off private copies, and taking them replaces the
+     * target table on the statement itself ({@code OlapTableCollector.visitInsertStatement}). That copy must
+     * not outlive this call: a statement can be planned more than once -- {@code InsertOverwriteJobRunner}
+     * re-plans after creating the temporary partitions it will swap in -- and re-analysis does not resolve
+     * the target again, it reuses whatever the statement carries ({@code InsertAnalyzer}). Leaving a copy
+     * behind makes the second analysis look for those partitions in a table object that predates them.
+     */
     public ExecPlan plan(InsertStmt insertStmt, ConnectContext session) {
+        if (!useOptimisticLock) {
+            return doPlan(insertStmt, session);
+        }
+        if (originalInsertTarget == null) {
+            originalInsertTarget = insertStmt.getTargetTable();
+        }
+        if (planStartTime == null) {
+            // Only when no snapshot was handed in; the lock is still held here, so this is the same
+            // "generated before the copy" ordering StatementPlanner uses.
+            planStartTime = OptimisticVersion.generate();
+        }
+        if (originalOlapTables == null) {
+            // Snapshot before anything below reads the target's schema or transforms the query: on this path
+            // the optimizer runs with the meta lock released, so every table the plan reaches has to be a
+            // private copy. Collecting it inside buildExecPlanWithRetry -- where it used to live -- was too
+            // late, because the logical plan built here would still point at the live objects.
+            originalOlapTables = StatementPlanner.collectOriginalOlapTables(session, insertStmt, plannerMetaLocker);
+        }
+        try {
+            return planWithRetry(insertStmt, session);
+        } finally {
+            insertStmt.setTargetTable(originalInsertTarget);
+        }
+    }
+
+    /**
+     * Plan with the meta lock released, then re-acquire it and check that nothing the plan was built on has
+     * changed underneath. An attempt is one whole pass of {@link #doPlan}: the output schema, the logical
+     * plan and the sink are all derived from the table objects of that attempt, so a retry that reused them
+     * would re-validate fresh copies while returning a plan built for the schema that was just rejected.
+     *
+     * <p>{@code planStartTime} is always generated <em>before</em> the copies it will be compared against,
+     * never after: a version that is too early only costs a spurious retry, while one that is too late makes
+     * a racing schema change sort before it and be accepted.
+     */
+    private ExecPlan planWithRetry(InsertStmt insertStmt, ConnectContext session) {
+        Set<OlapTable> olapTables = originalOlapTables;
+        Stopwatch watch = Stopwatch.createStarted();
+
+        for (int i = 0; i < Config.max_query_retry_time; i++) {
+            if (i > 0) {
+                planStartTime = OptimisticVersion.generate();
+                // Re-analysis reuses the target the statement carries instead of resolving it again, so put
+                // the live table back first: the copy from the previous attempt is the stale schema that
+                // sent us here.
+                insertStmt.setTargetTable(originalInsertTarget);
+                olapTables = StatementPlanner.reAnalyzeStmt(insertStmt, session, plannerMetaLocker);
+            }
+
+            // Release the lock during planning, and reacquire it before validating. A no-op when the caller
+            // already released it (StatementPlanner does, so that the authorization check runs off the lock
+            // too); either way the finally below leaves it held, as the caller expects.
+            plannerMetaLocker.unlock();
+            ExecPlan plan;
+            Throwable planFailure = null;
+            // A re-read of the planning versions takes table locks too, within the bound of the re-acquire below.
+            try (PlanningVersionRecheck.LockWaitBound ignored =
+                    PlanningVersionRecheck.boundLockWaits(plannerMetaLocker.getAcquireTimeoutMs())) {
+                plan = doPlan(insertStmt, session);
+            } catch (Throwable t) {
+                planFailure = t;
+                throw t;
+            } finally {
+                try (Timer ignore = Tracers.watchScope("Lock")) {
+                    StatementPlanner.lock(plannerMetaLocker);
+                } catch (PlannerMetaLocker.AcquireTimeoutException e) {
+                    // A bounded re-acquire that ran out must not hide why planning failed: report that failure,
+                    // as the caller would have seen it had the lock come back.
+                    if (planFailure == null) {
+                        throw e;
+                    }
+                    planFailure.addSuppressed(e);
+                }
+            }
+            long validateAgainst = planStartTime;
+            if (olapTables.stream().allMatch(t -> OptimisticVersion.validateTableUpdate(t, validateAgainst))) {
+                return plan;
+            }
+        }
+        throw new StarRocksPlannerException(String.format("failed to generate plan for the statement after %dms",
+                watch.elapsed(TimeUnit.MILLISECONDS)), ErrorType.INTERNAL_ERROR);
+    }
+
+    private ExecPlan doPlan(InsertStmt insertStmt, ConnectContext session) {
         QueryRelation queryRelation = insertStmt.getQueryStatement().getQueryRelation();
         List<ColumnRefOperator> outputColumns = new ArrayList<>();
         Table targetTable = insertStmt.getTargetTable();
+        if (targetTable instanceof PaimonTable paimonTable) {
+            PaimonUtils.validateWriteTarget(insertStmt, paimonTable);
+        }
 
-        if (insertStmt.usePartialUpdate()) {
+        // Decided per planning attempt and recorded on this attempt's ExecPlan, never on the statement:
+        // planWithRetry re-analyzes and re-plans the same InsertStmt, and a decision left over from an
+        // earlier attempt could flag a plan that is in fact a partial update.
+        final boolean plainInsertOnEmptyPartitions = insertStmt.usePartialUpdate() &&
+                targetTable instanceof OlapTable &&
+                canPlanAsPlainInsertOnEmptyPartitions(insertStmt, (OlapTable) targetTable, session);
+        final boolean partialUpdate = insertStmt.usePartialUpdate() && !plainInsertOnEmptyPartitions;
+
+        if (partialUpdate) {
             inferOutputSchemaForPartialUpdate(insertStmt);
+            // Checked against the sink schema, so columns the sink fills itself (DEFAULT expressions) count as written.
+            IndexAnalyzer.findPartialUpdateVectorIndexError((OlapTable) targetTable,
+                            outputFullSchema.stream().map(Column::getName).collect(Collectors.toList()))
+                    .ifPresent(error -> {
+                        throw new SemanticException(error);
+                    });
         } else {
             outputBaseSchema = targetTable.getBaseSchema();
-            outputFullSchema = targetTable.getFullSchema();
+            // Online OPTIMIZE rewrites a temporary partition and does not perform a schema change.
+            // Exclude stale schema-change shadow columns from the sink while retaining derived columns
+            // of normal synchronous materialized views, which are also kept in fullSchema. A completed
+            // OPTIMIZE may also leave same-named generated-column entries in fullSchema, so only emit one
+            // occurrence of each logical column and prefer the committed base-schema definition.
+            outputFullSchema = session.isOptimizeRewrite()
+                    ? getOptimizeOutputFullSchema(targetTable)
+                    : targetTable.getFullSchema();
         }
 
         if (targetTable.isIcebergTable()) {
@@ -301,7 +516,7 @@ public class InsertPlanner {
 
         //1. Process the literal value of the insert values type and cast it into the type of the target table
         if (queryRelation instanceof ValuesRelation) {
-            castLiteralToTargetColumnsType(insertStmt);
+            castLiteralToTargetColumnsType(insertStmt, session);
         }
 
         //2. Build Logical plan
@@ -312,10 +527,13 @@ public class InsertPlanner {
         }
 
         //3. Fill in the default value and NULL
-        OptExprBuilder optExprBuilder = fillDefaultValue(logicalPlan, columnRefFactory, insertStmt, outputColumns);
+        OptExprBuilder optExprBuilder =
+                fillDefaultValue(logicalPlan, columnRefFactory, insertStmt, outputColumns, session);
 
-        //4. Fill key partition columns constant value for data lake format table (hive/iceberg/hudi/delta_lake)
-        if (insertStmt.isSpecifyKeyPartition()) {
+        //4. Fill key partition columns constant value for data lake format tables.
+        if (targetTable.isPaimonTable() && insertStmt.isStaticKeyPartitionInsert()) {
+            optExprBuilder = fillPaimonStaticPartitionColumns(columnRefFactory, insertStmt, outputColumns, optExprBuilder);
+        } else if (insertStmt.isSpecifyKeyPartition()) {
             optExprBuilder = fillKeyPartitionsColumn(columnRefFactory, insertStmt, outputColumns, optExprBuilder);
         }
 
@@ -324,6 +542,8 @@ public class InsertPlanner {
 
         //6. Fill in the shadow column
         optExprBuilder = fillShadowColumns(columnRefFactory, insertStmt, outputColumns, optExprBuilder, session);
+
+        checkExternalWriteTypes(targetTable, outputFullSchema, outputColumns);
 
         //7. Cast output columns type to target type
         optExprBuilder =
@@ -336,7 +556,11 @@ public class InsertPlanner {
         SessionVariable currentVariable = (SessionVariable) session.getSessionVariable().clone();
         session.setSessionVariable(currentVariable);
         boolean isEnablePipeline = session.getSessionVariable().isEnablePipelineEngine();
-        boolean canUsePipeline = isEnablePipeline && DataSink.canTableSinkUsePipeline(targetTable);
+        boolean canUsePipeline = isEnablePipeline
+                && DataSink.canTableSinkUsePipeline(targetTable);
+        if (targetTable.isPaimonTable() && !canUsePipeline) {
+            throw new SemanticException("Paimon writes require the pipeline engine");
+        }
         boolean forceDisablePipeline = isEnablePipeline && !canUsePipeline;
         boolean enableMVRewrite = currentVariable.isEnableMaterializedViewRewriteForInsert() &&
                 currentVariable.isEnableMaterializedViewRewrite();
@@ -347,26 +571,53 @@ public class InsertPlanner {
             // Non-query must use the strategy assign scan ranges per driver sequence, which local shuffle agg cannot use.
             session.getSessionVariable().setEnableLocalShuffleAgg(false);
             session.getSessionVariable().setEnableMaterializedViewRewrite(enableMVRewrite);
+            // Enable spill for connector sinks before planning, so the optimizer and the fragments see spill on.
+            if (currentVariable.isEnableConnectorSinkSpill()
+                    && targetTable.getWriteTraits().contains(TableWriteTrait.DATA_FILE_SINK)) {
+                currentVariable.setEnableSpill(true);
+                if (currentVariable.getConnectorSinkSpillMemLimitThreshold() < currentVariable.getSpillMemLimitThreshold()) {
+                    currentVariable.setSpillMemLimitThreshold(currentVariable.getConnectorSinkSpillMemLimitThreshold());
+                }
+            }
 
-            ExecPlan execPlan =
-                    useOptimisticLock ?
-                            buildExecPlanWithRetry(insertStmt, session, outputColumns, logicalPlan, columnRefFactory,
-                                    queryRelation, targetTable) :
-                            buildExecPlan(insertStmt, session, outputColumns, logicalPlan, columnRefFactory,
-                                    queryRelation,
-                                    targetTable);
+            ExecPlan execPlan = buildExecPlan(insertStmt, session, outputColumns, logicalPlan, columnRefFactory,
+                    queryRelation, targetTable);
+            execPlan.setPlainInsertOnEmptyPartitions(plainInsertOnEmptyPartitions);
 
             DescriptorTable descriptorTable = execPlan.getDescTbl();
             TupleDescriptor tupleDesc = descriptorTable.createTupleDescriptor();
 
             List<Pair<Integer, ColumnDict>> globalDicts = Lists.newArrayList();
             long tableId = targetTable.getId();
+            // A shadow-rewrite INSERT (the internal online rewrite that materializes a range rollup or a
+            // schema-change shadow index) writes ONLY the target write index. Base columns outside that
+            // index's column set are carried in the tuple solely to satisfy the sink's base
+            // distribution/partition plumbing (BE validates their presence); they are never persisted nor
+            // used for range routing (per-index distribution exprs route by the target index's key). Relax
+            // their slot nullability so an omitted NOT-NULL base column that is default-filled with NULL is
+            // not rejected by the BE non-nullable data validation.
+            boolean shadowRewriteSubsetWrite =
+                    insertStmt.isShadowRewrite() && insertStmt.getTargetWriteIndexId() != null;
+            Set<String> shadowRewriteTargetIndexColumns = Collections.emptySet();
+            if (shadowRewriteSubsetWrite) {
+                MaterializedIndexMeta targetIndexMeta =
+                        ((OlapTable) targetTable).getIndexMetaByMetaId(insertStmt.getTargetWriteIndexId());
+                Preconditions.checkState(targetIndexMeta != null && !targetIndexMeta.getSchema().isEmpty(),
+                        "shadow-rewrite target write index %s not found", insertStmt.getTargetWriteIndexId());
+                shadowRewriteTargetIndexColumns = targetIndexMeta.getSchema().stream()
+                        .map(c -> c.getName().toLowerCase(Locale.ROOT)).collect(Collectors.toSet());
+            }
             for (Column column : outputFullSchema) {
                 SlotDescriptor slotDescriptor = descriptorTable.addSlotDescriptor(tupleDesc);
                 slotDescriptor.setIsMaterialized(true);
                 slotDescriptor.setType(column.getType());
                 slotDescriptor.setColumn(column);
-                slotDescriptor.setIsNullable(column.isAllowNull());
+                boolean nullable = column.isAllowNull() || (shadowRewriteSubsetWrite
+                        && !shadowRewriteTargetIndexColumns.contains(column.getName().toLowerCase(Locale.ROOT)));
+                if (targetTable instanceof PaimonTable paimonTable) {
+                    nullable = PaimonUtils.isWriteColumnNullable(paimonTable, column.getName());
+                }
+                slotDescriptor.setIsNullable(nullable);
                 if (column.getType().isVarchar() &&
                         IDictManager.getInstance().hasGlobalDict(tableId, column.getColumnId())) {
                     Optional<ColumnDict> dict = IDictManager.getInstance().getGlobalDict(tableId, column.getColumnId());
@@ -422,7 +673,7 @@ public class InsertPlanner {
                         olapTable.writeQuorum(),
                         forceReplicatedStorage ? true : olapTable.enableReplicatedStorage(),
                         nullExprInAutoIncrement, enableAutomaticPartition, session.getCurrentComputeResource());
-                if (insertStmt.usePartialUpdate()) {
+                if (partialUpdate) {
                     TPartialUpdateMode partialUpdateMode = TPartialUpdateMode.AUTO_MODE;
                     if (checkIfUseColumnUpsertMode(session, insertStmt, olapTable)) {
                         partialUpdateMode = TPartialUpdateMode.COLUMN_UPSERT_MODE;
@@ -460,6 +711,10 @@ public class InsertPlanner {
                     Load.checkMergeCondition(insertStmt.getMergingCondition(), olapTable, outputFullSchema,
                             ((OlapTableSink) dataSink).missAutoIncrementColumn());
                     olapTableSink.init(session.getExecutionId(), insertStmt.getTxnId(), db.getId(), session.getExecTimeout());
+                    // Same estimate pre-split sizes its tablet count from, reused to size the local-first
+                    // write set. Reading it here rather than inside the sink keeps the sink free of the
+                    // exec plan; complete() below is what consumes it.
+                    olapTableSink.setEstimatedWriteBytes(PreSplitEstimates.fromExecPlan(execPlan).totalBytes());
                     olapTableSink.complete(insertStmt.getMergingCondition());
                 } catch (StarRocksException e) {
                     throw new SemanticException(e.getMessage());
@@ -474,6 +729,17 @@ public class InsertPlanner {
             } else if (targetTable instanceof HiveTable) {
                 dataSink = new HiveTableSink((HiveTable) targetTable, tupleDesc,
                         isKeyPartitionStaticInsert(insertStmt, queryRelation), session.getSessionVariable());
+            } else if (targetTable instanceof PaimonTable paimonTable) {
+                try {
+                    TPaimonOverwriteMode overwriteMode = paimonOverwriteMode(insertStmt, paimonTable,
+                            session.getSessionVariable());
+                    PaimonSinkExtra extra = PaimonSinkExtra.from(paimonTable, overwriteMode,
+                            PaimonUtils.getStaticPartitionValues(insertStmt, paimonTable),
+                            PaimonUtils.getWriteOperationId(session), session.getSessionVariable().getTimeZone());
+                    dataSink = new PaimonTableSink(paimonTable, tupleDesc, extra);
+                } catch (StarRocksConnectorException e) {
+                    throw new SemanticException(e.getMessage());
+                }
             } else if (targetTable instanceof TableFunctionTable) {
                 dataSink = new TableFunctionTableSink((TableFunctionTable) targetTable);
             } else if (targetTable.isBlackHoleTable()) {
@@ -482,18 +748,9 @@ public class InsertPlanner {
                 throw new SemanticException("Unknown table type " + insertStmt.getTargetTable().getType());
             }
 
-            // enable spill for connector sink
-            if (session.getSessionVariable().isEnableConnectorSinkSpill() && (targetTable instanceof IcebergTable
-                    || targetTable instanceof HiveTable || targetTable instanceof TableFunctionTable)) {
-                session.getSessionVariable().setEnableSpill(true);
-                if (currentVariable.getConnectorSinkSpillMemLimitThreshold() < currentVariable.getSpillMemLimitThreshold()) {
-                    currentVariable.setSpillMemLimitThreshold(currentVariable.getConnectorSinkSpillMemLimitThreshold());
-                }
-            }
-
+            ConnectorSinkShuffleSpec.forTable(targetTable).ifPresent(spec -> spec.applyToExecPlan(execPlan, dataSink));
             PlanFragment sinkFragment = execPlan.getFragments().get(0);
-            if (canUsePipeline && (targetTable instanceof OlapTable || targetTable.isIcebergTable() ||
-                    targetTable.isHiveTable() || targetTable.isTableFunctionTable())) {
+            if (canUsePipeline && targetTable.getWriteTraits().contains(TableWriteTrait.TABLE_SINK_FRAGMENT)) {
                 if (shuffleServiceEnable) {
                     // For shuffle insert into, we only support tablet sink dop = 1
                     // because for tablet sink dop > 1, local passthourgh exchange will influence the order of sending,
@@ -517,6 +774,8 @@ public class InsertPlanner {
                     sinkFragment.setHasHiveTableSink();
                 } else if (targetTable.isIcebergTable()) {
                     sinkFragment.setHasIcebergTableSink();
+                } else if (targetTable.isPaimonTable()) {
+                    sinkFragment.setHasPaimonTableSink();
                 } else if (targetTable.isTableFunctionTable()) {
                     sinkFragment.setHasTableFunctionTableSink();
                 }
@@ -530,42 +789,16 @@ public class InsertPlanner {
         }
     }
 
-    /**
-     * The workhorse of InsertPlanner, which may takes a lot of time, so we would release the lock during planning
-     */
-    private ExecPlan buildExecPlanWithRetry(InsertStmt insertStmt, ConnectContext session,
-                                            List<ColumnRefOperator> outputColumns,
-                                            LogicalPlan logicalPlan, ColumnRefFactory columnRefFactory,
-                                            QueryRelation queryRelation, Table targetTable) {
-        boolean isSchemaValid = true;
-        Set<OlapTable> olapTables = StatementPlanner.collectOriginalOlapTables(session, insertStmt);
-        Stopwatch watch = Stopwatch.createStarted();
-
-        for (int i = 0; i < Config.max_query_retry_time; i++) {
-            long planStartTime = OptimisticVersion.generate();
-            if (!isSchemaValid) {
-                olapTables = StatementPlanner.reAnalyzeStmt(insertStmt, session, plannerMetaLocker);
-            }
-
-            // Release the lock during planning, and reacquire the lock before validating
-            plannerMetaLocker.unlock();
-            ExecPlan plan;
-            try {
-                plan = buildExecPlan(insertStmt, session, outputColumns, logicalPlan, columnRefFactory, queryRelation,
-                        targetTable);
-            } finally {
-                try (Timer ignore2 = Tracers.watchScope("Lock")) {
-                    StatementPlanner.lock(plannerMetaLocker);
-                }
-            }
-            isSchemaValid =
-                    olapTables.stream().allMatch(t -> OptimisticVersion.validateTableUpdate(t, planStartTime));
-            if (isSchemaValid) {
-                return plan;
+    private List<Column> getOptimizeOutputFullSchema(Table targetTable) {
+        List<Column> outputSchema = new ArrayList<>(targetTable.getBaseSchema());
+        Set<String> outputColumnNames = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
+        targetTable.getBaseSchema().stream().map(Column::getName).forEach(outputColumnNames::add);
+        for (Column column : targetTable.getFullSchema()) {
+            if (!column.isShadowColumn() && outputColumnNames.add(column.getName())) {
+                outputSchema.add(column);
             }
         }
-        throw new StarRocksPlannerException(String.format("failed to generate plan for the statement after %dms",
-                watch.elapsed(TimeUnit.MILLISECONDS)), ErrorType.INTERNAL_ERROR);
+        return outputSchema;
     }
 
     private ExecPlan buildExecPlan(InsertStmt insertStmt, ConnectContext session, List<ColumnRefOperator> outputColumns,
@@ -586,9 +819,10 @@ public class InsertPlanner {
         try (Timer ignore2 = Tracers.watchScope("Optimizer")) {
             OptimizerContext optimizerContext = OptimizerFactory.initContext(session, columnRefFactory);
             optimizerContext.setSourceTablesCount(sourceTablesCount);
+            optimizerContext.setMaterializedViewRefresh(targetTable.isMaterializedView() && insertStmt.isSystem());
             if (session.getSessionVariable().isEnableIVMRefresh()) {
                 // Position i of outputColumns writes targetTable fullSchema[i]; IvmRewriter relies on
-                // this pairing to bind aggregates to MV state columns (bindStateColumnsForAggregate).
+                // this pairing to bind aggregates to MV state columns (bindMvColumnsForAggregate).
                 optimizerContext.getTvrOptContext().setIvmInsertOutputColumns(outputColumns);
             }
             Optimizer optimizer = OptimizerFactory.create(optimizerContext);
@@ -657,12 +891,18 @@ public class InsertPlanner {
 
 
 
-    private void castLiteralToTargetColumnsType(InsertStmt insertStatement) {
+    private void castLiteralToTargetColumnsType(InsertStmt insertStatement, ConnectContext session) {
         Preconditions.checkState(insertStatement.getQueryStatement().getQueryRelation() instanceof ValuesRelation,
                 "must values");
         ValuesRelation values = (ValuesRelation) insertStatement.getQueryStatement().getQueryRelation();
         RelationFields fields = insertStatement.getQueryStatement().getQueryRelation().getRelationFields();
+        Table targetTable = insertStatement.getTargetTable();
+        List<String> targetColumnNames = insertStatement.getTargetColumnNames();
 
+        // The values rows do not contain the columns skipped by needToSkip() (e.g. partition columns of
+        // a static partition insert, which may be at any position for Iceberg tables) nor generated
+        // columns, so the source rows are indexed separately from the target schema.
+        int sourceIdx = 0;
         for (int columnIdx = 0; columnIdx < outputBaseSchema.size(); ++columnIdx) {
             if (needToSkip(insertStatement, columnIdx)) {
                 continue;
@@ -672,53 +912,44 @@ public class InsertPlanner {
             if (targetColumn.isGeneratedColumn()) {
                 continue;
             }
-            boolean isAutoIncrement = targetColumn.isAutoIncrement();
-            if (insertStatement.getTargetColumnNames() == null) {
-                for (List<Expr> row : values.getRows()) {
-                    if (isAutoIncrement && row.get(columnIdx).getType() == NullType.NULL) {
-                        throw new SemanticException(" `NULL` value is not supported for an AUTO_INCREMENT column: " +
-                                targetColumn.getName() + " You can use `default` for an" +
-                                " AUTO INCREMENT column");
-                    }
-                    if (row.get(columnIdx) instanceof DefaultValueExpr) {
-                        if (isAutoIncrement) {
-                            row.set(columnIdx, new NullLiteral());
-                        } else {
-                            row.set(columnIdx, new StringLiteral(targetColumn.calculatedDefaultValue()));
-                        }
-                    }
-                    row.set(columnIdx, TypeManager.addCastExpr(row.get(columnIdx), targetColumn.getType()));
-                }
-                fields.getFieldByIndex(columnIdx).setType(targetColumn.getType());
-            } else {
-                int idx = insertStatement.getTargetColumnNames().indexOf(targetColumn.getName().toLowerCase());
-                if (idx != -1) {
-                    for (List<Expr> row : values.getRows()) {
-                        if (isAutoIncrement && row.get(idx).getType() == NullType.NULL) {
-                            throw new SemanticException(
-                                    " `NULL` value is not supported for an AUTO_INCREMENT column: " +
-                                            targetColumn.getName() + " You can use `default` for an" +
-                                            " AUTO INCREMENT column");
-                        }
-                        if (row.get(idx) instanceof DefaultValueExpr) {
-                            if (isAutoIncrement) {
-                                row.set(idx, new NullLiteral());
-                            } else {
-                                row.set(idx, new StringLiteral(targetColumn.calculatedDefaultValue()));
-                            }
-                        }
-                        row.set(idx, TypeManager.addCastExpr(row.get(idx), targetColumn.getType()));
-                    }
-                    fields.getFieldByIndex(idx).setType(targetColumn.getType());
-                }
+            int valueIdx = targetColumnNames == null ? sourceIdx++
+                    : targetColumnNames.indexOf(targetColumn.getName().toLowerCase());
+            if (valueIdx == -1) {
+                continue;
             }
+
+            boolean isAutoIncrement = targetColumn.isAutoIncrement();
+            for (List<Expr> row : values.getRows()) {
+                Expr value = row.get(valueIdx);
+                if (isAutoIncrement && value.getType() == NullType.NULL) {
+                    throw new SemanticException(" `NULL` value is not supported for an AUTO_INCREMENT column: " +
+                            targetColumn.getName() + " You can use `default` for an AUTO INCREMENT column");
+                }
+                if (value instanceof DefaultValueExpr) {
+                    if (isAutoIncrement) {
+                        value = new NullLiteral();
+                    } else if (targetTable.isNativeTable() &&
+                            targetColumn.getDefaultValueType() == Column.DefaultValueType.NULL) {
+                        value = NullLiteral.create(targetColumn.getType());
+                    } else {
+                        value = new StringLiteral(
+                                IcebergApiConverter.resolveInsertDefaultValue(targetTable, targetColumn, session));
+                    }
+                }
+                row.set(valueIdx, TypeManager.addCastExpr(value, targetColumn.getType()));
+            }
+            fields.getFieldByIndex(valueIdx).setType(targetColumn.getType());
         }
     }
 
     private OptExprBuilder fillDefaultValue(LogicalPlan logicalPlan, ColumnRefFactory columnRefFactory,
-                                            InsertStmt insertStatement, List<ColumnRefOperator> outputColumns) {
+                                            InsertStmt insertStatement, List<ColumnRefOperator> outputColumns,
+                                            ConnectContext session) {
         Map<ColumnRefOperator, ScalarOperator> columnRefMap = new HashMap<>();
 
+        // Same as castLiteralToTargetColumnsType(): the query output does not contain skipped
+        // partition columns nor generated columns, so it is indexed separately.
+        int sourceIdx = 0;
         for (int columnIdx = 0; columnIdx < outputBaseSchema.size(); ++columnIdx) {
             if (needToSkip(insertStatement, columnIdx)) {
                 continue;
@@ -728,10 +959,11 @@ public class InsertPlanner {
             if (targetColumn.isGeneratedColumn()) {
                 continue;
             }
+            int outputIdx = sourceIdx++;
             if (insertStatement.getTargetColumnNames() == null) {
-                outputColumns.add(logicalPlan.getOutputColumn().get(columnIdx));
-                columnRefMap.put(logicalPlan.getOutputColumn().get(columnIdx),
-                        logicalPlan.getOutputColumn().get(columnIdx));
+                outputColumns.add(logicalPlan.getOutputColumn().get(outputIdx));
+                columnRefMap.put(logicalPlan.getOutputColumn().get(outputIdx),
+                        logicalPlan.getOutputColumn().get(outputIdx));
             } else {
                 int idx = insertStatement.getTargetColumnNames().indexOf(targetColumn.getName().toLowerCase());
                 if (idx == -1) {
@@ -747,7 +979,9 @@ public class InsertPlanner {
                             }
                             scalarOperator = SqlToScalarOperatorTranslator.translate(expr);
                         } else {
-                            scalarOperator = ConstantOperator.createVarchar(targetColumn.calculatedDefaultValue());
+                            scalarOperator = ConstantOperator.createVarchar(
+                                    IcebergApiConverter.resolveInsertDefaultValue(
+                                            insertStatement.getTargetTable(), targetColumn, session));
                         }
                     } else if (defaultValueType == Column.DefaultValueType.VARY) {
                         if (isValidDefaultFunction(targetColumn.getDefaultExpr().getExpr())) {
@@ -906,7 +1140,9 @@ public class InsertPlanner {
                         new ExpressionMapping(new Scope(RelationId.anonymous(), new RelationFields()),
                                 Lists.newArrayList());
 
-                List<SlotRef> slots = targetColumn.getRefColumns();
+                Expr definition = ExprUtils.rewriteStructFieldSlotRefs(targetColumn.getDefineExpr());
+                List<SlotRef> slots = Lists.newArrayList();
+                definition.collect(SlotRef.class, slots);
                 for (SlotRef slot : slots) {
                     String originName = slot.getColumnName();
                     Optional<Column> optOriginColumn = outputFullSchema.stream()
@@ -918,7 +1154,7 @@ public class InsertPlanner {
                 }
 
                 ScalarOperator scalarOperator =
-                        SqlToScalarOperatorTranslator.translate(targetColumn.getDefineExpr(), expressionMapping,
+                        SqlToScalarOperatorTranslator.translate(definition, expressionMapping,
                                 columnRefFactory);
 
                 ColumnRefOperator columnRefOperator =
@@ -980,6 +1216,7 @@ public class InsertPlanner {
         ScalarOperatorRewriter rewriter = new ScalarOperatorRewriter();
         List<ScalarOperatorRewriteRule> rewriteRules = Arrays.asList(new FoldConstantsRule());
         for (int columnIdx = 0; columnIdx < outputFullSchema.size(); ++columnIdx) {
+            checkGeoAssignment(outputColumns.get(columnIdx).getType(), outputFullSchema.get(columnIdx));
             if (!outputFullSchema.get(columnIdx).getType().matchesType(outputColumns.get(columnIdx).getType())) {
                 Column c = outputFullSchema.get(columnIdx);
                 ColumnRefOperator k = columnRefFactory.create(c.getName(), c.getType(), c.isAllowNull());
@@ -992,6 +1229,24 @@ public class InsertPlanner {
             }
         }
         return root.withNewRoot(new LogicalProjectOperator(new HashMap<>(columnRefMap)));
+    }
+
+
+    @VisibleForTesting
+    static void checkGeoAssignment(Type sourceType, Column targetColumn) {
+        Type targetType = targetColumn.getType();
+        if (sourceType.isNull() && targetType.isGeoType() && targetColumn.isAllowNull()) {
+            // The insert projection folds the cast to a NULL of the target type.
+            return;
+        }
+        if (!sourceType.equals(targetType) &&
+                (sourceType.isGeoType() || sourceType.hasNestedGeoType() ||
+                        targetType.isGeoType() || targetType.hasNestedGeoType())) {
+            throw new SemanticException("Cannot assign %s to column '%s' of type %s in INSERT: " +
+                    "native geo assignments require identical types (including geo descriptors). " +
+                    "Use ST_AsText/ST_AsBinary for VARCHAR/VARBINARY targets",
+                    sourceType.toSql(), targetColumn.getName(), targetType.toSql());
+        }
     }
 
 
@@ -1114,6 +1369,48 @@ public class InsertPlanner {
         return DistributionProperty.createProperty(spec);
     }
 
+    private OptExprBuilder fillPaimonStaticPartitionColumns(ColumnRefFactory columnRefFactory, InsertStmt insertStmt,
+                                                            List<ColumnRefOperator> outputColumns, OptExprBuilder root) {
+        Map<ColumnRefOperator, ScalarOperator> projection = new HashMap<>(
+                ((LogicalProjectOperator) root.getRoot().getOp()).getColumnRefMap());
+        Map<String, LiteralExpr> partitionValues = new java.util.TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        List<String> names = insertStmt.getTargetPartitionNames().getPartitionColNames();
+        List<Expr> values = insertStmt.getTargetPartitionNames().getPartitionColValues();
+        for (int i = 0; i < names.size(); ++i) {
+            partitionValues.put(names.get(i), (LiteralExpr) values.get(i));
+        }
+        List<ColumnRefOperator> dataColumns = new ArrayList<>(outputColumns);
+        outputColumns.clear();
+        int dataColumnIndex = 0;
+        for (Column column : outputBaseSchema) {
+            LiteralExpr partitionValue = partitionValues.get(column.getName());
+            if (partitionValue == null) {
+                outputColumns.add(dataColumns.get(dataColumnIndex++));
+            } else {
+                ScalarOperator value = partitionValue.isConstantNull()
+                        ? ConstantOperator.createNull(column.getType())
+                        : SqlToScalarOperatorTranslator.translate(partitionValue);
+                ColumnRefOperator output = columnRefFactory.create(column.getName(), value.getType(), value.isNullable());
+                outputColumns.add(output);
+                projection.put(output, value);
+            }
+        }
+        Preconditions.checkState(dataColumnIndex == dataColumns.size(), "Paimon static partition output mismatch");
+        return root.withNewRoot(new LogicalProjectOperator(projection));
+    }
+
+    private static TPaimonOverwriteMode paimonOverwriteMode(InsertStmt insertStmt, PaimonTable table,
+                                                          SessionVariable sessionVariable) {
+        if (!insertStmt.isOverwrite()) {
+            return TPaimonOverwriteMode.APPEND;
+        }
+        if (insertStmt.isStaticKeyPartitionInsert()) {
+            return TPaimonOverwriteMode.STATIC;
+        }
+        return !table.isUnPartitioned() && sessionVariable.isDynamicOverwrite()
+                ? TPaimonOverwriteMode.DYNAMIC : TPaimonOverwriteMode.FULL;
+    }
+
     private OptExprBuilder fillKeyPartitionsColumn(ColumnRefFactory columnRefFactory,
                                                    InsertStmt insertStatement, List<ColumnRefOperator> outputColumns,
                                                    OptExprBuilder root) {
@@ -1124,7 +1421,8 @@ public class InsertPlanner {
         List<Expr> partitionColValues = insertStatement.getTargetPartitionNames().getPartitionColValues();
         List<String> tablePartitionColumnNames = targetTable.getPartitionColumnNames();
 
-        for (Column column : targetTable.getFullSchema()) {
+        for (int columnIdx = 0; columnIdx < outputFullSchema.size(); ++columnIdx) {
+            Column column = outputFullSchema.get(columnIdx);
             String columnName = column.getName();
             if (tablePartitionColumnNames.contains(columnName)) {
                 int index = partitionColNames.indexOf(columnName);
@@ -1134,16 +1432,40 @@ public class InsertPlanner {
                         ConstantOperator.createObject(expr.getRealObjectValue(), type);
                 ColumnRefOperator col = columnRefFactory
                         .create(scalarOperator, scalarOperator.getType(), scalarOperator.isNullable());
-                outputColumns.add(col);
+                outputColumns.add(columnIdx, col);
                 columnRefMap.put(col, scalarOperator);
             }
         }
         return root.withNewRoot(new LogicalProjectOperator(new HashMap<>(columnRefMap)));
     }
 
+    @VisibleForTesting
+    static void checkExternalWriteTypes(Table table, List<Column> columns, List<ColumnRefOperator> outputColumns) {
+        Preconditions.checkState(columns.size() == outputColumns.size(),
+                "columns size %s must equal outputColumns size %s", columns.size(), outputColumns.size());
+        if (!table.getWriteTraits().contains(TableWriteTrait.DATA_FILE_SINK)) {
+            return;
+        }
+        for (int i = 0; i < columns.size(); i++) {
+            Type targetType = columns.get(i).getType();
+            Type outputType = outputColumns.get(i).getType();
+            if (targetType.isGeoType() || targetType.hasNestedGeoType()
+                    || outputType.isGeoType() || outputType.hasNestedGeoType()) {
+                throw new SemanticException("Cannot write native geo values to external table column '%s' " +
+                        "(target type %s, output type %s). " +
+                        "Use ST_AsText/ST_AsBinary to serialize geo values before writing",
+                        columns.get(i).getName(), targetType.toSql(), outputType.toSql());
+            }
+        }
+    }
+
     private boolean needToSkip(InsertStmt stmt, int columnIdx) {
         Table targetTable = stmt.getTargetTable();
         boolean skip = false;
+        if (targetTable.isPaimonTable() && stmt.isStaticKeyPartitionInsert()) {
+            return targetTable.getPartitionColumnNames().stream()
+                    .anyMatch(name -> name.equalsIgnoreCase(outputBaseSchema.get(columnIdx).getName()));
+        }
         if (stmt.isSpecifyKeyPartition()) {
             if (targetTable.isIcebergTable()) {
                 return ((IcebergTable) targetTable).partitionColumnIndexes().contains(columnIdx);
@@ -1162,8 +1484,8 @@ public class InsertPlanner {
                 PartitionSpec partitionSpec = icebergTable.getNativeTable().spec();
                 boolean isInvalid = partitionSpec.fields().stream().anyMatch(field -> !field.transform().isIdentity());
                 if (isInvalid) {
-                    throw new SemanticException("Staitc insert into Iceberg table %s is not supported" +
-                            " for not partitioned by identity transform", icebergTable.getName());
+                    throw new SemanticException("Static partition insert into Iceberg table %s is not supported" +
+                            " because it has a non-identity partition transform", icebergTable.getName());
                 }
             }
         }
@@ -1174,7 +1496,7 @@ public class InsertPlanner {
     private boolean isKeyPartitionStaticInsert(InsertStmt insertStmt, QueryRelation queryRelation) {
         Table targetTable = insertStmt.getTargetTable();
 
-        if (!(targetTable.isHiveTable() || targetTable.isIcebergTable())) {
+        if (!targetTable.getWriteTraits().contains(TableWriteTrait.HIVE_STYLE_STATIC_PARTITION)) {
             return false;
         }
 
@@ -1217,8 +1539,14 @@ public class InsertPlanner {
                 }
             }
         }
-        checkPartitionInsertValid(targetTable);
-        return true;
+        // constant partition values make a static insert only under identity transforms; otherwise the insert stays
+        // dynamic, and the sink computes the transformed partition values
+        return !hasNonIdentityPartitionTransform(targetTable);
+    }
+
+    private static boolean hasNonIdentityPartitionTransform(Table targetTable) {
+        return targetTable instanceof IcebergTable icebergTable && icebergTable.isPartitioned() &&
+                icebergTable.getNativeTable().spec().fields().stream().anyMatch(field -> !field.transform().isIdentity());
     }
 
 

@@ -28,41 +28,6 @@ Chunk::Chunk() {
     _slot_id_to_index.reserve(4);
 }
 
-Status Chunk::upgrade_if_overflow() {
-    for (auto& column : _columns) {
-        auto mutable_column = column->as_mutable_ptr();
-        auto ret = mutable_column->upgrade_if_overflow();
-        if (!ret.ok()) {
-            return ret.status();
-        } else if (ret.value() != nullptr) {
-            column = std::move(ret.value());
-        }
-    }
-    return Status::OK();
-}
-
-Status Chunk::downgrade() {
-    for (auto& column : _columns) {
-        auto mutable_column = column->as_mutable_ptr();
-        auto ret = mutable_column->downgrade();
-        if (!ret.ok()) {
-            return ret.status();
-        } else if (ret.value() != nullptr) {
-            column = std::move(ret.value());
-        }
-    }
-    return Status::OK();
-}
-
-bool Chunk::has_large_column() const {
-    for (const auto& column : _columns) {
-        if (column != nullptr && column->has_large_column()) {
-            return true;
-        }
-    }
-    return false;
-}
-
 Chunk::Chunk(Columns&& columns, SchemaPtr schema) : Chunk(std::move(columns), std::move(schema), nullptr) {}
 
 // TODO: FlatMap don't support std::move
@@ -71,6 +36,7 @@ Chunk::Chunk(Columns&& columns, SlotHashMap slot_map) : Chunk(std::move(columns)
 Chunk::Chunk(Columns&& columns, SchemaPtr schema, ChunkExtraDataPtr extra_data)
         : _schema(std::move(schema)), _extra_data(std::move(extra_data)) {
     size_t idx = 0;
+    _column_ptr_set.reserve(columns.size());
     for (auto& column : columns) {
         _append_column_checked(idx++, std::move(column));
     }
@@ -86,6 +52,7 @@ Chunk::Chunk(Columns&& columns, SlotHashMap slot_map, ChunkExtraDataPtr extra_da
         : _slot_id_to_index(std::move(slot_map)), _extra_data(std::move(extra_data)) {
     // when use _slot_id_to_index, we don't need to rebuild_cid_index
     size_t idx = 0;
+    _column_ptr_set.reserve(columns.size());
     for (auto& column : columns) {
         _append_column_checked(idx++, std::move(column));
     }
@@ -99,6 +66,7 @@ Chunk::Chunk(MutableChunk&& other)
     _cid_to_index = std::move(other._cid_to_index);
     _delete_state = other._delete_state;
     _owner_info = other._owner_info;
+    _column_ptr_set_stale = true;
     check_or_die();
 }
 
@@ -110,6 +78,7 @@ Chunk& Chunk::operator=(MutableChunk&& other) {
     _cid_to_index = std::move(other._cid_to_index);
     _delete_state = other._delete_state;
     _owner_info = other._owner_info;
+    _column_ptr_set_stale = true;
     check_or_die();
     return *this;
 }
@@ -126,6 +95,8 @@ void Chunk::reset() {
 
 void Chunk::swap_chunk(Chunk& other) {
     _columns.swap(other._columns);
+    _column_ptr_set.swap(other._column_ptr_set);
+    std::swap(_column_ptr_set_stale, other._column_ptr_set_stale);
     _schema.swap(other._schema);
     _cid_to_index.swap(other._cid_to_index);
     _slot_id_to_index.swap(other._slot_id_to_index);
@@ -175,13 +146,23 @@ void Chunk::append_column(const ColumnPtr& column, const FieldPtr& field) {
     check_or_die();
 }
 
-void Chunk::append_vector_column(ColumnPtr&& column, const FieldPtr& field, SlotId slot_id) {
-    DCHECK(!_cid_to_index.contains(field->id()));
-    _cid_to_index[field->id()] = _columns.size();
-    _slot_id_to_index[slot_id] = _columns.size();
-    _append_column_checked(_columns.size(), std::move(column));
-    _schema->append(field);
-    check_or_die();
+void Chunk::append_or_update_column(ColumnPtr&& column, const FieldPtr& field, SlotId slot_id) {
+    if (auto it = _cid_to_index.find(field->id()); it != _cid_to_index.end()) {
+        // The column id is already present -- e.g. the synthetic ANN distance column re-emitted across a
+        // `do { _do_get_next(chunk); } while (chunk->num_rows() == 0)` scan-loop iteration whose chunk
+        // survived reset() (reset clears rows, not _cid_to_index/_columns/_schema). Update it in place;
+        // the cid/slot/schema entries already point at this column. (_update_column_checked only does
+        // the shared-pointer bookkeeping, so verify row-count consistency explicitly.)
+        _update_column_checked(it->second, std::move(column));
+        check_or_die();
+    } else {
+        _cid_to_index[field->id()] = _columns.size();
+        _slot_id_to_index[slot_id] = _columns.size();
+        _append_column_checked(_columns.size(), std::move(column));
+        _schema->append(field);
+        // only check it when append a new column
+        check_or_die();
+    }
 }
 
 void Chunk::append_column(ColumnPtr&& column, SlotId slot_id) {
@@ -238,9 +219,7 @@ void Chunk::append_default() {
 
 void Chunk::remove_column_by_index(size_t idx) {
     DCHECK_LT(idx, _columns.size());
-    auto& column = _columns[idx];
-    _column_ptr_set.erase(column.get());
-    _columns.erase(_columns.begin() + idx);
+    _remove_column(idx);
     if (_schema != nullptr) {
         _schema->remove(idx);
         rebuild_cid_index();
@@ -251,9 +230,7 @@ void Chunk::remove_column_by_slot_id(SlotId slot_id) {
     auto iter = _slot_id_to_index.find(slot_id);
     if (iter != _slot_id_to_index.end()) {
         auto idx = iter->second;
-        auto& column = _columns[idx];
-        _column_ptr_set.erase(column.get());
-        _columns.erase(_columns.begin() + idx);
+        _remove_column(idx);
         if (_schema != nullptr) {
             _schema->remove(idx);
             rebuild_cid_index();
@@ -270,9 +247,10 @@ void Chunk::remove_column_by_slot_id(SlotId slot_id) {
 void Chunk::remove_columns_by_index(const std::vector<size_t>& indexes) {
     DCHECK(std::is_sorted(indexes.begin(), indexes.end()));
     for (size_t i = indexes.size(); i > 0; i--) {
-        auto& column = _columns[indexes[i - 1]];
-        _column_ptr_set.erase(column.get());
         _columns.erase(_columns.begin() + indexes[i - 1]);
+    }
+    if (!indexes.empty()) {
+        _column_ptr_set_stale = true;
     }
     if (_schema != nullptr && !indexes.empty()) {
         for (size_t i = indexes.size(); i > 0; i--) {
@@ -335,6 +313,7 @@ ChunkUniquePtr Chunk::clone_unique() const {
     for (size_t idx = 0; idx < _columns.size(); idx++) {
         chunk->_columns[idx] = _columns[idx]->clone();
     }
+    chunk->_column_ptr_set_stale = true;
     chunk->_owner_info = _owner_info;
     if (_extra_data != nullptr) {
         chunk->_extra_data = _extra_data->clone();
@@ -577,79 +556,130 @@ void Chunk::unpack_and_duplicate_const_columns() {
     }
 }
 
+bool Chunk::_is_column_ptr_shared(const Column* col) {
+    _ensure_column_ptr_set();
+    auto it = _column_ptr_set.find(col);
+    if (it == _column_ptr_set.end()) {
+        return false;
+    }
+    if (it->second < _columns.size() && _columns[it->second].get() == col) {
+        return true;
+    }
+    // The slot the entry names holds something else: the column was moved or taken out through columns() or
+    // get_column_by_*(). Look for it, then correct or drop the entry so that the next lookup of |col| is direct.
+    for (size_t i = 0; i < _columns.size(); i++) {
+        if (_columns[i].get() == col) {
+            it->second = i;
+            return true;
+        }
+    }
+    _column_ptr_set._erase(it);
+    return false;
+}
+
+void Chunk::_rebuild_column_ptr_set() {
+    _column_ptr_set.clear();
+    _column_ptr_set.reserve(_columns.size());
+    for (size_t i = 0; i < _columns.size(); i++) {
+        if (_columns[i] != nullptr) {
+            _column_ptr_set.emplace(_columns[i].get(), i);
+        }
+    }
+    _column_ptr_set_stale = false;
+}
+
+// Records the column in slot |idx|.
+void Chunk::_track_column(size_t idx) {
+    const Column* col = _columns[idx].get();
+    if (col == nullptr || _column_ptr_set_stale) {
+        return;
+    }
+    auto [it, inserted] = _column_ptr_set.try_emplace(col, idx);
+    if (!inserted && !_is_column_tracked(col)) {
+        // The entry was left behind by a column that is gone.
+        it->second = idx;
+    }
+    // Entries left behind are erased only when their address comes up again. Once the table holds more than
+    // 2 * columns + 16 entries, have the next lookup rebuild it.
+    if (_column_ptr_set.size() > 2 * _columns.size() + 16) {
+        _column_ptr_set_stale = true;
+    }
+}
+
+// Forgets the column in slot |idx|, which is about to be replaced or removed.
+void Chunk::_untrack_column(size_t idx) {
+    if (_column_ptr_set_stale) {
+        return;
+    }
+    // Only the entry of this slot goes: the column may be recorded under another slot.
+    if (auto it = _column_ptr_set.find(_columns[idx].get()); it != _column_ptr_set.end() && it->second == idx) {
+        _column_ptr_set._erase(it);
+    }
+}
+
+void Chunk::_set_column(size_t idx, ColumnPtr&& ptr) {
+    _untrack_column(idx);
+    _columns[idx] = std::move(ptr);
+    _track_column(idx);
+}
+
+void Chunk::_remove_column(size_t idx) {
+    // Callers mostly remove columns near the end (temporary columns appended last), so only a few entries
+    // move and are corrected here. Further from the end the table is left to be rebuilt by the next lookup.
+    static constexpr size_t kMaxShiftedEntries = 16;
+    if (_column_ptr_set_stale || _columns.size() - idx - 1 > kMaxShiftedEntries) {
+        _column_ptr_set_stale = true;
+        _columns.erase(_columns.begin() + idx);
+        return;
+    }
+    _untrack_column(idx);
+    _columns.erase(_columns.begin() + idx);
+    // Every column after |idx| moved down by one.
+    for (size_t i = idx; i < _columns.size(); i++) {
+        if (auto it = _column_ptr_set.find(_columns[i].get()); it != _column_ptr_set.end() && it->second == i + 1) {
+            it->second = i;
+        }
+    }
+}
+
 void Chunk::_update_column_checked(size_t idx, const ColumnPtr& ptr) {
     if (_is_column_ptr_shared(ptr.get())) {
-        // ensure the column is not shared with other columns in the chunk
-        DCHECK_EQ(idx, _column_ptr_set.at(ptr.get()))
-                << "new idx: " << idx << ", existed idx: " << _column_ptr_set.at(ptr.get())
-                << ", new column: " << ptr->get_name();
+        // The column may only be written back to the slot that holds it, not shared with another slot.
+        DCHECK(_columns[idx].get() == ptr.get()) << "new idx: " << idx << ", new column: " << ptr->get_name();
     }
-    _columns[idx] = ptr;
-    _column_ptr_set.emplace(ptr.get(), idx);
+    _set_column(idx, ColumnPtr(ptr));
 }
 
 void Chunk::_update_column_checked(size_t idx, ColumnPtr&& ptr) {
     if (_is_column_ptr_shared(ptr.get())) {
-        _columns[idx] = Column::mutate(std::move(ptr));
+        _set_column(idx, Column::mutate(std::move(ptr)));
     } else {
-        _columns[idx] = std::move(ptr);
+        _set_column(idx, std::move(ptr));
     }
-    auto& new_column = _columns[idx];
-    _column_ptr_set.emplace(new_column.get(), idx);
 }
 
 void Chunk::_append_column_checked(size_t idx, const ColumnPtr& ptr) {
-    // ensure the column is not shared with other columns in the chunk
-    DCHECK(!_is_column_ptr_shared(ptr.get())) << "new idx: " << idx << ", new column: " << ptr->get_name();
+    DCHECK_EQ(idx, _columns.size());
+    // Ensure the column is not shared with other columns in the chunk. The check reads the table as it stands
+    // and changes nothing, so that debug and release builds leave it in the same state; what it misses while
+    // the table is out of date is caught by check_or_die().
+    DCHECK(!_is_column_tracked(ptr.get())) << "new idx: " << idx << ", new column: " << ptr->get_name();
     _columns.emplace_back(ptr);
-    _column_ptr_set.emplace(ptr.get(), idx);
+    _track_column(_columns.size() - 1);
 }
 
 void Chunk::_append_column_checked(size_t idx, ColumnPtr&& ptr) {
+    DCHECK_EQ(idx, _columns.size());
     if (_is_column_ptr_shared(ptr.get())) {
         _columns.emplace_back(Column::mutate(std::move(ptr)));
     } else {
         _columns.emplace_back(std::move(ptr));
     }
-    auto& new_column = _columns.back();
-    _column_ptr_set.emplace(new_column.get(), idx);
+    _track_column(_columns.size() - 1);
 }
 
 MutableChunk::MutableChunk() {
     _slot_id_to_index.reserve(4);
-}
-
-Status MutableChunk::upgrade_if_overflow() {
-    for (auto& column : _columns) {
-        auto ret = column->upgrade_if_overflow();
-        if (!ret.ok()) {
-            return ret.status();
-        } else if (ret.value() != nullptr) {
-            column = std::move(ret.value());
-        }
-    }
-    return Status::OK();
-}
-
-Status MutableChunk::downgrade() {
-    for (auto& column : _columns) {
-        auto ret = column->downgrade();
-        if (!ret.ok()) {
-            return ret.status();
-        } else if (ret.value() != nullptr) {
-            column = std::move(ret.value());
-        }
-    }
-    return Status::OK();
-}
-
-bool MutableChunk::has_large_column() const {
-    for (const auto& column : _columns) {
-        if (column != nullptr && column->has_large_column()) {
-            return true;
-        }
-    }
-    return false;
 }
 
 MutableChunk::MutableChunk(MutableColumns columns, SchemaPtr schema)
@@ -714,13 +744,20 @@ void MutableChunk::append_column(MutableColumnPtr&& column, const FieldPtr& fiel
     check_or_die();
 }
 
-void MutableChunk::append_vector_column(MutableColumnPtr&& column, const FieldPtr& field, SlotId slot_id) {
-    DCHECK(!_cid_to_index.contains(field->id()));
-    _cid_to_index[field->id()] = _columns.size();
-    _slot_id_to_index[slot_id] = _columns.size();
-    _columns.emplace_back(std::move(column));
-    _schema->append(field);
-    check_or_die();
+void MutableChunk::append_or_update_column(MutableColumnPtr&& column, const FieldPtr& field, SlotId slot_id) {
+    if (auto it = _cid_to_index.find(field->id()); it != _cid_to_index.end()) {
+        // See Chunk::append_or_update_column: update an already-present column in place rather than
+        // appending a duplicate (the reused-chunk scan loop can re-emit the same synthetic cid).
+        _columns[it->second] = std::move(column);
+        check_or_die();
+    } else {
+        _cid_to_index[field->id()] = _columns.size();
+        _slot_id_to_index[slot_id] = _columns.size();
+        _columns.emplace_back(std::move(column));
+        _schema->append(field);
+        // only check it when append a new column
+        check_or_die();
+    }
 }
 
 void MutableChunk::append_column(MutableColumnPtr&& column, SlotId slot_id) {
@@ -1085,6 +1122,8 @@ MutableChunk::MutableChunk(Chunk&& other)
     _cid_to_index = std::move(other._cid_to_index);
     _delete_state = other._delete_state;
     _owner_info = other._owner_info;
+    other._column_ptr_set.clear();
+    other._column_ptr_set_stale = false;
     check_or_die();
 }
 
@@ -1096,6 +1135,8 @@ MutableChunk& MutableChunk::operator=(Chunk&& other) {
     _cid_to_index = std::move(other._cid_to_index);
     _delete_state = other._delete_state;
     _owner_info = other._owner_info;
+    other._column_ptr_set.clear();
+    other._column_ptr_set_stale = false;
     check_or_die();
     return *this;
 }

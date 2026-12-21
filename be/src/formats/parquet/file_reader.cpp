@@ -25,6 +25,7 @@
 
 #include "cache/datacache.h"
 #include "cache/scan/shared_buffered_input_stream.h"
+#include "column/global_dict/types.h"
 #include "column/vectorized_fwd.h"
 #include "common/compiler_util.h"
 #include "common/config_scan_io_fwd.h"
@@ -97,7 +98,8 @@ std::shared_ptr<MetaHelper> FileReader::_build_meta_helper() {
         return std::make_shared<LakeMetaHelper>(_file_metadata.get(), _scanner_ctx->options.case_sensitive,
                                                 _scanner_ctx->lake_schema);
     } else {
-        return std::make_shared<ParquetMetaHelper>(_file_metadata.get(), _scanner_ctx->options.case_sensitive);
+        return std::make_shared<ParquetMetaHelper>(_file_metadata.get(), _scanner_ctx->options.case_sensitive,
+                                                   _scanner_ctx->lake_schema);
     }
 }
 
@@ -123,9 +125,18 @@ Status FileReader::_build_split_tasks() {
     }
 
     size_t row_group_size = _file_metadata->t_metadata().row_groups.size();
+    int64_t row_group_first_row = 0;
+    int64_t deleted_row_groups = 0;
     for (size_t i = 0; i < row_group_size; i++) {
         const tparquet::RowGroup& row_group = _file_metadata->t_metadata().row_groups[i];
+        if (i > 0) {
+            row_group_first_row += _file_metadata->t_metadata().row_groups[i - 1].num_rows;
+        }
         if (!_select_row_group(row_group)) continue;
+        if (_is_row_group_all_deleted(row_group_first_row, row_group.num_rows)) {
+            deleted_row_groups++;
+            continue;
+        }
         int64_t start_offset = ParquetUtils::get_row_group_start_offset(row_group);
         int64_t end_offset = ParquetUtils::get_row_group_end_offset(row_group);
         if (start_offset >= end_offset) {
@@ -154,6 +165,9 @@ Status FileReader::_build_split_tasks() {
     // if only one split task, clear it, no need to do split work.
     if (_scanner_ctx->split.split_tasks.size() <= 1) {
         _scanner_ctx->split.split_tasks.clear();
+    } else {
+        // without split tasks, _init_group_readers skips and counts them
+        _scanner_ctx->stats->deleted_row_groups_skipped += deleted_row_groups;
     }
 
     if (VLOG_OPERATOR_IS_ON) {
@@ -165,6 +179,14 @@ Status FileReader::_build_split_tasks() {
                       << ", split_tasks.size = " << _scanner_ctx->split.split_tasks.size() << ", range = " << ss.str();
     }
     return Status::OK();
+}
+
+bool FileReader::_is_row_group_all_deleted(int64_t first_row, int64_t num_rows) const {
+    if (num_rows <= 0 || _skip_rows_ctx == nullptr || !_skip_rows_ctx->has_skip_rows()) {
+        return false;
+    }
+    return _skip_rows_ctx->deletion_bitmap->get_range_cardinality(first_row, first_row + num_rows) ==
+           static_cast<uint64_t>(num_rows);
 }
 
 // when doing row group filter, there maybe some error, but we'd better just ignore it instead of returning the error
@@ -203,7 +225,7 @@ StatusOr<bool> FileReader::_update_rf_and_filter_group(const GroupReaderPtr& gro
     bool filter = false;
     if (_runtime_filter_scan_range_pruner != nullptr) {
         RETURN_IF_ERROR(_runtime_filter_scan_range_pruner->update_range_if_arrived(
-                _scanner_ctx->global_dictmaps,
+                &EMPTY_GLOBAL_DICTMAPS,
                 [this, &filter, &group_reader](auto cid, const PredicateList& predicates) {
                     PredicateCompoundNode<CompoundNodeType::AND> pred_tree;
                     for (const auto& pred : predicates) {
@@ -302,6 +324,12 @@ Status FileReader::_init_group_readers() {
         }
 
         if (_file_metadata->t_metadata().row_groups[i].num_rows == 0) {
+            continue;
+        }
+
+        if (_is_row_group_all_deleted(row_group_first_row, _file_metadata->t_metadata().row_groups[i].num_rows)) {
+            _group_reader_param.stats->total_row_groups += 1;
+            _group_reader_param.stats->deleted_row_groups_skipped += 1;
             continue;
         }
 

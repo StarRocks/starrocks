@@ -1,17 +1,12 @@
 -- name: test_iceberg_v3_row_lineage_read
-shell: ossutil64 mkdir oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_catalog/test_iceberg_row_lineage/${uuid0} > /dev/null
 -- result:
 0
 
 -- !result
-create external catalog `iceberg_rl_${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage/${uuid0}",
-"aws.s3.access_key" = "${oss_ak}","aws.s3.secret_key" = "${oss_sk}","aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_rl_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_catalog/test_iceberg_row_lineage/${uuid0}"})
 -- result:
+None
 -- !result
 create database iceberg_rl_${uuid0}.iceberg_rl_db_${uuid0};
 -- result:
@@ -45,34 +40,21 @@ select _row_id, _last_updated_sequence_number, id, name from iceberg_rl_${uuid0}
 1	1	2	bob
 2	1	3	charlie
 -- !result
-drop table iceberg_rl_${uuid0}.iceberg_rl_db_${uuid0}.t_v3;
--- result:
--- !result
-drop database iceberg_rl_${uuid0}.iceberg_rl_db_${uuid0};
--- result:
--- !result
-drop catalog iceberg_rl_${uuid0};
--- result:
--- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage/${uuid0} >/dev/null || echo "exit 0" >/dev/null
--- result:
-0
-
--- !result
+CLEANUP {
+drop table if exists iceberg_rl_${uuid0}.iceberg_rl_db_${uuid0}.t_v3;
+drop database if exists iceberg_rl_${uuid0}.iceberg_rl_db_${uuid0};
+drop catalog if exists iceberg_rl_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_catalog/test_iceberg_row_lineage/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+} END CLEANUP
 -- name: test_iceberg_v3_row_lineage_write_insert
-shell: ossutil64 mkdir oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage_write/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_catalog/test_iceberg_row_lineage_write/${uuid0} > /dev/null
 -- result:
 0
 
 -- !result
-create external catalog `iceberg_rl_w_${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage_write/${uuid0}",
-"aws.s3.access_key" = "${oss_ak}","aws.s3.secret_key" = "${oss_sk}","aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_rl_w_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_catalog/test_iceberg_row_lineage_write/${uuid0}"})
 -- result:
+None
 -- !result
 create database iceberg_rl_w_${uuid0}.iceberg_rl_w_db_${uuid0};
 -- result:
@@ -109,34 +91,21 @@ select count(*) as total_rows, count(distinct _row_id) as unique_row_ids, min(_r
 -- result:
 5	5	0	4
 -- !result
-drop table iceberg_rl_w_${uuid0}.iceberg_rl_w_db_${uuid0}.t_write;
--- result:
--- !result
-drop database iceberg_rl_w_${uuid0}.iceberg_rl_w_db_${uuid0};
--- result:
--- !result
-drop catalog iceberg_rl_w_${uuid0};
--- result:
--- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage_write/${uuid0} >/dev/null || echo "exit 0" >/dev/null
--- result:
-0
-
--- !result
+CLEANUP {
+drop table if exists iceberg_rl_w_${uuid0}.iceberg_rl_w_db_${uuid0}.t_write;
+drop database if exists iceberg_rl_w_${uuid0}.iceberg_rl_w_db_${uuid0};
+drop catalog if exists iceberg_rl_w_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_catalog/test_iceberg_row_lineage_write/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+} END CLEANUP
 -- name: test_iceberg_v3_row_lineage_write_insert_select
-shell: ossutil64 mkdir oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage_ins_sel/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_catalog/test_iceberg_row_lineage_ins_sel/${uuid0} > /dev/null
 -- result:
 0
 
 -- !result
-create external catalog `iceberg_rl_ins_sel_${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage_ins_sel/${uuid0}",
-"aws.s3.access_key" = "${oss_ak}","aws.s3.secret_key" = "${oss_sk}","aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_rl_ins_sel_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_catalog/test_iceberg_row_lineage_ins_sel/${uuid0}"})
 -- result:
+None
 -- !result
 create database iceberg_rl_ins_sel_${uuid0}.iceberg_rl_ins_sel_db_${uuid0};
 -- result:
@@ -169,37 +138,22 @@ select _row_id, _last_updated_sequence_number, id, name from iceberg_rl_ins_sel_
 1	1	2	b
 2	1	3	c
 -- !result
-drop table iceberg_rl_ins_sel_${uuid0}.iceberg_rl_ins_sel_db_${uuid0}.t_target;
--- result:
--- !result
-drop table iceberg_rl_ins_sel_${uuid0}.iceberg_rl_ins_sel_db_${uuid0}.t_source;
--- result:
--- !result
-drop database iceberg_rl_ins_sel_${uuid0}.iceberg_rl_ins_sel_db_${uuid0};
--- result:
--- !result
-drop catalog iceberg_rl_ins_sel_${uuid0};
--- result:
--- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage_ins_sel/${uuid0} >/dev/null || echo "exit 0" >/dev/null
--- result:
-0
-
--- !result
+CLEANUP {
+drop table if exists iceberg_rl_ins_sel_${uuid0}.iceberg_rl_ins_sel_db_${uuid0}.t_target;
+drop table if exists iceberg_rl_ins_sel_${uuid0}.iceberg_rl_ins_sel_db_${uuid0}.t_source;
+drop database if exists iceberg_rl_ins_sel_${uuid0}.iceberg_rl_ins_sel_db_${uuid0};
+drop catalog if exists iceberg_rl_ins_sel_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_catalog/test_iceberg_row_lineage_ins_sel/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+} END CLEANUP
 -- name: test_iceberg_v3_row_lineage_predicate_pushdown
-shell: ossutil64 mkdir oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage_pred/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_catalog/test_iceberg_row_lineage_pred/${uuid0} > /dev/null
 -- result:
 0
 
 -- !result
-create external catalog `iceberg_rl_pred_${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage_pred/${uuid0}",
-"aws.s3.access_key" = "${oss_ak}","aws.s3.secret_key" = "${oss_sk}","aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_rl_pred_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_catalog/test_iceberg_row_lineage_pred/${uuid0}"})
 -- result:
+None
 -- !result
 create database iceberg_rl_pred_${uuid0}.iceberg_rl_pred_db_${uuid0};
 -- result:
@@ -230,34 +184,21 @@ select _row_id, id, value from iceberg_rl_pred_${uuid0}.iceberg_rl_pred_db_${uui
 1	2	20
 3	4	40
 -- !result
-drop table iceberg_rl_pred_${uuid0}.iceberg_rl_pred_db_${uuid0}.t_pred;
--- result:
--- !result
-drop database iceberg_rl_pred_${uuid0}.iceberg_rl_pred_db_${uuid0};
--- result:
--- !result
-drop catalog iceberg_rl_pred_${uuid0};
--- result:
--- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage_pred/${uuid0} >/dev/null || echo "exit 0" >/dev/null
--- result:
-0
-
--- !result
+CLEANUP {
+drop table if exists iceberg_rl_pred_${uuid0}.iceberg_rl_pred_db_${uuid0}.t_pred;
+drop database if exists iceberg_rl_pred_${uuid0}.iceberg_rl_pred_db_${uuid0};
+drop catalog if exists iceberg_rl_pred_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_catalog/test_iceberg_row_lineage_pred/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+} END CLEANUP
 -- name: test_iceberg_v2_vs_v3_row_lineage
-shell: ossutil64 mkdir oss://${oss_bucket}/test_catalog/test_iceberg_v2_v3/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_catalog/test_iceberg_v2_v3/${uuid0} > /dev/null
 -- result:
 0
 
 -- !result
-create external catalog `iceberg_v2v3_${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="oss://${oss_bucket}/test_catalog/test_iceberg_v2_v3/${uuid0}",
-"aws.s3.access_key" = "${oss_ak}","aws.s3.secret_key" = "${oss_sk}","aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_v2v3_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_catalog/test_iceberg_v2_v3/${uuid0}"})
 -- result:
+None
 -- !result
 create database iceberg_v2v3_${uuid0}.iceberg_v2v3_db_${uuid0};
 -- result:
@@ -292,37 +233,22 @@ select _row_id, _last_updated_sequence_number, id, name from iceberg_v2v3_${uuid
 -- result:
 0	1	1	v3_data
 -- !result
-drop table iceberg_v2v3_${uuid0}.iceberg_v2v3_db_${uuid0}.t_v2;
--- result:
--- !result
-drop table iceberg_v2v3_${uuid0}.iceberg_v2v3_db_${uuid0}.t_v3;
--- result:
--- !result
-drop database iceberg_v2v3_${uuid0}.iceberg_v2v3_db_${uuid0};
--- result:
--- !result
-drop catalog iceberg_v2v3_${uuid0};
--- result:
--- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_catalog/test_iceberg_v2_v3/${uuid0} >/dev/null || echo "exit 0" >/dev/null
--- result:
-0
-
--- !result
+CLEANUP {
+drop table if exists iceberg_v2v3_${uuid0}.iceberg_v2v3_db_${uuid0}.t_v2;
+drop table if exists iceberg_v2v3_${uuid0}.iceberg_v2v3_db_${uuid0}.t_v3;
+drop database if exists iceberg_v2v3_${uuid0}.iceberg_v2v3_db_${uuid0};
+drop catalog if exists iceberg_v2v3_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_catalog/test_iceberg_v2_v3/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+} END CLEANUP
 -- name: test_iceberg_v3_row_lineage_compaction
-shell: ossutil64 mkdir oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage_compact/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_catalog/test_iceberg_row_lineage_compact/${uuid0} > /dev/null
 -- result:
 0
 
 -- !result
-create external catalog `iceberg_rl_compact_${uuid0}`
-properties (
-"type"  =  "iceberg",
-"iceberg.catalog.type"  =  "hadoop",
-"iceberg.catalog.warehouse"="oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage_compact/${uuid0}",
-"aws.s3.access_key" = "${oss_ak}","aws.s3.secret_key" = "${oss_sk}","aws.s3.endpoint" = "${oss_endpoint}"
-);
+function: create_catalog("iceberg_rl_compact_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_catalog/test_iceberg_row_lineage_compact/${uuid0}"})
 -- result:
+None
 -- !result
 create database iceberg_rl_compact_${uuid0}.iceberg_rl_compact_db_${uuid0};
 -- result:
@@ -415,20 +341,10 @@ select s.id, s.name, s.seq_num_before, t._last_updated_sequence_number as seq_nu
     order by s.id;
 -- result:
 -- !result
-drop table iceberg_rl_compact_${uuid0}.iceberg_rl_compact_db_${uuid0}.t_snapshot;
--- result:
--- !result
-drop table iceberg_rl_compact_${uuid0}.iceberg_rl_compact_db_${uuid0}.t_compact;
--- result:
--- !result
-drop database iceberg_rl_compact_${uuid0}.iceberg_rl_compact_db_${uuid0};
--- result:
--- !result
-drop catalog iceberg_rl_compact_${uuid0};
--- result:
--- !result
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_catalog/test_iceberg_row_lineage_compact/${uuid0} >/dev/null || echo "exit 0" >/dev/null
--- result:
-0
-
--- !result
+CLEANUP {
+drop table if exists iceberg_rl_compact_${uuid0}.iceberg_rl_compact_db_${uuid0}.t_snapshot;
+drop table if exists iceberg_rl_compact_${uuid0}.iceberg_rl_compact_db_${uuid0}.t_compact;
+drop database if exists iceberg_rl_compact_${uuid0}.iceberg_rl_compact_db_${uuid0};
+drop catalog if exists iceberg_rl_compact_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_catalog/test_iceberg_row_lineage_compact/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+} END CLEANUP

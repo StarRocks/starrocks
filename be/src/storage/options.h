@@ -66,12 +66,17 @@ struct EngineOptions {
 struct LakeIOOptions {
     // Cache remote file locally on read requests.
     // This options can be ignored if the underlying filesystem does not support local cache.
-    bool fill_data_cache = false;
+    bool fill_data_cache = true;
 
     bool skip_disk_cache = false;
     // Specify different buffer size for different read scenarios
     int64_t buffer_size = -1;
     bool fill_metadata_cache = false;
+    // Keep the loaded Segment objects alive on the Rowset instance and reuse them on the next
+    // segments() call. Vertical compaction reads the same rowsets once per column group; without
+    // this, every pass reloads and reparses every segment whenever the metadata cache cannot hold
+    // them all, which is CPU-bound and proportional to the column count.
+    bool hold_segments = false;
     bool use_page_cache = false;
     bool cache_file_only = false; // only used for CACHE SELECT
     // Callback to warmup SST files, invoked at most once per tablet during CACHE SELECT.
@@ -80,6 +85,10 @@ struct LakeIOOptions {
     std::shared_ptr<std::atomic<bool>> sst_warmup_done;
     std::shared_ptr<FileSystem> fs;
     std::shared_ptr<starrocks::lake::LocationProvider> location_provider;
+    // Who the remote reads are for (query, load, compaction), handed to every file opened for the read.
+    RemoteReadContext remote_read;
+    // Share of the compaction task's read-ahead budget assigned to one input segment.
+    int32_t compaction_prefetch_blocks = 0;
 };
 
 } // namespace starrocks

@@ -31,7 +31,7 @@ import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
-import java.time.format.ResolverStyle;
+import java.time.format.DateTimeParseException;
 import java.time.format.SignStyle;
 import java.time.temporal.ChronoField;
 import java.time.temporal.TemporalAccessor;
@@ -79,37 +79,6 @@ public class DateUtils {
             .disableHtmlEscaping()
             .registerTypeAdapter(LocalDateTime.class, LOCAL_DATETIME_PRINTER)
             .create();
-    /*
-     * Dates containing two-digit year values are ambiguous because the century is unknown.
-     * MySQL interprets two-digit year values using these rules:
-     * Year values in the range 70-99 are converted to 1970-1999.
-     * Year values in the range 00-69 are converted to 2000-2069.
-     * */
-    private static final DateTimeFormatter STRICT_DATE_FORMATTER =
-            unixDatetimeStrictFormatter("%Y-%m-%e", false);
-    private static final DateTimeFormatter STRICT_DATE_FORMATTER_TWO_DIGIT =
-            unixDatetimeStrictFormatter("%y-%m-%e", false);
-    private static final DateTimeFormatter STRICT_DATE_NO_SPLIT_FORMATTER =
-            unixDatetimeStrictFormatter("%Y%m%e", true);
-
-    // isTwoDigit, withMs, withSplitT, withSec -> formatter
-    private static final DateTimeFormatter[][][][] DATETIME_FORMATTERS = new DateTimeFormatter[2][2][2][2];
-
-    static {
-        // isTwoDigit, withMs, withSplitT, withSec -> formatter
-        DATETIME_FORMATTERS[0][0][0][0] = unixDatetimeStrictFormatter("%Y-%m-%e %H:%i", false);
-        DATETIME_FORMATTERS[0][0][0][1] = unixDatetimeStrictFormatter("%Y-%m-%e %H:%i:%s", false);
-        DATETIME_FORMATTERS[0][0][1][0] = unixDatetimeStrictFormatter("%Y-%m-%eT%H:%i", false);
-        DATETIME_FORMATTERS[0][0][1][1] = unixDatetimeStrictFormatter("%Y-%m-%eT%H:%i:%s", false);
-        DATETIME_FORMATTERS[0][1][0][1] = unixDatetimeStrictFormatter("%Y-%m-%e %H:%i:%s.%f", false);
-        DATETIME_FORMATTERS[0][1][1][1] = unixDatetimeStrictFormatter("%Y-%m-%eT%H:%i:%s.%f", false);
-        DATETIME_FORMATTERS[1][0][0][0] = unixDatetimeStrictFormatter("%y-%m-%e %H:%i", false);
-        DATETIME_FORMATTERS[1][0][0][1] = unixDatetimeStrictFormatter("%y-%m-%e %H:%i:%s", false);
-        DATETIME_FORMATTERS[1][0][1][0] = unixDatetimeStrictFormatter("%y-%m-%eT%H:%i", false);
-        DATETIME_FORMATTERS[1][0][1][1] = unixDatetimeStrictFormatter("%y-%m-%eT%H:%i:%s", false);
-        DATETIME_FORMATTERS[1][1][0][1] = unixDatetimeStrictFormatter("%y-%m-%e %H:%i:%s.%f", false);
-        DATETIME_FORMATTERS[1][1][1][1] = unixDatetimeStrictFormatter("%y-%m-%eT%H:%i:%s.%f", false);
-    }
 
     public static String formatDateTimeUnix(LocalDateTime dateTime) {
         if (dateTime == null) {
@@ -127,38 +96,15 @@ public class DateUtils {
     }
 
     public static LocalDateTime parseStrictDateTime(String str) {
-        if (str == null || str.length() < 5) {
+        if (str == null) {
             throw new IllegalArgumentException("Invalid datetime string: " + str);
         }
         if (str.endsWith("Z") || str.endsWith("]")) {
             return parseIsoZonedDateTimeString(str);
         } else if (str.contains("+")) {
             return parseOffsetDateTimeString(str);
-        } else if (str.contains(":")) {
-            // datetime
-            int isTwoDigit = str.split("-")[0].length() == 2 ? 1 : 0;
-            int withSec = str.split(":").length > 2 ? 1 : 0;
-            int withMs = str.contains(".") ? 1 : 0;
-            int withSplitT = str.contains("T") ? 1 : 0;
-            DateTimeFormatter formatter = DATETIME_FORMATTERS[isTwoDigit][withMs][withSplitT][withSec];
-            return parseStringWithDefaultHSM(str, formatter);
-        } else {
-            // date
-            DateTimeFormatter formatter;
-            if (str.split("-")[0].length() == 2) {
-                formatter = STRICT_DATE_FORMATTER_TWO_DIGIT;
-            } else if (str.split("-").length == 3) {
-                formatter = STRICT_DATE_FORMATTER;
-            } else if (str.length() == 8) {
-                // 20200202
-                formatter = STRICT_DATE_NO_SPLIT_FORMATTER;
-            } else if (str.length() == 14) {
-                formatter = DATE_TIME_S_FORMATTER_UNIX;
-            } else {
-                formatter = STRICT_DATE_FORMATTER;
-            }
-            return parseStringWithDefaultHSM(str, formatter);
         }
+        return parseDateTimeLikeBE(str);
     }
 
     private static LocalDateTime parseIsoZonedDateTimeString(String datetime) {
@@ -171,6 +117,294 @@ public class DateUtils {
         OffsetDateTime offsetDateTime = OffsetDateTime.parse(datetime, DateTimeFormatter.ISO_OFFSET_DATE_TIME);
         ZonedDateTime localDateTimeWithZone = offsetDateTime.atZoneSameInstant(ZoneId.systemDefault());
         return localDateTimeWithZone.toLocalDateTime();
+    }
+
+    // Mirrors BE DAYS_IN_MONTH, indexed by [leap][month].
+    private static final int[][] DAYS_IN_MONTH = {
+            {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31},
+            {0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}};
+    private static final int[] POW10 = {1, 10, 100, 1000, 10000, 100000, 1000000};
+
+    /**
+     * Parses a datetime string without a zone the way the BE casts VARCHAR to DATETIME
+     * ({@code date::from_string_to_datetime} in be/src/types/time_types.cpp): an ISO fast path,
+     * then the generic MySQL-compatible parser. Constant folding must accept every string the BE
+     * accepts, otherwise the cast stays in the plan and partition pruning is lost.
+     * <p>
+     * One deliberate difference: the BE silently ignores some characters it cannot parse
+     * (e.g. {@code '2026-11-18 12:00:00abc'}). This method rejects them, so such a cast is left to the BE
+     * instead of being folded. Strings the BE casts to NULL (see {@link #isDateWithBadTimeSeparatorLikeBE})
+     * are rejected too. Fraction digits beyond the sixth are truncated like the BE does.
+     */
+    public static LocalDateTime parseDateTimeLikeBE(String str) {
+        int begin = 0;
+        int end = str.length();
+        for (int i = 0; i < end; i++) {
+            // The BE parses UTF-8 bytes: a non-ASCII character is several bytes, never a digit, separator or
+            // space, so the BE never reads such a string fully (e.g. it returns NULL for '2026年11月18').
+            if (str.charAt(i) >= 128) {
+                throw parseError(str, i);
+            }
+        }
+        while (begin < end && isSpaceLikeBE(str.charAt(begin))) {
+            begin++;
+        }
+        while (begin < end && isSpaceLikeBE(str.charAt(end - 1))) {
+            end--;
+        }
+        if (end - begin < 10 || !isDateFastPath(str, begin)) {
+            return parseDateTimeGeneric(str, begin, end);
+        }
+        int year = digitsValue(str, begin, 4);
+        int month = digitsValue(str, begin + 5, 2);
+        int day = digitsValue(str, begin + 8, 2);
+        if (!isValidDate(year, month, day)) {
+            return parseDateTimeGeneric(str, begin, end);
+        }
+        if (end - begin == 10) {
+            return LocalDateTime.of(year, month, day, 0, 0);
+        }
+
+        int timePos;
+        char sep = str.charAt(begin + 10);
+        if (sep == 'T') {
+            timePos = begin + 11;
+        } else if (isSpaceLikeBE(sep)) {
+            timePos = begin + 10;
+            while (timePos < end && isSpaceLikeBE(str.charAt(timePos))) {
+                timePos++;
+            }
+        } else {
+            // The BE returns NULL here, see isDateWithBadTimeSeparatorLikeBE.
+            throw parseError(str, begin + 10);
+        }
+        if (timePos == end) {
+            return LocalDateTime.of(year, month, day, 0, 0);
+        }
+        if (end - timePos < 8 || !isTimeFastPath(str, timePos)) {
+            return parseDateTimeGeneric(str, begin, end);
+        }
+        int hour = digitsValue(str, timePos, 2);
+        int minute = digitsValue(str, timePos + 3, 2);
+        int second = digitsValue(str, timePos + 6, 2);
+        if (hour > 23 || minute > 59 || second > 59) {
+            return parseDateTimeGeneric(str, begin, end);
+        }
+
+        int pos = timePos + 8;
+        int micro = 0;
+        if (pos < end && str.charAt(pos) == '.') {
+            pos++;
+            int digits = 0;
+            while (pos < end && isDigit(str.charAt(pos)) && digits < 6) {
+                micro = micro * 10 + (str.charAt(pos++) - '0');
+                digits++;
+            }
+            micro *= POW10[6 - digits];
+            if (pos < end && str.charAt(pos) != 'Z') {
+                // More than six fraction digits or trailing text: the BE retries with the generic parser.
+                return parseDateTimeGeneric(str, begin, end);
+            }
+        }
+        // The BE ignores a 'Z' (and anything after it) here; only a trailing 'Z' is accepted.
+        if (pos < end && !(str.charAt(pos) == 'Z' && pos + 1 == end)) {
+            if (str.charAt(pos) == 'Z') {
+                throw parseError(str, pos + 1);
+            }
+            return parseDateTimeGeneric(str, begin, end);
+        }
+        return LocalDateTime.of(year, month, day, hour, minute, second, micro * 1000);
+    }
+
+    /**
+     * Whether the BE casts {@code str} to NULL because a valid {@code YYYY-MM-DD} prefix is followed by
+     * something other than {@code 'T'} or spaces, e.g. {@code '2026-11-18X12:00:00'} or {@code '2026-11-18abc'}
+     * ({@code date::from_string_to_datetime} in be/src/types/time_types.cpp).
+     */
+    public static boolean isDateWithBadTimeSeparatorLikeBE(String str) {
+        int begin = 0;
+        int end = str.length();
+        while (begin < end && isSpaceLikeBE(str.charAt(begin))) {
+            begin++;
+        }
+        while (begin < end && isSpaceLikeBE(str.charAt(end - 1))) {
+            end--;
+        }
+        if (end - begin <= 10) {
+            return false;
+        }
+        // The BE reads UTF-8 bytes: positions only match when the prefix up to the separator is ASCII.
+        for (int i = begin; i <= begin + 10; i++) {
+            if (str.charAt(i) >= 128) {
+                return false;
+            }
+        }
+        if (!isDateFastPath(str, begin)) {
+            return false;
+        }
+        if (!isValidDate(digitsValue(str, begin, 4), digitsValue(str, begin + 5, 2), digitsValue(str, begin + 8, 2))) {
+            return false;
+        }
+        char sep = str.charAt(begin + 10);
+        return sep != 'T' && !isSpaceLikeBE(sep);
+    }
+
+    // Port of BE date::from_string. Fields: year, month, day, hour, minute, second, microsecond.
+    private static LocalDateTime parseDateTimeGeneric(String str, int begin, int end) {
+        final int maxDateParts = 8;
+        // Only a date-time separator (after field 2) and the part after microseconds (field 6) may contain spaces.
+        final int allowSpaceMask = 4 | 64;
+        int[] dateVal = new int[maxDateParts];
+        int[] dateLen = new int[maxDateParts];
+
+        int ptr = begin;
+        if (ptr == end || !isDigit(str.charAt(ptr))) {
+            throw parseError(str, ptr);
+        }
+        int pos = ptr;
+        while (pos < end && (isDigit(str.charAt(pos)) || str.charAt(pos) == 'T')) {
+            pos++;
+        }
+        int yearLen = 4;
+        int digits = pos - ptr;
+        boolean isIntervalFormat = false;
+        // MySQL compatible: YYYYMMDD / YYYYMMDDHHMMSS use four-digit years, other digit runs two-digit years.
+        if (pos == end || str.charAt(pos) == '.') {
+            yearLen = (digits == 4 || digits == 8 || digits >= 14) ? 4 : 2;
+            isIntervalFormat = true;
+        }
+
+        int fieldIdx = 0;
+        int fieldLen = yearLen;
+        while (ptr < end && isDigit(str.charAt(ptr)) && fieldIdx < maxDateParts - 1) {
+            int start = ptr;
+            long value = 0;
+            boolean scanToDelim = !isIntervalFormat && fieldIdx != 6;
+            while (ptr < end && isDigit(str.charAt(ptr)) && (scanToDelim || fieldLen-- > 0)) {
+                value = value * 10 + (str.charAt(ptr++) - '0');
+                if (value > 999999L) {
+                    throw parseError(str, start);
+                }
+            }
+            dateVal[fieldIdx] = (int) value;
+            dateLen[fieldIdx] = ptr - start;
+            fieldLen = 2;
+            if (fieldIdx == 6) {
+                // Not in the BE, which stops at the sixth fraction digit and ignores the rest of the string:
+                // consume (truncate) the extra fraction digits here so the trailing check below still applies.
+                while (ptr < end && isDigit(str.charAt(ptr))) {
+                    ptr++;
+                }
+            }
+
+            if (ptr == end) {
+                fieldIdx++;
+                break;
+            }
+            if (fieldIdx == 2 && str.charAt(ptr) == 'T') {
+                // YYYYMMDDTHHMMSS: skip 'T'.
+                ptr++;
+                fieldIdx++;
+                continue;
+            }
+            if (fieldIdx == 5) {
+                if (str.charAt(ptr) == '.') {
+                    ptr++;
+                    fieldLen = 6;
+                } else if (isDigit(str.charAt(ptr))) {
+                    fieldIdx++;
+                    break;
+                }
+                fieldIdx++;
+                continue;
+            }
+            while (ptr < end && (isPunctLikeBE(str.charAt(ptr)) || isSpaceLikeBE(str.charAt(ptr)))) {
+                if (isSpaceLikeBE(str.charAt(ptr)) && ((1 << fieldIdx) & allowSpaceMask) == 0) {
+                    throw parseError(str, ptr);
+                }
+                ptr++;
+            }
+            fieldIdx++;
+        }
+        if (fieldIdx < 3) {
+            throw parseError(str, ptr);
+        }
+        if (ptr != end) {
+            // The BE ignores the rest of the string here.
+            throw parseError(str, ptr);
+        }
+        if (!isIntervalFormat) {
+            yearLen = dateLen[0];
+        }
+
+        int year = dateVal[0];
+        int micro = dateVal[6];
+        if (micro != 0 && dateLen[6] < 6) {
+            micro *= POW10[6 - dateLen[6]];
+        }
+        if (yearLen == 2) {
+            year += year < 70 ? 2000 : 1900;
+        }
+        if (year > 9999 || !isValidDate(year, dateVal[1], dateVal[2])) {
+            throw parseError(str, begin);
+        }
+        if (fieldIdx > 3 && (dateVal[3] > 23 || dateVal[4] > 59 || dateVal[5] > 59)) {
+            throw parseError(str, begin);
+        }
+        return LocalDateTime.of(year, dateVal[1], dateVal[2], dateVal[3], dateVal[4], dateVal[5], micro * 1000);
+    }
+
+    // YYYY?MM?DD where '?' is any non-digit.
+    private static boolean isDateFastPath(String str, int p) {
+        for (int i = 0; i < 10; i++) {
+            if (isDigit(str.charAt(p + i)) == (i == 4 || i == 7)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // HH:MM:SS
+    private static boolean isTimeFastPath(String str, int p) {
+        for (int i = 0; i < 8; i++) {
+            char c = str.charAt(p + i);
+            if ((i == 2 || i == 5) ? c != ':' : !isDigit(c)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static int digitsValue(String str, int p, int n) {
+        int v = 0;
+        for (int i = 0; i < n; i++) {
+            v = v * 10 + (str.charAt(p + i) - '0');
+        }
+        return v;
+    }
+
+    // Like BE date::is_leap: year 0 is not a leap year.
+    private static boolean isValidDate(int year, int month, int day) {
+        boolean leap = year % 4 == 0 && (year % 100 != 0 || (year % 400 == 0 && year != 0));
+        return month >= 1 && month <= 12 && day >= 1 && day <= DAYS_IN_MONTH[leap ? 1 : 0][month];
+    }
+
+    private static boolean isDigit(char c) {
+        return c >= '0' && c <= '9';
+    }
+
+    // C isspace: ' ', \t, \n, \v, \f, \r.
+    private static boolean isSpaceLikeBE(char c) {
+        return c == ' ' || (c >= 9 && c <= 13);
+    }
+
+    // C ispunct in the "C" locale: printable ASCII that is neither alphanumeric nor space.
+    private static boolean isPunctLikeBE(char c) {
+        return c > ' ' && c < 127 && !Character.isLetterOrDigit(c);
+    }
+
+    private static DateTimeParseException parseError(String str, int index) {
+        return new DateTimeParseException("Invalid datetime string: " + str, str, index);
     }
 
     public static DateTimeFormatter probeFormat(String dateTimeStr) {
@@ -240,10 +474,6 @@ public class DateUtils {
         return unixDatetimeFormatBuilder(pattern, isOutputFormat).toFormatter();
     }
 
-    private static DateTimeFormatter unixDatetimeStrictFormatter(String pattern, boolean isOutputFormat) {
-        return unixDatetimeFormatBuilder(pattern, isOutputFormat).toFormatter().withResolverStyle(ResolverStyle.STRICT);
-    }
-
     public static DateTimeFormatterBuilder unixDatetimeFormatBuilder(String pattern, boolean isOutputFormat) {
         DateTimeFormatterBuilder builder = new DateTimeFormatterBuilder();
         boolean escaped = false;
@@ -255,24 +485,16 @@ public class DateUtils {
                         builder.appendValue(ChronoField.MONTH_OF_YEAR, 1, 2, SignStyle.NORMAL);
                         break;
                     case 'm': // %m Month, numeric (00..12)
-                        if (isOutputFormat) {
-                            builder.appendValue(ChronoField.MONTH_OF_YEAR, 2);
-                        } else {
-                            builder.appendValue(ChronoField.MONTH_OF_YEAR, 1, 2, SignStyle.NORMAL);
-                        }
+                        appendTwoDigitValue(builder, ChronoField.MONTH_OF_YEAR, isOutputFormat);
                         break;
                     case 'd': // %d Day of the month, numeric (00..31)
-                        if (isOutputFormat) {
-                            builder.appendValue(ChronoField.DAY_OF_MONTH, 2);
-                        } else {
-                            builder.appendValue(ChronoField.DAY_OF_MONTH, 1, 2, SignStyle.NORMAL);
-                        }
+                        appendTwoDigitValue(builder, ChronoField.DAY_OF_MONTH, isOutputFormat);
                         break;
                     case 'e': // %e Day of the month, numeric (0..31)
                         builder.appendValue(ChronoField.DAY_OF_MONTH, 1, 2, SignStyle.NORMAL);
                         break;
-                    case 'H': // %H Hour (00..23)
-                        builder.appendValue(ChronoField.HOUR_OF_DAY, 2);
+                    case 'H': // %H Hour (00..23). 
+                        appendTwoDigitValue(builder, ChronoField.HOUR_OF_DAY, isOutputFormat);
                         break;
                     case 'k': // %k Hour (0..23)
                         builder.appendValue(ChronoField.HOUR_OF_DAY, 1, 2, SignStyle.NORMAL);
@@ -285,19 +507,21 @@ public class DateUtils {
                         builder.appendValue(ChronoField.CLOCK_HOUR_OF_AMPM, 1, 2, SignStyle.NORMAL);
                         break;
                     case 'i': // %i Minutes, numeric (00..59)
-                        builder.appendValue(ChronoField.MINUTE_OF_HOUR, 2);
+                        appendTwoDigitValue(builder, ChronoField.MINUTE_OF_HOUR, isOutputFormat);
                         break;
                     case 'j': // %j Day of year (001..366)
                         builder.appendValue(ChronoField.DAY_OF_YEAR, 3);
                         break;
                     case 'S': // %S Seconds (00..59)
                     case 's': // %s Seconds (00..59)
-                        builder.appendValue(ChronoField.SECOND_OF_MINUTE, 2);
+                        appendTwoDigitValue(builder, ChronoField.SECOND_OF_MINUTE, isOutputFormat);
                         break;
                     case 'T': // %T Time, 24-hour (hh:mm:ss)
-                        builder.appendValue(ChronoField.HOUR_OF_DAY, 2).appendLiteral(':')
-                                .appendValue(ChronoField.MINUTE_OF_HOUR, 2).appendLiteral(':')
-                                .appendValue(ChronoField.SECOND_OF_MINUTE, 2);
+                        appendTwoDigitValue(builder, ChronoField.HOUR_OF_DAY, isOutputFormat);
+                        builder.appendLiteral(':');
+                        appendTwoDigitValue(builder, ChronoField.MINUTE_OF_HOUR, isOutputFormat);
+                        builder.appendLiteral(':');
+                        appendTwoDigitValue(builder, ChronoField.SECOND_OF_MINUTE, isOutputFormat);
                         break;
                     case 'v': // %v Week (01..53), where Monday is the first day of the week; used with %x
                         final WeekFields weekFields = WeekFields.of(DayOfWeek.MONDAY, 4);
@@ -349,5 +573,15 @@ public class DateUtils {
             }
         }
         return builder;
+    }
+
+    // Formatting pads to two digits; parsing also accepts one digit, like the BE.
+    private static void appendTwoDigitValue(DateTimeFormatterBuilder builder, ChronoField field,
+                                            boolean isOutputFormat) {
+        if (isOutputFormat) {
+            builder.appendValue(field, 2);
+        } else {
+            builder.appendValue(field, 1, 2, SignStyle.NORMAL);
+        }
     }
 }

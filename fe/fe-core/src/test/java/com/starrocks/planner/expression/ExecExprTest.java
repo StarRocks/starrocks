@@ -872,6 +872,32 @@ public class ExecExprTest {
     }
 
     @Test
+    public void testExplainArithmeticKeepsGrouping() {
+        ExecSlotRef a = makeSlotRef(1, 0, IntegerType.INT, false);
+        ExecSlotRef b = makeSlotRef(2, 0, IntegerType.INT, false);
+
+        assertEquals("(<slot 1> + 1) * 2", ExecExprExplain.explain(
+                arithmetic(ArithmeticExpr.Operator.MULTIPLY,
+                        arithmetic(ArithmeticExpr.Operator.ADD, a, makeIntLiteral(1)), makeIntLiteral(2))));
+        assertEquals("(<slot 1> * 2) + 1", ExecExprExplain.explain(
+                arithmetic(ArithmeticExpr.Operator.ADD,
+                        arithmetic(ArithmeticExpr.Operator.MULTIPLY, a, makeIntLiteral(2)), makeIntLiteral(1))));
+        assertEquals("<slot 1> - (<slot 2> - 1)", ExecExprExplain.explain(
+                arithmetic(ArithmeticExpr.Operator.SUBTRACT, a,
+                        arithmetic(ArithmeticExpr.Operator.SUBTRACT, b, makeIntLiteral(1)))));
+        assertEquals("(<slot 1> - <slot 2>) - 1", ExecExprExplain.explain(
+                arithmetic(ArithmeticExpr.Operator.SUBTRACT,
+                        arithmetic(ArithmeticExpr.Operator.SUBTRACT, a, b), makeIntLiteral(1))));
+        assertEquals("<slot 1> & (<slot 2> | 1)", ExecExprExplain.explain(
+                arithmetic(ArithmeticExpr.Operator.BITAND, a,
+                        arithmetic(ArithmeticExpr.Operator.BITOR, b, makeIntLiteral(1)))));
+    }
+
+    private static ExecArithmetic arithmetic(ArithmeticExpr.Operator op, ExecExpr left, ExecExpr right) {
+        return new ExecArithmetic(IntegerType.INT, op, new ArrayList<>(List.of(left, right)));
+    }
+
+    @Test
     public void testExplainIntLiteral() {
         ExecLiteral literal = makeIntLiteral(42);
         String explain = ExecExprExplain.explain(literal);
@@ -1806,6 +1832,17 @@ public class ExecExprTest {
         ExecArithmetic add = new ExecArithmetic(IntegerType.INT, ArithmeticExpr.Operator.ADD,
                 new ArrayList<>(List.of(left, right)));
         assertTrue(add.isSelfMonotonic());
+
+        for (ArithmeticExpr.Operator op :
+                List.of(ArithmeticExpr.Operator.DIVIDE, ArithmeticExpr.Operator.INT_DIVIDE)) {
+            ExecArithmetic divideByConstant = new ExecArithmetic(IntegerType.INT, op,
+                    new ArrayList<>(List.of(left, right)));
+            assertTrue(divideByConstant.isSelfMonotonic());
+
+            ExecArithmetic divideByColumn = new ExecArithmetic(IntegerType.INT, op,
+                    new ArrayList<>(List.of(right, left)));
+            assertFalse(divideByColumn.isSelfMonotonic());
+        }
     }
 
     @Test

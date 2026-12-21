@@ -418,6 +418,22 @@ struct TQueryOptions {
   222: optional i64 topn_back_pressure_num_rows = 1024;
   223: optional i64 topn_back_pressure_throttle_time_ms = 8;
   224: optional i64 topn_back_pressure_throttle_time_upper_bound_ms = 100;
+
+  // The lake prepared-physical-split scan treats an oversized tablet as a long-tail straggler (and splits
+  // it even when the scan-range count already reaches pipeline_dop) once its rows exceed this ratio times
+  // the per-driver ideal share. Only affects enable_lake_prepared_physical_split_scan. Default 1.5.
+  225: optional double lake_tablet_internal_parallel_skew_split_ratio = 1.5;
+
+  // Maximum number of elements in an array produced by an array function. The query fails once an
+  // array exceeds it. Only array_agg enforces it so far. <=0 disables the limit. Default 0.
+  226: optional i64 max_array_length = 0;
+
+  // Whether an exchange sink bounds the memory of the partial chunks it buffers while shuffling
+  // (BE config exchange_sink_buffer_flush_threshold_bytes is the threshold).
+  227: optional bool enable_exchange_sink_buffer_flush = true;
+
+  // When false, sleep() returns at once without sleeping (session variable enable_sleep_function).
+  228: optional bool enable_sleep_function = true;
 }
 
 // A scan range plus the parameters needed to execute that scan.
@@ -602,6 +618,26 @@ struct TExecPlanFragmentResult {
   // short circuit optimization on `select limit`
   // scan nodes that don't need any scan ranges.
   2: optional list<i32> closed_scan_nodes;
+
+  // Runtime filters that have arrived at the scan nodes of this request, complete, summarized so the FE can skip
+  // the files they rule out before it builds their scan ranges.
+  3: optional list<TScanRuntimeFilterSummary> runtime_filter_summaries;
+}
+
+// The min/max of a complete runtime filter probed by a scan: of an integer, DATE or DATETIME slot in min_value and
+// max_value, in the encoding of an INT_LITERAL TExprMinMaxValue (integers as is, a date as days and a datetime as
+// microseconds since the Unix epoch); of a VARCHAR slot in min_string_value and max_string_value, the bytes.
+struct TScanRuntimeFilterSummary {
+  1: optional i32 node_id
+  2: optional i32 filter_id
+  3: optional i32 slot_id
+  4: optional bool has_null
+  // the filter passes no non-null value
+  5: optional bool empty
+  6: optional i64 min_value
+  7: optional i64 max_value
+  8: optional binary min_string_value
+  9: optional binary max_string_value
 }
 
 struct TExecBatchPlanFragmentsParams {

@@ -37,6 +37,7 @@ import com.starrocks.connector.elasticsearch.EsUtil;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.RunMode;
 import com.starrocks.server.TemporaryTableMgr;
 import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.ColumnDef;
@@ -69,6 +70,7 @@ import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.TypeDef;
 import com.starrocks.sql.common.EngineType;
 import com.starrocks.sql.common.MetaUtils;
+import com.starrocks.type.GeoType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
@@ -91,6 +93,14 @@ public class CreateTableAnalyzer {
     private static final Logger LOG = LoggerFactory.getLogger(CreateTableAnalyzer.class);
 
     public static void analyze(CreateTableStmt statement, ConnectContext context) {
+        analyze(statement, context, false);
+    }
+
+    static void analyzeForCtas(CreateTableStmt statement, ConnectContext context) {
+        analyze(statement, context, true);
+    }
+
+    private static void analyze(CreateTableStmt statement, ConnectContext context, boolean fromCtas) {
         TableRef tableRef = statement.getTableRef();
         if (tableRef == null) {
             throw new SemanticException("Table reference cannot be null");
@@ -105,15 +115,23 @@ public class CreateTableAnalyzer {
         final String tableName = tableRef.getTableName();
         FeNameFormat.checkTableName(tableName);
 
-        Database dbObj = GlobalStateMgr.getCurrentState().getMetadataMgr().getDb(context, catalogName, db);
+        // A CTAS into an external catalog had both answers fetched before the meta lock; see
+        // QueryAnalyzer#analyzeExternalTablesOnly. Anything else, or a miss, asks the catalog here.
+        PreResolvedState.CreateTarget preResolved = context.getPreResolvedState().take(
+                PreResolvedState.CREATE_TARGET, com.starrocks.catalog.TableName.fromTableRef(tableRef));
+        Database dbObj = preResolved != null ? preResolved.db()
+                : GlobalStateMgr.getCurrentState().getMetadataMgr().getDb(context, catalogName, db);
         if (dbObj == null) {
             ErrorReport.reportSemanticException(ErrorCode.ERR_BAD_DB_ERROR, db);
         }
         if (statement instanceof CreateTemporaryTableStmt) {
             analyzeTemporaryTable(statement, context, catalogName, dbObj, tableName);
-        } else {
-            if (GlobalStateMgr.getCurrentState().getMetadataMgr()
-                    .tableExists(context, catalogName, db, tableName) && !statement.isSetIfNotExists()) {
+        } else if (!ConnectorType.PAIMON.getName().equalsIgnoreCase(
+                GlobalStateMgr.getCurrentState().getCatalogMgr().getCatalogType(catalogName))) {
+            // Paimon creation checks the native catalog; a cached positive may refer to an externally dropped table.
+            boolean tableExists = preResolved != null ? preResolved.tableExists()
+                    : GlobalStateMgr.getCurrentState().getMetadataMgr().tableExists(context, catalogName, db, tableName);
+            if (tableExists && !statement.isSetIfNotExists()) {
                 ErrorReport.reportSemanticException(ErrorCode.ERR_TABLE_EXISTS_ERROR, tableName);
             }
         }
@@ -128,7 +146,7 @@ public class CreateTableAnalyzer {
         analyzePartitionDesc(statement);
         analyzeDistributionDesc(statement);
         analyzeSortKeys(statement); // analyzeSortKeys must be called after analyzeDistributionDesc
-        analyzeColumnRef(statement, catalogName);
+        analyzeColumnRef(statement, catalogName, fromCtas);
 
         if (statement.isHasGeneratedColumn()) {
             analyzeGeneratedColumn(statement, context);
@@ -193,7 +211,27 @@ public class CreateTableAnalyzer {
             throw new SemanticException("temporary table only support olap engine");
         }
 
+        if (engineName.equalsIgnoreCase(Table.TableType.PAIMON.name())) {
+            PaimonCreateTableAnalyzer.analyzeProperties(stmt);
+        }
+
         stmt.setEngineName(engineName.toLowerCase());
+    }
+
+    static void applyCtasDefaultProperties(CreateTableStmt stmt) {
+        // Paimon uses PROPERTIES for native table options.
+        if (stmt.getEngineName().equalsIgnoreCase(Table.TableType.PAIMON.name())) {
+            return;
+        }
+
+        Map<String, String> properties = stmt.getProperties();
+        if (properties == null) {
+            properties = Maps.newHashMap();
+            stmt.setProperties(properties);
+        }
+        if (!properties.containsKey(PropertyAnalyzer.PROPERTIES_REPLICATION_NUM)) {
+            properties.put(PropertyAnalyzer.PROPERTIES_REPLICATION_NUM, String.valueOf(RunMode.defaultReplicationNum()));
+        }
     }
 
     private static void analyzeCharsetName(CreateTableStmt stmt) {
@@ -236,8 +274,9 @@ public class CreateTableAnalyzer {
         }
     }
 
-    private static void analyzeColumnRef(CreateTableStmt statement, String catalogName) {
+    private static void analyzeColumnRef(CreateTableStmt statement, String catalogName, boolean fromCtas) {
         String engineName = statement.getEngineName();
+        boolean isPaimon = engineName.equalsIgnoreCase(Table.TableType.PAIMON.name());
         KeysDesc keysDesc = statement.getKeysDesc();
         List<ColumnDef> columnDefs = statement.getColumnDefs();
 
@@ -248,6 +287,9 @@ public class CreateTableAnalyzer {
 
         List<Column> columns = new ArrayList<>();
         for (ColumnDef columnDef : columnDefs) {
+            if (isPaimon) {
+                PaimonCreateTableAnalyzer.analyzeColumnDef(columnDef);
+            }
             try {
                 String name = columnDef.getName();
                 boolean isAllowNull = columnDef.isAllowNull();
@@ -260,7 +302,12 @@ public class CreateTableAnalyzer {
                                 "We strongly recommend that you use catalog to access external data", name));
                     }
                 }
-                ColumnDefAnalyzer.analyze(columnDef, statement.isOlapEngine());
+                boolean allowNativeGeo = Config.enable_experimental_geo_table
+                        && (columnDef.isExplicitSqlType() || (fromCtas && columnDef.getType() instanceof GeoType));
+                if (allowNativeGeo && columnDef.getType() instanceof GeoType) {
+                    validateNativeGeoColumn(statement, catalogName, columnDef);
+                }
+                ColumnDefAnalyzer.analyze(columnDef, statement.isOlapEngine(), allowNativeGeo);
             } catch (AnalysisException e) {
                 LOG.error("Column definition analyze failed.", e);
                 throw new SemanticException(e.getMessage());
@@ -276,7 +323,8 @@ public class CreateTableAnalyzer {
                 throw new SemanticException(engineName + " external table don't support complex type", columnDef.getPos());
             }
 
-            if (!statement.isOlapEngine() && !engineName.equalsIgnoreCase(Table.TableType.HIVE.name())) {
+            if (!statement.isOlapEngine() && !engineName.equalsIgnoreCase(Table.TableType.HIVE.name())
+                    && !isPaimon) {
                 columnDef.setIsKey(true);
             }
 
@@ -309,8 +357,32 @@ public class CreateTableAnalyzer {
         statement.setColumns(columns);
     }
 
+    private static void validateNativeGeoColumn(CreateTableStmt stmt, String catalogName, ColumnDef column) {
+        if (!stmt.isOlapEngine() || stmt.isExternal() || !CatalogMgr.isInternalCatalog(catalogName)
+                || stmt instanceof CreateTemporaryTableStmt) {
+            throw new SemanticException("Native GEO columns require a permanent internal OLAP table", column.getPos());
+        }
+        if (stmt.getKeysDesc().getKeysType() != KeysType.DUP_KEYS) {
+            throw new SemanticException("Native GEO columns require a DUPLICATE KEY table", column.getPos());
+        }
+        if (column.isGeneratedColumn()) {
+            throw new SemanticException("Generated columns cannot have a native GEO type", column.getPos());
+        }
+        if (!column.isAllowNull() && !column.isKey()) {
+            throw new SemanticException("Native GEO value columns must be nullable", column.getPos());
+        }
+        ColumnDef.DefaultValueDef defaultValue = column.getDefaultValueDef();
+        if (defaultValue.isSet && defaultValue != ColumnDef.DefaultValueDef.NULL_DEFAULT_VALUE) {
+            throw new SemanticException("Native GEO columns only support DEFAULT NULL", column.getPos());
+        }
+    }
+
     private static void analyzeKeysDesc(CreateTableStmt stmt) {
         KeysDesc keysDesc = stmt.getKeysDesc();
+        if (stmt.getEngineName().equalsIgnoreCase(Table.TableType.PAIMON.name())) {
+            PaimonCreateTableAnalyzer.analyzeKeysDesc(stmt);
+            return;
+        }
         if (!stmt.isOlapEngine()) {
             // mysql, broker, iceberg, hudi and hive do not need key desc
             if (keysDesc != null) {
@@ -446,6 +518,9 @@ public class CreateTableAnalyzer {
 
     // analyzeSortKeys must be called after analyzeDistributionDesc
     private static void analyzeSortKeys(CreateTableStmt stmt) {
+        if (stmt.getEngineName().equalsIgnoreCase(Table.TableType.PAIMON.name())) {
+            PaimonCreateTableAnalyzer.analyzeSortKeys(stmt);
+        }
         if (!stmt.isOlapEngine() || stmt.getOrderByElements() == null) {
             return;
         }
@@ -494,12 +569,23 @@ public class CreateTableAnalyzer {
                 }
 
                 if (keysType == KeysType.PRIMARY_KEYS && !keyColIdxes.equals(sortKeyIdxes)) {
-                    throw new SemanticException("The sort columns must be same with primary key columns " +
-                                                "and the order must be consistent");
+                    Map<String, String> properties = stmt.getProperties();
+                    boolean fileBundling = properties == null ? Config.enable_file_bundling
+                            : Boolean.parseBoolean(properties.getOrDefault(
+                                    PropertyAnalyzer.PROPERTIES_FILE_BUNDLING,
+                                    Boolean.toString(Config.enable_file_bundling)));
+                    if (!fileBundling) {
+                        throw new SemanticException("Range-distributed primary key tables with ORDER BY different "
+                                + "from the primary key require file_bundling=true");
+                    }
                 } else if (keysType != KeysType.PRIMARY_KEYS &&
                                 !new HashSet<>(keyColIdxes).equals(new HashSet<>(sortKeyIdxes))) {
                     throw new SemanticException("The sort columns must be same with key columns");
                 }
+            } else {
+                // A range-distributed duplicate key table's sort key defines the tablet range
+                // boundaries; every sort key column type must be encodable as a key on the BE.
+                checkSortKeyTypesEncodable(orderByElements, columnDefs, columnNames);
             }
         } else {
             // we should check sort key column type if table is primary key table
@@ -523,7 +609,9 @@ public class CreateTableAnalyzer {
                     }
                 }
             } else if (keysType == KeysType.DUP_KEYS) {
-                // sort key column of duplicate table has no limitation
+                // A duplicate key table's sort key columns are encoded on the BE (short-key index)
+                // regardless of distribution, so their types must be BE-encodable here too.
+                checkSortKeyTypesEncodable(orderByElements, columnDefs, columnNames);
             } else if (keysType == KeysType.AGG_KEYS || keysType == KeysType.UNIQUE_KEYS) {
                 List<Integer> sortKeyIdxes = Lists.newArrayList();
                 for (OrderByElement orderByElement : orderByElements) {
@@ -562,6 +650,39 @@ public class CreateTableAnalyzer {
         }
     }
 
+    // Reject sort key (ORDER BY) columns whose type the BE cannot encode as a key. Sort key columns
+    // are written into the short-key index via an order-preserving KeyCoder; a type without a key
+    // coder (JSON, complex, floating-point, metric, variant, and TIME) would crash the BE encoder,
+    // so fail cleanly at CREATE TABLE instead. Column resolution is case-insensitive to match
+    // OlapTableFactory.
+    private static void checkSortKeyTypesEncodable(List<OrderByElement> orderByElements,
+                                                   List<ColumnDef> columnDefs, List<String> columnNames) {
+        for (OrderByElement orderByElement : orderByElements) {
+            Expr expr = orderByElement.getExpr();
+            String column = expr instanceof SlotRef ? ((SlotRef) expr).getColumnName() : null;
+            if (column == null) {
+                throw new SemanticException("Unknown column '%s' in order by clause",
+                        ExprToSql.toSql(orderByElement.getExpr()));
+            }
+            int idx = -1;
+            for (int i = 0; i < columnNames.size(); i++) {
+                if (columnNames.get(i).equalsIgnoreCase(column)) {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx == -1) {
+                throw new SemanticException("Column '%s' does not exist", column);
+            }
+            ColumnDef cd = columnDefs.get(idx);
+            Type t = cd.getType();
+            if (!t.canDistributedBy()) {
+                throw new SemanticException(
+                        "Sort key column[" + cd.getName() + "] type not supported: " + t.toSql());
+            }
+        }
+    }
+
     public static void analyzeMultiExprsPartition(CreateTableStmt stmt, TableName tableName) {
         PartitionDesc partitionDesc = stmt.getPartitionDesc();
         if (partitionDesc == null || !(partitionDesc instanceof ListPartitionDesc)) {
@@ -573,6 +694,11 @@ public class CreateTableAnalyzer {
         }
         List<ParseNode> multiDescList = listPartitionDesc.getMultiDescList();
         if (multiDescList == null || multiDescList.isEmpty()) {
+            return;
+        }
+        // Leave unsupported Paimon expressions intact for analyzePartitionDesc instead of generating columns.
+        if (stmt.getEngineName().equalsIgnoreCase(Table.TableType.PAIMON.name())
+                && multiDescList.stream().anyMatch(node -> !(node instanceof Identifier))) {
             return;
         }
         List<ColumnDef> columnDefs = stmt.getColumnDefs();
@@ -671,11 +797,24 @@ public class CreateTableAnalyzer {
                 }
             }
         } else {
-            if (engineName.equalsIgnoreCase(Table.TableType.ELASTICSEARCH.name())) {
+            if (engineName.equalsIgnoreCase(Table.TableType.PAIMON.name())) {
+                PaimonCreateTableAnalyzer.analyzePartitionDesc(stmt);
+            } else if (engineName.equalsIgnoreCase(Table.TableType.ELASTICSEARCH.name())) {
                 EsUtil.analyzePartitionDesc(partitionDesc);
-            } else if (engineName.equalsIgnoreCase(Table.TableType.ICEBERG.name())
-                    || engineName.equalsIgnoreCase(Table.TableType.HIVE.name())) {
+            } else if (engineName.equalsIgnoreCase(Table.TableType.ICEBERG.name())) {
                 if (partitionDesc != null) {
+                    if (!(partitionDesc instanceof ListPartitionDesc)) {
+                        throw new SemanticException("Create iceberg table only supports PARTITION BY (column or transform, ...)",
+                                partitionDesc.getPos());
+                    }
+                    ((ListPartitionDesc) partitionDesc).analyzeExternalPartitionColumns(stmt.getColumnDefs(), engineName);
+                }
+            } else if (engineName.equalsIgnoreCase(Table.TableType.HIVE.name())) {
+                if (partitionDesc != null) {
+                    if (!(partitionDesc instanceof ListPartitionDesc)) {
+                        throw new SemanticException("Create hive table only supports PARTITION BY (column, ...)",
+                                partitionDesc.getPos());
+                    }
                     ((ListPartitionDesc) partitionDesc).analyzeExternalPartitionColumns(stmt.getColumnDefs(), engineName);
                 }
             } else {
@@ -694,10 +833,7 @@ public class CreateTableAnalyzer {
             Map<String, String> properties = stmt.getProperties();
             KeysDesc keysDesc = Preconditions.checkNotNull(stmt.getKeysDesc());
 
-            boolean enableRangeDistribution = Config.enable_range_distribution;
-            if (ConnectContext.get() != null && ConnectContext.get().getSessionVariable().isEnableRangeDistribution()) {
-                enableRangeDistribution = true;
-            }
+            boolean enableRangeDistribution = AnalyzerUtils.isEnableRangeDistribution(ConnectContext.get());
 
             if (enableRangeDistribution) {
                 if (distributionDesc == null) {
@@ -852,6 +988,8 @@ public class CreateTableAnalyzer {
                         new RelationFields(columns.stream().map(col -> new Field(
                                         col.getName(), col.getType(), tableNameObject, null))
                                 .collect(Collectors.toList()))), context);
+                AIFunctionUsageAnalyzer.verifyNoAIFunctions(
+                        expr, AIFunctionUsageAnalyzer.PlacementContext.GENERATED_COLUMN_EXPRESSION);
 
                 // check if contain aggregation
                 List<FunctionCallExpr> funcs = Lists.newArrayList();
@@ -903,6 +1041,9 @@ public class CreateTableAnalyzer {
     }
 
     public static void analyzeIndexDefs(CreateTableStmt statement) {
+        if (statement.getEngineName().equalsIgnoreCase(Table.TableType.PAIMON.name())) {
+            PaimonCreateTableAnalyzer.analyzeRollup(statement);
+        }
         List<IndexDef> indexDefs = statement.getIndexDefs();
 
         List<Column> columns = statement.getColumns();

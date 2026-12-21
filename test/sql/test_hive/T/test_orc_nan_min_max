@@ -1,0 +1,25 @@
+-- name: test_orc_nan_min_max
+-- An ORC writer keeps min = max = NaN when the first value of a row group is NaN; such bounds must not skip it.
+
+function: create_catalog("hive_orc_nan_${uuid0}", {"type": "hive", "hive.metastore.uris": "${hive_metastore_uris}"})
+set catalog hive_orc_nan_${uuid0};
+create database hive_db_${uuid0} properties ("location" = "${storage_root}/orc_nan_db_${uuid0}");
+use hive_db_${uuid0};
+
+-- written by the ORC C++ writer: rows (0, NaN, NaN), (1, 1, 1), (2, 10, 10), (3, 3, 3), every bound NaN
+create table t1(id int, x double, y float) properties("file_format"="orc", "location"="${storage_root}/orc_nan_db_${uuid0}/t1");
+shell: ${storage_cli} cp ./sql/test_hive/data/nan_first_value.orc ${storage_root}/orc_nan_db_${uuid0}/t1/nan_first_value.orc > /dev/null
+select id from t1 order by id;
+select id from t1 where x > 5 order by id;
+select id from t1 where x < 2 order by id;
+select id from t1 where x = 10 order by id;
+select id from t1 where x between 2 and 11 order by id;
+select id from t1 where y > 5 order by id;
+select id from t1 where y <= 3 order by id;
+
+drop table t1 force;
+drop database hive_db_${uuid0};
+drop catalog hive_orc_nan_${uuid0};
+set catalog default_catalog;
+
+shell: ${storage_cli} rm -rf ${storage_root}/orc_nan_db_${uuid0} >/dev/null || echo "exit 0" >/dev/null

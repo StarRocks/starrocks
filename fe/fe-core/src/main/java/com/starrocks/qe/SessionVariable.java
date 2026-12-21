@@ -56,6 +56,7 @@ import com.starrocks.common.util.TimeUtils;
 import com.starrocks.connector.ConnectorSinkShuffleMode;
 import com.starrocks.connector.ConnectorSinkSortScope;
 import com.starrocks.connector.PlanMode;
+import com.starrocks.connector.paimon.PaimonGlobalIndexMode;
 import com.starrocks.datacache.DataCachePopulateMode;
 import com.starrocks.monitor.unit.TimeValue;
 import com.starrocks.persist.gson.GsonUtils;
@@ -96,6 +97,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Type;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -125,6 +127,31 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
             }
         }
         SETTER_MAP = builder.build();
+    }
+
+    /**
+     * How a load may spread one tablet's write across compute nodes.
+     *
+     * <p>AUTO covers the one shape that has no other way to fill the cluster: a table on a
+     * range-bucket distribution whose partition still has fewer tablets than the load is worth
+     * writers -- i.e. pre-split did not run or did not manage to split. Every key type qualifies:
+     * rows sharing a key are routed by a hash of the key columns and so meet in one writer, which
+     * leaves nothing about the result depending on which node wrote which row, and therefore nothing
+     * to put to the user before turning it on.
+     *
+     * <p>A hash-bucket table is left to FORCE -- not because spreading it would be wrong, but
+     * because it can simply be given more buckets to fill the cluster.
+     */
+    public enum MultiNodeTabletWriteMode {
+        OFF,
+        AUTO,
+        FORCE
+    }
+
+    public enum PaimonReaderMode {
+        AUTO,
+        JNI,
+        NATIVE
     }
 
     public enum BinaryEncodingFormat {
@@ -245,6 +272,52 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String BINARY_ENCODING_FORMAT = "binary_encoding_format";
     public static final String BINARY_ENCODING_LEVEL = "binary_encoding_level";
 
+    /**
+     * Shared-data only. When on, a load writes each row into a delta writer on the compute node its
+     * sink instance already runs on, instead of sending it to the single node the tablet is assigned
+     * to. That both spreads a single tablet's write across the cluster and removes the network hop.
+     * <p>
+     * Only takes effect while a partition has fewer tablets than the width this load is actually
+     * spread over -- the smallest of the size-derived node count, lake_multi_node_write_max_nodes,
+     * and the alive compute nodes (createLocation's spreadsIndex). NOT the warehouse size: a load
+     * worth three writers landing on a five-tablet partition is already spread wider than it asked
+     * for, and above that width bucket-level parallelism already fills the cluster, so writing
+     * locally would give up read-side cache locality (a tablet has one owner and scans are
+     * scheduled to it) for nothing.
+     * <p>
+     * Rows sharing a key are not spread across nodes: an aggregate, unique or primary key table
+     * routes by a hash of the key columns, so all of a key's rows reach one node and resolve against
+     * each other in arrival order exactly as they do on the single-node path. A DUPLICATE KEY table
+     * keeps every row where it was produced, its rowset being the union of its segments.
+     */
+    public static final String LAKE_MULTI_NODE_TABLET_WRITE_MODE = "lake_multi_node_tablet_write_mode";
+
+    /**
+     * Upper bound on how many compute nodes may write ONE tablet. Every node in a tablet's location
+     * opens its own delta writer and produces its own segments, so a very wide warehouse would split
+     * one load into many small segments. Nodes left out still run their sink instance -- their rows
+     * travel, which is the behaviour that existed before this feature -- so the bound costs locality
+     * but never correctness. <= 0 means no bound (every alive compute node).
+     */
+    public static final String LAKE_MULTI_NODE_WRITE_MAX_NODES = "lake_multi_node_write_max_nodes";
+
+    /**
+     * How many bytes of a load one node should be given before another node is added to a tablet's
+     * write set. The node count is the estimated load size divided by this, then capped by
+     * lake_multi_node_write_max_nodes and by the number of alive compute nodes.
+     * <p>
+     * Spreading is not free: every node in a tablet's node list writes its own segments and emits its
+     * own partial txn log, and open/close reach every node in that list whether or not it ends up with
+     * any rows. So a small load spread wide pays one extra segment and one extra log per node and gets
+     * little back -- the measured speedup is ~1.35x at 5 GB against ~3x at 20-50 GB.
+     * <p>
+     * Which is why streaming ingest is refused outright rather than sized (OlapTableSink.
+     * writerNodeCount): stream and routine load set no estimate, so sizing them would fall back to
+     * lake_multi_node_write_max_nodes and hand the widest spread to the smallest, most frequent
+     * writes -- precisely the cost this knob exists to bound.
+     */
+    public static final String LAKE_MULTI_NODE_WRITE_BYTES_PER_NODE = "lake_multi_node_write_bytes_per_node";
+
     public static final String ENABLE_LOAD_PROFILE = "enable_load_profile";
     public static final String PROFILING = "profiling";
     public static final String SQL_MODE = "sql_mode";
@@ -304,6 +377,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String DYNAMIC_OVERWRITE = "dynamic_overwrite";
     public static final String ENABLE_CACHE_UDAF = "enable_cache_udaf";
     public static final String ENABLE_SPILL = "enable_spill";
+
+    public static final String ENABLE_LAKE_PREPARED_PHYSICAL_SPLIT_SCAN =
+            "enable_lake_prepared_physical_split_scan";
     public static final String ENABLE_SPILL_TO_REMOTE_STORAGE = "enable_spill_to_remote_storage";
     public static final String DISABLE_SPILL_TO_LOCAL_DISK = "disable_spill_to_local_disk";
     public static final String SPILLABLE_OPERATOR_MASK = "spillable_operator_mask";
@@ -395,6 +471,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public static final String ENABLE_QUERY_TABLET_AFFINITY = "enable_query_tablet_affinity";
     public static final String ENABLE_GATHER_FRAGMENT_LOCALITY_OPTIMIZATION = "enable_gather_fragment_locality_optimization";
+    public static final String ENABLE_GATHER_FRAGMENT_CHILD_AFFINITY = "enable_gather_fragment_child_affinity";
 
     public static final String SKIP_LOCAL_DISK_CACHE = "skip_local_disk_cache";
 
@@ -414,6 +491,12 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_TABLET_INTERNAL_PARALLEL_V2 = "enable_tablet_internal_parallel_v2";
 
     public static final String ENABLE_LAKE_TABLET_INTERNAL_PARALLEL = "enable_lake_tablet_internal_parallel";
+
+    public static final String LAKE_TABLET_INTERNAL_PARALLEL_SKEW_SPLIT_RATIO =
+            "lake_tablet_internal_parallel_skew_split_ratio";
+
+    public static final String ENABLE_LAKE_PREPARED_SPLIT_ON_DUP_TABLE_SCAN =
+            "enable_lake_prepared_split_on_dup_table_scan";
 
     public static final String TABLET_INTERNAL_PARALLEL_MODE = "tablet_internal_parallel_mode";
     public static final String ENABLE_SHARED_SCAN = "enable_shared_scan";
@@ -469,7 +552,11 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     // --------  New planner session variables start --------
     public static final String NEW_PLANER_AGG_STAGE = "new_planner_agg_stage";
     public static final String ENABLE_COST_BASED_MULTI_STAGE_AGG = "enable_cost_based_multi_stage_agg";
+    public static final String BROADCAST_MEM_EXCEEDED_PENALTY_FACTOR =
+            "broadcast_mem_exceeded_penalty_factor";
+    public static final double MAX_BROADCAST_MEM_EXCEEDED_PENALTY_FACTOR = 1_000_000.0;
     public static final String BROADCAST_ROW_LIMIT = "broadcast_row_limit";
+    public static final String BROADCAST_MEM_THRESHOLD = "broadcast_mem_threshold";
     public static final String BROADCAST_RIGHT_TABLE_SCALE_FACTOR =
             "broadcast_right_table_scale_factor";
     public static final String NEW_PLANNER_OPTIMIZER_TIMEOUT = "new_planner_optimize_timeout";
@@ -491,6 +578,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String CBO_ENABLE_DP_JOIN_REORDER = "cbo_enable_dp_join_reorder";
     public static final String CBO_MAX_REORDER_NODE_USE_DP = "cbo_max_reorder_node_use_dp";
     public static final String CBO_ENABLE_GREEDY_JOIN_REORDER = "cbo_enable_greedy_join_reorder";
+    public static final String CBO_JOIN_REORDER_WITH_UNKNOWN_STATS = "cbo_join_reorder_with_unknown_stats";
     public static final String CBO_MAX_REORDER_NODE_USE_GREEDY = "cbo_max_reorder_node_use_greedy";
     public static final String CBO_ENABLE_REPLICATED_JOIN = "cbo_enable_replicated_join";
     public static final String CBO_USE_CORRELATED_JOIN_ESTIMATE = "cbo_use_correlated_join_estimate";
@@ -519,6 +607,8 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String CBO_MAX_REORDER_NODE = "cbo_max_reorder_node";
     public static final String CBO_PRUNE_SHUFFLE_COLUMN_RATE = "cbo_prune_shuffle_column_rate";
     public static final String CBO_PUSH_DOWN_AGGREGATE_MODE = "cbo_push_down_aggregate_mode";
+    public static final String CBO_PUSH_DOWN_COUNT_AGGREGATE = "cbo_push_down_count_aggregate";
+    public static final String CBO_PUSH_DOWN_AGGREGATE_CHECK_REDUCTION = "cbo_push_down_aggregate_check_reduction";
     public static final String CBO_PUSH_DOWN_AGGREGATE_ON_BROADCAST_JOIN = "cbo_push_down_aggregate_on_broadcast_join";
     public static final String CBO_PUSH_DOWN_AGGREGATE_ON_BROADCAST_JOIN_ROW_COUNT_LIMIT =
             "cbo_push_down_aggregate_on_broadcast_join_row_count_limit";
@@ -537,14 +627,23 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String CBO_PUSH_DOWN_AGGREGATE = "cbo_push_down_aggregate";
     public static final String CBO_PUSH_DOWN_GROUPINGSET = "cbo_push_down_groupingset";
     public static final String CBO_PUSH_DOWN_GROUPINGSET_RESHUFFLE = "cbo_push_down_groupingset_reshuffle";
+    public static final String CBO_PUSH_DOWN_GROUPINGSET_CASCADE_LEVEL =
+            "cbo_push_down_groupingset_cascade_level";
     public static final String CBO_DEBUG_ALIVE_BACKEND_NUMBER = "cbo_debug_alive_backend_number";
+    public static final String ENABLE_CBO_WAREHOUSE_EXEC_NODES = "enable_cbo_warehouse_exec_nodes";
     public static final String CBO_PRUNE_SUBFIELD = "cbo_prune_subfield";
     public static final String CBO_PRUNE_JSON_SUBFIELD = "cbo_prune_json_subfield";
     public static final String CBO_PRUNE_JSON_SUBFIELD_DEPTH = "cbo_prune_json_subfield_depth";
+    public static final String ENABLE_UNION_CHILD_SUBFIELD_PUSHDOWN = "enable_union_child_subfield_pushdown";
     public static final String CBO_PUSH_DOWN_AGG_WITH_MULTI_COLUMN_STATS = "cbo_push_down_aggregate_with_multi_column_stats";
     public static final String CBO_USE_HISTOGRAM_EVALUDATE_LIST_PARTITION = "cbo_use_histogram_evaluate_list_partition";
     public static final String ENABLE_OPTIMIZER_REWRITE_GROUPINGSETS_TO_UNION_ALL =
             "enable_rewrite_groupingsets_to_union_all";
+    public static final String ENABLE_OUTER_JOIN_SEMI_JOIN_REDUCTION = "enable_outer_join_semi_join_reduction";
+    public static final String OUTER_JOIN_SEMI_JOIN_REDUCTION_MIN_AGG_ROWS =
+            "outer_join_semi_join_reduction_min_agg_rows";
+    public static final String OUTER_JOIN_SEMI_JOIN_REDUCTION_MAX_KEY_SET_RATIO =
+            "outer_join_semi_join_reduction_max_key_set_ratio";
     public static final String ENABLE_PARTITION_LEVEL_CARDINALITY_ESTIMATION =
             "enable_partition_level_cardinality_estimation";
     public static final String ENABLE_OPTIMIZER_SKEW_JOIN_V1 =
@@ -611,6 +710,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_COLUMN_EXPR_PREDICATE = "enable_column_expr_predicate";
     public static final String ENABLE_EXCHANGE_PASS_THROUGH = "enable_exchange_pass_through";
     public static final String ENABLE_EXCHANGE_PERF = "enable_exchange_perf";
+    public static final String ENABLE_EXCHANGE_SINK_BUFFER_FLUSH =
+            "enable_exchange_sink_buffer_flush";
+    public static final String ENABLE_SLEEP_FUNCTION = "enable_sleep_function";
 
     public static final String SINGLE_NODE_EXEC_PLAN = "single_node_exec_plan";
 
@@ -627,7 +729,16 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_ICEBERG_COLUMN_STATISTICS = "enable_iceberg_column_statistics";
     public static final String ENABLE_READ_ICEBERG_EQUALITY_DELETE_WITH_PARTITION_EVOLUTION =
             "enable_read_iceberg_equality_delete_with_partition_evolution";
+    public static final String ENABLE_ICEBERG_EQ_DELETE_RUNTIME_FILTER_PRUNING =
+            "enable_iceberg_eq_delete_runtime_filter_pruning";
+    public static final String ENABLE_ICEBERG_FUNCTION_PREDICATE_PRUNING =
+            "enable_iceberg_function_predicate_pruning";
     public static final String ENABLE_DELTA_LAKE_COLUMN_STATISTICS = "enable_delta_lake_column_statistics";
+    public static final String ENABLE_DELTA_LAKE_FUNCTION_PREDICATE_PRUNING =
+            "enable_delta_lake_function_predicate_pruning";
+    public static final String ENABLE_HIVE_FUNCTION_PREDICATE_PRUNING = "enable_hive_function_predicate_pruning";
+    public static final String ENABLE_FLUSS_FUNCTION_PREDICATE_PRUNING = "enable_fluss_function_predicate_pruning";
+    public static final String ENABLE_PAIMON_FUNCTION_PREDICATE_PRUNING = "enable_paimon_function_predicate_pruning";
 
     public static final String DISABLE_TABLE_STATS_FROM_METADATA_FOR_SINGLE_TABLE =
             "disable_table_stats_from_metadata_for_single_table";
@@ -702,6 +813,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public static final String STATISTIC_META_COLLECT_PARALLEL = "statistic_meta_collect_parallel";
 
+    // Bounded-cost external-table statistics-scan budgets. Set by the external ANALYZE job (from Config or
+    // ANALYZE ... PROPERTIES) and read by IcebergScanNode when building connector scan params; INVISIBLE
+    // because they are an internal transport channel, not a user-tunable knob.
+    public static final String EXTERNAL_STATS_SCAN_BYTES_CAP = "external_stats_scan_bytes_cap";
+    public static final String EXTERNAL_STATS_SCAN_FILES_CAP = "external_stats_scan_files_cap";
+    public static final String EXTERNAL_STATS_SCAN_ROWS_CAP = "external_stats_scan_rows_cap";
+    public static final String EXTERNAL_STATS_SCAN_WEIGHTED = "external_stats_scan_weighted";
+
     public static final String ENABLE_ANALYZE_PHASE_PRUNE_COLUMNS = "enable_analyze_phase_prune_columns";
 
     public static final String ENABLE_SHOW_ALL_VARIABLES = "enable_show_all_variables";
@@ -748,8 +867,12 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_FILE_PAGECACHE = "enable_file_pagecache";
     public static final String HUDI_MOR_FORCE_JNI_READER = "hudi_mor_force_jni_reader";
     public static final String PAIMON_FORCE_JNI_READER = "paimon_force_jni_reader";
+    public static final String PAIMON_GLOBAL_INDEX_MODE = "paimon_global_index_mode";
+    public static final String PAIMON_READER_MODE = "paimon_reader_mode";
     public static final String AVRO_USE_JNI_READER = "avro_use_jni_reader";
     public static final String ENABLE_DYNAMIC_PRUNE_SCAN_RANGE = "enable_dynamic_prune_scan_range";
+    public static final String ENABLE_RUNTIME_FILTER_SCAN_RANGE_PRUNING = "enable_runtime_filter_scan_range_pruning";
+    public static final String ENABLE_ICEBERG_PARALLEL_SCAN_PLANNING = "enable_iceberg_parallel_scan_planning";
     public static final String IO_TASKS_PER_SCAN_OPERATOR = "io_tasks_per_scan_operator";
     public static final String CONNECTOR_IO_TASKS_PER_SCAN_OPERATOR = "connector_io_tasks_per_scan_operator";
     public static final String ENABLE_CONNECTOR_ADAPTIVE_IO_TASKS = "enable_connector_adaptive_io_tasks";
@@ -796,6 +919,8 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public static final String LARGE_DECIMAL_UNDERLYING_TYPE = "large_decimal_underlying_type";
 
+    // Deprecated: an Iceberg identity partition column always takes its value from the partition metadata.
+    @Deprecated
     public static final String ENABLE_ICEBERG_IDENTITY_COLUMN_OPTIMIZE = "enable_iceberg_identity_column_optimize";
 
     public static final String ENABLE_ICEBERG_COMPACTION_WITH_ROW_LINEAGE =
@@ -909,6 +1034,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public static final String ENABLE_IVM_REFRESH = "enable_ivm_refresh";
     public static final String TVR_TARGET_MVID = "tvr_target_mvid";
+    public static final String ENABLE_IVM_MV_SCAN_SORT_KEY_JOIN_KEYS = "enable_ivm_mv_scan_sort_key_join_keys";
 
     public static final String ENABLE_SPM_REWRITE = "enable_spm_rewrite";
     public static final String SPM_REWRITE_TIMEOUT_MS = "spm_rewrite_timeout_ms";
@@ -940,6 +1066,8 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_EVALUATE_SCHEMA_SCAN_RULE = "enable_evaluate_schema_scan_rule";
 
     public static final String GROUP_CONCAT_MAX_LEN = "group_concat_max_len";
+
+    public static final String MAX_ARRAY_LENGTH = "max_array_length";
 
     // These parameters are experimental. They may be removed in the future
     public static final String SPILL_MEM_TABLE_SIZE = "spill_mem_table_size";
@@ -980,6 +1108,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_FORCE_GROUP_BY_SKEW_ELIMINATE_WHEN_SKEWED =
             "enable_force_group_by_skew_eliminate_when_skewed";
     public static final String ENABLE_SPLIT_WINDOW_SKEW_TO_UNION = "enable_split_window_skew_to_union";
+    public static final String ENABLE_WINDOW_SKEW_MERGE_SORT = "enable_window_skew_merge_sort";
     public static final String HDFS_BACKEND_SELECTOR_SCAN_RANGE_SHUFFLE = "hdfs_backend_selector_scan_range_shuffle";
 
     public static final String SQL_QUOTE_SHOW_CREATE = "sql_quote_show_create";
@@ -997,6 +1126,8 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String SCAN_OR_TO_UNION_LIMIT = "scan_or_to_union_limit";
 
     public static final String SCAN_OR_TO_UNION_THRESHOLD = "scan_or_to_union_threshold";
+
+    public static final String ONE_TABLET_OPT_MAX_TABLET_ROWS = "one_tablet_opt_max_tablet_rows";
 
     public static final String ENABLE_PUSHDOWN_OR_PREDICATE = "enable_pushdown_or_predicate";
     public static final String ENABLE_SHOW_PREDICATE_TREE_IN_PROFILE = "enable_show_predicate_tree_in_profile";
@@ -1040,6 +1171,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public static final String CBO_PUSHDOWN_TOPN_LIMIT = "cbo_push_down_topn_limit";
 
+    public static final String ENABLE_AI_TOPN_PUSHDOWN = "enable_ai_topn_pushdown";
+    public static final String AI_TOPN_PUSHDOWN_MAX_GLOBAL_LIMIT = "ai_topn_pushdown_max_global_limit";
+
     public static final String CBO_PUSHDOWN_DISTINCT_LIMIT = "cbo_push_down_distinct_limit";
 
     public static final String ENABLE_AGGREGATION_PIPELINE_SHARE_LIMIT = "enable_aggregation_pipeline_share_limit";
@@ -1055,6 +1189,8 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String SCAN_OLAP_PARTITION_NUM_LIMIT = "scan_olap_partition_num_limit";
 
     public static final String SCAN_LAKE_PARTITION_NUM_LIMIT = "scan_lake_partition_num_limit";
+
+    public static final String PLAN_FRAGMENT_NUM_LIMIT = "plan_fragment_num_limit";
 
     public static final String ENABLE_CROSS_JOIN = "enable_cross_join";
 
@@ -1138,6 +1274,8 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public static final String ENABLE_SCAN_PREDICATE_EXPR_REUSE = "enable_scan_predicate_expr_reuse";
     public static final String ENABLE_PREDICATE_EXPR_REUSE = "enable_predicate_expr_reuse";
+    public static final String ENABLE_SHARE_JSON_PARSE = "enable_share_json_parse";
+    public static final String SHARE_JSON_PARSE_MIN_EXTRACTIONS = "share_json_parse_min_extractions";
     public static final String ENABLE_PARQUET_READER_BLOOM_FILTER = "enable_parquet_reader_bloom_filter";
     public static final String ENABLE_PARQUET_READER_PAGE_INDEX = "enable_parquet_reader_page_index";
 
@@ -1299,6 +1437,15 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = ENABLE_GATHER_FRAGMENT_LOCALITY_OPTIMIZATION)
     private boolean enableGatherFragmentLocalityOptimization = false;
 
+    /**
+     * When enabled, the gather fragment (UNPARTITIONED, single instance) is assigned to a worker
+     * already used by one of its child fragments, rather than via global round-robin.
+     * Child fragment workers are label-constrained through data locality, so this keeps the
+     * gather fragment within the same label boundary. Disable to revert to legacy behavior.
+     */
+    @VariableMgr.VarAttr(name = ENABLE_GATHER_FRAGMENT_CHILD_AFFINITY)
+    private boolean enableGatherFragmentChildAffinity = false;
+
     @VariableMgr.VarAttr(name = SKIP_LOCAL_DISK_CACHE)
     private boolean skipLocalDiskCache = false;
 
@@ -1309,7 +1456,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     private boolean skipBlackList = false;
 
     @VariableMgr.VarAttr(name = BLACKLIST_BACKUP_ROUTING)
-    private String blacklistBackupRouting = BlacklistBackupRoutingPolicy.CIRCULAR.name();
+    private String blacklistBackupRouting = BlacklistBackupRoutingPolicy.getDefault().name();
 
     @VariableMgr.VarAttr(name = DEFAULT_VIEW_SQL_SECURITY)
     private String defaultViewSqlSecurity = DefaultViewSqlSecurity.getDefault().name();
@@ -1331,6 +1478,21 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = ENABLE_LAKE_TABLET_INTERNAL_PARALLEL)
     private boolean enableLakeTabletInternalParallel = true;
 
+    // A lake tablet whose row count exceeds this ratio times the per-driver ideal share is treated as a
+    // skewed straggler and split under the prepared-physical-split scan even when the scan-range count
+    // already reaches pipeline_dop. Only affects enable_lake_prepared_physical_split_scan.
+    @VariableMgr.VarAttr(name = LAKE_TABLET_INTERNAL_PARALLEL_SKEW_SPLIT_RATIO)
+    private double lakeTabletInternalParallelSkewSplitRatio = 1.5;
+
+    // When false (default), a lake table scanned by >=2 scan operators in the same query (self-join /
+    // multi-scan) does NOT use the prepared-physical-split scan: its per-scan reuse of a shared prepared
+    // read state is unsafe across sibling scans of the same table. Set true to opt such scans back in.
+    @VariableMgr.VarAttr(name = ENABLE_LAKE_PREPARED_SPLIT_ON_DUP_TABLE_SCAN)
+    private boolean enableLakePreparedSplitOnDupTableScan = false;
+
+    @VariableMgr.VarAttr(name = "range_scan_execution_mode", flag = VariableMgr.SESSION_ONLY)
+    private String rangeScanExecutionMode = "colocate";
+
     // The strategy mode of TabletInternalParallel, which is effective only when enableTabletInternalParallel is true.
     // The optional values are "auto" and "force_split".
     @VariableMgr.VarAttr(name = TABLET_INTERNAL_PARALLEL_MODE, flag = VariableMgr.INVISIBLE)
@@ -1348,6 +1510,15 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VariableMgr.VarAttr(name = LOAD_MEM_LIMIT)
     private long loadMemLimit = 0L;
+
+    @VariableMgr.VarAttr(name = LAKE_MULTI_NODE_TABLET_WRITE_MODE)
+    private String lakeMultiNodeTabletWriteMode = "auto";
+
+    @VariableMgr.VarAttr(name = LAKE_MULTI_NODE_WRITE_MAX_NODES)
+    private int lakeMultiNodeWriteMaxNodes = 6;
+
+    @VariableMgr.VarAttr(name = LAKE_MULTI_NODE_WRITE_BYTES_PER_NODE)
+    private long lakeMultiNodeWriteBytesPerNode = 2147483648L;
 
     @VariableMgr.VarAttr(name = QUERY_MEM_LIMIT)
     private long queryMemLimit = 0L;
@@ -1581,6 +1752,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = CBO_PRUNE_JSON_SUBFIELD_DEPTH, flag = VariableMgr.INVISIBLE)
     private int cboPruneJsonSubfieldDepth = 20;
 
+    @VarAttr(name = ENABLE_UNION_CHILD_SUBFIELD_PUSHDOWN)
+    private boolean enableUnionChildSubfieldPushdown = true;
+
     @VarAttr(name = CBO_USE_HISTOGRAM_EVALUDATE_LIST_PARTITION, flag = VariableMgr.INVISIBLE)
     private boolean cboUseHistogramEvaluateListPartition = false;
 
@@ -1634,6 +1808,11 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     // Deprecated: Use connector_sink_shuffle_mode instead
     @VariableMgr.VarAttr(name = ENABLE_ICEBERG_SINK_GLOBAL_SHUFFLE, flag = VariableMgr.INVISIBLE)
     private boolean enableIcebergSinkGlobalShuffle = false;
+
+    // Lake prepared physical split scan: seed prunes each segment once and shares the prepared read state
+    // across split children. Default off; a per-scan decision in PlanFragmentBuilder gates it further.
+    @VariableMgr.VarAttr(name = ENABLE_LAKE_PREPARED_PHYSICAL_SPLIT_SCAN)
+    private boolean enableLakePreparedPhysicalSplitScan = false;
 
     @VariableMgr.VarAttr(name = CONNECTOR_SINK_SHUFFLE_MODE)
     private String connectorSinkShuffleMode = ConnectorSinkShuffleMode.AUTO.modeName();
@@ -1876,8 +2055,21 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = CBO_ENABLE_GREEDY_JOIN_REORDER, flag = VariableMgr.INVISIBLE)
     private boolean cboEnableGreedyJoinReorder = true;
 
+    // By default a multi-join with any unknown column statistics is reordered left-deep only (no DP, no greedy).
+    // When on, DP and greedy reorder still run on the estimates, which then use the known side of a key whose
+    // statistics are unknown on one side.
+    @VariableMgr.VarAttr(name = CBO_JOIN_REORDER_WITH_UNKNOWN_STATS, flag = VariableMgr.INVISIBLE)
+    private boolean cboJoinReorderWithUnknownStats = false;
+
     @VariableMgr.VarAttr(name = CBO_DEBUG_ALIVE_BACKEND_NUMBER, flag = VariableMgr.INVISIBLE)
     private int cboDebugAliveBackendNumber = 0;
+
+    // In shared-data mode, the planner counts the alive execution nodes of the query's warehouse when it costs
+    // broadcast and hash joins and decides runtime filters. Turn it off to go back to the previous counts: the alive
+    // backends for the broadcast cost, the broadcast_row_limit check and runtime filters, and the alive backends plus
+    // every alive compute node of the cluster for the hash join cost. Shared-nothing mode is not affected either way.
+    @VariableMgr.VarAttr(name = ENABLE_CBO_WAREHOUSE_EXEC_NODES, flag = VariableMgr.INVISIBLE)
+    private boolean enableCboWarehouseExecNodes = true;
 
     @VariableMgr.VarAttr(name = TRANSACTION_VISIBLE_WAIT_TIMEOUT)
     private long transactionVisibleWaitTimeout = 10;
@@ -1885,8 +2077,16 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = FORCE_SCHEDULE_LOCAL)
     private boolean forceScheduleLocal = false;
 
+    // Cost penalty for estimated broadcast inputs above the memory threshold.
+    @VariableMgr.VarAttr(name = BROADCAST_MEM_EXCEEDED_PENALTY_FACTOR)
+    private double broadcastMemExceededPenaltyFactor = 1000.0;
+
     @VariableMgr.VarAttr(name = BROADCAST_ROW_LIMIT)
     private long broadcastRowCountLimit = 15000000;
+
+    // Estimated broadcast bytes per backend above which the optimizer applies a cost penalty.
+    @VariableMgr.VarAttr(name = BROADCAST_MEM_THRESHOLD)
+    private long broadcastMemThreshold = 2147483648L; // 2GB
 
     @VariableMgr.VarAttr(name = BROADCAST_RIGHT_TABLE_SCALE_FACTOR, flag = VariableMgr.INVISIBLE)
     private double broadcastRightTableScaleFactor = 10.0;
@@ -1907,6 +2107,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = ALWAYS_COLLECT_LOW_CARD_DICT, flag = VariableMgr.INVISIBLE)
     private boolean alwaysCollectDict = false;
 
+    // Deprecated: global dict on lake was removed. Kept as a no-op so existing SET statements still work.
     @VariableMgr.VarAttr(name = ALWAYS_COLLECT_LOW_CARD_DICT_ON_LAKE, flag = VariableMgr.INVISIBLE)
     private boolean alwaysCollectDictOnLake = false;
 
@@ -1919,10 +2120,13 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = ENABLE_LOW_CARDINALITY_OPTIMIZE_FOR_UNION_ALL)
     private boolean enableLowCardinalityOptimizeForUnionAll = true;
 
-    @VariableMgr.VarAttr(name = LOW_CARDINALITY_OPTIMIZE_V2)
+    // Deprecated: the v1 global dict rewrite was removed and v2 is always used.
+    // Kept as a no-op so existing SET statements and query dumps still work.
+    @VariableMgr.VarAttr(name = LOW_CARDINALITY_OPTIMIZE_V2, flag = VariableMgr.INVISIBLE)
     private boolean useLowCardinalityOptimizeV2 = true;
 
-    @VariableMgr.VarAttr(name = LOW_CARDINALITY_OPTIMIZE_ON_LAKE)
+    // Deprecated: global dict on lake was removed. Kept as a no-op so existing SET statements still work.
+    @VariableMgr.VarAttr(name = LOW_CARDINALITY_OPTIMIZE_ON_LAKE, flag = VariableMgr.INVISIBLE)
     private boolean useLowCardinalityOptimizeOnLake = false;
 
     @VarAttr(name = ARRAY_LOW_CARDINALITY_OPTIMIZE)
@@ -1936,6 +2140,23 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VariableMgr.VarAttr(name = ENABLE_OPTIMIZER_REWRITE_GROUPINGSETS_TO_UNION_ALL)
     private boolean enableRewriteGroupingSetsToUnionAll = false;
+
+    // A LEFT JOIN B LEFT JOIN C WHERE (pred on B) OR (pred on C): pre-filter A's aggregation with a
+    // semi join on the join keys that can satisfy the OR. See OuterJoinSemiJoinReductionRule.
+    @VariableMgr.VarAttr(name = ENABLE_OUTER_JOIN_SEMI_JOIN_REDUCTION, flag = VariableMgr.INVISIBLE)
+    private boolean enableOuterJoinSemiJoinReduction = true;
+
+    // The rewrite only pays off when the aggregation it filters is large: below this estimated group count it is
+    // skipped. <= 0 removes the limit.
+    @VariableMgr.VarAttr(name = OUTER_JOIN_SEMI_JOIN_REDUCTION_MIN_AGG_ROWS, flag = VariableMgr.INVISIBLE)
+    private long outerJoinSemiJoinReductionMinAggRows = 1_000_000L;
+
+    // The rewrite is skipped when the key set (bounded by the rows of the right sides it reads) exceeds this
+    // multiple of the aggregation's input. <= 0 removes the limit. Q78 on 1T statistics comes out at 2.19: the
+    // store_sales anti-join (LEFT JOIN store_returns ... IS NULL) is estimated at the 0.1 IS NULL floor although
+    // about 90% of its rows survive, so the bound leaves margin above that.
+    @VariableMgr.VarAttr(name = OUTER_JOIN_SEMI_JOIN_REDUCTION_MAX_KEY_SET_RATIO, flag = VariableMgr.INVISIBLE)
+    private double outerJoinSemiJoinReductionMaxKeySetRatio = 3.0;
 
     @VariableMgr.VarAttr(name = ENABLE_PARTITION_LEVEL_CARDINALITY_ESTIMATION, flag = VariableMgr.INVISIBLE)
     private boolean enablePartitionLevelCardinalityEstimation = true;
@@ -2045,6 +2266,16 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = ENABLE_EXCHANGE_PASS_THROUGH, flag = VariableMgr.INVISIBLE)
     private boolean enableExchangePassThrough = true;
 
+    // Whether an exchange sink bounds the memory of the partial chunks it buffers while shuffling; the
+    // threshold is the BE config exchange_sink_buffer_flush_threshold_bytes.
+    @VariableMgr.VarAttr(name = ENABLE_EXCHANGE_SINK_BUFFER_FLUSH)
+    private boolean enableExchangeSinkBufferFlush = true;
+
+    // When false, sleep() returns at once without sleeping. Lets an admin (SET GLOBAL) take away a function that a
+    // per-row predicate can use to hold every scan thread of a BE.
+    @VariableMgr.VarAttr(name = ENABLE_SLEEP_FUNCTION)
+    private boolean enableSleepFunction = true;
+
     @VariableMgr.VarAttr(name = ENABLE_EXCHANGE_PERF, flag = VariableMgr.INVISIBLE)
     private boolean enableExchangePerf = false;
 
@@ -2080,7 +2311,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     private String defaultTableCompressionAlgorithm = "lz4_frame";
 
     @VariableMgr.VarAttr(name = ENABLE_ADAPTIVE_SINK_DOP)
-    private boolean enableAdaptiveSinkDop = false;
+    private boolean enableAdaptiveSinkDop = true;
 
     @VariableMgr.VarAttr(name = JOIN_IMPLEMENTATION_MODE_V2, alias = JOIN_IMPLEMENTATION_MODE)
     private String joinImplementationMode = "auto"; // auto, merge, hash, nestloop
@@ -2105,6 +2336,22 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = STATISTIC_COLLECT_PARALLEL, flag = VariableMgr.INVISIBLE)
     private int statisticCollectParallelism = 1;
 
+    // Bounded-cost external-table statistics-scan budgets (see design 2.4). <= 0 means the dimension is
+    // unlimited; all three <= 0 disables early stop, so a plain query never inherits a budget by accident.
+    @VarAttr(name = EXTERNAL_STATS_SCAN_BYTES_CAP, flag = VariableMgr.INVISIBLE)
+    private long externalStatsScanBytesCap = -1;
+
+    @VarAttr(name = EXTERNAL_STATS_SCAN_FILES_CAP, flag = VariableMgr.INVISIBLE)
+    private long externalStatsScanFilesCap = -1;
+
+    @VarAttr(name = EXTERNAL_STATS_SCAN_ROWS_CAP, flag = VariableMgr.INVISIBLE)
+    private long externalStatsScanRowsCap = -1;
+
+    // Under a scan cap, pick a size-aware weighted sample (the external histogram job; see
+    // IcebergMetadata#pickWeightedSampleTasks). Honored only on a statistics connection.
+    @VarAttr(name = EXTERNAL_STATS_SCAN_WEIGHTED, flag = VariableMgr.INVISIBLE)
+    private boolean externalStatsScanWeighted = false;
+
     @VarAttr(name = STATISTIC_META_COLLECT_PARALLEL, flag = VariableMgr.INVISIBLE)
     private int statisticMetaCollectParallelism = 10;
 
@@ -2128,6 +2375,13 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = CBO_PUSH_DOWN_AGGREGATE_ON_BROADCAST_JOIN_ROW_COUNT_LIMIT, flag = VariableMgr.INVISIBLE)
     private long cboPushDownAggregateOnBroadcastJoinRowCountLimit = 250000;
 
+    @VarAttr(name = CBO_PUSH_DOWN_COUNT_AGGREGATE, flag = VariableMgr.INVISIBLE)
+    private boolean cboPushDownCountAggregate = true;
+
+    // Refuse aggregation push downs that cannot reduce rows. Off restores the previous push down gate.
+    @VarAttr(name = CBO_PUSH_DOWN_AGGREGATE_CHECK_REDUCTION, flag = VariableMgr.INVISIBLE)
+    private boolean cboPushDownAggregateCheckReduction = true;
+
     @VarAttr(name = CBO_ENABLE_INTERSECT_ADD_DISTINCT)
     private boolean cboEnableIntersectAddDistinct = true;
 
@@ -2140,6 +2394,13 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VarAttr(name = CBO_PUSH_DOWN_GROUPINGSET_RESHUFFLE, flag = VariableMgr.INVISIBLE)
     private boolean cboPushDownGroupingSetReshuffle = true;
+
+    // How many levels of the rollup cascade PushDownAggregateGroupingSetsRule may build: each level
+    // re-aggregates from the previous one instead of expanding every level from the finest grouping
+    // set. 1 means the historical single split, and <= 0 is treated as 1 so it doubles as the rollback
+    // switch. The bound also caps the extra CTEs / fragments the rewrite introduces.
+    @VarAttr(name = CBO_PUSH_DOWN_GROUPINGSET_CASCADE_LEVEL, flag = VariableMgr.INVISIBLE)
+    private int cboPushDownGroupingSetCascadeLevel = 5;
 
     @VarAttr(name = CBO_PUSH_DOWN_AGG_WITH_MULTI_COLUMN_STATS)
     private boolean cboPushDownAggWithMultiColumnStats = true;
@@ -2242,6 +2503,13 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = CBO_PUSHDOWN_TOPN_LIMIT)
     private long cboPushDownTopNLimit = 1000;
 
+    @VarAttr(name = ENABLE_AI_TOPN_PUSHDOWN, flag = VariableMgr.INVISIBLE)
+    private boolean enableAITopnPushdown = true;
+
+    // Larger limits use per-instance candidates; zero selects the local path for all eligible limits.
+    @VarAttr(name = AI_TOPN_PUSHDOWN_MAX_GLOBAL_LIMIT)
+    private long aiTopnPushdownMaxGlobalLimit = 1000;
+
     @VarAttr(name = CBO_PUSHDOWN_DISTINCT_LIMIT)
     private long cboPushDownDistinctLimit = 4096;
 
@@ -2277,6 +2545,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VarAttr(name = ENABLE_PREDICATE_EXPR_REUSE, flag = VariableMgr.INVISIBLE)
     private boolean enablePredicateExprReuse = true;
+
+    // Parse a VARCHAR document once when several get_json_xxx calls in one projection read it.
+    @VarAttr(name = ENABLE_SHARE_JSON_PARSE, flag = VariableMgr.INVISIBLE)
+    private boolean enableShareJsonParse = true;
+
+    // Minimum number of distinct get_json_xxx calls on one VARCHAR document before its parse is shared.
+    @VarAttr(name = SHARE_JSON_PARSE_MIN_EXTRACTIONS, flag = VariableMgr.INVISIBLE)
+    private int shareJsonParseMinExtractions = 2;
 
     @VarAttr(name = TOPN_FILTER_BACK_PRESSURE_MODE)
     private int topnFilterBackPressureMode = 0;
@@ -2440,6 +2716,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         return enableSplitTopNAgg;
     }
 
+    public boolean isEnableLakePreparedPhysicalSplitScan() {
+        return enableLakePreparedPhysicalSplitScan;
+    }
+
+    public void setEnableLakePreparedPhysicalSplitScan(boolean enableLakePreparedPhysicalSplitScan) {
+        this.enableLakePreparedPhysicalSplitScan = enableLakePreparedPhysicalSplitScan;
+    }
+
     public long getSplitTopNAggLimit() {
         return splitTopNAggLimit;
     }
@@ -2525,6 +2809,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.cboPruneJsonSubfield = cboPruneJsonSubfield;
     }
 
+    public boolean isEnableUnionChildSubfieldPushdown() {
+        return enableUnionChildSubfieldPushdown;
+    }
+
+    public void setEnableUnionChildSubfieldPushdown(boolean enableUnionChildSubfieldPushdown) {
+        this.enableUnionChildSubfieldPushdown = enableUnionChildSubfieldPushdown;
+    }
+
     public void setEnableArrayLowCardinalityOptimize(boolean enableArrayLowCardinalityOptimize) {
         this.enableArrayLowCardinalityOptimize = enableArrayLowCardinalityOptimize;
     }
@@ -2562,6 +2854,27 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public long getCboPushDownTopNLimit() {
         return cboPushDownTopNLimit;
+    }
+
+    public boolean isEnableAITopnPushdown() {
+        return enableAITopnPushdown;
+    }
+
+    public void setEnableAITopnPushdown(boolean enableAITopnPushdown) {
+        this.enableAITopnPushdown = enableAITopnPushdown;
+    }
+
+    public long getAITopnPushdownMaxGlobalLimit() {
+        return aiTopnPushdownMaxGlobalLimit;
+    }
+
+    public void setAiTopnPushdownMaxGlobalLimit(long aiTopnPushdownMaxGlobalLimit) {
+        // SET_VAR hints reach this setter without going through SetStmtAnalyzer.
+        if (aiTopnPushdownMaxGlobalLimit < 0) {
+            ErrorReport.reportSemanticException(ErrorCode.ERR_INVALID_VALUE,
+                    AI_TOPN_PUSHDOWN_MAX_GLOBAL_LIMIT, aiTopnPushdownMaxGlobalLimit, "a non-negative integer");
+        }
+        this.aiTopnPushdownMaxGlobalLimit = aiTopnPushdownMaxGlobalLimit;
     }
 
     public long cboPushDownDistinctLimit() {
@@ -2786,6 +3099,17 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = ENABLE_DYNAMIC_PRUNE_SCAN_RANGE)
     private boolean enableDynamicPruneScanRange = true;
 
+    // The FE skips the files of an external table scan that a join runtime filter rules out before it ships their
+    // scan ranges: the BEs report the filters that arrived at the scan with the replies to its incremental scan range
+    // deployments. Only files the BE would skip itself are skipped (enable_dynamic_prune_scan_range turns both off).
+    @VariableMgr.VarAttr(name = ENABLE_RUNTIME_FILTER_SCAN_RANGE_PRUNING)
+    private boolean enableRuntimeFilterScanRangePruning = true;
+
+    // The coordinator starts the file planning of every Iceberg scan of a query before it assigns their first scan
+    // ranges one scan after another, so the scans plan their files at the same time.
+    @VariableMgr.VarAttr(name = ENABLE_ICEBERG_PARALLEL_SCAN_PLANNING)
+    private boolean enableIcebergParallelScanPlanning = true;
+
     @VariableMgr.VarAttr(name = IO_TASKS_PER_SCAN_OPERATOR)
     private int ioTasksPerScanOperator = 4;
 
@@ -2844,6 +3168,12 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VariableMgr.VarAttr(name = PAIMON_FORCE_JNI_READER)
     private boolean paimonForceJNIReader = false;
+
+    @VariableMgr.VarAttr(name = PAIMON_GLOBAL_INDEX_MODE)
+    private String paimonGlobalIndexMode = PaimonGlobalIndexMode.AUTO.modeName();
+
+    @VariableMgr.VarAttr(name = PAIMON_READER_MODE)
+    private String paimonReaderMode = PaimonReaderMode.AUTO.name();
 
     @VariableMgr.VarAttr(name = AVRO_USE_JNI_READER)
     private boolean avroUseJNIReader = false;
@@ -2979,6 +3309,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = ENABLE_IVM_REFRESH, flag = VariableMgr.INVISIBLE)
     private boolean enableIVMRefresh = false;
 
+    @VarAttr(name = ENABLE_IVM_MV_SCAN_SORT_KEY_JOIN_KEYS)
+    private boolean enableIvmMvScanSortKeyJoinKeys = true;
+
     @VarAttr(name = ENABLE_SPM_REWRITE)
     private boolean enableSPMRewrite = false;
 
@@ -3061,6 +3394,12 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = GROUP_CONCAT_MAX_LEN)
     private long groupConcatMaxLen = 1024;
 
+    // Maximum number of elements in an array produced by an array function. A query that exceeds it
+    // fails instead of returning an oversized array. 0 or negative means unlimited. This is meant to
+    // cover every array-producing function, but only array_agg enforces it so far.
+    @VariableMgr.VarAttr(name = MAX_ARRAY_LENGTH)
+    private long maxArrayLength = 0;
+
     @VariableMgr.VarAttr(name = FULL_SORT_MAX_BUFFERED_ROWS, flag = VariableMgr.INVISIBLE)
     private long fullSortMaxBufferedRows = 1 * 1024 * 1024 * 1024;
 
@@ -3086,6 +3425,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = ENABLE_SPLIT_WINDOW_SKEW_TO_UNION)
     private boolean enableSplitWindowSkewToUnion = false;
 
+    @VariableMgr.VarAttr(name = ENABLE_WINDOW_SKEW_MERGE_SORT, flag = VariableMgr.INVISIBLE)
+    private boolean enableWindowSkewMergeSort = false;
+
     @VariableMgr.VarAttr(name = HDFS_BACKEND_SELECTOR_SCAN_RANGE_SHUFFLE, flag = VariableMgr.INVISIBLE)
     private boolean hdfsBackendSelectorScanRangeShuffle = false;
 
@@ -3103,6 +3445,13 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VarAttr(name = SCAN_OR_TO_UNION_THRESHOLD, flag = VariableMgr.INVISIBLE)
     private long scanOrToUnionThreshold = 50000000;
+
+    // Gate one-phase aggregation and direct output by the selected tablet's fuzzy row count.
+    // On an oversized range tablet, a histogram on the leading key can still establish that
+    // the selected range is small (StatisticsCalcUtils.isSmallSingleTabletRange).
+    // Set to -1 to disable the gate entirely.
+    @VarAttr(name = ONE_TABLET_OPT_MAX_TABLET_ROWS)
+    private long oneTabletOptMaxTabletRows = 10000000;
 
     @VarAttr(name = ENABLE_PUSHDOWN_OR_PREDICATE, flag = VariableMgr.INVISIBLE)
     private boolean enablePushdownOrPredicate = true;
@@ -3139,6 +3488,10 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = ENABLE_COLLECT_TABLE_LEVEL_SCAN_STATS)
     private boolean enableCollectTableLevelScanStats = true;
 
+    public boolean isEnableCollectTableLevelScanStats() {
+        return enableCollectTableLevelScanStats;
+    }
+
     @VarAttr(name = HIVE_TEMP_STAGING_DIR)
     private String hiveTempStagingDir = "/tmp/starrocks";
 
@@ -3155,6 +3508,13 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     // For the maximum number of partitions allowed to be scanned in a single lake table, 0 means no limit.
     @VarAttr(name = SCAN_LAKE_PARTITION_NUM_LIMIT, alias = SCAN_HIVE_PARTITION_NUM_LIMIT)
     private int scanLakePartitionNumLimit = 0;
+
+    // The maximum number of plan fragments of a query, checked before its scan ranges are listed and
+    // its fragments are deployed. A plan this large (typically a view inlined many times) holds the FE
+    // heap with its deploy requests, which carry the descriptor table once per fragment instance.
+    // 0 means no limit.
+    @VarAttr(name = PLAN_FRAGMENT_NUM_LIMIT)
+    private int planFragmentNumLimit = 2000;
 
     @VarAttr(name = ENABLE_CROSS_JOIN)
     private boolean enableCrossJoin = true;
@@ -3194,10 +3554,12 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = CROSS_JOIN_COST_PENALTY, flag = VariableMgr.INVISIBLE)
     private long crossJoinCostPenalty = 1000000;
 
-    @VarAttr(name = CBO_PREPARE_METADATA_THREAD_POOL_SIZE)
+    // Deprecated: parallel metadata preparation was removed. Kept as no-ops so existing SET statements and
+    // SET_VAR hints still work.
+    @VarAttr(name = CBO_PREPARE_METADATA_THREAD_POOL_SIZE, flag = VariableMgr.INVISIBLE)
     private int prepareMetadataPoolSize = 16;
 
-    @VarAttr(name = CBO_ENABLE_PARALLEL_PREPARE_METADATA)
+    @VarAttr(name = CBO_ENABLE_PARALLEL_PREPARE_METADATA, flag = VariableMgr.INVISIBLE)
     private boolean enableParallelPrepareMetadata = false;
 
     // The percentage of rows that need to be contained in MCVs so that MCV propagation through operators is enabled
@@ -3231,24 +3593,20 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.enableVectorIndexRefine = enableVectorIndexRefine;
     }
 
-    public int getPrepareMetadataPoolSize() {
-        return prepareMetadataPoolSize;
-    }
-
-    public void setPrepareMetadataPoolSize(int prepareMetadataPoolSize) {
-        this.prepareMetadataPoolSize = prepareMetadataPoolSize;
-    }
-
-    public boolean enableParallelPrepareMetadata() {
-        return enableParallelPrepareMetadata;
-    }
-
-    public void setEnableParallelPrepareMetadata(boolean enableParallelPrepareMetadata) {
-        this.enableParallelPrepareMetadata = enableParallelPrepareMetadata;
-    }
-
     public void setAnnParams(String annParams) {
         this.annParams = annParams;
+    }
+
+    public double getKFactor() {
+        return kFactor;
+    }
+
+    public void setKFactor(double kFactor) {
+        this.kFactor = kFactor;
+    }
+
+    public double getPqRefineFactor() {
+        return pqRefineFactor;
     }
 
     public Map<String, String> getAnnParams() {
@@ -3283,7 +3641,34 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     private boolean enableIcebergColumnStatistics = false;
 
     @VarAttr(name = ENABLE_READ_ICEBERG_EQUALITY_DELETE_WITH_PARTITION_EVOLUTION)
-    private boolean enableReadIcebergEqDeleteWithPartitionEvolution = false;
+    private boolean enableReadIcebergEqDeleteWithPartitionEvolution = true;
+
+    // Let a runtime filter on an identity partition column skip the equality delete files of the partitions it rejects.
+    @VarAttr(name = ENABLE_ICEBERG_EQ_DELETE_RUNTIME_FILTER_PRUNING)
+    private boolean enableIcebergEqDeleteRuntimeFilterPruning = true;
+
+    // Prune Iceberg files on the column preimage of predicates on functions of it (year(), date_trunc(), left(), ...).
+    @VarAttr(name = ENABLE_ICEBERG_FUNCTION_PREDICATE_PRUNING)
+    private boolean enableIcebergFunctionPredicatePruning = true;
+
+    // Prune Delta Lake files and row groups on the column preimage of predicates on functions of it (year(), ...).
+    @VarAttr(name = ENABLE_DELTA_LAKE_FUNCTION_PREDICATE_PRUNING)
+    private boolean enableDeltaLakeFunctionPredicatePruning = true;
+
+    // Prune Hive and Hudi partitions and row groups on the column preimage of predicates on functions of it
+    // (year(), ...), and prune their partitions by any expression over partition columns.
+    @VarAttr(name = ENABLE_HIVE_FUNCTION_PREDICATE_PRUNING)
+    private boolean enableHiveFunctionPredicatePruning = true;
+
+    // Prune Fluss partitions on the column preimage of predicates on functions of it (year(), ...) and by any
+    // expression over partition columns.
+    @VarAttr(name = ENABLE_FLUSS_FUNCTION_PREDICATE_PRUNING)
+    private boolean enableFlussFunctionPredicatePruning = true;
+
+    // Prune Paimon files on the column preimage of predicates on functions of it (year(), ...), and Paimon splits
+    // by any expression over partition columns.
+    @VarAttr(name = ENABLE_PAIMON_FUNCTION_PREDICATE_PRUNING)
+    private boolean enablePaimonFunctionPredicatePruning = true;
 
     @VarAttr(name = ENABLE_DELTA_LAKE_COLUMN_STATISTICS)
     private boolean enableDeltaLakeColumnStatistics = false;
@@ -3459,6 +3844,54 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.enableReadIcebergEqDeleteWithPartitionEvolution = enableReadIcebergEqDeleteWithPartitionEvolution;
     }
 
+    public boolean isEnableIcebergEqDeleteRuntimeFilterPruning() {
+        return enableIcebergEqDeleteRuntimeFilterPruning;
+    }
+
+    public void setEnableIcebergEqDeleteRuntimeFilterPruning(boolean enableIcebergEqDeleteRuntimeFilterPruning) {
+        this.enableIcebergEqDeleteRuntimeFilterPruning = enableIcebergEqDeleteRuntimeFilterPruning;
+    }
+
+    public boolean isEnableIcebergFunctionPredicatePruning() {
+        return enableIcebergFunctionPredicatePruning;
+    }
+
+    public void setEnableIcebergFunctionPredicatePruning(boolean enableIcebergFunctionPredicatePruning) {
+        this.enableIcebergFunctionPredicatePruning = enableIcebergFunctionPredicatePruning;
+    }
+
+    public boolean isEnableDeltaLakeFunctionPredicatePruning() {
+        return enableDeltaLakeFunctionPredicatePruning;
+    }
+
+    public void setEnableDeltaLakeFunctionPredicatePruning(boolean enableDeltaLakeFunctionPredicatePruning) {
+        this.enableDeltaLakeFunctionPredicatePruning = enableDeltaLakeFunctionPredicatePruning;
+    }
+
+    public boolean isEnableHiveFunctionPredicatePruning() {
+        return enableHiveFunctionPredicatePruning;
+    }
+
+    public void setEnableHiveFunctionPredicatePruning(boolean enableHiveFunctionPredicatePruning) {
+        this.enableHiveFunctionPredicatePruning = enableHiveFunctionPredicatePruning;
+    }
+
+    public boolean isEnableFlussFunctionPredicatePruning() {
+        return enableFlussFunctionPredicatePruning;
+    }
+
+    public void setEnableFlussFunctionPredicatePruning(boolean enableFlussFunctionPredicatePruning) {
+        this.enableFlussFunctionPredicatePruning = enableFlussFunctionPredicatePruning;
+    }
+
+    public boolean isEnablePaimonFunctionPredicatePruning() {
+        return enablePaimonFunctionPredicatePruning;
+    }
+
+    public void setEnablePaimonFunctionPredicatePruning(boolean enablePaimonFunctionPredicatePruning) {
+        this.enablePaimonFunctionPredicatePruning = enablePaimonFunctionPredicatePruning;
+    }
+
     public boolean enablePaimonColumnStatistics() {
         return enablePaimonColumnStatistics;
     }
@@ -3488,7 +3921,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         return cboPredicateSubfieldPath;
     }
 
-    @VarAttr(name = ENABLE_ICEBERG_IDENTITY_COLUMN_OPTIMIZE)
+    // Deprecated and invisible, no effect: kept so that SET of it still succeeds.
+    @Deprecated
+    @VarAttr(name = ENABLE_ICEBERG_IDENTITY_COLUMN_OPTIMIZE, flag = VariableMgr.INVISIBLE)
     private boolean enableIcebergIdentityColumnOptimize = true;
 
     @VarAttr(name = ENABLE_ICEBERG_COMPACTION_WITH_ROW_LINEAGE, flag = VariableMgr.INVISIBLE)
@@ -3619,6 +4054,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.exprChildrenLimit = exprChildrenLimit;
     }
 
+    public long getMaxArrayLength() {
+        return maxArrayLength;
+    }
+
+    public void setMaxArrayLength(long maxArrayLength) {
+        this.maxArrayLength = maxArrayLength;
+    }
+
     public void setFullSortMaxBufferedRows(long v) {
         fullSortMaxBufferedRows = v;
     }
@@ -3699,12 +4142,43 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.enableSplitWindowSkewToUnion = enableSplitWindowSkewToUnion;
     }
 
+    public boolean isEnableWindowSkewMergeSort() {
+        return enableWindowSkewMergeSort;
+    }
+
+    public void setEnableWindowSkewMergeSort(boolean enableWindowSkewMergeSort) {
+        this.enableWindowSkewMergeSort = enableWindowSkewMergeSort;
+    }
+
     public boolean getHudiMORForceJNIReader() {
         return hudiMORForceJNIReader;
     }
 
+    public PaimonGlobalIndexMode getPaimonGlobalIndexMode() {
+        return PaimonGlobalIndexMode.fromName(paimonGlobalIndexMode);
+    }
+
+    public void setPaimonGlobalIndexMode(String mode) {
+        paimonGlobalIndexMode = PaimonGlobalIndexMode.fromName(mode).modeName();
+    }
+
     public boolean getPaimonForceJNIReader() {
         return paimonForceJNIReader;
+    }
+
+    public PaimonReaderMode getPaimonReaderMode() {
+        // The SET path is validated by PaimonReaderModeConverter, but the raw string can also be
+        // written through non-validated paths (e.g. the reflective setter), so parse defensively
+        // instead of throwing IllegalArgumentException at plan time.
+        try {
+            return PaimonReaderMode.valueOf(paimonReaderMode.toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            return PaimonReaderMode.AUTO;
+        }
+    }
+
+    public void setPaimonReaderMode(String paimonReaderMode) {
+        this.paimonReaderMode = paimonReaderMode.toUpperCase(Locale.ROOT);
     }
 
     public boolean getAvroUseJNIReader() {
@@ -3827,6 +4301,10 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         return enableGatherFragmentLocalityOptimization;
     }
 
+    public boolean isEnableGatherFragmentChildAffinity() {
+        return enableGatherFragmentChildAffinity;
+    }
+
     public boolean isSkipLocalDiskCache() {
         return skipLocalDiskCache;
     }
@@ -3879,6 +4357,38 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setStatisticCollectParallelism(int parallelism) {
         this.statisticCollectParallelism = parallelism;
+    }
+
+    public long getExternalStatsScanBytesCap() {
+        return externalStatsScanBytesCap;
+    }
+
+    public void setExternalStatsScanBytesCap(long externalStatsScanBytesCap) {
+        this.externalStatsScanBytesCap = externalStatsScanBytesCap;
+    }
+
+    public long getExternalStatsScanFilesCap() {
+        return externalStatsScanFilesCap;
+    }
+
+    public void setExternalStatsScanFilesCap(long externalStatsScanFilesCap) {
+        this.externalStatsScanFilesCap = externalStatsScanFilesCap;
+    }
+
+    public long getExternalStatsScanRowsCap() {
+        return externalStatsScanRowsCap;
+    }
+
+    public void setExternalStatsScanRowsCap(long externalStatsScanRowsCap) {
+        this.externalStatsScanRowsCap = externalStatsScanRowsCap;
+    }
+
+    public boolean isExternalStatsScanWeighted() {
+        return externalStatsScanWeighted;
+    }
+
+    public void setExternalStatsScanWeighted(boolean externalStatsScanWeighted) {
+        this.externalStatsScanWeighted = externalStatsScanWeighted;
     }
 
     public int getStatisticMetaCollectParallelism() {
@@ -3968,6 +4478,67 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public long getLoadMemLimit() {
         return loadMemLimit;
+    }
+
+    public String getLakeMultiNodeTabletWriteMode() {
+        return lakeMultiNodeTabletWriteMode;
+    }
+
+    // Named for the field so VariableMgr's SETTER_MAP picks it up: a bad mode must fail the SET
+    // rather than be stored and quietly read as something else later.
+    public void setLakeMultiNodeTabletWriteMode(String mode) {
+        this.lakeMultiNodeTabletWriteMode = parseMultiNodeTabletWriteMode(mode).name().toLowerCase();
+    }
+
+    public MultiNodeTabletWriteMode getMultiNodeTabletWriteMode() {
+        return parseMultiNodeTabletWriteMode(lakeMultiNodeTabletWriteMode);
+    }
+
+    // Public so a load that planned its sink from a persisted snapshot of this variable resolves the
+    // mode exactly as a SET does, rejection included.
+    public static MultiNodeTabletWriteMode parseMultiNodeTabletWriteMode(String mode) {
+        if (mode != null) {
+            for (MultiNodeTabletWriteMode candidate : MultiNodeTabletWriteMode.values()) {
+                if (candidate.name().equalsIgnoreCase(mode.trim())) {
+                    return candidate;
+                }
+            }
+        }
+        throw new SemanticException("Invalid " + LAKE_MULTI_NODE_TABLET_WRITE_MODE + ": '" + mode
+                + "'. Valid values are off, auto, force.");
+    }
+
+    public int getLakeMultiNodeWriteMaxNodes() {
+        return lakeMultiNodeWriteMaxNodes;
+    }
+
+    public void setLakeMultiNodeWriteMaxNodes(int lakeMultiNodeWriteMaxNodes) {
+        this.lakeMultiNodeWriteMaxNodes = lakeMultiNodeWriteMaxNodes;
+    }
+
+    public long getLakeMultiNodeWriteBytesPerNode() {
+        return lakeMultiNodeWriteBytesPerNode;
+    }
+
+    public void setLakeMultiNodeWriteBytesPerNode(long lakeMultiNodeWriteBytesPerNode) {
+        this.lakeMultiNodeWriteBytesPerNode = lakeMultiNodeWriteBytesPerNode;
+    }
+
+    public long getQueryMemLimit() {
+        return queryMemLimit;
+    }
+
+    public void copyQueryQueuePolicyFrom(SessionVariable caller) {
+        enableQueryQueue = caller.enableQueryQueue;
+        // Inherit queue classification without applying the unrelated execution-mode presets.
+        execMode = caller.execMode;
+    }
+
+    public void copyQueryResourcePolicyFrom(SessionVariable caller) {
+        queryMemLimit = caller.queryMemLimit;
+        maxExecMemByte = caller.maxExecMemByte;
+        resourceGroup = caller.resourceGroup;
+        resourceGroupId = caller.resourceGroupId;
     }
 
     public int getQueryTimeoutS() {
@@ -4225,6 +4796,10 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public int getExchangeInstanceParallel() {
         return exchangeInstanceParallel;
+    }
+
+    public void setChunkSize(int chunkSize) {
+        this.chunkSize = chunkSize;
     }
 
     public int getChunkSize() {
@@ -4499,6 +5074,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         return cboMaxReorderNodeUseDP;
     }
 
+    public boolean isCboJoinReorderWithUnknownStats() {
+        return cboJoinReorderWithUnknownStats;
+    }
+
+    public void setCboJoinReorderWithUnknownStats(boolean cboJoinReorderWithUnknownStats) {
+        this.cboJoinReorderWithUnknownStats = cboJoinReorderWithUnknownStats;
+    }
+
     public boolean isCboEnableGreedyJoinReorder() {
         return cboEnableGreedyJoinReorder;
     }
@@ -4521,6 +5104,18 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public int getCboDebugAliveBackendNumber() {
         return cboDebugAliveBackendNumber;
+    }
+
+    public void setCboDebugAliveBackendNumber(int cboDebugAliveBackendNumber) {
+        this.cboDebugAliveBackendNumber = cboDebugAliveBackendNumber;
+    }
+
+    public boolean isEnableCboWarehouseExecNodes() {
+        return enableCboWarehouseExecNodes;
+    }
+
+    public void setEnableCboWarehouseExecNodes(boolean enableCboWarehouseExecNodes) {
+        this.enableCboWarehouseExecNodes = enableCboWarehouseExecNodes;
     }
 
     public long getTransactionVisibleWaitTimeout() {
@@ -4559,12 +5154,43 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         return this.cboMaxReorderNodeUseExhaustive;
     }
 
+    public double getBroadcastMemExceededPenaltyFactor() {
+        return broadcastMemExceededPenaltyFactor;
+    }
+
+    public void setBroadcastMemExceededPenaltyFactor(double multiplier) {
+        // SET_VAR hints reach this setter without going through SetStmtAnalyzer.
+        this.broadcastMemExceededPenaltyFactor = checkBroadcastMemExceededPenaltyFactor(multiplier);
+    }
+
+    public static double checkBroadcastMemExceededPenaltyFactor(double multiplier) {
+        if (!Double.isFinite(multiplier) || multiplier < 1.0 || multiplier > MAX_BROADCAST_MEM_EXCEEDED_PENALTY_FACTOR) {
+            ErrorReport.reportSemanticException(ErrorCode.ERR_INVALID_VALUE,
+                    BROADCAST_MEM_EXCEEDED_PENALTY_FACTOR, multiplier,
+                    "a finite number in [1.0, " + MAX_BROADCAST_MEM_EXCEEDED_PENALTY_FACTOR + "]");
+        }
+        return multiplier;
+    }
+
     public long getBroadcastRowCountLimit() {
         return broadcastRowCountLimit;
     }
 
     public void setBroadcastRowCountLimit(long broadcastRowCountLimit) {
         this.broadcastRowCountLimit = broadcastRowCountLimit;
+    }
+
+    public long getBroadcastMemThreshold() {
+        return broadcastMemThreshold;
+    }
+
+    public void setBroadcastMemThreshold(long broadcastMemThreshold) {
+        // SET_VAR hints reach this setter without going through SetStmtAnalyzer.
+        if (broadcastMemThreshold < 0) {
+            ErrorReport.reportSemanticException(ErrorCode.ERR_INVALID_VALUE,
+                    BROADCAST_MEM_THRESHOLD, broadcastMemThreshold, "a non-negative integer");
+        }
+        this.broadcastMemThreshold = broadcastMemThreshold;
     }
 
     public double getBroadcastRightTableScaleFactor() {
@@ -4637,6 +5263,10 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         return enableTopNRuntimeFilter;
     }
 
+    public void setEnableTopNRuntimeFilter(boolean enableTopNRuntimeFilter) {
+        this.enableTopNRuntimeFilter = enableTopNRuntimeFilter;
+    }
+
     public int getAggInFilterLimit() {
         return aggInFilterLimit;
     }
@@ -4704,6 +5334,30 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.logRejectedRecordNum = logRejectedRecordNum;
     }
 
+    public String getRangeScanExecutionMode() {
+        return rangeScanExecutionMode;
+    }
+
+    public void setRangeScanExecutionMode(String mode) {
+        if (!"colocate".equalsIgnoreCase(mode) && !"parallel".equalsIgnoreCase(mode)
+                && !"grouped".equalsIgnoreCase(mode)) {
+            throw new IllegalArgumentException("Legal values of range_scan_execution_mode are colocate|parallel|grouped");
+        }
+        rangeScanExecutionMode = mode.toLowerCase(Locale.ROOT);
+    }
+
+    public boolean isGroupedRangeScan() {
+        return "grouped".equals(rangeScanExecutionMode);
+    }
+
+    public boolean isRangeScanExecutionOverride() {
+        return isParallelRangeScan() || isGroupedRangeScan();
+    }
+
+    public boolean isParallelRangeScan() {
+        return "parallel".equals(rangeScanExecutionMode);
+    }
+
     public boolean isEnablePipelineEngine() {
         return enablePipelineEngine;
     }
@@ -4720,7 +5374,10 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     }
 
     public boolean isEnableRuntimeAdaptiveDop() {
-        return enablePipelineEngine && enableRuntimeAdaptiveDop;
+        // Runtime adaptive DOP is not used together with spill: a spill-process pipeline is its own adaptive
+        // group, instantiated and prepared before the spilling operators it serves, and the BE crashes when the
+        // two disagree on the lifetime of the shared aggregator (#84323).
+        return enablePipelineEngine && enableRuntimeAdaptiveDop && !enableSpill;
     }
 
     public long getAdaptiveDopMaxBlockRowsPerDriverSeq() {
@@ -4745,6 +5402,29 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public boolean isEnableTabletInternalParallel() {
         return enableTabletInternalParallel || (RunMode.isSharedDataMode() && enableLakeTabletInternalParallel);
+    }
+
+    public double getLakeTabletInternalParallelSkewSplitRatio() {
+        return lakeTabletInternalParallelSkewSplitRatio;
+    }
+
+    public boolean isEnableLakePreparedSplitOnDupTableScan() {
+        return enableLakePreparedSplitOnDupTableScan;
+    }
+
+    public void setEnableLakePreparedSplitOnDupTableScan(boolean enableLakePreparedSplitOnDupTableScan) {
+        this.enableLakePreparedSplitOnDupTableScan = enableLakePreparedSplitOnDupTableScan;
+    }
+
+    public void setLakeTabletInternalParallelSkewSplitRatio(double ratio) {
+        // The BE multiplies the per-driver ideal share by this ratio to decide has_skewed_big_tablet;
+        // a non-positive value would flag every sufficiently large tablet as skewed (over-splitting),
+        // while NaN/Infinity would silently disable the skew override. Require a positive finite number.
+        if (!Double.isFinite(ratio) || ratio <= 0) {
+            ErrorReport.reportSemanticException(ErrorCode.ERR_INVALID_VALUE,
+                    LAKE_TABLET_INTERNAL_PARALLEL_SKEW_SPLIT_RATIO, ratio, "a positive finite number");
+        }
+        this.lakeTabletInternalParallelSkewSplitRatio = ratio;
     }
 
     public boolean isEnableResourceGroup() {
@@ -4816,10 +5496,16 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         return this.maxPipelineDop;
     }
 
-    // TODO(murphy) support this variable
-    // It's always false since version 3.5, due to incompatibility with event-based scheduling
+    // Shared scan was hard-disabled in 3.5 (#63543) because the shared round-robin chunk
+    // buffer could drop driver wakeups under event-based scheduling: a chunk produced by one
+    // scan driver lands in a sibling driver's buffer slot, but only the producer's own
+    // observer was notified, so the slot owner could hang. The BE scan operators now notify
+    // all sibling drivers whenever shared scan is active (see {Olap,Connector}ScanOperator::
+    // need_notify_all), making shared scan compatible with event scheduling again. Honor the
+    // session variable. (Query cache still forces shared scan off in the BE; see
+    // fragment_executor.cpp.)
     public boolean isEnableSharedScan() {
-        return false;
+        return enableSharedScan;
     }
 
     public int getResourceGroupId() {
@@ -4943,10 +5629,6 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         return alwaysCollectDict;
     }
 
-    public boolean isAlwaysCollectDictOnLake() {
-        return alwaysCollectDictOnLake;
-    }
-
     public boolean isEnableLowCardinalityOptimize() {
         return enableLowCardinalityOptimize;
     }
@@ -4963,28 +5645,36 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.enableLowCardinalityOptimizeForUnionAll = enableLowCardinalityOptimizeForUnionAll;
     }
 
-    public boolean isUseLowCardinalityOptimizeV2() {
-        return useLowCardinalityOptimizeV2;
-    }
-
-    public void setUseLowCardinalityOptimizeV2(boolean useLowCardinalityOptimizeV2) {
-        this.useLowCardinalityOptimizeV2 = useLowCardinalityOptimizeV2;
-    }
-
-    public boolean isUseLowCardinalityOptimizeOnLake() {
-        return useLowCardinalityOptimizeOnLake;
-    }
-
-    public void setUseLowCardinalityOptimizeOnLake(boolean useLowCardinalityOptimizeOnLake) {
-        this.useLowCardinalityOptimizeOnLake = useLowCardinalityOptimizeOnLake;
-    }
-
     public boolean isEnableRewriteGroupingsetsToUnionAll() {
         return enableRewriteGroupingSetsToUnionAll;
     }
 
     public void setEnableRewriteGroupingSetsToUnionAll(boolean enableRewriteGroupingSetsToUnionAll) {
         this.enableRewriteGroupingSetsToUnionAll = enableRewriteGroupingSetsToUnionAll;
+    }
+
+    public boolean isEnableOuterJoinSemiJoinReduction() {
+        return enableOuterJoinSemiJoinReduction;
+    }
+
+    public void setEnableOuterJoinSemiJoinReduction(boolean enableOuterJoinSemiJoinReduction) {
+        this.enableOuterJoinSemiJoinReduction = enableOuterJoinSemiJoinReduction;
+    }
+
+    public long getOuterJoinSemiJoinReductionMinAggRows() {
+        return outerJoinSemiJoinReductionMinAggRows;
+    }
+
+    public void setOuterJoinSemiJoinReductionMinAggRows(long outerJoinSemiJoinReductionMinAggRows) {
+        this.outerJoinSemiJoinReductionMinAggRows = outerJoinSemiJoinReductionMinAggRows;
+    }
+
+    public double getOuterJoinSemiJoinReductionMaxKeySetRatio() {
+        return outerJoinSemiJoinReductionMaxKeySetRatio;
+    }
+
+    public void setOuterJoinSemiJoinReductionMaxKeySetRatio(double outerJoinSemiJoinReductionMaxKeySetRatio) {
+        this.outerJoinSemiJoinReductionMaxKeySetRatio = outerJoinSemiJoinReductionMaxKeySetRatio;
     }
 
     public boolean isEnablePartitionLevelCardinalityEstimation() {
@@ -5031,6 +5721,22 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public boolean isEnableExchangePassThrough() {
         return enableExchangePassThrough;
+    }
+
+    public boolean isEnableExchangeSinkBufferFlush() {
+        return enableExchangeSinkBufferFlush;
+    }
+
+    public void setEnableExchangeSinkBufferFlush(boolean enable) {
+        this.enableExchangeSinkBufferFlush = enable;
+    }
+
+    public boolean isEnableSleepFunction() {
+        return enableSleepFunction;
+    }
+
+    public void setEnableSleepFunction(boolean enable) {
+        this.enableSleepFunction = enable;
     }
 
     public boolean isEnableExchangePerf() {
@@ -5125,6 +5831,22 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.cboPushDownAggregateOnBroadcastJoinRowCountLimit = cboPushDownAggregateOnBroadcastJoinRowCountLimit;
     }
 
+    public boolean isCboPushDownCountAggregate() {
+        return cboPushDownCountAggregate;
+    }
+
+    public void setCboPushDownCountAggregate(boolean cboPushDownCountAggregate) {
+        this.cboPushDownCountAggregate = cboPushDownCountAggregate;
+    }
+
+    public boolean isCboPushDownAggregateCheckReduction() {
+        return cboPushDownAggregateCheckReduction;
+    }
+
+    public void setCboPushDownAggregateCheckReduction(boolean cboPushDownAggregateCheckReduction) {
+        this.cboPushDownAggregateCheckReduction = cboPushDownAggregateCheckReduction;
+    }
+
     public String getCboPushDownAggregate() {
         return cboPushDownAggregate;
     }
@@ -5147,6 +5869,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setCboPushDownGroupingSetReshuffle(boolean cboPushDownGroupingSetReshuffle) {
         this.cboPushDownGroupingSetReshuffle = cboPushDownGroupingSetReshuffle;
+    }
+
+    public int getCboPushDownGroupingSetCascadeLevel() {
+        return cboPushDownGroupingSetCascadeLevel;
+    }
+
+    public void setCboPushDownGroupingSetCascadeLevel(int cboPushDownGroupingSetCascadeLevel) {
+        this.cboPushDownGroupingSetCascadeLevel = cboPushDownGroupingSetCascadeLevel;
     }
 
     public boolean isCboPushDownAggWithMultiColumnStats() {
@@ -5223,6 +5953,10 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public String getloadTransmissionCompressionType() {
         return loadTransmissionCompressionType;
+    }
+
+    public void setLoadTransmissionCompressionType(String loadTransmissionCompressionType) {
+        this.loadTransmissionCompressionType = loadTransmissionCompressionType;
     }
 
     public boolean isInterpolatePassthrough() {
@@ -5484,6 +6218,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         return enableIVMRefresh;
     }
 
+    public void setEnableIvmMvScanSortKeyJoinKeys(boolean enableIvmMvScanSortKeyJoinKeys) {
+        this.enableIvmMvScanSortKeyJoinKeys = enableIvmMvScanSortKeyJoinKeys;
+    }
+
+    public boolean isEnableIvmMvScanSortKeyJoinKeys() {
+        return enableIvmMvScanSortKeyJoinKeys;
+    }
+
     public void setTvrTargetMvid(String tvrTargetMvid) {
         this.tvrTargetMvId = tvrTargetMvid;
     }
@@ -5720,6 +6462,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.scanOrToUnionThreshold = scanOrToUnionThreshold;
     }
 
+    public long getOneTabletOptMaxTabletRows() {
+        return oneTabletOptMaxTabletRows;
+    }
+
+    public void setOneTabletOptMaxTabletRows(long oneTabletOptMaxTabletRows) {
+        this.oneTabletOptMaxTabletRows = oneTabletOptMaxTabletRows;
+    }
+
     public TPredicateTreeParams getPredicateTreeParams() {
         TPredicateTreeParams params = new TPredicateTreeParams();
         params.setEnable_or(enablePushdownOrPredicate);
@@ -5808,6 +6558,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.scanLakePartitionNumLimit = scanLakePartitionNumLimit;
     }
 
+    public int getPlanFragmentNumLimit() {
+        return planFragmentNumLimit;
+    }
+
+    public void setPlanFragmentNumLimit(int planFragmentNumLimit) {
+        this.planFragmentNumLimit = planFragmentNumLimit;
+    }
+
     public boolean isEnableCrossJoin() {
         return enableCrossJoin;
     }
@@ -5889,14 +6647,6 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public String getLargeDecimalUnderlyingType() {
         return largeDecimalUnderlyingType;
-    }
-
-    public boolean getEnableIcebergIdentityColumnOptimize() {
-        return enableIcebergIdentityColumnOptimize;
-    }
-
-    public void setEnableIcebergIdentityColumnOptimize(boolean enableIcebergIdentityColumnOptimize) {
-        this.enableIcebergIdentityColumnOptimize = enableIcebergIdentityColumnOptimize;
     }
 
     public boolean getEnableIcebergCompactionWithRowLineage() {
@@ -6129,6 +6879,22 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public boolean isEnablePredicateExprReuse() {
         return enablePredicateExprReuse;
+    }
+
+    public void setEnableShareJsonParse(boolean enableShareJsonParse) {
+        this.enableShareJsonParse = enableShareJsonParse;
+    }
+
+    public boolean isEnableShareJsonParse() {
+        return enableShareJsonParse;
+    }
+
+    public void setShareJsonParseMinExtractions(int shareJsonParseMinExtractions) {
+        this.shareJsonParseMinExtractions = shareJsonParseMinExtractions;
+    }
+
+    public int getShareJsonParseMinExtractions() {
+        return shareJsonParseMinExtractions;
     }
 
     public int getConnectorIncrementalScanRangeNumber() {
@@ -6544,6 +7310,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
         tResult.setTransmission_encode_level(transmissionEncodeLevel);
         tResult.setGroup_concat_max_len(groupConcatMaxLen);
+        tResult.setMax_array_length(maxArrayLength);
         tResult.setRpc_http_min_size(rpcHttpMinSize);
         tResult.setInterleaving_group_size(interleavingGroupSize);
         tResult.setEnable_predicate_col_late_materialize(enablePredicateColLateMaterialize);
@@ -6589,6 +7356,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         } else {
             tResult.setEnable_tablet_internal_parallel(enableTabletInternalParallel);
         }
+        tResult.setLake_tablet_internal_parallel_skew_split_ratio(lakeTabletInternalParallelSkewSplitRatio);
 
         tResult.setTablet_internal_parallel_mode(
                 TTabletInternalParallelMode.valueOf(tabletInternalParallelMode.toUpperCase()));
@@ -6630,6 +7398,8 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         tResult.setK_factor(kFactor);
         tResult.setEnable_collect_table_level_scan_stats(enableCollectTableLevelScanStats);
         tResult.setEnable_pipeline_level_shuffle(enablePipelineLevelShuffle);
+        tResult.setEnable_exchange_sink_buffer_flush(enableExchangeSinkBufferFlush);
+        tResult.setEnable_sleep_function(enableSleepFunction);
         tResult.setExchange_hash_function_version(exchangeHashFunctionVersion);
         tResult.setEnable_hyperscan_vec(enableHyperscanVec);
         tResult.setJit_level(jitLevel);
@@ -6792,5 +7562,25 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         } catch (CloneNotSupportedException e) {
             throw new RuntimeException(e);
         }
+    }
+
+    public boolean isEnableDynamicPruneScanRange() {
+        return enableDynamicPruneScanRange;
+    }
+
+    public boolean isEnableIcebergParallelScanPlanning() {
+        return enableIcebergParallelScanPlanning;
+    }
+
+    public void setEnableIcebergParallelScanPlanning(boolean enableIcebergParallelScanPlanning) {
+        this.enableIcebergParallelScanPlanning = enableIcebergParallelScanPlanning;
+    }
+
+    public boolean isEnableRuntimeFilterScanRangePruning() {
+        return enableRuntimeFilterScanRangePruning;
+    }
+
+    public void setEnableRuntimeFilterScanRangePruning(boolean enableRuntimeFilterScanRangePruning) {
+        this.enableRuntimeFilterScanRangePruning = enableRuntimeFilterScanRangePruning;
     }
 }

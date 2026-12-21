@@ -26,6 +26,7 @@ set(RUNTIME_TEST_FILES
     diagnose_daemon_test.cpp
     exception_stack_test.cpp
     runtime_chunk_helper_test.cpp
+    kafka_scan_range_report_test.cpp
     mem_tracker_test.cpp
     mem_pool_test.cpp
     message_body_sink_test.cpp
@@ -42,8 +43,10 @@ set(RUNTIME_TEST_FILES
     jvm_helper_test.cpp
     native_method_helper_test.cpp
     runtime_state_core_test.cpp
+    bucket_aware_partition_test.cpp
     runtime_filter_core_test.cpp
     serde_core_test.cpp
+    geo_transport_test.cpp
     time_guard_test.cpp
     memory/mem_chunk_allocator_test.cpp
     memory/system_allocator_test.cpp
@@ -51,6 +54,8 @@ set(RUNTIME_TEST_FILES
     memory/counting_allocator_test.cpp
     memory/memory_allocator_test.cpp
     memory/memory_lock_test.cpp
+    memory/jemalloc_conf_updater_test.cpp
+    prof/heap_prof_test.cpp
 )
 
 set(RUNTIME_TEST_LINK_LIBS

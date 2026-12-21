@@ -18,8 +18,10 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.Index;
+import com.starrocks.catalog.MaterializedIndexMeta;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.common.FeConstants;
+import com.starrocks.load.InsertOverwriteJobMgr;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.sql.ast.AlterClause;
@@ -27,11 +29,13 @@ import com.starrocks.sql.ast.CreateIndexClause;
 import com.starrocks.sql.ast.DropIndexClause;
 import com.starrocks.sql.ast.IndexDef;
 import com.starrocks.sql.ast.KeysType;
+import com.starrocks.task.AlterReplicaTask;
 import com.starrocks.thrift.TDropIndexInfo;
 import com.starrocks.thrift.TIndexType;
 import com.starrocks.thrift.TOlapTableIndex;
 import com.starrocks.type.IntegerType;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -46,10 +50,12 @@ import java.util.List;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -111,11 +117,27 @@ public class SchemaChangeHandlerLakeIndexFastPathTest {
         when(t.getCopiedIndexes()).thenReturn(new ArrayList<>());
         when(t.incAndGetMaxIndexId()).thenReturn(101L, 102L, 103L);
         when(t.getMaxIndexId()).thenReturn(100L);
+        // The add-index / add-bloom-filter fast path allocates a new schema
+        // id/version per index meta (durability fix): it iterates
+        // getIndexMetaIdToMeta() and reads each meta's schema version, so the mock
+        // must resolve both or tryBuild*() would NPE and return null.
+        when(t.getBaseIndexMetaId()).thenReturn(100L);
+        MaterializedIndexMeta baseIndexMeta = mock(MaterializedIndexMeta.class);
+        when(baseIndexMeta.getSchemaVersion()).thenReturn(0);
+        when(t.getIndexMetaByMetaId(anyLong())).thenReturn(baseIndexMeta);
+        HashMap<Long, MaterializedIndexMeta> indexMetaIdToMeta = new HashMap<>();
+        indexMetaIdToMeta.put(100L, baseIndexMeta);
+        when(t.getIndexMetaIdToMeta()).thenReturn(indexMetaIdToMeta);
+        List<Column> metaSchema = new ArrayList<>();
         for (String name : columnNames) {
             Column col = new Column(name, IntegerType.BIGINT);
+            metaSchema.add(col);
             when(t.getColumn(name)).thenReturn(col);
             when(t.getColumn(ColumnId.create(name))).thenReturn(col);
         }
+        // The per-meta applicability filter reads each meta's schema; stub it so
+        // the base meta "contains" every registered column.
+        when(baseIndexMeta.getSchema()).thenReturn(metaSchema);
         return t;
     }
 
@@ -123,6 +145,41 @@ public class SchemaChangeHandlerLakeIndexFastPathTest {
         GlobalStateMgr gsm = mock(GlobalStateMgr.class);
         when(gsm.getNextId()).thenReturn(50L, 51L, 52L);
         return gsm;
+    }
+
+    // ============================================================
+    // isLakeIndexFastPathAdmissible (under-lock admission guards)
+    // ============================================================
+
+    @Test
+    public void testIsLakeIndexFastPathAdmissible() {
+        OlapTable table = stubLakeTable("c1");
+        InsertOverwriteJobMgr overwriteMgr = mock(InsertOverwriteJobMgr.class);
+        try (MockedStatic<GlobalStateMgr> gsmStatic = Mockito.mockStatic(GlobalStateMgr.class)) {
+            GlobalStateMgr gsm = mock(GlobalStateMgr.class);
+            when(gsm.getInsertOverwriteJobMgr()).thenReturn(overwriteMgr);
+            gsmStatic.when(GlobalStateMgr::getCurrentState).thenReturn(gsm);
+
+            // Admissible: NORMAL, no running overwrite, no temp partitions.
+            when(table.getState()).thenReturn(OlapTable.OlapTableState.NORMAL);
+            when(overwriteMgr.hasRunningOverwriteJob(anyLong())).thenReturn(false);
+            when(table.existTempPartitions()).thenReturn(false);
+            assertTrue(SchemaChangeHandler.isLakeIndexFastPathAdmissible(table));
+
+            // A racing ALTER already moved the table to SCHEMA_CHANGE.
+            when(table.getState()).thenReturn(OlapTable.OlapTableState.SCHEMA_CHANGE);
+            assertFalse(SchemaChangeHandler.isLakeIndexFastPathAdmissible(table));
+
+            // Running INSERT OVERWRITE blocks admission.
+            when(table.getState()).thenReturn(OlapTable.OlapTableState.NORMAL);
+            when(overwriteMgr.hasRunningOverwriteJob(anyLong())).thenReturn(true);
+            assertFalse(SchemaChangeHandler.isLakeIndexFastPathAdmissible(table));
+
+            // Temp partitions block admission.
+            when(overwriteMgr.hasRunningOverwriteJob(anyLong())).thenReturn(false);
+            when(table.existTempPartitions()).thenReturn(true);
+            assertFalse(SchemaChangeHandler.isLakeIndexFastPathAdmissible(table));
+        }
     }
 
     // ============================================================
@@ -150,8 +207,60 @@ public class SchemaChangeHandlerLakeIndexFastPathTest {
             assertTrue(result instanceof LakeTableAddIndexJob);
             LakeTableAddIndexJob job = (LakeTableAddIndexJob) result;
             assertEquals(1, job.getNewIndexes().size());
-            assertEquals(1, job.getIndexesToAdd().size());
-            verify(table).setState(OlapTable.OlapTableState.SCHEMA_CHANGE);
+            assertEquals(1, job.buildIndexesToAdd(table).size());
+            // The state is left to process(), which sets it once the job is journaled.
+            verify(table, never()).setState(any());
+        }
+    }
+
+    @Test
+    public void testTryBuildLakeAddIndexJob_SkipsRollupWithoutIndexedColumn() throws Exception {
+        // A rollup / sync-MV meta whose schema lacks the indexed column must not
+        // be allocated a schema-id bump, and its tablets' tasks must carry an
+        // empty index set (BE then writes a no-op txn log). The base meta keeps
+        // the full behavior.
+        SchemaChangeHandler handler = newHandler();
+        OlapTable table = stubLakeTable("c1");
+        MaterializedIndexMeta rollupMeta = mock(MaterializedIndexMeta.class);
+        when(rollupMeta.getSchemaVersion()).thenReturn(0);
+        when(rollupMeta.getSchema()).thenReturn(
+                Collections.singletonList(new Column("k9", com.starrocks.type.IntegerType.BIGINT)));
+        table.getIndexMetaIdToMeta().put(200L, rollupMeta);
+        when(table.getIndexMetaByMetaId(200L)).thenReturn(rollupMeta);
+
+        IndexDef def = new IndexDef("ix_a", Collections.singletonList("c1"),
+                IndexDef.IndexType.BITMAP, "", new HashMap<>());
+        Method m = privateMethod("tryBuildLakeAddIndexJob", Database.class, OlapTable.class, List.class);
+        try (MockedStatic<GlobalStateMgr> gsmStatic = Mockito.mockStatic(GlobalStateMgr.class);
+                MockedStatic<RunMode> rmStatic = Mockito.mockStatic(RunMode.class)) {
+            GlobalStateMgr gsm = stubGsm();
+            gsmStatic.when(GlobalStateMgr::getCurrentState).thenReturn(gsm);
+            rmStatic.when(RunMode::getCurrentRunMode).thenReturn(RunMode.SHARED_DATA);
+            Object result = invoke(m, handler, stubDb(), table,
+                    Collections.<AlterClause>singletonList(new CreateIndexClause(def)));
+            assertNotNull(result);
+            LakeTableAddIndexJob job = (LakeTableAddIndexJob) result;
+
+            // Base meta (100L): full index set + schema-id stamp.
+            job.prepareAlterRequests(table);
+            AlterReplicaTask baseTask = mock(AlterReplicaTask.class);
+            job.populateAlterRequest(baseTask, 100L, table.getIndexMetaByMetaId(100L), table);
+            ArgumentCaptor<List<com.starrocks.thrift.TOlapTableIndex>> baseCap =
+                    ArgumentCaptor.forClass(List.class);
+            verify(baseTask).setOnlyAddIndex(baseCap.capture());
+            assertEquals(1, baseCap.getValue().size());
+            verify(baseTask).setNewIndexSchema(org.mockito.ArgumentMatchers.anyLong(),
+                    org.mockito.ArgumentMatchers.anyLong());
+
+            // Rollup meta (200L): empty index set, no stamp (no schema-id bump).
+            AlterReplicaTask rollupTask = mock(AlterReplicaTask.class);
+            job.populateAlterRequest(rollupTask, 200L, rollupMeta, table);
+            ArgumentCaptor<List<com.starrocks.thrift.TOlapTableIndex>> rollupCap =
+                    ArgumentCaptor.forClass(List.class);
+            verify(rollupTask).setOnlyAddIndex(rollupCap.capture());
+            assertTrue(rollupCap.getValue().isEmpty());
+            verify(rollupTask, never()).setNewIndexSchema(org.mockito.ArgumentMatchers.anyLong(),
+                    org.mockito.ArgumentMatchers.anyLong());
         }
     }
 
@@ -173,10 +282,8 @@ public class SchemaChangeHandlerLakeIndexFastPathTest {
                     Collections.<AlterClause>singletonList(clause));
             assertNull(result);
         }
-        // The state should NOT be SCHEMA_CHANGE. Since the throw happened
-        // before stateSet=true was ever flipped, no setState call should have
-        // landed. (Verifies the M1 fix branch did not over-revert.)
-        verify(table, never()).setState(OlapTable.OlapTableState.SCHEMA_CHANGE);
+        // A failed build leaves the table state untouched.
+        verify(table, never()).setState(any());
     }
 
     @Test
@@ -249,10 +356,11 @@ public class SchemaChangeHandlerLakeIndexFastPathTest {
             LakeTableDropIndexJob job = (LakeTableDropIndexJob) result;
             assertEquals(1, job.getDropIndexIds().size());
             assertEquals(101L, job.getDropIndexIds().get(0));
-            assertEquals(1, job.getDropInfos().size());
-            assertEquals(101L, job.getDropInfos().get(0).getIndex_id());
-            assertEquals(TIndexType.BITMAP, job.getDropInfos().get(0).getIndex_type());
-            verify(table).setState(OlapTable.OlapTableState.SCHEMA_CHANGE);
+            assertEquals(1, job.buildDropInfos(table).size());
+            assertEquals(101L, job.buildDropInfos(table).get(0).getIndex_id());
+            assertEquals(TIndexType.BITMAP, job.buildDropInfos(table).get(0).getIndex_type());
+            // The state is left to process(), which sets it once the job is journaled.
+            verify(table, never()).setState(any());
         }
     }
 
@@ -286,9 +394,9 @@ public class SchemaChangeHandlerLakeIndexFastPathTest {
             Object result = invoke(m, handler, stubDb(), table,
                     Collections.<AlterClause>singletonList(clause));
             LakeTableDropIndexJob job = (LakeTableDropIndexJob) result;
-            assertEquals(2, job.getDropInfos().size());
+            assertEquals(2, job.buildDropInfos(table).size());
             // Same index id, distinct col_unique_ids.
-            for (TDropIndexInfo info : job.getDropInfos()) {
+            for (TDropIndexInfo info : job.buildDropInfos(table)) {
                 assertEquals(101L, info.getIndex_id());
                 assertEquals(TIndexType.NGRAMBF, info.getIndex_type());
             }
@@ -303,10 +411,13 @@ public class SchemaChangeHandlerLakeIndexFastPathTest {
     public void testTryBuildLakeAddBloomFilterJob_HappyPath() throws Exception {
         SchemaChangeHandler handler = newHandler();
         OlapTable table = stubLakeTable("c1", "c2");
+        Column renamed = table.getColumn(ColumnId.create("c1"));
+        renamed.setName("renamed");
+        when(table.getColumn("renamed")).thenReturn(renamed);
         when(table.getBfFpp()).thenReturn(0.05);
 
         Method m = privateMethod("tryBuildLakeAddBloomFilterJob", Database.class, OlapTable.class, Set.class);
-        Set<String> added = new HashSet<>(Arrays.asList("c1", "c2"));
+        Set<String> added = new HashSet<>(Arrays.asList("renamed", "c2"));
         try (MockedStatic<GlobalStateMgr> gsmStatic = Mockito.mockStatic(GlobalStateMgr.class)) {
             GlobalStateMgr gsm = stubGsm();
             gsmStatic.when(GlobalStateMgr::getCurrentState).thenReturn(gsm);
@@ -314,13 +425,24 @@ public class SchemaChangeHandlerLakeIndexFastPathTest {
             assertNotNull(result);
             LakeTableAddIndexJob job = (LakeTableAddIndexJob) result;
             assertEquals(2, job.getAddBfColumns().size());
-            assertEquals(2, job.getIndexesToAdd().size());
-            for (TOlapTableIndex t : job.getIndexesToAdd()) {
+            assertEquals(2, job.buildIndexesToAdd(table).size());
+            for (TOlapTableIndex t : job.buildIndexesToAdd(table)) {
                 assertEquals(TIndexType.BLOOM_FILTER, t.getIndex_type());
                 assertNotNull(t.getIndex_properties());
                 assertTrue(t.getIndex_properties().containsKey("bloom_filter_fpp"));
             }
-            verify(table).setState(OlapTable.OlapTableState.SCHEMA_CHANGE);
+            job.prepareAlterRequests(table);
+            AlterReplicaTask task = mock(AlterReplicaTask.class);
+            job.populateAlterRequest(task, 100L, table.getIndexMetaByMetaId(100L), table);
+            ArgumentCaptor<List<TOlapTableIndex>> indexes = ArgumentCaptor.forClass(List.class);
+            verify(task).setOnlyAddIndex(indexes.capture());
+            Set<String> wireColumns = new HashSet<>();
+            for (TOlapTableIndex index : indexes.getValue()) {
+                wireColumns.addAll(index.getColumns());
+            }
+            assertEquals(Set.of("c1", "c2"), wireColumns);
+            // The state is left to process(), which sets it once the job is journaled.
+            verify(table, never()).setState(any());
         }
     }
 
@@ -336,7 +458,7 @@ public class SchemaChangeHandlerLakeIndexFastPathTest {
             gsmStatic.when(GlobalStateMgr::getCurrentState).thenReturn(gsm);
             Object result = invoke(m, handler, stubDb(), table, Collections.singleton("c1"));
             LakeTableAddIndexJob job = (LakeTableAddIndexJob) result;
-            String fpp = job.getIndexesToAdd().get(0).getIndex_properties().get("bloom_filter_fpp");
+            String fpp = job.buildIndexesToAdd(table).get(0).getIndex_properties().get("bloom_filter_fpp");
             assertEquals(Double.toString(FeConstants.DEFAULT_BLOOM_FILTER_FPP), fpp);
         }
     }
@@ -353,9 +475,8 @@ public class SchemaChangeHandlerLakeIndexFastPathTest {
 
     @Test
     public void testTryBuildLakeAddBloomFilterJob_GetNextIdThrowsLeavesStateUntouched() throws Exception {
-        // Throw from getNextId() — that's BEFORE the setState(SCHEMA_CHANGE)
-        // line, so the catch block runs with stateSet=false: NO setState call
-        // should have fired (neither SCHEMA_CHANGE nor revert).
+        // Throw from getNextId(): the builder returns null without touching
+        // the table state.
         SchemaChangeHandler handler = newHandler();
         OlapTable table = stubLakeTable("c1");
         when(table.getBfFpp()).thenReturn(0.05);
@@ -386,11 +507,13 @@ public class SchemaChangeHandlerLakeIndexFastPathTest {
             assertNotNull(result);
             LakeTableDropIndexJob job = (LakeTableDropIndexJob) result;
             assertEquals(1, job.getDropBfColumns().size());
-            assertEquals(1, job.getDropInfos().size());
-            TDropIndexInfo info = job.getDropInfos().get(0);
+            assertEquals(1, job.buildDropInfos(table).size());
+            TDropIndexInfo info = job.buildDropInfos(table).get(0);
             // Plain BF uses index_id=-1 sentinel.
             assertEquals(-1L, info.getIndex_id());
             assertEquals(TIndexType.BLOOM_FILTER, info.getIndex_type());
+            // The state is left to process(), which sets it once the job is journaled.
+            verify(table, never()).setState(any());
         }
     }
 
@@ -410,7 +533,7 @@ public class SchemaChangeHandlerLakeIndexFastPathTest {
 
     @Test
     public void testToThriftIndex_BitmapMapping() throws Exception {
-        Method m = SchemaChangeHandler.class.getDeclaredMethod("toThriftIndex", Index.class, OlapTable.class);
+        Method m = LakeTableAddIndexJob.class.getDeclaredMethod("toThriftIndex", Index.class, OlapTable.class);
         m.setAccessible(true);
         Index ix = new Index(101L, "ix_a", Collections.singletonList(ColumnId.create("c1")),
                 IndexDef.IndexType.BITMAP, "", new HashMap<>());
@@ -424,7 +547,7 @@ public class SchemaChangeHandlerLakeIndexFastPathTest {
 
     @Test
     public void testToThriftIndex_NgrambfMapping() throws Exception {
-        Method m = SchemaChangeHandler.class.getDeclaredMethod("toThriftIndex", Index.class, OlapTable.class);
+        Method m = LakeTableAddIndexJob.class.getDeclaredMethod("toThriftIndex", Index.class, OlapTable.class);
         m.setAccessible(true);
         Index ix = new Index(-1L, "ng", Collections.singletonList(ColumnId.create("c1")),
                 IndexDef.IndexType.NGRAMBF, "", new HashMap<>());
@@ -435,7 +558,7 @@ public class SchemaChangeHandlerLakeIndexFastPathTest {
 
     @Test
     public void testToThriftIndex_GinMapping() throws Exception {
-        Method m = SchemaChangeHandler.class.getDeclaredMethod("toThriftIndex", Index.class, OlapTable.class);
+        Method m = LakeTableAddIndexJob.class.getDeclaredMethod("toThriftIndex", Index.class, OlapTable.class);
         m.setAccessible(true);
         Index ix = new Index(101L, "g1", Collections.singletonList(ColumnId.create("c1")),
                 IndexDef.IndexType.GIN, "", new HashMap<>());
@@ -446,7 +569,7 @@ public class SchemaChangeHandlerLakeIndexFastPathTest {
 
     @Test
     public void testToThriftIndex_VectorMapping() throws Exception {
-        Method m = SchemaChangeHandler.class.getDeclaredMethod("toThriftIndex", Index.class, OlapTable.class);
+        Method m = LakeTableAddIndexJob.class.getDeclaredMethod("toThriftIndex", Index.class, OlapTable.class);
         m.setAccessible(true);
         Index ix = new Index(101L, "v1", Collections.singletonList(ColumnId.create("c1")),
                 IndexDef.IndexType.VECTOR, "", new HashMap<>());
@@ -457,7 +580,7 @@ public class SchemaChangeHandlerLakeIndexFastPathTest {
 
     @Test
     public void testToThriftIndex_UnknownColumnFallsBackToColumnId() throws Exception {
-        Method m = SchemaChangeHandler.class.getDeclaredMethod("toThriftIndex", Index.class, OlapTable.class);
+        Method m = LakeTableAddIndexJob.class.getDeclaredMethod("toThriftIndex", Index.class, OlapTable.class);
         m.setAccessible(true);
         Index ix = new Index(101L, "ix_a", Collections.singletonList(ColumnId.create("ghost")),
                 IndexDef.IndexType.BITMAP, "", new HashMap<>());

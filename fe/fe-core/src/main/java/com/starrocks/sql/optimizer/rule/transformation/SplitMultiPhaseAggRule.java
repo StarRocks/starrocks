@@ -41,6 +41,7 @@ import com.starrocks.sql.optimizer.rule.RuleType;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.StatisticsCalculator;
+import com.starrocks.type.BooleanType;
 import com.starrocks.type.Type;
 
 import java.util.ArrayList;
@@ -142,23 +143,23 @@ public class SplitMultiPhaseAggRule extends SplitAggregateRule {
                 .build();
         OptExpression distinctLocalExpression = OptExpression.create(distinctLocal, distinctGlobalExpression);
 
-        // in DISTINCT_LOCAL phase, may rewrite the aggregate function, we use the rewrite function in GLOBAL phase
-        Map<ColumnRefOperator, CallOperator> reRewriteAggregate = Maps.newHashMap(oldAgg.getAggregations());
-        Map<ColumnRefOperator, CallOperator> countDistinctMap = oldAgg.getAggregations().entrySet().stream().
-                filter(entry -> entry.getValue().isDistinct() &&
-                        entry.getValue().getFnName().equalsIgnoreCase(FunctionSet.COUNT)).
-                collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
-        if (!countDistinctMap.isEmpty()) {
-            for (Map.Entry<ColumnRefOperator, CallOperator> entry : countDistinctMap.entrySet()) {
-                reRewriteAggregate.put(entry.getKey(), distinctLocal.getAggregations().get(entry.getKey()));
-            }
-        }
+        // DISTINCT_LOCAL has consumed input DISTINCT and may have changed the function (multi-argument count).
+        // Its call type is an intermediate state, so retain the original final type when preparing the merge.
+        Map<ColumnRefOperator, CallOperator> finalDefinitions = Maps.newHashMap();
+        oldAgg.getAggregations().forEach((column, original) -> {
+            CallOperator resolved = distinctLocal.getAggregations().get(column);
+            CallOperator definition = new CallOperator(resolved.getFnName(), original.getType(), resolved.getChildren(),
+                    resolved.getFunction(), resolved.isDistinct(), resolved.isRemovedDistinct());
+            definition.setIgnoreNulls(original.getIgnoreNulls());
+            finalDefinitions.put(column, definition);
+        });
+        AggregationStages stages = prepareAggregationStages(finalDefinitions);
 
         LogicalAggregationOperator.Builder builder = new LogicalAggregationOperator.Builder();
         LogicalAggregationOperator global = builder.withOperator(oldAgg)
                 .setType(AggType.GLOBAL)
                 .setGroupingKeys(Lists.newArrayList())
-                .setAggregations(createNormalAgg(AggType.GLOBAL, reRewriteAggregate))
+                .setAggregations(stages.mergeAggregations())
                 .setSplit()
                 .build();
 
@@ -386,10 +387,27 @@ public class SplitMultiPhaseAggRule extends SplitAggregateRule {
 
             Function fn = ExprUtils.getBuiltinFunction(FunctionSet.IF, argumentTypes,
                     Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF);
+            fn = rectifyDecimalIfFunction(fn, elseOperator.getType());
             elseOperator = new CallOperator(FunctionSet.IF, fn.getReturnType(), ifArgs, fn);
 
         }
         return elseOperator;
+    }
+
+    /**
+     * The builtin if(BOOLEAN, DECIMAL, DECIMAL) signatures declare a wildcard decimal return type,
+     * so taking it as-is yields an expression typed DECIMAL(-1,-1). Both branches built above carry
+     * the very same concrete type, so use it: otherwise the BE cannot build a result column for the
+     * expression and aborts. This mirrors what DecimalV3FunctionAnalyzer does for if() written by users.
+     */
+    private static Function rectifyDecimalIfFunction(Function fn, Type branchType) {
+        if (!fn.getReturnType().isWildcardDecimal() || !branchType.isDecimalV3() || branchType.isWildcardDecimal()) {
+            return fn;
+        }
+        Function newFn = fn.copy();
+        newFn.setArgsType(new Type[] {BooleanType.BOOLEAN, branchType, branchType});
+        newFn.setRetType(branchType);
+        return newFn;
     }
 
     static boolean isThreeStageMoreEfficient(ConnectContext connectContext, OptExpression input,

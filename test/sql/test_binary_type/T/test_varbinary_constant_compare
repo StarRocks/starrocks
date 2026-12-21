@@ -1,0 +1,16 @@
+-- name: test_varbinary_constant_compare
+-- Comparisons of two VARBINARY constants are folded by the FE. BINARY / VARBINARY had no branch in the comparison and
+-- every pair compared as "left is smaller": X'01' = X'01' was 0 and WHERE X'01' = X'01' returned no rows.
+create database db_${uuid0};
+use db_${uuid0};
+create table t_vb (id int not null, vb varbinary) duplicate key(id) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+insert into t_vb values (1, X'01'), (2, X'02'), (3, NULL), (4, X'FF'), (5, X'0100');
+select X'01' = X'01', X'01' != X'01', X'01' < X'01', X'02' > X'01', X'01' <=> X'01', X'01' in (X'01');
+select X'FF' > X'01', X'01' < X'0100', X'0100' > X'01', X'01' = X'0100', X'' < X'00';
+select cast('a' as varbinary) = cast('a' as varbinary), cast('a' as varbinary) < cast('b' as varbinary);
+select count(*) from t_vb where X'01' = X'01';
+select count(*) from t_vb where X'01' > X'02';
+-- the same comparisons evaluated by the BE agree with the folded ones
+select id, vb = X'01', vb > X'01', vb < X'0100' from t_vb order by id;
+select unhex('FF') > unhex('01'), unhex('01') < unhex('0100');
+drop database db_${uuid0} force;

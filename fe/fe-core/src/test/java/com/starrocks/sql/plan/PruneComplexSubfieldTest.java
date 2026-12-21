@@ -15,12 +15,15 @@
 package com.starrocks.sql.plan;
 
 import com.starrocks.common.FeConstants;
+import com.starrocks.type.TypeFactory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
+    private static final int MAX_LEN = TypeFactory.getOlapMaxVarcharLength();
+
     @BeforeAll
     public static void beforeClass() throws Exception {
         PlanTestNoneDBBase.beforeClass();
@@ -141,6 +144,16 @@ public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
                 "    \"replication_num\" = \"1\"\n" +
                 ");"
         );
+        starRocksAssert.withTable("CREATE TABLE `agg_state_arr` (\n" +
+                "  `k` int NULL, \n" +
+                "  `v` array_agg_distinct(varchar(100)) \n" +
+                ") ENGINE=OLAP\n" +
+                "AGGREGATE KEY(`k`)\n" +
+                "DISTRIBUTED BY HASH(`k`) BUCKETS 3\n" +
+                "PROPERTIES (\n" +
+                "    \"replication_num\" = \"1\"\n" +
+                ");"
+        );
         FeConstants.runningUnitTest = false;
     }
 
@@ -167,6 +180,19 @@ public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
         connectContext.getSessionVariable().setOptimizerExecuteTimeout(300000);
         connectContext.getSessionVariable().setCboCTERuseRatio(1.5);
         connectContext.getSessionVariable().setCboPruneJsonSubfieldDepth(1);
+    }
+
+    @Test
+    public void testPredicateExprReuseKeepsAccessPathCoveringScanProjection() throws Exception {
+        // `st6.a3[1].s5` appears in both the predicate and the output list. PullUpScanPredicateRule used to
+        // project the intermediate `st6.a3` - the whole ARRAY<STRUCT<s5, s6>> - out of the scan even though
+        // nothing referenced that slot, while the access path only delivered /st6/a3/INDEX/s5. The scan then
+        // emitted an array whose `s6` field held no rows, which read out of bounds downstream.
+        String sql = "select st6.a3[1].s5 from sc0 where v1 = st6.a3[1].s5 order by v1 limit 2";
+        String plan = getVerboseExplain(sql);
+        assertContains(plan, "ColumnAccessPath: [/st6/a3/INDEX/s5]");
+        // no slot holds the bare `st6.a3`, which would need /st6/a3 as a whole
+        assertNotContains(plan, "].a3[true]\n");
     }
 
     @Test
@@ -363,6 +389,14 @@ public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
         sql = "select array_length(a1), a1[1] from pc0";
         plan = getVerboseExplain(sql);
         assertContains(plan, "ColumnAccessPath: [/a1/ALL]");
+
+        // An AGG_STATE_UNION column stores a serialized aggregate state, and the storage layer rebuilds
+        // the array by running the aggregate function over it. Asking the BE for /v/OFFSET alone leaves
+        // the merge an array that kept its offsets and lost its elements: array_length() answers 0 or 1,
+        // and a wider merge indexes past the element column and kills the BE. No path for those columns.
+        sql = "select array_length(v) from agg_state_arr";
+        plan = getVerboseExplain(sql);
+        assertNotContains(plan, "ColumnAccessPath");
 
         sql = "select a1[map1[1]] from pc0";
         plan = getVerboseExplain(sql);
@@ -911,6 +945,39 @@ public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
     }
 
     @Test
+    public void testRepeatedCharSubfieldReadKeepsSubColumnPath() throws Exception {
+        // A CHAR read of a JSON subfield is recorded as VARCHAR, because CHAR is not a type a flat
+        // sub-column can be stored as. normalizePath() merges two recordings of the same leaf with
+        // deriveCompatibleValueType, which compares primitive types and falls through to JSON when
+        // they differ -- so the recorded type and the type being merged in have to be normalized on
+        // the same terms. They were not: ColumnAccessPath normalized, the collector's own AccessPath
+        // did not, and any subfield read as CHAR more than once (a projection and a predicate, two
+        // projections) degraded to reading the whole document instead of the sub-column.
+        String path = "ColumnAccessPath: [/j1/s(varchar(" + MAX_LEN + "))]";
+
+        assertContains(getVerboseExplain("select cast(j1->'$.s' as char) from js0"), path);
+        assertContains(getVerboseExplain(
+                "select cast(j1->'$.s' as char), upper(cast(j1->'$.s' as char)) from js0"), path);
+        assertContains(getVerboseExplain(
+                "select cast(j1->'$.s' as char) from js0 where cast(j1->'$.s' as char) = 'x'"), path);
+        assertContains(getVerboseExplain(
+                "select cast(j1->'$.s' as char(20)) from js0 where cast(j1->'$.s' as char(20)) = 'x'"), path);
+        // A width-declared and a length-less CHAR of the same leaf also have to agree.
+        assertContains(getVerboseExplain(
+                "select cast(j1->'$.s' as char(20)) from js0 where cast(j1->'$.s' as char) = 'x'"), path);
+        // Mixing CHAR and VARCHAR used to degrade to JSON before the normalization; it no longer does.
+        assertContains(getVerboseExplain(
+                "select cast(j1->'$.s' as char), cast(j1->'$.s' as varchar) from js0"), path);
+        // Control: VARCHAR alone was never affected either way.
+        assertContains(getVerboseExplain(
+                "select cast(j1->'$.s' as varchar) from js0 where cast(j1->'$.s' as varchar) = 'x'"), path);
+        // Genuinely incompatible reads must still fall back to reading the document.
+        assertContains(getVerboseExplain(
+                "select cast(j1->'$.s' as char), cast(j1->'$.s' as bigint) from js0"),
+                "ColumnAccessPath: [/j1/s(json)]");
+    }
+
+    @Test
     public void testJsonPathMerge() throws Exception {
         String sql = "select " +
                 "get_json_int(j1, '$.a.b.c1'), " +
@@ -932,6 +999,35 @@ public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
                 "from js0;";
         plan = getVerboseExplain(sql);
         assertContains(plan, "ColumnAccessPath: [/j1/\"a.b[*]\"/c2(json), /j1/a/b(json)]");
+    }
+
+    @Test
+    public void testJsonPruneKeyReadWithPathsBelowIt() throws Exception {
+        // A key read whole at a scalar type, with paths below it read in the same query: the key serves those reads
+        // too, so it is read as JSON. It used to keep the BIGINT of its own read while the paths below it were
+        // dropped, and get_json_int(j1, '$.q.6') then extracted from a BIGINT and read NULL.
+        String sql = "select get_json_int(j1, '$.q'), get_json_int(j1, '$.q.6'), " +
+                "get_json_int(j1, '$.q.\"7\"') from js0;";
+        String plan = getVerboseExplain(sql);
+        assertContains(plan, "ColumnAccessPath: [/j1/q(json)]");
+
+        // read alone, the key keeps the type of its read
+        sql = "select get_json_int(j1, '$.q') from js0;";
+        plan = getVerboseExplain(sql);
+        assertContains(plan, "ColumnAccessPath: [/j1/q(bigint(20))]");
+    }
+
+    @Test
+    public void testJsonPruneKeyWithDash() throws Exception {
+        // A key with '-' is a simple path like any other. It used to fail the key pattern and turn into the whole
+        // column, and then no path read from the column was pruned.
+        String sql = "select json_query(j1, '$.a-b'), json_query(j1, '$.c') from js0;";
+        String plan = getVerboseExplain(sql);
+        assertContains(plan, "ColumnAccessPath: [/j1/a-b(json), /j1/c(json)]");
+
+        sql = "select json_query(j1, '$.x.a-b[1]'), get_json_int(j1, '$.c') from js0;";
+        plan = getVerboseExplain(sql);
+        assertContains(plan, "ColumnAccessPath: [/j1/c(bigint(20)), /j1/x/a-b(json)]");
     }
 
     @Test
@@ -1135,7 +1231,7 @@ public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
         plan = getVerboseExplain(sql);
         assertContains(plan, "abs[(get_json_double[([2: j1, JSON, true], '$.a');");
         assertContains(plan, "concat[(get_json_string[([2: j1, JSON, true], '$.b');");
-        assertContains(plan, "ColumnAccessPath: [/j1/a(double), /j1/b(varchar)]");
+        assertContains(plan, "ColumnAccessPath: [/j1/a(double), /j1/b(varchar(" + MAX_LEN + "))]");
 
         sql = "select abs(j1->'$.a'), concat(j1->'$.a', 'abc') from js0;";
         plan = getVerboseExplain(sql);
@@ -1160,6 +1256,16 @@ public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
         sql = "select cast(j1->'a' as bigint) from js0";
         plan = getFragmentPlan(sql);
         assertContains(plan, "get_json_int(2: j1, 'a')");
+
+        sql = "select cast(j1->'a' as char(5)) from js0";
+        plan = getFragmentPlan(sql);
+        assertContains(plan, "CAST(get_json_string(2: j1, 'a') AS CHAR(5))");
+        plan = getVerboseExplain(sql);
+        assertContains(plan, "ColumnAccessPath: [/j1/a(varchar(" + MAX_LEN + "))]");
+
+        sql = "select v1 from js0 where cast(j1->'a' as char(5)) = 'hello'";
+        plan = getFragmentPlan(sql);
+        assertContains(plan, "CAST(get_json_string(2: j1, 'a') AS CHAR(5))");
 
         sql = "select 1 from js0 where CAST(PARSE_JSON('')  AS STRING) = 'asdf'";
         plan = getFragmentPlan(sql);
@@ -1328,18 +1434,19 @@ public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
 
     @Test
     public void testUnnestOutputMatchesInputWhenArrayAlsoAccessedDirectly() throws Exception {
-        // The UNNEST input array (ass) is a scan column that is ALSO read directly as ass[1].a, so it
-        // is pruned to the UNION of the touched subfields {a, b} (a from the direct access, b from
-        // outcome.b). The UNNEST output must equal the element type of that shared input -> struct<a, b>.
-        // Pruning the output to only the subfield this output "uses" (b) would make it narrower than
-        // what BE materializes from the shared array, triggering "encode size does not equal when
-        // decoding" on shuffle deserialization.
+        // The UNNEST input array (ass) is a scan column that is ALSO read directly as ass[1].a.
+        // UNNEST needs the whole array, so no ColumnAccessPath survives for `ass` and the OLAP scan
+        // materializes the full element struct. FE must therefore keep the declared type full as
+        // well: narrowing it to the touched subfields {a, b} would declare a struct narrower than BE
+        // reads back from the tablet schema, which desyncs the positional chunk encoding on shuffle
+        // ("encode size does not equal when decoding", or a read_raw crash on the column after it).
         connectContext.getSessionVariable().setEnablePruneComplexTypes(true);
         connectContext.getSessionVariable().setEnablePruneComplexTypesInUnnest(true);
         try {
             String sql = "select ass[1].a, outcome.b from tt, unnest(ass) as t(outcome) order by v1 limit 10";
             String plan = getVerboseExplain(sql);
-            assertContains(plan, "returnTypes: [struct<`a` int(11), `b` int(11)>]");
+            assertNotContains(plan, "ColumnAccessPath");
+            assertContains(plan, "returnTypes: [struct<`a` int(11), `b` int(11), `c` int(11)>]");
             assertNotContains(plan, "returnTypes: [struct<`b` int(11)>]");
         } finally {
             connectContext.getSessionVariable().setEnablePruneComplexTypes(false);
@@ -1373,18 +1480,18 @@ public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
     @Test
     public void testPruneStackedUnnestOnNestedArray() throws Exception {
         // Stacked UNNEST of a 2D array: UNNEST(col2d) -> inner_arr (array<struct>), then
-        // UNNEST(inner_arr) -> e (struct). The outer UNNEST's input (inner_arr) is itself an UNNEST
-        // output that gets pruned here, so the outer output must be pruned in lockstep with it.
-        // canSafelyPruneUnnestOutput must recurse through the inner UNNEST down to the scan column;
-        // otherwise the outer output stays full while inner_arr is pruned, making the output WIDER
-        // than the element BE materializes -> shuffle type mismatch.
+        // UNNEST(inner_arr) -> e (struct). The chain bottoms out at an OLAP scan column that UNNEST
+        // reads whole, so no ColumnAccessPath is pushed down and BE materializes the full element
+        // struct. Every type in the chain therefore has to stay full: pruning the outer output to
+        // {a} would declare a struct narrower than the elements BE actually produces.
         connectContext.getSessionVariable().setEnablePruneComplexTypes(true);
         connectContext.getSessionVariable().setEnablePruneComplexTypesInUnnest(true);
         try {
             String sql = "select e.a from arr2d_nested, unnest(col2d) as t1(inner_arr), unnest(inner_arr) as t2(e)";
             String plan = getVerboseExplain(sql);
-            assertContains(plan, "returnTypes: [struct<`a` int(11)>]");
-            assertNotContains(plan, "returnTypes: [struct<`a` int(11), `b` int(11)>]");
+            assertNotContains(plan, "ColumnAccessPath");
+            assertContains(plan, "returnTypes: [struct<`a` int(11), `b` int(11)>]");
+            assertNotContains(plan, "returnTypes: [struct<`a` int(11)>]");
         } finally {
             connectContext.getSessionVariable().setEnablePruneComplexTypes(false);
             connectContext.getSessionVariable().setEnablePruneComplexTypesInUnnest(false);

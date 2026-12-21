@@ -19,12 +19,14 @@
 #include "base/utility/exclusive_ptr.h"
 #include "column/vectorized_fwd.h"
 #include "common/runtime_profile.h"
+#include "common/scan_audit_counters.h"
 #include "common/statusor.h"
 #include "compute_env/workgroup/work_group_fwd.h"
 #include "exec_primitive/pipeline/scan/scan_morsel.h"
 
 namespace starrocks {
 
+class ExprContext;
 class RuntimeState;
 class RuntimeProfile;
 
@@ -68,6 +70,13 @@ public:
     int64_t get_io_time_spent() const { return _io_time_spent_ns; }
     int64_t get_scan_rows() const { return _scan_rows_num; }
     int64_t get_scan_bytes() const { return _scan_bytes; }
+    // Growth of the audit read counters of the reader behind this chunk source (see ScanAuditCounters) since the
+    // last call. Called by the io task, so never concurrently.
+    ScanAuditCounters take_unreported_scan_audit_counters() {
+        ScanAuditCounters delta = ScanAuditCounters::delta(_scan_audit_counters, _reported_scan_audit_counters);
+        _reported_scan_audit_counters = _scan_audit_counters;
+        return delta;
+    }
 
     RuntimeProfile::Counter* scan_timer() { return _scan_timer; }
     RuntimeProfile::Counter* io_task_wait_timer() { return _io_task_wait_timer; }
@@ -78,7 +87,17 @@ public:
 
     virtual bool reach_limit() { return false; }
 
+    // Whether the source waits for its input to become readable, which wakes the scan operator: it has nothing to
+    // read until then, so the operator runs no IO task for it.
+    virtual bool is_waiting_for_input() const { return false; }
+
     virtual void update_chunk_exec_stats(RuntimeState* state) {}
+    virtual bool has_reusable_state() const { return false; }
+    virtual bool can_reuse_with(Morsel& morsel) const { return false; }
+    virtual Status reuse(RuntimeState* state, MorselPtr&& morsel) {
+        return Status::NotSupported("chunk source reuse is not supported");
+    }
+    virtual void release_for_reuse(RuntimeState* state) { close(state); }
     // Used to print custom error msg in be.out when coredmp
     // Don't do heavey work, it calls frequently
     virtual const std::string get_custom_coredump_msg() const { return ""; }
@@ -100,6 +119,10 @@ protected:
     int64_t _scan_rows_num = 0;
     int64_t _scan_bytes = 0;
     int64_t _io_time_spent_ns = 0;
+    // Cumulative audit read counters, and the part of them already reported. Output rows are counted by the scan
+    // operator, not here.
+    ScanAuditCounters _scan_audit_counters;
+    ScanAuditCounters _reported_scan_audit_counters;
 
     BalancedChunkBuffer& _chunk_buffer;
     Status _status = Status::OK();
@@ -107,6 +130,12 @@ protected:
     std::atomic<bool> _reach_limit = false;
 
 private:
+    // Runtime IN filters that read a heavy-expression slot. The storage layer cannot evaluate them because
+    // the slot only exists once this ChunkSource has materialized the heavy expressions.
+    std::vector<ExprContext*> _heavy_expr_runtime_in_filters;
+    RuntimeProfile::Counter* _heavy_expr_rf_input_rows = nullptr;
+    RuntimeProfile::Counter* _heavy_expr_rf_output_rows = nullptr;
+
     // _scan_timer = _io_task_wait_timer + _io_task_exec_timer
     RuntimeProfile::Counter* _scan_timer = nullptr;
     RuntimeProfile::Counter* _io_task_wait_timer = nullptr;

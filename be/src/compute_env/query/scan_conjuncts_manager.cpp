@@ -144,14 +144,14 @@ static bool get_predicate_value(ObjectPool* obj_pool, const SlotDescriptor& slot
         return false;
     }
 
-    // check column type, as not all exprs return a const column.
+    // check column type, as not all exprs return a const column. A constant expression may also come back as a
+    // plain one-row column: get_query_profile(), for one, builds its result without folding constant input.
     ColumnPtr data = column_ptr;
     if (column_ptr->is_nullable()) {
         data = down_cast<const NullableColumn*>(column_ptr.get())->data_column();
     } else if (column_ptr->is_constant()) {
         data = down_cast<const ConstColumn*>(column_ptr.get())->data_column();
-    } else { // defensive check.
-        DCHECK(false) << "unreachable path: unknown column type of expr evaluate result";
+    } else if (column_ptr->size() != 1) {
         return false;
     }
 
@@ -284,8 +284,12 @@ StatusOr<ExprContext*> BoxedExprContext::expr_context(ObjectPool* obj_pool, Runt
 
 template <BoxedExprType E, CompoundNodeType Type>
 ChunkPredicateBuilder<E, Type>::ChunkPredicateBuilder(const ScanConjunctsManagerOptions& opts, std::vector<E> exprs,
-                                                      bool is_root_builder)
-        : _opts(opts), _exprs(std::move(exprs)), _is_root_builder(is_root_builder), _normalized_exprs(_exprs.size()) {}
+                                                      bool is_root_builder, std::optional<bool> exempt_from_or_limit)
+        : _opts(opts),
+          _exprs(std::move(exprs)),
+          _is_root_builder(is_root_builder),
+          _exempt_from_or_limit(exempt_from_or_limit),
+          _normalized_exprs(_exprs.size()) {}
 
 template <BoxedExprType E, CompoundNodeType Type>
 StatusOr<bool> ChunkPredicateBuilder<E, Type>::parse_conjuncts() {
@@ -319,18 +323,43 @@ size_t ChunkPredicateBuilder<E, Type>::num_predicates() const {
     return num;
 }
 
+namespace {
+
+// Whether |expr| holds a MATCH. Only the inverted index evaluates a MATCH, so a compound predicate holding one must be
+// pushed down whatever its size: left above the scan, the query fails.
+bool contains_match_expr(const Expr* expr) {
+    if (expr->node_type() == TExprNodeType::MATCH_EXPR) {
+        return true;
+    }
+    return std::any_of(expr->children().begin(), expr->children().end(), contains_match_expr);
+}
+
+} // namespace
+
 template <BoxedExprType E, CompoundNodeType Type>
 StatusOr<bool> ChunkPredicateBuilder<E, Type>::_normalize_compound_predicates() {
     size_t num_normalized_preds = SIMD::contain_nonzero(_normalized_exprs);
 
-    std::vector<size_t> normalized_compound_preds;
+    // A compound predicate holding a MATCH is exempt from max_pushdown_or_predicates, and so are the builders under
+    // it: it counts nothing against the limit and stays pushed down when the others are undone. Only the root scans
+    // its expressions for a MATCH; the builders under it inherit the answer instead of scanning their subtrees again.
+    //
+    // The compound predicates counted against the limit, and their positions in _child_builders.
+    std::vector<size_t> limited_compound_preds;
+    std::vector<size_t> limited_child_builders;
+    bool over_limit = false;
     const size_t num_preds = _exprs.size();
     for (size_t i = 0; i < num_preds; i++) {
         if (_normalized_exprs[i]) {
             continue;
         }
+        const bool exempt =
+                _exempt_from_or_limit.has_value() ? *_exempt_from_or_limit : contains_match_expr(_exprs[i].root());
+        if (over_limit && !exempt) {
+            continue;
+        }
 
-        ASSIGN_OR_RETURN(const bool normalized, _normalize_compound_predicate(_exprs[i].root()));
+        ASSIGN_OR_RETURN(const bool normalized, _normalize_compound_predicate(_exprs[i].root(), exempt));
         if (!normalized) {
             if (_is_root_builder) {
                 continue;
@@ -340,27 +369,50 @@ StatusOr<bool> ChunkPredicateBuilder<E, Type>::_normalize_compound_predicates() 
             }
         }
 
-        num_normalized_preds += std::visit([](auto& c) { return c.num_predicates(); }, _child_builders.back());
-        if (num_normalized_preds > _opts.pred_tree_params.max_pushdown_or_predicates) {
-            for (size_t compound_pred_idx : normalized_compound_preds) {
-                _normalized_exprs[compound_pred_idx] = false;
+        if (!exempt) {
+            num_normalized_preds += std::visit([](auto& c) { return c.num_predicates(); }, _child_builders.back());
+            if (num_normalized_preds > _opts.pred_tree_params.max_pushdown_or_predicates) {
+                if (!_is_root_builder) {
+                    return false;
+                }
+                // Undo every compound predicate counted against the limit, but keep normalizing those exempt from it.
+                _child_builders.pop_back();
+                over_limit = true;
+                continue;
             }
-            _child_builders.clear();
-            return false;
+            limited_compound_preds.emplace_back(i);
+            limited_child_builders.emplace_back(_child_builders.size() - 1);
         }
 
         _normalized_exprs[i] = true;
-        normalized_compound_preds.emplace_back(i);
     }
 
+    if (over_limit) {
+        for (size_t compound_pred_idx : limited_compound_preds) {
+            _normalized_exprs[compound_pred_idx] = false;
+        }
+        std::vector<bool> undone(_child_builders.size(), false);
+        for (size_t child_builder_idx : limited_child_builders) {
+            undone[child_builder_idx] = true;
+        }
+        decltype(_child_builders) kept;
+        for (size_t k = 0; k < _child_builders.size(); k++) {
+            if (!undone[k]) {
+                kept.emplace_back(std::move(_child_builders[k]));
+            }
+        }
+        _child_builders = std::move(kept);
+        return false;
+    }
     return true;
 }
 
 template <BoxedExprType E, CompoundNodeType Type>
-StatusOr<bool> ChunkPredicateBuilder<E, Type>::_normalize_compound_predicate(const Expr* root_expr) {
+StatusOr<bool> ChunkPredicateBuilder<E, Type>::_normalize_compound_predicate(const Expr* root_expr,
+                                                                             bool exempt_from_or_limit) {
     auto process = [&]<CompoundNodeType ChildType>() -> StatusOr<bool> {
         ChunkPredicateBuilder<BoxedExpr, ChildType> child_builder(
-                _opts, build_raw_expr_containers(root_expr->children()), false);
+                _opts, build_raw_expr_containers(root_expr->children()), false, exempt_from_or_limit);
         auto normalized_result = child_builder.parse_conjuncts();
         if (!normalized_result.ok()) {
             if (is_not_push_down_predicate_status(normalized_result.status())) {
@@ -567,6 +619,17 @@ requires(!lt_is_date<SlotType>) Status ChunkPredicateBuilder<E, Type>::normalize
             values.insert(decoder.decode(value));
         }
 
+        if (values.empty()) {
+            // and col in (null, null): no value is left once NULL is eliminated, so the predicate is never
+            // true. Empty the range instead of calling `add_fixed_values`, which reads an empty set as
+            // "no constraint". The root builder then ends the scan; a builder under OR gives up the push-down.
+            if constexpr (!Negative) {
+                range->clear_to_empty();
+                _normalized_exprs[i] = true;
+            }
+            return Status::OK();
+        }
+
         if (range->add_fixed_values(FILTER_IN, values).ok()) {
             _normalized_exprs[i] = true;
         }
@@ -702,7 +765,12 @@ requires lt_is_date<SlotType> Status ChunkPredicateBuilder<E, Type>::normalize_i
                     }
                 }
                 if (values.empty()) {
-                    status = Status::EndOfFile("const false predicate result");
+                    // No value can match (all NULL, or DATETIME values that are not a whole day),
+                    // so the predicate is never true.
+                    if constexpr (!Negative) {
+                        range->clear_to_empty();
+                        _normalized_exprs[i] = true;
+                    }
                     continue;
                 }
                 if (range->add_fixed_values(FILTER_IN, values).ok()) {
@@ -827,6 +895,15 @@ Status ChunkPredicateBuilder<E, Type>::normalize_join_runtime_filter(const SlotD
                     (l->type().type != slot.type().type && l->type().type != MappingType && !ignore_cast(slot, *l))) {
                     continue;
                 }
+                // Under a global dictionary MappingType is the dictionary code type, but only a predicate
+                // rewritten onto the codes holds codes. One still over the strings -- an IN list too long
+                // for normalize_in_or_equal_predicate, left unnormalized -- is a VARCHAR predicate, and
+                // reading it as the code type below is a bad cast. Leave it to be evaluated as a conjunct.
+                if constexpr (MappingType != SlotType) {
+                    if (l->type().type != MappingType) {
+                        continue;
+                    }
+                }
 
                 std::vector<SlotId> slot_ids;
                 if (1 != l->get_slot_ids(&slot_ids) || slot_ids[0] != slot.id()) {
@@ -893,12 +970,26 @@ Status ChunkPredicateBuilder<E, Type>::normalize_join_runtime_filter(const SlotD
             using ValueType = typename RunTimeTypeTraits<SlotType>::CppType;
             SlotId slot_id;
 
-            // probe expr is slot ref and slot id matches.
-            if (!desc->is_probe_slot_ref(&slot_id) || slot_id != slot.id()) continue;
+            if (!desc->is_probe_slot_ref(&slot_id)) {
+                Expr* probe_expr = desc->probe_expr_ctx()->root();
+                std::vector<SlotId> slot_ids;
+                if (probe_expr->is_monotonic() && probe_expr->get_slot_ids(&slot_ids) == 1 &&
+                    slot_ids[0] == slot.id()) {
+                    rt_ranger_params.add_unarrived_rf(desc, &slot, _opts.driver_sequence);
+                }
+                continue;
+            }
+
+            if (slot_id != slot.id()) continue;
 
             // runtime filter existed and does not have null.
             if (rf == nullptr || rf->get_in_filter() != nullptr) {
                 rt_ranger_params.add_unarrived_rf(desc, &slot, _opts.driver_sequence);
+                continue;
+            }
+            // an arrived join filter that passes every row filters nothing. always_true() alone does not tell it: a
+            // top-n filter is always true but has bounds.
+            if (rf->always_true() && rf->is_pass_all()) {
                 continue;
             }
 
@@ -915,8 +1006,9 @@ Status ChunkPredicateBuilder<E, Type>::normalize_join_runtime_filter(const SlotD
             if (rf->has_null()) {
                 normalized_rf_with_null<SlotType, MappingType, Decoder>(rf, &slot, std::forward<Args>(args)...);
             } else {
+                // No offset: this path normalizes a slot-ref probe, whose key IS the column value.
                 detail::RuntimeColumnPredicateBuilder::build_minmax_range<RangeType, SlotType, MappingType, Decoder>(
-                        *range, rf, _opts.obj_pool, std::forward<Args>(args)...);
+                        *range, rf, _opts.obj_pool, {}, std::forward<Args>(args)...);
             }
         }
 
@@ -1093,7 +1185,7 @@ struct ColumnRangeBuilder {
     template <LogicalType ltype, typename E, CompoundNodeType Type>
     Status operator()(ChunkPredicateBuilder<E, Type>* parent, const SlotDescriptor* slot,
                       std::map<std::string, ColumnValueRangeType>* column_value_ranges) {
-        if constexpr (ltype == TYPE_TIME || ltype == TYPE_NULL || ltype == TYPE_JSON || ltype == TYPE_VARIANT ||
+        if constexpr (ltype == TYPE_TIME || ltype == TYPE_NULL || lt_is_semi_structured<ltype> || lt_is_geo<ltype> ||
                       lt_is_float<ltype> || lt_is_binary<ltype>) {
             return Status::OK();
         } else {
@@ -1400,7 +1492,7 @@ Expr* ChunkPredicateBuilder<E, Type>::_gen_min_binary_pred(Expr* col_ref, Vector
                                                            bool is_close_interval) {
     TExprNode node;
     node.node_type = TExprNodeType::BINARY_PRED;
-    node.type = TypeDescriptor(TYPE_BOOLEAN).to_thrift();
+    node.type = TYPE_BOOLEAN_DESC.to_thrift();
     node.child_type = to_thrift(col_ref->type().type);
     if (is_close_interval) {
         node.__set_opcode(TExprOpcode::GE);
@@ -1419,7 +1511,7 @@ Expr* ChunkPredicateBuilder<E, Type>::_gen_max_binary_pred(Expr* col_ref, Vector
                                                            bool is_close_interval) {
     TExprNode node;
     node.node_type = TExprNodeType::BINARY_PRED;
-    node.type = TypeDescriptor(TYPE_BOOLEAN).to_thrift();
+    node.type = TYPE_BOOLEAN_DESC.to_thrift();
     node.child_type = to_thrift(col_ref->type().type);
     if (is_close_interval) {
         node.__set_opcode(TExprOpcode::LE);
@@ -1460,7 +1552,7 @@ Expr* ChunkPredicateBuilder<E, Type>::_gen_and_pred(Expr* left, Expr* right) {
     and_pred_node.is_nullable = true;
     and_pred_node.__set_opcode(TExprOpcode::COMPOUND_AND);
     and_pred_node.__set_child_type(TPrimitiveType::BOOLEAN);
-    and_pred_node.__set_type(TypeDescriptor(TYPE_BOOLEAN).to_thrift());
+    and_pred_node.__set_type(TYPE_BOOLEAN_DESC.to_thrift());
 
     Expr* expr = _opts.obj_pool->add(VectorizedCompoundPredicateFactory::from_thrift(and_pred_node));
     expr->add_child(left);

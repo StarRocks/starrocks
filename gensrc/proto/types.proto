@@ -45,6 +45,8 @@ message PScalarType {
     // Only set for DECIMAL
     optional int32 precision = 3;
     optional int32 scale = 4;
+    // Native primitive type is authoritative; never attach this to VARBINARY.
+    optional GeoTypeDescPB geo = 5;
 };
 
 // Represents a field in a STRUCT type.
@@ -226,7 +228,8 @@ enum VariantTypePB {
 
 message VariantPB {
     optional PTypeDesc type = 1;
-    optional string value = 2;
+    // Raw bytes of the value; need not be valid UTF-8.
+    optional bytes value = 2;
     optional VariantTypePB variant_type = 3;
 }
 
@@ -245,4 +248,43 @@ enum PrimaryKeyEncodingTypePB {
     PK_ENCODING_TYPE_NONE = 0;
     PK_ENCODING_TYPE_V1 = 1;
     PK_ENCODING_TYPE_V2 = 2;
+}
+
+// Metadata recognition does not enable computation for an edge algorithm.
+enum GeoLogicalTypePB {
+    GEO_LOGICAL_TYPE_UNKNOWN = 0;
+    GEO_LOGICAL_TYPE_GEOGRAPHY = 1;
+    GEO_LOGICAL_TYPE_GEOMETRY = 2;
+}
+
+enum GeoEdgeAlgorithmPB {
+    GEO_EDGE_ALGORITHM_UNKNOWN = 0;
+    GEO_EDGE_ALGORITHM_SPHERICAL = 1;
+    GEO_EDGE_ALGORITHM_VINCENTY = 2;
+    GEO_EDGE_ALGORITHM_THOMAS = 3;
+    GEO_EDGE_ALGORITHM_ANDOYER = 4;
+    GEO_EDGE_ALGORITHM_KARNEY = 5;
+    GEO_EDGE_ALGORITHM_PLANAR = 6;
+}
+
+// Coordinate dimension of one WKB value, as decoded from its own header.
+enum GeoDimensionPB {
+    GEO_DIMENSION_UNKNOWN = 0;
+    GEO_DIMENSION_XY = 1;
+    GEO_DIMENSION_XYZ = 2;
+    GEO_DIMENSION_XYM = 3;
+    GEO_DIMENSION_XYZM = 4;
+    GEO_DIMENSION_MIXED = 5;
+}
+
+// Semantic type metadata for native geo types.
+message GeoTypeDescPB {
+    optional GeoLogicalTypePB logical_type = 1;
+    optional GeoEdgeAlgorithmPB edge_algorithm = 2;
+    optional string crs = 3;
+    optional int32 srid = 4;
+}
+
+message GeoColumnDescPB {
+    optional GeoTypeDescPB type = 1;
 }

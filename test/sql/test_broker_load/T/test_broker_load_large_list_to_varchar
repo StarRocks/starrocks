@@ -2,8 +2,8 @@
 create database db_${uuid0};
 use db_${uuid0};
 
-shell: ossutil64 mkdir oss://${oss_bucket}/test_broker_load/large_list/${uuid0} >/dev/null || echo "exit 0" >/dev/null
-shell: ossutil64 cp --force ./sql/test_files/parquet_format/arrow_large_list.parquet oss://${oss_bucket}/test_broker_load/large_list/${uuid0}/ >/dev/null
+shell: ${storage_cli} mkdir ${storage_root}/test_broker_load/large_list/${uuid0} > /dev/null
+shell: ${storage_cli} cp --force ./sql/test_files/parquet_format/arrow_large_list.parquet ${storage_root}/test_broker_load/large_list/${uuid0}/ >/dev/null
 
 CREATE TABLE t1 (
     id    BIGINT          NOT NULL,
@@ -14,14 +14,12 @@ DISTRIBUTED BY HASH(id) BUCKETS 1
 PROPERTIES ("replication_num" = "1");
 
 LOAD LABEL label0_${uuid0} (
-    DATA INFILE("oss://${oss_bucket}/test_broker_load/large_list/${uuid0}/arrow_large_list.parquet")
+    DATA INFILE("${storage_root}/test_broker_load/large_list/${uuid0}/arrow_large_list.parquet")
     INTO TABLE t1
     FORMAT AS "parquet"
     (id, tags)
 ) WITH BROKER (
-    "aws.s3.access_key" = "${oss_ak}",
-    "aws.s3.secret_key" = "${oss_sk}",
-    "aws.s3.endpoint" = "${oss_endpoint}"
+    ${storage_props}
 );
 function: wait_load_finish("label0_${uuid0}")
 
@@ -29,4 +27,4 @@ select state, error_msg from information_schema.loads where label="label0_${uuid
 select count(*) from t1;
 select id, tags from t1 order by id;
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_broker_load/large_list/${uuid0} >/dev/null || echo "exit 0" >/dev/null
+shell: ${storage_cli} rm -rf ${storage_root}/test_broker_load/large_list/${uuid0} >/dev/null || echo "exit 0" >/dev/null

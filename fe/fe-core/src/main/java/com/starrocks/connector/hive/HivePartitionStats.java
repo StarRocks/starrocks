@@ -23,6 +23,9 @@ public class HivePartitionStats {
 
     private final HiveCommonStats commonStats;
     private final Map<String, HiveColumnStats> columnStats;
+    // True when the column statistics could not be fetched from the metastore, as opposed to the partition
+    // having none. A cache refresh keeps the cached column statistics of such a partition.
+    private final boolean columnStatsFetchFailed;
 
     public static HivePartitionStats empty() {
         return EMPTY;
@@ -34,8 +37,14 @@ public class HivePartitionStats {
     }
 
     public HivePartitionStats(HiveCommonStats commonStats, Map<String, HiveColumnStats> columnStats) {
+        this(commonStats, columnStats, false);
+    }
+
+    public HivePartitionStats(HiveCommonStats commonStats, Map<String, HiveColumnStats> columnStats,
+                              boolean columnStatsFetchFailed) {
         this.commonStats = commonStats;
         this.columnStats = columnStats;
+        this.columnStatsFetchFailed = columnStatsFetchFailed;
     }
 
     public HiveCommonStats getCommonStats() {
@@ -44,6 +53,10 @@ public class HivePartitionStats {
 
     public Map<String, HiveColumnStats> getColumnStats() {
         return columnStats;
+    }
+
+    public boolean isColumnStatsFetchFailed() {
+        return columnStatsFetchFailed;
     }
 
     @Override

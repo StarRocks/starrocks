@@ -34,6 +34,7 @@
 
 package com.starrocks.planner;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -47,6 +48,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.CsvFormat;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
+import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.load.Load;
@@ -70,6 +72,7 @@ import com.starrocks.thrift.TEnvelopeType;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.thrift.TFileFormatType;
 import com.starrocks.thrift.TFileScanNode;
+import com.starrocks.thrift.TKafkaScanRange;
 import com.starrocks.thrift.TNetworkAddress;
 import com.starrocks.thrift.TPlanNode;
 import com.starrocks.thrift.TPlanNodeType;
@@ -90,6 +93,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.TreeSet;
 
 import static com.starrocks.catalog.DefaultExpr.isValidDefaultFunction;
 
@@ -123,9 +127,21 @@ public class StreamLoadScanNode extends LoadScanNode {
     private boolean needAssignBE;
 
     private boolean enableBatchWrite = false;
+    // Classic synchronous stream load on the pipeline engine: assign a BE (needAssignBE) so
+    // the scan is morsel-based, but keep the REAL load id and DO NOT set channel_id, so BE reads
+    // the LoadStreamMgr pipe already registered by the HTTP stream-load action instead of creating
+    // a channel pipe that would clobber it. See FrontendServiceImpl.streamLoadPutImpl.
+    private boolean syncStreamLoad = false;
+    // For classic synchronous stream load, the BE that received the HTTP request and owns the
+    // StreamLoadPipe (its LoadStreamMgr holds the load_id pipe). The scan MUST run there, so we
+    // pin the scan-range location to this BE instead of picking one at random. -1 = not pinned.
+    private long syncStreamLoadBackendId = -1;
     private int batchWriteIntervalMs;
     private ImmutableMap<String, String> batchWriteParameters;
     private Set<Long> batchWriteBackendIds;
+    // Routine load in the coordinated execution mode: one scan range per <node id, Kafka partitions>. Each range
+    // reads its own pipe, which the node fills from Kafka, so it gets a fresh load id and no channel id.
+    private List<Pair<Long, TKafkaScanRange>> kafkaScanRanges;
 
     private List<ComputeNode> computeNodes;
     private int nextBe = 0;
@@ -185,12 +201,25 @@ public class StreamLoadScanNode extends LoadScanNode {
         this.needAssignBE = needAssignBE;
     }
 
+    public void setSyncStreamLoad(boolean syncStreamLoad) {
+        this.syncStreamLoad = syncStreamLoad;
+    }
+
+    public void setSyncStreamLoadBackendId(long syncStreamLoadBackendId) {
+        this.syncStreamLoadBackendId = syncStreamLoadBackendId;
+    }
+
     public void setBatchWrite(int batchWriteIntervalMs, ImmutableMap<String, String> loadParameters, Set<Long> batchWriteBackendIds) {
         setNeedAssignBE(true);
         this.enableBatchWrite = true;
         this.batchWriteIntervalMs = batchWriteIntervalMs;
         this.batchWriteParameters = loadParameters;
         this.batchWriteBackendIds = new HashSet<>(batchWriteBackendIds);
+    }
+
+    public void setKafkaScanRanges(List<Pair<Long, TKafkaScanRange>> kafkaScanRanges) {
+        setNeedAssignBE(true);
+        this.kafkaScanRanges = kafkaScanRanges;
     }
 
     public boolean nullExprInAutoIncrement() {
@@ -267,7 +296,8 @@ public class StreamLoadScanNode extends LoadScanNode {
                 exprsByName, descriptorTable, paramCreateContext.tupleDescriptor, slotDescByName,
                 paramCreateContext.params, true, useVectorizedLoad, Lists.newArrayList(),
                 streamLoadInfo.getFormatType() == TFileFormatType.FORMAT_JSON, streamLoadInfo.isPartialUpdate(),
-                streamLoadInfo.getRoutineLoadSourceType(), streamLoadInfo.getMetadata());
+                streamLoadInfo.isFlexiblePartialUpdate(), streamLoadInfo.getRoutineLoadSourceType(),
+                streamLoadInfo.getMetadata());
     }
 
     @Override
@@ -276,7 +306,24 @@ public class StreamLoadScanNode extends LoadScanNode {
     }
 
     private void assignBackends() throws StarRocksException {
-        if (enableBatchWrite) {
+        if (syncStreamLoad && syncStreamLoadBackendId > 0) {
+            // Classic synchronous stream load: pin the scan to the BE that received the HTTP
+            // request and owns the StreamLoadPipe, so the connector scan reads that BE's pipe.
+            ComputeNode computeNode = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo()
+                    .getBackendOrComputeNode(syncStreamLoadBackendId);
+            if (computeNode == null) {
+                throw new StarRocksException(
+                        String.format("Can't find stream load backend [%s]", syncStreamLoadBackendId));
+            }
+            // Do NOT fail on FE-side heartbeat liveness here: the pinned BE is the one that just
+            // received the load body and owns the StreamLoadPipe, so it is executing regardless of a
+            // transient heartbeat lag. Legacy stream load never consults FE liveness either.
+            if (!computeNode.isAvailable()) {
+                LOG.warn("Pinned stream load backend [{}] is marked not-available by FE heartbeat; " +
+                        "proceeding anyway since it owns the load pipe", syncStreamLoadBackendId);
+            }
+            computeNodes = Lists.newArrayList(computeNode);
+        } else if (enableBatchWrite) {
             computeNodes = Lists.newArrayList();
             for (long backendId : batchWriteBackendIds) {
                 // backendId is assigned by CoordinatorBackendAssignerImpl which have considered to use
@@ -290,6 +337,16 @@ public class StreamLoadScanNode extends LoadScanNode {
                 }
                 computeNodes.add(computeNode);
             }
+        } else if (kafkaScanRanges != null) {
+            computeNodes = Lists.newArrayList();
+            for (Pair<Long, TKafkaScanRange> range : kafkaScanRanges) {
+                ComputeNode computeNode = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo()
+                        .getBackendOrComputeNode(range.first);
+                if (computeNode == null || !computeNode.isAvailable()) {
+                    throw new StarRocksException(String.format("Routine load node [%s] is not available", range.first));
+                }
+                computeNodes.add(computeNode);
+            }
         } else {
             computeNodes = getAvailableComputeNodes(computeResource);
             Collections.shuffle(computeNodes, random);
@@ -299,9 +356,34 @@ public class StreamLoadScanNode extends LoadScanNode {
         }
     }
 
+    // The source slots of the scan (srcSlotIds) that an expression of this load reads, in id order. A lambda argument is
+    // a slot of the expression itself: it has no descriptor, or one that is not a source slot of the scan. An argument
+    // named like a source field would be given that field's slot, so a flexible partial update refuses such a mapping
+    // (Load.checkFlexiblePartialUpdate).
+    @VisibleForTesting
+    static List<Integer> sourceSlotIdsOf(Expr expr, Set<Integer> srcSlotIds) {
+        List<SlotRef> slotRefs = Lists.newArrayList();
+        expr.collect(SlotRef.class, slotRefs);
+        Set<Integer> slotIds = new TreeSet<>();
+        for (SlotRef slotRef : slotRefs) {
+            if (slotRef.isFromLambda() || slotRef.getDesc() == null) {
+                continue;
+            }
+            int slotId = slotRef.getSlotId().asInt();
+            if (srcSlotIds.contains(slotId)) {
+                slotIds.add(slotId);
+            }
+        }
+        return Lists.newArrayList(slotIds);
+    }
+
     private void finalizeParams() throws StarRocksException {
         boolean negative = streamLoadInfo.getNegative();
         Map<Integer, Integer> destSidToSrcSidWithoutTrans = Maps.newHashMap();
+        Map<Integer, List<Integer>> flexibleDestSidToSrcSids = Maps.newHashMap();
+        // Only the mappings of a flexible partial update look up the source slots they read.
+        Set<Integer> srcSlotIds = streamLoadInfo.isFlexiblePartialUpdate() && paramCreateContext.params.isSetSrc_slot_ids()
+                ? new HashSet<>(paramCreateContext.params.getSrc_slot_ids()) : Collections.emptySet();
         for (SlotDescriptor dstSlotDesc : desc.getSlots()) {
             if (!dstSlotDesc.isMaterialized()) {
                 continue;
@@ -309,6 +391,12 @@ public class StreamLoadScanNode extends LoadScanNode {
             Expr expr = null;
             if (exprsByName != null) {
                 expr = exprsByName.get(dstSlotDesc.getColumn().getName());
+            }
+            // A column of a flexible partial update that a columns mapping computes: a row updates it only when it
+            // carries every source field the expression reads. "__op" is listed too, so that the json scanner knows
+            // its source fields are read, but it is never a column of a row's set.
+            if (expr != null && streamLoadInfo.isFlexiblePartialUpdate()) {
+                flexibleDestSidToSrcSids.put(dstSlotDesc.getId().asInt(), sourceSlotIdsOf(expr, srcSlotIds));
             }
             if (expr == null) {
                 SlotDescriptor srcSlotDesc = slotDescByName.get(dstSlotDesc.getColumn().getName());
@@ -375,11 +463,24 @@ public class StreamLoadScanNode extends LoadScanNode {
         paramCreateContext.params.setDest_sid_to_src_sid_without_trans(destSidToSrcSidWithoutTrans);
         paramCreateContext.params.setSrc_tuple_id(paramCreateContext.tupleDescriptor.getId().asInt());
         paramCreateContext.params.setDest_tuple_id(desc.getId().asInt());
+        if (streamLoadInfo.isFlexiblePartialUpdate()) {
+            // Tells the BE json scanner that the plan carries the hidden per-row column-set slot and that it
+            // must fill it; the scanner never infers it from the slot names.
+            paramCreateContext.params.setFlexible_partial_update(true);
+            if (!flexibleDestSidToSrcSids.isEmpty()) {
+                paramCreateContext.params.setFlexible_dest_sid_to_src_sids(flexibleDestSidToSrcSids);
+            }
+        }
         if (needAssignBE) {
             paramCreateContext.params.setTxn_id(txnId);
             paramCreateContext.params.setDb_name(dbName);
             paramCreateContext.params.setTable_name(dstTable.getName());
             paramCreateContext.params.setLabel(label);
+        } else if (streamLoadInfo.isFlexiblePartialUpdate()) {
+            // The json scanner interns the per-row column sets in a dictionary keyed by the scan range's
+            // txn_id, and the tablet writers look it up by the load's txn_id, so the two must be the same.
+            // This node's own txnId is not set on this path; streamLoadInfo carries the load's.
+            paramCreateContext.params.setTxn_id(streamLoadInfo.getTxnId());
         }
 
         paramCreateContext.tupleDescriptor.computeMemLayout();
@@ -388,7 +489,8 @@ public class StreamLoadScanNode extends LoadScanNode {
     }
 
     private void createScanRange() throws StarRocksException {
-        for (int i = 0; i < this.numInstances; i++) {
+        int rangeNum = kafkaScanRanges != null ? kafkaScanRanges.size() : this.numInstances;
+        for (int i = 0; i < rangeNum; i++) {
             TBrokerScanRange brokerScanRange = new TBrokerScanRange();
             brokerScanRange.setParams(paramCreateContext.params);
 
@@ -419,7 +521,7 @@ public class StreamLoadScanNode extends LoadScanNode {
                     break;
                 case FILE_STREAM:
                     rangeDesc.setPath("Invalid Path");
-                    if (needAssignBE) {
+                    if (needAssignBE && !syncStreamLoad) {
                         rangeDesc.setLoad_id(UUIDUtil.genTUniqueId());
                     } else {
                         rangeDesc.setLoad_id(loadId);
@@ -434,7 +536,9 @@ public class StreamLoadScanNode extends LoadScanNode {
             rangeDesc.setCompression_type(streamLoadInfo.getPayloadCompressionType());
             brokerScanRange.addToRanges(rangeDesc);
             brokerScanRange.setBroker_addresses(Lists.newArrayList());
-            if (needAssignBE) {
+            if (kafkaScanRanges != null) {
+                brokerScanRange.setKafka_scan_range(kafkaScanRanges.get(i).second);
+            } else if (needAssignBE && !syncStreamLoad) {
                 brokerScanRange.setChannel_id(curChannelId++);
                 brokerScanRange.setEnable_batch_write(enableBatchWrite);
                 brokerScanRange.setBatch_write_interval_ms(batchWriteIntervalMs);
@@ -446,6 +550,7 @@ public class StreamLoadScanNode extends LoadScanNode {
             locations.setScan_range(scanRange);
 
             if (needAssignBE) {
+                // a Kafka scan range runs on the node chosen for its instance, in the order of the ranges
                 ComputeNode selectedBackend = computeNodes.get(nextBe++);
                 nextBe = nextBe % computeNodes.size();
                 TScanRangeLocation location = new TScanRangeLocation();

@@ -61,7 +61,19 @@ public:
     METRIC_DEFINE_INT_COUNTER(txn_persist_duration_us, MetricUnit::MICROSECONDS);
 
     METRIC_DEFINE_INT_GAUGE(metadata_cache_bytes_total, MetricUnit::BYTES);
+    // Segment metadata currently pinned by running lake compaction tasks
+    // (config::lake_compaction_hold_input_segments). Unlike metadata_cache_bytes_total this memory is
+    // NOT under the cache's LRU: it is released when the holding task ends, so a persistently high
+    // value means long-running compactions, not a cache to resize.
+    METRIC_DEFINE_INT_GAUGE(lake_compaction_held_segment_bytes, MetricUnit::BYTES);
     METRIC_DEFINE_INT_COUNTER(segment_file_not_found_total, MetricUnit::OPERATIONS);
+    // Cache blocks the query scans have asked for ahead of their reads and not read yet, all scans together; the segment
+    // readers that read ahead, among which lake_scan_read_ahead_max_blocks is shared; and the times a scan asked for
+    // fewer blocks ahead, or started no next segment early, because of that limit: the node held it, or the reader
+    // held its share.
+    METRIC_DEFINE_INT_GAUGE(lake_scan_read_ahead_blocks, MetricUnit::BLOCKS);
+    METRIC_DEFINE_INT_GAUGE(lake_scan_read_ahead_windows, MetricUnit::NOUNIT);
+    METRIC_DEFINE_INT_COUNTER(lake_scan_read_ahead_capped_total, MetricUnit::OPERATIONS);
 
     METRIC_DEFINE_UINT_GAUGE(update_primary_index_num, MetricUnit::OPERATIONS);
     METRIC_DEFINE_UINT_GAUGE(update_primary_index_bytes_total, MetricUnit::BYTES);
@@ -81,6 +93,20 @@ public:
     METRIC_DEFINE_INT_COUNTER(primary_key_wait_apply_done_total, MetricUnit::REQUESTS);
     METRIC_DEFINE_INT_COUNTER(pk_index_sst_read_error_total, MetricUnit::REQUESTS);
     METRIC_DEFINE_INT_COUNTER(pk_index_sst_write_error_total, MetricUnit::REQUESTS);
+    // Shared-data primary key index cache, by component. The memtable, index block and filter gauges add up
+    // to what the cache charges; delvec bytes are held by cached indexes but not charged.
+    METRIC_DEFINE_INT_GAUGE(lake_pk_index_cache_memtable_bytes, MetricUnit::BYTES);
+    METRIC_DEFINE_INT_GAUGE(lake_pk_index_cache_index_block_bytes, MetricUnit::BYTES);
+    METRIC_DEFINE_INT_GAUGE(lake_pk_index_cache_filter_bytes, MetricUnit::BYTES);
+    METRIC_DEFINE_INT_GAUGE(lake_pk_index_cache_delvec_bytes, MetricUnit::BYTES);
+    // A publish or compaction apply that found its tablet's index already loaded counts as a hit; one that had
+    // to load the whole index counts as a load.
+    METRIC_DEFINE_INT_COUNTER(lake_pk_index_cache_hit_total, MetricUnit::REQUESTS);
+    METRIC_DEFINE_INT_COUNTER(lake_pk_index_load_total, MetricUnit::REQUESTS);
+    METRIC_DEFINE_INT_COUNTER(lake_pk_index_load_duration_us, MetricUnit::MICROSECONDS);
+    // One per index compaction, or sstable part of a parallel compaction, that a publish attempt drops because none of
+    // its input sstable filesets is in the index. Counted because filesets lost to a bug are dropped the same way.
+    METRIC_DEFINE_INT_COUNTER(lake_pk_index_compaction_dropped_total, MetricUnit::OPERATIONS);
 
     METRIC_DEFINE_INT_COUNTER(readable_blocks_total, MetricUnit::BLOCKS);
     METRIC_DEFINE_INT_COUNTER(writable_blocks_total, MetricUnit::BLOCKS);
@@ -113,6 +139,22 @@ public:
     METRIC_DEFINE_INT_COUNTER(lake_add_index_requests_failed, MetricUnit::REQUESTS);
     METRIC_DEFINE_INT_COUNTER(lake_drop_index_requests_total, MetricUnit::REQUESTS);
     METRIC_DEFINE_INT_COUNTER(lake_idg_files_written_total, MetricUnit::OPERATIONS);
+    // Counts reads that found an .idx file referenced by tablet metadata missing
+    // and went on without that IDG index (no bitmap iterator, no bloom pruning).
+    METRIC_DEFINE_INT_COUNTER(lake_idg_files_missing_total, MetricUnit::OPERATIONS);
+    // Counts remote lake tablet metadata read attempts that return NotFound,
+    // including each failed fallback attempt. A tablet's metadata lives either
+    // in its own metadata object or in a bundled metadata file, never in both,
+    // and reads of either location count. Replication reads of a source
+    // cluster and restore reads of a snapshot are not counted.
+    METRIC_DEFINE_INT_COUNTER(lake_tablet_metadata_get_not_found_total, MetricUnit::REQUESTS);
+
+    // compression dict column-level compression dictionary (a ZSTD dictionary). Aggregate write-side health signal
+    // exported via /metrics: whether compression dict is working, dictionary scale, and the
+    // rate at which the sampling gate fell back (dict never built).
+    METRIC_DEFINE_INT_COUNTER(zstd_compression_dict_pages_written, MetricUnit::NOUNIT);
+    METRIC_DEFINE_INT_COUNTER(zstd_compression_dict_bytes, MetricUnit::BYTES);
+    METRIC_DEFINE_INT_COUNTER(zstd_compression_dict_build_fallback, MetricUnit::NOUNIT);
 
     METRIC_DEFINE_INT_COUNTER(base_compaction_request_total, MetricUnit::REQUESTS);
     METRIC_DEFINE_INT_COUNTER(base_compaction_request_failed, MetricUnit::REQUESTS);

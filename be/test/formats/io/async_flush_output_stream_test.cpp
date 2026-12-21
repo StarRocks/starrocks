@@ -14,8 +14,12 @@
 
 #include "formats/io/async_flush_output_stream.h"
 
+#include <arrow/buffer.h>
 #include <gtest/gtest-param-test.h>
 #include <gtest/gtest.h>
+
+#include <condition_variable>
+#include <mutex>
 
 #include "base/testutil/assert.h"
 #include "common/object_pool.h"
@@ -83,6 +87,105 @@ TEST_F(AsyncFlushOutputStreamTest, test_append_repeated) {
     EXPECT_OK(stream.io_status().get());
     EXPECT_EQ(stream.releasable_memory(), 0);
     EXPECT_EQ(stream.tell(), N * M);
+}
+
+TEST_F(AsyncFlushOutputStreamTest, test_slice_chunk_reservation) {
+    Stream::SliceChunk chunk(Stream::BUFFER_MAX_SIZE, /*reserve_full=*/false);
+    EXPECT_EQ(chunk.capacity(), 0);
+
+    std::vector<uint8_t> small(16, 'x');
+    EXPECT_EQ(chunk.append(small.data(), small.size()), 16);
+    EXPECT_EQ(chunk.capacity(), Stream::INITIAL_SMALL_RESERVE_SIZE);
+
+    std::vector<uint8_t> medium(1024, 'y');
+    EXPECT_EQ(chunk.append(medium.data(), medium.size()), 1024);
+    EXPECT_EQ(chunk.capacity(), Stream::INITIAL_SMALL_RESERVE_SIZE);
+
+    std::vector<uint8_t> grow(128 * 1024, 'z');
+    EXPECT_EQ(chunk.append(grow.data(), grow.size()), 128 * 1024);
+    EXPECT_EQ(chunk.capacity(), Stream::BUFFER_MAX_SIZE);
+
+    Stream::SliceChunk pre_reserved(Stream::BUFFER_MAX_SIZE, /*reserve_full=*/true);
+    EXPECT_EQ(pre_reserved.capacity(), Stream::BUFFER_MAX_SIZE);
+}
+
+TEST_F(AsyncFlushOutputStreamTest, test_zero_copy_releasable_memory_accounting) {
+    class GateWritableFile final : public WritableFile {
+    public:
+        Status append(const Slice& data) override {
+            std::unique_lock<std::mutex> lock(mu);
+            appended_sizes.push_back(data.size);
+            ++started_calls;
+            cv.notify_all();
+            cv.wait(lock, [&] { return allowed_calls >= started_calls; });
+            return Status::OK();
+        }
+        Status appendv(const Slice* data, size_t cnt) override {
+            for (size_t i = 0; i < cnt; ++i) {
+                RETURN_IF_ERROR(append(data[i]));
+            }
+            return Status::OK();
+        }
+        Status pre_allocate(uint64_t) override { return Status::OK(); }
+        Status close() override { return Status::OK(); }
+        Status flush(FlushMode) override { return Status::OK(); }
+        Status sync() override { return Status::OK(); }
+        uint64_t size() const override { return 0; }
+        const std::string& filename() const override { return name; }
+
+        void wait_for_call(size_t n) {
+            std::unique_lock<std::mutex> lock(mu);
+            cv.wait(lock, [&] { return started_calls >= n; });
+        }
+        void allow_up_to(size_t n) {
+            std::unique_lock<std::mutex> lock(mu);
+            allowed_calls = n;
+            cv.notify_all();
+        }
+
+        std::string name = "/gate.out";
+        std::mutex mu;
+        std::condition_variable cv;
+        size_t started_calls = 0;
+        size_t allowed_calls = 0;
+        std::vector<size_t> appended_sizes;
+    };
+
+    auto gate_file = std::make_unique<GateWritableFile>();
+    auto* gate_ptr = gate_file.get();
+    Stream stream(std::move(gate_file), _io_executor, _runtime_state);
+
+    // Allocate a 48 MB Arrow buffer whose logical size is 40 MB (2 zero-copy 16 MB slices + 8 MB tail).
+    constexpr int64_t kCapacity = 48 * 1024 * 1024;
+    constexpr int64_t kLogicalSize = 40 * 1024 * 1024;
+    auto maybe_buf = arrow::AllocateResizableBuffer(kCapacity);
+    ASSERT_TRUE(maybe_buf.ok());
+    std::shared_ptr<arrow::ResizableBuffer> buf = std::move(*maybe_buf);
+    ASSERT_TRUE(buf->Resize(kLogicalSize, /*shrink_to_fit=*/false).ok());
+    ASSERT_EQ(buf->size(), kLogicalSize);
+    ASSERT_GE(buf->capacity(), kCapacity);
+    const int64_t expected_pinned = std::max(buf->size(), buf->capacity());
+
+    EXPECT_OK(stream.write(std::static_pointer_cast<arrow::Buffer>(buf)));
+    buf.reset();
+
+    // First 16 MB slice starts: full pinned capacity must be accounted.
+    gate_ptr->wait_for_call(1);
+    EXPECT_EQ(stream.releasable_memory(), expected_pinned);
+
+    // Let first slice finish and block second 16 MB slice: underlying Arrow buffer is still pinned.
+    gate_ptr->allow_up_to(1);
+    gate_ptr->wait_for_call(2);
+    EXPECT_EQ(stream.releasable_memory(), expected_pinned);
+
+    // Release second slice and close (flushing 8 MB tail).
+    gate_ptr->allow_up_to(3);
+    EXPECT_OK(stream.close());
+    EXPECT_OK(stream.io_status().get());
+    EXPECT_EQ(stream.releasable_memory(), 0);
+    EXPECT_EQ(stream.tell(), kLogicalSize);
+    EXPECT_EQ(gate_ptr->appended_sizes,
+              (std::vector<size_t>{Stream::BUFFER_MAX_SIZE, Stream::BUFFER_MAX_SIZE, 8 * 1024 * 1024}));
 }
 
 } // namespace

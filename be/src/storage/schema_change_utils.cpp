@@ -405,13 +405,22 @@ Status ChunkChanger::fill_generated_columns(ChunkPtr& new_chunk) {
     }
 
     for (auto it : _gc_exprs) {
+        // |it.first| is the generated column's position in the new schema and comes from the FE,
+        // never index the chunk with it without checking.
+        if (it.first < 0 || it.first >= static_cast<int>(new_chunk->num_columns())) {
+            return Status::InternalError("generated column index out of range: " + std::to_string(it.first) +
+                                         ", new schema has " + std::to_string(new_chunk->num_columns()) + " columns");
+        }
+        Column* target = new_chunk->get_column_raw_ptr_by_index(it.first);
+        if (!target->is_nullable()) {
+            return Status::InternalError("generated column is expected to be nullable: " + std::to_string(it.first));
+        }
         ASSIGN_OR_RETURN(ColumnPtr tmp, it.second->evaluate(new_chunk.get()));
         if (tmp->only_null()) {
             // Only null column maybe lost type info, we append null
             // for the chunk instead of swapping the tmp column.
-            auto* col = new_chunk->get_column_raw_ptr_by_index(it.first);
-            col->reset_column();
-            col->append_nulls(new_chunk->num_rows());
+            target->reset_column();
+            target->append_nulls(new_chunk->num_rows());
         } else if (tmp->is_nullable()) {
             new_chunk->get_column_by_index(it.first).swap(tmp);
         } else {
@@ -419,7 +428,7 @@ Status ChunkChanger::fill_generated_columns(ChunkPtr& new_chunk) {
             // it maybe a constant column or some other column type.
             // Unpack normal const column
             ColumnPtr output_column = ColumnHelper::unpack_and_duplicate_const_column(new_chunk->num_rows(), tmp);
-            auto* col = down_cast<NullableColumn*>(new_chunk->get_column_raw_ptr_by_index(it.first));
+            auto* col = down_cast<NullableColumn*>(target);
             col->swap_by_data_column(output_column);
         }
     }
@@ -487,7 +496,7 @@ Status ChunkChanger::prepare() {
 
 Status ChunkChanger::append_generated_columns(ChunkPtr& read_chunk, ChunkPtr& new_chunk,
                                               const std::vector<uint32_t>& all_ref_columns_ids,
-                                              int base_schema_columns) {
+                                              const std::vector<uint32_t>& new_columns_ids) {
     if (_gc_exprs.size() == 0) {
         return Status::OK();
     }
@@ -500,14 +509,33 @@ Status ChunkChanger::append_generated_columns(ChunkPtr& read_chunk, ChunkPtr& ne
 
     auto tmp_new_chunk = new_chunk->clone_empty();
 
-    for (auto it : _gc_exprs) {
-        // cid for new partial schema
-        int cid = it.first - base_schema_columns;
-        ASSIGN_OR_RETURN(ColumnPtr tmp, it.second->evaluate(read_chunk.get()));
+    // |new_columns_ids| is the very vector the partial schema was built from, so its i-th entry is
+    // the generated column that sits in the i-th chunk column. Walk it instead of deriving the
+    // chunk index from the column id: any such derivation silently breaks as soon as something
+    // shifts the generated columns inside the new schema, e.g. an ordinary column added by the
+    // same ALTER, which is placed before them.
+    if (new_columns_ids.size() != tmp_new_chunk->num_columns()) {
+        return Status::InternalError("partial schema has " + std::to_string(tmp_new_chunk->num_columns()) +
+                                     " columns but " + std::to_string(new_columns_ids.size()) +
+                                     " generated columns are expected");
+    }
+
+    for (size_t cid = 0; cid < new_columns_ids.size(); ++cid) {
+        auto expr_iter = _gc_exprs.find(static_cast<int>(new_columns_ids[cid]));
+        if (expr_iter == _gc_exprs.end()) {
+            return Status::InternalError("no generated column expression for column " +
+                                         std::to_string(new_columns_ids[cid]));
+        }
+        Column* target = tmp_new_chunk->get_column_raw_ptr_by_index(cid);
+        if (!target->is_nullable()) {
+            return Status::InternalError("generated column is expected to be nullable: " +
+                                         std::to_string(new_columns_ids[cid]));
+        }
+        ASSIGN_OR_RETURN(ColumnPtr tmp, expr_iter->second->evaluate(read_chunk.get()));
         if (tmp->only_null()) {
             // Only null column maybe lost type info, we append null
             // for the chunk instead of swapping the tmp column.
-            auto* col = down_cast<NullableColumn*>(tmp_new_chunk->get_column_raw_ptr_by_index(cid));
+            auto* col = down_cast<NullableColumn*>(target);
             col->reset_column();
             col->append_nulls(read_chunk->num_rows());
         } else if (tmp->is_nullable()) {
@@ -517,7 +545,7 @@ Status ChunkChanger::append_generated_columns(ChunkPtr& read_chunk, ChunkPtr& ne
             // it maybe a constant column or some other column type
             // Unpack normal const column
             ColumnPtr output_column = ColumnHelper::unpack_and_duplicate_const_column(read_chunk->num_rows(), tmp);
-            auto* col = down_cast<NullableColumn*>(tmp_new_chunk->get_column_raw_ptr_by_index(cid));
+            auto* col = down_cast<NullableColumn*>(target);
             col->swap_by_data_column(output_column);
         }
     }
@@ -561,6 +589,63 @@ void SchemaChangeUtils::init_materialized_params(const TAlterTabletReqV2& reques
         where_expr = std::make_unique<starrocks::TExpr>(request.where_expr);
     }
 }
+
+namespace {
+int signed_integer_width(LogicalType type) {
+    switch (type) {
+    case TYPE_TINYINT:
+        return 8;
+    case TYPE_SMALLINT:
+        return 16;
+    case TYPE_INT:
+        return 32;
+    case TYPE_BIGINT:
+        return 64;
+    case TYPE_LARGEINT:
+        return 128;
+    default:
+        return 0;
+    }
+}
+
+// Strict order is required before another sort key, or when equal keys must be aggregated.
+// A non-decreasing conversion alone can reverse the suffix of a composite key.
+bool is_order_preserving_conversion(const TabletColumn& from, const TabletColumn& to, bool strict) {
+    auto src = from.type();
+    auto dst = to.type();
+    if (is_decimalv3_field_type(src) && is_decimalv3_field_type(dst)) {
+        return to.scale() >= from.scale() && to.precision() - to.scale() >= from.precision() - from.scale();
+    }
+    if (src == dst) {
+        return true;
+    }
+    int src_width = signed_integer_width(src);
+    int dst_width = signed_integer_width(dst);
+    if (src_width != 0 && dst_width >= src_width) {
+        return true;
+    }
+    if (dst == TYPE_DOUBLE && src_width != 0 && src_width <= 64) {
+        return src_width <= 32 || !strict;
+    }
+    if (src == TYPE_CHAR && dst == TYPE_VARCHAR) {
+        return true;
+    }
+    if (src == TYPE_DATE && dst == TYPE_DATETIME) {
+        return true;
+    }
+    if (src == TYPE_DATETIME && dst == TYPE_DATE) {
+        return !strict;
+    }
+    if (src == TYPE_DECIMALV2 && dst == TYPE_DECIMAL128) {
+        return to.precision() == 27 && to.scale() == 9;
+    }
+    // The schema-change FLOAT converter rounds through a six-decimal string.
+    if (src == TYPE_FLOAT && dst == TYPE_DOUBLE) {
+        return !strict;
+    }
+    return false;
+}
+} // namespace
 
 Status SchemaChangeUtils::parse_request(const TabletSchemaCSPtr& base_schema, const TabletSchemaCSPtr& new_schema,
                                         ChunkChanger* chunk_changer,
@@ -702,6 +787,22 @@ Status SchemaChangeUtils::parse_request_normal(const TabletSchemaCSPtr& base_sch
         return Status::OK();
     }
 
+    const auto& sort_keys = new_schema->sort_key_idxes();
+    for (size_t i = 0; i < sort_keys.size(); ++i) {
+        const auto& mapping = chunk_changer->get_schema_mapping()[sort_keys[i]];
+        // MV expressions do not use ChunkChanger's type converters.
+        if (mapping.ref_column < 0 || mapping.mv_expr_ctx != nullptr) {
+            continue;
+        }
+        bool strict = i + 1 < sort_keys.size() || new_schema->keys_type() != DUP_KEYS;
+        if (!is_order_preserving_conversion(base_schema->column(mapping.ref_column), new_schema->column(sort_keys[i]),
+                                            strict)) {
+            *sc_sorting = true;
+            *sc_directly = false;
+            return Status::OK();
+        }
+    }
+
     if (base_schema->num_short_key_columns() != new_schema->num_short_key_columns()) {
         // the number of short_keys changed, can't do linked schema change
         *sc_directly = true;
@@ -729,6 +830,13 @@ Status SchemaChangeUtils::parse_request_normal(const TabletSchemaCSPtr& base_sch
                 *sc_directly = true;
                 return Status::OK();
             } else if (new_column.is_bf_column() != ref_column.is_bf_column()) {
+                *sc_directly = true;
+                return Status::OK();
+            } else if (new_column.use_zstd_compression() != ref_column.use_zstd_compression() ||
+                       new_column.zstd_compression_page_size() != ref_column.zstd_compression_page_size()) {
+                // the column's on-disk encoding changed. A linked schema change hard-links the
+                // existing segments, so the ALTER would report success while the data stays
+                // encoded the old way.
                 *sc_directly = true;
                 return Status::OK();
             } else if (new_column.has_bitmap_index() != ref_column.has_bitmap_index()) {

@@ -15,6 +15,7 @@
 package com.starrocks.load;
 
 import com.google.common.collect.Lists;
+import com.starrocks.alter.reshard.presplit.Estimates;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.DistributionInfo;
@@ -24,15 +25,18 @@ import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionInfo;
+import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Replica;
 import com.starrocks.catalog.SinglePartitionInfo;
 import com.starrocks.catalog.TableProperty;
 import com.starrocks.catalog.TabletInvertedIndex;
 import com.starrocks.catalog.TabletMeta;
 import com.starrocks.common.Config;
+import com.starrocks.journal.JournalWriteException;
 import com.starrocks.persist.EditLog;
 import com.starrocks.persist.InsertOverwriteStateChangeInfo;
 import com.starrocks.persist.OperationType;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.LocalMetastore;
 import com.starrocks.sql.ast.InsertStmt;
@@ -40,6 +44,9 @@ import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.common.DmlException;
 import com.starrocks.thrift.TStorageMedium;
 import com.starrocks.thrift.TStorageType;
+import com.starrocks.transaction.GlobalTransactionMgr;
+import com.starrocks.transaction.PartitionCommitInfo;
+import com.starrocks.transaction.TableCommitInfo;
 import com.starrocks.transaction.TransactionState;
 import com.starrocks.transaction.TransactionStatus;
 import com.starrocks.type.IntegerType;
@@ -48,7 +55,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -56,7 +66,9 @@ import java.util.List;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 public class InsertOverwriteJobRunnerEditLogTest {
@@ -111,20 +123,127 @@ public class InsertOverwriteJobRunnerEditLogTest {
         UtFrameUtils.tearDownForPersisTest();
     }
 
+    /**
+     * An alter state can change the schema or index metadata used to build the temporary partitions
+     * and insert plan, so commit rejects these states immediately.
+     */
     @Test
-    public void testDoCommitAndReplayCommitWithEditLog() throws Exception {
+    public void testDoCommitFailsFastWhileTableIsAltering() {
+        InsertOverwriteJob job = new InsertOverwriteJob(2102L, db.getId(), table.getId(),
+                Lists.newArrayList(sourcePartitionId), false);
+        job.setJobState(InsertOverwriteJobState.OVERWRITE_RUNNING);
+        job.setTmpPartitionIds(Lists.newArrayList(tempPartitionId));
+        job.setSourcePartitionNames(Lists.newArrayList(TABLE_NAME));
+        InsertOverwriteJobRunner runner = new InsertOverwriteJobRunner(job, contextWithBudget(3600), null);
+
+        for (OlapTable.OlapTableState altering : Lists.newArrayList(
+                OlapTable.OlapTableState.SCHEMA_CHANGE, OlapTable.OlapTableState.ROLLUP)) {
+            table.setState(altering);
+            try {
+                long startMs = System.currentTimeMillis();
+                DmlException ex = Assertions.assertThrows(DmlException.class, runner::doCommit);
+                long elapsedMs = System.currentTimeMillis() - startMs;
+                assertTableStateFailure(ex);
+                Assertions.assertTrue(elapsedMs < 2000,
+                        "must not wait for state " + altering + ", waited " + elapsedMs + "ms");
+            } finally {
+                table.setState(OlapTable.OlapTableState.NORMAL);
+            }
+        }
+        Assertions.assertTrue(table.existTempPartitions(), "a failed commit must not swap partitions");
+    }
+
+    /** A context whose remaining budget is {@code timeoutSeconds} from now. */
+    private static ConnectContext contextWithBudget(int timeoutSeconds) {
+        ConnectContext context = UtFrameUtils.createDefaultCtx();
+        context.getSessionVariable().setQueryTimeoutS(timeoutSeconds);
+        context.setStartTime(Instant.now());
+        return context;
+    }
+
+    /**
+     * doCommit wraps everything thrown inside its locked section into
+     * {@code DmlException("replace partitions failed", cause)}, so the table-state message can be at
+     * either level depending on where it was raised.
+     */
+    private static void assertTableStateFailure(DmlException thrown) {
+        for (Throwable current = thrown; current != null; current = current.getCause()) {
+            if (current.getMessage() != null && current.getMessage().contains("table state is")) {
+                return;
+            }
+        }
+        Assertions.fail("expected the unchanged table-state error, got: " + thrown.getMessage());
+    }
+
+    @Test
+    public void testDoCommitRejectsUnpublishedDataOnNonDefaultTempPhysicalPartition() {
+        String tempPartitionName = TABLE_NAME + "_tmp";
+        Partition tempPartition = table.getPartition(tempPartitionName, true);
+        long secondPhysicalPartitionId = GlobalStateMgr.getCurrentState().getNextId();
+        PhysicalPartition secondPhysicalPartition = new PhysicalPartition(secondPhysicalPartitionId, tempPartitionId,
+                new MaterializedIndex(INDEX_ID, MaterializedIndex.IndexState.NORMAL));
+        tempPartition.addSubPartition(secondPhysicalPartition);
+        table.addPhysicalPartition(secondPhysicalPartition);
+        Assertions.assertEquals(tempPhysicalPartitionId, tempPartition.getDefaultPhysicalPartition().getId());
+
+        long txnId = GlobalStateMgr.getCurrentState().getNextId();
+        TransactionState txnState = new TransactionState(dbId, List.of(tableId), txnId, "overwrite_temp_load", null,
+                TransactionState.LoadJobSourceType.INSERT_STREAMING,
+                new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, "127.0.0.1"), -1L, 600_000L);
+        TableCommitInfo tableCommitInfo = new TableCommitInfo(tableId);
+        tableCommitInfo.addPartitionCommitInfo(
+                new PartitionCommitInfo(secondPhysicalPartitionId, secondPhysicalPartition.getNextVersion(), 0L));
+        txnState.putIdToTableCommitInfo(tableId, tableCommitInfo);
+        txnState.setCommitTime(System.currentTimeMillis());
+        txnState.setTransactionStatus(TransactionStatus.COMMITTED);
+        GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+        txnMgr.replayUpsertTransactionState(txnState);
+        Assertions.assertTrue(txnMgr.existCommittedTxns(dbId, tableId, secondPhysicalPartitionId));
+        Assertions.assertFalse(txnMgr.existCommittedTxns(dbId, tableId, tempPartitionId));
+        Assertions.assertFalse(txnMgr.existCommittedTxns(dbId, tableId, tempPhysicalPartitionId));
+
+        table.setState(OlapTable.OlapTableState.TABLET_RESHARD);
+        InsertOverwriteJob job = new InsertOverwriteJob(2103L, dbId, tableId, List.of(sourcePartitionId), false);
+        job.setJobState(InsertOverwriteJobState.OVERWRITE_RUNNING);
+        job.setTmpPartitionIds(List.of(tempPartitionId));
+        job.setSourcePartitionNames(List.of(TABLE_NAME));
+        InsertOverwriteJobRunner runner = new InsertOverwriteJobRunner(job);
+
+        DmlException ex = Assertions.assertThrows(DmlException.class, runner::doCommit);
+        Assertions.assertTrue(ex.getMessage().contains(
+                "temp partition " + tempPartitionName + " still has committed transactions not visible"));
+        Assertions.assertEquals(sourcePartitionId, table.getPartition(TABLE_NAME).getId());
+        Assertions.assertSame(tempPartition, table.getPartition(tempPartitionName, true));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = OlapTable.OlapTableState.class, names = {"NORMAL", "TABLET_RESHARD"})
+    public void testDoCommitAndReplayCommitWithEditLog(OlapTable.OlapTableState state) throws Exception {
         InsertOverwriteJob job = new InsertOverwriteJob(2002L, db.getId(), table.getId(),
                 Lists.newArrayList(sourcePartitionId), false);
         job.setJobState(InsertOverwriteJobState.OVERWRITE_RUNNING);
         job.setTmpPartitionIds(Lists.newArrayList(tempPartitionId));
         job.setSourcePartitionNames(Lists.newArrayList(TABLE_NAME));
 
-        InsertOverwriteJobRunner runner = new InsertOverwriteJobRunner(job);
+        ConnectContext context = null;
+        if (state == OlapTable.OlapTableState.TABLET_RESHARD) {
+            context = spy(contextWithBudget(1));
+            context.setStartTime(Instant.EPOCH);
+        }
+        InsertOverwriteJobRunner runner = context == null
+                ? new InsertOverwriteJobRunner(job)
+                : new InsertOverwriteJobRunner(job, context, null);
+        table.setState(state);
         runner.doCommit();
+        if (context != null) {
+            verify(context, never()).getExecTimeout();
+        }
 
         Partition replaced = table.getPartition(TABLE_NAME);
         Assertions.assertNotNull(replaced);
         Assertions.assertEquals(tempPartitionId, replaced.getId());
+        Assertions.assertEquals(tempPhysicalPartitionId, replaced.getDefaultPhysicalPartition().getId());
+        Assertions.assertEquals(state, table.getState());
         Assertions.assertFalse(table.existTempPartitions());
 
         resetTableForReplay();
@@ -135,11 +254,14 @@ public class InsertOverwriteJobRunnerEditLogTest {
         Assertions.assertEquals(Lists.newArrayList(sourcePartitionId), info.getSourcePartitionIds());
         Assertions.assertEquals(Lists.newArrayList(tempPartitionId), info.getTmpPartitionIds());
 
+        table.setState(state);
         runner.replayStateChange(info);
 
         Partition replayed = table.getPartition(TABLE_NAME);
         Assertions.assertNotNull(replayed);
         Assertions.assertEquals(tempPartitionId, replayed.getId());
+        Assertions.assertEquals(tempPhysicalPartitionId, replayed.getDefaultPhysicalPartition().getId());
+        Assertions.assertEquals(state, table.getState());
         Assertions.assertFalse(table.existTempPartitions());
     }
 
@@ -163,6 +285,45 @@ public class InsertOverwriteJobRunnerEditLogTest {
         Assertions.assertEquals(Lists.newArrayList(tempPartitionId), info.getTmpPartitionIds());
         runner.replayStateChange(info);
 
+        Assertions.assertFalse(table.existTempPartitions());
+    }
+
+    /**
+     * A swapped-in temp partition keeps its id, so a job that fails after the swap still lists it among its temp
+     * partitions. gc() and its replay must leave that live partition and its tablets alone and drop only the
+     * partitions that are still temp.
+     */
+    @Test
+    public void testGcAndReplayGCKeepSwappedInPartition() throws Exception {
+        // The swap the commit applies: the temp partition replaces the source one and keeps its id.
+        table.replacePartition(dbId, TABLE_NAME, TABLE_NAME + "_tmp");
+        long remainingTempPartitionId = GlobalStateMgr.getCurrentState().getNextId();
+        long remainingTempPhysicalPartitionId = GlobalStateMgr.getCurrentState().getNextId();
+        long remainingTempTabletId = GlobalStateMgr.getCurrentState().getNextId();
+        addTempPartition(dbId, table, tempPartitionId, remainingTempPartitionId, remainingTempPhysicalPartitionId,
+                remainingTempTabletId, TABLE_NAME + "_tmp2");
+        InsertOverwriteJob job = new InsertOverwriteJob(2011L, db.getId(), table.getId(),
+                Lists.newArrayList(sourcePartitionId), false);
+        job.setJobState(InsertOverwriteJobState.OVERWRITE_FAILED);
+        job.setTmpPartitionIds(Lists.newArrayList(tempPartitionId, remainingTempPartitionId));
+
+        InsertOverwriteJobRunner runner = new InsertOverwriteJobRunner(job);
+        runner.gc();
+
+        Assertions.assertEquals(tempPartitionId, table.getPartition(TABLE_NAME).getId());
+        Assertions.assertFalse(table.existTempPartitions());
+        TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
+        Assertions.assertFalse(invertedIndex.tabletForceDelete(tempTabletId, BACKEND_ID));
+        Assertions.assertTrue(invertedIndex.tabletForceDelete(remainingTempTabletId, BACKEND_ID));
+
+        addTempPartition(dbId, table, tempPartitionId, remainingTempPartitionId, remainingTempPhysicalPartitionId,
+                remainingTempTabletId, TABLE_NAME + "_tmp2");
+        InsertOverwriteStateChangeInfo info = (InsertOverwriteStateChangeInfo) UtFrameUtils.PseudoJournalReplayer
+                .replayNextJournal(OperationType.OP_INSERT_OVERWRITE_STATE_CHANGE);
+        Assertions.assertEquals(InsertOverwriteJobState.OVERWRITE_FAILED, info.getToState());
+        runner.replayStateChange(info);
+
+        Assertions.assertEquals(tempPartitionId, table.getPartition(TABLE_NAME).getId());
         Assertions.assertFalse(table.existTempPartitions());
     }
 
@@ -276,6 +437,34 @@ public class InsertOverwriteJobRunnerEditLogTest {
     }
 
     @Test
+    public void testDoCommitEditLogExceptionPreservesJournalFailureMessage() {
+        InsertOverwriteJob job = new InsertOverwriteJob(2007L, db.getId(), table.getId(),
+                Lists.newArrayList(sourcePartitionId), false);
+        job.setJobState(InsertOverwriteJobState.OVERWRITE_RUNNING);
+        job.setTmpPartitionIds(Lists.newArrayList(tempPartitionId));
+        job.setSourcePartitionNames(Lists.newArrayList(TABLE_NAME));
+
+        EditLog originalEditLog = GlobalStateMgr.getCurrentState().getEditLog();
+        EditLog spyEditLog = spy(new EditLog(null));
+        JournalWriteException journalException = new JournalWriteException(
+                JournalWriteException.Reason.ADMISSION_CLOSED,
+                "leader is demoting, submit log is not allowed");
+        doThrow(new IllegalStateException(journalException))
+                .when(spyEditLog).logInsertOverwriteStateChange(any(InsertOverwriteStateChangeInfo.class), any());
+        GlobalStateMgr.getCurrentState().setEditLog(spyEditLog);
+
+        try {
+            InsertOverwriteJobRunner runner = new InsertOverwriteJobRunner(job);
+            DmlException exception = Assertions.assertThrows(DmlException.class, runner::doCommit);
+            Assertions.assertTrue(exception.getMessage().contains("replace partitions failed"));
+            Assertions.assertTrue(exception.getMessage().contains("leader is demoting"),
+                    "error msg must expose journal failure reason, got: " + exception.getMessage());
+        } finally {
+            GlobalStateMgr.getCurrentState().setEditLog(originalEditLog);
+        }
+    }
+
+    @Test
     public void testGcEditLogException() {
         InsertOverwriteJob job = new InsertOverwriteJob(2006L, db.getId(), table.getId(),
                 Lists.newArrayList(sourcePartitionId), false);
@@ -295,6 +484,21 @@ public class InsertOverwriteJobRunnerEditLogTest {
         } finally {
             GlobalStateMgr.getCurrentState().setEditLog(originalEditLog);
         }
+    }
+
+    /**
+     * A runner rebuilt for replay has no plan behind it, so it must report no estimate at all. A
+     * derived boundary source sizes its split off this number, and a leftover non-zero value would
+     * make it carve tablets for data the replay is not loading.
+     */
+    @Test
+    public void testReplayRunnerHasZeroOutputEstimates() {
+        InsertOverwriteJob job = new InsertOverwriteJob(2010L, db.getId(), table.getId(),
+                Lists.newArrayList(sourcePartitionId), false);
+
+        InsertOverwriteJobRunner runner = new InsertOverwriteJobRunner(job);
+
+        Assertions.assertEquals(Estimates.ZERO, runner.getOutputEstimates());
     }
 
     private static OlapTable createHashOlapTable(long dbId, long tableId, String tableName, long partitionId,

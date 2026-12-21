@@ -44,6 +44,8 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.starrocks.binlog.BinlogConfig;
+import com.starrocks.catalog.ColocateGroupSchema;
+import com.starrocks.catalog.ColocateTableIndex;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ColumnBuilder;
 import com.starrocks.catalog.ColumnId;
@@ -69,6 +71,7 @@ import com.starrocks.catalog.TableProperty;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.catalog.TabletInvertedIndex;
 import com.starrocks.catalog.TabletMeta;
+import com.starrocks.catalog.TabletRange;
 import com.starrocks.catalog.constraint.ForeignKeyConstraint;
 import com.starrocks.catalog.constraint.UniqueConstraint;
 import com.starrocks.common.AnalysisException;
@@ -78,9 +81,11 @@ import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
 import com.starrocks.common.FeConstants;
+import com.starrocks.common.InvalidOlapTableStateException;
 import com.starrocks.common.MaterializedViewExceptions;
 import com.starrocks.common.NotImplementedException;
 import com.starrocks.common.StarRocksException;
+import com.starrocks.common.util.ColocatePropertyInfo;
 import com.starrocks.common.util.ListComparator;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.WriteQuorum;
@@ -91,6 +96,7 @@ import com.starrocks.lake.LakeMaterializedView;
 import com.starrocks.lake.LakeTable;
 import com.starrocks.lake.LakeTablet;
 import com.starrocks.persist.ModifyColumnCommentLog;
+import com.starrocks.persist.ReleaseAlterJobHistorySchemaLog;
 import com.starrocks.persist.TableColumnAlterInfo;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ShowResultSet;
@@ -129,6 +135,7 @@ import com.starrocks.sql.ast.OptimizeClause;
 import com.starrocks.sql.ast.ReorderColumnsClause;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.common.MetaUtils;
+import com.starrocks.sql.optimizer.statistics.IDictManager;
 import com.starrocks.task.AgentBatchTask;
 import com.starrocks.task.AgentTaskExecutor;
 import com.starrocks.task.AgentTaskQueue;
@@ -158,6 +165,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.IntSupplier;
@@ -174,6 +182,102 @@ public class SchemaChangeHandler extends AlterHandler {
     // all shadow indexes should have this prefix in name
     public static final String SHADOW_NAME_PREFIX = "__starrocks_shadow_";
 
+    // The table keys page sizes by ColumnId, which is the column's ORIGINAL name and stops
+    // following it through RENAME COLUMN, while the property always names columns as they are
+    // called now. Re-key to the current names so the two sides are comparable at all; comparing
+    // them raw reports a change for a restatement that changed nothing.
+    private static Map<String, Integer> currentNamePageSizes(OlapTable olapTable) {
+        Map<String, Integer> normalized = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
+        Map<ColumnId, Integer> pageSizes = olapTable.getZstdCompressionPageSizes();
+        if (pageSizes == null) {
+            return normalized;
+        }
+        for (Map.Entry<ColumnId, Integer> entry : pageSizes.entrySet()) {
+            if (entry.getValue() == null || entry.getValue() <= 0) {
+                continue;
+            }
+            Column column = olapTable.getColumn(entry.getKey());
+            normalized.put(column == null ? entry.getKey().toString() : column.getName(), entry.getValue());
+        }
+        return normalized;
+    }
+
+    /** The name a column will carry once the job finishes, i.e. without the in-flight shadow prefix. */
+    private static String unshadowedName(String columnName) {
+        return columnName.startsWith(SHADOW_NAME_PREFIX) ? columnName.substring(SHADOW_NAME_PREFIX.length())
+                : columnName;
+    }
+
+    /**
+     * Rejects a schema this ALTER is about to install in which a column the property still names is
+     * no longer eligible -- its type or its keyness changed underneath it. Such a table emits a SHOW
+     * CREATE TABLE that CREATE TABLE would reject. Called from finalAnalyze and from the routed
+     * keyness flip, which returns before finalAnalyze ever runs.
+     */
+    private static void checkZstdCompressionColumnsStillEligible(Set<ColumnId> zstdCompressionColumnIds,
+                                                                 List<Column> newBaseSchema) throws DdlException {
+        checkZstdCompressionColumnsStillEligible(zstdCompressionColumnIds, newBaseSchema, null);
+    }
+
+    /**
+     * As above, and additionally rejects a schema in which a nominated column's rendered
+     * "&lt;name&gt;:&lt;bytes&gt;" form has become another column's name -- which a plain ADD COLUMN can do
+     * without ever restating the property. {@code pageSizes} may be null when the caller has none.
+     */
+    private static void checkZstdCompressionColumnsStillEligible(Set<ColumnId> zstdCompressionColumnIds,
+                                                                 List<Column> newBaseSchema,
+                                                                 Map<ColumnId, Integer> pageSizes)
+            throws DdlException {
+        if (zstdCompressionColumnIds == null || newBaseSchema == null) {
+            return;
+        }
+        for (Column column : newBaseSchema) {
+            if (!zstdCompressionColumnIds.contains(column.getColumnId())) {
+                continue;
+            }
+            String rejection = PropertyAnalyzer.zstdCompressionColumnRejection(column);
+            if (rejection != null) {
+                throw new DdlException("Column " + column.getName() + " can no longer be a zstd compression "
+                        + "column: " + rejection + ". Remove it from "
+                        + PropertyAnalyzer.PROPERTIES_ZSTD_COMPRESSION_COLUMNS + " first.");
+            }
+            Integer pageSize = pageSizes == null ? null : pageSizes.get(column.getColumnId());
+            if (pageSize == null) {
+                continue;
+            }
+            // A column this same statement modifies is carried here under a shadow name
+            // (processModifyColumn renames it to __starrocks_shadow_<name>), and the prefix is
+            // stripped again when the job finishes -- without anything revalidating. Compare the
+            // names the table will actually end up with, on both sides, or MODIFY COLUMN v ... plus
+            // ADD COLUMN `v:<bytes>` slips through: the rendered form would be looked up as
+            // "__starrocks_shadow_v:<bytes>" and never match the column just added.
+            String finalName = unshadowedName(column.getName());
+            List<String> finalNames = new ArrayList<>(newBaseSchema.size());
+            for (Column candidate : newBaseSchema) {
+                finalNames.add(unshadowedName(candidate.getName()));
+            }
+            String collision = PropertyAnalyzer.zstdCompressionRenderCollision(finalNames, finalName, pageSize);
+            if (collision != null) {
+                throw new DdlException("Column " + finalName + " can no longer be a zstd compression "
+                        + "column: " + collision);
+            }
+        }
+    }
+
+    // Page sizes keyed by lower-cased column name, with "no size" and "the default"
+    // both erased, so two spellings of the same request compare equal.
+    private static Map<String, Integer> normalizedPageSizes(Map<String, Integer> pageSizes) {
+        Map<String, Integer> normalized = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
+        if (pageSizes != null) {
+            for (Map.Entry<?, Integer> entry : pageSizes.entrySet()) {
+                if (entry.getValue() != null && entry.getValue() > 0) {
+                    normalized.put(entry.getKey().toString(), entry.getValue());
+                }
+            }
+        }
+        return normalized;
+    }
+
     public SchemaChangeHandler() {
         super("schema change");
     }
@@ -189,13 +293,6 @@ public class SchemaChangeHandler extends AlterHandler {
             throw new DdlException("Table[" + olapTable.getName() + "]'s is not in NORMAL state");
         }
 
-        // Bucket-only optimize changes the physical layout without changing the MV-visible semantics,
-        // so we skip inactivating related MVs in that case.
-        if (shouldInactiveRelatedMaterializedViewsForOptimize(optimizeClause, olapTable)) {
-            AlterMVJobExecutor.inactiveRelatedMaterializedViewsRecursive(olapTable,
-                    MaterializedViewExceptions.inactiveReasonForBaseTableOptimized(olapTable.getName()));
-        }
-
         long timeoutSecond = PropertyAnalyzer.analyzeTimeout(propertyMap, Config.alter_table_timeout_second);
 
         // create job
@@ -205,8 +302,16 @@ public class SchemaChangeHandler extends AlterHandler {
                 .withDbId(db.getId())
                 .withTimeoutSeconds(timeoutSecond)
                 .withComputeResource(ConnectContext.get().getCurrentComputeResource());
+        // Built before the related MVs are made inactive, so that an optimize the builder rejects leaves them active.
+        AlterJobV2 optimizeJob = jobBuilder.build();
 
-        return jobBuilder.build();
+        // Bucket-only optimize changes the physical layout without changing the MV-visible semantics,
+        // so we skip inactivating related MVs in that case.
+        if (shouldInactiveRelatedMaterializedViewsForOptimize(optimizeClause, olapTable)) {
+            AlterMVJobExecutor.inactiveRelatedMaterializedViewsRecursive(olapTable,
+                    MaterializedViewExceptions.inactiveReasonForBaseTableOptimized(olapTable.getName()));
+        }
+        return optimizeJob;
     }
 
     private boolean shouldInactiveRelatedMaterializedViewsForOptimize(OptimizeClause optimizeClause, OlapTable olapTable) {
@@ -249,6 +354,73 @@ public class SchemaChangeHandler extends AlterHandler {
             hasBucketCountChange |= hashDistributionDesc.getBuckets() != hashDistributionInfo.getBucketNum();
         }
         return hasBucketCountChange;
+    }
+
+    // Called while holding the table WRITE lock. Use the pending schema so an earlier clause in the
+    // same ALTER is visible, and recheck here rather than relying on the analyzer's metadata snapshot.
+    private AlterClause skipExistingAddColumns(AlterClause clause, OlapTable table,
+                                               Map<Long, LinkedList<Column>> indexMetaIdToSchema) throws DdlException {
+        boolean ifNotExists;
+        String rollupName;
+        ColumnPosition columnPos;
+        List<ColumnDef> columnDefs;
+        if (clause instanceof AddColumnClause) {
+            AddColumnClause add = (AddColumnClause) clause;
+            ifNotExists = add.isIfNotExists();
+            rollupName = add.getRollupName();
+            columnPos = add.getColPos();
+            columnDefs = List.of(add.getColumnDef());
+        } else if (clause instanceof AddColumnsClause) {
+            AddColumnsClause add = (AddColumnsClause) clause;
+            ifNotExists = add.isIfNotExists();
+            rollupName = add.getRollupName();
+            columnPos = add.getGeneratedColumnPos();
+            columnDefs = add.getColumnDefs();
+        } else {
+            return clause;
+        }
+        if (!ifNotExists) {
+            return clause;
+        }
+
+        // IF NOT EXISTS only suppresses a duplicate column, not an invalid target or position.
+        checkIndexExists(table, rollupName);
+        checkAssignedTargetIndexName(table.getName(), rollupName);
+        long targetIndexMetaId = rollupName == null ? table.getBaseIndexMetaId() : table.getIndexMetaIdByName(rollupName);
+        List<Column> targetSchema = indexMetaIdToSchema.get(targetIndexMetaId);
+        if (columnPos != null && !columnPos.isFirst()) {
+            Column positionColumn = targetSchema.stream()
+                    .filter(column -> column.getName().equalsIgnoreCase(columnPos.getLastCol())).findFirst().orElse(null);
+            if (positionColumn == null) {
+                throw new DdlException("Column[" + columnPos.getLastCol() + "] does not found");
+            }
+            if (positionColumn.isGeneratedColumn()) {
+                throw new DdlException("Can not add column after Generated Column");
+            }
+        }
+
+        Set<String> columnNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        targetSchema.forEach(column -> columnNames.add(column.getName()));
+        List<ColumnDef> columnsToAdd = new ArrayList<>();
+        for (ColumnDef columnDef : columnDefs) {
+            if (columnNames.add(columnDef.getName())) {
+                columnsToAdd.add(columnDef);
+            } else {
+                Column column = buildColumnForAdd(columnDef, table);
+                prepareAddColumnDefinition(table, column, rollupName == null ? -1L : targetIndexMetaId);
+                checkAddColumnType(table, column);
+            }
+        }
+        if (columnsToAdd.isEmpty()) {
+            return null;
+        }
+        if (columnsToAdd.size() == columnDefs.size()) {
+            return clause;
+        }
+        AddColumnsClause add = (AddColumnsClause) clause;
+        AddColumnsClause filtered = new AddColumnsClause(columnsToAdd, rollupName, add.getProperties(), add.getPos());
+        filtered.setGeneratedColumnPos(add.getGeneratedColumnPos());
+        return filtered;
     }
 
     private Column buildColumnForAdd(ColumnDef columnDef, OlapTable table) throws DdlException {
@@ -406,6 +578,17 @@ public class SchemaChangeHandler extends AlterHandler {
         if (!isRoutedRangeRewrite) {
             rejectIfTouchesRangeSortKey(olapTable, baseIndexMetaId,
                     "DROP COLUMN", dropColName);
+            if (olapTable.isRangeDistribution()) {
+                // The column also leaves every other index that has it, or only the named rollup.
+                List<Long> rollupMetaIds = targetIndexName == null
+                        ? olapTable.getIndexMetaIdListExceptBaseIndex()
+                        : List.of(olapTable.getIndexMetaIdByName(targetIndexName));
+                for (long indexMetaId : rollupMetaIds) {
+                    if (isRangeKeyGuarded(olapTable, indexMetaId)) {
+                        rejectIfTouchesRangeSortKey(olapTable, indexMetaId, "DROP COLUMN", dropColName);
+                    }
+                }
+            }
         }
         if (KeysType.PRIMARY_KEYS == olapTable.getKeysType()) {
             List<Column> baseSchema = indexMetaIdToSchema.get(baseIndexMetaId);
@@ -1091,7 +1274,15 @@ public class SchemaChangeHandler extends AlterHandler {
             // shadow index, so the stored boundary values do not need to stay valid -- skip the
             // sort-key touch reject for it.
             if (!fastPathVarcharWiden && !isRoutedRangeRewrite) {
-                rejectIfTouchesRangeSortKey(olapTable, indexMetaIdForFindingColumn, "MODIFY COLUMN", newColName);
+                if (isRangeKeyGuarded(olapTable, indexMetaIdForFindingColumn)) {
+                    rejectIfTouchesRangeSortKey(olapTable, indexMetaIdForFindingColumn, "MODIFY COLUMN", newColName);
+                }
+                // The change also reaches every other index that has the column.
+                for (long otherIndexMetaId : otherIndexMetaIds) {
+                    if (isRangeKeyGuarded(olapTable, otherIndexMetaId)) {
+                        rejectIfTouchesRangeSortKey(olapTable, otherIndexMetaId, "MODIFY COLUMN", newColName);
+                    }
+                }
             }
         }
 
@@ -1140,6 +1331,15 @@ public class SchemaChangeHandler extends AlterHandler {
             if (column.isKey()) {
                 return false;
             }
+        }
+
+        // JSON has no zonemap, so canReuseZonemapIndex() below trivially returns true for it and would let
+        // JSON -> CHAR/VARCHAR take the fast path. That conversion must not skip the rewrite: the stored JSON
+        // text can be longer than the target string length, and only the rewrite path validates it. Taking the
+        // fast path leaves oversized values behind an undersized schema, which later breaks compaction with
+        // "string length(N) > limit(M)" forever. Fall back to the rewrite path so the length check can run.
+        if (oriColumn.getType().isJsonType() && modColumn.getType().getPrimitiveType().isCharFamily()) {
+            return false;
         }
 
         // Not need for widen varchar length
@@ -1236,6 +1436,51 @@ public class SchemaChangeHandler extends AlterHandler {
         if (newSchema.size() != targetIndexSchema.size()) {
             throw new DdlException("Reorder stmt should contains all columns");
         }
+        // A range rollup's tablet ranges are cut on its own sort key, or on its key columns when it has none.
+        // Keeping its own sort key would ignore the requested order, and changing either needs the rollup's
+        // tablets to be rebuilt.
+        if (olapTable.isRangeDistribution() && targetIndexMetaId != olapTable.getBaseIndexMetaId()) {
+            MaterializedIndexMeta targetIndexMeta = olapTable.getIndexMetaByMetaId(targetIndexMetaId);
+            if (hasOwnSortKey(targetIndexMeta)) {
+                throw new DdlException("Reordering the columns of a rollup that has its own sort key is not "
+                        + "supported on tables with range distribution. Index: " + targetIndexName);
+            }
+            List<String> newKeyColumns = newSchema.stream().filter(Column::isKey).map(Column::getName)
+                    .collect(Collectors.toList());
+            List<String> curKeyColumns = targetIndexSchema.stream().filter(Column::isKey).map(Column::getName)
+                    .collect(Collectors.toList());
+            if (targetIndexMeta.getSortKeyIdxes() == null && !newKeyColumns.equals(curKeyColumns)) {
+                throw new DdlException("Reordering the key columns of a rollup is not supported on tables with "
+                        + "range distribution, because they are the rollup's sort key. Index: " + targetIndexName);
+            }
+        }
+        // A full-column ORDER BY on a cloud-native range-distribution table whose sort key is key-derived
+        // (no explicit ORDER BY at creation, so getSortKeyIdxes() == null) reorders the schema and thus the
+        // key-derived range sort key. But this plain schema-change job copies each shadow tablet's range
+        // verbatim, so the stored boundary tuples stay in the OLD key-column space while the new sort key
+        // is the new key order; RangeDistributionPruner (FE) and RangeRouter (BE) then compare new-order
+        // key tuples against old-order boundaries -> silent wrong pruning / mis-routed loads. Reject a
+        // reorder that permutes the key columns. Changing the sort key via a subset
+        // "ALTER TABLE ... ORDER BY (<sort-key columns>)" routes through the range-rewrite path, which
+        // re-samples the K-tablet boundaries and is safe.
+        if (targetIndexMetaId == olapTable.getBaseIndexMetaId()
+                && olapTable.isCloudNativeTable() && olapTable.isRangeDistribution()
+                && olapTable.getIndexMetaByMetaId(olapTable.getBaseIndexMetaId()).getSortKeyIdxes() == null) {
+            List<String> newKeyOrder = newSchema.stream().filter(Column::isKey)
+                    .map(Column::getName).collect(Collectors.toList());
+            List<String> curKeyOrder = targetIndexSchema.stream().filter(Column::isKey)
+                    .map(Column::getName).collect(Collectors.toList());
+            boolean keyOrderChanged = newKeyOrder.size() != curKeyOrder.size();
+            for (int i = 0; !keyOrderChanged && i < newKeyOrder.size(); i++) {
+                keyOrderChanged = !newKeyOrder.get(i).equalsIgnoreCase(curKeyOrder.get(i));
+            }
+            if (keyOrderChanged) {
+                throw new DdlException("ALTER TABLE ORDER BY that reorders the key columns of a "
+                        + "range-distribution table is not supported: it would leave stale tablet range "
+                        + "boundaries. Change the sort key with ALTER TABLE ... ORDER BY (<sort-key "
+                        + "columns>) instead, which re-samples the tablet layout. Table: " + olapTable.getName());
+            }
+        }
         // replace the old column list
         indexMetaIdToSchema.put(targetIndexMetaId, newSchema);
     }
@@ -1247,6 +1492,12 @@ public class SchemaChangeHandler extends AlterHandler {
         // (the caller builds the job); compute the new sort key here and skip the reject. Every other
         // range table keeps the existing rejection -- the sort key defines tablet boundaries.
         if (olapTable.isRangeDistribution() && !needsRangeRewriteSchemaChange(olapTable, alterClause)) {
+            if (hasNonKeyAutoIncrementColumnOnPrimaryKey(olapTable)) {
+                throw new DdlException(
+                    "Modifying sort key (ALTER TABLE ... ORDER BY) is not supported on a range-distribution " +
+                    "PRIMARY KEY table with a non-key AUTO_INCREMENT column, because a partial update during " +
+                    "the rewrite could give a new row a different AUTO_INCREMENT value in the rewritten data.");
+            }
             throw new DdlException(
                 "Modifying sort key (ALTER TABLE ... ORDER BY) is not " +
                 "supported on tables with range distribution, because the " +
@@ -1284,7 +1535,16 @@ public class SchemaChangeHandler extends AlterHandler {
             columnId++;
         }
         if (olapTable.getKeysType() == KeysType.DUP_KEYS) {
-            // duplicate table has no limit in sort key columns
+            // A duplicate table's sort key has no key-order limit, but each column is still short-key
+            // encoded on the BE, so its type must have a key coder (JSON/complex/floating-point/
+            // metric/variant/TIME do not) -- otherwise the BE crashes on rewrite.
+            for (int sortKeyIdx : sortKeyIdxes) {
+                Column col = targetIndexSchema.get(sortKeyIdx);
+                if (!col.getType().canDistributedBy()) {
+                    throw new DdlException("Sort key column[" + col.getName() + "] type not supported: "
+                            + col.getType().toSql());
+                }
+            }
         } else if (olapTable.getKeysType() == KeysType.PRIMARY_KEYS) {
             // sort key column of primary key table has type limitation
             for (int sortKeyIdx : sortKeyIdxes) {
@@ -1308,26 +1568,10 @@ public class SchemaChangeHandler extends AlterHandler {
         }
     }
 
-    /**
-     * @param olapTable
-     * @param newColumn      Add 'newColumn' to specified index.
-     * @param columnPos
-     * @param targetIndexMetaId
-     * @param baseIndexMetaId
-     * @param indexMetaIdToSchema Modified schema will be saved in 'indexSchemaMap'
-     * @param newColNameSet
-     * @param isRoutedRangeRewrite whether {@link #needsRangeRewriteSchemaChange} has already decided to
-     *                             route this add to the range-rewrite job; when true, the range-specific
-     *                             key-add reject below is skipped (mirrors the DROP/MODIFY keyness-flip
-     *                             routing gates elsewhere in this class)
-     * @return true: can light schema change, false: cannot
-     * @throws DdlException
-     */
-    private boolean addColumnInternal(OlapTable olapTable, Column newColumn, ColumnPosition columnPos,
-                                      long targetIndexMetaId, long baseIndexMetaId,
-                                      Map<Long, LinkedList<Column>> indexMetaIdToSchema,
-                                      Set<String> newColNameSet, boolean isRoutedRangeRewrite) throws DdlException {
-
+    // Validate the definition on a fresh Column before deciding whether its name may be skipped.
+    // These checks also apply to IF NOT EXISTS; only checks requiring an actual schema change belong below.
+    private boolean prepareAddColumnDefinition(OlapTable olapTable, Column newColumn, long targetIndexMetaId)
+            throws DdlException {
         Column.DefaultValueType defaultValueType = newColumn.getDefaultValueType();
         if (defaultValueType != Column.DefaultValueType.CONST && defaultValueType != Column.DefaultValueType.NULL) {
             throw new DdlException("unsupported default expr:" + newColumn.getDefaultExpr().getExpr());
@@ -1386,9 +1630,23 @@ public class SchemaChangeHandler extends AlterHandler {
             } else if (null == newColumn.getAggregationType()) {
                 Type type = newColumn.getType();
                 if (!type.canDistributedBy()) {
+                    // Reachable only for the ambiguous case below: an explicit KEY on a non-key-capable
+                    // type is already rejected by ColumnDefAnalyzer. Keep this rejection ahead of the
+                    // ambiguity check so the message never suggests KEY for a type that cannot be a key.
                     throw new DdlException(
-                            "column without agg function will be treated as key column for aggregate table, " + type +
+                            "column without agg function would be treated as key column for aggregate table, " + type +
                                     " type can not be key column");
+                }
+                if (!newColumn.isKey() && !Config.allow_implicit_key_column_in_agg_add_column) {
+                    // Neither an agg function nor KEY was written. Promoting such a column to a key
+                    // column changes the table's aggregation key and rewrites existing data, so when
+                    // this is switched off, require the user to say which one they meant.
+                    throw new DdlException("Column '" + newColName + "' on aggregate table '" +
+                            olapTable.getName() + "' must specify either an aggregate function, making it a " +
+                            "value column, or the KEY keyword, making it a key column. Adding a key column " +
+                            "changes the table's aggregation key and rewrites existing data. To allow such a " +
+                            "column to be created as a key column instead, set FE config " +
+                            "allow_implicit_key_column_in_agg_add_column to true.");
                 }
                 newColumn.setIsKey(true);
             } else if (newColumn.getAggregationType() == AggregateType.SUM
@@ -1418,15 +1676,11 @@ public class SchemaChangeHandler extends AlterHandler {
             }
         }
 
-        // Range-distribution guard runs AFTER the keys-type block above,
-        // which may promote a no-aggregate column to KEY on AGG tables
-        // (line ~1276). Checking newColumn.isKey() here sees the final
-        // post-promotion value. Skipped when needsRangeRewriteSchemaChange has already decided to
-        // route this add to the range-rewrite job instead of rejecting it.
-        if (!isRoutedRangeRewrite) {
-            rejectAddingKeyColumnOnRangeDistribution(olapTable, ImmutableList.of(newColumn));
-        }
+        return fastSchemaEvolution;
+    }
 
+    private void checkAddColumnType(OlapTable olapTable, Column newColumn) throws DdlException {
+        String newColName = newColumn.getName();
         // hll must be used in agg_keys
         if (newColumn.getType().isHllType() && KeysType.AGG_KEYS != olapTable.getKeysType()) {
             throw new DdlException("HLL type column can only be in Aggregation data model table: " + newColName);
@@ -1439,6 +1693,41 @@ public class SchemaChangeHandler extends AlterHandler {
         if (newColumn.getAggregationType() == AggregateType.PERCENTILE_UNION && KeysType.AGG_KEYS != olapTable.getKeysType()) {
             throw new DdlException("PERCENTILE_UNION must be used in AGG_KEYS");
         }
+    }
+
+    /**
+     * @param olapTable
+     * @param newColumn      Add 'newColumn' to specified index.
+     * @param columnPos
+     * @param targetIndexMetaId
+     * @param baseIndexMetaId
+     * @param indexMetaIdToSchema Modified schema will be saved in 'indexSchemaMap'
+     * @param newColNameSet
+     * @param isRoutedRangeRewrite whether {@link #needsRangeRewriteSchemaChange} has already decided to
+     *                             route this add to the range-rewrite job; when true, the range-specific
+     *                             key-add reject below is skipped (mirrors the DROP/MODIFY keyness-flip
+     *                             routing gates elsewhere in this class)
+     * @return true: can light schema change, false: cannot
+     * @throws DdlException
+     */
+    private boolean addColumnInternal(OlapTable olapTable, Column newColumn, ColumnPosition columnPos,
+                                      long targetIndexMetaId, long baseIndexMetaId,
+                                      Map<Long, LinkedList<Column>> indexMetaIdToSchema,
+                                      Set<String> newColNameSet, boolean isRoutedRangeRewrite) throws DdlException {
+
+        boolean fastSchemaEvolution = prepareAddColumnDefinition(olapTable, newColumn, targetIndexMetaId);
+        String newColName = newColumn.getName();
+
+        // Range-distribution guard runs AFTER the keys-type block above,
+        // which may promote a no-aggregate column to KEY on AGG tables
+        // (line ~1276). Checking newColumn.isKey() here sees the final
+        // post-promotion value. Skipped when needsRangeRewriteSchemaChange has already decided to
+        // route this add to the range-rewrite job instead of rejecting it.
+        if (!isRoutedRangeRewrite) {
+            rejectAddingKeyColumnOnRangeDistribution(olapTable, ImmutableList.of(newColumn));
+        }
+
+        checkAddColumnType(olapTable, newColumn);
 
         // check if the new column already exist in base schema.
         // do not support adding new column which already exist in base schema.
@@ -1764,6 +2053,10 @@ public class SchemaChangeHandler extends AlterHandler {
         if (bfColumns == null) {
             bfFpp = 0;
         }
+        // Removing an absent filter is a no-op after empty-set normalization.
+        if (bfColumns == null && (oriBfColumns == null || oriBfColumns.isEmpty())) {
+            hasBfChange = false;
+        }
 
         Set<ColumnId> bfColumnIds = null;
         if (bfColumns != null) {
@@ -1779,6 +2072,82 @@ public class SchemaChangeHandler extends AlterHandler {
 
         IndexAnalyzer.analyseBfWithNgramBf(olapTable, newSet, bfColumnIds);
 
+        // property 2.5: compression dict columns (compression dict)
+        // eg. "zstd_compression_columns" = "v1,v2"
+        Set<String> zstdCompressionColumns = null;
+        Map<String, Integer> zstdCompressionPageSizeNames = null;
+        try {
+            zstdCompressionPageSizeNames = PropertyAnalyzer.analyzeZstdCompressionColumnPageSizes(propertyMap,
+                    indexMetaIdToSchema.get(olapTable.getBaseIndexMetaId()));
+            zstdCompressionColumns =
+                    zstdCompressionPageSizeNames == null ? null : zstdCompressionPageSizeNames.keySet();
+        } catch (AnalysisException e) {
+            throw new DdlException(e.getMessage());
+        }
+
+        boolean hasZstdCompressionChange = false;
+        Set<String> oriZstdCompressionColumns = olapTable.getZstdCompressionColumnNames();
+        Map<String, Integer> oriZstdCompressionPageSizes = currentNamePageSizes(olapTable);
+        Map<String, Integer> newZstdCompressionPageSizes = normalizedPageSizes(zstdCompressionPageSizeNames);
+        if (zstdCompressionColumns != null) {
+            // the property is specified in this ALTER statement. Comparing the column
+            // names alone would miss "v:64k" -> "v:4m": the same column set, a
+            // different page size, and no index marked for alteration -- the request
+            // would be accepted and silently dropped.
+            if (!zstdCompressionColumns.equals(oriZstdCompressionColumns)
+                    || !newZstdCompressionPageSizes.equals(oriZstdCompressionPageSizes)) {
+                hasZstdCompressionChange = true;
+            }
+        } else {
+            // not specified, keep the existing set unchanged
+            zstdCompressionColumns = oriZstdCompressionColumns;
+        }
+
+        if (zstdCompressionColumns != null && zstdCompressionColumns.isEmpty()) {
+            zstdCompressionColumns = null;
+        }
+
+        Set<ColumnId> zstdCompressionColumnIds = null;
+        if (zstdCompressionColumns != null) {
+            zstdCompressionColumnIds = Sets.newTreeSet(ColumnId.CASE_INSENSITIVE_ORDER);
+            for (String columnName : zstdCompressionColumns) {
+                Column column = olapTable.getColumn(columnName);
+                if (column == null) {
+                    throw new DdlException("can not find column by name: " + columnName);
+                }
+                zstdCompressionColumnIds.add(column.getColumnId());
+            }
+        }
+
+        // Page sizes travel with the column set: when the property is restated they
+        // come from it, and when it is not restated the existing ones stay.
+        Map<ColumnId, Integer> zstdCompressionPageSizeIds = null;
+        if (zstdCompressionColumnIds != null) {
+            if (zstdCompressionPageSizeNames != null) {
+                zstdCompressionPageSizeIds = Maps.newHashMap();
+                for (Map.Entry<String, Integer> entry : zstdCompressionPageSizeNames.entrySet()) {
+                    if (entry.getValue() != null && entry.getValue() > 0) {
+                        Column column = olapTable.getColumn(entry.getKey());
+                        if (column != null) {
+                            zstdCompressionPageSizeIds.put(column.getColumnId(), entry.getValue());
+                        }
+                    }
+                }
+                if (zstdCompressionPageSizeIds.isEmpty()) {
+                    zstdCompressionPageSizeIds = null;
+                }
+            } else {
+                zstdCompressionPageSizeIds = olapTable.getZstdCompressionPageSizes();
+            }
+        }
+
+        // Two things this same statement can do to a column the property still names, without ever
+        // restating the property: change its type or keyness so it is no longer eligible, and -- via a
+        // plain ADD COLUMN -- introduce a column whose name is exactly how this entry renders, which
+        // makes the emitted DDL ambiguous. Both are checked against the schema about to be installed.
+        checkZstdCompressionColumnsStillEligible(zstdCompressionColumnIds,
+                indexMetaIdToSchema.get(olapTable.getBaseIndexMetaId()), zstdCompressionPageSizeIds);
+
         // property 3: timeout
         long timeoutSecond = PropertyAnalyzer.analyzeTimeout(propertyMap, Config.alter_table_timeout_second);
 
@@ -1790,6 +2159,9 @@ public class SchemaChangeHandler extends AlterHandler {
                 .withAlterIndexInfo(hasIndexChange, indexes)
                 .withBloomFilterColumns(bfColumnIds, bfFpp)
                 .withBloomFilterColumnsChanged(hasBfChange)
+                .withZstdCompressionColumns(zstdCompressionColumnIds)
+                .withZstdCompressionPageSizes(zstdCompressionPageSizeIds)
+                .withZstdCompressionColumnsChanged(hasZstdCompressionChange)
                 .withDisableReplicatedStorageForGIN(disableReplicatedStorageForGIN);
 
         if (RunMode.isSharedDataMode()) {
@@ -1842,6 +2214,28 @@ public class SchemaChangeHandler extends AlterHandler {
                 }
             } else if (hasIndexChange) {
                 needAlter = true;
+            }
+
+            // compression dict columns change should also trigger a schema change on this index
+            if (!needAlter && hasZstdCompressionChange) {
+                for (Column alterColumn : alterSchema) {
+                    String columnName = alterColumn.getName();
+                    boolean isOldZstdCompressionColumn = oriZstdCompressionColumns != null
+                            && oriZstdCompressionColumns.contains(columnName);
+                    boolean isNewZstdCompressionColumn = zstdCompressionColumns != null
+                            && zstdCompressionColumns.contains(columnName);
+                    if (isOldZstdCompressionColumn != isNewZstdCompressionColumn) {
+                        needAlter = true;
+                        break;
+                    }
+                    // the column set can stay the same while its page size changes ("v:64k" -> "v:1m").
+                    // that still has to rewrite the index, otherwise the ALTER is accepted and dropped.
+                    if (isOldZstdCompressionColumn && !Objects.equals(oriZstdCompressionPageSizes.get(columnName),
+                            newZstdCompressionPageSizes.get(columnName))) {
+                        needAlter = true;
+                        break;
+                    }
+                }
             }
 
             if (!needAlter) {
@@ -1925,7 +2319,11 @@ public class SchemaChangeHandler extends AlterHandler {
         // to determine which columns are sort key columns
         boolean useSortKeyUniqueId = (index.getSortKeyUniqueIds() != null) &&
                 (!index.getSortKeyUniqueIds().isEmpty());
-        if (index.getSortKeyIdxes() != null && olapTable.getBaseIndexMetaId() == alterIndexMetaId) {
+        boolean isBaseIndex = olapTable.getBaseIndexMetaId() == alterIndexMetaId;
+        // A range rollup's tablet ranges are cut on its own sort key and a schema change keeps them, so the
+        // rollup keeps that sort key, and the short key taken from it, the same way the base index does.
+        if (index.getSortKeyIdxes() != null
+                && (isBaseIndex || (olapTable.isRangeDistribution() && hasOwnSortKey(index)))) {
             List<Integer> originSortKeyIdxes = index.getSortKeyIdxes();
             for (Integer colIdx : originSortKeyIdxes) {
                 String columnName = originSchema.get(colIdx).getName();
@@ -1964,8 +2362,12 @@ public class SchemaChangeHandler extends AlterHandler {
                                                           incrVarcharLenColNames);
             dataBuilder.withNewIndexMetaIdToShortKeyCount(alterIndexMetaId,
                     newShortKeyCount, isShortKeyChanged).withNewIndexMetaIdToSchema(alterIndexMetaId, alterSchema);
-            dataBuilder.withSortKeyIdxes(sortKeyIdxes);
-            dataBuilder.withSortKeyUniqueIds(sortKeyUniqueIds);
+            if (isBaseIndex) {
+                dataBuilder.withSortKeyIdxes(sortKeyIdxes);
+                dataBuilder.withSortKeyUniqueIds(sortKeyUniqueIds);
+            } else {
+                dataBuilder.withIndexSortKey(alterIndexMetaId, sortKeyIdxes, sortKeyUniqueIds);
+            }
         } else {
             short newShortKeyCount = GlobalStateMgr.calcShortKeyColumnCount(alterSchema, indexProperties);
             LOG.debug("alter index[{}] short key column count: {}", alterIndexMetaId, newShortKeyCount);
@@ -1983,6 +2385,37 @@ public class SchemaChangeHandler extends AlterHandler {
             dataBuilder.withNewIndexMetaIdToShortKeyCount(alterIndexMetaId,
                     newShortKeyCount, isShortKeyChanged).withNewIndexMetaIdToSchema(alterIndexMetaId, alterSchema);
         }
+    }
+
+    // Fast schema evolution v1 used to hand a rollup the base index's sort-key positions, which are not its own.
+    private static boolean hasOwnSortKey(MaterializedIndexMeta index) {
+        List<Integer> sortKeyIdxes = index.getSortKeyIdxes();
+        List<Column> schema = index.getSchema();
+        if (sortKeyIdxes == null || sortKeyIdxes.size() < index.getShortKeyColumnCount()
+                || sortKeyIdxes.stream().anyMatch(idx -> idx < 0 || idx >= schema.size())) {
+            return false;
+        }
+        List<Integer> sortKeyUniqueIds = index.getSortKeyUniqueIds();
+        if (sortKeyUniqueIds == null || sortKeyUniqueIds.isEmpty()) {
+            return true;
+        }
+        if (sortKeyUniqueIds.size() != sortKeyIdxes.size()) {
+            return false;
+        }
+        for (int i = 0; i < sortKeyIdxes.size(); i++) {
+            if (schema.get(sortKeyIdxes.get(i)).getUniqueId() != sortKeyUniqueIds.get(i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // The range sort-key guards check a non-base index by its range key: its own sort key, or its key columns
+    // when it has no sort key. A sort key that is not its own is skipped, as before these guards.
+    private static boolean isRangeKeyGuarded(OlapTable olapTable, long indexMetaId) {
+        MaterializedIndexMeta index = olapTable.getIndexMetaByMetaId(indexMetaId);
+        return indexMetaId == olapTable.getBaseIndexMetaId() || index.getSortKeyIdxes() == null
+                || hasOwnSortKey(index);
     }
 
     /**
@@ -2112,28 +2545,43 @@ public class SchemaChangeHandler extends AlterHandler {
             return;
         }
 
-        List<Column> distributionColumns = MetaUtils.getColumnsByColumnIds(
-                olapTable, olapTable.getDefaultDistributionInfo().getDistributionColumns());
+        ColocateTableIndex colocateTableIndex = GlobalStateMgr.getCurrentState().getColocateTableIndex();
+        // Only a range table can be in a range colocate group; getRangeColocateGroupId is null for one that is not.
+        ColocateTableIndex.GroupId groupId = olapTable.isRangeDistribution()
+                ? colocateTableIndex.getRangeColocateGroupId(olapTable.getId()) : null;
+        List<Column> distributionColumns;
+        if (groupId != null) {
+            // A range table has no distribution columns; its colocate group pins the types of the colocate columns,
+            // the first getColocateColumnCount() sort-key columns.
+            List<Column> sortKeyColumns = MetaUtils.getRangeDistributionColumns(olapTable);
+            int colocateColumnCount = colocateTableIndex.getGroupSchema(groupId).getColocateColumnCount();
+            distributionColumns = sortKeyColumns.subList(0, Math.min(colocateColumnCount, sortKeyColumns.size()));
+        } else {
+            distributionColumns = MetaUtils.getColumnsByColumnIds(
+                    olapTable, olapTable.getDefaultDistributionInfo().getDistributionColumns());
+        }
+        String columnKind = groupId != null ? "colocate column" : "distribution column";
         for (Column distributionCol : distributionColumns) {
             String colName = distributionCol.getName();
             String normalizedColName = Column.removeNamePrefix(colName);
             Optional<Column> col = alterSchema.stream().filter(c -> c.nameEquals(colName, true)).findFirst();
             if (col.isPresent() && !col.get().equals(distributionCol)) {
                 if (incrVarcharLenColNames != null && incrVarcharLenColNames.contains(normalizedColName)) {
-                    if (GlobalStateMgr.getCurrentState().getColocateTableIndex().isColocateTable(olapTable.getId())) {
-                        throw new DdlException("Can not modify distribution column[" + colName
+                    if (olapTable.hasColocateGroup()) {
+                        throw new DdlException("Can not modify " + columnKind + "[" + colName
                                 + "] for colocate table. index["
                                 + olapTable.getIndexNameByMetaId(alterIndexMetaId) + "]");
                     }
                     continue;
                 }
-                throw new DdlException("Can not modify distribution column[" + colName + "]. index["
+                throw new DdlException("Can not modify " + columnKind + "[" + colName + "]. index["
                         + olapTable.getIndexNameByMetaId(alterIndexMetaId) + "]");
             }
             if (col.isEmpty() && alterIndexMetaId == olapTable.getBaseIndexMetaId()) {
                 // 2.2 distribution column cannot be deleted.
-                throw new DdlException("Distribution column[" + distributionCol.getName()
-                        + "] cannot be dropped. index[" + olapTable.getIndexNameByMetaId(alterIndexMetaId) + "]");
+                throw new DdlException((groupId != null ? "Colocate" : "Distribution") + " column["
+                        + distributionCol.getName() + "] cannot be dropped. index["
+                        + olapTable.getIndexNameByMetaId(alterIndexMetaId) + "]");
             }
         } // end for distributionCols
     }
@@ -2158,6 +2606,13 @@ public class SchemaChangeHandler extends AlterHandler {
                 .withStartTime(connectContext.getStartTime())
                 .withSortKeyIdxes(sortKeyIdxes)
                 .withSortKeyUniqueIds(sortKeyUniqueIds)
+                // This job rewrites every tablet, and the shadow tablets are created from the sets
+                // handed to the builder rather than from the table, so the existing per-column ZSTD
+                // setting has to travel with it or the rewritten data comes out with the table codec
+                // while the property stays on the table. Not marked as changed: the property itself
+                // is not being modified, so the job must not write it back at finish.
+                .withZstdCompressionColumns(olapTable.getZstdCompressionColumnIds())
+                .withZstdCompressionPageSizes(olapTable.getZstdCompressionPageSizes())
                 .withAlterIndexInfo(false, olapTable.getCopiedIndexes());
 
         if (RunMode.isSharedDataMode()) {
@@ -2188,6 +2643,17 @@ public class SchemaChangeHandler extends AlterHandler {
         LOG.debug("schema change[{}-{}-{}] check pass.", dbId, tableId, alterIndexMetaId);
 
         return jobBuilder.build();
+    }
+
+    /**
+     * Inactivates the materialized views that depend on {@code table}, as a routed range rewrite of the table does,
+     * and returns {@code builtJob}. Callers pass the job already built: a build that is rejected (e.g. by the colocate
+     * prefix rule) must leave the dependent materialized views active.
+     */
+    private static AlterJobV2 inactivatingDependentMvsAfter(OlapTable table, AlterJobV2 builtJob) {
+        AlterMVJobExecutor.inactiveRelatedMaterializedViewsRecursive(table,
+                MaterializedViewExceptions.inactiveReasonForBaseTableReorderColumns(table.getName()));
+        return builtJob;
     }
 
     /**
@@ -2311,6 +2777,8 @@ public class SchemaChangeHandler extends AlterHandler {
             throw new DdlException("Table[" + olapTable.getName() + "] is doing ROLLUP job");
         }
         Preconditions.checkState(olapTable.getState() == OlapTableState.NORMAL, olapTable.getState().name());
+        List<Column> newRoutingColumns = newRangeRoutingColumns(newSchema, keysType, sortKeyIdxes);
+        checkRangeColocatePrefix(olapTable, newRoutingColumns);
 
         final ComputeResource computeResource = resolveAndValidateComputeResource();
 
@@ -2322,7 +2790,152 @@ public class SchemaChangeHandler extends AlterHandler {
                 jobId, db.getId(), olapTable.getId(), olapTable.getName(), Config.alter_table_timeout_second * 1000L);
         populateRangeRewriteJob(job, newSchema, keysType, sortKeyIdxes, sortKeyUniqueIds,
                 shadowIndexMetaId, originIndexMetaId, shadowIndexName, shortKeyColumnCount, computeResource);
+        job.setPinnedColocateWith(pinnedColocateWith(olapTable, newRoutingColumns));
         return job;
+    }
+
+    /**
+     * The columns a range rewrite's new base index routes by: the key columns for a PRIMARY KEY table, which
+     * never routes by a separate ORDER BY (see {@link MetaUtils#getRangeDistributionColumns}), otherwise the
+     * new sort key.
+     */
+    static List<Column> newRangeRoutingColumns(List<Column> newSchema, KeysType keysType,
+                                               List<Integer> sortKeyIdxes) {
+        if (keysType == KeysType.PRIMARY_KEYS) {
+            return newSchema.stream().filter(Column::isKey).collect(Collectors.toList());
+        }
+        return resolveSortKeyColumns(newSchema, sortKeyIdxes);
+    }
+
+    /**
+     * Rejects a new range routing key that does not start with the colocate columns of the table's range
+     * colocate group: the same columns, in the same order, with the types the group stores. Every member of
+     * the group is aligned on these leading columns. The colocate columns are the table's current first N
+     * routing columns, N being the group's colocate column count. Does nothing for a table that is not in a
+     * range colocate group.
+     */
+    public static void checkRangeColocatePrefix(OlapTable table, List<Column> newRoutingColumns)
+            throws DdlException {
+        checkRangeColocatePrefix(table, newRoutingColumns,
+                table.isMaterializedView() ? "a materialized view" : "a table", null);
+    }
+
+    /**
+     * {@link #checkRangeColocatePrefix(OlapTable, List)} with the subject of the message given: the routing
+     * key checked can be that of another index of the table, a rollup or a synchronous materialized view.
+     * {@code hint}, when not null, is appended to the message. Does nothing for a table that is not in a
+     * range colocate group.
+     */
+    public static void checkRangeColocatePrefix(OlapTable table, List<Column> routingColumns, String subject,
+                                                @Nullable String hint) throws DdlException {
+        ColocateTableIndex colocateTableIndex = GlobalStateMgr.getCurrentState().getColocateTableIndex();
+        ColocateTableIndex.GroupId groupId = colocateTableIndex.getRangeColocateGroupId(table.getId());
+        if (groupId == null) {
+            return;
+        }
+        ColocateGroupSchema groupSchema = colocateTableIndex.getGroupSchema(groupId);
+        List<Column> colocateColumns = MetaUtils.getRangeDistributionColumns(table)
+                .subList(0, groupSchema.getColocateColumnCount());
+        checkRangeColocatePrefix(colocateColumns, groupSchema.getDistributionColTypes(), routingColumns, subject, hint);
+    }
+
+    /**
+     * Rejects a routing key that does not start with {@code colocateColumns}: the same columns in the same
+     * order, and, when {@code colocateTypes} is given, with those types. Two columns are the same column when
+     * their unique ids are equal, or, when either has no unique id, when their names are equal: a table
+     * created before unique ids were assigned has the same unset id on every column. {@code subject} names
+     * whose sort key it is in the message ("a table", "rollup r of a table"); {@code hint}, when not null, is
+     * appended to the message.
+     */
+    public static void checkRangeColocatePrefix(List<Column> colocateColumns, @Nullable List<Type> colocateTypes,
+                                                List<Column> routingColumns, String subject, @Nullable String hint)
+            throws DdlException {
+        int colocateColumnCount = colocateColumns.size();
+        boolean matches = routingColumns.size() >= colocateColumnCount;
+        for (int i = 0; matches && i < colocateColumnCount; i++) {
+            Column routingColumn = routingColumns.get(i);
+            matches = isSameColumn(routingColumn, colocateColumns.get(i))
+                    && (colocateTypes == null || routingColumn.getType().equals(colocateTypes.get(i)));
+        }
+        if (!matches) {
+            throw new DdlException("The sort key of " + subject + " in a range colocate group must start with its "
+                    + "colocate columns " + unprefixedNames(colocateColumns) + " (same order and types). Got: "
+                    + unprefixedNames(routingColumns) + (hint == null ? "" : " " + hint));
+        }
+    }
+
+    /**
+     * Whether the table's colocate_with is set while the table is in no range colocate group. A range table with
+     * the property is normally a member of a range colocate group; this one is not, e.g. after a crash replayed its
+     * CREATE TABLE without the colocate group membership (see {@link OlapTable#hasColocateGroup}). A change of its
+     * range routing key stays rejected: the colocate prefix rule and the aligned layout need the group.
+     */
+    public static boolean hasColocateWithOutsideRangeColocateGroup(OlapTable table) {
+        return table.hasColocateGroup()
+                && GlobalStateMgr.getCurrentState().getColocateTableIndex().getRangeColocateGroupId(table.getId()) == null;
+    }
+
+    /**
+     * The colocate_with value to set on the table when a change of its range routing key takes effect, or null to
+     * leave the property as it is. A colocate_with that names no columns ({@code 'g'}) stands for the whole routing
+     * key, so once the routing key is longer than the group's colocate column count N it no longer fits the group
+     * wherever the columns are derived from the property again (CREATE TABLE LIKE, restore). Such a change gets the
+     * explicit form {@code g:<current first N routing columns>}; the colocate prefix rule has made the new routing
+     * key start with those columns. The change is rejected when the explicit form, parsed again, would not name the
+     * same group and columns: the parser trims the group name and the column names of that form and splits the
+     * columns at ',', so a group name with a leading or trailing space would resolve to another group.
+     */
+    static String pinnedColocateWith(OlapTable table, List<Column> newRoutingColumns) throws DdlException {
+        ColocateTableIndex colocateTableIndex = GlobalStateMgr.getCurrentState().getColocateTableIndex();
+        ColocateTableIndex.GroupId groupId = colocateTableIndex.getRangeColocateGroupId(table.getId());
+        if (groupId == null) {
+            return null;
+        }
+        ColocatePropertyInfo propertyInfo = ColocatePropertyInfo.of(table.getColocateGroup());
+        if (propertyInfo == null || propertyInfo.getColocateColumnNames() != null) {
+            return null;
+        }
+        int colocateColumnCount = colocateTableIndex.getGroupSchema(groupId).getColocateColumnCount();
+        if (newRoutingColumns.size() <= colocateColumnCount) {
+            return null;
+        }
+        List<String> colocateColumnNames = MetaUtils.getRangeDistributionColumns(table).subList(0, colocateColumnCount)
+                .stream().map(Column::getName).collect(Collectors.toList());
+        ColocatePropertyInfo pinnedInfo = new ColocatePropertyInfo(propertyInfo.getColocateGroupName(), colocateColumnNames);
+        String pinned = pinnedInfo.toString();
+        if (!pinnedInfo.equals(ColocatePropertyInfo.of(pinned))) {
+            String kind = table.isMaterializedView() ? "materialized view" : "table";
+            throw new DdlException("The colocate_with '" + table.getColocateGroup() + "' of " + kind + " "
+                    + table.getName() + " names only its colocate group and can not be written with an explicit "
+                    + "column list, so its sort key can not be made longer. Recreate the " + kind
+                    + " with 'colocate_with' = '<group>:<columns>'");
+        }
+        return pinned;
+    }
+
+    /**
+     * Sets the colocate_with that {@link #pinnedColocateWith} computed on the table as the routing key change takes
+     * effect; does nothing when it is null. The property named no columns and so stood for the old routing key; the
+     * pinned value names those columns instead. {@code logContext} names the job in the log.
+     */
+    static void applyPinnedColocateWith(OlapTable table, String pinnedColocateWith, String logContext) {
+        if (pinnedColocateWith == null) {
+            return;
+        }
+        table.setColocateGroup(pinnedColocateWith);
+        LOG.info("{}: colocate_with of table {} is set to '{}'", logContext, table.getName(), pinnedColocateWith);
+    }
+
+    private static boolean isSameColumn(Column column, Column other) {
+        if (column.getUniqueId() != Column.COLUMN_UNIQUE_ID_INIT_VALUE
+                && other.getUniqueId() != Column.COLUMN_UNIQUE_ID_INIT_VALUE) {
+            return column.getUniqueId() == other.getUniqueId();
+        }
+        return column.nameEquals(other.getName(), true);
+    }
+
+    private static List<String> unprefixedNames(List<Column> columns) {
+        return columns.stream().map(column -> Column.removeNamePrefix(column.getName())).collect(Collectors.toList());
     }
 
     /**
@@ -2370,11 +2983,12 @@ public class SchemaChangeHandler extends AlterHandler {
      * Runs under the MV table WRITE lock already held by
      * {@code AlterJobExecutor.visitAlterMaterializedViewStatement} -- does NOT acquire a lock of its own.
      *
-     * <p>Unlike {@link #buildRangeRewriteJob}, this does not re-run the colocate / AUTO_INCREMENT gates
-     * from {@link #needsRangeRewriteSchemaChange}: both are structurally unreachable for an MV here.
-     * Colocation requires hash distribution, but {@code AlterMVClauseAnalyzerVisitor} already requires
-     * range distribution before routing to this method. An AUTO_INCREMENT row-id column implies a
-     * PRIMARY_KEYS MV, which {@code AlterMVClauseAnalyzerVisitor#validateKeysTypeRule} already rejects.
+     * <p>Unlike {@link #buildRangeRewriteJob}, this does not re-run the AUTO_INCREMENT gate from
+     * {@link #needsRangeRewriteSchemaChange}: an AUTO_INCREMENT row-id column implies a PRIMARY_KEYS MV,
+     * which {@code AlterMVClauseAnalyzerVisitor#validateKeysTypeRule} already rejects. Nor does it check the colocate prefix
+     * rule ({@link #checkRangeColocatePrefix}) itself: {@code AlterMVJobExecutor#visitReorderColumnsClause} runs every
+     * analysis rule of the statement, that one included, again on this MV under the lock, because
+     * {@code ALTER MATERIALIZED VIEW ... SWAP WITH} can have put a different MV under the analyzed name.
      */
     void submitMvSortKeyRewriteJob(Database db, MaterializedView mv, List<Integer> sortKeyIdxes,
                                    List<Integer> sortKeyUniqueIds) throws StarRocksException {
@@ -2392,6 +3006,8 @@ public class SchemaChangeHandler extends AlterHandler {
                 jobId, db.getId(), mv.getId(), mv.getName(), Config.alter_table_timeout_second * 1000L);
         populateRangeRewriteJob(job, newSchema, mv.getKeysType(), sortKeyIdxes, sortKeyUniqueIds,
                 shadowIndexMetaId, baseIndexMetaId, shadowIndexName, shortKeyColumnCount, computeResource);
+        job.setPinnedColocateWith(
+                pinnedColocateWith(mv, newRangeRoutingColumns(newSchema, mv.getKeysType(), sortKeyIdxes)));
 
         // Capture BEFORE any suspend: a user-paused refresh task (or an INACTIVE MV, whose task is
         // paused) must not be silently resumed on settle/replay.
@@ -2433,11 +3049,15 @@ public class SchemaChangeHandler extends AlterHandler {
     }
 
     private void runAlterJobV2() {
-        for (AlterJobV2 alterJob : alterJobsV2.values()) {
-            if (alterJob.jobState.isFinalState()) {
-                continue;
+        runAlterJobV2(alterJobsV2.values());
+    }
+
+    @VisibleForTesting
+    void runAlterJobV2(Iterable<AlterJobV2> jobs) {
+        for (AlterJobV2 alterJob : jobs) {
+            if (!alterJob.jobState.isFinalState()) {
+                runAlterJobV2Safely(alterJob);
             }
-            alterJob.run();
         }
     }
 
@@ -2493,22 +3113,44 @@ public class SchemaChangeHandler extends AlterHandler {
         // payloads on BE without rewriting segment data. On any unexpected
         // construction error we fall through to the regular path to stay
         // safe.
-        if (SchemaChangeIndexFastPathClassifier.shouldUseAddIndexFastPath(olapTable, alterClauses)) {
-            AlterJobV2 fastPathJob = tryBuildLakeAddIndexJob(db, olapTable, alterClauses);
-            if (fastPathJob != null) {
-                LOG.info("ADD INDEX fast path selected for table {}", olapTable.getName());
-                return fastPathJob;
+        //
+        // Admission guards, mirroring the legacy path's under-lock checks
+        // (finalAnalyze's state re-check and the per-clause insert-overwrite /
+        // temp-partition guards below): the entry-point state check in
+        // AlterJobExecutor is lock-free, so a concurrent ALTER can pass it and
+        // reach here after this table already entered SCHEMA_CHANGE. Skipping
+        // the fast path here lets the legacy path raise its canonical error
+        // instead of admitting a second live job on the same table.
+        //
+        // The builders below must not change the table state. process() moves
+        // the table to SCHEMA_CHANGE in the WAL applier, together with
+        // registering the job, so a journal write that fails leaves the table
+        // as it was. Concurrent alters are already kept out by the table WRITE
+        // lock that AlterJobExecutor holds across analysis and the journal write.
+        boolean fastPathAdmissible = isLakeIndexFastPathAdmissible(olapTable);
+        if (!fastPathAdmissible) {
+            LOG.info("lake index fast path not admissible for table {} (state={}); "
+                    + "falling through to regular path", olapTable.getName(), olapTable.getState());
+        } else if (SchemaChangeIndexFastPathClassifier.shouldUseAddIndexFastPath(olapTable, alterClauses)) {
+            if (everyNodeHandlesLakeIndexFastPath(olapTable)) {
+                AlterJobV2 fastPathJob = tryBuildLakeAddIndexJob(db, olapTable, alterClauses);
+                if (fastPathJob != null) {
+                    LOG.info("ADD INDEX fast path selected for table {}", olapTable.getName());
+                    return fastPathJob;
+                }
+                LOG.info("ADD INDEX fast path eligible but build failed; falling through to regular path "
+                        + "for table {}", olapTable.getName());
             }
-            LOG.info("ADD INDEX fast path eligible but build failed; falling through to regular path "
-                    + "for table {}", olapTable.getName());
         } else if (SchemaChangeIndexFastPathClassifier.shouldUseDropIndexFastPath(olapTable, alterClauses)) {
-            AlterJobV2 fastPathJob = tryBuildLakeDropIndexJob(db, olapTable, alterClauses);
-            if (fastPathJob != null) {
-                LOG.info("DROP INDEX fast path selected for table {}", olapTable.getName());
-                return fastPathJob;
+            if (everyNodeHandlesLakeIndexFastPath(olapTable)) {
+                AlterJobV2 fastPathJob = tryBuildLakeDropIndexJob(db, olapTable, alterClauses);
+                if (fastPathJob != null) {
+                    LOG.info("DROP INDEX fast path selected for table {}", olapTable.getName());
+                    return fastPathJob;
+                }
+                LOG.info("DROP INDEX fast path eligible but build failed; falling through to regular path "
+                        + "for table {}", olapTable.getName());
             }
-            LOG.info("DROP INDEX fast path eligible but build failed; falling through to regular path "
-                    + "for table {}", olapTable.getName());
         } else {
             // Plain bloom filter fast path — triggered by ALTER TABLE SET
             // ("bloom_filter_columns" = ...). Only pure-add and pure-drop
@@ -2516,9 +3158,23 @@ public class SchemaChangeHandler extends AlterHandler {
             // the legacy segment-rewrite SchemaChangeJobV2.
             SchemaChangeIndexFastPathClassifier.BloomFilterDelta bfDelta =
                     SchemaChangeIndexFastPathClassifier.classifyBloomFilterChange(olapTable, alterClauses);
-            if (bfDelta != null) {
+            if (bfDelta != null && everyNodeHandlesLakeIndexFastPath(olapTable)) {
                 AlterJobV2 fastPathJob = null;
                 if (bfDelta.isPureAdd()) {
+                    // A column may carry at most one of {plain bloom filter, ngram
+                    // bloom filter}. The regular schema-change path enforces this
+                    // via IndexAnalyzer.analyseBfWithNgramBf; the fast path must
+                    // too, otherwise SET ("bloom_filter_columns"=...) on a column
+                    // that already has an NGRAMBF index is silently accepted.
+                    Set<ColumnId> addedBfColumnIds = Sets.newTreeSet(ColumnId.CASE_INSENSITIVE_ORDER);
+                    for (String columnName : bfDelta.added) {
+                        Column bfColumn = olapTable.getColumn(columnName);
+                        if (bfColumn != null) {
+                            addedBfColumnIds.add(bfColumn.getColumnId());
+                        }
+                    }
+                    IndexAnalyzer.analyseBfWithNgramBf(olapTable, new HashSet<>(olapTable.getIndexes()),
+                            addedBfColumnIds);
                     fastPathJob = tryBuildLakeAddBloomFilterJob(db, olapTable, bfDelta.added);
                 } else if (bfDelta.isPureDrop()) {
                     fastPathJob = tryBuildLakeDropBloomFilterJob(db, olapTable, bfDelta.dropped);
@@ -2553,6 +3209,19 @@ public class SchemaChangeHandler extends AlterHandler {
         Map<String, String> propertyMap = new HashMap<>();
         Set<String> modifyFieldColumns = new HashSet<>();
         Map<Long, Set<String>> alterIndexMetaIdToIncrVarcharLenColNames = new HashMap<>();
+        // Set when an ADD COLUMN of a key column on a shared-data range table is routed
+        // (needsRangeRewriteSchemaChange). Instead of early-returning the K-tablet rewrite job here,
+        // clause processing continues through finalAnalyze so the resolved schema + short-key count are
+        // available; the dispatch tail then classifies it as either a metadata-only trailing sort-key
+        // add (async schema-evolution job) or the rewrite fallback.
+        boolean rangeKeyAddPending = false;
+        // Set when a MODIFY COLUMN that widens an integer range sort-key column on a shared-data range
+        // table is routed (needsRangeRewriteSchemaChange + modifyColumnWidensRangeSortKeyIntType). Like
+        // rangeKeyAddPending, clause processing continues through finalAnalyze (preserving its
+        // compatibility / partition-column / short-key validation); the dispatch tail then builds the
+        // K-tablet rewrite job with the widened schema and the preserved sort key.
+        boolean rangeKeyWidenPending = false;
+        List<AlterClause> effectiveAlterClauses = new ArrayList<>();
         // NOTE: be very careful with the order of processing alter clauses and early return!!!
         // It is in a for-loop!
         for (AlterClause alterClause : alterClauses) {
@@ -2578,19 +3247,27 @@ public class SchemaChangeHandler extends AlterHandler {
                 throw new DdlException("Can not alter table when there are temp partitions in table");
             }
 
+            alterClause = skipExistingAddColumns(alterClause, olapTable, indexMetaIdToSchema);
+            if (alterClause == null) {
+                continue;
+            }
+            effectiveAlterClauses.add(alterClause);
+
             if (alterClause instanceof AddColumnClause) {
                 // add column
                 fastSchemaEvolution &=
                         processAddColumn((AddColumnClause) alterClause, olapTable, indexMetaIdToSchema, colUniqueIdSupplier);
+                AlterMetricRegistry.getInstance().updateAlterOperation(AlterMetricRegistry.AlterOperationType.ADD_COLUMN);
                 if (needsRangeRewriteSchemaChange(olapTable, alterClause)) {
-                    return buildRoutedAddKeyColumnJob(db, olapTable, indexMetaIdToSchema, alterClauses);
+                    rangeKeyAddPending = true;
                 }
             } else if (alterClause instanceof AddColumnsClause) {
                 // add columns
                 fastSchemaEvolution &=
                         processAddColumns((AddColumnsClause) alterClause, olapTable, indexMetaIdToSchema, colUniqueIdSupplier);
+                AlterMetricRegistry.getInstance().updateAlterOperation(AlterMetricRegistry.AlterOperationType.ADD_COLUMN);
                 if (needsRangeRewriteSchemaChange(olapTable, alterClause)) {
-                    return buildRoutedAddKeyColumnJob(db, olapTable, indexMetaIdToSchema, alterClauses);
+                    rangeKeyAddPending = true;
                 }
             } else if (alterClause instanceof DropColumnClause) {
                 DropColumnClause dropColumnClause = (DropColumnClause) alterClause;
@@ -2602,6 +3279,7 @@ public class SchemaChangeHandler extends AlterHandler {
                 fastSchemaEvolution &=
                         processDropColumn((DropColumnClause) alterClause, olapTable, indexMetaIdToSchema,
                                 newIndexes);
+                AlterMetricRegistry.getInstance().updateAlterOperation(AlterMetricRegistry.AlterOperationType.DROP_COLUMN);
 
                 List<Column> postDropBaseSchema = indexMetaIdToSchema.get(olapTable.getBaseIndexMetaId());
                 if (needsRangeRewriteSchemaChange(olapTable, dropColumnClause)) {
@@ -2611,10 +3289,11 @@ public class SchemaChangeHandler extends AlterHandler {
                     // never fall through to the normal (non-rewrite) job, which for a range sort-key
                     // change would produce invalid tablet boundaries.
                     // (a) Partition column cannot be dropped -- finalAnalyze's checkPartitionColumnChange
-                    //     is bypassed by the early return. checkDistributionColumnChange is a no-op for
-                    //     range (RangeDistributionInfo.getDistributionColumns() == emptyList), so it is
-                    //     intentionally not re-run: dropping a range sort-key column IS the routed
-                    //     operation.
+                    //     is bypassed by the early return. checkDistributionColumnChange checks nothing for a
+                    //     non-colocate range table (RangeDistributionInfo.getDistributionColumns() ==
+                    //     emptyList), and for a range colocate table the job builder applies the colocate
+                    //     prefix rule instead, so it is intentionally not re-run: dropping a range sort-key
+                    //     column IS the routed operation.
                     checkPartitionColumnChange(olapTable, postDropBaseSchema, olapTable.getBaseIndexMetaId(), null);
                     // (b) key-set invariants (>=1 key, keys form a prefix).
                     if (!rangeRewriteKeySchemaIsValid(postDropBaseSchema)) {
@@ -2650,8 +3329,6 @@ public class SchemaChangeHandler extends AlterHandler {
                         throw new DdlException("DROP COLUMN that changes the range sort key on a "
                                 + "range-distribution table can not be combined with other alter operations");
                     }
-                    AlterMVJobExecutor.inactiveRelatedMaterializedViewsRecursive(olapTable,
-                            MaterializedViewExceptions.inactiveReasonForBaseTableReorderColumns(olapTable.getName()));
                     // Compute the EXPLICIT post-drop range sort key = current range sort key minus the
                     // dropped column, remapped to post-drop positions, and build the job directly. Do NOT
                     // use createRangeRewriteJob(List<Column>) (it forces sortKeyIdxes=null ->
@@ -2659,7 +3336,7 @@ public class SchemaChangeHandler extends AlterHandler {
                     // superset of KEY() (e.g. KEY(k1) ORDER BY(k1,k2,k3)) would silently lose its non-key
                     // sort-key columns.
                     List<String> oldSortKeyNames =
-                            MetaUtils.getRangeDistributionColumns(olapTable, olapTable.getBaseIndexMetaId())
+                            MetaUtils.getPhysicalSortKeyColumns(olapTable, olapTable.getBaseIndexMetaId())
                                     .stream().map(Column::getName).collect(Collectors.toList());
                     List<Integer> dropSortKeyIdxes = new ArrayList<>();
                     List<Integer> dropSortKeyUniqueIds = new ArrayList<>();
@@ -2693,13 +3370,15 @@ public class SchemaChangeHandler extends AlterHandler {
                         // columns), as a range table with no explicit ORDER BY resolves. Guaranteed
                         // non-empty by the rangeRewriteKeySchemaIsValid check above (>=1 key remains).
                         short fallbackShortKeyCount = GlobalStateMgr.calcShortKeyColumnCount(postDropBaseSchema, null);
-                        return buildRangeRewriteJob(db, olapTable, olapTable.getBaseIndexMetaId(), postDropBaseSchema,
-                                olapTable.getKeysType(), null, null, fallbackShortKeyCount);
+                        return inactivatingDependentMvsAfter(olapTable, buildRangeRewriteJob(db, olapTable,
+                                olapTable.getBaseIndexMetaId(), postDropBaseSchema, olapTable.getKeysType(), null, null,
+                                fallbackShortKeyCount));
                     }
                     short dropShortKeyCount =
                             GlobalStateMgr.calcShortKeyColumnCount(postDropBaseSchema, null, dropSortKeyIdxes);
-                    return buildRangeRewriteJob(db, olapTable, olapTable.getBaseIndexMetaId(), postDropBaseSchema,
-                            olapTable.getKeysType(), dropSortKeyIdxes, dropSortKeyUniqueIds, dropShortKeyCount);
+                    return inactivatingDependentMvsAfter(olapTable, buildRangeRewriteJob(db, olapTable,
+                            olapTable.getBaseIndexMetaId(), postDropBaseSchema, olapTable.getKeysType(), dropSortKeyIdxes,
+                            dropSortKeyUniqueIds, dropShortKeyCount));
                 }
             } else if (alterClause instanceof ModifyColumnClause) {
                 ModifyColumnClause modifyColumnClause = (ModifyColumnClause) alterClause;
@@ -2728,8 +3407,18 @@ public class SchemaChangeHandler extends AlterHandler {
                 // modify column
                 fastSchemaEvolution &= processModifyColumn(modifyColumnClause, olapTable, indexMetaIdToSchema,
                                                            alterIndexMetaIdToIncrVarcharLenColNames);
+                AlterMetricRegistry.getInstance().updateAlterOperation(AlterMetricRegistry.AlterOperationType.MODIFY_COLUMN);
                 List<Column> postFlipBaseSchema = indexMetaIdToSchema.get(olapTable.getBaseIndexMetaId());
-                if (needsRangeRewriteSchemaChange(olapTable, modifyColumnClause)
+                boolean routedRangeRewrite = needsRangeRewriteSchemaChange(olapTable, modifyColumnClause);
+                if (routedRangeRewrite && modifyColumnWidensRangeSortKeyIntType(olapTable, modifyColumnClause)) {
+                    // An in-scope integer widen of a range sort-key column on a shared-data range table:
+                    // route to the K-tablet data rewrite (data is recast to the wider type, boundaries
+                    // re-sampled). Do NOT early-return -- continue through finalAnalyze (compatibility /
+                    // partition-column / short-key validation), then build the job in the dispatch tail.
+                    rangeKeyWidenPending = true;
+                }
+                if (routedRangeRewrite
+                        && modifyColumnShiftsRangeSortKey(olapTable, modifyColumnClause)
                         && rangeRewriteKeySchemaIsValid(postFlipBaseSchema)) {
                     // A keyness flip on a shared-data range table whose flip shifts the range sort key:
                     // re-route/re-sort/re-aggregate all data into a freshly sampled K-tablet shadow
@@ -2746,9 +3435,23 @@ public class SchemaChangeHandler extends AlterHandler {
                         throw new DdlException("MODIFY COLUMN that changes keyness on a range-distribution table "
                                 + "can not be combined with other alter operations");
                     }
-                    AlterMVJobExecutor.inactiveRelatedMaterializedViewsRecursive(olapTable,
-                            MaterializedViewExceptions.inactiveReasonForBaseTableReorderColumns(olapTable.getName()));
-                    return createRangeRewriteJob(db, olapTable, postFlipBaseSchema);
+                    // This return bypasses finalAnalyze, so two of its jobs have to be done here.
+                    // First: a property attached to this same statement would be collected into
+                    // propertyMap and then never consumed -- the rewrite job builds its shadow
+                    // schema from the table's current set and nothing writes a new one back, so the
+                    // flip would succeed while the compression request disappeared.
+                    if (propertyMap.containsKey(PropertyAnalyzer.PROPERTIES_ZSTD_COMPRESSION_COLUMNS)) {
+                        throw new DdlException(PropertyAnalyzer.PROPERTIES_ZSTD_COMPRESSION_COLUMNS
+                                + " can not be changed by the same ALTER that changes the keyness of a column "
+                                + "on a range-distribution table; run it as a separate ALTER TABLE ... SET");
+                    }
+                    // Second: the nominated columns must still be eligible under the post-flip schema.
+                    // Promoting one of them to a key would otherwise leave the property naming a key
+                    // column, which CREATE TABLE rejects when the emitted DDL is replayed.
+                    checkZstdCompressionColumnsStillEligible(olapTable.getZstdCompressionColumnIds(),
+                            postFlipBaseSchema);
+                    return inactivatingDependentMvsAfter(olapTable,
+                            createRangeRewriteJob(db, olapTable, postFlipBaseSchema));
                 }
             } else if (alterClause instanceof ModifyColumnCommentClause) {
                 // AlterTableStatementAnalyzer.checkAlterOpConflict() allows batch processing SCHEMA_CHANGE clauses.
@@ -2798,12 +3501,13 @@ public class SchemaChangeHandler extends AlterHandler {
                     List<Integer> sortKeyUniqueIds = new ArrayList<>();
                     processModifySortKeyColumn((ReorderColumnsClause) alterClause, olapTable, indexMetaIdToSchema, sortKeyIdxes,
                             sortKeyUniqueIds);
+                    if (needsRangeRewriteSchemaChange(olapTable, alterClause)) {
+                        return inactivatingDependentMvsAfter(olapTable,
+                                createRangeRewriteJob(db, olapTable, sortKeyIdxes, sortKeyUniqueIds));
+                    }
                     // If optimized olap table contains related mvs, set those mv state to inactive.
                     AlterMVJobExecutor.inactiveRelatedMaterializedViewsRecursive(olapTable,
                             MaterializedViewExceptions.inactiveReasonForBaseTableReorderColumns(olapTable.getName()));
-                    if (needsRangeRewriteSchemaChange(olapTable, alterClause)) {
-                        return createRangeRewriteJob(db, olapTable, sortKeyIdxes, sortKeyUniqueIds);
-                    }
                     return createJobForProcessModifySortKeyColumn(db.getId(), olapTable, sortKeyIdxes, sortKeyUniqueIds);
                 } else {
                     processReorderColumn((ReorderColumnsClause) alterClause, olapTable, indexMetaIdToSchema);
@@ -2830,15 +3534,80 @@ public class SchemaChangeHandler extends AlterHandler {
             }
         } // end for alter clauses
 
-        SchemaChangeData schemaChangeData = finalAnalyze(db, olapTable, indexMetaIdToSchema, propertyMap, newIndexes,
-                modifyFieldColumns, alterIndexMetaIdToIncrVarcharLenColNames);
-        if (schemaChangeData.isShortKeyChanged()) {
+        if (effectiveAlterClauses.isEmpty()) {
+            // Every clause was an ADD COLUMN IF NOT EXISTS whose columns all exist. PROPERTIES belong to the
+            // whole statement, so a statement that adds nothing applies none of them: it creates no job, and
+            // a rerun does not fail with "Bloom filter index has no change".
+            propertyMap.clear();
+        }
+
+        if (propertyMap.containsKey(PropertyAnalyzer.PROPERTIES_ZSTD_COMPRESSION_COLUMNS)) {
+            // A column clause may carry table properties ("ADD COLUMN c STRING PROPERTIES (...)"),
+            // and those keep the fast-schema-evolution path eligible. Both fast jobs finish by
+            // rebuilding the schema and the indexes and never persist this table-level property,
+            // so the change would reach the tablets and then be lost from FE metadata, leaving
+            // SHOW CREATE TABLE and every later tablet on the old setting. A ModifyTableProperties
+            // clause already leaves the fast path for the same reason.
             fastSchemaEvolution = false;
         }
+
+        SchemaChangeData schemaChangeData = finalAnalyze(db, olapTable, indexMetaIdToSchema, propertyMap, newIndexes,
+                modifyFieldColumns, alterIndexMetaIdToIncrVarcharLenColNames);
+        if (schemaChangeData.isShortKeyChanged() || schemaChangeData.isBloomFilterColumnsChanged()) {
+            fastSchemaEvolution = false;
+        }
+
+        // After finalAnalyze, so a statement it already rejects keeps its own message.
+        checkBitmapIndexesForTypeChange(olapTable, newIndexes, indexMetaIdToSchema);
+        checkBloomFilterColumnsForTypeChange(olapTable, schemaChangeData.getBloomFilterColumns(),
+                indexMetaIdToSchema);
 
         if (schemaChangeData.getNewIndexMetaIdToSchema().isEmpty() && !schemaChangeData.isHasIndexChanged()) {
             // Nothing changed.
             return null;
+        }
+
+        AlterMVJobExecutor.checkMaterializedViewDefinitionsWithSchema(olapTable, indexMetaIdToSchema, "change schema");
+
+        // Both routed branches below return before the fastSchemaEvolution flag set above is ever
+        // read, and neither job carries this property: the async trailing-key job updates the tablet
+        // schemas but its updateCatalogUnprotected never calls setZstdCompressionColumns, and the
+        // K-tablet rewrite builds its shadow schema from the table's current (old) set. Accepting the
+        // request here would report success and then lose it, so say no and let the caller issue it
+        // on its own. (bloom_filter_columns has the same hole on these routes; it predates this.)
+        if ((rangeKeyAddPending || rangeKeyWidenPending) && schemaChangeData.isZstdCompressionColumnsChanged()) {
+            throw new DdlException(PropertyAnalyzer.PROPERTIES_ZSTD_COMPRESSION_COLUMNS
+                    + " can not be changed by the same ALTER that adds or widens a key column of a "
+                    + "range-distribution table; run it as a separate ALTER TABLE ... SET");
+        }
+
+        if (rangeKeyAddPending) {
+            // A routed ADD of a key column on a shared-data range table: if the resolved change is a
+            // metadata-only trailing sort-key add, run the async schema-evolution job that reprojects
+            // tablet ranges in place; otherwise fall back to the K-tablet data-rewrite job. The
+            // metadata-only route only applies to a single-clause ADD -- a multi-clause batch (e.g. ADD
+            // + MODIFY) must fall through to buildRoutedAddKeyColumnJob, which rejects it precisely,
+            // rather than shipping the other clause's change under the new schema with no data rewrite.
+            if (effectiveAlterClauses.size() == 1) {
+                AlterJobV2 metadataOnlyJob = tryCreateMetadataOnlyTrailingKeyAddJob(olapTable, schemaChangeData);
+                if (metadataOnlyJob != null) {
+                    return metadataOnlyJob;
+                }
+            }
+            return buildRoutedAddKeyColumnJob(db, olapTable, indexMetaIdToSchema, effectiveAlterClauses);
+        }
+
+        if (rangeKeyWidenPending) {
+            // A routed in-scope integer widen of a range sort-key column on a shared-data range table:
+            // rewrite all data into the wider type via a freshly sampled K-tablet shadow index, keeping
+            // the existing sort key. Single-clause only (mirrors the keyness-flip / ADD routing): a batch
+            // must not ship another clause's change under the rewritten schema.
+            if (effectiveAlterClauses.size() > 1) {
+                throw new DdlException("MODIFY COLUMN that widens a range sort-key column on a "
+                        + "range-distribution table can not be combined with other alter operations");
+            }
+            return inactivatingDependentMvsAfter(olapTable, createRangeRewriteJobForKeyWiden(db, olapTable,
+                    indexMetaIdToSchema.get(olapTable.getBaseIndexMetaId())));
         }
 
         if (!fastSchemaEvolution) {
@@ -2850,6 +3619,71 @@ public class SchemaChangeHandler extends AlterHandler {
             return null;
         } else {
             return createFastSchemaEvolutionJobInSharedDataMode(schemaChangeData);
+        }
+    }
+
+    // A rewrite carries every BITMAP index on a column over to the column's new type, and the BE can only
+    // write a bitmap dictionary for the types CREATE INDEX accepts. Check the statement's final index set
+    // against the final types, so an index added or dropped in the same statement is accounted for. Every
+    // materialized index is checked, not just the base one: an index may cover a column that only a rollup
+    // (synchronous MV) carries. Only columns that are new to a staged schema or whose type changes there are
+    // checked: a keyness change alone keeps the type, and an untouched column keeps whatever index it already has.
+    private static void checkBitmapIndexesForTypeChange(OlapTable table, List<Index> indexes,
+                                                        Map<Long, ? extends List<Column>> indexMetaIdToSchema)
+            throws DdlException {
+        for (Map.Entry<Long, ? extends List<Column>> entry : indexMetaIdToSchema.entrySet()) {
+            Map<ColumnId, Column> oldColumns = MetaUtils.buildIdToColumn(table.getSchemaByIndexMetaId(entry.getKey()));
+            Map<ColumnId, Column> newColumns = MetaUtils.buildIdToColumn(entry.getValue());
+            for (Index index : indexes) {
+                if (index.getIndexType() != IndexType.BITMAP) {
+                    continue;
+                }
+                for (ColumnId columnId : index.getColumns()) {
+                    Column oldColumn = oldColumns.get(columnId);
+                    Column newColumn = newColumns.get(columnId);
+                    if (newColumn == null || (oldColumn != null && newColumn.getType().equals(oldColumn.getType()))) {
+                        continue;
+                    }
+                    String columnName = oldColumn != null ? oldColumn.getName()
+                            : Column.removeNamePrefix(newColumn.getName());
+                    try {
+                        IndexAnalyzer.checkBitmapColumnType(columnName, newColumn.getPrimitiveType());
+                    } catch (SemanticException e) {
+                        throw new DdlException(e.getDetailMsg());
+                    }
+                }
+            }
+        }
+    }
+
+    // A cast can skip reading an old filter, but future writes still build one from the new schema.
+    // Check only changed types: legacy metadata on an untouched column must not block other ALTERs.
+    // DecimalV3 is writable by the BE for an inherited filter even though CREATE uses a stricter policy.
+    private static void checkBloomFilterColumnsForTypeChange(OlapTable table, Set<ColumnId> bfColumns,
+                                                             Map<Long, ? extends List<Column>> indexMetaIdToSchema)
+            throws DdlException {
+        if (bfColumns == null || bfColumns.isEmpty()) {
+            return;
+        }
+        for (Map.Entry<Long, ? extends List<Column>> entry : indexMetaIdToSchema.entrySet()) {
+            Map<ColumnId, Column> oldColumns = MetaUtils.buildIdToColumn(table.getSchemaByIndexMetaId(entry.getKey()));
+            Map<ColumnId, Column> newColumns = MetaUtils.buildIdToColumn(entry.getValue());
+            for (ColumnId columnId : bfColumns) {
+                Column newColumn = newColumns.get(columnId);
+                Column oldColumn = oldColumns.get(columnId);
+                if (newColumn == null || (oldColumn != null && newColumn.getType().equals(oldColumn.getType()))) {
+                    continue;
+                }
+                Type type = newColumn.getType();
+                if ((type.isFixedPointType() && !type.isTinyint()) || type.isDecimalOfAnyVersion()
+                        || type.isDateType() || type.isStringType()) {
+                    continue;
+                }
+                String columnName = oldColumn != null ? oldColumn.getName()
+                        : Column.removeNamePrefix(newColumn.getName());
+                throw new DdlException("Invalid bloom filter column '" + columnName
+                        + "': unsupported type " + newColumn.getPrimitiveType());
+            }
         }
     }
 
@@ -2953,6 +3787,15 @@ public class SchemaChangeHandler extends AlterHandler {
                             olapTable.getName(), enableFileBundling));
                     return null;
                 }
+                // Turning it off would strand this shape: CompactionScheduler drops an UNSHARE request
+                // for a table that is not file-bundling, so a split already in flight would wait on a
+                // rewrite that can never be scheduled -- the job never leaves CLEANING, the table never
+                // leaves TABLET_RESHARD, and queries stay pinned to the parent index for good. A later
+                // split would simply be refused by SplitTabletJobFactory. Refuse the property instead.
+                if (!enableFileBundling && isSeparateSortKeyRangePrimaryKey(olapTable)) {
+                    throw new DdlException("file_bundling cannot be disabled on a range-distributed primary key "
+                            + "table whose ORDER BY key differs from the primary key");
+                }
                 metaType = TTabletMetaType.ENABLE_FILE_BUNDLING;
             } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_COMPACTION_STRATEGY)) {
                 compactionStrategy = properties.getOrDefault(PropertyAnalyzer.PROPERTIES_COMPACTION_STRATEGY,
@@ -2993,9 +3836,7 @@ public class SchemaChangeHandler extends AlterHandler {
             } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_CLOUD_NATIVE_FAST_SCHEMA_EVOLUTION_V2)) {
                 return processAlterCloudNativeFastSchemaEvolutionV2Property(db, olapTable, properties).orElse(null);
             } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ENABLE)
-                    || properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR)
-                    || properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR)
-                    || properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX)) {
+                    || PropertyAnalyzer.containsFlatJsonTuningProperty(properties)) {
                 FlatJsonConfig newConfig = olapTable.containsFlatJsonConfig()
                         ? new FlatJsonConfig(olapTable.getFlatJsonConfig())
                         : new FlatJsonConfig();
@@ -3003,10 +3844,7 @@ public class SchemaChangeHandler extends AlterHandler {
                 // The analyzer's enabled-check ran without the table lock, so a concurrent ALTER
                 // may have disabled flat_json since; re-validate against the locked state so a
                 // factor change cannot land on a disabled config (mirrors updateFlatJsonConfigMeta).
-                if (!newConfig.getFlatJsonEnable()
-                        && (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR)
-                        || properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR)
-                        || properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX))) {
+                if (!newConfig.getFlatJsonEnable() && PropertyAnalyzer.containsFlatJsonTuningProperty(properties)) {
                     throw new DdlException("flat JSON configuration must be set after enabling flat JSON.");
                 }
                 newConfig.incVersion();
@@ -3038,6 +3876,9 @@ public class SchemaChangeHandler extends AlterHandler {
 
     public ShowResultSet processLakeTableAlterMeta(AlterClause alterClause, Database db, OlapTable olapTable)
             throws StarRocksException {
+        if (olapTable.getState() != OlapTable.OlapTableState.NORMAL) {
+            throw InvalidOlapTableStateException.of(olapTable.getState(), olapTable.getName());
+        }
         AlterJobV2 alterMetaJob = createAlterMetaJob(alterClause, db, olapTable);
         if (alterMetaJob == null) {
             return null;
@@ -3204,9 +4045,7 @@ public class SchemaChangeHandler extends AlterHandler {
         }
         
         // Check if other flat JSON properties are set when flat_json.enable is false
-        if (!flatJsonEnabled && (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR) ||
-                properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR) ||
-                properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX))) {
+        if (!flatJsonEnabled && PropertyAnalyzer.containsFlatJsonTuningProperty(properties)) {
             throw new RuntimeException("flat JSON configuration must be set after enabling flat JSON.");
         }
         
@@ -3231,6 +4070,13 @@ public class SchemaChangeHandler extends AlterHandler {
                 hasChanged = true;
             }
         }
+        if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS)) {
+            boolean zeroNullSlots = PropertyAnalyzer.analyzeFlatJsonZeroNullSlots(properties);
+            if (zeroNullSlots != newFlatJsonConfig.getZeroNullSlots()) {
+                newFlatJsonConfig.setZeroNullSlots(zeroNullSlots);
+                hasChanged = true;
+            }
+        }
         if (!hasChanged) {
             LOG.info("table {} flat json config is same as the previous config, so nothing need to do", olapTable.getName());
             return true;
@@ -3250,9 +4096,7 @@ public class SchemaChangeHandler extends AlterHandler {
                 // which would persist an invalid disabled-with-factor state (the factor is dropped
                 // by toProperties() while disabled, diverging in-memory vs replay/failover).
                 if (!newFlatJsonConfig.getFlatJsonEnable()
-                        && (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR)
-                        || properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR)
-                        || properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX))) {
+                        && PropertyAnalyzer.containsFlatJsonTuningProperty(properties)) {
                     throw new RuntimeException("flat JSON configuration must be set after enabling flat JSON.");
                 }
             }
@@ -3787,8 +4631,9 @@ public class SchemaChangeHandler extends AlterHandler {
         // override the two-arg form, so routing every cancel through
         // `cancel(reason, force)` would skip that pre-work and a non-force
         // cancel against a PENDING job could deadlock until task timeout.
-        // Lake jobs have a two-arg override that preserves the same pre-work,
-        // so the force path stays safe.
+        // Lake jobs need no such pre-work at all: their PENDING phase dispatches
+        // the CreateReplicaTasks and polls the latch from later scheduler rounds
+        // instead of waiting on it, so run() never holds the monitor for long.
         boolean force = cancelAlterTableStmt.isForce();
         if (force && !Config.enable_admin_skip_committed_txn) {
             throw new DdlException(
@@ -3824,9 +4669,55 @@ public class SchemaChangeHandler extends AlterHandler {
                 ? schemaChangeJobV2.cancel(reason, true)
                 : schemaChangeJobV2.cancel(reason);
         if (!cancelled) {
+            // A FORCE cancel of an unfinished job fails when loads committed before its commit version are not
+            // visible yet (nothing is sent and the job goes on as before), or when its no-op publish fails (the job
+            // then no longer publishes on its own and waits for the FORCE cancel to be retried).
             throw new DdlException("Job can not be cancelled. State: " + schemaChangeJobV2.getJobState()
-                    + (force ? "" : " (consider retrying with CANCEL ALTER TABLE ... FORCE if the publish is stuck)"));
+                    + (force
+                    ? " (loads committed before the alter's commit version are not visible yet, or "
+                            + "the no-op publish failed; retry CANCEL ALTER TABLE ... FORCE after checking fe.log)"
+                    : " (consider retrying with CANCEL ALTER TABLE ... FORCE if the publish is stuck)"));
         }
+    }
+
+    /**
+     * Admission guards for the lake index fast path, mirroring the legacy
+     * path's under-lock checks (finalAnalyze's state re-check plus the
+     * per-clause insert-overwrite / temp-partition guards). Must be evaluated
+     * under the table write lock — the entry-point state check in
+     * AlterJobExecutor is lock-free, so without this a racing ALTER could
+     * admit a second live fast-path job on the same table.
+     */
+    static boolean isLakeIndexFastPathAdmissible(OlapTable olapTable) {
+        return olapTable.getState() == OlapTable.OlapTableState.NORMAL
+                && !GlobalStateMgr.getCurrentState().getInsertOverwriteJobMgr()
+                        .hasRunningOverwriteJob(olapTable.getId())
+                && !olapTable.existTempPartitions()
+                // The fast path writes the index as an IDG sidecar keyed to the segment it annotates. A
+                // split of an ORDER BY != PK range table hands its children the parent's segments and
+                // then has UNSHARE compaction rewrite them wholesale, which does not carry sidecars
+                // across -- the index would quietly stop covering its data. Declining here falls back to
+                // the regular schema-change path, which rebuilds the index into the data itself, so
+                // ADD INDEX still succeeds; it just does not take the sidecar shortcut.
+                && !isSeparateSortKeyRangePrimaryKey(olapTable);
+    }
+
+    /**
+     * Whether every node that may serve the fast-path job reports it handles
+     * the fast path. A node that does not would take the request for a regular
+     * schema change of the tablet into itself and duplicate its rows, so the
+     * alter must use the regular path instead. Checks every CN group of the
+     * warehouse the builders below assign to the job.
+     */
+    private static boolean everyNodeHandlesLakeIndexFastPath(OlapTable olapTable) {
+        List<Long> unsupported = LakeTableIndexFastPathJobBase.computeNodesWithoutFastPath(
+                WarehouseManager.DEFAULT_RESOURCE.getWarehouseId());
+        if (unsupported.isEmpty()) {
+            return true;
+        }
+        LOG.info("lake index fast path not taken for table {}: compute nodes {} do not report support for it; "
+                + "falling through to regular path", olapTable.getName(), unsupported);
+        return false;
     }
 
     /**
@@ -3835,33 +4726,42 @@ public class SchemaChangeHandler extends AlterHandler {
      * regular schema-change path (safer than throwing).
      */
     private AlterJobV2 tryBuildLakeAddIndexJob(Database db, OlapTable olapTable, List<AlterClause> alterClauses) {
-        boolean stateSet = false;
         try {
             List<Index> newIndexes = new ArrayList<>(olapTable.getIndexes());
-            List<com.starrocks.thrift.TOlapTableIndex> thriftIndexes = new ArrayList<>();
             for (AlterClause clause : alterClauses) {
                 CreateIndexClause c = (CreateIndexClause) clause;
                 // Reuse the existing processAddIndex to validate and
                 // append to newIndexes list. This also assigns an
                 // index_id on OlapTable so BE can key IDG entries.
                 processAddIndex(c, olapTable, newIndexes);
-                // The newly added Index is the last element.
-                Index added = newIndexes.get(newIndexes.size() - 1);
-                thriftIndexes.add(toThriftIndex(added, olapTable));
             }
             long jobId = GlobalStateMgr.getCurrentState().getNextId();
             long timeoutMs = TimeUnit.SECONDS.toMillis(Config.alter_table_timeout_second);
             LakeTableAddIndexJob job = new LakeTableAddIndexJob(jobId, db.getId(), olapTable.getId(),
-                    olapTable.getName(), timeoutMs, newIndexes, thriftIndexes);
+                    olapTable.getName(), timeoutMs, newIndexes);
+            // The payload every dispatch rebuilds, so the metas allocated a new
+            // schema id below are exactly the ones its tasks build an index on.
+            List<com.starrocks.thrift.TOlapTableIndex> thriftIndexes = job.buildIndexesToAdd(olapTable);
+            // Allocate a fresh schema id/version per affected index meta (base +
+            // any rollup / sync-MV index) so subsequent loads and compaction on
+            // each index pick up its indexed schema (the fast path reuses the
+            // schema_id but changes its content; every by-id schema cache would go
+            // stale). Per-index keeps FE/BE schema ids aligned across all the
+            // tablets the job dispatches to (dispatch covers every visible index).
+            // Only metas that actually gain an index are bumped: a rollup /
+            // sync-MV whose schema lacks the indexed column(s) receives a no-op
+            // task (no index, no schema change), so its schema id must stay put.
+            for (Long affectedIndexMetaId : olapTable.getIndexMetaIdToMeta().keySet()) {
+                MaterializedIndexMeta affectedMeta = olapTable.getIndexMetaByMetaId(affectedIndexMetaId);
+                if (LakeTableAddIndexJob.applicableIndexes(thriftIndexes, affectedMeta, olapTable).isEmpty()) {
+                    continue;
+                }
+                job.putNewSchema(affectedIndexMetaId, GlobalStateMgr.getCurrentState().getNextId(),
+                        affectedMeta.getSchemaVersion() + 1);
+            }
             job.setComputeResource(WarehouseManager.DEFAULT_RESOURCE);
-            // Move table to SCHEMA_CHANGE so concurrent alters are blocked.
-            olapTable.setState(OlapTable.OlapTableState.SCHEMA_CHANGE);
-            stateSet = true;
             return job;
         } catch (Exception e) {
-            if (stateSet) {
-                olapTable.setState(OlapTable.OlapTableState.NORMAL);
-            }
             LOG.warn("failed to build LakeTableAddIndexJob for table {}: {}", olapTable.getName(), e.getMessage(), e);
             return null;
         }
@@ -3872,11 +4772,9 @@ public class SchemaChangeHandler extends AlterHandler {
      * Returns null on any unexpected failure so the caller can fall back.
      */
     private AlterJobV2 tryBuildLakeDropIndexJob(Database db, OlapTable olapTable, List<AlterClause> alterClauses) {
-        boolean stateSet = false;
         try {
             List<Long> dropIds = new ArrayList<>();
             List<String> dropNames = new ArrayList<>();
-            List<com.starrocks.thrift.TDropIndexInfo> drops = new ArrayList<>();
             for (AlterClause clause : alterClauses) {
                 DropIndexClause d = (DropIndexClause) clause;
                 // Locate the index by name (analyzer guarantees existence).
@@ -3894,36 +4792,16 @@ public class SchemaChangeHandler extends AlterHandler {
                 }
                 dropIds.add(target.getIndexId());
                 dropNames.add(target.getIndexName());
-                // Emit one TDropIndexInfo per (index_id, col_unique_id,
-                // index_type). Multi-column indexes produce multiple
-                // tombstones so BE's IDG tombstone projection matches per
-                // (col_uid, type).
-                if (target.getColumns() != null) {
-                    for (com.starrocks.catalog.ColumnId colId : target.getColumns()) {
-                        com.starrocks.catalog.Column col = olapTable.getColumn(colId);
-                        if (col == null) {
-                            continue;
-                        }
-                        com.starrocks.thrift.TDropIndexInfo info = new com.starrocks.thrift.TDropIndexInfo();
-                        info.setIndex_id(target.getIndexId());
-                        info.setCol_unique_id(col.getUniqueId());
-                        info.setIndex_type(toThriftIndexType(target.getIndexType()));
-                        drops.add(info);
-                    }
-                }
             }
             long jobId = GlobalStateMgr.getCurrentState().getNextId();
             long timeoutMs = TimeUnit.SECONDS.toMillis(Config.alter_table_timeout_second);
+            // The job derives the BE tombstones from the names at dispatch
+            // (LakeTableDropIndexJob.buildDropInfos).
             LakeTableDropIndexJob job = new LakeTableDropIndexJob(jobId, db.getId(), olapTable.getId(),
-                    olapTable.getName(), timeoutMs, dropIds, dropNames, drops);
+                    olapTable.getName(), timeoutMs, dropIds, dropNames);
             job.setComputeResource(WarehouseManager.DEFAULT_RESOURCE);
-            olapTable.setState(OlapTable.OlapTableState.SCHEMA_CHANGE);
-            stateSet = true;
             return job;
         } catch (Exception e) {
-            if (stateSet) {
-                olapTable.setState(OlapTable.OlapTableState.NORMAL);
-            }
             LOG.warn("failed to build LakeTableDropIndexJob for table {}: {}",
                     olapTable.getName(), e.getMessage(), e);
             return null;
@@ -3943,9 +4821,7 @@ public class SchemaChangeHandler extends AlterHandler {
      * is appended because plain BF is not an index entry.
      */
     private AlterJobV2 tryBuildLakeAddBloomFilterJob(Database db, OlapTable olapTable, Set<String> addedColumns) {
-        boolean stateSet = false;
         try {
-            List<com.starrocks.thrift.TOlapTableIndex> thriftIndexes = new ArrayList<>();
             List<String> addBfColumnNames = new ArrayList<>();
             for (String name : addedColumns) {
                 Column col = olapTable.getColumn(name);
@@ -3954,35 +4830,31 @@ public class SchemaChangeHandler extends AlterHandler {
                             name, olapTable.getName());
                     return null;
                 }
-                com.starrocks.thrift.TOlapTableIndex t = new com.starrocks.thrift.TOlapTableIndex();
-                t.setIndex_id(-1);
-                t.setIndex_name("");
-                t.setIndex_type(com.starrocks.thrift.TIndexType.BLOOM_FILTER);
-                t.setColumns(com.google.common.collect.Lists.newArrayList(col.getName()));
-                // Carry the fpp through index_properties so BE's
-                // BloomFilterOptions picks up the right false-positive rate.
-                java.util.Map<String, String> props = new java.util.HashMap<>();
-                double fpp = olapTable.getBfFpp();
-                if (fpp <= 0) {
-                    fpp = com.starrocks.common.FeConstants.DEFAULT_BLOOM_FILTER_FPP;
-                }
-                props.put("bloom_filter_fpp", Double.toString(fpp));
-                t.setIndex_properties(props);
-                thriftIndexes.add(t);
                 addBfColumnNames.add(col.getName());
             }
             long jobId = GlobalStateMgr.getCurrentState().getNextId();
             long timeoutMs = TimeUnit.SECONDS.toMillis(Config.alter_table_timeout_second);
             LakeTableAddIndexJob job = new LakeTableAddIndexJob(jobId, db.getId(), olapTable.getId(),
-                    olapTable.getName(), timeoutMs, new ArrayList<>(), thriftIndexes, addBfColumnNames);
+                    olapTable.getName(), timeoutMs, new ArrayList<>(), addBfColumnNames);
+            // One synthetic BLOOM_FILTER index per column, rebuilt the same way
+            // at every dispatch (LakeTableAddIndexJob.buildIndexesToAdd).
+            List<com.starrocks.thrift.TOlapTableIndex> thriftIndexes = job.buildIndexesToAdd(olapTable);
+            // Allocate a fresh schema id/version per affected index meta so
+            // subsequent loads and compaction pick up the schema with the new
+            // bloom-filter column (see above). Per-index keeps FE/BE aligned across
+            // every visible index the job dispatches to. Metas whose schema lacks
+            // every bloom column receive a no-op task and keep their schema id.
+            for (Long affectedIndexMetaId : olapTable.getIndexMetaIdToMeta().keySet()) {
+                MaterializedIndexMeta affectedMeta = olapTable.getIndexMetaByMetaId(affectedIndexMetaId);
+                if (LakeTableAddIndexJob.applicableIndexes(thriftIndexes, affectedMeta, olapTable).isEmpty()) {
+                    continue;
+                }
+                job.putNewSchema(affectedIndexMetaId, GlobalStateMgr.getCurrentState().getNextId(),
+                        affectedMeta.getSchemaVersion() + 1);
+            }
             job.setComputeResource(WarehouseManager.DEFAULT_RESOURCE);
-            olapTable.setState(OlapTable.OlapTableState.SCHEMA_CHANGE);
-            stateSet = true;
             return job;
         } catch (Exception e) {
-            if (stateSet) {
-                olapTable.setState(OlapTable.OlapTableState.NORMAL);
-            }
             LOG.warn("failed to build LakeTableAddIndexJob (BF) for table {}: {}",
                     olapTable.getName(), e.getMessage(), e);
             return null;
@@ -3998,9 +4870,7 @@ public class SchemaChangeHandler extends AlterHandler {
      * into IDG and the physical .idx payloads are reclaimed by compaction.
      */
     private AlterJobV2 tryBuildLakeDropBloomFilterJob(Database db, OlapTable olapTable, Set<String> droppedColumns) {
-        boolean stateSet = false;
         try {
-            List<com.starrocks.thrift.TDropIndexInfo> drops = new ArrayList<>();
             List<String> dropBfColumnNames = new ArrayList<>();
             for (String name : droppedColumns) {
                 Column col = olapTable.getColumn(name);
@@ -4009,75 +4879,23 @@ public class SchemaChangeHandler extends AlterHandler {
                             name, olapTable.getName());
                     return null;
                 }
-                com.starrocks.thrift.TDropIndexInfo info = new com.starrocks.thrift.TDropIndexInfo();
-                // No per-column index_id exists for plain BF; use -1 as a
-                // "no Index object" sentinel. BE's apply_drop_index keys on
-                // (col_unique_id, index_type) for BF flavors so this is OK.
-                info.setIndex_id(-1);
-                info.setCol_unique_id(col.getUniqueId());
-                info.setIndex_type(com.starrocks.thrift.TIndexType.BLOOM_FILTER);
-                drops.add(info);
                 dropBfColumnNames.add(col.getName());
             }
             long jobId = GlobalStateMgr.getCurrentState().getNextId();
             long timeoutMs = TimeUnit.SECONDS.toMillis(Config.alter_table_timeout_second);
-            // 4-list canonical constructor: ids, names, infos, bfColumns.
             // Plain bloom-filter drop has no per-column Index object, so the
-            // names list stays empty; applyCatalogMutation falls through to
-            // the dropBfColumns path which keys on column-id, not index-id.
+            // ids and names lists stay empty; applyCatalogMutation falls through
+            // to the dropBfColumns path which keys on column-id, not index-id,
+            // and the job derives one BLOOM_FILTER tombstone per column at
+            // dispatch (LakeTableDropIndexJob.buildDropInfos).
             LakeTableDropIndexJob job = new LakeTableDropIndexJob(jobId, db.getId(), olapTable.getId(),
-                    olapTable.getName(), timeoutMs, new ArrayList<>(), new ArrayList<>(), drops,
-                    dropBfColumnNames);
+                    olapTable.getName(), timeoutMs, new ArrayList<>(), new ArrayList<>(), dropBfColumnNames);
             job.setComputeResource(WarehouseManager.DEFAULT_RESOURCE);
-            olapTable.setState(OlapTable.OlapTableState.SCHEMA_CHANGE);
-            stateSet = true;
             return job;
         } catch (Exception e) {
-            if (stateSet) {
-                olapTable.setState(OlapTable.OlapTableState.NORMAL);
-            }
             LOG.warn("failed to build LakeTableDropIndexJob (BF) for table {}: {}",
                     olapTable.getName(), e.getMessage(), e);
             return null;
-        }
-    }
-
-    /**
-     * Translate a catalog {@link Index} to the thrift payload consumed by
-     * BE's do_process_add_index_only. BE re-resolves column names via the
-     * new tablet schema, so we pass names, not unique ids.
-     */
-    private static com.starrocks.thrift.TOlapTableIndex toThriftIndex(Index ix, OlapTable table) {
-        com.starrocks.thrift.TOlapTableIndex t = new com.starrocks.thrift.TOlapTableIndex();
-        t.setIndex_name(ix.getIndexName());
-        t.setIndex_id(ix.getIndexId());
-        t.setIndex_type(toThriftIndexType(ix.getIndexType()));
-        if (ix.getColumns() != null) {
-            List<String> names = new ArrayList<>();
-            for (com.starrocks.catalog.ColumnId colId : ix.getColumns()) {
-                com.starrocks.catalog.Column col = table.getColumn(colId);
-                names.add(col == null ? colId.getId() : col.getName());
-            }
-            t.setColumns(names);
-        }
-        if (ix.getProperties() != null) {
-            t.setIndex_properties(new java.util.HashMap<>(ix.getProperties()));
-        }
-        return t;
-    }
-
-    private static com.starrocks.thrift.TIndexType toThriftIndexType(IndexDef.IndexType t) {
-        switch (t) {
-            case BITMAP:
-                return com.starrocks.thrift.TIndexType.BITMAP;
-            case GIN:
-                return com.starrocks.thrift.TIndexType.GIN;
-            case NGRAMBF:
-                return com.starrocks.thrift.TIndexType.NGRAMBF;
-            case VECTOR:
-                return com.starrocks.thrift.TIndexType.VECTOR;
-            default:
-                throw new IllegalArgumentException("unsupported index type: " + t);
         }
     }
 
@@ -4352,6 +5170,21 @@ public class SchemaChangeHandler extends AlterHandler {
             olapTable.setIndexes(indexes);
             olapTable.rebuildFullSchema();
 
+            // A schema change does not bump the partition visible version, which is what a global
+            // dict's validity is checked against, so the collected dicts stay "valid" while the new
+            // rowsets this change produces are encoded independently -- a query would then decode
+            // them against a stale dict and fail with "Dict Decode failed". SchemaChangeJobV2#onFinished
+            // invalidates every varchar column's dict for the same reason. Do it here, on the shared
+            // catalog-update path while the table write lock is held, so BOTH the leader (WAL callback)
+            // and a follower (replayFastSchemaEvolutionMetaChange, which calls this method directly and
+            // never enters the leader wrapper) invalidate the dict -- otherwise a follower that replayed
+            // the change keeps serving the stale dict and hits the same decode failure.
+            for (Column column : olapTable.getColumns()) {
+                if (column.getType().isVarchar()) {
+                    IDictManager.getInstance().removeGlobalDict(olapTable, column.getColumnId());
+                }
+            }
+
             // If modified columns are already done, inactive related mv
             AlterMVJobExecutor.inactiveRelatedMaterializedViewsRecursive(olapTable, modifiedColumns);
 
@@ -4360,6 +5193,9 @@ public class SchemaChangeHandler extends AlterHandler {
             schemaChangeJob.setWatershedTxnId(txnId);
             schemaChangeJob.setJobState(AlterJobV2.JobState.FINISHED);
             schemaChangeJob.setFinishedTimeMs(System.currentTimeMillis());
+            // This job is only a history record: SHOW ALTER reads none of the per-job schema maps,
+            // and the history schema already keeps the pre-change schema.
+            schemaChangeJob.pruneMeta();
             this.addAlterJobV2(schemaChangeJob);
 
             olapTable.lastSchemaUpdateTime.set(System.nanoTime());
@@ -4402,6 +5238,7 @@ public class SchemaChangeHandler extends AlterHandler {
      */
     private void updateCatalogForFastSchemaEvolution(SchemaChangeData schemaChangeData)
             throws DdlException, NotImplementedException {
+        long startMs = System.currentTimeMillis();
         GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
         long jobId = globalStateMgr.getNextId();
         // for schema change add/drop value column optimize, direct modify table meta.
@@ -4417,6 +5254,9 @@ public class SchemaChangeHandler extends AlterHandler {
         applyFastSchemaEvolutionMetaChange(schemaChangeData.getDatabase(), schemaChangeData.getTable(),
                 schemaChangeData.getNewIndexMetaIdToSchema(),
                 schemaChangeData.getIndexes(), jobId, indexMetaIdToNewSchemaId);
+        AlterMetricRegistry.getInstance().updateAlterDuration(
+                AlterMetricRegistry.AlterExecutionMode.FAST_SCHEMA_EVOLUTION,
+                System.currentTimeMillis() - startMs);
     }
 
     private AlterJobV2 createFastSchemaEvolutionJobInSharedDataMode(SchemaChangeData schemaChangeData) {
@@ -4431,6 +5271,15 @@ public class SchemaChangeHandler extends AlterHandler {
             long indexMetaId = entry.getKey();
             String indexName = schemaChangeData.getTable().getIndexNameByMetaId(indexMetaId);
             int schemaVersion = 1 + schemaChangeData.getTable().getIndexMetaByMetaId(indexMetaId).getSchemaVersion();
+            List<Integer> sortKeyIdxes = schemaChangeData.getSortKeyIdxes();
+            List<Integer> sortKeyUniqueIds = schemaChangeData.getSortKeyUniqueIds();
+            if (schemaChangeData.getTable().isRangeDistribution()
+                    && indexMetaId != schemaChangeData.getTable().getBaseIndexMetaId()) {
+                // The base index's sort-key positions mean nothing in a rollup schema, so a range rollup takes
+                // its own sort key or none.
+                sortKeyIdxes = schemaChangeData.getIndexSortKeyIdxes().get(indexMetaId);
+                sortKeyUniqueIds = schemaChangeData.getIndexSortKeyUniqueIds().get(indexMetaId);
+            }
             SchemaInfo schemaInfo = SchemaInfo.newBuilder()
                     .setId(globalStateMgr.getNextId())
                     .setKeysType(schemaChangeData.getTable().getKeysType())
@@ -4440,8 +5289,10 @@ public class SchemaChangeHandler extends AlterHandler {
                     .addColumns(entry.getValue())
                     .setBloomFilterColumnNames(schemaChangeData.getBloomFilterColumns())
                     .setBloomFilterFpp(schemaChangeData.getBloomFilterFpp())
-                    .setSortKeyIndexes(schemaChangeData.getSortKeyIdxes())
-                    .setSortKeyUniqueIds(schemaChangeData.getSortKeyUniqueIds())
+                    .setZstdCompressionColumns(schemaChangeData.getZstdCompressionColumns(),
+                            schemaChangeData.getZstdCompressionPageSizes())
+                    .setSortKeyIndexes(sortKeyIdxes)
+                    .setSortKeyUniqueIds(sortKeyUniqueIds)
                     .setIndexes(schemaChangeData.getIndexes())
                     .setCompressionType(schemaChangeData.getTable().getCompressionType())
                     .setCompressionLevel(schemaChangeData.getTable().getCompressionLevel())
@@ -4453,6 +5304,87 @@ public class SchemaChangeHandler extends AlterHandler {
         return job;
     }
 
+    /**
+     * If {@code schemaChangeData} describes a metadata-only trailing sort-key key-column ADD on a
+     * shared-data range-distribution table (see {@link #isMetadataOnlyTrailingKeyAdd}), build the async
+     * schema-evolution job carrying the per-tablet target range map -- each existing tablet boundary
+     * reprojected with a trailing NULL sentinel for the new column. Returns null when the change is not
+     * metadata-only or the async job could not be built, so the caller falls back to the K-tablet
+     * data-rewrite job. Throws when the table's colocate_with can not be pinned
+     * (see {@link #pinnedColocateWith}).
+     */
+    private AlterJobV2 tryCreateMetadataOnlyTrailingKeyAddJob(OlapTable olapTable, SchemaChangeData schemaChangeData)
+            throws DdlException {
+        if (!isMetadataOnlyTrailingKeyAdd(schemaChangeData)) {
+            return null;
+        }
+        List<Column> newTrailingColumns = findNewTrailingKeyColumns(olapTable, schemaChangeData);
+        if (newTrailingColumns.isEmpty()) {
+            return null;
+        }
+        AlterJobV2 job = createFastSchemaEvolutionJobInSharedDataMode(schemaChangeData);
+        if (!(job instanceof LakeTableAsyncFastSchemaChangeJob)) {
+            return null;
+        }
+        LakeTableAsyncFastSchemaChangeJob asyncJob = (LakeTableAsyncFastSchemaChangeJob) job;
+        asyncJob.setTargetRanges(computeTargetRanges(olapTable, newTrailingColumns));
+        List<Column> newSchema = schemaChangeData.getNewIndexMetaIdToSchema().get(olapTable.getBaseIndexMetaId());
+        asyncJob.setPinnedColocateWith(pinnedColocateWith(olapTable,
+                newRangeRoutingColumns(newSchema, olapTable.getKeysType(), schemaChangeData.getSortKeyIdxes())));
+        return asyncJob;
+    }
+
+    /**
+     * The brand-new trailing key columns of a metadata-only trailing key-column ADD, in schema order:
+     * the resolved base schema columns whose unique id is absent from the live pre-add base schema.
+     * {@link #isMetadataOnlyTrailingKeyAdd} has already verified every such new column is a trailing
+     * key column with a constant/NULL default.
+     */
+    private static List<Column> findNewTrailingKeyColumns(OlapTable olapTable, SchemaChangeData schemaChangeData) {
+        long baseIndexMetaId = olapTable.getBaseIndexMetaId();
+        List<Column> newSchema = schemaChangeData.getNewIndexMetaIdToSchema().get(baseIndexMetaId);
+        if (newSchema == null) {
+            return List.of();
+        }
+        Set<Integer> oldUniqueIds = new HashSet<>();
+        for (Column column : olapTable.getSchemaByIndexMetaId(baseIndexMetaId)) {
+            oldUniqueIds.add(column.getUniqueId());
+        }
+        List<Column> newKeyColumns = new ArrayList<>();
+        for (Column column : newSchema) {
+            if (column.isKey() && !oldUniqueIds.contains(column.getUniqueId())) {
+                newKeyColumns.add(column);
+            }
+        }
+        return newKeyColumns;
+    }
+
+    /**
+     * Reproject every base-index tablet's current boundary with one trailing NULL sentinel per column
+     * in {@code newTrailingColumns} (in order), keyed by tablet id, over every tablet of every visible
+     * physical partition. Mirrors the job's in-place flip / coverage-validation iteration so the target
+     * map covers exactly the live tablet set.
+     */
+    private static Map<Long, TabletRange> computeTargetRanges(OlapTable olapTable, List<Column> newTrailingColumns) {
+        long baseIndexMetaId = olapTable.getBaseIndexMetaId();
+        Map<Long, TabletRange> targetRanges = new HashMap<>();
+        for (PhysicalPartition physicalPartition : olapTable.getPhysicalPartitions()) {
+            MaterializedIndex index = physicalPartition.getLatestIndex(baseIndexMetaId);
+            if (index == null) {
+                continue;
+            }
+            for (Tablet tablet : index.getTablets()) {
+                TabletRange tabletRange = tablet.getRange();
+                Preconditions.checkState(tabletRange != null && tabletRange.getRange() != null,
+                        "Tablet range is null, tabletId=" + tablet.getId());
+                targetRanges.put(tablet.getId(), new TabletRange(
+                        TrailingSortKeyRangeReprojection.appendTrailing(
+                                tabletRange.getRange(), newTrailingColumns)));
+            }
+        }
+        return targetRanges;
+    }
+
     private AlterJobV2 createJob(@NotNull SchemaChangeData schemaChangeData) throws StarRocksException {
         AlterJobV2Builder jobBuilder = schemaChangeData.getTable().alterTable();
         return jobBuilder.withJobId(GlobalStateMgr.getCurrentState().getNextId())
@@ -4462,9 +5394,13 @@ public class SchemaChangeHandler extends AlterHandler {
                 .withStartTime(ConnectContext.get().getStartTime())
                 .withBloomFilterColumns(schemaChangeData.getBloomFilterColumns(), schemaChangeData.getBloomFilterFpp())
                 .withBloomFilterColumnsChanged(schemaChangeData.isBloomFilterColumnsChanged())
+                .withZstdCompressionColumns(schemaChangeData.getZstdCompressionColumns())
+                .withZstdCompressionPageSizes(schemaChangeData.getZstdCompressionPageSizes())
+                .withZstdCompressionColumnsChanged(schemaChangeData.isZstdCompressionColumnsChanged())
                 .withNewIndexMetaIdToShortKeyCount(schemaChangeData.getNewIndexMetaIdToShortKeyCount())
                 .withSortKeyIdxes(schemaChangeData.getSortKeyIdxes())
                 .withSortKeyUniqueIds(schemaChangeData.getSortKeyUniqueIds())
+                .withIndexSortKeys(schemaChangeData.getIndexSortKeyIdxes(), schemaChangeData.getIndexSortKeyUniqueIds())
                 .withNewIndexMetaIdToSchema(schemaChangeData.getNewIndexMetaIdToSchema())
                 .withComputeResource(schemaChangeData.getComputeResource())
                 .withDisableReplicatedStorageForGIN(schemaChangeData.isDisableReplicatedStorageForGIN())
@@ -4550,6 +5486,23 @@ public class SchemaChangeHandler extends AlterHandler {
     }
 
     /**
+     * Replays the leader's release of a job's history schema. Idempotent, and skips a job that is gone or has no
+     * history schema; never writes the journal.
+     */
+    public void replayReleaseHistorySchema(ReleaseAlterJobHistorySchemaLog log) {
+        AlterJobV2 job = alterJobsV2.get(log.getJobId());
+        Optional<OlapTableHistorySchema> historySchema = job == null ? Optional.empty() : job.getHistorySchema();
+        if (historySchema.isEmpty()) {
+            LOG.info("skip replaying the release of the history schema of alter job {}, db {}, table {}: "
+                    + "the job or its history schema does not exist", log.getJobId(), log.getDbId(), log.getTableId());
+            return;
+        }
+        historySchema.get().setExpire();
+        LOG.info("replay releasing the history schema of alter job {}, db {}, table {}",
+                log.getJobId(), log.getDbId(), log.getTableId());
+    }
+
+    /**
      * Retrieves a historical schema version for the specified table and schema ID.
      * <p>
      * Note: This method searches through all jobs to find a matching schema, which is acceptable when the
@@ -4568,12 +5521,7 @@ public class SchemaChangeHandler extends AlterHandler {
             if (alterJob.getDbId() != dbId || alterJob.getTableId() != tableId) {
                 continue;
             }
-            OlapTableHistorySchema historySchema = null;
-            if (alterJob instanceof SchemaChangeJobV2) {
-                historySchema = ((SchemaChangeJobV2) alterJob).getHistorySchema().orElse(null);
-            } else if (alterJob instanceof LakeTableAsyncFastSchemaChangeJob) {
-                historySchema = ((LakeTableAsyncFastSchemaChangeJob) alterJob).getHistorySchema().orElse(null);
-            }
+            OlapTableHistorySchema historySchema = alterJob.getHistorySchema().orElse(null);
             if (historySchema != null) {
                 Optional<SchemaInfo> schemaInfo = historySchema.getSchemaBySchemaId(schemaId);
                 if (schemaInfo.isPresent()) {
@@ -4632,13 +5580,16 @@ public class SchemaChangeHandler extends AlterHandler {
         if (!table.isCloudNativeTable() || !table.isRangeDistribution()) {
             return false;
         }
-        // Range-colocate and AUTO_INCREMENT-key tables stay rejected (returning false here keeps the
-        // existing range-distribution rejection on both the reorder and keyness-flip paths). A colocate
-        // table's tablets must stay range-aligned with its ColocateRangeMgr expected ranges; the rewrite
-        // samples a fresh K-tablet layout independently, which would desync colocate scan/join routing
-        // after the flip. AUTO_INCREMENT columns are likewise out of scope for the re-route.
-        if (GlobalStateMgr.getCurrentState().getColocateTableIndex().isColocateTable(table.getId())
-                || table.hasAutoIncrementColumn()) {
+        // A table in a range colocate group is routed as well: the job builder rejects a new routing key
+        // that does not start with the group's colocate columns (checkRangeColocatePrefix). A table whose
+        // colocate_with is set but that is in no range colocate group is not routed, which keeps the
+        // range-distribution rejection for it (hasColocateWithOutsideRangeColocateGroup).
+        // AUTO_INCREMENT is rejected only for a PRIMARY KEY table whose AUTO_INCREMENT column is a non-key
+        // column: a partial update that omits it allocates ids per tablet, so during the job a new key
+        // would get one id in the base index and another in the shadow index, and the row's id would change
+        // at the flip. Other AUTO_INCREMENT tables are safe: the sink fills the value once per row before
+        // fan-out, and the rewrite copies existing values verbatim.
+        if (hasColocateWithOutsideRangeColocateGroup(table) || hasNonKeyAutoIncrementColumnOnPrimaryKey(table)) {
             return false;
         }
         // Tables with user rollup / synchronous-MV indexes beyond the base index are not eligible:
@@ -4650,21 +5601,37 @@ public class SchemaChangeHandler extends AlterHandler {
         // NOTE: PRIMARY_KEYS range-distribution tables are intentionally NOT excluded. The rewrite is
         // designed to support them -- the op_write->op_schema_change@W conversion plus version-ordered
         // vlog replay gives PK/UNIQUE/AGG-REPLACE newer-wins (see the P1b design's "PK flip at
-        // base_version = W" correctness obligation). PK column keyness is fixed (no MODIFY-COLUMN
-        // keyness flip is possible), so only the sort-key-reorder path can route a PK table.
+        // base_version = W" correctness obligation). A PK key column cannot be demoted
+        // (resolveModifyColumnKeyness keeps it a key), but a value column CAN be promoted to one, so
+        // the MODIFY COLUMN path can route a PK table too -- modifyColumnShiftsRangeSortKey turns that
+        // down for an index whose ORDER BY differs from its primary key, which is the only PK shape
+        // the rewrite cannot sample boundaries for.
         if (clause instanceof ReorderColumnsClause) {
             // A sort-key reorder (ALTER TABLE ... ORDER BY with fewer columns than the base schema)
             // always shifts the range sort key. A full-schema reorder is handled on a different path
             // and is not a range-rewrite.
-            return ((ReorderColumnsClause) clause).getColumnsByPos().size() != table.getBaseSchema().size();
+            if (((ReorderColumnsClause) clause).getColumnsByPos().size() == table.getBaseSchema().size()) {
+                return false;
+            }
+            // ... with one exception. A primary-key table routes by its primary key, never by its
+            // ORDER BY -- see MetaUtils#getRangeDistributionColumns. The rewrite samples the new
+            // boundaries over the NEW sort key, so a reorder that leaves the sort key differing from
+            // the primary key would store ranges in sort-key space while every writer and pruner
+            // resolves them in primary-key space, misrouting writes and pruning away live rows.
+            // Fall through to the range-distribution rejection below instead. Reaching that shape means
+            // creating the table that way, where CreateTableAnalyzer settles the sort key against a
+            // freshly sampled layout; ALTER would instead reinterpret ranges already on disk.
+            return !reorderSeparatesSortKeyFromPrimaryKey(table, (ReorderColumnsClause) clause);
         }
         if (clause instanceof ModifyColumnClause) {
-            return modifyColumnShiftsRangeSortKey(table, (ModifyColumnClause) clause);
+            ModifyColumnClause modifyClause = (ModifyColumnClause) clause;
+            return modifyColumnShiftsRangeSortKey(table, modifyClause)
+                    || modifyColumnWidensRangeSortKeyIntType(table, modifyClause);
         }
         if (clause instanceof DropColumnClause) {
             String dropCol = ((DropColumnClause) clause).getColName();
             long baseIndexMetaId = table.getBaseIndexMetaId();
-            return MetaUtils.getRangeDistributionColumns(table, baseIndexMetaId).stream()
+            return MetaUtils.getPhysicalSortKeyColumns(table, baseIndexMetaId).stream()
                     .anyMatch(c -> c.getName().equalsIgnoreCase(dropCol));
         }
         if (clause instanceof AddColumnClause) {
@@ -4678,6 +5645,49 @@ public class SchemaChangeHandler extends AlterHandler {
     }
 
     /**
+     * Whether this is a range-distributed primary-key table whose ORDER BY key differs from its primary
+     * key. Both the range and the primary-key tests live inside {@link MetaUtils#hasSeparateSortKey},
+     * so a HASH-distributed primary-key table with a separate ORDER BY -- long supported, unaffected by
+     * any of this -- cannot be caught by re-deriving the condition slightly differently here.
+     */
+    private static boolean isSeparateSortKeyRangePrimaryKey(OlapTable olapTable) {
+        return MetaUtils.hasSeparateSortKey(olapTable, olapTable.getBaseIndexMetaId());
+    }
+
+    /**
+     * Whether this reorder would leave a primary-key table's sort key different from its primary key.
+     *
+     * <p>Non-primary-key tables always answer false: their tablet boundaries follow the sort key, so a
+     * reorder is exactly what the rewrite is for. Only a primary-key table has two distinct key spaces
+     * to disagree about.
+     */
+    private static boolean reorderSeparatesSortKeyFromPrimaryKey(OlapTable table, ReorderColumnsClause clause) {
+        if (table.getKeysType() != KeysType.PRIMARY_KEYS) {
+            return false;
+        }
+        List<Column> baseSchema = table.getBaseSchema();
+        List<Integer> primaryKeyIdxes = new ArrayList<>();
+        for (int i = 0; i < baseSchema.size(); ++i) {
+            if (baseSchema.get(i).isKey()) {
+                primaryKeyIdxes.add(i);
+            }
+        }
+        // Mirrors MetaUtils#usesPrimaryKeyForRange, which compares the stored sort-key indexes against
+        // the key columns in schema order. An unresolvable name is left out and so reads as different,
+        // which keeps the rejecting answer -- processModifySortKeyColumn reports the bad name itself.
+        List<Integer> newSortKeyIdxes = new ArrayList<>();
+        for (String columnName : clause.getColumnsByPos()) {
+            for (int i = 0; i < baseSchema.size(); ++i) {
+                if (baseSchema.get(i).getName().equalsIgnoreCase(columnName)) {
+                    newSortKeyIdxes.add(i);
+                    break;
+                }
+            }
+        }
+        return !primaryKeyIdxes.equals(newSortKeyIdxes);
+    }
+
+    /**
      * Whether adding {@code columnDef} would join a key-derived range sort key: the added column
      * resolves to a KEY column (explicit {@code KEY}, or on AGG a no-aggregate column auto-promoted to
      * key -- mirrors {@link #resolveModifyColumnKeyness}), AND the base index's range sort key is
@@ -4687,12 +5697,16 @@ public class SchemaChangeHandler extends AlterHandler {
      */
     private static boolean addTouchesKeyDerivedRangeSortKey(OlapTable table, ColumnDef columnDef) {
         long baseIndexMetaId = table.getBaseIndexMetaId();
+        // Mirrors the implicit-key rule in addColumnInternal's AGG_KEYS branch. That branch now rejects
+        // the no-agg-no-KEY shape unless allow_implicit_key_column_in_agg_add_column is set, and it
+        // throws before this routing decision has any effect, so this predicate stays as-is. Keep the
+        // two in sync if either changes.
         boolean addedIsKey = columnDef.isKey()
                 || (table.getKeysType() == KeysType.AGG_KEYS && columnDef.getAggregateType() == null);
         if (!addedIsKey) {
             return false;
         }
-        List<String> sortKeyNames = MetaUtils.getRangeDistributionColumns(table, baseIndexMetaId).stream()
+        List<String> sortKeyNames = MetaUtils.getPhysicalSortKeyColumns(table, baseIndexMetaId).stream()
                 .map(Column::getName).collect(Collectors.toList());
         List<String> keyColumnNames = table.getSchemaByIndexMetaId(baseIndexMetaId).stream()
                 .filter(Column::isKey).map(Column::getName).collect(Collectors.toList());
@@ -4705,6 +5719,8 @@ public class SchemaChangeHandler extends AlterHandler {
      * modified column's key bit is flipped, then compared with the current sort key (mirroring how
      * {@link MetaUtils#getRangeDistributionColumns(OlapTable, long)} resolves the sort key from the
      * index's {@code sortKeyIdxes}, or from the key columns when no explicit sort key is set).
+     *
+     * <p>Always false for an index whose ORDER BY differs from its primary key -- see the guard below.
      */
     private static boolean modifyColumnShiftsRangeSortKey(OlapTable table, ModifyColumnClause clause) {
         long baseIndexMetaId = table.getBaseIndexMetaId();
@@ -4736,6 +5752,19 @@ public class SchemaChangeHandler extends AlterHandler {
             // bypassing those validations when a keyness flip is bundled with another change.
             return false;
         }
+        if (MetaUtils.hasSeparateSortKey(table, baseIndexMetaId)) {
+            // This index routes by its primary key while its ORDER BY says something else, so a
+            // key-derived "after" sort key is not what routing would use, and the two sides below
+            // would be comparing ORDER BY names against primary-key names -- never equal, i.e. every
+            // pure keyness flip would look like a shift. Routing one here would be worse than the
+            // false positive: createRangeRewriteJob(List<Column>) passes sortKeyIdxes = null on the
+            // documented assumption that no explicit sort key pins the column positions, so the
+            // rewrite would silently drop the table's ORDER BY. Say no, and the caller's explicit
+            // "MODIFY COLUMN that changes keyness is not supported" reject stands -- the same answer
+            // reorderSeparatesSortKeyFromPrimaryKey gives for the reorder path, for the same reason.
+            return false;
+        }
+        // Past that guard the two resolvers agree, so this reads the same key space as the candidate.
         List<String> currentSortKeyNames = MetaUtils.getRangeDistributionColumns(table, baseIndexMetaId).stream()
                 .map(Column::getName).collect(Collectors.toList());
         Map<String, Boolean> keynessOverride = Map.of(columnName, newIsKey);
@@ -4743,6 +5772,123 @@ public class SchemaChangeHandler extends AlterHandler {
                         keynessOverride).stream()
                 .map(Column::getName).collect(Collectors.toList());
         return !currentSortKeyNames.equals(candidateSortKeyNames);
+    }
+
+    /**
+     * Whether a MODIFY COLUMN widens an integer column that is in the base index's range sort key, with
+     * everything else about the column unchanged -- an order-preserving type widen that keeps every key
+     * value logically identical. Such a change is routed to {@link LakeRangeRewriteSchemaChangeJob},
+     * which rewrites the data into the wider type (the on-disk short-key index / segment metadata / range
+     * boundaries are re-derived at the wide type, so there is no mixed-width state to reconcile).
+     *
+     * <p>Eligible iff ALL of: the clause has no position move ({@code getColPos() == null}) and no rollup
+     * target -- the rewrite builder preserves the existing positional {@code sortKeyIdxes}, so a move
+     * would mis-map the sort key, and a {@link Column} comparison cannot observe position; the table is
+     * not PRIMARY_KEYS; the modified column is in the range sort key; and the resolved modified column
+     * differs from the original ONLY in the type ({@link Column#differsOnlyInType}, so keyness /
+     * nullability / default / aggregation / generated status are all unchanged, and generated columns are
+     * excluded on both sides), where the type change is an in-scope integer widen
+     * ({@link #isInScopeIntegerWiden}). A bundled nullability relaxation or default change, a generated
+     * column, or a position move therefore is NOT a pure widen and keeps its current (reject) behavior --
+     * finalAnalyze does not reject those on its own.
+     */
+    private static boolean modifyColumnWidensRangeSortKeyIntType(OlapTable table, ModifyColumnClause clause) {
+        // A position move, rollup target, or column properties are real changes beyond a pure type widen;
+        // the rewrite builder consumes only the resolved schema + preserved sort key, so reject them here
+        // (a Column comparison cannot observe them). Mirrors the guards in isCommentOnlyModification.
+        if (clause.getColPos() != null || clause.getRollupName() != null
+                || (clause.getProperties() != null && !clause.getProperties().isEmpty())) {
+            return false;
+        }
+        if (table.getKeysType() == KeysType.PRIMARY_KEYS) {
+            return false;
+        }
+        long baseIndexMetaId = table.getBaseIndexMetaId();
+        MaterializedIndexMeta indexMeta = table.getIndexMetaByMetaId(baseIndexMetaId);
+        if (indexMeta == null) {
+            return false;
+        }
+        String columnName = clause.getColumnDef().getName();
+        Column oriColumn = null;
+        for (Column column : indexMeta.getSchema()) {
+            if (column.getName().equalsIgnoreCase(columnName)) {
+                oriColumn = column;
+                break;
+            }
+        }
+        if (oriColumn == null) {
+            return false;
+        }
+        boolean inRangeSortKey = MetaUtils.getPhysicalSortKeyColumns(table, baseIndexMetaId).stream()
+                .anyMatch(c -> c.getName().equalsIgnoreCase(columnName));
+        if (!inRangeSortKey) {
+            return false;
+        }
+        Column modColumn = buildColumnInternal(clause.getColumnDef(), table);
+        if (oriColumn.isGeneratedColumn() || modColumn.isGeneratedColumn()) {
+            return false;
+        }
+        // Resolve the modified column's keyness exactly as processModifyColumn does before comparing:
+        // AGG_KEYS promotes a no-aggregation column to KEY, so `MODIFY COLUMN k BIGINT` (no KEY spelled)
+        // on an AGG table is still a pure key-type widen. Without this, the raw ColumnDef keyness would
+        // make differsOnlyInType spuriously reject it.
+        modColumn.setIsKey(resolveModifyColumnKeyness(table, clause.getColumnDef(), oriColumn));
+        return oriColumn.differsOnlyInType(modColumn)
+                && isInScopeIntegerWiden(oriColumn.getPrimitiveType(), modColumn.getPrimitiveType());
+    }
+
+    /**
+     * Whether {@code mod} is a strictly wider integer type than {@code ori}, within the in-scope integer
+     * family TINYINT &lt; SMALLINT &lt; INT &lt; BIGINT. LARGEINT is intentionally excluded (it crosses the
+     * FE {@code IntVariant} -&gt; {@code LargeIntVariant} boundary), as are all non-integer types.
+     */
+    private static boolean isInScopeIntegerWiden(PrimitiveType ori, PrimitiveType mod) {
+        int a = integerWidenRank(ori);
+        int b = integerWidenRank(mod);
+        return a > 0 && b > 0 && b > a;
+    }
+
+    private static int integerWidenRank(PrimitiveType type) {
+        if (type == null) {
+            return -1;
+        }
+        switch (type) {
+            case TINYINT:
+                return 1;
+            case SMALLINT:
+                return 2;
+            case INT:
+                return 3;
+            case BIGINT:
+                return 4;
+            default:
+                return -1;
+        }
+    }
+
+    /**
+     * Build a {@link LakeRangeRewriteSchemaChangeJob} for an in-scope integer widen of a range sort-key
+     * column (see {@link #modifyColumnWidensRangeSortKeyIntType}). Unlike the keyness-flip builder
+     * {@link #createRangeRewriteJob(Database, OlapTable, List)}, this does NOT strip the shadow name
+     * prefix (the widened column stays {@code __starrocks_shadow_}-prefixed so InsertPlanner materializes
+     * it as {@code CAST(origin AS widetype)}) and does NOT re-derive the sort key from key columns:
+     * a widen changes no key membership/order, so the table's EXISTING base-index sort key
+     * ({@code sortKeyIdxes}/{@code sortKeyUniqueIds}) is preserved verbatim (unique-ids/positions survive
+     * a MODIFY), including a divergent explicit {@code ORDER BY}. The short-key count is recomputed for
+     * the widened schema (a wider trailing key can shrink the short-key budget).
+     */
+    private AlterJobV2 createRangeRewriteJobForKeyWiden(Database db, OlapTable olapTable, List<Column> newSchema)
+            throws StarRocksException {
+        Preconditions.checkState(newSchema != null, "range-rewrite widen: missing new schema for base index");
+        long baseIndexMetaId = olapTable.getBaseIndexMetaId();
+        MaterializedIndexMeta indexMeta = olapTable.getIndexMetaByMetaId(baseIndexMetaId);
+        List<Integer> sortKeyIdxes = indexMeta.getSortKeyIdxes();
+        List<Integer> sortKeyUniqueIds = indexMeta.getSortKeyUniqueIds();
+        short shortKeyColumnCount = (sortKeyIdxes != null)
+                ? GlobalStateMgr.calcShortKeyColumnCount(newSchema, null, sortKeyIdxes)
+                : GlobalStateMgr.calcShortKeyColumnCount(newSchema, null);
+        return buildRangeRewriteJob(db, olapTable, baseIndexMetaId, newSchema, olapTable.getKeysType(),
+                sortKeyIdxes, sortKeyUniqueIds, shortKeyColumnCount);
     }
 
     /**
@@ -4807,6 +5953,129 @@ public class SchemaChangeHandler extends AlterHandler {
         return columnDef.isKey();
     }
 
+    private static boolean hasNonKeyAutoIncrementColumnOnPrimaryKey(OlapTable table) {
+        return table.getKeysType() == KeysType.PRIMARY_KEYS
+                && table.getBaseSchema().stream().anyMatch(c -> c.isAutoIncrement() && !c.isKey());
+    }
+
+    /**
+     * Whether {@code resolved} -- the {@link SchemaChangeData} produced by {@link #finalAnalyze} --
+     * describes a metadata-only trailing key-column add on a shared-data range-distribution table: the
+     * new column's value is a constant/NULL sentinel appended after every existing range sort-key
+     * column, so existing tablet range boundaries stay valid without a data rewrite. Self-contained:
+     * computed entirely from the resolved schema, independent of {@link #needsRangeRewriteSchemaChange}
+     * (which routes a broader set of key changes to the K-tablet rewrite job).
+     *
+     * <p>Eligible iff ALL of:
+     * <ul>
+     *   <li>the table is a shared-data (cloud-native) range-distribution table;</li>
+     *   <li>the table has exactly one index meta (no rollup / synchronous MV);</li>
+     *   <li>the table has no temp partitions (a table in a range colocate group is eligible: appending
+     *       the same NULL sentinel to every tablet bound keeps each tablet inside its colocate range);</li>
+     *   <li>the table's keysType is DUP_KEYS, AGG_KEYS, or UNIQUE_KEYS (not PRIMARY_KEYS);</li>
+     *   <li>the base index's resolved schema adds one or more brand-new key columns (unique ids not
+     *       present in the current live schema -- excludes promoting an existing value column to key),
+     *       each whose default is constant or NULL (not auto-increment, not generated, not a variable
+     *       expression default such as {@code uuid()});</li>
+     *   <li>the base index's resolved schema's key columns form a contiguous leading prefix;</li>
+     *   <li>the resolved (candidate) effective sort key -- resolved with {@link
+     *       MetaUtils#resolveEffectiveSortKeyColumns} -- equals the current effective sort key plus
+     *       those new columns trailing at the end, in add order.</li>
+     * </ul>
+     */
+    @VisibleForTesting
+    static boolean isMetadataOnlyTrailingKeyAdd(SchemaChangeData resolved) {
+        OlapTable table = resolved.getTable();
+        if (!table.isCloudNativeTable() || !table.isRangeDistribution()) {
+            return false;
+        }
+        if (table.getIndexMetaIdToMeta().size() != 1) {
+            return false;
+        }
+        if (table.existTempPartitions()) {
+            return false;
+        }
+        KeysType keysType = table.getKeysType();
+        if (keysType != KeysType.DUP_KEYS && keysType != KeysType.AGG_KEYS && keysType != KeysType.UNIQUE_KEYS) {
+            return false;
+        }
+
+        long baseIndexMetaId = table.getBaseIndexMetaId();
+        List<Column> newSchema = resolved.getNewIndexMetaIdToSchema().get(baseIndexMetaId);
+        if (newSchema == null) {
+            return false;
+        }
+        // Key columns must form a contiguous leading prefix; a metadata-only classification must not
+        // bypass this invariant.
+        boolean sawValue = false;
+        for (Column column : newSchema) {
+            if (column.isKey()) {
+                if (sawValue) {
+                    return false;
+                }
+            } else {
+                sawValue = true;
+            }
+        }
+
+        List<Column> oldSchema = table.getSchemaByIndexMetaId(baseIndexMetaId);
+        Set<Integer> oldUniqueIds = new HashSet<>();
+        for (Column column : oldSchema) {
+            oldUniqueIds.add(column.getUniqueId());
+        }
+        // Collect the brand-new columns (unique id not in the live schema), in schema order.
+        List<Column> newColumns = new ArrayList<>();
+        for (Column column : newSchema) {
+            if (!oldUniqueIds.contains(column.getUniqueId())) {
+                newColumns.add(column);
+            }
+        }
+        // The metadata-only route adds one or more columns, and EVERY added column must be a trailing
+        // sort key with a constant/NULL default. A batch that co-adds a value column (needs
+        // materialization) or a key column with an auto-increment / generated / variable default must
+        // fall through to the data-rewrite path, which materializes them; classifying it as
+        // metadata-only would install the new schema without materializing those values for existing
+        // rows. Requiring newSchema.size() == oldSchema.size() + newColumns.size() also rejects any
+        // concurrent column drop.
+        if (newColumns.isEmpty() || newSchema.size() != oldSchema.size() + newColumns.size()) {
+            return false;
+        }
+        for (Column column : newColumns) {
+            if (!column.isKey() || column.isAutoIncrement() || column.isGeneratedColumn()
+                    || column.getDefaultValueType() == Column.DefaultValueType.VARY) {
+                return false;
+            }
+        }
+
+        MaterializedIndexMeta oldIndexMeta = table.getIndexMetaByMetaId(baseIndexMetaId);
+        List<Column> oldSortKey = MetaUtils.resolveEffectiveSortKeyColumns(oldSchema,
+                oldIndexMeta.getSortKeyUniqueIds(), oldIndexMeta.getSortKeyIdxes());
+        List<Column> newSortKey = MetaUtils.resolveEffectiveSortKeyColumns(newSchema,
+                resolved.getSortKeyUniqueIds(), resolved.getSortKeyIdxes());
+        // The new sort key must be the old sort key with exactly the new columns appended as a trailing
+        // block, in add order.
+        if (newSortKey.size() != oldSortKey.size() + newColumns.size()) {
+            return false;
+        }
+        // Keep the metadata-only route within the arity the BE range channel supports (kMaxRangeSortKeyArity
+        // = 128 in be/src/storage/lake/tablet_range_helper.cpp); a larger sort key must fall through to the
+        // K-tablet rewrite instead of being rejected at BE apply.
+        if (newSortKey.size() > 128) {
+            return false;
+        }
+        for (int i = 0; i < oldSortKey.size(); i++) {
+            if (oldSortKey.get(i).getUniqueId() != newSortKey.get(i).getUniqueId()) {
+                return false;
+            }
+        }
+        for (int j = 0; j < newColumns.size(); j++) {
+            if (newSortKey.get(oldSortKey.size() + j).getUniqueId() != newColumns.get(j).getUniqueId()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
      * Reject the operation if the named column belongs to the range-
      * distribution sort-key column set of the given index.
@@ -4827,11 +6096,13 @@ public class SchemaChangeHandler extends AlterHandler {
         boolean isInRangeSortKey = rangeSortKeyColumns.stream()
                 .anyMatch(column -> column.getName().equalsIgnoreCase(columnName));
         if (isInRangeSortKey) {
+            String index = indexMetaId == olapTable.getBaseIndexMetaId() ? ""
+                    : " Index: " + olapTable.getIndexNameByMetaId(indexMetaId);
             throw new DdlException(operation +
                 " on a sort-key column is not supported on tables with " +
                 "range distribution, because it would change the column set " +
                 "or type/semantics that the existing range tablet boundary " +
-                "values were recorded under. Column: " + columnName);
+                "values were recorded under. Column: " + columnName + index);
         }
     }
 

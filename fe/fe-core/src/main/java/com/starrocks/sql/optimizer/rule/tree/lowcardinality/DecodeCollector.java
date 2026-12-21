@@ -23,17 +23,15 @@ import com.starrocks.catalog.AggregateFunction;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ColumnAccessPath;
 import com.starrocks.catalog.FunctionSet;
-import com.starrocks.catalog.HiveTable;
-import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PhysicalPartition;
-import com.starrocks.catalog.Table;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
 import com.starrocks.common.util.UnionFind;
-import com.starrocks.connector.hive.HiveStorageFormat;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.ast.AggregateType;
+import com.starrocks.sql.ast.JoinOperator;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptExpressionVisitor;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
@@ -48,11 +46,9 @@ import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalCTEConsumeOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalCTEProduceOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHashAggregateOperator;
-import com.starrocks.sql.optimizer.operator.physical.PhysicalHiveScanOperator;
-import com.starrocks.sql.optimizer.operator.physical.PhysicalIcebergScanOperator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalHashJoinOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalJoinOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalOlapScanOperator;
-import com.starrocks.sql.optimizer.operator.physical.PhysicalScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalSetOperation;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalTableFunctionOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalTopNOperator;
@@ -76,11 +72,9 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorVisitor;
 import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
 import com.starrocks.sql.optimizer.rule.tree.JsonPathRewriteRule;
 import com.starrocks.sql.optimizer.statistics.CacheDictManager;
-import com.starrocks.sql.optimizer.statistics.CacheRelaxDictManager;
 import com.starrocks.sql.optimizer.statistics.ColumnDict;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.IDictManager;
-import com.starrocks.sql.optimizer.statistics.IRelaxDictManager;
 import com.starrocks.thrift.TAccessPathType;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.StructType;
@@ -96,12 +90,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.LongPredicate;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
-import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT;
-import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT_DEFAULT;
 
 /*
  * For compute all string columns that can benefit from low-cardinality optimization by bottom-up
@@ -190,6 +183,12 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
     private final UnionDictionaryManager unionDictionaryManager;
 
     private final Map<Integer, DecodeInfo> cteDecodeInfo = Maps.newHashMap();
+    // CTE consume's DecodeInfo, per CTE id
+    private final Map<Integer, List<DecodeInfo>> cteConsumeDecodeInfos = Maps.newHashMap();
+    // CTE consumer string column -> the producer column it reads
+    private final Map<Integer, Integer> cteConsumerToProducerColumns = Maps.newHashMap();
+    // CTE producer string columns decoded at the CTE produce, because a consumer column can't stay encoded
+    private final ColumnRefSet cteProduceDecodeColumns = new ColumnRefSet();
 
     // operators which are the children of Match operator
     private final ColumnRefSet matchChildren = new ColumnRefSet();
@@ -201,12 +200,39 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
     // check if there is a blocking node in plan
     private boolean canBlockingOutput = false;
 
+    // Populated only in query-dump capture mode: the per-column global dicts accepted at OLAP scan level. The
+    // rule commits these to the dump after the rewrite is confirmed to apply, so the captured dict is exactly
+    // the one the plan uses (see LowCardinalityRewriteRule).
+    private final boolean captureGlobalDictForDump;
+    private final List<CapturedGlobalDict> capturedGlobalDicts = Lists.newArrayList();
+
+    public static class CapturedGlobalDict {
+        public final OlapTable table;
+        public final String columnName;
+        public final ColumnDict dict;
+
+        public CapturedGlobalDict(OlapTable table, String columnName, ColumnDict dict) {
+            this.table = table;
+            this.columnName = columnName;
+            this.dict = dict;
+        }
+    }
+
     public DecodeCollector(SessionVariable session, boolean isQuery) {
+        this(session, isQuery, false);
+    }
+
+    public DecodeCollector(SessionVariable session, boolean isQuery, boolean captureGlobalDictForDump) {
         this.sessionVariable = session;
         this.isQuery = isQuery;
+        this.captureGlobalDictForDump = captureGlobalDictForDump;
         unionDictionaryManager = new UnionDictionaryManager(
                 sessionVariable, stringRefToDefineExprMap, globalDicts, joinEqColumnGroupIds);
         structManager = new StructManager(sessionVariable.isEnableStructLowCardinalityOptimize());
+    }
+
+    public List<CapturedGlobalDict> getCapturedGlobalDicts() {
+        return capturedGlobalDicts;
     }
 
     public void collect(OptExpression root, DecodeContext context) {
@@ -215,12 +241,17 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
         initContext(context);
     }
 
+    // A MATCH reads its column as a string in the storage layer, so the rewrite must not hand it dict codes. A column
+    // the scan reads with a global dict stays a string for the MATCH (initContext skips it); a column no dict column
+    // defines is never encoded. Only a column defined on a dict column elsewhere, such as through a view's
+    // projection, cannot be kept a string: then the rewrite is skipped altogether.
     public boolean isValidMatchChildren() {
-        if (matchChildren.isEmpty()) {
-            return true;
+        for (int cid : matchChildren.getColumnIds()) {
+            if (!scanColumnRefSet.contains(cid) && stringRefToDefineExprMap.containsKey(cid)) {
+                return false;
+            }
         }
-
-        return scanColumnRefSet.containsAll(matchChildren);
+        return true;
     }
 
     private void fillDisableStringColumns() {
@@ -231,9 +262,19 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
         // a = upper(b) b = upper(c)
         // a -> set(b, c)
 
+        // A producer column whose dictionary is merged into a UNION ALL dictionary can't be decoded at the CTE produce
+        // alone (the other UNION branches would stay encoded): keep its consumer -> producer edges in the closure.
+        Set<Integer> mergedUnionDictColumns = unionDictionaryManager.getMergedDictColumnIds();
+        cteConsumerToProducerColumns.values().removeIf(producer ->
+                mergedUnionDictColumns.contains(unionDictionaryManager.getSourceDictionaryColumnId(producer)));
+
         Map<Integer, Set<Integer>> dependencyStringIds = Maps.newHashMap();
         // build dependencies from project exprs
         this.stringRefToDefineExprMap.forEach((k, v) -> {
+            // CTE consumer -> producer edges are resolved by disableCTEConsumerColumns
+            if (cteConsumerToProducerColumns.containsKey(k)) {
+                return;
+            }
             for (ColumnRefOperator columnRef : v.getColumnRefs()) {
                 dependencyStringIds.computeIfAbsent(columnRef.getId(), x -> Sets.newHashSet());
                 final int cid = columnRef.getId();
@@ -287,6 +328,57 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
         for (int columnId : disableRewriteStringColumns.getColumnIds()) {
             unionFind.getEquivGroup(columnId).forEach(disableRewriteStringColumns::union);
         }
+        disableCTEConsumerColumns(unionFind);
+    }
+
+    // A CTE consumer column only copies its producer column. If the producer column is disabled, the consumer
+    // column is disabled too. If only the consumer column is disabled (e.g. it is a shuffle join key), keep the
+    // producer column encoded inside the CTE and decode it at the CTE produce; then every consumer of that
+    // producer column reads strings.
+    private void disableCTEConsumerColumns(UnionFind<Integer> unionFind) {
+        boolean changed = true;
+        while (changed) {
+            changed = false;
+            for (Map.Entry<Integer, Integer> entry : cteConsumerToProducerColumns.entrySet()) {
+                int consumer = entry.getKey();
+                int producer = entry.getValue();
+                if (disableRewriteStringColumns.contains(producer) || cteProduceDecodeColumns.contains(producer)) {
+                    if (!disableRewriteStringColumns.contains(consumer)) {
+                        disableRewriteStringColumns.union(consumer);
+                        unionFind.getEquivGroup(consumer).forEach(disableRewriteStringColumns::union);
+                        changed = true;
+                    }
+                } else if (disableRewriteStringColumns.contains(consumer)) {
+                    cteProduceDecodeColumns.union(producer);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    private void decodeAtCTEProduce() {
+        cteDecodeInfo.forEach((cteId, produceInfo) -> {
+            ColumnRefSet decodeColumns = produceInfo.outputStringColumns.clone();
+            decodeColumns.intersect(cteProduceDecodeColumns);
+            if (decodeColumns.isEmpty()) {
+                return;
+            }
+            produceInfo.decodeStringColumns.union(decodeColumns);
+            produceInfo.inputStringColumns.except(decodeColumns);
+            produceInfo.outputStringColumns.except(decodeColumns);
+            // the consumer columns of a decoded producer column read strings
+            ColumnRefSet decodedConsumerColumns = new ColumnRefSet();
+            cteConsumerToProducerColumns.forEach((consumer, producer) -> {
+                if (decodeColumns.contains(producer)) {
+                    decodedConsumerColumns.union(consumer);
+                }
+            });
+            for (DecodeInfo consumeInfo : cteConsumeDecodeInfos.getOrDefault(cteId, List.of())) {
+                consumeInfo.inputStringColumns.except(decodeColumns);
+                consumeInfo.usedStringColumns.except(decodeColumns);
+                consumeInfo.outputStringColumns.except(decodedConsumerColumns);
+            }
+        });
     }
 
     private void mergeJoinEqColumnDicts(Set<Integer> mergedUnionDictColumns) {
@@ -323,7 +415,8 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
         Set<Integer> mergedUnionDictColumns = unionDictionaryManager.getMergedDictColumnIds();
         mergeJoinEqColumnDicts(mergedUnionDictColumns);
         fillDisableStringColumns();
-        unionDictionaryManager.finalizeColumnDictionaries();
+        decodeAtCTEProduce();
+        unionDictionaryManager.finalizeColumnDictionaries(disableRewriteStringColumns);
         context.unionDictionaryManager = unionDictionaryManager;
 
         // choose the profitable string columns
@@ -356,6 +449,7 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
                 context.allStringColumns.add(cid);
             }
         }
+        context.allStringColumns.addAll(unionDictionaryManager.getGeneratedDictionaryIds());
         // resolve depend-on relation:
         // like: b = upper(a), c = lower(b), if we forbidden a, should forbidden b & c too
         stringRefToDefineExprMap.forEach((cid, defineExpr) ->  {
@@ -579,10 +673,12 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
 
             if (info.inputStringColumns.contains(producerCol.getId())) {
                 setDefineExpr(consumerCol, producerCol, 1);
+                cteConsumerToProducerColumns.put(consumerCol.getId(), producerCol.getId());
                 info.outputStringColumns.union(consumerCol);
                 info.usedStringColumns.union(producerCol);
             }
         }
+        cteConsumeDecodeInfos.computeIfAbsent(consume.getCteId(), k -> Lists.newArrayList()).add(info);
         return info;
     }
 
@@ -734,6 +830,15 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
     @Override
     public DecodeInfo visitPhysicalJoin(OptExpression optExpression, DecodeInfo context) {
         PhysicalJoinOperator join = optExpression.getOp().cast();
+        // An outer join outputs NULL for the columns of its null-supplying side on unmatched rows, so a column a
+        // projection below the join set to a string constant is no longer that constant above the join.
+        JoinOperator joinType = join.getJoinType();
+        if (joinType.isRightOuterJoin() || joinType.isFullOuterJoin()) {
+            unionDictionaryManager.removeConstants(optExpression.getChildOutputColumns(0));
+        }
+        if (joinType.isAnyLeftOuterJoin() || joinType.isFullOuterJoin()) {
+            unionDictionaryManager.removeConstants(optExpression.getChildOutputColumns(1));
+        }
         DecodeInfo result = context.createOutputInfo();
         if (join.getOnPredicate() == null) {
             return result;
@@ -747,8 +852,13 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
 
         DistributionProperty leftDistribution = optExpression.getRequiredProperties().get(0).getDistributionProperty();
         DistributionProperty rightDistribution = optExpression.getRequiredProperties().get(1).getDistributionProperty();
-        // Currently only supports broadcast join.
+        // Only broadcast hash join keeps its ON columns dict-encoded: DecodeRewriter rewrites the ON
+        // predicate to dict refs only in visitPhysicalHashJoin. For any non-hash join (NestLoop, Merge)
+        // the generic rewriter never touches onPredicate, so keeping those ON columns encoded would
+        // leave the onPredicate referencing string refs the dict-encoded scan no longer emits, which
+        // fails planning with "Invalid plan: Input dependency cols check failed".
         if (!sessionVariable.isEnableLowCardinalityOptimizeForJoin() ||
+                !(join instanceof PhysicalHashJoinOperator) ||
                 (leftDistribution.isShuffle() && rightDistribution.isShuffle())) {
             onColumns.getStream().forEach(disableRewriteStringColumns::union);
         } else {
@@ -781,6 +891,32 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
         return visitPhysicalSetOperation(optExpression, context);
     }
 
+    /*
+     * Merge the dictionaries of the columns every UNION ALL branch contributes to one output
+     * position, and return the column whose dictionary the position ends up encoded with: one of
+     * the child columns, or the output column itself when the position is all constants and a
+     * dictionary was generated for it. Returns null when the position cannot be encoded at all.
+     */
+    private ColumnRefOperator mergeUnionDictionaries(List<ColumnRefOperator> childColumns,
+                                                     ColumnRefOperator outputColumn,
+                                                     ColumnRefSet encodableColumns) {
+        boolean isCandidate = childColumns.stream().allMatch(
+                c -> encodableColumns.contains(c) || unionDictionaryManager.isSupportedConstant(c));
+        if (!isCandidate) {
+            return null;
+        }
+        Integer merged = unionDictionaryManager.mergeDictionaries(
+                childColumns.stream().map(ColumnRefOperator::getId).toList(), outputColumn.getId());
+        if (merged == null) {
+            return null;
+        }
+        final int mergedId = merged;
+        if (mergedId == outputColumn.getId()) {
+            return outputColumn;
+        }
+        return childColumns.stream().filter(c -> c.getId() == mergedId).findAny().orElseThrow();
+    }
+
     private DecodeInfo visitPhysicalSetOperation(OptExpression optExpression, DecodeInfo context) {
         if (context.outputStringColumns.isEmpty()) {
             return DecodeInfo.empty();
@@ -791,27 +927,47 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
             Preconditions.checkState(!(dist instanceof HashDistributionSpec));
             DecodeInfo result = DecodeInfo.create();
             result.inputStringColumns.union(context.outputStringColumns);
-            for (int i = 0; i < setOp.getOutputColumnRefOp().size(); ++i) {
-                final int finalI = i;
-                List<ColumnRefOperator> childColumns = setOp.getChildOutputColumns().stream()
-                        .map(l -> l.get(finalI)).toList();
-                List<Integer> childColumnIds = childColumns.stream().map(ColumnRefOperator::getId).toList();
-                boolean isCandidate = childColumns.stream().allMatch(
-                        c -> context.outputStringColumns.contains(c) || unionDictionaryManager.isSupportedConstant(c));
-                ColumnRefOperator outputColumn = setOp.getOutputColumnRefOp().get(i);
-                Integer useChildId;
-                if (isCandidate && (useChildId = unionDictionaryManager.mergeDictionaries(childColumnIds)) != null) {
-                    childColumnIds.stream().filter(context.outputStringColumns::contains).forEach(c -> {
-                        result.usedStringColumns.union(c);
-                        expressionStringRefCounter.put(c, expressionStringRefCounter.getOrDefault(c, 0) + 1);
-                    });
-                    setDefineExpr(outputColumn, childColumns.stream()
-                            .filter(c -> c.getId() == useChildId).findAny().orElseThrow(), 1);
-                    result.outputStringColumns.union(outputColumn);
-                } else {
-                    childColumns.stream().filter(c -> context.outputStringColumns.contains(c))
+            List<ColumnRefOperator> outputColumns = setOp.getOutputColumnRefOp();
+            // childColumns.get(i) holds the column every branch contributes to output position i
+            List<List<ColumnRefOperator>> childColumns = IntStream.range(0, outputColumns.size())
+                    .mapToObj(i -> setOp.getChildOutputColumns().stream().map(l -> l.get(i)).toList())
+                    .toList();
+            // the column whose dictionary output position i is encoded with,
+            // null when the position cannot be dictionary encoded
+            List<ColumnRefOperator> useChildColumns = IntStream.range(0, outputColumns.size())
+                    .mapToObj(i -> mergeUnionDictionaries(childColumns.get(i), outputColumns.get(i),
+                            context.outputStringColumns))
+                    .collect(Collectors.toCollection(Lists::newArrayList));
+
+            // A child column that has to be decoded for one output position cannot stay encoded for
+            // another one: the same column ref would then reach the union as a string on one branch
+            // and as a dictionary code on another. Give up on every position sharing a column with a
+            // position we already gave up on, until the set of decoded columns stops growing.
+            int decodedColumns;
+            do {
+                decodedColumns = result.decodeStringColumns.size();
+                for (int i = 0; i < outputColumns.size(); ++i) {
+                    if (useChildColumns.get(i) != null
+                            && childColumns.get(i).stream().noneMatch(result.decodeStringColumns::contains)) {
+                        continue;
+                    }
+                    useChildColumns.set(i, null);
+                    childColumns.get(i).stream().filter(c -> context.outputStringColumns.contains(c))
                             .forEach(result.decodeStringColumns::union);
                 }
+            } while (decodedColumns != result.decodeStringColumns.size());
+
+            for (int i = 0; i < outputColumns.size(); ++i) {
+                if (useChildColumns.get(i) == null) {
+                    continue;
+                }
+                childColumns.get(i).stream().map(ColumnRefOperator::getId)
+                        .filter(context.outputStringColumns::contains).forEach(c -> {
+                            result.usedStringColumns.union(c);
+                            expressionStringRefCounter.put(c, expressionStringRefCounter.getOrDefault(c, 0) + 1);
+                        });
+                setDefineExpr(outputColumns.get(i), useChildColumns.get(i), 1);
+                result.outputStringColumns.union(outputColumns.get(i));
             }
             result.inputStringColumns.except(result.decodeStringColumns);
             return result;
@@ -948,6 +1104,11 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
         return info;
     }
 
+    private boolean isFirstStageAggregation(CallOperator agg, ColumnRefOperator key) {
+        return !agg.getArguments().isEmpty()
+                && (!(agg.getArguments().get(0) instanceof ColumnRefOperator ref) || ref.getId() != key.getId());
+    }
+
     private boolean shouldProcessAggFunction(CallOperator agg, DecodeInfo info, boolean isFirstStage) {
         ColumnRefSet supportColumns = new ColumnRefSet();
         supportColumns.union(info.getInputStringColumns());
@@ -987,8 +1148,7 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
         ColumnRefSet disableColumns = new ColumnRefSet();
         for (ColumnRefOperator key : aggregate.getAggregations().keySet()) {
             CallOperator agg = aggregate.getAggregations().get(key);
-            final boolean isFirstStage = !agg.getArguments().isEmpty() &&
-                    (!(agg.getArguments().get(0) instanceof ColumnRefOperator ref) || ref.getId() != key.getId());
+            final boolean isFirstStage = isFirstStageAggregation(agg, key);
             if (!shouldProcessAggFunction(agg, info, isFirstStage)) {
                 disableColumns.union(agg.getUsedColumns());
                 disableColumns.union(key);
@@ -998,10 +1158,45 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
             }
         }
 
-        if (!disableColumns.isEmpty()) {
-            info.decodeStringColumns.union(info.inputStringColumns);
-            info.decodeStringColumns.intersect(disableColumns);
-            info.inputStringColumns.except(info.decodeStringColumns);
+        // Judge every function again once the decode set is known, and keep going until nothing
+        // changes. The loop above asks shouldProcessAggFunction about each function in isolation,
+        // against the input columns as they stood BEFORE any disable was known, so a function can be
+        // accepted and then have the column it reads decoded on behalf of a sibling in the same
+        // operator:
+        //
+        //   select g, min(s), group_concat(s, ' ') from t where s is null or s != 'x' group by g
+        //
+        // group_concat is not in LOW_CARD_AGGREGATE_FUNCTIONS, so it decodes `s`; min(s) was already
+        // accepted and stayed registered as producing a dictionary value although its input is now
+        // materialised as strings. The plan then carried min typed INT under a VARCHAR column ref:
+        //
+        //   Invalid plan: the type of arg N: min is defined as VARCHAR, but the actual type is INT
+        //
+        // Re-asking the same question is what makes this safe rather than a second, hand-written
+        // rule: an accepted array_agg disables its own non-string first argument just above, and a
+        // rule phrased as "a function that reads a disabled column is disabled" would switch that
+        // array_agg off, which is the sort-only encoding it is supposed to keep.
+        while (true) {
+            if (!disableColumns.isEmpty()) {
+                info.decodeStringColumns.union(info.inputStringColumns);
+                info.decodeStringColumns.intersect(disableColumns);
+                info.inputStringColumns.except(info.decodeStringColumns);
+            }
+            boolean disableGrew = false;
+            for (ColumnRefOperator key : aggregate.getAggregations().keySet()) {
+                if (disableColumns.contains(key)) {
+                    continue;
+                }
+                CallOperator agg = aggregate.getAggregations().get(key);
+                if (!shouldProcessAggFunction(agg, info, isFirstStageAggregation(agg, key))) {
+                    disableColumns.union(agg.getUsedColumns());
+                    disableColumns.union(key);
+                    disableGrew = true;
+                }
+            }
+            if (!disableGrew) {
+                break;
+            }
         }
 
         info.outputStringColumns.clear();
@@ -1118,6 +1313,7 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
 
         // check dict column
         DecodeInfo info = DecodeInfo.create();
+        List<Pair<ColumnRefOperator, ColumnDict>> dictColumns = Lists.newArrayList();
         for (ColumnRefOperator column : scan.getColRefToColumnMetaMap().keySet()) {
             // Condition 1:
             if (!supportAndEnabledLowCardinalityForScanOperator(column.getType())) {
@@ -1125,6 +1321,14 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
             }
 
             if (!checkComplexTypeInvalid(scan, column)) {
+                continue;
+            }
+
+            // Condition 1.2: an aggregate-state column stores a serialized aggregate state, not the
+            // values its type describes. The BE reads it through the agg state descriptor rather than
+            // through the column type, so it would decode dictionary codes as if they were still the
+            // original values.
+            if (isAggStateColumn(scan, column)) {
                 continue;
             }
 
@@ -1146,8 +1350,16 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
             }
 
             // Condition 3: the varchar column has collected global dict
-            Column columnObj = table.getColumn(column.getName());
-            if (!IDictManager.getInstance().hasGlobalDict(table.getId(), columnObj.getColumnId(), version)) {
+            // Extended json subfield columns are per-query artifacts and are not part of the table schema,
+            // so resolve them through the scan's own map first -- the same source checkExtendedColumn() uses.
+            Column columnObj = scan.getColRefToColumnMetaMap().get(column);
+            if (columnObj == null) {
+                columnObj = table.getColumn(column.getName());
+            }
+            if (columnObj == null) {
+                continue;
+            }
+            if (!IDictManager.getInstance().hasGlobalDict(table, columnObj.getColumnId(), version)) {
                 LOG.debug("{} doesn't have global dict", column.getName());
                 continue;
             }
@@ -1159,8 +1371,23 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
             if (dict.isEmpty()) {
                 continue;
             }
+            dictColumns.add(Pair.create(column, dict.get()));
+        }
 
-            markedAsGlobalDictOpt(info, column, dict.get());
+        // The scan reads the versions the plan's table copy recorded, and BE encodes a value the dict lacks as 0. A dict
+        // collected from a newer state may lack a value those versions hold: one updated or deleted since, whose old
+        // rows a compaction dropped before the dict was collected again. Tested once every dict is fetched.
+        LongPredicate copyOlderThan = table.planningCopyOlderThan(scan.getSelectedPartitionId());
+        for (Pair<ColumnRefOperator, ColumnDict> dictColumn : dictColumns) {
+            ColumnRefOperator column = dictColumn.first;
+            if (copyOlderThan.test(dictColumn.second.getCollectedVersion())) {
+                LOG.debug("{} has a global dict collected after the planning copy", column.getName());
+                continue;
+            }
+            markedAsGlobalDictOpt(info, column, dictColumn.second);
+            if (captureGlobalDictForDump) {
+                capturedGlobalDicts.add(new CapturedGlobalDict(table, column.getName(), dictColumn.second));
+            }
         }
 
         if (info.outputStringColumns.isEmpty()) {
@@ -1170,126 +1397,9 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
         return info;
     }
 
-    private boolean banArrayColumnWithPredicate(PhysicalScanOperator scan, ColumnRefOperator column) {
-        return column.getType().isArrayType() &&
-                scan.getPredicate() != null && scan.getPredicate().getColumnRefs().contains(column);
-    }
-
-    private Pair<Boolean, Optional<ColumnDict>> checkConnectorGlobalDict(PhysicalScanOperator scan, Table table,
-                                                                         ColumnRefOperator column) {
-        // Condition 1:
-        if (!supportAndEnabledLowCardinalityForScanOperator(column.getType())) {
-            return new Pair<>(false, Optional.empty());
-        }
-
-        // Condition 1.1:
-        if (banArrayColumnWithPredicate(scan, column)) {
-            return new Pair<>(false, Optional.empty());
-        }
-
-        // Condition 2: the varchar column is low cardinality string column
-        ColumnStatistic columnStatistic = GlobalStateMgr.getCurrentState().getStatisticStorage()
-                .getConnectorTableStatistics(table, List.of(column.getName())).get(0).getColumnStatistic();
-
-        if (!columnStatistic.isUnknown() &&
-                columnStatistic.getDistinctValuesCount() > CacheDictManager.LOW_CARDINALITY_THRESHOLD) {
-            LOG.debug("{} isn't low cardinality string column", column.getName());
-            return new Pair<>(false, Optional.empty());
-        }
-
-        boolean alwaysCollectDict = sessionVariable.isAlwaysCollectDictOnLake();
-        if (!alwaysCollectDict && !FeConstants.USE_MOCK_DICT_MANAGER && columnStatistic.isUnknown()) {
-            LOG.debug("{} isn't low cardinality string column", column.getName());
-            return new Pair<>(false, Optional.empty());
-        }
-
-        // Condition 3: the varchar column has collected global dict
-        if (!IRelaxDictManager.getInstance().hasGlobalDict(table.getUUID(), column.getName())) {
-            LOG.debug("{} doesn't have global dict", column.getName());
-            return new Pair<>(false, Optional.empty());
-        }
-
-        Optional<ColumnDict> dict = IRelaxDictManager.getInstance().getGlobalDict(table.getUUID(),
-                column.getName());
-        // cache reaches capacity limit, randomly eliminate some keys
-        // then we will get an empty dictionary.
-        if (dict.isEmpty() || dict.get().getVersion() > CacheRelaxDictManager.PERIOD_VERSION_THRESHOLD) {
-            return new Pair<>(false, Optional.empty());
-        }
-        return new Pair<>(true, dict);
-    }
-
-    @Override
-    public DecodeInfo visitPhysicalHiveScan(OptExpression optExpression, DecodeInfo context) {
-        if (!canBlockingOutput || !sessionVariable.isUseLowCardinalityOptimizeOnLake() || !isQuery) {
-            return DecodeInfo.empty();
-        }
-        PhysicalHiveScanOperator scan = optExpression.getOp().cast();
-        HiveTable table = (HiveTable) scan.getTable();
-
-        // only support parquet
-        if (table.getStorageFormat() == null || !table.getStorageFormat().equals(HiveStorageFormat.PARQUET)) {
-            return DecodeInfo.empty();
-        }
-
-        // check dict column
-        DecodeInfo info = DecodeInfo.create();
-        for (ColumnRefOperator column : scan.getColRefToColumnMetaMap().keySet()) {
-            // don't collect partition columns
-            if (table.getPartitionColumnNames().contains(column.getName())) {
-                continue;
-            }
-
-            Pair<Boolean, Optional<ColumnDict>> res = checkConnectorGlobalDict(scan, table, column);
-            if (!res.first) {
-                continue;
-            }
-
-            markedAsGlobalDictOpt(info, column, res.second.get());
-        }
-
-        if (info.outputStringColumns.isEmpty()) {
-            return DecodeInfo.empty();
-        }
-
-        return info;
-    }
-
-    @Override
-    public DecodeInfo visitPhysicalIcebergScan(OptExpression optExpression, DecodeInfo context) {
-        if (!canBlockingOutput || !sessionVariable.isUseLowCardinalityOptimizeOnLake() || !isQuery) {
-            return DecodeInfo.empty();
-        }
-
-        PhysicalIcebergScanOperator scan = optExpression.getOp().cast();
-        IcebergTable table = (IcebergTable) scan.getTable();
-
-        // only support parquet
-        if (!table.getNativeTable().properties().getOrDefault(DEFAULT_FILE_FORMAT, DEFAULT_FILE_FORMAT_DEFAULT).
-                equalsIgnoreCase("parquet")) {
-            return DecodeInfo.empty();
-        }
-
-        // check dict column
-        DecodeInfo info = DecodeInfo.create();
-        for (ColumnRefOperator column : scan.getColRefToColumnMetaMap().keySet()) {
-            if (table.getPartitionColumnNames().contains(column.getName())) {
-                continue;
-            }
-
-            Pair<Boolean, Optional<ColumnDict>> res = checkConnectorGlobalDict(scan, table, column);
-            if (!res.first) {
-                continue;
-            }
-
-            markedAsGlobalDictOpt(info, column, res.second.get());
-        }
-
-        if (info.outputStringColumns.isEmpty()) {
-            return DecodeInfo.empty();
-        }
-
-        return info;
+    private boolean isAggStateColumn(PhysicalOlapScanOperator scan, ColumnRefOperator column) {
+        Column columnMeta = scan.getColRefToColumnMetaMap().get(column);
+        return columnMeta != null && columnMeta.getAggregationType() == AggregateType.AGG_STATE_UNION;
     }
 
     private void markedAsGlobalDictOpt(DecodeInfo info, ColumnRefOperator column, ColumnDict dict) {
@@ -1338,18 +1448,23 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
     }
 
     private void collectPredicate(Operator operator, DecodeInfo info) {
-        if (operator.getPredicate() == null) {
+        List<ScalarOperator> predicates = Lists.newArrayList();
+        if (operator.getPredicate() != null) {
+            predicates.add(operator.getPredicate());
+        }
+        if (predicates.isEmpty()) {
             return;
         }
         DictExpressionCollector dictExpressionCollector = new DictExpressionCollector(info.outputStringColumns,
                 structManager);
-        dictExpressionCollector.collect(operator.getPredicate());
+        predicates.forEach(dictExpressionCollector::collect);
 
         info.outputStringColumns.getStream().forEach(c -> {
             List<ScalarOperator> expressions = dictExpressionCollector.getDictExpressions(c);
             if (!expressions.isEmpty()) {
                 // predicate only translate to string expression
                 stringExpressions.computeIfAbsent(c, l -> Lists.newArrayList()).addAll(expressions);
+                info.usedStringColumns.union(c);
             }
         });
 
@@ -1387,8 +1502,11 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
                 }
 
                 // whole expression support dictionary, define new dict column
-                // only support varchar/array<varchar> column
-                if (exprs.contains(value) && supportLowCardinality(value.getType())) {
+                // only support varchar/array<varchar> column. The output column has to be one too: the JSON path
+                // rewrite assigns the VARCHAR sub-column to the CHAR output of CAST(j->'$.k' AS CHAR), and
+                // DecodeContext does not handle a CHAR dict column
+                if (exprs.contains(value) && supportLowCardinality(value.getType())
+                        && supportLowCardinality(key.getType())) {
                     setDefineExpr(key, value, 0);
                     info.outputStringColumns.union(key.getId());
                 }
@@ -1514,8 +1632,12 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
         }
 
         private ScalarOperator merge(List<ScalarOperator> collectors, ScalarOperator scalarOperator) {
-            if (collectors.stream().anyMatch(s -> s.getType().isArrayType()
-                    || s.getType().isStructType())) {
+            // the result becomes a new dictionary, so it must be a scalar string; the collectors are
+            // BOOLEAN sentinels for constant operands and cannot report the operator's own type
+            Type selfType = scalarOperator.getType();
+            if (selfType.isArrayType() || selfType.isStructType()
+                    || collectors.stream().anyMatch(s -> s.getType().isArrayType()
+                        || s.getType().isStructType())) {
                 return forbidden(collectors, scalarOperator);
             }
             return mergeWithArray(collectors, scalarOperator);
@@ -1590,6 +1712,13 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
                     if (!newChild.isConstant()) {
                         if (newChild.isColumnRef()) {
                             int idx = FunctionSet.NAMED_STRUCT.equals(call.getFnName()) ? i / 2 : i;
+                            // the field has to support low cardinality too, like a projection output: the JSON path
+                            // rewrite passes the VARCHAR sub-column to the CHAR field of
+                            // named_struct('k', CAST(j->'$.k' AS CHAR)), and a CHAR field cannot hold the codes.
+                            // Decode the arguments instead of encoding the struct
+                            if (!supportLowCardinality(structType.getField(idx).getType())) {
+                                return forbidden(newChildren, call);
+                            }
                             fieldMap.put(structType.getField(idx).getName(), (ColumnRefOperator) newChild);
                         }
                     }

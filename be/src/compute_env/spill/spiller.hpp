@@ -240,6 +240,8 @@ Status RawSpillerWriter::flush(RuntimeState* state, MemGuard&& guard) {
         }
 
         if (_spiller->is_cancel() || !_spiller->task_status().ok()) {
+            // The mem table is not written; see the partitioned flush task below.
+            _spiller->update_spilled_task_status(Status::Cancelled("cancelled by pipeline"));
             return CompletionDecided(guarded);
         }
 
@@ -406,19 +408,30 @@ Status PartitionedSpillerWriter::spill(RuntimeState* state, const ChunkPtr& chun
     // the last column was hash column
     auto hash_column = chunk->columns().back();
 
+    Status append_st;
     {
         SCOPED_TIMER(_spiller->metrics().shuffle_timer);
         std::vector<uint32_t> shuffle_result;
         shuffle(shuffle_result, down_cast<SpillHashColumn*>(hash_column->as_mutable_raw_ptr()));
         process_partition_data(chunk, shuffle_result,
-                               [&chunk](SpilledPartition* partition, const std::vector<uint32_t>& selection,
-                                        int32_t from, int32_t size) {
+                               [&chunk, &append_st](SpilledPartition* partition, const std::vector<uint32_t>& selection,
+                                                    int32_t from, int32_t size) {
+                                   if (!append_st.ok()) {
+                                       return;
+                                   }
                                    auto mem_table = partition->spill_writer->mem_table();
-                                   (void)mem_table->append_selective(*chunk, selection.data(), from, size);
+                                   // Do not drop this status: a partition whose append failed holds
+                                   // fewer rows than num_rows claims, and the restore side trusts
+                                   // num_rows.
+                                   append_st = mem_table->append_selective(*chunk, selection.data(), from, size);
+                                   if (!append_st.ok()) {
+                                       return;
+                                   }
                                    partition->mem_size = mem_table->mem_usage();
                                    partition->num_rows += size;
                                });
     }
+    RETURN_IF_ERROR(append_st);
 
     DCHECK_EQ(_spiller->spilled_append_rows(), _partition_rows());
 
@@ -479,6 +492,11 @@ Status PartitionedSpillerWriter::flush(RuntimeState* state, bool is_final_flush,
         RACE_DETECT(detect_flush);
 
         if (_spiller->is_cancel() || !_spiller->task_status().ok()) {
+            // The partitions are not written, yet the completion still lowers running_flush_tasks, so is_full()
+            // turns false while their mem tables stay full. Fail the spiller so the sink cannot spill into them or
+            // flush them again: the flush already ran skew compaction on them, which drops the hash column of a
+            // spiller that is not splittable, and a second compaction would read an aggregate column as the hash.
+            _spiller->update_spilled_task_status(Status::Cancelled("cancelled by pipeline"));
             return CompletionDecided(guarded);
         }
         yield_ctx.time_spent_ns = 0;
