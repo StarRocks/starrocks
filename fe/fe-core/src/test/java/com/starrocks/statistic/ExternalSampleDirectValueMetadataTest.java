@@ -177,6 +177,10 @@ public class ExternalSampleDirectValueMetadataTest extends TableTestBase {
         // a backslash in a name or value is escaped too, so the parsed literal is the name itself
         Assertions.assertEquals("('a=x/b=c\\\\n', 'c\\\\n', 5)",
                 ExternalSampleStatisticsCollectJob.metadataValuesRow("a=x/b=c\\n", 5L, 1, 2, STRING));
+        // a partition name too long for the statistics key is written hashed, its value still read from the name
+        String longName = "a=" + "x".repeat(StatisticUtils.EXTERNAL_PARTITION_NAME_PK_MAX_BYTES) + "/b=v";
+        Assertions.assertEquals("('" + StatisticUtils.toStoredPartitionName(longName) + "', 'v', 5)",
+                ExternalSampleStatisticsCollectJob.metadataValuesRow(longName, 5L, 1, 2, STRING));
         // unknown or empty row count, a value that is not the column's type, a name that does not match the spec
         Assertions.assertNull(ExternalSampleStatisticsCollectJob.metadataValuesRow("k2=17", null, 0, 1, INT));
         Assertions.assertNull(ExternalSampleStatisticsCollectJob.metadataValuesRow("k2=17", 0L, 0, 1, INT));

@@ -290,7 +290,7 @@ public class LogicalTopNOperator extends LogicalOperator {
             return this;
         }
 
-        public LogicalTopNOperator.Builder setOffset(int offset) {
+        public LogicalTopNOperator.Builder setOffset(long offset) {
             builder.offset = offset;
             return this;
         }

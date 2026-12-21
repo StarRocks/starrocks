@@ -94,16 +94,14 @@ public class PhysicalRewriteOutputPropertyTest extends PlanTestBase {
 
     @Test
     public void testDictStringRewriteKeepsOutputProperty() throws Exception {
-        // The first low-cardinality rewrite rebuilds the scan, aggregation, exchange and top-n it moves to dict
-        // codes, and adds decode nodes, without an output property.
+        // The low-cardinality rewrite rebuilds the scan, aggregation, exchange and top-n it moves to dict codes, and
+        // adds decode nodes: each of them keeps an output property.
         String sql = "select S_ADDRESS, count(*) from supplier group by S_ADDRESS order by S_ADDRESS limit 10";
         boolean oldMockDictManager = FeConstants.USE_MOCK_DICT_MANAGER;
         boolean oldLowCardinality = connectContext.getSessionVariable().isEnableLowCardinalityOptimize();
-        boolean oldV2 = connectContext.getSessionVariable().isUseLowCardinalityOptimizeV2();
         try {
             FeConstants.USE_MOCK_DICT_MANAGER = true;
             connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
-            connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(false);
             var execPlan = UtFrameUtils.getPlanAndFragment(connectContext, sql).second;
             Assertions.assertTrue(execPlan.getExplainString(com.starrocks.thrift.TExplainLevel.NORMAL)
                     .contains("Decode"), sql);
@@ -111,7 +109,6 @@ public class PhysicalRewriteOutputPropertyTest extends PlanTestBase {
         } finally {
             FeConstants.USE_MOCK_DICT_MANAGER = oldMockDictManager;
             connectContext.getSessionVariable().setEnableLowCardinalityOptimize(oldLowCardinality);
-            connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(oldV2);
         }
     }
 }

@@ -103,6 +103,32 @@ import static com.starrocks.sql.optimizer.Utils.getLongFromDateTime;
 public class StatisticUtils {
     private static final Logger LOG = LogManager.getLogger(StatisticUtils.class);
 
+    // How many names a log line shows from a partition list. A table can have tens of thousands of partitions,
+    // and a whole list on one line makes it megabytes long; the full list is logged at DEBUG instead.
+    static final int LOG_NAMES_LIMIT = 10;
+
+    // Renders a name list for a log line as its size and its first LOG_NAMES_LIMIT names, e.g.
+    // "3 [p1, p2, p3]" or "5000 [p1, ..., p10, ...]". "null" stands for "no list" (e.g. the whole table).
+    public static String summarizeNamesForLog(Collection<String> names) {
+        if (names == null) {
+            return "null";
+        }
+        StringBuilder sb = new StringBuilder().append(names.size()).append(" [");
+        int i = 0;
+        for (String name : names) {
+            if (i == LOG_NAMES_LIMIT) {
+                sb.append(", ...");
+                break;
+            }
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append(name);
+            i++;
+        }
+        return sb.append(']').toString();
+    }
+
     private static final List<String> COLLECT_DATABASES_BLACKLIST = ImmutableList.<String>builder()
             .add(StatsConstants.STATISTICS_DB_NAME)
             .add("starrocks_monitor")
@@ -575,6 +601,30 @@ public class StatisticUtils {
             return columnName;
         }
         return HASHED_COLUMN_NAME_PREFIX + Hashing.murmur3_128().hashUnencodedChars(columnName);
+    }
+
+    // external_column_statistics PK is (table_uuid, partition_name, column_name). The BE counts a VARCHAR key that is
+    // not the last one as its length plus 2, so with table_uuid hashed to 32 chars the default primary_key_limit_size
+    // (128B) leaves 128 - (32 + 2) - 2 = 92 bytes for partition_name and column_name together. A partition name up to
+    // 48 bytes is kept as it is, so most names stay readable, and any column name up to 44 bytes fits; a longer one is
+    // stored as its 32-char hash, which leaves 60 bytes for the column name.
+    static final int EXTERNAL_PARTITION_NAME_PK_MAX_BYTES = 48;
+
+    // The partition_name stored in external_column_statistics: the name, or a deterministic, fixed-length (32 hex
+    // chars) hash if it exceeds EXTERNAL_PARTITION_NAME_PK_MAX_BYTES. Every comparison of a partition's name with the
+    // stored partition_name has to go through this. Like table_uuid (hashTableUuidForPkStorage), the hash carries no
+    // prefix: it is never turned back into the name, only compared with the hash of a name. A partition name has the
+    // form col=value and so is never 32 hex chars itself; an unpartitioned table has one partition only.
+    //
+    // Rows written before the hashing under a long name are not looked up any more: the name is no live partition's
+    // key, so the dropped-partition cleanup removes them and the partition is collected again under the hash.
+    public static String toStoredPartitionName(String partitionName) {
+        // Shared-data stats tables are UNIQUE_KEYS, without the key size limit (see toStoredColumnName).
+        if (RunMode.isSharedDataMode()
+                || partitionName.getBytes(StandardCharsets.UTF_8).length <= EXTERNAL_PARTITION_NAME_PK_MAX_BYTES) {
+            return partitionName;
+        }
+        return Hashing.murmur3_128().hashUnencodedChars(partitionName).toString();
     }
 
     // Statistics rows come back with the stored column_name, which is a hash for long names. The statistics caches
