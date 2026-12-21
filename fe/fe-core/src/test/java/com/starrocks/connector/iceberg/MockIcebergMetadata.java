@@ -222,7 +222,7 @@ public class MockIcebergMetadata implements ConnectorMetadata {
                         MOCKED_UNPARTITIONED_TABLE_NUMERIC), MOCKED_UNPARTITIONED_TABLE_NUMERIC,
                 schema, spec, 3);
 
-        mockIcebergTable = new MockIcebergTable(3, MOCKED_UNPARTITIONED_TABLE_NUMERIC,
+        mockIcebergTable = new MockIcebergTable(MOCKED_UNPARTITIONED_TABLE_NUMERIC.hashCode(), MOCKED_UNPARTITIONED_TABLE_NUMERIC,
                 MOCKED_ICEBERG_CATALOG_NAME, null, MOCKED_UNPARTITIONED_DB_NAME,
                 MOCKED_UNPARTITIONED_TABLE_NUMERIC, schemas, baseTable, null, "");
 
