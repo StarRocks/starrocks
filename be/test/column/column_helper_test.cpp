@@ -83,9 +83,9 @@ TEST_F(ColumnHelperTest, ColumnBuilderReleaseNullableColumnDoesNotCopy) {
     const auto* nulls = builder.null_column_raw_ptr();
     auto released = std::move(builder).release_nullable_column();
     ASSERT_TRUE(released->is_nullable());
-    const auto& nullable = down_cast<const NullableColumn&>(*released);
-    EXPECT_EQ(data, nullable.data_column().get());
-    EXPECT_EQ(nulls, nullable.null_column().get());
+    const auto* nullable = down_cast<const NullableColumn*>(released.get());
+    EXPECT_EQ(data, nullable->data_column().get());
+    EXPECT_EQ(nulls, nullable->null_column().get());
     ASSERT_EQ(2, released->size());
     EXPECT_EQ("v1", released->get(0).get_slice().to_string());
     EXPECT_TRUE(released->is_null(1));
@@ -95,8 +95,8 @@ TEST_F(ColumnHelperTest, ColumnBuilderReleaseNullableColumnDoesNotCopy) {
     copied.append(Slice("v2"));
     const auto* copied_data = copied.data_column_raw_ptr();
     auto built = copied.build_nullable_column();
-    const auto& built_nullable = down_cast<const NullableColumn&>(*built);
-    EXPECT_NE(copied_data, built_nullable.data_column().get());
+    const auto* built_nullable = down_cast<const NullableColumn*>(built.get());
+    EXPECT_NE(copied_data, built_nullable->data_column().get());
     EXPECT_EQ("v2", built->get(0).get_slice().to_string());
     EXPECT_FALSE(built->has_null());
 }
