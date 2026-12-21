@@ -1,0 +1,41 @@
+-- name: test_recover_partition_drops_dict
+-- A recovered partition keeps the visible version time of its last load, so the dict version check alone
+-- cannot see that a dict collected after the partition was dropped lacks its values. Recovering it must drop
+-- the table's dicts; otherwise every query that decodes the column fails until the next load.
+create database db_${uuid0};
+use db_${uuid0};
+create table t_${uuid0} (dt date, k int, c varchar(20))
+duplicate key(dt, k)
+partition by range(dt) (
+    partition p1 values less than ('2026-01-02'),
+    partition p2 values less than ('2026-01-03')
+)
+distributed by hash(k) buckets 1
+properties ('replication_num' = '1');
+
+insert into t_${uuid0} values ('2026-01-01', 1, 'a'), ('2026-01-01', 2, 'b');
+insert into t_${uuid0} values ('2026-01-02', 3, 'x'), ('2026-01-02', 4, 'y');
+-- The planner uses a global dict only for a column whose statistics show a low NDV.
+analyze full table t_${uuid0} with sync mode;
+function: wait_global_dict_ready('c', 't_${uuid0}')
+select get_json_string(inspect_global_dict('db_${uuid0}.t_${uuid0}', 'c'), '$.dict');
+
+-- Drop p2 (into the recycle bin) and load a new value, so the dict is collected again without x and y.
+alter table t_${uuid0} drop partition p2;
+insert into t_${uuid0} values ('2026-01-01', 5, 'c');
+function: wait_global_dict_ready('c', 't_${uuid0}')
+select get_json_string(inspect_global_dict('db_${uuid0}.t_${uuid0}', 'c'), '$.dict');
+
+-- p2 comes back with x and y, and with its old visible version time.
+recover partition p2 from t_${uuid0};
+select c, count(*) from t_${uuid0} group by c order by c;
+select c from t_${uuid0} where dt = '2026-01-02' order by c;
+function: wait_global_dict_ready('c', 't_${uuid0}')
+select get_json_string(inspect_global_dict('db_${uuid0}.t_${uuid0}', 'c'), '$.dict');
+select c, count(*) from t_${uuid0} group by c order by c;
+select upper(c) from t_${uuid0} order by 1;
+
+CLEANUP {
+drop table if exists default_catalog.db_${uuid0}.t_${uuid0} force;
+drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP

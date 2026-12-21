@@ -1,0 +1,90 @@
+-- name: test_recover_partition_drops_dict
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t_${uuid0} (dt date, k int, c varchar(20))
+duplicate key(dt, k)
+partition by range(dt) (
+    partition p1 values less than ('2026-01-02'),
+    partition p2 values less than ('2026-01-03')
+)
+distributed by hash(k) buckets 1
+properties ('replication_num' = '1');
+-- result:
+-- !result
+insert into t_${uuid0} values ('2026-01-01', 1, 'a'), ('2026-01-01', 2, 'b');
+-- result:
+-- !result
+insert into t_${uuid0} values ('2026-01-02', 3, 'x'), ('2026-01-02', 4, 'y');
+-- result:
+-- !result
+analyze full table t_${uuid0} with sync mode;
+function: wait_global_dict_ready('c', 't_${uuid0}')
+-- result:
+
+-- !result
+select get_json_string(inspect_global_dict('db_${uuid0}.t_${uuid0}', 'c'), '$.dict');
+-- result:
+{"a": 1, "b": 2, "x": 3, "y": 4}
+-- !result
+alter table t_${uuid0} drop partition p2;
+-- result:
+-- !result
+insert into t_${uuid0} values ('2026-01-01', 5, 'c');
+-- result:
+-- !result
+function: wait_global_dict_ready('c', 't_${uuid0}')
+-- result:
+
+-- !result
+select get_json_string(inspect_global_dict('db_${uuid0}.t_${uuid0}', 'c'), '$.dict');
+-- result:
+{"a": 1, "b": 2, "c": 3}
+-- !result
+recover partition p2 from t_${uuid0};
+-- result:
+-- !result
+select c, count(*) from t_${uuid0} group by c order by c;
+-- result:
+a	1
+b	1
+c	1
+x	1
+y	1
+-- !result
+select c from t_${uuid0} where dt = '2026-01-02' order by c;
+-- result:
+x
+y
+-- !result
+function: wait_global_dict_ready('c', 't_${uuid0}')
+-- result:
+
+-- !result
+select get_json_string(inspect_global_dict('db_${uuid0}.t_${uuid0}', 'c'), '$.dict');
+-- result:
+{"a": 1, "b": 2, "c": 3, "x": 4, "y": 5}
+-- !result
+select c, count(*) from t_${uuid0} group by c order by c;
+-- result:
+a	1
+b	1
+c	1
+x	1
+y	1
+-- !result
+select upper(c) from t_${uuid0} order by 1;
+-- result:
+A
+B
+C
+X
+Y
+-- !result
+CLEANUP {
+drop table if exists default_catalog.db_${uuid0}.t_${uuid0} force;
+drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
