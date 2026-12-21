@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "base/brpc/ref_count_closure.h"
+#include "column/vectorized_fwd.h"
+#include "common/thread/threadpool.h"
 #include "exec/dictionary_cache_writer.h"
 
 #include "common/brpc/brpc_stub_cache.h"
