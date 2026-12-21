@@ -79,3 +79,57 @@ WHERE c3 >= '2025-12-23 00:00:00';
 DROP DATABASE cache_select_array_crash_${uuid0} FORCE;
 -- result:
 -- !result
+-- name: test_shared_data_cache_select_nested_complex @cloud
+CREATE DATABASE cache_select_nested_${uuid0};
+-- result:
+-- !result
+USE cache_select_nested_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t_nested (
+    c1  INT NOT NULL,
+    aa  ARRAY<ARRAY<BIGINT>> NOT NULL,
+    s   STRUCT<a INT, b ARRAY<BIGINT>> NOT NULL,
+    m   MAP<INT, ARRAY<BIGINT>> NOT NULL,
+    naa ARRAY<ARRAY<BIGINT>> NULL
+)
+DUPLICATE KEY(c1)
+DISTRIBUTED BY HASH(c1) BUCKETS 1
+PROPERTIES (
+"replication_num" = "1"
+);
+-- result:
+-- !result
+INSERT INTO t_nested
+SELECT generate_series, [[generate_series], [1, 2]], row(generate_series, [generate_series, 2]),
+       map{generate_series: [generate_series, 3]}, if(generate_series % 3 = 0, NULL, [[generate_series]])
+FROM TABLE(generate_series(1, 1000));
+-- result:
+-- !result
+CACHE SELECT * FROM t_nested;
+-- result:
+[REGEX].*
+-- !result
+CACHE SELECT aa FROM t_nested;
+-- result:
+[REGEX].*
+-- !result
+CACHE SELECT s FROM t_nested;
+-- result:
+[REGEX].*
+-- !result
+CACHE SELECT m FROM t_nested;
+-- result:
+[REGEX].*
+-- !result
+CACHE SELECT * FROM t_nested WHERE c1 > 500;
+-- result:
+[REGEX].*
+-- !result
+SELECT count(*), sum(array_length(aa)), sum(s.a), sum(array_length(map_keys(m))), count(naa) FROM t_nested;
+-- result:
+1000	2000	500500	1000	667
+-- !result
+CLEANUP {
+    DROP DATABASE IF EXISTS cache_select_nested_${uuid0} FORCE;
+} END CLEANUP
