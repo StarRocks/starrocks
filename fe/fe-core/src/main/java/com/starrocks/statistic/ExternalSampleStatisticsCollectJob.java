@@ -45,7 +45,6 @@ import org.apache.iceberg.Schema;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -296,8 +295,8 @@ public class ExternalSampleStatisticsCollectJob extends ExternalFullStatisticsCo
         } else {
             valueExpr = "cast('" + SqlUtils.escapeSqlString(value) + "' as " + castType + ")";
         }
-        // An Iceberg partition name is stored as it is (see partitionNameLiteral).
-        return "('" + SqlUtils.escapeSqlString(partition) + "', "
+        // An Iceberg partition name is stored as it is (see partitionNameLiteral), hashed when it is long.
+        return "('" + SqlUtils.escapeSqlString(StatisticUtils.toStoredPartitionName(partition)) + "', "
                 + valueExpr + ", " + rowCount + ")";
     }
 
@@ -493,10 +492,15 @@ public class ExternalSampleStatisticsCollectJob extends ExternalFullStatisticsCo
     // over the whole sample. Only this run's partitions, latest row of each.
     @VisibleForTesting
     String buildStrataSQL(List<String> columns) {
-        String partitionsIn = partitionNames.stream().map(p -> "'" + SqlUtils.escapeSqlString(p) + "'")
+        // The rows of this run's partitions, which it has just written under their keys (a NULL partition value
+        // spelled out, a long name hashed). Unhashed rows from before the hashing are left out: this run has
+        // written each of these partitions again.
+        String partitionsIn = partitionNames.stream()
+                .map(p -> "'" + SqlUtils.escapeSqlString(partitionNameKey(table, p)) + "'")
                 .collect(Collectors.joining(", "));
         String outlier = outlierPartitions.isEmpty() ? "false" : "partition_name IN (" + outlierPartitions.stream()
-                .map(p -> "'" + SqlUtils.escapeSqlString(p) + "'").collect(Collectors.joining(", ")) + ")";
+                .map(p -> "'" + SqlUtils.escapeSqlString(partitionNameKey(table, p)) + "'")
+                .collect(Collectors.joining(", ")) + ")";
         String columnsIn = columns.stream().map(c -> "'" + SqlUtils.escapeSqlString(c) + "'")
                 .collect(Collectors.joining(", "));
         // The sketch fields are returned as cardinalities: estimateFromStrataRow parses them as numbers.
@@ -569,7 +573,7 @@ public class ExternalSampleStatisticsCollectJob extends ExternalFullStatisticsCo
     private void commitDirectValueColumnsFully(List<String> directValueColumnNames) {
         try {
             new StatisticExecutor().commitExternalColumnStatsMeta(db, table, getCatalogName(), columnNames,
-                    directValueColumnNames, StatsConstants.AnalyzeType.SAMPLE, LocalDateTime.now(), properties,
+                    directValueColumnNames, StatsConstants.AnalyzeType.SAMPLE, getCreateTime(), properties,
                     Collections.emptySet(), getAllPartitionsHashValue(), getAllPartitionSize(), true);
         } catch (Exception e) {
             LOG.warn("Failed to eagerly commit ColumnStatsMeta for direct-value partition columns {} on table {}",

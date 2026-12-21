@@ -13,6 +13,7 @@
 // limitations under the License.
 package com.starrocks.sql.optimizer.rule.transformation.partition;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Predicate;
@@ -35,6 +36,7 @@ import com.starrocks.catalog.TableName;
 import com.starrocks.catalog.system.information.InfoSchemaDb;
 import com.starrocks.catalog.system.information.PartitionsMetaSystemTable;
 import com.starrocks.common.Pair;
+import com.starrocks.common.util.SqlUtils;
 import com.starrocks.planner.PartitionColumnFilter;
 import com.starrocks.planner.PartitionPruner;
 import com.starrocks.planner.RangePartitionPruner;
@@ -81,6 +83,7 @@ import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter;
 import com.starrocks.sql.optimizer.transformer.ExpressionMapping;
 import com.starrocks.sql.optimizer.transformer.SqlToScalarOperatorTranslator;
 import com.starrocks.sql.parser.SqlParser;
+import com.starrocks.statistic.ExternalFullStatisticsCollectJob;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.thrift.TResultBatch;
 import io.netty.buffer.ByteBuf;
@@ -94,7 +97,9 @@ import org.apache.parquet.Strings;
 import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -125,7 +130,7 @@ public class PartitionSelector {
             "SELECT PARTITION_NAME, SUM(ROW_COUNT) as ROW_COUNT, CAST(SUM(DATA_SIZE) AS BIGINT) as DATA_SIZE FROM (" +
             "SELECT *, ROW_NUMBER() OVER (PARTITION BY PARTITION_NAME, COLUMN_NAME ORDER BY UPDATE_TIME DESC) AS RN " +
             "FROM _statistics_.external_column_statistics " +
-            "WHERE TABLE_UUID IN ('%s', '%s') AND PARTITION_NAME in ('%s')) DEDUP_T " +
+            "WHERE TABLE_UUID IN ('%s', '%s') AND PARTITION_NAME in (%s)) DEDUP_T " +
             "WHERE RN = 1 GROUP BY PARTITION_NAME;";
     // NOTE: `json` to `datetime` is not supported yet, so we use `string` here.
     private static final String JSON_QUERY_TEMPLATE = "CAST(CAST(JSON_QUERY(%s, '$[0].[%d]') AS STRING) AS %s)";
@@ -859,13 +864,37 @@ public class PartitionSelector {
      * such as Iceberg/Hudi by its table UUID.
      */
     public static Map<String, Pair<Long, Long>> getExternalTablePartitionStats(Table table, Set<String> needPartitionNames) {
-        String rawTableUuid = table.getUUID();
-        String hashedTableUuid = StatisticUtils.hashTableUuidForPkStorage(rawTableUuid);
-        String sql = String.format(EXTERNAL_TABLE_PARTITION_META_TEMPLATE, hashedTableUuid, rawTableUuid,
-                String.join(",", needPartitionNames));
+        if (needPartitionNames.isEmpty()) {
+            return new HashMap<>();
+        }
+        // A partition's rows are under its key (normalized, a long name hashed): look them up by it and report them
+        // under the partition's name.
+        Map<String, String> storedToName = new LinkedHashMap<>();
+        for (String name : needPartitionNames) {
+            storedToName.put(ExternalFullStatisticsCollectJob.partitionNameKey(table, name), name);
+        }
+        String sql = buildExternalTablePartitionStatsSQL(table.getUUID(), storedToName.keySet());
         LOG.info("Get external table partition stats by sql: {}", sql);
         List<TResultBatch> batch = SimpleExecutor.getRepoExecutor().executeDQL(sql);
-        return deserializeExternalStatisticsResult(batch);
+        Map<String, Pair<Long, Long>> rows = deserializeExternalStatisticsResult(batch);
+        Map<String, Pair<Long, Long>> result = new HashMap<>();
+        storedToName.forEach((stored, name) -> {
+            Pair<Long, Long> stats = rows.get(stored);
+            if (stats != null) {
+                result.put(name, stats);
+            }
+        });
+        return result;
+    }
+
+    @VisibleForTesting
+    static String buildExternalTablePartitionStatsSQL(String rawTableUuid, Collection<String> storedPartitionNames) {
+        String hashedTableUuid = StatisticUtils.hashTableUuidForPkStorage(rawTableUuid);
+        String partitionsIn = storedPartitionNames.stream()
+                .map(p -> "'" + SqlUtils.escapeSqlString(p) + "'")
+                .collect(Collectors.joining(", "));
+        return String.format(EXTERNAL_TABLE_PARTITION_META_TEMPLATE, SqlUtils.escapeSqlString(hashedTableUuid),
+                SqlUtils.escapeSqlString(rawTableUuid), partitionsIn);
     }
 
     private static Map<String, Pair<Long, Long>> deserializeExternalStatisticsResult(

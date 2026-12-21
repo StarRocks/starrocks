@@ -40,11 +40,19 @@ import com.google.gson.annotations.SerializedName;
 import com.starrocks.common.io.Writable;
 import com.starrocks.persist.OriginStatementInfo;
 import com.starrocks.persist.gson.GsonPostProcessable;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.image.ProtoLists;
+import com.starrocks.persist.proto.ColumnPB;
+import com.starrocks.persist.proto.KeysTypePB;
+import com.starrocks.persist.proto.MaterializedIndexMetaPB;
+import com.starrocks.persist.proto.StorageTypePB;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.analyzer.SyncMvResolution;
 import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.thrift.TStorageType;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -62,6 +70,8 @@ import javax.annotation.Nullable;
 // a single index meta may correspond to multiple materialized indexes, so the index meta requires its own id.
 // To maintain backward compatibility, the index meta id is initially set to be the same as the index id.
 public class MaterializedIndexMeta implements Writable, GsonPostProcessable {
+    private static final Logger LOG = LogManager.getLogger(MaterializedIndexMeta.class);
+
     /** How the definition of a synchronous materialized view resolved against the current table schema. */
     public enum SyncMvState {
         // resolves, and every derived column has the type it had at CREATE
@@ -512,6 +522,112 @@ public class MaterializedIndexMeta implements Writable, GsonPostProcessable {
 
     @Override
     public void gsonPostProcess() throws IOException {
+        fillLoadedFields();
+    }
+
+    public static MaterializedIndexMeta fromProto(MaterializedIndexMetaPB pb) {
+        // The same constructor GSON uses.
+        MaterializedIndexMeta meta = new MaterializedIndexMeta();
+        meta.indexMetaId = pb.getIndexMetaId();
+        meta.schema = new ArrayList<>(pb.getSchemaCount());
+        for (ColumnPB column : pb.getSchemaList()) {
+            meta.schema.add(Column.fromProto(column));
+        }
+        if (pb.hasSortKeyIdxes()) {
+            meta.sortKeyIdxes = new ArrayList<>(pb.getSortKeyIdxes().getValuesList());
+        }
+        if (pb.hasSortKeyUniqueIds()) {
+            meta.sortKeyUniqueIds = new ArrayList<>(pb.getSortKeyUniqueIds().getValuesList());
+        }
+        if (pb.hasSchemaVersion()) {
+            meta.schemaVersion = pb.getSchemaVersion();
+        }
+        if (pb.hasSchemaHash()) {
+            meta.schemaHash = pb.getSchemaHash();
+        }
+        if (pb.hasSchemaId()) {
+            meta.schemaId = pb.getSchemaId();
+        }
+        if (pb.hasShortKeyColumnCount()) {
+            int count = pb.getShortKeyColumnCount();
+            if (count >= Short.MIN_VALUE && count <= Short.MAX_VALUE) {
+                meta.shortKeyColumnCount = (short) count;
+            } else {
+                LOG.warn("Invalid image short key count {} for index {}", count, pb.getIndexMetaId());
+            }
+        }
+        if (pb.hasStorageType()) {
+            meta.storageType = ProtoEnums.fromProto(pb.getStorageType(), pb.getStorageTypeValue(),
+                    TStorageType.class, "STORAGE_TYPE_", meta.storageType);
+        }
+        if (pb.hasKeysType()) {
+            meta.keysType = ProtoEnums.fromProto(pb.getKeysType(), pb.getKeysTypeValue(),
+                    KeysType.class, "KEYS_TYPE_", meta.keysType);
+        }
+        if (pb.hasDefineStmt()) {
+            meta.defineStmt = OriginStatementInfo.fromProto(pb.getDefineStmt());
+        }
+        if (pb.hasDbId()) {
+            meta.dbId = pb.getDbId();
+        }
+        if (pb.hasViewDefineSql()) {
+            meta.viewDefineSql = pb.getViewDefineSql();
+        }
+        if (pb.hasIsColocateMvIndex()) {
+            meta.isColocateMVIndex = pb.getIsColocateMvIndex();
+        }
+        if (pb.hasSyncMvRecord()) {
+            meta.syncMvRecord = SyncMvDefinitionRecord.fromProto(pb.getSyncMvRecord());
+        }
+        if (pb.hasSyncMvRequiredTxnId()) {
+            meta.syncMvRequiredTxnId = pb.getSyncMvRequiredTxnId();
+        }
+        meta.fillLoadedFields();
+        return meta;
+    }
+
+    public MaterializedIndexMetaPB toProto() {
+        MaterializedIndexMetaPB.Builder builder = MaterializedIndexMetaPB.newBuilder()
+                .setIndexMetaId(indexMetaId)
+                .setSchemaVersion(schemaVersion)
+                .setSchemaHash(schemaHash)
+                .setSchemaId(schemaId)
+                .setShortKeyColumnCount(shortKeyColumnCount)
+                .setDbId(dbId)
+                .setIsColocateMvIndex(isColocateMVIndex);
+        if (schema != null) {
+            for (Column column : schema) {
+                builder.addSchema(column.toProto());
+            }
+        }
+        if (sortKeyIdxes != null) {
+            builder.setSortKeyIdxes(ProtoLists.int32List(sortKeyIdxes));
+        }
+        if (sortKeyUniqueIds != null) {
+            builder.setSortKeyUniqueIds(ProtoLists.int32List(sortKeyUniqueIds));
+        }
+        if (storageType != null) {
+            builder.setStorageType(ProtoEnums.toProto(storageType, StorageTypePB.class, "STORAGE_TYPE_"));
+        }
+        if (keysType != null) {
+            builder.setKeysType(ProtoEnums.toProto(keysType, KeysTypePB.class, "KEYS_TYPE_"));
+        }
+        if (defineStmt != null) {
+            builder.setDefineStmt(defineStmt.toProto());
+        }
+        if (viewDefineSql != null) {
+            builder.setViewDefineSql(viewDefineSql);
+        }
+        if (syncMvRecord != null) {
+            builder.setSyncMvRecord(syncMvRecord.toProto());
+        }
+        builder.setSyncMvRequiredTxnId(syncMvRequiredTxnId);
+        return builder.build();
+    }
+
+    // Fills the fields an image may lack. The definition of a synchronous materialized view is resolved by the
+    // table once all of it is loaded. Shared by the GSON hook and fromProto.
+    private void fillLoadedFields() {
         if (schemaId <= 0) {
             schemaId = indexMetaId;
         }

@@ -15,6 +15,7 @@
 package com.starrocks.catalog;
 
 import com.google.gson.annotations.SerializedName;
+import com.starrocks.persist.proto.SyncMvDefinitionRecordPB;
 import com.starrocks.type.AggStateDesc;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.MapType;
@@ -58,6 +59,14 @@ public class SyncMvDefinitionRecord {
             }
         }
         return new SyncMvDefinitionRecord(sqlMode, types);
+    }
+
+    public static SyncMvDefinitionRecord fromProto(SyncMvDefinitionRecordPB pb) {
+        return new SyncMvDefinitionRecord(pb.getSqlMode(), pb.getResultTypesMap());
+    }
+
+    public SyncMvDefinitionRecordPB toProto() {
+        return SyncMvDefinitionRecordPB.newBuilder().setSqlMode(sqlMode).putAllResultTypes(resultTypes).build();
     }
 
     public long getSqlMode() {

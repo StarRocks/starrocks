@@ -36,13 +36,18 @@ public:
             std::function<StatusOr<std::shared_ptr<paimon::GlobalIndexReader>>(std::string_view column_name)>;
     using FieldTypeGetter = std::function<StatusOr<std::string>(std::string_view column_name)>;
 
-    PaimonGlobalIndexEvaluator(ReaderGetter reader_getter, FieldTypeGetter field_type_getter)
-            : _reader_getter(std::move(reader_getter)), _field_type_getter(std::move(field_type_getter)) {}
+    PaimonGlobalIndexEvaluator(ReaderGetter reader_getter, FieldTypeGetter field_type_getter,
+                               bool require_exact = false)
+            : _reader_getter(std::move(reader_getter)),
+              _field_type_getter(std::move(field_type_getter)),
+              _require_exact(require_exact) {}
 
     StatusOr<std::shared_ptr<paimon::GlobalIndexResult>> evaluate(const rapidjson::Value& node) const;
 
 private:
     StatusOr<std::string> _column_type(const rapidjson::Value& node) const;
+    StatusOr<std::shared_ptr<paimon::GlobalIndexResult>> _checked_reader_result(
+            std::string_view operation, paimon::Result<std::shared_ptr<paimon::GlobalIndexResult>>&& result) const;
     StatusOr<std::shared_ptr<paimon::GlobalIndexResult>> _evaluate_binary(const rapidjson::Value& node) const;
     StatusOr<std::shared_ptr<paimon::GlobalIndexResult>> _evaluate_compound(const rapidjson::Value& node) const;
     StatusOr<std::shared_ptr<paimon::GlobalIndexResult>> _evaluate_in(const rapidjson::Value& node) const;
@@ -51,6 +56,7 @@ private:
 
     ReaderGetter _reader_getter;
     FieldTypeGetter _field_type_getter;
+    bool _require_exact;
 };
 
 } // namespace starrocks
