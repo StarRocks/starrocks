@@ -33,10 +33,13 @@ import com.starrocks.server.SharedDataStorageVolumeMgr;
 import com.starrocks.sql.analyzer.AnalyzeTestUtil;
 import com.starrocks.sql.ast.CreateTableStmt;
 import com.starrocks.storagevolume.StorageVolume;
+import com.starrocks.system.ComputeNode;
 import com.starrocks.task.AgentBatchTask;
 import com.starrocks.task.AgentTask;
 import com.starrocks.task.AgentTaskExecutor;
+import com.starrocks.task.AgentTaskQueue;
 import com.starrocks.task.ReplicateSnapshotTask;
+import com.starrocks.thrift.TBackend;
 import com.starrocks.thrift.TFinishTaskRequest;
 import com.starrocks.thrift.TReplicateSnapshotRequest;
 import com.starrocks.thrift.TStatus;
@@ -300,6 +303,41 @@ public class LakeReplicationJobTest {
     }
 
     @Test
+    public void testLateReportCannotFinishRetryOnSameTablet() throws Exception {
+        job.run();
+        ReplicateSnapshotTask oldTask = (ReplicateSnapshotTask) job.runningTasks.values().iterator().next();
+        ReplicateSnapshotTask failed = copyLakeTaskWithTabletId(oldTask, oldTask.getTabletId() + 1);
+        job.runningTasks.put(failed, failed);
+        job.taskNum = job.runningTasks.size();
+        job.finishReplicateSnapshotTask(failed, buildFinishTaskRequest(TStatusCode.INTERNAL_ERROR, "failed"));
+        job.run();
+        Assertions.assertEquals(ReplicationJobState.ABORTED, job.getState());
+
+        job = new LakeReplicationJob(null, 1000, 100, 100, db.getId(), table, srcTable,
+                GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo());
+        job.run();
+        ReplicateSnapshotTask retry = (ReplicateSnapshotTask) job.runningTasks.values().iterator().next();
+        Assertions.assertEquals(oldTask.getTabletId(), retry.getTabletId());
+        Assertions.assertEquals(oldTask.getBackendId(), retry.getBackendId());
+        Assertions.assertNotEquals(oldTask.getSignature(), retry.getSignature());
+        Assertions.assertEquals(retry.getSignature(), AgentBatchTask.toAgentTaskRequest(retry).getSignature());
+
+        ComputeNode node = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo()
+                .getBackendOrComputeNode(oldTask.getBackendId());
+        for (TStatusCode code : Arrays.asList(TStatusCode.OK, TStatusCode.INTERNAL_ERROR)) {
+            TFinishTaskRequest late = buildFinishTaskRequest(code, "stale");
+            late.setBackend(new TBackend(node.getHost(), node.getBePort(), node.getHttpPort()));
+            late.setTask_type(oldTask.getTaskType());
+            late.setSignature(oldTask.getSignature());
+            Assertions.assertEquals(TStatusCode.CANCELLED,
+                    new LeaderImpl().finishTask(late).getStatus().getStatus_code());
+            Assertions.assertSame(retry, AgentTaskQueue.getTask(
+                    retry.getBackendId(), retry.getTaskType(), retry.getSignature()));
+        }
+        job.cancel();
+    }
+
+    @Test
     public void testEmptyErrorsAndDuplicateReport() {
         job.run();
         ReplicateSnapshotTask task = (ReplicateSnapshotTask) job.runningTasks.values().iterator().next();
@@ -322,6 +360,7 @@ public class LakeReplicationJobTest {
         job.run();
         Assertions.assertEquals(ReplicationJobState.REPLICATING, job.getState());
         ReplicateSnapshotTask retry = (ReplicateSnapshotTask) job.runningTasks.values().iterator().next();
+        Assertions.assertEquals(oldTask.getSignature(), retry.getSignature());
         job.finishReplicateSnapshotTask(retry, buildFinishTaskRequest(TStatusCode.OK, null));
         job.run();
         Assertions.assertEquals(ReplicationJobState.COMMITTED, job.getState());
