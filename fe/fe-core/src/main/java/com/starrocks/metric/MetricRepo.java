@@ -398,6 +398,10 @@ public final class MetricRepo {
     public static LeaderAwareCounterMetricLong COUNTER_LAKE_COMPACTION_FAILED;
     public static LeaderAwareGaugeMetric<Long> GAUGE_LAKE_COMPACTION_RUNNING;
     public static LeaderAwareGaugeMetric<Long> GAUGE_LAKE_COMPACTION_RUNNING_TASKS;
+    // Number of failures while cleaning up finished transactions: one for each transaction that could not be
+    // cleaned, and one for each database whose cleanup round was aborted. Every FE cleans its own copy of the
+    // transactions and reports its own failures, so this is not a leader-aware metric.
+    public static LongCounterMetric COUNTER_TXN_CLEANUP_FAILED;
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_ROWS;
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_RECEIVED_BYTES;
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_ERROR_ROWS;
@@ -828,6 +832,21 @@ public final class MetricRepo {
         };
         STARROCKS_METRIC_REGISTER.addMetric(recycleBinDatabaseNum);
 
+        // Finished transactions kept in memory. Most of them are inside the retention window on purpose
+        // (label_keep_max_second, label_keep_max_num), so the value is not zero on a healthy FE: what shows a
+        // cleanup that has stopped or cannot keep up is the value growing past what the retention allows.
+        // Read without any transaction lock, so collecting metrics never waits for a cleanup round.
+        GaugeMetric<Long> txnHistoricalObjectNum = new GaugeMetric<Long>(
+                "historical_object_num", MetricUnit.NOUNIT,
+                "number of historical objects kept in memory, bounded by the retention policy of the module") {
+            @Override
+            public Long getValue() {
+                return GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getFinalStatusTxnNum();
+            }
+        };
+        txnHistoricalObjectNum.addLabel(new MetricLabel("module", "txn"));
+        STARROCKS_METRIC_REGISTER.addMetric(txnHistoricalObjectNum);
+
         // routine load jobs
         for (RoutineLoadJob.JobState state : RoutineLoadJob.JobState.values()) {
             Metric<Long> gauge = new LeaderAwareGaugeMetricLong("routine_load_jobs",
@@ -1173,6 +1192,10 @@ public final class MetricRepo {
             }
         };
         STARROCKS_METRIC_REGISTER.addMetric(GAUGE_LAKE_COMPACTION_RUNNING_TASKS);
+        COUNTER_TXN_CLEANUP_FAILED = new LongCounterMetric("cleanup_failed_total", MetricUnit.OPERATIONS,
+                "total number of failures while cleaning up historical objects");
+        COUNTER_TXN_CLEANUP_FAILED.addLabel(new MetricLabel("module", "txn"));
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_TXN_CLEANUP_FAILED);
         STARROCKS_METRIC_REGISTER.addMetric(COUNTER_PUBLISH_VERSION_DAEMON_LOOP);
         STARROCKS_METRIC_REGISTER.addMetric(COUNTER_LAKE_PUBLISH_BATCH_RETRY);
         COUNTER_ROUTINE_LOAD_ROWS =
