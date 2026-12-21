@@ -1555,9 +1555,15 @@ public class QueryAnalyzer {
                 }
             }
 
+            List<String> columnNames = node.getColumnOutputNames();
+            if (columnNames.size() != outputTypes.length) {
+                throw new SemanticException("In definition of view, derived table or common table expression, " +
+                        "VALUES list and column names list have different column counts", node.getPos());
+            }
+
             List<Field> fields = new ArrayList<>();
             for (int fieldIdx = 0; fieldIdx < outputTypes.length; ++fieldIdx) {
-                fields.add(new Field(node.getColumnOutputNames().get(fieldIdx), outputTypes[fieldIdx],
+                fields.add(new Field(columnNames.get(fieldIdx), outputTypes[fieldIdx],
                         node.getResolveTableName(), rows.isEmpty() ? null : rows.get(0).get(fieldIdx)));
             }
 
