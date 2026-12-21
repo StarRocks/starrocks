@@ -17,6 +17,7 @@
 #include <fmt/format.h>
 #include <google/protobuf/util/message_differencer.h>
 
+#include <algorithm>
 #include <climits>
 #include <map>
 #include <set>
@@ -66,6 +67,169 @@ Status collect_columns(const TabletSchemaPB& schema, Columns* columns) {
     }
     return Status::OK();
 }
+
+// Diagnostics deliberately do not participate in equivalence. In particular, absent scalar
+// fields and explicit protobuf defaults must retain MessageDifferencer::Equivalent semantics.
+class ColumnDifferenceSummary {
+public:
+    std::string summarize(const ColumnPB& column, const ColumnPB& peer) {
+        compare(column, peer, "", 0);
+        if (_truncated) _text += _text.empty() ? "truncated=true" : ";truncated=true";
+        // This is called only after equivalence failed. Never dump the protobuf for unclassified fields.
+        if (_text.empty()) return "unclassified_difference=true";
+        return _text;
+    }
+
+private:
+    void add(const std::string& path, const std::string& value) {
+        if (_fields >= 16 || _text.size() + path.size() + value.size() + 2 > 1100 - sizeof(";truncated=true")) {
+            _truncated = true;
+            return;
+        }
+        if (!_text.empty()) _text += ";";
+        _text += path + "=" + value;
+        ++_fields;
+    }
+
+    // Only exact known structural tokens are printable. No arbitrary string, even in a
+    // nominally structural field, is trusted. Preserve case rather than normalize values.
+    static std::string string_value(const std::string& value, bool present, bool structural) {
+        static const std::unordered_set<std::string> tokens = {"BOOL",
+                                                               "BOOLEAN",
+                                                               "TINYINT",
+                                                               "SMALLINT",
+                                                               "INT",
+                                                               "BIGINT",
+                                                               "LARGEINT",
+                                                               "FLOAT",
+                                                               "DOUBLE",
+                                                               "DECIMAL",
+                                                               "DECIMALV2",
+                                                               "DECIMAL_V2",
+                                                               "DECIMAL32",
+                                                               "DECIMAL64",
+                                                               "DECIMAL128",
+                                                               "DECIMAL256",
+                                                               "INT256",
+                                                               "CHAR",
+                                                               "VARCHAR",
+                                                               "DATE",
+                                                               "DATE_V2",
+                                                               "DATETIME",
+                                                               "TIMESTAMP",
+                                                               "VARBINARY",
+                                                               "ARRAY",
+                                                               "MAP",
+                                                               "STRUCT",
+                                                               "JSON",
+                                                               "HLL",
+                                                               "OBJECT",
+                                                               "PERCENTILE",
+                                                               "AGG_STATE",
+                                                               "UNKNOWN",
+                                                               "NONE",
+                                                               "none",
+                                                               "SUM",
+                                                               "sum",
+                                                               "MIN",
+                                                               "min",
+                                                               "MAX",
+                                                               "max",
+                                                               "REPLACE",
+                                                               "replace",
+                                                               "REPLACE_IF_NOT_NULL",
+                                                               "replace_if_not_null",
+                                                               "HLL_UNION",
+                                                               "hll_union",
+                                                               "BITMAP_UNION",
+                                                               "bitmap_union",
+                                                               "PERCENTILE_UNION",
+                                                               "percentile_union"};
+        if (!present) return "absent";
+        if (structural && value.size() <= 32 && tokens.count(value)) return "present:" + value;
+        return fmt::format("present:redacted(bytes={})", value.size());
+    }
+
+    template <typename T>
+    static std::string scalar_value(T value, bool present) {
+        return fmt::format("{}:{}", present ? "present" : "absent", value);
+    }
+
+    void compare(const ColumnPB& a, const ColumnPB& b, const std::string& path, int depth) {
+        if (_visited >= 128) {
+            _truncated = true;
+            return;
+        }
+        ++_visited;
+        // The top-level UID is intentionally ignored by the existing acceptance guard.
+        if (depth != 0 && a.unique_id() != b.unique_id()) {
+            add(path + "unique_id", fmt::format("{}->{}", a.unique_id(), b.unique_id()));
+        }
+#define STRING_DIFFERENCE(field, structural)                                                          \
+    if (a.field() != b.field()) {                                                                     \
+        add(path + #field, "changed(" + string_value(a.field(), a.has_##field(), structural) + "->" + \
+                                   string_value(b.field(), b.has_##field(), structural) + ")");       \
+    }
+        STRING_DIFFERENCE(name, false)
+        STRING_DIFFERENCE(type, true)
+        STRING_DIFFERENCE(aggregation, true)
+        STRING_DIFFERENCE(default_value, false)
+        STRING_DIFFERENCE(referenced_column, false)
+#undef STRING_DIFFERENCE
+#define SCALAR_DIFFERENCE(field)                                                                         \
+    if (a.field() != b.field()) {                                                                        \
+        add(path + #field,                                                                               \
+            scalar_value(a.field(), a.has_##field()) + "->" + scalar_value(b.field(), b.has_##field())); \
+    }
+        SCALAR_DIFFERENCE(is_key)
+        SCALAR_DIFFERENCE(is_nullable)
+        SCALAR_DIFFERENCE(precision)
+        SCALAR_DIFFERENCE(frac)
+        SCALAR_DIFFERENCE(length)
+        SCALAR_DIFFERENCE(index_length)
+        SCALAR_DIFFERENCE(is_bf_column)
+        SCALAR_DIFFERENCE(referenced_column_id)
+        SCALAR_DIFFERENCE(has_bitmap_index)
+        SCALAR_DIFFERENCE(visible)
+        SCALAR_DIFFERENCE(is_auto_increment)
+        SCALAR_DIFFERENCE(use_zstd_compression)
+        SCALAR_DIFFERENCE(zstd_compression_page_size)
+#undef SCALAR_DIFFERENCE
+        if (!MessageDifferencer::Equivalent(a.agg_state_desc(), b.agg_state_desc())) {
+            add(path + "agg_state_desc",
+                fmt::format("changed({}->{};redacted)", a.has_agg_state_desc() ? "present" : "absent",
+                            b.has_agg_state_desc() ? "present" : "absent"));
+        }
+        if (!MessageDifferencer::Equivalent(a.geo(), b.geo())) {
+            add(path + "geo", fmt::format("changed({}->{};redacted)", a.has_geo() ? "present" : "absent",
+                                          b.has_geo() ? "present" : "absent"));
+        }
+        if (a.children_columns_size() != b.children_columns_size()) {
+            add(path + "children_columns.size",
+                fmt::format("{}->{}", a.children_columns_size(), b.children_columns_size()));
+        }
+        const int children = std::min(a.children_columns_size(), b.children_columns_size());
+        if (children == 0) return;
+        if (depth >= 4 || _fields >= 16) {
+            _truncated = true;
+            return;
+        }
+        if (children > 8) _truncated = true;
+        for (int i = 0; i < std::min(children, 8); ++i) {
+            compare(a.children_columns(i), b.children_columns(i), path + fmt::format("children_columns[{}].", i),
+                    depth + 1);
+            if (_fields >= 16 || _visited >= 128) {
+                _truncated = true;
+                break;
+            }
+        }
+    }
+
+    std::string _text;
+    int _fields = 0;
+    int _visited = 0;
+    bool _truncated = false;
+};
 
 bool equivalent_column(const ColumnPB& a, const ColumnPB& b) {
     auto lhs = a;
@@ -237,6 +401,8 @@ Status build_light_schema_change_uid_map(const TabletMetadataPB& source, const T
     }
 
     Columns all_columns = current;
+    // Only retired UIDs need extra provenance. Current definitions always come from source.schema().
+    std::map<int32_t, int64_t> retired_origins;
     std::set<std::string> stable_names;
     for (const auto& [_, c] : current) stable_names.insert(c->name());
     for (const auto& [schema_id, schema] : referenced) {
@@ -249,9 +415,15 @@ Status build_light_schema_change_uid_map(const TabletMetadataPB& source, const T
         for (const auto& [uid, column] : historical) {
             auto old = all_columns.find(uid);
             if (old != all_columns.end() && !equivalent_column(*column, *old->second)) {
+                const bool is_current = current.contains(uid);
+                const auto peer_id = is_current ? source.schema().id() : retired_origins.at(uid);
                 return unsupported(
-                        fmt::format("column identity/definition changed: schema_id={} column_uid={}", schema_id, uid));
+                        fmt::format("column identity/definition changed: schema_id={} column_uid={} peer_schema_id={} "
+                                    "peer_origin={} source_current_schema_id={} differences(column->peer)=[{}]",
+                                    schema_id, uid, peer_id, is_current ? "current" : "historical",
+                                    source.schema().id(), ColumnDifferenceSummary().summarize(*column, *old->second)));
             }
+            if (old == all_columns.end()) retired_origins.emplace(uid, schema_id);
             all_columns.emplace(uid, column);
             if (current.count(uid) == 0 && (!ordinary_value_column(*column) || sort_set.count(uid))) {
                 return unsupported(fmt::format("non-scalar/key/sort/generated column dropped: column_uid={}", uid));
