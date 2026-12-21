@@ -132,18 +132,24 @@ public class ListPartitionPrunerTest {
     }
 
     @Test
-    public void testSignedZeroRangeEndpoints() throws AnalysisException {
-        Assertions.assertEquals(Set.of(1L, 2L), pruneZeroRange("-1", BinaryType.GE, 0.0));
-        Assertions.assertEquals(Set.of(), pruneZeroRange("-1", BinaryType.GT, 0.0));
-        Assertions.assertEquals(Set.of(1L, 2L), pruneZeroRange("1", BinaryType.LE, -0.0));
-        Assertions.assertEquals(Set.of(), pruneZeroRange("1", BinaryType.LT, -0.0));
+    public void testPositiveZeroLowerBound() throws AnalysisException {
+        Assertions.assertEquals(Set.of(1L, 2L), pruneZeroRange("0", "-1", BinaryType.GE, 0.0));
+        Assertions.assertEquals(Set.of(), pruneZeroRange("0", "-1", BinaryType.GT, 0.0));
     }
 
-    private Set<Long> pruneZeroRange(String other, BinaryType type, double bound) throws AnalysisException {
+    @Test
+    public void testNegativeZeroUpperBound() throws AnalysisException {
+        Assertions.assertEquals(Set.of(1L, 2L), pruneZeroRange("+0", "1", BinaryType.LE, -0.0));
+        Assertions.assertEquals(Set.of(), pruneZeroRange("+0", "1", BinaryType.LT, -0.0));
+    }
+
+    private Set<Long> pruneZeroRange(String positiveZero, String other, BinaryType type, double bound)
+            throws AnalysisException {
         ColumnRefOperator column = new ColumnRefOperator(1, VarcharType.VARCHAR, "s", false);
         ConcurrentNavigableMap<LiteralExpr, Set<Long>> values = new ConcurrentSkipListMap<>();
         values.put(new StringLiteral("-0"), Set.of(1L));
-        values.put(new StringLiteral("0"), Set.of(2L));
+        // String order determines which zero survives as the cast key: "+0" < "-0" < "0".
+        values.put(new StringLiteral(positiveZero), Set.of(2L));
         values.put(new StringLiteral(other), Set.of(3L));
         ScalarOperator predicate = new BinaryPredicateOperator(type, new CastOperator(FloatType.DOUBLE, column),
                 ConstantOperator.createDouble(bound));
