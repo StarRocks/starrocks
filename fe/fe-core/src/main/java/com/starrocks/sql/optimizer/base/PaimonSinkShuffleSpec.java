@@ -190,7 +190,7 @@ public final class PaimonSinkShuffleSpec implements ConnectorSinkShuffleSpec {
         config.addProperty("version", 1);
         config.addProperty("bucket_count", sink.getBucket_count());
         config.addProperty("is_pk", !sink.getPrimary_key_columns().isEmpty());
-        config.addProperty("algorithm", sink.getOptions().getOrDefault("bucket-function", "default"));
+        config.addProperty("algorithm", new CoreOptions(sink.getOptions()).bucketFunctionType().toString());
         config.addProperty("time_zone", sink.getTime_zone());
         config.addProperty("memory_limit", sink.getOptions().getOrDefault(
                 "starrocks.paimon.max-writer-memory-bytes", "268435456"));
