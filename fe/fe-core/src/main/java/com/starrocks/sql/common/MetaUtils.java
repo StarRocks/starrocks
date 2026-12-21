@@ -41,11 +41,6 @@ import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.KeysType;
-<<<<<<< HEAD
-import com.starrocks.sql.ast.StatementBase;
-import com.starrocks.sql.ast.expression.Expr;
-=======
->>>>>>> bc4f09122e8... [BugFix][RB-2565] Restore sync MV definitions from the CREATE statement (#74098)
 import com.starrocks.sql.optimizer.base.ColumnIdentifier;
 import com.starrocks.thrift.TUniqueId;
 
@@ -147,29 +142,6 @@ public class MetaUtils {
         return table;
     }
 
-<<<<<<< HEAD
-    public static Map<String, Expr> parseColumnNameToDefineExpr(OriginStatementInfo originStmt) {
-        CreateSyncMVStmt stmt;
-
-        try {
-            List<StatementBase> stmts = SqlParser.parse(originStmt.originStmt, SqlModeHelper.MODE_DEFAULT);
-            stmt = (CreateSyncMVStmt) stmts.get(originStmt.idx);
-            stmt.setIsReplay(true);
-            return CreateSyncMVStmtAnalyzer.parseDefineExprWithoutAnalyze(stmt, originStmt.originStmt);
-        } catch (Exception e) {
-            LOG.warn("error happens when parsing create materialized view stmt [{}] use new parser",
-                    originStmt, e);
-        }
-
-        // suggestion
-        LOG.warn("The materialized view [{}] has encountered compatibility problems. " +
-                        "It is best to delete the materialized view and rebuild it to maintain the best compatibility.",
-                originStmt.originStmt);
-        return Maps.newConcurrentMap();
-    }
-
-=======
->>>>>>> bc4f09122e8... [BugFix][RB-2565] Restore sync MV definitions from the CREATE statement (#74098)
     public static String genInsertLabel(TUniqueId executionId) {
         return "insert_" + DebugUtil.printId(executionId);
     }

@@ -128,59 +128,6 @@ public class CatalogRecycleBinTest {
     }
 
     @Test
-<<<<<<< HEAD
-=======
-    public void testReservedDatabaseRecoveryRejectsBeforeConsumptionButReplayRestoresTheSameObjects() throws Exception {
-        CatalogRecycleBin bin = new CatalogRecycleBin();
-        Database database = new Database(80001, SemanticMaterializationsDatabase.NAME);
-        MaterializedView managed = new MaterializedView(80003, database.getId(), "managed", List.of(),
-                com.starrocks.sql.ast.KeysType.DUP_KEYS, new SinglePartitionInfo(), new RandomDistributionInfo(1),
-                new MaterializedView.MvRefreshScheme());
-        Table ordinary = new Table(80002, "ordinary", Table.TableType.HIVE, List.of());
-        bin.recycleTable(database.getId(), ordinary, true);
-        bin.recycleTable(database.getId(), managed, true);
-        bin.recycleDatabase(database, Sets.newHashSet("ordinary", "managed"), true);
-        // RECOVER TABLE is refused by the reserved database's privilege rule, since it needs CREATE TABLE on the
-        // database; RECOVER DATABASE checks no database privilege, so the recycle bin refuses it itself.
-        Assertions.assertThrows(com.starrocks.sql.analyzer.SemanticException.class,
-                () -> bin.recoverDatabase(database.getFullName()));
-        Assertions.assertSame(database, bin.getDatabase(database.getId()));
-        Assertions.assertSame(ordinary, bin.getTable(database.getId(), ordinary.getId()));
-        Assertions.assertTrue(database.getTables().isEmpty());
-        Assertions.assertSame(database, bin.replayRecoverDatabase(database.getId()));
-        Assertions.assertSame(managed, database.getTable("managed"));
-        Assertions.assertSame(ordinary, database.getTable("ordinary"));
-    }
-
-    @Test
-    public void testExecutionLayerDropOfTheReservedDatabaseWorksButUserRecoveryDoesNot() throws Exception {
-        GlobalStateMgr state = GlobalStateMgr.getCurrentState();
-        LocalMetastore metastore = state.getLocalMetastore();
-        metastore.createDb(SemanticMaterializationsDatabase.NAME);
-        Database database = metastore.getDb(SemanticMaterializationsDatabase.NAME);
-        MaterializedView managed = new MaterializedView(81003, database.getId(), "managed", List.of(),
-                com.starrocks.sql.ast.KeysType.DUP_KEYS, new SinglePartitionInfo(), new RandomDistributionInfo(1),
-                new MaterializedView.MvRefreshScheme());
-        managed.setTableProperty(new TableProperty(new java.util.HashMap<>()));
-        managed.setViewDefineSql("SELECT 1 AS id");
-        managed.setIndexMeta(81004, "managed", List.of(new Column("id", IntegerType.INT)), 0, 0, (short) 1,
-                TStorageType.COLUMN, KeysType.DUP_KEYS);
-        managed.setBaseIndexMetaId(81004);
-        database.registerTableUnlocked(managed);
-        metastore.dropDb(UtFrameUtils.createDefaultCtx(), database.getFullName(), false);
-        Assertions.assertNull(metastore.getDb(database.getId()));
-        Assertions.assertSame(managed, state.getRecycleBin().getTable(database.getId(), managed.getId()));
-        Assertions.assertThrows(com.starrocks.sql.analyzer.SemanticException.class,
-                () -> state.getRecycleBin().recoverDatabase(database.getFullName()));
-        Assertions.assertSame(database, state.getRecycleBin().getDatabase(database.getId()));
-        metastore.replayRecoverDatabase(new com.starrocks.persist.RecoverInfo(database.getId(), -1L, -1L));
-        Assertions.assertSame(managed, metastore.getDb(database.getId()).getTable(managed.getId()));
-        metastore.dropDb(UtFrameUtils.createDefaultCtx(), database.getFullName(), true);
-        Assertions.assertNull(metastore.getDb(database.getId()));
-    }
-
-    @Test
->>>>>>> bc4f09122e8... [BugFix][RB-2565] Restore sync MV definitions from the CREATE statement (#74098)
     public void testGetDb() {
         CatalogRecycleBin bin = new CatalogRecycleBin();
         Database database = new Database(1, "db");

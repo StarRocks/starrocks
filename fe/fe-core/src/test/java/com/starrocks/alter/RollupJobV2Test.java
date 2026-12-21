@@ -772,14 +772,10 @@ public class RollupJobV2Test extends DDLTestBase {
             table.resolveSyncMvDefinitions();
             assertSyncMvInsertPlans(ctx, tableName);
             if (name.equals("predicate")) {
-<<<<<<< HEAD
-                assertSame(predicate, table.getIndexMetaByMetaId(table.getIndexMetaIdByName("mv_" + name)).getWhereClause());
-=======
                 Expr analyzed = table.getIndexMetaByMetaId(table.getIndexMetaIdByName("mv_" + name)).getWhereClause();
                 // Resolution derives the predicate again from the statement under the sql_mode CREATE recorded.
                 assertTrue(ExprToSql.toSql(analyzed).contains("concat("), ExprToSql.toSql(analyzed));
                 assertEquals(predicateSql, ExprToSql.toSql(analyzed));
->>>>>>> bc4f09122e8... [BugFix][RB-2565] Restore sync MV definitions from the CREATE statement (#74098)
                 assertTrue(UtFrameUtils.getPlanThriftString(ctx, "SELECT 'a'||'x'='ax'").contains("TBoolLiteral(value:true)"));
                 assertTrue(UtFrameUtils.getPlanThriftString(ctx, "SELECT 'b'||'x'='ax'").contains("TBoolLiteral(value:false)"));
                 assertTrue(UtFrameUtils.getFragmentPlan(ctx, query).contains("rollup: mv_predicate"));

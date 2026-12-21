@@ -28,10 +28,7 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.SchemaInfo;
-<<<<<<< HEAD
-=======
 import com.starrocks.catalog.SyncMvDefinitionRecord;
->>>>>>> bc4f09122e8... [BugFix][RB-2565] Restore sync MV definitions from the CREATE statement (#74098)
 import com.starrocks.catalog.Tablet;
 import com.starrocks.catalog.TabletInvertedIndex;
 import com.starrocks.catalog.TabletMeta;
@@ -126,11 +123,8 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
 
     @SerializedName(value = "viewDefineSql")
     protected String viewDefineSql;
-<<<<<<< HEAD
-=======
     @SerializedName("syncMvRecord")
     private SyncMvDefinitionRecord syncMvRecord;
->>>>>>> bc4f09122e8... [BugFix][RB-2565] Restore sync MV definitions from the CREATE statement (#74098)
     @SerializedName(value = "isColocateMVIndex")
     protected boolean isColocateMVIndex = false;
 
@@ -150,10 +144,6 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
         // appends directly to the field (double-add hazard). No AgentTaskQueue cleanup needed:
         // the demotion drain (abandonInFlightAgentTasks) already emptied the queue.
         rollupBatchTask = new AgentBatchTask();
-<<<<<<< HEAD
-        // Keep the existing in-memory predicate; completed jobs do not need their definition restored.
-=======
->>>>>>> bc4f09122e8... [BugFix][RB-2565] Restore sync MV definitions from the CREATE statement (#74098)
     }
 
     public LakeRollupJob(long jobId, long dbId, long tableId, String tableName, long timeoutMs,
@@ -218,10 +208,7 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
         this.rollupShortKeyColumnCount = job.rollupShortKeyColumnCount;
         this.origStmt = job.origStmt;
         this.viewDefineSql = job.viewDefineSql;
-<<<<<<< HEAD
-=======
         this.syncMvRecord = job.syncMvRecord;
->>>>>>> bc4f09122e8... [BugFix][RB-2565] Restore sync MV definitions from the CREATE statement (#74098)
         this.isColocateMVIndex = job.isColocateMVIndex;
     }
 
@@ -395,11 +382,8 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
             OlapTable tbl = getTableOrThrow();
             Database database = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbId);
             Preconditions.checkState(tbl.getState() == OlapTable.OlapTableState.ROLLUP);
-<<<<<<< HEAD
-=======
             MaterializedIndexMeta indexMeta = tbl.getIndexMetaByMetaId(rollupIndexMetaId);
             RollupJobV2.checkRollupIndexUsable(indexMeta, rollupIndexName);
->>>>>>> bc4f09122e8... [BugFix][RB-2565] Restore sync MV definitions from the CREATE statement (#74098)
             // only needs to analyze once
             AlterReplicaTask.RollupJobV2Params rollupJobV2Params =
                     RollupJobV2.analyzeRegisteredRollupIndex(tbl, indexMeta, database.getFullName());
@@ -593,17 +577,6 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
     }
 
     @Override
-    public void gsonPostProcess() {
-        if (origStmt != null && (jobState == JobState.PENDING || jobState == JobState.WAITING_TXN)) {
-            try {
-                whereClause = RollupJobV2.restoreDefineExpressions(origStmt, rollupSchema);
-            } catch (Exception e) {
-                LOG.warn("Restore lake rollup definition failed, job: {}, index: {}", jobId, rollupIndexMetaId, e);
-            }
-        }
-    }
-
-    @Override
     public void replay(AlterJobV2 lakeRollupJob) {
         LakeRollupJob other = (LakeRollupJob) lakeRollupJob;
 
@@ -637,14 +610,10 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
             this.rollupSchemaHash = other.rollupSchemaHash;
             this.rollupKeysType = other.rollupKeysType;
             this.rollupShortKeyColumnCount = other.rollupShortKeyColumnCount;
-<<<<<<< HEAD
-            this.viewDefineSql = other.viewDefineSql;
-=======
             this.origStmt = other.origStmt;
             this.whereClause = other.whereClause;
             this.viewDefineSql = other.viewDefineSql;
             this.syncMvRecord = other.syncMvRecord;
->>>>>>> bc4f09122e8... [BugFix][RB-2565] Restore sync MV definitions from the CREATE statement (#74098)
             this.isColocateMVIndex = other.isColocateMVIndex;
             this.rollupBatchTask = new AgentBatchTask();
         }
@@ -657,16 +626,9 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
 
             if (jobState == JobState.PENDING) {
                 addTabletToInvertedIndex(table);
-                // A replayed PENDING job may be resumed by the leader before WAITING_TXN is replayed.
-                MaterializedIndexMeta indexMeta = new MaterializedIndexMeta(rollupIndexMetaId, rollupSchema,
-                        rollupSchemaVersion, rollupSchemaHash, rollupShortKeyColumnCount,
-                        TStorageType.COLUMN, rollupKeysType, origStmt);
-                indexMeta.setWhereClause(whereClause);
-                table.analyzeRollupIndexMetaBestEffort(indexMeta);
                 table.setState(OlapTable.OlapTableState.ROLLUP);
             } else if (jobState == JobState.WAITING_TXN) {
                 addRollupIndexToCatalog(table);
-                table.analyzeRollupIndexMetaBestEffort(table.getIndexMetaByMetaId(rollupIndexMetaId));
             } else if (jobState == JobState.RUNNING) {
                     // do nothing
             } else if (jobState == JobState.FINISHED_REWRITING) {
@@ -752,10 +714,7 @@ public class LakeRollupJob extends LakeTableSchemaChangeJobBase {
         Preconditions.checkNotNull(indexMeta);
         indexMeta.setDbId(dbId);
         indexMeta.setViewDefineSql(viewDefineSql);
-<<<<<<< HEAD
-=======
         indexMeta.setSyncMvRecord(syncMvRecord);
->>>>>>> bc4f09122e8... [BugFix][RB-2565] Restore sync MV definitions from the CREATE statement (#74098)
         indexMeta.setColocateMVIndex(isColocateMVIndex);
         indexMeta.setWhereClause(whereClause);
         tbl.resolveSyncMvDefinition(rollupIndexMetaId);

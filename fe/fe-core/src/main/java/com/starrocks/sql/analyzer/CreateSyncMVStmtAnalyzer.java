@@ -135,11 +135,6 @@ public class CreateSyncMVStmtAnalyzer {
      */
     public static void analyze(CreateSyncMVStmt stmt, ConnectContext context) {
         QueryStatement queryStatement = stmt.getQueryStatement();
-<<<<<<< HEAD
-=======
-        // The MV data uses the lowered MATCH predicates, but reparsing the original search() after a config or
-        // DSL change could produce different rewrite semantics, so require a canonical MATCH definition.
-        SearchFunctionValidator.rejectMaterializedView(queryStatement);
         if (queryStatement.getQueryRelation() instanceof SelectRelation selectRelation) {
             List<Expr> parsedExprs = selectRelation.getSelectList().getItems().stream().map(SelectListItem::getExpr)
                     .filter(Objects::nonNull).collect(Collectors.toList());
@@ -148,7 +143,6 @@ public class CreateSyncMVStmtAnalyzer {
             }
             rejectUnsupportedForms(parsedExprs);
         }
->>>>>>> bc4f09122e8... [BugFix][RB-2565] Restore sync MV definitions from the CREATE statement (#74098)
 
         SessionVariable sessionVariable = context.getSessionVariable();
         String database = context.getDatabase();
@@ -320,20 +314,6 @@ public class CreateSyncMVStmtAnalyzer {
         }
     }
 
-<<<<<<< HEAD
-    // NOTE: This method is used to replay persistent MaterializedViewMeta,
-    // so need keep the same with `genColumnAndSetIntoStmt` and keep compatible with old version policy.
-    public static Map<String, Expr> parseDefineExprWithoutAnalyze(CreateSyncMVStmt stmt,
-                                                                   String originalSql) {
-        Map<String, Expr> result = Maps.newHashMap();
-        SelectList selectList = null;
-        QueryRelation queryRelation = stmt.getQueryStatement().getQueryRelation();
-        if (queryRelation instanceof SelectRelation) {
-            SelectRelation selectRelation = (SelectRelation) queryRelation;
-            selectList = selectRelation.getSelectList();
-            if (selectRelation.hasWhereClause()) {
-                result.put(CreateSyncMVStmt.WHERE_PREDICATE_COLUMN_NAME, selectRelation.getWhereClause());
-=======
     /**
      * Builds the fixed context that analyzes synchronous materialized view definitions: compile-time session
      * variable defaults with {@code sqlMode}, materialized view rewrite off, {@code dbName} as the current database,
@@ -409,7 +389,6 @@ public class CreateSyncMVStmtAnalyzer {
                 if (fromViewDefineSql != null && fromViewDefineSql.getDefinitionChange() == null) {
                     return fromViewDefineSql;
                 }
->>>>>>> bc4f09122e8... [BugFix][RB-2565] Restore sync MV definitions from the CREATE statement (#74098)
             }
             SyncMvResolution fromStatement = legacyCandidate("statement",
                     resolveCandidate(() -> parseUnambiguousStatement(statement), SqlModeHelper.MODE_DEFAULT, dbName,
@@ -455,32 +434,6 @@ public class CreateSyncMVStmtAnalyzer {
         }
     }
 
-<<<<<<< HEAD
-            String name;
-            Expr expr;
-            if (selectListItemExpr instanceof FunctionCallExpr) {
-                FunctionCallExpr functionCallExpr = (FunctionCallExpr) selectListItemExpr;
-                String functionName = functionCallExpr.getFunctionName();
-                switch (functionName.toLowerCase()) {
-                    case "sum":
-                    case "min":
-                    case "max":
-                    case FunctionSet.BITMAP_UNION:
-                    case FunctionSet.HLL_UNION:
-                    case FunctionSet.PERCENTILE_UNION:
-                    case FunctionSet.COUNT: {
-                        MVColumnItem item = buildAggColumnItem(ConnectContext.buildInner(), stmt.isReplay(),
-                                selectListItem, slots);
-                        expr = item.getDefineExpr();
-                        name = item.getName();
-                        break;
-                    }
-                    default: {
-                        MVColumnItem item = buildNonAggColumnItem(selectListItem, slots);
-                        expr = item.getDefineExpr();
-                        name = item.getName();
-                    }
-=======
     private static SyncMvResolution analyzeDefinition(ConnectContext context, CreateSyncMVStmt stmt,
                                                       @Nullable String dbName, List<Column> sourceSchema,
                                                       @Nullable List<Column> mvSchema) {
@@ -514,7 +467,6 @@ public class CreateSyncMVStmtAnalyzer {
             } catch (RuntimeException e) {
                 if (!restore || !isDroppedItem(item, qualifier, mvSchema)) {
                     throw e;
->>>>>>> bc4f09122e8... [BugFix][RB-2565] Restore sync MV definitions from the CREATE statement (#74098)
                 }
                 iterator.remove();
             }
@@ -997,6 +949,9 @@ public class CreateSyncMVStmtAnalyzer {
                     defineExpr = new FunctionCallExpr(FunctionSet.TO_BITMAP, Lists.newArrayList(defineExpr));
                     ((FunctionCallExpr) defineExpr).setFn(fn);
                     defineExpr.setType(BitmapType.BITMAP);
+                } else if (isReplay) {
+                    // The restored input has no bound type until the owning table analyzes it.
+                    defineExpr = new FunctionCallExpr(FunctionSet.TO_BITMAP, Lists.newArrayList(defineExpr));
                 } else {
                     throw new SemanticException("Unsupported bitmap_agg type:" + baseType);
                 }

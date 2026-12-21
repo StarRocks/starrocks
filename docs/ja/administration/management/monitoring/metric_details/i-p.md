@@ -761,21 +761,12 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 
 ## `metadata_mem_bytes (Deprecated)`
 
-<<<<<<< StarRocks
-=======
-## `mv_ivm_layout_checks_total`
-
-- 単位: カウント
-- タイプ: 累積
-- 説明: 行レイアウトのチェック結果別の、増分マテリアライズドビューのリフレッシュ回数。ラベルは `result` で、`drift`（格納済みの行が別のレイアウトで書き込まれていた）、`bootstrapped`（レイアウトが記録されていないマテリアライズドビューが今回のリフレッシュのレイアウトを採用した）、`unchecked`（レイアウトを計算できず、チェックをスキップした）のいずれかです。
-
 ## `mv_sync_inactive_count`
 
 - 単位: カウント
 - タイプ: Gauge
 - 説明: クラスター内の非アクティブな同期マテリアライズドビュー（SHOW MATERIALIZED VIEWS で `is_active` が `false` になるもの）の現在の数。ラベルは `state` で、`definition_changed`（マテリアライズドビューを削除して作成し直す必要がある）または `unresolvable`（マテリアライズドビューを削除するまでベーステーブルへのロードが失敗する）です。両方の値が常に出力され、その状態のマテリアライズドビューがない場合の値は `0` です。詳細は [CREATE MATERIALIZED VIEW](../../../../sql-reference/sql-statements/materialized_view/CREATE_MATERIALIZED_VIEW.md) を参照してください。
 
->>>>>>> celerdata-enterprise
 ## `network_receive_bytes`
 
 - 単位: バイト

@@ -18,12 +18,7 @@ import com.google.common.collect.Lists;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.MvPlanContext;
 import com.starrocks.qe.ConnectContext;
-<<<<<<< HEAD
-=======
-import com.starrocks.scheduler.mv.MVDefinitionAnalysis;
-import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.CreateSyncMVStmtAnalyzer;
->>>>>>> bc4f09122e8... [BugFix][RB-2565] Restore sync MV definitions from the CREATE statement (#74098)
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -50,17 +45,12 @@ public class MvPlanContextBuilder {
         // NPE in the planning.
         List<MvPlanContext> results = Lists.newArrayList();
         ConnectContext.ContextScope scope = ConnectContext.enterOnlyReadIcebergCacheScope(ConnectContext.get());
-<<<<<<< HEAD
-        ConnectContext connectContext = scope.getContext();
-=======
         // The plan of a synchronous MV is built in the fixed context of its definition, so the session that
         // happens to build it does not change it.
         ConnectContext connectContext = mv.getRefreshScheme().isSync()
                 ? CreateSyncMVStmtAnalyzer.buildDefinitionContext(mv.getIndexMetaByMetaId(mv.getBaseIndexMetaId()),
                         scope.getContext())
                 : scope.getContext();
-        connectContext.setGlobalStateMgr(GlobalStateMgr.getCurrentState());
->>>>>>> bc4f09122e8... [BugFix][RB-2565] Restore sync MV definitions from the CREATE statement (#74098)
         try (scope; var guard = connectContext.bindScope()) {
             Optional.ofNullable(doGetOptimizePlan(() -> mvOptimizer.optimize(mv, connectContext), isThrowException))
                     .map(results::add);

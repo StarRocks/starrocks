@@ -516,21 +516,5 @@ public class MaterializedIndexMeta implements Writable, GsonPostProcessable {
             schemaId = indexMetaId;
         }
         setSyncMvRequiredTxnId(syncMvRequiredTxnId);
-<<<<<<< HEAD
-        if (syncMvDefinition != null) {
-            whereClause = syncMvDefinition.restore(schema);
-            return;
-        }
-        // analyze define stmt
-        if (defineStmt == null) {
-            return;
-        }
-        Map<String, Expr> columnNameToDefineExpr = MetaUtils.parseColumnNameToDefineExpr(defineStmt);
-        if (columnNameToDefineExpr.containsKey(CreateSyncMVStmt.WHERE_PREDICATE_COLUMN_NAME)) {
-            whereClause = columnNameToDefineExpr.get(CreateSyncMVStmt.WHERE_PREDICATE_COLUMN_NAME);
-        }
-        setColumnsDefineExpr(columnNameToDefineExpr);
-=======
->>>>>>> bc4f09122e8... [BugFix][RB-2565] Restore sync MV definitions from the CREATE statement (#74098)
     }
 }

@@ -14,14 +14,13 @@
 
 package com.starrocks.alter;
 
-<<<<<<< HEAD
-=======
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
->>>>>>> bc4f09122e8... [BugFix][RB-2565] Restore sync MV definitions from the CREATE statement (#74098)
 import com.staros.proto.ShardGroupInfo;
+import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.MaterializedIndex;
+import com.starrocks.catalog.MaterializedIndexMeta;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PhysicalPartition;
@@ -44,31 +43,26 @@ import com.starrocks.lake.compaction.PartitionIdentifier;
 import com.starrocks.lake.compaction.Quantiles;
 import com.starrocks.persist.OperationType;
 import com.starrocks.persist.OriginStatementInfo;
-<<<<<<< HEAD
-=======
 import com.starrocks.persist.gson.GsonUtils;
->>>>>>> bc4f09122e8... [BugFix][RB-2565] Restore sync MV definitions from the CREATE statement (#74098)
 import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.persist.metablock.SRMetaBlockReaderV2;
 import com.starrocks.proto.AggregatePublishVersionRequest;
 import com.starrocks.proto.TxnInfoPB;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.rpc.RpcException;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.LocalMetastore;
+import com.starrocks.server.MetadataMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.ast.CancelAlterTableStmt;
 import com.starrocks.sql.ast.CreateSyncMVStmt;
 import com.starrocks.sql.ast.StatementBase;
-<<<<<<< HEAD
-import com.starrocks.sql.ast.expression.Expr;
-import com.starrocks.sql.common.MetaUtils;
-=======
 import com.starrocks.sql.ast.expression.ExprToSql;
 import com.starrocks.sql.ast.expression.SlotRef;
->>>>>>> bc4f09122e8... [BugFix][RB-2565] Restore sync MV definitions from the CREATE statement (#74098)
 import com.starrocks.task.AgentBatchTask;
+import com.starrocks.task.AgentTask;
 import com.starrocks.task.AlterReplicaTask;
 import com.starrocks.task.CreateReplicaTask;
 import com.starrocks.thrift.TAlterTabletReqV2;
@@ -88,6 +82,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -96,8 +91,10 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
 
 public class LakeRollupJobTest {
@@ -877,7 +874,7 @@ public class LakeRollupJobTest {
     }
 
     @Test
-    public void testFollowerReplayPrunesFinishedJob() throws Exception {
+    public void testFollowerReplayKeepsSyncMvWritableAndPrunesFinishedJob() throws Exception {
         completeTasksAndPublishOnSend();
         OlapTable baseTable = createBaseTable("base_table_prune_follower");
         // The follower starts from the catalog as it was before the rollup.
@@ -886,7 +883,8 @@ public class LakeRollupJobTest {
         GlobalStateMgr.getCurrentState().getLocalMetastore().save(initialImage.getImageWriter());
 
         LakeRollupJob job = createJob(
-                "create materialized view mv_prune_follower as select k2, k1 from base_table_prune_follower order by k2;");
+                "create materialized view mv_prune_follower as select k2, k1, sum(k3) "
+                        + "from base_table_prune_follower group by k2, k1 order by k2, k1;");
         runToFinished(job);
         List<LakeRollupJob> entries = readJournaledEntries(job.getJobId());
 
@@ -895,14 +893,22 @@ public class LakeRollupJobTest {
         followerMetastore.load(blockReader);
         blockReader.close();
         MaterializedViewHandler followerHandler = new MaterializedViewHandler();
-        LocalMetastore leaderMetastore = GlobalStateMgr.getCurrentState().getLocalMetastore();
+        GlobalStateMgr state = GlobalStateMgr.getCurrentState();
+        LocalMetastore leaderMetastore = state.getLocalMetastore();
+        MetadataMgr leaderMetadata = state.getMetadataMgr();
+        MetadataMgr followerMetadata = new MetadataMgr(followerMetastore, state.getTemporaryTableMgr(),
+                state.getConnectorMgr(), state.getConnectorTblMetaInfoMgr());
         try {
-            GlobalStateMgr.getCurrentState().setLocalMetastore(followerMetastore);
+            state.setLocalMetastore(followerMetastore);
+            state.setMetadataMgr(followerMetadata);
             for (LakeRollupJob entry : entries) {
                 followerHandler.replayAlterJobV2(entry);
             }
+            Assertions.assertNotNull(UtFrameUtils.getPlanAndFragment(connectContext,
+                    "explain insert into base_table_prune_follower values ('2022-02-01', 1, 2)").second);
         } finally {
-            GlobalStateMgr.getCurrentState().setLocalMetastore(leaderMetastore);
+            state.setMetadataMgr(leaderMetadata);
+            state.setLocalMetastore(leaderMetastore);
         }
 
         // The handler keeps the first replayed entry and copies the data of each later one into it.
@@ -923,8 +929,6 @@ public class LakeRollupJobTest {
         }
     }
 
-<<<<<<< HEAD
-=======
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     public void testResumedSyncMvRollupRestoresBackfillExpressions(boolean legacy) throws Exception {
@@ -1250,7 +1254,6 @@ public class LakeRollupJobTest {
         return (LakeRollupJob) GsonUtils.GSON.fromJson(record, AlterJobV2.class);
     }
 
->>>>>>> bc4f09122e8... [BugFix][RB-2565] Restore sync MV definitions from the CREATE statement (#74098)
     /**
      * A load that commits while the job builds the rollup takes a version below the one the job commits, so the
      * gtid that labels the job's version must be drawn after the load's: when the job reserves the version, and
@@ -1460,27 +1463,13 @@ public class LakeRollupJobTest {
             "hll; id, hll_union(hll_hash(x)) v; GROUP BY id",
             "slot; id, x;",
             "predicate; id, txt; WHERE txt || 'x' = 'ax'",
-            "pending; id, length(txt) v;",
-            "legacy; id, length(txt) v;"
+            "pending; id, length(txt) v;"
     }, delimiter = ';')
     public void testJournalReplayAnalyzesSyncMv(String name, String projection, String groupBy) throws Exception {
         completeTasksAndPublishOnSend();
-        List<OriginStatementInfo> parsed = new ArrayList<>();
-        if (name.equals("legacy")) {
-            new MockUp<MetaUtils>() {
-                @Mock
-                public Map<String, Expr> parseColumnNameToDefineExpr(OriginStatementInfo stmt) {
-                    parsed.add(stmt);
-                    throw new IllegalArgumentException("legacy definition");
-                }
-            };
-        }
         long sqlMode = connectContext.getSessionVariable().getSqlMode();
         RollupJobV2Test.assertSyncMvReplay(starRocksAssert, name, projection, groupBy);
         Assertions.assertEquals(sqlMode, connectContext.getSessionVariable().getSqlMode());
-        if (name.equals("legacy")) {
-            Assertions.assertEquals(2, parsed.size());
-        }
     }
 
     private static void runToFinished(AlterJobV2 job) throws Exception {
