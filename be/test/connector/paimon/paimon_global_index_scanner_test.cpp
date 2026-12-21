@@ -30,6 +30,7 @@
 #include <numeric>
 #include <set>
 
+#include "base/coding.h"
 #include "base/testutil/assert.h"
 #include "column/chunk.h"
 #include "common/runtime_profile.h"
@@ -343,7 +344,9 @@ TEST(PaimonFilteredAnnCandidateTest, CompressesConsecutiveGlobalIdsAndMapsLocalO
     paimon_global_index::AnnCandidateRanges membership(nullptr, 256, 511);
     EXPECT_TRUE(membership.is_dense());
     EXPECT_TRUE(membership.empty());
+    EXPECT_EQ(uint64_t{0}, membership.count());
     for (int64_t id : {297, 298, 299, 302, 305}) EXPECT_OK(membership.add(id));
+    EXPECT_EQ(uint64_t{5}, membership.count());
     EXPECT_FALSE(membership.empty());
     EXPECT_TRUE(membership.allows_local(41, 256, 511));
     EXPECT_TRUE(membership.allows_local(43, 256, 511));
@@ -358,6 +361,7 @@ TEST(PaimonFilteredAnnCandidateTest, CompressesConsecutiveGlobalIdsAndMapsLocalO
     EXPECT_FALSE(membership.add(301).ok());
     EXPECT_FALSE(membership.add(255).ok());
     EXPECT_FALSE(membership.add(512).ok());
+    EXPECT_EQ(uint64_t{5}, membership.count());
 }
 
 TEST(PaimonFilteredAnnCandidateTest, SupportsDenseSparseCandidatesBeyondLegacyRangeCap) {
@@ -366,10 +370,12 @@ TEST(PaimonFilteredAnnCandidateTest, SupportsDenseSparseCandidatesBeyondLegacyRa
     constexpr int64_t kSparseCount = 100000;
     paimon_global_index::AnnCandidateRanges membership(nullptr, kFrom, kTo);
     ASSERT_TRUE(membership.is_dense());
+    EXPECT_EQ(uint64_t{0}, membership.count());
     for (int64_t i = 0; i < kSparseCount; ++i) {
         ASSERT_OK(membership.add(kFrom + 2 * i));
     }
     EXPECT_FALSE(membership.empty());
+    EXPECT_EQ(static_cast<uint64_t>(kSparseCount), membership.count());
     for (int64_t i = 0; i < kSparseCount; i += 997) {
         EXPECT_TRUE(membership.allows_local(2 * i, kFrom, kTo));
         EXPECT_FALSE(membership.allows_local(2 * i + 1, kFrom, kTo));
@@ -380,6 +386,7 @@ TEST(PaimonFilteredAnnCandidateTest, SupportsDenseSparseCandidatesBeyondLegacyRa
     EXPECT_FALSE(membership.add(kFrom).ok());
     EXPECT_FALSE(membership.add(kFrom - 1).ok());
     EXPECT_FALSE(membership.add(kTo + 1).ok());
+    EXPECT_EQ(static_cast<uint64_t>(kSparseCount), membership.count());
 }
 
 TEST(PaimonFilteredAnnCandidateTest, BoundsSparseCandidateMemoryForWideFallbackSegments) {
@@ -387,15 +394,22 @@ TEST(PaimonFilteredAnnCandidateTest, BoundsSparseCandidateMemoryForWideFallbackS
     constexpr int64_t kWideTo = static_cast<int64_t>(paimon_global_index::AnnCandidateRanges::kMaxDenseSegmentRows);
     paimon_global_index::AnnCandidateRanges membership(nullptr, kWideFrom, kWideTo);
     ASSERT_FALSE(membership.is_dense());
+    EXPECT_EQ(uint64_t{0}, membership.count());
     for (size_t i = 0; i < paimon_global_index::AnnCandidateRanges::MAX_RANGES; ++i) {
         ASSERT_OK(membership.add(static_cast<int64_t>(2 * i)));
     }
+    EXPECT_EQ(static_cast<uint64_t>(paimon_global_index::AnnCandidateRanges::MAX_RANGES), membership.count());
     EXPECT_TRUE(membership.allows_local(0, kWideFrom, kWideTo));
     EXPECT_FALSE(membership.allows_local(1, kWideFrom, kWideTo));
     EXPECT_TRUE(membership.allows_local(
             static_cast<int64_t>(2 * (paimon_global_index::AnnCandidateRanges::MAX_RANGES - 1)), kWideFrom, kWideTo));
     EXPECT_TRUE(membership.add(static_cast<int64_t>(2 * paimon_global_index::AnnCandidateRanges::MAX_RANGES))
                         .is_mem_limit_exceeded());
+    EXPECT_EQ(static_cast<uint64_t>(paimon_global_index::AnnCandidateRanges::MAX_RANGES), membership.count());
+    for (int64_t invalid_id : {int64_t{-1}, kWideTo + 1, int64_t{0}}) {
+        EXPECT_FALSE(membership.add(invalid_id).ok());
+        EXPECT_EQ(static_cast<uint64_t>(paimon_global_index::AnnCandidateRanges::MAX_RANGES), membership.count());
+    }
 }
 
 TEST(PaimonGlobalIndexAnnRequestTest, AcceptsUnifiedV6ScalarAndAnnMetrics) {
@@ -886,15 +900,6 @@ protected:
     void add_segment(int32_t field_id, const std::string& name, int64_t from, const std::vector<int32_t>& values) {
         auto indexer = paimon::GlobalIndexerFactory::Get("btree", {});
         ASSERT_TRUE(indexer.ok()) << indexer.status().ToString();
-        auto field = arrow::field(name, arrow::int32());
-        auto schema = arrow::schema({field});
-        ArrowSchema exported{};
-        ASSERT_TRUE(arrow::ExportSchema(*schema, &exported).ok());
-        DeferOp release([&] {
-            if (exported.release) exported.release(&exported);
-        });
-        auto writer = indexer.value()->CreateWriter(name, &exported, _files, paimon::GetDefaultPool());
-        ASSERT_TRUE(writer.ok()) << writer.status().ToString();
         // The BTree writer requires sorted keys; keep each key's original local row ID.
         std::vector<int64_t> local_ids(values.size());
         std::iota(local_ids.begin(), local_ids.end(), 0);
@@ -904,7 +909,20 @@ protected:
         for (int64_t id : local_ids) ASSERT_TRUE(builder.Append(values[id]).ok());
         auto array = builder.Finish();
         ASSERT_TRUE(array.ok());
-        auto batch = arrow::StructArray::Make({array.ValueOrDie()}, {field});
+        write_segment(*indexer.value(), field_id, name, from, array.ValueOrDie(), std::move(local_ids));
+    }
+    void write_segment(const paimon::GlobalIndexer& indexer, int32_t field_id, const std::string& name, int64_t from,
+                       const std::shared_ptr<arrow::Array>& array, std::vector<int64_t> local_ids) {
+        auto field = arrow::field(name, array->type());
+        auto schema = arrow::schema({field});
+        ArrowSchema exported{};
+        ASSERT_TRUE(arrow::ExportSchema(*schema, &exported).ok());
+        DeferOp release([&] {
+            if (exported.release) exported.release(&exported);
+        });
+        auto writer = indexer.CreateWriter(name, &exported, _files, paimon::GetDefaultPool());
+        ASSERT_TRUE(writer.ok()) << writer.status().ToString();
+        auto batch = arrow::StructArray::Make({array}, {field});
         ASSERT_TRUE(batch.ok());
         ArrowArray exported_batch{};
         ASSERT_TRUE(arrow::ExportArray(*batch.ValueOrDie(), &exported_batch).ok());
@@ -921,7 +939,7 @@ protected:
             file.__set_path(meta.file_path);
             file.__set_file_size(meta.file_size);
             file.__set_row_range_from(from);
-            file.__set_row_range_to(from + values.size() - 1);
+            file.__set_row_range_to(from + array->length() - 1);
             ASSERT_NE(nullptr, meta.metadata);
             file.__set_metadata(std::string(meta.metadata->data(), meta.metadata->size()));
             request().index_files.emplace_back(std::move(file));
@@ -1327,6 +1345,113 @@ TEST_F(PaimonGlobalIndexScannerTest, FiltersNonemptyCandidatesAcrossDifferentSeg
     EXPECT_EQ(102, static_cast<unsigned char>(bytes.data[4]));
     EXPECT_EQ(100, static_cast<unsigned char>(bytes.data[16]));
     EXPECT_TRUE(next(&chunk).is_end_of_file());
+}
+
+TEST_F(PaimonGlobalIndexScannerTest, RejectsEmptyAnnResultForNonemptyScalarCandidates) {
+    ASSERT_NO_FATAL_FAILURE(prepare_filtered_segments());
+    // With k below the two eligible rows, even one result is required.
+    node_request().vector.__set_k(1);
+    ASSERT_OK(_scanner.do_open(&_state));
+    auto reader = std::make_shared<RecordingAnnReader>(
+            std::make_shared<FakeScoredResult>(std::vector<std::pair<int64_t, float>>{}));
+    PaimonGlobalIndexScannerTestAccessor::set_reader(&_scanner, 18, reader);
+    ChunkPtr chunk = std::make_shared<Chunk>();
+    auto status = next(&chunk);
+    ASSERT_TRUE(status.is_not_supported()) << status;
+    EXPECT_NE(std::string::npos, status.message().find("Filtered Paimon ANN returned"));
+    EXPECT_EQ(0, chunk->num_rows());
+    ASSERT_NE(nullptr, reader->last_search);
+    ASSERT_TRUE(reader->last_search->pre_filter);
+    EXPECT_TRUE(reader->last_search->pre_filter(0));
+    EXPECT_TRUE(reader->last_search->pre_filter(2));
+}
+
+TEST_F(PaimonGlobalIndexScannerTest, RejectsUnderfilledAnnResultWithoutEmittingPartialRows) {
+    ASSERT_NO_FATAL_FAILURE(prepare_filtered_segments());
+    ASSERT_OK(_scanner.do_open(&_state));
+    // The four-row segment has only two eligible rows. Both are required.
+    auto reader = std::make_shared<RecordingAnnReader>(
+            std::make_shared<FakeScoredResult>(std::vector<std::pair<int64_t, float>>{{0, 1}}));
+    PaimonGlobalIndexScannerTestAccessor::set_reader(&_scanner, 18, reader);
+    ChunkPtr chunk = std::make_shared<Chunk>();
+    auto status = next(&chunk);
+    ASSERT_TRUE(status.is_not_supported()) << status;
+    EXPECT_NE(std::string::npos, status.message().find("Filtered Paimon ANN returned"));
+    EXPECT_EQ(0, chunk->num_rows());
+    ASSERT_NE(nullptr, reader->last_search);
+    ASSERT_TRUE(reader->last_search->pre_filter);
+    EXPECT_TRUE(reader->last_search->pre_filter(0));
+    EXPECT_TRUE(reader->last_search->pre_filter(2));
+}
+
+TEST_F(PaimonGlobalIndexScannerTest, FilteredDiskAnnExcludesNearestVectors) {
+    // Loading the plugin registers its factory for the lifetime of the test process.
+    if (dlopen("libpaimon_lumina_index.so", RTLD_NOW | RTLD_LOCAL) == nullptr) {
+        const std::string error = dlerror();
+        if (error.starts_with("libpaimon_lumina_index.so:") && error.find("No such file") != std::string::npos) {
+            GTEST_SKIP() << error;
+        }
+        FAIL() << error;
+    }
+    constexpr int kRows = 4096;
+    constexpr int kEligible = 1024;
+    constexpr int kTopK = 10;
+    auto task = valid_filtered_ann_range();
+    task.range.index_files.clear();
+    task.range.__set_range_to(task.range.range_from + kRows - 1);
+    task.request.vector.__set_query_vector_f32_le(encode_f32_le({1, 0}));
+    task.request.vector.__set_k(kTopK);
+    task.request.__set_result_bytes_limit(4 + 12 * kTopK);
+    set_task(task);
+
+    auto indexer = paimon::GlobalIndexerFactory::Get("lumina", {{"lumina.index.type", "diskann"},
+                                                                {"lumina.index.dimension", "2"},
+                                                                {"lumina.diskann.build.thread_count", "1"},
+                                                                {"lumina.distance.metric", "l2"},
+                                                                {"lumina.encoding.type", "rawf32"}});
+    ASSERT_TRUE(indexer.ok()) << indexer.status().ToString();
+    ASSERT_NE(nullptr, indexer.value());
+    // Query the top of a 64x64 grid but only admit the bottom 16 rows through the BTree.
+    auto coords = std::make_shared<arrow::FloatBuilder>();
+    arrow::ListBuilder vectors(arrow::default_memory_pool(), coords);
+    std::vector<int64_t> ids(kRows);
+    std::iota(ids.begin(), ids.end(), 0);
+    for (int i = 0; i < kRows; ++i) {
+        ASSERT_TRUE(vectors.Append().ok());
+        ASSERT_TRUE(coords->Append(i % 64).ok());
+        ASSERT_TRUE(coords->Append(i / 64).ok());
+    }
+    auto array = vectors.Finish();
+    ASSERT_TRUE(array.ok());
+    ASSERT_NO_FATAL_FAILURE(
+            write_segment(*indexer.value(), 18, "vec", request().range_from, array.ValueOrDie(), std::move(ids)));
+    std::vector<int32_t> keys(kRows, 0);
+    std::fill(keys.end() - kEligible, keys.end(), 10);
+    ASSERT_NO_FATAL_FAILURE(add_segment(17, "k", request().range_from, keys));
+
+    ASSERT_OK(_scanner.do_open(&_state));
+    ChunkPtr chunk = std::make_shared<Chunk>();
+    auto status = next(&chunk);
+    // A provider that reaches all k hits is also correct. Never accept a successful short bitmap.
+    if (status.ok()) {
+        ASSERT_EQ(1, chunk->num_rows());
+        const auto bytes = chunk->get_column_by_slot_id(2)->get(0).get_slice();
+        ASSERT_EQ(4 + 12 * kTopK, bytes.size);
+        const auto* data = reinterpret_cast<const uint8_t*>(bytes.data);
+        ASSERT_EQ(kTopK, decode_fixed32_le(data));
+        std::set<uint64_t> hits;
+        for (int i = 0; i < kTopK; ++i) {
+            const auto id = decode_fixed64_le(data + 4 + 12 * i);
+            EXPECT_GE(id, request().range_from + kRows - kEligible);
+            EXPECT_LE(id, request().range_to);
+            EXPECT_TRUE(hits.insert(id).second);
+        }
+        EXPECT_TRUE(next(&chunk).is_end_of_file());
+    } else {
+        ASSERT_TRUE(status.is_not_supported()) << status.to_string();
+        EXPECT_NE(std::string::npos, status.message().find("expected 10 (k=10, eligible=1024)")) << status;
+        EXPECT_EQ(0, chunk->num_rows());
+    }
 }
 
 TEST_F(PaimonGlobalIndexScannerTest, RejectsProviderRowsOutsideNonemptyScalarCandidates) {

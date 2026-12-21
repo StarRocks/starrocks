@@ -16,6 +16,7 @@ package com.starrocks.connector.paimon;
 
 import com.google.gson.JsonParser;
 import com.starrocks.common.VectorIndexParams;
+import com.starrocks.connector.paimon.PaimonGlobalIndexRequest.PartitionBucket;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
@@ -26,6 +27,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.thrift.TPaimonGlobalIndexRequestKind;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.VarcharType;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
@@ -38,12 +40,15 @@ import org.junit.jupiter.api.Test;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 public class PaimonGlobalIndexRequestTest {
+    private static final PartitionBucket BUCKET = new PartitionBucket(BinaryRow.singleColumn(1), 0);
+
     private static PaimonGlobalIndexRequest.Builder annBuilder(int k) {
         return PaimonGlobalIndexRequest.builder("file:/orders", 42, 3, 1000)
                 .withVector(7, "vec", VectorIndexParams.MetricsType.L2_DISTANCE,
@@ -62,18 +67,26 @@ public class PaimonGlobalIndexRequestTest {
     @Test
     public void testFilteredAnnSchemaBindingAndImmutableInputs() {
         var ranges = new ArrayList<>(List.of(new Range(0, 99), new Range(256, 511)));
+        var partition = BinaryRow.singleColumn(1);
+        var visible = new HashMap<PartitionBucket, List<Range>>(Map.of(new PartitionBucket(partition, 0), ranges));
         var filtered = annBuilder(3)
                 .withScalarPredicate(filterPredicate(), Map.of(101, DataTypes.FIELD(9, "k", DataTypes.INT())))
-                .withPartitionRanges(ranges)
+                .withPartitionVisibleRanges(visible)
                 .build();
         ranges.clear();
+        visible.clear();
+        partition.setInt(0, 2);
+        filtered.getPartitionVisibleRanges().keySet().iterator().next().partition().setInt(0, 3);
         Assertions.assertTrue(filtered.isAnn());
         Assertions.assertTrue(filtered.hasScalarPredicate());
         Assertions.assertEquals(TPaimonGlobalIndexRequestKind.ANN, filtered.getKind());
         Assertions.assertEquals(Set.of(9), filtered.getScalarFieldIds());
         Assertions.assertEquals(Set.of(7, 9), filtered.getRequiredFieldIds());
-        Assertions.assertEquals(List.of(new Range(0, 99), new Range(256, 511)), filtered.getPartitionRanges());
-        Assertions.assertThrows(UnsupportedOperationException.class, () -> filtered.getPartitionRanges().clear());
+        Assertions.assertEquals(List.of(new Range(0, 99), new Range(256, 511)),
+                filtered.getPartitionVisibleRanges().get(BUCKET));
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> filtered.getPartitionVisibleRanges().clear());
+        Assertions.assertThrows(UnsupportedOperationException.class,
+                () -> filtered.getPartitionVisibleRanges().get(BUCKET).clear());
         var schema = new TableSchema(3, List.of(
                 DataTypes.FIELD(7, "vec", DataTypes.ARRAY(DataTypes.FLOAT().notNull()).notNull()),
                 DataTypes.FIELD(9, "k", DataTypes.INT())), 9, List.of(), List.of(), Map.of(), null);
@@ -89,16 +102,17 @@ public class PaimonGlobalIndexRequestTest {
     public void testFilteredAnnScalarOnlyAndPartitionOnly() {
         var scalarOnly = annBuilder(3)
                 .withScalarPredicate(filterPredicate(), Map.of(101, DataTypes.FIELD(9, "k", DataTypes.INT()))).build();
-        Assertions.assertNull(scalarOnly.getPartitionRanges());
+        Assertions.assertNull(scalarOnly.getPartitionVisibleRanges());
         Assertions.assertTrue(scalarOnly.isAnn());
         Assertions.assertTrue(scalarOnly.hasScalarPredicate());
 
-        var partitionOnly = annBuilder(3).withPartitionRanges(List.of(new Range(3, 7))).build();
+        var partitionOnly = annBuilder(3)
+                .withPartitionVisibleRanges(Map.of(BUCKET, List.of(new Range(3, 7)))).build();
         Assertions.assertFalse(partitionOnly.hasScalarPredicate());
         Assertions.assertTrue(partitionOnly.getScalarFieldIds().isEmpty());
         Assertions.assertFalse(partitionOnly.toBeThrift().isSetIndexes());
         Assertions.assertFalse(partitionOnly.toBeThrift().isSetPredicate_json());
-        Assertions.assertEquals(List.of(new Range(3, 7)), partitionOnly.getPartitionRanges());
+        Assertions.assertEquals(List.of(new Range(3, 7)), partitionOnly.getPartitionVisibleRanges().get(BUCKET));
         Assertions.assertEquals(ann(3).toBeThrift(), partitionOnly.toBeThrift());
     }
 
@@ -109,12 +123,13 @@ public class PaimonGlobalIndexRequestTest {
             long id = (1L << 42) + 2L * i;
             ranges.add(new Range(id, id));
         }
-        var partitioned = annBuilder(3).withPartitionRanges(ranges).build();
-        Assertions.assertEquals(32L * ranges.size(),
+        var partitioned = annBuilder(3).withPartitionVisibleRanges(Map.of(BUCKET, ranges)).build();
+        Assertions.assertEquals(128L + BUCKET.partition().getSizeInBytes() + 32L * ranges.size(),
                 partitioned.estimatedPlanningBytes() - ann(3).estimatedPlanningBytes());
         Assertions.assertEquals(ann(3).toBeThrift(), partitioned.toBeThrift());
-        ranges.add(new Range(Long.MAX_VALUE - 1, Long.MAX_VALUE - 1));
-        Assertions.assertThrows(IllegalArgumentException.class, () -> annBuilder(3).withPartitionRanges(ranges).build());
+        var other = new PartitionBucket(BUCKET.partition(), 1);
+        Assertions.assertThrows(IllegalArgumentException.class, () -> annBuilder(3)
+                .withPartitionVisibleRanges(Map.of(BUCKET, ranges, other, List.of(new Range(0, 0)))).build());
     }
 
     @Test
@@ -168,7 +183,7 @@ public class PaimonGlobalIndexRequestTest {
                 List.of(new Range(0, Long.MAX_VALUE)), List.of(new Range(0, 8), new Range(8, 10)),
                 List.of(new Range(5, 7), new Range(0, 3)), Collections.nCopies(4097, new Range(0, 0)))) {
             Assertions.assertThrows(IllegalArgumentException.class,
-                    () -> annBuilder(3).withPartitionRanges(ranges).build());
+                    () -> annBuilder(3).withPartitionVisibleRanges(Map.of(BUCKET, ranges)).build());
         }
         Assertions.assertThrows(IllegalArgumentException.class, () -> annBuilder(3)
                 .withScalarPredicate(filterPredicate(), Map.of(101, DataTypes.FIELD(7, "k", DataTypes.INT())))
@@ -181,7 +196,7 @@ public class PaimonGlobalIndexRequestTest {
     public void testAnnSchemaBinding() {
         PaimonGlobalIndexRequest request = ann(3);
         Assertions.assertTrue(request.isAnn());
-        Assertions.assertNull(request.getPartitionRanges());
+        Assertions.assertNull(request.getPartitionVisibleRanges());
         Assertions.assertEquals(PaimonGlobalIndexRequest.CURRENT_VERSION, request.getVersion());
         Assertions.assertEquals("l2", request.getVector().luminaMetric());
         Assertions.assertEquals(Set.of(7), request.getRequiredFieldIds());

@@ -124,7 +124,7 @@ public:
         if (!_valid_bounds || id < _from || id > _to) {
             return Status::InternalError("ANN scalar candidate outside shard");
         }
-        if (!_empty && id <= _last_id) {
+        if (!empty() && id <= _last_id) {
             return Status::InternalError("ANN scalar candidates must be distinct, ascending global row IDs");
         }
         if (_dense) {
@@ -145,15 +145,16 @@ public:
             }
         }
         _last_id = id;
-        _empty = false;
+        ++_count;
         return Status::OK();
     }
 
-    bool empty() const { return _empty; }
+    uint64_t count() const { return _count; }
+    bool empty() const { return _count == 0; }
     bool is_dense() const { return _dense; }
 
     bool allows_local(int64_t local, int64_t from, int64_t to) const {
-        if (_empty || !_valid_bounds || from != _from || to != _to || local < 0 || local > to - from) {
+        if (empty() || !_valid_bounds || from != _from || to != _to || local < 0 || local > to - from) {
             return false;
         }
         if (_dense) {
@@ -172,7 +173,7 @@ private:
     bool _valid_bounds = false;
     uint64_t _segment_rows = 0;
     bool _dense = false;
-    bool _empty = true;
+    uint64_t _count = 0;
     int64_t _last_id = -1;
     std::vector<uint64_t, PaimonQueryAllocator<uint64_t>> _bits;
     std::vector<std::pair<int64_t, int64_t>, PaimonQueryAllocator<std::pair<int64_t, int64_t>>> _ranges;

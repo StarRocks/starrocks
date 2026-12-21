@@ -51,7 +51,6 @@ import mockit.Expectations;
 import mockit.Mocked;
 import mockit.Verifications;
 import org.apache.paimon.types.DataTypes;
-import org.apache.paimon.utils.Range;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -134,7 +133,6 @@ class PaimonGlobalIndexScanNodeTest {
         var binding = ann
                 ? PaimonGlobalIndexRequest.builder("file:/orders", 42, 1, 1000)
                         .withVector(7, "vec", VectorIndexParams.MetricsType.L2_DISTANCE, List.of(1.0f, 2.0f), 10)
-                        .withPartitionRanges(List.of(new Range(100, 199)))
                         .build()
                 : request();
         TPaimonGlobalIndexFile file = new TPaimonGlobalIndexFile();

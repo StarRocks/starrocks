@@ -20,6 +20,7 @@ import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.connector.RemoteMetaSplit;
 import com.starrocks.connector.SerializedMetaSpec;
+import com.starrocks.connector.paimon.PaimonGlobalIndexRequest.PartitionBucket;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
@@ -79,8 +80,7 @@ public final class PaimonGlobalIndexPlanner {
 
     private record DiscoveryContext(String tableLocation, long snapshotId, long schemaId, long schemaTimeMillis,
                                     Snapshot snapshot, TableSchema snapshotSchema, boolean scannedAllIndexTypes,
-                                    List<IndexManifestEntry> indexEntries,
-                                    Map<AnnPartition, List<Range>> partitionVisibleRanges) {
+                                    List<IndexManifestEntry> indexEntries) {
     }
 
     public static PaimonGlobalIndexRequest planRequest(FileStoreTable table, long snapshotId,
@@ -207,24 +207,20 @@ public final class PaimonGlobalIndexPlanner {
                 builder.withScalarPredicate(Utils.compoundAnd(annScalarPredicates), annScalarBindings);
             }
             boolean partitionSelected = true;
-            Map<AnnPartition, List<Range>> partitionVisible = null;
             if (activePartitionFilters != null) {
-                PaimonGlobalIndexRequest probe = builder.build();
-                List<Range> selected = new ArrayList<>();
-                partitionVisible = visibleAnnRanges(
-                        table, probe, snapshot, snapshotSchema, activePartitionFilters, null);
-                partitionVisible.values().forEach(selected::addAll);
-                if (selected.isEmpty()) {
-                    partitionSelected = false;
-                } else {
-                    builder.withPartitionRanges(mergeRanges(selected));
+                var visible = visibleAnnRanges(table, builder.build(), snapshot, snapshotSchema, activePartitionFilters);
+                partitionSelected = !visible.isEmpty();
+                if (partitionSelected) {
+                    // Adjacent data files in one bucket can be covered by a single ANN shard.
+                    visible.replaceAll((partition, ranges) -> mergeRanges(ranges));
+                    builder.withPartitionVisibleRanges(visible);
                 }
             }
             if (partitionSelected) {
                 PaimonGlobalIndexRequest planned = builder.build();
                 planned.attachDiscoveryContext(new DiscoveryContext(
                         tableLocation, snapshotId, schema.id(), schema.timeMillis(), snapshot, snapshotSchema,
-                        scannedAllIndexTypes, discoveredEntries, partitionVisible));
+                        scannedAllIndexTypes, discoveredEntries));
                 return planned;
             }
         }
@@ -249,7 +245,7 @@ public final class PaimonGlobalIndexPlanner {
                 .build();
         planned.attachDiscoveryContext(new DiscoveryContext(
                 tableLocation, snapshotId, schema.id(), schema.timeMillis(), snapshot, snapshotSchema,
-                scannedAllIndexTypes, discoveredEntries, null));
+                scannedAllIndexTypes, discoveredEntries));
         return planned;
     }
 
@@ -479,10 +475,7 @@ public final class PaimonGlobalIndexPlanner {
         }
     }
 
-    private record AnnPartition(BinaryRow value, int bucket) {
-    }
-
-    private record AnnIndexFile(AnnPartition partition, Range range, TPaimonGlobalIndexFile file) {
+    private record AnnIndexFile(PartitionBucket partition, Range range, TPaimonGlobalIndexFile file) {
     }
 
     private static Metadata annMetadata(FileStoreTable table, PaimonGlobalIndexRequest request) {
@@ -513,10 +506,10 @@ public final class PaimonGlobalIndexPlanner {
         }
     }
 
-    private static Map<AnnPartition, List<Range>> visibleAnnRanges(
+    private static Map<PartitionBucket, List<Range>> visibleAnnRanges(
             FileStoreTable table, PaimonGlobalIndexRequest request, Snapshot snapshot, TableSchema snapshotSchema,
-            List<Predicate> partitionPredicates, Set<BinaryRow> selectedPartitions) {
-        Map<AnnPartition, List<Range>> visible = new HashMap<>();
+            List<Predicate> partitionPredicates) {
+        Map<PartitionBucket, List<Range>> visible = new HashMap<>();
         List<Range> visibleRanges = new ArrayList<>();
         var scalarNames = request.getScalarFieldIds().stream()
                 .map(id -> snapshotSchema.idToFieldMap().get(id).name()).toList();
@@ -525,8 +518,6 @@ public final class PaimonGlobalIndexPlanner {
         if (!snapshotSchema.partitionKeys().isEmpty()) {
             if (partitionPredicates != null && !partitionPredicates.isEmpty()) {
                 reader = reader.withPartitionFilter(PredicateBuilder.and(partitionPredicates));
-            } else if (selectedPartitions != null && !selectedPartitions.isEmpty()) {
-                reader = reader.withPartitionFilter(new ArrayList<>(selectedPartitions));
             }
         }
         for (Split split : reader.read().splits()) {
@@ -537,14 +528,11 @@ public final class PaimonGlobalIndexPlanner {
                     && !partitionPredicates.stream().allMatch(filter -> filter.test(data.partition()))) {
                 continue;
             }
-            if (selectedPartitions != null && !selectedPartitions.contains(data.partition())) {
-                continue;
-            }
             if (data.isStreaming()
                     || data.deletionFiles().stream().flatMap(List::stream).anyMatch(file -> file != null)) {
                 throw new IllegalArgumentException("Paimon ANN cannot prove row visibility for the data split");
             }
-            var partition = new AnnPartition(data.partition(), data.bucket());
+            var partition = new PartitionBucket(data.partition(), data.bucket());
             for (DataFileMeta file : data.dataFiles()) {
                 if (checkedSchemas.add(file.schemaId())) {
                     TableSchema fileSchema = file.schemaId() == snapshotSchema.id()
@@ -572,8 +560,10 @@ public final class PaimonGlobalIndexPlanner {
                                       TableSchema snapshotSchema, DiscoveryContext discovery) {
         var vector = request.getVector();
         var handler = table.store().newIndexFileHandler();
-        List<Range> partitionRanges = request.getPartitionRanges();
-        Map<AnnPartition, List<Range>> rangesByPartition = new HashMap<>();
+        Map<PartitionBucket, List<Range>> visible = request.getPartitionVisibleRanges();
+        List<Range> partitionRanges = visible == null ? null
+                : mergeRanges(visible.values().stream().flatMap(List::stream).toList());
+        Map<PartitionBucket, List<Range>> rangesByPartition = new HashMap<>();
         List<AnnIndexFile> files = new ArrayList<>();
         List<Range> shardRanges = new ArrayList<>();
         List<IndexManifestEntry> btreeEntries = request.hasScalarPredicate() ? new ArrayList<>() : List.of();
@@ -626,7 +616,7 @@ public final class PaimonGlobalIndexPlanner {
             if (!paths.add(path)) {
                 throw new IllegalArgumentException("Duplicate Paimon ANN index file");
             }
-            var partition = new AnnPartition(entry.partition(), entry.bucket());
+            var partition = new PartitionBucket(entry.partition(), entry.bucket());
             rangesByPartition.computeIfAbsent(partition, unused -> new ArrayList<>()).add(range);
             shardRanges.add(range);
             TPaimonGlobalIndexFile file = new TPaimonGlobalIndexFile();
@@ -649,12 +639,9 @@ public final class PaimonGlobalIndexPlanner {
         if (partitionRanges != null && !mergeRanges(shardRanges).equals(partitionRanges)) {
             throw new IllegalArgumentException("Paimon partition filter does not match complete ANN shards");
         }
-        Set<BinaryRow> selectedPartitionRows = partitionRanges == null ? null
-                : rangesByPartition.keySet().stream().map(AnnPartition::value).collect(Collectors.toSet());
-        Map<AnnPartition, List<Range>> visible =
-                discovery != null && discovery.partitionVisibleRanges() != null && partitionRanges != null
-                        ? discovery.partitionVisibleRanges()
-                        : visibleAnnRanges(table, request, snapshot, snapshotSchema, null, selectedPartitionRows);
+        if (visible == null) {
+            visible = visibleAnnRanges(table, request, snapshot, snapshotSchema, null);
+        }
         if (visible.isEmpty() || !visible.keySet().equals(rangesByPartition.keySet())
                 || visible.entrySet().stream().anyMatch(entry ->
                         !mergeRanges(entry.getValue()).equals(mergeRanges(rangesByPartition.get(entry.getKey()))))) {
@@ -662,7 +649,7 @@ public final class PaimonGlobalIndexPlanner {
             // valid candidates if obsolete rows had already filled that segment's result.
             throw new IllegalArgumentException("Paimon ANN index ranges do not exactly cover the snapshot");
         }
-        Map<AnnPartition, List<TPaimonGlobalIndexFile>> scalarFiles = request.hasScalarPredicate()
+        Map<PartitionBucket, List<TPaimonGlobalIndexFile>> scalarFiles = request.hasScalarPredicate()
                 ? annScalarFiles(handler, btreeEntries, request.getScalarFieldIds(), paths,
                         rangesByPartition.keySet())
                 : Map.of();
@@ -694,14 +681,14 @@ public final class PaimonGlobalIndexPlanner {
         return new Metadata(request, List.copyOf(splits));
     }
 
-    private static Map<AnnPartition, List<TPaimonGlobalIndexFile>> annScalarFiles(
+    private static Map<PartitionBucket, List<TPaimonGlobalIndexFile>> annScalarFiles(
             IndexFileHandler handler, List<IndexManifestEntry> entries, Set<Integer> fieldIds,
-            Set<String> paths, Set<AnnPartition> partitions) {
-        Map<AnnPartition, List<TPaimonGlobalIndexFile>> files = new HashMap<>();
+            Set<String> paths, Set<PartitionBucket> partitions) {
+        Map<PartitionBucket, List<TPaimonGlobalIndexFile>> files = new HashMap<>();
         long metadataBytes = 0;
         for (IndexManifestEntry entry : entries) {
             GlobalIndexMeta index = entry.indexFile().globalIndexMeta();
-            var partition = new AnnPartition(entry.partition(), entry.bucket());
+            var partition = new PartitionBucket(entry.partition(), entry.bucket());
             if (index == null || !fieldIds.contains(index.indexFieldId()) || !partitions.contains(partition)) {
                 continue;
             }

@@ -17,6 +17,7 @@ package com.starrocks.connector.paimon;
 import com.starrocks.catalog.PaimonTable;
 import com.starrocks.common.VectorIndexParams;
 import com.starrocks.connector.metadata.MetadataTableType;
+import com.starrocks.connector.paimon.PaimonGlobalIndexRequest.PartitionBucket;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.Utils;
@@ -201,7 +202,7 @@ class PaimonGlobalIndexMetadataTest {
         return PaimonGlobalIndexRequest.builder(table.location().toString(), 42, schema.id(),
                 schema.timeMillis())
                 .withVector(7, "vec", VectorIndexParams.MetricsType.L2_DISTANCE, List.of(1F, 2F), 3)
-                .withPartitionRanges(partitionRanges)
+                .withPartitionVisibleRanges(Map.of(new PartitionBucket(BinaryRow.singleColumn(1), 0), partitionRanges))
                 .build();
     }
 
@@ -324,7 +325,8 @@ class PaimonGlobalIndexMetadataTest {
         var names = Map.of(11, "key", 12, "part");
         var partitionOnly = PaimonGlobalIndexPlanner.planRequest(table, 42, query, partitionFilter, names);
         assertNotNull(partitionOnly);
-        assertEquals(List.of(new Range(256, 511)), partitionOnly.getPartitionRanges());
+        assertEquals(Map.of(new PartitionBucket(second, 0), List.of(new Range(256, 511))),
+                partitionOnly.getPartitionVisibleRanges());
         assertFalse(partitionOnly.hasScalarPredicate());
         assertEquals("alias", part.getName());
         assertEquals(1, ((PaimonGlobalIndexPlanner.Shard) PaimonGlobalIndexPlanner.metadata(origin, partitionOnly)
@@ -364,22 +366,34 @@ class PaimonGlobalIndexMetadataTest {
         var filterPart2 = new BinaryPredicateOperator(BinaryType.EQ, part, ConstantOperator.createInt(2));
         var filterPart1 = new BinaryPredicateOperator(BinaryType.EQ, part, ConstantOperator.createInt(1));
 
-        // WHERE part = 2 succeeds and plans only Partition 2's shard.
+        // The selection must outlive the one-shot discovery cache.
+        SnapshotReader reader = table.newSnapshotReader().withSnapshot(snapshot).withMode(ScanMode.ALL);
+        clearInvocations(reader);
         var reqPart2 = PaimonGlobalIndexPlanner.planRequest(table, 42, query, filterPart2, names);
         assertNotNull(reqPart2);
-        assertEquals(List.of(new Range(256, 511)), reqPart2.getPartitionRanges());
+        assertEquals(Map.of(new PartitionBucket(part2, 0), List.of(new Range(256, 511))),
+                reqPart2.getPartitionVisibleRanges());
         var shardsPart2 = PaimonGlobalIndexPlanner.metadata(origin, reqPart2).getSplits();
         assertEquals(1, shardsPart2.size());
         assertEquals(256L, ((PaimonGlobalIndexPlanner.Shard) shardsPart2.get(0)).from());
         assertEquals(511L, ((PaimonGlobalIndexPlanner.Shard) shardsPart2.get(0)).to());
 
+        assertNull(reqPart2.discoveryContext());
+        assertEquals(shardsPart2, PaimonGlobalIndexPlanner.metadata(origin, reqPart2).getSplits());
+        verify(reader, times(1)).read();
+
         // WHERE part = 2 AND key IS NOT NULL succeeds with Lumina + BTree on Partition 2 only.
+        clearInvocations(reader);
         var combinedPart2 = PaimonGlobalIndexPlanner.planRequest(
                 table, 42, query, Utils.compoundAnd(filterPart2, keyPredicate()), names);
         assertNotNull(combinedPart2);
         var combinedShards = PaimonGlobalIndexPlanner.metadata(origin, combinedPart2).getSplits();
         assertEquals(1, combinedShards.size());
         assertEquals(2, ((PaimonGlobalIndexPlanner.Shard) combinedShards.get(0)).files().size());
+
+        assertNull(combinedPart2.discoveryContext());
+        assertEquals(combinedShards, PaimonGlobalIndexPlanner.metadata(origin, combinedPart2).getSplits());
+        verify(reader, times(1)).read();
 
         // WHERE part = 1 is not eligible (no Lumina index in Partition 1), and direct metadata call fails.
         assertNull(PaimonGlobalIndexPlanner.planRequest(table, 42, query, filterPart1, names));

@@ -710,6 +710,14 @@ StatusOr<std::shared_ptr<paimon::ScoredGlobalIndexResult>> PaimonGlobalIndexScan
                 return Status::InternalError("ANN provider returned a row outside the scalar candidates");
             }
         }
+        // A filtered graph search can succeed with too few hits. Reject the shard before its bitmap
+        // discards candidates that the final Top-N cannot recover.
+        const auto expected = std::min<uint64_t>(k, membership->count());
+        if (static_cast<uint64_t>(count) < expected) {
+            return Status::NotSupported(
+                    fmt::format("Filtered Paimon ANN returned {} hits, expected {} (k={}, eligible={})", count,
+                                expected, k, membership->count()));
+        }
     }
     return std::move(result).value();
 }
