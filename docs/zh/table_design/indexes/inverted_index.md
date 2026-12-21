@@ -169,7 +169,7 @@ ALTER TABLE t DROP index idx;
     MySQL [example_db]> SELECT * FROM t WHERE t.value MATCH_PHRASE "Data, Warehouse";
     ```
 
-    倒排索引不记录关键词的位置：它先筛出包含全部关键词的行，再由 StarRocks 在这些行上检查关键词的顺序。`parser` 为 `none` 的索引不支持 `MATCH_PHRASE`。
+    倒排索引不记录关键词的位置：它先筛出包含全部关键词的行，再由 StarRocks 在这些行上检查关键词的顺序。`parser` 为 `none` 的索引不支持 `MATCH_PHRASE`。短语间隔（slop，写法为结尾的 `~N`，例如 `'data warehouse ~1'`）暂不支持，这样的查询会报错。
   
 **注意：**
 

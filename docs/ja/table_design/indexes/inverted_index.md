@@ -172,7 +172,7 @@ NULL を許可するインデックス列では、値が `NULL` の行は `NOT M
   MySQL [example_db]> SELECT * FROM t WHERE t.value MATCH_PHRASE "Data, Warehouse";
   ```
 
-  転置インデックスはキーワードの位置を保持しません。インデックスですべてのキーワードを含む行に絞り込み、StarRocks がそれらの行でキーワードの順序を確認します。`parser` が `none` のインデックスでは `MATCH_PHRASE` はサポートされません。
+  転置インデックスはキーワードの位置を保持しません。インデックスですべてのキーワードを含む行に絞り込み、StarRocks がそれらの行でキーワードの順序を確認します。`parser` が `none` のインデックスでは `MATCH_PHRASE` はサポートされません。フレーズのスロップ（末尾の `~N`、例えば `'data warehouse ~1'`）はまだサポートされておらず、そのようなクエリはエラーになります。
 
 **注記:**
 

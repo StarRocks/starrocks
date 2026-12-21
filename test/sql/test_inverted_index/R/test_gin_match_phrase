@@ -115,6 +115,10 @@ SELECT id FROM docs WHERE tag MATCH_PHRASE 'quick fox';
 -- result:
 E: (1064, "Getting analyzing error. Detail message: MATCH_PHRASE requires a GIN index with a parser on column 'tag'.")
 -- !result
+SELECT id FROM docs WHERE en MATCH_PHRASE 'quick brown ~1';
+-- result:
+E: (1064, "Getting analyzing error from line 1, column 26 to line 1, column 42. Detail message: MATCH_PHRASE does not support slop ('~N') yet.")
+-- !result
 CLEANUP {
     DROP DATABASE IF EXISTS db_${uuid0} FORCE;
 } END CLEANUP

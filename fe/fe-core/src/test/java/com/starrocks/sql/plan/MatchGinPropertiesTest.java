@@ -110,6 +110,24 @@ public class MatchGinPropertiesTest extends PlanTestBase {
     }
 
     @Test
+    public void testMatchPhraseSlopIsReserved() throws Exception {
+        for (String query : new String[] {"quick brown ~1", "quick brown ~12 ", "quick\t~0"}) {
+            SemanticException e = Assertions.assertThrows(SemanticException.class,
+                    () -> getFragmentPlan("SELECT k FROM gin_docs WHERE content MATCH_PHRASE '" + query + "'"));
+            Assertions.assertTrue(e.getMessage().contains("MATCH_PHRASE does not support slop ('~N') yet"),
+                    e.getMessage());
+        }
+        // Only a trailing ' ~N' is the slop syntax.
+        for (String query : new String[] {"quick~1", "quick ~ 1", "~1 quick", "quick ~x"}) {
+            assertContains(getFragmentPlan("SELECT k FROM gin_docs WHERE content MATCH_PHRASE '" + query + "'"),
+                    "MATCH_PHRASE");
+        }
+        // The other MATCH operators keep their meaning.
+        assertContains(getFragmentPlan("SELECT k FROM gin_docs WHERE content MATCH_ALL 'quick brown ~1'"),
+                "MATCH_ALL");
+    }
+
+    @Test
     public void testMatchPhraseIsNotReserved() throws Exception {
         assertContains(getFragmentPlan("SELECT k AS match_phrase FROM gin_docs"), "OUTPUT EXPRS");
     }

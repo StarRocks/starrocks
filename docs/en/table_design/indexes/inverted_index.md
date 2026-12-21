@@ -169,7 +169,7 @@ For a nullable indexed column, rows whose value is `NULL` are not returned by `N
     MySQL [example_db]> SELECT * FROM t WHERE t.value MATCH_PHRASE "Data, Warehouse";
     ```
 
-    The inverted index does not keep the positions of the keywords. It narrows the rows down to those containing every keyword, and StarRocks checks the order of the keywords in those rows. `MATCH_PHRASE` is not supported on an index whose `parser` is `none`.
+    The inverted index does not keep the positions of the keywords. It narrows the rows down to those containing every keyword, and StarRocks checks the order of the keywords in those rows. `MATCH_PHRASE` is not supported on an index whose `parser` is `none`. Phrase slop, written as a trailing `~N` such as `'data warehouse ~1'`, is not supported yet, and such a query is rejected.
 
 **Notes:**
 
