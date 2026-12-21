@@ -397,9 +397,23 @@ public class StatisticsCollectJobFactory {
                                                    Database db, Table table, List<String> columnNames,
                                                    List<Type> columnTypes) {
         // get updated partitions
+<<<<<<< HEAD
         Set<String> updatedPartitions = StatisticUtils.getUpdatedPartitionNames(table, statisticsUpdateTime);
         LOG.info("create external full statistics job for table: {}, partitions: {}",
                 table.getName(), updatedPartitions);
+=======
+        // the full partition list comes from the same partition info fetch, so knowing whether this job covers
+        // the whole table costs no extra connector call
+        StatisticUtils.UpdatedPartitionNames partitions =
+                StatisticUtils.getUpdatedAndAllPartitionNames(table, statisticsUpdateTime);
+        Set<String> updatedPartitions = partitions.updated();
+        LOG.info("[ExternalStats] create full job | table={} partitions={}",
+                table.getName(), StatisticUtils.summarizeNamesForLog(updatedPartitions));
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("[ExternalStats] create full job | table={} all partitions={}",
+                    table.getName(), updatedPartitions);
+        }
+>>>>>>> 7a2b480 ([BugFix] Collect external partitions committed while an incremental analyze runs, and bound partition lists in stats logs (#87598))
         allTableJobMap.add(buildExternalStatisticsCollectJob(job.getCatalogName(), db, table,
                 updatedPartitions == null ? null : Lists.newArrayList(updatedPartitions),
                 columnNames, columnTypes, StatsConstants.AnalyzeType.FULL, job.getScheduleType(), Maps.newHashMap()));
@@ -410,8 +424,17 @@ public class StatisticsCollectJobFactory {
                                                      List<String> columnNames, List<Type> columnTypes) {
         // get updated partitions
         Set<String> updatedPartitions = StatisticUtils.getUpdatedPartitionNames(table, statisticsUpdateTime);
+<<<<<<< HEAD
         LOG.info("create external sa,ple statistics job for table: {}, partitions: {}",
                 table.getName(), updatedPartitions);
+=======
+        LOG.info("[ExternalStats] create sample job | table={} partitions={}",
+                table.getName(), StatisticUtils.summarizeNamesForLog(updatedPartitions));
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("[ExternalStats] create sample job | table={} all partitions={}",
+                    table.getName(), updatedPartitions);
+        }
+>>>>>>> 7a2b480 ([BugFix] Collect external partitions committed while an incremental analyze runs, and bound partition lists in stats logs (#87598))
         allTableJobMap.add(buildExternalStatisticsCollectJob(job.getCatalogName(), db, table,
                 null, columnNames, columnTypes, StatsConstants.AnalyzeType.SAMPLE, job.getScheduleType(),
                 Maps.newHashMap()));

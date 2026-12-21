@@ -774,6 +774,7 @@ public class StatisticExecutor {
                                     sampledPartitions, allPartitionSize);
                     externalBasicStatsMeta.addColumnStatsMeta(meta);
                 }
+<<<<<<< HEAD
                 GlobalStateMgr.getCurrentState().getAnalyzeMgr().addExternalBasicStatsMeta(externalBasicStatsMeta);
                 GlobalStateMgr.getCurrentState().getAnalyzeMgr()
                         .refreshConnectorTableBasicStatisticsCache(statsJob.getCatalogName(),
@@ -781,6 +782,272 @@ public class StatisticExecutor {
             }
         }
         return analyzeStatus;
+=======
+
+                // FULL metadata tells the read path "these rows are the whole table" and is used unscaled. A FULL
+                // job that refreshed only some partitions (the ones updated since the last run) cannot say that:
+                // the rest of the table is covered only by whatever earlier runs left, which may miss partitions.
+                // Record it as SAMPLE over the table's partition count instead, so the read path extrapolates by
+                // how many partitions the rows actually come from - when they cover the table that is 1x.
+                // No partition set is recorded, and the column's old one is dropped: the read path takes the
+                // covered count from the rows, and a set would only be used as the denominator when a backend
+                // cannot report that count, where a few partitions' hashes would scale every accumulated row.
+                // An empty set makes that case unknown instead.
+                boolean partialFullCommit = false;
+                if (commitAnalyzeType == StatsConstants.AnalyzeType.FULL
+                        && statsJob instanceof ExternalFullStatisticsCollectJob externalJob
+                        && !externalJob.scansWholeTable() && externalJob.getTablePartitionCount() > 0) {
+                    commitAnalyzeType = StatsConstants.AnalyzeType.SAMPLE;
+                    allPartitionSize = externalJob.getTablePartitionCount();
+                    partialFullCommit = true;
+                    LOG.info("[ExternalStats] commit partial full as sample | catalog={} db={} table={} " +
+                                    "scanned={} table_partitions={}", statsJob.getCatalogName(), db.getFullName(),
+                            table.getName(), externalJob.getRequestedPartitionCount(), allPartitionSize);
+                }
+
+                if (columnsToCommit.isEmpty()) {
+                    return;
+                }
+
+                commitExternalColumnStatsMeta(db, table, statsJob.getCatalogName(), statsJob.getColumnNames(),
+                        columnsToCommit, commitAnalyzeType, updateTimeOf(statsJob, analyzeStatus),
+                        statsJob.getProperties(), sampledPartitions, fullCoveragePartitions, allPartitionSize,
+                        collectedPartitionsByColumn, requestedPartitionCountByColumn, partialFullCommit,
+                        statsJob instanceof ExternalFullStatisticsCollectJob estimatingJob
+                                ? estimatingJob.getSampleEstimates() : Collections.emptyMap(),
+                        refreshAsync);
+            }
+        }
+    }
+
+    // The time the committed statistics are current as of. It must not be later than when the job read its
+    // partition list: the next incremental run collects only partitions modified after this time, so a partition
+    // committed while the job was queued or running, absent from its list, would otherwise never be collected.
+    // Stamping earlier only makes the next run re-collect partitions changed in that window.
+    static LocalDateTime updateTimeOf(StatisticsCollectJob statsJob, AnalyzeStatus analyzeStatus) {
+        if (statsJob instanceof ExternalFullStatisticsCollectJob externalJob) {
+            return externalJob.getCreateTime();
+        }
+        return analyzeStatus.getStartTime() == null ? LocalDateTime.now() : analyzeStatus.getStartTime();
+    }
+
+    // Durably records ColumnStatsMeta for `columnNamesToCommit` and refreshes the connector stats cache.
+    // Normally called once, for every column in the job, only after the whole job finishes successfully
+    // (see the call site above). ExternalSampleStatisticsCollectJob also calls this directly, right after
+    // its direct-value-column phase (see StatisticUtils#isDirectValuePartitionColumn) completes, so a
+    // later failure in the sampled-column phase can't retroactively erase an already-successful
+    // full-partition scan's metadata. Safe to call twice for the same columns: addColumnStatsMeta
+    // overwrites by column name, so the final post-job call is a harmless re-write for columns already
+    // committed early.
+    //
+    // Direct-value columns are recorded with `fullCoveragePartitions` (honestly "every partition was
+    // sampled for this column") instead of the job's own `sampledPartitions` subset, and with AnalyzeType
+    // FULL - unless `collectedPartitionsByColumn` shows this run did not actually reach every partition. This makes the standard SAMPLE row-count extrapolation formula in
+    // connector.statistics.StatisticsUtils#estimateColumnStatistics a 1x no-op for them if it's ever
+    // reached, and lets FULL's early-return handle the common case - without any special-cased read-time
+    // bypass. Legacy metadata written before this distinction existed keeps its own (genuinely partial)
+    // sampledPartitions and is extrapolated normally, so it is never silently treated as already-complete.
+    //
+    // `allJobColumnNames` is the job's full declared column set (used for ExternalBasicStatsMeta's own
+    // bookkeeping, e.g. setColumns); `columnNamesToCommit` is the (possibly smaller) subset to actually
+    // build/store a ColumnStatsMeta entry for in this call.
+    void commitExternalColumnStatsMeta(Database db, Table table, String catalogName, List<String> allJobColumnNames,
+                                       List<String> columnNamesToCommit, StatsConstants.AnalyzeType jobAnalyzeType,
+                                       LocalDateTime updateTime, Map<String, String> properties,
+                                       Set<Long> sampledPartitions, Set<Long> fullCoveragePartitions,
+                                       int allPartitionSize, boolean refreshAsync) {
+        commitExternalColumnStatsMeta(db, table, catalogName, allJobColumnNames, columnNamesToCommit, jobAnalyzeType,
+                updateTime, properties, sampledPartitions, fullCoveragePartitions, allPartitionSize,
+                Collections.emptyMap(), Collections.emptyMap(), refreshAsync);
+    }
+
+    // `collectedPartitionsByColumn` overrides `sampledPartitions` for the columns it names. It is how a job
+    // that tolerated a failed collection query reports the coverage it actually achieved, which differs per
+    // column because one partition is read by several independently-failing column-group queries. Empty for
+    // a job that collected everything it set out to, where the job-wide `sampledPartitions` applies to every
+    // column.
+    void commitExternalColumnStatsMeta(Database db, Table table, String catalogName, List<String> allJobColumnNames,
+                                       List<String> columnNamesToCommit, StatsConstants.AnalyzeType jobAnalyzeType,
+                                       LocalDateTime updateTime, Map<String, String> properties,
+                                       Set<Long> sampledPartitions, Set<Long> fullCoveragePartitions,
+                                       int allPartitionSize, Map<String, Set<Long>> collectedPartitionsByColumn,
+                                       Map<String, Integer> requestedPartitionCountByColumn,
+                                       boolean refreshAsync) {
+        commitExternalColumnStatsMeta(db, table, catalogName, allJobColumnNames, columnNamesToCommit, jobAnalyzeType,
+                updateTime, properties, sampledPartitions, fullCoveragePartitions, allPartitionSize,
+                collectedPartitionsByColumn, requestedPartitionCountByColumn, false, refreshAsync);
+    }
+
+    // `dropRecordedPartitions`: replace the columns' recorded partition sets with `sampledPartitions` instead of
+    // merging into them (see the partial FULL commit in commitExternalStatistics).
+    void commitExternalColumnStatsMeta(Database db, Table table, String catalogName, List<String> allJobColumnNames,
+                                       List<String> columnNamesToCommit, StatsConstants.AnalyzeType jobAnalyzeType,
+                                       LocalDateTime updateTime, Map<String, String> properties,
+                                       Set<Long> sampledPartitions, Set<Long> fullCoveragePartitions,
+                                       int allPartitionSize, Map<String, Set<Long>> collectedPartitionsByColumn,
+                                       Map<String, Integer> requestedPartitionCountByColumn,
+                                       boolean dropRecordedPartitions, boolean refreshAsync) {
+        commitExternalColumnStatsMeta(db, table, catalogName, allJobColumnNames, columnNamesToCommit, jobAnalyzeType,
+                updateTime, properties, sampledPartitions, fullCoveragePartitions, allPartitionSize,
+                collectedPartitionsByColumn, requestedPartitionCountByColumn, dropRecordedPartitions,
+                Collections.emptyMap(), refreshAsync);
+    }
+
+    // `sampleEstimates`: whole-table values estimated from a sample (see
+    // ExternalFullStatisticsCollectJob#getSampleEstimates), recorded on the columns this commit writes.
+    void commitExternalColumnStatsMeta(Database db, Table table, String catalogName, List<String> allJobColumnNames,
+                                       List<String> columnNamesToCommit, StatsConstants.AnalyzeType jobAnalyzeType,
+                                       LocalDateTime updateTime, Map<String, String> properties,
+                                       Set<Long> sampledPartitions, Set<Long> fullCoveragePartitions,
+                                       int allPartitionSize, Map<String, Set<Long>> collectedPartitionsByColumn,
+                                       Map<String, Integer> requestedPartitionCountByColumn,
+                                       boolean dropRecordedPartitions,
+                                       Map<String, ExternalSampleEstimate> sampleEstimates, boolean refreshAsync) {
+        AnalyzeMgr analyzeMgr = GlobalStateMgr.getCurrentState().getAnalyzeMgr();
+        // Read-modify-write, serialized against any other job committing metadata for this table: this
+        // clones what is there, merges this job's columns into it and writes the result back, and an
+        // interleaved commit would drop one of the two sets of columns (see updateExternalBasicStatsMeta).
+        analyzeMgr.updateExternalBasicStatsMeta(catalogName, db.getFullName(), table.getName(),
+                current -> buildExternalBasicStatsMeta(current, db, table, catalogName, allJobColumnNames,
+                        columnNamesToCommit, jobAnalyzeType, updateTime, properties, sampledPartitions,
+                        fullCoveragePartitions, allPartitionSize, collectedPartitionsByColumn,
+                        requestedPartitionCountByColumn, dropRecordedPartitions, sampleEstimates));
+        analyzeMgr.refreshConnectorTableBasicStatisticsCache(catalogName, db.getFullName(), table.getName(),
+                columnNamesToCommit, refreshAsync);
+    }
+
+    // The metadata this job should leave behind, given whatever is already recorded for the table
+    // (`currentMeta`, null when there is none). Pure: it only derives the new value, so the caller can
+    // apply it under the commit lock.
+    private ExternalBasicStatsMeta buildExternalBasicStatsMeta(
+            ExternalBasicStatsMeta currentMeta, Database db, Table table, String catalogName,
+            List<String> allJobColumnNames, List<String> columnNamesToCommit,
+            StatsConstants.AnalyzeType jobAnalyzeType, LocalDateTime updateTime, Map<String, String> properties,
+            Set<Long> sampledPartitions, Set<Long> fullCoveragePartitions, int allPartitionSize,
+            Map<String, Set<Long>> collectedPartitionsByColumn,
+            Map<String, Integer> requestedPartitionCountByColumn, boolean dropRecordedPartitions,
+            Map<String, ExternalSampleEstimate> sampleEstimates) {
+        ExternalBasicStatsMeta externalBasicStatsMeta = currentMeta;
+        if (externalBasicStatsMeta == null) {
+            externalBasicStatsMeta = new ExternalBasicStatsMeta(catalogName, db.getFullName(),
+                    table.getName(), Lists.newArrayList(allJobColumnNames), jobAnalyzeType, updateTime, properties);
+        } else {
+            externalBasicStatsMeta = externalBasicStatsMeta.clone();
+            externalBasicStatsMeta.setUpdateTime(updateTime);
+            externalBasicStatsMeta.setProperties(properties);
+            externalBasicStatsMeta.setAnalyzeType(jobAnalyzeType);
+            // set columns to the latest collect job's columns
+            externalBasicStatsMeta.setColumns(Lists.newArrayList(allJobColumnNames));
+        }
+
+        for (String column : ListUtils.emptyIfNull(columnNamesToCommit)) {
+            ColumnStatsMeta existing = externalBasicStatsMeta.getColumnStatsMetaMap().get(column);
+            // isFullCoverageByRows: also the SAMPLE entry an incremental FULL run leaves, whose rows likewise
+            // still cover what this run missed - and whose update time must not move past the partitions
+            // this run failed to refresh, or the next run would not select them again.
+            if (collectedPartitionsByColumn.containsKey(column) && existing != null
+                    && existing.isFullCoverageByRows()) {
+                // This run covered only part of the table for this column, but the column is already recorded
+                // as fully collected - and it still is: the rows an earlier complete run wrote for the
+                // partitions this run missed are still there, so the whole table is covered, just at mixed
+                // freshness. Replacing that with this run's partition set would hand the read path a
+                // denominator counting a handful of partitions while the rows it divides span all of them.
+                // The job's failure budget does not prevent this: it counts queries across the whole job,
+                // while coverage is per column, so a wide table can lose nearly every partition of one column
+                // group and still be well inside the budget.
+                LOG.info("Keeping FULL statistics metadata for column {} of table {}.{}.{}: this run collected " +
+                                "{} of its partitions and the rest are still covered by the previous run",
+                        column, catalogName, db.getFullName(), table.getName(),
+                        collectedPartitionsByColumn.get(column).size());
+                continue;
+            }
+
+            // A direct-value column is normally recorded as covering every partition, because that is what its
+            // scan does. An entry in collectedPartitionsByColumn says this run did not manage that, and then
+            // the measured coverage wins: claiming full coverage for a column that lost partitions would tell
+            // the read path to use its row count and NDV as complete, with nothing to correct them.
+            // Only when this job did scan every partition for it: a SAMPLE job routes direct-value columns to all
+            // partitions (and hands their hashes over as `fullCoveragePartitions`), a FULL commit scanned the
+            // whole table; a FULL job that refreshed only some partitions is committed as SAMPLE with no full
+            // coverage and must not be promoted back to FULL here.
+            boolean isDirectValue = StatisticUtils.isDirectValuePartitionColumn(table, column)
+                    && !collectedPartitionsByColumn.containsKey(column)
+                    && (jobAnalyzeType == StatsConstants.AnalyzeType.FULL || !fullCoveragePartitions.isEmpty());
+            Set<Long> columnSampledPartitions;
+            if (isDirectValue) {
+                // Full coverage should always just be full coverage - no merging with whatever
+                // (necessarily smaller) sampled-partition set a prior, non-eligible-era run recorded.
+                columnSampledPartitions = fullCoveragePartitions;
+            } else {
+                columnSampledPartitions = new HashSet<>(
+                        collectedPartitionsByColumn.getOrDefault(column, sampledPartitions));
+                if (!dropRecordedPartitions && externalBasicStatsMeta.getColumnStatsMetaMap().containsKey(column)) {
+                    columnSampledPartitions.addAll(externalBasicStatsMeta.getColumnStatsMeta(column).
+                            getSampledPartitionsHashValue());
+                }
+            }
+            int requestedPartitionCount = requestedPartitionCountByColumn.getOrDefault(column, 0);
+            if (isTooSparseToRecord(column, catalogName, db, table, columnSampledPartitions,
+                    requestedPartitionCount)) {
+                continue;
+            }
+            StatsConstants.AnalyzeType columnAnalyzeType = isDirectValue ? StatsConstants.AnalyzeType.FULL : jobAnalyzeType;
+            ColumnStatsMeta meta = new ColumnStatsMeta(column, columnAnalyzeType, updateTime,
+                    columnSampledPartitions, allPartitionSize, requestedPartitionCount);
+            ExternalSampleEstimate estimate = sampleEstimates.get(column);
+            if (estimate != null) {
+                meta.setSampleNdvEstimate(estimate.ndv());
+                meta.setSampleRowCountEstimate(estimate.rowCount());
+                meta.setSampleNullCountEstimate(estimate.nullCount());
+            }
+            externalBasicStatsMeta.addColumnStatsMeta(meta);
+        }
+        // Persist the table UUID (best-effort) so followers can invalidate the connector stats cache
+        // during journal replay without resolving external table metadata. If the UUID can't be
+        // resolved, leave it null and replay will fall back to the metadata-based path.
+        try {
+            externalBasicStatsMeta.setTableUUID(table.getUUID());
+        } catch (Exception e) {
+            LOG.warn("Failed to resolve table UUID for external basic stats meta, table: {}.{}.{}",
+                    catalogName, db.getFullName(), table.getName(), e);
+        }
+        return externalBasicStatsMeta;
+    }
+
+    /**
+     * Whether a column ended up with too few of its partitions collected for the result to be worth
+     * recording. Such a column is left without metadata, which the read path treats as unknown and falls
+     * back to the connector's own table metadata for
+     * (see connector.statistics.StatisticsUtils#estimateColumnStatistics).
+     *
+     * <p>That fallback is the better answer at low coverage. Row counts are extrapolated from the
+     * partitions collected, so a thin sample still scales to roughly the right number - but NDV is not
+     * extrapolated at all, and NDV is what join cardinality estimates are most sensitive to. A column
+     * collected from a twentieth of its partitions would hand the optimizer an NDV roughly twenty times
+     * too small, presented as fact. The metadata fallback gives an accurate row count and no NDV, and no
+     * NDV means a default selectivity rather than a confidently wrong one.
+     *
+     * <p>Measured against what this collection asked for, not against the table: a sample is not sparse
+     * because it is a sample. `requestedPartitionCount` of 0 means the caller did not say, and then this
+     * cannot judge and does not.
+     */
+    private static boolean isTooSparseToRecord(String column, String catalogName, Database db, Table table,
+                                               Set<Long> collectedPartitions, int requestedPartitionCount) {
+        double floor = Config.connector_table_analyze_min_column_coverage_ratio;
+        if (floor <= 0 || requestedPartitionCount <= 0) {
+            return false;
+        }
+        // Partitions collected by an earlier run can outnumber what this one asked for, when the table's
+        // partition list has moved on; they still have rows, so that is coverage, just not short coverage.
+        double coverage = Math.min(1.0, collectedPartitions.size() * 1.0 / requestedPartitionCount);
+        if (coverage >= floor) {
+            return false;
+        }
+        LOG.warn("[ExternalStats] column too sparsely collected to record | catalog={} db={} table={} column={} " +
+                        "collected={} requested={} coverage={} floor={}", catalogName, db.getFullName(),
+                table.getName(), column, collectedPartitions.size(), requestedPartitionCount, coverage, floor);
+        return true;
+>>>>>>> 7a2b480 ([BugFix] Collect external partitions committed while an incremental analyze runs, and bound partition lists in stats logs (#87598))
     }
 
     public List<TStatisticData> executeStatisticDQL(ConnectContext context, String sql) {
