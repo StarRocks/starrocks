@@ -503,7 +503,6 @@ void CompactionManager::get_running_status(std::string* json_result) {
     int64_t base_task_num;
     int64_t cumulative_task_num;
     int64_t running_task_num;
-    int64_t candidate_num;
     std::unordered_map<std::string, uint16_t> data_dir_to_base_task_num;
     std::unordered_map<std::string, uint16_t> data_dir_to_cumulative_task_num;
     vector<int64_t> running_tablet_ids;
@@ -524,8 +523,9 @@ void CompactionManager::get_running_status(std::string* json_result) {
         for (auto it : _data_dir_to_cumulative_task_num_map) {
             data_dir_to_cumulative_task_num[it.first->path()] = it.second;
         }
-        candidate_num = candidates_size();
     }
+    // pick_candidate() takes _candidates_mutex before _tasks_mutex. Avoid nesting the locks here.
+    const int64_t candidate_num = candidates_size();
 
     rapidjson::Document root;
     root.SetObject();
