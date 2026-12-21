@@ -293,15 +293,14 @@ public class SyncMvDefinitionRecordCreateTest {
     }
 
     @Test
-    public void testContextBaseRestored() throws Exception {
+    public void testSessionDatabaseRestored() throws Exception {
         hashTable("t");
-        ctx.setCurrentContextBase("cb1");
+        ctx.setDatabase("other");
         analyze("CREATE MATERIALIZED VIEW m_cb AS SELECT k, v + 1 AS x FROM test.t");
-        assertEquals("cb1", ctx.getCurrentContextBase());
+        assertEquals("other", ctx.getDatabase());
         assertThrows(SemanticException.class,
                 () -> analyze("CREATE MATERIALIZED VIEW m_cb AS SELECT k, missing + 1 AS x FROM test.t"));
-        assertEquals("cb1", ctx.getCurrentContextBase());
-        assertEquals("", ctx.getDatabase());
+        assertEquals("other", ctx.getDatabase());
     }
 
     @Test

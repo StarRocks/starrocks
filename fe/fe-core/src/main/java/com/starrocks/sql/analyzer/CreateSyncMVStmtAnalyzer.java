@@ -146,7 +146,6 @@ public class CreateSyncMVStmtAnalyzer {
 
         SessionVariable sessionVariable = context.getSessionVariable();
         String database = context.getDatabase();
-        String contextBase = context.getCurrentContextBase();
         SessionVariable definitionVariable = new SessionVariable();
         definitionVariable.setCatalog(sessionVariable.getCatalog());
         definitionVariable.setSqlMode(stmt.getSqlMode());
@@ -161,7 +160,6 @@ public class CreateSyncMVStmtAnalyzer {
         } finally {
             context.setSessionVariable(sessionVariable);
             context.setDatabase(database);
-            context.setCurrentContextBase(contextBase);
         }
 
         SyncMvResolution resolution = resolveForCreate(stmt.getOrigStmt(), stmt.getSqlMode(), table.getBaseSchema(),
