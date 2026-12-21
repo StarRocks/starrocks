@@ -21,6 +21,7 @@ import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.ast.JoinOperator;
 import com.starrocks.sql.optimizer.ExpressionContext;
 import com.starrocks.sql.optimizer.OptExpression;
@@ -193,6 +194,10 @@ public class ReorderJoinRule extends Rule {
         List<Pair<OptExpression, Pair<OptExpression, Integer>>> innerJoinTreesAndParents = Lists.newArrayList();
         extractRootInnerJoin(null, -1, input, innerJoinTreesAndParents, false);
         if (!innerJoinTreesAndParents.isEmpty()) {
+            // A kept written order relies on the memo reordering the joins again, which adds the left-deep order back
+            // as an alternative. Without that it would be the only order left, with whatever build sides it has.
+            boolean keepWrittenOrder = joinReorderFactory.keepJoinOrderWithoutStatistics() &&
+                    memoReordersJoins(input, context);
             // In order to reorder the bottom join tree firstly
             Collections.reverse(innerJoinTreesAndParents);
             for (Pair<OptExpression, Pair<OptExpression, Integer>> innerJoinRoot : innerJoinTreesAndParents) {
@@ -235,8 +240,7 @@ public class ReorderJoinRule extends Rule {
                     // Without statistics the left-deep order ranks the atoms by row count alone. In a join graph
                     // with a cycle that can join a large atom on fewer of its join conjuncts than the written order
                     // does, and once the written order is replaced here the memo can't choose it anymore.
-                    if (withoutStatistics && joinReorderFactory.keepJoinOrderWithoutStatistics() &&
-                            numCrossJoins >= prevNumCrossJoins &&
+                    if (withoutStatistics && keepWrittenOrder && numCrossJoins >= prevNumCrossJoins &&
                             joinsLargerAtomOnFewerConjuncts(newChild.get(), child, multiJoinNode)) {
                         continue;
                     }
@@ -249,6 +253,14 @@ public class ReorderJoinRule extends Rule {
             }
         }
         return input;
+    }
+
+    // Whether QueryOptimizer#memoOptimize reorders the joins of the tree: in cost-based optimization, with join
+    // reorder enabled, and when the tree has fewer than cbo_max_reorder_node inner and cross joins.
+    private static boolean memoReordersJoins(OptExpression tree, OptimizerContext context) {
+        SessionVariable sv = context.getSessionVariable();
+        return !context.getOptimizerOptions().isRuleBased() && !sv.isDisableJoinReorder() &&
+                Utils.countJoinNodeSize(tree, JoinOperator.innerCrossJoinSet()) < sv.getCboMaxReorderNode();
     }
 
     // The written order is kept only if the atom the reordered tree joins on fewer conjuncts has more than this many

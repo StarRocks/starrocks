@@ -30,9 +30,10 @@ public interface JoinReorderFactory {
     List<JoinOrder> create(OptimizerContext context, MultiJoinNode multiJoinNode);
 
     // Whether ReorderJoinRule#rewrite keeps the written order of a join whose column statistics are unknown when
-    // the reordered join joins a much larger atom on fewer of its join conjuncts and has no fewer cross joins. Without
-    // statistics a cost-based factory is left with the left-deep heuristic, which ranks the atoms by row count
-    // alone, and once this rule-based rewrite replaces the written order the memo can't choose it anymore.
+    // the reordered join joins a much larger atom on fewer of its join conjuncts and has no fewer cross joins, if the
+    // memo reorders the joins afterwards. Without statistics a cost-based factory is left with the left-deep
+    // heuristic, which ranks the atoms by row count alone, and once this rule-based rewrite replaces the written
+    // order the memo can't choose it anymore.
     default boolean keepJoinOrderWithoutStatistics() {
         return false;
     }

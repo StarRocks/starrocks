@@ -63,6 +63,25 @@ public class ConnectorJoinReorderWithoutStatsTest extends ConnectorPlanTestBase 
         assertCustomerJoinsOnBothKeys(planWithoutColumnStats(CYCLIC_JOIN));
     }
 
+    // Without the memo's join reorder a kept written order would be the only one, with whatever build sides it has,
+    // so the left-deep order stays.
+    @Test
+    public void testWithoutMemoJoinReorderKeepsLeftDeepOrder() throws Exception {
+        connectContext.getSessionVariable().disableJoinReorder();
+        try {
+            String plan = planWithoutColumnStats(CYCLIC_JOIN);
+            List<String> customerJoins = joins(plan).stream()
+                    .filter(join -> join.contains("c_mktsegment"))
+                    .collect(Collectors.toList());
+            Assertions.assertFalse(customerJoins.isEmpty(), plan);
+            for (String join : customerJoins) {
+                Assertions.assertFalse(join.contains("c_nationkey"), plan);
+            }
+        } finally {
+            connectContext.getSessionVariable().enableJoinReorder();
+        }
+    }
+
     // Without a cycle every order joins each table on the same conjuncts, so the written order is not kept and the
     // plan does not depend on it. Keeping it would let the memo pick an order that starts with the smallest tables.
     @Test
