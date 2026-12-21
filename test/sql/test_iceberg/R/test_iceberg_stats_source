@@ -40,6 +40,17 @@ None
 set disable_table_stats_from_metadata_for_single_table = true;
 -- result:
 -- !result
+function: wait_plan_contains('costs select * from iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1', 'stats source: TABLE_METADATA_WITH_ANALYZE')
+-- result:
+None
+-- !result
+function: assert_stats_source('select * from iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1', 't1', 'TABLE_METADATA_WITH_ANALYZE')
+-- result:
+None
+-- !result
+set enable_iceberg_metadata_count = false;
+-- result:
+-- !result
 function: assert_stats_source('select * from iceberg_stats_source_${uuid0}.iceberg_stats_source_db_${uuid0}.t1', 't1', 'ANALYZE')
 -- result:
 None
