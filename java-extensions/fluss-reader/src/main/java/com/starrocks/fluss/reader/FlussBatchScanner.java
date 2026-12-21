@@ -44,6 +44,7 @@ public class FlussBatchScanner extends ConnectorScannerProxy {
             if (currentBatch != null && currentBatch.hasNext()) {
                 return true;
             }
+            closeCurrentBatch();
             if (finished) {
                 return false;
             }
@@ -64,6 +65,16 @@ public class FlussBatchScanner extends ConnectorScannerProxy {
 
     @Override
     void close() throws IOException {
-        batchScanner.close();
+        try (BatchScanner ignored = batchScanner) {
+            closeCurrentBatch();
+        }
+    }
+
+    private void closeCurrentBatch() {
+        CloseableIterator<InternalRow> batch = currentBatch;
+        currentBatch = null;
+        if (batch != null) {
+            batch.close();
+        }
     }
 }

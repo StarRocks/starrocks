@@ -55,9 +55,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
@@ -152,6 +154,100 @@ public class FlussSplitScannerTest {
         verify(logScanner).subscribe(0, 0);
         verify(logScanner).close();
         verify(table).close();
+    }
+
+    private static CloseableIterator<InternalRow> batch(AtomicInteger closeCount, InternalRow... rows) {
+        return new CloseableIterator<InternalRow>() {
+            private final Iterator<InternalRow> iterator = Arrays.asList(rows).iterator();
+
+            @Override
+            public boolean hasNext() {
+                return iterator.hasNext();
+            }
+
+            @Override
+            public InternalRow next() {
+                return iterator.next();
+            }
+
+            @Override
+            public void close() {
+                closeCount.incrementAndGet();
+            }
+        };
+    }
+
+    @Test
+    public void testBatchIsClosedWhenTheNextBatchIsRead() throws Exception {
+        InternalRow first = GenericRow.of(1);
+        InternalRow second = GenericRow.of(2);
+        AtomicInteger firstClosed = new AtomicInteger();
+        AtomicInteger secondClosed = new AtomicInteger();
+        CloseableIterator<InternalRow> firstBatch = batch(firstClosed, first);
+        CloseableIterator<InternalRow> secondBatch = batch(secondClosed, second);
+        BatchScanner batchScanner = mock(BatchScanner.class);
+        when(batchScanner.pollBatch(any(Duration.class))).thenReturn(firstBatch).thenReturn(secondBatch).thenReturn(null);
+        FlussBatchScanner scanner = new FlussBatchScanner(batchScanner);
+
+        Assertions.assertTrue(scanner.hasNext());
+        Assertions.assertSame(first, scanner.getNext());
+        Assertions.assertEquals(0, firstClosed.get());
+        Assertions.assertTrue(scanner.hasNext());
+        Assertions.assertEquals(1, firstClosed.get());
+        Assertions.assertSame(second, scanner.getNext());
+        Assertions.assertFalse(scanner.hasNext());
+        Assertions.assertEquals(1, secondClosed.get());
+        scanner.close();
+
+        Assertions.assertEquals(1, firstClosed.get());
+        Assertions.assertEquals(1, secondClosed.get());
+        verify(batchScanner).close();
+    }
+
+    @Test
+    public void testCloseClosesTheCurrentBatchAndTheScanner() throws Exception {
+        InternalRow row = GenericRow.of(1);
+        AtomicInteger closed = new AtomicInteger();
+        CloseableIterator<InternalRow> currentBatch = batch(closed, row);
+        BatchScanner batchScanner = mock(BatchScanner.class);
+        when(batchScanner.pollBatch(any(Duration.class))).thenReturn(currentBatch);
+        FlussBatchScanner scanner = new FlussBatchScanner(batchScanner);
+
+        Assertions.assertTrue(scanner.hasNext());
+        scanner.close();
+        Assertions.assertEquals(1, closed.get());
+        verify(batchScanner).close();
+
+        // Closing again must not close the batch twice.
+        scanner.close();
+        Assertions.assertEquals(1, closed.get());
+    }
+
+    @Test
+    public void testCloseClosesTheScannerWhenClosingTheCurrentBatchFails() throws Exception {
+        CloseableIterator<InternalRow> currentBatch = new CloseableIterator<InternalRow>() {
+            @Override
+            public boolean hasNext() {
+                return true;
+            }
+
+            @Override
+            public InternalRow next() {
+                return GenericRow.of(1);
+            }
+
+            @Override
+            public void close() {
+                throw new RuntimeException("batch close failed");
+            }
+        };
+        BatchScanner batchScanner = mock(BatchScanner.class);
+        when(batchScanner.pollBatch(any(Duration.class))).thenReturn(currentBatch);
+        FlussBatchScanner scanner = new FlussBatchScanner(batchScanner);
+
+        Assertions.assertTrue(scanner.hasNext());
+        Assertions.assertThrows(RuntimeException.class, scanner::close);
+        verify(batchScanner).close();
     }
 
     @Test

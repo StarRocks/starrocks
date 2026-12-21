@@ -106,16 +106,17 @@ final class FlussSplitGenerator {
                     flussTable.getCatalogName(), flussTable.getCatalogDBName(), flussTable.getCatalogTableName(),
                     flussTable.getCatalogTableName());
         }
-        boolean lakeOnly = suffix.equals(FlussMetadata.LAKE_TABLE_SUFFIX);
-        Optional<FlussSplitsInfo> lakeRead = paimonLake ? planLakeRead(predicate, lakeOnly) : Optional.empty();
+        if (suffix.equals(FlussMetadata.LAKE_TABLE_SUFFIX)) {
+            Optional<FlussSplitsInfo> lakeRead = paimonLake ? planLakeRead(predicate, true) : Optional.empty();
+            return lakeRead.orElseThrow(() -> new StarRocksConnectorException(
+                    "No readable Fluss lake snapshot exists for table %s.%s.%s. " +
+                            "Query %s$rt to read the Fluss log.", flussTable.getCatalogName(),
+                    flussTable.getCatalogDBName(), flussTable.getCatalogTableName(),
+                    flussTable.getCatalogTableName()));
+        }
+        Optional<FlussSplitsInfo> lakeRead = paimonLake ? planLakeRead(predicate, false) : Optional.empty();
         if (lakeRead.isPresent()) {
             return lakeRead.get();
-        }
-        if (lakeOnly) {
-            throw new StarRocksConnectorException("No readable Fluss lake snapshot exists for table %s.%s.%s. " +
-                    "Query %s$rt to read the Fluss log.", flussTable.getCatalogName(),
-                    flussTable.getCatalogDBName(), flussTable.getCatalogTableName(),
-                    flussTable.getCatalogTableName());
         }
         // StarRocks has no lake snapshot to union-read, so read Fluss alone, as FlinkSourceEnumerator does
         // (for a primary-key table, with its server-scan batch strategy).
@@ -222,8 +223,17 @@ final class FlussSplitGenerator {
         Map<Integer, Long> stoppingOffsets = bucketOffsetsRetriever.latestOffsets(partitionName, buckets);
         for (int bucket : buckets) {
             TableBucket tableBucket = new TableBucket(tableInfo.getTableId(), partitionId, bucket);
+            long earliestOffset = offset(earliestOffsets, tableBucket, "earliest");
             Long lakeOffset = lakeSnapshotOffsets.get(tableBucket);
-            long startingOffset = lakeOffset != null ? lakeOffset : offset(earliestOffsets, tableBucket, "earliest");
+            if (lakeOffset != null && lakeOffset < earliestOffset) {
+                // The log between the lake snapshot and the earliest retained offset has expired; fail fast instead
+                // of clamping.
+                throw new StarRocksConnectorException("Cannot read the Fluss log of %s.%s.%s for bucket %s from the " +
+                        "lake snapshot offset %s, because Fluss no longer retains the log before offset %s.",
+                        flussTable.getCatalogName(), flussTable.getCatalogDBName(), flussTable.getCatalogTableName(),
+                        tableBucket, lakeOffset, earliestOffset);
+            }
+            long startingOffset = lakeOffset != null ? lakeOffset : earliestOffset;
             long stoppingOffset = offset(stoppingOffsets, tableBucket, "latest");
             // Skip buckets with nothing to read, as LakeSplitGenerator does for the log part of a union read.
             if (startingOffset < stoppingOffset) {

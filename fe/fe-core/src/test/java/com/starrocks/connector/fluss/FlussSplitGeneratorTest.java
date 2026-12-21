@@ -200,6 +200,48 @@ public class FlussSplitGeneratorTest {
     }
 
     @Test
+    public void testRtReadFailsWhenTheLakeSnapshotOffsetIsBeforeTheEarliestRetainedOffset() {
+        Map<TableBucket, Long> lakeOffsets = Map.of(bucket(null, 0), 3L, bucket(null, 1), 1L);
+        new Expectations() {
+            {
+                admin.getReadableLakeSnapshot(PATH);
+                result = CompletableFuture.completedFuture(new LakeSnapshot(9L, lakeOffsets));
+                admin.listOffsets(PATH, (Collection<Integer>) any, withInstanceOf(OffsetSpec.EarliestSpec.class));
+                result = offsets(0L, 2L, 0L);
+                admin.listOffsets(PATH, (Collection<Integer>) any, withInstanceOf(OffsetSpec.LatestSpec.class));
+                result = offsets(5L, 4L, 7L);
+            }
+        };
+
+        StarRocksConnectorException error = Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> generator(LAKE_LOG_TABLE, "$rt", List.of()).generate(null));
+        Assertions.assertEquals("Cannot read the Fluss log of fluss0.db1.orders for bucket " + bucket(null, 1) +
+                " from the lake snapshot offset 1, because Fluss no longer retains the log before offset 2.",
+                error.getMessage());
+    }
+
+    @Test
+    public void testRtReadStartsAtTheLakeSnapshotOffsetWhenItIsTheEarliestRetainedOffset() throws Exception {
+        Map<TableBucket, Long> lakeOffsets = Map.of(bucket(null, 0), 3L, bucket(null, 1), 4L, bucket(null, 2), 6L);
+        new Expectations() {
+            {
+                admin.getReadableLakeSnapshot(PATH);
+                result = CompletableFuture.completedFuture(new LakeSnapshot(9L, lakeOffsets));
+                admin.listOffsets(PATH, (Collection<Integer>) any, withInstanceOf(OffsetSpec.EarliestSpec.class));
+                result = offsets(3L, 2L, 0L);
+                admin.listOffsets(PATH, (Collection<Integer>) any, withInstanceOf(OffsetSpec.LatestSpec.class));
+                result = offsets(5L, 4L, 7L);
+            }
+        };
+
+        List<SourceSplitBase> splits = generator(LAKE_LOG_TABLE, "$rt", List.of()).generate(null).getFlussSplits();
+
+        Assertions.assertEquals(2, splits.size());
+        assertLogSplit(splits.get(0), null, 0, 3L, 5L);
+        assertLogSplit(splits.get(1), null, 2, 6L, 7L);
+    }
+
+    @Test
     public void testLogTableReadsEachSelectedPartition() throws Exception {
         new Expectations() {
             {
