@@ -413,7 +413,14 @@ StatusOr<Conversion> make_conversion(const TypeDescriptor& source, const std::sh
             const auto& decimal = static_cast<const arrow::Decimal128Type&>(*target->type());
             const int precision = source.type == TYPE_LARGEINT ? 38 : source.precision;
             const int scale = source.type == TYPE_LARGEINT ? 0 : source.scale;
-            compatible = decimal.precision() == precision && decimal.scale() == scale &&
+            const bool is_decimal_v3 =
+                    source.type == TYPE_DECIMAL32 || source.type == TYPE_DECIMAL64 || source.type == TYPE_DECIMAL128;
+            // FE's ScalarType::matchesType omits casts between DecimalV3 types with the same storage width
+            // and scale (e.g. DECIMAL(12,2) + 10.00 -> DECIMAL(13,2) or DECIMAL(14,2) -> DECIMAL(18,2)).
+            // Allow differing DecimalV3 precisions when scale matches; append_decimal() enforces target
+            // precision bounds at runtime via arrow::Decimal128::FitsInPrecision().
+            compatible = decimal.scale() == scale &&
+                         (is_decimal_v3 ? precision > 0 : decimal.precision() == precision) &&
                          (source.type != TYPE_DECIMALV2 || scale == DecimalV2Value::SCALE);
         }
         break;

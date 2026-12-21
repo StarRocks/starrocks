@@ -143,7 +143,29 @@ TEST_F(PaimonWriteColumnConverterTest, DecimalPrecisionScaleAndOverflow) {
     const auto& array = static_cast<const arrow::Decimal128Array&>(*(*batch)->column(0));
     EXPECT_EQ(array.FormatValue(0), "-12.3456");
     EXPECT_FALSE(convert_one(decimal, type, arrow::field("wrong_scale", arrow::decimal128(18, 2))).ok());
-    EXPECT_FALSE(convert_one(decimal, type, arrow::field("wrong_precision", arrow::decimal128(17, 4))).ok());
+
+    // Same-scale DecimalV3 narrowing (e.g. DECIMAL(12,2) + 10.00 -> DECIMAL(13,2) into DECIMAL(12,2))
+    // succeeds when the runtime value fits in target precision and fails on overflow.
+    auto narrowed = convert_one(decimal, type, arrow::field("narrowed_fit", arrow::decimal128(17, 4), false));
+    ASSERT_TRUE(narrowed.ok()) << narrowed.status().to_string();
+    EXPECT_EQ(static_cast<const arrow::Decimal128Array&>(*(*narrowed)->column(0)).FormatValue(0), "-12.3456");
+
+    auto narrow_overflow = Decimal64Column::create(13, 2);
+    narrow_overflow->append(1000000000900LL); // 10000000009.00 (13 digits, exceeds DECIMAL(12,2))
+    const auto narrow_overflow_status =
+            convert_one(narrow_overflow, TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL64, 13, 2),
+                        arrow::field("narrow_overflow", arrow::decimal128(12, 2), false));
+    EXPECT_FALSE(narrow_overflow_status.ok());
+    EXPECT_NE(narrow_overflow_status.status().message().find("overflow"), std::string::npos);
+
+    // Same-scale DecimalV3 widening (e.g. DECIMAL(14,2) literal into DECIMAL(18,2)) succeeds.
+    auto widened_src = Decimal64Column::create(14, 2);
+    widened_src->append(99999999999999LL); // 999999999999.99
+    auto widened = convert_one(widened_src, TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL64, 14, 2),
+                               arrow::field("widened", arrow::decimal128(18, 2), false));
+    ASSERT_TRUE(widened.ok()) << widened.status().to_string();
+    EXPECT_EQ(static_cast<const arrow::Decimal128Array&>(*(*widened)->column(0)).FormatValue(0), "999999999999.99");
+
     auto overflow = Decimal32Column::create(3, 0);
     overflow->append(1000);
     EXPECT_FALSE(convert_one(overflow, TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 3, 0),
