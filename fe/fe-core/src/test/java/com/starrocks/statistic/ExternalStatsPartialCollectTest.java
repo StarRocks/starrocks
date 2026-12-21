@@ -48,6 +48,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 // A collection query that fails must not take the rest of the job (or the metadata describing what the job
 // did manage to collect) down with it. Covers both halves of that: the tolerance rules in
@@ -552,6 +553,39 @@ public class ExternalStatsPartialCollectTest extends PlanTestNoneDBBase {
         ColumnStatsMeta otherMeta = meta.getColumnStatsMeta("c2");
         Assertions.assertEquals(StatsConstants.AnalyzeType.SAMPLE, otherMeta.getType());
         Assertions.assertEquals(199, otherMeta.getSampledPartitionsHashValue().size());
+    }
+
+    // Waits until the clock has moved past `time`, so two instants taken around it compare strictly.
+    private static LocalDateTime nowAfter(LocalDateTime time) {
+        LocalDateTime now = LocalDateTime.now();
+        while (!now.isAfter(time)) {
+            now = LocalDateTime.now();
+        }
+        return now;
+    }
+
+    @Test
+    public void testPartitionCommittedDuringTheRunIsPickedUpNextTime() throws Exception {
+        // The job's partition list is read before it runs. A partition committed while it runs is not in that
+        // list, so the next incremental run must still see it as modified after the statistics were taken:
+        // the stamp has to precede the commit, not be the end of the run that follows it.
+        AtomicReference<LocalDateTime> committedDuringRun = new AtomicReference<>();
+        RecordingJob job = new RecordingJob(partitions(10), columns(), columnTypes(), Set.of()) {
+            @Override
+            public void collect(ConnectContext context, AnalyzeStatus analyzeStatus) throws Exception {
+                committedDuringRun.set(nowAfter(getCreateTime()));
+                runCollectPhases(context, analyzeStatus, 1L);
+                nowAfter(committedDuringRun.get());
+            }
+        };
+        AnalyzeStatus analyzeStatus = newAnalyzeStatus();
+        new StatisticExecutor().collectStatistics(connectContext, job, analyzeStatus, false, false);
+
+        ColumnStatsMeta columnMeta = GlobalStateMgr.getCurrentState().getAnalyzeMgr()
+                .getExternalTableBasicStatsMeta(CATALOG, DB, TABLE).getColumnStatsMeta("c1");
+        Assertions.assertEquals(job.getCreateTime(), columnMeta.getUpdateTime());
+        Assertions.assertTrue(columnMeta.getUpdateTime().isBefore(committedDuringRun.get()));
+        Assertions.assertTrue(analyzeStatus.getEndTime().isAfter(committedDuringRun.get()));
     }
 
     // ---------------------------------------------------------------------------------------------------

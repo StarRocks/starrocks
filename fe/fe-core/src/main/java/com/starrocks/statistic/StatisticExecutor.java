@@ -800,15 +800,16 @@ public class StatisticExecutor {
                             ListUtils.emptyIfNull(statsJob.getColumnNames()).size());
                 }
 
+                LocalDateTime updateTime = updateTimeOf(statsJob, analyzeStatus);
                 ExternalBasicStatsMeta externalBasicStatsMeta = analyzeMgr.getExternalTableBasicStatsMeta(
                         statsJob.getCatalogName(), db.getFullName(), table.getName());
                 if (externalBasicStatsMeta == null) {
                     externalBasicStatsMeta = new ExternalBasicStatsMeta(statsJob.getCatalogName(), db.getFullName(),
                             table.getName(), Lists.newArrayList(statsJob.getColumnNames()), commitAnalyzeType,
-                            analyzeStatus.getEndTime(), statsJob.getProperties());
+                            updateTime, statsJob.getProperties());
                 } else {
                     externalBasicStatsMeta = externalBasicStatsMeta.clone();
-                    externalBasicStatsMeta.setUpdateTime(analyzeStatus.getEndTime());
+                    externalBasicStatsMeta.setUpdateTime(updateTime);
                     externalBasicStatsMeta.setProperties(statsJob.getProperties());
                     externalBasicStatsMeta.setAnalyzeType(commitAnalyzeType);
                     // set columns to the latest collect job's columns
@@ -843,7 +844,7 @@ public class StatisticExecutor {
                         columnSampledPartitions.addAll(existing.getSampledPartitionsHashValue());
                     }
                     ColumnStatsMeta meta =
-                            new ColumnStatsMeta(column, commitAnalyzeType, analyzeStatus.getEndTime(),
+                            new ColumnStatsMeta(column, commitAnalyzeType, updateTime,
                                     columnSampledPartitions, allPartitionSize);
                     externalBasicStatsMeta.addColumnStatsMeta(meta);
                 }
@@ -863,6 +864,17 @@ public class StatisticExecutor {
             }
         }
         return analyzeStatus;
+    }
+
+    // The time the committed statistics are current as of. It must not be later than when the job read its
+    // partition list: the next incremental run collects only partitions modified after this time, so a partition
+    // committed while the job was queued or running, absent from its list, would otherwise never be collected.
+    // Stamping earlier only makes the next run re-collect partitions changed in that window.
+    static LocalDateTime updateTimeOf(StatisticsCollectJob statsJob, AnalyzeStatus analyzeStatus) {
+        if (statsJob instanceof ExternalFullStatisticsCollectJob externalJob) {
+            return externalJob.getCreateTime();
+        }
+        return analyzeStatus.getStartTime() == null ? LocalDateTime.now() : analyzeStatus.getStartTime();
     }
 
     public List<TStatisticData> executeStatisticDQL(ConnectContext context, String sql) {

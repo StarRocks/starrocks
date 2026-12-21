@@ -37,7 +37,9 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 class StatisticUtilsTest extends PlanTestBase {
 
@@ -55,6 +57,23 @@ class StatisticUtilsTest extends PlanTestBase {
         }
         UtFrameUtils.addMockBackend(123);
         UtFrameUtils.addMockBackend(124);
+    }
+
+    @Test
+    public void testSummarizeNamesForLogIsBounded() {
+        Assertions.assertEquals("null", StatisticUtils.summarizeNamesForLog(null));
+        Assertions.assertEquals("0 []", StatisticUtils.summarizeNamesForLog(List.of()));
+        Assertions.assertEquals("2 [p0, p1]", StatisticUtils.summarizeNamesForLog(List.of("p0", "p1")));
+
+        List<String> many = new ArrayList<>();
+        for (int i = 0; i < 55_000; i++) {
+            many.add("par_col=" + i);
+        }
+        String summary = StatisticUtils.summarizeNamesForLog(many);
+        Assertions.assertTrue(summary.startsWith("55000 [par_col=0, par_col=1, "), summary);
+        Assertions.assertTrue(summary.endsWith("par_col=9, ...]"), summary);
+        Assertions.assertFalse(summary.contains("par_col=10"), summary);
+        Assertions.assertTrue(summary.length() < 200, summary);
     }
 
     @Test
