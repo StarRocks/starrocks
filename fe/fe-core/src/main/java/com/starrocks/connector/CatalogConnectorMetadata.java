@@ -279,6 +279,11 @@ public class CatalogConnectorMetadata implements ConnectorMetadata, DelegatingCo
     }
 
     @Override
+    public Statistics metadataCount(ScanStatsRequest request) {
+        return normal.metadataCount(request);
+    }
+
+    @Override
     public Map<String, Pair<Double, Double>> getPartitionSourceColumnRanges(Table table, TvrVersionRange version) {
         return normal.getPartitionSourceColumnRanges(table, version);
     }

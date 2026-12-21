@@ -37,29 +37,20 @@ public class ScanStatsSwitchesTest {
     }
 
     @Test
-    public void testMetadataAllowed() {
-        assertTrue(switches(false, false, false, false).metadataAllowed());
-        assertFalse(switches(false, true, false, false).metadataAllowed());
-        assertFalse(switches(false, false, true, false).metadataAllowed());
-        // incremental reads and limits do not gate the table-format metadata
-        assertTrue(switches(true, false, false, true).metadataAllowed());
-    }
-
-    @Test
     public void testIcebergBudgetTakesPrecedenceOverTheExternalOne() {
         long iceberg = Config.iceberg_scan_stats_planning_budget_ms;
         long external = Config.external_scan_stats_planning_budget_ms;
         try {
             Config.external_scan_stats_planning_budget_ms = 1000;
             Config.iceberg_scan_stats_planning_budget_ms = 250;
-            assertEquals(250, ScanStatsSwitches.configuredIcebergFileSourceBudgetMs());
+            assertEquals(250, ScanStatsSwitches.configuredIcebergPlanningBudgetMs());
 
             // the legacy name still applies while the Iceberg one is at its default
             Config.iceberg_scan_stats_planning_budget_ms = Config.DEFAULT_ICEBERG_SCAN_STATS_BUDGET_MS;
-            assertEquals(1000, ScanStatsSwitches.configuredIcebergFileSourceBudgetMs());
+            assertEquals(1000, ScanStatsSwitches.configuredIcebergPlanningBudgetMs());
 
             Config.iceberg_scan_stats_planning_budget_ms = 0;
-            assertEquals(0, ScanStatsSwitches.configuredIcebergFileSourceBudgetMs());
+            assertEquals(0, ScanStatsSwitches.configuredIcebergPlanningBudgetMs());
         } finally {
             Config.iceberg_scan_stats_planning_budget_ms = iceberg;
             Config.external_scan_stats_planning_budget_ms = external;

@@ -716,7 +716,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Type: Long
 - Unit: Milliseconds
 - Is mutable: Yes
-- Description: Deprecated: use `iceberg_scan_stats_planning_budget_ms`. It still applies to Iceberg scans while the Iceberg-specific budget is left at its default, and it is the default budget of other formats' file-level sources. The planning time one external table scan may spend reading table metadata for its file-level statistics (currently the manifest entries of an Iceberg snapshot: the row count of the selected partitions with deletion vectors subtracted and, with the session variable `enable_iceberg_column_statistics`, the aggregated column bounds). Only the manifest entries the scan planner keeps in memory are read: a scan whose manifests are not in memory keeps the cheaper estimates, so the first query on a table may not get file-level statistics until a query has cached its manifests. The time is predicted before anything is read, from the manifests to open and the entries to decode; a scan predicted above the budget keeps the cheaper estimates (manifest list, ANALYZE statistics, or defaults), and a collection running past the budget by half again gives up. The entries are read as a stream and no file list is kept, so the scan's incremental scan range delivery is not affected. Incremental reads and scans with LIMIT do not use it. `0` turns file-level statistics off; a negative value such as `-1` sets no limit and also reads the manifests not in memory (for tests that need stable file-level statistics).
+- Description: Deprecated: use `iceberg_scan_stats_planning_budget_ms`. It still applies to the Iceberg metadata count while the Iceberg-specific budget is left at its default, and it is the default planning budget of other formats' file-level statistics sources.
 - Introduced in: -
 
 ### `iceberg_scan_stats_planning_budget_ms`
@@ -725,7 +725,52 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Type: Long
 - Unit: Milliseconds
 - Is mutable: Yes
-- Description: The planning time one Iceberg scan may spend reading table metadata for its file-level statistics (the manifest entries of a snapshot: the row count of the selected partitions with deletion vectors subtracted and, with the session variable `enable_iceberg_column_statistics`, the aggregated column bounds). Only the manifest entries the scan planner keeps in memory are read: a scan whose manifests are not in memory keeps the cheaper estimates, so the first query on a table may not get file-level statistics until a query has cached its manifests. The time is predicted before anything is read, from the manifests to open and the entries to decode; a scan predicted above the budget keeps the cheaper estimates (manifest list, ANALYZE statistics, or defaults), and a collection running past the budget by half again gives up. The entries are read as a stream and no file list is kept, so the scan's incremental scan range delivery is not affected. Incremental reads and scans with LIMIT do not use it. `0` turns file-level statistics off; a negative value such as `-1` sets no limit and also reads the manifests not in memory (for tests that need stable file-level statistics). It takes precedence over `external_scan_stats_planning_budget_ms`, which is kept for compatibility and still applies while this parameter is at its default.
+- Description: The planning time one Iceberg scan may spend counting its rows from table metadata (the session variable `enable_iceberg_metadata_count`). Over the partition summary the count reads no manifest: a count predicted above the budget (from the partitions and the partition predicates to evaluate) is not started, a count running past the budget by half again gives up, and the scan counts over the manifest list instead. Over the manifest list, a count predicted above the budget leaves its partition predicates to the optimizer. `0` counts over the manifest list only; a negative value such as `-1` sets no limit. It takes precedence over `external_scan_stats_planning_budget_ms`, which is kept for compatibility and still applies while this parameter is at its default.
+- Introduced in: -
+
+### `connector_metadata_summary_build_queue_size`
+
+- Default: 256
+- Type: Int
+- Unit: -
+- Is mutable: No
+- Description: The metadata summary builds that may wait for a thread. A request past it is dropped and asked again by a later query.
+- Introduced in: -
+
+### `connector_metadata_summary_build_threads`
+
+- Default: 2
+- Type: Int
+- Unit: -
+- Is mutable: No
+- Description: The threads that build the metadata summaries of external tables (currently the partition summary of an Iceberg snapshot, used by the session variable `enable_iceberg_metadata_count`) in the background, apart from the threads that plan scans and from ANALYZE.
+- Introduced in: -
+
+### `connector_metadata_summary_memory_ratio`
+
+- Default: 0.05
+- Type: Double
+- Unit: -
+- Is mutable: Yes
+- Description: The share of the FE heap that the metadata summaries of all external tables of this FE may take together, by their estimated size (a few hundred bytes per partition). The least recently used summaries are dropped past it. Summaries are kept in memory only and are built again after the FE restarts.
+- Introduced in: -
+
+### `connector_metadata_summary_max_partitions_per_table`
+
+- Default: 200000
+- Type: Long
+- Unit: -
+- Is mutable: Yes
+- Description: The most partitions the metadata summary of one external table may hold. A table with more partitions is not summarized and is not tried again for an hour, unless this limit is raised; its scans are estimated without a summary.
+- Introduced in: -
+
+### `iceberg_partition_summary_incremental_build`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether the partition summary of a new Iceberg snapshot that only appends data manifests (no delete manifest in either snapshot) is extended from the summary of the previous snapshot, reading only the added manifests. When disabled, every summary is built from all the manifests of the snapshot.
 - Introduced in: -
 
 ### `paimon_scan_stats_planning_budget_ms`
