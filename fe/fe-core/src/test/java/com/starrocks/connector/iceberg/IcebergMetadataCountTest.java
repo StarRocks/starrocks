@@ -714,6 +714,49 @@ public class IcebergMetadataCountTest {
     }
 
     @Test
+    public void testBuildChargesPartitionsLikeTheSummaryItBuilds() {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("tenant").day("ts").build();
+        org.apache.iceberg.Table table = create("charge", spec);
+        org.apache.iceberg.AppendFiles append = table.newFastAppend();
+        for (int tenant = 0; tenant < 500; tenant++) {
+            append.appendFile(file(spec, "tenant=" + tenant + "/ts_day=2026-12-01", 3));
+        }
+        append.commit();
+        IcebergPartitionSummary built = IcebergPartitionSummary.build(table, table.currentSnapshot(), null, false,
+                Long.MAX_VALUE, Long.MAX_VALUE, () -> false);
+        assertEquals(500, built.partitionCount);
+        // the shared partition type is no heap of a partition: charged per partition, the build would stop
+        // long before the summary it builds reaches its budget
+        assertEquals(500, IcebergPartitionSummary.build(table, table.currentSnapshot(), null, false, Long.MAX_VALUE,
+                2 * built.estimatedBytes, () -> false).partitionCount);
+    }
+
+    @Test
+    public void testBuildChargesEachKeyForItsOwnValues() {
+        Schema schema = new Schema(Types.NestedField.optional(1, "name", Types.StringType.get()));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).identity("name").build();
+        org.apache.iceberg.Table table = new HadoopTables(new Configuration()).create(schema, spec,
+                Map.of("format-version", "3"), tempDir.resolve("skewed").toString());
+        org.apache.iceberg.AppendFiles append = table.newFastAppend();
+        // a short key first, then long ones, all in one manifest
+        append.appendFile(file(spec, "name=a", 3));
+        String longValue = "x".repeat(10_000);
+        for (int i = 0; i < 20; i++) {
+            append.appendFile(file(spec, "name=" + longValue + i, 3));
+        }
+        append.commit();
+        IcebergPartitionSummary built = IcebergPartitionSummary.build(table, table.currentSnapshot(), null, false,
+                Long.MAX_VALUE, Long.MAX_VALUE, () -> false);
+        assertEquals(21, built.partitionCount);
+        // charged by the first key alone, the build would hold the long keys far past the budget; charged per key,
+        // it stops on its memory budget
+        assertThrows(
+                ConnectorMetadataSummary.TooLargeException.class,
+                () -> IcebergPartitionSummary.build(table, table.currentSnapshot(), null, false, Long.MAX_VALUE,
+                        built.estimatedBytes / 2, () -> false));
+    }
+
+    @Test
     public void testKeysOfBinaryLiteralsFollowTheirBytes() {
         Expression first = org.apache.iceberg.expressions.Expressions.equal("p",
                 java.nio.ByteBuffer.wrap(new byte[] {1}));
