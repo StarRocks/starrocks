@@ -89,4 +89,58 @@ public class CacheDictManagerTest {
             UtFrameUtils.tearDownForPersisTest();
         }
     }
+
+    /**
+     * Adding a never-loaded partition must not make the table's dicts look out of date: it holds no rows, so it adds
+     * no value. Its first load must still advance the dict version, so a dict collected before it is not used.
+     */
+    @Test
+    public void testNeverLoadedPartitionDoesNotAdvanceTheDictVersion() throws Exception {
+        UtFrameUtils.setUpForPersistTest();
+        try {
+            ConnectContext context = UtFrameUtils.createDefaultCtx();
+            context.setThreadLocalInfo();
+            Database db = new Database(30011L, "dict_version_db");
+            GlobalStateMgr.getCurrentState().getLocalMetastore().unprotectCreateDb(db);
+            Column c1 = new Column("c1", VarcharType.VARCHAR);
+            RandomDistributionInfo distributionInfo = new RandomDistributionInfo(1);
+            OlapTable table = new OlapTable(30012L, "dict_version_t", List.of(c1), KeysType.DUP_KEYS,
+                    new SinglePartitionInfo(), distributionInfo);
+            db.registerTableUnlocked(table);
+            table.maySetDatabaseId(db.getId());
+            // Only never-loaded partitions: no data, version 0.
+            Assertions.assertEquals(0L, table.getGlobalDictVersionTime());
+
+            Partition loaded = new Partition(30013L, 30014L, "p1",
+                    new MaterializedIndex(30015L, MaterializedIndex.IndexState.NORMAL), distributionInfo);
+            loaded.getDefaultPhysicalPartition().setVisibleVersion(PhysicalPartition.PARTITION_INIT_VERSION + 1, 1000L);
+            table.addPartition(loaded);
+            Assertions.assertEquals(1000L, table.getGlobalDictVersionTime());
+
+            CacheDictManager manager = new CacheDictManager();
+            ColumnIdentifier column = new ColumnIdentifier(table.getId(), c1.getColumnId());
+            ColumnDict dict = new ColumnDict(ImmutableMap.of(ByteBuffer.wrap("a".getBytes(StandardCharsets.UTF_8)), 1),
+                    table.getGlobalDictVersionTime());
+            AsyncLoadingCache<ColumnIdentifier, Optional<ColumnDict>> cache =
+                    Deencapsulation.getField(manager, "dictStatistics");
+            cache.put(column, CompletableFuture.completedFuture(Optional.of(dict)));
+            Assertions.assertTrue(manager.hasGlobalDict(table, c1.getColumnId(), table.getGlobalDictVersionTime()));
+
+            // A new empty partition, created after the last load: the dict stays valid and is not reloaded.
+            Partition empty = new Partition(30016L, 30017L, "p2",
+                    new MaterializedIndex(30018L, MaterializedIndex.IndexState.NORMAL), distributionInfo);
+            empty.getDefaultPhysicalPartition().setVisibleVersion(PhysicalPartition.PARTITION_INIT_VERSION, 5000L);
+            table.addPartition(empty);
+            Assertions.assertEquals(1000L, table.getGlobalDictVersionTime());
+            Assertions.assertTrue(manager.hasGlobalDict(table, c1.getColumnId(), table.getGlobalDictVersionTime()));
+            Assertions.assertSame(dict, cache.synchronous().getIfPresent(column).orElseThrow());
+
+            // Its first load moves it to version 2: the dict version advances and the old dict is not used.
+            empty.getDefaultPhysicalPartition().setVisibleVersion(PhysicalPartition.PARTITION_INIT_VERSION + 1, 6000L);
+            Assertions.assertEquals(6000L, table.getGlobalDictVersionTime());
+            Assertions.assertFalse(manager.hasGlobalDict(table, c1.getColumnId(), table.getGlobalDictVersionTime()));
+        } finally {
+            UtFrameUtils.tearDownForPersisTest();
+        }
+    }
 }
