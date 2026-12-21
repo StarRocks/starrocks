@@ -1,0 +1,32 @@
+-- name: test_pivot_window_measure
+CREATE TABLE t_pivot_win (
+  id INT NOT NULL,
+  k INT NULL,
+  v INT NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_pivot_win VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30);
+-- result:
+-- !result
+SELECT * FROM t_pivot_win PIVOT (sum(v) OVER () FOR k IN (1, 2));
+-- result:
+E: (1064, 'Getting syntax error from line 1, column 33 to line 1, column 46. Detail message: Measure expression in PIVOT must use aggregate function.')
+-- !result
+SELECT * FROM t_pivot_win PIVOT (row_number() OVER (ORDER BY id) FOR k IN (1, 2));
+-- result:
+E: (1064, 'Getting syntax error from line 1, column 33 to line 1, column 63. Detail message: Measure expression in PIVOT must use aggregate function.')
+-- !result
+SELECT * FROM t_pivot_win PIVOT (abs(v) FOR k IN (1, 2));
+-- result:
+E: (1064, 'Getting analyzing error. Detail message: Measure expression in PIVOT must use aggregate function.')
+-- !result
+SELECT * FROM t_pivot_win PIVOT (sum(v) FOR k IN (1, 2)) ORDER BY id;
+-- result:
+1	10	None
+2	20	None
+3	None	30
+-- !result
+DROP TABLE t_pivot_win;
+-- result:
+-- !result
