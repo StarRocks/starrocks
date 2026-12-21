@@ -25,6 +25,8 @@ import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.RandomDistributionInfo;
 import com.starrocks.catalog.SinglePartitionInfo;
+import com.starrocks.common.Pair;
+import com.starrocks.common.Status;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.metric.LongCounterMetric;
 import com.starrocks.metric.MetricRepo;
@@ -33,8 +35,14 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.optimizer.base.ColumnIdentifier;
+import com.starrocks.statistic.StatisticExecutor;
+import com.starrocks.thrift.TGlobalDict;
+import com.starrocks.thrift.TStatisticData;
+import com.starrocks.thrift.TStatusCode;
 import com.starrocks.type.VarcharType;
 import com.starrocks.utframe.UtFrameUtils;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -44,6 +52,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 
 public class CacheDictManagerMetricsTest {
@@ -68,6 +77,13 @@ public class CacheDictManagerMetricsTest {
         return Deencapsulation.getField(manager, "dictStatistics");
     }
 
+    @SuppressWarnings("unchecked")
+    private static Set<ColumnIdentifier> noDictColumns() throws ReflectiveOperationException {
+        java.lang.reflect.Field field = CacheDictManager.class.getDeclaredField("NO_DICT_STRING_COLUMNS");
+        field.setAccessible(true);
+        return (Set<ColumnIdentifier>) field.get(null);
+    }
+
     private static ColumnDict dict(long version) {
         return new ColumnDict(ImmutableMap.of(ByteBuffer.wrap("a".getBytes(StandardCharsets.UTF_8)), 1), version);
     }
@@ -88,6 +104,55 @@ public class CacheDictManagerMetricsTest {
         Assertions.assertEquals(collected,
                 count(MetricRepo.COUNTER_LOW_CARDINALITY_DICT_COLLECT, CacheDictManager.COLLECT_COLLECTED));
         Assertions.assertEquals(samples + 1, MetricRepo.HISTO_LOW_CARDINALITY_DICT_COLLECT_LATENCY_MS.getCount());
+    }
+
+    // The BE's answer to the dict query: a dict with the given values, or a global dict error.
+    private static void answerDictQueries(List<String> values, boolean globalDictError) {
+        new MockUp<StatisticExecutor>() {
+            @Mock
+            public Pair<List<TStatisticData>, Status> queryDictSync(Long dbId, Long tableId, ColumnId columnId) {
+                if (globalDictError) {
+                    return Pair.create(List.of(), new Status(TStatusCode.GLOBAL_DICT_ERROR, "not low cardinality"));
+                }
+                TGlobalDict globalDict = new TGlobalDict();
+                for (int i = 0; i < values.size(); i++) {
+                    globalDict.addToIds(i + 1);
+                    globalDict.addToStrings(ByteBuffer.wrap(values.get(i).getBytes(StandardCharsets.UTF_8)));
+                }
+                TStatisticData data = new TStatisticData();
+                data.setDict(globalDict);
+                data.setMeta_version(1000L);
+                return Pair.create(List.of(data), Status.OK);
+            }
+        };
+    }
+
+    @Test
+    public void testACollectedDictIsCountedAsCollected() {
+        answerDictQueries(List.of("a", "b"), false);
+        CacheDictManager manager = new CacheDictManager();
+        ColumnIdentifier column = new ColumnIdentifier(30131L, ColumnId.create("c1"));
+        long collected = count(MetricRepo.COUNTER_LOW_CARDINALITY_DICT_COLLECT, CacheDictManager.COLLECT_COLLECTED);
+
+        Assertions.assertTrue(cacheOf(manager).get(column).join().isPresent());
+
+        Assertions.assertEquals(collected + 1,
+                count(MetricRepo.COUNTER_LOW_CARDINALITY_DICT_COLLECT, CacheDictManager.COLLECT_COLLECTED));
+    }
+
+    @Test
+    public void testAColumnWithoutADictIsCountedAsNoDict() throws ReflectiveOperationException {
+        answerDictQueries(List.of(), true);
+        CacheDictManager manager = new CacheDictManager();
+        ColumnIdentifier column = new ColumnIdentifier(30141L, ColumnId.create("c1"));
+        long noDict = count(MetricRepo.COUNTER_LOW_CARDINALITY_DICT_COLLECT, CacheDictManager.COLLECT_NO_DICT);
+
+        Assertions.assertFalse(cacheOf(manager).get(column).join().isPresent());
+
+        Assertions.assertEquals(noDict + 1,
+                count(MetricRepo.COUNTER_LOW_CARDINALITY_DICT_COLLECT, CacheDictManager.COLLECT_NO_DICT));
+        // The column is now marked as having no dict, a static set shared with other tests.
+        Assertions.assertTrue(noDictColumns().remove(column));
     }
 
     @Test
