@@ -55,7 +55,7 @@ public class MergeLimitWithSortRuleTest {
         assertEquals(10, ((LogicalTopNOperator) list.get(0).getOp()).getLimit());
     }
 
-    private static final ColumnRefOperator NAME = new ColumnRefOperator(1, IntegerType.INT, "name", true);
+    private static final ColumnRefOperator NAME = new ColumnRefOperator(1, Type.INT, "name", true);
 
     private static OptExpression limitOverTopN(LogicalLimitOperator limit, LogicalTopNOperator topN) {
         OptExpression input = new OptExpression(limit);
