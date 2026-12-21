@@ -289,6 +289,20 @@ public final class MetricRepo {
     public static final Histogram HISTO_JWKS_FETCH_LATENCY_MS =
             METRIC_REGISTER.histogram(MetricRegistry.name("jwks_fetch_latency_ms"));
 
+    // Low-cardinality global dict cache (CacheDictManager). Every FE collects and drops its own dicts, so these
+    // count this FE only and are not leader-aware. A collection is one dict_merge scan over the table's tablet
+    // metadata; an invalidation is a cached dict that stopped being used and is collected again on the next plan.
+    public static final MetricWithLabelGroup<LongCounterMetric> COUNTER_LOW_CARDINALITY_DICT_COLLECT =
+            new MetricWithLabelGroup<>("result",
+                    () -> new LongCounterMetric("low_cardinality_dict_collect_total", MetricUnit.OPERATIONS,
+                            "total low-cardinality global dict collections on this FE by result"));
+    public static final Histogram HISTO_LOW_CARDINALITY_DICT_COLLECT_LATENCY_MS =
+            METRIC_REGISTER.histogram(MetricRegistry.name("low_cardinality_dict_collect_latency_ms"));
+    public static final MetricWithLabelGroup<LongCounterMetric> COUNTER_LOW_CARDINALITY_DICT_INVALIDATE =
+            new MetricWithLabelGroup<>("reason",
+                    () -> new LongCounterMetric("low_cardinality_dict_invalidate_total", MetricUnit.OPERATIONS,
+                            "total low-cardinality global dicts invalidated on this FE by reason"));
+
     public static final MetricWithLabelGroup<LongCounterMetric> COUNTER_QUERY_QUEUE_CATEGORY_SLOT_PENDING =
             new MetricWithLabelGroup<>("category",
                     () -> new LongCounterMetric("query_queue_v2_category_pending_slots", MetricUnit.REQUESTS,
