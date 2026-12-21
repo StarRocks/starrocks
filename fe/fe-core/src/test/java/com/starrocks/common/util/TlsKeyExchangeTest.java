@@ -109,8 +109,6 @@ public class TlsKeyExchangeTest {
         Config.ssl_keystore_location = "";
         Config.ssl_keystore_password = "";
         Config.ssl_key_password = "";
-        Config.ssl_keystore_type = "";
-        Config.ssl_keystore_provider = "";
         Config.ssl_truststore_location = "";
         Config.ssl_truststore_password = "";
         Config.enable_https = false;

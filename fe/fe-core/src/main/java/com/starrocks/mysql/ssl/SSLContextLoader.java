@@ -16,11 +16,7 @@ package com.starrocks.mysql.ssl;
 
 import com.google.common.base.Strings;
 import com.starrocks.common.Config;
-<<<<<<< HEAD
-=======
-import com.starrocks.common.util.SSLUtil;
 import com.starrocks.common.util.TlsKeyExchange;
->>>>>>> 390472b ([Enhancement] Let FE TLS listeners refuse weak key exchange (#87692))
 import com.starrocks.http.SslUtil;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -69,19 +65,12 @@ public class SSLContextLoader {
     }
 
     private static SSLContext createSSLContext() throws Exception {
-<<<<<<< HEAD
+        TlsKeyExchange.Settings settings = TlsKeyExchange.fromConfig();
         KeyStore keyStore = KeyStore.getInstance("JKS");
         try (InputStream keyStoreIS = new FileInputStream(Config.ssl_keystore_location)) {
             keyStore.load(keyStoreIS, Config.ssl_keystore_password.toCharArray());
         }
-=======
-        TlsKeyExchange.Settings settings = TlsKeyExchange.fromConfig();
-        SSLUtil.registerSecurityProviderIfNeeded(SSLContextLoader.class);
-
-        KeyStore keyStore = SSLUtil.loadKeyStore(Config.ssl_keystore_location, Config.ssl_keystore_password,
-                Config.ssl_keystore_type, Config.ssl_keystore_provider, "keystore");
         TlsKeyExchange.checkServerCertificates(keyStore, settings);
->>>>>>> 390472b ([Enhancement] Let FE TLS listeners refuse weak key exchange (#87692))
         KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
         kmf.init(keyStore, Config.ssl_key_password.toCharArray());
 
