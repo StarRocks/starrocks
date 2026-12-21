@@ -14,6 +14,7 @@
 
 package com.starrocks.task;
 
+import com.google.common.hash.Hashing;
 import com.starrocks.thrift.TReplicateSnapshotRequest;
 import com.starrocks.thrift.TSnapshotInfo;
 import com.starrocks.thrift.TTabletType;
@@ -71,6 +72,12 @@ public class ReplicateSnapshotTask extends AgentTask {
         this.srcPartitionFullPath = null;
     }
 
+    // Both BE deduplication and FE finish reports use the signature. A retry must not consume a report
+    // from an aborted transaction, while redispatching the same transaction after failover must stay idempotent.
+    private static long lakeTaskSignature(long transactionId, long tabletId) {
+        return Hashing.murmur3_128().newHasher().putLong(transactionId).putLong(tabletId).hash().asLong();
+    }
+
     // for lake
     public ReplicateSnapshotTask(long backendId, long dbId, long tableId, long partitionId, long indexId,
                                           long tabletId, TTabletType tabletType, long transactionId,
@@ -80,8 +87,8 @@ public class ReplicateSnapshotTask extends AgentTask {
                                           byte[] encryptionMeta, long virtualTabletId,
                                           long srcDbId, long srcTableId, long srcPartitionId,
                                           String srcPartitionFullPath) {
-        super(null, backendId, TTaskType.REPLICATE_SNAPSHOT, dbId, tableId, partitionId, indexId, tabletId, tabletId,
-                System.currentTimeMillis());
+        super(null, backendId, TTaskType.REPLICATE_SNAPSHOT, dbId, tableId, partitionId, indexId, tabletId,
+                lakeTaskSignature(transactionId, tabletId), System.currentTimeMillis());
         this.transactionId = transactionId;
         this.tabletType = tabletType;
         this.schemaHash = schemaHash;
