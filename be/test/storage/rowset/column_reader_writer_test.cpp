@@ -43,15 +43,9 @@
 #include "column/column_access_path.h"
 #include "column/datum_convert.h"
 #include "column/fixed_length_column.h"
-<<<<<<< HEAD
-#include "column/nullable_column.h"
-=======
-#include "column/geo_column.h"
 #include "column/map_column.h"
 #include "column/nullable_column.h"
-#include "column/runtime_type_traits.h"
 #include "column/struct_column.h"
->>>>>>> f2944bd ([BugFix] Fix CACHE SELECT crash on nested complex columns (#87378))
 #include "column/vectorized_fwd.h"
 #include "fs/fs_memory.h"
 #include "gen_cpp/segment.pb.h"
@@ -787,11 +781,9 @@ TEST_F(ColumnReaderWriterTest, test_array_fetch_by_rowid_offsets_only) {
     }
 }
 
-<<<<<<< HEAD
-=======
 namespace {
 
-// Meta of a child column of an array/map, as the column writer expects it.
+// Meta of a child column of an array/map/struct, as the column writer expects it.
 ColumnMetaPB* add_child_meta(ColumnMetaPB* parent, LogicalType type, bool nullable = false) {
     ColumnMetaPB* child = parent->add_children_columns();
     child->set_column_id(0);
@@ -806,6 +798,53 @@ ColumnMetaPB* add_child_meta(ColumnMetaPB* parent, LogicalType type, bool nullab
 
 MutableColumnPtr new_int_elements() {
     return NullableColumn::create(Int32Column::create(), NullColumn::create());
+}
+
+// Writer options of a NOT NULL complex column; the children metas are added by the caller.
+ColumnWriterOptions make_complex_writer_opts(ColumnMetaPB* meta, LogicalType type) {
+    ColumnWriterOptions writer_opts;
+    writer_opts.page_format = 2;
+    writer_opts.meta = meta;
+    meta->set_column_id(0);
+    meta->set_unique_id(0);
+    meta->set_type(type);
+    meta->set_length(0);
+    meta->set_encoding(DEFAULT_ENCODING);
+    meta->set_compression(LZ4_FRAME);
+    meta->set_is_nullable(false);
+    writer_opts.need_zone_map = false;
+    return writer_opts;
+}
+
+void write_complex_column(FileSystem* fs, const std::string& fname, const ColumnWriterOptions& writer_opts,
+                          TabletColumn* column, const Column& src) {
+    ASSIGN_OR_ABORT(auto wfile, fs->new_writable_file(fname));
+    ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(writer_opts, column, wfile.get()));
+    ASSERT_OK(writer->init());
+    ASSERT_OK(writer->append(src));
+    ASSERT_OK(writer->finish());
+    ASSERT_OK(writer->write_data());
+    ASSERT_OK(writer->write_ordinal_index());
+    ASSERT_OK(wfile->close());
+}
+
+// An initialized iterator over a written column, with what it reads through.
+struct IoRangeScan {
+    std::unique_ptr<ColumnReader> reader;
+    std::unique_ptr<RandomAccessFile> read_file;
+    OlapReaderStatistics stats;
+    std::unique_ptr<ColumnIterator> iter;
+};
+
+void open_io_range_scan(FileSystem* fs, const std::string& fname, ColumnMetaPB* meta, Segment* segment,
+                        IoRangeScan* scan) {
+    ASSIGN_OR_ABORT(scan->reader, ColumnReader::create(meta, segment, nullptr));
+    ASSIGN_OR_ABORT(scan->iter, scan->reader->new_iterator());
+    ASSIGN_OR_ABORT(scan->read_file, fs->new_random_access_file(fname));
+    ColumnIteratorOptions iter_opts;
+    iter_opts.stats = &scan->stats;
+    iter_opts.read_file = scan->read_file.get();
+    ASSERT_OK(scan->iter->init(iter_opts));
 }
 
 } // namespace
@@ -837,6 +876,8 @@ static void check_io_ranges(ColumnIterator* iter, size_t num_rows,
 // A NOT NULL array<array<int>>: the inner array is nullable, the outer one is not.
 TEST_F(ColumnReaderWriterTest, test_nested_array_io_ranges) {
     const size_t kNumRows = 20000;
+    auto fs = std::make_shared<MemoryFileSystem>();
+    ASSERT_OK(fs->create_dir(TEST_DIR));
     TabletColumn outer_column = create_array(0, false, sizeof(Collection));
     TabletColumn inner_column = create_array(1, true, sizeof(Collection));
     inner_column.add_sub_column(create_int_value(2, STORAGE_AGGREGATE_NONE, true));
@@ -859,32 +900,28 @@ TEST_F(ColumnReaderWriterTest, test_nested_array_io_ranges) {
     ColumnPtr src = ArrayColumn::create(nullable_inner, std::move(outer_offsets));
 
     ColumnMetaPB meta;
-    const std::string fname = TEST_DIR + "/" + generate_uuid_string() + ".data";
-    auto segment = create_dummy_segment(fname);
-    {
-        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(fname));
-        ColumnWriterOptions writer_opts = make_writer_opts<TYPE_ARRAY, DEFAULT_ENCODING, 2>(&meta, false, false);
-        add_child_meta(add_child_meta(writer_opts.meta, TYPE_ARRAY, true), TYPE_INT);
-        ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(writer_opts, &outer_column, wfile.get()));
-        ASSERT_OK(writer->init());
-        ASSERT_OK(writer->append(*src));
-        flush_column_writer(writer.get());
-        ASSERT_OK(wfile->close());
-    }
+    const std::string fname = TEST_DIR + "/test_nested_array_io_ranges.data";
+    auto segment = create_dummy_segment(fs, fname);
+    ColumnWriterOptions writer_opts = make_complex_writer_opts(&meta, TYPE_ARRAY);
+    add_child_meta(add_child_meta(writer_opts.meta, TYPE_ARRAY, true), TYPE_INT);
+    ASSERT_NO_FATAL_FAILURE(write_complex_column(fs.get(), fname, writer_opts, &outer_column, *src));
 
-    auto iter = create_and_init_iterator(meta, segment.get(), fname);
+    IoRangeScan scan;
+    ASSERT_NO_FATAL_FAILURE(open_io_range_scan(fs.get(), fname, &meta, segment.get(), &scan));
     auto new_column = []() -> MutableColumnPtr {
         return ArrayColumn::create(
                 NullableColumn::create(ArrayColumn::create(new_int_elements(), UInt32Column::create()),
                                        NullColumn::create()),
                 UInt32Column::create());
     };
-    ASSERT_NO_FATAL_FAILURE(check_io_ranges(iter.get(), kNumRows, new_column));
+    ASSERT_NO_FATAL_FAILURE(check_io_ranges(scan.iter.get(), kNumRows, new_column));
 }
 
 // A NOT NULL struct<f1 int, f2 array<int>> whose array field is nullable.
 TEST_F(ColumnReaderWriterTest, test_struct_with_array_io_ranges) {
     const size_t kNumRows = 20000;
+    auto fs = std::make_shared<MemoryFileSystem>();
+    ASSERT_OK(fs->create_dir(TEST_DIR));
     TabletColumn struct_column = create_struct(0, false);
     struct_column.add_sub_column(create_int_value(1, STORAGE_AGGREGATE_NONE, false));
     TabletColumn array_column = create_array(2, true, sizeof(Collection));
@@ -909,21 +946,15 @@ TEST_F(ColumnReaderWriterTest, test_struct_with_array_io_ranges) {
     ColumnPtr src = StructColumn::create(std::move(fields), std::vector<std::string>{"f1", "f2"});
 
     ColumnMetaPB meta;
-    const std::string fname = TEST_DIR + "/" + generate_uuid_string() + ".data";
-    auto segment = create_dummy_segment(fname);
-    {
-        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(fname));
-        ColumnWriterOptions writer_opts = make_writer_opts<TYPE_STRUCT, DEFAULT_ENCODING, 2>(&meta, false, false);
-        add_child_meta(writer_opts.meta, TYPE_INT, false);
-        add_child_meta(add_child_meta(writer_opts.meta, TYPE_ARRAY, true), TYPE_INT);
-        ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(writer_opts, &struct_column, wfile.get()));
-        ASSERT_OK(writer->init());
-        ASSERT_OK(writer->append(*src));
-        flush_column_writer(writer.get());
-        ASSERT_OK(wfile->close());
-    }
+    const std::string fname = TEST_DIR + "/test_struct_with_array_io_ranges.data";
+    auto segment = create_dummy_segment(fs, fname);
+    ColumnWriterOptions writer_opts = make_complex_writer_opts(&meta, TYPE_STRUCT);
+    add_child_meta(writer_opts.meta, TYPE_INT, false);
+    add_child_meta(add_child_meta(writer_opts.meta, TYPE_ARRAY, true), TYPE_INT);
+    ASSERT_NO_FATAL_FAILURE(write_complex_column(fs.get(), fname, writer_opts, &struct_column, *src));
 
-    auto iter = create_and_init_iterator(meta, segment.get(), fname);
+    IoRangeScan scan;
+    ASSERT_NO_FATAL_FAILURE(open_io_range_scan(fs.get(), fname, &meta, segment.get(), &scan));
     auto new_column = []() -> MutableColumnPtr {
         MutableColumns fields;
         fields.emplace_back(Int32Column::create());
@@ -931,12 +962,14 @@ TEST_F(ColumnReaderWriterTest, test_struct_with_array_io_ranges) {
                                                    NullColumn::create()));
         return StructColumn::create(std::move(fields), std::vector<std::string>{"f1", "f2"});
     };
-    ASSERT_NO_FATAL_FAILURE(check_io_ranges(iter.get(), kNumRows, new_column));
+    ASSERT_NO_FATAL_FAILURE(check_io_ranges(scan.iter.get(), kNumRows, new_column));
 }
 
 // A NOT NULL map<int, array<int>> whose values are nullable arrays.
 TEST_F(ColumnReaderWriterTest, test_map_with_array_value_io_ranges) {
     const size_t kNumRows = 20000;
+    auto fs = std::make_shared<MemoryFileSystem>();
+    ASSERT_OK(fs->create_dir(TEST_DIR));
     TabletColumn map_column = create_map(0, false);
     map_column.add_sub_column(create_int_value(1, STORAGE_AGGREGATE_NONE, true));
     TabletColumn value_column = create_array(2, true, sizeof(Collection));
@@ -962,102 +995,24 @@ TEST_F(ColumnReaderWriterTest, test_map_with_array_value_io_ranges) {
     ColumnPtr src = MapColumn::create(std::move(keys), nullable_values, std::move(offsets));
 
     ColumnMetaPB meta;
-    const std::string fname = TEST_DIR + "/" + generate_uuid_string() + ".data";
-    auto segment = create_dummy_segment(fname);
-    {
-        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(fname));
-        ColumnWriterOptions writer_opts = make_writer_opts<TYPE_MAP, DEFAULT_ENCODING, 2>(&meta, false, false);
-        add_child_meta(writer_opts.meta, TYPE_INT, true);
-        add_child_meta(add_child_meta(writer_opts.meta, TYPE_ARRAY, true), TYPE_INT);
-        ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(writer_opts, &map_column, wfile.get()));
-        ASSERT_OK(writer->init());
-        ASSERT_OK(writer->append(*src));
-        flush_column_writer(writer.get());
-        ASSERT_OK(wfile->close());
-    }
+    const std::string fname = TEST_DIR + "/test_map_with_array_value_io_ranges.data";
+    auto segment = create_dummy_segment(fs, fname);
+    ColumnWriterOptions writer_opts = make_complex_writer_opts(&meta, TYPE_MAP);
+    add_child_meta(writer_opts.meta, TYPE_INT, true);
+    add_child_meta(add_child_meta(writer_opts.meta, TYPE_ARRAY, true), TYPE_INT);
+    ASSERT_NO_FATAL_FAILURE(write_complex_column(fs.get(), fname, writer_opts, &map_column, *src));
 
-    auto iter = create_and_init_iterator(meta, segment.get(), fname);
+    IoRangeScan scan;
+    ASSERT_NO_FATAL_FAILURE(open_io_range_scan(fs.get(), fname, &meta, segment.get(), &scan));
     auto new_column = []() -> MutableColumnPtr {
         return MapColumn::create(new_int_elements(),
                                  NullableColumn::create(ArrayColumn::create(new_int_elements(), UInt32Column::create()),
                                                         NullColumn::create()),
                                  UInt32Column::create());
     };
-    ASSERT_NO_FATAL_FAILURE(check_io_ranges(iter.get(), kNumRows, new_column));
+    ASSERT_NO_FATAL_FAILURE(check_io_ranges(scan.iter.get(), kNumRows, new_column));
 }
 
-// Covers ParsedPageV2::read_by_rowids on a nullable v2 VARCHAR column: scattered, repeated
-// rowids spanning several pages, NULL rows mixed in, and a destination column that already
-// holds rows, so the null flags must be appended after the existing ones.
-// NOLINTNEXTLINE
-TEST_F(ColumnReaderWriterTest, test_nullable_varchar_fetch_by_rowid) {
-    const size_t kNumRows = 20000;
-    std::vector<std::string> values(kNumRows);
-    auto src = ChunkFactory::column_from_field_type(TYPE_VARCHAR, true);
-    for (size_t i = 0; i < kNumRows; ++i) {
-        if (i % 3 == 0) {
-            src->append_nulls(1);
-        } else {
-            values[i] = strings::Substitute("value_$0", i);
-            src->append_datum(Datum(Slice(values[i])));
-        }
-    }
-
-    ColumnMetaPB meta;
-    const std::string fname = TEST_DIR + "/" + generate_uuid_string() + ".data";
-    {
-        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(fname));
-        ColumnWriterOptions writer_opts = make_writer_opts<TYPE_VARCHAR, PLAIN_ENCODING, 2>(&meta);
-        TabletColumn column = create_varchar_key(1, true, 128);
-        ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(writer_opts, &column, wfile.get()));
-        ASSERT_OK(writer->init());
-        ASSERT_OK(writer->append(*src));
-        flush_column_writer(writer.get());
-        ASSERT_OK(wfile->close());
-    }
-
-    auto segment = create_dummy_segment(fname);
-    auto iter = create_and_init_iterator(meta, segment.get(), fname);
-
-    // Sorted rowids with duplicates: every 7th row, even ones repeated, plus the last row.
-    std::vector<rowid_t> rowids;
-    for (size_t i = 0; i < kNumRows; i += 7) {
-        rowids.push_back(i);
-        if (i % 2 == 0) {
-            rowids.push_back(i);
-        }
-    }
-    rowids.push_back(kNumRows - 1);
-
-    auto dst = ChunkFactory::column_from_field_type(TYPE_VARCHAR, true);
-    const std::string existing = "existing";
-    dst->append_nulls(1);
-    dst->append_datum(Datum(Slice(existing)));
-    const size_t kExisting = dst->size();
-
-    ASSERT_OK(iter->fetch_values_by_rowid(rowids.data(), rowids.size(), dst.get()));
-    ASSERT_EQ(kExisting + rowids.size(), dst->size());
-
-    auto* nullable_dst = down_cast<NullableColumn*>(dst.get());
-    ASSERT_EQ(dst->size(), nullable_dst->null_column_data().size());
-    ASSERT_TRUE(nullable_dst->has_null());
-    EXPECT_TRUE(dst->is_null(0));
-    EXPECT_FALSE(dst->is_null(1));
-    EXPECT_EQ(Slice(existing), dst->get(1).get_slice());
-
-    for (size_t i = 0; i < rowids.size(); ++i) {
-        const rowid_t rowid = rowids[i];
-        const size_t pos = kExisting + i;
-        if (rowid % 3 == 0) {
-            ASSERT_TRUE(dst->is_null(pos)) << " pos " << pos << " rowid " << rowid;
-        } else {
-            ASSERT_FALSE(dst->is_null(pos)) << " pos " << pos << " rowid " << rowid;
-            ASSERT_EQ(Slice(values[rowid]), dst->get(pos).get_slice()) << " pos " << pos << " rowid " << rowid;
-        }
-    }
-}
-
->>>>>>> f2944bd ([BugFix] Fix CACHE SELECT crash on nested complex columns (#87378))
 TEST_F(ColumnReaderWriterTest, test_scalar_column_total_mem_footprint) {
     auto col = ChunkHelper::column_from_field_type(TYPE_INT, true);
     size_t count = 1024;
