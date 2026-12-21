@@ -521,7 +521,7 @@ Status LakeReplicationTxnManager::replicate_lake_remote_storage(const TReplicate
     if (normalize_rowset_schema) {
         normalize_replication_rowset_schemas(copied_target_tablet_meta.get());
         txn_log->mutable_op_replication()->set_normalize_rowset_schema(true);
-        LOG(INFO) << "Lake replication normalized scalar add/drop snapshot, txn_id=" << txn_id
+        LOG(INFO) << "Lake replication normalized value column add/drop snapshot, txn_id=" << txn_id
                   << " src_tablet_id=" << src_tablet_id << " target_tablet_id=" << target_tablet_id
                   << " rowsets=" << src_tablet_meta->rowsets_size()
                   << " target_schema_id=" << target_tablet_meta->schema().id();

@@ -240,14 +240,38 @@ bool equivalent_column(const ColumnPB& a, const ColumnPB& b) {
     return MessageDifferencer::Equivalent(lhs, rhs);
 }
 
+bool ordinary_value_column_attrs(const ColumnPB& column) {
+    return !column.is_key() && !column.is_auto_increment() && !column.has_referenced_column_id() &&
+           !column.has_referenced_column() && !column.has_agg_state_desc();
+}
+
 bool ordinary_value_column(const ColumnPB& column) {
     static const std::unordered_set<std::string> scalar_types = {
             "BOOL",   "BOOLEAN", "TINYINT",   "SMALLINT",  "INT",        "BIGINT",     "LARGEINT", "FLOAT",
             "DOUBLE", "DECIMAL", "DECIMALV2", "DECIMAL32", "DECIMAL64",  "DECIMAL128", "CHAR",     "VARCHAR",
             "DATE",   "DATE_V2", "DATETIME",  "TIMESTAMP", "DECIMAL_V2", "VARBINARY"};
-    return !column.is_key() && !column.is_auto_increment() && !column.has_referenced_column_id() &&
-           !column.has_referenced_column() && !column.has_agg_state_desc() && column.children_columns().empty() &&
+    return ordinary_value_column_attrs(column) && column.children_columns().empty() &&
            scalar_types.count(column.type()) != 0;
+}
+
+bool json_or_array_value_column(const ColumnPB& column) {
+    if (!ordinary_value_column_attrs(column)) return false;
+    if (column.type() == "JSON") return column.children_columns().empty();
+    if (column.type() == "ARRAY") return column.children_columns_size() == 1;
+    return false;
+}
+
+bool can_drop_value_column(const ColumnPB& column) {
+    return ordinary_value_column(column) || json_or_array_value_column(column);
+}
+
+bool can_add_value_column(const ColumnPB& column) {
+    if (ordinary_value_column(column)) return column.is_nullable() || column.has_default_value();
+    // Drops remove the entire footer entry. Additions must also support reads from older segments,
+    // including offsets-only scans. Do not synthesize missing arrays with complex elements.
+    if (!json_or_array_value_column(column)) return false;
+    if (column.type() == "ARRAY" && !ordinary_value_column(column.children_columns(0))) return false;
+    return column.is_nullable() && (!column.has_default_value() || column.default_value() == "NULL");
 }
 
 Status sort_columns(const TabletSchemaPB& schema, const Columns& columns, std::vector<int32_t>* uids) {
@@ -425,14 +449,14 @@ Status build_light_schema_change_uid_map(const TabletMetadataPB& source, const T
             }
             if (old == all_columns.end()) retired_origins.emplace(uid, schema_id);
             all_columns.emplace(uid, column);
-            if (current.count(uid) == 0 && (!ordinary_value_column(*column) || sort_set.count(uid))) {
-                return unsupported(fmt::format("non-scalar/key/sort/generated column dropped: column_uid={}", uid));
+            if (current.count(uid) == 0 && (!can_drop_value_column(*column) || sort_set.count(uid))) {
+                return unsupported(fmt::format("unsupported/key/sort/generated column dropped: column_uid={}", uid));
             }
         }
         for (const auto& [uid, column] : current) {
             if (historical.count(uid)) continue;
             stable_names.erase(column->name());
-            if (!ordinary_value_column(*column) || (!column->is_nullable() && !column->has_default_value())) {
+            if (!can_add_value_column(*column)) {
                 return unsupported(fmt::format("added column has no compatible default/NULL: column_uid={}", uid));
             }
         }

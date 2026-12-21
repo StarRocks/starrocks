@@ -409,8 +409,169 @@ TEST_F(ReplicationSchemaUtilsTest, UnchangedComplexColumnIsAllowedButNestedUidRe
     EXPECT_TRUE(build().is_not_supported());
 }
 
-TEST_F(ReplicationSchemaUtilsTest, ComplexColumnAddDropIsRejected) {
+TEST_F(ReplicationSchemaUtilsTest, UnsupportedComplexColumnAddDropIsRejected) {
     history()->mutable_column(3)->set_type("STRUCT");
+    EXPECT_TRUE(build().is_not_supported());
+}
+
+TEST_F(ReplicationSchemaUtilsTest, NullableJsonAndArrayAdditionsAreAllowed) {
+    for (const auto& type : {"JSON", "ARRAY"}) {
+        for (const auto& explicit_null : {false, true}) {
+            source = source_metadata();
+            target = target_metadata(source);
+            for (auto* schema : {source.mutable_schema(), target.mutable_schema()}) {
+                auto* column = schema->mutable_column(2);
+                column->set_type(type);
+                column->set_is_nullable(true);
+                if (explicit_null) column->set_default_value("NULL");
+                if (column->type() == "ARRAY") {
+                    auto* child = column->add_children_columns();
+                    child->set_unique_id(10);
+                    child->set_name("item");
+                    child->set_type("VARCHAR");
+                }
+            }
+            ASSERT_OK(build());
+            EXPECT_EQ(2, mapping.at(4));
+            EXPECT_EQ((std::unordered_set<uint32_t>{1, 3}), dropped_uids);
+        }
+    }
+}
+
+TEST_F(ReplicationSchemaUtilsTest, JsonAndArrayAdditionsRequireNullDefaultsAndNullableColumns) {
+    for (const auto& type : {"JSON", "ARRAY"}) {
+        for (const auto& nullable : {false, true}) {
+            source = source_metadata();
+            target = target_metadata(source);
+            for (auto* schema : {source.mutable_schema(), target.mutable_schema()}) {
+                auto* column = schema->mutable_column(2);
+                column->set_type(type);
+                column->set_is_nullable(nullable);
+                column->set_default_value(nullable ? "[]" : "NULL");
+                if (column->type() == "ARRAY") {
+                    auto* child = column->add_children_columns();
+                    child->set_unique_id(10);
+                    child->set_name("item");
+                    child->set_type("INT");
+                }
+            }
+            EXPECT_TRUE(build().is_not_supported());
+        }
+    }
+}
+
+TEST_F(ReplicationSchemaUtilsTest, DroppedJsonAndArrayColumnsAreMarkedForFooterRemoval) {
+    for (const auto& type : {"JSON", "ARRAY"}) {
+        source = source_metadata();
+        target = target_metadata(source);
+        auto* column = history()->mutable_column(3);
+        column->set_type(type);
+        if (column->type() == "ARRAY") {
+            auto* child = column->add_children_columns();
+            child->set_unique_id(10);
+            child->set_name("item");
+            child->set_type("INT");
+        }
+        ASSERT_OK(build());
+        EXPECT_TRUE(dropped_uids.contains(3));
+        EXPECT_FALSE(mapping.contains(3));
+    }
+}
+
+TEST_F(ReplicationSchemaUtilsTest, JsonAndArrayDefinitionChangesRemainUnsupported) {
+    for (auto* schema : {source.mutable_schema(), target.mutable_schema(), history()}) {
+        schema->mutable_column(1)->set_type("JSON");
+    }
+    ASSERT_OK(build());
+    history()->mutable_column(1)->set_type("VARCHAR");
+    EXPECT_TRUE(build().is_not_supported());
+
+    for (auto* schema : {source.mutable_schema(), target.mutable_schema(), history()}) {
+        auto* column = schema->mutable_column(1);
+        column->set_type("ARRAY");
+        auto* child = column->add_children_columns();
+        child->set_unique_id(10);
+        child->set_name("item");
+        child->set_type("INT");
+    }
+    ASSERT_OK(build());
+    history()->mutable_column(1)->mutable_children_columns(0)->set_type("BIGINT");
+    EXPECT_TRUE(build().is_not_supported());
+    history()->mutable_column(1)->mutable_children_columns(0)->set_type("INT");
+    target.mutable_schema()->mutable_column(1)->mutable_children_columns(0)->set_unique_id(11);
+    EXPECT_TRUE(build().is_not_supported());
+}
+
+TEST_F(ReplicationSchemaUtilsTest, ReaddedJsonAndArrayColumnsDoNotReuseRetiredIdentities) {
+    for (const auto& type : {"JSON", "ARRAY"}) {
+        source = source_metadata();
+        target = target_metadata(source);
+        // "added" had UID 1 in history; its replacement is UID 4 (UID 2 on the target).
+        for (auto* schema : {source.mutable_schema(), target.mutable_schema(), history()}) {
+            auto* column = schema->mutable_column(2);
+            column->set_type(type);
+            column->set_is_nullable(true);
+            if (column->type() == "ARRAY") {
+                auto* child = column->add_children_columns();
+                child->set_unique_id(10);
+                child->set_name("item");
+                child->set_type("INT");
+            }
+        }
+        ASSERT_OK(build());
+        EXPECT_EQ(2, mapping.at(4));
+        EXPECT_FALSE(mapping.contains(1));
+        EXPECT_TRUE(dropped_uids.contains(1));
+    }
+}
+
+TEST_F(ReplicationSchemaUtilsTest, NestedArrayElementsAreOnlyAllowedForDrops) {
+    for (const std::string type : {"ARRAY", "JSON", "STRUCT", "MAP"}) {
+        SCOPED_TRACE(type);
+        source = source_metadata();
+        target = target_metadata(source);
+        auto make_array = [&](ColumnPB* column) {
+            column->set_type("ARRAY");
+            column->set_is_nullable(true);
+            auto* element = column->add_children_columns();
+            element->set_type(type);
+            element->set_name("item");
+            element->set_unique_id(10);
+            auto add_child = [&](int id, const char* name) {
+                auto* child = element->add_children_columns();
+                child->set_type("INT");
+                child->set_name(name);
+                child->set_unique_id(id);
+            };
+            if (type == "MAP") add_child(11, "key");
+            if (type != "JSON") add_child(12, "value");
+        };
+        make_array(history()->mutable_column(3));
+        ASSERT_OK(build());
+        EXPECT_TRUE(dropped_uids.contains(3));
+
+        // A same-name replacement has a new UID and must pass the addition checks.
+        make_array(source.mutable_schema()->mutable_column(2));
+        make_array(target.mutable_schema()->mutable_column(2));
+        EXPECT_TRUE(build().is_not_supported());
+        make_array(history()->mutable_column(2));
+        EXPECT_TRUE(build().is_not_supported());
+    }
+}
+
+TEST_F(ReplicationSchemaUtilsTest, MalformedJsonAndArrayAdditionsAreRejected) {
+    for (auto* schema : {source.mutable_schema(), target.mutable_schema()}) {
+        schema->mutable_column(2)->set_type("ARRAY"); // No element definition.
+    }
+    EXPECT_TRUE(build().is_not_supported());
+    for (auto* schema : {source.mutable_schema(), target.mutable_schema()}) {
+        auto* column = schema->mutable_column(2);
+        column->set_type("JSON");
+        auto* child = column->add_children_columns();
+        child->set_unique_id(10);
+        child->set_name("item");
+        child->set_type("INT");
+    }
     EXPECT_TRUE(build().is_not_supported());
 }
 
