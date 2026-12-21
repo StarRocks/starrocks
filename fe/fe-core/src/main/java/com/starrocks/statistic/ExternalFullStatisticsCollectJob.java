@@ -69,12 +69,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.velocity.VelocityContext;
 
-<<<<<<< HEAD
-=======
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
->>>>>>> 7a2b480 ([BugFix] Collect external partitions committed while an incremental analyze runs, and bound partition lists in stats logs (#87598))
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -401,8 +396,8 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
                 LOG.warn("[ExternalStats] collect sql failed | jobId={} catalog={} db={} table={} partition={} " +
                                 "columns={} failed={}/{}",
                         analyzeStatus.getId(), catalogName, db.getOriginName(), table.getName(),
-                        StatisticUtils.summarizeNamesForLog(task.getPartitionNames()), task.getColumnNames(),
-                        failedSQLNum, totalCollectSQL, failure);
+                        StatisticUtils.summarizeNamesForLog(Collections.singletonList(task.getPartitionName())),
+                        task.getColumnNames(), failedSQLNum, totalCollectSQL, failure);
 
                 if (totalCollectSQL < MIN_TASKS_TO_TOLERATE_FAILURE) {
                     // Too few queries for a partial result to be worth much: every partition carries a large
@@ -476,18 +471,9 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
                 LOG.info("[ExternalStats] backend out of memory, retrying | jobId={} catalog={} db={} table={} " +
                                 "partition={} attempt={} backoffMs={}",
                         analyzeStatus.getId(), catalogName, db.getOriginName(), table.getName(),
-<<<<<<< HEAD
-                        task.getPartitionName(), attempt + 1, backoffMs);
+                        StatisticUtils.summarizeNamesForLog(Collections.singletonList(task.getPartitionName())),
+                        attempt + 1, backoffMs);
                 Thread.sleep(backoffMs);
-=======
-                        StatisticUtils.summarizeNamesForLog(task.getPartitionNames()), attempt + 1, backoffMs);
-                // The job's waiting budget is shared by every query it runs: a shortage that outlasts the
-                // budget is not a spike, and continuing to wait it out would cost the whole job's deadline
-                // for nothing (see awaitBackendMemory).
-                if (!awaitBackendMemory(backoffMs)) {
-                    return e;
-                }
->>>>>>> 7a2b480 ([BugFix] Collect external partitions committed while an incremental analyze runs, and bound partition lists in stats logs (#87598))
             }
         }
     }

@@ -48,6 +48,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 // A collection query that fails must not take the rest of the job (or the metadata describing what the job
 // did manage to collect) down with it. Covers both halves of that: the tolerance rules in
@@ -526,6 +527,34 @@ public class ExternalStatsPartialCollectTest extends PlanTestNoneDBBase {
         Assertions.assertFalse(columnMeta.getSampledPartitionsHashValue().contains(hash("par_col=50")));
     }
 
+    @Test
+    public void testPartialRunLeavesAFullyCollectedColumnAlone() {
+        // The failure budget counts queries across the whole job, but coverage is per column: a wide table
+        // splits each partition into many column-group queries, so one group can lose nearly every partition
+        // while the job stays well inside the budget. If that column is already recorded as fully collected,
+        // its previous run's rows still cover what this one missed - recording this run's handful of
+        // partitions would leave the read path dividing whole-table rows by that handful.
+        putMeta(new ColumnStatsMeta("c1", StatsConstants.AnalyzeType.FULL, LocalDateTime.now()));
+
+        RecordingJob job = new RecordingJob(partitions(200), columns(), columnTypes(), Set.of(5)) {
+            @Override
+            public void collect(ConnectContext context, AnalyzeStatus analyzeStatus) throws Exception {
+                runCollectPhases(context, analyzeStatus, 1L);
+            }
+        };
+        new StatisticExecutor().collectStatistics(connectContext, job, newAnalyzeStatus(), false, false);
+
+        ExternalBasicStatsMeta meta =
+                GlobalStateMgr.getCurrentState().getAnalyzeMgr().getExternalTableBasicStatsMeta(CATALOG, DB, TABLE);
+        ColumnStatsMeta columnMeta = meta.getColumnStatsMeta("c1");
+        Assertions.assertEquals(StatsConstants.AnalyzeType.FULL, columnMeta.getType());
+        Assertions.assertTrue(columnMeta.getSampledPartitionsHashValue().isEmpty());
+        // A column with no earlier FULL record takes the measured coverage instead.
+        ColumnStatsMeta otherMeta = meta.getColumnStatsMeta("c2");
+        Assertions.assertEquals(StatsConstants.AnalyzeType.SAMPLE, otherMeta.getType());
+        Assertions.assertEquals(199, otherMeta.getSampledPartitionsHashValue().size());
+    }
+
     // Waits until the clock has moved past `time`, so two instants taken around it compare strictly.
     private static LocalDateTime nowAfter(LocalDateTime time) {
         LocalDateTime now = LocalDateTime.now();
@@ -557,34 +586,6 @@ public class ExternalStatsPartialCollectTest extends PlanTestNoneDBBase {
         Assertions.assertEquals(job.getCreateTime(), columnMeta.getUpdateTime());
         Assertions.assertTrue(columnMeta.getUpdateTime().isBefore(committedDuringRun.get()));
         Assertions.assertTrue(analyzeStatus.getEndTime().isAfter(committedDuringRun.get()));
-    }
-
-    @Test
-    public void testPartialRunLeavesAFullyCollectedColumnAlone() {
-        // The failure budget counts queries across the whole job, but coverage is per column: a wide table
-        // splits each partition into many column-group queries, so one group can lose nearly every partition
-        // while the job stays well inside the budget. If that column is already recorded as fully collected,
-        // its previous run's rows still cover what this one missed - recording this run's handful of
-        // partitions would leave the read path dividing whole-table rows by that handful.
-        putMeta(new ColumnStatsMeta("c1", StatsConstants.AnalyzeType.FULL, LocalDateTime.now()));
-
-        RecordingJob job = new RecordingJob(partitions(200), columns(), columnTypes(), Set.of(5)) {
-            @Override
-            public void collect(ConnectContext context, AnalyzeStatus analyzeStatus) throws Exception {
-                runCollectPhases(context, analyzeStatus, 1L);
-            }
-        };
-        new StatisticExecutor().collectStatistics(connectContext, job, newAnalyzeStatus(), false, false);
-
-        ExternalBasicStatsMeta meta =
-                GlobalStateMgr.getCurrentState().getAnalyzeMgr().getExternalTableBasicStatsMeta(CATALOG, DB, TABLE);
-        ColumnStatsMeta columnMeta = meta.getColumnStatsMeta("c1");
-        Assertions.assertEquals(StatsConstants.AnalyzeType.FULL, columnMeta.getType());
-        Assertions.assertTrue(columnMeta.getSampledPartitionsHashValue().isEmpty());
-        // A column with no earlier FULL record takes the measured coverage instead.
-        ColumnStatsMeta otherMeta = meta.getColumnStatsMeta("c2");
-        Assertions.assertEquals(StatsConstants.AnalyzeType.SAMPLE, otherMeta.getType());
-        Assertions.assertEquals(199, otherMeta.getSampledPartitionsHashValue().size());
     }
 
     // ---------------------------------------------------------------------------------------------------
