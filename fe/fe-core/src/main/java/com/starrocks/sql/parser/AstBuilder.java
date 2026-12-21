@@ -8362,6 +8362,10 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
                 exprSize--;
             }
             for (OrderByElement orderByElement : orderByElements) {
+                if (orderByElement.isOrderByAll()) {
+                    throw new ParsingException(format("ORDER BY ALL is not supported in the ORDER BY of %s",
+                            functionName), orderByElement.getPos());
+                }
                 Expr by = orderByElement.getExpr();
                 if (by instanceof IntLiteral) {
                     long ordinal = ((IntLiteral) by).getLongValue();
@@ -8451,6 +8455,12 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
         List<OrderByElement> orderByElements = new ArrayList<>();
         if (context.ORDER() != null) {
             orderByElements = visit(context.sortItem(), OrderByElement.class);
+            for (OrderByElement orderByElement : orderByElements) {
+                if (orderByElement.isOrderByAll()) {
+                    throw new ParsingException("ORDER BY ALL is not supported in the OVER clause of a window function",
+                            orderByElement.getPos());
+                }
+            }
         }
         List<Expr> partitionExprs = visit(context.partition, Expr.class);
         return new AnalyticExpr(functionCallExpr, partitionExprs, orderByElements,
