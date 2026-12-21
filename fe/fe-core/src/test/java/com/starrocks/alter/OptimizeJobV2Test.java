@@ -67,6 +67,7 @@ import com.starrocks.sql.ast.AlterTableStmt;
 import com.starrocks.sql.ast.InsertStmt;
 import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.task.LoadEtlTask;
+import com.starrocks.thrift.TTabletCommitInfo;
 import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.transaction.PublishVersionDaemon;
 import com.starrocks.transaction.TabletCommitInfo;
@@ -1147,6 +1148,26 @@ public class OptimizeJobV2Test extends DDLTestBase {
         assertShowAlterUnchangedByPrune(finishedEntry);
     }
 
+    @Test
+    public void testExpiredOptimizeRetriesCancellationBeforeSwap() throws Exception {
+        OlapTable table = createPartitionedTable("t_optimize_timeout");
+        OptimizeJobV2 job = submitOptimize(table);
+        runToRunning(job);
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(job.getDbId());
+        markAllRewriteTasksSucceeded(db, job);
+        Set<Long> original = partitionIds(table.getPartitions());
+        job.createTimeMs = System.currentTimeMillis() - job.getTimeoutMs() - 1;
+        // Simulate the failed lock attempt without waiting five seconds for the scheduler.
+        Mockito.doReturn(false).doCallRealMethod().when(job).cancelImpl("Timeout");
+        job.run();
+        Assertions.assertEquals(JobState.RUNNING, job.getJobState());
+        Assertions.assertEquals(original, partitionIds(table.getPartitions()));
+        job.run();
+        Assertions.assertEquals(JobState.CANCELLED, job.getJobState());
+        Assertions.assertEquals(original, partitionIds(table.getPartitions()));
+        Assertions.assertTrue(table.getTempPartitions().isEmpty());
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     public void testCancelStopsPendingAndRunningRewrites(boolean afterExecution) throws Exception {
@@ -1177,9 +1198,21 @@ public class OptimizeJobV2Test extends DDLTestBase {
             Mockito.when(coordinator.getExecStatus()).thenAnswer(invocation ->
                     running.getRunCtx().getExecutor().isCancelled() ? Status.CANCELLED : Status.OK);
             if (afterExecution) {
-                Mockito.when(coordinator.getDeltaUrls()).thenAnswer(invocation -> {
-                    job.cancel("user cancelled");
-                    return List.of();
+                // Collect real reports before dropping the partition. The INSERT has already
+                // observed coordinator success when it starts reading these reports.
+                List<TTabletCommitInfo> reports = new ArrayList<>();
+                Partition target = table.getPartition(first.getTempPartitionName(), true);
+                for (Tablet tablet : target.getDefaultPhysicalPartition().getLatestBaseIndex().getTablets()) {
+                    for (Replica replica : ((LocalTablet) tablet).getImmutableReplicas()) {
+                        reports.add(new TTabletCommitInfo(tablet.getId(), replica.getBackendId()));
+                    }
+                }
+                Assertions.assertFalse(reports.isEmpty());
+                Mockito.when(coordinator.getCommitInfos()).thenAnswer(invocation -> {
+                    if (!job.isDone()) {
+                        job.cancel("user cancelled");
+                    }
+                    return reports;
                 });
                 Mockito.when(coordinator.getLoadCounters()).thenReturn(Map.of(LoadEtlTask.DPP_NORMAL_ALL, "1"));
             } else {
@@ -1197,7 +1230,7 @@ public class OptimizeJobV2Test extends DDLTestBase {
             long txnId = ((InsertStmt) running.getRunCtx().getExecutor().getParsedStmt()).getTxnId();
             testTxnIdToDbId.put(txnId, job.getDbId());
             Assertions.assertEquals(Constants.TaskRunState.FAILED, result);
-            Mockito.verify(coordinator).cancel("kill TaskRun");
+            Mockito.verify(coordinator).cancel("Cancelled by OPTIMIZE job " + job.getJobId());
             Assertions.assertTrue(running.getFuture().isCompletedExceptionally());
             TransactionState txn = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
                     .getTransactionState(job.getDbId(), txnId);

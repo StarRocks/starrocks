@@ -109,24 +109,54 @@ public class TaskRunManager implements MemoryTrackable {
         try {
             // mark killed
             taskRun.kill();
-
-            // set the future to be done to avoid the task run hanging
-            CompletableFuture<Constants.TaskRunState> future = taskRun.getFuture();
-            if (future != null && !future.completeExceptionally(new RuntimeException("TaskRun killed"))) {
-                LOG.warn("failed to complete future for task run: {}", taskRun);
-            }
-            // kill the task run
-            ConnectContext runCtx = taskRun.getRunCtx();
-            if (runCtx != null) {
-                runCtx.kill(false, "kill TaskRun");
-                return true;
-            }
-            return false;
+            return notifyCancellation(taskRun, "kill TaskRun");
         } finally {
             // if it's force, remove it from running TaskRun map no matter it's killed or not
             if (force) {
                 archiveForceKilledTaskRun(taskRun, errorMessage);
             }
+        }
+    }
+
+    private boolean notifyCancellation(TaskRun taskRun, String reason) {
+        CompletableFuture<Constants.TaskRunState> future = taskRun.getFuture();
+        if (future != null && !future.completeExceptionally(new RuntimeException("TaskRun killed"))) {
+            LOG.warn("failed to complete future for task run: {}", taskRun);
+        }
+        ConnectContext runCtx = taskRun.getRunCtx();
+        if (runCtx != null) {
+            runCtx.kill(false, reason);
+            return true;
+        }
+        return false;
+    }
+
+    // The caller has already marked these exact runs under taskRunLock. Never look them up by id
+    // for notification: a completed run may have been replaced while the lock was released.
+    void finishCancellation(List<TaskRun> runs, String reason) {
+        if (runs.isEmpty()) {
+            return;
+        }
+        for (TaskRun run : runs) {
+            try {
+                notifyCancellation(run, reason);
+            } catch (RuntimeException e) {
+                LOG.warn("failed to notify task run {} of cancellation: {}", run.getTaskId(), reason, e);
+            }
+        }
+        // Notification is already complete. If the scheduler is busy it can archive the finished
+        // worker on its next dispatch instead of blocking cancellation indefinitely.
+        if (!tryTaskRunLock()) {
+            LOG.warn("Deferring task run archival after cancellation: {}", reason);
+            return;
+        }
+        try {
+            for (TaskRun run : runs) {
+                // Rechecks instance identity and preserves runs already archived by the scheduler.
+                archiveForceKilledTaskRun(run, reason);
+            }
+        } finally {
+            taskRunUnlock();
         }
     }
 

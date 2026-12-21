@@ -380,6 +380,12 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
     protected void runRunningJob() throws AlterCancelException {
         Preconditions.checkState(jobState == JobState.RUNNING, jobState);
 
+        // AlterJobV2.run falls through when timeout cancellation cannot take the task run lock.
+        // Retry cancellation next round, even if the rewrites have finished in the meantime.
+        if (isTimeout()) {
+            return;
+        }
+
         // must check if db or table still exist first.
         // or if table is dropped, the tasks will never be finished,
         // and the job will be in RUNNING state forever.

@@ -16,6 +16,8 @@ package com.starrocks.scheduler;
 
 import com.starrocks.persist.EditLog;
 import com.starrocks.persist.OperationType;
+import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.StmtExecutor;
 import com.starrocks.scheduler.persist.TaskRunStatus;
 import com.starrocks.scheduler.persist.TaskRunStatusChange;
 import com.starrocks.server.GlobalStateMgr;
@@ -26,6 +28,12 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
+
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
@@ -63,6 +71,73 @@ public class TaskRunManagerKillArchiveTest {
         taskRun.getStatus().setState(state);
         taskManager.getTaskRunScheduler().addRunningTaskRun(taskRun);
         return taskRun;
+    }
+
+    @Test
+    public void testCancelPendingRunReplaysFailureOnFollower() throws Exception {
+        Task task = new Task("pending_rewrite");
+        task.setId(42L);
+        task.setDefinition("SELECT 1");
+        task.setDbName("test_db");
+        TaskManager follower = new TaskManager();
+        for (TaskManager manager : List.of(masterTaskManager, follower)) {
+            manager.replayCreateTask(task);
+            TaskRun run = TaskRunBuilder.newBuilder(task).build();
+            run.initStatus("pending_query", System.currentTimeMillis());
+            manager.getTaskRunScheduler().addPendingTaskRun(run);
+        }
+
+        String reason = "Cancelled by OPTIMIZE job 100";
+        Assertions.assertTrue(masterTaskManager.cancelTaskRuns(List.of(task.getId()), reason));
+        TaskRunStatusChange change = (TaskRunStatusChange) UtFrameUtils.PseudoJournalReplayer
+                .replayNextJournal(OperationType.OP_UPDATE_TASK_RUN);
+        Assertions.assertEquals(Constants.TaskRunState.PENDING, change.getFromStatus());
+        Assertions.assertTrue(change.getFinishTime() > 0);
+        follower.replayUpdateTaskRun(change);
+        for (TaskManager manager : List.of(masterTaskManager, follower)) {
+            Assertions.assertNull(manager.getTaskRunScheduler().getRunnableTaskRun(task.getId()));
+            TaskRunStatus status = manager.getTaskRunHistory().getTask("pending_query");
+            Assertions.assertEquals(Constants.TaskRunState.FAILED, status.getState());
+            Assertions.assertEquals(change.getFinishTime(), status.getFinishTime());
+            Assertions.assertEquals(-1, status.getErrorCode());
+            Assertions.assertEquals(reason, status.getErrorMessage());
+        }
+    }
+
+    @Test
+    public void testCancelDoesNotHoldDispatchLockOrArchiveReplacement() throws Exception {
+        TaskRun run = addRunningTaskRun(masterTaskManager, "rewrite", 42L, "old", Constants.TaskRunState.RUNNING);
+        ConnectContext ctx = Mockito.mock(ConnectContext.class);
+        StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+        Mockito.when(ctx.getExecutor()).thenReturn(executor);
+        run.setRunCtx(ctx);
+        CountDownLatch notifying = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        String reason = "Cancelled by OPTIMIZE job 100";
+        Mockito.doAnswer(invocation -> {
+            notifying.countDown();
+            Assertions.assertTrue(resume.await(10, TimeUnit.SECONDS));
+            return null;
+        }).when(ctx).kill(false, reason);
+        CompletableFuture<Boolean> cancelling = CompletableFuture.supplyAsync(() ->
+                masterTaskManager.cancelTaskRuns(List.of(run.getTaskId()), reason));
+        TaskRun replacement;
+        try {
+            Assertions.assertTrue(notifying.await(5, TimeUnit.SECONDS));
+            Mockito.verify(executor).markCancelled();
+            Assertions.assertEquals(reason, run.getKillReason());
+            Assertions.assertTrue(masterTaskRunManager.tryTaskRunLock());
+            try {
+                replacement = addRunningTaskRun(masterTaskManager, "rewrite", 42L, "new", Constants.TaskRunState.RUNNING);
+            } finally {
+                masterTaskRunManager.taskRunUnlock();
+            }
+        } finally {
+            resume.countDown();
+        }
+        Assertions.assertTrue(cancelling.get(5, TimeUnit.SECONDS));
+        Assertions.assertSame(replacement, masterTaskManager.getTaskRunScheduler().getRunningTaskRun(42L));
+        Assertions.assertFalse(replacement.isKilled());
     }
 
     // A-1: on the leader, force kill of a RUNNING task run archives it as FAILED + writes edit log.

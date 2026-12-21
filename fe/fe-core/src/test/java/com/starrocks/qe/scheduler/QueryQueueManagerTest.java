@@ -36,6 +36,7 @@ import com.starrocks.qe.ShowResultSet;
 import com.starrocks.qe.SimpleExecutor;
 import com.starrocks.qe.StmtExecutor;
 import com.starrocks.qe.scheduler.slot.BaseSlotManager;
+import com.starrocks.qe.scheduler.slot.GlobalSlotProvider;
 import com.starrocks.qe.scheduler.slot.LogicalSlot;
 import com.starrocks.qe.scheduler.slot.SlotManager;
 import com.starrocks.server.GlobalStateMgr;
@@ -83,6 +84,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -576,6 +578,52 @@ public class QueryQueueManagerTest extends SchedulerTestBase {
             Assertions.assertTrue(coordinator.getJobSpec().isEnableQueue());
             connectContext.setStatisticsContext(false);
             GlobalVariable.setEnableQueryQueueStatistic(false);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testCancelledRewriteReleasesQueueRequest(boolean granted) throws Exception {
+        GlobalVariable.setEnableQueryQueueLoad(true);
+        GlobalVariable.setQueryQueueConcurrencyLimit(1);
+        GlobalVariable.setQueryQueuePendingTimeoutSecond(5);
+        String sql = "insert into lineitem select * from lineitem";
+        DefaultCoordinator blocker = getSchedulerWithQueryId(sql);
+        DefaultCoordinator rewrite = getSchedulerWithQueryId(sql);
+        StmtExecutor previous = connectContext.getExecutor();
+        boolean originalRewrite = connectContext.isOptimizeRewrite();
+        try {
+            if (!granted) {
+                manager.maybeWait(connectContext, blocker);
+            }
+            connectContext.setOptimizeRewrite(true);
+            StmtExecutor executor = new StmtExecutor(connectContext,
+                    SqlParser.parseOneWithStarRocksDialect(sql, connectContext.getSessionVariable()));
+            connectContext.setExecutor(executor);
+            new MockUp<GlobalSlotProvider>() {
+                @Mock
+                public Future<LogicalSlot> requireSlot(Invocation invocation, LogicalSlot slot) throws Exception {
+                    // Cancellation arrives just before the provider publishes the request.
+                    executor.cancel("cancel rewrite");
+                    Future<LogicalSlot> future = invocation.proceed(slot);
+                    if (granted) {
+                        future.get(5, TimeUnit.SECONDS);
+                    }
+                    return future;
+                }
+            };
+            StarRocksException error = Assertions.assertThrows(StarRocksException.class,
+                    () -> manager.maybeWait(connectContext, rewrite));
+            Assertions.assertTrue(error.getMessage().contains("cancelled during queue admission"), error.getMessage());
+            Assertions.assertEquals(granted ? LogicalSlot.State.RELEASED : LogicalSlot.State.CANCELLED,
+                    rewrite.getSlot().getState());
+            Assertions.assertFalse(connectContext.isPending());
+            Assertions.assertEquals(0L, MetricRepo.COUNTER_QUERY_QUEUE_PENDING.getValue().longValue());
+        } finally {
+            connectContext.setExecutor(previous);
+            connectContext.setOptimizeRewrite(originalRewrite);
+            rewrite.onReleaseSlots();
+            blocker.onReleaseSlots();
         }
     }
 
