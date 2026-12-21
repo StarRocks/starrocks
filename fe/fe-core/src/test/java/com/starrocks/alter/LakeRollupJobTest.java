@@ -926,8 +926,6 @@ public class LakeRollupJobTest {
         }
     }
 
-<<<<<<< HEAD
-=======
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     public void testResumedSyncMvRollupRestoresBackfillExpressions(boolean legacy) throws Exception {
@@ -1253,71 +1251,6 @@ public class LakeRollupJobTest {
         return (LakeRollupJob) GsonUtils.GSON.fromJson(record, AlterJobV2.class);
     }
 
-    /**
-     * A load that commits while the job builds the rollup takes a version below the one the job commits, so the
-     * gtid that labels the job's version must be drawn after the load's: when the job reserves the version, and
-     * journaled with the reservation so that a new leader publishes the same gtid. The WAITING_TXN entry carries
-     * a gtid as well, so that an older FE resuming the job from it still publishes a positive one.
-     */
-    @Test
-    public void testCommitVersionGtid() throws Exception {
-        new MockUp<LakeRollupJob>() {
-            @Mock
-            public void sendAgentTask(AgentBatchTask batchTask) {
-                batchTask.getAllTasks().forEach(t -> t.setFinished(true));
-            }
-        };
-        List<TxnInfoPB> publishedTxns = new CopyOnWriteArrayList<>();
-        List<Long> publishedVersions = new CopyOnWriteArrayList<>();
-        new MockUp<Utils>() {
-            @Mock
-            public void publishVersion(List<Tablet> tablets, TxnInfoPB txnInfo, long baseVersion, long newVersion,
-                                       ComputeResource computeResource, boolean useAggregatePublish,
-                                       boolean isRetryPublish) {
-                publishedTxns.add(txnInfo);
-                publishedVersions.add(newVersion);
-            }
-        };
-        ConcurrentLoad.holdPublishDaemon();
-        starRocksAssert.withTable("CREATE TABLE base_table_gtid (k1 date, k2 int, k3 int) "
-                + "DISTRIBUTED BY HASH(k2) BUCKETS 3 PROPERTIES('file_bundling' = 'false')");
-        OlapTable baseTable = (OlapTable) db.getTable("base_table_gtid");
-        UtFrameUtils.PseudoJournalReplayer.resetFollowerJournalQueue();
-        LakeRollupJob job = createJob("create materialized view mv_gtid as select k2, k1 from base_table_gtid order by k2;");
-
-        job.runPendingJob();
-        job.runWaitingTxnJob();
-        Assertions.assertEquals(AlterJobV2.JobState.RUNNING, job.getJobState());
-        TransactionState load = ConcurrentLoad.commit(db, baseTable);
-        job.runRunningJob();
-        Assertions.assertEquals(AlterJobV2.JobState.FINISHED_REWRITING, job.getJobState());
-        ConcurrentLoad.makeVisible(db, load);
-        runToFinished(job);
-
-        long loadVersion = ConcurrentLoad.versionIn(load, baseTable,
-                baseTable.getAllPhysicalPartitions().iterator().next().getId());
-        Assertions.assertFalse(publishedTxns.isEmpty());
-        Assertions.assertEquals(Set.of(loadVersion + 1), Set.copyOf(publishedVersions));
-        // The rollup tablets and the base tablets advance to the same version under one gtid.
-        Set<Long> publishedGtids = publishedTxns.stream().map(txn -> txn.gtid).collect(Collectors.toSet());
-        Assertions.assertEquals(1, publishedGtids.size(), publishedGtids.toString());
-        long commitGtid = publishedGtids.iterator().next();
-        Assertions.assertTrue(load.getGlobalTransactionId() > 0);
-        Assertions.assertTrue(commitGtid > load.getGlobalTransactionId(),
-                "commit version gtid " + commitGtid + " is not after the gtid " + load.getGlobalTransactionId()
-                        + " of the load committed below it");
-
-        List<LakeRollupJob> entries = readJournaledEntries(job.getJobId());
-        LakeRollupJob waitingTxnEntry = entries.stream()
-                .filter(entry -> entry.getJobState() == AlterJobV2.JobState.WAITING_TXN).findFirst().orElseThrow();
-        Assertions.assertTrue(waitingTxnEntry.commitGtid > 0);
-        LakeRollupJob finishedRewritingEntry = entries.stream()
-                .filter(entry -> entry.getJobState() == AlterJobV2.JobState.FINISHED_REWRITING)
-                .findFirst().orElseThrow();
-        Assertions.assertEquals(commitGtid, finishedRewritingEntry.commitGtid);
-    }
-
->>>>>>> 760553e ([BugFix] Restore sync MV definitions from the CREATE statement (#87599))
     @Test
     public void testFailedAddRollupRemovesTabletsOfBuiltClauses() throws Exception {
         OlapTable baseTable = createBaseTable("base_table_add_rollup_fails");
