@@ -604,6 +604,9 @@ import static java.util.stream.Collectors.toList;
 public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<ParseNode> {
     private final long sqlMode;
 
+    // The sql_mode the lexer read the text with, without the sql_mode of SET_VAR hints.
+    private final long baseSqlMode;
+
     private boolean caseInsensitive;
 
     private final IdentityHashMap<ParserRuleContext, List<HintNode>> hintMap;
@@ -644,6 +647,7 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
 
     protected AstBuilder(long sqlMode, boolean caseInsensitive, IdentityHashMap<ParserRuleContext, List<HintNode>> hintMap) {
         this.hintMap = hintMap;
+        this.baseSqlMode = sqlMode;
         long hintSqlMode = 0L;
         for (Map.Entry<ParserRuleContext, List<HintNode>> entry : hintMap.entrySet()) {
             for (HintNode hint : entry.getValue()) {
@@ -2404,7 +2408,21 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
                 throw new ParsingException(PARSER_ERROR_MSG.forbidClauseInMV("SYNC refresh type", "DISTRIBUTION BY"),
                         distributionDesc.getPos());
             }
+<<<<<<< HEAD
             return new CreateSyncMVStmt(tableRef, queryStatement, properties);
+=======
+
+            if (colWithComments != null) {
+                throw new ParsingException(PARSER_ERROR_MSG.forbidClauseInMV("SYNC refresh type",
+                        "SPECIFY COLUMN NAME"), createPos(context));
+            }
+
+            if (!context.withRowAccessPolicy().isEmpty()) {
+                throw new ParsingException(PARSER_ERROR_MSG.forbidClauseInMV("SYNC refresh type",
+                        "ROW ACCESS POLICY"), createPos(context));
+            }
+            return new CreateSyncMVStmt(tableRef, queryStatement, properties, baseSqlMode);
+>>>>>>> bc4f09122e8... [BugFix][RB-2565] Restore sync MV definitions from the CREATE statement (#74098)
         }
         if (refreshSchemeDesc instanceof AsyncRefreshSchemeDesc) {
             AsyncRefreshSchemeDesc asyncRefreshSchemeDesc = (AsyncRefreshSchemeDesc) refreshSchemeDesc;

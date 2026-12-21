@@ -54,6 +54,7 @@ import com.starrocks.alter.AlterJobV2Builder;
 import com.starrocks.alter.OlapTableAlterJobV2Builder;
 import com.starrocks.alter.OlapTableRollupJobBuilder;
 import com.starrocks.alter.OptimizeJobV2Builder;
+import com.starrocks.alter.SchemaChangeHandler;
 import com.starrocks.backup.Status;
 import com.starrocks.backup.mv.MvBackupInfo;
 import com.starrocks.backup.mv.MvRestoreContext;
@@ -78,6 +79,7 @@ import com.starrocks.common.Pair;
 import com.starrocks.common.io.DeepCopy;
 import com.starrocks.common.util.DateUtils;
 import com.starrocks.common.util.DynamicPartitionUtil;
+import com.starrocks.common.util.LogUtil;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.RangeUtils;
 import com.starrocks.common.util.TimeUtils;
@@ -91,19 +93,13 @@ import com.starrocks.memory.estimate.IgnoreMemoryTrack;
 import com.starrocks.persist.ColocatePersistInfo;
 import com.starrocks.persist.OriginStatementInfo;
 import com.starrocks.planner.DescriptorTable.ReferencedPartitionInfo;
-import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.TemporaryTableMgr;
-import com.starrocks.sql.analyzer.AnalyzeState;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
-import com.starrocks.sql.analyzer.ExpressionAnalyzer;
-import com.starrocks.sql.analyzer.Field;
-import com.starrocks.sql.analyzer.RelationFields;
-import com.starrocks.sql.analyzer.RelationId;
-import com.starrocks.sql.analyzer.Scope;
-import com.starrocks.sql.analyzer.SelectAnalyzer;
+import com.starrocks.sql.analyzer.CreateSyncMVStmtAnalyzer;
 import com.starrocks.sql.analyzer.SemanticException;
+import com.starrocks.sql.analyzer.SyncMvResolution;
 import com.starrocks.sql.ast.IndexDef.IndexType;
 import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.expression.Expr;
@@ -1144,6 +1140,18 @@ public class OlapTable extends Table {
 
     public MaterializedIndexMeta getIndexMetaByMetaId(long indexMetaId) {
         return indexMetaIdToMeta.get(indexMetaId);
+    }
+
+    // The index that contributes the full-schema column named columnName when it is not a base column: the first
+    // other index with a column of that name, as rebuildFullSchema picks it.
+    public MaterializedIndexMeta getIndexMetaOfColumn(String columnName) {
+        for (MaterializedIndexMeta indexMeta : indexMetaIdToMeta.values()) {
+            if (indexMeta.getIndexMetaId() != baseIndexMetaId
+                    && indexMeta.getSchema().stream().anyMatch(column -> column.nameEquals(columnName, false))) {
+                return indexMeta;
+            }
+        }
+        return null;
     }
 
     public List<Long> getIndexMetaIdListExceptBaseIndex() {
@@ -3297,7 +3305,10 @@ public class OlapTable extends Table {
     @Override
     public void onReload() {
         analyzePartitionInfo();
-        analyzeRollupIndexMeta();
+        // gsonPostProcess has rebuilt the full schema; only installing resolved views changes it again.
+        if (indexMetaIdToMeta.values().stream().anyMatch(MaterializedIndexMeta::isSyncMaterializedView)) {
+            resolveSyncMvDefinitions();
+        }
         tryToAssignIndexId();
         updateBaseCompactionForbiddenTimeRanges(false);
 
@@ -3373,128 +3384,92 @@ public class OlapTable extends Table {
     }
 
     /**
-     * Analyze defined expr of columns in rollup index meta.
+     * Derives the definition of every synchronous materialized view of this table from its statement and installs
+     * it (see {@link #resolveSyncMvDefinition}), then rebuilds the full schema once. Never throws for a definition
+     * that does not resolve: that view alone becomes unusable.
      */
-    private void analyzeRollupIndexMeta() {
-        if (indexMetaIdToMeta.size() <= 1) {
-            return;
+    public void resolveSyncMvDefinitions() {
+        for (MaterializedIndexMeta meta : List.copyOf(indexMetaIdToMeta.values())) {
+            if (meta.getIndexMetaId() != baseIndexMetaId && meta.isSyncMaterializedView()) {
+                installSyncMvDefinition(meta);
+            }
         }
-        for (MaterializedIndexMeta indexMeta : indexMetaIdToMeta.values()) {
-            if (indexMeta.getIndexMetaId() == baseIndexMetaId) {
+        rebuildFullSchema();
+    }
+
+    /**
+     * Derives the definition of the synchronous materialized view with index meta {@code indexMetaId} from its
+     * statement, against the base schema, or for the shadow index of a schema change against the registered
+     * base shadow schema when there is one. The registered meta and its columns are left as they are: a copy of the
+     * meta carrying copies of the derived columns, the WHERE and the status replaces it, so planning copies of the
+     * table keep what they had. The full schema is rebuilt either way. Returns the installed meta, or the
+     * registered one for an index that is not a synchronous materialized view.
+     */
+    public MaterializedIndexMeta resolveSyncMvDefinition(long indexMetaId) {
+        MaterializedIndexMeta meta = indexMetaIdToMeta.get(indexMetaId);
+        if (indexMetaId != baseIndexMetaId && meta.isSyncMaterializedView()) {
+            meta = installSyncMvDefinition(meta);
+        }
+        rebuildFullSchema();
+        return meta;
+    }
+
+    /**
+     * Derives the definition of a synchronous materialized view this table does not hold yet, to be named
+     * {@code indexName}, against the base schema. Returns a copy of {@code meta} carrying copies of the derived
+     * columns, the WHERE and the status; neither the table nor {@code meta} changes.
+     */
+    public MaterializedIndexMeta resolveDetachedSyncMvDefinition(MaterializedIndexMeta meta, String indexName) {
+        return resolvedSyncMvCopy(meta, indexName, getBaseSchema());
+    }
+
+    private MaterializedIndexMeta installSyncMvDefinition(MaterializedIndexMeta meta) {
+        long indexMetaId = meta.getIndexMetaId();
+        String indexName = getIndexNameByMetaId(indexMetaId);
+        List<Column> sourceSchema = getBaseSchema();
+        if (indexName != null && indexName.startsWith(SchemaChangeHandler.SHADOW_NAME_PREFIX)) {
+            Long baseShadowId = indexNameToMetaId.get(SchemaChangeHandler.SHADOW_NAME_PREFIX
+                    + getIndexNameByMetaId(baseIndexMetaId));
+            if (baseShadowId != null) {
+                sourceSchema = indexMetaIdToMeta.get(baseShadowId).getSchema();
+            }
+        }
+        MaterializedIndexMeta resolved = resolvedSyncMvCopy(meta, indexName, sourceSchema);
+        indexMetaIdToMeta.put(indexMetaId, resolved);
+        return resolved;
+    }
+
+    private MaterializedIndexMeta resolvedSyncMvCopy(MaterializedIndexMeta meta, String indexName,
+                                                     List<Column> sourceSchema) {
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(meta.getDbId());
+        SyncMvResolution resolution = CreateSyncMVStmtAnalyzer.resolve(meta.getDefineStmt(), meta.getViewDefineSql(),
+                meta.getSyncMvRecord(), sourceSchema, meta.getSchema(), db == null ? null : db.getFullName());
+        MaterializedIndexMeta resolved = meta.shallowCopy();
+        resolved.applySyncMvResolution(resolution, sourceSchema);
+        MaterializedIndexMeta.SyncMvStatus status = resolved.getSyncMvStatus();
+        if (status.state() != MaterializedIndexMeta.SyncMvState.NORMAL) {
+            LOG.warn("Synchronous materialized view {} on table {} is {}: {}{}", indexName, getName(), status.state(),
+                    status.reason(), resolution.isResolvable() ? ""
+                            : ". Analysis error: " + LogUtil.desensitizeText(resolution.getError()));
+        }
+        return resolved;
+    }
+
+    /**
+     * Rejects a load into this table while one of its synchronous materialized views, shadow indexes included, has
+     * no usable definition: the load could not compute the view's rows.
+     */
+    public void checkSyncMvsWritable() {
+        for (MaterializedIndexMeta meta : indexMetaIdToMeta.values()) {
+            if (meta.getIndexMetaId() == baseIndexMetaId || !meta.isSyncMaterializedView()) {
                 continue;
             }
-            if (indexMeta.getSyncMvDefinition() != null) {
-                try {
-                    analyzeRollupIndexMeta(indexMeta);
-                } catch (SemanticException e) {
-                    // Only authoritative catalog reload failures are fatal at image startup.
-                    // The shared analyzer also serves detached live/replay job validation.
-                    throw new SyncMaterializedViewRecoveryException(getName(), indexMeta.getIndexMetaId(), e);
-                }
-            } else {
-                try {
-                    analyzeRollupIndexMeta(indexMeta);
-                } catch (Exception e) {
-                    LOG.warn("Analyze rollup index meta failed, index id: {}, table:{}",
-                            indexMeta.getIndexMetaId(), getName(), e);
-                }
+            MaterializedIndexMeta.SyncMvStatus status = meta.getSyncMvStatus();
+            if (status == null || status.state() == MaterializedIndexMeta.SyncMvState.UNRESOLVABLE) {
+                throw new SemanticException(String.format("Cannot load into table %s: synchronous materialized view "
+                                + "%s is unresolvable: %s. Drop the materialized view to resume loading.", getName(),
+                        Column.removeNamePrefix(getIndexNameByMetaId(meta.getIndexMetaId())), meta.getSyncMvReason()));
             }
-        }
-    }
-
-    public void analyzeRollupIndexMetasBestEffort() {
-        indexMetaIdToMeta.values().forEach(this::analyzeRollupIndexMetaBestEffort);
-    }
-
-    /** Recover a journaled rollup without preventing replay of the remaining metadata. */
-    public void analyzeRollupIndexMetaBestEffort(MaterializedIndexMeta indexMeta) {
-        if (indexMeta.getIndexMetaId() == baseIndexMetaId) {
-            return;
-        }
-        try {
-            analyzeRollupIndexMeta(indexMeta);
-        } catch (Exception e) {
-            LOG.warn("Analyze rollup index meta failed, index id: {}, table:{}",
-                    indexMeta.getIndexMetaId(), getName(), e);
-        }
-    }
-
-    /** Strictly recover and analyze a particular rollup against the registered base schema. */
-    public void analyzeRollupIndexMeta(MaterializedIndexMeta indexMeta) {
-        analyzeRollupIndexMeta(indexMeta, null);
-    }
-
-    /** Analyze detached metadata against a proposed source schema without changing the catalog. */
-    public void analyzeRollupIndexMeta(MaterializedIndexMeta indexMeta, List<Column> sourceSchema) {
-        try {
-            if (indexMeta.getSyncMvDefinition() != null) {
-                indexMeta.setWhereClause(indexMeta.getSyncMvDefinition().restore(indexMeta.getSchema()));
-            }
-            TableName tableName = new TableName(null, getName());
-            ConnectContext session = ConnectContext.buildInner();
-            if (sourceSchema == null) {
-                sourceSchema = getBaseSchema();
-                String indexName = getIndexNameByMetaId(indexMeta.getIndexMetaId());
-                // Original/visible indexes must keep the visible base's bindings while ALTER shadows coexist.
-                // Only a registered ALTER target with a durable definition uses the registered base-shadow schema.
-                // Legacy recovery keeps its original visible-base scope.
-                if (indexMeta.getSyncMvDefinition() != null && indexName != null &&
-                        !Column.removeNamePrefix(indexName).equals(indexName)) {
-                    String baseIndexName = getIndexNameByMetaId(baseIndexMetaId);
-                    for (Map.Entry<Long, MaterializedIndexMeta> entry : indexMetaIdToMeta.entrySet()) {
-                        String name = getIndexNameByMetaId(entry.getKey());
-                        if (name != null && !name.equals(baseIndexName) &&
-                                Column.removeNamePrefix(name).equalsIgnoreCase(baseIndexName)) {
-                            sourceSchema = entry.getValue().getSchema();
-                            break;
-                        }
-                    }
-                }
-            }
-            // Do not use fullSchema: unrelated derived MV columns cannot establish source provenance.
-            Set<String> sourceColumnNames = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
-            for (Column column : sourceSchema) {
-                sourceColumnNames.add(Column.removeNamePrefix(column.getName()));
-            }
-            Scope scope = new Scope(RelationId.anonymous(), new RelationFields(sourceSchema.stream()
-                    .map(column -> new Field(Column.removeNamePrefix(column.getName()), column.getType(), tableName, null))
-                    .collect(Collectors.toList())));
-            SelectAnalyzer.SlotRefTableNameCleaner cleaner =
-                    new SelectAnalyzer.SlotRefTableNameCleaner(scope, session);
-            for (Column column : indexMeta.getSchema()) {
-                Expr expr = column.getDefineExpr();
-                if (expr == null) {
-                    if (indexMeta.getSyncMvDefinition() != null &&
-                            !sourceColumnNames.contains(Column.removeNamePrefix(column.getName()))) {
-                        throw new SemanticException("Synchronous MV source column %s is not in base schema", column.getName());
-                    }
-                    continue;
-                }
-                expr.accept(cleaner, null);
-                ExpressionAnalyzer.analyzeExpression(expr, new AnalyzeState(), scope, session);
-                if (indexMeta.getSyncMvDefinition() != null) {
-                    AnalyzerUtils.verifyNoAggregateFunctions(expr, "Synchronous MV per-row definition");
-                    if (column.getAggStateDesc() != null &&
-                            !column.getAggStateDesc().equals(expr.getType().getAggStateDesc())) {
-                        throw new SemanticException("Synchronous MV aggregate state for column %s "
-                                + "does not match its definition", column.getName());
-                    }
-                }
-            }
-            Expr where = indexMeta.getWhereClause();
-            if (where != null) {
-                where.accept(cleaner, null);
-                ExpressionAnalyzer.analyzeExpression(where, new AnalyzeState(), scope, session);
-                if (indexMeta.getSyncMvDefinition() != null) {
-                    AnalyzerUtils.verifyNoAggregateFunctions(where, "Synchronous MV WHERE");
-                }
-                if (!where.getType().isBoolean()) {
-                    throw new SemanticException("Synchronous MV WHERE expression must be BOOLEAN");
-                }
-            }
-        } catch (Exception e) {
-            throw new SemanticException("Failed to analyze rollup index " + indexMeta.getIndexMetaId() +
-                    " on table " + getName() + ": " + e.getMessage(), e);
         }
     }
 

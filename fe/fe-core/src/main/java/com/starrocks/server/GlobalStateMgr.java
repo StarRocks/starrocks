@@ -74,7 +74,11 @@ import com.starrocks.catalog.PartitionAccessTimePersister;
 import com.starrocks.catalog.RefreshDictionaryCacheTaskDaemon;
 import com.starrocks.catalog.ResourceGroupMgr;
 import com.starrocks.catalog.ResourceMgr;
+<<<<<<< HEAD
 import com.starrocks.catalog.SyncMaterializedViewRecoveryException;
+=======
+import com.starrocks.catalog.StarRocksExternalTable;
+>>>>>>> bc4f09122e8... [BugFix][RB-2565] Restore sync MV definitions from the CREATE statement (#74098)
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.catalog.TabletInvertedIndex;
@@ -2278,8 +2282,6 @@ public class GlobalStateMgr {
     void postLoadImageWithRecoveryPolicy() {
         try {
             postLoadImage();
-        } catch (SyncMaterializedViewRecoveryException e) {
-            throw e;
         } catch (Exception t) {
             LOG.warn("there is an exception during processing after load image. exception:", t);
         }
@@ -2315,9 +2317,6 @@ public class GlobalStateMgr {
                     }
                 } catch (Throwable e) {
                     LOG.error("reload table failed: {}", table, e);
-                    if (e instanceof SyncMaterializedViewRecoveryException recoveryException) {
-                        throw recoveryException;
-                    }
                 }
             }
         }

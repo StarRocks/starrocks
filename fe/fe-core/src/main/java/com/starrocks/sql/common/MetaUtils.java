@@ -36,23 +36,18 @@ import com.starrocks.common.util.DebugUtil;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.external.starrocks.TableMetaSyncer;
-import com.starrocks.persist.OriginStatementInfo;
 import com.starrocks.qe.ConnectContext;
-import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
-import com.starrocks.sql.analyzer.CreateSyncMVStmtAnalyzer;
 import com.starrocks.sql.analyzer.SemanticException;
-import com.starrocks.sql.ast.CreateSyncMVStmt;
 import com.starrocks.sql.ast.KeysType;
+<<<<<<< HEAD
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.expression.Expr;
+=======
+>>>>>>> bc4f09122e8... [BugFix][RB-2565] Restore sync MV definitions from the CREATE statement (#74098)
 import com.starrocks.sql.optimizer.base.ColumnIdentifier;
-import com.starrocks.sql.optimizer.rule.mv.MVUtils;
-import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.thrift.TUniqueId;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -63,8 +58,6 @@ import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 
 public class MetaUtils {
-
-    private static final Logger LOG = LogManager.getLogger(MVUtils.class);
 
     public static void checkCatalogExistAndReport(String catalogName) {
         if (catalogName == null) {
@@ -154,6 +147,7 @@ public class MetaUtils {
         return table;
     }
 
+<<<<<<< HEAD
     public static Map<String, Expr> parseColumnNameToDefineExpr(OriginStatementInfo originStmt) {
         CreateSyncMVStmt stmt;
 
@@ -174,6 +168,8 @@ public class MetaUtils {
         return Maps.newConcurrentMap();
     }
 
+=======
+>>>>>>> bc4f09122e8... [BugFix][RB-2565] Restore sync MV definitions from the CREATE statement (#74098)
     public static String genInsertLabel(TUniqueId executionId) {
         return "insert_" + DebugUtil.printId(executionId);
     }

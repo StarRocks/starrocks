@@ -1968,6 +1968,8 @@ public final class MetricRepo {
 
         // global MV count: low-cardinality, always emitted (not gated by the per-MV metrics auth above)
         MaterializedViewMetricsRegistry.collectGlobalMvCount(visitor);
+        // inactive synchronous MV count: two series, always emitted
+        MaterializedViewMetricsRegistry.collectSyncMvInactiveCount(visitor);
         // global MV refresh gauges: low-cardinality, always emitted (not gated by the per-MV metrics auth above)
         MaterializedViewMetricsRegistry.collectGlobalGauges(visitor);
         // global MV refresh duration histogram: low-cardinality, always emitted (not gated like per-MV histograms)

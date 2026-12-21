@@ -374,6 +374,31 @@ public class ConnectContext {
         return optimizeRewrite;
     }
 
+    // Set on the context that analyzes synchronous materialized view definitions. FE metadata functions and
+    // presigned functions fail to resolve in it, so an analyzer that folds constant arguments never runs them.
+    private boolean syncMvDefinitionContext = false;
+
+    public void setSyncMvDefinitionContext(boolean syncMvDefinitionContext) {
+        this.syncMvDefinitionContext = syncMvDefinitionContext;
+    }
+
+    public boolean isSyncMvDefinitionContext() {
+        return syncMvDefinitionContext;
+    }
+
+    // Set while the definition of an existing synchronous materialized view is derived again: its dictionaries may
+    // not be refreshed yet, for example when the image loads, so dictionary_get does not check their state, also in
+    // the body of a SQL function.
+    private boolean skipDictionaryStateCheck = false;
+
+    public void setSkipDictionaryStateCheck(boolean skipDictionaryStateCheck) {
+        this.skipDictionaryStateCheck = skipDictionaryStateCheck;
+    }
+
+    public boolean isSkipDictionaryStateCheck() {
+        return skipDictionaryStateCheck;
+    }
+
     public void setTxnId(long txnId) {
         this.txnId = txnId;
     }
