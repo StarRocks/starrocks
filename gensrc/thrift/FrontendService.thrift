@@ -1031,6 +1031,8 @@ struct TShowResultSetMetaData {
 struct TShowResultSet {
     1: required TShowResultSetMetaData metaData;
     2: required list<list<string>> resultRows;
+    // For each row, the indexes of its NULL cells, which resultRows carries as \N; unset when no cell is NULL
+    3: optional list<list<i32>> nullColumns;
 }
 
 struct TMasterOpResult {
