@@ -874,7 +874,7 @@ Default value: `true`, which means global RF is enabled. If this feature is disa
 ### enable_iceberg_metadata_count
 
 * **Scope**: Session
-* **Description**: Whether an Iceberg scan counts its rows from table-level metadata only, without reading the manifest entries of the snapshot while the query is planned. The count uses a partition summary of the latest snapshot that the FE builds in the background (see the FE parameters `connector_metadata_summary_*`); until it is ready, the count uses the manifest list of the snapshot. Each partition predicate is either applied by the count, when every partition (or manifest) is kept whole, dropped, or, for a range on a partition source column, kept in part and estimated over its range, or not used by the count at all and estimated by the optimizer. The deletion vectors of live data files are subtracted over the partition summary; position and equality delete files are not. The value distribution of the columns comes from ANALYZE statistics; without them, only the NDVs the table version records (identity partition values, Puffin NDVs) are used. Incremental reads and scans with LIMIT do not use it. When disabled, the scan is planned from ANALYZE statistics, else from the row count of the manifest list.
+* **Description**: Deprecated and has no effect. The variable is kept so that existing `SET` statements still succeed. An Iceberg scan always counts its rows from table-level metadata only, without reading the manifest entries of the snapshot while the query is planned. The count uses a partition summary of the latest snapshot that the FE builds in the background (see the FE parameters `connector_metadata_summary_*`); until it is ready, the count uses the manifest list of the snapshot. Each partition predicate is either applied by the count, when every partition (or manifest) is kept whole, dropped, or, for a range on a partition source column, kept in part and estimated over its range, or not used by the count at all and estimated by the optimizer. The deletion vectors of live data files are subtracted over the partition summary; position and equality delete files are not. The value distribution of the columns comes from ANALYZE statistics; without them, only the NDVs the table version records (identity partition values, Puffin NDVs) are used. Incremental reads and scans with LIMIT do not use the count; they, and a scan the count cannot answer, are planned from ANALYZE statistics, else from the row count of the manifest list.
 * **Default**: `true`
 * **Data Type**: boolean
 * **Introduced in**: -
@@ -1873,7 +1873,7 @@ Used for compatibility with MySQL JDBC versions 8.0.16 and above. No practical u
 
 #### enable_iceberg_column_statistics
 
-* **Description**: Whether to obtain column statistics, such as `min`, `max`, `null count`, `row size`, and `ndv` (if a puffin file exists). When this item is set to `false`, only the row count information will be collected.
+* **Description**: Deprecated and has no effect. The statistics of an Iceberg scan no longer depend on it: the column value distribution comes from ANALYZE statistics and the NDVs the table version records (see [`enable_iceberg_metadata_count`](#enable_iceberg_metadata_count)). The variable is kept so that existing `SET` statements still succeed.
 * **Default**: false
 * **Introduced in**: v3.4
 

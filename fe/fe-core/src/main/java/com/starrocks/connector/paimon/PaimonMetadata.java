@@ -1288,8 +1288,7 @@ public class PaimonMetadata implements ConnectorMetadata {
                                          long limit,
                                          TvrVersionRange versionRange) {
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "GetPaimonTableStatistics")) {
-            Statistics statistics = properties.enableGetTableStatsFromExternalMetadata()
-                    && session.getSessionVariable().enablePaimonColumnStatistics()
+            Statistics statistics = session.getSessionVariable().enablePaimonColumnStatistics()
                     ? nativeStatistics(table, columns, versionRange) : null;
             return statistics != null ? statistics : StatisticsUtils.buildDefaultStatistics(columns.keySet());
         }
@@ -1456,8 +1455,7 @@ public class PaimonMetadata implements ConnectorMetadata {
      */
     @Override
     public ScanStatsPlan planFileStatistics(ScanStatsRequest request) {
-        if (!properties.enableGetTableStatsFromExternalMetadata()
-                || !(request.table() instanceof PaimonTable paimonTable)) {
+        if (!(request.table() instanceof PaimonTable paimonTable)) {
             return null;
         }
         OptimizerContext session = request.session();

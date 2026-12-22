@@ -765,7 +765,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 
 ### `delta_lake_scan_stats_planning_budget_ms`
 
-- 默认值: -1
+- 默认值: 500
 - 类型: Long
 - 单位: 毫秒
 - 是否可变: Yes
@@ -778,7 +778,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Long
 - 单位: 毫秒
 - 是否可变: Yes
-- 描述: 已废弃，请使用 `iceberg_scan_stats_planning_budget_ms`。当 Iceberg 专用预算保持默认值时，该参数仍对 Iceberg 元数据计数生效；它也是其他格式文件级统计信息源的默认规划预算。
+- 描述: 已废弃，设置后不生效，请使用 `iceberg_scan_stats_planning_budget_ms`。保留该参数仅为了让已有的配置仍能设置成功。
 - 引入版本: -
 
 ### `iceberg_scan_stats_planning_budget_ms`
@@ -787,7 +787,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Long
 - 单位: 毫秒
 - 是否可变: Yes
-- 描述: 一个 Iceberg 扫描从表元数据计算行数（会话变量 `enable_iceberg_metadata_count`）可花费的规划时间。在分区汇总上计数时不读取 manifest：按要判定的分区数和分区谓词数预估耗时，超过预算的不开始计算，实际超过预算的 1.5 倍时放弃，扫描改用 manifest list 计数。在 manifest list 上计数时，预估超过预算则把分区谓词留给优化器估算。设置为 `0` 时只用 manifest list 计数；负值（如 `-1`）表示不限时。该参数优先于 `external_scan_stats_planning_budget_ms`；后者为兼容保留，在本参数保持默认值时仍然生效。
+- 描述: 一个 Iceberg 扫描从表元数据计算行数可花费的规划时间。在分区汇总上计数时不读取 manifest：按要判定的分区数和分区谓词数预估耗时，超过预算的不开始计算，实际超过预算的 1.5 倍时放弃，扫描改用 manifest list 计数。在 manifest list 上计数时，预估超过预算则把分区谓词留给优化器估算。设置为 `0` 时只用 manifest list 计数；负值（如 `-1`）表示不限时。
 - 引入版本: -
 
 ### `connector_metadata_summary_build_queue_size`
@@ -828,7 +828,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 
 ### `paimon_scan_stats_planning_budget_ms`
 
-- 默认值: -1
+- 默认值: 500
 - 类型: Long
 - 单位: 毫秒
 - 是否可变: Yes
