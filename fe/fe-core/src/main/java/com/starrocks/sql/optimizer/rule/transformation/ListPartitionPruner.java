@@ -20,6 +20,7 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.starrocks.analysis.BinaryType;
 import com.starrocks.analysis.Expr;
+import com.starrocks.analysis.FloatLiteral;
 import com.starrocks.analysis.LiteralExpr;
 import com.starrocks.analysis.SlotRef;
 import com.starrocks.catalog.Column;
@@ -33,16 +34,6 @@ import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.planner.PartitionPruner;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.analyzer.ExpressionAnalyzer;
-<<<<<<< HEAD
-=======
-import com.starrocks.sql.ast.expression.BinaryType;
-import com.starrocks.sql.ast.expression.Expr;
-import com.starrocks.sql.ast.expression.ExprUtils;
-import com.starrocks.sql.ast.expression.FloatLiteral;
-import com.starrocks.sql.ast.expression.LiteralExpr;
-import com.starrocks.sql.ast.expression.LiteralExprFactory;
-import com.starrocks.sql.ast.expression.SlotRef;
->>>>>>> a14c561 ([BugFix] Preserve DOUBLE comparisons with wide integers at and beyond 2^53 (#87461))
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
@@ -570,15 +561,9 @@ public class ListPartitionPruner implements PartitionPruner {
     // will generate new partition value map
     // int_col = 1  [1, 2, 3]
     private ConcurrentNavigableMap<LiteralExpr, Set<Long>> getCastPartitionValueMap(CastOperator castOperator,
-<<<<<<< HEAD
                                             ConcurrentNavigableMap<LiteralExpr, Set<Long>> partitionValueMap) {
-        ConcurrentNavigableMap<LiteralExpr, Set<Long>> newPartitionValueMap = new ConcurrentSkipListMap<>();
-=======
-                                            ConcurrentNavigableMap<LiteralExpr, Set<Long>> partitionValueMap,
-                                            Set<Long> unconverted) {
         ConcurrentNavigableMap<LiteralExpr, Set<Long>> newPartitionValueMap = castOperator.getType().isFloatingPointType()
                 ? new ConcurrentSkipListMap<>(ListPartitionPruner::compareFloatingKeys) : new ConcurrentSkipListMap<>();
->>>>>>> a14c561 ([BugFix] Preserve DOUBLE comparisons with wide integers at and beyond 2^53 (#87461))
 
         for (Map.Entry<LiteralExpr, Set<Long>> entry : partitionValueMap.entrySet()) {
             LiteralExpr key = entry.getKey();

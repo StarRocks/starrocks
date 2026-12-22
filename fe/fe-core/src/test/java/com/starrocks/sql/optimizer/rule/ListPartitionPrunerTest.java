@@ -105,13 +105,13 @@ public class ListPartitionPrunerTest {
 
     @Test
     public void testDoubleInWithNegativeZeroAndWideIntegers() throws AnalysisException {
-        ColumnRefOperator id = new ColumnRefOperator(1, IntegerType.BIGINT, "id", false);
+        ColumnRefOperator id = new ColumnRefOperator(1, Type.BIGINT, "id", false);
         ConcurrentNavigableMap<LiteralExpr, Set<Long>> values = new ConcurrentSkipListMap<>();
-        values.put(new IntLiteral(0, IntegerType.BIGINT), Set.of(1L));
-        values.put(new IntLiteral(1L << 53, IntegerType.BIGINT), Set.of(2L));
-        values.put(new IntLiteral((1L << 53) + 1, IntegerType.BIGINT), Set.of(3L));
-        values.put(new IntLiteral(1, IntegerType.BIGINT), Set.of(4L));
-        ScalarOperator predicate = new InPredicateOperator(new CastOperator(FloatType.DOUBLE, id, true),
+        values.put(new IntLiteral(0, Type.BIGINT), Set.of(1L));
+        values.put(new IntLiteral(1L << 53, Type.BIGINT), Set.of(2L));
+        values.put(new IntLiteral((1L << 53) + 1, Type.BIGINT), Set.of(3L));
+        values.put(new IntLiteral(1, Type.BIGINT), Set.of(4L));
+        ScalarOperator predicate = new InPredicateOperator(new CastOperator(Type.DOUBLE, id, true),
                 ConstantOperator.createDouble(0x1.0p53), ConstantOperator.createDouble(-0.0));
         ListPartitionPruner listPruner = new ListPartitionPruner(Map.of(id, values), Map.of(id, Set.of()),
                 List.of(predicate), null);
@@ -132,13 +132,13 @@ public class ListPartitionPrunerTest {
 
     private Set<Long> pruneZeroRange(String positiveZero, String other, BinaryType type, double bound)
             throws AnalysisException {
-        ColumnRefOperator column = new ColumnRefOperator(1, VarcharType.VARCHAR, "s", false);
+        ColumnRefOperator column = new ColumnRefOperator(1, Type.VARCHAR, "s", false);
         ConcurrentNavigableMap<LiteralExpr, Set<Long>> values = new ConcurrentSkipListMap<>();
         values.put(new StringLiteral("-0"), Set.of(1L));
         // String order determines which zero survives as the cast key: "+0" < "-0" < "0".
         values.put(new StringLiteral(positiveZero), Set.of(2L));
         values.put(new StringLiteral(other), Set.of(3L));
-        ScalarOperator predicate = new BinaryPredicateOperator(type, new CastOperator(FloatType.DOUBLE, column),
+        ScalarOperator predicate = new BinaryPredicateOperator(type, new CastOperator(Type.DOUBLE, column),
                 ConstantOperator.createDouble(bound));
         ListPartitionPruner listPruner = new ListPartitionPruner(Map.of(column, values), Map.of(column, Set.of()),
                 List.of(predicate), null);
