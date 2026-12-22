@@ -53,7 +53,6 @@ public class DeltaLakeScanNode extends ScanNode {
     private final HDFSScanNodePredicates scanNodePredicates = new HDFSScanNodePredicates();
     private CloudConfiguration cloudConfiguration = null;
     private DeltaConnectorScanRangeSource scanRangeSource = null;
-    private volatile boolean reachLimit = false;
     private int selectedPartitionCount = -1;
     private final ScalarOperator predicate;
     private final List<String> fieldNames;
@@ -102,20 +101,12 @@ public class DeltaLakeScanNode extends ScanNode {
 
     @Override
     public List<TScanRangeLocations> getScanRangeLocations(long maxScanRangeLength) {
-        if (maxScanRangeLength == 0) {
-            return scanRangeSource.getAllOutputs();
-        }
-        return scanRangeSource.getOutputs((int) maxScanRangeLength);
+        return getConnectorScanRangeLocations(scanRangeSource, maxScanRangeLength);
     }
 
     @Override
     public boolean hasMoreScanRanges() {
         return !reachLimit && scanRangeSource.hasMoreOutput();
-    }
-
-    @Override
-    public void setReachLimit() {
-        reachLimit = true;
     }
 
     @Override
