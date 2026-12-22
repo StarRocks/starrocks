@@ -148,6 +148,22 @@ TEST(GeoColumnTest, ColumnBuilderKeepsDescriptor) {
                 descriptor(GEO_LOGICAL_TYPE_GEOMETRY),
                 static_cast<const GeoColumn&>(*static_cast<const NullableColumn&>(*column).data_column()).descriptor());
     }
+    {
+        // release_nullable_column() hands the GeoColumn over, WKB buffer included, instead of copying it.
+        ColumnBuilder<TYPE_GEOGRAPHY> builder(2, descriptor(GEO_LOGICAL_TYPE_GEOGRAPHY));
+        builder.append(Slice(bytes));
+        builder.append_null();
+        const auto* data = builder.data_column_raw_ptr();
+        const char* wkb = data->get_wkb(0).data;
+        auto column = std::move(builder).release_nullable_column();
+        ASSERT_TRUE(column->is_nullable());
+        ASSERT_EQ(2, column->size());
+        EXPECT_TRUE(column->is_null(1));
+        const auto& geo = static_cast<const GeoColumn&>(*static_cast<const NullableColumn&>(*column).data_column());
+        EXPECT_EQ(data, &geo);
+        EXPECT_EQ(wkb, geo.get_wkb(0).data);
+        EXPECT_EQ(descriptor(GEO_LOGICAL_TYPE_GEOGRAPHY), geo.descriptor());
+    }
 }
 
 TEST(GeoColumnTest, CopyFilterReplicateAndConst) {
