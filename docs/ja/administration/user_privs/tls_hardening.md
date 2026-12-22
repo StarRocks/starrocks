@@ -14,13 +14,13 @@ products: [oss, enterprise, anywhere]
 
 FE とクライアントで SSL を有効にする方法については、[SSL 認証](./ssl_authentication.md) を参照してください。
 
-### 方法の選択 {#choose-a-method}
+### 方法の選択 {/* #choose-a-method */}
 
 :::product oss
 v4.2 以降では、FE パラメータ `ssl_named_groups` で鍵交換グループを制限します。それより前のバージョンはこのパラメータをサポートしていないため、代わりに JVM オプション `-Djdk.tls.namedGroups` を使用します。
 :::
 
-### 設定の適用範囲 {#understand-what-the-settings-cover}
+### 設定の適用範囲 {/* #understand-what-the-settings-cover */}
 
 これらの設定は、FE ノードの `query_port` と `https_port` への TLS 接続にのみ適用されます。次のものは対象外です。
 
@@ -31,7 +31,7 @@ v4.2 以降では、FE パラメータ `ssl_named_groups` で鍵交換グルー�
 
 HTTP ポートとクラスターノード間の通信は、ファイアウォールルールやプライベートネットワークなどにより、ネットワークレベルで保護してください。
 
-### 証明書の準備 {#prepare-a-certificate}
+### 証明書の準備 {/* #prepare-a-certificate */}
 
 3072 ビット以上の RSA 鍵、または P-384 上の EC 鍵を持つサーバー証明書を使用してください。P-256 上の EC 証明書を使用すると、`ssl_named_groups` では FE が起動せず、JVM オプションでは FE が TLS 1.2 接続を受け入れなくなります。
 
@@ -52,13 +52,13 @@ CA から証明書 `fe.crt` が発行されたら、秘密鍵および CA 証明
 openssl pkcs12 -export -in fe.crt -inkey fe.key -certfile ca.crt -name starrocks -out fe.p12
 ```
 
-### クライアントの確認 {#check-your-clients}
+### クライアントの確認 {/* #check-your-clients */}
 
 クライアントは、TLS 1.2 または TLS 1.3、P-384 または P-521 による鍵交換、および AES-256-GCM 暗号化をサポートしている必要があります。JDK 17 以降の Java クライアント（MySQL Connector/J など）と、OpenSSL 3.0 以降を使用するクライアント（Ubuntu 24.04 の MySQL クライアントなど）は、デフォルト設定のままでこれらをサポートしています。
 
-## 脆弱なアルゴリズムの排除 {#remove-weak-algorithms}
+## 脆弱なアルゴリズムの排除 {/* #remove-weak-algorithms */}
 
-### ステップ 1: キーストアのコピー {#step-1-copy-the-keystore}
+### ステップ 1: キーストアのコピー {/* #step-1-copy-the-keystore */}
 
 キーストアをすべての FE ノードにコピーし、FE を実行するユーザーだけが読み取れるようにします。
 
@@ -112,7 +112,7 @@ FE に到達できる任意のホストから、OpenSSL 3.5 以降を使用し�
 | `openssl s_client -connect <fe_host>:<query_port> -starttls mysql -tls1_3 -ciphersuites TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256 </dev/null` | 失敗します。 |
 | `openssl s_client -connect <fe_host>:<query_port> -starttls mysql -tls1_1 -cipher 'DEFAULT:@SECLEVEL=0' </dev/null` | 失敗します。 |
 
-### ステップ 6（オプション）: TLS を使用しない MySQL 接続の拒否 {#refuse-mysql-connections-without-tls}
+### ステップ 6（オプション）: TLS を使用しない MySQL 接続の拒否 {/* #refuse-mysql-connections-without-tls */}
 
 TLS を使用せずに `query_port` に接続するクライアントを拒否するには、すべての FE ノードの **fe.conf** に次の行を追加し、FE ノードを再起動します。
 
@@ -128,7 +128,7 @@ ssl_force_secure_transport = true
 mysql -h <fe_host> -P <query_port> -u <user> -p --ssl-mode=DISABLED
 ```
 
-## 制限事項 {#limitations}
+## 制限事項 {/* #limitations */}
 
 - `ssl_named_groups` には有限体グループ（`ffdhe2048`～`ffdhe8192`）を指定できません。設定すると FE は DHE を拒否するため、TLS 1.2 クライアントは ECDHE を使用する必要があります。JDK 17 と JDK 21 の TLS 実装では、DHE を特定のグループに限定できないためです。
 - JDK 17 と JDK 21 の TLS 実装は、`X25519MLKEM768` などのハイブリッド耐量子鍵交換グループをサポートしていません。
@@ -138,7 +138,7 @@ mysql -h <fe_host> -P <query_port> -u <user> -p --ssl-mode=DISABLED
 
 **fe.conf** から `ssl_named_groups`（または JVM オプション `-Djdk.tls.namedGroups`）と `ssl_cipher_whitelist` を削除し、FE ノードを再起動します。TLS を使用しない MySQL 接続を再び受け入れる場合は、`ssl_force_secure_transport` も削除します。
 
-## パラメータ {#parameters}
+## パラメータ {/* #parameters */}
 
 これらのパラメータは **fe.conf** で設定します。`ssl_named_groups`、`ssl_cipher_whitelist`、`enable_https` は起動時にのみ有効になります。
 
