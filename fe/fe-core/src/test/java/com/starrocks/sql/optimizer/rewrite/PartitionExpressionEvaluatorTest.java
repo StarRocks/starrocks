@@ -80,8 +80,7 @@ public class PartitionExpressionEvaluatorTest {
         ScalarOperator isB = eq(first, "b");
         ScalarOperator or = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR, isA, isB);
         ScalarOperator and = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND, isA,
-                new BinaryPredicateOperator(BinaryType.EQ, fn("length", IntegerType.INT, p),
-                        ConstantOperator.createInt(2)));
+                new BinaryPredicateOperator(BinaryType.EQ, p, ConstantOperator.createVarchar("ax")));
         ScalarOperator not = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.NOT, isA);
         assertTrue(PartitionExpressionEvaluator.isFoldSafe(or));
         assertEquals(Boolean.TRUE, PartitionExpressionEvaluator.evaluate(or, bind("bx")));
@@ -99,10 +98,10 @@ public class PartitionExpressionEvaluatorTest {
                 ConstantOperator.createNull(VarcharType.VARCHAR));
         ScalarOperator nullOr = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR, isNull, isA);
         ScalarOperator nullAnd = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND, isNull, isA);
-        assertTrue(PartitionExpressionEvaluator.evaluateConstant(nullOr, bind("bx")).isNull());
+        assertEquals(Boolean.FALSE, PartitionExpressionEvaluator.evaluate(nullOr, bind("bx")));
         assertEquals(Boolean.TRUE, PartitionExpressionEvaluator.evaluate(nullOr, bind("ax")));
-        assertEquals(Boolean.FALSE, PartitionExpressionEvaluator.evaluateConstant(nullAnd, bind("bx")).getBoolean());
-        assertTrue(PartitionExpressionEvaluator.evaluateConstant(nullAnd, bind("ax")).isNull());
+        assertEquals(Boolean.FALSE, PartitionExpressionEvaluator.evaluate(nullAnd, bind("bx")));
+        assertEquals(Boolean.FALSE, PartitionExpressionEvaluator.evaluate(nullAnd, bind("ax")));
     }
 
     @Test
