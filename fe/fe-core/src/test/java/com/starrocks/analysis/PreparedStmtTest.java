@@ -15,9 +15,12 @@
 package com.starrocks.analysis;
 
 import com.starrocks.common.AnalysisException;
+import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.PrepareStmtContext;
 import com.starrocks.qe.StmtExecutor;
+import com.starrocks.sql.PrepareStmtPlanner;
+import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.ExecuteStmt;
 import com.starrocks.sql.ast.PrepareStmt;
 import com.starrocks.sql.ast.QueryStatement;
@@ -26,13 +29,18 @@ import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.parser.SqlParser;
+import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -175,4 +183,49 @@ public class PreparedStmtTest{
                 ((SelectRelation) queryStmt.getQueryRelation()).getPredicate().getChild(1));
     }
 
+    // What EXECUTE saw while it planned: the hinted session variable and the hinted user variable.
+    private static final List<String> PLANNED_WITH = new ArrayList<>();
+
+    private static void run(String sql) throws Exception {
+        StatementBase stmt = SqlParser.parse(sql, ctx.getSessionVariable()).get(0);
+        ctx.getState().reset();
+        ctx.setQueryId(UUIDUtil.genUUID());
+        ctx.setExecutionId(UUIDUtil.toTUniqueId(ctx.getQueryId()));
+        new StmtExecutor(ctx, stmt).execute();
+    }
+
+    @Test
+    public void testExecuteAppliesQueryScopeHints() throws Exception {
+        ctx.setThreadLocalInfo();
+        int sessionTimeout = ctx.getSessionVariable().getQueryTimeoutS();
+        Assertions.assertNotEquals(7, sessionTimeout);
+        new MockUp<PrepareStmtPlanner>() {
+            @Mock
+            public static ExecPlan plan(ExecuteStmt executeStmt, StatementBase stmt, ConnectContext session) {
+                PLANNED_WITH.add(session.getSessionVariable().getQueryTimeoutS() + " "
+                        + session.getUserVariables().containsKey("hinted"));
+                // Nothing after planning is under test.
+                throw new SemanticException("planned");
+            }
+        };
+
+        String hint = "/*+ SET_VAR(query_timeout=7) */ /*+ SET_USER_VARIABLE(@hinted = 1) */";
+        String plain = "select " + hint + " * from demo.prepare_stmt";
+        String withParameter = plain + " where c1 = ?";
+        run("set @x = 1");
+        // The text of the statement and its quoted form are two ways to write the same PREPARE.
+        for (String prepare : List.of(plain, "'" + plain + "'", withParameter, "'" + withParameter + "'")) {
+            PLANNED_WITH.clear();
+            run("PREPARE stmt_hint FROM " + prepare);
+            Assertions.assertFalse(ctx.getState().isError(), prepare + ": " + ctx.getState().getErrorMessage());
+
+            // Each EXECUTE applies the hints, and only to itself.
+            for (int i = 0; i < 2; i++) {
+                run("EXECUTE stmt_hint" + (prepare.contains("?") ? " USING @x" : ""));
+                Assertions.assertEquals(sessionTimeout, ctx.getSessionVariable().getQueryTimeoutS(), prepare);
+                Assertions.assertFalse(ctx.getUserVariables().containsKey("hinted"), prepare);
+            }
+            Assertions.assertEquals(List.of("7 true", "7 true"), PLANNED_WITH, prepare);
+        }
+    }
 }

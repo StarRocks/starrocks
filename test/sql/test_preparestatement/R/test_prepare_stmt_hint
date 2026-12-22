@@ -1,0 +1,55 @@
+-- name: test_prepare_stmt_query_scope_hint
+set @n = 4;
+-- result:
+-- !result
+prepare p_text from select /*+ SET_VAR(sql_select_limit=2) */ generate_series from table(generate_series(1, 5)) where generate_series <= ? order by 1;
+-- result:
+-- !result
+execute p_text using @n;
+-- result:
+1
+2
+-- !result
+execute p_text using @n;
+-- result:
+1
+2
+-- !result
+prepare p_quoted from 'select /*+ SET_VAR(sql_select_limit=2) */ generate_series from table(generate_series(1, 5)) where generate_series <= ? order by 1';
+-- result:
+-- !result
+execute p_quoted using @n;
+-- result:
+1
+2
+-- !result
+prepare p_no_param from select /*+ SET_VAR(sql_select_limit=2) */ generate_series from table(generate_series(1, 5)) order by 1;
+-- result:
+-- !result
+execute p_no_param;
+-- result:
+1
+2
+-- !result
+prepare p_no_hint from select generate_series from table(generate_series(1, 5)) where generate_series <= ? order by 1;
+-- result:
+-- !result
+execute p_no_hint using @n;
+-- result:
+1
+2
+3
+4
+-- !result
+deallocate prepare p_text;
+-- result:
+-- !result
+deallocate prepare p_quoted;
+-- result:
+-- !result
+deallocate prepare p_no_param;
+-- result:
+-- !result
+deallocate prepare p_no_hint;
+-- result:
+-- !result

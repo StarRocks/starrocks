@@ -1,0 +1,17 @@
+-- name: test_prepare_stmt_query_scope_hint
+-- EXECUTE applies the hints of the prepared query, whether PREPARE got the query as text or as a quoted string.
+set @n = 4;
+prepare p_text from select /*+ SET_VAR(sql_select_limit=2) */ generate_series from table(generate_series(1, 5)) where generate_series <= ? order by 1;
+execute p_text using @n;
+execute p_text using @n;
+prepare p_quoted from 'select /*+ SET_VAR(sql_select_limit=2) */ generate_series from table(generate_series(1, 5)) where generate_series <= ? order by 1';
+execute p_quoted using @n;
+prepare p_no_param from select /*+ SET_VAR(sql_select_limit=2) */ generate_series from table(generate_series(1, 5)) order by 1;
+execute p_no_param;
+-- the hint ends with the EXECUTE it belongs to
+prepare p_no_hint from select generate_series from table(generate_series(1, 5)) where generate_series <= ? order by 1;
+execute p_no_hint using @n;
+deallocate prepare p_text;
+deallocate prepare p_quoted;
+deallocate prepare p_no_param;
+deallocate prepare p_no_hint;
