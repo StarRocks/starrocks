@@ -31,8 +31,9 @@ import java.util.Map;
 
 /**
  * The {@link IdentityPartitionSummary} of a Paimon snapshot, from the partition entries the SDK merges out of the
- * snapshot's manifests ({@code listPartitionEntries}): each partition's record count and file count. A primary-key
- * table counts its records before they are merged, as the scan's splits do.
+ * snapshot's manifests ({@code listPartitionEntries}): each partition's record count and file count. The counts are
+ * before a primary-key merge, so {@code PaimonMetadata.metadataCount} leaves primary-key tables to their native
+ * statistics, which report the merged row count.
  */
 final class PaimonPartitionSummaries {
     private PaimonPartitionSummaries() {

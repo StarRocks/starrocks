@@ -1220,6 +1220,41 @@ public class PaimonMetadataTest {
     }
 
     @Test
+    public void testMetadataCountSkipsPrimaryKeyTable() throws Exception {
+        java.nio.file.Path tmpDir = Files.createTempDirectory("paimon_metadata_count_pk_");
+        Identifier identifier = Identifier.create("test_db", "pk_table");
+        ConnectContext context = UtFrameUtils.createDefaultCtx();
+        context.setThreadLocalInfo();
+        try (Catalog catalog = CatalogFactory.createCatalog(CatalogContext.create(new Path(tmpDir.toString())))) {
+            catalog.createDatabase(identifier.getDatabaseName(), true);
+            catalog.createTable(identifier, Schema.newBuilder()
+                    .column("id", DataTypes.INT().notNull())
+                    .column("p", DataTypes.STRING())
+                    .primaryKey("id")
+                    .option(CoreOptions.BUCKET.key(), "1")
+                    .build(), false);
+            writeRows((FileStoreTable) catalog.getTable(identifier),
+                    GenericRow.of(1, BinaryString.fromString("a")), GenericRow.of(1, BinaryString.fromString("b")));
+            long snapshotId = catalog.getTable(identifier).latestSnapshot().orElseThrow().id();
+            PaimonMetadata metadata = new PaimonMetadata("paimon", new HdfsEnvironment(), catalog,
+                    new ConnectorProperties(ConnectorType.PAIMON));
+            PaimonTable table = (PaimonTable) metadata.getTable(context, "test_db", "pk_table");
+            ColumnRefOperator id = new ColumnRefOperator(1, IntegerType.INT, "id", true);
+            ColumnRefOperator p = new ColumnRefOperator(2, VarcharType.VARCHAR, "p", true);
+            OptimizerContext session = OptimizerFactory.mockContext(new ColumnRefFactory());
+            session.getSessionVariable().setDisableTableStatsFromMetadataForSingleTable(false);
+            ScanStatsRequest request = new ScanStatsRequest(session, "paimon", table,
+                    Map.of(id, new Column("id", IntegerType.INT), p, new Column("p", VarcharType.VARCHAR)),
+                    List.of(), null, -1, TvrTableSnapshot.of(Optional.of(snapshotId)));
+            // a primary-key table counts records before they are merged: the metadata count declines, so the table's
+            // native statistics (its merged record count) answer the scan instead
+            assertNull(metadata.metadataCount(request));
+        } finally {
+            ConnectContext.remove();
+        }
+    }
+
+    @Test
     public void testScalarGlobalIndexUsesFullMode() throws Exception {
         java.nio.file.Path tmpDir = Files.createTempDirectory("paimon_scalar_index_");
         Identifier identifier = Identifier.create("test_db", "indexed_table");

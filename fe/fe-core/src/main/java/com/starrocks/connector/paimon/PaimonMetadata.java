@@ -1303,14 +1303,16 @@ public class PaimonMetadata implements ConnectorMetadata {
      * otherwise the snapshot's total record count (none applied), which costs no I/O. A plain read of the latest
      * snapshot asks for the summary to be built meanwhile. A single-table query that keeps the default statistics
      * takes the count from a summary only. With {@code enable_paimon_column_statistics} the native column statistics
-     * of the table come with it. Null for an incremental read, a limit, a table without snapshots, a failure, and with
-     * {@code paimon_scan_stats_planning_budget_ms} 0, which turns these statistics off.
+     * of the table come with it. Null for an incremental read, a limit, a primary-key table (whose records are counted
+     * before they are merged, while its native statistics report the merged count), a table without snapshots, a
+     * failure, and with {@code paimon_scan_stats_planning_budget_ms} 0, which turns these statistics off.
      */
     @Override
     public Statistics metadataCount(ScanStatsRequest request) {
         if (!(request.table() instanceof PaimonTable paimonTable)
                 || request.isIncrementalRead() || request.limit() >= 0
-                || isIncremental(request.versionRange()) || Config.paimon_scan_stats_planning_budget_ms == 0) {
+                || isIncremental(request.versionRange()) || Config.paimon_scan_stats_planning_budget_ms == 0
+                || isPrimaryKeyTable(paimonTable)) {
             return null;
         }
         TvrVersionRange versionRange = request.versionRange();
@@ -1391,6 +1393,14 @@ public class PaimonMetadata implements ConnectorMetadata {
             LOG.warn("Failed to count Paimon rows from table metadata; using the other statistics sources", e);
             return null;
         }
+    }
+
+    // A primary-key table merges records by key: its snapshot's record count and partition summary count the records
+    // before that merge, while the table's native statistics (mergedRecordCount) report the merged row count the scan
+    // returns. Counts over the snapshot metadata are therefore left to the native statistics for such a table.
+    private static boolean isPrimaryKeyTable(PaimonTable paimonTable) {
+        org.apache.paimon.table.Table nativeTable = paimonTable.getNativeTable();
+        return nativeTable != null && !nativeTable.primaryKeys().isEmpty();
     }
 
     // The file store table of the snapshot read, with it pinned; null for another kind of table or a read falling back
