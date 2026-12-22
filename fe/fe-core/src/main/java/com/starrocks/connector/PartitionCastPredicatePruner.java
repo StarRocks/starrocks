@@ -21,9 +21,11 @@ import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ReplaceColumnRefRewriter;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter;
+import com.starrocks.type.Type;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.List;
@@ -52,6 +54,9 @@ import java.util.Map;
  */
 public class PartitionCastPredicatePruner {
     private static final Logger LOG = LogManager.getLogger(PartitionCastPredicatePruner.class);
+
+    // the partition value that stands for NULL, see bindValue
+    private static final String PARTITION_NULL_VALUE = "null";
 
     private PartitionCastPredicatePruner() {
     }
@@ -100,24 +105,6 @@ public class PartitionCastPredicatePruner {
         return true;
     }
 
-<<<<<<< HEAD
-=======
-    /**
-     * Whether a partition column of {@code type} can be bound to its partition value: a string column to the value
-     * itself, an integer or DATE column to the value parsed in its canonical form ({@code 42}, {@code 2026-09-01}).
-     * Other types (e.g. TIMESTAMP, whose partition value depends on the writer's time zone) are not bound.
-     */
-    public static boolean isBindableType(Type type) {
-        return type.isStringType() || type.isTinyint() || type.isSmallint() || type.isInt() || type.isBigint()
-                || type.isDate();
-    }
-
-    // The constant a column reference stands for in a partition with raw value `value`, or null when it cannot be
-    // bound (no value, i.e. a NULL partition; an unsupported type; a value that does not parse), which keeps the file.
-    private static ConstantOperator bind(ColumnRefOperator ref, String value) {
-        return bindValue(ref.getType(), value);
-    }
-
     /**
      * The constant a partition column of {@code type} stands for in a partition with raw value {@code value}, or
      * null when it cannot be bound: no value or {@code 'null'} (a NULL partition, see {@link #isNullPartitionValue}),
@@ -151,7 +138,6 @@ public class PartitionCastPredicatePruner {
         return value == null || PARTITION_NULL_VALUE.equals(value);
     }
 
->>>>>>> 049fbfe ([Enhancement] Count Paimon and Delta Lake scan rows over an identity partition summary (#87773))
     private static Boolean tryFoldToBoolean(ScalarOperator conjunct,
                                             Map<ColumnRefOperator, ScalarOperator> replaceMap) {
         try {

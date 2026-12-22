@@ -141,18 +141,11 @@ class MetadataScanStatsSources implements ScanStatsSources {
     public double analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
                                         Supplier<Map<String, Pair<Double, Double>>> partitionSourceColumnRanges) {
         Table table = request.table();
-<<<<<<< HEAD
-        // ANALYZE statistics are those of the main branch's latest data: a Paimon read of another snapshot or branch
-        // (any range other than the latest snapshot) may hold other rows in the same partitions
-        if (table.isPaimonTable() && !(request.versionRange() instanceof TvrTableSnapshot)) {
-            return Double.NaN;
-=======
         // ANALYZE statistics are those of the table's latest data: a read of another version may hold other rows in
         // the same partitions
         if (!metadataMgr.getOptionalMetadata(request.catalogName())
                 .map(metadata -> metadata.analyzedStatisticsDescribe(table, request.versionRange())).orElse(true)) {
-            return PartitionRowsEstimate.declined(DeclineReason.NOT_APPLICABLE);
->>>>>>> 049fbfe ([Enhancement] Count Paimon and Delta Lake scan rows over an identity partition summary (#87773))
+            return Double.NaN;
         }
         try {
             Map<String, Double> granules = table.getPartitionColumnGranules();

@@ -59,11 +59,8 @@ import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsReportKey;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsWork;
-<<<<<<< HEAD
-=======
 import com.starrocks.type.Type;
 import io.delta.kernel.Snapshot;
->>>>>>> 049fbfe ([Enhancement] Count Paimon and Delta Lake scan rows over an identity partition summary (#87773))
 import io.delta.kernel.data.FilteredColumnarBatch;
 import io.delta.kernel.data.Row;
 import io.delta.kernel.expressions.Predicate;
