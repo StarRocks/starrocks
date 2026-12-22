@@ -20,6 +20,7 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.starrocks.analysis.BinaryType;
 import com.starrocks.analysis.Expr;
+import com.starrocks.analysis.FloatLiteral;
 import com.starrocks.analysis.LiteralExpr;
 import com.starrocks.analysis.SlotRef;
 import com.starrocks.catalog.Column;
@@ -561,7 +562,8 @@ public class ListPartitionPruner implements PartitionPruner {
     // int_col = 1  [1, 2, 3]
     private ConcurrentNavigableMap<LiteralExpr, Set<Long>> getCastPartitionValueMap(CastOperator castOperator,
                                             ConcurrentNavigableMap<LiteralExpr, Set<Long>> partitionValueMap) {
-        ConcurrentNavigableMap<LiteralExpr, Set<Long>> newPartitionValueMap = new ConcurrentSkipListMap<>();
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> newPartitionValueMap = castOperator.getType().isFloatingPointType()
+                ? new ConcurrentSkipListMap<>(ListPartitionPruner::compareFloatingKeys) : new ConcurrentSkipListMap<>();
 
         for (Map.Entry<LiteralExpr, Set<Long>> entry : partitionValueMap.entrySet()) {
             LiteralExpr key = entry.getKey();
@@ -570,6 +572,15 @@ public class ListPartitionPruner implements PartitionPruner {
             partitions.addAll(entry.getValue());
         }
         return newPartitionValueMap;
+    }
+
+    private static int compareFloatingKeys(LiteralExpr left, LiteralExpr right) {
+        // SQL equality groups both signs of zero, unlike Double.compare in FloatLiteral.
+        if (left instanceof FloatLiteral && right instanceof FloatLiteral &&
+                left.getDoubleValue() == right.getDoubleValue()) {
+            return 0;
+        }
+        return left.compareLiteral(right);
     }
 
     private static ConstantOperator evaluateConstant(ScalarOperator operator) {
@@ -670,49 +681,12 @@ public class ListPartitionPruner implements PartitionPruner {
             case LT:
             case GE:
             case GT:
-                NavigableMap<LiteralExpr, Set<Long>> rangeValueMap = null;
-                LiteralExpr firstKey = partitionValueMap.firstKey();
-                LiteralExpr lastKey = partitionValueMap.lastKey();
-                boolean upperInclusive = false;
-                boolean lowerInclusive = false;
-                LiteralExpr upperBoundKey = null;
-                LiteralExpr lowerBoundKey = null;
-
+                NavigableMap<LiteralExpr, Set<Long>> rangeValueMap;
                 if (type == BinaryType.LE || type == BinaryType.LT) {
-                    // SlotRef <[=] Literal
-                    if (literal.compareLiteral(firstKey) < 0) {
-                        return Sets.newHashSet();
-                    }
-                    if (type == BinaryType.LE) {
-                        upperInclusive = true;
-                    }
-                    if (literal.compareLiteral(lastKey) <= 0) {
-                        upperBoundKey = literal;
-                    } else {
-                        upperBoundKey = lastKey;
-                        upperInclusive = true;
-                    }
-                    lowerBoundKey = firstKey;
-                    lowerInclusive = true;
+                    rangeValueMap = partitionValueMap.headMap(literal, type == BinaryType.LE);
                 } else {
-                    // SlotRef >[=] Literal
-                    if (literal.compareLiteral(lastKey) > 0) {
-                        return Sets.newHashSet();
-                    }
-                    if (type == BinaryType.GE) {
-                        lowerInclusive = true;
-                    }
-                    if (literal.compareLiteral(firstKey) >= 0) {
-                        lowerBoundKey = literal;
-                    } else {
-                        lowerBoundKey = firstKey;
-                        lowerInclusive = true;
-                    }
-                    upperBoundKey = lastKey;
-                    upperInclusive = true;
+                    rangeValueMap = partitionValueMap.tailMap(literal, type == BinaryType.GE);
                 }
-
-                rangeValueMap = partitionValueMap.subMap(lowerBoundKey, lowerInclusive, upperBoundKey, upperInclusive);
                 for (Set<Long> partitions : rangeValueMap.values()) {
                     if (partitions != null) {
                         matches.addAll(partitions);
