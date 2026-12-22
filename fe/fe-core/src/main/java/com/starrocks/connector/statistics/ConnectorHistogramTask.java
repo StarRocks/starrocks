@@ -22,7 +22,6 @@ import com.starrocks.catalog.Database;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.common.Config;
-import com.starrocks.epack.connector.lakeformation.LakeFormationCatalogs;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.AnalyzeStmtAnalyzer;
@@ -108,8 +107,7 @@ public class ConnectorHistogramTask {
      */
     public static Set<String> dueColumns(String catalogName, Database db, Table table, Collection<String> candidates) {
         Set<String> due = new LinkedHashSet<>();
-        if (!Config.enable_connector_query_trigger_histogram || !isSupportedTable(table)
-                || LakeFormationCatalogs.isLakeFormationCatalog(catalogName)) {
+        if (!Config.enable_connector_query_trigger_histogram || !isSupportedTable(table)) {
             return due;
         }
         // Only identity partition columns: a predicate on one is answered by partition pruning and its histogram is

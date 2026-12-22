@@ -20,7 +20,6 @@ import com.google.common.collect.Sets;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
-import com.starrocks.epack.connector.lakeformation.LakeFormationCatalogs;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.optimizer.statistics.CachedStatisticStorage;
@@ -181,16 +180,6 @@ public class ConnectorHistogramTaskTest {
         };
         Assertions.assertEquals(Set.of("o_orderstatus", "o_orderdate"),
                 ConnectorHistogramTask.dueColumns("hive0", tableTriple.getMiddle(), table, candidates));
-
-        // a Lake Formation catalog: the leader cannot resolve its tables in the background
-        new MockUp<LakeFormationCatalogs>() {
-            @Mock
-            public boolean isLakeFormationCatalog(String catalogName) {
-                return true;
-            }
-        };
-        Assertions.assertTrue(
-                ConnectorHistogramTask.dueColumns("hive0", tableTriple.getMiddle(), table, candidates).isEmpty());
     }
 
     @Test
