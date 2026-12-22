@@ -897,17 +897,6 @@ void TimestampValue::from_unixtime_with_offset(int64_t second, int64_t microseco
     _timestamp += microsecond;
 }
 
-void TimestampValue::from_unix_second(int64_t second, int64_t microsecond) {
-    second += timestamp::UNIX_EPOCH_SECONDS;
-    JulianDate day = second / SECS_PER_DAY;
-    Timestamp s = second % SECS_PER_DAY;
-    _timestamp = timestamp::from_julian_and_time(day, s * USECS_PER_SEC + microsecond);
-}
-
-bool TimestampValue::is_valid() const {
-    return (_timestamp >= timestamp::MIN_TIMESTAMP) & (_timestamp <= timestamp::MAX_TIMESTAMP);
-}
-
 bool TimestampValue::is_valid_non_strict() const {
     return is_valid();
 }
