@@ -14,12 +14,11 @@
 
 package com.starrocks.sql.plan;
 
+import com.google.common.collect.ImmutableSet;
 import com.starrocks.common.FeConstants;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-<<<<<<< HEAD
-=======
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
@@ -31,7 +30,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
->>>>>>> 358a307 ([BugFix] Keep null-safe runtime filters off the null-supplying side of an outer join (#87097))
 public class RuntimeFilterTest extends PlanTestBase {
     @BeforeAll
     public static void beforeClass() throws Exception {
@@ -73,8 +71,6 @@ public class RuntimeFilterTest extends PlanTestBase {
                 "  |       probe runtime filters:\n" +
                 "  |       - filter_id = 2, probe_expr = (7: v4)");
     }
-<<<<<<< HEAD
-=======
 
     // A probe runtime filter parked on a node is only useful if that node's operator either
     // evaluates the global bloom filter (Operator::eval_runtime_bloom_filters) ...
@@ -113,49 +109,6 @@ public class RuntimeFilterTest extends PlanTestBase {
         }
     }
 
-    /**
-     * Mismatched integer widths across chained join keys make the planner materialise the implicit
-     * widening CAST in a ProjectNode. The runtime filter probing that column must still reach the
-     * scan; it used to stop on the projection, which evaluates no runtime filters at all.
-     */
-    @Test
-    public void testRuntimeFilterDescendsPastWideningCast() throws Exception {
-        String sql = "select count(*) from\n"
-                + "  (select a.t1b as k from test_all_type a join [shuffle] test_all_type b on a.t1b = b.t1c) x\n"
-                + "  join [shuffle] test_all_type c on x.k = c.t1d";
-        String plan = getVerboseExplain(sql);
-        assertNoUselessRuntimeFilterPlacement(plan);
-        assertTrue(plan.contains("probe_expr = (CAST("),
-                "expected a widening-CAST probe expr to be pushed down, plan was:\n" + plan);
-    }
-
-    /**
-     * A partitioned global filter needs every partition-by column to route a row to its partition.
-     * Here the shuffle join partitions by (v1, v8): v1 comes from t0 but v8 only appears once t2 is
-     * joined in. The filter on v1 must therefore stay on the join with t2, not descend to t0 x t1,
-     * whose output has no v8 and where the BE would skip it.
-     */
-    @Test
-    public void testPartitionedRuntimeFilterStaysWherePartitionExprsAreBound() throws Exception {
-        String sql = "select count(*) from t0 join [broadcast] t1 on v1 = v4"
-                + " join [broadcast] t2 on v2 = v7"
-                + " join [shuffle] t3 on v1 = v10 and v8 = v11";
-        boolean prev = connectContext.getSessionVariable().isDisableJoinReorder();
-        try {
-            connectContext.getSessionVariable().disableJoinReorder();
-            String plan = getVerboseExplain(sql);
-            String joinT2 = probeFiltersOfNode(plan, "[7: v7, BIGINT, true]");
-            assertTrue(joinT2.contains("probe_expr = (1: v1), partition_exprs = (1: v1,8: v8)"), plan);
-            assertTrue(joinT2.contains("probe_expr = (8: v8), partition_exprs = (1: v1,8: v8)"), plan);
-            String joinT1 = probeFiltersOfNode(plan, "[4: v4, BIGINT, true]");
-            assertTrue(!joinT1.contains("partition_exprs = (1: v1,8: v8)"), plan);
-        } finally {
-            if (!prev) {
-                connectContext.getSessionVariable().enableJoinReorder();
-            }
-        }
-    }
-
     // Returns the lines of the plan node whose equal join conjunct mentions `joinKey`.
     private static String probeFiltersOfNode(String verbosePlan, String joinKey) {
         StringBuilder node = new StringBuilder();
@@ -170,48 +123,6 @@ public class RuntimeFilterTest extends PlanTestBase {
         }
         fail("no join on " + joinKey + " in plan:\n" + verbosePlan);
         return "";
-    }
-
-    @Test
-    public void testNoRuntimeFilterParkedOnNonEvaluatingNode() throws Exception {
-        String[] queries = new String[] {
-                "select * from t0 vt1 join [bucket] t0 vt2 on vt1.v1 = vt2.v1"
-                        + " join [broadcast] t1 vt3 on vt1.v1 = vt3.v4"
-                        + " join [colocate] t0 vt4 on vt1.v1 = vt4.v1",
-                "select count(*) from (select a.t1b as k, a.t1c as c from test_all_type a"
-                        + " join [shuffle] test_all_type b on a.t1b = b.t1c) x"
-                        + " join [shuffle] test_all_type c on x.k = c.t1d",
-                "select count(*) from (select v1 from t0 union all select v4 from t1) x"
-                        + " join [shuffle] t0 c on x.v1 = c.v1",
-                "select count(*) from (select v1, sum(v2) s from t0 group by v1) x"
-                        + " join [shuffle] t1 c on x.v1 = c.v4",
-        };
-        for (String sql : queries) {
-            assertNoUselessRuntimeFilterPlacement(getVerboseExplain(sql));
-        }
-    }
-
-    /**
-     * A window whose PARTITION BY matches the join keys lets the filter descend past the ANALYTIC,
-     * but the SORT feeding it evaluates no runtime filter. When the exchange below refuses to take
-     * the filter -- here because multi-column global runtime filters are switched off -- the filter
-     * must climb back to the ANALYTIC rather than sit on the SORT, where it would never be applied.
-     */
-    @Test
-    public void testNoRuntimeFilterParkedOnSort() throws Exception {
-        String sql = "select count(*) from"
-                + " (select * from (select k1, k2, first_value(k1) over"
-                + "   (partition by k1, k2 order by k2) as rz from rf_sort_t) t where rz = 'x') a"
-                + " join [shuffle] (select * from (select k1, k2, first_value(k1) over"
-                + "   (partition by k1, k2 order by k2) as rz from rf_sort_t) t where rz = 'x') b"
-                + " on a.k1 = b.k1 and a.k2 = b.k2";
-        boolean prev = connectContext.getSessionVariable().isEnableMultiColumnsOnGlobbalRuntimeFilter();
-        try {
-            connectContext.getSessionVariable().setEnableMultiColumnsOnGlobbalRuntimeFilter(false);
-            assertNoUselessRuntimeFilterPlacement(getVerboseExplain(sql));
-        } finally {
-            connectContext.getSessionVariable().setEnableMultiColumnsOnGlobbalRuntimeFilter(prev);
-        }
     }
 
     // Probe placements, one line each, of the filter that the join on `<=> [7: v7, ...]` builds.
@@ -257,5 +168,4 @@ public class RuntimeFilterTest extends PlanTestBase {
         String probes = String.join("\n", nullSafeFilterProbes(plan));
         assertTrue(probes.contains("probe_expr = (1: v1)") && probes.contains("probe_expr = (4: v4)"), plan);
     }
->>>>>>> 358a307 ([BugFix] Keep null-safe runtime filters off the null-supplying side of an outer join (#87097))
 }
