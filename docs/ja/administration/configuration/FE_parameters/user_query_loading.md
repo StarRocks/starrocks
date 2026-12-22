@@ -747,7 +747,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 
 ### `delta_lake_scan_stats_planning_budget_ms`
 
-- デフォルト：-1
+- デフォルト：500
 - タイプ：Long
 - 単位：ミリ秒
 - 変更可能：Yes
@@ -760,7 +760,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Long
 - 単位：ミリ秒
 - 変更可能：Yes
-- 説明：非推奨：`iceberg_scan_stats_planning_budget_ms` を使用してください。Iceberg 専用の予算がデフォルトのままである間は Iceberg のメタデータカウントに適用され、他のフォーマットのファイルレベル統計ソースのデフォルトの計画予算でもあります。
+- 説明：非推奨であり、効果はありません。`iceberg_scan_stats_planning_budget_ms` を使用してください。既存の設定が引き続き成功するように、このパラメータは残されています。
 - 導入時期：-
 
 ### `iceberg_scan_stats_planning_budget_ms`
@@ -769,7 +769,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Long
 - 単位：ミリ秒
 - 変更可能：Yes
-- 説明：1 つの Iceberg スキャンがテーブルメタデータから行数を数える（セッション変数 `enable_iceberg_metadata_count`）のに使用できる計画時間。パーティションサマリー上で数える場合は manifest を読み取りません。判定するパーティション数とパーティション述語数から予測した時間が予算を超える場合は開始せず、実際に予算の 1.5 倍を超えると中止し、スキャンは manifest リストで数えます。manifest リスト上で数える場合、予測が予算を超えるとパーティション述語はオプティマイザの推定に任されます。`0` では manifest リストのみで数え、`-1` などの負の値は時間制限なしを意味します。`external_scan_stats_planning_budget_ms` より優先されます。後者は互換性のために保持され、このパラメータがデフォルトのままである間は引き続き適用されます。
+- 説明：1 つの Iceberg スキャンがテーブルメタデータから行数を数えるのに使用できる計画時間。パーティションサマリー上で数える場合は manifest を読み取りません。判定するパーティション数とパーティション述語数から予測した時間が予算を超える場合は開始せず、実際に予算の 1.5 倍を超えると中止し、スキャンは manifest リストで数えます。manifest リスト上で数える場合、予測が予算を超えるとパーティション述語はオプティマイザの推定に任されます。`0` では manifest リストのみで数え、`-1` などの負の値は時間制限なしを意味します。
 - 導入時期：-
 
 ### `connector_metadata_summary_build_queue_size`
@@ -810,7 +810,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 
 ### `paimon_scan_stats_planning_budget_ms`
 
-- デフォルト：-1
+- デフォルト：500
 - タイプ：Long
 - 単位：ミリ秒
 - 変更可能：Yes

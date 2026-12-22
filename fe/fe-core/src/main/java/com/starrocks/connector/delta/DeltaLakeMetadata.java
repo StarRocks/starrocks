@@ -174,8 +174,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
 
     @Override
     public ScanStatsPlan planFileStatistics(ScanStatsRequest request) {
-        if (!properties.enableGetTableStatsFromExternalMetadata()
-                || !(request.table() instanceof DeltaLakeTable table)) {
+        if (!(request.table() instanceof DeltaLakeTable table)) {
             return null;
         }
         SnapshotImpl snapshot = (SnapshotImpl) table.getDeltaSnapshot();

@@ -1453,9 +1453,8 @@ public class IcebergMetadata implements ConnectorMetadata {
             return new IcebergMetaSpec(serializedTable, jsonPayload, predicateJson, remoteMetaSplits, false);
         }
 
-        boolean loadColumnStats = enableCollectColumnStatistics(ConnectContext.get()) ||
-                (!matchingDeleteManifests.isEmpty() && mayHaveEqualityDeletes(snapshot) &&
-                        catalogProperties.enableDistributedPlanLoadColumnStatsWithEqDelete());
+        boolean loadColumnStats = !matchingDeleteManifests.isEmpty() && mayHaveEqualityDeletes(snapshot) &&
+                catalogProperties.enableDistributedPlanLoadColumnStatsWithEqDelete();
 
         return new IcebergMetaSpec(serializedTable, jsonPayload, predicateJson, remoteMetaSplits, loadColumnStats);
     }
@@ -2970,9 +2969,8 @@ public class IcebergMetadata implements ConnectorMetadata {
 
     @Override
     public Statistics metadataCount(ScanStatsRequest request) {
-        if (!properties.enableGetTableStatsFromExternalMetadata() || request.versionRange() == null
-                || request.versionRange().isEmpty() || !request.versionRange().end().isPresent()
-                || request.isIncrementalRead() || request.limit() >= 0) {
+        if (request.versionRange() == null || request.versionRange().isEmpty()
+                || !request.versionRange().end().isPresent() || request.isIncrementalRead() || request.limit() >= 0) {
             return null;
         }
         try (IcebergPlanningIoStats.Scope ignored = enterTableIo(request.table());
@@ -2992,9 +2990,6 @@ public class IcebergMetadata implements ConnectorMetadata {
                                                   ScalarOperator predicate,
                                                   long limit,
                                                   TvrVersionRange version) {
-        if (!properties.enableGetTableStatsFromExternalMetadata()) {
-            return StatisticsUtils.buildDefaultStatistics(columns.keySet());
-        }
         IcebergTable icebergTable = (IcebergTable) table;
         if (version == null || version.isEmpty()) {
             return StatisticsUtils.buildDefaultStatistics(columns.keySet());
@@ -3004,9 +2999,8 @@ public class IcebergMetadata implements ConnectorMetadata {
                 version.start() != null && version.start().isPresent();
 
         // -------- path selection --------
-        // The metadata count of a whole-table snapshot (enable_iceberg_metadata_count) is a separate source the scan
-        // statistics policy tries first (metadataCount). This connector-level estimate is what remains when it is off
-        // or cannot answer:
+        // The metadata count of a whole-table snapshot is a separate source the scan statistics policy tries first
+        // (metadataCount). This connector-level estimate is what remains when it cannot answer:
         //
         // B. Incremental delta: the delta's own rows need its data files (a merged or compacted manifest mixes old and
         //    new entries), and planning them is not bounded nor kept out of memory. Leave it to ANALYZE or the
@@ -3016,7 +3010,7 @@ public class IcebergMetadata implements ConnectorMetadata {
             return StatisticsUtils.buildDefaultStatistics(columns.keySet());
         }
         //
-        // C. Whole-table snapshot (default, column-stats off, non-delta):
+        // C. Whole-table snapshot (non-delta):
         //    Manifest addedRows+existingRows is PROVABLY exact for total live files regardless of
         //    write style.  In the vast majority of cases (all modern Iceberg writers: StarRocks,
         //    Spark, Trino, Flink) manifests carry the row-count fields needed; partition-aware
@@ -4151,18 +4145,6 @@ public class IcebergMetadata implements ConnectorMetadata {
         }
 
         return PlanMode.fromName(connectContext.getSessionVariable().getPlanMode());
-    }
-
-    private boolean enableCollectColumnStatistics(ConnectContext connectContext) {
-        if (connectContext == null) {
-            return false;
-        }
-
-        if (connectContext.getSessionVariable() == null) {
-            return false;
-        }
-
-        return connectContext.getSessionVariable().enableIcebergColumnStatistics();
     }
 
     @Override

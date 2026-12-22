@@ -291,13 +291,13 @@ public class IcebergMetadataTest extends TableTestBase {
     // No limit: the manifests these tests write are in no cache, so the file-level statistics read them.
     @BeforeEach
     public void readManifestsFromStorage() {
-        previousStatsBudget = Config.external_scan_stats_planning_budget_ms;
-        Config.external_scan_stats_planning_budget_ms = -1;
+        previousStatsBudget = Config.iceberg_scan_stats_planning_budget_ms;
+        Config.iceberg_scan_stats_planning_budget_ms = -1;
     }
 
     @AfterEach
     public void restoreStatsBudget() {
-        Config.external_scan_stats_planning_budget_ms = previousStatsBudget;
+        Config.iceberg_scan_stats_planning_budget_ms = previousStatsBudget;
     }
 
     private static final String CATALOG_NAME = "iceberg_catalog";
@@ -2950,7 +2950,6 @@ public class IcebergMetadataTest extends TableTestBase {
         colRefToColumnMetaMap.put(columnRefOperator1, new Column("id", IntegerType.INT));
         colRefToColumnMetaMap.put(columnRefOperator2, new Column("data", StringType.STRING));
         OptimizerContext context = OptimizerFactory.mockContext(new ColumnRefFactory());
-        Assertions.assertFalse(context.getSessionVariable().enableIcebergColumnStatistics());
         Assertions.assertTrue(context.getSessionVariable().enableReadIcebergPuffinNdv());
         TvrVersionRange versionRange = TvrTableSnapshot.of(Optional.of(
                 mockedNativeTableA.currentSnapshot().snapshotId()));
@@ -2980,9 +2979,6 @@ public class IcebergMetadataTest extends TableTestBase {
         Map<ColumnRefOperator, Column> colMap = new HashMap<>();
         colMap.put(new ColumnRefOperator(3, VARCHAR, "k2", true), new Column("k2", VARCHAR));
         OptimizerContext context = OptimizerFactory.mockContext(new ColumnRefFactory());
-        // Force the manifest-statistics path (Path C) explicitly, so the test does not depend on the
-        // default of enableIcebergColumnStatistics staying false.
-        context.getSessionVariable().setEnableIcebergColumnStatistics(false);
         TvrVersionRange versionRange = TvrTableSnapshot.of(Optional.of(snapshotId));
         return metadata.getTableStatistics(context, icebergTable, colMap, null, predicate, -1, versionRange)
                 .getOutputRowCount();
@@ -3372,7 +3368,6 @@ public class IcebergMetadataTest extends TableTestBase {
                 mockedNativeTableB, Maps.newHashMap());
         ColumnRefOperator k2 = new ColumnRefOperator(4, INT, "k2", true);
         OptimizerContext context = OptimizerFactory.mockContext(new ColumnRefFactory());
-        context.getSessionVariable().setEnableIcebergColumnStatistics(true);
         Statistics statistics = scanStatistics(newStatsMetadata(), context, icebergTable,
                 Map.of(k2, new Column("k2", INT)), null, TvrTableDelta.of(TvrVersion.of(start), TvrVersion.of(end)));
         Assertions.assertEquals(Statistics.StatsSource.NONE, statistics.getStatsSource());
@@ -3418,7 +3413,6 @@ public class IcebergMetadataTest extends TableTestBase {
         ColumnRefOperator columnRefOperator1 = new ColumnRefOperator(3, IntegerType.INT, "id", true);
         colRefToColumnMetaMap.put(columnRefOperator1, new Column("id", IntegerType.INT));
         OptimizerContext context = OptimizerFactory.mockContext(new ColumnRefFactory());
-        Assertions.assertFalse(context.getSessionVariable().enableIcebergColumnStatistics());
         TvrVersionRange versionRange = TvrTableSnapshot.of(Optional.of(
                 mockedNativeTableA.currentSnapshot().snapshotId()));
         Statistics statistics = metadata.getTableStatistics(
@@ -3446,7 +3440,6 @@ public class IcebergMetadataTest extends TableTestBase {
         ColumnRefOperator columnRefOperator1 = new ColumnRefOperator(3, IntegerType.INT, "id", true);
         colRefToColumnMetaMap.put(columnRefOperator1, new Column("id", IntegerType.INT));
         OptimizerContext context = OptimizerFactory.mockContext(new ColumnRefFactory());
-        Assertions.assertFalse(context.getSessionVariable().enableIcebergColumnStatistics());
 
         // An append-only delta snap1(exclusive) -> snap2(inclusive) is not estimated from metadata: its own rows need
         // its data files planned. It gets the defaults (left to ANALYZE), never the full-table count (4 rows), and
@@ -3478,7 +3471,6 @@ public class IcebergMetadataTest extends TableTestBase {
         TvrVersionRange versionRange = TvrTableSnapshot.of(Optional.of(
                 mockedNativeTableA.currentSnapshot().snapshotId()));
         new ConnectContext().setThreadLocalInfo();
-        ConnectContext.get().getSessionVariable().setEnableIcebergColumnStatistics(true);
         Assertions.assertTrue(ConnectContext.get().getSessionVariable().enableReadIcebergPuffinNdv());
 
         Statistics statistics = ScanStatsCombiner.withVersionDistinctValues(metadata.metadataCount(
@@ -3923,7 +3915,6 @@ public class IcebergMetadataTest extends TableTestBase {
 
         new ConnectContext().setThreadLocalInfo();
         OptimizerContext context = OptimizerFactory.mockContext(ConnectContext.get(), new ColumnRefFactory());
-        context.getSessionVariable().setEnableIcebergColumnStatistics(true);
 
         TvrVersionRange version = TvrTableSnapshot.of(Optional.of(
                 mockedNativeTableA.currentSnapshot().snapshotId()));
@@ -4839,7 +4830,6 @@ public class IcebergMetadataTest extends TableTestBase {
                 Executors.newSingleThreadExecutor(),
                 new IcebergCatalogProperties(DEFAULT_CONFIG));
         ConnectContext.set(connectContext);
-        ConnectContext.get().getSessionVariable().setEnableIcebergColumnStatistics(false);
 
         MetadataMgr metadataMgr = new MetadataMgr(localMetastore, temporaryTableMgr, null, null);
         new MockUp<MetadataMgr>() {
