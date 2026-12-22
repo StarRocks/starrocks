@@ -239,7 +239,10 @@ public class SkewShuffleJoinEliminationRule implements TreeRewriteRule {
                             List.of(skewSideSplit.splitConsumerOptForBroadcastJoin,
                                     nonSkewSideSplit.splitConsumerOptForBroadcastJoin))
                     .setLogicalProperty(opt.getLogicalProperty()).setStatistics(opt.getStatistics())
-                    .setRequiredProperties(requiredPropertiesForBroadcastJoin).setCost(opt.getCost()).build();
+                    .setRequiredProperties(requiredPropertiesForBroadcastJoin)
+                    // a broadcast join keeps the distribution of its probe side
+                    .setOutputProperty(skewSideSplit.splitConsumerOptForBroadcastJoin.getOutputProperty())
+                    .setCost(opt.getCost()).build();
 
             OptExpression rightChildOfConcatenate = newBroadcastJoin;
             if (opt.isExistRequiredDistribution()) {
@@ -254,17 +257,11 @@ public class SkewShuffleJoinEliminationRule implements TreeRewriteRule {
                 newExchangeForBroadcastJoin.setGlobalDictsExpr(rightExchangeOpOfOriginalShuffleJoin.getGlobalDictsExpr());
                 // we need add exchange node to make broadcast join's output distribution can be same as shuffle join's
                 rightChildOfConcatenate = OptExpression.builder().setOp(newExchangeForBroadcastJoin)
-<<<<<<< HEAD
                         .setInputs(Collections.singletonList(newBroadcastJoin))
                         .setLogicalProperty(newBroadcastJoin.getLogicalProperty())
+                        .setOutputProperty(new PhysicalPropertySet(DistributionProperty.createProperty(
+                                rightExchangeOpOfOriginalShuffleJoin.getDistributionSpec())))
                         .setStatistics(newBroadcastJoin.getStatistics()).setCost(newBroadcastJoin.getCost())
-=======
-                        .setInputs(Collections.singletonList(skewBranch))
-                        .setLogicalProperty(skewBranch.getLogicalProperty())
-                        .setOutputProperty(new PhysicalPropertySet(
-                                DistributionProperty.createProperty(outputExchangeTemplate.distributionSpec())))
-                        .setStatistics(skewBranch.getStatistics()).setCost(skewBranch.getCost())
->>>>>>> 42a9bde ([BugFix] Keep the output property of nodes rebuilt by physical rewrites (#87562))
                         .build();
                 if (projectionOnJoin != null) {
                     // broadcast join's projection should keep the columns used in exchange
@@ -289,22 +286,11 @@ public class SkewShuffleJoinEliminationRule implements TreeRewriteRule {
                     .setLogicalProperty(opt.getLogicalProperty()).setStatistics(opt.getStatistics())
                     .setOutputProperty(opt.getOutputProperty()).setCost(opt.getCost()).build();
 
-<<<<<<< HEAD
             OptExpression cteAnchorOptExp1 =
                     OptExpression.builder().setOp(new PhysicalCTEAnchorOperator(uniqueSplitId.getAndIncrement()))
                             .setInputs(List.of(nonSkewSideSplit.splitProducer, concatenateOptExp))
                             .setLogicalProperty(opt.getLogicalProperty()).setStatistics(opt.getStatistics())
-                            .setCost(opt.getCost()).build();
-=======
-            OptExpression cteAnchorOptExp1 = concatenateOptExp;
-            if (!nullOnlyLeftOuterJoinFastPath) {
-                cteAnchorOptExp1 =
-                        OptExpression.builder().setOp(new PhysicalCTEAnchorOperator(uniqueSplitId.getAndIncrement()))
-                                .setInputs(newArrayList(rightSplit.splitProducer, concatenateOptExp))
-                                .setLogicalProperty(opt.getLogicalProperty()).setStatistics(opt.getStatistics())
-                                .setOutputProperty(opt.getOutputProperty()).setCost(opt.getCost()).build();
-            }
->>>>>>> 42a9bde ([BugFix] Keep the output property of nodes rebuilt by physical rewrites (#87562))
+                            .setOutputProperty(opt.getOutputProperty()).setCost(opt.getCost()).build();
 
             // if hit once, we give up rewriting the following subtree
             return OptExpression.builder().setOp(new PhysicalCTEAnchorOperator(uniqueSplitId.getAndIncrement()))
@@ -323,25 +309,15 @@ public class SkewShuffleJoinEliminationRule implements TreeRewriteRule {
 
             PhysicalSplitProduceOperator splitProduceOperator =
                     new PhysicalSplitProduceOperator(uniqueSplitId.getAndIncrement());
-<<<<<<< HEAD
             OptExpression splitProduceOptExp =
                     OptExpression.builder().setOp(splitProduceOperator).setInputs(exchangeOptExp.getInputs())
                             .setLogicalProperty(exchangeOptExp.getLogicalProperty())
+                            // the producer takes over the input of the exchange
+                            .setOutputProperty(exchangeOptExp.inputAt(0).getOutputProperty())
                             .setStatistics(exchangeOptExp.getStatistics()).setCost(exchangeOptExp.getCost()).build();
 
             Pair<ScalarOperator, ScalarOperator> tablePredicates =
                     generateSkewAndNonSkewPredicate(skewColumn, skewValues, includeNullSkew);
-=======
-            OptExpression splitProduceOptExp = OptExpression.builder()
-                    .setOp(splitProduceOperator)
-                    .setInputs(exchangeOptExp.getInputs())
-                    .setLogicalProperty(exchangeOptExp.getLogicalProperty())
-                    // the producer takes over the input of the exchange
-                    .setOutputProperty(exchangeOptExp.inputAt(0).getOutputProperty())
-                    .setStatistics(exchangeOptExp.getStatistics())
-                    .setCost(exchangeOptExp.getCost())
-                    .build();
->>>>>>> 42a9bde ([BugFix] Keep the output property of nodes rebuilt by physical rewrites (#87562))
 
             List<ColumnRefOperator> splitOutputColumns =
                     exchangeOptExp.getOutputColumns().getColumnRefOperators(columnRefFactory);
@@ -391,125 +367,6 @@ public class SkewShuffleJoinEliminationRule implements TreeRewriteRule {
                     splitConsumerOptExpForBroadcastJoin);
         }
 
-<<<<<<< HEAD
-=======
-        private OptExpression buildBroadcastJoinBranch(OptExpression opt,
-                                                      List<PhysicalPropertySet> requiredPropertiesForBroadcastJoin,
-                                                      PhysicalHashJoinOperator newBroadcastJoinOpt,
-                                                      int skewSideChildIndex,
-                                                      SplitProducerAndConsumer leftSplit,
-                                                      SplitProducerAndConsumer rightSplit) {
-            boolean skewOnRight = skewSideChildIndex == 1;
-            // If skew is on the original right child, swap inputs ONLY for the broadcast branch so that
-            // skew side becomes the left(probe/round-robin) input and the other side is broadcast(build).
-            OptExpression broadcastLeft = skewOnRight ? rightSplit.splitConsumerOptForBroadcastJoin
-                    : leftSplit.splitConsumerOptForBroadcastJoin;
-            OptExpression broadcastRight = skewOnRight ? leftSplit.splitConsumerOptForBroadcastJoin
-                    : rightSplit.splitConsumerOptForBroadcastJoin;
-
-            return OptExpression.builder().setOp(newBroadcastJoinOpt).setInputs(newArrayList(broadcastLeft, broadcastRight))
-                    .setLogicalProperty(opt.getLogicalProperty()).setStatistics(opt.getStatistics())
-                    .setRequiredProperties(requiredPropertiesForBroadcastJoin)
-                    // a broadcast join keeps the distribution of its probe side
-                    .setOutputProperty(broadcastLeft.getOutputProperty()).setCost(opt.getCost()).build();
-        }
-
-        private OptExpression buildNullFastBranch(OptExpression joinOpt,
-                                                 OptExpression leftNullRows,
-                                                 OptExpression rightChild,
-                                                 List<ColumnRefOperator> outputColumns,
-                                                 ColumnRefSet requiredColumnsForOutputExchange) {
-            PhysicalHashJoinOperator joinOperator = joinOpt.getOp().cast();
-            // A NULL key matches no row, so each of these rows leaves the join as itself padded with NULLs on the
-            // right side. The join predicate and projection read the join's output, so read them over that row.
-            Map<ColumnRefOperator, ScalarOperator> nullRightColumns = new HashMap<>();
-            for (ColumnRefOperator column : rightChild.getOutputColumns().getColumnRefOperators(columnRefFactory)) {
-                nullRightColumns.put(column, ConstantOperator.createNull(column.getType()));
-            }
-            ReplaceColumnRefRewriter rewriter = new ReplaceColumnRefRewriter(nullRightColumns);
-
-            OptExpression input = leftNullRows;
-            if (joinOperator.getPredicate() != null) {
-                PhysicalFilterOperator filterOperator = new PhysicalFilterOperator(
-                        rewriter.rewrite(joinOperator.getPredicate()), Operator.DEFAULT_LIMIT, null);
-                filterOperator.setPredicateCommonOperators(
-                        rewriteValues(joinOperator.getPredicateCommonOperators(), rewriter));
-                input = OptExpression.builder().setOp(filterOperator)
-                        .setInputs(Collections.singletonList(input))
-                        .setLogicalProperty(leftNullRows.getLogicalProperty())
-                        .setStatistics(joinOpt.getStatistics()).setCost(joinOpt.getCost())
-                        .build();
-            }
-
-            Map<ColumnRefOperator, ScalarOperator> columnRefMap;
-            Map<ColumnRefOperator, ScalarOperator> commonSubOperatorMap;
-            Projection projection = joinOperator.getProjection();
-            if (projection == null) {
-                // Without a projection the join outputs the columns of both sides.
-                columnRefMap = new HashMap<>();
-                for (ColumnRefOperator outputColumn : outputColumns) {
-                    columnRefMap.put(outputColumn, rewriter.rewrite(outputColumn));
-                }
-                commonSubOperatorMap = new HashMap<>();
-            } else {
-                columnRefMap = rewriteValues(projection.getColumnRefMap(), rewriter);
-                commonSubOperatorMap = rewriteValues(projection.getCommonSubOperatorMap(), rewriter);
-            }
-
-            addTypedNullColumnsIfMissing(columnRefMap, requiredColumnsForOutputExchange);
-            PhysicalProjectOperator projectOperator = new PhysicalProjectOperator(columnRefMap, commonSubOperatorMap);
-            return OptExpression.builder().setOp(projectOperator)
-                    .setInputs(Collections.singletonList(input))
-                    .setLogicalProperty(joinOpt.getLogicalProperty())
-                    .setOutputProperty(leftNullRows.getOutputProperty())
-                    .setStatistics(joinOpt.getStatistics()).setCost(joinOpt.getCost())
-                    .build();
-        }
-
-        private Map<ColumnRefOperator, ScalarOperator> rewriteValues(Map<ColumnRefOperator, ScalarOperator> map,
-                                                                     ReplaceColumnRefRewriter rewriter) {
-            Map<ColumnRefOperator, ScalarOperator> rewritten = new HashMap<>();
-            if (map != null) {
-                map.forEach((column, expr) -> rewritten.put(column, rewriter.rewrite(expr)));
-            }
-            return rewritten;
-        }
-
-        private OutputExchangeTemplate getOutputExchangeTemplateIfRequired(OptExpression joinOpt, int skewSideChildIndex) {
-            if (!joinOpt.isExistRequiredDistribution()) {
-                return null;
-            }
-            OptExpression template = joinOpt.inputAt(1 - skewSideChildIndex);
-            PhysicalDistributionOperator exchangeOp = template.getOp().cast();
-            ColumnRefSet used = exchangeOp.getRowOutputInfo(template.getInputs()).getUsedColumnRefSet();
-            return new OutputExchangeTemplate(exchangeOp.getDistributionSpec(), used, exchangeOp);
-        }
-
-        private void addIdentityColumnsToProjectionIfMissing(Projection projection,
-                                                             List<ColumnRefOperator> alreadyOutputColumns,
-                                                             ColumnRefSet requiredColumns) {
-            if (projection == null || requiredColumns == null || requiredColumns.isEmpty()) {
-                return;
-            }
-            ColumnRefSet alreadyOutputSet = new ColumnRefSet(alreadyOutputColumns);
-            ColumnRefSet missing = requiredColumns.clone();
-            missing.except(alreadyOutputSet);
-            for (ColumnRefOperator c : missing.getColumnRefOperators(columnRefFactory)) {
-                projection.getColumnRefMap().putIfAbsent(c, c);
-            }
-        }
-
-        private void addTypedNullColumnsIfMissing(Map<ColumnRefOperator, ScalarOperator> columnRefMap,
-                                                  ColumnRefSet requiredColumns) {
-            if (requiredColumns == null || requiredColumns.isEmpty()) {
-                return;
-            }
-            for (ColumnRefOperator c : requiredColumns.getColumnRefOperators(columnRefFactory)) {
-                columnRefMap.putIfAbsent(c, ConstantOperator.createNull(c.getType()));
-            }
-        }
-
->>>>>>> 42a9bde ([BugFix] Keep the output property of nodes rebuilt by physical rewrites (#87562))
         /**
          * Build split predicates for skew/non-skew branches.
          * <p>
