@@ -16,13 +16,33 @@ package com.starrocks.connector.delta;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+<<<<<<< HEAD
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
+=======
+import com.starrocks.catalog.Column;
+>>>>>>> 998e2c919ec... [Enhancement][RB-1306] Count Paimon and Delta Lake scan rows over an identity partition summary (#74811)
 import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.common.Pair;
 import com.starrocks.connector.hive.IHiveMetastore;
 import com.starrocks.connector.metastore.MetastoreTable;
+<<<<<<< HEAD
 import io.delta.kernel.data.ColumnarBatch;
+=======
+import com.starrocks.connector.statistics.IdentityPartitionCount;
+import com.starrocks.connector.statistics.IdentityPartitionSummary;
+import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
+import com.starrocks.type.DateType;
+import com.starrocks.type.IntegerType;
+import com.starrocks.type.VarcharType;
+>>>>>>> 998e2c919ec... [Enhancement][RB-1306] Count Paimon and Delta Lake scan rows over an identity partition summary (#74811)
 import io.delta.kernel.internal.SnapshotImpl;
 import io.delta.kernel.types.StructType;
 import org.apache.hadoop.conf.Configuration;
@@ -50,9 +70,15 @@ public class DeltaLakePartitionRowCountsTest {
 
     private DeltaLakeTable tableWithConfig(Path tableDir, String schema, String partitionColumns,
                                            String configuration, String... adds) throws Exception {
+        return tableWithProtocol(tableDir, "{\"minReaderVersion\":1,\"minWriterVersion\":2}", schema,
+                partitionColumns, configuration, adds);
+    }
+
+    private DeltaLakeTable tableWithProtocol(Path tableDir, String protocol, String schema, String partitionColumns,
+                                             String configuration, String... adds) throws Exception {
         Path log = Files.createDirectories(tableDir.resolve("_delta_log"));
         StringBuilder sb = new StringBuilder();
-        sb.append("{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":2}}\n");
+        sb.append("{\"protocol\":").append(protocol).append("}\n");
         sb.append("{\"metaData\":{\"id\":\"test\",\"format\":{\"provider\":\"parquet\",\"options\":{}},"
                 + "\"schemaString\":").append(MAPPER.writeValueAsString(schema))
                 .append(",\"partitionColumns\":").append(partitionColumns)
@@ -150,5 +176,76 @@ public class DeltaLakePartitionRowCountsTest {
                 add("b.parquet", "{}", 1000, "\"{\\\"numRecords\\\":3}\""));
 
         Assertions.assertEquals(Map.of("t", 10L), DeltaLakeMetadata.partitionRowCounts(table));
+    }
+
+    @Test
+    public void testIdentityPartitionSummary() throws Exception {
+        String schema = "{\"type\":\"struct\",\"fields\":["
+                + "{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}},"
+                + "{\"name\":\"p\",\"type\":\"string\",\"nullable\":true,\"metadata\":{}},"
+                + "{\"name\":\"n\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}},"
+                + "{\"name\":\"ts\",\"type\":\"timestamp\",\"nullable\":true,\"metadata\":{}}]}";
+        DeltaLakeTable table = table(temp.resolve("summary"), schema, "[\"p\",\"n\",\"ts\"]",
+                add("a1.parquet", "{\"p\":\"a\",\"n\":\"1\",\"ts\":\"2026-01-01 00:00:00\"}", 1000,
+                        "\"{\\\"numRecords\\\":100}\""),
+                add("a2.parquet", "{\"p\":\"a\",\"n\":\"1\",\"ts\":\"2026-01-01 00:00:00\"}", 1000,
+                        "\"{\\\"numRecords\\\":50}\""),
+                add("b.parquet", "{\"p\":\"b\",\"n\":\"2\",\"ts\":\"2026-01-01 00:00:00\"}", 1000,
+                        "\"{\\\"numRecords\\\":30}\""),
+                add("null.parquet", "{\"p\":null,\"n\":\"2\",\"ts\":\"2026-01-01 00:00:00\"}", 1000,
+                        "\"{\\\"numRecords\\\":7}\""));
+        IdentityPartitionSummary summary = DeltaLakeMetadata.buildPartitionSummary(table, 0);
+        Assertions.assertEquals(3, summary.partitionCount());
+        Assertions.assertEquals(187, summary.totalRows());
+        Assertions.assertEquals(List.of("p", "n", "ts"), summary.columns());
+
+        ColumnRefOperator p = new ColumnRefOperator(1, VarcharType.VARCHAR, "p", true);
+        ColumnRefOperator n = new ColumnRefOperator(2, IntegerType.INT, "n", true);
+        ColumnRefOperator ts = new ColumnRefOperator(3, DateType.DATETIME, "ts", true);
+        Map<ColumnRefOperator, Column> columns = Map.of(p, table.getColumn("p"), n, table.getColumn("n"),
+                ts, table.getColumn("ts"));
+        ScalarOperator onP = BinaryPredicateOperator.eq(p, ConstantOperator.createVarchar("a"));
+        ScalarOperator onN = BinaryPredicateOperator.ge(n, ConstantOperator.createInt(1));
+        // a TIMESTAMP partition value does not bind: left to the optimizer
+        ScalarOperator onTs = new IsNullPredicateOperator(true, ts);
+        ScanStatsRequest request = new ScanStatsRequest(null, "delta0", table, columns, List.of(),
+                Utils.compoundAnd(onP, onN, onTs), -1, null);
+        Statistics statistics = IdentityPartitionCount.count(request, summary, -1, "test");
+        Assertions.assertEquals(150, statistics.getOutputRowCount(), 0.1);
+        Assertions.assertEquals(List.of(onP, onN), statistics.getAppliedConjuncts());
+    }
+
+    @Test
+    public void testIdentityPartitionSummaryLessDeletionVectorRows() throws Exception {
+        String schema = "{\"type\":\"struct\",\"fields\":["
+                + "{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}},"
+                + "{\"name\":\"p\",\"type\":\"string\",\"nullable\":true,\"metadata\":{}}]}";
+        String protocol = "{\"minReaderVersion\":3,\"minWriterVersion\":7,"
+                + "\"readerFeatures\":[\"deletionVectors\"],\"writerFeatures\":[\"deletionVectors\"]}";
+        String withDv = add("p=a/a.parquet", "{\"p\":\"a\"}", 1000, "\"{\\\"numRecords\\\":100}\"");
+        withDv = withDv.substring(0, withDv.length() - 1) + ",\"deletionVector\":{\"storageType\":\"u\","
+                + "\"pathOrInlineDv\":\"ab^-aqEH.-t@S}K{vb[*k^\",\"offset\":1,\"sizeInBytes\":36,"
+                + "\"cardinality\":90}}";
+        DeltaLakeTable table = tableWithProtocol(temp.resolve("dv"), protocol, schema, "[\"p\"]",
+                "{\"delta.enableDeletionVectors\":\"true\"}", withDv,
+                add("p=b/b.parquet", "{\"p\":\"b\"}", 1000, "\"{\\\"numRecords\\\":30}\""));
+        IdentityPartitionSummary summary = DeltaLakeMetadata.buildPartitionSummary(table, 0);
+        Assertions.assertEquals(2, summary.partitionCount());
+        // 100 records less the 90 the deletion vector deletes, and 30
+        Assertions.assertEquals(40, summary.totalRows());
+    }
+
+    @Test
+    public void testIdentityPartitionSummaryNeedsRecordCounts() throws Exception {
+        String schema = "{\"type\":\"struct\",\"fields\":["
+                + "{\"name\":\"id\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}},"
+                + "{\"name\":\"p\",\"type\":\"string\",\"nullable\":true,\"metadata\":{}}]}";
+        // an add file without numRecords: its rows would be estimated from its size
+        DeltaLakeTable table = table(temp.resolve("estimated"), schema, "[\"p\"]",
+                add("p=a/a.parquet", "{\"p\":\"a\"}", 1000, "\"{\\\"numRecords\\\":100}\""),
+                add("p=b/b.parquet", "{\"p\":\"b\"}", 1000, null));
+        Assertions.assertThrows(IllegalStateException.class, () -> DeltaLakeMetadata.buildPartitionSummary(table, 0));
+        // the key of its summary holds the id in its Delta log
+        Assertions.assertTrue(DeltaLakeMetadata.partitionSummaryKey(table).endsWith("|test"));
     }
 }

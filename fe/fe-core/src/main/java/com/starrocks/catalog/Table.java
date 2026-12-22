@@ -602,6 +602,14 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
         return IS_ANALYZABLE_EXTERNAL_TABLE.contains(type);
     }
 
+    /**
+     * Whether the statistics scans of this table honor the {@code connector_table_analyze_scan_*} caps, so a query may
+     * trigger a histogram of its columns in the background (ConnectorHistogramTask) without an uncapped scan.
+     */
+    public boolean capsStatisticsScans() {
+        return false;
+    }
+
     public boolean isView() {
         return isOlapView() || isConnectorView();
     }

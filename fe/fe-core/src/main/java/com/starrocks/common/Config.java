@@ -3855,7 +3855,8 @@ public class Config extends ConfigBase {
     public static long external_scan_stats_planning_budget_ms = 500L;
 
     /**
-     * The planning time, in milliseconds, one Delta Lake scan may spend reading the add-files of its snapshot for its
+     * The planning time, in milliseconds, one Delta Lake scan may spend counting its rows over the partition summary of
+     * its version (built in the background) and, while there is none, reading the add-files of its snapshot for its
      * statistics when the table has no ANALYZE statistics. The files are read as a stream and only their aggregate is
      * kept; a collection running past the budget by half again gives up and the scan is planned with the default
      * statistics. The budget is checked between the files and batches read, not inside one read: a checkpoint or log
@@ -3866,8 +3867,9 @@ public class Config extends ConfigBase {
     public static long delta_lake_scan_stats_planning_budget_ms = -1L;
 
     /**
-     * The planning time, in milliseconds, one Paimon scan may spend planning its splits for its row count when the
-     * table has no ANALYZE statistics (and no native table statistics are used). The SDK planning is not interrupted:
+     * The planning time, in milliseconds, one Paimon scan may spend counting its rows over the partition summary of its
+     * snapshot (built in the background; while there is none, the snapshot's total record count is used) and planning
+     * its splits for its row count when no count from metadata is available. The SDK planning is not interrupted:
      * a result finished past the budget by half again is dropped and the scan is planned with the default statistics.
      * A negative value sets no limit; 0 turns these statistics off.
      */

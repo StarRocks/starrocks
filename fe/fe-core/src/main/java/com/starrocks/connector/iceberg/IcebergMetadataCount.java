@@ -18,9 +18,11 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.starrocks.catalog.IcebergTable;
+import com.starrocks.common.Config;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.connector.iceberg.cost.IcebergStatisticProvider;
 import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
+import com.starrocks.connector.statistics.SummaryLineage;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
@@ -141,23 +143,22 @@ final class IcebergMetadataCount {
         String tableKey = IcebergPartitionSummary.tableKey(table.getUUID());
         // the scans of one query count from one source: the summary of the snapshot when the first of them asked, else
         // the kept summary of an earlier snapshot the scanned one only appended to, or the manifests
-        Supplier<Optional<IcebergPartitionSummary>> lookup = () -> Optional.ofNullable(
-                store.published(tableKey, snapshot.snapshotId()) instanceof IcebergPartitionSummary published
-                        ? published
-                        : store.kept(tableKey) instanceof IcebergPartitionSummary kept
-                                && snapshotsBehind(nativeTable, kept, snapshot) > 0 ? kept : null);
+        Supplier<Optional<ConnectorMetadataSummaryStore.Lookup>> lookup = () -> Optional.ofNullable(
+                store.lookup(tableKey, snapshot.snapshotId(), lineage(nativeTable)))
+                .filter(found -> found.summary() instanceof IcebergPartitionSummary);
         ExternalScanStatsCache queryCache = request.session() == null ? null
                 : request.session().getExternalScanStatsCache();
-        IcebergPartitionSummary summary = (queryCache == null ? lookup.get()
+        ConnectorMetadataSummaryStore.Lookup found = (queryCache == null ? lookup.get()
                 : queryCache.pin("metadataCount:" + tableKey + "@" + snapshot.snapshotId(), lookup)).orElse(null);
-        if (summary != null && summary.snapshotId != snapshot.snapshotId()) {
+        IcebergPartitionSummary summary = found == null ? null : (IcebergPartitionSummary) found.summary();
+        if (found != null && found.stale()) {
             // misses the rows appended since: better than none until the summary of the snapshot is published
             Tracers.record(Tracers.Module.EXTERNAL, trace + ".stale", "summary of snapshot " + summary.snapshotId
-                    + ", " + snapshotsBehind(nativeTable, summary, snapshot) + " snapshots behind");
+                    + ", " + found.commitsBehind() + " snapshots behind");
         }
         if (summary == null || summary.snapshotId != snapshot.snapshotId()) {
             Snapshot current = nativeTable.currentSnapshot();
-            if (ScanStatsSwitches.configuredIcebergPlanningBudgetMs() == 0) {
+            if (planningBudgetMs() == 0) {
                 // a budget of 0 counts over the manifests only: a summary would never be read
                 Tracers.record(Tracers.Module.EXTERNAL, trace + ".summary", "not requested: planning budget 0");
             } else if (current != null && current.snapshotId() == snapshot.snapshotId()) {
@@ -184,7 +185,7 @@ final class IcebergMetadataCount {
             return null;
         }
         if (count == null) {
-            long budgetMs = ScanStatsSwitches.configuredIcebergPlanningBudgetMs();
+            long budgetMs = planningBudgetMs();
             // the budget is part of the key: a count that left its conjuncts to the optimizer for a small budget is
             // not reused under a larger one
             String manifestKey = table.getUUID() + "@" + snapshot.snapshotId() + "|" + budgetMs + "|" + key;
@@ -244,15 +245,16 @@ final class IcebergMetadataCount {
     }
 
     /**
-     * How many snapshots the snapshot of {@code summary} is behind {@code snapshot} when the summary may be counted over
-     * in its place: it is an ancestor at most {@link #MAX_SNAPSHOTS_BEHIND} back, and every commit since only appended
-     * files or rewrote them, so the summary misses the rows appended since and counts none removed. -1 otherwise.
+     * How many snapshots the summary's snapshot {@code summarySnapshotId} is behind {@code snapshot} when the summary
+     * may be counted over in its place: it is an ancestor at most {@link #MAX_SNAPSHOTS_BEHIND} back, and every commit
+     * since only appended files or rewrote them, so the summary misses the rows appended since and counts none removed.
+     * -1 otherwise.
      */
     @VisibleForTesting
-    static int snapshotsBehind(org.apache.iceberg.Table table, IcebergPartitionSummary summary, Snapshot snapshot) {
+    static int snapshotsBehind(org.apache.iceberg.Table table, long summarySnapshotId, Snapshot snapshot) {
         int behind = 0;
         Snapshot commit = snapshot;
-        while (commit != null && commit.snapshotId() != summary.snapshotId) {
+        while (commit != null && commit.snapshotId() != summarySnapshotId) {
             if (behind == MAX_SNAPSHOTS_BEHIND || !(DataOperations.APPEND.equals(commit.operation())
                     || DataOperations.REPLACE.equals(commit.operation()))) {
                 return -1;
@@ -261,6 +263,20 @@ final class IcebergMetadataCount {
             commit = commit.parentId() == null ? null : table.snapshot(commit.parentId());
         }
         return commit == null ? -1 : behind;
+    }
+
+    // the snapshots of the table as a lineage of the kept summary: see snapshotsBehind
+    static SummaryLineage lineage(org.apache.iceberg.Table table) {
+        return (keptSnapshotId, snapshotId) -> {
+            Snapshot snapshot = table.snapshot(snapshotId);
+            return snapshot == null ? -1 : snapshotsBehind(table, keptSnapshotId, snapshot);
+        };
+    }
+
+    // iceberg_scan_stats_planning_budget_ms, the planning budget of the count; the deprecated
+    // external_scan_stats_planning_budget_ms does not apply
+    static long planningBudgetMs() {
+        return Config.iceberg_scan_stats_planning_budget_ms;
     }
 
     @VisibleForTesting
@@ -451,7 +467,7 @@ final class IcebergMetadataCount {
                                         org.apache.iceberg.Table nativeTable, List<Candidate> candidates, String key,
                                         String queryKey, boolean[] counted) {
         String trace = traceKey(request);
-        long budgetMs = ScanStatsSwitches.configuredIcebergPlanningBudgetMs();
+        long budgetMs = planningBudgetMs();
         if (budgetMs == 0) {
             Tracers.record(Tracers.Module.EXTERNAL, trace + ".partitions", "planning budget 0");
             return null;

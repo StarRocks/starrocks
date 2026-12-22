@@ -769,7 +769,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Long
 - 单位: 毫秒
 - 是否可变: Yes
-- 描述: 表没有 ANALYZE 统计信息时，一个 Delta Lake 扫描为获取统计信息（行数；打开会话变量 `enable_delta_lake_column_statistics` 时还包括聚合后的列统计信息）读取其 snapshot 的 add-file 可花费的规划时间。文件以流式读取，只保留聚合结果，不保留文件列表。实际收集超过预算的 1.5 倍时放弃，扫描使用默认统计信息。预算在读取的文件和批次之间检查，不会打断单次读取：尚未进入元数据缓存的 checkpoint 或日志文件会先被完整读取，因此一次较慢的读取可能超出预算。设置为负值（如 `-1`）表示不限时；设置为 `0` 关闭该统计信息。
+- 描述: 一个 Delta Lake 扫描在其版本的分区汇总（FE 在后台根据最近读取的版本的 add-file 构建）上计算行数，以及没有分区汇总、表也没有 ANALYZE 统计信息时为获取统计信息（行数；打开会话变量 `enable_delta_lake_column_statistics` 时还包括聚合后的列统计信息）读取其 snapshot 的 add-file 可花费的规划时间。文件以流式读取，只保留聚合结果，不保留文件列表。实际收集超过预算的 1.5 倍时放弃，扫描使用默认统计信息。预算在读取的文件和批次之间检查，不会打断单次读取：尚未进入元数据缓存的 checkpoint 或日志文件会先被完整读取，因此一次较慢的读取可能超出预算。设置为负值（如 `-1`）表示不限时；设置为 `0` 关闭该统计信息。
 - 引入版本: -
 
 ### `external_scan_stats_planning_budget_ms`
@@ -805,7 +805,11 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Int
 - 单位: -
 - 是否可变: No
+<<<<<<< StarRocks
 - 描述: 在后台构建外表元数据汇总（目前是 Iceberg snapshot 的分区汇总，供会话变量 `enable_iceberg_metadata_count` 使用）的线程数，与规划扫描的线程和 ANALYZE 分开。
+=======
+- 描述: 在后台构建外表元数据汇总（Iceberg snapshot、Paimon snapshot 或 Delta Lake 版本的分区汇总，用于计算扫描的行数）的线程数，与规划扫描的线程和 ANALYZE 分开。
+>>>>>>> celerdata-enterprise
 - 引入版本: -
 
 ### `connector_metadata_summary_memory_ratio`
@@ -832,7 +836,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Long
 - 单位: 毫秒
 - 是否可变: Yes
-- 描述: 表没有 ANALYZE 统计信息、且不使用 Paimon 原生表统计时，一个 Paimon 扫描为获取行数规划 split 可花费的规划时间。split 规划不会被打断：超过预算的 1.5 倍才完成的结果会被丢弃，扫描使用默认统计信息。设置为负值（如 `-1`）表示不限时；设置为 `0` 关闭该统计信息。
+- 描述: 一个 Paimon 扫描在其 snapshot 的分区汇总（FE 在后台根据最近读取的 snapshot 的分区条目构建；没有分区汇总时使用 snapshot 的总行数）上计算行数，以及在无法从元数据得到行数时为获取行数规划 split 可花费的规划时间。split 规划不会被打断：超过预算的 1.5 倍才完成的结果会被丢弃，扫描使用默认统计信息。设置为负值（如 `-1`）表示不限时；设置为 `0` 关闭该统计信息。
 - 引入版本: -
 
 ### `histogram_batch_insert_buffer_size`

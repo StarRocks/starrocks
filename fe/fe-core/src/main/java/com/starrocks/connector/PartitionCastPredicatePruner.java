@@ -123,13 +123,21 @@ public class PartitionCastPredicatePruner {
     // The constant a column reference stands for in a partition with raw value `value`, or null when it cannot be
     // bound (no value, i.e. a NULL partition; an unsupported type; a value that does not parse), which keeps the file.
     private static ConstantOperator bind(ColumnRefOperator ref, String value) {
+        return bindValue(ref.getType(), value);
+    }
+
+    /**
+     * The constant a partition column of {@code type} stands for in a partition with raw value {@code value}, or
+     * null when it cannot be bound: no value or {@code 'null'} (a NULL partition, see {@link #isNullPartitionValue}),
+     * an unsupported type, a value that does not parse.
+     */
+    public static ConstantOperator bindValue(Type type, String value) {
         // 'null' stands for a NULL partition value in the Delta Lake and Iceberg partition keys (DeltaLakeTable /
         // IcebergApiConverter.PARTITION_NULL_VALUE; the Delta Lake scanner reads it as NULL), so binding it as the
         // string 'null' could fold differently from the scanner: keep the file.
-        if (value == null || PARTITION_NULL_VALUE.equals(value)) {
+        if (isNullPartitionValue(value)) {
             return null;
         }
-        Type type = ref.getType();
         if (type.isStringType()) {
             return ConstantOperator.createVarchar(value);
         }
@@ -141,9 +149,14 @@ public class PartitionCastPredicatePruner {
                 return ConstantOperator.createDate(LocalDate.parse(value).atStartOfDay());
             }
         } catch (RuntimeException e) {
-            LOG.debug("partition value {} of {} does not parse as {}, keep file", value, ref, type, e);
+            LOG.debug("partition value {} does not parse as {}, keep file", value, type, e);
         }
         return null;
+    }
+
+    /** Whether a raw partition value stands for NULL: none, or {@code 'null'}, which the scanner reads as NULL. */
+    public static boolean isNullPartitionValue(String value) {
+        return value == null || PARTITION_NULL_VALUE.equals(value);
     }
 
     private static Boolean tryFoldToBoolean(ScalarOperator conjunct,

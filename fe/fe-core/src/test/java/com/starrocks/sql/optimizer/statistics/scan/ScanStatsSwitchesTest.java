@@ -14,10 +14,8 @@
 
 package com.starrocks.sql.optimizer.statistics.scan;
 
-import com.starrocks.common.Config;
 import org.junit.jupiter.api.Test;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -35,6 +33,7 @@ public class ScanStatsSwitchesTest {
         // the blacklist and the single-table switch gate the metadata, not the file-level source
         assertFalse(switches(false, true, true, false).fileSourceOff());
     }
+<<<<<<< HEAD
 
     @Test
     public void testIcebergBudgetTakesPrecedenceOverTheExternalOne() {
@@ -56,4 +55,6 @@ public class ScanStatsSwitchesTest {
             Config.external_scan_stats_planning_budget_ms = external;
         }
     }
+=======
+>>>>>>> 998e2c919ec... [Enhancement][RB-1306] Count Paimon and Delta Lake scan rows over an identity partition summary (#74811)
 }

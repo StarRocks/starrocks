@@ -57,6 +57,16 @@ public final class ConnectorMetadataSummaryStore implements MemoryTrackable {
         ConnectorMetadataSummary build(ConnectorMetadataSummary previous);
     }
 
+    /**
+     * The summary a scan of a version counts over: the one of that version ({@code commitsBehind} 0), or the kept one of
+     * an earlier version the scanned one only appended to, {@code commitsBehind} commits back.
+     */
+    public record Lookup(ConnectorMetadataSummary summary, int commitsBehind) {
+        public boolean stale() {
+            return commitsBehind > 0;
+        }
+    }
+
     private static final class Entry {
         final ConnectorMetadataSummary summary;
         volatile long lastAccessMillis = System.currentTimeMillis();
@@ -97,6 +107,33 @@ public final class ConnectorMetadataSummaryStore implements MemoryTrackable {
         }
         entry.lastAccessMillis = System.currentTimeMillis();
         return entry.summary;
+    }
+
+    /**
+     * The summary to count a scan of {@code version} over: the published one of that version, else the kept one of an
+     * earlier version when {@code lineage} tells the scanned version only appended to it; null otherwise.
+     */
+    public Lookup lookup(String tableKey, long version, SummaryLineage lineage) {
+        Entry entry = summaries.get(tableKey);
+        if (entry == null
+                || entry.summary.partitionCount() > Config.connector_metadata_summary_max_partitions_per_table) {
+            return null;
+        }
+        entry.lastAccessMillis = System.currentTimeMillis();
+        long keptVersion = entry.summary.version();
+        if (keptVersion == version) {
+            return new Lookup(entry.summary, 0);
+        }
+        // asked again by every query: a version number may be committed again after a rollback, and a failure to
+        // read the history now is not one later
+        int behind;
+        try {
+            behind = lineage.appendOnlyCommitsSince(keptVersion, version);
+        } catch (RuntimeException e) {
+            LOG.debug("Failed to tell the commits of {} from version {} to {}", tableKey, keptVersion, version, e);
+            behind = -1;
+        }
+        return behind > 0 ? new Lookup(entry.summary, behind) : null;
     }
 
     /**

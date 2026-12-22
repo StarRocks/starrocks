@@ -161,11 +161,11 @@ public class ConnectorHistogramTask {
         return StatisticsUtils.estimateColumnStatistics(table, column, stats, statsMeta);
     }
 
-    // Iceberg and Delta Lake only: their statistics scans honor the connector_table_analyze_scan_* caps. A Hive scan
-    // does not yet, so a query on a large Hive table would trigger an uncapped scan per column; Hive joins once it does.
+    // The tables whose statistics scans honor the connector_table_analyze_scan_* caps (Iceberg and Delta Lake). A Hive
+    // scan does not yet, so a query on a large Hive table would trigger an uncapped scan per column.
     @VisibleForTesting
     static boolean isSupportedTable(Table table) {
-        return (table.isIcebergTable() || table.isDeltalakeTable()) && table.isAnalyzableExternalTable()
+        return table.capsStatisticsScans() && table.isAnalyzableExternalTable()
                 && AnalyzeStmtAnalyzer.isSupportedHistogramAnalyzeTableType(table);
     }
 

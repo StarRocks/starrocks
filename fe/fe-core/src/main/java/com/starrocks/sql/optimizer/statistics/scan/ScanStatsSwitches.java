@@ -14,7 +14,6 @@
 
 package com.starrocks.sql.optimizer.statistics.scan;
 
-import com.starrocks.common.Config;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.optimizer.OptimizerContext;
 
@@ -57,6 +56,7 @@ public record ScanStatsSwitches(boolean incrementalRead,
                 && session.getSourceTablesCount() == 1;
     }
 
+<<<<<<< HEAD
     /**
      * {@code external_scan_stats_planning_budget_ms}, the planning budget of a file-level metadata source in
      * milliseconds: 0 turns the source off, a negative value sets no limit.
@@ -83,6 +83,8 @@ public record ScanStatsSwitches(boolean incrementalRead,
         return variables != null && variables.enableIcebergMetadataCount();
     }
 
+=======
+>>>>>>> 998e2c919ec... [Enhancement][RB-1306] Count Paimon and Delta Lake scan rows over an identity partition summary (#74811)
     /** Whether the file-level metadata source must not run for this scan, whatever its budget. */
     boolean fileSourceOff() {
         return limited || incrementalRead;

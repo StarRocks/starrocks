@@ -173,6 +173,16 @@ public final class PartitionExpressionEvaluator {
      * indeterminate under the conditions of {@link #mayMatch}.
      */
     public static Boolean evaluate(ScalarOperator conjunct, Map<ColumnRefOperator, ConstantOperator> binding) {
+        ConstantOperator result = evaluateConstant(conjunct, binding);
+        return result == null ? null : !result.isNull() && result.getBoolean();
+    }
+
+    /**
+     * As {@link #evaluate}, but telling a SQL {@code NULL} result apart: the folded BOOLEAN constant, possibly
+     * {@code NULL}; {@code null} when it is indeterminate.
+     */
+    public static ConstantOperator evaluateConstant(ScalarOperator conjunct,
+                                                    Map<ColumnRefOperator, ConstantOperator> binding) {
         if (!isFoldSafe(conjunct)) {
             return null;
         }
@@ -187,7 +197,9 @@ public final class PartitionExpressionEvaluator {
             if (!boundInputsAgree(bound)) {
                 return null;
             }
-            return foldBound(bound);
+            ScalarOperator folded = foldConstants(bound);
+            return folded instanceof ConstantOperator constant && (constant.isNull() || constant.getType().isBoolean())
+                    ? constant : null;
         } catch (Exception e) {
             LOG.debug("partition expression not foldable: {}", conjunct, e);
             return null;
