@@ -36,6 +36,7 @@ import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSwitches;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.DataOperations;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.Metrics;
@@ -66,8 +67,9 @@ import java.util.stream.Collectors;
 
 /**
  * The row count of an Iceberg scan from the table version's metadata, without reading any manifest entry: over the
- * partitions of the {@link IcebergPartitionSummary} of the snapshot when it is published, otherwise over the manifests
- * of the snapshot's manifest list (whose partition summaries are coarser). Both are units with a row count, counted
+ * partitions of the {@link IcebergPartitionSummary} of the snapshot when it is published, or while it is built, of an
+ * earlier snapshot the scanned one only appended to (missing the rows appended since); otherwise over the manifests of
+ * the snapshot's manifest list (whose partition summaries are coarser). Both are units with a row count, counted
  * by the same rules.
  * <p>
  * Each partition conjunct is either owned by the count or left to the optimizer, never shared:
@@ -94,6 +96,8 @@ final class IcebergMetadataCount {
     private static final int DEADLINE_CHECK_INTERVAL = 1024;
     // what deciding one conjunct on one manifest costs (it binds an evaluator each time), rounded up
     private static final long NANOS_PER_MANIFEST_CONJUNCT = 2_000;
+    // the most snapshots the kept summary may be behind the scanned snapshot to be counted over in its place
+    private static final int MAX_SNAPSHOTS_BEHIND = 100;
     // the counts over manifest units, by table, snapshot and predicate
     private static final Cache<String, Count> MANIFEST_COUNTS = CacheBuilder.newBuilder()
             .maximumWeight(MAX_MANIFEST_COUNT_BYTES)
@@ -135,16 +139,23 @@ final class IcebergMetadataCount {
         long start = System.nanoTime();
         List<Candidate> candidates = candidates(request, table);
         String tableKey = IcebergPartitionSummary.tableKey(table.getUUID());
-        // the scans of one query count from one source: the summary published when the first of them asked, or the
-        // manifests
+        // the scans of one query count from one source: the summary of the snapshot when the first of them asked, else
+        // the kept summary of an earlier snapshot the scanned one only appended to, or the manifests
         Supplier<Optional<IcebergPartitionSummary>> lookup = () -> Optional.ofNullable(
                 store.published(tableKey, snapshot.snapshotId()) instanceof IcebergPartitionSummary published
-                        ? published : null);
+                        ? published
+                        : store.kept(tableKey) instanceof IcebergPartitionSummary kept
+                                && snapshotsBehind(nativeTable, kept, snapshot) > 0 ? kept : null);
         ExternalScanStatsCache queryCache = request.session() == null ? null
                 : request.session().getExternalScanStatsCache();
         IcebergPartitionSummary summary = (queryCache == null ? lookup.get()
                 : queryCache.pin("metadataCount:" + tableKey + "@" + snapshot.snapshotId(), lookup)).orElse(null);
-        if (summary == null) {
+        if (summary != null && summary.snapshotId != snapshot.snapshotId()) {
+            // misses the rows appended since: better than none until the summary of the snapshot is published
+            Tracers.record(Tracers.Module.EXTERNAL, trace + ".stale", "summary of snapshot " + summary.snapshotId
+                    + ", " + snapshotsBehind(nativeTable, summary, snapshot) + " snapshots behind");
+        }
+        if (summary == null || summary.snapshotId != snapshot.snapshotId()) {
             Snapshot current = nativeTable.currentSnapshot();
             if (ScanStatsSwitches.configuredIcebergPlanningBudgetMs() == 0) {
                 // a budget of 0 counts over the manifests only: a summary would never be read
@@ -160,7 +171,7 @@ final class IcebergMetadataCount {
             }
             // a single-table query that keeps the default statistics without metadata takes a count over partitions
             // only: the manifests are not read for it
-            if (ScanStatsSwitches.singleTableDefault(request)) {
+            if (summary == null && ScanStatsSwitches.singleTableDefault(request)) {
                 return null;
             }
         }
@@ -204,13 +215,16 @@ final class IcebergMetadataCount {
                 + (summary != null && summary.unsubtractedDeleteFiles > 0
                 ? ", " + summary.unsubtractedDeleteFiles + " position or equality delete files not subtracted" : ""));
 
+        // the identity values of an earlier snapshot's summary miss those appended since: reported as exact for the
+        // scanned snapshot they would override newer statistics, so none are reported
+        Map<Integer, Long> identityNdv = count.unit() == Unit.PARTITION && summary.snapshotId != snapshot.snapshotId()
+                ? Map.of() : count.identityNdv();
         Map<Integer, IcebergStatisticProvider.PuffinNdv> puffinNdv = IcebergStatisticProvider.readFreshPuffinNdvs(
                 table, request.columns(), request.session(), request.versionRange());
         Map<ColumnRefOperator, ColumnStatistic> columnStatistics = provider.buildFileLevelColumnStatistics(table,
-                request.columns(), request.session(), request.versionRange(), null, count.identityNdv(), puffinNdv);
+                request.columns(), request.session(), request.versionRange(), null, identityNdv, puffinNdv);
         Map<ColumnRefOperator, Statistics.VersionNdv> versionNdv = new HashMap<>(
-                IcebergStatisticProvider.versionDistinctValues(table, request.columns(), puffinNdv,
-                        count.identityNdv(), rows));
+                IcebergStatisticProvider.versionDistinctValues(table, request.columns(), puffinNdv, identityNdv, rows));
         // an applied `column = constant` leaves one value of the column in the scan
         applied.stream().filter(conjunct -> !estimated.contains(conjunct)).forEach(conjunct -> {
             ColumnRefOperator ref = equalityColumn(conjunct);
@@ -227,6 +241,26 @@ final class IcebergMetadataCount {
                 .addColumnStatistics(columnStatistics)
                 .setVersionDistinctValues(versionNdv)
                 .build();
+    }
+
+    /**
+     * How many snapshots the snapshot of {@code summary} is behind {@code snapshot} when the summary may be counted over
+     * in its place: it is an ancestor at most {@link #MAX_SNAPSHOTS_BEHIND} back, and every commit since only appended
+     * files or rewrote them, so the summary misses the rows appended since and counts none removed. -1 otherwise.
+     */
+    @VisibleForTesting
+    static int snapshotsBehind(org.apache.iceberg.Table table, IcebergPartitionSummary summary, Snapshot snapshot) {
+        int behind = 0;
+        Snapshot commit = snapshot;
+        while (commit != null && commit.snapshotId() != summary.snapshotId) {
+            if (behind == MAX_SNAPSHOTS_BEHIND || !(DataOperations.APPEND.equals(commit.operation())
+                    || DataOperations.REPLACE.equals(commit.operation()))) {
+                return -1;
+            }
+            behind++;
+            commit = commit.parentId() == null ? null : table.snapshot(commit.parentId());
+        }
+        return commit == null ? -1 : behind;
     }
 
     @VisibleForTesting

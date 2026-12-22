@@ -754,15 +754,6 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：1 つの外部テーブルのメタデータサマリーが保持できるパーティション数の上限。これより多いパーティションを持つテーブルはサマリーが構築されず、1 時間は再試行されません（この上限を引き上げると直ちに再試行されます）。そのスキャンはサマリーなしで推定されます。
 - 導入時期：-
 
-### `iceberg_partition_summary_incremental_build`
-
-- デフォルト：false
-- タイプ：Boolean
-- 単位：-
-- 変更可能：Yes
-- 説明：データ manifest を追加するだけの新しい Iceberg スナップショット（どちらのスナップショットにも delete manifest がない場合）で、前のスナップショットのパーティションサマリーを拡張し、追加された manifest のみを読み取るかどうか。無効の場合、毎回スナップショットのすべての manifest からサマリーを構築します。
-- 導入時期：-
-
 ### `paimon_scan_stats_planning_budget_ms`
 
 - デフォルト：-1
