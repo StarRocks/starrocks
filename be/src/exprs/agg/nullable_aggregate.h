@@ -1003,6 +1003,19 @@ public:
 
     void update_batch(FunctionContext* ctx, size_t chunk_size, size_t state_offset, const Column** columns,
                       AggDataPtr* states) const override {
+        if constexpr (IsVariadicBatchUpdateState<typename State::NestedState>) {
+            const Column* data_columns[ctx->get_num_args()];
+            if (chunk_size > 0 && unwrap_columns_without_null(ctx, columns, data_columns)) {
+                for (size_t i = 0; i < chunk_size; ++i) {
+                    this->data(states[i] + state_offset).is_null = false;
+                }
+                AggDataPtr first_state = states[0] + state_offset;
+                size_t nested_offset = this->data(first_state).mutable_nest_state() - first_state;
+                this->nested_function->update_batch(ctx, chunk_size, state_offset + nested_offset, data_columns,
+                                                    states);
+                return;
+            }
+        }
         for (size_t i = 0; i < chunk_size; ++i) {
             update(ctx, columns, states[i] + state_offset, i);
         }
@@ -1076,6 +1089,15 @@ public:
 
     void update_batch_single_state(FunctionContext* ctx, size_t chunk_size, const Column** columns,
                                    AggDataPtr __restrict state) const override {
+        if constexpr (IsVariadicBatchUpdateState<typename State::NestedState>) {
+            const Column* data_columns[ctx->get_num_args()];
+            if (chunk_size > 0 && unwrap_columns_without_null(ctx, columns, data_columns)) {
+                this->data(state).is_null = false;
+                this->nested_function->update_batch_single_state(ctx, chunk_size, data_columns,
+                                                                 this->data(state).mutable_nest_state());
+                return;
+            }
+        }
         for (size_t i = 0; i < chunk_size; ++i) {
             update(ctx, columns, state, i);
         }
@@ -1163,6 +1185,20 @@ public:
         }
         this->data(state).is_null = false;
         this->nested_function->retract(ctx, data_columns, this->data(state).mutable_nest_state(), row_num);
+    }
+
+private:
+    // Returns false if some row has a NULL argument; otherwise fills data_columns with what update() passes on.
+    static bool unwrap_columns_without_null(FunctionContext* ctx, const Column** columns, const Column** data_columns) {
+        for (size_t i = 0; i < ctx->get_num_args(); i++) {
+            if (columns[i]->only_null() || columns[i]->has_null()) {
+                return false;
+            }
+            data_columns[i] = columns[i]->is_nullable()
+                                      ? &down_cast<const NullableColumn*>(columns[i])->data_column_ref()
+                                      : columns[i];
+        }
+        return true;
     }
 };
 
