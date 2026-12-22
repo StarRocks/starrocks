@@ -780,6 +780,7 @@ All transaction metrics share the following labels:
 - Description: Total number of Stream Load requests.
 
 ##### SPLIT
+<<<<<<< HEAD:docs/en/administration/management/monitoring/metric_details/q-z.md
 
 ## `tablet_base_max_compaction_score`
 
@@ -956,3 +957,5 @@ All transaction metrics share the following labels:
 
 ## `writable_blocks_total (Deprecated)`
 
+=======
+>>>>>>> e480be6 ([Enhancement] Add per query timeout budget for sync statistics (#76611)):docs/en/administration/management/monitoring/metric_details/s.md
