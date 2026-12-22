@@ -796,11 +796,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Int
 - 単位：-
 - 変更可能：No
-<<<<<<< StarRocks
-- 説明：外部テーブルのメタデータサマリー（現在は Iceberg スナップショットのパーティションサマリーで、セッション変数 `enable_iceberg_metadata_count` が使用）をバックグラウンドで構築するスレッド数。スキャンをプランニングするスレッドや ANALYZE とは別です。
-=======
 - 説明：外部テーブルのメタデータサマリー（Iceberg スナップショット、Paimon スナップショット、または Delta Lake バージョンのパーティションサマリーで、スキャンの行数を数えるために使用）をバックグラウンドで構築するスレッド数。スキャンをプランニングするスレッドや ANALYZE とは別です。
->>>>>>> celerdata-enterprise
 - 導入時期：-
 
 ### `connector_metadata_summary_memory_ratio`

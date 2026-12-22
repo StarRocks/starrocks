@@ -16,19 +16,13 @@ package com.starrocks.connector.delta;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-<<<<<<< HEAD
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
-=======
 import com.starrocks.catalog.Column;
->>>>>>> 998e2c919ec... [Enhancement][RB-1306] Count Paimon and Delta Lake scan rows over an identity partition summary (#74811)
 import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.common.Pair;
 import com.starrocks.connector.hive.IHiveMetastore;
 import com.starrocks.connector.metastore.MetastoreTable;
-<<<<<<< HEAD
-import io.delta.kernel.data.ColumnarBatch;
-=======
 import com.starrocks.connector.statistics.IdentityPartitionCount;
 import com.starrocks.connector.statistics.IdentityPartitionSummary;
 import com.starrocks.sql.optimizer.Utils;
@@ -42,7 +36,7 @@ import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.VarcharType;
->>>>>>> 998e2c919ec... [Enhancement][RB-1306] Count Paimon and Delta Lake scan rows over an identity partition summary (#74811)
+import io.delta.kernel.data.ColumnarBatch;
 import io.delta.kernel.internal.SnapshotImpl;
 import io.delta.kernel.types.StructType;
 import org.apache.hadoop.conf.Configuration;

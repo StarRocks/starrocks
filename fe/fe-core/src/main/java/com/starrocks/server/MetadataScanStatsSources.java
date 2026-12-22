@@ -34,7 +34,6 @@ import com.starrocks.sql.optimizer.statistics.scan.PartitionRowsEstimate;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSources;
-import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSwitches;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -127,21 +126,9 @@ class MetadataScanStatsSources implements ScanStatsSources {
 
     @Override
     public long fileSourceBudgetMs(ScanStatsRequest request) {
-<<<<<<< HEAD
-        if (request.table() instanceof DeltaLakeTable) {
-            // Delta keeps its own budget (default -1, no limit).
-            return Config.delta_lake_scan_stats_planning_budget_ms;
-        }
-        if (request.table() instanceof PaimonTable) {
-            // Paimon keeps its own budget (default -1, no limit): its split count was not bounded before.
-            return Config.paimon_scan_stats_planning_budget_ms;
-        }
-        return ScanStatsSwitches.configuredFileSourceBudgetMs();
-=======
         // each format keeps its own budget; 0 for one without a file-level source
         return metadataMgr.getOptionalMetadata(request.catalogName())
                 .map(metadata -> metadata.fileStatisticsBudgetMs(request.table())).orElse(0L);
->>>>>>> 998e2c919ec... [Enhancement][RB-1306] Count Paimon and Delta Lake scan rows over an identity partition summary (#74811)
     }
 
     @Override

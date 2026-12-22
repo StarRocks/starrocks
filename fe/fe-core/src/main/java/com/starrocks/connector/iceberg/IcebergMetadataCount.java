@@ -18,7 +18,6 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.starrocks.catalog.IcebergTable;
-import com.starrocks.common.Config;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.connector.iceberg.cost.IcebergStatisticProvider;
 import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
@@ -274,9 +273,9 @@ final class IcebergMetadataCount {
     }
 
     // iceberg_scan_stats_planning_budget_ms, the planning budget of the count; the deprecated
-    // external_scan_stats_planning_budget_ms does not apply
+    // external_scan_stats_planning_budget_ms still applies while it is at its default
     static long planningBudgetMs() {
-        return Config.iceberg_scan_stats_planning_budget_ms;
+        return ScanStatsSwitches.configuredIcebergPlanningBudgetMs();
     }
 
     @VisibleForTesting

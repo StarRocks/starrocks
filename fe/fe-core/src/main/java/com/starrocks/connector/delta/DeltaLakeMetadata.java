@@ -297,7 +297,6 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
      */
     @VisibleForTesting
     static IdentityPartitionSummary buildPartitionSummary(DeltaLakeTable table, long version) {
-        DeltaScanContext context = DeltaScanContext.of(table);
         List<String> partitionColumns = table.getPartitionColumnNames();
         Type[] types = new Type[partitionColumns.size()];
         for (int i = 0; i < types.length; i++) {
@@ -307,8 +306,8 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         IdentityPartitionSummary.Builder builder =
                 new IdentityPartitionSummary.Builder(version, partitionColumns, () -> Thread.interrupted());
         try (CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> files =
-                ((DeltaLakeEngine) context.engine()).withFileSystemAccess(scanFiles(context, null, false,
-                        ScanStatsDeadline.NONE, Math.max(1, defaultRowSize(table))))) {
+                ((DeltaLakeEngine) table.getDeltaEngine()).withFileSystemAccess(
+                        scanFiles(table, null, false, ScanStatsDeadline.NONE))) {
             while (files.hasNext()) {
                 if (Thread.currentThread().isInterrupted()) {
                     throw new IllegalStateException("cancelled");

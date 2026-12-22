@@ -806,11 +806,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Type: Int
 - Unit: -
 - Is mutable: No
-<<<<<<< StarRocks
-- Description: The threads that build the metadata summaries of external tables (currently the partition summary of an Iceberg snapshot, used by the session variable `enable_iceberg_metadata_count`) in the background, apart from the threads that plan scans and from ANALYZE.
-=======
 - Description: The threads that build the metadata summaries of external tables (the partition summary of an Iceberg snapshot, a Paimon snapshot or a Delta Lake version, used to count the rows of a scan) in the background, apart from the threads that plan scans and from ANALYZE.
->>>>>>> celerdata-enterprise
 - Introduced in: -
 
 ### `connector_metadata_summary_memory_ratio`

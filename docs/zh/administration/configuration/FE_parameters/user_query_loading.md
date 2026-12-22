@@ -805,11 +805,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Int
 - 单位: -
 - 是否可变: No
-<<<<<<< StarRocks
-- 描述: 在后台构建外表元数据汇总（目前是 Iceberg snapshot 的分区汇总，供会话变量 `enable_iceberg_metadata_count` 使用）的线程数，与规划扫描的线程和 ANALYZE 分开。
-=======
 - 描述: 在后台构建外表元数据汇总（Iceberg snapshot、Paimon snapshot 或 Delta Lake 版本的分区汇总，用于计算扫描的行数）的线程数，与规划扫描的线程和 ANALYZE 分开。
->>>>>>> celerdata-enterprise
 - 引入版本: -
 
 ### `connector_metadata_summary_memory_ratio`
