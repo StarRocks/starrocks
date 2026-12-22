@@ -41,7 +41,11 @@ public class PhysicalCTEConsumeOperator extends PhysicalOperator {
 
     private final Map<Integer, ScalarOperator> globalDictsExpr;
 
+<<<<<<< HEAD
     public PhysicalCTEConsumeOperator(int cteId, Map<ColumnRefOperator, ScalarOperator> cteOutputColumnRefMap,
+=======
+    public PhysicalCTEConsumeOperator(int cteId, Map<ColumnRefOperator, ColumnRefOperator> cteOutputColumnRefMap,
+>>>>>>> 71e9b33 ([Enhancement] Implemneting suport for dictification for CTEConsume and CTEProduce operators (#71169))
                                       long limit, ScalarOperator predicate, Projection projection,
                                       Map<Integer, ScalarOperator> globalDictExprs) {
         super(OperatorType.PHYSICAL_CTE_CONSUME);

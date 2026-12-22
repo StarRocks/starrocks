@@ -44,7 +44,11 @@ public class CTEConsumerReuseImplementationRule extends ImplementationRule {
         Map<ColumnRefOperator, ScalarOperator> cteOutputColumnRefMap =
                 Maps.newHashMap(logical.getCteOutputColumnRefMap());
         PhysicalCTEConsumeOperator consume =
+<<<<<<< HEAD
                 new PhysicalCTEConsumeOperator(logical.getCteId(), cteOutputColumnRefMap,
+=======
+                new PhysicalCTEConsumeOperator(logical.getCteId(), logical.getCteOutputColumnRefMap(),
+>>>>>>> 71e9b33 ([Enhancement] Implemneting suport for dictification for CTEConsume and CTEProduce operators (#71169))
                         logical.getLimit(), logical.getPredicate(), logical.getProjection(), Map.of());
         return Lists.newArrayList(OptExpression.create(consume));
     }
