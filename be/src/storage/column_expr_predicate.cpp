@@ -32,7 +32,9 @@ std::optional<InvertedIndexQueryType> choose_inverted_index_query_type(bool vali
     // fall back to the canonical LIKE engine (correct, just not accelerated): the
     // builtin index could match '_' with a custom matcher, but CLucene WildcardQuery
     // has no escape and can't faithfully handle a literal '?'/'*'.
-    if (valid_like && pattern.find('_') != std::string_view::npos) {
+    // Neither index implements LIKE's escape character either: '\%' is a literal '%' for LIKE, but the index reads
+    // a literal backslash and a wildcard, so a pattern with a backslash falls back as well.
+    if (valid_like && pattern.find_first_of("_\\") != std::string_view::npos) {
         return std::nullopt;
     }
     bool has_wildcard = pattern.find('%') != std::string_view::npos;
@@ -349,6 +351,32 @@ Status ColumnExprPredicate::seek_inverted_index(const std::string& column_name, 
     DCHECK(like_target != nullptr);
     ASSIGN_OR_RETURN(auto literal_col, like_target->evaluate_checked(_expr_ctxs[0], nullptr));
     Slice padded_value(literal_col->get(0).get_slice());
+<<<<<<< HEAD:be/src/storage/column_expr_predicate.cpp
+=======
+    // MATCH an empty string should always return empty set.
+    if (padded_value.empty()) {
+        return std::nullopt;
+    }
+    std::string str_v = padded_value.to_string();
+
+    auto query_type_opt = choose_inverted_index_query_type(valid_like, valid_match, expr->op(), str_v);
+    if (!query_type_opt) {
+        // A LIKE pattern containing '_' or a backslash is not pushed down (see
+        // choose_inverted_index_query_type); fall back to the canonical LIKE engine.
+        return Status::NotSupported("LIKE pattern is not pushed down to the inverted index");
+    }
+    InvertedIndexQueryType query_type = *query_type_opt;
+    if (query_type == InvertedIndexQueryType::MATCH_PHRASE_QUERY) {
+        if (iterator->is_untokenized()) {
+            return Status::NotSupported("MATCH_PHRASE needs a tokenized GIN index");
+        }
+        // No GIN index keeps term positions (the CLucene writer writes no .prx file), so the index can only tell
+        // which rows hold every term of the phrase: a superset of the rows that match, which the caller checks
+        // row by row (is_answered_exactly_by_inverted_index).
+        query_type = InvertedIndexQueryType::MATCH_ALL_QUERY;
+    }
+
+>>>>>>> f0b5290 ([BugFix] Do not push LIKE patterns with an escape character down to the inverted index (#86775)):be/src/storage_primitive/column_expr_predicate.cpp
     roaring::Roaring roaring;
     // An empty MATCH literal has no postings. Apply negation and NULL handling
     // below even in that case, so NOT MATCH '' keeps all non-null rows.
