@@ -440,6 +440,64 @@ public class HiveMetadataTest {
         });
     }
 
+    private TSinkCommitInfo appendCommitInfo() {
+        THiveFileInfo fileInfo = new THiveFileInfo();
+        fileInfo.setFile_name("myfile.parquet");
+        fileInfo.setPartition_path("hdfs://127.0.0.1:10000/tmp/starrocks/queryid/col1=2");
+        fileInfo.setRecord_count(10);
+        fileInfo.setFile_size_in_bytes(100);
+        TSinkCommitInfo commitInfo = new TSinkCommitInfo();
+        commitInfo.setStaging_dir("hdfs://127.0.0.1:10000/tmp/starrocks/queryid");
+        commitInfo.setIs_overwrite(false);
+        commitInfo.setHive_file_info(fileInfo);
+        return commitInfo;
+    }
+
+    @Test
+    public void testFinishSinkLogsCleanupFailureAfterCommit() {
+        // The files and the metastore change are published once the commit succeeds: a failure of the cleanup
+        // after it must not fail the statement, whose caller would then delete the published files
+        new MockUp<HiveMetastoreOperations>() {
+            @Mock
+            public boolean partitionExists(Table table, List<String> partitionValues) {
+                return true;
+            }
+        };
+        new MockUp<HiveCommitter>() {
+            @Mock
+            public void commit(List<PartitionUpdate> partitionUpdates) {
+                throw new StarRocksConnectorException("staging dir cleanup failed");
+            }
+
+            @Mock
+            public boolean isCommitted() {
+                return true;
+            }
+        };
+
+        Assertions.assertDoesNotThrow(() ->
+                hiveMetadata.finishSink("hive_db", "hive_table", Lists.newArrayList(appendCommitInfo()), null));
+    }
+
+    @Test
+    public void testFinishSinkRethrowsCommitFailure() {
+        new MockUp<HiveMetastoreOperations>() {
+            @Mock
+            public boolean partitionExists(Table table, List<String> partitionValues) {
+                return true;
+            }
+        };
+        new MockUp<HiveCommitter>() {
+            @Mock
+            public void commit(List<PartitionUpdate> partitionUpdates) {
+                throw new StarRocksConnectorException("commit refused");
+            }
+        };
+
+        assertThrows(StarRocksConnectorException.class, () ->
+                hiveMetadata.finishSink("hive_db", "hive_table", Lists.newArrayList(appendCommitInfo()), null));
+    }
+
     @Test
     public void testAbortSink() {
         TSinkCommitInfo tSinkCommitInfo = new TSinkCommitInfo();

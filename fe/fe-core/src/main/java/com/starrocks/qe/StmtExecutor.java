@@ -3451,6 +3451,9 @@ public class StmtExecutor {
         long estimateScanFileSize = 0;
         TransactionStatus txnStatus = TransactionStatus.ABORTED;
         boolean insertError = false;
+        // Whether a failure may still delete the files an external file-system sink wrote. Cleared once the
+        // table may reference them: the publication is done, or its outcome can be unknown.
+        boolean externalSinkAbortable = true;
         String trackingSql = "";
         try {
             coord = getCoordinatorFactory().createInsertScheduler(
@@ -3594,8 +3597,14 @@ public class StmtExecutor {
                             TransactionCommitFailedException.FILTER_DATA_ERR + ", tracking sql = " + trackingSql,
                             coord == null ? Collections.emptyList() : coord.getCommitInfos(),
                             coord == null ? Collections.emptyList() : coord.getFailInfos());
-                } else if (targetTable instanceof SystemTable || targetTable.isHiveTable() ||
-                        targetTable.isIcebergTable() ||
+                } else if (targetTable.isHiveTable() || targetTable.isIcebergTable()) {
+                    try {
+                        abortExternalSink(targetTable, catalogName, dbName, tableName);
+                    } catch (Exception abortException) {
+                        // Keep the quality failure as the user-visible error
+                        LOG.warn("Cannot clean up the files of a filtered write", abortException);
+                    }
+                } else if (targetTable instanceof SystemTable ||
                         targetTable.isTableFunctionTable() || targetTable.isBlackHoleTable()) {
                     // schema table does not need txn
                 } else {
@@ -3645,8 +3654,10 @@ public class StmtExecutor {
                 // schema table does not need txn
                 txnStatus = TransactionStatus.VISIBLE;
             } else if (targetTable.isIcebergTable()) {
-                // TODO(stephen): support abort interface and delete data files when aborting.
                 List<TSinkCommitInfo> commitInfos = coord.getSinkCommitInfos();
+                // A failed Iceberg commit can leave the outcome unknown, and the connector cleans up the files
+                // of a commit it knows failed
+                externalSinkAbortable = false;
 
                 DataSink dataSink = execPlan.getFragments().get(0).getSink();
                 if (dataSink instanceof IcebergDeleteSink deleteSink) {
@@ -3692,6 +3703,8 @@ public class StmtExecutor {
                 }
                 context.getGlobalStateMgr().getMetadataMgr()
                         .finishSink(catalogName, dbName, tableName, commitInfos, null);
+                // The Hive committer rolls back a commit that fails; once it returns, the files are published
+                externalSinkAbortable = false;
                 txnStatus = TransactionStatus.VISIBLE;
                 label = "FAKE_HIVE_SINK_LABEL";
             } else if (targetTable.isTableFunctionTable()) {
@@ -3783,8 +3796,9 @@ public class StmtExecutor {
                             coord == null ? Collections.emptyList() : coord.getCommitInfos(),
                             coord == null ? Collections.emptyList() : coord.getFailInfos());
                 } else if (targetTable.isExternalTableWithFileSystem()) {
-                    GlobalStateMgr.getCurrentState().getMetadataMgr().abortSink(
-                            catalogName, dbName, tableName, coord.getSinkCommitInfos());
+                    if (externalSinkAbortable) {
+                        abortExternalSink(targetTable, catalogName, dbName, tableName);
+                    }
                     recordExternalSinkFailure(targetTable, dmlType, t);
                 } else if (targetTable.isTableFunctionTable() || targetTable.isBlackHoleTable()) {
                     // INSERT INTO FILES(...) (table function) and black hole tables begin no FE txn
@@ -3873,6 +3887,12 @@ public class StmtExecutor {
 
         // filterRows may be overflow when to convert it into int, use `saturatedCast` to avoid overflow
         context.getState().setOk(loadedRows, Ints.saturatedCast(filteredRows), sb.toString());
+    }
+
+    // Deletes the files this statement wrote. Only before the sink is committed: the table references them after.
+    private void abortExternalSink(Table targetTable, String catalogName, String dbName, String tableName) {
+        GlobalStateMgr.getCurrentState().getMetadataMgr().abortSink(catalogName, targetTable, dbName, tableName,
+                coord == null ? Collections.emptyList() : coord.getSinkCommitInfos());
     }
 
     private void recordExternalSinkFailure(Table targetTable, DmlType dmlType, Throwable t) {

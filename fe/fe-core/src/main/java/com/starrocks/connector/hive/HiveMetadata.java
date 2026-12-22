@@ -529,7 +529,17 @@ public class HiveMetadata implements ConnectorMetadata {
         String writeType = isOverwrite ? "overwrite" : "insert";
         long startMs = System.currentTimeMillis();
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "HIVE.SINK.commit")) {
-            committer.commit(partitionUpdates);
+            try {
+                committer.commit(partitionUpdates);
+            } catch (RuntimeException e) {
+                if (!committer.isCommitted()) {
+                    throw e;
+                }
+                // The change is published: failing the statement now would make the caller abort the sink and
+                // delete files the table already references.
+                LOG.warn("Hive sink on {}.{} committed, but the cleanup after the commit failed",
+                        dbName, tableName, e);
+            }
             long totalRows = partitionUpdates.stream().mapToLong(PartitionUpdate::getRowCount).sum();
             long totalBytes = partitionUpdates.stream().mapToLong(PartitionUpdate::getTotalSizeInBytes).sum();
             long totalFiles = partitionUpdates.stream().mapToLong(PartitionUpdate::getFileCount).sum();

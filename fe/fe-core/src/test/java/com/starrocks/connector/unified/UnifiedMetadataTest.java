@@ -249,6 +249,40 @@ public class UnifiedMetadataTest {
     }
 
     @Test
+    public void testAbortSinkRoutesToTableConnector() {
+        // Without the route the default no-op would leave the files of a failed write behind
+        new Expectations() {
+            {
+                hiveMetadata.getTable((ConnectContext) any, "test_db", "hive_tbl");
+                result = null;
+                times = 1;
+
+                hiveMetadata.abortSink("test_db", "hive_tbl", ImmutableList.of());
+                times = 1;
+            }
+        };
+
+        unifiedMetadata.abortSink("test_db", "hive_tbl", ImmutableList.of());
+    }
+
+    @Test
+    public void testAbortSinkWithTableRoutesByItsTypeWithoutLookup() {
+        // The written table decides the connector: the name may no longer resolve, or resolve to another format
+        Table table = new IcebergTable();
+        new Expectations() {
+            {
+                icebergMetadata.abortSink(table, "test_db", "test_tbl", ImmutableList.of());
+                times = 1;
+
+                hiveMetadata.getTable((ConnectContext) any, (String) any, (String) any);
+                times = 0;
+            }
+        };
+
+        unifiedMetadata.abortSink(table, "test_db", "test_tbl", ImmutableList.of());
+    }
+
+    @Test
     public void testRouteToIcebergConnector(@Mocked HiveTable hiveTable) throws DdlException {
         Table icebergTable = new IcebergTable();
 
