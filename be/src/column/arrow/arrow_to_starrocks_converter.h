@@ -50,6 +50,11 @@ struct ArrowConvertContext {
     std::string current_file;
     std::string current_column_name;
     size_t current_type_length = 0;
+    // Optional byte-length ceiling applied exclusively to TYPE_CHAR and TYPE_VARCHAR
+    // conversions (both top-level and nested leaves inside ARRAY/MAP/STRUCT). When > 0,
+    // overrides both current_type_length and binary_max_length<LT> without affecting
+    // TYPE_VARBINARY.
+    size_t string_max_length = 0;
     int error_message_counter = 0;
     ErrorReporter report_error_message = nullptr;
 

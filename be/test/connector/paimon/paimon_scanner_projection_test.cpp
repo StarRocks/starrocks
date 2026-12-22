@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <arrow/builder.h>
 #include <arrow/testing/builder.h>
 #include <arrow/testing/gtest_util.h>
 #include <gtest/gtest.h>
@@ -207,6 +208,116 @@ TEST_F(PaimonScannerProjectionTest, nested_multibyte_strings_preserve_values_and
     ASSERT_EQ(1, second->num_rows());
     ASSERT_TRUE(second->get_column_by_slot_id(1)->is_null(0));
     ASSERT_EQ(2, scanner._app_stats.raw_rows_read);
+}
+
+TEST_F(PaimonScannerProjectionTest, nested_char_preserves_multibyte_values_exceeding_max_char_bytes) {
+    // 86 UTF-8 Chinese characters = 258 bytes > TypeDescriptor::MAX_CHAR_LENGTH (255),
+    // which is valid for Paimon CHAR(100).
+    std::string long_char;
+    long_char.reserve(86 * 3);
+    for (int i = 0; i < 86; ++i) long_char += "中";
+    ASSERT_GT(long_char.size(), static_cast<size_t>(TypeDescriptor::MAX_CHAR_LENGTH));
+
+    auto text = arrow::utf8();
+    auto list = arrow::list(text);
+    auto map = arrow::map(text, text);
+    auto type = arrow::struct_({arrow::field("s", text), arrow::field("a", list), arrow::field("m", map)});
+
+    std::string json = R"([{"s":")" + long_char + R"(","a":[")" + long_char + R"(",null],"m":[[")" + long_char +
+                       R"(",")" + long_char + R"("]]},null])";
+    auto array = arrow::ArrayFromJSON(type, json);
+
+    TypeDescriptor char_leaf = TypeDescriptor::create_char_type(100);
+    TypeDescriptor projected_list(TYPE_ARRAY);
+    projected_list.children = {char_leaf};
+    TypeDescriptor projected_map(TYPE_MAP);
+    projected_map.children = {char_leaf, char_leaf};
+    TypeDescriptor projected(TYPE_STRUCT);
+    projected.field_names = {"s", "a", "m"};
+    projected.children = {char_leaf, projected_list, projected_map};
+
+    SlotDescriptor slot(1, "v", projected);
+    HdfsScannerContext context;
+    PaimonScanner scanner;
+    prepare(&scanner, &context, &slot, type, array);
+
+    ChunkPtr first;
+    ASSERT_TRUE(scanner.do_get_next(nullptr, &first).ok());
+    ASSERT_EQ(1, first->num_rows());
+    const auto row = first->get_column_by_slot_id(1)->get(0).get_struct();
+    ASSERT_EQ(long_char, row[0].get_slice().to_string());
+    const auto elements = row[1].get_array();
+    ASSERT_EQ(2, elements.size());
+    ASSERT_EQ(long_char, elements[0].get_slice().to_string());
+    ASSERT_TRUE(elements[1].is_null());
+    const auto entries = row[2].get_map();
+    ASSERT_EQ(1, entries.size());
+    ASSERT_EQ(long_char, std::get<Slice>(entries.begin()->first).to_string());
+    ASSERT_EQ(long_char, entries.begin()->second.get_slice().to_string());
+
+    ChunkPtr second;
+    ASSERT_TRUE(scanner.do_get_next(nullptr, &second).ok());
+    ASSERT_EQ(1, second->num_rows());
+    ASSERT_TRUE(second->get_column_by_slot_id(1)->is_null(0));
+}
+
+TEST_F(PaimonScannerProjectionTest, nested_varchar_preserves_large_external_values) {
+    const int characters = TypeDescriptor::MAX_VARCHAR_LENGTH / 3 + 1;
+    std::string large_text;
+    large_text.reserve(characters * 3);
+    for (int i = 0; i < characters; ++i) large_text += "中";
+    ASSERT_GT(large_text.size(), static_cast<size_t>(TypeDescriptor::MAX_VARCHAR_LENGTH));
+
+    auto str_field_builder = std::make_shared<arrow::StringBuilder>();
+    ASSERT_TRUE(str_field_builder->Append(large_text).ok());
+
+    auto list_elem_builder = std::make_shared<arrow::StringBuilder>();
+    auto list_builder = std::make_shared<arrow::ListBuilder>(arrow::default_memory_pool(), list_elem_builder);
+    ASSERT_TRUE(list_builder->Append().ok());
+    ASSERT_TRUE(list_elem_builder->Append(large_text).ok());
+
+    auto map_key_builder = std::make_shared<arrow::StringBuilder>();
+    auto map_val_builder = std::make_shared<arrow::StringBuilder>();
+    auto map_builder =
+            std::make_shared<arrow::MapBuilder>(arrow::default_memory_pool(), map_key_builder, map_val_builder);
+    ASSERT_TRUE(map_builder->Append().ok());
+    ASSERT_TRUE(map_key_builder->Append(large_text).ok());
+    ASSERT_TRUE(map_val_builder->Append(large_text).ok());
+
+    auto type = arrow::struct_({arrow::field("s", arrow::utf8()), arrow::field("a", arrow::list(arrow::utf8())),
+                                arrow::field("m", arrow::map(arrow::utf8(), arrow::utf8()))});
+    arrow::StructBuilder struct_builder(type, arrow::default_memory_pool(),
+                                        {str_field_builder, list_builder, map_builder});
+    ASSERT_TRUE(struct_builder.Append().ok());
+    std::shared_ptr<arrow::Array> array;
+    ASSERT_TRUE(struct_builder.Finish(&array).ok());
+
+    TypeDescriptor varchar_leaf = TypeDescriptor::create_varchar_type(10);
+    TypeDescriptor projected_list(TYPE_ARRAY);
+    projected_list.children = {varchar_leaf};
+    TypeDescriptor projected_map(TYPE_MAP);
+    projected_map.children = {varchar_leaf, varchar_leaf};
+    TypeDescriptor projected(TYPE_STRUCT);
+    projected.field_names = {"s", "a", "m"};
+    projected.children = {varchar_leaf, projected_list, projected_map};
+
+    SlotDescriptor slot(1, "v", projected);
+    HdfsScannerContext context;
+    PaimonScanner scanner;
+    prepare(&scanner, &context, &slot, type, array);
+
+    ChunkPtr chunk;
+    ASSERT_TRUE(scanner.do_get_next(nullptr, &chunk).ok());
+    ASSERT_EQ(1, chunk->num_rows());
+    const auto row = chunk->get_column_by_slot_id(1)->get(0).get_struct();
+    ASSERT_EQ(large_text, row[0].get_slice().to_string());
+    const auto elements = row[1].get_array();
+    ASSERT_EQ(1, elements.size());
+    ASSERT_EQ(large_text, elements[0].get_slice().to_string());
+    const auto entries = row[2].get_map();
+    ASSERT_EQ(1, entries.size());
+    ASSERT_EQ(large_text, std::get<Slice>(entries.begin()->first).to_string());
+    ASSERT_EQ(large_text, entries.begin()->second.get_slice().to_string());
 }
 
 TEST_F(PaimonScannerProjectionTest, binary_bounds_remain_in_bytes) {
