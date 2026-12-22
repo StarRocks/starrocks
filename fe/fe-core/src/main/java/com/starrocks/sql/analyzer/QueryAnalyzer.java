@@ -224,6 +224,14 @@ public class QueryAnalyzer {
         new Visitor().process(node, parent);
     }
 
+    private static final class ViewColumnCountMismatchException extends SemanticException {
+        private ViewColumnCountMismatchException(TableName viewName, int schemaColumnCount, int queryColumnCount) {
+            super("View %s has %d columns in its schema, but its query returns %d columns. " +
+                    "Update the view definition or schema",
+                    viewName, schemaColumnCount, queryColumnCount);
+        }
+    }
+
     private static class JdbcQueryTableFunctionName {
         private final String catalogName;
 
@@ -1813,9 +1821,8 @@ public class QueryAnalyzer {
             Scope queryOutputScope;
             try {
                 queryOutputScope = process(node.getQueryStatement(), scope);
-            } catch (CyclicViewException e) {
-                // Let the cycle error surface as-is; re-wrapping it at every enclosing view would
-                // bury the real reason behind a misleading "references invalid table(s)" prefix.
+            } catch (CyclicViewException | ViewColumnCountMismatchException e) {
+                // Preserve the diagnostic from the failing view when expanding enclosing views.
                 throw e;
             } catch (SemanticException e) {
                 throw new SemanticException("View " + node.getName() + " references invalid table(s) or column(s) or " +
@@ -1829,10 +1836,17 @@ public class QueryAnalyzer {
             }
 
             View view = node.getView();
+            List<Column> viewSchema = view.getBaseSchema();
+            RelationFields queryOutputFields = queryOutputScope.getRelationFields();
+            // The view can expose a prefix of its query output, for example after a source column is appended.
+            if (queryOutputFields.size() < viewSchema.size()) {
+                throw new ViewColumnCountMismatchException(node.getName(), viewSchema.size(), queryOutputFields.size());
+            }
+
             List<Field> fields = Lists.newArrayList();
-            for (int i = 0; i < view.getBaseSchema().size(); ++i) {
-                Column column = view.getBaseSchema().get(i);
-                Field originField = queryOutputScope.getRelationFields().getFieldByIndex(i);
+            for (int i = 0; i < viewSchema.size(); ++i) {
+                Column column = viewSchema.get(i);
+                Field originField = queryOutputFields.getFieldByIndex(i);
                 // A view can specify its column names optionally, if column names are absent,
                 // the output names of the queryRelation is used as the names of the view schema,
                 // so column names in view's schema are always correct. Using originField.getName
