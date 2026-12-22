@@ -277,6 +277,45 @@ public class ListPartitionPrunerTest {
         Assertions.assertTrue(plainPruner.getNoEvalConjuncts().isEmpty());
     }
 
+    @Test
+    public void testCastIsNotNullKeepsPredicateForExecution() throws AnalysisException {
+        // CAST(s AS INT) IS NOT NULL prunes only the NULL partitions, keeping 'hello' whose cast is NULL, so the
+        // predicate must stay in noEvalConjuncts for execution, alone or inside AND / OR
+        stringColumn = new ColumnRefOperator(3, VarcharType.VARCHAR, "s", true);
+        CastOperator castToInt = new CastOperator(IntegerType.INT, stringColumn);
+        ScalarOperator castIsNotNull = new IsNullPredicateOperator(true, castToInt);
+        ScalarOperator plain = new BinaryPredicateOperator(BinaryType.EQ, stringColumn,
+                ConstantOperator.createVarchar("3"));
+        ScalarOperator and = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND,
+                castIsNotNull, new BinaryPredicateOperator(BinaryType.NE, stringColumn,
+                ConstantOperator.createVarchar("1")));
+        ScalarOperator or = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR,
+                castIsNotNull, plain);
+        for (ScalarOperator conjunct : List.of(castIsNotNull, and, or)) {
+            ListPartitionPruner pruner = new ListPartitionPruner(
+                    Map.of(stringColumn, uncastableValues()), Map.of(stringColumn, Set.of(4L)), List.of(conjunct),
+                    null);
+            List<Long> pruned = pruner.prune();
+            Assertions.assertNotNull(pruned, conjunct.toString());
+            Assertions.assertFalse(pruned.contains(4L), conjunct.toString());
+            Assertions.assertEquals(List.of(conjunct), pruner.getNoEvalConjuncts(), conjunct.toString());
+        }
+        // the bare column IS NOT NULL is exact
+        ListPartitionPruner bareNotNullPruner = new ListPartitionPruner(
+                Map.of(stringColumn, uncastableValues()), Map.of(stringColumn, Set.of(4L)),
+                List.of(new IsNullPredicateOperator(true, stringColumn)), null);
+        Assertions.assertEquals(Set.of(1L, 2L, 3L), new HashSet<>(bareNotNullPruner.prune()));
+        Assertions.assertTrue(bareNotNullPruner.getNoEvalConjuncts().isEmpty());
+    }
+
+    private static ConcurrentNavigableMap<LiteralExpr, Set<Long>> uncastableValues() {
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> values = new ConcurrentSkipListMap<>();
+        values.put(new StringLiteral("hello"), Sets.newHashSet(1L));
+        values.put(new StringLiteral("1"), Sets.newHashSet(2L));
+        values.put(new StringLiteral("3"), Sets.newHashSet(3L));
+        return values;
+    }
+
     private ListPartitionPruner uncastablePruner(ScalarOperator predicate) {
         ConcurrentNavigableMap<LiteralExpr, Set<Long>> values = new ConcurrentSkipListMap<>();
         values.put(new StringLiteral("hello"), Sets.newHashSet(1L));

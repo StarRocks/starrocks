@@ -512,8 +512,11 @@ public class ListPartitionPruner implements PartitionPruner {
             matches = evalBinaryPredicate((BinaryPredicateOperator) operator, unconverted);
         } else if (operator instanceof InPredicateOperator) {
             matches = evalInPredicate((InPredicateOperator) operator, unconverted);
-        } else if (operator instanceof IsNullPredicateOperator) {
-            matches = evalIsNullPredicate((IsNullPredicateOperator) operator);
+        } else if (operator instanceof IsNullPredicateOperator isNull) {
+            matches = evalIsNullPredicate(isNull);
+            // CAST(col AS t) IS NOT NULL prunes only the NULL partitions and keeps those whose value the cast turns
+            // into NULL, as CAST('abc' AS INT), so their rows still need the predicate at execution
+            existNoEval = isNull.isNotNull() && !isNull.getChild(0).isColumnRef();
         } else if (operator instanceof CompoundPredicateOperator) {
             Pair<Set<Long>, Boolean> matchesPair = evalCompoundPredicate((CompoundPredicateOperator) operator);
             matches = matchesPair.first;
