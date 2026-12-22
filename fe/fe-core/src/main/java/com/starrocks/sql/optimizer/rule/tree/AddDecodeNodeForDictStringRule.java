@@ -360,6 +360,7 @@ public class AddDecodeNodeForDictStringRule implements TreeRewriteRule {
                             .setOp(newTopN)
                             .setInputs(Lists.newArrayList(newChildExpr))
                             .setStatistics(optExpression.getStatistics())
+                            .setOutputProperty(optExpression.getOutputProperty())
                             .setLogicalProperty(rewriteLogicProperty(optExpression.getLogicalProperty(),
                                     context.stringColumnIdToDictColumnIds))
                             .setCost(optExpression.getCost());
@@ -504,13 +505,10 @@ public class AddDecodeNodeForDictStringRule implements TreeRewriteRule {
                             .setLogicalProperty(rewriteLogicProperty(optExpression.getLogicalProperty(),
                                     context.stringColumnIdToDictColumnIds))
                             .setStatistics(optExpression.getStatistics())
+                            // Dictionary encoding does not move rows: the scan keeps its distribution
+                            .setOutputProperty(optExpression.getOutputProperty())
                             .setCost(optExpression.getCost());
-                    OptExpression rewritten = builder.build();
-                    if (scanOperator.isGroupedRangeScan()) {
-                        // Dictionary encoding leaves the numeric grouping columns and their ownership unchanged.
-                        rewritten.setOutputProperty(optExpression.getOutputProperty());
-                    }
-                    return visitProjectionAfter(rewritten, context);
+                    return visitProjectionAfter(builder.build(), context);
                 }
             }
             return visitProjectionAfter(optExpression, context);
@@ -904,6 +902,7 @@ public class AddDecodeNodeForDictStringRule implements TreeRewriteRule {
                             .setOp(newAggOper)
                             .setInputs(Lists.newArrayList(newChildExpr))
                             .setStatistics(aggExpr.getStatistics())
+                            .setOutputProperty(aggExpr.getOutputProperty())
                             .setCost(aggExpr.getCost())
                             .setLogicalProperty(rewriteLogicProperty(aggExpr.getLogicalProperty(),
                                     context.stringColumnIdToDictColumnIds));
@@ -939,6 +938,7 @@ public class AddDecodeNodeForDictStringRule implements TreeRewriteRule {
                             .setOp(newExchangeOper)
                             .setInputs(Lists.newArrayList(newChildExpr))
                             .setStatistics(exchangeExpr.getStatistics())
+                            .setOutputProperty(exchangeExpr.getOutputProperty())
                             .setCost(exchangeExpr.getCost())
                             .setLogicalProperty(rewriteLogicProperty(exchangeExpr.getLogicalProperty(),
                                     context.stringColumnIdToDictColumnIds));
@@ -1076,6 +1076,8 @@ public class AddDecodeNodeForDictStringRule implements TreeRewriteRule {
                 .setOp(decodeOperator)
                 .setInputs(Lists.newArrayList(childExpr))
                 .setStatistics(childExpr.get(0).getStatistics())
+                // decoding does not move rows, so the distribution is still the child's
+                .setOutputProperty(childExpr.get(0).getOutputProperty())
                 .setCost(childExpr.get(0).getCost())
                 .setLogicalProperty(
                         DecodeVisitor.rewriteLogicProperty(decodeProperty, decodeOperator.getDictIdToStringsId()));
