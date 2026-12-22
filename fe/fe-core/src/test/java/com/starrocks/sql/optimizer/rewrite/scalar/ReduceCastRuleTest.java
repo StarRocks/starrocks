@@ -51,6 +51,28 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 public class ReduceCastRuleTest {
 
     @Test
+    public void testWideIntegerComparisonWithDouble() {
+        for (Type type : Arrays.asList(IntegerType.BIGINT, IntegerType.LARGEINT)) {
+            ColumnRefOperator id = new ColumnRefOperator(1, type, "id", false);
+            for (double value : new double[] {0x1.0p53, -0x1.0p53, 0x1.0p60, -0x1.0p60}) {
+                ConstantOperator literal = ConstantOperator.createDouble(value);
+                BinaryPredicateOperator explicit = new BinaryPredicateOperator(BinaryType.EQ,
+                        new CastOperator(FloatType.DOUBLE, id), literal);
+                assertEquals(FloatType.DOUBLE,
+                        new ReduceCastRule().apply(explicit, null).getChild(0).getType());
+                BinaryPredicateOperator implicit = new BinaryPredicateOperator(BinaryType.LT, id, literal);
+                assertEquals(FloatType.DOUBLE,
+                        new ImplicitCastRule().apply(implicit, null).getChild(0).getType());
+            }
+            for (long value : new long[] {9007199254740991L, -9007199254740991L}) {
+                BinaryPredicateOperator safe = new BinaryPredicateOperator(BinaryType.EQ,
+                        new CastOperator(FloatType.DOUBLE, id), ConstantOperator.createDouble(value));
+                assertEquals(id, new ReduceCastRule().apply(safe, null).getChild(0));
+            }
+        }
+    }
+
+    @Test
     public void testDuplicateCastReduceFail() {
         ScalarOperatorRewriteRule rule = new ReduceCastRule();
 
