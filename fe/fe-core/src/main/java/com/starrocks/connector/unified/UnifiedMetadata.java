@@ -328,6 +328,16 @@ public class UnifiedMetadata implements ConnectorMetadata, DelegatingConnectorMe
     }
 
     @Override
+    public long fileStatisticsBudgetMs(Table table) {
+        return metadataOfTable(table).fileStatisticsBudgetMs(table);
+    }
+
+    @Override
+    public boolean analyzedStatisticsDescribe(Table table, TvrVersionRange version) {
+        return metadataOfTable(table).analyzedStatisticsDescribe(table, version);
+    }
+
+    @Override
     public Map<String, Pair<Double, Double>> getPartitionSourceColumnRanges(Table table, TvrVersionRange version) {
         return metadataOfTable(table).getPartitionSourceColumnRanges(table, version);
     }
