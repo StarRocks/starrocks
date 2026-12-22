@@ -447,6 +447,24 @@ public class UnifiedMetadata implements ConnectorMetadata, DelegatingConnectorMe
     }
 
     @Override
+    public void abortSink(String dbName, String table, List<TSinkCommitInfo> commitInfos) {
+        ConnectorMetadata metadata = metadataOfTable(dbName, table);
+        metadata.abortSink(dbName, table, commitInfos);
+    }
+
+    @Override
+    public void abortSink(String dbName, String table, List<TSinkCommitInfo> commitInfos, Object extra,
+                          ConnectContext context) {
+        ConnectorMetadata metadata = metadataOfTable(dbName, table);
+        metadata.abortSink(dbName, table, commitInfos, extra, context);
+    }
+
+    @Override
+    public void abortSink(Table table, String dbName, String tableName, List<TSinkCommitInfo> commitInfos) {
+        metadataOfTable(table).abortSink(table, dbName, tableName, commitInfos);
+    }
+
+    @Override
     public CloudConfiguration getCloudConfiguration() {
         return hiveMetadata.getCloudConfiguration();
     }

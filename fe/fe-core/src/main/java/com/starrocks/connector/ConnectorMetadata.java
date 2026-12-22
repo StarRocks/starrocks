@@ -455,6 +455,12 @@ public interface ConnectorMetadata {
         abortSink(dbName, table, commitInfos);
     }
 
+    // Aborts a write to the table the statement wrote, without resolving the name again: the lookup can fail or
+    // find another table by then.
+    default void abortSink(Table table, String dbName, String tableName, List<TSinkCommitInfo> commitInfos) {
+        abortSink(dbName, tableName, commitInfos);
+    }
+
     default ShowResultSet alterTable(ConnectContext context, AlterTableStmt stmt) throws StarRocksException {
         throw new StarRocksConnectorException("This connector doesn't support alter table");
     }
