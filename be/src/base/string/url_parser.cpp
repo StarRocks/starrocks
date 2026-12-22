@@ -83,62 +83,41 @@ UrlParser::ParseStatus UrlParser::parse_url(const Slice& url, UrlPart part, Slic
         protocol_end = std::string_view(trimmed_url).substr(protocol_pos + _s_protocol.size);
     }
 
+    // Split off the fragment first and then the query, so that a delimiter is never matched inside a component
+    // it does not belong to. The fragment starts at the first '#' and may contain '?', '/', '@' and ':'. The query
+    // starts at the first '?' before the fragment and may contain '/', '@' and ':'.
+    int32_t hash_pos = _s_hash_search.search(protocol_end);
+    auto without_ref = protocol_end.substr(0, hash_pos);
+    int32_t question_pos = _s_question_search.search(without_ref);
+    // [authority][path]
+    auto authority_and_path = without_ref.substr(0, question_pos);
+    int32_t path_pos = is_relative ? 0 : _s_slash_search.search(authority_and_path);
+    // Meaningless if is_relative is true.
+    auto authority = authority_and_path.substr(0, path_pos);
+
     switch (part) {
     case AUTHORITY: {
         if (is_relative) return ParseStatus::NOT_FOUND;
-        // Find first '/'.
-        int32_t end_pos = _s_slash_search.search(protocol_end);
-        *result = protocol_end.substr(0, end_pos);
+        *result = authority;
         return ParseStatus::OK;
     }
 
-    case FILE:
+    case FILE: {
+        // The path followed by the query. The path is empty in URLs like http://example.com?dir=/etc.
+        *result = without_ref.substr(path_pos < 0 ? authority_and_path.size() : path_pos);
+        return ParseStatus::OK;
+    }
+
     case PATH: {
-        // Find first '/'.
-        int32_t start_pos = _s_slash_search.search(protocol_end);
-        if (is_relative) start_pos = 0;
-
-        if (start_pos < 0) {
-            // Return empty string. This is what Hive does.
-            *result = Slice();
-            return ParseStatus::OK;
-        }
-
-        auto path_start = protocol_end.substr(start_pos);
-        int32_t end_pos;
-
-        if (part == FILE) {
-            // End _s_at '#'.
-            end_pos = _s_hash_search.search(path_start);
-        } else {
-            // End string _s_at next '?' or '#'.
-            end_pos = _s_question_search.search(path_start);
-
-            if (end_pos < 0) {
-                // No '?' was found, look for '#'.
-                end_pos = _s_hash_search.search(path_start);
-            }
-        }
-
-        *result = std::string_view(path_start).substr(0, end_pos);
+        // Return empty string if there is no path. This is what Hive does.
+        *result = path_pos < 0 ? Slice() : Slice(authority_and_path.substr(path_pos));
         return ParseStatus::OK;
     }
 
     case HOST: {
         if (is_relative) return ParseStatus::NOT_FOUND;
-        int32_t first_slash = _s_slash_search.search(protocol_end);
-        int32_t first_question = _s_question_search.search(protocol_end);
-
-        int32_t end_pos = first_slash;
-        if (first_slash < 0 || (first_question >= 0 && first_question < first_slash)) {
-            // Either we did not find a slash, or there is one and the first question mark is
-            // left of the first slash (after the protocol), for example:
-            // http://example.com?dir=/etc
-            end_pos = first_question;
-        }
-        auto host_end = protocol_end.substr(0, end_pos);
         // Find '@'.
-        int32_t start_pos = _s_at_search.search(host_end);
+        int32_t start_pos = _s_at_search.search(authority);
 
         if (start_pos < 0) {
             // No '@' was found, i.e., no user:pass info was given, start after _s_protocol.
@@ -147,9 +126,9 @@ UrlParser::ParseStatus UrlParser::parse_url(const Slice& url, UrlPart part, Slic
             // Skip '@'.
             start_pos += _s_at.size;
         }
-        auto host_start = host_end.substr(start_pos);
+        auto host_start = authority.substr(start_pos);
         // Find ':' to strip out port.
-        end_pos = _s_colon_search.search(host_start);
+        int32_t end_pos = _s_colon_search.search(host_start);
 
         *result = host_start.substr(0, end_pos);
         return ParseStatus::OK;
@@ -162,45 +141,36 @@ UrlParser::ParseStatus UrlParser::parse_url(const Slice& url, UrlPart part, Slic
     }
 
     case QUERY: {
-        // Find first '?'.
-        int32_t start_pos = _s_question_search.search(protocol_end);
-
-        if (start_pos < 0) {
+        if (question_pos < 0) {
             // Indicate no query was found.
             return ParseStatus::NOT_FOUND;
         }
 
-        auto query_start = protocol_end.substr(start_pos + _s_question.size);
-        // End string _s_at next '#'.
-        int32_t end_pos = _s_hash_search.search(query_start);
-        *result = query_start.substr(0, end_pos);
+        *result = without_ref.substr(question_pos + _s_question.size);
         return ParseStatus::OK;
     }
 
     case REF: {
-        // Find '#'.
-        int32_t start_pos = _s_hash_search.search(protocol_end);
-
-        if (start_pos < 0) {
+        if (hash_pos < 0) {
             // Indicate no ref was given.
             return ParseStatus::NOT_FOUND;
         }
 
-        *result = protocol_end.substr(start_pos + _s_hash.size);
+        *result = protocol_end.substr(hash_pos + _s_hash.size);
         return ParseStatus::OK;
     }
 
     case USERINFO: {
         if (is_relative) return ParseStatus::NOT_FOUND;
         // Find '@'.
-        int32_t end_pos = _s_at_search.search(protocol_end);
+        int32_t end_pos = _s_at_search.search(authority);
 
         if (end_pos < 0) {
             // Indicate no user and pass were given.
             return ParseStatus::NOT_FOUND;
         }
 
-        *result = protocol_end.substr(0, end_pos);
+        *result = authority.substr(0, end_pos);
         return ParseStatus::OK;
     }
 
