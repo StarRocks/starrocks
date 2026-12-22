@@ -334,8 +334,8 @@ StatusOr<std::vector<std::pair<int64_t, int64_t>>> ArrayColumnIterator::get_io_r
     UInt32Column::MutablePtr scratch_offsets;
     UInt32Column* offsets = nullptr;
     if (dst != nullptr) {
-        NullColumn* null_column = nullptr;
-        std::tie(array_column, null_column) = unpack_array_column(dst);
+        auto [array_column_ptr, null_column] = unpack_array_column(dst);
+        array_column = array_column_ptr;
         CHECK((_null_iterator == nullptr && null_column == nullptr) ||
               (_null_iterator != nullptr && null_column != nullptr));
         offsets = array_column->offsets_column().get();
