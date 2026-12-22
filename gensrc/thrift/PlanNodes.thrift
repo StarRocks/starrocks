@@ -491,10 +491,6 @@ struct TPaimonGlobalIndexRequest {
     // Covers execution semantics and the binary result layout as well as the request.
     1: optional i32 version
     2: optional i64 result_bytes_limit
-    3: optional i64 snapshot_id
-    4: optional i64 schema_id
-    5: optional i64 schema_time_millis
-    6: optional string table_path
     7: optional TPaimonGlobalIndexRequestKind kind
     // Compact ScalarOperator JSON produced by PaimonIndexPredicateSerializer.
     8: optional string predicate_json

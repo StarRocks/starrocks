@@ -118,10 +118,6 @@ TestGlobalIndexTask valid_range() {
     TPaimonGlobalIndexRequest req;
     req.__set_version(6);
     req.__set_result_bytes_limit(1048576);
-    req.__set_snapshot_id(7);
-    req.__set_schema_id(1);
-    req.__set_schema_time_millis(1000);
-    req.__set_table_path("/table");
     req.__set_kind(TPaimonGlobalIndexRequestKind::SCALAR);
     req.__set_predicate_json(R"({"o":"b","b":"EQ","c":[{"o":"cr","t":"int","n":"k"},{"o":"co","t":"int","v":10}]})");
     req.__set_indexes({{"k", make_field_binding(17)}});
@@ -134,21 +130,28 @@ TestGlobalIndexTask valid_range() {
     return TestGlobalIndexTask{.range = std::move(range), .request = std::move(req)};
 }
 
+struct LegacyTableBinding {
+    std::string path = "/table";
+    int64_t snapshot_id = 7;
+    int64_t schema_id = 1;
+    int64_t schema_time_millis = 1000;
+};
+
 // The v5 JSON member names and field IDs match the 4.2.1 FE serializer.
 // Exercise the wire representation independently of the v6 node request.
-TPaimonGlobalIndexScanRange legacy_scalar_range(const TestGlobalIndexTask& task) {
+TPaimonGlobalIndexScanRange legacy_scalar_range(const TestGlobalIndexTask& task, const LegacyTableBinding& table = {}) {
     auto range = task.range;
     range.__set_deprecated_protocol_version(5);
-    range.__set_deprecated_table_path(task.request.table_path);
-    range.__set_deprecated_snapshot_id(task.request.snapshot_id);
+    range.__set_deprecated_table_path(table.path);
+    range.__set_deprecated_snapshot_id(table.snapshot_id);
     rapidjson::Document json(rapidjson::kObjectType);
     auto& allocator = json.GetAllocator();
     json.AddMember("version", 5, allocator);
-    json.AddMember("snapshotId", task.request.snapshot_id, allocator);
-    json.AddMember("schemaId", task.request.schema_id, allocator);
-    json.AddMember("schemaTimeMillis", task.request.schema_time_millis, allocator);
+    json.AddMember("snapshotId", table.snapshot_id, allocator);
+    json.AddMember("schemaId", table.schema_id, allocator);
+    json.AddMember("schemaTimeMillis", table.schema_time_millis, allocator);
     json.AddMember("resultBytesLimit", task.request.result_bytes_limit, allocator);
-    json.AddMember("tablePath", rapidjson::Value(task.request.table_path.c_str(), allocator), allocator);
+    json.AddMember("tablePath", rapidjson::Value(table.path.c_str(), allocator), allocator);
     json.AddMember("branch", "main", allocator);
     rapidjson::Document predicate;
     predicate.Parse(task.request.predicate_json.c_str());
@@ -187,6 +190,15 @@ TEST(PaimonLegacyGlobalIndexRequestTest, ConvertsV5BinaryWireToScalarV6) {
     EXPECT_FALSE(request.__isset.vector);
     EXPECT_EQ(17, request.indexes.at("k").field_id);
     EXPECT_EQ("int", request.indexes.at("k").field_type);
+}
+
+TEST(PaimonLegacyGlobalIndexRequestTest, RejectsInvalidTableBindingEvenWhenRangeAndJsonAgree) {
+    for (const auto& table : {LegacyTableBinding{.path = ""}, LegacyTableBinding{.snapshot_id = -1},
+                              LegacyTableBinding{.schema_id = -1}, LegacyTableBinding{.schema_time_millis = -1}}) {
+        auto range = legacy_scalar_range(valid_range(), table);
+        TPaimonGlobalIndexRequest request;
+        EXPECT_TRUE(PaimonGlobalIndexScannerTestAccessor::decode_legacy(range, &request).is_invalid_argument());
+    }
 }
 
 TEST(PaimonLegacyGlobalIndexRequestTest, RejectsInvalidEnvelopeBindingsAndBudgets) {
@@ -236,10 +248,6 @@ TestGlobalIndexTask valid_ann_range() {
     TPaimonGlobalIndexRequest req;
     req.__set_version(6);
     req.__set_result_bytes_limit(64);
-    req.__set_snapshot_id(7);
-    req.__set_schema_id(1);
-    req.__set_schema_time_millis(1000);
-    req.__set_table_path("/table");
     req.__set_kind(TPaimonGlobalIndexRequestKind::ANN);
     req.__set_vector(vector);
     task.request = std::move(req);
@@ -648,21 +656,13 @@ TEST(PaimonGlobalIndexRequestTest, RejectsMalformedAndInconsistentEnvelopes) {
     }
     std::vector<std::function<void(TPaimonGlobalIndexRequest&)>> changes = {
             [](auto& req) { req.__isset.version = false; },
-            [](auto& req) { req.__isset.snapshot_id = false; },
-            [](auto& req) { req.__isset.schema_id = false; },
-            [](auto& req) { req.__isset.schema_time_millis = false; },
             [](auto& req) { req.__isset.predicate_json = false; },
             [](auto& req) { req.__isset.indexes = false; },
-            [](auto& req) { req.__isset.table_path = false; },
             [](auto& req) { req.__isset.kind = false; },
             [](auto& req) { req.__isset.result_bytes_limit = false; },
             [](auto& req) { req.__set_version(-1); },
-            [](auto& req) { req.__set_snapshot_id(-1); },
-            [](auto& req) { req.__set_schema_id(-1); },
-            [](auto& req) { req.__set_schema_time_millis(-1); },
             [](auto& req) { req.__set_result_bytes_limit(-1); },
             [](auto& req) { req.__set_version(5); },
-            [](auto& req) { req.__set_table_path(""); },
             [](auto& req) { req.__set_kind(static_cast<TPaimonGlobalIndexRequestKind::type>(99)); },
             [](auto& req) { req.__set_vector(valid_ann_range().request.vector); }};
     for (size_t i = 0; i < changes.size(); ++i) {
@@ -762,10 +762,6 @@ TEST(PaimonGlobalIndexRequestTest, AcceptsLargePredicateNearCompactTransportBoun
 
 TEST(PaimonGlobalIndexRequestTest, RejectsOversizedRequestNames) {
     auto task = valid_range();
-    task.request.__set_table_path(std::string(96 * 1024 + 1, 'x'));
-    EXPECT_TRUE(PaimonGlobalIndexScannerTestAccessor::parse(task).is_invalid_argument());
-
-    task = valid_range();
     task.request.__set_indexes({{std::string(96 * 1024 + 1, 'x'), make_field_binding(17)}});
     EXPECT_TRUE(PaimonGlobalIndexScannerTestAccessor::parse(task).is_invalid_argument());
 

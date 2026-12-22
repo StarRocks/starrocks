@@ -9,5 +9,46 @@
     "reason": "Reviewed compatibility exception after a multi-release deprecation window.",
     "owner": "engprod"
   },
-  "waivers": []
+  "waivers": [
+    {
+      "path": "gensrc/thrift/PlanNodes.thrift",
+      "container_or_method": "TPaimonGlobalIndexRequest",
+      "field_number": 3,
+      "field_name": "snapshot_id",
+      "rule": "field_deleted",
+      "base_signature": "3: optional i64 snapshot_id",
+      "reason": "Remove snapshot_id from the unreleased v6 request added in #79729. The FE retains the table binding and v5 decoding is unchanged.",
+      "owner": "dontknow9179"
+    },
+    {
+      "path": "gensrc/thrift/PlanNodes.thrift",
+      "container_or_method": "TPaimonGlobalIndexRequest",
+      "field_number": 4,
+      "field_name": "schema_id",
+      "rule": "field_deleted",
+      "base_signature": "4: optional i64 schema_id",
+      "reason": "Remove schema_id from the unreleased v6 request added in #79729. The FE retains the table binding and v5 decoding is unchanged.",
+      "owner": "dontknow9179"
+    },
+    {
+      "path": "gensrc/thrift/PlanNodes.thrift",
+      "container_or_method": "TPaimonGlobalIndexRequest",
+      "field_number": 5,
+      "field_name": "schema_time_millis",
+      "rule": "field_deleted",
+      "base_signature": "5: optional i64 schema_time_millis",
+      "reason": "Remove schema_time_millis from the unreleased v6 request added in #79729. The FE retains the table binding and v5 decoding is unchanged.",
+      "owner": "dontknow9179"
+    },
+    {
+      "path": "gensrc/thrift/PlanNodes.thrift",
+      "container_or_method": "TPaimonGlobalIndexRequest",
+      "field_number": 6,
+      "field_name": "table_path",
+      "rule": "field_deleted",
+      "base_signature": "6: optional string table_path",
+      "reason": "Remove table_path from the unreleased v6 request added in #79729. The FE retains the table binding and v5 decoding is unchanged.",
+      "owner": "dontknow9179"
+    }
+  ]
 }

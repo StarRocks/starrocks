@@ -55,7 +55,7 @@ using paimon_global_index::valid_btree_metadata;
 
 constexpr int32_t kProtocolVersion = 6;
 constexpr size_t kMaxRequestBytes = 64 * 1024;
-// Match the FE's cumulative UTF-8 budget for table paths and column names.
+// Cumulative UTF-8 budget for column names and, in v5 only, the table path.
 constexpr size_t kMaxRequestNameBytes = 96 * 1024;
 constexpr size_t kMaxTaskPayloadBytes = 1024 * 1024;
 constexpr std::string_view kIndexResultColumn = "index_result";
@@ -406,7 +406,9 @@ static Status decode_legacy_request(const TPaimonGlobalIndexScanRange& range, TP
                                     rapidjson::Document* predicate) {
     if (!range.__isset.deprecated_protocol_version || range.deprecated_protocol_version != 5 ||
         !range.__isset.deprecated_query_json || range.deprecated_query_json.size() > kMaxRequestBytes ||
-        !range.__isset.deprecated_table_path || !range.__isset.deprecated_snapshot_id) {
+        !range.__isset.deprecated_table_path || range.deprecated_table_path.empty() ||
+        range.deprecated_table_path.size() > kMaxRequestNameBytes || !range.__isset.deprecated_snapshot_id ||
+        range.deprecated_snapshot_id < 0) {
         return Status::InvalidArgument("Missing or unsupported Paimon Global Index v5 request");
     }
 
@@ -423,9 +425,10 @@ static Status decode_legacy_request(const TPaimonGlobalIndexScanRange& range, TP
         doc["snapshotId"].GetInt64() != range.deprecated_snapshot_id || !doc.HasMember("tablePath") ||
         !matches(doc["tablePath"], range.deprecated_table_path) || !doc.HasMember("branch") ||
         !matches(doc["branch"], "main") || !doc.HasMember("schemaId") || !doc["schemaId"].IsInt64() ||
-        !doc.HasMember("schemaTimeMillis") || !doc["schemaTimeMillis"].IsInt64() ||
-        !doc.HasMember("resultBytesLimit") || !doc["resultBytesLimit"].IsInt64() || !doc.HasMember("predicate") ||
-        !doc["predicate"].IsObject() || !doc.HasMember("indexes") || !doc["indexes"].IsObject()) {
+        doc["schemaId"].GetInt64() < 0 || !doc.HasMember("schemaTimeMillis") || !doc["schemaTimeMillis"].IsInt64() ||
+        doc["schemaTimeMillis"].GetInt64() < 0 || !doc.HasMember("resultBytesLimit") ||
+        !doc["resultBytesLimit"].IsInt64() || !doc.HasMember("predicate") || !doc["predicate"].IsObject() ||
+        !doc.HasMember("indexes") || !doc["indexes"].IsObject()) {
         return Status::InvalidArgument("Inconsistent Paimon Global Index v5 request");
     }
 
@@ -459,10 +462,6 @@ static Status decode_legacy_request(const TPaimonGlobalIndexScanRange& range, TP
     }
     request->__set_version(kProtocolVersion);
     request->__set_kind(TPaimonGlobalIndexRequestKind::SCALAR);
-    request->__set_snapshot_id(range.deprecated_snapshot_id);
-    request->__set_table_path(range.deprecated_table_path);
-    request->__set_schema_id(doc["schemaId"].GetInt64());
-    request->__set_schema_time_millis(doc["schemaTimeMillis"].GetInt64());
     request->__set_result_bytes_limit(doc["resultBytesLimit"].GetInt64());
     request->__set_indexes(indexes);
     // Move the predicate and its allocator together, without a JSON round trip.
@@ -519,10 +518,7 @@ Status PaimonGlobalIndexScanner::_parse_request(const TPaimonGlobalIndexScanRang
         return Status::InvalidArgument(
                 fmt::format("Unsupported Paimon Global Index protocol version {}", request.version));
     }
-    if (!request.__isset.snapshot_id || request.snapshot_id < 0 || !request.__isset.schema_id ||
-        request.schema_id < 0 || !request.__isset.schema_time_millis || request.schema_time_millis < 0 ||
-        !request.__isset.table_path || request.table_path.empty() || request.table_path.size() > kMaxRequestNameBytes ||
-        !request.__isset.kind) {
+    if (!request.__isset.kind) {
         return Status::InvalidArgument("Inconsistent Paimon Global Index request envelope");
     }
     if (!request.__isset.result_bytes_limit || request.result_bytes_limit <= 0 ||
@@ -530,7 +526,7 @@ Status PaimonGlobalIndexScanner::_parse_request(const TPaimonGlobalIndexScanRang
         return Status::InvalidArgument("Invalid Paimon Global Index result limit");
     }
 
-    size_t remaining_name_bytes = kMaxRequestNameBytes - request.table_path.size();
+    size_t remaining_name_bytes = kMaxRequestNameBytes - (legacy ? scan_range.deprecated_table_path.size() : 0);
     const bool ann = is_ann_request(request);
     if (!ann && (request.kind != TPaimonGlobalIndexRequestKind::SCALAR || request.__isset.vector)) {
         return Status::InvalidArgument("Invalid Paimon scalar Global Index request kind");
