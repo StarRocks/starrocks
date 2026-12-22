@@ -228,7 +228,8 @@ public class SkewShuffleJoinEliminationRule implements TreeRewriteRule {
                             List.of(skewSideSplit.splitConsumerOptForShuffleJoin,
                                     nonSkewSideSplit.splitConsumerOptForShuffleJoin))
                     .setLogicalProperty(opt.getLogicalProperty()).setStatistics(opt.getStatistics())
-                    .setRequiredProperties(opt.getRequiredProperties()).setCost(opt.getCost()).build();
+                    .setRequiredProperties(opt.getRequiredProperties()).setOutputProperty(opt.getOutputProperty())
+                    .setCost(opt.getCost()).build();
 
             PhysicalPropertySet rightBroadcastProperty = new PhysicalPropertySet(
                     DistributionProperty.createProperty(DistributionSpec.createReplicatedDistributionSpec()));
@@ -238,7 +239,10 @@ public class SkewShuffleJoinEliminationRule implements TreeRewriteRule {
                             List.of(skewSideSplit.splitConsumerOptForBroadcastJoin,
                                     nonSkewSideSplit.splitConsumerOptForBroadcastJoin))
                     .setLogicalProperty(opt.getLogicalProperty()).setStatistics(opt.getStatistics())
-                    .setRequiredProperties(requiredPropertiesForBroadcastJoin).setCost(opt.getCost()).build();
+                    .setRequiredProperties(requiredPropertiesForBroadcastJoin)
+                    // a broadcast join keeps the distribution of its probe side
+                    .setOutputProperty(skewSideSplit.splitConsumerOptForBroadcastJoin.getOutputProperty())
+                    .setCost(opt.getCost()).build();
 
             OptExpression rightChildOfConcatenate = newBroadcastJoin;
             if (opt.isExistRequiredDistribution()) {
@@ -255,6 +259,8 @@ public class SkewShuffleJoinEliminationRule implements TreeRewriteRule {
                 rightChildOfConcatenate = OptExpression.builder().setOp(newExchangeForBroadcastJoin)
                         .setInputs(Collections.singletonList(newBroadcastJoin))
                         .setLogicalProperty(newBroadcastJoin.getLogicalProperty())
+                        .setOutputProperty(new PhysicalPropertySet(DistributionProperty.createProperty(
+                                rightExchangeOpOfOriginalShuffleJoin.getDistributionSpec())))
                         .setStatistics(newBroadcastJoin.getStatistics()).setCost(newBroadcastJoin.getCost())
                         .build();
                 if (projectionOnJoin != null) {
@@ -274,22 +280,23 @@ public class SkewShuffleJoinEliminationRule implements TreeRewriteRule {
                 }
             }
 
+            // the union and the CTE anchors above it stand where the shuffle join stood
             OptExpression concatenateOptExp = OptExpression.builder().setOp(concatenateOperator)
                     .setInputs(List.of(newShuffleJoin, rightChildOfConcatenate))
                     .setLogicalProperty(opt.getLogicalProperty()).setStatistics(opt.getStatistics())
-                    .setCost(opt.getCost()).build();
+                    .setOutputProperty(opt.getOutputProperty()).setCost(opt.getCost()).build();
 
             OptExpression cteAnchorOptExp1 =
                     OptExpression.builder().setOp(new PhysicalCTEAnchorOperator(uniqueSplitId.getAndIncrement()))
                             .setInputs(List.of(nonSkewSideSplit.splitProducer, concatenateOptExp))
                             .setLogicalProperty(opt.getLogicalProperty()).setStatistics(opt.getStatistics())
-                            .setCost(opt.getCost()).build();
+                            .setOutputProperty(opt.getOutputProperty()).setCost(opt.getCost()).build();
 
             // if hit once, we give up rewriting the following subtree
             return OptExpression.builder().setOp(new PhysicalCTEAnchorOperator(uniqueSplitId.getAndIncrement()))
                     .setInputs(List.of(skewSideSplit.splitProducer, cteAnchorOptExp1))
                     .setLogicalProperty(opt.getLogicalProperty()).setStatistics(opt.getStatistics())
-                    .setCost(opt.getCost()).build();
+                    .setOutputProperty(opt.getOutputProperty()).setCost(opt.getCost()).build();
         }
 
         private SplitProducerAndConsumer generateSplitProducerAndConsumer(OptExpression exchangeOptExp,
@@ -305,6 +312,8 @@ public class SkewShuffleJoinEliminationRule implements TreeRewriteRule {
             OptExpression splitProduceOptExp =
                     OptExpression.builder().setOp(splitProduceOperator).setInputs(exchangeOptExp.getInputs())
                             .setLogicalProperty(exchangeOptExp.getLogicalProperty())
+                            // the producer takes over the input of the exchange
+                            .setOutputProperty(exchangeOptExp.inputAt(0).getOutputProperty())
                             .setStatistics(exchangeOptExp.getStatistics()).setCost(exchangeOptExp.getCost()).build();
 
             Pair<ScalarOperator, ScalarOperator> tablePredicates =
@@ -342,12 +351,15 @@ public class SkewShuffleJoinEliminationRule implements TreeRewriteRule {
             OptExpression splitConsumerOptExpForShuffleJoin =
                     OptExpression.builder().setOp(splitConsumerOptForShuffleJoin).setInputs(Collections.emptyList())
                             .setLogicalProperty(splitProduceOptExp.getLogicalProperty())
+                            .setOutputProperty(exchangeOptExp.getOutputProperty())
                             .setStatistics(splitProduceOptExp.getStatistics()).setCost(splitProduceOptExp.getCost())
                             .build();
 
             OptExpression splitConsumerOptExpForBroadcastJoin =
                     OptExpression.builder().setOp(splitConsumerOptForBroadcastJoin).setInputs(Collections.emptyList())
                             .setLogicalProperty(splitProduceOptExp.getLogicalProperty())
+                            .setOutputProperty(new PhysicalPropertySet(
+                                    DistributionProperty.createProperty(distributionSpecForBroadCastJoin)))
                             .setStatistics(splitProduceOptExp.getStatistics()).setCost(splitProduceOptExp.getCost())
                             .build();
 
