@@ -393,6 +393,41 @@ public class UnifiedMetadataTest {
     }
 
     @Test
+    public void testAbortSinkRoutesToTableConnector() {
+        // Without the route the default no-op would leave the files of a failed write behind
+        HiveMetadata hive = Mockito.mock(HiveMetadata.class);
+        ConnectorMetadata paimon = Mockito.mock(ConnectorMetadata.class);
+        UnifiedMetadata unified = new UnifiedMetadata(ImmutableMap.of(HIVE, hive, PAIMON, paimon));
+        Mockito.when(hive.getTable(Mockito.any(), Mockito.eq("test_db"), Mockito.eq("hive_tbl"))).thenReturn(null);
+        HiveTable paimonTable = Mockito.mock(HiveTable.class);
+        Mockito.when(paimonTable.getProperties()).thenReturn(
+                ImmutableMap.of(UnifiedMetadata.PAIMON_STORAGE_HANDLER_KEY, UnifiedMetadata.PAIMON_STORAGE_HANDLER_VALUE));
+        Mockito.when(hive.getTable(Mockito.any(), Mockito.eq("test_db"), Mockito.eq("paimon_tbl")))
+                .thenReturn(paimonTable);
+
+        unified.abortSink("test_db", "hive_tbl", ImmutableList.of());
+        Mockito.verify(hive).abortSink("test_db", "hive_tbl", ImmutableList.of());
+
+        Object extra = new Object();
+        unified.abortSink("test_db", "paimon_tbl", ImmutableList.of(), extra, null);
+        Mockito.verify(paimon).abortSink("test_db", "paimon_tbl", ImmutableList.of(), extra, null);
+    }
+
+    @Test
+    public void testAbortSinkWithTableRoutesByItsTypeWithoutLookup() {
+        // The written table decides the connector: the name may no longer resolve, or resolve to another format
+        HiveMetadata hive = Mockito.mock(HiveMetadata.class);
+        ConnectorMetadata iceberg = Mockito.mock(ConnectorMetadata.class);
+        UnifiedMetadata unified = new UnifiedMetadata(ImmutableMap.of(HIVE, hive, ICEBERG, iceberg));
+        Table table = new IcebergTable();
+
+        unified.abortSink(table, "test_db", "test_tbl", ImmutableList.of());
+
+        Mockito.verify(iceberg).abortSink(table, "test_db", "test_tbl", ImmutableList.of());
+        Mockito.verify(hive, Mockito.never()).getTable(Mockito.any(), Mockito.anyString(), Mockito.anyString());
+    }
+
+    @Test
     public void testInvalidateCachedTableReachesEveryConnector() {
         // The table type is unknown without loading the table, so every connector drops its own copy
         HiveMetadata hive = Mockito.mock(HiveMetadata.class);
