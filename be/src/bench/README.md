@@ -12,6 +12,9 @@ Runs a whole hash join, build then probe, on generated data. It drives a real `H
 `enable_partition_hash_join` off and on. The comment at the top of `hash_join_bench.cpp` explains the counters.
 
 ```
+# The defaults of the BE configs refer to these two variables. The benchmark does not read or write the directories.
+export STARROCKS_HOME=$(pwd)
+export UDF_RUNTIME_DIR=${STARROCKS_HOME}/lib/udf-runtime
 # The binary loads libjemalloc.so.2 and libjvm.so from the thirdparty tree.
 export LD_LIBRARY_PATH=${STARROCKS_THIRDPARTY}/installed/jemalloc/lib-shared:${STARROCKS_THIRDPARTY}/installed/open_jdk/lib/server:${LD_LIBRARY_PATH}
 # Use the allocator settings of starrocks_be: the default of jemalloc_conf in bin/start_backend.sh.

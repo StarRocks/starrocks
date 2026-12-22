@@ -68,6 +68,7 @@
 #include "column/fixed_length_column.h"
 #include "column/vectorized_fwd.h"
 #include "common/config_memory_allocator_fwd.h"
+#include "common/configbase.h"
 #include "common/object_pool.h"
 #include "common/runtime_profile.h"
 #include "common/status.h"
@@ -865,6 +866,9 @@ bool mem_tracker_ready() {
 int main(int argc, char** argv) {
     using namespace starrocks;
 
+    if (!config::init(nullptr)) {
+        return 1;
+    }
     CpuInfo::init();
     config::large_memory_alloc_report_threshold = 0;
     g_process_mem_tracker = new MemTracker(-1, "process");
