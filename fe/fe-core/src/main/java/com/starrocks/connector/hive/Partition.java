@@ -32,6 +32,8 @@ public class Partition implements PartitionInfo {
     private final TextFileFormatDesc textFileFormatDesc;
     private final String fullPath;
     private final boolean isSplittable;
+    // epoch seconds the metastore created the partition at; 0 when not known
+    private final long createTime;
 
     public static final String TRANSIENT_LAST_DDL_TIME = "transient_lastDdlTime";
 
@@ -40,11 +42,26 @@ public class Partition implements PartitionInfo {
                      TextFileFormatDesc textFileFormatDesc,
                      String fullPath,
                      boolean isSplittable) {
+        this(parameters, inputFormat, textFileFormatDesc, fullPath, isSplittable, 0);
+    }
+
+    public Partition(Map<String, String> parameters,
+                     RemoteFileInputFormat inputFormat,
+                     TextFileFormatDesc textFileFormatDesc,
+                     String fullPath,
+                     boolean isSplittable,
+                     long createTime) {
         this.parameters = parameters;
         this.inputFormat = inputFormat;
         this.textFileFormatDesc = textFileFormatDesc;
         this.fullPath = fullPath;
         this.isSplittable = isSplittable;
+        this.createTime = createTime;
+    }
+
+    // epoch seconds the metastore created the partition at; 0 when not known
+    public long getCreateTime() {
+        return createTime;
     }
 
     public Map<String, String> getParameters() {
@@ -128,6 +145,7 @@ public class Partition implements PartitionInfo {
         private TextFileFormatDesc textFileFormatDesc;
         private String fullPath;
         private boolean isSplittable;
+        private long createTime;
 
         public Builder() {
         }
@@ -157,8 +175,13 @@ public class Partition implements PartitionInfo {
             return this;
         }
 
+        public Builder setCreateTime(long createTime) {
+            this.createTime = createTime;
+            return this;
+        }
+
         public Partition build() {
-            return new Partition(params, inputFormat, textFileFormatDesc, fullPath, isSplittable);
+            return new Partition(params, inputFormat, textFileFormatDesc, fullPath, isSplittable, createTime);
         }
     }
 }

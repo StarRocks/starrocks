@@ -22,8 +22,12 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.google.common.hash.HashFunction;
 import com.google.common.hash.Hashing;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonParser;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
@@ -31,9 +35,11 @@ import com.starrocks.common.DdlException;
 import com.starrocks.common.util.DebugUtil;
 import com.starrocks.common.util.SqlUtils;
 import com.starrocks.common.util.UUIDUtil;
+import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.ConnectorPartitionTraits;
 import com.starrocks.connector.PartitionInfo;
 import com.starrocks.connector.PartitionUtil;
+import com.starrocks.connector.ScanBudgetSampler;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.hive.HiveMetaClient;
 import com.starrocks.connector.iceberg.IcebergApiConverter;
@@ -42,9 +48,11 @@ import com.starrocks.connector.iceberg.IcebergPartitionUtils;
 import com.starrocks.connector.iceberg.Partition;
 import com.starrocks.connector.paimon.PaimonMetadata;
 import com.starrocks.connector.partitiontraits.IcebergPartitionTraits;
+import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.QueryState;
 import com.starrocks.qe.SessionVariable;
+import com.starrocks.qe.SimpleExecutor;
 import com.starrocks.qe.StmtExecutor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.ColumnDef;
@@ -59,9 +67,12 @@ import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.parser.NodePosition;
+import com.starrocks.thrift.TResultBatch;
 import com.starrocks.thrift.TStatisticData;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.Type;
+import io.netty.buffer.Unpooled;
+import org.apache.commons.collections4.ListUtils;
 import org.apache.commons.lang.StringEscapeUtils;
 import org.apache.commons.lang.StringUtils;
 import org.apache.iceberg.PartitionField;
@@ -71,15 +82,22 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.velocity.VelocityContext;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
 import static com.starrocks.connector.PartitionUtil.ICEBERG_DEFAULT_PARTITION;
@@ -100,7 +118,7 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
     // The output schema is identical to the previous per-(partition, column) query, so result parsing is
     // unchanged.
     private static final String BATCH_FULL_STATISTIC_SELECT_TEMPLATE = "SELECT cast($version as INT)" +
-            ", '$partitionNameStr'" + // VARCHAR
+            ", $partitionNameExpr" + // VARCHAR
             ", '$columnNameStr'" + // VARCHAR
             ", cast(COUNT(1) as BIGINT)" + // BIGINT
             ", cast($dataSize as BIGINT)" + // BIGINT
@@ -120,12 +138,31 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
     // columns (see StatisticUtils#isDirectValuePartitionColumn) across every partition while other
     // columns stay within the sampled subset - see its buildCollectSQLList override.
     protected List<String> allPartitionNames;
+    // Whether this job scans every partition the table has, and how many partitions the table has, as known to
+    // the caller that built it (see StatisticsCollectJobFactory#buildExternalStatisticsCollectJob). A FULL job
+    // that refreshes only some partitions leaves rows of earlier runs for the rest, which may or may not cover
+    // the table, so its result is committed as SAMPLE over the table's partition count and read through the
+    // SAMPLE extrapolation rather than trusted as whole-table values. Defaults describe an unknown table
+    // partition list, which keeps the FULL commit this job always made.
+    private boolean scansWholeTable = true;
+    private int tablePartitionCount = -1;
     private final List<String> sqlBuffer = Lists.newArrayList();
     private final List<List<Expr>> rowsBuffer = Lists.newArrayList();
     // Per-partition total row count from connector metadata (Iceberg PARTITIONS table), used to extrapolate a
     // bounded-cost truncated sample back to the full partition. Empty when no scan budget is active or the
     // connector cannot supply per-partition row counts - then statistics are stored as raw sample values.
     private Map<String, Long> partitionTotalRowCounts = Collections.emptyMap();
+    private long resolvedScanRowsCap = 0;
+    private long resolvedScanFilesCap = 0;
+    private long resolvedScanBytesCap = 0;
+    private Map<String, long[]> partitionScanSizes = Collections.emptyMap();
+    // Rows actually scanned per partition whose sample the scan budget truncated (scanned < metadata total), for
+    // reporting how much of the table the stored statistics are extrapolated from. Written by the collection
+    // queries, which may run in parallel.
+    private final Map<String, Long> truncatedPartitionScannedRows = new ConcurrentHashMap<>();
+    // Whole-table distinct count per column, estimated from a truncated sample of an unpartitioned table (see
+    // estimateSampleNdv). Empty unless such a sample was taken; committed into ColumnStatsMeta.
+    protected Map<String, Double> sampleNdvEstimates = Collections.emptyMap();
     // Skip collecting statistics for default partition in iceberg table,
     // because we can not generate partition predicates for it.
     private static final Set<String> DO_NOT_COLLECT_PARTITIONS = Set.of(ICEBERG_DEFAULT_PARTITION);
@@ -149,7 +186,7 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
     // column-group queries (see buildCollectSQLListForColumns) that can fail independently: a partition whose
     // second group failed still has durable, correct rows for the first group's columns and must stay in
     // those columns' denominator.
-    private final Map<String, Set<String>> collectedPartitionsByColumn = Maps.newHashMap();
+    protected final Map<String, Set<String>> collectedPartitionsByColumn = Maps.newHashMap();
     // Partitions an earlier, unfinished collection already covered, per column - only for columns whose
     // recorded coverage is short. A query whose every column is in here for a given partition is skipped,
     // so a resumed run spends its budget on what is actually missing instead of redoing the table from
@@ -161,22 +198,47 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
     private long totalSQLNum = 0;
     private Exception lastFailure = null;
 
+    // When this job was built, which is right after its partition list was read (see
+    // StatisticsCollectJobFactory#createExternalFullStatsJob). The statistics it commits are stamped with this
+    // time, not with when the job ended: the next incremental run only collects partitions modified after the
+    // stamp, so a partition committed while this job was queued or running - and therefore missing from its
+    // list - would otherwise be skipped until it changed again.
+    private final LocalDateTime createTime = LocalDateTime.now();
+
     // One CTE query plus the (partition, columns) it collects, so a failed query can be attributed to exactly
     // the statistics it failed to produce. Carrying the SQL alone loses that - the partition and columns are
     // only recoverable by parsing the text back out.
     protected static final class CollectTask {
-        private final String partitionName;
+        private final List<String> partitionNames;
         private final List<String> columnNames;
         private final String sql;
+        private final int scanBranchCount;
 
         CollectTask(String partitionName, List<String> columnNames, String sql) {
-            this.partitionName = partitionName;
+            this(Collections.singletonList(partitionName), columnNames, sql, 0);
+        }
+
+        CollectTask(String partitionName, List<String> columnNames, String sql, int scanBranchCount) {
+            this(Collections.singletonList(partitionName), columnNames, sql, scanBranchCount);
+        }
+
+        CollectTask(List<String> partitionNames, List<String> columnNames, String sql) {
+            this(partitionNames, columnNames, sql, 0);
+        }
+
+        CollectTask(List<String> partitionNames, List<String> columnNames, String sql, int scanBranchCount) {
+            this.partitionNames = partitionNames;
             this.columnNames = columnNames;
             this.sql = sql;
+            this.scanBranchCount = scanBranchCount;
         }
 
         public String getPartitionName() {
-            return partitionName;
+            return partitionNames.size() == 1 ? partitionNames.get(0) : partitionNames.toString();
+        }
+
+        public List<String> getPartitionNames() {
+            return partitionNames;
         }
 
         public List<String> getColumnNames() {
@@ -185,6 +247,14 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
 
         public String getSql() {
             return sql;
+        }
+
+        public int getScanBranchCount() {
+            return scanBranchCount;
+        }
+
+        public boolean hasScanBranches() {
+            return scanBranchCount > 1;
         }
 
         // The query is the whole content of a task; partition and columns are just its key. Rendering only
@@ -205,6 +275,20 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
         this.allPartitionNames = partitionNames;
     }
 
+    public void setTablePartitions(boolean scansWholeTable, int tablePartitionCount) {
+        this.scansWholeTable = scansWholeTable;
+        this.tablePartitionCount = tablePartitionCount;
+    }
+
+    public boolean scansWholeTable() {
+        return scansWholeTable;
+    }
+
+    // -1 when the caller did not know the table's partition list.
+    public int getTablePartitionCount() {
+        return tablePartitionCount;
+    }
+
     @Override
     public String getCatalogName() {
         return catalogName;
@@ -212,6 +296,10 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
 
     public List<String> getPartitionNames() {
         return partitionNames;
+    }
+
+    public LocalDateTime getCreateTime() {
+        return createTime;
     }
 
     @Override
@@ -230,7 +318,7 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
 
         // Bounded-cost scan budgets (design 2.4): resolve per-statement PROPERTIES over global Config, then
         // stash on the session variable so every statistics scan this job triggers inherits them via the
-        // normal query path (read back in IcebergScanNode). Restored in the finally block. All three <= 0
+        // normal query path (read back in the scan nodes, see StatisticsScanCaps). Restored in the finally block. All three <= 0
         // leaves early stop disabled, i.e. the pre-existing full-scan behavior.
         SessionVariable sessionVariable = context.getSessionVariable();
         long savedScanBytesCap = sessionVariable.getExternalStatsScanBytesCap();
@@ -239,16 +327,18 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
         // Saved so the forced CTE-reuse settings (set below, restored in finally) do not leak to a reused context.
         boolean savedCboCteReuse = sessionVariable.isCboCteReuse();
         double savedCboCteReuseRatio = sessionVariable.getCboCTERuseRatio();
+        int savedCboCteMaxLimit = sessionVariable.getCboCTEMaxLimit();
         long scanBytesCap = resolveScanCap(StatsConstants.EXTERNAL_ANALYZE_SCAN_BYTES_CAP,
                 Config.connector_table_analyze_scan_bytes_cap, jobId);
         long scanFilesCap = resolveScanCap(StatsConstants.EXTERNAL_ANALYZE_SCAN_FILES_CAP,
                 Config.connector_table_analyze_scan_files_cap, jobId);
         long scanRowsCap = resolveScanCap(StatsConstants.EXTERNAL_ANALYZE_SCAN_ROWS_CAP,
                 Config.connector_table_analyze_scan_rows_cap, jobId);
-        // Fetch per-partition totals up front so a budget-truncated sample can be extrapolated back to the
-        // full partition (see scaleStatisticData). Cheap: one PARTITIONS metadata scan, and only when a
-        // budget is actually active.
-        partitionTotalRowCounts = buildPartitionTotalRowCounts(scanBytesCap, scanFilesCap, scanRowsCap, jobId);
+        long deadlineMillis = Config.statistic_collect_query_timeout > 0
+                ? startMs + Config.statistic_collect_query_timeout * 1000L : 0;
+        prepareScanBudget(scanBytesCap, scanFilesCap, scanRowsCap, jobId, deadlineMillis,
+                () -> Thread.currentThread().isInterrupted()
+                        || GlobalStateMgr.getCurrentState().getAnalyzeMgr().isAnalyzeCancelled(jobId));
 
         Map<String, String> extendedInfo = new LinkedHashMap<>();
         extendedInfo.put("table_format", table.getType().name().toLowerCase(Locale.ROOT));
@@ -283,16 +373,23 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
         // CTE reuse (ratio 0 = reuse regardless of estimated cost) so the optimizer materializes a single scan
         // instead of inlining the CTE back into one scan per column.
         // NOTE: buildConnectContext() already forces this, but collectStatistics(resetWarehouse=true) - used by
-        // the query-trigger and CREATE ANALYZE paths - calls setCurrentWarehouse() right before collect(),
-        // which re-clones the session variable from defaults (ratio back to 1.15) and only re-applies
-        // enable_profile. So re-force it here, the last write before the collection SQL runs. Do not remove.
+        // the query-trigger and CREATE ANALYZE paths - switches warehouse right before collect(), which
+        // re-clones the session variable from defaults; applyStatsSessionOverrides() re-applies the statistics
+        // overrides there, including CTE reuse. Keep forcing here as the last write before collection SQL runs.
         sessionVariable.setCboCteReuse(true);
         sessionVariable.setCboCTERuseRatio(0);
+        // Column scan branches create up to parallelism (P) CTEs in one query. The default cbo_cte_max_limit
+        // (10) would inline every CTE past the limit once per consumer, turning a branch back into one scan
+        // per column. Raise it just enough for this job's branch count and restore it in finally.
+        int jobParallelism = Math.max(1, sessionVariable.getStatisticCollectParallelism());
+        sessionVariable.setCboCTEMaxLimit(statsJobCteMaxLimit(savedCboCteMaxLimit, jobParallelism));
 
         String status = "SUCCESS";
         String failureReason = "";
         try {
             runCollectPhases(context, analyzeStatus, jobId);
+            // Still under the scan budget, so the estimate reads the same hash-picked files the rows came from.
+            estimateSampleNdv(context, analyzeStatus, jobId);
         } catch (Exception e) {
             status = "FAILED";
             failureReason = e.getMessage();
@@ -303,6 +400,8 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
             sessionVariable.setExternalStatsScanRowsCap(savedScanRowsCap);
             sessionVariable.setCboCteReuse(savedCboCteReuse);
             sessionVariable.setCboCTERuseRatio(savedCboCteReuseRatio);
+            sessionVariable.setCboCTEMaxLimit(savedCboCteMaxLimit);
+            reportScanCoverage(analyzeStatus, jobId);
             LOG.info("[ExternalStats] collect end | jobId={} catalog={} db={} table={} status={} " +
                             "durationMs={} partitions={} columns={} reason={}",
                     jobId, catalogName, db.getOriginName(), table.getName(),
@@ -326,6 +425,7 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
         executeCollectPhase(collectTasks, context, analyzeStatus, 0, collectTasks.size(), parallelism);
         flushInsertStatisticsData(context, true);
         cleanupStaleRawKeyedRows(context, jobId);
+        cleanupDroppedPartitionStats(context, jobId);
         reportToleratedFailures(analyzeStatus, jobId);
     }
 
@@ -386,13 +486,26 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
     // Job-level conditions are not tolerated: a user KILL and an exhausted overall analyze deadline are
     // checked before every query and propagate, since neither is retryable and continuing would just
     // produce hundreds of identical failures.
+    @VisibleForTesting
+    static int pipelineDopForTask(int scanBranchCount, int parallelism, int branchDopLimit) {
+        if (scanBranchCount <= 1) {
+            return parallelism;
+        }
+        int budgetDop = Math.max(1, parallelism / scanBranchCount);
+        return Math.min(budgetDop, Math.max(1, branchDopLimit));
+    }
+
     protected long executeCollectSQLList(List<CollectTask> collectTasks, ConnectContext context,
                                          AnalyzeStatus analyzeStatus, long finishedSQLNum, long totalCollectSQL,
                                          int parallelism) throws Exception {
         for (CollectTask task : collectTasks) {
             checkCancelled(analyzeStatus);
             calculateAndSetRemainingTimeout(context, analyzeStatus);
-            context.getSessionVariable().setPipelineDop(parallelism);
+            // Split the configured pipeline budget across the independent scan branches (same rule as the
+            // old UNION-ALL tail: P / unionCount, at least 1), capped by the branch pipeline_dop config.
+            // Single-scan tasks keep the full parallelism.
+            context.getSessionVariable().setPipelineDop(pipelineDopForTask(task.getScanBranchCount(), parallelism,
+                    Config.connector_table_analyze_branch_pipeline_dop_limit));
 
             Exception failure = collectWithRetryOnSharedMemoryPressure(task, context, analyzeStatus);
             if (failure != null) {
@@ -401,7 +514,8 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
                 LOG.warn("[ExternalStats] collect sql failed | jobId={} catalog={} db={} table={} partition={} " +
                                 "columns={} failed={}/{}",
                         analyzeStatus.getId(), catalogName, db.getOriginName(), table.getName(),
-                        task.getPartitionName(), task.getColumnNames(), failedSQLNum, totalCollectSQL, failure);
+                        StatisticUtils.summarizeNamesForLog(task.getPartitionNames()), task.getColumnNames(),
+                        failedSQLNum, totalCollectSQL, failure);
 
                 if (totalCollectSQL < MIN_TASKS_TO_TOLERATE_FAILURE) {
                     // Too few queries for a partial result to be worth much: every partition carries a large
@@ -422,7 +536,7 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
             // failures from the requested partition list.
             for (String columnName : task.getColumnNames()) {
                 collectedPartitionsByColumn.computeIfAbsent(columnName, k -> Sets.newLinkedHashSet())
-                        .add(task.getPartitionName());
+                        .addAll(task.getPartitionNames());
             }
 
             // Write out what has accumulated, now that this partition is on the record as collected. A
@@ -477,7 +591,7 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
                 LOG.info("[ExternalStats] backend out of memory, retrying | jobId={} catalog={} db={} table={} " +
                                 "partition={} attempt={} backoffMs={}",
                         analyzeStatus.getId(), catalogName, db.getOriginName(), table.getName(),
-                        task.getPartitionName(), attempt + 1, backoffMs);
+                        StatisticUtils.summarizeNamesForLog(task.getPartitionNames()), attempt + 1, backoffMs);
                 // The job's waiting budget is shared by every query it runs: a shortage that outlasts the
                 // budget is not a spike, and continuing to wait it out would cost the whole job's deadline
                 // for nothing (see awaitBackendMemory).
@@ -563,9 +677,39 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
         return hashes;
     }
 
+    // Whether a read of the partition may be cut by the scan caps without its statistics being scaled back to
+    // the whole partition (its total row count is unknown, see scaleStatisticData).
+    protected boolean mayTruncateUnscaled(String partitionName) {
+        boolean capped = resolvedScanRowsCap > 0 || resolvedScanFilesCap > 0 || resolvedScanBytesCap > 0;
+        return capped && !partitionTotalRowCounts.containsKey(partitionName);
+    }
+
+    // Fetch per-partition totals up front so a budget-truncated sample can be extrapolated back to the full
+    // partition (see scaleStatisticData), and their files and bytes for batching. Cheap: one PARTITIONS metadata
+    // scan, and only when a budget is actually active.
+    @VisibleForTesting
+    void prepareScanBudget(long scanBytesCap, long scanFilesCap, long scanRowsCap, long jobId) {
+        prepareScanBudget(scanBytesCap, scanFilesCap, scanRowsCap, jobId, 0, null);
+    }
+
+    @VisibleForTesting
+    void prepareScanBudget(long scanBytesCap, long scanFilesCap, long scanRowsCap, long jobId,
+                           long deadlineMillis, BooleanSupplier cancelled) {
+        partitionTotalRowCounts = buildPartitionTotalRowCounts(scanBytesCap, scanFilesCap, scanRowsCap, jobId,
+                deadlineMillis, cancelled);
+        resolvedScanRowsCap = scanRowsCap;
+        resolvedScanFilesCap = scanFilesCap;
+        resolvedScanBytesCap = scanBytesCap;
+        partitionScanSizes = buildPartitionScanSizes(jobId);
+    }
+
     // Resolves a scan cap: an explicit ANALYZE ... PROPERTIES value wins over the global Config default;
     // an absent or unparseable property falls back to the Config value. <= 0 means the dimension is unlimited.
     private long resolveScanCap(String propertyKey, long configDefault, long jobId) {
+        return resolveScanCap(properties, propertyKey, configDefault, jobId);
+    }
+
+    public static long resolveScanCap(Map<String, String> properties, String propertyKey, long configDefault, long jobId) {
         if (properties != null && properties.containsKey(propertyKey)) {
             String raw = properties.get(propertyKey);
             try {
@@ -590,19 +734,57 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
     // for any of them that a scan-budget cap truncates. allPartitionNames always covers partitionNames too
     // (it's a superset - see ExternalSampleStatisticsCollectJob's constructor), so this is a strict widening,
     // never a behavior change for a plain FULL job where the two lists are already identical.
-    private Map<String, Long> buildPartitionTotalRowCounts(long bytesCap, long filesCap, long rowsCap, long jobId) {
+    private Map<String, Long> buildPartitionTotalRowCounts(long bytesCap, long filesCap, long rowsCap, long jobId,
+                                                           long deadlineMillis, BooleanSupplier cancelled) {
         boolean budgetActive = bytesCap > 0 || filesCap > 0 || rowsCap > 0;
         if (!budgetActive) {
             return Collections.emptyMap();
         }
         try {
             // Connector-agnostic: each PartitionTraits decides whether it can supply per-partition totals
-            // (Iceberg does via the PARTITIONS metadata table; others return empty -> no extrapolation).
-            return ConnectorPartitionTraits.build(table).getPartitionRowCounts(allPartitionNames);
+            // (Iceberg via the PARTITIONS metadata table, Delta Lake from its add-files; others return empty ->
+            // no extrapolation). A connector that scans metadata bounds that scan by the same enumeration budget
+            // (plus the job deadline / cancellation) and returns no totals if it cannot finish.
+            Map<String, Long> rowCounts = ConnectorPartitionTraits.build(table).getPartitionRowCounts(
+                    allPartitionNames, ScanBudgetSampler.maxEnumeratedFiles(filesCap,
+                            Config.connector_table_analyze_sample_enumeration_ratio), deadlineMillis, cancelled);
+            return withStoredPartitionNames(rowCounts);
         } catch (Exception e) {
             // Never fail collection over missing extrapolation input: fall back to raw sample values.
             LOG.warn("[ExternalStats] failed to fetch partition row counts for extrapolation | jobId={} " +
                     "catalog={} db={} table={}", jobId, catalogName, db.getOriginName(), table.getName(), e);
+            return Collections.emptyMap();
+        }
+    }
+
+    // A non-Iceberg connector stores its rows under the normalized partition name (see storedPartitionName), while
+    // the job addresses its partitions by the connector's raw name: keep both spellings of each total so the
+    // extrapolation and per-partition report find a partition under either one. Iceberg stores names as listed.
+    private Map<String, Long> withStoredPartitionNames(Map<String, Long> rowCounts) {
+        if (rowCounts.isEmpty() || table.isIcebergTable()) {
+            return rowCounts;
+        }
+        Collection<String> nullValues = resolveNullValues(table);
+        Map<String, Long> result = new LinkedHashMap<>(rowCounts);
+        for (Map.Entry<String, Long> entry : rowCounts.entrySet()) {
+            result.putIfAbsent(storedPartitionName(table, entry.getKey(), nullValues), entry.getValue());
+        }
+        return result;
+    }
+
+    // Files and bytes per partition, so a query covering several partitions can be kept within the files and
+    // bytes caps too (see batchSmallPartitions). Only fetched when batching could happen; empty on failure,
+    // which leaves every partition collected on its own.
+    private Map<String, long[]> buildPartitionScanSizes(long jobId) {
+        if (Config.connector_table_analyze_partitions_per_query <= 1 || resolvedScanRowsCap <= 0
+                || partitionTotalRowCounts.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        try {
+            return ConnectorPartitionTraits.build(table).getPartitionScanSizes(allPartitionNames);
+        } catch (Exception e) {
+            LOG.warn("[ExternalStats] failed to fetch partition file sizes | jobId={} catalog={} db={} table={}",
+                    jobId, catalogName, db.getOriginName(), table.getName(), e);
             return Collections.emptyMap();
         }
     }
@@ -613,9 +795,299 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
     // ratios against row_count) stay correct. NDV (the HLL sketch) is NOT scaled - it cannot be cheaply
     // extrapolated, so it remains a sample undercount (documented degradation). No-op when the partition was
     // not truncated (sample >= total) or its total is unknown.
-    private ScaledStats scaleStatisticData(TStatisticData data) {
-        return extrapolate(data.getRowCount(), data.getNullCount(), (long) data.getDataSize(),
-                partitionTotalRowCounts.get(data.getPartitionName()));
+    private ScaledStats scaleStatisticData(TStatisticData data) throws DdlException {
+        Long total = partitionTotalRowCounts.get(data.getPartitionName());
+        if (total != null && total > 0 && data.getRowCount() <= 0) {
+            throw new DdlException(String.format("Statistics sample of partition %s is empty though metadata " +
+                    "reports %d rows", data.getPartitionName(), total));
+        }
+        if (total != null && data.getRowCount() > 0 && total > data.getRowCount()) {
+            truncatedPartitionScannedRows.merge(data.getPartitionName(), data.getRowCount(), Math::max);
+        }
+        return extrapolate(data.getRowCount(), data.getNullCount(), (long) data.getDataSize(), total);
+    }
+
+    // The Delta snapshot the job's partition row counts were read from; null for other connectors (or a table
+    // without a loaded snapshot, e.g. tests).
+    protected Long expectedDeltaSnapshotVersion() {
+        if (!(table instanceof DeltaLakeTable deltaTable)) {
+            return null;
+        }
+        try {
+            return deltaTable.getDeltaSnapshot() == null ? null : deltaTable.getDeltaSnapshot().getVersion();
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    // The Delta snapshot the collection SQL would plan against now, read through the catalog-level metadata (no
+    // query-level cache) so it matches what a fresh internal query sees. Null when unavailable.
+    protected Long currentDeltaSnapshotVersion() {
+        if (!(table instanceof DeltaLakeTable)) {
+            return null;
+        }
+        try {
+            Optional<ConnectorMetadata> metadata = GlobalStateMgr.getCurrentState().getMetadataMgr()
+                    .getOptionalMetadata(Optional.empty(), catalogName);
+            if (metadata.isEmpty()) {
+                return null;
+            }
+            Table current = metadata.get().getTable(ConnectContext.get(), table.getCatalogDBName(),
+                    table.getCatalogTableName());
+            if (current instanceof DeltaLakeTable currentDelta && currentDelta.getDeltaSnapshot() != null) {
+                return currentDelta.getDeltaSnapshot().getVersion();
+            }
+        } catch (Exception e) {
+            LOG.warn("[ExternalStats] failed to read current Delta snapshot version | catalog={} db={} table={}",
+                    catalogName, db.getOriginName(), table.getName(), e);
+        }
+        return null;
+    }
+
+    private boolean deltaVersionMatches(Long expected) {
+        if (expected == null) {
+            return true;
+        }
+        Long current = currentDeltaSnapshotVersion();
+        // Fail closed: if the current snapshot cannot be read the scan may be on another version than the totals.
+        return current != null && current.equals(expected);
+    }
+
+    private void checkDeltaSnapshotUnchanged(Long expected) throws DdlException {
+        if (!deltaVersionMatches(expected)) {
+            throw new DdlException("Delta table snapshot changed during statistics collection: expected version "
+                    + expected + ", found " + currentDeltaSnapshotVersion());
+        }
+    }
+
+    public Map<String, Double> getSampleNdvEstimates() {
+        return sampleNdvEstimates;
+    }
+
+    // Estimated whole-table row and null counts per column ({rows, nulls}), filled by subclasses that
+    // estimate by strata; empty otherwise.
+    protected Map<String, double[]> sampleRowEstimates = Collections.emptyMap();
+
+    public Map<String, ExternalSampleEstimate> getSampleEstimates() {
+        Map<String, ExternalSampleEstimate> estimates = new HashMap<>();
+        for (Map.Entry<String, Double> e : sampleNdvEstimates.entrySet()) {
+            estimates.put(e.getKey(), new ExternalSampleEstimate(e.getValue(), 0, 0));
+        }
+        for (Map.Entry<String, double[]> e : sampleRowEstimates.entrySet()) {
+            double ndv = estimates.containsKey(e.getKey()) ? estimates.get(e.getKey()).ndv() : 0;
+            estimates.put(e.getKey(), new ExternalSampleEstimate(ndv, e.getValue()[0], e.getValue()[1]));
+        }
+        return estimates;
+    }
+
+    // A truncated sample of an unpartitioned table leaves a distinct count that only covers the sampled rows:
+    // the sketch cannot be scaled, and the read path's extrapolation works over partitions, of which there is
+    // one. The files the budget picked play the partitions' part instead, in hash buckets (see
+    // SAMPLE_NDV_UNITS) - a hash pick, so a random order over the table's files - and the same occupancy model
+    // and growth curve (StatisticsUtils#extrapolateSampledNdv) estimate the count over the whole table from how
+    // it grew over them. One extra query over the sampled files, grouped by bucket. Best-effort: a failure leaves
+    // the sampled count, which is what was stored before this existed.
+    @VisibleForTesting
+    void estimateSampleNdv(ConnectContext context, AnalyzeStatus analyzeStatus, long jobId)
+            throws Exception {
+        if (!(table.isIcebergTable() || hasHiddenFilePathColumn()) || !table.isUnPartitioned()
+                || partitionNames.size() != 1 || truncatedPartitionScannedRows.isEmpty()) {
+            return;
+        }
+        String partitionName = storedPartitionName(table, partitionNames.get(0), resolveNullValues(table));
+        Long scannedRows = truncatedPartitionScannedRows.get(partitionName);
+        Long totalRows = partitionTotalRowCounts.get(partitionName);
+        List<String> columns = new ArrayList<>();
+        for (int i = 0; i < columnNames.size(); i++) {
+            Type type = columnTypes.get(i);
+            if (type.canStatistic() && !type.isCollectionType()) {
+                columns.add(columnNames.get(i));
+            }
+        }
+        if (scannedRows == null || totalRows == null || scannedRows <= 0 || columns.isEmpty()) {
+            return;
+        }
+        if (!fileUnitStats.isEmpty()) {
+            sampleNdvEstimates = sampleNdvEstimatesFromFileUnits(columns, fileUnitStats, scannedRows, totalRows);
+            LOG.info("[ExternalStats] sample ndv estimate from the collection query | jobId={} catalog={} db={} " +
+                            "table={} scannedRows={} totalRows={} estimates={}", jobId, catalogName,
+                    db.getOriginName(), table.getName(), scannedRows, totalRows, sampleNdvEstimates);
+            return;
+        }
+        String sql = buildSampleNdvSQL(columns);
+        // A KILL or an exhausted deadline ends the job as it would before any other query.
+        checkCancelled(analyzeStatus);
+        calculateAndSetRemainingTimeout(context, analyzeStatus);
+        try {
+            Long expectedDeltaVersion = expectedDeltaSnapshotVersion();
+            if (!deltaVersionMatches(expectedDeltaVersion)) {
+                LOG.info("[ExternalStats] sample ndv estimate skipped, Delta snapshot changed | jobId={} " +
+                        "catalog={} db={} table={}", jobId, catalogName, db.getOriginName(), table.getName());
+                return;
+            }
+            List<JsonArray> rows = executeRepoDQL(context, sql);
+            if (!deltaVersionMatches(expectedDeltaVersion)) {
+                LOG.info("[ExternalStats] sample ndv estimate skipped, Delta snapshot changed | jobId={} " +
+                        "catalog={} db={} table={}", jobId, catalogName, db.getOriginName(), table.getName());
+                return;
+            }
+            if (rows.isEmpty()) {
+                return;
+            }
+            JsonArray row = rows.get(rows.size() - 1);
+            sampleNdvEstimates = sampleNdvEstimatesFromRow(columns, row, scannedRows, totalRows);
+            LOG.info("[ExternalStats] sample ndv estimate | jobId={} catalog={} db={} table={} units={} " +
+                            "scannedRows={} totalRows={} estimates={}", jobId, catalogName, db.getOriginName(),
+                    table.getName(), row.get(0).getAsLong(), scannedRows, totalRows, sampleNdvEstimates);
+        } catch (Exception e) {
+            LOG.warn("[ExternalStats] sample ndv estimate failed, keeping sampled counts | jobId={} catalog={} " +
+                    "db={} table={}", jobId, catalogName, db.getOriginName(), table.getName(), e);
+        }
+    }
+
+    // Runs a query against the statistics tables and returns its result rows. Restores the pipeline dop that
+    // SimpleExecutor#executeDQL(String, ConnectContext) overwrites.
+    protected static List<JsonArray> executeRepoDQL(ConnectContext context, String sql) {
+        int pipelineDop = context.getSessionVariable().getPipelineDop();
+        List<JsonArray> rows = new ArrayList<>();
+        try (var guard = context.bindScope()) {
+            context.setStartTime();
+            List<TResultBatch> batches = SimpleExecutor.getRepoExecutor().executeDQL(sql, context);
+            for (TResultBatch batch : ListUtils.emptyIfNull(batches)) {
+                for (ByteBuffer buffer : batch.getRows()) {
+                    String json = Unpooled.copiedBuffer(buffer).toString(StandardCharsets.UTF_8);
+                    rows.add(JsonParser.parseString(json).getAsJsonObject().get("data").getAsJsonArray());
+                }
+            }
+        } finally {
+            context.getSessionVariable().setPipelineDop(pipelineDop);
+        }
+        return rows;
+    }
+
+    // Files are grouped into at most this many hash buckets, which act as the units: one HLL per column per
+    // unit is what the query holds in memory, and per file that would be up to the files cap (1000) times the
+    // column count times a 16 KB sketch. A bucket is a random set of files, so the units stay a random order
+    // over the table.
+    static final int SAMPLE_NDV_UNITS = 64;
+
+    // One row: the number of units, then how many fall in the hash-picked third and two thirds, then per column
+    // the distinct count over all units, over the third, over the two thirds, and the sum of the per-unit
+    // distinct counts.
+    @VisibleForTesting
+    String buildSampleNdvSQL(List<String> columns) {
+        List<String> projection = new ArrayList<>();
+        List<String> perUnit = new ArrayList<>();
+        List<String> outer = new ArrayList<>();
+        outer.add("count(*)");
+        outer.add("sum(if(g % 3 < 1, 1, 0))");
+        outer.add("sum(if(g % 3 < 2, 1, 0))");
+        for (int i = 0; i < columns.size(); i++) {
+            String h = "h" + i;
+            projection.add(StatisticUtils.quoting(table, columns.get(i)) + " AS c" + i);
+            perUnit.add("hll_raw_agg(hll_hash(c" + i + ")) AS " + h);
+            // hll_cardinality: the result fields are parsed as numbers, not sketches.
+            outer.add("hll_cardinality(hll_union_agg(" + h + "))");
+            outer.add("hll_cardinality(hll_union_agg(if(g % 3 < 1, " + h + ", NULL)))");
+            outer.add("hll_cardinality(hll_union_agg(if(g % 3 < 2, " + h + ", NULL)))");
+            outer.add("sum(hll_cardinality(" + h + "))");
+        }
+        return "WITH per_unit AS (SELECT g, " + Joiner.on(", ").join(perUnit) +
+                " FROM (SELECT abs(murmur_hash3_32(`" + IcebergTable.FILE_PATH + "`)) % " + SAMPLE_NDV_UNITS +
+                " AS g, " + Joiner.on(", ").join(projection) +
+                " FROM `" + catalogName + "`.`" + db.getOriginName() + "`.`" + table.getName() + "`) t GROUP BY g) " +
+                "SELECT " + Joiner.on(", ").join(outer) + " FROM per_unit";
+    }
+
+    // The sampled units stand in for partitions: P units were read, the table holds about P * total / scanned
+    // units' worth of rows.
+    @VisibleForTesting
+    static Map<String, Double> sampleNdvEstimatesFromFileUnits(List<String> columns, Map<String, double[]> stats,
+                                                               long scannedRows, long totalRows) {
+        Map<String, Double> estimates = new LinkedHashMap<>();
+        for (String column : columns) {
+            double[] u = stats.get(column);
+            if (u == null || u[0] <= 0 || totalRows <= scannedRows) {
+                continue;
+            }
+            int totalUnits = (int) Math.min(Integer.MAX_VALUE, Math.round(u[0] * ((double) totalRows / scannedRows)));
+            double estimate = StatisticsUtils.extrapolateSampledNdv(u[3], u[6], (int) u[0], u[4], (long) u[1], u[5],
+                    (long) u[2], totalUnits);
+            if (estimate > u[3]) {
+                estimates.put(column, estimate);
+            }
+        }
+        return estimates;
+    }
+
+    static Map<String, Double> sampleNdvEstimatesFromRow(List<String> columns, JsonArray row, long scannedRows,
+                                                         long totalRows) {
+        long units = row.get(0).getAsLong();
+        long thirdUnits = row.get(1).getAsLong();
+        long twoThirdsUnits = row.get(2).getAsLong();
+        if (units <= 0 || totalRows <= scannedRows) {
+            return Collections.emptyMap();
+        }
+        int totalUnits = (int) Math.min(Integer.MAX_VALUE,
+                Math.round(units * ((double) totalRows / scannedRows)));
+        Map<String, Double> estimates = new LinkedHashMap<>();
+        for (int i = 0; i < columns.size(); i++) {
+            int base = 3 + i * 4;
+            double merged = asDouble(row.get(base));
+            double third = asDouble(row.get(base + 1));
+            double twoThirds = asDouble(row.get(base + 2));
+            double perUnitSum = asDouble(row.get(base + 3));
+            double estimate = StatisticsUtils.extrapolateSampledNdv(merged, perUnitSum, (int) units, third,
+                    thirdUnits, twoThirds, twoThirdsUnits, totalUnits);
+            if (estimate > merged) {
+                estimates.put(columns.get(i), estimate);
+            }
+        }
+        return estimates;
+    }
+
+    private static double asDouble(JsonElement e) {
+        return e == null || e.isJsonNull() ? 0 : e.getAsDouble();
+    }
+
+    // Surfaces, in SHOW ANALYZE STATUS properties, whether the scan budget truncated the sample and how much of
+    // the truncated partitions was actually read: the stored values are then extrapolated from that fraction,
+    // which the job's FULL type alone does not say.
+    private void reportScanCoverage(AnalyzeStatus analyzeStatus, long jobId) {
+        Map<String, String> coverage = scanCoverageProperties(truncatedPartitionScannedRows, partitionTotalRowCounts);
+        if (coverage.isEmpty()) {
+            return;
+        }
+        Map<String, String> merged = new LinkedHashMap<>();
+        if (analyzeStatus.getProperties() != null) {
+            merged.putAll(analyzeStatus.getProperties());
+        }
+        merged.putAll(coverage);
+        analyzeStatus.setProperties(merged);
+        LOG.info("[ExternalStats] scan truncated | jobId={} catalog={} db={} table={} {}",
+                jobId, catalogName, db.getOriginName(), table.getName(), coverage);
+    }
+
+    // Package-private for unit testing. Empty when no partition was truncated.
+    static Map<String, String> scanCoverageProperties(Map<String, Long> truncatedScannedRows,
+                                                      Map<String, Long> totalRowCounts) {
+        if (truncatedScannedRows.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        long scanned = 0;
+        long total = 0;
+        for (Map.Entry<String, Long> e : truncatedScannedRows.entrySet()) {
+            scanned += e.getValue();
+            total += totalRowCounts.getOrDefault(e.getKey(), e.getValue());
+        }
+        Map<String, String> props = new LinkedHashMap<>();
+        props.put(StatsConstants.EXTERNAL_ANALYZE_SCAN_TRUNCATED_PARTITIONS,
+                String.valueOf(truncatedScannedRows.size()));
+        props.put(StatsConstants.EXTERNAL_ANALYZE_SCANNED_ROWS, String.valueOf(scanned));
+        props.put(StatsConstants.EXTERNAL_ANALYZE_TRUNCATED_TOTAL_ROWS, String.valueOf(total));
+        props.put(StatsConstants.EXTERNAL_ANALYZE_SCAN_RATIO,
+                String.format(Locale.ROOT, "%.4f", total > 0 ? (double) scanned / total : 1.0));
+        return props;
     }
 
     // Package-private for unit testing. Extrapolates one row's (rowCount, nullCount, dataSize) to the full
@@ -667,12 +1139,78 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
     // the next collection retries it. Best-effort: must never fail a job whose actual stats write
     // already succeeded.
     protected void cleanupStaleRawKeyedRows(ConnectContext context, long jobId) {
+        if (isAnalyzeCancelled(jobId)) {
+            return;
+        }
         String rawTableUuid = table.getUUID();
         boolean ok = new StatisticExecutor().dropExternalStatRawPartitions(context, rawTableUuid, partitionNames, columnNames);
         if (!ok) {
             LOG.warn("[ExternalStats] failed to clean up stale raw-keyed rows | jobId={} catalog={} db={} table={}",
                     jobId, catalogName, db.getOriginName(), table.getName());
         }
+    }
+
+    // Deletes the statistics of partitions that no longer exist in the table. Nothing else removes them: a
+    // later collection only rewrites the partitions it collects, while the read path aggregates every row of
+    // the table, so a dropped partition's rows keep inflating NDV and row count and pin min/max to its values.
+    //
+    // A partition is deleted only when it is missing from the table's partition list, listed here after the
+    // collection, AND none of its rows was written within
+    // Config.connector_table_analyze_dropped_partition_stats_grace_second. The grace covers a list that lags the
+    // table (connector caches) and a concurrent job that just collected a partition this list does not have yet.
+    //
+    // Only this job's columns are cleaned: the job commits (and so refreshes the statistics cache for) exactly
+    // these columns, so deleting another column's rows would leave its cached statistics stale.
+    //
+    // It is best-effort and errs on the side of keeping rows, which a later collection cleans up: it skips after
+    // a tolerated failure (not every column is committed, and resume records may still name the partitions),
+    // when the analyze is cancelled, and when the partition list cannot be obtained or is empty. A failure must
+    // never fail the job. Rare races (a dropped partition reappearing between the lookup and the DELETE) are
+    // accepted; such rows are collected again later.
+    protected void cleanupDroppedPartitionStats(ConnectContext context, long jobId) {
+        long graceSeconds = Config.connector_table_analyze_dropped_partition_stats_grace_second;
+        if (graceSeconds <= 0 || table.isUnPartitioned() || hasToleratedFailures() || isAnalyzeCancelled(jobId)) {
+            return;
+        }
+        try {
+            List<String> livePartitionNames = listLivePartitionNames();
+            if (livePartitionNames == null || livePartitionNames.isEmpty()) {
+                return;
+            }
+            StatisticExecutor executor = new StatisticExecutor();
+            List<String> dropped = ExternalDroppedPartitionStats.findDroppedPartitions(context, executor, table,
+                    livePartitionNames, columnNames, graceSeconds);
+            if (dropped.isEmpty()) {
+                return;
+            }
+            ExternalDroppedPartitionStats.DeleteResult result =
+                    ExternalDroppedPartitionStats.deleteInBatches(context, executor, table, dropped, columnNames);
+            int batches = result.batches;
+            int failedBatches = result.failedBatches;
+            if (failedBatches > 0) {
+                LOG.warn("[ExternalStats] dropped partition stats cleanup partially failed | jobId={} catalog={} " +
+                                "db={} table={} droppedPartitions={} batches={} failedBatches={}",
+                        jobId, catalogName, db.getOriginName(), table.getName(), dropped.size(), batches,
+                        failedBatches);
+            } else {
+                LOG.info("[ExternalStats] dropped partition stats cleaned up | jobId={} catalog={} db={} table={} " +
+                                "droppedPartitions={} batches={}",
+                        jobId, catalogName, db.getOriginName(), table.getName(), dropped.size(), batches);
+            }
+        } catch (Exception e) {
+            LOG.warn("[ExternalStats] dropped partition stats cleanup failed | jobId={} catalog={} db={} table={}",
+                    jobId, catalogName, db.getOriginName(), table.getName(), e);
+        }
+    }
+
+    // The table's complete partition list. Usually served from the connector's metadata cache, which the
+    // collection has just refreshed.
+    protected List<String> listLivePartitionNames() {
+        return ExternalDroppedPartitionStats.listLivePartitionNames(table);
+    }
+
+    private static boolean isAnalyzeCancelled(long jobId) {
+        return GlobalStateMgr.getCurrentState().getAnalyzeMgr().isAnalyzeCancelled(jobId);
     }
 
     protected List<CollectTask> buildCollectSQLList(int parallelism) {
@@ -701,7 +1239,38 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
         }
         int columnsPerScan = Math.max(2, parallelism);
         List<CollectTask> tasks = new ArrayList<>();
-        for (String partitionName : partitionsToScan) {
+        List<String> singlePartitions = new ArrayList<>();
+        for (List<String> batch : batchSmallPartitions(partitionsToScan)) {
+            if (batch.size() == 1) {
+                singlePartitions.add(batch.get(0));
+                continue;
+            }
+            List<String> batchColumns = new ArrayList<>();
+            List<Type> batchTypes = new ArrayList<>();
+            for (int i = 0; i < scanColumnNames.size(); i++) {
+                boolean done = true;
+                for (String partitionName : batch) {
+                    done &= alreadyCollectedForEveryColumn(partitionName, scanColumnNames.subList(i, i + 1));
+                }
+                if (done) {
+                    continue;
+                }
+                batchColumns.add(scanColumnNames.get(i));
+                batchTypes.add(scanColumnTypes.get(i));
+            }
+            if (batchColumns.isEmpty()) {
+                skippedResumedTasks++;
+                continue;
+            }
+            tasks.add(new CollectTask(batch, Lists.newArrayList(batchColumns), useAggregateShape()
+                    ? buildAggregateThenUnpivotSQL(table, batch, batchColumns, batchTypes)
+                    : buildPartitionsGroupedCTESQL((IcebergTable) table, batch, batchColumns, batchTypes)));
+        }
+        // The aggregate shape does not fan rows out per column, so it has no reason to split columns into groups.
+        if (useAggregateShape()) {
+            columnsPerScan = scanColumnNames.size();
+        }
+        for (String partitionName : singlePartitions) {
             if (DO_NOT_COLLECT_PARTITIONS.contains(partitionName)) {
                 LOG.info("Skip collect full statistics for partition: {} in table: {}",
                         partitionName, table.getName());
@@ -714,9 +1283,23 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
                     skippedResumedTasks++;
                     continue;
                 }
-                tasks.add(new CollectTask(partitionName, Lists.newArrayList(batchColumnNames),
-                        buildPartitionCTESQL(table, partitionName,
-                                batchColumnNames, scanColumnTypes.subList(start, end))));
+                List<Type> batchColumnTypes = scanColumnTypes.subList(start, end);
+                int branchWidth = singlePartitionBranchWidth(batchColumnNames.size(), parallelism);
+                int branchCount = branchWidth > 0
+                        ? (batchColumnNames.size() + branchWidth - 1) / branchWidth : 0;
+                String sql;
+                if (!useAggregateShape()) {
+                    sql = buildPartitionCTESQL(table, partitionName, batchColumnNames, batchColumnTypes);
+                } else if (branchWidth > 0) {
+                    sql = buildColumnGroupedAggregateSQL(partitionName, batchColumnNames, batchColumnTypes,
+                            branchWidth);
+                } else if (collectsFileUnits()) {
+                    sql = buildFileUnitAggregateSQL(table, partitionName, batchColumnNames, batchColumnTypes);
+                } else {
+                    sql = buildAggregateThenUnpivotSQL(table, List.of(partitionName), batchColumnNames,
+                            batchColumnTypes);
+                }
+                tasks.add(new CollectTask(partitionName, Lists.newArrayList(batchColumnNames), sql, branchCount));
             }
         }
 
@@ -726,6 +1309,178 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
                     table.getName(), skippedResumedTasks, tasks.size());
         }
         return tasks;
+    }
+
+    // Groups small partitions so one query collects several of them, grouped by partition, instead of one
+    // query each: a query costs ~0.1 s of planning and scheduling no matter how few rows it reads, which for a
+    // table of small partitions is most of the job. A group stays within the rows cap by the metadata row
+    // counts, so its scan is no bigger than the budget already allows one query. Partitions without a known
+    // count, the empty ones, and anything not Iceberg keep one query each.
+    private List<List<String>> batchSmallPartitions(List<String> partitionsToScan) {
+        List<String> toScan = new ArrayList<>();
+        for (String partitionName : partitionsToScan) {
+            if (DO_NOT_COLLECT_PARTITIONS.contains(partitionName)) {
+                LOG.info("Skip collect full statistics for partition: {} in table: {}",
+                        partitionName, table.getName());
+                continue;
+            }
+            toScan.add(partitionName);
+        }
+        boolean canBatch = table.isIcebergTable() && !table.isUnPartitioned()
+                && partitionsSafeToBatch((IcebergTable) table);
+        return packPartitions(toScan, canBatch ? partitionTotalRowCounts : Collections.emptyMap(),
+                partitionScanSizes, Config.connector_table_analyze_partitions_per_query, resolvedScanRowsCap,
+                resolvedScanFilesCap, resolvedScanBytesCap);
+    }
+
+    // A batched query tells its partitions apart row by row in the backend (a CASE over the partitions'
+    // predicates, first match wins), where a single-partition query reads each partition on its own. That only
+    // gives the same rows per partition when no two partitions overlap, which holds within one partition spec;
+    // after evolution a partition of an older spec can contain those of a newer one (year=2025 vs
+    // month=2025-01).
+    //
+    // Trade-off: a table with more than one spec reads one partition per query, as before batching existed. We
+    // give up the per-query saving there rather than split overlapping rows in the backend, since evolved tables
+    // are a small share and a wrong attribution silently skews per-partition stats. Reading the overlapping
+    // partitions one by one still counts their shared rows once per spec; that over-count predates batching and
+    // is left as it is.
+    @VisibleForTesting
+    static boolean partitionsSafeToBatch(IcebergTable table) {
+        return table.getNativeTable().specs().size() == 1;
+    }
+
+    // Packs partitions in order into groups whose summed metadata rows, files and bytes stay within the caps,
+    // with at most maxPerQuery partitions each. A partition goes alone when its sizes are unknown or empty,
+    // or when it alone takes more than half of a cap (it would leave little room, and a big partition is
+    // better read on its own anyway). With no rows cap, or maxPerQuery <= 1, every partition goes alone.
+    @VisibleForTesting
+    static List<List<String>> packPartitions(List<String> partitions, Map<String, Long> rowCounts,
+                                             Map<String, long[]> scanSizes, int maxPerQuery, long rowsCap,
+                                             long filesCap, long bytesCap) {
+        boolean canBatch = maxPerQuery > 1 && rowsCap > 0;
+        List<List<String>> batches = new ArrayList<>();
+        List<String> current = new ArrayList<>();
+        long currentRows = 0;
+        long currentFiles = 0;
+        long currentBytes = 0;
+        for (String partitionName : partitions) {
+            Long rows = rowCounts.get(partitionName);
+            long[] size = scanSizes.get(partitionName);
+            // The scan enforces the rows cap on pre-delete data-file rows, so pack by those when they are known.
+            if (rows != null && size != null && size.length > 2 && size[2] > rows) {
+                rows = size[2];
+            }
+            if (!canBatch || rows == null || rows <= 0 || size == null || size[0] <= 0
+                    || rows > rowsCap / 2 || !withinCap(size[0], filesCap / 2) || !withinCap(size[1], bytesCap / 2)) {
+                batches.add(Collections.singletonList(partitionName));
+                continue;
+            }
+            if (current.size() >= maxPerQuery || currentRows + rows > rowsCap
+                    || !withinCap(currentFiles + size[0], filesCap) || !withinCap(currentBytes + size[1], bytesCap)) {
+                batches.add(current);
+                current = new ArrayList<>();
+                currentRows = 0;
+                currentFiles = 0;
+                currentBytes = 0;
+            }
+            current.add(partitionName);
+            currentRows += rows;
+            currentFiles += size[0];
+            currentBytes += size[1];
+        }
+        if (!current.isEmpty()) {
+            batches.add(current);
+        }
+        return batches;
+    }
+
+    // A cap <= 0 is off.
+    private static boolean withinCap(long value, long cap) {
+        return cap <= 0 || value <= cap;
+    }
+
+    private static final String PARTITION_NAME_COLUMN = "__sr_stats_partition_name";
+
+    // Like buildPartitionCTESQL over several partitions at once: the CTE tags each row with the name of the
+    // partition it belongs to, and every column's aggregate groups by that name, so the output rows are the
+    // same (partition, column) rows the single-partition queries return.
+    private String buildPartitionsGroupedCTESQL(IcebergTable table, List<String> batchPartitions,
+                                                List<String> batchColumnNames, List<Type> batchColumnTypes) {
+        StringBuilder caseExpr = new StringBuilder("CASE");
+        List<String> predicates = new ArrayList<>();
+        for (String partitionName : batchPartitions) {
+            String predicate = "(" + Joiner.on(" AND ").join(generatePartitionPredicatesForIcebergTable(table,
+                    partitionName)) + ")";
+            predicates.add(predicate);
+            caseExpr.append(" WHEN ").append(predicate).append(" THEN '")
+                    .append(StringEscapeUtils.escapeSql(partitionName)).append("'");
+        }
+        caseExpr.append(" END");
+
+        // With identity partitions only, group by the partition columns themselves and name each group once
+        // (the CASE over a group's key), instead of evaluating the CASE on every row.
+        List<String> keyColumns = identityKeyColumns(table, batchPartitions);
+        List<String> projection = new ArrayList<>();
+        String groupBy;
+        String nameExpr;
+        if (keyColumns != null) {
+            for (String keyColumn : keyColumns) {
+                projection.add(StatisticUtils.quoting(table, keyColumn));
+            }
+            groupBy = Joiner.on(", ").join(projection);
+            nameExpr = caseExpr.toString();
+        } else {
+            projection.add(caseExpr + " AS " + PARTITION_NAME_COLUMN);
+            groupBy = PARTITION_NAME_COLUMN;
+            nameExpr = PARTITION_NAME_COLUMN;
+        }
+        List<String> unionSelects = new ArrayList<>();
+        for (int i = 0; i < batchColumnNames.size(); i++) {
+            Type columnType = batchColumnTypes.get(i);
+            String quoted = StatisticUtils.quoting(table, batchColumnNames.get(i));
+            if (columnType.canStatistic() && !columnType.isCollectionType() && !projection.contains(quoted)) {
+                projection.add(quoted);
+            }
+            unionSelects.add(buildColumnSelectFromCTE(table, nameExpr, batchColumnNames.get(i), columnType, true)
+                    + " GROUP BY " + groupBy);
+        }
+
+        VelocityContext context = new VelocityContext();
+        context.put("catalogName", this.catalogName);
+        context.put("dbName", db.getOriginName());
+        context.put("tableName", table.getName());
+        context.put("projection", Joiner.on(", ").join(projection));
+        context.put("partitionPredicate", Joiner.on(" OR ").join(predicates));
+        context.put("unionSelects", Joiner.on(" UNION ALL ").join(unionSelects));
+        return build(context, BATCH_FULL_STATISTIC_CTE_TEMPLATE);
+    }
+
+    // Source columns of the partition fields when every partition of the batch is under specs whose fields are
+    // all identity on the same columns, else null.
+    private List<String> identityKeyColumns(IcebergTable table, List<String> batchPartitions) {
+        List<String> keyColumns = null;
+        List<PartitionInfo> infos = IcebergPartitionTraits.build(table).getPartitions(batchPartitions);
+        for (PartitionInfo info : infos) {
+            PartitionSpec spec = table.getNativeTable().specs().get(((Partition) info).getSpecId());
+            if (spec == null) {
+                return null;
+            }
+            List<String> columns = new ArrayList<>();
+            for (PartitionField field : spec.fields()) {
+                if (field.transform().isVoid()) {
+                    continue;
+                }
+                if (!field.transform().isIdentity()) {
+                    return null;
+                }
+                columns.add(spec.schema().findColumnName(field.sourceId()));
+            }
+            if (columns.isEmpty() || (keyColumns != null && !keyColumns.equals(columns))) {
+                return null;
+            }
+            keyColumns = columns;
+        }
+        return keyColumns;
     }
 
     // True when every column of this query already has this partition from an earlier run of a collection
@@ -801,7 +1556,300 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
 
     // Builds one statistics row (COUNT/dataSize/HLL/null-count/max/min) for a single column, reading from the
     // shared base_cte_table. The output columns match the legacy per-(partition, column) query verbatim.
+    // The six statistics values of one column, as aggregate expressions (same expressions and types as
+    // BATCH_FULL_STATISTIC_SELECT_TEMPLATE).
+    private List<String> columnAggregates(Table table, String columnName, Type columnType) {
+        String quoted = StatisticUtils.quoting(table, columnName);
+        List<String> aggregates = new ArrayList<>();
+        aggregates.add("cast(COUNT(1) as BIGINT)");
+        aggregates.add("cast(" + fullAnalyzeGetDataSize(quoted, columnType) + " as BIGINT)");
+        if (!columnType.canStatistic() || columnType.isCollectionType()) {
+            aggregates.add("hex(hll_serialize(hll_empty()))");
+            aggregates.add("cast(0 as BIGINT)");
+            aggregates.add("''");
+            aggregates.add("''");
+        } else {
+            aggregates.add("hex(hll_serialize(IFNULL(hll_raw(" + quoted + "), hll_empty())))");
+            aggregates.add("cast(COUNT(1) - COUNT(" + quoted + ") as BIGINT)");
+            aggregates.add(getMinMaxFunction(columnType, quoted, true));
+            aggregates.add(getMinMaxFunction(columnType, quoted, false));
+        }
+        return aggregates;
+    }
+
+    // A partition name as the collection stores it. Iceberg names are taken as they are (a value with an
+    // apostrophe is a valid name); other connectors use the normalized name, in which null values are spelled out.
+    @VisibleForTesting
+    static String storedPartitionName(Table table, String partitionName, Collection<String> nullValues) {
+        return table.isIcebergTable() ? partitionName
+                : PartitionUtil.normalizePartitionName(partitionName, table.getPartitionColumnNames(), nullValues);
+    }
+
+    // The partition_name the rows of a partition are written under: storedPartitionName, hashed when it is too long
+    // for the key (StatisticUtils#toStoredPartitionName).
+    public static String partitionNameKey(Table table, String partitionName) {
+        return StatisticUtils.toStoredPartitionName(storedPartitionName(table, partitionName, resolveNullValues(table)));
+    }
+
+    // A partition name as a SQL string literal.
+    @VisibleForTesting
+    static String partitionNameLiteral(Table table, String partitionName, Collection<String> nullValues) {
+        return "'" + StringEscapeUtils.escapeSql(storedPartitionName(table, partitionName, nullValues)) + "'";
+    }
+
+    // Number of columns in one branch when a single partition is split into parallel aggregation branches.
+    // No split at parallelism <= 1 (the single-agg query is the default path); otherwise the branch width is
+    // ceil(columns / parallelism), raised to the configured minimum if one is set. The resulting number of
+    // branches is therefore at most parallelism.
+    @VisibleForTesting
+    static int columnsPerBranch(int totalColumns, int parallelism, int configuredColumnsPerBranch) {
+        if (totalColumns <= 1 || parallelism <= 1) {
+            return Math.max(1, totalColumns);
+        }
+        int width = (totalColumns + parallelism - 1) / parallelism;
+        if (configuredColumnsPerBranch > 0) {
+            width = Math.max(width, configuredColumnsPerBranch);
+        }
+        return Math.min(totalColumns, Math.max(1, width));
+    }
+
+    // One query has at most parallelism column-group CTE branches; keep the CTE limit above that so the
+    // optimizer does not inline branch CTEs past cbo_cte_max_limit (which would rescan per column).
+    @VisibleForTesting
+    static int statsJobCteMaxLimit(int currentLimit, int parallelism) {
+        return Math.max(currentLimit, Math.max(1, parallelism) + 1);
+    }
+
+    // Returns the number of columns per independent scan branch for a single-partition aggregate-shape query,
+    // or 0 when the query must keep the original single-scan shape. Splitting is limited to unbounded Iceberg
+    // scans: when any scan cap is positive each branch would independently enumerate/sample files, and other
+    // connectors (e.g. Paimon) cannot pin one snapshot across independently resolved table references.
+    private int singlePartitionBranchWidth(int totalColumns, int parallelism) {
+        if (!useAggregateShape() || !table.isIcebergTable() || collectsFileUnits()
+                || resolvedScanRowsCap > 0 || resolvedScanFilesCap > 0 || resolvedScanBytesCap > 0) {
+            return 0;
+        }
+        int width = columnsPerBranch(totalColumns, parallelism,
+                Config.connector_table_analyze_columns_per_branch);
+        return width < totalColumns ? width : 0;
+    }
+
+    private String buildColumnGroupedAggregateSQL(String partitionName, List<String> columns,
+                                                  List<Type> columnTypes, int columnsPerBranch) {
+        Collection<String> nullValues = resolveNullValues(table);
+        String source = "`" + catalogName + "`.`" + db.getOriginName() + "`.`" + table.getName() + "`";
+        String predicate = table.isUnPartitioned() ? "1=1" :
+                Joiner.on(" AND ").join(generatePartitionPredicates(table, partitionName, nullValues));
+        String from = source + " WHERE " + predicate;
+        String nameExpr = partitionNameLiteral(table, partitionName, nullValues);
+
+        List<String> cteDefs = new ArrayList<>();
+        List<String> unionSelects = new ArrayList<>();
+        int branch = 0;
+        for (int start = 0; start < columns.size(); start += columnsPerBranch) {
+            int end = Math.min(columns.size(), start + columnsPerBranch);
+            String cteName = "agg_cte_" + branch;
+            List<String> aggregates = new ArrayList<>();
+            for (int i = start; i < end; i++) {
+                int localIndex = i - start;
+                List<String> columnAggregates = columnAggregates(table, columns.get(i), columnTypes.get(i));
+                List<String> names = new ArrayList<>();
+                for (int j = 0; j < columnAggregates.size(); j++) {
+                    String name = "c" + localIndex + "_" + j;
+                    aggregates.add(columnAggregates.get(j) + " AS " + name);
+                    names.add(name);
+                }
+                unionSelects.add("SELECT cast(" + StatsConstants.STATISTIC_EXTERNAL_VERSION + " as INT), " + nameExpr
+                        + ", '" + StringEscapeUtils.escapeSql(columns.get(i)) + "', "
+                        + Joiner.on(", ").join(names) + " FROM " + cteName);
+            }
+            cteDefs.add(cteName + " AS (SELECT " + Joiner.on(", ").join(aggregates) + " FROM " + from + ")");
+            branch++;
+        }
+        return "WITH " + Joiner.on(", ").join(cteDefs) + " "
+                + Joiner.on(" UNION ALL ").join(unionSelects);
+    }
+
+    // Collects columns of one or more partitions with a single aggregation: every column's statistics come out
+    // of one aggregate over one scan, one row per partition, and a UNION ALL over that small result turns
+    // each row into the usual (partition, column) rows. Unlike the shared-scan CTE (buildPartitionCTESQL) the
+    // scanned rows are not fanned out to one aggregation per column, which measured about 1.5-2x the BE CPU
+    // for the same rows.
+    private String buildAggregateThenUnpivotSQL(Table table, List<String> batchPartitions,
+                                                List<String> batchColumnNames, List<Type> batchColumnTypes) {
+        if (batchPartitions.size() == 1 && collectsFileUnits()) {
+            return buildFileUnitAggregateSQL(table, batchPartitions.get(0), batchColumnNames, batchColumnTypes);
+        }
+        Collection<String> nullValues = resolveNullValues(table);
+        String source = "`" + catalogName + "`.`" + db.getOriginName() + "`.`" + table.getName() + "`";
+        String from;
+        String keys = null;
+        String nameExpr;
+        if (batchPartitions.size() == 1) {
+            String partitionName = batchPartitions.get(0);
+            String predicate = table.isUnPartitioned() ? "1=1" :
+                    Joiner.on(" AND ").join(generatePartitionPredicates(table, partitionName, nullValues));
+            from = source + " WHERE " + predicate;
+            nameExpr = partitionNameLiteral(table, partitionName, nullValues);
+        } else {
+            IcebergTable icebergTable = (IcebergTable) table;
+            StringBuilder caseExpr = new StringBuilder("CASE");
+            List<String> predicates = new ArrayList<>();
+            for (String partitionName : batchPartitions) {
+                String predicate = "(" + Joiner.on(" AND ").join(
+                        generatePartitionPredicatesForIcebergTable(icebergTable, partitionName)) + ")";
+                predicates.add(predicate);
+                caseExpr.append(" WHEN ").append(predicate).append(" THEN '")
+                        .append(StringEscapeUtils.escapeSql(partitionName)).append("'");
+            }
+            caseExpr.append(" END");
+            String where = " WHERE " + Joiner.on(" OR ").join(predicates);
+            List<String> keyColumns = identityKeyColumns(icebergTable, batchPartitions);
+            if (keyColumns != null) {
+                List<String> quotedKeys = new ArrayList<>();
+                for (String keyColumn : keyColumns) {
+                    quotedKeys.add(StatisticUtils.quoting(table, keyColumn));
+                }
+                keys = Joiner.on(", ").join(quotedKeys);
+                from = source + where;
+                nameExpr = caseExpr.toString();
+            } else {
+                // The CASE runs once per row here, so this is only for partitions that are not identity ones.
+                keys = PARTITION_NAME_COLUMN;
+                from = "(SELECT " + caseExpr + " AS " + PARTITION_NAME_COLUMN + ", * FROM " + source + where + ") t";
+                nameExpr = PARTITION_NAME_COLUMN;
+            }
+        }
+
+        List<String> aggregates = new ArrayList<>();
+        List<String> unionSelects = new ArrayList<>();
+        for (int i = 0; i < batchColumnNames.size(); i++) {
+            List<String> columnAggregates = columnAggregates(table, batchColumnNames.get(i), batchColumnTypes.get(i));
+            List<String> names = new ArrayList<>();
+            for (int j = 0; j < columnAggregates.size(); j++) {
+                String name = "c" + i + "_" + j;
+                aggregates.add(columnAggregates.get(j) + " AS " + name);
+                names.add(name);
+            }
+            unionSelects.add("SELECT cast(" + StatsConstants.STATISTIC_EXTERNAL_VERSION + " as INT), " + nameExpr
+                    + ", '" + StringEscapeUtils.escapeSql(batchColumnNames.get(i)) + "', " + Joiner.on(", ").join(names)
+                    + " FROM agg_cte");
+        }
+        return "WITH agg_cte AS (SELECT " + (keys == null ? "" : keys + ", ") + Joiner.on(", ").join(aggregates)
+                + " FROM " + from + (keys == null ? "" : " GROUP BY " + keys) + ") "
+                + Joiner.on(" UNION ALL ").join(unionSelects);
+    }
+
+    // Column names of the rows carrying a column's file-unit distinct counts (see buildFileUnitAggregateSQL);
+    // they feed the estimate and are never written as statistics.
+    static final String FILE_UNIT_ROW_PREFIX = "__sr_file_units__";
+
+    // An unpartitioned Iceberg table read under the scan budget may be truncated, and then its distinct counts
+    // are estimated over file units (see estimateSampleNdv). The collection query itself yields what that needs.
+    // Delta uses the separate NDV query only when the sample was actually truncated (the collection query stays
+    // a plain aggregation, avoiding the file-bucket aggregation for tables that fit the budget).
+    private boolean collectsFileUnits() {
+        return table.isIcebergTable() && table.isUnPartitioned() && resolvedScanRowsCap > 0;
+    }
+
+    // Delta Lake exposes the scanned file's path as a hidden _file column; a Delta view that narrows the schema
+    // (e.g. a governed catalog's authorized projection) does not carry it, so the file-unit estimate is skipped
+    // there rather than referring to a column the table does not have.
+    private boolean hasHiddenFilePathColumn() {
+        if (!table.isDeltalakeTable()) {
+            return false;
+        }
+        Column filePath = table.getColumn(DeltaLakeTable.FILE_PATH);
+        return filePath != null && filePath.isHidden();
+    }
+
+    // buildAggregateThenUnpivotSQL for an unpartitioned table whose sample may be truncated: the aggregate is
+    // per file bucket (SAMPLE_NDV_UNITS of them), the usual rows merge the buckets, and a FILE_UNIT_ROW_PREFIX
+    // row per column carries the per-bucket distinct-count sum (row count), the distinct counts over the
+    // hash-picked third and two thirds of the buckets (data size, null count), the bucket counts "n,third,two"
+    // (max) and the merged distinct count (min). One scan serves both the statistics and the estimate.
+    private String buildFileUnitAggregateSQL(Table table, String partitionName, List<String> columns,
+                                             List<Type> types) {
+        String source = "`" + catalogName + "`.`" + db.getOriginName() + "`.`" + table.getName() + "`";
+        List<String> projection = new ArrayList<>();
+        projection.add("abs(murmur_hash3_32(`_file`)) % " + SAMPLE_NDV_UNITS + " AS g");
+        List<String> aggregates = new ArrayList<>();
+        List<String> unionSelects = new ArrayList<>();
+        String head = "SELECT cast(" + StatsConstants.STATISTIC_EXTERNAL_VERSION + " as INT), "
+                + partitionNameLiteral(table, partitionName, resolveNullValues(table)) + ", ";
+        // Marker rows are named so no analyzed column can carry the name, and only the query that made them
+        // looks them up (see collectStatisticSync).
+        String prefix = FILE_UNIT_ROW_PREFIX;
+        while (true) {
+            String candidate = prefix;
+            if (columns.stream().noneMatch(c -> c.startsWith(candidate))) {
+                break;
+            }
+            prefix += "_";
+        }
+        Map<String, String> markers = new HashMap<>();
+        for (int i = 0; i < columns.size(); i++) {
+            Type type = types.get(i);
+            String col = "v" + i;
+            String name = StringEscapeUtils.escapeSql(columns.get(i));
+            boolean statable = type.canStatistic() && !type.isCollectionType();
+            if (statable) {
+                projection.add(StatisticUtils.quoting(table, columns.get(i)) + " AS " + col);
+            }
+            String p = "c" + i + "_";
+            aggregates.add("COUNT(1) AS " + p + "n");
+            aggregates.add(fullAnalyzeGetDataSize(statable ? col : "1", type) + " AS " + p + "d");
+            if (statable) {
+                String value = type.getPrimitiveType().isCharFamily() ? "LEFT(" + col + ", 200)" : col;
+                aggregates.add("IFNULL(hll_raw(" + col + "), hll_empty()) AS " + p + "h");
+                aggregates.add("COUNT(1) - COUNT(" + col + ") AS " + p + "z");
+                aggregates.add("MAX(" + value + ") AS " + p + "x");
+                aggregates.add("MIN(" + value + ") AS " + p + "m");
+                // Every aggregate is zeroed for an empty scan (no unit rows): the marker is parsed as numbers.
+                String hll = "IFNULL(hll_raw_agg(" + p + "h), hll_empty())";
+                unionSelects.add(head + "'" + name + "', cast(IFNULL(SUM(" + p + "n), 0) as BIGINT), "
+                        + "cast(IFNULL(SUM(" + p + "d), 0) as BIGINT), hex(hll_serialize(" + hll + ")), "
+                        + "cast(IFNULL(SUM(" + p + "z), 0) as BIGINT), "
+                        + "IFNULL(MAX(" + p + "x), ''), IFNULL(MIN(" + p + "m), '') FROM agg_cte");
+                markers.put(prefix + i, columns.get(i));
+                unionSelects.add(head + "'" + prefix + i + "', "
+                        + "cast(IFNULL(SUM(hll_cardinality(" + p + "h)), 0) as BIGINT), "
+                        + "cast(IFNULL(hll_cardinality(hll_raw_agg(if(g % 3 < 1, " + p + "h, NULL))), 0) as BIGINT), "
+                        + "hex(hll_serialize(hll_empty())), "
+                        + "cast(IFNULL(hll_cardinality(hll_raw_agg(if(g % 3 < 2, " + p + "h, NULL))), 0) as BIGINT), "
+                        + "concat(count(*), ',', IFNULL(sum(if(g % 3 < 1, 1, 0)), 0), ',', "
+                        + "IFNULL(sum(if(g % 3 < 2, 1, 0)), 0)), "
+                        + "cast(IFNULL(hll_cardinality(" + hll + "), 0) as VARCHAR) FROM agg_cte");
+            } else {
+                unionSelects.add(head + "'" + name + "', cast(IFNULL(SUM(" + p + "n), 0) as BIGINT), "
+                        + "cast(IFNULL(SUM(" + p + "d), 0) as BIGINT), "
+                        + "hex(hll_serialize(hll_empty())), cast(0 as BIGINT), '', '' FROM agg_cte");
+            }
+        }
+        String sql = "WITH agg_cte AS (SELECT g, " + Joiner.on(", ").join(aggregates) + " FROM (SELECT "
+                + Joiner.on(", ").join(projection) + " FROM " + source + ") t GROUP BY g) "
+                + Joiner.on(" UNION ALL ").join(unionSelects);
+        fileUnitMarkers.put(sql, markers);
+        return sql;
+    }
+
+    // Per column {units, thirdUnits, twoThirdsUnits, merged, third, twoThirds, perUnitSum} from the file-unit
+    // rows of the collection query; filled while collecting, read by estimateSampleNdv.
+    private final Map<String, double[]> fileUnitStats = new ConcurrentHashMap<>();
+    // Marker row name -> column, per file-unit collection query.
+    private final Map<String, Map<String, String>> fileUnitMarkers = new ConcurrentHashMap<>();
+
+    static boolean useAggregateShape() {
+        return "agg".equalsIgnoreCase(Config.connector_table_analyze_collect_sql_shape);
+    }
+
     private String buildColumnSelectFromCTE(Table table, String partitionName, String columnName, Type columnType) {
+        return buildColumnSelectFromCTE(table, partitionName, columnName, columnType, false);
+    }
+
+    // isNameExpr: partitionName is a SQL expression yielding each row's partition name, not a name.
+    private String buildColumnSelectFromCTE(Table table, String partitionName, String columnName, Type columnType,
+                                            boolean isNameExpr) {
         VelocityContext context = new VelocityContext();
 
         String columnNameStr = StringEscapeUtils.escapeSql(columnName);
@@ -809,8 +1857,8 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
         Collection<String> nullValues = resolveNullValues(table);
 
         context.put("version", StatsConstants.STATISTIC_EXTERNAL_VERSION);
-        context.put("partitionNameStr", table.isIcebergTable() ? partitionName :
-                PartitionUtil.normalizePartitionName(partitionName, table.getPartitionColumnNames(), nullValues));
+        context.put("partitionNameExpr", isNameExpr ? partitionName
+                : partitionNameLiteral(table, partitionName, nullValues));
         context.put("columnNameStr", columnNameStr);
         context.put("dataSize", fullAnalyzeGetDataSize(quoteColumnName, columnType));
 
@@ -829,7 +1877,7 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
         return build(context, BATCH_FULL_STATISTIC_SELECT_TEMPLATE);
     }
 
-    private Collection<String> resolveNullValues(Table table) {
+    static Collection<String> resolveNullValues(Table table) {
         if (table.isIcebergTable()) {
             return Collections.singleton(IcebergApiConverter.PARTITION_NULL_VALUE);
         } else if (table.isPaimonTable()) {
@@ -977,19 +2025,34 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
         // set default session variables for stats context
         setDefaultSessionVariable(context);
 
+        Long expectedDeltaVersion = partitionTotalRowCounts.isEmpty() ? null : expectedDeltaSnapshotVersion();
+        checkDeltaSnapshotUnchanged(expectedDeltaVersion);
         List<TStatisticData> dataList = executor.executeStatisticDQL(context, sql);
+        checkDeltaSnapshotUnchanged(expectedDeltaVersion);
 
         String hashedTableUuid = StatisticUtils.hashTableUuidForPkStorage(table.getUUID());
+        Map<String, String> markers = fileUnitMarkers.getOrDefault(sql, Collections.emptyMap());
         for (TStatisticData data : dataList) {
+            String markedColumn = markers.get(data.getColumnName());
+            if (markedColumn != null) {
+                String[] units = data.getMax().split(",");
+                fileUnitStats.put(markedColumn, new double[] {
+                        Double.parseDouble(units[0]), Double.parseDouble(units[1]), Double.parseDouble(units[2]),
+                        Double.parseDouble(data.getMin()), data.getDataSize(), data.getNullCount(),
+                        data.getRowCount()});
+                continue;
+            }
             // Extrapolate a bounded-cost truncated sample back to the full partition. No-op (scale=1) when the
             // partition was not truncated or its total is unknown.
             ScaledStats scaled = scaleStatisticData(data);
 
             List<String> params = Lists.newArrayList();
             List<Expr> row = Lists.newArrayList();
+            // Only the key written is hashed: the job and its queries keep addressing the partition by its name.
+            String keyPartitionName = StatisticUtils.toStoredPartitionName(data.getPartitionName());
 
             params.add("'" + hashedTableUuid + "'");
-            params.add("'" + StringEscapeUtils.escapeSql(data.getPartitionName()) + "'");
+            params.add("'" + StringEscapeUtils.escapeSql(keyPartitionName) + "'");
             params.add("'" + StringEscapeUtils.escapeSql(data.getColumnName()) + "'");
             params.add("'" + catalogName + "'");
             params.add("'" + db.getOriginName() + "'");
@@ -1003,7 +2066,7 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
             params.add("now()");
             // int
             row.add(new StringLiteral(hashedTableUuid)); // table id, wait to byte
-            row.add(new StringLiteral(data.getPartitionName()));
+            row.add(new StringLiteral(keyPartitionName));
             row.add(new StringLiteral(data.getColumnName())); // column name, 20 byte
             row.add(new StringLiteral(catalogName));
             row.add(new StringLiteral(db.getOriginName()));

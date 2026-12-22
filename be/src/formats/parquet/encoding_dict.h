@@ -34,6 +34,12 @@
 #include "formats/parquet/encoding.h"
 #include "runtime/current_thread.h"
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace {
 // Single-pass min/max bounds check for dictionary indices. Reads the unsigned
 // indices through a signed reinterpret to feed SIMD min/max; any value
@@ -132,6 +138,17 @@ public:
                     dst_data[i + idx] = src_data[cnt++];
                 }
             }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+            const uint8x16_t zero = vdupq_n_u8(0);
+            for (i = 0; i + 16 <= count; i += 16) {
+                uint8x16_t loaded = vld1q_u8(&nulls[i]);
+                uint64_t mask = SIMD::get_nibble_mask(vceqq_u8(loaded, zero)) & 0x1111111111111111ULL;
+                while (mask != 0) {
+                    uint32_t idx = __builtin_ctzll(mask) >> 2;
+                    dst_data[i + idx] = src_data[cnt++];
+                    mask &= (mask - 1);
+                }
+            }
 #endif
             // Tail: guard the load so we don't read past the last valid src element
             // when the trailing batch ends with nulls.
@@ -142,7 +159,7 @@ public:
             }
             DCHECK_EQ(cnt, num_non_nulls) << "count:" << count << " null_cnt:" << count - num_non_nulls;
         } else {
-            SIMD::Expand::expand_load(dst_data, src_data, nulls, count);
+            SIMD::Expand::expand_load(dst_data, src_data, nulls, count, num_non_nulls);
         }
     }
 

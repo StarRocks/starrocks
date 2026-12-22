@@ -21,20 +21,22 @@ import com.starrocks.common.Pair;
 import com.starrocks.common.tvr.TvrTableDelta;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
+import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.delta.DeltaConnectorScanRangeSource;
 import com.starrocks.connector.delta.DeltaLakeAddFileStatsSerDe;
+import com.starrocks.connector.delta.DeltaLakeCatalogProperties;
+import com.starrocks.connector.delta.DeltaLakeEngine;
 import com.starrocks.connector.delta.DeltaLakeMetadata;
 import com.starrocks.connector.delta.DeltaMetastoreOperations;
+import com.starrocks.connector.delta.DeltaRemoteFileInfo;
 import com.starrocks.connector.delta.DeltaStatisticProvider;
 import com.starrocks.connector.delta.ScanFileUtils;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.IcebergCatalog;
 import com.starrocks.connector.iceberg.IcebergCatalogProperties;
 import com.starrocks.connector.iceberg.IcebergConnectorScanRangeSource;
-import com.starrocks.connector.iceberg.IcebergGetRemoteFilesParams;
 import com.starrocks.connector.iceberg.IcebergMORParams;
 import com.starrocks.connector.iceberg.IcebergMetadata;
-import com.starrocks.connector.iceberg.IcebergRemoteFileInfo;
 import com.starrocks.connector.iceberg.IcebergTableMORParams;
 import com.starrocks.connector.iceberg.cost.IcebergMetricsReporter;
 import com.starrocks.connector.metastore.MetastoreTable;
@@ -63,6 +65,7 @@ import io.delta.kernel.internal.actions.Metadata;
 import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.utils.CloseableIterator;
+import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileScanTask;
@@ -70,7 +73,6 @@ import org.apache.iceberg.IncrementalAppendScan;
 import org.apache.iceberg.StarRocksIcebergTableScan;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.io.CloseableIterable;
-import org.apache.iceberg.util.TableScanUtil;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -94,6 +96,13 @@ import java.util.concurrent.atomic.AtomicInteger;
  * Resource cleanup tests shared by Iceberg and Delta Lake connectors / scan nodes.
  */
 public class ExternalResourceCleanupTest {
+    private static PredicateSearchKey scanKey(TvrVersionRange version, boolean enableColumnStats) {
+        return PredicateSearchKey.of("db", "tbl", GetRemoteFilesParams.newBuilder()
+                .setTableVersionRange(version)
+                .setEnableColumnStats(enableColumnStats)
+                .build());
+    }
+
 
     private TupleDescriptor tupleDescriptor;
 
@@ -377,7 +386,8 @@ public class ExternalResourceCleanupTest {
 
         // Prepare table and delta components.
         DeltaLakeTable table = Mockito.mock(DeltaLakeTable.class);
-        Engine engine = Mockito.mock(Engine.class);
+        Engine engine = DeltaLakeEngine.create(new Configuration(false),
+                new DeltaLakeCatalogProperties(Map.of()), null, null);
         SnapshotImpl snapshot = Mockito.mock(SnapshotImpl.class);
         Metadata meta = Mockito.mock(Metadata.class);
         StructType schema = Mockito.mock(StructType.class);
@@ -411,7 +421,8 @@ public class ExternalResourceCleanupTest {
         TestBatchIterator batchIter = new TestBatchIterator(batch);
         Mockito.when(scan.getScanFiles(engine, true)).thenReturn(batchIter);
 
-        FileScanTask fileTask = Mockito.mock(FileScanTask.class);
+        com.starrocks.connector.delta.FileScanTask fileTask =
+                Mockito.mock(com.starrocks.connector.delta.FileScanTask.class);
         DeltaLakeAddFileStatsSerDe serDe = Mockito.mock(DeltaLakeAddFileStatsSerDe.class);
 
         try (MockedStatic<InternalScanFileUtils> internalMock = Mockito.mockStatic(InternalScanFileUtils.class);
@@ -419,7 +430,8 @@ public class ExternalResourceCleanupTest {
             internalMock.when(() -> InternalScanFileUtils.getDeletionVectorDescriptorFromRow(row))
                     .thenReturn((DeletionVectorDescriptor) null);
             scanFileMock.when(() -> ScanFileUtils.convertFromRowToFileScanTask(
-                            Mockito.anyBoolean(), Mockito.eq(row), Mockito.eq(meta), Mockito.anyLong(), Mockito.isNull()))
+                            Mockito.anyBoolean(), Mockito.eq(row), Mockito.any(ScanFileUtils.RowContext.class),
+                            Mockito.anyLong(), Mockito.isNull()))
                     .thenReturn(Pair.create(fileTask, serDe));
 
             // invoke iterator
@@ -428,74 +440,33 @@ public class ExternalResourceCleanupTest {
                     com.starrocks.sql.optimizer.operator.scalar.ScalarOperator.class, boolean.class);
             iteratorMethod.setAccessible(true);
             @SuppressWarnings("unchecked")
-            CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator =
-                    (CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>>)
+            CloseableIterator<Pair<com.starrocks.connector.delta.FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator =
+                    (CloseableIterator<Pair<com.starrocks.connector.delta.FileScanTask, DeltaLakeAddFileStatsSerDe>>)
                             iteratorMethod.invoke(metadata, table, ConstantOperator.TRUE, false);
 
             Assertions.assertTrue(iterator.hasNext());
-            Pair<FileScanTask, DeltaLakeAddFileStatsSerDe> pair = iterator.next();
+            Pair<com.starrocks.connector.delta.FileScanTask, DeltaLakeAddFileStatsSerDe> pair = iterator.next();
             Assertions.assertEquals(fileTask, pair.first);
             Assertions.assertFalse(iterator.hasNext());
             iterator.close();
             Assertions.assertTrue(rowIter.closed);
             Assertions.assertTrue(batchIter.closed);
 
-            // trigger collectDeltaLakePlanFiles to populate splitTasks
+            // a listing enumerates the files again and keeps none of them
+            TestRowIterator listedRows = new TestRowIterator(row);
+            TestBatchIterator listedBatches = new TestBatchIterator(batch);
+            Mockito.when(batch.getRows()).thenReturn(listedRows);
+            Mockito.when(scan.getScanFiles(engine, true)).thenReturn(listedBatches);
             GetRemoteFilesParams params = GetRemoteFilesParams.newBuilder()
                     .setPredicate(ConstantOperator.TRUE)
                     .setTableVersionRange(TvrTableSnapshot.of(Optional.of(1L)))
                     .build();
-            PredicateSearchKey key = PredicateSearchKey.of("db", "tbl", params);
-
-            Method collectMethod = DeltaLakeMetadata.class.getDeclaredMethod(
-                    "collectDeltaLakePlanFiles", PredicateSearchKey.class, com.starrocks.catalog.Table.class,
-                    com.starrocks.sql.optimizer.operator.scalar.ScalarOperator.class,
-                    com.starrocks.qe.ConnectContext.class, List.class);
-            collectMethod.setAccessible(true);
-            collectMethod.invoke(metadata, key, table, ConstantOperator.TRUE, null, List.of("c1"));
-
-            Field splitField = DeltaLakeMetadata.class.getDeclaredField("splitTasks");
-            splitField.setAccessible(true);
-            @SuppressWarnings("unchecked")
-            Map<PredicateSearchKey, List<FileScanTask>> splits =
-                    (Map<PredicateSearchKey, List<FileScanTask>>) splitField.get(metadata);
-            Assertions.assertTrue(splits.containsKey(key));
+            List<RemoteFileInfo> files = metadata.getRemoteFiles(table, params);
+            Assertions.assertEquals(1, files.size());
+            Assertions.assertInstanceOf(DeltaRemoteFileInfo.class, files.get(0));
+            Assertions.assertTrue(listedRows.closed);
+            Assertions.assertTrue(listedBatches.closed);
         }
-    }
-
-    @Test
-    public void testIcebergMetadataUsesCachedSplitTasks() throws Exception {
-        ExecutorService exec = Executors.newSingleThreadExecutor();
-        IcebergCatalog icebergCatalog = Mockito.mock(IcebergCatalog.class);
-        IcebergCatalogProperties catalogProps = new IcebergCatalogProperties(
-                java.util.Map.of(IcebergCatalogProperties.ICEBERG_CATALOG_TYPE, "hive"));
-        IcebergMetadata metadata = new IcebergMetadata("ice", new HdfsEnvironment(new java.util.HashMap<>()),
-                icebergCatalog, exec, catalogProps);
-
-        IcebergTable table = Mockito.mock(IcebergTable.class);
-        Mockito.when(table.getCatalogDBName()).thenReturn("db");
-        Mockito.when(table.getCatalogTableName()).thenReturn("tbl");
-
-        IcebergGetRemoteFilesParams.Builder builder = IcebergGetRemoteFilesParams.newBuilder();
-        builder.setTableVersionRange(TvrTableSnapshot.of(Optional.of(1L)));
-        builder.setPredicate(ConstantOperator.TRUE);
-        builder.setAllParams(IcebergTableMORParams.EMPTY);
-        builder.setParams(IcebergMORParams.EMPTY);
-        IcebergGetRemoteFilesParams params = (IcebergGetRemoteFilesParams) builder.build();
-        PredicateSearchKey key = PredicateSearchKey.of("db", "tbl", params);
-
-        FileScanTask task = Mockito.mock(FileScanTask.class);
-        Field splitField = IcebergMetadata.class.getDeclaredField("splitTasks");
-        splitField.setAccessible(true);
-        @SuppressWarnings("unchecked")
-        Map<PredicateSearchKey, List<FileScanTask>> splitTasks =
-                (Map<PredicateSearchKey, List<FileScanTask>>) splitField.get(metadata);
-        splitTasks.put(key, List.of(task));
-
-        com.starrocks.connector.RemoteFileInfoSource source = metadata.getRemoteFilesAsync(table, params);
-        Assertions.assertTrue(source.hasMoreOutput());
-        IcebergRemoteFileInfo info = (IcebergRemoteFileInfo) source.getOutput();
-        Assertions.assertEquals(task, info.getFileScanTask());
     }
 
     @Test
@@ -510,12 +481,12 @@ public class ExternalResourceCleanupTest {
         IcebergTable table = Mockito.mock(IcebergTable.class);
         Method m = IcebergMetadata.class.getDeclaredMethod(
                 "buildFileScanTaskIterator", IcebergTable.class, org.apache.iceberg.expressions.Expression.class,
-                TvrVersionRange.class, com.starrocks.qe.ConnectContext.class, boolean.class, List.class);
+                PredicateSearchKey.class, com.starrocks.qe.ConnectContext.class);
         m.setAccessible(true);
         org.apache.iceberg.io.CloseableIterator<FileScanTask> iter =
                 (org.apache.iceberg.io.CloseableIterator<FileScanTask>) m.invoke(
                         metadata, table, org.apache.iceberg.expressions.Expressions.alwaysTrue(),
-                        TvrTableSnapshot.empty(), null, false, null);
+                        scanKey(TvrTableSnapshot.empty(), false), null);
         Assertions.assertFalse(iter.hasNext());
         iter.close();
     }
@@ -540,11 +511,11 @@ public class ExternalResourceCleanupTest {
 
         Method m = IcebergMetadata.class.getDeclaredMethod(
                 "buildFileScanTaskIterator", IcebergTable.class, org.apache.iceberg.expressions.Expression.class,
-                TvrVersionRange.class, com.starrocks.qe.ConnectContext.class, boolean.class, List.class);
+                PredicateSearchKey.class, com.starrocks.qe.ConnectContext.class);
         m.setAccessible(true);
         Assertions.assertThrows(java.lang.reflect.InvocationTargetException.class, () -> m.invoke(
                 metadata, table, org.apache.iceberg.expressions.Expressions.alwaysTrue(),
-                TvrTableSnapshot.of(Optional.of(1L)), null, false, null));
+                scanKey(TvrTableSnapshot.of(Optional.of(1L)), false), null));
     }
 
     @Test
@@ -581,12 +552,12 @@ public class ExternalResourceCleanupTest {
 
         Method m = IcebergMetadata.class.getDeclaredMethod(
                 "buildFileScanTaskIterator", IcebergTable.class, org.apache.iceberg.expressions.Expression.class,
-                TvrVersionRange.class, com.starrocks.qe.ConnectContext.class, boolean.class, List.class);
+                PredicateSearchKey.class, com.starrocks.qe.ConnectContext.class);
         m.setAccessible(true);
         org.apache.iceberg.io.CloseableIterator<FileScanTask> iter =
                 (org.apache.iceberg.io.CloseableIterator<FileScanTask>) m.invoke(
                         metadata, table, org.apache.iceberg.expressions.Expressions.alwaysTrue(),
-                        TvrTableDelta.of(Optional.of(1L), Optional.of(2L)), null, true, null);
+                        scanKey(TvrTableDelta.of(Optional.of(1L), Optional.of(2L)), true), null);
         // iterator should be created and be consumable without exception
         iter.hasNext();
         iter.close();
@@ -755,86 +726,6 @@ public class ExternalResourceCleanupTest {
     }
 
     @Test
-    public void testIcebergMetadataIteratorThrowsIOException() throws Exception {
-        ExecutorService exec = Executors.newSingleThreadExecutor();
-        IcebergCatalog icebergCatalog = Mockito.mock(IcebergCatalog.class);
-        IcebergCatalogProperties catalogProps = new IcebergCatalogProperties(
-                java.util.Map.of(IcebergCatalogProperties.ICEBERG_CATALOG_TYPE, "hive"));
-        IcebergMetadata metadata = new IcebergMetadata("ice", new HdfsEnvironment(new java.util.HashMap<>()),
-                icebergCatalog, exec, catalogProps);
-
-        IcebergTable table = Mockito.mock(IcebergTable.class);
-        org.apache.iceberg.Table nativeTbl = Mockito.mock(org.apache.iceberg.Table.class);
-        org.apache.iceberg.Schema schema = new org.apache.iceberg.Schema(List.of());
-        Mockito.when(nativeTbl.schema()).thenReturn(schema);
-        Mockito.when(nativeTbl.spec()).thenReturn(org.apache.iceberg.PartitionSpec.unpartitioned());
-        Mockito.when(table.getNativeTable()).thenReturn(nativeTbl);
-        Mockito.when(table.getCatalogDBName()).thenReturn("db");
-        Mockito.when(table.getCatalogTableName()).thenReturn("tbl");
-        Mockito.when(table.getIcebergMetricsReporter()).thenReturn(new IcebergMetricsReporter());
-
-        org.apache.iceberg.StarRocksIcebergTableScan tableScan =
-                Mockito.mock(org.apache.iceberg.StarRocksIcebergTableScan.class);
-        Mockito.when(icebergCatalog.getTableScan(Mockito.eq(nativeTbl), Mockito.any())).thenReturn(tableScan);
-        Mockito.when(tableScan.useSnapshot(Mockito.anyLong())).thenReturn(tableScan);
-        Mockito.when(tableScan.metricsReporter(Mockito.any())).thenReturn(tableScan);
-        Mockito.when(tableScan.planWith(Mockito.any())).thenReturn(tableScan);
-        Mockito.when(tableScan.includeColumnStats()).thenReturn(tableScan);
-        Mockito.when(tableScan.filter(Mockito.any())).thenReturn(tableScan);
-        Mockito.when(tableScan.targetSplitSize()).thenReturn(128L);
-        Mockito.when(tableScan.planFiles()).thenReturn(null);
-        Mockito.when(tableScan.getMetricsReporter()).thenReturn(new IcebergMetricsReporter());
-
-        Method collectMethod = IcebergMetadata.class.getDeclaredMethod(
-                "collectTableStatisticsAndCacheIcebergSplit", PredicateSearchKey.class, com.starrocks.catalog.Table.class,
-                com.starrocks.common.profile.Tracers.class, com.starrocks.qe.ConnectContext.class);
-        collectMethod.setAccessible(true);
-
-        IcebergGetRemoteFilesParams.Builder builder = IcebergGetRemoteFilesParams.newBuilder();
-        builder.setTableVersionRange(TvrTableSnapshot.of(Optional.of(1L)));
-        builder.setPredicate(ConstantOperator.TRUE);
-        builder.setAllParams(IcebergTableMORParams.EMPTY);
-        builder.setParams(IcebergMORParams.EMPTY);
-        IcebergGetRemoteFilesParams params = (IcebergGetRemoteFilesParams) builder.build();
-        PredicateSearchKey key = PredicateSearchKey.of("db", "tbl", params);
-
-        try (MockedStatic<TableScanUtil> tableScanUtilMock = Mockito.mockStatic(TableScanUtil.class)) {
-            CloseableIterable<FileScanTask> iterable = new CloseableIterable<>() {
-                @Override
-                public void close() throws IOException {
-                    // no-op
-                }
-
-                @Override
-                public org.apache.iceberg.io.CloseableIterator<FileScanTask> iterator() {
-                    return new org.apache.iceberg.io.CloseableIterator<>() {
-                        @Override
-                        public void close() throws IOException {
-                            // simulate close error; swallowed by iterator implementation
-                            throw new IOException("boom");
-                        }
-
-                        @Override
-                        public boolean hasNext() {
-                            return false;
-                        }
-
-                        @Override
-                        public FileScanTask next() {
-                            throw new NoSuchElementException();
-                        }
-                    };
-                }
-            };
-            tableScanUtilMock.when(() -> TableScanUtil.splitFiles(Mockito.any(), Mockito.anyLong()))
-                    .thenReturn(iterable);
-
-            // current implementation swallows close errors; just assert no exception bubbles up
-            Assertions.assertDoesNotThrow(() -> collectMethod.invoke(metadata, key, table, null, null));
-        }
-    }
-
-    @Test
     public void testDeltaLakeMetadataIteratorThrowsIOException() throws Exception {
         DeltaMetastoreOperations deltaOps = Mockito.mock(DeltaMetastoreOperations.class);
         DeltaLakeMetadata metadata = new DeltaLakeMetadata(
@@ -842,7 +733,8 @@ public class ExternalResourceCleanupTest {
                 new ConnectorProperties(ConnectorType.DELTALAKE));
 
         DeltaLakeTable table = Mockito.mock(DeltaLakeTable.class);
-        Engine engine = Mockito.mock(Engine.class);
+        Engine engine = DeltaLakeEngine.create(new Configuration(false),
+                new DeltaLakeCatalogProperties(Map.of()), null, null);
         SnapshotImpl snapshot = Mockito.mock(SnapshotImpl.class);
         Metadata meta = Mockito.mock(Metadata.class);
         StructType schema = Mockito.mock(StructType.class);
@@ -885,21 +777,13 @@ public class ExternalResourceCleanupTest {
         };
         Mockito.when(scan.getScanFiles(engine, true)).thenReturn(emptyIter);
 
-        Method collectMethod = DeltaLakeMetadata.class.getDeclaredMethod(
-                "collectDeltaLakePlanFiles", PredicateSearchKey.class, com.starrocks.catalog.Table.class,
-                com.starrocks.sql.optimizer.operator.scalar.ScalarOperator.class,
-                com.starrocks.qe.ConnectContext.class, List.class);
-        collectMethod.setAccessible(true);
         GetRemoteFilesParams params = GetRemoteFilesParams.newBuilder()
                 .setPredicate(ConstantOperator.TRUE)
                 .setTableVersionRange(TvrTableSnapshot.of(Optional.of(1L)))
                 .build();
-        PredicateSearchKey key = PredicateSearchKey.of("db", "tbl", params);
 
-        java.lang.reflect.InvocationTargetException ex = Assertions.assertThrows(
-                java.lang.reflect.InvocationTargetException.class,
-                () -> collectMethod.invoke(metadata, key, table, ConstantOperator.TRUE, null, List.of("c1")));
-        Assertions.assertInstanceOf(StarRocksConnectorException.class, ex.getCause());
-        Assertions.assertTrue(ex.getCause().getMessage().contains("Failed to get delta lake scan files"));
+        StarRocksConnectorException ex = Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> metadata.getRemoteFiles(table, params));
+        Assertions.assertTrue(ex.getMessage().contains("Failed to get delta lake scan files"));
     }
 }

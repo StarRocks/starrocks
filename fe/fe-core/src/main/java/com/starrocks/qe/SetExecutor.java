@@ -37,11 +37,14 @@ package com.starrocks.qe;
 import com.starrocks.authentication.UserAuthenticationInfo;
 import com.starrocks.catalog.UserIdentity;
 import com.starrocks.common.DdlException;
+import com.starrocks.common.ErrorCode;
+import com.starrocks.common.ErrorReport;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.SetStmtAnalyzer;
 import com.starrocks.sql.ast.SetListItem;
 import com.starrocks.sql.ast.SetPassVar;
 import com.starrocks.sql.ast.SetStmt;
+import com.starrocks.sql.ast.SetType;
 import com.starrocks.sql.ast.SystemVariable;
 import com.starrocks.sql.ast.UserRef;
 import com.starrocks.sql.ast.UserVariable;
@@ -123,15 +126,26 @@ public class SetExecutor {
         }
     }
 
+    /**
+     * SET warehouse = 'x' inside a SET statement (SET @@session.warehouse = 'x', or several variables in one SET)
+     * switches the warehouse the way SET WAREHOUSE does, rather than answering OK and keeping the old one.
+     */
     private void handleSetWarehouse(SystemVariable var) throws DdlException {
-        String originalWarehouseName = ctx.getCurrentWarehouseName();
-        setVariablesOfAllType(var);
-        String newWarehouseName = ctx.getCurrentWarehouseName();
-        // after set warehouse, need to reset compute resource
-        if (newWarehouseName != null && newWarehouseName.equalsIgnoreCase(originalWarehouseName)) {
+        // warehouse is session-only: let the regular path reject SET GLOBAL as it does today
+        if (var.getType() == SetType.GLOBAL) {
+            setVariablesOfAllType(var);
+            return;
+        }
+        String newWarehouseName = var.getResolvedExpression().getStringValue();
+        if (!GlobalStateMgr.getCurrentState().getWarehouseMgr().warehouseExists(newWarehouseName)) {
+            ErrorReport.reportDdlException(ErrorCode.ERR_UNKNOWN_WAREHOUSE, newWarehouseName);
+        }
+        // Not recorded in the modified session variables, the same as SET WAREHOUSE: a statement forwarded to the
+        // leader carries the current warehouse by id, and replaying a stale name there would switch it back.
+        if (newWarehouseName.equalsIgnoreCase(ctx.getCurrentWarehouseName())) {
             ctx.ensureCurrentComputeResourceAvailable();
         } else {
-            ctx.resetComputeResource();
+            ctx.setCurrentWarehouse(newWarehouseName);
         }
     }
 }

@@ -19,6 +19,7 @@
 #include <iterator>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "agent/agent_server.h"
 #include "base/container/lru_cache.h"
@@ -47,13 +48,19 @@
 #include "data_workflows/load/tablet_writer/load_channel_mgr.h"
 #include "exec/exec_env.h"
 #include "fs/fs_util.h"
+#include "fs/remote_read_context.h"
+#ifdef USE_STAROS
+#include "fslib/star_cache_configuration.h"
+#endif
 #include "gen_cpp/Types_types.h"
 #include "platform/platform_env.h"
 #include "platform/store_path.h"
 #include "runtime/runtime_env.h"
 #include "service/service_be/config_update_hooks.h"
 #include "storage/index/vector/vector_index_cache.h"
+#include "storage/lake/metacache.h"
 #include "storage/lake/primary_key_manager.h"
+#include "storage/lake/tablet_manager.h"
 #include "storage/persistent_index_load_executor.h"
 #include "storage/storage_cleanup_executor.h"
 #include "storage/storage_engine.h"
@@ -68,6 +75,11 @@ DECLARE_int64(fslib_gs_max_single_part_size);
 DECLARE_int64(fslib_azure_storage_max_single_part_size);
 DECLARE_int64(fslib_azure_storage_min_upload_part_size);
 DECLARE_bool(fslib_s3_multipart_equal_part_size);
+DECLARE_bool(fs_enable_buffer_prefetch);
+namespace staros::starlet::fslib {
+DECLARE_bool(remote_read_skip_contended_cache_writes);
+DECLARE_int64(remote_read_retain_prefetched_bytes);
+} // namespace staros::starlet::fslib
 #endif
 
 namespace brpc {
@@ -118,6 +130,16 @@ TEST_F(ConfigUpdateHooksTest, update_datacache_config) {
     ASSERT_OK(ConfigUpdateRegistry::instance()->update_config("datacache_disk_size", "100000000"));
     // update inline cache limit
     ASSERT_OK(ConfigUpdateRegistry::instance()->update_config("datacache_inline_item_count_limit", "260344"));
+    // update lru shard refill
+    ASSERT_OK(ConfigUpdateRegistry::instance()->update_config("datacache_lru_shard_evict_fallback_enable", "false"));
+    ASSERT_OK(
+            ConfigUpdateRegistry::instance()->update_config("datacache_lru_shard_refill_low_watermark_percent", "30"));
+    ASSERT_OK(
+            ConfigUpdateRegistry::instance()->update_config("datacache_lru_shard_refill_high_watermark_percent", "60"));
+    ASSERT_ERROR(
+            ConfigUpdateRegistry::instance()->update_config("datacache_lru_shard_refill_low_watermark_percent", "80"));
+    ASSERT_ERROR(ConfigUpdateRegistry::instance()->update_config("datacache_lru_shard_refill_high_watermark_percent",
+                                                                 "101"));
 
     std::vector<DirSpace> spaces;
     cache->disk_spaces(&spaces);
@@ -146,11 +168,9 @@ TEST_F(ConfigUpdateHooksTest, test_update_lake_pk_preload_memory_limit_percent) 
 
     ASSERT_OK(ConfigUpdateRegistry::instance()->update_config("lake_pk_preload_memory_limit_percent", "50"));
     ASSERT_EQ(primary_key_mem_limit * 50 / 100, primary_key_mgr->update_state_mem_tracker()->limit());
-    ASSERT_EQ(primary_key_mem_limit * 50 / 100, primary_key_mgr->compaction_state_mem_tracker()->limit());
 
     ASSERT_OK(ConfigUpdateRegistry::instance()->update_config("lake_pk_preload_memory_limit_percent", "10"));
     ASSERT_EQ(primary_key_mem_limit * 10 / 100, primary_key_mgr->update_state_mem_tracker()->limit());
-    ASSERT_EQ(primary_key_mem_limit * 10 / 100, primary_key_mgr->compaction_state_mem_tracker()->limit());
 }
 
 TEST_F(ConfigUpdateHooksTest, test_update_lake_pk_index_block_cache_limit_percent) {
@@ -168,6 +188,37 @@ TEST_F(ConfigUpdateHooksTest, test_update_lake_pk_index_block_cache_limit_percen
 
     ASSERT_OK(ConfigUpdateRegistry::instance()->update_config("lake_pk_index_block_cache_limit_percent", "5"));
     ASSERT_EQ(primary_key_mem_limit * 5 / 100, primary_key_mgr->block_cache()->cache()->get_capacity());
+}
+
+TEST_F(ConfigUpdateHooksTest, test_update_lake_metadata_cache_limit_percent) {
+    auto* tablet_mgr = StorageEnv::GetInstance()->lake_tablet_manager();
+    ASSERT_NE(nullptr, tablet_mgr);
+    auto* metacache = tablet_mgr->metacache();
+    const int64_t process_mem_limit = _runtime_env->process_mem_limit();
+    ASSERT_GT(process_mem_limit, 0);
+    const std::string saved_tablet_percent = std::to_string(config::lake_tablet_metadata_cache_limit_percent);
+    const std::string saved_segment_percent = std::to_string(config::lake_segment_metadata_cache_limit_percent);
+    DeferOp defer([&]() {
+        CHECK_OK(ConfigUpdateRegistry::instance()->update_config("lake_tablet_metadata_cache_limit_percent",
+                                                                 saved_tablet_percent));
+        CHECK_OK(ConfigUpdateRegistry::instance()->update_config("lake_segment_metadata_cache_limit_percent",
+                                                                 saved_segment_percent));
+    });
+
+    // Each knob resizes only its own LRU.
+    ASSERT_OK(ConfigUpdateRegistry::instance()->update_config("lake_tablet_metadata_cache_limit_percent", "5"));
+    ASSERT_OK(ConfigUpdateRegistry::instance()->update_config("lake_segment_metadata_cache_limit_percent", "7"));
+    ASSERT_EQ(process_mem_limit * 5 / 100, metacache->tablet_metadata_capacity());
+    ASSERT_EQ(process_mem_limit * 7 / 100, metacache->segment_metadata_capacity());
+    ASSERT_OK(ConfigUpdateRegistry::instance()->update_config("lake_tablet_metadata_cache_limit_percent", "3"));
+    ASSERT_EQ(process_mem_limit * 3 / 100, metacache->tablet_metadata_capacity());
+    ASSERT_EQ(process_mem_limit * 7 / 100, metacache->segment_metadata_capacity());
+
+    // Out-of-range percentages are clamped to [0, 100].
+    ASSERT_OK(ConfigUpdateRegistry::instance()->update_config("lake_tablet_metadata_cache_limit_percent", "150"));
+    ASSERT_EQ(process_mem_limit, metacache->tablet_metadata_capacity());
+    ASSERT_OK(ConfigUpdateRegistry::instance()->update_config("lake_segment_metadata_cache_limit_percent", "-1"));
+    ASSERT_EQ(0, metacache->segment_metadata_capacity());
 }
 
 TEST_F(ConfigUpdateHooksTest, test_update_memory_limit_percent) {
@@ -188,14 +239,14 @@ TEST_F(ConfigUpdateHooksTest, test_update_memory_limit_percent) {
     ASSERT_EQ(process_mem_limit * 30 / 100, StorageEngine::instance()->update_manager()->index_cache().capacity());
     ASSERT_EQ(process_mem_limit * 30 / 100, primary_key_mgr->index_cache().capacity());
     ASSERT_EQ(process_mem_limit * 30 / 100 * preload_mem_percent / 100,
-              primary_key_mgr->compaction_state_mem_tracker()->limit());
+              primary_key_mgr->update_state_mem_tracker()->limit());
 
     ASSERT_OK(ConfigUpdateRegistry::instance()->update_config("update_memory_limit_percent", "50"));
     ASSERT_EQ(process_mem_limit * 50 / 100, _runtime_env->update_mem_tracker()->limit());
     ASSERT_EQ(process_mem_limit * 50 / 100, StorageEngine::instance()->update_manager()->index_cache().capacity());
     ASSERT_EQ(process_mem_limit * 50 / 100, primary_key_mgr->index_cache().capacity());
     ASSERT_EQ(process_mem_limit * 50 / 100 * preload_mem_percent / 100,
-              primary_key_mgr->compaction_state_mem_tracker()->limit());
+              primary_key_mgr->update_state_mem_tracker()->limit());
 }
 
 TEST_F(ConfigUpdateHooksTest, test_update_load_sink_close_thread_pool_num_max) {
@@ -601,6 +652,219 @@ TEST_F(ConfigUpdateHooksTest, update_s3_multipart_equal_part_size) {
         ASSERT_TRUE(st.ok()) << st;
         EXPECT_EQ(value, config::s3_multipart_equal_part_size);
         EXPECT_EQ(value, FLAGS_fslib_s3_multipart_equal_part_size);
+    }
+}
+
+// While the remote I/O scheduler runs, the read-ahead strategies it replaces cannot be turned back on and the cache
+// it needs cannot be turned off: the update is rejected and rolled back. Without the scheduler they update as before.
+TEST_F(ConfigUpdateHooksTest, remote_io_scheduler_rejects_conflicting_updates) {
+    gflags::FlagSaver flag_saver;
+    DeferOp restore([] {
+        g_remote_io_scheduler_enabled.store(false);
+        EXPECT_OK(config::set_config("io_coalesce_lake_read_enable", "false"));
+        EXPECT_OK(config::set_config("starlet_fs_read_prefetch_enable", "false"));
+    });
+    auto* registry = ConfigUpdateRegistry::instance();
+
+    g_remote_io_scheduler_enabled.store(true);
+    EXPECT_TRUE(registry->update_config("io_coalesce_lake_read_enable", "true").is_not_supported());
+    EXPECT_FALSE(config::io_coalesce_lake_read_enable);
+    EXPECT_OK(registry->update_config("io_coalesce_lake_read_enable", "false"));
+
+    EXPECT_TRUE(registry->update_config("starlet_fs_read_prefetch_enable", "true").is_not_supported());
+    EXPECT_FALSE(config::starlet_fs_read_prefetch_enable);
+    // Turning it off is accepted, and the starlet flag stays off.
+    FLAGS_fs_enable_buffer_prefetch = true;
+    EXPECT_OK(registry->update_config("starlet_fs_read_prefetch_enable", "false"));
+    EXPECT_FALSE(FLAGS_fs_enable_buffer_prefetch);
+
+    const bool use_star_cache = config::starlet_use_star_cache;
+    EXPECT_TRUE(registry->update_config("starlet_use_star_cache", "false").is_not_supported());
+    EXPECT_EQ(use_star_cache, config::starlet_use_star_cache);
+
+    g_remote_io_scheduler_enabled.store(false);
+    EXPECT_OK(registry->update_config("io_coalesce_lake_read_enable", "true"));
+    EXPECT_TRUE(config::io_coalesce_lake_read_enable);
+    EXPECT_OK(registry->update_config("starlet_fs_read_prefetch_enable", "true"));
+    EXPECT_TRUE(config::starlet_fs_read_prefetch_enable);
+    EXPECT_TRUE(FLAGS_fs_enable_buffer_prefetch);
+}
+
+// The remote_read_* configs that size and weigh the remote I/O scheduler are checked as at startup: an invalid value is
+// refused and rolled back. Without a running scheduler a valid value is only kept, for the next start.
+TEST_F(ConfigUpdateHooksTest, remote_io_scheduler_configs_refuse_invalid_values) {
+    struct Case {
+        const char* name;
+        const char* invalid;
+        const char* valid;
+    };
+    const std::vector<Case> cases = {
+            {"remote_read_io_threads", "-1", "8"},
+            {"remote_read_adaptive_limit", "maybe", "false"},
+            {"remote_read_adaptive_min_inflight", "0", "24"},
+            {"remote_read_weight_decay_ios", "-5", "64"},
+            {"remote_read_weight_decay_min", "2", "0.5"},
+            {"remote_read_query_weight", "0", "3"},
+            {"remote_read_load_weight", "0", "2"},
+            {"remote_read_compaction_weight", "0", "4"},
+            {"remote_read_background_weight", "0", "2"},
+            {"remote_read_prefetch_weight", "0", "6"},
+            {"remote_read_max_queued", "0", "1024"},
+    };
+    auto value_of = [](const std::string& name) {
+        for (const auto& info : config::list_configs()) {
+            if (info.name == name) return info.value;
+        }
+        return std::string();
+    };
+    std::vector<std::string> saved;
+    for (const auto& c : cases) saved.push_back(value_of(c.name));
+    // Restored through set_config, so that a later rollback finds the values recorded here.
+    DeferOp restore([&] {
+        for (size_t i = 0; i < cases.size(); ++i) {
+            EXPECT_OK(config::set_config(cases[i].name, saved[i]));
+        }
+    });
+    // Configured for the scheduler, which validates these configs, but not running it.
+    SCOPED_UPDATE(bool, config::remote_io_scheduler_enable, true);
+    SCOPED_UPDATE(bool, config::datacache_enable, true);
+    SCOPED_UPDATE(bool, config::starlet_use_star_cache, true);
+    ASSERT_FALSE(remote_io_scheduler_enabled());
+
+    auto* registry = ConfigUpdateRegistry::instance();
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        const std::string before = value_of(c.name);
+        EXPECT_FALSE(registry->update_config(c.name, c.invalid).ok());
+        EXPECT_EQ(before, value_of(c.name));
+        EXPECT_OK(registry->update_config(c.name, c.valid));
+        EXPECT_EQ(c.valid, value_of(c.name));
+    }
+}
+
+// With remote_read_io_threads = 0 a running scheduler is sized as the lake scan threads, so an update of
+// pipeline_connector_scan_thread_num_per_cpu goes through the scheduler's update first. A value that leaves no scan
+// thread is refused, and so is one the scheduler update refuses (a unit test has no process-wide scheduler); either is
+// rolled back before the scan threads change.
+TEST_F(ConfigUpdateHooksTest, scan_threads_update_goes_through_the_remote_io_scheduler) {
+    const double saved = config::pipeline_connector_scan_thread_num_per_cpu;
+    SCOPED_UPDATE(bool, config::remote_io_scheduler_enable, true);
+    SCOPED_UPDATE(bool, config::datacache_enable, true);
+    SCOPED_UPDATE(bool, config::starlet_use_star_cache, true);
+    SCOPED_UPDATE(int32_t, config::remote_read_io_threads, 0);
+    g_remote_io_scheduler_enabled.store(true);
+    DeferOp restore([] { g_remote_io_scheduler_enabled.store(false); });
+    auto* registry = ConfigUpdateRegistry::instance();
+
+    auto st = registry->update_config("pipeline_connector_scan_thread_num_per_cpu", "0");
+    EXPECT_TRUE(st.is_invalid_argument()) << st;
+    EXPECT_EQ(saved, config::pipeline_connector_scan_thread_num_per_cpu);
+
+    st = registry->update_config("pipeline_connector_scan_thread_num_per_cpu", std::to_string(saved + 1));
+    EXPECT_TRUE(st.is_invalid_argument()) << st;
+    EXPECT_EQ(saved, config::pipeline_connector_scan_thread_num_per_cpu);
+}
+
+TEST_F(ConfigUpdateHooksTest, update_remote_read_skip_contended_cache_writes) {
+    namespace fslib = staros::starlet::fslib;
+    const bool saved = config::remote_read_skip_contended_cache_writes;
+    gflags::FlagSaver flag_saver;
+    // Declared after the FlagSaver so it runs first: the config is restored through set_config, for
+    // the reason ScopedStarletUploadThresholdConfigs gives, and the gflag is restored after it.
+    DeferOp restore_config([saved] {
+        auto st = config::set_config("remote_read_skip_contended_cache_writes", saved ? "true" : "false");
+        EXPECT_TRUE(st.ok()) << st;
+    });
+
+    auto* registry = ConfigUpdateRegistry::instance();
+    // Start from the opposite flag value each time, so both directions are really forwarded.
+    for (bool value : {true, false}) {
+        fslib::FLAGS_remote_read_skip_contended_cache_writes = !value;
+        auto st = registry->update_config("remote_read_skip_contended_cache_writes", value ? "true" : "false");
+        ASSERT_TRUE(st.ok()) << st;
+        EXPECT_EQ(value, config::remote_read_skip_contended_cache_writes);
+        EXPECT_EQ(value, fslib::FLAGS_remote_read_skip_contended_cache_writes);
+    }
+
+    // A value that is not a boolean is refused; neither the config nor the flag moves.
+    EXPECT_FALSE(registry->update_config("remote_read_skip_contended_cache_writes", "maybe").ok());
+    EXPECT_FALSE(config::remote_read_skip_contended_cache_writes);
+    EXPECT_FALSE(fslib::FLAGS_remote_read_skip_contended_cache_writes);
+}
+
+// The skip and retain configs go through separate hooks. With a small retain budget, which a scan exhausts quickly,
+// toggling skip leaves the budget alone, and changing the budget (including a refused value that is rolled back)
+// leaves skip alone, in both the BE configs and the starlet flags.
+TEST_F(ConfigUpdateHooksTest, update_skip_contended_cache_writes_with_small_retain_budget) {
+    namespace fslib = staros::starlet::fslib;
+    const bool saved_skip = config::remote_read_skip_contended_cache_writes;
+    const int64_t saved_retain = config::remote_read_retain_prefetched_bytes;
+    gflags::FlagSaver flag_saver;
+    // Declared after the FlagSaver so it runs first: the configs are restored through set_config, for the reason
+    // ScopedStarletUploadThresholdConfigs gives, and the gflags are restored after it.
+    DeferOp restore_configs([saved_skip, saved_retain] {
+        auto st = config::set_config("remote_read_skip_contended_cache_writes", saved_skip ? "true" : "false");
+        EXPECT_TRUE(st.ok()) << st;
+        st = config::set_config("remote_read_retain_prefetched_bytes", std::to_string(saved_retain));
+        EXPECT_TRUE(st.ok()) << st;
+    });
+
+    auto* registry = ConfigUpdateRegistry::instance();
+    constexpr int64_t kSmallBudget = 1L << 20;
+    auto st = registry->update_config("remote_read_retain_prefetched_bytes", std::to_string(kSmallBudget));
+    ASSERT_TRUE(st.ok()) << st;
+
+    // Start from the opposite flag value each time, so both directions are really forwarded.
+    for (bool value : {true, false, true}) {
+        fslib::FLAGS_remote_read_skip_contended_cache_writes = !value;
+        st = registry->update_config("remote_read_skip_contended_cache_writes", value ? "true" : "false");
+        ASSERT_TRUE(st.ok()) << st;
+        EXPECT_EQ(value, config::remote_read_skip_contended_cache_writes);
+        EXPECT_EQ(value, fslib::FLAGS_remote_read_skip_contended_cache_writes);
+        EXPECT_EQ(kSmallBudget, config::remote_read_retain_prefetched_bytes);
+        EXPECT_EQ(kSmallBudget, fslib::FLAGS_remote_read_retain_prefetched_bytes);
+    }
+
+    // A refused skip value moves neither skip nor the budget.
+    EXPECT_FALSE(registry->update_config("remote_read_skip_contended_cache_writes", "maybe").ok());
+    EXPECT_TRUE(config::remote_read_skip_contended_cache_writes);
+    EXPECT_TRUE(fslib::FLAGS_remote_read_skip_contended_cache_writes);
+    EXPECT_EQ(kSmallBudget, config::remote_read_retain_prefetched_bytes);
+    EXPECT_EQ(kSmallBudget, fslib::FLAGS_remote_read_retain_prefetched_bytes);
+
+    // With skip on, a refused budget is rolled back to the small one, and accepted budgets reach starlet; skip stays
+    // on throughout.
+    EXPECT_FALSE(registry->update_config("remote_read_retain_prefetched_bytes", "-1").ok());
+    EXPECT_EQ(kSmallBudget, config::remote_read_retain_prefetched_bytes);
+    EXPECT_EQ(kSmallBudget, fslib::FLAGS_remote_read_retain_prefetched_bytes);
+    EXPECT_TRUE(config::remote_read_skip_contended_cache_writes);
+    EXPECT_TRUE(fslib::FLAGS_remote_read_skip_contended_cache_writes);
+    for (int64_t bytes : {int64_t{0}, kSmallBudget * 2}) {
+        st = registry->update_config("remote_read_retain_prefetched_bytes", std::to_string(bytes));
+        ASSERT_TRUE(st.ok()) << st;
+        EXPECT_EQ(bytes, config::remote_read_retain_prefetched_bytes);
+        EXPECT_EQ(bytes, fslib::FLAGS_remote_read_retain_prefetched_bytes);
+        EXPECT_TRUE(config::remote_read_skip_contended_cache_writes);
+        EXPECT_TRUE(fslib::FLAGS_remote_read_skip_contended_cache_writes);
+    }
+}
+
+TEST_F(ConfigUpdateHooksTest, update_starlet_star_cache_write_overwrite) {
+    const bool saved = config::starlet_star_cache_write_overwrite;
+    gflags::FlagSaver flag_saver;
+    DeferOp restore_config([saved] {
+        auto st = config::set_config("starlet_star_cache_write_overwrite", saved ? "true" : "false");
+        EXPECT_TRUE(st.ok()) << st;
+    });
+
+    auto* registry = ConfigUpdateRegistry::instance();
+    // Start from the opposite flag value each time, so both directions are really forwarded.
+    for (bool value : {true, false}) {
+        staros::starlet::fslib::FLAGS_star_cache_write_overwrite = !value;
+        auto st = registry->update_config("starlet_star_cache_write_overwrite", value ? "true" : "false");
+        ASSERT_TRUE(st.ok()) << st;
+        EXPECT_EQ(value, config::starlet_star_cache_write_overwrite);
+        EXPECT_EQ(value, staros::starlet::fslib::FLAGS_star_cache_write_overwrite);
     }
 }
 

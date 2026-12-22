@@ -169,13 +169,17 @@ void JsonFlattener::_flatten(const Column* json_column, const JsonColumn* json_d
 
         auto* obj = json_data->get_object(row);
         auto vslice = obj->to_vslice();
-        if (vslice.isNone() || vslice.isNull()) {
+        // Without a remain output (e.g. field extraction), JSON null only contributes null leaves.
+        // Keep that existing fast path; HAS_REMAIN is a compile-time constant.
+        if (vslice.isNone() || (!HAS_REMAIN && vslice.isNull())) {
             for (size_t k = 0; k < _flat_columns.size(); k++) { // all is null
                 _flat_columns[k]->append_default(1);
             }
             continue;
         }
 
+        // JSON null is a real value, unlike SQL NULL or the None placeholder above. Keep it in
+        // remain just like other non-object roots, otherwise merging the empty leaves yields {}.
         if (vslice.isEmptyObject() || !vslice.isObject()) {
             for (size_t k = 0; k < _dst_paths.size(); k++) { // remain push object
                 _flat_columns[k]->append_default(1);

@@ -315,6 +315,11 @@ public class OptExpression {
             return this;
         }
 
+        public Builder setOutputProperty(PhysicalPropertySet outputProperty) {
+            optExpression.outputProperty = outputProperty;
+            return this;
+        }
+
         public Builder setRequiredProperties(List<PhysicalPropertySet> requiredProperties) {
             optExpression.requiredProperties = requiredProperties;
             return this;

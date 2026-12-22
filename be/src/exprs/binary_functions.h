@@ -54,6 +54,10 @@ public:
     static Status from_binary_prepare(FunctionContext* context, FunctionContext::FunctionStateScope scope);
     static Status from_binary_close(FunctionContext* context, FunctionContext::FunctionStateScope scope);
 
+    // Trino's two-argument UTF-8 decoder. The existing one-argument dialect mapping is unchanged.
+    DEFINE_VECTORIZED_FN(from_utf8_codepoint);
+    DEFINE_VECTORIZED_FN(from_utf8_string);
+
     DEFINE_VECTORIZED_FN(iceberg_truncate_binary);
 };
 

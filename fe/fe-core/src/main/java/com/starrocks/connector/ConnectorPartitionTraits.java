@@ -50,6 +50,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 /**
@@ -231,6 +232,28 @@ public abstract class ConnectorPartitionTraits {
      * so statistics are stored as raw sample values.
      */
     public Map<String, Long> getPartitionRowCounts(List<String> names) {
+        return Collections.emptyMap();
+    }
+
+    /**
+     * Same as {@link #getPartitionRowCounts(List)} for a connector whose metadata scan can be bounded: stop after
+     * maxFiles files (<= 0 unlimited), past absolute epoch millis deadlineMillis (<= 0 unlimited), or when cancelled
+     * reports true, and then return an empty map (no extrapolation from a partial count). The default delegates to
+     * the unbounded method: a connector whose metadata lookup is already cheap (Iceberg's PARTITIONS table) does not
+     * need the bound.
+     */
+    public Map<String, Long> getPartitionRowCounts(List<String> names, long maxFiles, long deadlineMillis,
+                                                   BooleanSupplier cancelled) {
+        return getPartitionRowCounts(names);
+    }
+
+    /**
+     * Data file count, total data file bytes and pre-delete data file rows per partition ({files, bytes, rows};
+     * rows is -1 when unknown), when metadata carries them.
+     * Lets external statistics collection keep a query that covers several partitions within the per-query
+     * scan caps. Default: empty - every partition is then collected on its own.
+     */
+    public Map<String, long[]> getPartitionScanSizes(List<String> names) {
         return Collections.emptyMap();
     }
 

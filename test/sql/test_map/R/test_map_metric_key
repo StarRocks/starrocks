@@ -1,0 +1,49 @@
+-- name: test_map_metric_key
+function: assert_query_error_contains("SELECT map_from_arrays([to_bitmap(1)], [100])[to_bitmap(2)]", "Map key doesn't support type: BITMAP")
+-- result:
+None
+-- !result
+function: assert_query_error_contains("SELECT cardinality(map_from_arrays([bitmap_from_string('1,2'), bitmap_or(to_bitmap(2), to_bitmap(1))], [1, 2]))", "Map key doesn't support type: BITMAP")
+-- result:
+None
+-- !result
+function: assert_query_error_contains("SELECT map_from_arrays([hll_hash(1)], [100])[hll_hash(2)]", "Map key doesn't support type: HLL")
+-- result:
+None
+-- !result
+function: assert_query_error_contains("SELECT map_from_arrays([percentile_hash(1)], [100])[percentile_hash(2)]", "Map key doesn't support type: PERCENTILE")
+-- result:
+None
+-- !result
+function: assert_query_error_contains("SELECT cardinality(map_from_arrays([[to_bitmap(1)]], [1]))", "Map key doesn't support type")
+-- result:
+None
+-- !result
+function: assert_query_error_contains("SELECT cardinality(map_from_arrays([row(to_bitmap(1))], [1]))", "Map key doesn't support type")
+-- result:
+None
+-- !result
+function: assert_query_error_contains("SELECT cardinality(transform_keys((k, v) -> to_bitmap(k), map{1:2}))", "Map key doesn't support type: BITMAP")
+-- result:
+None
+-- !result
+function: assert_query_error_contains("SELECT map{to_bitmap(1): 1}", "Map key doesn't support type: BITMAP")
+-- result:
+None
+-- !result
+SELECT bitmap_to_string(map_from_arrays([1], [to_bitmap(7)])[1]);
+-- result:
+7
+-- !result
+SELECT map_from_arrays([1], [100])[2];
+-- result:
+None
+-- !result
+SELECT map_from_arrays([parse_json('1')], [100])[parse_json('2')], map_from_arrays([parse_json('1')], [100])[parse_json('1')];
+-- result:
+None	100
+-- !result
+SELECT map_from_arrays([[1]], [100])[[2]], map_from_arrays([[1]], [100])[[1]];
+-- result:
+None	100
+-- !result

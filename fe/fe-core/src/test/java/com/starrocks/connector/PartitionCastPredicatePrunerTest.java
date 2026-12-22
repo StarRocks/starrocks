@@ -15,16 +15,23 @@
 package com.starrocks.connector;
 
 import com.google.common.collect.Lists;
-import com.starrocks.connector.PartitionCastPredicatePruner.PartitionResidual;
+import com.starrocks.catalog.Function;
+import com.starrocks.catalog.FunctionSet;
 import com.starrocks.sql.ast.expression.BinaryType;
+import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
+import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates.PartitionResidual;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.Type;
 import com.starrocks.type.VarcharType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -67,24 +74,24 @@ public class PartitionCastPredicatePrunerTest {
     @Test
     public void testContainsStringToTemporalCast() {
         // CAST(<string col> AS DATETIME/DATE) -> true
-        Assertions.assertTrue(PartitionCastPredicatePruner.containsStringToTemporalCast(
+        Assertions.assertTrue(ExternalScanPredicates.containsStringToTemporalCast(
                 eq(castTo(strPartCol, DateType.DATETIME), datetime("2020-06-14 00:00:00"))));
-        Assertions.assertTrue(PartitionCastPredicatePruner.containsStringToTemporalCast(
+        Assertions.assertTrue(ExternalScanPredicates.containsStringToTemporalCast(
                 eq(castTo(strPartCol, DateType.DATE), ConstantOperator.createVarchar("2020-06-14"))));
 
         // CAST on a DATE column (not a string) -> false; DATE->DATETIME is native-safe.
-        Assertions.assertFalse(PartitionCastPredicatePruner.containsStringToTemporalCast(
+        Assertions.assertFalse(ExternalScanPredicates.containsStringToTemporalCast(
                 eq(castTo(dateCol, DateType.DATETIME), datetime("2020-06-14 00:00:00"))));
 
         // bare string column, no cast -> false
-        Assertions.assertFalse(PartitionCastPredicatePruner.containsStringToTemporalCast(
+        Assertions.assertFalse(ExternalScanPredicates.containsStringToTemporalCast(
                 eq(strPartCol, ConstantOperator.createVarchar("2020-06-14"))));
 
         // nested inside OR -> found by recursion
         ScalarOperator or = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR,
                 eq(castTo(strPartCol, DateType.DATETIME), datetime("2020-06-14 00:00:00")),
                 eq(intCol, ConstantOperator.createInt(5)));
-        Assertions.assertTrue(PartitionCastPredicatePruner.containsStringToTemporalCast(or));
+        Assertions.assertTrue(ExternalScanPredicates.containsStringToTemporalCast(or));
     }
 
     @Test
@@ -100,7 +107,7 @@ public class PartitionCastPredicatePrunerTest {
                 eq(castTo(strPartCol, DateType.DATETIME), datetime("2020-06-14 00:00:00")),
                 eq(intCol, ConstantOperator.createInt(5)));
 
-        PartitionResidual result = PartitionCastPredicatePruner.split(
+        PartitionResidual result = ExternalScanPredicates.splitStringPartitionCast(
                 Lists.newArrayList(residualConjunct, pushableConjunct, mixedOr), partCols);
 
         Assertions.assertEquals(1, result.residual.size());
@@ -119,7 +126,7 @@ public class PartitionCastPredicatePrunerTest {
         ColumnRefOperator strDataCol = new ColumnRefOperator(4, VarcharType.VARCHAR, "s", true);
         ScalarOperator conjunct = eq(castTo(strDataCol, DateType.DATETIME), datetime("2020-06-14 00:00:00"));
 
-        PartitionResidual result = PartitionCastPredicatePruner.split(
+        PartitionResidual result = ExternalScanPredicates.splitStringPartitionCast(
                 Lists.newArrayList(conjunct), partitionColumns("c2"));
 
         Assertions.assertTrue(result.pushable.isEmpty());
@@ -131,7 +138,7 @@ public class PartitionCastPredicatePrunerTest {
         // The column ref is "c2"; the partition set is passed upper-cased. split() must still classify it as
         // residual (membership is case-insensitive; callers need not pre-normalize).
         ScalarOperator conjunct = eq(castTo(strPartCol, DateType.DATETIME), datetime("2020-06-14 00:00:00"));
-        PartitionResidual result = PartitionCastPredicatePruner.split(
+        PartitionResidual result = ExternalScanPredicates.splitStringPartitionCast(
                 Lists.newArrayList(conjunct), partitionColumns("C2"));
         Assertions.assertEquals(1, result.residual.size());
         Assertions.assertTrue(result.pushable.isEmpty());
@@ -144,7 +151,7 @@ public class PartitionCastPredicatePrunerTest {
                 eq(castTo(strPartCol, DateType.DATETIME), datetime("2020-06-14 00:00:00")),
                 eq(castTo(strPartCol, DateType.DATETIME), datetime("2020-06-15 00:00:00")));
 
-        PartitionResidual result = PartitionCastPredicatePruner.split(Lists.newArrayList(or), partCols);
+        PartitionResidual result = ExternalScanPredicates.splitStringPartitionCast(Lists.newArrayList(or), partCols);
         Assertions.assertEquals(1, result.residual.size());
         Assertions.assertTrue(result.pushable.isEmpty());
     }
@@ -214,6 +221,14 @@ public class PartitionCastPredicatePrunerTest {
         Map<String, String> withNull = new HashMap<>();
         withNull.put("c2", null);
         Assertions.assertFalse(PartitionCastPredicatePruner.partitionDefinitelyMatches(residual, withNull));
+
+        // a non-ASCII constant elsewhere in the conjunct does not make a matching file indeterminate: a metadata
+        // DELETE must still drop it
+        List<ScalarOperator> withNonAscii = Lists.newArrayList(
+                eq(castTo(strPartCol, DateType.DATETIME), datetime("2020-06-14 00:00:00")),
+                new BinaryPredicateOperator(BinaryType.NE, strPartCol, ConstantOperator.createVarchar("é")));
+        Assertions.assertTrue(PartitionCastPredicatePruner.partitionDefinitelyMatches(
+                withNonAscii, singletonMap("c2", "2020-06-14")));
     }
 
     private LocalDateTime dt(int y, int m, int d) {
@@ -275,6 +290,110 @@ public class PartitionCastPredicatePrunerTest {
         // Sanity: the guard is DATE-specific. A DATETIME cast still range-prunes (12:00 != midnight).
         ScalarOperator dtEq = eq(castTo(strPartCol, DateType.DATETIME), datetime("2020-06-14 00:00:00"));
         Assertions.assertFalse(mayMatch(dtEq, range("c2", noon, noon)));
+    }
+
+    @Test
+    public void testIsRangePrunable() {
+        Assertions.assertTrue(PartitionCastPredicatePruner.isRangePrunable(
+                eq(castTo(strPartCol, DateType.DATETIME), datetime("2020-06-14 00:00:00"))));
+        Assertions.assertTrue(PartitionCastPredicatePruner.isRangePrunable(new BinaryPredicateOperator(BinaryType.LT,
+                castTo(strPartCol, DateType.DATETIME), datetime("2020-06-14 00:00:00"))));
+        // shapes rangeMayMatch always keeps: a DATE cast, !=, a non-constant right side, a non-binary conjunct
+        Assertions.assertFalse(PartitionCastPredicatePruner.isRangePrunable(
+                eq(castTo(strPartCol, DateType.DATE), datetime("2020-06-14 00:00:00"))));
+        Assertions.assertFalse(PartitionCastPredicatePruner.isRangePrunable(new BinaryPredicateOperator(BinaryType.NE,
+                castTo(strPartCol, DateType.DATETIME), datetime("2020-06-14 00:00:00"))));
+        Assertions.assertFalse(PartitionCastPredicatePruner.isRangePrunable(
+                eq(castTo(strPartCol, DateType.DATETIME), castTo(strPartCol, DateType.DATETIME))));
+        ScalarOperator eqConj = eq(castTo(strPartCol, DateType.DATETIME), datetime("2020-06-14 00:00:00"));
+        Assertions.assertFalse(PartitionCastPredicatePruner.isRangePrunable(
+                new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR, eqConj, eqConj)));
+    }
+
+    @Test
+    public void testTypedPartitionValueBinding() {
+        ColumnRefOperator bigintCol = new ColumnRefOperator(5, IntegerType.BIGINT, "b", true);
+        // an INT partition column compares as a number: 10 > 9, though '10' < '9' as strings
+        ScalarOperator intGt = new BinaryPredicateOperator(BinaryType.GT, intCol, ConstantOperator.createInt(9));
+        Assertions.assertTrue(PartitionCastPredicatePruner.partitionMayMatch(List.of(intGt), singletonMap("id", "10")));
+        Assertions.assertFalse(PartitionCastPredicatePruner.partitionMayMatch(List.of(intGt), singletonMap("id", "8")));
+        Assertions.assertTrue(PartitionCastPredicatePruner.partitionDefinitelyMatches(List.of(intGt),
+                singletonMap("id", "10")));
+        // a value that does not parse, or a NULL partition, keeps the file and is never a definite match
+        Assertions.assertTrue(PartitionCastPredicatePruner.partitionMayMatch(List.of(intGt), singletonMap("id", "x")));
+        Assertions.assertTrue(PartitionCastPredicatePruner.partitionMayMatch(List.of(intGt), singletonMap("id", null)));
+        Assertions.assertFalse(PartitionCastPredicatePruner.partitionDefinitelyMatches(List.of(intGt),
+                singletonMap("id", "x")));
+        ScalarOperator bigintEq = eq(bigintCol, ConstantOperator.createBigint(4000000000L));
+        Assertions.assertTrue(PartitionCastPredicatePruner.partitionMayMatch(List.of(bigintEq),
+                singletonMap("b", "4000000000")));
+        Assertions.assertFalse(PartitionCastPredicatePruner.partitionMayMatch(List.of(bigintEq),
+                singletonMap("b", "4000000001")));
+
+        // a DATE partition column binds its yyyy-MM-dd value
+        ScalarOperator dateEq = eq(dateCol, ConstantOperator.createDate(LocalDateTime.of(2026, 9, 1, 0, 0)));
+        Assertions.assertTrue(PartitionCastPredicatePruner.partitionMayMatch(List.of(dateEq),
+                singletonMap("d", "2026-09-01")));
+        Assertions.assertFalse(PartitionCastPredicatePruner.partitionMayMatch(List.of(dateEq),
+                singletonMap("d", "2026-09-02")));
+        Assertions.assertTrue(PartitionCastPredicatePruner.partitionMayMatch(List.of(dateEq),
+                singletonMap("d", "20260902")));
+
+        // a column of another type is not bound: the file is kept
+        ColumnRefOperator datetimeCol = new ColumnRefOperator(6, DateType.DATETIME, "ts", true);
+        ScalarOperator datetimeEq = eq(datetimeCol, datetime("2026-09-01 00:00:00"));
+        Assertions.assertTrue(PartitionCastPredicatePruner.partitionMayMatch(List.of(datetimeEq),
+                singletonMap("ts", "2026-09-02 00:00:00")));
+
+        Assertions.assertTrue(PartitionCastPredicatePruner.isBindableType(VarcharType.VARCHAR));
+        Assertions.assertTrue(PartitionCastPredicatePruner.isBindableType(IntegerType.INT));
+        Assertions.assertTrue(PartitionCastPredicatePruner.isBindableType(DateType.DATE));
+        Assertions.assertFalse(PartitionCastPredicatePruner.isBindableType(DateType.DATETIME));
+        Assertions.assertFalse(PartitionCastPredicatePruner.isBindableType(IntegerType.LARGEINT));
+    }
+
+    @Test
+    public void testFunctionOverSeveralPartitionColumns() {
+        ColumnRefOperator year = new ColumnRefOperator(7, VarcharType.VARCHAR, "year", true);
+        ColumnRefOperator month = new ColumnRefOperator(8, VarcharType.VARCHAR, "month", true);
+        ColumnRefOperator day = new ColumnRefOperator(9, VarcharType.VARCHAR, "day", true);
+        Function concatFn = ExprUtils.getBuiltinFunction(FunctionSet.CONCAT, new Type[] {VarcharType.VARCHAR},
+                Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF);
+        Assertions.assertNotNull(concatFn);
+        // CAST(concat(year, month, day) AS INT) = 20260901
+        ScalarOperator concatCast = eq(new CastOperator(IntegerType.INT,
+                        new CallOperator(FunctionSet.CONCAT, VarcharType.VARCHAR, List.of(year, month, day), concatFn)),
+                ConstantOperator.createInt(20260901));
+        Map<String, String> match = new HashMap<>(Map.of("year", "2026", "month", "09", "day", "01"));
+        Map<String, String> other = new HashMap<>(Map.of("year", "2026", "month", "09", "day", "02"));
+        Assertions.assertTrue(PartitionCastPredicatePruner.partitionMayMatch(List.of(concatCast), match));
+        Assertions.assertFalse(PartitionCastPredicatePruner.partitionMayMatch(List.of(concatCast), other));
+        Assertions.assertTrue(PartitionCastPredicatePruner.partitionDefinitelyMatches(List.of(concatCast), match));
+
+        // the value 'null' stands for a NULL partition (a scanner reads it as NULL): kept, never a definite match
+        Map<String, String> nullString = new HashMap<>(Map.of("year", "2026", "month", "09", "day", "null"));
+        Assertions.assertTrue(PartitionCastPredicatePruner.partitionMayMatch(List.of(concatCast), nullString));
+        Assertions.assertFalse(PartitionCastPredicatePruner.partitionDefinitelyMatches(List.of(concatCast),
+                nullString));
+        ScalarOperator concatEq = eq(new CallOperator(FunctionSet.CONCAT, VarcharType.VARCHAR, List.of(year, day),
+                concatFn), ConstantOperator.createVarchar("x"));
+        Assertions.assertTrue(PartitionCastPredicatePruner.partitionMayMatch(List.of(concatEq),
+                new HashMap<>(Map.of("year", "2026", "day", "null"))));
+
+        // a NULL partition value leaves the reference unbound: kept, never a definite match
+        Map<String, String> nullDay = new HashMap<>(Map.of("year", "2026", "month", "09"));
+        nullDay.put("day", null);
+        Assertions.assertTrue(PartitionCastPredicatePruner.partitionMayMatch(List.of(concatCast), nullDay));
+        Assertions.assertFalse(PartitionCastPredicatePruner.partitionDefinitelyMatches(List.of(concatCast), nullDay));
+
+        // concat(year, '-', month, '-', day) IN ('2026-09-01', '2026-10-01')
+        ScalarOperator concatIn = new InPredicateOperator(false,
+                new CallOperator(FunctionSet.CONCAT, VarcharType.VARCHAR,
+                        List.of(year, ConstantOperator.createVarchar("-"), month, ConstantOperator.createVarchar("-"),
+                                day), concatFn),
+                ConstantOperator.createVarchar("2026-09-01"), ConstantOperator.createVarchar("2026-10-01"));
+        Assertions.assertTrue(PartitionCastPredicatePruner.partitionMayMatch(List.of(concatIn), match));
+        Assertions.assertFalse(PartitionCastPredicatePruner.partitionMayMatch(List.of(concatIn), other));
     }
 
     private Map<String, String> singletonMap(String k, String v) {

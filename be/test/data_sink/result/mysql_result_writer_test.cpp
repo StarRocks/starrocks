@@ -149,10 +149,8 @@ TEST_F(MysqlResultWriterTest, geography_matches_varbinary_output) {
                                                std::string("\x01\x07\0\0\0\0\0\0\0", 9)};
     GeoColumnDescriptor desc;
     desc.type.logical_type = GEO_LOGICAL_TYPE_GEOGRAPHY;
-    desc.type.coordinate_system = GEO_COORDINATE_SYSTEM_SPHERICAL;
     desc.type.edge_algorithm = GEO_EDGE_ALGORITHM_SPHERICAL;
     desc.type.crs = "OGC:CRS84";
-    desc.storage.encoding = GEO_ENCODING_WKB;
     auto geo_type = TypeDescriptor::create_geo_type(TYPE_GEOGRAPHY, desc.type);
 
     for (bool binary : {false, true}) {
@@ -210,7 +208,7 @@ TEST_F(MysqlResultWriterTest, geography_matches_varbinary_output) {
                 return rows;
             };
             const auto actual = run(geo_type, geo_col);
-            EXPECT_EQ(run(TypeDescriptor::from_logical_type(TYPE_VARBINARY), bytes_col), actual);
+            EXPECT_EQ(run(TYPE_VARBINARY_DESC, bytes_col), actual);
             ASSERT_EQ(2, actual.size());
             if (shape == 0 || shape == 2) {
                 for (size_t row = 0; row < actual.size(); ++row) {

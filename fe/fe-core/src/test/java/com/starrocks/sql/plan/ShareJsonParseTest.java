@@ -15,6 +15,7 @@
 package com.starrocks.sql.plan;
 
 import com.starrocks.qe.SqlModeHelper;
+import com.starrocks.type.TypeFactory;
 import org.apache.commons.lang3.StringUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -23,6 +24,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 public class ShareJsonParseTest extends PlanTestBase {
+    private static final int MAX_LEN = TypeFactory.getOlapMaxVarcharLength();
 
     @BeforeAll
     public static void beforeClass() throws Exception {
@@ -169,7 +171,7 @@ public class ShareJsonParseTest extends PlanTestBase {
                 "get_json_string(get_json_string(j, '$.payload'), '$.y') from json_share_t";
         assertSameAccessPaths(sql);
         String plan = getVerboseExplain(sql);
-        assertContains(plan, "/j(varchar)/payload(varchar)");
+        assertContains(plan, "/j(varchar(" + MAX_LEN + "))/payload(varchar(" + MAX_LEN + "))");
         Assertions.assertEquals(1, StringUtils.countMatches(plan, "parse_json[("), plan);
     }
 

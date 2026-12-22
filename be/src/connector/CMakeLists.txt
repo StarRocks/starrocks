@@ -86,7 +86,26 @@ target_link_libraries(ConnectorHive PUBLIC
         StarRocksGen
 )
 
+target_compile_definitions(ConnectorHive PUBLIC WITH_CONNECTOR_KUDU=$<BOOL:${WITH_CONNECTOR_KUDU}>)
+
 target_link_libraries(ConnectorHive PRIVATE Formats)
+
+# Keep native Paimon UT objects under src/: CI removes the test build directory
+# before collecting coverage, and only scans src/ for .gcda files.
+if ("${WITH_PAIMON_CPP}" STREQUAL "ON" AND "${MAKE_TEST}" STREQUAL "ON")
+    add_library(paimon_cpp_test_support OBJECT
+            hive/paimon/paimon_global_index_evaluator.cpp
+            hive/paimon/paimon_global_index_scanner.cpp
+            hive/paimon/paimon_predicate_converter.cpp
+            hive/paimon/paimon_file_system.cpp
+            hive/paimon/paimon_scanner.cpp
+            hive/paimon/paimon_sdk_compat.cpp
+            hive/paimon/paimon_blob_converter.cpp
+            hive/paimon/paimon_chunk_sink.cpp
+            hive/paimon/paimon_write_column_converter.cpp
+    )
+    target_link_libraries(paimon_cpp_test_support PRIVATE paimon)
+endif ()
 
 # The paimon-cpp shim: the only binary linked against libpaimon.so. It is
 # loaded lazily by paimon_cpp_loader.cpp (compiled into ConnectorHive above)
@@ -98,15 +117,20 @@ target_link_libraries(ConnectorHive PRIVATE Formats)
 # sources are compiled again in this target (not reused from ConnectorHive)
 # because regular BE objects are not built with -fPIC, and linking BE static
 # libs would duplicate global state.
-# Skipped for UT builds (the test binary compiles the sources directly) and
+# Skipped for UT builds (the test support target compiles the sources) and
 # for format-lib builds (no starrocks_be to load it, and its objects would
 # carry -DBUILD_FORMAT_LIB).
 if ("${WITH_PAIMON_CPP}" STREQUAL "ON" AND NOT "${MAKE_TEST}" STREQUAL "ON" AND NOT BUILD_FORMAT_LIB)
     add_library(starrocks_paimon SHARED
             hive/paimon/paimon_cpp_entry.cpp
+            hive/paimon/paimon_chunk_sink.cpp
+            hive/paimon/paimon_write_column_converter.cpp
             hive/paimon/paimon_predicate_converter.cpp
             hive/paimon/paimon_file_system.cpp
+            hive/paimon/paimon_global_index_evaluator.cpp
+            hive/paimon/paimon_global_index_scanner.cpp
             hive/paimon/paimon_scanner.cpp
+            hive/paimon/paimon_sdk_compat.cpp
             hive/paimon/paimon_blob_converter.cpp
     )
     set_target_properties(starrocks_paimon PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -360,4 +384,8 @@ if (WITH_CONNECTOR_JDBC)
             FileSystem
             libxml2
     )
+endif()
+
+if (WITH_CONNECTOR_LANCE)
+    add_subdirectory(lance)
 endif()

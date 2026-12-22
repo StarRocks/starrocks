@@ -225,12 +225,49 @@ public class SubqueryTest extends PlanTestBase {
     }
 
     @Test
+    public void testOuterColumnInSubqueryOrderBy() throws Exception {
+        // an outer column in the ORDER BY of a subquery was planned inside the subquery and failed late with
+        // "missing statistic of col"
+        String[] sqls = {
+                "select * from t0 where v1 in (select v4 from t1 order by t0.v2 limit 10)",
+                "select * from t0 where v1 not in (select v4 from t1 order by t0.v2 limit 10)",
+                "select * from t0 where exists (select v4 from t1 order by t0.v2 limit 10)",
+                "select * from t0 where v1 = (select v4 from t1 order by t0.v2 limit 1)",
+                "select (select v4 from t1 order by t0.v2 limit 1) from t0",
+                "select (select v4 from t1 order by t0.v2 + v5 desc limit 1) from t0",
+                // a window over an expression rebuilds the expression mapping before the ORDER BY
+                "select (select sum(v4) over (order by v5 + 1) from t1 order by t0.v2 limit 1) from t0",
+                "select (select sum(v4) over (partition by v5 + 1) from t1 order by t0.v2 limit 1) from t0",
+                "select * from t0 where v1 in (select sum(v4) over (order by v5 + 1) from t1 order by t0.v2 limit 10)",
+                // an outer column grouped or aggregated in the subquery
+                "select (select sum(v4) from t1 group by t0.v2 order by t0.v2 limit 1) from t0",
+                "select (select sum(v4) from t1 order by sum(t0.v2) limit 1) from t0",
+        };
+        for (String sql : sqls) {
+            assertExceptionMsgContains(sql, "Only support use correlated columns in the where clause of subqueries");
+        }
+
+        assertContains(getFragmentPlan("select * from t0 where v1 in (select v4 from t1 order by v5 limit 10)"),
+                "LEFT SEMI JOIN");
+        assertContains(getFragmentPlan("select (select v4 from t1 order by v4 + v5 limit 1) from t0"),
+                "ASSERT NUMBER OF ROWS");
+        assertContains(getFragmentPlan("select v1 from t0 where v2 in (select v4 from t1) order by v3 limit 5"),
+                "LEFT SEMI JOIN");
+        assertContains(getFragmentPlan("select (select sum(v4) from t1 order by sum(v5) limit 1) from t0"),
+                "ASSERT NUMBER OF ROWS");
+        assertContains(getFragmentPlan(
+                "select (select sum(v4) over (order by v5 + 1) from t1 order by v4 limit 1) from t0"),
+                "ASSERT NUMBER OF ROWS");
+    }
+
+    @Test
     public void testCorrelatedComplexInSubQuery() throws Exception {
         String sql = "SELECT v4  FROM t1\n" +
                 "WHERE ( (\"1969-12-09 14:18:03\") IN (\n" +
                 "          SELECT t2.v8 FROM t2 WHERE (t1.v5) = (t2.v9))\n" +
                 "    ) IS NULL\n";
-        Assertions.assertThrows(SemanticException.class, () -> getFragmentPlan(sql));
+        // a constant on the left of an IN subquery used as a value is planned like a column
+        assertContains(getFragmentPlan(sql), "countRows");
     }
 
     @Test
@@ -1647,7 +1684,7 @@ public class SubqueryTest extends PlanTestBase {
                     "  |  predicates: CAST(3: v3 AS DOUBLE) < 13: max\n" +
                     "  |  \n" +
                     "  6:ANALYTIC\n" +
-                    "  |  functions: [, max(CAST(5: v5 AS DOUBLE) / CAST(6: v6 AS DOUBLE) % CAST(4: v4 AS DOUBLE)), ]\n" +
+                    "  |  functions: [, max((CAST(5: v5 AS DOUBLE) / CAST(6: v6 AS DOUBLE)) % CAST(4: v4 AS DOUBLE)), ]\n" +
                     "  |  partition by: 1: v1\n" +
                     "  |  \n" +
                     "  5:SORT\n" +
@@ -2096,5 +2133,65 @@ public class SubqueryTest extends PlanTestBase {
                 + " left join t1 xx1 on x1.v5 = xx1.v5 and xx1.v6 = (select v8 from t2 where v9 = 1 order by v8 limit 1) ";
         String plan = getFragmentPlan(sql);
         assertContains(plan, "ASSERT NUMBER OF ROWS");
+    }
+
+    @Test
+    public void testAssertRowsRelationOutputIsNullable() throws Exception {
+        // ASSERT_ROWS fills a NULL row when its input is empty, so a NOT NULL column read through it is nullable.
+        // The assert here sits on a gather exchange over an aggregation (SELECT DISTINCT ... LIMIT 1).
+        String sql = "select max(t1c) from ASSERT_ROWS(select distinct t1c from test_all_type_not_null limit 1) a " +
+                "cross join (values (1), (2)) b(x)";
+        String plan = getVerboseExplain(sql);
+        assertContains(plan, "ASSERT NUMBER OF ROWS");
+        assertContains(plan, "args: INT; result: INT; args nullable: true; result nullable: true");
+        assertNotContains(plan, "args nullable: false");
+
+        sql = "select max(t1c) from ASSERT_ROWS(select t1c from test_all_type_not_null limit 1) a " +
+                "cross join (values (1), (2)) b(x)";
+        plan = getVerboseExplain(sql);
+        assertNotContains(plan, "args nullable: false");
+    }
+
+    @Test
+    public void testAssertRowsRelationDoesNotFoldConstant() throws Exception {
+        // A constant read through ASSERT_ROWS is NULL on empty input, so neither the projection nor a predicate
+        // above the assert may treat it as the constant.
+        String sql = "select c, c is null from ASSERT_ROWS(" +
+                "select 1 as c from test_all_type_not_null where t1a = \"x\" limit 1) a";
+        String plan = getFragmentPlan(sql);
+        assertContains(plan, "  4:Project\n" +
+                "  |  <slot 12> : 11: expr\n" +
+                "  |  <slot 13> : 11: expr IS NULL\n" +
+                "  |  \n" +
+                "  3:ASSERT NUMBER OF ROWS");
+    }
+
+    @Test
+    public void testCorrelatedSubqueryWithSetOperationIsRejected() throws Exception {
+        // RB-1433: the outer columns referenced in a set-operation branch were dropped from the subquery's
+        // correlation, and the plan failed with "Invalid plan", missing statistics or an empty error.
+        String[] sqls = {
+                // v2 is hidden by the PIVOT, so it resolves to the outer t0
+                "select v1 in (select v4 from t1 union all select v1 from t0 tr2 " +
+                        "pivot (sum(v2) for (v2) in (8, 9)) where v2 + v1) from t0",
+                "select v1 in (select 100 union all select v4 from t1 where t1.v4 = t0.v1) from t0",
+                "select v1 from t0 where v1 in (select 100 union all select v4 from t1 where t1.v4 = t0.v1)",
+                "select v1 from t0 where exists (select v4 from t1 intersect select v7 from t2 where t2.v7 > t0.v2)",
+                "select v1 from t0 where v1 not in (select v4 from t1 except select v7 from t2 where t2.v8 = t0.v3)",
+        };
+        for (String sql : sqls) {
+            Throwable exception = assertThrows(SemanticException.class, () -> getFragmentPlan(sql), sql);
+            assertThat(sql, exception.getMessage(),
+                    containsString("Correlated subquery with UNION, INTERSECT or EXCEPT is not supported"));
+        }
+        Throwable exception = assertThrows(SemanticException.class, () -> getFragmentPlan(sqls[0]));
+        assertThat(exception.getMessage(), containsString(": v2 refers to the outer query"));
+
+        // Not correlated through the set operation: still planned
+        getFragmentPlan("select v1 in (select v4 from t1 union all select v7 from t2) from t0");
+        getFragmentPlan("select v1 from t0 where v1 in (select v4 from t1 union all select v7 from t2)");
+        String plan = getFragmentPlan("select v1 from t0 union all " +
+                "select v4 from t1 where exists (select 1 from t2 where t2.v7 = t1.v4)");
+        assertContains(plan, "LEFT SEMI JOIN");
     }
 }

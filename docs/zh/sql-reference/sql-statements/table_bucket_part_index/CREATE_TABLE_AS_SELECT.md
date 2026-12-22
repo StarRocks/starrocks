@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 description: "CREATE TABLE AS SELECT 创建新表并使用查询结果填充，支持同步和异步模式。"
 keywords: ['CTAS']
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # CREATE TABLE AS SELECT
@@ -62,9 +63,9 @@ CREATE TABLE AS SELECT（简称 CTAS）语句可用于同步或异步查询原�
 
 ## 注意事项
 
-- 使用 CTAS 语句创建的新表需满足如下条件：
-  - `ENGINE` 类型为 `OLAP`。
+- Paimon CTAS 自 v4.2.1 起支持。Paimon CTAS 的目标表必须位于 Paimon Catalog。若目标位于 Unified Catalog，StarRocks 会在建表前报错。目标表名省略 catalog 或数据库时，使用会话中的当前 catalog 或数据库。支持的选项和失败时的行为请参见 [Paimon CTAS](../../../data_source/catalog/paimon_catalog.md#create-table-as-select)。
 
+- OLAP 目标表采用以下默认设置。
   - 表类型默认为明细表，您也可以在 `key_desc` 中指定为主键表。
 
   - 排序列为前三列且这三列类型的存储空间不能超过 36 个字节。
@@ -255,4 +256,18 @@ ERROR_MESSAGE: NULL
 
 ```SQL
 SELECT * FROM order_statistics;
+```
+
+### 实验性原生 GEO 列
+
+在隔离的存算一体或存算分离测试集群中，启动 FE 前将 [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) 设为 `true`。原生 GEO CTAS 支持在永久内部 OLAP `DUPLICATE KEY` 表中创建可空的标量 `GEOGRAPHY` 和 `GEOMETRY` 值列。请将支持的键列放在首位，GEO 列不能用于键、分区或分桶。
+
+```sql
+CREATE TABLE places
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ('replication_num' = '1')
+AS SELECT 1 AS id,
+          ST_GeogFromText('POINT (1 2)') AS location,
+          ST_GeomFromText('POINT (3 4)', 'EPSG:3857') AS shape;
 ```

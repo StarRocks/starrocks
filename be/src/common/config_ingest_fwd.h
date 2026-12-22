@@ -160,6 +160,19 @@ CONF_mInt32(max_consumer_num_per_group, "3");
 // Max pulsar consumer num in one data consumer group, for routine load.
 CONF_mInt32(max_pulsar_consumer_num_per_group, "10");
 
+// Max number of idle routine load data consumers kept for reuse. The default covers the consumer groups of at
+// least 16 concurrent tasks per node (3 consumers each, see max_consumer_num_per_group); when the pool is full,
+// returning a consumer evicts the one idle for the longest.
+CONF_mInt32(routine_load_kafka_consumer_pool_size, "64");
+
+// How long a routine load Kafka consumer holds off the next fetch of a partition once its local queue is over
+// queued.min.messages or queued.max.messages.kbytes: librdkafka's fetch.queue.backoff.ms, 1000 ms by default.
+// librdkafka does not fetch earlier when the queue drains, so a consumer that reads its queue in less time waits for
+// the rest of it. A job's property.fetch.queue.backoff.ms overrides it, a negative value keeps librdkafka's default,
+// and values above 300000 count as 300000. 0 makes librdkafka's broker thread poll in a busy loop while the queue
+// stays over those thresholds. After a change, the pool no longer reuses consumers created before it.
+CONF_mInt32(routine_load_kafka_fetch_queue_backoff_ms, "10");
+
 // kafka request timeout
 CONF_Int32(routine_load_kafka_timeout_second, "10");
 
@@ -202,6 +215,14 @@ CONF_mInt64(send_channel_buffer_limit, "67108864");
 CONF_mBool(enable_http_stream_load_limit, "false");
 
 CONF_mBool(enable_stream_load_verbose_log, "false");
+
+// Experimental. Accept flexible partial update loads on this node: a JSON stream load with
+// partial_update_mode=flexible_row, where each row updates only the columns present in it and the
+// omitted columns keep their current value. Shared-data primary key tables only, and the FE
+// config of the same name must be enabled too. Turn it on only after every BE/CN of the cluster runs
+// a version that supports it: a node that does not understand the per-row column sets would apply
+// such a load as a plain partial update and overwrite the omitted columns with NULL.
+CONF_mBool(enable_flexible_partial_update, "false");
 
 CONF_mInt32(get_txn_status_internal_sec, "10");
 

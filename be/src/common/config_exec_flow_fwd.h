@@ -113,11 +113,6 @@ CONF_Bool(pipeline_analytic_enable_streaming_process, "true");
 
 CONF_mBool(pipeline_analytic_enable_removable_cumulative_process, "true");
 
-// `window_fun(... ) IGNORE NULLS` can be evaluated in streaming mode with
-// watermark-based eviction of the input buffer instead of materializing the whole partition.
-// Set to false to fall back to the legacy whole-partition materializing behavior.
-CONF_mBool(pipeline_analytic_enable_ignore_nulls_streaming, "true");
-
 CONF_Int32(pipline_limit_max_delivery, "4096");
 
 // the maximum number of connections in the connection pool for a single jdbc url
@@ -198,6 +193,10 @@ CONF_mBool(local_exchange_buffer_mem_limit_by_consumer_dop, "true");
 
 // only used for test. default: 128M
 CONF_mInt64(streaming_agg_limited_memory_size, "134217728");
+
+// Whether the final phase of a DISTINCT aggregation outputs each key as soon as it is first inserted, instead of
+// outputting the whole hash set after all input arrived. Only without LIMIT, HAVING, spill and query cache.
+CONF_mBool(enable_distinct_agg_output_new_keys, "true");
 
 // mem limit for partition hash join probe side buffer
 CONF_mInt64(partition_hash_join_probe_limit_size, "134217728");

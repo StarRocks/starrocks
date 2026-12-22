@@ -30,10 +30,18 @@ public:
     void CallMethod(const google::protobuf::MethodDescriptor* method, google::protobuf::RpcController* controller,
                     const google::protobuf::Message* request, google::protobuf::Message* response,
                     google::protobuf::Closure* done) override {
+        // For a synchronous call (done == nullptr), the reservation is released when this function returns, which
+        // is after the call has completed.
+        BrpcConnectionLoadGuard reservation =
+                _owner->_connection_load->reserve(brpc_request_payload_bytes(request, controller));
         google::protobuf::Closure* closure = done;
         if (done != nullptr) {
+            closure = new BrpcInFlightClosure(std::move(reservation), done);
+        }
+
+        if (done != nullptr) {
             closure = new PInternalService_RecoverableStub::RecoverableClosureType(_owner->shared_from_this(),
-                                                                                   controller, done);
+                                                                                   controller, closure);
         }
         _owner->stub()->CallMethod(method, controller, request, response, closure);
     }
@@ -45,6 +53,7 @@ private:
 PInternalService_RecoverableStub::PInternalService_RecoverableStub(const butil::EndPoint& endpoint,
                                                                    std::string protocol, int64_t connection_group_seed)
         : PInternalService_Stub(new RecoverableChannel(this), google::protobuf::Service::STUB_OWNS_CHANNEL),
+          _connection_load(std::make_shared<BrpcConnectionLoad>()),
           _endpoint(endpoint),
           _connection_group_seed(connection_group_seed),
           _protocol(std::move(protocol)) {}

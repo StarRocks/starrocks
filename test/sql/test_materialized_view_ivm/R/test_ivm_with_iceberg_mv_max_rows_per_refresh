@@ -1,12 +1,7 @@
 -- name: test_ivm_with_iceberg_mv_max_rows_per_refresh
-create external catalog mv_iceberg_${uuid0}
-properties
-(
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "hive",
-    "hive.metastore.uris" = "${iceberg_catalog_hive_metastore_uris}"
-);
+function: create_catalog("mv_iceberg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
 set catalog mv_iceberg_${uuid0};
 -- result:
@@ -121,6 +116,11 @@ admin set frontend config ("mv_max_rows_per_refresh" = "100000000");
 drop materialized view test_mv_batch;
 -- result:
 -- !result
-drop catalog mv_iceberg_${uuid0};
--- result:
--- !result
+CLEANUP {
+admin set frontend config ("mv_max_rows_per_refresh" = "100000000");
+drop materialized view if exists default_catalog.db_${uuid0}.test_mv_batch;
+drop table if exists mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t_batch force;
+drop database if exists mv_iceberg_${uuid0}.mv_ice_db_${uuid0};
+set catalog default_catalog;
+drop catalog if exists mv_iceberg_${uuid0};
+} END CLEANUP

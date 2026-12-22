@@ -37,7 +37,7 @@ import com.starrocks.catalog.Table;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
-import com.starrocks.common.tvr.TvrTableDelta;
+import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.util.DateUtils;
 import com.starrocks.common.util.LogUtil;
 import com.starrocks.common.util.RangeUtils;
@@ -106,6 +106,7 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalTreeAnchorOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalViewScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
@@ -243,21 +244,43 @@ public class MvUtils {
      * <p>
      * A query period reaches the plan in one of two shapes, the same two that
      * {@link com.starrocks.sql.analyzer.AnalyzerUtils#prohibitTimeTravelQuery} has to handle on the
-     * definition side: connectors that resolve the version themselves carry a delta range on the scan,
+     * definition side: connectors that resolve the version themselves carry a non-snapshot range on the scan,
      * while a MySQL temporal read keeps the clause verbatim on the operator and leaves its range at the
      * default. An ordinary read carries a {@link com.starrocks.common.tvr.TvrTableSnapshot} of the
-     * table's current version, so only a query period produces a delta range on a freshly transformed plan.
+     * table's current version. Connector-specific version ranges may also carry a branch identity,
+     * which must not become eligible for main-state MV rewrites.
      */
     public static boolean containsTimeTravelScan(OptExpression root) {
         if (root.getOp() instanceof LogicalScanOperator) {
             LogicalScanOperator scanOperator = (LogicalScanOperator) root.getOp();
-            if (scanOperator.getTvrVersionRange() instanceof TvrTableDelta) {
+            if (scanOperator.getTvrVersionRange() != null
+                    && !(scanOperator.getTvrVersionRange() instanceof TvrTableSnapshot)) {
                 return true;
             }
             return scanOperator instanceof LogicalMysqlScanOperator
                     && !Strings.isNullOrEmpty(((LogicalMysqlScanOperator) scanOperator).getTemporalClause());
         }
         return root.getInputs().stream().anyMatch(MvUtils::containsTimeTravelScan);
+    }
+
+    // Whether the plan computes an approx_* vector function, the functions an ANN search orders by.
+    public static boolean containsApproxVectorFunction(OptExpression root) {
+        Operator op = root.getOp();
+        List<ScalarOperator> exprs = new ArrayList<>();
+        if (op instanceof LogicalProjectOperator project) {
+            exprs.addAll(project.getColumnRefMap().values());
+        }
+        if (op.getProjection() != null) {
+            exprs.addAll(op.getProjection().getColumnRefMap().values());
+        }
+        return exprs.stream().anyMatch(MvUtils::isApproxVectorCall)
+                || root.getInputs().stream().anyMatch(MvUtils::containsApproxVectorFunction);
+    }
+
+    private static boolean isApproxVectorCall(ScalarOperator expr) {
+        return (expr instanceof CallOperator call
+                && FunctionSet.VECTOR_COMPUTE_FUNCTIONS.contains(call.getFnName().toLowerCase()))
+                || expr.getChildren().stream().anyMatch(MvUtils::isApproxVectorCall);
     }
 
     public static List<MaterializedView> collectMaterializedViews(OptExpression optExpression) {
@@ -1345,9 +1368,10 @@ public class MvUtils {
                 builder.withOperator(inlineViewOp);
                 if (viewScanOperator.getPredicate() != null) {
                     // If viewScanOperator contains predicate, we need to rewrite them, otherwise predicate will be
-                    // lost.
+                    // lost. The root of the inlined plan may carry a predicate of its own (the view's WHERE or
+                    // HAVING), and both have to hold.
                     ScalarOperator rewrittenPredicate = rewriter.rewrite(viewScanOperator.getPredicate());
-                    builder.setPredicate(rewrittenPredicate);
+                    builder.setPredicate(Utils.compoundAnd(inlineViewOp.getPredicate(), rewrittenPredicate));
                 }
                 // rewrite projection
                 if (viewScanOperator.getProjection() != null) {

@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 description: "From v3.4.1 onwards, StarRocks supports secure connections encrypted by SSL for endpoint verification and data encryption."
 sidebar_position: 40
+products: [oss, enterprise, anywhere]
 ---
 
 # SSL 认证
@@ -86,6 +87,10 @@ StarRocks 兼容 MySQL 协议。对于 MySQL 客户端，SSL 认证默认启用�
 useSSL=true
 verifyServerCertificate=false
 ```
+
+## 配置 TLS 密钥交换 {#configure-tls-key-exchange}
+
+通过 FE 参数 `ssl_named_groups`，可以限定 FE 在 TLS 连接上接受的密钥交换组。如需在 FE 上移除弱算法，参见 [FE 节点 TLS 安全加固](./tls_hardening.md)。
 
 ## 关闭 SSL 认证
 

@@ -1,0 +1,58 @@
+-- name: test_view_based_mv_rewrite_view_predicate
+CREATE TABLE t_vp (k INT, v INT)
+DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 3 PROPERTIES('replication_num'='1');
+-- result:
+-- !result
+INSERT INTO t_vp VALUES (1, 5), (1, 20), (2, 3), (2, 30), (3, 1), (3, 2);
+-- result:
+-- !result
+CREATE VIEW v_vp_where AS SELECT k, v FROM t_vp WHERE v > 10;
+-- result:
+-- !result
+CREATE VIEW v_vp_having AS SELECT k, sum(v) s FROM t_vp GROUP BY k HAVING sum(v) > 10;
+-- result:
+-- !result
+CREATE MATERIALIZED VIEW mv_vp_where DISTRIBUTED BY RANDOM REFRESH MANUAL AS SELECT k, count(1) AS c FROM v_vp_where GROUP BY k;
+-- result:
+-- !result
+CREATE MATERIALIZED VIEW mv_vp_having DISTRIBUTED BY RANDOM REFRESH MANUAL AS SELECT k, count(1) AS c FROM v_vp_having GROUP BY k;
+-- result:
+-- !result
+REFRESH MATERIALIZED VIEW mv_vp_where WITH SYNC MODE;
+REFRESH MATERIALIZED VIEW mv_vp_having WITH SYNC MODE;
+set enable_view_based_mv_rewrite = true;
+-- result:
+-- !result
+function: print_hit_materialized_view("SELECT k, c FROM (SELECT k, count(1) c FROM v_vp_where GROUP BY k) a UNION ALL SELECT k, v FROM v_vp_where WHERE k = 1", "mv_vp_where")
+-- result:
+True
+-- !result
+SELECT k, c FROM (SELECT k, count(1) c FROM v_vp_where GROUP BY k) a UNION ALL SELECT k, v FROM v_vp_where WHERE k = 1 ORDER BY 1, 2;
+-- result:
+1	1
+1	20
+2	1
+-- !result
+function: print_hit_materialized_view("SELECT k, c FROM (SELECT k, count(1) c FROM v_vp_having GROUP BY k) a UNION ALL SELECT k, s FROM v_vp_having WHERE k = 3", "mv_vp_having")
+-- result:
+True
+-- !result
+SELECT k, c FROM (SELECT k, count(1) c FROM v_vp_having GROUP BY k) a UNION ALL SELECT k, s FROM v_vp_having WHERE k = 3 ORDER BY 1, 2;
+-- result:
+1	1
+2	1
+-- !result
+set enable_view_based_mv_rewrite = false;
+-- result:
+-- !result
+SELECT k, c FROM (SELECT k, count(1) c FROM v_vp_where GROUP BY k) a UNION ALL SELECT k, v FROM v_vp_where WHERE k = 1 ORDER BY 1, 2;
+-- result:
+1	1
+1	20
+2	1
+-- !result
+SELECT k, c FROM (SELECT k, count(1) c FROM v_vp_having GROUP BY k) a UNION ALL SELECT k, s FROM v_vp_having WHERE k = 3 ORDER BY 1, 2;
+-- result:
+1	1
+2	1
+-- !result

@@ -46,10 +46,6 @@ select max(k1) from mv1 group by k3 having k3 = '2021-02-01';
 -- result:
 2
 -- !result
-select /*+set_var(low_cardinality_optimize_v2 = false) */ max(k1) from mv1 group by k3 having k3 = '2021-02-01';
--- result:
-2
--- !result
 set catalog hive_mv_test_${uuid0};
 -- result:
 -- !result

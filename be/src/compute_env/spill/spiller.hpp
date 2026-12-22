@@ -240,6 +240,8 @@ Status RawSpillerWriter::flush(RuntimeState* state, MemGuard&& guard) {
         }
 
         if (_spiller->is_cancel() || !_spiller->task_status().ok()) {
+            // The mem table is not written; see the partitioned flush task below.
+            _spiller->update_spilled_task_status(Status::Cancelled("cancelled by pipeline"));
             return CompletionDecided(guarded);
         }
 
@@ -490,6 +492,11 @@ Status PartitionedSpillerWriter::flush(RuntimeState* state, bool is_final_flush,
         RACE_DETECT(detect_flush);
 
         if (_spiller->is_cancel() || !_spiller->task_status().ok()) {
+            // The partitions are not written, yet the completion still lowers running_flush_tasks, so is_full()
+            // turns false while their mem tables stay full. Fail the spiller so the sink cannot spill into them or
+            // flush them again: the flush already ran skew compaction on them, which drops the hash column of a
+            // spiller that is not splittable, and a second compaction would read an aggregate column as the hash.
+            _spiller->update_spilled_task_status(Status::Cancelled("cancelled by pipeline"));
             return CompletionDecided(guarded);
         }
         yield_ctx.time_spent_ns = 0;

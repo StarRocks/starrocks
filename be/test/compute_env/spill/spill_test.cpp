@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/hash/hash_util.hpp"
 #include "base/testutil/assert.h"
 #include "base/uid_util.h"
 #include "base/utility/defer_op.h"
@@ -49,6 +50,7 @@
 #include "common/statusor.h"
 #include "common/storage_define.h"
 #include "compute_env/sorting/merge.h"
+#include "compute_env/spill/input_stream_internal.h"
 #include "compute_env/spill/log_block_manager.h"
 #include "compute_env/spill/mem_table.h"
 #include "compute_env/spill/mem_tracker_guard.h"
@@ -886,6 +888,107 @@ TEST_F(SpillTest, partition_process) {
     }
 }
 
+// The partitionwise aggregation fallback must do more than accept a MAP at prepare time:
+// force real partition flushes and read the blocks back with the same transient partition
+// readers used by the operator. MAP and MAP nested inside ARRAY/STRUCT cannot be compared
+// by a sort, so check every restored value by its independent row id instead of sorting it.
+TEST_F(SpillTest, partitioned_map_roundtrip) {
+    const auto map_type = TypeDescriptor::create_map_type(TypeDescriptor(TYPE_INT), TypeDescriptor(TYPE_INT));
+    const std::vector<TypeDescriptor> key_types = {
+            map_type, TypeDescriptor::create_array_type(map_type),
+            TypeDescriptor::create_struct_type({"tag", "attributes"}, {TypeDescriptor(TYPE_INT), map_type})};
+    constexpr int kChunks = 12;
+    constexpr int kRowsPerChunk = 64;
+    constexpr int kRows = kChunks * kRowsPerChunk;
+    std::vector<std::vector<std::string>> expected(kRows);
+
+    SpilledOptions options(4);
+    options.mem_table_pool_size = 1;
+    options.spill_mem_table_bytes_size = 1024;
+    options.spill_type = spill::SpillFormaterType::SPILL_BY_COLUMN;
+    options.block_manager = dummy_block_mgr.get();
+    options.splittable = false;
+    auto factory = spill::make_spilled_factory();
+    auto spiller = factory->create(options);
+    spiller->set_metrics(metrics);
+    ASSERT_OK(spiller->prepare(&dummy_rt_st));
+
+    for (int batch = 0; batch < kChunks; ++batch) {
+        auto chunk = std::make_shared<Chunk>();
+        for (int column = 0; column < key_types.size(); ++column) {
+            chunk->append_column(ColumnHelper::create_column(key_types[column], true), column);
+        }
+        chunk->append_column(Int32Column::create(), 3);
+        chunk->append_column(Int64Column::create(), 4);
+        for (int row = 0; row < kRowsPerChunk; ++row) {
+            const int32_t id = batch * kRowsPerChunk + row;
+            const int32_t group = id % 31;
+            DatumMap map;
+            if (group % 5 != 0) {
+                map.emplace(group, group + 1);
+                map.emplace(group + 100, group % 3 == 0 ? Datum{} : Datum(group * 2));
+            }
+            const Datum map_value = group % 7 == 0 ? Datum{} : Datum(map);
+            chunk->get_column_raw_ptr_by_slot_id(0)->append_datum(map_value);
+            chunk->get_column_raw_ptr_by_slot_id(1)->append_datum(DatumArray{map_value, DatumMap{}});
+            chunk->get_column_raw_ptr_by_slot_id(2)->append_datum(DatumStruct{group, map_value});
+            chunk->get_column_raw_ptr_by_slot_id(3)->append_datum(id);
+            chunk->get_column_raw_ptr_by_slot_id(4)->append_datum(int64_t(id) * 13);
+            for (int column = 0; column < 3; ++column) {
+                expected[id].push_back(chunk->get_column_by_slot_id(column)->debug_item(row));
+            }
+        }
+        auto hash = spill::SpillHashColumn::create(kRowsPerChunk, HashUtil::FNV_SEED);
+        for (int column = 0; column < 3; ++column) {
+            chunk->get_column_by_slot_id(column)->fnv_hash(hash->get_data().data(), 0, kRowsPerChunk);
+        }
+        chunk->append_column(std::move(hash), Chunk::HASH_AGG_SPILL_HASH_SLOT_ID);
+        ASSERT_OK(spiller->spill<SyncExecutor>(&dummy_rt_st, chunk, EmptyMemGuard{}));
+        ASSERT_OK(spiller->task_status());
+    }
+    ASSERT_OK(spiller->flush<SyncExecutor>(&dummy_rt_st, EmptyMemGuard{}));
+    ASSERT_OK(spiller->task_status());
+    ASSERT_GT(metrics.local_flush_bytes->value(), 0) << "the test must write blocks, not read only in-memory rows";
+
+    std::vector<const SpillPartitionInfo*> partitions;
+    spiller->get_all_partitions(&partitions);
+    ASSERT_EQ(4, partitions.size());
+    std::vector<bool> seen(kRows, false);
+    size_t restored_rows = 0;
+    for (auto& reader : spiller->get_partition_spill_readers(partitions)) {
+        ASSERT_OK(reader->trigger_restore<SyncExecutor>(&dummy_rt_st, EmptyMemGuard{}));
+        bool eof = false;
+        // Bound the loop so a missing EOF becomes a test failure instead of a hang.
+        for (int attempt = 0; attempt < kRows + kChunks; ++attempt) {
+            auto result = reader->restore<SyncExecutor>(&dummy_rt_st, EmptyMemGuard{});
+            if (result.status().is_end_of_file()) {
+                eof = true;
+                break;
+            }
+            ASSERT_OK(result.status());
+            ASSERT_NE(nullptr, result.value());
+            const auto& chunk = result.value();
+            for (size_t row = 0; row < chunk->num_rows(); ++row) {
+                const int32_t id = chunk->get_column_by_slot_id(3)->get(row).get_int32();
+                ASSERT_GE(id, 0);
+                ASSERT_LT(id, kRows);
+                ASSERT_FALSE(seen[id]) << "duplicate restored row " << id;
+                seen[id] = true;
+                for (int column = 0; column < 3; ++column) {
+                    EXPECT_EQ(expected[id][column], chunk->get_column_by_slot_id(column)->debug_item(row));
+                }
+                EXPECT_EQ(int64_t(id) * 13, chunk->get_column_by_slot_id(4)->get(row).get_int64());
+                ++restored_rows;
+            }
+        }
+        ASSERT_TRUE(eof);
+    }
+    EXPECT_EQ(kRows, restored_rows);
+    EXPECT_TRUE(std::all_of(seen.begin(), seen.end(), [](bool value) { return value; }));
+    EXPECT_GT(metrics.local_restore_bytes->value(), 0);
+    EXPECT_GT(metrics.local_read_io_count->value(), 0);
+}
+
 struct PredoSyncExecutor {
     static std::function<void()> predo;
     static Status submit(workgroup::ScanTask task) {
@@ -958,6 +1061,68 @@ TEST_F(SpillTest, partition_yield_with_failed) {
         ASSERT_OK(spiller->flush<PredoSyncExecutor>(&dummy_rt_st,
                                                     spill::ResourceMemTrackerGuard(nullptr, std::weak_ptr(dummy))));
     }
+}
+
+// Runs a flush task the way an IO thread does when the query is cancelled while the task waits in the queue.
+struct CancelBeforeRunExecutor {
+    static spill::Spiller* spiller;
+    static Status submit(workgroup::ScanTask task) {
+        spiller->cancel();
+        do {
+            task.run();
+        } while (!task.is_finished());
+        return Status::OK();
+    }
+    static void force_submit(workgroup::ScanTask task) { (void)submit(std::move(task)); }
+};
+spill::Spiller* CancelBeforeRunExecutor::spiller = nullptr;
+
+// https://github.com/StarRocks/starrocks/issues/84725
+// The partition-wise aggregate spiller is not splittable, so a flush compacts the mem tables it chose and drops their
+// hash column before the flush task writes them. A flush task that finds the spiller cancelled returns without
+// writing, which leaves those mem tables full. The sink, still inside one push_chunk, keeps spilling; the next flush
+// must not compact the same mem tables again, because their last column is an aggregate column by then.
+TEST_F(SpillTest, partitioned_spill_after_cancelled_flush_does_not_compact_again) {
+    constexpr size_t kRowsPerChunk = 1024;
+    constexpr uint32_t kHotHash = 7;
+
+    SpilledOptions options(4);
+    options.mem_table_pool_size = 1;
+    options.spill_mem_table_bytes_size = 16 * 1024;
+    options.spill_type = spill::SpillFormaterType::SPILL_BY_COLUMN;
+    options.block_manager = dummy_block_mgr.get();
+    options.splittable = false;
+    size_t compactions = 0;
+    size_t chunks_without_hash_column = 0;
+    options.skew_chunk_compactor = [&](std::vector<ChunkPtr>& chunks, const spill::SpillSkewChunkCompactContext&) {
+        ++compactions;
+        for (const auto& chunk : chunks) {
+            chunks_without_hash_column += !chunk->is_slot_exist(Chunk::HASH_AGG_SPILL_HASH_SLOT_ID);
+        }
+        return Status::OK();
+    };
+    auto spiller = spill::make_spilled_factory()->create(options);
+    spiller->set_metrics(metrics);
+    ASSERT_OK(spiller->prepare(&dummy_rt_st));
+    CancelBeforeRunExecutor::spiller = spiller.get();
+
+    // Every row has the same hash, so all rows go to one partition and its mem table is skewed. The value column
+    // holds that same number, so a flush that took it for the hash column would find the mem table skewed too.
+    Status st;
+    for (int i = 0; i < 64 && st.ok(); ++i) {
+        auto chunk = std::make_shared<Chunk>();
+        auto value = Int32Column::create();
+        value->get_data().resize(kRowsPerChunk, kHotHash);
+        chunk->append_column(std::move(value), 0);
+        chunk->append_column(spill::SpillHashColumn::create(kRowsPerChunk, kHotHash),
+                             Chunk::HASH_AGG_SPILL_HASH_SLOT_ID);
+        st = spiller->spill<CancelBeforeRunExecutor>(&dummy_rt_st, chunk, EmptyMemGuard{});
+    }
+    ASSERT_TRUE(spiller->is_cancel()) << "no flush was submitted";
+    ASSERT_TRUE(st.is_cancelled()) << st;
+    EXPECT_EQ(1, compactions);
+    EXPECT_EQ(0, chunks_without_hash_column);
+    EXPECT_EQ(0, spiller->_writer->running_flush_tasks());
 }
 
 // Submit failure on the raw-writer flush choke point must fully compensate:
@@ -1567,6 +1732,76 @@ TEST_F(SpillTest, direct_io_open_failure_falls_back_to_buffered) {
     EXPECT_GT(input_rows, 0u);
 
     dummy_rt_st._query_options.spill_enable_direct_io = false;
+}
+
+// Child of a BufferedInputStream whose first get_next blocks until the test opens the gate, so the test
+// can hold the buffered stream's prefetch flag while another restore task asks for a prefetch.
+class GatedInputStream final : public spill::SpillInputStream {
+public:
+    explicit GatedInputStream(int num_chunks) : _remaining(num_chunks) {}
+
+    StatusOr<ChunkUniquePtr> get_next(workgroup::YieldContext& yield_ctx, spill::SerdeContext& ctx) override {
+        if (_calls.fetch_add(1) == 0) {
+            _entered.set_value();
+            _gate.wait();
+        }
+        if (_remaining-- <= 0) {
+            return Status::EndOfFile("end of gated stream");
+        }
+        return std::make_unique<Chunk>();
+    }
+    bool is_ready() override { return true; }
+    void close() override {}
+
+    void wait_entered() { _entered_future.wait(); }
+    void open_gate() { _gate_promise.set_value(); }
+    int calls() const { return _calls.load(); }
+
+private:
+    int _remaining;
+    std::atomic_int _calls{0};
+    std::promise<void> _entered;
+    std::future<void> _entered_future = _entered.get_future();
+    std::promise<void> _gate_promise;
+    std::shared_future<void> _gate = _gate_promise.get_future().share();
+};
+
+// Regression test for a lost wakeup in BufferedInputStream::prefetch. Restore tasks that found the
+// prefetch flag held used to return without doing anything; when they all landed while the holder was
+// on its way out after reading its single chunk, nothing read the next chunk and the spilled sort source
+// waited forever (row_number() over a force-spilled sort hung until query timeout). A prefetch request
+// that loses the race must be served by the task holding the flag.
+TEST_F(SpillTest, buffered_input_stream_serves_prefetch_request_that_lost_the_race) {
+    ObjectPool pool;
+    RawSpillerFixture fx(this, &pool, &dummy_rt_st, /*pool_size=*/1);
+    auto child = std::make_shared<GatedInputStream>(/*num_chunks=*/4);
+    auto stream = spill::detail::make_buffered_input_stream(/*capacity=*/4, child, fx.spiller.get());
+
+    auto holder = std::async(std::launch::async, [&stream]() {
+        workgroup::YieldContext yield_ctx;
+        spill::SerdeContext ctx;
+        return stream->prefetch(yield_ctx, ctx);
+    });
+    // The holder owns the prefetch flag and is blocked reading its chunk.
+    child->wait_entered();
+
+    workgroup::YieldContext yield_ctx;
+    spill::SerdeContext ctx;
+    // This request loses the race for the flag and returns immediately without reading.
+    ASSERT_OK(stream->prefetch(yield_ctx, ctx));
+    ASSERT_EQ(child->calls(), 1);
+
+    child->open_gate();
+    ASSERT_OK(holder.get());
+
+    // The holder served the request that lost the race: two chunks were read, not one.
+    EXPECT_EQ(child->calls(), 2);
+    ASSERT_TRUE(stream->is_ready());
+    ASSERT_OK(stream->get_next(yield_ctx, ctx).status());
+    ASSERT_TRUE(stream->is_ready());
+    ASSERT_OK(stream->get_next(yield_ctx, ctx).status());
+    ASSERT_FALSE(stream->is_ready());
+    ASSERT_FALSE(stream->eof());
 }
 
 /*

@@ -3,6 +3,7 @@ sidebar_position: 20
 displayed_sidebar: docs
 keywords: ['Routine Load']
 description: "How to create and manage Routine Load jobs in StarRocks to continuously stream data from Apache Kafka topics into StarRocks tables."
+products: [oss, enterprise, anywhere]
 ---
 
 # Load data using Routine Load
@@ -395,7 +396,7 @@ The data type mapping between the Avro data fields you want to load and the Star
 
 | Avro    | StarRocks |
 | ------- | --------- |
-| nul     | NULL      |
+| null    | NULL      |
 | boolean | BOOLEAN   |
 | int     | INT       |
 | long    | BIGINT    |

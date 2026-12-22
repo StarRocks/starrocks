@@ -97,31 +97,34 @@ download_func() {
     fi
 
 
+    if [ -r "$DESC_DIR/$FILENAME" ]; then
+        if md5sum_func "$FILENAME" "$DESC_DIR" "$MD5SUM"; then
+            echo "Archive $FILENAME already exist."
+            return 1
+        fi
+        echo "Archive $FILENAME will be removed and download again."
+        rm -f "$DESC_DIR/$FILENAME"
+    fi
+
+    local part_file="$DESC_DIR/$FILENAME.part"
+    rm -f "$part_file"
+
     SUCCESS=0
     for attemp in 1 2; do
-        if [ -r "$DESC_DIR/$FILENAME" ]; then
-            if md5sum_func $FILENAME $DESC_DIR $MD5SUM; then
-                echo "Archive $FILENAME already exist."
+        echo "Downloading $FILENAME from $DOWNLOAD_URL to $DESC_DIR"
+        wget --progress=dot:mega --tries=5 --waitretry=5 --connect-timeout=30 --read-timeout=60 "$DOWNLOAD_URL" -O "$part_file"
+        if [ "$?"x == "0"x ]; then
+            if md5sum_func "$FILENAME.part" "$DESC_DIR" "$MD5SUM"; then
+                mv -f "$part_file" "$DESC_DIR/$FILENAME"
                 SUCCESS=1
+                echo "Success to download $FILENAME"
                 break;
             fi
             echo "Archive $FILENAME will be removed and download again."
-            rm -f "$DESC_DIR/$FILENAME"
         else
-            echo "Downloading $FILENAME from $DOWNLOAD_URL to $DESC_DIR"
-            wget --progress=dot:mega --tries=3 $DOWNLOAD_URL -O $DESC_DIR/$FILENAME
-            if [ "$?"x == "0"x ]; then
-                if md5sum_func $FILENAME $DESC_DIR $MD5SUM; then
-                    SUCCESS=1
-                    echo "Success to download $FILENAME"
-                    break;
-                fi
-                echo "Archive $FILENAME will be removed and download again."
-                rm -f "$DESC_DIR/$FILENAME"
-            else
-                echo "Failed to download $FILENAME. attemp: $attemp"
-            fi
+            echo "Failed to download $FILENAME. attemp: $attemp"
         fi
+        rm -f "$part_file"
     done
 
     if [ $SUCCESS -ne 1 ]; then
@@ -454,20 +457,6 @@ apply_patch() {
 # glog patch
 if [[ -d $TP_SOURCE_DIR/$GLOG_SOURCE ]] ; then
     cd $TP_SOURCE_DIR/$GLOG_SOURCE
-    if [ ! -f $PATCHED_MARK ] && [ $GLOG_SOURCE == "glog-0.3.3" ]; then
-        apply_patch -p1 $TP_PATCH_DIR/glog-0.3.3-vlog-double-lock-bug.patch
-        apply_patch -p1 $TP_PATCH_DIR/glog-0.3.3-for-starrocks2.patch
-        apply_patch -p1 $TP_PATCH_DIR/glog-0.3.3-remove-unwind-dependency.patch
-        # patch Makefile.am to make autoreconf work
-        apply_patch -p0 $TP_PATCH_DIR/glog-0.3.3-makefile.patch
-        touch $PATCHED_MARK
-    fi
-    if [ ! -f $PATCHED_MARK ] && [ $GLOG_SOURCE == "glog-0.4.0" ]; then
-        apply_patch -p1 $TP_PATCH_DIR/glog-0.4.0-for-starrocks2.patch
-        apply_patch -p1 $TP_PATCH_DIR/glog-0.4.0-remove-unwind-dependency.patch
-        apply_patch -p1 $TP_PATCH_DIR/glog-0.4.0-add-handler-after-output-log.patch
-        touch $PATCHED_MARK
-    fi
     if [ ! -f $PATCHED_MARK ] && [ $GLOG_SOURCE == "glog-0.7.1" ]; then
         apply_patch -p1 $TP_PATCH_DIR/glog-0.7.1.patch
         apply_patch -p1 $TP_PATCH_DIR/glog-0.7.1-add-handler-after-output-log.patch
@@ -523,15 +512,6 @@ if [[ -d $TP_SOURCE_DIR/$LIBEVENT_SOURCE ]] ; then
     echo "Finished patching $LIBEVENT_SOURCE"
 fi
 
-# thrift patch
-# cd $TP_SOURCE_DIR/$THRIFT_SOURCE
-# if [ ! -f $PATCHED_MARK ]; then
-#     patch -p0 < $TP_PATCH_DIR/thrift-0.9.3-aclocal.patch
-#     touch $PATCHED_MARK
-# fi
-# cd -
-# echo "Finished patching $THRIFT_SOURCE"
-
 if [[ -d $TP_SOURCE_DIR/$ROCKSDB_SOURCE ]] ; then
     cd $TP_SOURCE_DIR/$ROCKSDB_SOURCE
     if [ ! -f $PATCHED_MARK ] && [ $ROCKSDB_SOURCE == "rocksdb-6.22.1" ]; then
@@ -542,31 +522,6 @@ if [[ -d $TP_SOURCE_DIR/$ROCKSDB_SOURCE ]] ; then
     fi
     cd -
     echo "Finished patching $ROCKSDB_SOURCE"
-fi
-
-# brpc patch to disable shared library
-if [[ -d $TP_SOURCE_DIR/$BRPC_SOURCE ]] ; then
-    cd $TP_SOURCE_DIR/$BRPC_SOURCE
-    if [ ! -f $PATCHED_MARK ] && [ $BRPC_SOURCE == "brpc-0.9.5" ]; then
-        apply_patch -p1 $TP_PATCH_DIR/brpc-0.9.5.patch
-        touch $PATCHED_MARK
-    fi
-    if [ ! -f $PATCHED_MARK ] && [ $BRPC_SOURCE == "brpc-0.9.7" ]; then
-        apply_patch -p1 $TP_PATCH_DIR/brpc-0.9.7.patch
-        touch $PATCHED_MARK
-    fi
-    if [ ! -f $PATCHED_MARK ] && [ $BRPC_SOURCE == "brpc-1.3.0" ]; then
-        apply_patch -p1 $TP_PATCH_DIR/brpc-1.3.0.patch
-        apply_patch -p1 $TP_PATCH_DIR/brpc-1.3.0-CVE-2023-31039.patch
-        apply_patch -p1 $TP_PATCH_DIR/brpc-1.3.0-2479.patch
-        touch $PATCHED_MARK
-    fi
-    if [ ! -f $PATCHED_MARK ] && [ $BRPC_SOURCE == "brpc-1.9.0" ]; then
-        apply_patch $TP_PATCH_DIR/brpc-1.9.0.patch
-        touch $PATCHED_MARK
-    fi
-    cd -
-    echo "Finished patching $BRPC_SOURCE"
 fi
 
 # s2 patch to disable shared library
@@ -595,17 +550,6 @@ if [[ -d $TP_SOURCE_DIR/$RYU_SOURCE ]] ; then
     echo "Finished patching $RYU_SOURCE"
 fi
 
-# patch protobuf-3.5.1
-if [[ -d $TP_SOURCE_DIR/$PROTOBUF_SOURCE ]] ; then
-    cd $TP_SOURCE_DIR/$PROTOBUF_SOURCE
-    if [ ! -f $PATCHED_MARK ] && [ $PROTOBUF_SOURCE == "protobuf-3.5.1" ]; then
-        apply_patch -p1 $TP_PATCH_DIR/protobuf-3.5.1.patch
-        touch $PATCHED_MARK
-    fi
-    cd -
-    echo "Finished patching $PROTOBUF_SOURCE"
-fi
-
 # patch tcmalloc_hook
 if [[ -d $TP_SOURCE_DIR/$GPERFTOOLS_SOURCE ]] ; then
     cd $TP_SOURCE_DIR/$GPERFTOOLS_SOURCE
@@ -629,17 +573,6 @@ if [[ -d $TP_SOURCE_DIR/$LIBRDKAFKA_SOURCE ]] ; then
     echo "Finished patching $LIBRDKAFKA_SOURCE"
 fi
 
-# patch roaring-bitmap
-if [[ -d $TP_SOURCE_DIR/$CROARINGBITMAP_SOURCE ]] ; then
-    cd $TP_SOURCE_DIR/$CROARINGBITMAP_SOURCE
-    if [ ! -f $PATCHED_MARK ] && [ $CROARINGBITMAP_SOURCE = "CRoaring-0.2.60" ]; then
-        apply_patch -p1 $TP_PATCH_DIR/roaring-bitmap-patch-v0.2.60.patch
-        touch $PATCHED_MARK
-    fi
-    cd -
-    echo "Finished patching $CROARINGBITMAP_SOURCE"
-fi
-
 # patch pulsar
 if [[ -d $TP_SOURCE_DIR/$PULSAR_SOURCE ]] ; then
     cd $TP_SOURCE_DIR/$PULSAR_SOURCE
@@ -651,14 +584,9 @@ if [[ -d $TP_SOURCE_DIR/$PULSAR_SOURCE ]] ; then
     echo "Finished patching $PULSAR_SOURCE"
 fi
 
-# patch mariadb-connector-c-3.2.5
+# patch mariadb-connector-c
 if [[ -d $TP_SOURCE_DIR/$MARIADB_SOURCE ]] ; then
     cd $TP_SOURCE_DIR/$MARIADB_SOURCE
-    if [ ! -f $PATCHED_MARK ] && [ $MARIADB_SOURCE = "mariadb-connector-c-3.2.5" ]; then
-        apply_patch -p0 $TP_PATCH_DIR/mariadb-connector-c-3.2.5-for-starrocks-static-link.patch
-        touch $PATCHED_MARK
-        echo "Finished patching $MARIADB_SOURCE"
-    fi
     if [ ! -f $PATCHED_MARK ] && [ $MARIADB_SOURCE = "mariadb-connector-c-3.1.14" ]; then
         apply_patch -p1 $TP_PATCH_DIR/mariadb-connector-c-3.1.14-gcc14.patch
         touch $PATCHED_MARK
@@ -683,6 +611,7 @@ if [[ -d $TP_SOURCE_DIR/$AWS_SDK_CPP_SOURCE ]] ; then
         fi
         if [ ! -f $PATCHED_MARK ]; then
             apply_patch -p1 $TP_PATCH_DIR/aws-cpp-sdk-1.11.267-disable-chunked-upload.patch
+            apply_patch -p1 $TP_PATCH_DIR/aws-cpp-sdk-1.11.267-sts-web-identity-fips.patch
             touch $PATCHED_MARK
         fi
     fi
@@ -727,16 +656,6 @@ if [[ -d $TP_SOURCE_DIR/$STREAMVBYTE_SOURCE ]] ; then
     echo "Finished patching $STREAMVBYTE_SOURCE"
 fi
 
-# patch hyperscan
-if [[ -d $TP_SOURCE_DIR/$HYPERSCAN_SOURCE ]] ; then
-    cd $TP_SOURCE_DIR/$HYPERSCAN_SOURCE
-    if [ ! -f $PATCHED_MARK ] && [ $HYPERSCAN_SOURCE = "hyperscan-5.4.0" ]; then
-        apply_patch -p1 $TP_PATCH_DIR/hyperscan-5.4.0.patch
-        touch $PATCHED_MARK
-    fi
-    cd -
-    echo "Finished patching $HYPERSCAN_SOURCE"
-fi
 
 # patch vpack
 if [[ -d $TP_SOURCE_DIR/$VPACK_SOURCE ]] ; then
@@ -748,6 +667,14 @@ if [[ -d $TP_SOURCE_DIR/$VPACK_SOURCE ]] ; then
         # cap parser nesting depth so deeply nested JSON fails instead of overflowing the stack
         apply_patch -p1 $TP_PATCH_DIR/velocypack-XYZ1.0-nesting-depth.patch
         touch $PATCHED_MARK
+    fi
+    # Keep this fix independent of the mark on previously patched sources.
+    if [ ! -f $PATCHED_MARK.append_double_buffer ] && [ $VPACK_SOURCE = "velocypack-XYZ1.0" ]; then
+        # Earlier revisions included this fix in velocypack-XYZ1.0.patch.
+        if ! patch --dry-run --force --reverse -p1 < "$TP_PATCH_DIR/velocypack-XYZ1.0-append-double-buffer.patch" >/dev/null 2>&1; then
+            apply_patch -p1 $TP_PATCH_DIR/velocypack-XYZ1.0-append-double-buffer.patch
+        fi
+        touch $PATCHED_MARK.append_double_buffer
     fi
     cd -
     echo "Finished patching $VPACK_SOURCE"
@@ -824,11 +751,16 @@ if [[ -d $TP_SOURCE_DIR/$ARROW_SOURCE ]] ; then
     cd $TP_SOURCE_DIR/$ARROW_SOURCE
     if [ ! -f $PATCHED_MARK ] && [ $ARROW_SOURCE = "arrow-apache-arrow-24.0.0" ] ; then
         # Allow reading parquet files with Hive-style optional MAP keys.
-        # The other arrow-19.0.1 patches are obsolete on 24.0.0: zstd 1.5.7 is
-        # already upstream; thrift is provided via the system build (-DThrift_SOURCE=SYSTEM);
-        # the flight-types reorder and the macOS libtool-version check are fixed upstream.
+        # The remaining arrow-19.0.1 patches are obsolete on 24.0.0: thrift is provided
+        # via the system build (-DThrift_SOURCE=SYSTEM); the flight-types reorder and
+        # the macOS libtool-version check are fixed upstream.
         apply_patch -p1 $TP_PATCH_DIR/arrow-24.0.0-parquet-map-key.patch
         touch $PATCHED_MARK
+    fi
+    if [ ! -f $PATCHED_MARK.zstd_1_6_0 ] && [ $ARROW_SOURCE = "arrow-apache-arrow-24.0.0" ] ; then
+        # Bump Arrow's bundled zstd from 1.5.7 to 1.6.0 (CVE-2026-124851).
+        apply_patch -p1 $TP_PATCH_DIR/arrow-24.0.0-use-zstd-1.6.0.patch
+        touch $PATCHED_MARK.zstd_1_6_0
     fi
     cd -
     echo "Finished patching $ARROW_SOURCE"
@@ -900,10 +832,6 @@ fi
 
 if [[ -d $TP_SOURCE_DIR/$BREAK_PAD_SOURCE ]] ; then
     cd $TP_SOURCE_DIR/$BREAK_PAD_SOURCE
-    if [ ! -f "$PATCHED_MARK" ] && [[ $BREAK_PAD_SOURCE == "breakpad-2022.07.12" ]] ; then
-        apply_patch -p1 "$TP_PATCH_DIR/breakpad-2022.07.12.patch"
-        touch "$PATCHED_MARK"
-    fi
     if [ ! -f "$PATCHED_MARK" ] && [[ $BREAK_PAD_SOURCE == "breakpad-2024.02.16" ]] ; then
         apply_patch -p1 "$TP_PATCH_DIR/breakpad-2024.02.16.patch"
         touch "$PATCHED_MARK"
@@ -1005,4 +933,23 @@ if [[ -d $TP_SOURCE_DIR/$BOOST_SOURCE ]] ; then
     fi
     cd -
     echo "Finished patching $BOOST_SOURCE"
+fi
+
+# vectorscan 5.4.14 patches for the Teddy literal matcher. REGEXP scans each row with its own
+# hs_scan call, so on short values the fixed cost of a scan decides its speed.
+# - inline-teddy-confirm: inline the confirm step of the AVX2 Teddy and of the fat Teddy.
+#   Vectorscan made these confirm functions out of line, while Intel Hyperscan expanded them in
+#   the scan loop.
+# - skip-empty-history-load: in block mode there is no history, yet the AVX-512 Teddy still
+#   issues a 64-byte masked load with an empty mask at the start of every scan. When that load
+#   crosses a cache line, which depends on the start of the value, it costs 10-20 cycles.
+if [[ -d $TP_SOURCE_DIR/$HYPERSCAN_SOURCE ]] ; then
+    cd $TP_SOURCE_DIR/$HYPERSCAN_SOURCE
+    if [ ! -f "$PATCHED_MARK" ] && [[ $HYPERSCAN_SOURCE == "vectorscan-vectorscan-5.4.14" ]] ; then
+        apply_patch -p1 "$TP_PATCH_DIR/vectorscan-5.4.14-inline-teddy-confirm.patch"
+        apply_patch -p1 "$TP_PATCH_DIR/vectorscan-5.4.14-skip-empty-history-load.patch"
+        touch "$PATCHED_MARK"
+    fi
+    cd -
+    echo "Finished patching $HYPERSCAN_SOURCE"
 fi

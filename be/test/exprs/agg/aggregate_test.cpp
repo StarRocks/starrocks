@@ -16,8 +16,17 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <functional>
 #include <memory>
+#include <optional>
+#include <random>
+#include <string>
+#include <vector>
 
+#include "column/column_helper.h"
+#include "column/variant_column.h"
+#include "column/variant_encoder.h"
 #include "common/config_exec_fwd.h"
 #include "exprs/agg/base_aggregate_test.h"
 #include "testutil/column_test_helper.h"
@@ -525,6 +534,69 @@ TEST_F(AggregateTest, test_min_by_v2) {
     test_min_by_helper(ctx, "min_by_v2");
 }
 
+// max_by / min_by with a VARIANT value: the value is kept serialized, so it must round-trip through
+// update, serialize / merge and finalize.
+static void test_max_min_by_variant_helper(FunctionContext* ctx, const char* name, int expected_row) {
+    for (bool window : {false, true}) {
+        const AggregateFunction* f = window ? get_window_function(name, TYPE_INT, TYPE_VARIANT, false)
+                                            : get_aggregate_function(name, TYPE_INT, TYPE_VARIANT, false);
+        ASSERT_NE(nullptr, f) << name << " window=" << window;
+    }
+    const AggregateFunction* func = get_aggregate_function(name, TYPE_INT, TYPE_VARIANT, false);
+
+    std::vector<std::string> jsons{R"({"a": 1, "b": "x"})", R"("text")", R"([1, 2, null])"};
+    std::vector<VariantRowValue> rows;
+    for (const auto& json : jsons) {
+        auto row = VariantEncoder::encode_json_text_to_variant(json);
+        ASSERT_TRUE(row.ok());
+        rows.emplace_back(std::move(row.value()));
+    }
+    auto value_column = VariantColumn::create();
+    for (auto& row : rows) {
+        value_column->append_datum(Datum(&row));
+    }
+    auto key_column = Int32Column::create();
+    for (int key : {2, 5, 1}) {
+        key_column->append(key);
+    }
+    std::vector<const Column*> raw_columns{value_column.get(), key_column.get()};
+
+    auto expected_json = rows[expected_row].to_json();
+    ASSERT_TRUE(expected_json.ok());
+    auto check = [&](const VariantColumn* result) {
+        ASSERT_EQ(1, result->size());
+        VariantRowValue buffer;
+        const VariantRowValue* value = result->get_row_value(0, &buffer);
+        ASSERT_NE(nullptr, value);
+        auto json = value->to_json();
+        ASSERT_TRUE(json.ok());
+        ASSERT_EQ(expected_json.value(), json.value());
+    };
+
+    auto state = ManagedAggrState::create(ctx, func);
+    func->update_batch_single_state(ctx, key_column->size(), raw_columns.data(), state->state());
+    auto result = VariantColumn::create();
+    func->finalize_to_column(ctx, state->state(), result.get());
+    check(result.get());
+
+    // two-phase: serialize the state and merge it into another one
+    auto serialized = BinaryColumn::create();
+    func->serialize_to_column(ctx, state->state(), serialized.get());
+    auto merged_state = ManagedAggrState::create(ctx, func);
+    func->merge(ctx, serialized.get(), merged_state->state(), 0);
+    auto merged_result = VariantColumn::create();
+    func->finalize_to_column(ctx, merged_state->state(), merged_result.get());
+    check(merged_result.get());
+}
+
+TEST_F(AggregateTest, test_max_min_by_variant) {
+    // keys 2, 5, 1: max_by picks row 1, min_by row 2
+    test_max_min_by_variant_helper(ctx, "max_by", 1);
+    test_max_min_by_variant_helper(ctx, "max_by_v2", 1);
+    test_max_min_by_variant_helper(ctx, "min_by", 2);
+    test_max_min_by_variant_helper(ctx, "min_by_v2", 2);
+}
+
 void test_max_by_with_nullable_aggregator_helper(FunctionContext* ctx, const char* max_by_name) {
     const AggregateFunction* func = get_aggregate_function(max_by_name, TYPE_VARCHAR, TYPE_INT, true);
     auto* ctx_with_args0 = FunctionContext::create_test_context(
@@ -804,6 +876,23 @@ TEST_F(AggregateTest, test_sum_distinct) {
     func = get_aggregate_function("multi_distinct_sum", TYPE_DECIMALV2, TYPE_DECIMALV2, false);
     test_agg_function<DecimalV2Value, DecimalV2Value>(ctx, func, DecimalV2Value(6), DecimalV2Value(18),
                                                       DecimalV2Value(21));
+}
+
+// multi_distinct_count/sum have a single implementation registered under their own names: every func_version
+// resolves to it, and the old "..._count2/_sum2" aliases are gone.
+TEST_F(AggregateTest, test_multi_distinct_resolves_to_v2_for_every_func_version) {
+    auto* count = get_aggregate_function("multi_distinct_count", TYPE_INT, TYPE_BIGINT, false);
+    auto* sum = get_aggregate_function("multi_distinct_sum", TYPE_INT, TYPE_BIGINT, false);
+    ASSERT_NE(nullptr, count);
+    ASSERT_NE(nullptr, sum);
+    for (int func_version : {0, 1, 7, 8}) {
+        EXPECT_EQ(count, get_aggregate_function("multi_distinct_count", TYPE_INT, TYPE_BIGINT, false,
+                                                TFunctionBinaryType::BUILTIN, func_version));
+        EXPECT_EQ(sum, get_aggregate_function("multi_distinct_sum", TYPE_INT, TYPE_BIGINT, false,
+                                              TFunctionBinaryType::BUILTIN, func_version));
+    }
+    EXPECT_EQ(nullptr, get_aggregate_function("multi_distinct_count2", TYPE_INT, TYPE_BIGINT, false));
+    EXPECT_EQ(nullptr, get_aggregate_function("multi_distinct_sum2", TYPE_INT, TYPE_BIGINT, false));
 }
 
 TEST_F(AggregateTest, test_decimal_multi_distinct_sum) {
@@ -1397,6 +1486,52 @@ TEST_F(AggregateTest, test_percentile_disc) {
     ASSERT_EQ(4, result_column->get_data()[0]);
 }
 
+// percentile_disc and percentile_disc_lc on DECIMAL256, with values outside the int128 range and a
+// serialize/merge round trip between two partial states.
+TEST_F(AggregateTest, test_percentile_disc_decimal256) {
+    const auto desc = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL256, 76, 0);
+    const int256_t big = int256_t(1) << 200;
+    const std::vector<int256_t> part1 = {-big, int256_t(1), int256_t(2)};
+    const std::vector<int256_t> part2 = {int256_t(2), big};
+
+    for (const char* name : {"percentile_disc", "percentile_disc_lc"}) {
+        // sorted: -big, 1, 2, 2, big
+        for (auto [rate, expected] :
+             std::vector<std::pair<double, int256_t>>{{0.0, -big}, {0.5, int256_t(2)}, {1.0, big}}) {
+            std::vector<TypeDescriptor> arg_types = {desc, TYPE_DOUBLE_DESC};
+            std::unique_ptr<FunctionContext> local_ctx(
+                    FunctionContext::create_test_context(std::move(arg_types), desc));
+            ColumnPtr rate_column = ColumnHelper::create_const_column<TYPE_DOUBLE>(rate, 1);
+            local_ctx->set_constant_columns({nullptr, rate_column});
+            const AggregateFunction* func = get_aggregate_function(name, TYPE_DECIMAL256, TYPE_DECIMAL256, false);
+            ASSERT_NE(nullptr, func) << name;
+
+            auto update = [&](const std::vector<int256_t>& values) {
+                auto state = ManagedAggrState::create(ctx, func);
+                auto data_column = Decimal256Column::create(76, 0);
+                for (const auto& v : values) {
+                    data_column->append(v);
+                }
+                std::vector<const Column*> raw_columns = {data_column.get(), rate_column.get()};
+                func->update_batch_single_state(local_ctx.get(), data_column->size(), raw_columns.data(),
+                                                state->state());
+                return state;
+            };
+            auto state1 = update(part1);
+            auto state2 = update(part2);
+
+            MutableColumnPtr serde_column = BinaryColumn::create();
+            func->serialize_to_column(local_ctx.get(), state1->state(), serde_column.get());
+            func->merge(local_ctx.get(), serde_column.get(), state2->state(), 0);
+
+            auto result_column = Decimal256Column::create(76, 0);
+            func->finalize_to_column(local_ctx.get(), state2->state(), result_column.get());
+            ASSERT_EQ(1, result_column->size());
+            ASSERT_TRUE(expected == result_column->get_data()[0]) << name << " rate=" << rate;
+        }
+    }
+}
+
 TEST_F(AggregateTest, test_intersect_count) {
     const AggregateFunction* group_concat_function =
             get_aggregate_function("intersect_count", TYPE_INT, TYPE_BIGINT, false);
@@ -1450,6 +1585,86 @@ TEST_F(AggregateTest, test_intersect_count) {
     group_concat_function->finalize_to_column(ctx, state->state(), result_column.get());
 
     ASSERT_EQ(1, result_column->get_data()[0]);
+}
+
+// Runs a bitmap intersect function on rows (key 1 -> {1, 5}, key 2 -> {1, 2, 5, 6}, key 3 -> {1}) with filter
+// values (2, 1, 3), then finalizes either in the update phase, whose constants are (bitmap, key, 2, 1, 3), or after a
+// merge, whose constants are (intermediate, 2, 1, 3).
+static void run_bitmap_intersect_function(const std::string& name, LogicalType ret_type, bool two_phase,
+                                          Column* result) {
+    const AggregateFunction* func = get_aggregate_function(name, TYPE_INT, ret_type, false);
+    ASSERT_NE(nullptr, func) << name;
+
+    auto bitmap_column = BitmapColumn::create();
+    auto key_column = Int32Column::create();
+    for (const auto& [key, values] :
+         std::vector<std::pair<int32_t, std::vector<uint64_t>>>{{1, {1, 5}}, {2, {1, 2, 5, 6}}, {3, {1}}}) {
+        BitmapValue bitmap;
+        for (auto v : values) {
+            bitmap.add(v);
+        }
+        bitmap_column->append(&bitmap);
+        key_column->append(key);
+    }
+    Columns filter_values = {ColumnHelper::create_const_column<TYPE_INT>(2, 1),
+                             ColumnHelper::create_const_column<TYPE_INT>(1, 1),
+                             ColumnHelper::create_const_column<TYPE_INT>(3, 1)};
+
+    std::unique_ptr<FunctionContext> update_ctx(FunctionContext::create_test_context());
+    Columns update_constants = {nullptr, nullptr};
+    update_constants.insert(update_constants.end(), filter_values.begin(), filter_values.end());
+    update_ctx->set_constant_columns(update_constants);
+
+    std::vector<const Column*> raw_columns = {bitmap_column.get(), key_column.get()};
+    for (auto& value : filter_values) {
+        raw_columns.emplace_back(value.get());
+    }
+    auto state = ManagedAggrState::create(update_ctx.get(), func);
+    func->update_batch_single_state(update_ctx.get(), bitmap_column->size(), raw_columns.data(), state->state());
+
+    if (!two_phase) {
+        func->finalize_to_column(update_ctx.get(), state->state(), result);
+        return;
+    }
+
+    auto serialized = BinaryColumn::create();
+    func->serialize_to_column(update_ctx.get(), state->state(), serialized.get());
+
+    std::unique_ptr<FunctionContext> merge_ctx(FunctionContext::create_test_context());
+    Columns merge_constants = {nullptr};
+    merge_constants.insert(merge_constants.end(), filter_values.begin(), filter_values.end());
+    merge_ctx->set_constant_columns(merge_constants);
+
+    auto merged = ManagedAggrState::create(merge_ctx.get(), func);
+    func->merge(merge_ctx.get(), serialized.get(), merged->state(), 0);
+    func->finalize_to_column(merge_ctx.get(), merged->state(), result);
+}
+
+static std::string array_result_to_string(const std::string& name, bool two_phase) {
+    auto result =
+            ArrayColumn::create(ColumnHelper::cast_to_nullable_column(Int64Column::create()), UInt32Column::create(1));
+    run_bitmap_intersect_function(name, TYPE_ARRAY, two_phase, result.get());
+    return result->debug_item(0);
+}
+
+TEST_F(AggregateTest, test_orthogonal_bitmap_functions) {
+    for (bool two_phase : {false, true}) {
+        SCOPED_TRACE(two_phase ? "two phase" : "one phase");
+
+        auto intersect = BitmapColumn::create();
+        run_bitmap_intersect_function("orthogonal_bitmap_intersect", TYPE_OBJECT, two_phase, intersect.get());
+        ASSERT_EQ("1", intersect->get_pool()[0].to_string());
+
+        // {1, 2, 5, 6} - ({1, 2, 5, 6} & {1, 5} & {1})
+        auto difference = BitmapColumn::create();
+        run_bitmap_intersect_function("orthogonal_bitmap_difference", TYPE_OBJECT, two_phase, difference.get());
+        ASSERT_EQ("2,5,6", difference->get_pool()[0].to_string());
+
+        // [|{1, 2, 5, 6}|, |head & {1, 5}|, |head & {1}|]
+        ASSERT_EQ("[4,2,1]", array_result_to_string("bitmap_intersect_count_each_column", two_phase));
+        // [|{1, 2, 5, 6}|, |head - {1, 5}|, |head - {1}|]
+        ASSERT_EQ("[4,2,3]", array_result_to_string("bitmap_difference_count_each_column", two_phase));
+    }
 }
 
 TEST_F(AggregateTest, test_bitmap_intersect) {
@@ -1856,20 +2071,10 @@ TEST_F(AggregateTest, test_array_aggV2) {
 
     // nullable columns input
     {
-        MutableColumnPtr char_column = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
-        char_column->append_datum(Datum());
-        char_column->append_datum("bcd");
-        char_column->append_datum("cdrdfe");
-        char_column->append_datum(Datum());
-        char_column->append_datum("esfg");
+        auto char_column =
+                ColumnTestHelper::build_nullable_column<Slice>({"", "bcd", "cdrdfe", "", "esfg"}, {1, 0, 0, 1, 0});
 
-        auto int_type = TYPE_INT_DESC;
-        MutableColumnPtr int_column = ColumnHelper::create_column(int_type, true);
-        int_column->append_datum(Datum());
-        int_column->append_datum(9);
-        int_column->append_datum(Datum());
-        int_column->append_datum(7);
-        int_column->append_datum(6);
+        auto int_column = ColumnTestHelper::build_nullable_column<int32_t>({0, 9, 0, 7, 6}, {1, 0, 1, 0, 0});
 
         std::vector<const Column*> raw_columns;
         Columns columns;
@@ -1926,20 +2131,9 @@ TEST_F(AggregateTest, test_array_aggV2) {
     // not nullable columns input
     state = ManagedAggrState::create(local_ctx.get(), array_agg_func);
     {
-        MutableColumnPtr char_column = ColumnHelper::create_column(TYPE_VARCHAR_DESC, false);
-        char_column->append_datum("");
-        char_column->append_datum("bcd");
-        char_column->append_datum("cdrdfe");
-        char_column->append_datum("Datum()");
-        char_column->append_datum("esfg");
+        auto char_column = ColumnTestHelper::build_column<Slice>({"", "bcd", "cdrdfe", "Datum()", "esfg"});
 
-        auto int_type = TYPE_INT_DESC;
-        MutableColumnPtr int_column = ColumnHelper::create_column(int_type, false);
-        int_column->append_datum(2);
-        int_column->append_datum(9);
-        int_column->append_datum(5);
-        int_column->append_datum(7);
-        int_column->append_datum(6);
+        auto int_column = ColumnTestHelper::build_column<int32_t>({2, 9, 5, 7, 6});
 
         std::vector<const Column*> raw_columns;
         Columns columns;
@@ -2102,20 +2296,10 @@ TEST_F(AggregateTest, test_array_aggV2) {
 
     // append nullable columns input
     {
-        MutableColumnPtr char_column = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
-        char_column->append_datum(Datum());
-        char_column->append_datum("bcd");
-        char_column->append_datum("cdrdfe");
-        char_column->append_datum(Datum());
-        char_column->append_datum("esfg");
+        auto char_column =
+                ColumnTestHelper::build_nullable_column<Slice>({"", "bcd", "cdrdfe", "", "esfg"}, {1, 0, 0, 1, 0});
 
-        auto int_type = TYPE_INT_DESC;
-        MutableColumnPtr int_column = ColumnHelper::create_column(int_type, true);
-        int_column->append_datum(Datum());
-        int_column->append_datum(9);
-        int_column->append_datum(Datum());
-        int_column->append_datum(7);
-        int_column->append_datum(6);
+        auto int_column = ColumnTestHelper::build_nullable_column<int32_t>({0, 9, 0, 7, 6}, {1, 0, 1, 0, 0});
 
         std::vector<const Column*> raw_columns;
         Columns columns;
@@ -2178,20 +2362,10 @@ TEST_F(AggregateTest, test_array_aggV2) {
     // nullable columns input with cancelled
     {
         auto state = ManagedAggrState::create(local_ctx.get(), array_agg_func);
-        MutableColumnPtr char_column = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
-        char_column->append_datum(Datum());
-        char_column->append_datum("bcd");
-        char_column->append_datum("cdrdfe");
-        char_column->append_datum(Datum());
-        char_column->append_datum("esfg");
+        auto char_column =
+                ColumnTestHelper::build_nullable_column<Slice>({"", "bcd", "cdrdfe", "", "esfg"}, {1, 0, 0, 1, 0});
 
-        auto int_type = TYPE_INT_DESC;
-        MutableColumnPtr int_column = ColumnHelper::create_column(int_type, true);
-        int_column->append_datum(Datum());
-        int_column->append_datum(9);
-        int_column->append_datum(Datum());
-        int_column->append_datum(7);
-        int_column->append_datum(6);
+        auto int_column = ColumnTestHelper::build_nullable_column<int32_t>({0, 9, 0, 7, 6}, {1, 0, 1, 0, 0});
 
         std::vector<const Column*> raw_columns;
         Columns columns;
@@ -2264,13 +2438,8 @@ TEST_F(AggregateTest, test_array_aggV2_cancelled_keeps_nullable_result_consisten
     const AggregateFunction* array_agg_func = get_aggregate_function("array_agg2", TYPE_BIGINT, TYPE_ARRAY, false);
     auto state = ManagedAggrState::create(local_ctx.get(), array_agg_func);
 
-    MutableColumnPtr char_column = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
-    char_column->append_datum("a");
-    char_column->append_datum("b");
-
-    MutableColumnPtr int_column = ColumnHelper::create_column(TYPE_INT_DESC, true);
-    int_column->append_datum(2);
-    int_column->append_datum(1);
+    auto char_column = ColumnTestHelper::build_nullable_column<Slice>({"a", "b"});
+    auto int_column = ColumnTestHelper::build_nullable_column<int32_t>({2, 1});
 
     std::vector<const Column*> raw_columns{char_column.get(), int_column.get()};
     array_agg_func->update_batch_single_state(local_ctx.get(), int_column->size(), raw_columns.data(), state->state());
@@ -2322,27 +2491,10 @@ TEST_F(AggregateTest, test_array_aggV2_multi_order_by) {
         // - Then by varchar_col2 ASC (for same int_col):
         //   * NULL("w") -> 20("x") -> 20("z") -> 10("x") -> 10("y")
         // Result: ["e", "c", "d", "a", "b"]
-        MutableColumnPtr char_column = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
-        char_column->append_datum("a");
-        char_column->append_datum("b");
-        char_column->append_datum("c");
-        char_column->append_datum("d");
-        char_column->append_datum("e");
+        auto char_column = ColumnTestHelper::build_nullable_column<Slice>({"a", "b", "c", "d", "e"});
 
-        auto int_type = TYPE_INT_DESC;
-        MutableColumnPtr int_column = ColumnHelper::create_column(int_type, true);
-        int_column->append_datum(10);
-        int_column->append_datum(10);
-        int_column->append_datum(20);
-        int_column->append_datum(20);
-        int_column->append_datum(Datum());
-
-        MutableColumnPtr char_column2 = ColumnHelper::create_column(TYPE_VARCHAR_DESC, false);
-        char_column2->append_datum("x");
-        char_column2->append_datum("y");
-        char_column2->append_datum("x");
-        char_column2->append_datum("z");
-        char_column2->append_datum("w");
+        auto int_column = ColumnTestHelper::build_nullable_column<int32_t>({10, 10, 20, 20, 0}, {0, 0, 0, 0, 1});
+        auto char_column2 = ColumnTestHelper::build_column<Slice>({"x", "y", "x", "z", "w"});
 
         std::vector<const Column*> raw_columns;
         std::vector<ColumnPtr> columns;
@@ -2450,14 +2602,7 @@ TEST_F(AggregateTest, test_array_aggV2_multi_order_by) {
         int_column->append_datum(10);
         int_column->append_datum(15); // same order by value for duplicate "d"
 
-        MutableColumnPtr char_column2 = ColumnHelper::create_column(TYPE_VARCHAR_DESC, false);
-        char_column2->append_datum("xx");
-        char_column2->append_datum("yy");
-        char_column2->append_datum("zz");
-        char_column2->append_datum("xy");
-        char_column2->append_datum("xz");
-        char_column2->append_datum("zy");
-        char_column2->append_datum("zx");
+        auto char_column2 = ColumnTestHelper::build_column<Slice>({"xx", "yy", "zz", "xy", "xz", "zy", "zx"});
 
         std::vector<const Column*> raw_columns;
         std::vector<ColumnPtr> columns;
@@ -2541,22 +2686,12 @@ TEST_F(AggregateTest, test_group_concatV2) {
 
     // nullable columns input
     {
-        MutableColumnPtr char_column = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
-        char_column->append_datum(Datum());
-        char_column->append_datum("bcd");
-        char_column->append_datum("cdrdfe");
-        char_column->append_datum(Datum());
-        char_column->append_datum("esfg");
+        auto char_column =
+                ColumnTestHelper::build_nullable_column<Slice>({"", "bcd", "cdrdfe", "", "esfg"}, {1, 0, 0, 1, 0});
 
         auto sep_column = ColumnHelper::create_const_column<TYPE_VARCHAR>(",", 5);
 
-        auto int_type = TYPE_INT_DESC;
-        MutableColumnPtr int_column = ColumnHelper::create_column(int_type, true);
-        int_column->append_datum(Datum());
-        int_column->append_datum(9);
-        int_column->append_datum(Datum());
-        int_column->append_datum(7);
-        int_column->append_datum(6);
+        auto int_column = ColumnTestHelper::build_nullable_column<int32_t>({0, 9, 0, 7, 6}, {1, 0, 1, 0, 0});
 
         std::vector<const Column*> raw_columns;
         Columns columns;
@@ -2615,22 +2750,11 @@ TEST_F(AggregateTest, test_group_concatV2) {
     gc_func = get_aggregate_function("group_concat2", TYPE_BIGINT, TYPE_VARCHAR, false);
     state = ManagedAggrState::create(local_ctx.get(), gc_func);
     {
-        MutableColumnPtr char_column = ColumnHelper::create_column(TYPE_VARCHAR_DESC, false);
-        char_column->append_datum("");
-        char_column->append_datum("bcd");
-        char_column->append_datum("cdrdfe");
-        char_column->append_datum("Datum()");
-        char_column->append_datum("esfg");
+        auto char_column = ColumnTestHelper::build_column<Slice>({"", "bcd", "cdrdfe", "Datum()", "esfg"});
 
         auto sep_column = ColumnHelper::create_const_column<TYPE_VARCHAR>(",", 5);
 
-        auto int_type = TYPE_INT_DESC;
-        MutableColumnPtr int_column = ColumnHelper::create_column(int_type, false);
-        int_column->append_datum(2);
-        int_column->append_datum(9);
-        int_column->append_datum(5);
-        int_column->append_datum(7);
-        int_column->append_datum(6);
+        auto int_column = ColumnTestHelper::build_column<int32_t>({2, 9, 5, 7, 6});
 
         std::vector<const Column*> raw_columns;
         Columns columns;
@@ -2738,7 +2862,7 @@ TEST_F(AggregateTest, test_group_concatV2) {
         gc_func->convert_to_serialize_format(local_ctx.get(), columns, int_column->size(), res_struct_col);
         ASSERT_EQ(res_struct_col->debug_string(), "[NULL, NULL]");
 
-        auto res_col = ColumnHelper::create_column(TypeDescriptor(LogicalType::TYPE_VARCHAR), true);
+        auto res_col = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
         gc_func->finalize_to_column(local_ctx.get(), state->state(), res_col.get());
         ASSERT_EQ(res_col->debug_string(), "[NULL]");
     }
@@ -2748,22 +2872,12 @@ TEST_F(AggregateTest, test_group_concatV2) {
 
     // nullable columns input with cancelled
     {
-        MutableColumnPtr char_column = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
-        char_column->append_datum(Datum());
-        char_column->append_datum("bcd");
-        char_column->append_datum("cdrdfe");
-        char_column->append_datum(Datum());
-        char_column->append_datum("esfg");
+        auto char_column =
+                ColumnTestHelper::build_nullable_column<Slice>({"", "bcd", "cdrdfe", "", "esfg"}, {1, 0, 0, 1, 0});
 
         auto sep_column = ColumnHelper::create_const_column<TYPE_VARCHAR>(",", 5);
 
-        auto int_type = TYPE_INT_DESC;
-        MutableColumnPtr int_column = ColumnHelper::create_column(int_type, true);
-        int_column->append_datum(Datum());
-        int_column->append_datum(9);
-        int_column->append_datum(Datum());
-        int_column->append_datum(7);
-        int_column->append_datum(6);
+        auto int_column = ColumnTestHelper::build_nullable_column<int32_t>({0, 9, 0, 7, 6}, {1, 0, 1, 0, 0});
 
         std::vector<const Column*> raw_columns;
         Columns columns;
@@ -2985,18 +3099,9 @@ TEST_F(AggregateTest, test_array_aggV2_max_array_length) {
 
     const AggregateFunction* array_agg_func = get_aggregate_function("array_agg2", TYPE_BIGINT, TYPE_ARRAY, false);
 
-    MutableColumnPtr char_column = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
-    char_column->append_datum("bcd");
-    char_column->append_datum(Datum());
-    char_column->append_datum("esfg");
-    char_column->append_datum("cdrdfe");
+    auto char_column = ColumnTestHelper::build_nullable_column<Slice>({"bcd", "", "esfg", "cdrdfe"}, {0, 1, 0, 0});
 
-    auto int_type = TYPE_INT_DESC;
-    MutableColumnPtr int_column = ColumnHelper::create_column(int_type, true);
-    int_column->append_datum(9);
-    int_column->append_datum(Datum());
-    int_column->append_datum(7);
-    int_column->append_datum(6);
+    auto int_column = ColumnTestHelper::build_nullable_column<int32_t>({9, 0, 7, 6}, {0, 1, 0, 0});
 
     std::vector<const Column*> raw_columns{char_column.get(), int_column.get()};
 
@@ -3050,14 +3155,7 @@ TEST_F(AggregateTest, test_array_aggV2_max_array_length_distinct) {
     char_column->append_datum("b");
     char_column->append_datum("b");
 
-    auto int_type = TYPE_INT_DESC;
-    MutableColumnPtr int_column = ColumnHelper::create_column(int_type, true);
-    int_column->append_datum(1);
-    int_column->append_datum(2);
-    int_column->append_datum(3);
-    int_column->append_datum(4);
-    int_column->append_datum(5);
-    int_column->append_datum(6);
+    auto int_column = ColumnTestHelper::build_nullable_column<int32_t>({1, 2, 3, 4, 5, 6});
 
     std::vector<const Column*> raw_columns{char_column.get(), int_column.get()};
 
@@ -3252,6 +3350,321 @@ TEST_F(AggregateTest, test_ds_theta_count_distinct) {
 
     func->finalize_to_column(local_ctx.get(), state3->state(), result_column.get());
     ASSERT_EQ(5, result_column->get_data()[0]);
+}
+
+namespace {
+
+// One serialized approx_top_k(BIGINT) state, as ApproxTopKAggregateFunction::serialize_state lays it out:
+// null count (int64), effective counter number (int32), then (value, count) for each non-empty counter.
+struct ApproxTopKBigintState {
+    int64_t null_count = 0;
+    std::vector<std::pair<int64_t, int64_t>> counters;
+};
+
+ApproxTopKBigintState decode_approx_top_k_bigint_state(const Slice& bytes) {
+    ApproxTopKBigintState state;
+    size_t pos = 0;
+    std::memcpy(&state.null_count, bytes.data + pos, sizeof(int64_t));
+    pos += sizeof(int64_t);
+    int32_t effective_counter_num = 0;
+    std::memcpy(&effective_counter_num, bytes.data + pos, sizeof(int32_t));
+    pos += sizeof(int32_t);
+    for (int32_t i = 0; i < effective_counter_num; ++i) {
+        int64_t value = 0;
+        int64_t count = 0;
+        std::memcpy(&value, bytes.data + pos, sizeof(int64_t));
+        pos += sizeof(int64_t);
+        std::memcpy(&count, bytes.data + pos, sizeof(int64_t));
+        pos += sizeof(int64_t);
+        state.counters.emplace_back(value, count);
+    }
+    EXPECT_EQ(bytes.size, pos);
+    return state;
+}
+
+// Reads the single row of an approx_top_k(BIGINT) result as "item:count" strings, "NULL" standing for a NULL item.
+std::vector<std::string> approx_top_k_bigint_result(const Column& result) {
+    const auto& array = down_cast<const ArrayColumn&>(result);
+    EXPECT_EQ(1, array.size());
+    const auto [offset, size] = array.get_element_offset_size(0);
+    const auto* fields = down_cast<const StructColumn*>(ColumnHelper::get_data_column(&array.elements()));
+    std::vector<std::string> items;
+    for (size_t i = offset; i < offset + size; ++i) {
+        const Datum item = fields->field_column_raw_ptr(0)->get(i);
+        const Datum count = fields->field_column_raw_ptr(1)->get(i);
+        items.emplace_back((item.is_null() ? std::string("NULL") : std::to_string(item.get_int64())) + ":" +
+                           std::to_string(count.get_int64()));
+    }
+    return items;
+}
+
+MutableColumnPtr create_approx_top_k_bigint_result_column() {
+    const auto result_type = TypeDescriptor::create_array_type(TypeDescriptor::create_struct_type(
+            {"item", "count"}, {TypeDescriptor(TYPE_BIGINT), TypeDescriptor(TYPE_BIGINT)}));
+    return ColumnHelper::create_column(result_type, false);
+}
+
+// Value v (0..36) appears (v + 1) * 5 times, 3515 rows in all, shuffled. The 37 distinct values fit in the default
+// 100 counters, so the sketch is exact and the top 5 are 36..32 with distinct counts.
+std::vector<int64_t> gen_approx_top_k_input() {
+    std::vector<int64_t> values;
+    for (int64_t v = 0; v < 37; ++v) {
+        values.insert(values.end(), (v + 1) * 5, v);
+    }
+    std::mt19937 rng(20261020);
+    std::shuffle(values.begin(), values.end(), rng);
+    return values;
+}
+
+} // namespace
+
+// ApproxTopKState::reset() must leave exactly counter_num empty counters. It used to append counter_num more on every
+// call and keep the old ones with their values and counts.
+TEST_F(AggregateTest, test_approx_top_k_reset_drops_previous_counters) {
+    {
+        ApproxTopKState<TYPE_BIGINT> state;
+        for (int round = 0; round < 8; ++round) {
+            state.reset(5, 100);
+            ASSERT_EQ(100, state.counters.size());
+            ASSERT_EQ(0, state.unused_idx);
+            ASSERT_EQ(0, state.null_counter.count);
+            ASSERT_TRUE(state.table.empty());
+            for (size_t i = 0; i < state.counters.size(); ++i) {
+                ASSERT_EQ(i, state.counters[i]._index);
+                ASSERT_EQ(0, state.counters[i].count);
+            }
+            // Fill every counter (and evict some) so that the next reset has something to drop.
+            for (int64_t v = 0; v < 150; ++v) {
+                state.process<false>(nullptr, v, v + 1, false);
+            }
+            state.process_null(3);
+        }
+    }
+
+    // A state reset through the aggregate function must serialize as empty instead of carrying the counters it had
+    // before the reset.
+    const AggregateFunction* func = get_aggregate_function("approx_top_k", TYPE_BIGINT, TYPE_ARRAY, false);
+    ASSERT_NE(nullptr, func);
+    auto input = Int64Column::create();
+    for (int64_t v : gen_approx_top_k_input()) {
+        input->append(v);
+    }
+    auto state = ManagedAggrState::create(ctx, func);
+    const Column* row_column = input.get();
+    func->update_batch_single_state(ctx, input->size(), &row_column, state->state());
+    func->reset(ctx, Columns{}, state->state());
+
+    auto serialized = BinaryColumn::create();
+    func->serialize_to_column(ctx, state->state(), serialized.get());
+    const auto decoded = decode_approx_top_k_bigint_state(serialized->get_slice(0));
+    ASSERT_EQ(0, decoded.null_count);
+    ASSERT_TRUE(decoded.counters.empty());
+}
+
+// The streaming (pass-through) path turns every input row into its own one-row state. Each must hold exactly that row,
+// and merging them all must give what aggregating the rows directly gives.
+TEST_F(AggregateTest, test_approx_top_k_convert_to_serialize_format) {
+    const AggregateFunction* func = get_aggregate_function("approx_top_k", TYPE_BIGINT, TYPE_ARRAY, false);
+    ASSERT_NE(nullptr, func);
+
+    const std::vector<int64_t> values = gen_approx_top_k_input();
+    auto input = Int64Column::create();
+    for (int64_t v : values) {
+        input->append(v);
+    }
+
+    Columns src = {input};
+    MutableColumnPtr serialized = BinaryColumn::create();
+    func->convert_to_serialize_format(ctx, src, input->size(), serialized);
+    const auto* binary = down_cast<const BinaryColumn*>(serialized.get());
+    ASSERT_EQ(values.size(), binary->size());
+    for (size_t i = 0; i < values.size(); ++i) {
+        const auto row = decode_approx_top_k_bigint_state(binary->get_slice(i));
+        ASSERT_EQ(0, row.null_count) << "row " << i;
+        ASSERT_EQ(1, row.counters.size()) << "row " << i;
+        ASSERT_EQ(values[i], row.counters[0].first) << "row " << i;
+        ASSERT_EQ(1, row.counters[0].second) << "row " << i;
+    }
+
+    auto merged = ManagedAggrState::create(ctx, func);
+    for (size_t i = 0; i < binary->size(); ++i) {
+        func->merge(ctx, binary, merged->state(), i);
+    }
+    auto updated = ManagedAggrState::create(ctx, func);
+    const Column* row_column = input.get();
+    func->update_batch_single_state(ctx, input->size(), &row_column, updated->state());
+
+    auto merged_result = create_approx_top_k_bigint_result_column();
+    func->finalize_to_column(ctx, merged->state(), merged_result.get());
+    auto updated_result = create_approx_top_k_bigint_result_column();
+    func->finalize_to_column(ctx, updated->state(), updated_result.get());
+
+    const std::vector<std::string> expected = {"36:185", "35:180", "34:175", "33:170", "32:165"};
+    ASSERT_EQ(expected, approx_top_k_bigint_result(*updated_result));
+    ASSERT_EQ(expected, approx_top_k_bigint_result(*merged_result));
+}
+
+// Same as above with NULLs in the input.
+TEST_F(AggregateTest, test_approx_top_k_convert_to_serialize_format_nullable) {
+    auto data_column = Int64Column::create();
+    auto null_column = NullColumn::create();
+    std::vector<std::optional<int64_t>> rows;
+    for (int64_t v : gen_approx_top_k_input()) {
+        if (rows.size() % 7 == 6) {
+            rows.emplace_back(std::nullopt);
+            data_column->append_default();
+            null_column->append(1);
+        }
+        rows.emplace_back(v);
+        data_column->append(v);
+        null_column->append(0);
+    }
+    auto input = NullableColumn::create(std::move(data_column), std::move(null_column));
+    ASSERT_EQ(585, input->null_count());
+    Columns src = {input};
+
+    // The nullable wrapper passes the nullable column on to the nested function and masks the NULL rows of the
+    // output with the null flags, but each row's state must still hold only that row. A NULL row's state used to
+    // also carry the previous row's value, left in counters[0] by reset().
+    {
+        const AggregateFunction* nested = get_aggregate_function("approx_top_k", TYPE_BIGINT, TYPE_ARRAY, false);
+        ASSERT_NE(nullptr, nested);
+        MutableColumnPtr serialized = BinaryColumn::create();
+        nested->convert_to_serialize_format(ctx, src, input->size(), serialized);
+        const auto* binary = down_cast<const BinaryColumn*>(serialized.get());
+        ASSERT_EQ(rows.size(), binary->size());
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const auto row = decode_approx_top_k_bigint_state(binary->get_slice(i));
+            if (rows[i].has_value()) {
+                ASSERT_EQ(0, row.null_count) << "row " << i;
+                ASSERT_EQ(1, row.counters.size()) << "row " << i;
+                ASSERT_EQ(*rows[i], row.counters[0].first) << "row " << i;
+                ASSERT_EQ(1, row.counters[0].second) << "row " << i;
+            } else {
+                ASSERT_EQ(1, row.null_count) << "row " << i;
+                ASSERT_TRUE(row.counters.empty()) << "row " << i;
+            }
+        }
+    }
+
+    // Through the nullable wrapper: merging the per-row states must give what aggregating the rows directly gives.
+    const AggregateFunction* func = get_aggregate_function("approx_top_k", TYPE_BIGINT, TYPE_ARRAY, true);
+    ASSERT_NE(nullptr, func);
+    MutableColumnPtr serialized = ColumnHelper::create_column(TypeDescriptor(TYPE_VARBINARY), true);
+    func->convert_to_serialize_format(ctx, src, input->size(), serialized);
+    ASSERT_EQ(rows.size(), serialized->size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+        ASSERT_EQ(!rows[i].has_value(), serialized->is_null(i)) << "row " << i;
+    }
+
+    auto merged = ManagedAggrState::create(ctx, func);
+    for (size_t i = 0; i < serialized->size(); ++i) {
+        func->merge(ctx, serialized.get(), merged->state(), i);
+    }
+    auto updated = ManagedAggrState::create(ctx, func);
+    const Column* row_column = input.get();
+    func->update_batch_single_state(ctx, input->size(), &row_column, updated->state());
+
+    auto merged_result = create_approx_top_k_bigint_result_column();
+    func->finalize_to_column(ctx, merged->state(), merged_result.get());
+    auto updated_result = create_approx_top_k_bigint_result_column();
+    func->finalize_to_column(ctx, updated->state(), updated_result.get());
+
+    const std::vector<std::string> expected = {"NULL:585", "36:185", "35:180", "34:175", "33:170"};
+    ASSERT_EQ(expected, approx_top_k_bigint_result(*updated_result));
+    ASSERT_EQ(expected, approx_top_k_bigint_result(*merged_result));
+}
+
+// The batch updates of the nullable wrapper leave the states as update() called row by row does, over NULLs spread
+// over the chunk, a run of NULLs longer than a SIMD window, a group that only gets NULLs, and a chunk of NULLs only.
+TEST_F(AggregateTest, test_nullable_batch_updates_match_row_updates) {
+    constexpr size_t kRows = 1000;
+    constexpr size_t kGroups = 7;
+    Filter selection(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+        selection[i] = i % 5 == 1;
+    }
+    const std::vector<std::function<bool(size_t)>> null_patterns = {
+            [](size_t i) { return i % 3 == 0 || i % kGroups == kGroups - 1 || (i >= 200 && i < 264); },
+            [](size_t) { return true; },
+    };
+
+    auto check = [&](const std::string& name, LogicalType arg_type, LogicalType result_type,
+                     const std::function<void(Column*, size_t)>& append_value) {
+        std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context(
+                {TypeDescriptor::from_logical_type(arg_type)}, TypeDescriptor::from_logical_type(result_type)));
+        FunctionContext* fctx = local_ctx.get();
+        const AggregateFunction* func = get_aggregate_function(name, arg_type, result_type, true);
+        ASSERT_NE(nullptr, func) << name;
+
+        for (const auto& is_null_row : null_patterns) {
+            auto data = ColumnHelper::create_column(TypeDescriptor::from_logical_type(arg_type), false);
+            auto nulls = NullColumn::create();
+            for (size_t i = 0; i < kRows; ++i) {
+                append_value(data.get(), i);
+                nulls->append(is_null_row(i));
+            }
+            ColumnPtr input = NullableColumn::create(std::move(data), std::move(nulls));
+            const Column* columns[1] = {input.get()};
+
+            // Updates num_groups states, row i going to state i % num_groups, and returns their results.
+            auto run = [&](size_t num_groups, const std::function<void(std::vector<AggDataPtr>&)>& update) {
+                std::vector<std::unique_ptr<ManagedAggrState>> groups;
+                std::vector<AggDataPtr> states(kRows);
+                for (size_t g = 0; g < num_groups; ++g) {
+                    groups.emplace_back(ManagedAggrState::create(fctx, func));
+                }
+                for (size_t i = 0; i < kRows; ++i) {
+                    states[i] = groups[i % num_groups]->state();
+                }
+                update(states);
+                auto result = ColumnHelper::create_column(TypeDescriptor::from_logical_type(result_type), true);
+                std::vector<std::string> values;
+                for (auto& group : groups) {
+                    func->finalize_to_column(fctx, group->state(), result.get());
+                    values.emplace_back(result->debug_item(result->size() - 1));
+                }
+                return values;
+            };
+            auto row_by_row = [&](size_t num_groups, const Filter* filter) {
+                return run(num_groups, [&](std::vector<AggDataPtr>& states) {
+                    for (size_t i = 0; i < kRows; ++i) {
+                        if (filter == nullptr || (*filter)[i] == 0) {
+                            func->update(fctx, columns, states[i], i);
+                        }
+                    }
+                });
+            };
+
+            auto grouped = run(kGroups, [&](std::vector<AggDataPtr>& states) {
+                func->update_batch(fctx, kRows, 0, columns, states.data());
+            });
+            ASSERT_EQ(row_by_row(kGroups, nullptr), grouped) << name;
+
+            auto selected = run(kGroups, [&](std::vector<AggDataPtr>& states) {
+                func->update_batch_selectively(fctx, kRows, 0, columns, states.data(), selection);
+            });
+            ASSERT_EQ(row_by_row(kGroups, &selection), selected) << name;
+
+            auto single = run(1, [&](std::vector<AggDataPtr>& states) {
+                func->update_batch_single_state(fctx, kRows, columns, states[0]);
+            });
+            ASSERT_EQ(row_by_row(1, nullptr), single) << name;
+        }
+    };
+
+    auto append_string = [](Column* column, size_t i) {
+        down_cast<BinaryColumn*>(column)->append("s" + std::to_string(i * 7919 % 1009));
+    };
+    auto append_int = [](Column* column, size_t i) {
+        down_cast<Int32Column*>(column)->append(static_cast<int32_t>(i * 31 % 101));
+    };
+    check("max", TYPE_VARCHAR, TYPE_VARCHAR, append_string);
+    check("min", TYPE_VARCHAR, TYPE_VARCHAR, append_string);
+    check("ndv", TYPE_VARCHAR, TYPE_BIGINT, append_string);
+    check("ndv", TYPE_INT, TYPE_BIGINT, append_int);
+    check("max", TYPE_INT, TYPE_INT, append_int);
+    check("sum", TYPE_INT, TYPE_BIGINT, append_int);
 }
 
 } // namespace starrocks

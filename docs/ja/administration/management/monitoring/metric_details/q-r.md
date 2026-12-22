@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 hide_table_of_contents: true
 description: "Alphabetical q - r"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # メトリクス q から r
@@ -158,10 +159,24 @@ description: "Alphabetical q - r"
 - 単位: カウント
 - 説明: 結果バッファ内のブロック数。
 
+## `routine_load_round_backoffs`
+
+- 単位: カウント
+- タイプ: Counter
+- 説明: `coordinated` 実行モードのルーチンロードジョブで、失敗後にバックオフを待ってから再試行したラウンドの累計数。FE メトリクス。
+- 導入バージョン: v4.2.1
+
+## `routine_load_rounds`
+
+- 単位: カウント
+- タイプ: Counter
+- 説明: 開始したルーチンロードジョブのラウンド（タスク）の累計数。実際の実行方法ごとに集計されます。ラベル `execution_path`: `coordinated` または `classic`。増加率はクラスターのラウンド頻度です。FE メトリクス。
+- 導入バージョン: v4.2.1
+
 ## `routine_load_task_count`
 
 - 単位: カウント
-- 説明: 現在実行中のルーチンロードタスクの数。
+- 説明: BE 上でキュー待ちまたは実行中のルーチンロードタスクの数。`coordinated` 実行モードでは、BE 上のラウンドの各インスタンスが、Kafka からの消費を終えるまで 1 つのタスクとして数えられます。
 
 ## `rowset_count_generated_and_in_use`
 

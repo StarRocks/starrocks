@@ -3,6 +3,7 @@ displayed_sidebar: docs
 sidebar_position: 40
 keywords: ['ssl', 'tls']
 description: "From v3.4.1 onwards, StarRocks supports secure connections encrypted by SSL."
+products: [oss, enterprise, anywhere]
 ---
 
 # SSL Authentication
@@ -87,6 +88,10 @@ For JDBC connections, add the following options:
 useSSL=true
 verifyServerCertificate=false
 ```
+
+## Configure TLS key exchange
+
+You can limit the key exchange groups that the FE accepts on TLS connections with the FE parameter `ssl_named_groups`. To remove weak algorithms on the FE, see [Harden TLS on FE Nodes](./tls_hardening.md).
 
 ## Disable SSL authentication
 

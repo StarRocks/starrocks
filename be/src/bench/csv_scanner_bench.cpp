@@ -89,6 +89,7 @@
 
 #include "column/column.h"
 #include "column/column_helper.h"
+#include "common/config_scan_io_fwd.h"
 #include "common/logging.h"
 #include "connector/hive/scanner/hdfs_scanner_text.h"
 #include "formats/csv/converter.h"
@@ -447,10 +448,10 @@ struct ScanColumns {
                 types.emplace_back(TypeDescriptor::create_varchar_type(64));
                 break;
             case Col::Long:
-                types.emplace_back(TypeDescriptor(LogicalType::TYPE_BIGINT));
+                types.emplace_back(TYPE_BIGINT_DESC);
                 break;
             case Col::Datetime:
-                types.emplace_back(TypeDescriptor(LogicalType::TYPE_DATETIME));
+                types.emplace_back(TYPE_DATETIME_DESC);
                 break;
             case Col::Decimal:
                 types.emplace_back(
@@ -787,6 +788,14 @@ static void warm_all_datasets() {
         log_progress("dataset " + std::string(s->name) + " ready");
     }
 }
+
+// This binary does not load the BE configs, so every config is zero and CSVReader would take its
+// path without SIMD. Turn it on as the BE default has it; CSV_BENCH_SIMD=0 measures the other path.
+static const bool kSimdCsvConfigured = [] {
+    const char* simd = std::getenv("CSV_BENCH_SIMD");
+    config::enable_simd_csv = simd == nullptr || std::string(simd) != "0";
+    return true;
+}();
 
 // Runs during static initialization, before BENCHMARK_MAIN()'s generated main() body
 // (benchmark::Initialize/RunSpecifiedBenchmarks) -- static-storage-duration

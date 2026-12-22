@@ -28,30 +28,39 @@ import com.starrocks.common.FeConstants;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
+import com.starrocks.lake.TxnInfoHelper;
 import com.starrocks.lake.Utils;
 import com.starrocks.proto.TxnInfoPB;
 import com.starrocks.proto.TxnTypePB;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.LeaderLease;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
+import com.starrocks.sql.ast.IndexDef;
 import com.starrocks.system.ComputeNode;
+import com.starrocks.system.SystemInfoService;
 import com.starrocks.task.AgentBatchTask;
 import com.starrocks.task.AgentTask;
 import com.starrocks.task.AgentTaskExecutor;
 import com.starrocks.task.AgentTaskQueue;
 import com.starrocks.task.AlterReplicaTask;
+import com.starrocks.thrift.TIndexType;
 import com.starrocks.thrift.TTabletSchema;
 import com.starrocks.thrift.TTaskType;
 import com.starrocks.warehouse.Warehouse;
+import com.starrocks.warehouse.cngroup.ComputeResource;
+import com.starrocks.warehouse.cngroup.ComputeResourceProvider;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -76,11 +85,15 @@ import java.util.concurrent.ConcurrentHashMap;
  * flags {@code only_add_index} / {@code only_drop_index} that an old CN/BE
  * (one not carrying this fast-path) will silently ignore. Such a BE would
  * fall into the legacy rewrite path with {@code base==new} and end up
- * duplicating rowsets on the tablet. There is no in-protocol detection for
- * this case; the upgrade contract is that all CN/BE nodes must be upgraded
- * <em>before</em> FE. Operators must not run {@code ALTER TABLE ... ADD/DROP
- * INDEX} on lake tables while CN nodes are mid-rolling-upgrade. See the PR
- * description for the full rationale.
+ * duplicating rowsets on the tablet. Nodes that handle the fast path say so
+ * in their heartbeat ({@code TBackendInfo.support_lake_index_fast_path}):
+ * SchemaChangeHandler takes the fast path only when every node of the
+ * warehouse reports it (see {@link #computeNodesWithoutFastPath}). Dispatch
+ * trusts the flag only once the node has answered a heartbeat of the current
+ * leader: until then it waits, and after that it cancels the job rather than
+ * send the request to a node that does not report the fast path. The task
+ * report resends a lost task under the same rule ({@link #canSendFastPathRequest}),
+ * and the job cancels when a node it sent tasks to stops reporting it.
  */
 public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
 
@@ -118,6 +131,10 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
     @SerializedName(value = "commitVersionMap")
     protected Map<Long, Long> commitVersionMap = new HashMap<>();
 
+    /** Gtid of the versions the job publishes; 0 if they were reserved on an FE that drew none. */
+    @SerializedName(value = "commitGtid")
+    protected long commitGtid = 0;
+
     /**
      * The schemas this job retires from the catalog at its FINISHED flip: applyCatalogMutation stamps a
      * NEW schema id onto every affected index meta in place, so the previous id disappears from the
@@ -135,6 +152,10 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
     // physical partition id. Leader-session state, never persisted: released at FINISHED_REWRITING, on cancel and on
     // leader demotion. Holds the partition object so a pin can be released after its table left the catalog.
     private final transient Map<Long, RetainPin> retainPins = new ConcurrentHashMap<>();
+
+    // Set once cancelImpl has accepted the cancel, before it removes the tasks from AgentTaskQueue. Volatile: finish
+    // reports read it on FE request threads without the job's monitor (handleFinishReportOfRemovedTask).
+    private transient volatile boolean cancelStarted = false;
 
     private record RetainPin(PhysicalPartition partition, long version) {
     }
@@ -178,6 +199,8 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
         batchTask = null;
         // The next leader dispatches again and pins the version it dispatches at; keep no stale pin here.
         releaseRetainPins();
+        // A cancel that did not get into the journal leaves the job running here.
+        cancelStarted = false;
     }
 
     protected LakeTableIndexFastPathJobBase(long jobId, JobType jobType, long dbId, long tableId, String tableName,
@@ -191,11 +214,26 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
         this.partitionToTablets = other.partitionToTablets == null ? null : new HashMap<>(other.partitionToTablets);
         this.tabletToIndexMetaId = other.tabletToIndexMetaId == null ? null : new HashMap<>(other.tabletToIndexMetaId);
         this.commitVersionMap = other.commitVersionMap == null ? null : new HashMap<>(other.commitVersionMap);
+        this.commitGtid = other.commitGtid;
     }
 
     // ---------------------------------------------------------------------
     // Hooks for subclasses
     // ---------------------------------------------------------------------
+
+    /**
+     * Resolve the index payload every AlterReplicaTask of this dispatch carries, from the catalog-level definitions
+     * the job persists and the table's current schema. Called once per dispatch, under the table lock, before any
+     * {@link #populateAlterRequest}. The payload itself is never persisted: the journal and image only keep what
+     * Gson can serialize, and a Thrift struct is not that, so an FE that loaded the job (a new leader, a restarted FE)
+     * must rebuild it here exactly as the FE that created the job did. An FE from before this rebuild would send BE
+     * empty requests for a job it took over, so the fast path is only chosen once every electable FE rebuilds
+     * ({@link SchemaChangeIndexFastPathClassifier#electableFrontendsRebuildPayload}).
+     *
+     * @throws AlterCancelException when the definitions no longer resolve against the table, so the job is cancelled
+     *                              instead of sending BE an empty or partial payload
+     */
+    protected abstract void prepareAlterRequests(OlapTable table) throws AlterCancelException;
 
     /**
      * Flag the task with the appropriate fast-path payload. Called once per
@@ -215,6 +253,46 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
      * {@link #copyForPersist()} after the base fields are copied.
      */
     protected abstract void copySubclassFields(LakeTableIndexFastPathJobBase copy);
+
+    /**
+     * The nodes of warehouse {@code warehouseId} that have not reported they
+     * handle the fast path, including any that has not sent a heartbeat yet.
+     * Every CN group of the warehouse counts: the job acquires one of them at
+     * every scheduling round ({@link AlterJobV2#run}), so any of them may serve
+     * its dispatch. The fast path may be chosen only when this is empty.
+     */
+    static List<Long> computeNodesWithoutFastPath(long warehouseId) {
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        WarehouseManager warehouseMgr = globalStateMgr.getWarehouseMgr();
+        ComputeResourceProvider resourceProvider = warehouseMgr.getComputeResourceProvider();
+        SystemInfoService clusterInfo = globalStateMgr.getNodeMgr().getClusterInfo();
+        List<Long> unsupported = new ArrayList<>();
+        for (Long workerGroupId : warehouseMgr.getWarehouse(warehouseId).getWorkerGroupIds()) {
+            ComputeResource cnGroup = resourceProvider.ofComputeResource(warehouseId, workerGroupId);
+            for (Long nodeId : warehouseMgr.getAllComputeNodeIds(cnGroup)) {
+                ComputeNode node = clusterInfo.getBackendOrComputeNode(nodeId);
+                if (node == null || !node.isSupportLakeIndexFastPath()) {
+                    unsupported.add(nodeId);
+                }
+            }
+        }
+        return unsupported;
+    }
+
+    /**
+     * Whether a fast-path request may be sent to node {@code nodeId} now: this FE is the active leader, and the
+     * node answered a heartbeat of this leader session after its last failed one, reporting the fast path. Used by
+     * the task report's resend ({@link AlterReplicaTask#shouldResend}), the one send outside the job's dispatch.
+     */
+    public static boolean canSendFastPathRequest(long nodeId) {
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        LeaderLease leaderLease = globalStateMgr.captureLeaderLease();
+        if (!globalStateMgr.isLeaderLeaseValid(leaderLease)) {
+            return false;
+        }
+        ComputeNode node = globalStateMgr.getNodeMgr().getClusterInfo().getBackendOrComputeNode(nodeId);
+        return node != null && node.hasLakeIndexFastPathHeartbeat(leaderLease) && node.isSupportLakeIndexFastPath();
+    }
 
     // ---------------------------------------------------------------------
     // AlterJobV2 lifecycle
@@ -270,17 +348,25 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
     }
 
     @Override
+    protected void onComputeResourceUnavailable() {
+        LakeAlterWaitGuard.checkWithoutComputeResource(this);
+    }
+
+    @Override
     protected void runWaitingTxnJob() throws AlterCancelException {
         // Poll the txn manager: all txn ids <= watershed must be closed
         // before we flip tablet state. Same guarantee as
         // LakeTableSchemaChangeJob uses before dispatching tasks.
+        boolean previousTxnsFinished;
         try {
-            if (!GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().isPreviousTransactionsFinished(
-                    watershedTxnId, dbId, Lists.newArrayList(tableId))) {
-                return;
-            }
+            previousTxnsFinished = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
+                    .isPreviousTransactionsFinished(watershedTxnId, dbId, Lists.newArrayList(tableId));
         } catch (Exception e) {
             throw new AlterCancelException(e.getMessage());
+        }
+        if (!previousTxnsFinished) {
+            LakeAlterWaitGuard.cancelIfCommitsRejected(this, watershedTxnId);
+            return;
         }
         this.jobState = JobState.RUNNING;
         LOG.info("index fast-path job {} moved to RUNNING", jobId);
@@ -290,6 +376,12 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
     protected void runRunningJob() throws AlterCancelException {
         if (batchTask == null) {
             batchTask = dispatchAllTasks();
+            if (batchTask == null) {
+                // A serving node has not answered a heartbeat of this leader since this FE became leader or since
+                // its last failed heartbeat (see buildAllTasks). Dispatch on a later round; the job timeout still
+                // bounds the wait.
+                return;
+            }
         }
         if (!batchTask.isFinished()) {
             // Cancel promptly when BE reports a permanent failure for any
@@ -306,6 +398,7 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
                 throw new AlterCancelException(
                         "fast-path index alter task failed after retries: " + failed.getErrorMsg());
             }
+            checkDispatchedNodesKeepFastPath();
             if (isTimeout()) {
                 throw new AlterCancelException("alter timeout after "
                         + timeoutMs + " ms, still " + batchTask.getTaskNum() + " task(s) in flight");
@@ -331,6 +424,8 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
             if (table == null) {
                 throw new AlterCancelException("table does not exist, tableId: " + tableId);
             }
+            // Same lock as the version reservation, so the gtid falls between those of commits before and after.
+            commitGtid = GlobalStateMgr.getCurrentState().getGtidGenerator().nextGtid();
             commitVersionMap.clear();
             for (Long ppId : partitionToTablets.keySet()) {
                 PhysicalPartition pp = table.getPhysicalPartition(ppId);
@@ -351,6 +446,11 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
     protected void runFinishedRewritingJob() throws AlterCancelException {
         // Publish the new tablet metadata version per partition (lake
         // semantics) then mutate the FE catalog.
+        // If the table or database has been dropped, readyToPublishVersion()
+        // throws AlterCancelException and the job is cancelled.
+        if (!readyToPublishVersion()) {
+            return;
+        }
         if (!publishVersion()) {
             // publishVersion() returns false while the async task hasn't
             // completed yet; come back on the next scheduler tick.
@@ -381,10 +481,14 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
             // lake/transactions.cpp then tries to read a now-vacuumed
             // {tablet}_{v}.vlog and fails with 404. LakeTableSchemaChangeJob
             // does this setVisibleVersion update for the same reason.
+            // readyToPublishVersion() saw commitVersion - 1 visible and no
+            // other transaction holds commitVersion, so advance from there
+            // only. A partition already at or past commitVersion was advanced
+            // by an earlier attempt of this step and must not move back.
             this.finishedTimeMs = System.currentTimeMillis();
             for (Map.Entry<Long, Long> e : commitVersionMap.entrySet()) {
                 PhysicalPartition pp = table.getPhysicalPartition(e.getKey());
-                if (pp != null) {
+                if (pp != null && pp.getVisibleVersion() == e.getValue() - 1) {
                     pp.setVisibleVersion(e.getValue(), finishedTimeMs);
                 }
             }
@@ -406,6 +510,43 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
         }
     }
 
+    /**
+     * Ready once every partition has made the version just below its commit version visible. The watershed only
+     * covers loads that began before the job, so a later load can commit while the tablets are being altered and
+     * take a version below the commit version reserved at FINISHED_REWRITING. A transaction finishes only while
+     * its version is the partition's next one: publishing before that load is visible and then making the commit
+     * version visible would leave the load, and every later transaction on the table, COMMITTED forever. Same
+     * check as {@link LakeTableSchemaChangeJob#readyToPublishVersion}.
+     *
+     * <p>Throws AlterCancelException iff the database or the table has been dropped.
+     */
+    private boolean readyToPublishVersion() throws AlterCancelException {
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbId);
+        if (db == null) {
+            throw new AlterCancelException("database does not exist, dbId: " + dbId);
+        }
+        OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(db.getId(), tableId);
+        if (table == null) {
+            throw new AlterCancelException("table does not exist, tableId: " + tableId);
+        }
+        Locker locker = new Locker();
+        locker.lockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(tableId), LockType.READ);
+        try {
+            for (Map.Entry<Long, Long> e : commitVersionMap.entrySet()) {
+                PhysicalPartition pp = table.getPhysicalPartition(e.getKey());
+                // At or past commitVersion - 1 is ready: an earlier attempt of
+                // the finish step may already have made commitVersion visible.
+                if (pp != null && pp.getVisibleVersion() < e.getValue() - 1) {
+                    return false;
+                }
+            }
+        } finally {
+            locker.unLockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(tableId), LockType.READ);
+        }
+        return true;
+    }
+
     @Override
     protected boolean lakePublishVersion() {
         try {
@@ -422,11 +563,8 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
             // publishVersion handles the per-tablet PublishVersionTask fan-out
             // and collects results; a single boolean return drives the
             // AlterJobV2 state machine.
-            TxnInfoPB txnInfo = new TxnInfoPB();
-            txnInfo.txnId = watershedTxnId;
-            txnInfo.combinedTxnLog = false;
-            txnInfo.commitTime = System.currentTimeMillis() / 1000;
-            txnInfo.txnType = TxnTypePB.TXN_NORMAL;
+            TxnInfoPB txnInfo = TxnInfoHelper.forJobPublish(watershedTxnId, TxnTypePB.TXN_NORMAL,
+                    System.currentTimeMillis(), commitGtid);
             // A file-bundling table stores each version's tablet metadata in a
             // single bundle file ({0}_{version}.meta) written by the aggregate
             // publish path -- exactly like loads and metadata-alter jobs. The
@@ -443,6 +581,8 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
                     return false;
                 }
                 long commitVersion = e.getValue();
+                // A retry lets the tablets an earlier attempt already published answer from storage.
+                boolean isRetryPublish = getAndMarkLakePublishSent(e.getKey());
                 // Task dispatch and publish both iterate every latest visible
                 // logical index, so base + rollup + sync-MV tablets advance
                 // together without republishing retained physical generations.
@@ -457,12 +597,12 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
                         tablets.addAll(idx.getTablets());
                     } else {
                         Utils.publishVersion(idx.getTablets(), txnInfo, commitVersion - 1,
-                                commitVersion, computeResource, false);
+                                commitVersion, computeResource, false, isRetryPublish);
                     }
                 }
                 if (useAggregatePublish) {
                     Utils.publishVersion(tablets, txnInfo, commitVersion - 1,
-                            commitVersion, computeResource, true);
+                            commitVersion, computeResource, true, isRetryPublish);
                 }
             }
             return true;
@@ -513,6 +653,12 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
         boolean advanceVersionForForce =
                 force && jobState == JobState.FINISHED_REWRITING && tableStillExists && hasReservedVersion;
         if (advanceVersionForForce) {
+            // Refuse (operator retries) while an earlier load is not yet visible:
+            // see AlterJobV2#readyToForceSkipPublish.
+            if (!readyToForceSkipPublish(commitVersionMap)) {
+                return false;
+            }
+            markLakeNoOpPublishSent();
             if (!lakePublishVersionWithSkip(errMsg)) {
                 // The no-op publish RPC failed; leave the job in
                 // FINISHED_REWRITING so the operator can retry
@@ -529,46 +675,157 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
             forceSkippedAtCommitted = true;
         }
 
-        if (batchTask != null) {
-            for (AgentTask task : batchTask.getAllTasks()) {
-                AgentTaskQueue.removeTask(task.getBackendId(), TTaskType.ALTER, task.getSignature());
+        // From here on a report that finds its task removed waits for this cancel to finish
+        // (handleFinishReportOfRemovedTask).
+        cancelStarted = true;
+        try {
+            if (batchTask != null) {
+                for (AgentTask task : batchTask.getAllTasks()) {
+                    AgentTaskQueue.removeTask(task.getBackendId(), TTaskType.ALTER, task.getSignature());
+                }
             }
-        }
-        this.errMsg = errMsg == null ? "" : errMsg;
-        this.finishedTimeMs = System.currentTimeMillis();
-        // Reset table state so subsequent alters are not blocked, and — for a
-        // force-cancel out of FINISHED_REWRITING — advance VisibleVersion to
-        // match the no-op publish. Both mutations are journaled atomically with
-        // the CANCELLED state (inside persistStateChange) so a replayed FE
-        // reproduces them identically via the CANCELLED replay branch.
-        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbId);
-        if (db != null) {
-            Locker locker = new Locker();
-            locker.lockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(tableId), LockType.WRITE);
-            try {
-                OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
-                        .getTable(db.getId(), tableId);
-                // Release before the table goes back to NORMAL: from then on compaction may pin these partitions.
+            this.errMsg = errMsg == null ? "" : errMsg;
+            this.finishedTimeMs = System.currentTimeMillis();
+            // Reset table state so subsequent alters are not blocked, and — for a
+            // force-cancel out of FINISHED_REWRITING — advance VisibleVersion to
+            // match the no-op publish. Both mutations are journaled atomically with
+            // the CANCELLED state (inside persistStateChange) so a replayed FE
+            // reproduces them identically via the CANCELLED replay branch.
+            Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbId);
+            if (db != null) {
+                Locker locker = new Locker();
+                locker.lockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(tableId), LockType.WRITE);
+                try {
+                    OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                            .getTable(db.getId(), tableId);
+                    // Release before the table goes back to NORMAL: from then on compaction may pin these partitions.
+                    releaseRetainPins();
+                    persistStateChange(this, JobState.CANCELLED, () -> {
+                        if (table != null) {
+                            if (advanceVersionForForce) {
+                                advanceVisibleVersionForForceSkip(table, commitVersionMap);
+                            }
+                            if (table.getState() == OlapTable.OlapTableState.SCHEMA_CHANGE) {
+                                table.setState(OlapTable.OlapTableState.NORMAL);
+                                GlobalStateMgr.getCurrentState().getCompactionMgr().resumeCompactionAfterAlter(dbId, table);
+                            }
+                        }
+                    });
+                } finally {
+                    locker.unLockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(tableId), LockType.WRITE);
+                }
+            } else {
                 releaseRetainPins();
-                persistStateChange(this, JobState.CANCELLED, () -> {
-                    if (table != null) {
-                        if (advanceVersionForForce) {
-                            advanceVisibleVersionForForceSkip(table, commitVersionMap);
-                        }
-                        if (table.getState() == OlapTable.OlapTableState.SCHEMA_CHANGE) {
-                            table.setState(OlapTable.OlapTableState.NORMAL);
-                        }
-                    }
-                });
-            } finally {
-                locker.unLockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(tableId), LockType.WRITE);
+                persistStateChange(this, JobState.CANCELLED);
             }
-        } else {
-            releaseRetainPins();
-            persistStateChange(this, JobState.CANCELLED);
+        } catch (RuntimeException | Error e) {
+            // The cancel did not happen and the job goes on: reports of its tasks need not wait for its monitor.
+            cancelStarted = false;
+            throw e;
+        }
+        // CANCELLED is in the journal now, so no leader will publish this txn. A task still running or queued on a
+        // node writes its txn log after this abort looked for it; its finish report aborts that tablet again
+        // (handleFinishReportOfRemovedTask).
+        if (txnAbortAllowed()) {
+            abortTxnOnTablets(allTabletIds(), dispatchedNodeOfTablet());
         }
         LOG.info("index fast-path job {} cancelled (force={}): {}", jobId, force, errMsg);
         return true;
+    }
+
+    /**
+     * Handles the finish report that node {@code backendId} sent for one of this job's AlterReplicaTasks after the task
+     * left AgentTaskQueue. A cancel removes every task from the queue, but a node may still be running or queueing
+     * some of them: such a node writes the task's txn log and files after the abort sent at the cancel looked for
+     * them, so the report is when they can be reclaimed. The abort goes to the node that sent the report, which needs
+     * no lookup and has just shown it is up, whatever its heartbeat state says.
+     */
+    public void handleFinishReportOfRemovedTask(long tabletId, long backendId) {
+        // Most of these reports belong to a job that is not cancelled: after a leader change, every task the previous
+        // leader sent reports to a job that no longer has it queued. Return for them without the monitor, which run()
+        // holds through a whole dispatch. A cancel on this FE sets the volatile cancelStarted before it removes the
+        // tasks, so a report of a task it removed waits for it to finish; a job loaded already cancelled reads
+        // CANCELLED from jobState.
+        if (!cancelStarted && jobState != JobState.CANCELLED) {
+            return;
+        }
+        TxnInfoPB txnInfo;
+        // Decide under the monitor that run() and cancel() hold while they write the state the decision reads.
+        synchronized (this) {
+            if (!txnAbortAllowed()) {
+                return;
+            }
+            txnInfo = abortTxnInfo();
+        }
+        try {
+            ComputeNode node = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo()
+                    .getBackendOrComputeNode(backendId);
+            if (node == null) {
+                LOG.warn("index fast-path job {} cannot abort txn {} on tablet {}: node {} is gone", jobId,
+                        watershedTxnId, tabletId, backendId);
+                return;
+            }
+            LOG.info("index fast-path job {} aborts txn {} on tablet {} reported by node {}", jobId, watershedTxnId,
+                    tabletId, backendId);
+            Utils.sendAbortTxnWithCleanup(node, List.of(tabletId), txnInfo);
+        } catch (Exception e) {
+            LOG.warn("index fast-path job {} fails to abort txn {} on tablet {}", jobId, watershedTxnId, tabletId, e);
+        }
+    }
+
+    /**
+     * Whether this job's txn may be aborted with cleanup, which deletes the txn log the tablet's AlterReplicaTask
+     * wrote under {@link #watershedTxnId} and the files it references, the .idx files of an ADD INDEX, which nothing
+     * else reclaims once the job is cancelled. Only for a cancelled job that never reserved its commit versions: a
+     * publish is sent only after they are reserved at the RUNNING -> FINISHED_REWRITING transition, and a job forced
+     * out of FINISHED_REWRITING may already have published on some tablets, whose files the cleanup would delete
+     * from under the published metadata.
+     */
+    private boolean txnAbortAllowed() {
+        boolean hasReservedVersion = commitVersionMap != null && !commitVersionMap.isEmpty();
+        return jobState == JobState.CANCELLED && !hasReservedVersion && watershedTxnId != -1;
+    }
+
+    /** The txn info this job's publish sends, so BE reads the same txn log a publish would. */
+    private TxnInfoPB abortTxnInfo() {
+        return TxnInfoHelper.forJobPublish(watershedTxnId, TxnTypePB.TXN_NORMAL, System.currentTimeMillis(),
+                commitGtid);
+    }
+
+    /**
+     * Aborts this job's txn on {@code tabletIds}, once {@link #txnAbortAllowed()} holds. {@code nodeOfTablet} names
+     * the node already known to have handled a tablet, so it needs no lookup.
+     */
+    private void abortTxnOnTablets(Collection<Long> tabletIds, Map<Long, Long> nodeOfTablet) {
+        if (tabletIds.isEmpty()) {
+            return;
+        }
+        LOG.info("index fast-path job {} aborts txn {} on {} tablet(s)", jobId, watershedTxnId, tabletIds.size());
+        try {
+            Utils.abortTxnWithCleanup(tabletIds, nodeOfTablet, abortTxnInfo(), computeResource);
+        } catch (Exception e) {
+            // Best effort: the cancel is already in the journal, and what is not deleted stays as before this cleanup.
+            LOG.warn("index fast-path job {} fails to abort txn {}", jobId, watershedTxnId, e);
+        }
+    }
+
+    private List<Long> allTabletIds() {
+        List<Long> tabletIds = new ArrayList<>();
+        if (partitionToTablets != null) {
+            partitionToTablets.values().forEach(tabletIds::addAll);
+        }
+        return tabletIds;
+    }
+
+    /** The node each task of this leader's dispatch went to, by tablet; empty when this leader dispatched none. */
+    private Map<Long, Long> dispatchedNodeOfTablet() {
+        Map<Long, Long> nodeOfTablet = new HashMap<>();
+        if (batchTask != null) {
+            for (AgentTask task : batchTask.getAllTasks()) {
+                nodeOfTablet.put(task.getTabletId(), task.getBackendId());
+            }
+        }
+        return nodeOfTablet;
     }
 
     /** True iff this job's database and table both still exist in the catalog. */
@@ -631,9 +888,7 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
         } finally {
             locker.unLockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(tableId), LockType.READ);
         }
-        // The index fast path's normal publish does not use a gtid (its TxnInfoPB
-        // leaves gtid=0), so pass 0 here for consistency.
-        return Utils.noOpPublishForForceSkip(jobId, reason, watershedTxnId, /*watershedGtid=*/ 0L,
+        return Utils.noOpPublishForForceSkip(jobId, reason, watershedTxnId, commitGtid,
                 commitVersionMap, tabletsByPartition, computeResource, useAggregatePublish);
     }
 
@@ -703,6 +958,7 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
         this.partitionToTablets = other.partitionToTablets;
         this.tabletToIndexMetaId = other.tabletToIndexMetaId;
         this.commitVersionMap = other.commitVersionMap;
+        this.commitGtid = other.commitGtid;
         this.errMsg = other.errMsg;
         this.finishedTimeMs = other.finishedTimeMs;
         // FORCE-cancel audit marker. Must be copied here so the CANCELLED branch
@@ -802,6 +1058,7 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
                     advanceVisibleVersionForForceSkip(table, commitVersionMap);
                 }
                 table.setState(OlapTable.OlapTableState.NORMAL);
+                GlobalStateMgr.getCurrentState().getCompactionMgr().resumeCompactionAfterAlter(dbId, table);
             }
         } finally {
             locker.unLockTableWithIntensiveDbLock(db.getId(), tableId, LockType.WRITE);
@@ -829,10 +1086,14 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
     // Internals
     // ---------------------------------------------------------------------
 
+    /** Returns null, having sent nothing, when the dispatch must wait for a heartbeat (see buildAllTasks). */
     private AgentBatchTask dispatchAllTasks() throws AlterCancelException {
         List<AgentTask> registeredTasks = new ArrayList<>();
         try {
             AgentBatchTask newBatchTask = buildAllTasks();
+            if (newBatchTask == null) {
+                return null;
+            }
             for (AgentTask task : newBatchTask.getAllTasks()) {
                 if (!AgentTaskQueue.addTask(task)) {
                     throw new AlterCancelException("failed to register alter task for tablet " + task.getTabletId());
@@ -851,8 +1112,14 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
         }
     }
 
+    /**
+     * Returns null when a node serving a tablet has not answered a heartbeat of this leader since this FE became
+     * leader or since the node's last failed heartbeat.
+     */
     private AgentBatchTask buildAllTasks() throws AlterCancelException {
         AgentBatchTask newBatchTask = new AgentBatchTask();
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        LeaderLease leaderLease = globalStateMgr.captureLeaderLease();
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbId);
         if (db == null) {
             throw new AlterCancelException("database does not exist, dbId: " + dbId);
@@ -866,6 +1133,7 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
             if (table == null) {
                 throw new AlterCancelException("table does not exist, tableId: " + tableId);
             }
+            prepareAlterRequests(table);
             // Cache one TTabletSchema per index meta id; alterLakeTablet's
             // constructor checkNotNull-s it, and recomputing per tablet would
             // churn protobuf serialization for no reason.
@@ -884,6 +1152,28 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
                     ComputeNode cn = wm.getComputeNodeAssignedToTablet(computeResource, tabletId);
                     if (cn == null) {
                         throw new AlterCancelException("no alive backend for tablet " + tabletId);
+                    }
+                    // A replayed heartbeat's wall clock can be ahead of this FE's clock, even within the allowed
+                    // clock skew. Trust only a live response from this leader session, published after its flag.
+                    if (!globalStateMgr.isLeaderLeaseValid(leaderLease)
+                            || !cn.hasLakeIndexFastPathHeartbeat(leaderLease)) {
+                        // The node has not answered a heartbeat of this leader since this FE became leader or since
+                        // its last failed heartbeat, so its flag may be stale in either direction. After a leader
+                        // change it comes from an image or journal entry: false for a node that supports the fast
+                        // path when the entry predates the FE version that keeps the flag, true for a node
+                        // downgraded during the change. After a failed heartbeat it is the previous binary's, and
+                        // the node may be restarting on an older one. Send nothing until its next heartbeat.
+                        LOG.info("index fast-path job {} defers dispatch: compute node {} serving tablet {} "
+                                + "has not answered a heartbeat of this leader since this FE became leader or "
+                                + "since its last failed heartbeat", jobId, cn.getId(), tabletId);
+                        return null;
+                    }
+                    if (!cn.isSupportLakeIndexFastPath()) {
+                        // Admission saw every node support the fast path, but this one no longer reports it (it
+                        // joined, or restarted on an older binary, since). It would rewrite the tablet into itself.
+                        throw new AlterCancelException("compute node " + cn.getId() + " serving tablet " + tabletId
+                                + " does not support the lake index fast path; run the ALTER TABLE again to use "
+                                + "the regular schema change");
                     }
                     Long indexMetaId = tabletToIndexMetaId.get(tabletId);
                     Preconditions.checkNotNull(indexMetaId, tabletId);
@@ -908,6 +1198,33 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
             locker.unLockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(tableId), LockType.READ);
         }
         return newBatchTask;
+    }
+
+    /**
+     * A node can be restarted on an older binary after it was sent its tasks. Its next task report shows them lost,
+     * but {@link AlterReplicaTask#shouldResend} does not resend them to a node without the fast path, so cancel once
+     * its heartbeat to this leader says so instead of waiting for the alter timeout.
+     */
+    private void checkDispatchedNodesKeepFastPath() throws AlterCancelException {
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        LeaderLease leaderLease = globalStateMgr.captureLeaderLease();
+        if (!globalStateMgr.isLeaderLeaseValid(leaderLease)) {
+            return;
+        }
+        SystemInfoService clusterInfo = globalStateMgr.getNodeMgr().getClusterInfo();
+        Set<Long> checkedNodeIds = new HashSet<>();
+        for (AgentTask task : batchTask.getAllTasks()) {
+            if (task.isFinished() || !checkedNodeIds.add(task.getBackendId())) {
+                continue;
+            }
+            ComputeNode node = clusterInfo.getBackendOrComputeNode(task.getBackendId());
+            if (node != null && node.hasLakeIndexFastPathHeartbeat(leaderLease)
+                    && !node.isSupportLakeIndexFastPath()) {
+                throw new AlterCancelException("compute node " + node.getId() + " serving tablet "
+                        + task.getTabletId() + " no longer supports the lake index fast path; run the ALTER TABLE "
+                        + "again to use the regular schema change");
+            }
+        }
     }
 
     private static void removeRegisteredTasks(List<AgentTask> registeredTasks) {
@@ -938,6 +1255,21 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
             if (pp != null) {
                 pp.setNextVersion(e.getValue() + 1);
             }
+        }
+    }
+
+    protected static TIndexType toThriftIndexType(IndexDef.IndexType t) {
+        switch (t) {
+            case BITMAP:
+                return TIndexType.BITMAP;
+            case GIN:
+                return TIndexType.GIN;
+            case NGRAMBF:
+                return TIndexType.NGRAMBF;
+            case VECTOR:
+                return TIndexType.VECTOR;
+            default:
+                throw new IllegalArgumentException("unsupported index type: " + t);
         }
     }
 

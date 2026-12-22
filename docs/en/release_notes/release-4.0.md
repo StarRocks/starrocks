@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "StarRocks 4.0 release notes: DECIMAL256 type, File Bundling for shared-data clusters, Multi-Table Write-Write Transactions, Iceberg compaction and hidden..."
+products: [oss]
 ---
 
 # StarRocks version 4.0
@@ -23,6 +24,150 @@ description: "StarRocks 4.0 release notes: DECIMAL256 type, File Bundling for sh
   ```
 
 :::
+
+## 4.0.18
+
+Release Date: November 13, 2026
+
+### Improvements
+
+- Reduced metadata copying in shared-data Primary Key compaction by caching base-version metadata in the delete vector loader and skipping the `TabletMetadataPB` deep copy on a metacache hit. [#71905](https://github.com/StarRocks/starrocks/pull/71905) [#73071](https://github.com/StarRocks/starrocks/pull/73071)
+- Upgraded StarMgr and Starlet to v4.0.10. [#81507](https://github.com/StarRocks/starrocks/pull/81507)
+- Upgraded the FE ZooKeeper dependency to 3.9.6 for CVE-2026-59739, CVE-2026-59969, and CVE-2026-79993. [#81292](https://github.com/StarRocks/starrocks/pull/81292)
+- Buffered pass-through chunks are now accounted in query and process memory. [#80910](https://github.com/StarRocks/starrocks/pull/80910)
+- Lake compaction read buffers are now bounded by the per-worker memory budget. [#80229](https://github.com/StarRocks/starrocks/pull/80229)
+- The number of shards per batched `getShardInfo` call is now bounded. [#81197](https://github.com/StarRocks/starrocks/pull/81197)
+- Level `-1` rowset selection in Primary Key compaction is now bounded. [#80471](https://github.com/StarRocks/starrocks/pull/80471)
+
+### Bug fixes
+
+The following issues have been fixed:
+
+- Pass-through exchange kept appending chunks after the receiver was cancelled, and a use-after-free on `PassThroughChannel`. [#76603](https://github.com/StarRocks/starrocks/pull/76603) [#77088](https://github.com/StarRocks/starrocks/pull/77088)
+- Queries with several reused CTEs failed with `no executable plan for this sql` when the force-inline limit was hit, and a force-reused CTE that outputs one column under two names could crash the BE. [#77018](https://github.com/StarRocks/starrocks/pull/77018) [#80158](https://github.com/StarRocks/starrocks/pull/80158)
+- `SELECT DISTINCT` ordering by a column that the `DISTINCT` drops is now rejected. [#77217](https://github.com/StarRocks/starrocks/pull/77217)
+- Partition pruning issues: the NULL partition was dropped when pruning with a deduced partition predicate, and `IS NULL` on a partition key was looked up at the type minimum instead of below it. [#77596](https://github.com/StarRocks/starrocks/pull/77596) [#79257](https://github.com/StarRocks/starrocks/pull/79257)
+- Planner failures on a slot with no parent tuple, on order-by hints when the TopN filter probes a column-less slot, on unregistered dict operators in the scalar shuttle, and on an equality filter over a `VARBINARY` column. [#78050](https://github.com/StarRocks/starrocks/pull/78050) [#78527](https://github.com/StarRocks/starrocks/pull/78527) [#79310](https://github.com/StarRocks/starrocks/pull/79310) [#81310](https://github.com/StarRocks/starrocks/pull/81310)
+- Global dictionary issues: the dictionary was not invalidated after fast schema evolution, derived dictionaries were folded incorrectly, relaxed dictionaries were merged in signed byte order, and global dictionary expressions were lost when skew join v2 replaced the shuffle exchanges. [#78599](https://github.com/StarRocks/starrocks/pull/78599) [#78633](https://github.com/StarRocks/starrocks/pull/78633) [#78659](https://github.com/StarRocks/starrocks/pull/78659) [#78672](https://github.com/StarRocks/starrocks/pull/78672)
+- The BE aborted on an out-of-range vector-search query vector, on `DISTINCT` aggregation over a `PERCENTILE` value, on JSON numbers above `INT64_MAX`, and on an `array_generate` range too large to hold. These are now rejected or handled without aborting. [#78658](https://github.com/StarRocks/starrocks/pull/78658) [#78795](https://github.com/StarRocks/starrocks/pull/78795) [#78969](https://github.com/StarRocks/starrocks/pull/78969) [#80205](https://github.com/StarRocks/starrocks/pull/80205)
+- Driver partitioning was not aligned across `EXCEPT`/`INTERSECT` and hash join inputs, bucket shuffle join inputs the sender had already aligned were re-partitioned, and bucket properties were not carried with the partition type of a pipeline source. [#78920](https://github.com/StarRocks/starrocks/pull/78920) [#79769](https://github.com/StarRocks/starrocks/pull/79769) [#80099](https://github.com/StarRocks/starrocks/pull/80099)
+- Compaction crashed with SIGFPE when a vector-index rowset reported a negative `data_disk_size`. [#78959](https://github.com/StarRocks/starrocks/pull/78959)
+- ASOF join temporal conditions that do not compare the two sides are now rejected. [#79049](https://github.com/StarRocks/starrocks/pull/79049)
+- The `generate_series` arguments of the skew-join salt table were in the wrong order. [#79268](https://github.com/StarRocks/starrocks/pull/79268)
+- Spill issues: a failed spill append or partition split was lost, a queued spill data task ran when the spill channel was closed, a spiller's flush-all callback could run twice, and the spillable aggregate source did not guard against a released spiller. [#79457](https://github.com/StarRocks/starrocks/pull/79457) [#80252](https://github.com/StarRocks/starrocks/pull/80252) [#81134](https://github.com/StarRocks/starrocks/pull/81134) [#81199](https://github.com/StarRocks/starrocks/pull/81199)
+- Struct fields of aggregates were rejected in `GROUP BY` checks. [#79649](https://github.com/StarRocks/starrocks/pull/79649)
+- A Java UDAF merge that could not wrap its states returned NULL instead of failing. [#80098](https://github.com/StarRocks/starrocks/pull/80098)
+- Flat JSON issues: compaction did not keep scalar flat JSON sub-columns when it derived its read layout, so every compaction merged flat JSON back into whole JSON, and the path derivation trie was unbounded, which made loading JSON whose key names are data slow and memory-hungry. [#80295](https://github.com/StarRocks/starrocks/pull/80295) [#80316](https://github.com/StarRocks/starrocks/pull/80316)
+- An assertion on `append_selective_to` compared a selection with the wrong column size. [#80324](https://github.com/StarRocks/starrocks/pull/80324)
+- `tokenize()` returned one row for a constant argument instead of one row per input row. [#80337](https://github.com/StarRocks/starrocks/pull/80337)
+- Credentials in task run definitions archived to `task_run_history` are now masked. [#80447](https://github.com/StarRocks/starrocks/pull/80447)
+- `MIN` and `MAX` of a single-column LIST partition column were read off partition definitions and could return a value that no row holds. The previous results were wrong, so results change after the upgrade. [#80558](https://github.com/StarRocks/starrocks/pull/80558)
+- A query failed or crashed the BE when the scan predicate builder folded away the only conjunct on a scanned column, for example `WHERE b > 'X' OR c NOT IN ('Y', NULL)`. [#80572](https://github.com/StarRocks/starrocks/pull/80572)
+- The Iceberg REST catalog user agent is now built without `NodeMgr`, which fixes an NPE on the checkpoint thread. [#80660](https://github.com/StarRocks/starrocks/pull/80660)
+- `map_agg` with a decimal key aborted the BE. [#80673](https://github.com/StarRocks/starrocks/pull/80673)
+- A cast of a constant JSON or VARIANT value to MAP returned a one-row column, so aggregates such as `count()` over it returned wrong values and filters on it could abort the BE. The previous results were wrong, so results change after the upgrade. [#80679](https://github.com/StarRocks/starrocks/pull/80679)
+- With JSON subfield pruning on (the default), functions over `j->'$'` on a flat JSON column returned NULL for every row. The previous results were wrong, so results change after the upgrade. [#80772](https://github.com/StarRocks/starrocks/pull/80772)
+- The brpc future timeout contract was broken, which cancelled every EXPORT shortly after it started. [#80783](https://github.com/StarRocks/starrocks/pull/80783)
+- A memory leak when an agg-state combinator batch-destroyed, and a data race on a min/max runtime filter's bounds. [#81054](https://github.com/StarRocks/starrocks/pull/81054) [#81138](https://github.com/StarRocks/starrocks/pull/81138)
+- Iceberg issues: equality deletes were not scoped to their partition, several read-correctness issues (unknown transforms, ORC field ids, promoted bounds, unknown type, default values), follow-up read issues (unknown transforms in `SHOW CREATE TABLE`, `TIME`/`TIMESTAMPTZ` defaults, missing struct subfields, filters on default columns), reads and inserts on tables with partition evolution, and a column without a write-default was not written as NULL. [#81139](https://github.com/StarRocks/starrocks/pull/81139) [#81257](https://github.com/StarRocks/starrocks/pull/81257) [#81311](https://github.com/StarRocks/starrocks/pull/81311) [#81401](https://github.com/StarRocks/starrocks/pull/81401) [#81362](https://github.com/StarRocks/starrocks/pull/81362)
+- Materialized view (MV) refresh issues: MV partitions affected by a dropped base partition were not refreshed when they fell into a later refresh batch or outside a partial refresh range, and after the MV's version map was reset (for example, by an inactivation, a recreated base table, or `REFRESH ON_CHANGE`), MV partitions over emptied base partitions were not refreshed. Such MVs could keep stale rows, which the next refresh corrects. [#81187](https://github.com/StarRocks/starrocks/pull/81187) [#81192](https://github.com/StarRocks/starrocks/pull/81192)
+- Shared-data Primary Key recover issues: other lookups in the same publish still read the delete vectors that recover discarded, a multi-statement transaction's batch apply was not recovered on a Primary Key inconsistency, and del files inherited by compaction were replayed after recover. These could leave two live rows for one key. [#81204](https://github.com/StarRocks/starrocks/pull/81204) [#81206](https://github.com/StarRocks/starrocks/pull/81206) [#81250](https://github.com/StarRocks/starrocks/pull/81250)
+- `bool_or` did not handle NULLs in its intermediate column when merging, for example when aggregate spill is forced. [#81237](https://github.com/StarRocks/starrocks/pull/81237)
+- The time zone direction of Trino `TIMESTAMP WITH TIME ZONE` literals was swapped. The previous results were wrong, so results change after the upgrade. [#81256](https://github.com/StarRocks/starrocks/pull/81256)
+- The `Can not active materialized view` message was lost when activation failed. [#81258](https://github.com/StarRocks/starrocks/pull/81258)
+- `CAST` from a double or float to `DECIMAL` returned different last digits on aarch64 than on x86. Results on aarch64 change after the upgrade. [#81261](https://github.com/StarRocks/starrocks/pull/81261)
+- `convert_tz` returned an invalid value when the result left the `DATETIME` range. It now returns NULL, so results change after the upgrade. [#81264](https://github.com/StarRocks/starrocks/pull/81264)
+- Concurrent queries failed to re-plan when a shared-data schema change swapped indexes, because `lastSchemaUpdateTime` was bumped too late. [#81363](https://github.com/StarRocks/starrocks/pull/81363)
+- `SELECT` could not be granted on views and materialized views in the Ranger service definition. [#81400](https://github.com/StarRocks/starrocks/pull/81400)
+- `UnionToValuesRule` ignored the order of values outputs when merging a union. [#81420](https://github.com/StarRocks/starrocks/pull/81420)
+
+## 4.0.17
+
+Release Date: October 24, 2026
+
+### Behavior Changes
+
+- Credential values are now masked in the BE `/varz` endpoint, `information_schema.be_configs`, the FE `ADMIN SHOW FRONTEND CONFIG` output and `/variable` endpoint, BE HTTP request logs, and the values echoed back by BE `/api/update_config`, BE `/api/_set_config`, and `ADMIN SET FRONTEND CONFIG`. [#80040](https://github.com/StarRocks/starrocks/pull/80040) [#80097](https://github.com/StarRocks/starrocks/pull/80097) [#80203](https://github.com/StarRocks/starrocks/pull/80203) [#80280](https://github.com/StarRocks/starrocks/pull/80280) [#80444](https://github.com/StarRocks/starrocks/pull/80444) [#80492](https://github.com/StarRocks/starrocks/pull/80492)
+- Sensitive query parameters are no longer written to the request URIs that the HTTP layer logs, and request URIs are sanitized with the same query parser as the actions that serve them. [#80515](https://github.com/StarRocks/starrocks/pull/80515) [#80461](https://github.com/StarRocks/starrocks/pull/80461)
+- Values shown in the FE web console (shared table renderer, `/query`, `/system`, and admin- and host-provided values) are now HTML-encoded, and the `/system` page looks up the raw proc path. [#80565](https://github.com/StarRocks/starrocks/pull/80565) [#80582](https://github.com/StarRocks/starrocks/pull/80582) [#80639](https://github.com/StarRocks/starrocks/pull/80639) [#80648](https://github.com/StarRocks/starrocks/pull/80648) [#80656](https://github.com/StarRocks/starrocks/pull/80656)
+- The FE `/dump`, `/dump_starmgr`, and `/service_id` endpoints now apply an admin check. [#80701](https://github.com/StarRocks/starrocks/pull/80701) [#80749](https://github.com/StarRocks/starrocks/pull/80749)
+- `lookup_string` now runs its internal query with the caller's identity and escapes its arguments to prevent SQL injection. [#79959](https://github.com/StarRocks/starrocks/pull/79959) [#79991](https://github.com/StarRocks/starrocks/pull/79991)
+- The tablet metadata dump endpoint `/api/cloudnative/dump_tablet_metadata` is restricted to metadata already present in the local cache of the selected CN. [#78449](https://github.com/StarRocks/starrocks/pull/78449)
+- The default value of the BE configuration `spill_max_dir_bytes_ratio` is lowered from `0.8` to `0.5`, so spill on a disk shared with `storage_root_path` is limited to 50% of the disk capacity. [#80189](https://github.com/StarRocks/starrocks/pull/80189)
+- Explicit `CAST(x AS CHAR(N))` now truncates the result to the first `N` characters, consistent with MySQL. [#75909](https://github.com/StarRocks/starrocks/pull/75909)
+- `yearweek(str_to_date('0000-01-00', '%Y-%m-%d'))` and similar inputs with a zero month or day now return `NULL` instead of crashing the BE in ASAN/debug builds. [#78358](https://github.com/StarRocks/starrocks/pull/78358)
+- A `SHOW` statement whose `LIMIT` offset is past the end of the result now returns no rows. [#79764](https://github.com/StarRocks/starrocks/pull/79764)
+- `SHOW ALTER TABLE OPTIMIZE ... ORDER BY` now resolves the column against the columns of its own result instead of those of `SHOW ALTER TABLE COLUMN`. [#79687](https://github.com/StarRocks/starrocks/pull/79687)
+- `SHOW` statements backed by proc directories now check that each row's width matches the column headers. [#79619](https://github.com/StarRocks/starrocks/pull/79619)
+- `sys.fe_memory_usage` is now populated by collecting memory usage when queried instead of reading an empty map. [#79809](https://github.com/StarRocks/starrocks/pull/79809)
+- `COM_STMT_CLOSE` now reads the statement ID in little-endian order, so closed prepared statements are released from the connection instead of being retained. [#79860](https://github.com/StarRocks/starrocks/pull/79860)
+- A `custom_query_id` set through a `SET_VAR` hint is now recorded in the audit log. [#79871](https://github.com/StarRocks/starrocks/pull/79871)
+- NGRAMBF pushdown is disabled for `NOT`, so `NOT LIKE` no longer drops pages that satisfy the predicate. [#79243](https://github.com/StarRocks/starrocks/pull/79243)
+- The transaction stream load endpoint now rejects a non-boolean `partial_update` header instead of treating it as `false`. [#79350](https://github.com/StarRocks/starrocks/pull/79350)
+- A non-positive `compact_threads` value is now rejected instead of crashing the CN. [#79641](https://github.com/StarRocks/starrocks/pull/79641)
+- Dropping a Primary Key tablet no longer increments `primary_key_table_error_state_total`. [#79558](https://github.com/StarRocks/starrocks/pull/79558)
+- With `enable_short_circuit`, a point lookup whose `IN` list repeats a key now returns the row once. [#80318](https://github.com/StarRocks/starrocks/pull/80318)
+- Bloom filter columns of unsupported types are now rejected when the column type is changed, instead of failing the schema change later. [#80871](https://github.com/StarRocks/starrocks/pull/80871)
+- An analyze job now keeps collecting the remaining tables after one table fails, instead of ending the round at the first failure. [#81028](https://github.com/StarRocks/starrocks/pull/81028)
+- Materialized view (MV) behavior changes: `lastRefreshTime` is logged instead of recomputed on replay; the version-map repair is no longer skipped by the physical partition id lookup; list-partition drift is compared against the live table; MV partitions that outlived a dropped base partition are refreshed; the legacy MV task `postRun` is ignored during refresh; and adaptive partition refresh supports cloud-native tables. [#78467](https://github.com/StarRocks/starrocks/pull/78467) [#78469](https://github.com/StarRocks/starrocks/pull/78469) [#78470](https://github.com/StarRocks/starrocks/pull/78470) [#79057](https://github.com/StarRocks/starrocks/pull/79057) [#79943](https://github.com/StarRocks/starrocks/pull/79943) [#80270](https://github.com/StarRocks/starrocks/pull/80270)
+- GCS Broker Load with an inline service account key now works with gcs-connector 3.x. [#78649](https://github.com/StarRocks/starrocks/pull/78649)
+- Failed multi-table transaction stream load commits now report their errors correctly. [#80351](https://github.com/StarRocks/starrocks/pull/80351)
+- The LDAP group provider stays usable after an FE restart and when Active Directory returns referrals. [#80361](https://github.com/StarRocks/starrocks/pull/80361)
+- A broken Ranger audit configuration no longer fails catalog access, and the ZooKeeper classes that Solr audit needs are shipped with the FE. [#81075](https://github.com/StarRocks/starrocks/pull/81075) [#77294](https://github.com/StarRocks/starrocks/pull/77294)
+- Standalone vector index files are now copied during rowset migration. [#80391](https://github.com/StarRocks/starrocks/pull/80391)
+- Peer cache data is now copied to the output when `datacache_block_buffer_enable` is `false`, and memory cache writes into free space are accepted regardless of the evict probability. [#80438](https://github.com/StarRocks/starrocks/pull/80438) [#80542](https://github.com/StarRocks/starrocks/pull/80542)
+- Primary Key compaction no longer overflows the row source mask when there are more than 32,767 sources. [#80472](https://github.com/StarRocks/starrocks/pull/80472)
+- Internal statistics DML now binds its own context, so `DROP STATS` in an external catalog session no longer reports `Unknown database '_statistics_'`. [#80473](https://github.com/StarRocks/starrocks/pull/80473)
+- Driver capacity is now reserved before drivers and operators are instantiated, so a fragment that exceeds the limit is rejected before it allocates them. [#80495](https://github.com/StarRocks/starrocks/pull/80495)
+- `hasDelete` is now restored when visible DELETE transactions are applied. [#80592](https://github.com/StarRocks/starrocks/pull/80592)
+- The FE brpc client now uses `com.starrocks:jprotobuf-rpc-core`, so an `OutOfMemoryError` no longer leaves event loops dead and makes `exec_plan_fragment` requests wait for their full timeout. [#80684](https://github.com/StarRocks/starrocks/pull/80684)
+- Heavy expressions that depend on each other are no longer pushed down. [#80710](https://github.com/StarRocks/starrocks/pull/80710)
+- `/greplog` now supports year-prefixed glog entries. [#80990](https://github.com/StarRocks/starrocks/pull/80990)
+
+### Improvements
+
+- A table can now opt out of automatic statistics collection. [#81027](https://github.com/StarRocks/starrocks/pull/81027)
+- A fragment's plan is now serialized once for all of its instance requests. [#80716](https://github.com/StarRocks/starrocks/pull/80716)
+
+### Bug fixes
+
+The following issues have been fixed:
+
+- Materialized view refresh issues: partition cache in Paimon did not distinguish tables, which caused wrong results when an MV refresh covered multiple tables. [#61763](https://github.com/StarRocks/starrocks/pull/61763)
+- Materialized view issues involving MV version maps, base-table partition churn, batched refresh, inactivation journaling, task scheduling, lock timeouts, shared-data base partition versions, `TRUE` transparent rewrite, and archived task run history. [#79945](https://github.com/StarRocks/starrocks/pull/79945) [#80893](https://github.com/StarRocks/starrocks/pull/80893) [#80944](https://github.com/StarRocks/starrocks/pull/80944) [#81030](https://github.com/StarRocks/starrocks/pull/81030) [#81033](https://github.com/StarRocks/starrocks/pull/81033) [#81034](https://github.com/StarRocks/starrocks/pull/81034) [#81036](https://github.com/StarRocks/starrocks/pull/81036) [#81088](https://github.com/StarRocks/starrocks/pull/81088)
+- A query could fail with `Vectorized engine does not support the operator, node_type: 0` because an MV rewrite left an aggregate in a projection. [#79611](https://github.com/StarRocks/starrocks/pull/79611)
+- Metadata lock races and gaps in the planner, `ALTER VIEW`, `INSERT OVERWRITE`, MV refresh, and other FE metadata paths. [#80784](https://github.com/StarRocks/starrocks/pull/80784) [#80786](https://github.com/StarRocks/starrocks/pull/80786) [#80891](https://github.com/StarRocks/starrocks/pull/80891) [#80892](https://github.com/StarRocks/starrocks/pull/80892) [#80943](https://github.com/StarRocks/starrocks/pull/80943) [#81037](https://github.com/StarRocks/starrocks/pull/81037)
+- `information_schema.views` queries failed when Ranger authorization was enabled because of a database-wide read lock. [#78344](https://github.com/StarRocks/starrocks/pull/78344)
+- A Primary Key table column check failed to account for a generated column. [#69054](https://github.com/StarRocks/starrocks/pull/69054)
+- Iceberg issues: decimal manifest bounds are now encoded with the minimum-length two's-complement form; time travel is kept when the SQL dialect is Trino; a table cache refresh no longer overwrites a concurrent invalidation; the metadata cache executor and REST catalog are closed on shutdown; and a nested REST namespace dropped during listing is skipped. [#78456](https://github.com/StarRocks/starrocks/pull/78456) [#79171](https://github.com/StarRocks/starrocks/pull/79171) [#79968](https://github.com/StarRocks/starrocks/pull/79968) [#80598](https://github.com/StarRocks/starrocks/pull/80598) [#80712](https://github.com/StarRocks/starrocks/pull/80712) [#80846](https://github.com/StarRocks/starrocks/pull/80846)
+- Hive issues: `INSERT` no longer misses source rows and `SELECT *` no longer drops resource-mapping Hive columns. [#81032](https://github.com/StarRocks/starrocks/pull/81032)
+- Data-driven allocations in the Parquet, ORC, and CSV read paths are now bounded by the query memory limit. [#78573](https://github.com/StarRocks/starrocks/pull/78573)
+- Parquet nested type edge cases in schema resolution, inference, writer, and reader, and ORC `TINYINT` min/max statistics on platforms with unsigned `char`. [#80085](https://github.com/StarRocks/starrocks/pull/80085) [#81086](https://github.com/StarRocks/starrocks/pull/81086)
+- CSV files are no longer split into byte ranges when `enclose` or `escape` is set. [#80386](https://github.com/StarRocks/starrocks/pull/80386)
+- `INSERT INTO FILES` now allows duplicate output column names when unloading to CSV. [#79897](https://github.com/StarRocks/starrocks/pull/79897)
+- `INSERT OVERWRITE` now reports a clear error when a source partition is gone at commit. [#79902](https://github.com/StarRocks/starrocks/pull/79902)
+- JSON extended columns are no longer registered on the shared catalog table, which could crash the BE and corrupt catalog state during `INSERT ... SELECT` and MV refresh. [#78611](https://github.com/StarRocks/starrocks/pull/78611)
+- A corrupted local cache is now dropped when a shared-data txn log read hits corruption. [#78733](https://github.com/StarRocks/starrocks/pull/78733)
+- A GTID and partition version epoch are now generated only on the leader FE. [#78799](https://github.com/StarRocks/starrocks/pull/78799)
+- Shared buffer reuse after failed remote reads, and the filesystem connection on cache eviction. [#79965](https://github.com/StarRocks/starrocks/pull/79965) [#80087](https://github.com/StarRocks/starrocks/pull/80087)
+- BE or CN crashes and hangs: a cancelled spillable hash join probe, a cancelled load spill merge task that left the BE unable to exit, `CUBE` with an only-null constant group-by key, `MemSpaceMonitor` on BE startup failure, `convert_hash_set_to_chunk` read overflow, a hash join partition outgrowing 32-bit binary offsets, a lost sink wake-up in local exchange, a Primary Key `get_compaction_status` race, and a leaked `MultiGet` index block iterator. [#79085](https://github.com/StarRocks/starrocks/pull/79085) [#79360](https://github.com/StarRocks/starrocks/pull/79360) [#79499](https://github.com/StarRocks/starrocks/pull/79499) [#79691](https://github.com/StarRocks/starrocks/pull/79691) [#80709](https://github.com/StarRocks/starrocks/pull/80709) [#80489](https://github.com/StarRocks/starrocks/pull/80489) [#80547](https://github.com/StarRocks/starrocks/pull/80547) [#80167](https://github.com/StarRocks/starrocks/pull/80167) [#79380](https://github.com/StarRocks/starrocks/pull/79380)
+- `EvHttpServer` closed unrelated file descriptors on shutdown. [#79699](https://github.com/StarRocks/starrocks/pull/79699)
+- A memtable now counts only the rows it receives toward its row limit. [#79705](https://github.com/StarRocks/starrocks/pull/79705)
+- `QueryCumulativeCpuTime` and `QuerySpillBytes` were counted once per fragment instance. [#79774](https://github.com/StarRocks/starrocks/pull/79774)
+- A Primary Key distinct rewrite no longer drops other aggregates. [#79895](https://github.com/StarRocks/starrocks/pull/79895)
+- An outer join is converted, and filters and join predicates are kept, correctly in the presence of NULL rejection, `LIMIT`, top-n, window, `ASOF` join, and join reorder. [#79974](https://github.com/StarRocks/starrocks/pull/79974) [#80303](https://github.com/StarRocks/starrocks/pull/80303) [#80510](https://github.com/StarRocks/starrocks/pull/80510) [#80511](https://github.com/StarRocks/starrocks/pull/80511)
+- NULL-passing runtime filters are no longer pushed below `RepeatNode` on nulled grouping keys. [#80051](https://github.com/StarRocks/starrocks/pull/80051)
+- Window function errors are now checked before an analytic result chunk is published. [#81022](https://github.com/StarRocks/starrocks/pull/81022)
+- Cardinality estimation of join and range predicates. [#80242](https://github.com/StarRocks/starrocks/pull/80242)
+- Statistics issues: unloaded or failed statistics are no longer cached as no statistics, `AnalyzeMgr.clearStalePartitionStats` no longer throws `IllegalStateException` when no table needs cleaning, and a connector query-triggered analyze no longer leaks a running task. [#80236](https://github.com/StarRocks/starrocks/pull/80236) [#80265](https://github.com/StarRocks/starrocks/pull/80265) [#80329](https://github.com/StarRocks/starrocks/pull/80329)
+- A finished transaction is enqueued only once in `finalStatusTransactionStateDeque`, and 0-row commits no longer count the whole table as loaded rows. [#79988](https://github.com/StarRocks/starrocks/pull/79988) [#80182](https://github.com/StarRocks/starrocks/pull/80182)
+- `information_schema.columns` with `LIMIT` is now answered from the queried catalog. [#80448](https://github.com/StarRocks/starrocks/pull/80448)
+- `CANCEL ALTER TABLE ROLLUP` without ids now cancels all rollup jobs. [#80450](https://github.com/StarRocks/starrocks/pull/80450)
+- The brpc future timeout contract is restored. [#80783](https://github.com/StarRocks/starrocks/pull/80783)
+- The primary index cache is now resized correctly by `update_memory_limit_percent`. [#81067](https://github.com/StarRocks/starrocks/pull/81067)
+- Upgraded StarOS and starlet to v4.0.9. [#80376](https://github.com/StarRocks/starrocks/pull/80376)
+- Fixed a ZooKeeper version conflict. [#79718](https://github.com/StarRocks/starrocks/pull/79718)
+- Security vulnerabilities fixed by bumping dependencies: ZooKeeper to 3.8.7 and 3.9.6, the broker Tomcat to 9.0.121, BouncyCastle to 1.86, jackson to 2.21.7, zstd-jni to 1.5.7-15, parquet to 1.18.1, and lz4-java to 1.11.4. [#79707](https://github.com/StarRocks/starrocks/pull/79707) [#79719](https://github.com/StarRocks/starrocks/pull/79719) [#80248](https://github.com/StarRocks/starrocks/pull/80248) [#80319](https://github.com/StarRocks/starrocks/pull/80319)
 
 ## 4.0.16
 

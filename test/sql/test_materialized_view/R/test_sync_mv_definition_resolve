@@ -1,0 +1,129 @@
+-- name: test_sync_mv_definition_resolve
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (k int, dt datetime, d decimal(10, 4), s varchar(20), c smallint, st struct<a int, b varchar(10)> not null) duplicate key(k) distributed by hash(k) buckets 1 properties('replication_num' = '1');
+-- result:
+-- !result
+insert into t values (1, '2024-03-05 10:20:30', 1.238, 'a', 7, row(1, 'p'));
+-- result:
+-- !result
+set sql_mode = 'PIPES_AS_CONCAT';
+-- result:
+-- !result
+create materialized view mv_expr as select k, date_trunc('day', dt) as dt_day, round(d, 2) as d_round, truncate(d, 2) as d_trunc, s || 'x' as s_x, c + 1 as c_inc from t;
+-- result:
+-- !result
+function: wait_materialized_view_finish()
+-- result:
+None
+-- !result
+set sql_mode = 'ONLY_FULL_GROUP_BY';
+-- result:
+-- !result
+create materialized view mv_struct as select k, st.a as sa from t;
+-- result:
+-- !result
+function: wait_materialized_view_finish()
+-- result:
+None
+-- !result
+insert into t values (2, '2024-03-06 23:59:59', 0.29, 'bc', -3, row(null, 'q'));
+-- result:
+-- !result
+[ORDER]select k, mv_dt_day, mv_d_round, mv_d_trunc, mv_s_x, mv_c_inc from mv_expr [_SYNC_MV_] order by k;
+-- result:
+1	2024-03-05 00:00:00	1.24	1.23	ax	8
+2	2024-03-06 00:00:00	0.29	0.29	bcx	-2
+-- !result
+[ORDER]select * from mv_struct [_SYNC_MV_] order by k;
+-- result:
+1	1
+2	None
+-- !result
+[ORDER]select k, st.a from t where st.a is null or st.a > 0 order by k;
+-- result:
+1	1
+2	None
+-- !result
+alter table t modify column c int;
+-- result:
+E: (1064, 'Can not change schema: it changes the type of column mv_c_inc of synchronous materialized view mv_expr from INT to BIGINT. Drop the materialized view first.')
+-- !result
+alter table t rename column c to c2;
+-- result:
+[REGEX].*Can not rename the column c, because the column is used in the synchronous materialized view mv_expr with the define expr:.*please drop the materialized view first.*
+-- !result
+alter table t add column mv_s_x varchar(20);
+-- result:
+E: (1064, 'Can not change schema: column mv_s_x would hide column mv_s_x of synchronous materialized view mv_expr. Drop the materialized view first.')
+-- !result
+show materialized views like 'mv_expr';
+-- result:
+[REGEX].*\tmv_expr\tSYNC\ttrue\t.*
+-- !result
+show materialized views like 'mv_struct';
+-- result:
+[REGEX].*\tmv_struct\tSYNC\ttrue\t.*
+-- !result
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_sync_mv_definition_resolve_multi_fe @multi_fe
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table t (k int, d decimal(10, 4), s varchar(20), c smallint, w int) duplicate key(k) distributed by hash(k) buckets 1 properties('replication_num' = '1');
+-- result:
+-- !result
+set sql_mode = 'PIPES_AS_CONCAT';
+-- result:
+-- !result
+create materialized view mv_expr as select k, truncate(d, 2) as d_trunc, s || 'x' as s_x, c + 1 as c_inc from t;
+-- result:
+-- !result
+function: wait_materialized_view_finish()
+-- result:
+None
+-- !result
+set sql_mode = 'ONLY_FULL_GROUP_BY';
+-- result:
+-- !result
+alter table t drop column w;
+-- result:
+-- !result
+[UC]function: wait_alter_table_finish()
+insert into t values (1, 0.29, 'a', 7), (2, 1.238, 'bc', -3);
+-- result:
+-- !result
+other_fe: sync;
+-- result:
+-- !result
+other_fe: [ORDER]select k, mv_d_trunc, mv_s_x, mv_c_inc from mv_expr [_SYNC_MV_] order by k;
+-- result:
+1	0.29	ax	8
+2	1.23	bcx	-2
+-- !result
+[ORDER]select k, mv_d_trunc, mv_s_x, mv_c_inc from mv_expr [_SYNC_MV_] order by k;
+-- result:
+1	0.29	ax	8
+2	1.23	bcx	-2
+-- !result
+other_fe: show materialized views like 'mv_expr';
+-- result:
+[REGEX].*\tmv_expr\tSYNC\ttrue\t.*
+-- !result
+show materialized views like 'mv_expr';
+-- result:
+[REGEX].*\tmv_expr\tSYNC\ttrue\t.*
+-- !result
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP

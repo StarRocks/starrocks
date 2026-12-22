@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "StarRocks で新しいテーブルを作成します。"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # CREATE TABLE
@@ -201,6 +202,26 @@ col_name col_type [agg_type] [NULL | NOT NULL] [DEFAULT "default_value"] [AUTO_I
 - HLL (1～16385バイト): HLL型の場合、長さやデフォルト値を指定する必要はありません。長さはデータ集計に応じてシステム内で制御されます。HLLカラムは、[hll_union_agg](../../sql-functions/aggregate-functions/hll_union_agg.md)、[Hll_cardinality](../../sql-functions/scalar-functions/hll_cardinality.md)、[hll_hash](../../sql-functions/scalar-functions/hll_hash.md)によってのみクエリまたは使用できます。
 
 - BITMAP: ビットマップ型は、長さやデフォルト値を指定する必要がありません。符号なしのbigint数値のセットを表します。最大の要素は2^64 - 1まで可能です。
+
+#### 実験的なネイティブ GEO 列
+
+分離された shared-nothing または shared-data の OLAP テストクラスターで、FE の起動前に `fe.conf` の [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) を `true` に設定します。互換性のある FE と BE または CN のビルドを使用してください。`INSERT VALUES` と `INSERT SELECT` でネイティブ GEO 値を書き込む例については、[INSERT](../loading_unloading/INSERT.md) を参照してください。ストレージのライフサイクルと、異なるバージョンが混在する環境での互換性は、引き続きこの実験機能の対象外です。
+
+DUPLICATE KEY テーブルの NULL 許容スカラー値列をサポートします。`DEFAULT NULL` を指定するか、デフォルト値を省略してください。`GEOGRAPHY` は球面の辺と `OGC:CRS84` を使用し、`GEOMETRY('<CRS>')` は平面の辺を使用し、明示した CRS 識別子を ASCII の大文字で保存します。GEO 列をキー列、ソート列、パーティション列、分散列、インデックス列（ブルームフィルターを含む）、生成列には使用できません。CTAS、CREATE TABLE LIKE、ALTER ADD/MODIFY COLUMN、およびネストされた GEO 列は対象外です。
+
+```SQL
+CREATE TABLE locations (
+    id BIGINT NOT NULL,
+    location GEOGRAPHY NULL,
+    shape GEOMETRY('EpSg:03857') NULL,
+    custom_shape GEOMETRY('Local:City') NULL DEFAULT NULL
+)
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ("replication_num" = "1");
+```
+
+たとえば、`EpSg:03857` は `EPSG:03857`（SRID は 3857）、`Local:City` は `LOCAL:CITY`（SRID なし）として保存されます。`EPSG:03857` と `EPSG:3857` は別の識別子です。`EPSG:4326` と `OGC:CRS84` も別の識別子です。
 
 ### `agg_type`
 
@@ -795,7 +816,7 @@ PROPERTIES (
 )
 ```
 
-- `storage_volume`: 作成するクラウドネイティブテーブルを保存するために使用されるストレージボリュームの名前。このプロパティが指定されていない場合、デフォルトのストレージボリュームが使用されます。このプロパティはv3.1以降でサポートされています。
+- `storage_volume`: 作成するクラウドネイティブテーブルを保存するために使用されるストレージボリュームの名前。このプロパティが指定されていない場合、データベースのストレージボリュームが使用されます。データベースにストレージボリュームが設定されていない場合は、デフォルトのストレージボリュームが使用されます。このプロパティはv3.1以降でサポートされています。
 
 - `datacache.enable`: ローカルディスクキャッシュを有効にするかどうか。デフォルト: `true`。
 
@@ -806,7 +827,7 @@ PROPERTIES (
 ローカルディスクキャッシュを有効にするには、BE構成項目`storage_root_path`でディスクのディレクトリを指定する必要があります。
 :::
 
-- `datacache.partition_duration`: ホットデータの有効期間。ローカルディスクキャッシュが有効になっている場合、すべてのデータはキャッシュにロードされます。キャッシュがいっぱいになると、StarRocksは最近使用頻度の低いデータをキャッシュから削除します。クエリが削除されたデータをスキャンする必要がある場合、StarRocksはそのデータが有効期間内にあるかどうかを確認します。データが期間内にある場合、StarRocksはそのデータを再度キャッシュにロードします。データが期間内にない場合、StarRocksはそれをキャッシュにロードしません。このプロパティは文字列値であり、`YEAR`、`MONTH`、`DAY`、`HOUR`などの単位で指定できます（例: `7 DAY`、`12 HOUR`）。指定されていない場合、すべてのデータはホットデータとしてキャッシュされます。
+- `datacache.partition_duration`: ホットパーティションの時間範囲で、現在時刻からさかのぼって計算されます。DATE または DATETIME 列でパーティション化されたテーブルでは、クエリがパーティションをスキャンする際、そのパーティションの範囲がこの時間範囲と重なる場合（List パーティションの場合は、パーティション値がこの時間範囲内にある場合）にのみ、StarRocksはスキャンしたデータをキャッシュに投入します。その他のパーティションへのクエリは、すでにキャッシュされているデータは読み取りますが、キャッシュには投入せず、メモリ上の Page Cache も使用しません。このプロパティはクエリ時にパーティションの境界に基づいて判定され、データのロード時刻には基づきません。また、すでにキャッシュされているデータを削除することはありません。単一の DATE または DATETIME 列で Range パーティション化されたテーブル、または DATE または DATETIME 列で List パーティション化されたテーブル以外には効果がありません。このプロパティは `<数値> <単位>` 形式の文字列値であり、単位には `YEAR`、`MONTH`、`WEEK`、`DAY`、`HOUR`、`MINUTE`、`SECOND`（大文字と小文字を区別せず、単数形・複数形のどちらも可）を指定できます（例: `7 DAY`、`12 HOUR`）。`1 DAY 12 HOUR` のように複数の組を組み合わせることができますが、`YEAR`、`MONTH`、`WEEK` を `HOUR`、`MINUTE`、`SECOND` と組み合わせることはできません。指定されていない場合、すべてのパーティションへのクエリがキャッシュに投入します。
 
   :::note
 このプロパティは、`datacache.enable`が`true`に設定されている場合にのみ利用可能です。
@@ -870,6 +891,8 @@ Fast Schema Evolution v2が有効になっているクラウドネイティブ�
 ### ベースコンパクションの禁止
 
 `base_compaction_forbidden_time_ranges`: テーブルのベースコンパクションを制限する時間範囲。具体的な動作は、以下に示すテーブルのアーキテクチャとコンパクションポリシーによって異なります。このプロパティはv3.2.13以降でサポートされています。
+
+**バージョンの適用範囲:** v3.2.13 は共有なしの非主キーテーブルでこのプロパティを利用できるようになったバージョンであり、共有データの対応開始バージョンではありません。4.1 系列では共有データテーブルに設定できず、FE が設定を拒否します。以下の共有データの動作は v4.2 からサポートされています。このプロパティは自動 Base Compaction の禁止時間帯を指定し、対応バージョンでは手動の `ALTER TABLE ... COMPACT` が制限を回避します。[共有データ Base Compaction のバージョン別のサポート](../../../administration/management/compaction.md#primary-key-base-compaction-versions)を参照してください。
 
 共有データの主キーテーブルと、Base and Cumulative ポリシーを使用する非主キーテーブルでは、自動コンパクションの開始時にこの時間範囲を確認し、ベースコンパクションを制限します。禁止時間帯にも累積コンパクションは実行できます。Size Tiered ポリシーを使用する非主キーテーブルでは、削除バージョン数のしきい値によるベースコンパクションの強制だけを無効にします。通常のレベル選択では、禁止時間帯にも最も古いレベルが選ばれる場合があります。BE/CN パラメータ `base_compaction_interval_seconds_since_last_operation` は、最小間隔が経過するまで同じ制限を適用します。手動の `ALTER TABLE ... COMPACT` はこれらの制限を上書きします。
 
@@ -952,6 +975,22 @@ PROPERTIES (
 - `flat_json.null.factor` (オプション): 列内のNULL値の割合のしきい値。NULL値の割合がこのしきい値よりも高い場合、その列はFlat JSONによって抽出されません。このパラメータは、`flat_json.enable`が`true`に設定されている場合にのみ有効です。デフォルト値: `0.3`。
 - `flat_json.sparsity.factor` (オプション): 同名の列の割合のしきい値。同名の列の割合がこの値よりも低い場合、その列はFlat JSONによって抽出されません。このパラメータは、`flat_json.enable`が`true`に設定されている場合にのみ有効です。デフォルト値: `0.3`。
 - `flat_json.column.max` (オプション): Flat JSONによって抽出できるサブフィールドの最大数。このパラメータは、`flat_json.enable`が`true`に設定されている場合にのみ有効です。デフォルト値: `100`。
+
+### 範囲ベースの分散を使用するテーブルのタブレット目標サイズ
+
+このプロパティは v4.2.1 以降でサポートされています。
+
+*範囲ベースの分散を使用するテーブルでのみ利用できます*
+
+プロパティ `tablet_reshard_target_size` を設定すると、範囲ベースの分散を使用するテーブルに独自のタブレット目標サイズを指定できます。同じ名前の FE 設定 `tablet_reshard_target_size` が正の値の場合、このテーブルでは、タブレットの自動分割と自動統合にその設定ではなくこの値が使用されます。単位: バイト。値は正の整数である必要があります。
+
+```SQL
+PROPERTIES (
+    "tablet_reshard_target_size" = "4294967296"
+)
+```
+
+このプロパティにデフォルト値はなく、設定しない場合は FE 設定 `tablet_reshard_target_size` に従います。範囲ベースの分散を使用しないテーブルに設定すると、`tablet_reshard_target_size is only supported for range-distributed tables` というエラーになります。このプロパティは [ALTER TABLE](ALTER_TABLE.md) で変更または削除できます。詳細については、[データ分散 - タブレットの目標サイズ](../../../table_design/data_distribution/Data_distribution.md#タブレットの目標サイズ)を参照してください。
 
 ### 統計情報の自動収集で特定のテーブルをスキップする
 

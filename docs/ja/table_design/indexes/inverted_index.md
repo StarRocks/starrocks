@@ -3,6 +3,7 @@ displayed_sidebar: docs
 description: "StarRocks v3.3 以降の全文転置インデックスはテキストを単語に分割してキーワード検索を加速します。"
 toc_max_heading_level: 4
 sidebar_position: 50
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 import Beta from '../../_assets/commonMarkdown/_beta.mdx'
@@ -29,7 +30,7 @@ StarRocksは、基盤となるデータを列ごとに整理されたデータ�
 
 ### 全文転置インデックスの作成
 
-全文転置インデックスを作成する前に、FE構成項目`enable_experimental_gin`を有効にする必要があります。
+v4.2.0 では、全文転置インデックスを作成する前に、FE 構成項目 `enable_experimental_gin` を有効にする必要があります。v4.2.1 以降、この構成項目は削除されており、この手順は不要です。
 
 ```sql
 ADMIN SET FRONTEND CONFIG ("enable_experimental_gin" = "true");
@@ -179,6 +180,8 @@ NULL を許可するインデックス列では、値が `NULL` の行は `NOT M
   MySQL [example_db]> SELECT * FROM t WHERE t.value MATCH "starrocks ";
   Empty set (0.02 sec)
   ```
+
+- 組み込み実装（`imp_lib` = `builtin`）で `parser` が `english` の転置インデックスでは、`MATCH` キーワード中の「`_`」は任意の 1 文字に一致します。英語パーサーで分割された単語は英字と数字だけで構成され、「`_`」を含みません。例えば、`MATCH "c_che"` は単語 `cache` と `c4che` に一致します。その他のパーサーでは、「`_`」は文字「`_`」そのものにのみ一致します。
 
 - 全文転置インデックスの構築に英語または多言語のトークン化が使用されている場合、全文転置インデックスが実際に保存される際には、大文字の英単語は小文字に変換されます。したがって、クエリ時には、全文転置インデックスを利用してデータ行を特定するために、キーワードは大文字ではなく小文字にする必要があります。
 

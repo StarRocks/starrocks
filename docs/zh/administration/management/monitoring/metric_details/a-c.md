@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 hide_table_of_contents: true
 description: "Alphabetical a - c"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # 指标 a 到 c
@@ -13,7 +14,7 @@ description: "Alphabetical a - c"
 - [异步物化视图指标](../metrics-materialized_view.md)
 - [存算分离仪表盘指标和 Starlet 仪表盘指标](../metrics-shared-data.md)
 
-有关如何为 StarRocks 集群构建监控服务的更多信息，请参阅 [监控和告警](../monitoring.md)。
+有关如何为 StarRocks 集群构建监控服务的更多信息，请参阅 [监控和告警](../prometheus_grafana.md)。
 
 :::
 
@@ -430,6 +431,14 @@ description: "Alphabetical a - c"
 
 - 单位：计数
 - 描述：内存块分配/缓存指标。
+
+## `cleanup_failed_total`
+
+- 单位：计数
+- 类型：Counter
+- 标签：
+  - `module`（`txn`）
+- 描述：定期清理历史对象时发生的失败次数。`module="txn"` 时，每个未能清理的已结束事务计 1 次，每个清理被中断的数据库计 1 次。每个 FE 只统计自身的失败。该值增长表明清理过程出现错误，可在 FE 日志中查看原因。
 
 ## `clone_mem_bytes`
 

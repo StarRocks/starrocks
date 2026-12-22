@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 description: "v3.4.1以降、SSL で暗号化されたセキュア接続をサポートしてエンドポイント認証とデータ暗号化を提供します。"
 sidebar_position: 40
+products: [oss, enterprise, anywhere]
 ---
 
 # SSL 認証
@@ -86,6 +87,10 @@ JDBC 接続の場合は、以下のオプションを追加します：
 useSSL=true
 verifyServerCertificate=false
 ```
+
+## TLS 鍵交換の設定 {#configure-tls-key-exchange}
+
+FE パラメータ `ssl_named_groups` を使用して、FE が TLS 接続で受け入れる鍵交換グループを制限できます。FE で脆弱なアルゴリズムを排除する方法については、[FE ノードの TLS 強化](./tls_hardening.md) を参照してください。
 
 ## SSL 認証を無効にする
 

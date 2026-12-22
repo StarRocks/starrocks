@@ -245,7 +245,11 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
     public void testTPCDS78() throws Exception {
         // check outer join with isNull predicate on inner table
         // The estimate cardinality of join should not be 0.
-        Pair<QueryDumpInfo, String> replayPair = getCostPlanFragment(getDumpInfoFromFile("query_dump/tpcds78"), SV);
+        // Checked with OuterJoinSemiJoinReductionRule off: its CTEs renumber the nodes and columns asserted below.
+        SessionVariable sv = new SessionVariable();
+        sv.setEnableGlobalLateMaterialization(false);
+        sv.setEnableOuterJoinSemiJoinReduction(false);
+        Pair<QueryDumpInfo, String> replayPair = getCostPlanFragment(getDumpInfoFromFile("query_dump/tpcds78"), sv);
         Assertions.assertTrue(replayPair.second.contains("3:HASH JOIN\n"
                 + "  |  join op: LEFT OUTER JOIN (BUCKET_SHUFFLE)\n"
                 + "  |  equal join conjunct: [2: ss_ticket_number, INT, false] = [25: sr_ticket_number, INT, true]\n"
@@ -1069,7 +1073,7 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
                     "  |----28:EXCHANGE\n" +
                     "  |    \n" +
                     "  18:Project\n" +
-                    "  |  <slot 621> : 621: mock_189\n" +
+                    "  |  <slot 622> : 622: mock_189\n" +
                     "  |  \n" +
                     "  17:HASH JOIN\n" +
                     "  |  join op: INNER JOIN (PARTITIONED)\n" +
@@ -1089,10 +1093,10 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
                     "    UNPARTITIONED\n" +
                     "\n" +
                     "  27:Project\n" +
-                    "  |  <slot 603> : array_contains(625: array_agg, dict_encode('asdfasdfasdf', 625))\n" +
+                    "  |  <slot 603> : array_contains(626: array_agg, dict_encode('asdfasdfasdf', 626))\n" +
                     "  |  \n" +
                     "  26:AGGREGATE (merge finalize)\n" +
-                    "  |  output: array_agg(625: array_agg)\n" +
+                    "  |  output: array_agg(626: array_agg)\n" +
                     "  |  group by: \n" +
                     "  |  \n" +
                     "  25:EXCHANGE"), replayPair.second);

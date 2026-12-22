@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "Returns the symmetric difference of two native planar polygons or multipolygons."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # ST_SymDifference
@@ -23,7 +24,7 @@ These are Cartesian operations even for EPSG:4326 (straight edges in degrees). E
 
 Calculations use floating-point arithmetic without snapping or integer rescaling. WKB output uses double coordinates. Ring orientation, start vertex and component order can change. If translating an operand to the common local origin or rounding the output loses topology, the function reports an error instead of repairing or dropping geometry.
 
-Each input is limited to 256 KiB WKB and 5,000 coordinates, including ring-closing coordinates. For counts `n` and `m`, the function also requires `n*n + m*m + n*m <= 25,000,000`. Output and each symmetric-difference intermediate are limited to 5,000 coordinates; the intermediate pair also obeys the same work bound. Exceeding a limit produces an error, without truncation. Query memory limits apply to the input models and temporary allocations. Cancellation is checked between rows and around overlay calls; a single Boost call has no cancellation callback. These bounds are not a fixed peak-memory or wall-clock guarantee.
+Each input is limited to 256 KiB WKB. Exceeding the limit produces an error. Query memory limits apply to the input models and temporary allocations. Cancellation is checked between rows and around overlay calls; a single Boost call has no cancellation callback. This limit is not a fixed peak-memory or wall-clock guarantee.
 
 ## Examples
 

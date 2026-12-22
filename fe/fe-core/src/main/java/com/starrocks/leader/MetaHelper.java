@@ -56,6 +56,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileStore;
 import java.nio.file.Files;
@@ -63,6 +64,8 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
+import java.util.zip.CRC32;
+import java.util.zip.CheckedOutputStream;
 
 public class MetaHelper {
     private static final Logger LOG = LogManager.getLogger(MetaHelper.class);
@@ -71,10 +74,15 @@ public class MetaHelper {
     public static final String X_IMAGE_SIZE = "X-Image-Size";
     public static final String X_IMAGE_CHECKSUM = "X-Image-Checksum";
     private static final int BUFFER_BYTES = 8 * 1024;
-    private static final int CHECKPOINT_LIMIT_BYTES = 30 * 1024 * 1024;
+    private static final int NO_SPEED_LIMIT = 0;
 
-    public static int getLimit() {
-        return CHECKPOINT_LIMIT_BYTES;
+    /**
+     * {@code image_download_speed_limit_mb_per_second} in bytes per second, the unit of
+     * {@link IOUtils#copyBytes}. 0 is no limit.
+     */
+    private static int downloadSpeedLimit() {
+        long bytesPerSecond = Config.image_download_speed_limit_mb_per_second * 1024L * 1024L;
+        return (int) Math.max(0, Math.min(Integer.MAX_VALUE, bytesPerSecond));
     }
 
     // rename the .PART_SUFFIX file to filename
@@ -87,24 +95,43 @@ public class MetaHelper {
         return newFile;
     }
 
-    public static void downloadImageFile(String urlStr, int timeout, String journalId, File destDir)
+    /**
+     * Downloads image.{journalId} into destDir. The image is checked against the checksum its source
+     * sends (required for a v2 image) and is not published when it does not match.
+     */
+    public static void downloadImageFile(String urlStr, int timeout, String journalId, File destDir,
+                                         ImageFormatVersion imageFormatVersion)
             throws IOException {
-        downloadImageFile(urlStr, timeout, journalId, destDir, null);
+        downloadImageFile(urlStr, timeout, journalId, destDir, imageFormatVersion, null);
     }
 
     /**
-     * Same as {@link #downloadImageFile(String, int, String, File)} but publishes the freshly
-     * opened {@link HttpURLConnection} to {@code onConnect} so the *calling* leader daemon can
+     * Same as {@link #downloadImageFile(String, int, String, File, ImageFormatVersion)} but publishes the
+     * freshly opened {@link HttpURLConnection} to {@code onConnect} so the *calling* leader daemon can
      * hold its own reference and {@link HttpURLConnection#disconnect() disconnect} it on demotion
      * to break out of a stuck socket read. MetaHelper itself performs no cancellation.
      */
     public static void downloadImageFile(String urlStr, int timeout, String journalId, File destDir,
+                                         ImageFormatVersion imageFormatVersion,
                                          Consumer<HttpURLConnection> onConnect)
+            throws IOException {
+        downloadImageFile(urlStr, timeout, journalId, destDir, imageFormatVersion, onConnect, true);
+    }
+
+    /**
+     * Same as {@link #downloadImageFile(String, int, String, File, ImageFormatVersion, Consumer)}, with the
+     * choice of not limiting the speed to {@code image_download_speed_limit_mb_per_second}. An FE that
+     * downloads an image from its helper node at startup does not limit it.
+     */
+    public static void downloadImageFile(String urlStr, int timeout, String journalId, File destDir,
+                                         ImageFormatVersion imageFormatVersion,
+                                         Consumer<HttpURLConnection> onConnect, boolean limitSpeed)
             throws IOException {
         HttpURLConnection conn = null;
         String checksum = null;
         String destFilename = Storage.IMAGE + "." + journalId;
         File partFile = new File(destDir, destFilename + MetaHelper.PART_SUFFIX);
+        CRC32 crc = new CRC32();
         // 1. download to a tmp file image.xxx.part
         try (FileOutputStream out = new FileOutputStream(partFile)) {
             URL url = new URL(urlStr);
@@ -124,13 +151,19 @@ public class MetaHelper {
 
             BufferedInputStream bin = new BufferedInputStream(conn.getInputStream());
 
-            // Do not limit speed in client side.
-            long bytes = IOUtils.copyBytes(bin, out, BUFFER_BYTES, CHECKPOINT_LIMIT_BYTES, false);
+            // The image is synced to disk piece by piece while it is written. Otherwise all of it stays in the
+            // page cache until the force() below, which then writes it in one go and keeps the meta disk, which
+            // the BDB journal shares, busy for as long as that takes.
+            long syncIntervalBytes = Config.image_download_sync_interval_mb * 1024L * 1024L;
+            FileChannel channel = out.getChannel();
+            long bytes = IOUtils.copyBytes(bin, new CheckedOutputStream(out, crc), BUFFER_BYTES,
+                    limitSpeed ? downloadSpeedLimit() : NO_SPEED_LIMIT, false,
+                    syncIntervalBytes, () -> channel.force(false));
             if ((imageSize > 0) && (bytes != imageSize)) {
                 throw new IOException("Unexpected image size, expected: " + imageSize + ", actual: " + bytes);
             }
 
-            out.getChannel().force(true);
+            channel.force(true);
 
             checksum = conn.getHeaderField(X_IMAGE_CHECKSUM);
         } finally {
@@ -139,16 +172,34 @@ public class MetaHelper {
             }
         }
 
-        // 2. write checksum if exists
+        // 2. check the image against the checksum its source sent (ImageWriter's CRC32 of the whole image).
+        // A mismatch means the image was damaged before it arrived, for example on the source FE's disk;
+        // publishing it would make the caller replace its loadable images with one that cannot be loaded.
+        // Every v2 image has a checksum and cannot be loaded without one, so a v2 image without it is refused.
+        String actual = String.valueOf(crc.getValue());
+        boolean verified = Strings.isNullOrEmpty(checksum) ? imageFormatVersion != ImageFormatVersion.v2
+                : checksum.trim().equals(actual);
+        if (!verified) {
+            String error = String.format("image checksum mismatch, expected: %s, actual: %s, url: %s",
+                    checksum, actual, urlStr);
+            if (!Config.metadata_ignore_image_checksum_error) {
+                Files.deleteIfExists(partFile.toPath());
+                throw new IOException(error);
+            }
+            LOG.warn("{}, accepted because metadata_ignore_image_checksum_error is true", error);
+        }
+
+        // 3. write checksum if exists: the verified value, or the one the source sent when the error is ignored,
+        // so that the load-time check still sees the mismatch once the switch is turned off again
         if (!Strings.isNullOrEmpty(checksum)) {
             File checksumFile = Path.of(destDir.getAbsolutePath(), Storage.CHECKSUM + "." + journalId).toFile();
             try (FileOutputStream fos = new FileOutputStream(checksumFile)) {
-                fos.write(checksum.getBytes(StandardCharsets.UTF_8));
+                fos.write((verified ? actual : checksum).getBytes(StandardCharsets.UTF_8));
                 fos.getChannel().force(true);
             }
         }
 
-        // 3. rename to image.xxx
+        // 4. rename to image.xxx
         File imageFile = new File(destDir, destFilename);
         if (!partFile.renameTo(imageFile)) {
             throw new IOException("rename file:" + partFile.getName() + " to file:" + destFilename + " failed");
@@ -218,8 +269,7 @@ public class MetaHelper {
 
             BufferedInputStream bin = new BufferedInputStream(conn.getInputStream());
 
-            // Do not limit speed in client side.
-            long bytes = IOUtils.copyBytes(bin, out, BUFFER_BYTES, CHECKPOINT_LIMIT_BYTES, true);
+            long bytes = IOUtils.copyBytes(bin, out, BUFFER_BYTES, NO_SPEED_LIMIT, true);
 
             if ((imageSize > 0) && (bytes != imageSize)) {
                 throw new IOException("Unexpected image size, expected: " + imageSize + ", actual: " + bytes);

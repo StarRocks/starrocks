@@ -39,9 +39,7 @@ import com.starrocks.sql.optimizer.operator.physical.PhysicalDecodeOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalDistributionOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHashAggregateOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHashJoinOperator;
-import com.starrocks.sql.optimizer.operator.physical.PhysicalHiveScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalIcebergEqualityDeleteScanOperator;
-import com.starrocks.sql.optimizer.operator.physical.PhysicalIcebergScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalJoinOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalProjectOperator;
@@ -161,12 +159,8 @@ public final class AIFunctionPlacementValidator {
         } else if (operator instanceof PhysicalOlapScanOperator scan) {
             validateNoAI(scan.getGlobalDictsExpr());
             validateNoAI(scan.getPrunedPartitionPredicates());
-        } else if (operator instanceof PhysicalHiveScanOperator scan) {
-            validateNoAI(scan.getGlobalDictsExpr());
         } else if (operator instanceof PhysicalIcebergEqualityDeleteScanOperator scan) {
             validateNoAI(scan.getOriginPredicate());
-        } else if (operator instanceof PhysicalIcebergScanOperator scan) {
-            validateNoAI(scan.getGlobalDictsExpr());
         } else if (operator instanceof PhysicalSplitConsumeOperator consume) {
             validateNoAI(consume.getSplitPredicate());
         }

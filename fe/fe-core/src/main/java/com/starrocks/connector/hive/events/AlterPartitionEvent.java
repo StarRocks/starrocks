@@ -119,7 +119,7 @@ public class AlterPartitionEvent extends MetastoreTableEvent {
 
         try {
             com.starrocks.connector.hive.Partition partition = HiveMetastoreApiConverter.toPartition(
-                    partitionAfter.getSd(), partitionAfter.getParameters());
+                    partitionAfter.getSd(), partitionAfter.getParameters(), partitionAfter.getCreateTime());
             HiveCommonStats hiveCommonStats = toHiveCommonStats(partitionAfter.getParameters());
 
             LOG.info("Start to process ALTER_PARTITION event on [{}.{}.{}.{}]. Partition:[{}], HiveCommonStats:[{}]",

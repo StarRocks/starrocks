@@ -70,6 +70,7 @@ import com.starrocks.connector.ConnectorPartitionTraits;
 import com.starrocks.lake.DataCacheInfo;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SqlModeHelper;
+import com.starrocks.qe.VariableMgr;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.StorageVolumeMgr;
@@ -182,6 +183,11 @@ public class PropertyAnalyzer {
 
     public static final String PROPERTIES_FLAT_JSON_COLUMN_MAX = "flat_json.column.max";
 
+    // Whether the value slots of the NULL rows of flat JSON sub-columns are written as zero wherever they hold
+    // anything else. Page format v2 stores the value slot of every row, NULL or not, and flattening leaves those of
+    // NULL rows holding whatever the memory held, which compresses poorly. Defaults to false.
+    public static final String PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS = "flat_json.zero.null.slots";
+
     public static final String PROPERTIES_FLAT_JSON_VERSION = "flat_json.version";
 
     public static final String PROPERTIES_STORAGE_TYPE_COLUMN = "column";
@@ -196,6 +202,10 @@ public class PropertyAnalyzer {
     public static final String PROPERTIES_MUTABLE_BUCKET_NUM = "mutable_bucket_num";
 
     public static final String PROPERTIES_ENABLE_LOAD_PROFILE = "enable_load_profile";
+
+    // Shared-data only: record the table's loads, publishes and compactions in be_tablet_write_log even when
+    // the CN config enable_tablet_write_log is off.
+    public static final String PROPERTIES_ENABLE_TABLET_WRITE_LOG = "enable_tablet_write_log";
 
     public static final String PROPERTIES_BASE_COMPACTION_FORBIDDEN_TIME_RANGES = "base_compaction_forbidden_time_ranges";
 
@@ -294,6 +304,8 @@ public class PropertyAnalyzer {
     public static final String PROPERTIES_LAKE_COMPACTION_MAX_PARALLEL = "lake_compaction_max_parallel";
 
     public static final String PROPERTIES_TABLET_RESHARD_TARGET_SIZE = "tablet_reshard_target_size";
+    public static final String TABLET_RESHARD_TARGET_SIZE_RANGE_ONLY_MSG =
+            PROPERTIES_TABLET_RESHARD_TARGET_SIZE + " is only supported for range-distributed tables";
 
     public static final String PROPERTIES_ENABLE_STATISTIC_COLLECT_ON_FIRST_LOAD = "enable_statistic_collect_on_first_load";
 
@@ -634,6 +646,25 @@ public class PropertyAnalyzer {
         } else {
             throw new SemanticException("Flat json column max is not set");
         }
+    }
+
+    // The flat_json.* properties that tune flat JSON, and so can only be set once flat_json.enable is true.
+    public static boolean containsFlatJsonTuningProperty(Map<String, String> properties) {
+        return properties.containsKey(PROPERTIES_FLAT_JSON_NULL_FACTOR)
+                || properties.containsKey(PROPERTIES_FLAT_JSON_SPARSITY_FACTOR)
+                || properties.containsKey(PROPERTIES_FLAT_JSON_COLUMN_MAX)
+                || properties.containsKey(PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS);
+    }
+
+    public static boolean analyzeFlatJsonZeroNullSlots(Map<String, String> properties) {
+        if (properties == null || !properties.containsKey(PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS)) {
+            throw new SemanticException("Flat json zero null slots is not set");
+        }
+        String value = properties.get(PROPERTIES_FLAT_JSON_ZERO_NULL_SLOTS);
+        if (!"true".equalsIgnoreCase(value) && !"false".equalsIgnoreCase(value)) {
+            throw new SemanticException("Illegal flat json zero null slots: " + value);
+        }
+        return Boolean.parseBoolean(value);
     }
 
     public static boolean analyzeFlatJsonEnabled(Map<String, String> properties) {
@@ -1949,9 +1980,9 @@ public class PropertyAnalyzer {
         return defaultValue;
     }
 
-    public static long analyzeTabletReshardTargetSize(Map<String, String> properties, boolean removeProperties)
-            throws AnalysisException {
-        long tabletReshardTargetSize = Config.tablet_reshard_target_size;
+    public static long analyzeTabletReshardTargetSize(Map<String, String> properties, boolean removeProperties,
+                                                      long defaultTargetSize) throws AnalysisException {
+        long tabletReshardTargetSize = defaultTargetSize;
         if (properties != null) {
             String value = removeProperties ? properties.remove(PROPERTIES_TABLET_RESHARD_TARGET_SIZE)
                     : properties.get(PROPERTIES_TABLET_RESHARD_TARGET_SIZE);
@@ -1965,6 +1996,32 @@ public class PropertyAnalyzer {
             }
         }
         return tabletReshardTargetSize;
+    }
+
+    // The tablet_reshard_target_size table property: a positive integer, or, when allowClear, "" (returned as 0)
+    // to remove it so the table follows the FE configuration of the same name again.
+    public static long analyzeTableTabletReshardTargetSize(String value, boolean allowClear) {
+        if (allowClear && value.isEmpty()) {
+            return 0L;
+        }
+        long size;
+        try {
+            size = Long.parseLong(value);
+        } catch (NumberFormatException e) {
+            throw invalidTableTabletReshardTargetSize(allowClear);
+        }
+        if (size <= 0) {
+            throw invalidTableTabletReshardTargetSize(allowClear);
+        }
+        return size;
+    }
+
+    private static SemanticException invalidTableTabletReshardTargetSize(boolean allowClear) {
+        String msg = PROPERTIES_TABLET_RESHARD_TARGET_SIZE + " of a table must be a positive integer";
+        if (allowClear) {
+            msg += ", or \"\" to fall back to the FE configuration " + PROPERTIES_TABLET_RESHARD_TARGET_SIZE;
+        }
+        return new SemanticException(msg);
     }
 
     public static PeriodDuration analyzeStorageCoolDownTTL(Map<String, String> properties,
@@ -2293,6 +2350,14 @@ public class PropertyAnalyzer {
                 }
             }
 
+            // file_bundling
+            if (materializedView.isCloudNativeMaterializedView()) {
+                materializedView.setFileBundling(PropertyAnalyzer.analyzeFileBundling(properties));
+            } else if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FILE_BUNDLING)) {
+                throw new AnalysisException(PropertyAnalyzer.PROPERTIES_FILE_BUNDLING
+                        + " is only supported for materialized views in shared-data mode");
+            }
+
             // NOTE: for recognizing unknown properties, this should be put as the last if condition
             // session properties
             if (!properties.isEmpty()) {
@@ -2301,6 +2366,9 @@ public class PropertyAnalyzer {
                 for (Map.Entry<String, String> entry : properties.entrySet()) {
                     SystemVariable variable = getMVSystemVariable(properties, entry);
                     GlobalStateMgr.getCurrentState().getVariableMgr().checkSystemVariableExist(variable);
+                    if (!FeConstants.isReplayFromQueryDump) {
+                        checkMVSessionVariableApplies(variable);
+                    }
                     setListItems.add(variable);
                 }
                 SetStmtAnalyzer.analyze(new SetStmt(setListItems), null);
@@ -2370,6 +2438,18 @@ public class PropertyAnalyzer {
                 PropertyAnalyzer.PROPERTIES_MATERIALIZED_VIEW_SESSION_PREFIX.length());
         SystemVariable variable = new SystemVariable(varKey, new StringLiteral(entry.getValue()));
         return variable;
+    }
+
+    /** Rejects a {@code session.} property value that a refresh, applying it the same way, would skip. */
+    public static void checkMVSessionVariableApplies(SystemVariable variable) throws AnalysisException {
+        VariableMgr variableMgr = GlobalStateMgr.getCurrentState().getVariableMgr();
+        try {
+            variableMgr.setSystemVariable(variableMgr.newSessionVariable(), variable, true);
+        } catch (DdlException e) {
+            throw new AnalysisException(String.format("Invalid value '%s' for materialized view property '%s%s': %s",
+                    variable.getResolvedExpression().getStringValue(), PROPERTIES_MATERIALIZED_VIEW_SESSION_PREFIX,
+                    variable.getVariable(), e.getMessage()));
+        }
     }
 
     public static DataProperty analyzeMVDataProperty(MaterializedView materializedView,

@@ -19,6 +19,7 @@ import com.google.common.collect.Maps;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.authorization.PrivilegeType;
 import com.starrocks.catalog.Table;
+import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.IdGenerator;
 import com.starrocks.common.util.ProfilingExecPlan;
@@ -27,6 +28,7 @@ import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.ExecGroup;
 import com.starrocks.planner.HashJoinNode;
 import com.starrocks.planner.IcebergMetadataDeleteNode;
+import com.starrocks.planner.PaimonMetadataDeleteNode;
 import com.starrocks.planner.PlanFragment;
 import com.starrocks.planner.PlanFragmentId;
 import com.starrocks.planner.PlanNodeId;
@@ -35,11 +37,12 @@ import com.starrocks.planner.SlotId;
 import com.starrocks.plugin.AuditEvent;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.Explain;
+import com.starrocks.sql.analyzer.AIFunctionProviderResolver;
 import com.starrocks.sql.analyzer.Authorizer;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.ExprToSql;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
-import com.starrocks.sql.common.AIModelConfigs;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHashJoinOperator;
@@ -149,14 +152,15 @@ public class ExecPlan {
 
     // Bind only physical AIProject calls. Rebuilt plans independently capture current metadata.
     Map<String, AIProvider> bindAIProviders(Map<SlotId, Expr> projectMap) {
-        Map<String, AIProvider> usedConfigs = new HashMap<>();
+        Map<String, AIProvider> usedProviders = new HashMap<>();
         for (Map.Entry<SlotId, Expr> entry : projectMap.entrySet()) {
             if (!(entry.getValue() instanceof FunctionCallExpr call)
                     || call.getFn() == null || !call.getFn().isAI()) {
                 // ignore none AI functions
                 continue;
             }
-            AIProvider provider = AIModelConfigs.resolveProvider(connectContext.getGlobalStateMgr().getAIProviderMgr(), call);
+            AIProvider provider = AIFunctionProviderResolver.resolveProvider(
+                    connectContext.getGlobalStateMgr().getAIProviderMgr(), call);
 
             try {
                 Authorizer.checkAIProviderAction(connectContext, provider, PrivilegeType.USAGE);
@@ -164,11 +168,10 @@ public class ExecPlan {
                 AccessDeniedException.reportAccessDenied(null, connectContext.getCurrentUserIdentity(),
                         connectContext.getCurrentRoleIds(), PrivilegeType.USAGE.name(), "AI PROVIDER", provider.getName());
             }
-            AIModelConfigs.validateProvider(provider);
-            usedConfigs.put(provider.getId(), new AIProvider(provider));
+            usedProviders.put(provider.getId(), new AIProvider(provider));
             entry.setValue(call.withAIProviderId(provider.getId()));
         }
-        return Map.copyOf(usedConfigs);
+        return Map.copyOf(usedProviders);
     }
 
     // Lake (cloud-native) table ids scanned by >=2 scan operators in this plan (self-join / multi-scan of one
@@ -227,6 +230,11 @@ public class ExecPlan {
     public boolean isIcebergMetadataDelete() {
         return fragments.size() == 1
                 && fragments.get(0).getPlanRoot() instanceof IcebergMetadataDeleteNode;
+    }
+
+    public boolean isPaimonMetadataDelete() {
+        return fragments.size() == 1
+                && fragments.get(0).getPlanRoot() instanceof PaimonMetadataDeleteNode;
     }
 
     public DescriptorTable getDescTbl() {
@@ -336,6 +344,21 @@ public class ExecPlan {
     }
 
     public String getExplainString(TExplainLevel level) {
+        ConnectContext ctx = ConnectContext.get();
+        if (ctx != null && ctx.getSessionVariable().isEnableDesensitizeExplain()) {
+            return ExprToSql.withDigestedLiterals(() -> renderExplainString(level));
+        }
+        return renderExplainString(level);
+    }
+
+    // Plan text written to logs: literals are digested under enable_sql_desensitize_in_log.
+    public String getExplainStringForLog(TExplainLevel level) {
+        return Config.enable_sql_desensitize_in_log
+                ? ExprToSql.withDigestedLiterals(() -> getExplainString(level))
+                : getExplainString(level);
+    }
+
+    private String renderExplainString(TExplainLevel level) {
         StringBuilder str = new StringBuilder();
 
         if (level == TExplainLevel.VERBOSE || level == TExplainLevel.COSTS) {
@@ -348,9 +371,10 @@ public class ExecPlan {
             }
         }
 
-        if (level == null) {
+        if (level == null && physicalPlan != null) {
             str.append(Explain.toString(physicalPlan, outputColumns));
         } else {
+            TExplainLevel fragmentLevel = level != null ? level : TExplainLevel.NORMAL;
             if (planCount != 0) {
                 str.append("There are ").append(planCount).append(" plans in optimizer search space\n");
             }
@@ -364,10 +388,10 @@ public class ExecPlan {
                     // a blank line between plan fragments
                     str.append("\n");
                 }
-                if (level.equals(TExplainLevel.NORMAL)) {
+                if (fragmentLevel.equals(TExplainLevel.NORMAL)) {
                     str.append("PLAN FRAGMENT ").append(i).append("\n");
                     str.append(fragment.getExplainString(TExplainLevel.NORMAL));
-                } else if (level.equals(TExplainLevel.COSTS)) {
+                } else if (fragmentLevel.equals(TExplainLevel.COSTS)) {
                     str.append("PLAN FRAGMENT ").append(i).append("(").append(fragment.getFragmentId()).append(")\n");
                     str.append(fragment.getCostExplain());
                 } else {

@@ -60,6 +60,7 @@
 #include "storage/index/index_descriptor.h"
 #include "storage/index/vector/tenann/del_id_filter.h"
 #include "storage/index/vector/vector_index_cache.h"
+#include "storage/index/vector/vector_index_file_footer.h"
 #include "storage/index/vector/vector_index_reader.h"
 #include "storage/index/vector/vector_index_reader_factory.h"
 #include "storage/index/vector/vector_index_writer.h"
@@ -433,6 +434,122 @@ TEST_F(VectorIndexSearchTest, factory_create_and_init_null_fs_uses_injected_cach
         EXPECT_NE(nullptr, result.reader);
     } catch (tenann::Error& e) {
         LOG(WARNING) << e.what();
+    }
+}
+
+// Opens like the starlet filesystem: no existence check, so a missing object only fails once it is accessed.
+class LazyOpenFileSystem : public MemoryFileSystem {
+public:
+    using MemoryFileSystem::new_random_access_file;
+    StatusOr<std::unique_ptr<RandomAccessFile>> new_random_access_file(const RandomAccessFileOptions& opts,
+                                                                       const std::string& path) override {
+        return new_random_access_file(opts, FileInfo{.path = path});
+    }
+    StatusOr<std::unique_ptr<RandomAccessFile>> new_random_access_file(const RandomAccessFileOptions& opts,
+                                                                       const FileInfo& info) override {
+        return RandomAccessFile::from(std::make_unique<MissingObjectStream>(info.path), info.path, false,
+                                      FileEncryptionInfo());
+    }
+
+private:
+    class MissingObjectStream : public io::SeekableInputStream {
+    public:
+        explicit MissingObjectStream(std::string path) : _path(std::move(path)) {}
+        StatusOr<int64_t> read(void* data, int64_t count) override { return not_found(); }
+        Status seek(int64_t position) override { return not_found(); }
+        StatusOr<int64_t> position() override { return 0; }
+        StatusOr<int64_t> get_size() override { return not_found(); }
+
+    private:
+        Status not_found() const { return Status::NotFound(_path + " does not exist"); }
+        std::string _path;
+    };
+};
+
+// An async-build segment is queried before its .vi lands. On an object store the open succeeds and the
+// NotFound only shows up when the size is read; the factory must fall back to brute force, not fail.
+TEST_F(VectorIndexSearchTest, factory_falls_back_when_lazily_opened_vi_is_missing) {
+    auto tablet_index = prepare_tablet_index();
+    tablet_index->add_common_properties("index_type", "hnsw");
+    tablet_index->add_common_properties("dim", "3");
+    tablet_index->add_common_properties("is_vector_normed", "false");
+    tablet_index->add_common_properties("metric_type", "l2_distance");
+    tablet_index->add_index_properties("efconstruction", "40");
+    tablet_index->add_index_properties("m", "16");
+
+    FileInfo vi_file{.path = "/not_built_yet.vi", .fs = std::make_shared<LazyOpenFileSystem>()};
+    VectorIndexReaderFactory factory(*_reader_cache);
+    OlapReaderStatistics stats;
+    ASSIGN_OR_ABORT(auto result, factory.create_and_init(vi_file, tablet_index, {}, {.stats = stats}));
+    EXPECT_EQ(VectorIndexReaderInitResult::kFallback, result.state);
+    EXPECT_EQ(nullptr, result.reader);
+}
+
+// A .vi written before the footer existed -- the same index bytes without it -- loads and returns the same rows as one
+// with it, which is also what a version that predates the footer does with a .vi that has one. An empty .vi, one too
+// short for an index, or one whose footer does not match its size, is incomplete: the factory falls back to brute
+// force without loading it (StarRocksTest#12734).
+TEST_F(VectorIndexSearchTest, factory_loads_vi_with_or_without_footer_and_skips_an_incomplete_one) {
+    auto tablet_index = prepare_tablet_index();
+    tablet_index->add_common_properties("index_type", "hnsw");
+    tablet_index->add_common_properties("dim", "3");
+    tablet_index->add_common_properties("is_vector_normed", "false");
+    tablet_index->add_common_properties("metric_type", "l2_distance");
+    tablet_index->add_common_properties("index_build_threshold", "0");
+    tablet_index->add_index_properties("efconstruction", "40");
+    tablet_index->add_index_properties("m", "16");
+
+    const auto with_footer = test_vector_index_dir + "/with_footer.vi";
+    write_vector_index(with_footer, tablet_index);
+    ASSIGN_OR_ABORT(auto full_file, _fs->new_random_access_file(with_footer));
+    ASSIGN_OR_ABORT(auto full_bytes, full_file->read_all());
+    ASSERT_GT(full_bytes.size(), VectorIndexFileFooter::kSize);
+    const size_t content_length = full_bytes.size() - VectorIndexFileFooter::kSize;
+    auto write_file = [&](const std::string& path, const std::string& bytes) {
+        ASSIGN_OR_ABORT(auto wf, _fs->new_writable_file(path));
+        ASSERT_OK(wf->append(bytes));
+        ASSERT_OK(wf->close());
+    };
+    const auto without_footer = test_vector_index_dir + "/without_footer.vi";
+    write_file(without_footer, full_bytes.substr(0, content_length));
+    // One content byte short, footer kept: the footer no longer matches the size. And an empty .vi.
+    const auto incomplete = test_vector_index_dir + "/incomplete.vi";
+    write_file(incomplete, full_bytes.substr(0, content_length - 1) + full_bytes.substr(content_length));
+    const auto empty = test_vector_index_dir + "/empty.vi";
+    write_file(empty, "");
+    const auto too_short = test_vector_index_dir + "/too_short.vi";
+    write_file(too_short, full_bytes.substr(0, 6));
+
+    const bool saved_async_load = config::enable_vector_index_cache_async_load_on_miss;
+    config::enable_vector_index_cache_async_load_on_miss = false;
+    DeferOp restore_config([&] { config::enable_vector_index_cache_async_load_on_miss = saved_async_load; });
+    VectorIndexReaderFactory factory(*_reader_cache);
+
+    std::vector<float> query = {1.0f, 2.0f, 3.0f};
+    tenann::PrimitiveSeqView query_view{.data = reinterpret_cast<uint8_t*>(query.data()),
+                                        .size = 3,
+                                        .elem_type = tenann::PrimitiveType::kFloatType};
+    std::vector<std::vector<int64_t>> ids;
+    for (const auto& path : {with_footer, without_footer}) {
+        OlapReaderStatistics stats;
+        ASSIGN_OR_ABORT(auto result,
+                        factory.create_and_init(FileInfo{.path = path, .fs = _fs}, tablet_index, {}, {.stats = stats}));
+        ASSERT_EQ(VectorIndexReaderInitResult::kReady, result.state) << path;
+        ASSERT_NE(nullptr, result.reader) << path;
+        std::vector<int64_t> row_ids(3);
+        std::vector<float> distances(3);
+        ASSERT_OK(result.reader->search(query_view, 3, row_ids.data(), reinterpret_cast<uint8_t*>(distances.data())));
+        ids.push_back(row_ids);
+    }
+    EXPECT_EQ(ids[0], ids[1]);
+
+    for (const auto& path : {incomplete, empty, too_short}) {
+        OlapReaderStatistics stats;
+        ASSIGN_OR_ABORT(auto result,
+                        factory.create_and_init(FileInfo{.path = path, .fs = _fs}, tablet_index, {}, {.stats = stats}));
+        EXPECT_EQ(VectorIndexReaderInitResult::kFallback, result.state) << path;
+        EXPECT_EQ(nullptr, result.reader) << path;
+        EXPECT_EQ(0, stats.vector_index_cache_miss_count) << "loaded an incomplete .vi: " << path;
     }
 }
 
@@ -1542,6 +1659,74 @@ TEST_F(EvaluatePredTreeBitmapTest, scattered_candidate_ranges) {
     EXPECT_TRUE(expect == got);
 }
 
+TEST_F(EvaluatePredTreeBitmapTest, fragmented_candidate_bridges_short_gaps) {
+    // A scattered delete vector: about half the rows gone in runs and gaps of a few rows, plus one 10000-row gap.
+    // Batches read across the short gaps; the rows a predicate matches inside them must not reach the result, on the
+    // non-expression path (bridged), the expression path (not bridged) and the two combined.
+    roaring::Roaring candidate;
+    uint32_t seed = 1;
+    for (uint32_t i = 0; i < kRows; i++) {
+        seed = seed * 1103515245u + 12345u;
+        if (((seed >> 16) & 1) && (i < 30000 || i >= 40000)) {
+            candidate.add(i);
+        }
+    }
+    roaring::Roaring expect_eq;
+    roaring::Roaring expect_and;
+    for (uint32_t v : candidate) {
+        if (v % 7 == 3) {
+            expect_eq.add(v);
+            if (v >= 50000) {
+                expect_and.add(v);
+            }
+        }
+    }
+
+    std::unique_ptr<ColumnPredicate> eq(new_column_eq_predicate(get_type_info(TYPE_INT), 2, "3"));
+    ASSIGN_OR_ABORT(auto got_eq, evaluate_pred_tree_to_bitmap(single_node_tree(eq.get()), _schema, _iters_by_cid,
+                                                              nullptr, candidate));
+    EXPECT_TRUE(expect_eq == got_eq);
+
+    // `c2 = 3` as an expression predicate, the form a pushed-down LIKE or function call takes: it selects the same
+    // rows as `eq`, but its tree is not bridged.
+    RuntimeState state;
+    state.init_instance_mem_tracker();
+    ObjectPool pool;
+    TDescriptorTableBuilder table_builder;
+    TTupleDescriptorBuilder tuple_builder;
+    TSlotDescriptorBuilder slot_builder;
+    tuple_builder.add_slot(slot_builder.type(TYPE_INT).column_name("c2").column_pos(0).nullable(false).build());
+    tuple_builder.build(&table_builder);
+    DescriptorTbl* tbl = nullptr;
+    ASSERT_OK(DescriptorTbl::create(&state, &pool, table_builder.desc_tbl(), &tbl, /*chunk_size=*/4096));
+    SlotDescriptor* slot = tbl->get_tuple_descriptor(0)->slots()[0];
+    TExpr t_expr;
+    t_expr.nodes.emplace_back(ExprsTestHelper::create_binary_pred_node(TPrimitiveType::INT, TExprOpcode::EQ));
+    t_expr.nodes.emplace_back(ExprsTestHelper::create_slot_expr_node_t<TYPE_INT>(0, slot->id(), false));
+    t_expr.nodes.emplace_back(ExprsTestHelper::create_literal<TYPE_INT, int32_t>(3, false));
+    std::vector<ExprContext*> ctxs;
+    ASSERT_OK(ExprFactory::create_expr_trees(&pool, std::vector<TExpr>{t_expr}, &ctxs, &state));
+    ASSERT_OK(ExprExecutor::prepare(ctxs, &state));
+    ASSERT_OK(ExprExecutor::open(ctxs, &state));
+    ASSIGN_OR_ABORT(ColumnExprPredicate * raw_eq_expr,
+                    ColumnExprPredicate::make_column_expr_predicate(get_type_info(TYPE_INT), /*column_id=*/2, &state,
+                                                                    ctxs[0], slot));
+    std::unique_ptr<ColumnPredicate> eq_expr(raw_eq_expr);
+    ASSERT_TRUE(eq_expr->is_expr_predicate());
+
+    ASSIGN_OR_ABORT(auto got_expr, evaluate_pred_tree_to_bitmap(single_node_tree(eq_expr.get()), _schema, _iters_by_cid,
+                                                                nullptr, candidate));
+    EXPECT_TRUE(expect_eq == got_expr);
+
+    std::unique_ptr<ColumnPredicate> ge(new_column_ge_predicate(get_type_info(TYPE_INT), 1, "50000"));
+    PredicateAndNode root;
+    root.add_child(PredicateColumnNode(ge.get()));
+    root.add_child(PredicateColumnNode(eq_expr.get()));
+    ASSIGN_OR_ABORT(auto got_and, evaluate_pred_tree_to_bitmap(PredicateTree::create(std::move(root)), _schema,
+                                                               _iters_by_cid, nullptr, candidate));
+    EXPECT_TRUE(expect_and == got_and);
+}
+
 TEST_F(EvaluatePredTreeBitmapTest, empty_tree_returns_candidate) {
     roaring::Roaring candidate;
     for (uint32_t v : {5u, 100u, 4242u}) {
@@ -2092,7 +2277,7 @@ protected:
         ObjectPool rf_pool;
         RuntimeState rf_state;
         OlapPredicateParser rf_parser(rschema);
-        SlotDescriptor rf_slot(0, "filter_col", TypeDescriptor(TYPE_INT));
+        SlotDescriptor rf_slot(0, "filter_col", TYPE_INT_DESC);
         std::shared_ptr<RuntimeFilterProbeDescriptor> rf_desc;
         UnarrivedRuntimeFilterList rf_list;
         RuntimeScanRangePruner rf_pruner;

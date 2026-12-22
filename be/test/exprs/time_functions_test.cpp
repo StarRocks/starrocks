@@ -149,6 +149,41 @@ TEST_F(TimeFunctionsTest, yearAddTest) {
     }
 }
 
+// An offset that leaves [0000-01-01, 9999-12-31] returns NULL. It used to come back as a plausible but
+// wrong date, e.g. months_add('2020-01-01', 141206412) = 9999-12-13.
+TEST_F(TimeFunctionsTest, addOutOfRangeReturnsNull) {
+    using Fn = StatusOr<ColumnPtr> (*)(FunctionContext*, const Columns&);
+    auto call = [this](Fn fn, const TimestampValue& ts, int32_t count) -> std::optional<TimestampValue> {
+        Columns columns;
+        auto tc = TimestampColumn::create();
+        tc->append(ts);
+        auto ic = Int32Column::create();
+        ic->append(count);
+        columns.emplace_back(std::move(tc));
+        columns.emplace_back(std::move(ic));
+        ColumnPtr result = fn(_utils->get_fn_ctx(), columns).value();
+        if (result->is_null(0)) {
+            return std::nullopt;
+        }
+        const Column* data = result->is_nullable()
+                                     ? ColumnHelper::as_raw_column<NullableColumn>(result)->data_column().get()
+                                     : result.get();
+        return ColumnHelper::cast_to_raw<TYPE_DATETIME>(data)->immutable_data()[0];
+    };
+    const TimestampValue base = TimestampValue::create(2020, 1, 1, 0, 0, 0);
+    const int32_t int_min = std::numeric_limits<int32_t>::min();
+
+    ASSERT_EQ(std::nullopt, call(&TimeFunctions::months_add, base, 141206412));
+    ASSERT_EQ(std::nullopt, call(&TimeFunctions::quarters_add, base, 47068804));
+    ASSERT_EQ(std::nullopt, call(&TimeFunctions::weeks_add, base, 613566757));
+    ASSERT_EQ(std::nullopt, call(&TimeFunctions::months_sub, base, int_min));
+    ASSERT_EQ(std::nullopt, call(&TimeFunctions::months_add, TimestampValue::create(9999, 12, 1, 0, 0, 0), 1));
+    ASSERT_EQ(TimestampValue::create(9999, 12, 31, 0, 0, 0),
+              call(&TimeFunctions::months_add, TimestampValue::create(9999, 1, 31, 0, 0, 0), 11));
+    // seconds_sub(ts, INT_MIN) adds 2^31 seconds; negating INT_MIN in 32 bits used to subtract them.
+    ASSERT_EQ(TimestampValue::create(2088, 1, 19, 3, 14, 8), call(&TimeFunctions::seconds_sub, base, int_min));
+}
+
 TEST_F(TimeFunctionsTest, quarterAddTest) {
     Columns columns;
 
@@ -1609,7 +1644,7 @@ TEST_F(TimeFunctionsTest, from_days) {
     DateValue date = DateValue::create(Year, Month, Day);
     // nullable
     {
-        auto tc = ColumnHelper::create_column(TypeDescriptor(TYPE_INT), true);
+        auto tc = ColumnHelper::create_column(TYPE_INT_DESC, true);
         tc->append_datum((RunTimeTypeTraits<TYPE_INT>::CppType)dtv.daynr());
         (void)tc->append_nulls(1);
 
@@ -4736,6 +4771,39 @@ TEST_F(TimeFunctionsTest, IcebergTimestamptzTransTest) {
                         .value();
         auto hours = ColumnHelper::as_column<Int64Column>(hour_result);
         ASSERT_EQ(-7, hours->get_data()[0]);
+
+        Columns identity_cols;
+        auto ts_col = TimestampColumn::create();
+        ts_col->append(TimestampValue::create(2026, 3, 1, 2, 0, 0, 123456));
+        ts_col->append(TimestampValue::create(2026, 3, 1, 2, 0, 0, 123456));
+        auto nulls = NullColumn::create();
+        nulls->append(0);
+        nulls->append(1);
+        identity_cols.emplace_back(NullableColumn::create(std::move(ts_col), std::move(nulls)));
+
+        ColumnPtr id_result =
+                TimeFunctions::iceberg_timestamptz_identity_datetime(_utils->get_fn_ctx(), identity_cols).value();
+        ColumnViewer<TYPE_DATETIME> id_viewer(id_result);
+        ASSERT_FALSE(id_viewer.is_null(0));
+        ASSERT_EQ(TimestampValue::create(2026, 2, 28, 18, 0, 0, 123456), id_viewer.value(0));
+        ASSERT_TRUE(id_viewer.is_null(1));
+    }
+
+    {
+        RuntimeState* state = _utils->get_fn_ctx()->state();
+        std::string prev_timezone = state->timezone();
+        ASSERT_TRUE(state->set_timezone("-05:00"));
+        DeferOp defer([&]() { state->set_timezone(prev_timezone); });
+
+        // 9999-12-31 23:59:59 in -05:00 overflows DATETIME upper bound (10000-01-01 04:59:59 UTC);
+        // reject instead of silently routing a non-null value into the NULL partition.
+        Columns overflow_cols;
+        auto ts_col = TimestampColumn::create();
+        ts_col->append(TimestampValue::create(9999, 12, 31, 23, 59, 59, 0));
+        overflow_cols.emplace_back(std::move(ts_col));
+
+        auto overflow_st = TimeFunctions::iceberg_timestamptz_identity_datetime(_utils->get_fn_ctx(), overflow_cols);
+        ASSERT_FALSE(overflow_st.ok());
     }
 }
 
@@ -5264,7 +5332,7 @@ TEST_F(TimeFunctionsTest, hourFromUnixTime) {
         DeferOp defer([&]() { state->set_timezone(prev_timezone); });
 
         // Create a nullable column with nulls interspersed
-        auto tc = ColumnHelper::create_column(TypeDescriptor(TYPE_BIGINT), true);
+        auto tc = ColumnHelper::create_column(TYPE_BIGINT_DESC, true);
 
         tc->append_datum((int64_t)0);     // hour 3
         tc->append_nulls(1);              // null
@@ -5304,7 +5372,7 @@ TEST_F(TimeFunctionsTest, hourFromUnixTime) {
         DeferOp defer([&]() { state->set_timezone(prev_timezone); });
 
         // Use a nullable column to allow negative input
-        auto tc = ColumnHelper::create_column(TypeDescriptor(TYPE_BIGINT), true);
+        auto tc = ColumnHelper::create_column(TYPE_BIGINT_DESC, true);
 
         // 1970-01-01 00:00:00 UTC, in UTC-2, it's 22:00:00 previous day, so hour = 22
         tc->append_datum((int64_t)0);
@@ -5349,7 +5417,7 @@ TEST_F(TimeFunctionsTest, hourFromUnixTime) {
 // Tests for sec_to_time function
 TEST_F(TimeFunctionsTest, secToTimeTest) {
     {
-        auto int_value = ColumnHelper::create_column(TypeDescriptor(TYPE_BIGINT), false);
+        auto int_value = ColumnHelper::create_column(TYPE_BIGINT_DESC, false);
 
         int_value->append_datum(Datum(int64_t(0)));
         int_value->append_datum(Datum(int64_t(1)));
@@ -5377,7 +5445,7 @@ TEST_F(TimeFunctionsTest, secToTimeTest) {
         EXPECT_EQ(3023999, v->get_data()[7]);
     }
     {
-        auto int_value = ColumnHelper::create_column(TypeDescriptor(TYPE_BIGINT), false);
+        auto int_value = ColumnHelper::create_column(TYPE_BIGINT_DESC, false);
 
         int_value->append_datum(Datum(int64_t(0)));
         int_value->append_datum(Datum(int64_t(-1)));
@@ -5407,7 +5475,7 @@ TEST_F(TimeFunctionsTest, secToTimeTest) {
 
     {
         // Create null column
-        auto null_value = ColumnHelper::create_column(TypeDescriptor(TYPE_BIGINT), true);
+        auto null_value = ColumnHelper::create_column(TYPE_BIGINT_DESC, true);
 
         (void)null_value->append_nulls(1);
 

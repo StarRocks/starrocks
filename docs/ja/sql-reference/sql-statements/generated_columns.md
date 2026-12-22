@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "生成列は、複雑な式を含むクエリを高速化するために使用できる機能です。"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # 生成列
@@ -49,6 +50,12 @@ DISTRIBUTED BY HASH(id);
 - 生成列の式は他の生成列や[自動インクリメント列](table_bucket_part_index/auto_increment.md)を参照できませんが、複数の通常の列を参照することはできます。
 - 生成列のデータ型は、生成列の式によって生成される結果のデータ型と一致している必要があります。
 - 集計テーブルに生成列を作成することはできません。
+
+生成列の式では、配列の要素、マップの値、構造体のフィールドに `GEOGRAPHY` または `GEOMETRY` の値を使用できます。式はテーブル列でサポートされるデータ型を返す必要があります。たとえば、次の定義では `GEOMETRY` の配列を使用し、WKT の結果を `VARCHAR` 列に保存します。
+
+```SQL
+v VARCHAR(128) AS (ST_AsText([ST_GeomFromText(wkt, 'EPSG:03857')][1]))
+```
 
 #### テーブル作成後に生成列を追加
 

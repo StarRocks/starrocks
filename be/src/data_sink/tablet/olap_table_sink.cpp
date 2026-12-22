@@ -34,13 +34,18 @@
 
 #include "data_sink/tablet/olap_table_sink.h"
 
+#include <boost/algorithm/string/predicate.hpp>
+#include <cstring>
 #include <memory>
 #include <numeric>
 #include <sstream>
+#include <string>
+#include <unordered_set>
 #include <utility>
 
 #include "base/compression/compression_utils.h"
 #include "base/simd/simd.h"
+#include "base/testutil/sync_point.h"
 #include "base/uid_util.h"
 #include "base/utility/defer_op.h"
 #include "column/binary_column.h"
@@ -52,6 +57,7 @@
 #include "common/brpc/brpc_stub_cache.h"
 #include "common/config_ingest_fwd.h"
 #include "common/config_scan_io_fwd.h"
+#include "common/flexible_partial_update.h"
 #include "common/stack_util.h"
 #include "common/statusor.h"
 #include "common/system/master_info.h"
@@ -60,6 +66,7 @@
 #include "compute_env/load/stream_load_metrics.h"
 #include "compute_env/load_path/load_path_state_helper.h"
 #include "compute_env/query/query_runtime_state.h"
+#include "data_sink/tablet/leader_rpc_retry.h"
 #include "data_sink/tablet/range_tablet_sink_sender.h"
 #include "data_sink/tablet/tablet_sink_colocate_sender.h"
 #include "exprs/expr.h"
@@ -76,6 +83,7 @@
 #include "runtime/serde/protobuf_chunk_serde.h"
 #include "runtime/service_contexts.h"
 #include "storage/storage_engine.h"
+#include "storage_primitive/flat_json_config.h"
 #include "storage_primitive/tablet_column.h"
 
 static const uint8_t VALID_SEL_FAILED = 0x0;
@@ -94,12 +102,24 @@ OlapTableSink::OlapTableSink(ObjectPool* pool, const std::vector<TExpr>& texprs,
     }
 }
 
+OlapTableSink::~OlapTableSink() {
+    // A partition request still running writes this sink's members: wait for it before they go away. The fragment
+    // destroys its sinks before its RuntimeState, which the request reads.
+    if (_automatic_partition_token != nullptr) {
+        _automatic_partition_token->shutdown();
+    }
+    _release_cset_dict();
+}
+
 Status OlapTableSink::init(const TDataSink& t_sink, RuntimeState* state) {
     DCHECK(t_sink.__isset.olap_table_sink);
     const auto& table_sink = t_sink.olap_table_sink;
     _merge_condition = table_sink.merge_condition;
     _encryption_meta = table_sink.encryption_meta;
     _partial_update_mode = table_sink.partial_update_mode;
+    if (table_sink.__isset.flexible_partial_update) {
+        _flexible_partial_update = table_sink.flexible_partial_update;
+    }
     _load_id.set_hi(table_sink.load_id.hi);
     _load_id.set_lo(table_sink.load_id.lo);
     _txn_id = table_sink.txn_id;
@@ -118,6 +138,13 @@ Status OlapTableSink::init(const TDataSink& t_sink, RuntimeState* state) {
     }
     _enable_data_file_bundling = table_sink.enable_data_file_bundling;
     _is_multi_statements_txn = table_sink.is_multi_statements_txn;
+    if (table_sink.__isset.flat_json_config) {
+        FlatJsonConfig flat_json_config;
+        flat_json_config.update(table_sink.flat_json_config);
+        flat_json_config.to_pb(&_flat_json_config);
+        _has_flat_json_config = true;
+    }
+    _enable_tablet_write_log = table_sink.__isset.enable_tablet_write_log && table_sink.enable_tablet_write_log;
     _enable_lake_per_partition_coordinator_txn_log = table_sink.enable_lake_per_partition_coordinator_txn_log;
     _keys_type = table_sink.keys_type;
     if (table_sink.__isset.null_expr_in_auto_increment) {
@@ -170,10 +197,11 @@ Status OlapTableSink::init(const TDataSink& t_sink, RuntimeState* state) {
         _ignore_out_of_partition = table_sink.ignore_out_of_partition;
     }
     _enable_automatic_partition = _vectorized_partition->enable_automatic_partition();
-    if (_enable_automatic_partition) {
+    if (_enable_automatic_partition || _automatic_bucket_size > 0) {
         auto* query_execution_services = state->query_execution_services();
+        // Serial: a partition creation and an immutable update both change the routing, so they never run at once.
         _automatic_partition_token = query_execution_services->execution->automatic_partition_pool->new_token(
-                ThreadPool::ExecutionMode::CONCURRENT);
+                ThreadPool::ExecutionMode::SERIAL);
     }
     // init _colocate_mv_index: Only use colocate mv when both FE/BE's config are set true.
     if (table_sink.__isset.enable_colocate_mv_index) {
@@ -275,6 +303,14 @@ Status OlapTableSink::prepare(RuntimeState* state) {
     RETURN_IF_ERROR(DataSink::prepare(state));
 
     _state = state;
+    // A flexible partial update ships the entries of the per-row column-set dictionary its json scanners
+    // intern with the requests whose rows use them (AddChunksRequestBuilder). The scanners release their
+    // references as they finish, which can be before the last requests are built, so the sink holds one
+    // from prepare (before any scanner runs) until close_wait. See FlexiblePartialUpdateRegistry.
+    if (_flexible_partial_update && !_cset_dict_retained) {
+        _cset_dict = FlexiblePartialUpdateRegistry::instance()->retain(_txn_id);
+        _cset_dict_retained = true;
+    }
 
     _sender_id = state->per_fragment_instance_idx();
     _num_senders = state->num_per_fragment_instances();
@@ -328,6 +364,9 @@ Status OlapTableSink::prepare(RuntimeState* state) {
         default:
             break;
         }
+    }
+    if (_flexible_partial_update) {
+        RETURN_IF_ERROR(_prepare_flexible_validation());
     }
 
     _load_mem_limit = state->get_load_mem_limit();
@@ -560,8 +599,38 @@ bool OlapTableSink::is_full() {
     if (!_is_initialized) {
         return false;
     }
-    return _is_automatic_partition_running.load(std::memory_order_acquire) || _tablet_sink_sender->is_full();
+    return _is_partition_request_running() || _tablet_sink_sender->is_full();
 }
+
+namespace {
+// Calls the leader FE with half the query timeout as its budget. With retry, calls it again while it answers
+// LEADER_TRANSFERRED or SERVICE_UNAVAILABLE, and a retry goes to the leader address known at that time. Without, it
+// calls once, as a pipeline thread must: the retries would wait on it.
+template <typename Result, typename Invoke>
+Status call_leader(RuntimeState* state, const PUniqueId& load_id, int64_t txn_id, const char* rpc_name,
+                   const Invoke& invoke, Result* result, bool retry = true) {
+    int64_t budget_ms = static_cast<int64_t>(state->query_options().query_timeout) * 1000 / 2;
+    int attempt = 0;
+    auto call = [&](const TNetworkAddress& addr, int timeout_ms, Result* res) {
+        if (++attempt > 1) {
+            VLOG(2) << "load_id=" << print_id(load_id) << ", txn_id: " << std::to_string(txn_id) << " " << rpc_name
+                    << " rpc retry " << attempt << " to " << addr.hostname << ":" << addr.port;
+        }
+        Status st = ThriftRpcHelper::rpc<FrontendServiceClient>(
+                addr.hostname, addr.port, [&](FrontendServiceConnection& client) { invoke(client, res); }, timeout_ms);
+#ifdef BE_TEST
+        std::pair<Status*, Result*> answer{&st, res};
+        TEST_SYNC_POINT_CALLBACK("OlapTableSink::call_leader:attempt", &answer);
+#endif
+        return st;
+    };
+    if (!retry) {
+        return call(get_master_address(), static_cast<int>(std::min<int64_t>(budget_ms, INT32_MAX)), result);
+    }
+    return call_leader_within_budget<Result>([] { return get_master_address(); }, call, budget_ms, result, {},
+                                             [state] { return state->is_cancelled(); });
+}
+} // namespace
 
 Status OlapTableSink::_automatic_create_partition() {
     TCreatePartitionRequest request;
@@ -576,23 +645,12 @@ Status OlapTableSink::_automatic_create_partition() {
 
     LOG(INFO) << "load_id=" << print_id(_load_id) << ", txn_id: " << std::to_string(_txn_id)
               << " automatic partition rpc begin request " << request;
-    TNetworkAddress master_addr = get_master_address();
-    auto timeout_ms = _runtime_state->query_options().query_timeout * 1000 / 2;
-    int retry_times = 0;
-    int64_t start_ts = butil::gettimeofday_s();
-
-    do {
-        if (retry_times++ > 1) {
-            SleepFor(MonoDelta::FromMilliseconds(std::min(5000, timeout_ms)));
-            VLOG(2) << "load_id=" << print_id(_load_id) << ", txn_id: " << std::to_string(_txn_id)
-                    << " automatic partition rpc retry " << retry_times;
-        }
-        RETURN_IF_ERROR(ThriftRpcHelper::rpc<FrontendServiceClient>(
-                master_addr.hostname, master_addr.port,
-                [&request, &result](FrontendServiceConnection& client) { client->createPartition(result, request); },
-                timeout_ms));
-    } while (result.status.status_code == TStatusCode::SERVICE_UNAVAILABLE &&
-             butil::gettimeofday_s() - start_ts < timeout_ms / 1000);
+    RETURN_IF_ERROR(call_leader(
+            _runtime_state, _load_id, _txn_id, "automatic partition",
+            [&request](FrontendServiceConnection& client, TCreatePartitionResult* res) {
+                client->createPartition(*res, request);
+            },
+            &result));
 
     LOG(INFO) << "load_id=" << print_id(_load_id) << ", txn_id: " << std::to_string(_txn_id)
               << " automatic partition rpc end response " << result;
@@ -613,26 +671,86 @@ Status OlapTableSink::_automatic_create_partition() {
     return Status(result.status);
 }
 
-Status OlapTableSink::_update_immutable_partition(const std::set<int64_t>& partition_ids) {
-    std::set<int64_t> partition_ids_to_be_updated;
-    for (auto partition_id : partition_ids) {
-        if (!_immutable_partition_ids.contains(partition_id)) {
-            _immutable_partition_ids.insert(partition_id);
-            partition_ids_to_be_updated.insert(partition_id);
+// Runs a request to the leader FE on the automatic partition token, so that no pipeline thread waits while it
+// retries the FE. *running stays true until the request is done, and *status then holds its outcome. Returns the
+// token's refusal, if any, and leaves *running false and *status OK then.
+template <typename Request>
+Status OlapTableSink::_submit_partition_request(std::atomic<bool>* running, Status* status, Request request) {
+    MemTracker* mem_tracker = _runtime_state->instance_mem_tracker();
+    // The outcome if no other is published.
+    *status = Status::InternalError("partition request did not finish");
+    running->store(true, std::memory_order_release);
+    // Unless the token takes the request, both are reset on the way out.
+    CancelableDefer reset_unless_queued([running, status] {
+        *status = Status::OK();
+        running->store(false, std::memory_order_release);
+    });
+    Status st;
+    try {
+        st = _automatic_partition_token->submit_func([running, status, mem_tracker, request = std::move(request)] {
+            // Charged to the load, as on the pipeline thread: FE's answer, and the partitions and channels it adds.
+            SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(mem_tracker);
+            // Cleared on the way out, also if building the failure throws; *status then keeps the outcome set above.
+            DeferOp clear_running([running] { running->store(false, std::memory_order_release); });
+            TRY_CATCH_ALL(*status, request());
+        });
+    } catch (const std::exception& e) {
+        // The token did not take the request. The exception must not escape the pipeline poller, which resends the
+        // last chunk and has no exception handler.
+        st = Status::InternalError(fmt::format("Failed to submit the partition request: {}", e.what()));
+    }
+    if (st.ok()) {
+        reset_unless_queued.cancel();
+    }
+    return st;
+}
+
+// The physical partitions writers reported full since the last call, without those taken before, and the ones an
+// update the pool had no room for left. Writers report a partition once one of its tablets outgrows the automatic
+// bucket size.
+std::set<int64_t> OlapTableSink::_take_new_immutable_partition_ids() {
+    std::set<int64_t> reported_partition_ids;
+    std::set<int64_t> partition_ids = std::move(_immutable_partition_ids_to_update);
+    _immutable_partition_ids_to_update.clear();
+    if (_tablet_sink_sender->get_immutable_partition_ids(&reported_partition_ids)) {
+        for (int64_t partition_id : reported_partition_ids) {
+            if (_immutable_partition_ids.insert(partition_id).second) {
+                partition_ids.insert(partition_id);
+            }
         }
     }
+    return partition_ids;
+}
 
-    if (partition_ids_to_be_updated.empty()) {
-        return Status::OK();
+// Asks the leader FE, on the automatic partition token, to mark the partitions writers reported full immutable and
+// to give the rows to come new ones; is_full() holds input until the update is done. Returns whether the token took
+// it. When the pool has no room, the partitions wait for the next fresh send and the chunk goes to the partitions
+// known so far.
+StatusOr<bool> OlapTableSink::_start_immutable_partition_update(std::set<int64_t> partition_ids) {
+    Status st = _submit_partition_request(
+            &_is_immutable_partition_update_running, &_immutable_partition_update_status, [this, partition_ids] {
+                Status st = _update_immutable_partition(partition_ids, true);
+                LOG_IF(WARNING, !st.ok()) << "Failed to update immutable partition, err=" << st;
+                return st;
+            });
+    if (st.is_service_unavailable()) {
+        LOG(WARNING) << "load_id=" << print_id(_load_id) << ", txn_id: " << _txn_id
+                     << " immutable partition update deferred to the next send: " << st;
+        _immutable_partition_ids_to_update = std::move(partition_ids);
+        return false;
     }
+    RETURN_IF_ERROR(st);
+    return true;
+}
 
+Status OlapTableSink::_update_immutable_partition(const std::set<int64_t>& partition_ids, bool retry) {
     TImmutablePartitionRequest request;
     TImmutablePartitionResult result;
     request.__set_txn_id(_txn_id);
     request.__set_db_id(_vectorized_partition->db_id());
     request.__set_table_id(_vectorized_partition->table_id());
     request.__isset.partition_ids = true;
-    for (auto partition_id : partition_ids_to_be_updated) {
+    for (auto partition_id : partition_ids) {
         request.partition_ids.push_back(partition_id);
     }
     auto backend_id = get_backend_id();
@@ -643,14 +761,17 @@ Status OlapTableSink::_update_immutable_partition(const std::set<int64_t>& parti
     RETURN_IF_ERROR(_vectorized_partition->remove_partitions(request.partition_ids));
 
     LOG(INFO) << "immutable partition rpc begin request " << request;
-    TNetworkAddress master_addr = get_master_address();
-    auto timeout_ms = _runtime_state->query_options().query_timeout * 1000 / 2;
-    RETURN_IF_ERROR(ThriftRpcHelper::rpc<FrontendServiceClient>(
-            master_addr.hostname, master_addr.port,
-            [&request, &result](FrontendServiceConnection& client) {
-                client->updateImmutablePartition(result, request);
+    Status rpc_status = call_leader(
+            _runtime_state, _load_id, _txn_id, "immutable partition",
+            [&request](FrontendServiceConnection& client, TImmutablePartitionResult* res) {
+                client->updateImmutablePartition(*res, request);
             },
-            timeout_ms));
+            &result, retry);
+#ifdef BE_TEST
+    std::pair<Status*, TImmutablePartitionResult*> answer{&rpc_status, &result};
+    TEST_SYNC_POINT_CALLBACK("OlapTableSink::_update_immutable_partition:answer", &answer);
+#endif
+    RETURN_IF_ERROR(rpc_status);
     LOG(INFO) << "immutable partition rpc end response " << result;
     if (result.status.status_code == TStatusCode::OK) {
         // add new created partitions
@@ -760,12 +881,23 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
     DCHECK(chunk->num_rows() > 0);
     size_t num_rows = chunk->num_rows();
     size_t serialize_size = serde::ProtobufChunkSerde::max_serialized_size(*chunk);
+    // This call resends the chunk of the last call, which returned EAgain to wait for the partitions it requested.
+    // That call already converted and validated the chunk, and the validation rewrote it: _validate_data replaced
+    // the nullable column of each NOT NULL slot with its data column, so the chunk no longer shows which rows held a
+    // NULL there. Validating it again would let those rows through with whatever value lies under the NULL, and log
+    // the errors of the other failed rows twice. Keep the first validation and go on from the partition lookup, as
+    // the blocking path does once the partitions exist.
+    const bool resend = _has_automatic_partition;
 
     {
         SCOPED_TIMER(_ts_profile->prepare_data_timer);
         {
             SCOPED_RAW_TIMER(&_convert_batch_ns);
-            if (!_output_expr_ctxs.empty()) {
+            if (resend) {
+                if (!_output_expr_ctxs.empty()) {
+                    chunk = _output_chunk.get();
+                }
+            } else if (!_output_expr_ctxs.empty()) {
                 _output_chunk = std::make_unique<Chunk>();
                 for (size_t i = 0; i < _output_expr_ctxs.size(); ++i) {
                     ASSIGN_OR_RETURN(ColumnPtr tmp, _output_expr_ctxs[i]->evaluate(chunk));
@@ -791,24 +923,39 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
             DCHECK_EQ(chunk->get_slot_id_to_index_map().size(), _output_tuple_desc->slots().size());
         }
 
-        {
-            SCOPED_TIMER(_ts_profile->alloc_auto_increment_timer);
-            RETURN_IF_ERROR(_fill_auto_increment_id(chunk));
-        }
-
-        {
+        if (!resend) {
+            {
+                SCOPED_TIMER(_ts_profile->alloc_auto_increment_timer);
+                RETURN_IF_ERROR(_fill_auto_increment_id(chunk));
+            }
             SCOPED_RAW_TIMER(&_validate_data_ns);
+            if (_flexible_partial_update) {
+                RETURN_IF_ERROR(_resolve_flexible_column_sets(chunk));
+            }
             _validate_selection.assign(num_rows, VALID_SEL_OK);
-            _validate_data(state, chunk);
+            // Read once, so that the check and the cut of this chunk agree, and a resend keeps their decision.
+            const bool check_char_bytes_after_nul = config::enable_check_char_bytes_after_nul;
+            _validate_data(state, chunk, check_char_bytes_after_nul);
+            _cut_char_values_at_nul(chunk, check_char_bytes_after_nul);
         }
+        DCHECK_EQ(_validate_selection.size(), num_rows);
         {
             uint32_t num_rows_after_validate = SIMD::count_nonzero(_validate_selection);
             std::vector<int> invalid_row_indexs;
 
-            // automatic bucket
-            std::set<int64_t> immutable_partition_ids;
-            if (_tablet_sink_sender->get_immutable_partition_ids(&immutable_partition_ids)) {
-                RETURN_IF_ERROR(_update_immutable_partition(immutable_partition_ids));
+            // Automatic bucket: writers report partitions full in their responses, and FE gives the rows to come new
+            // ones. A fresh send asks FE for the partitions reported since the last one before it routes its chunk.
+            // A blocking send waits for the answer. A nonblocking send asks on the automatic partition token and
+            // returns EAgain, as it does for a partition the table lacks: the resend then routes the chunk on the
+            // partitions FE gave. A sink of a double write waits as a blocking send does, but calls FE once, as a
+            // pipeline thread must.
+            std::set<int64_t> full_partition_ids;
+            if (_automatic_bucket_size > 0 && !resend) {
+                full_partition_ids = _take_new_immutable_partition_ids();
+                if ((!nonblocking || _update_immutable_partitions_inline) && !full_partition_ids.empty()) {
+                    RETURN_IF_ERROR(_update_immutable_partition(full_partition_ids, !nonblocking));
+                    full_partition_ids.clear();
+                }
             }
 
             // _enable_automatic_partition is true means destination table using automatic partition
@@ -822,21 +969,21 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
                                                                     &_partition_not_exist_row_values));
 
                 if (_partition_not_exist_row_values.size() > 0 && !_partition_not_exist_row_values[0].empty()) {
-                    _is_automatic_partition_running.store(true, std::memory_order_release);
-                    RETURN_IF_ERROR(_automatic_partition_token->submit_func([this] {
-                        this->_automatic_partition_status = this->_automatic_create_partition();
-                        if (!this->_automatic_partition_status.ok()) {
-                            LOG(WARNING) << "Failed to automatic create partition, err="
-                                         << this->_automatic_partition_status;
-                        }
-                        _is_automatic_partition_running.store(false, std::memory_order_release);
-                    }));
+                    RETURN_IF_ERROR(_submit_partition_request(
+                            &_is_automatic_partition_running, &_automatic_partition_status, [this] {
+                                Status st = _automatic_create_partition();
+                                LOG_IF(WARNING, !st.ok()) << "Failed to automatic create partition, err=" << st;
+                                return st;
+                            }));
 
                     if (nonblocking) {
                         _has_automatic_partition = true;
-                        return Status::EAgain("");
                     } else {
-                        _automatic_partition_token->wait();
+                        // The wait reports a request the pool dropped when it shut down. That request never ran,
+                        // so the flag it left set must not hold up the close.
+                        Status waited = _automatic_partition_token->wait();
+                        _is_automatic_partition_running.store(false, std::memory_order_release);
+                        RETURN_IF_ERROR(waited);
                         RETURN_IF_ERROR(this->_automatic_partition_status);
                         // after the partition is created, go through the data again
                         RETURN_IF_ERROR(_vectorized_partition->find_tablets(chunk, &_partitions, &_record_hashes,
@@ -846,10 +993,30 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
                 }
             } else {
                 RETURN_IF_ERROR(this->_automatic_partition_status);
-                RETURN_IF_ERROR(_vectorized_partition->find_tablets(chunk, &_partitions, &_record_hashes,
-                                                                    &_validate_selection, &invalid_row_indexs, _txn_id,
-                                                                    nullptr));
-                _has_automatic_partition = false;
+                RETURN_IF_ERROR(_immutable_partition_update_status);
+                // Ask before this lookup, which filters out the rows no partition takes: the resend would find them
+                // filtered already, and log none of them.
+                bool updating = false;
+                if (!full_partition_ids.empty()) {
+                    ASSIGN_OR_RETURN(updating, _start_immutable_partition_update(std::move(full_partition_ids)));
+                    full_partition_ids.clear();
+                }
+                if (!updating) {
+                    RETURN_IF_ERROR(_vectorized_partition->find_tablets(chunk, &_partitions, &_record_hashes,
+                                                                        &_validate_selection, &invalid_row_indexs,
+                                                                        _txn_id, nullptr));
+                }
+                _has_automatic_partition = updating;
+            }
+            if (!full_partition_ids.empty()) {
+                // After the lookup for partitions the table lacks, which filters out no row, and queued behind the
+                // creation this send started, if any: the token is serial.
+                ASSIGN_OR_RETURN(bool started, _start_immutable_partition_update(std::move(full_partition_ids)));
+                full_partition_ids.clear();
+                _has_automatic_partition |= started;
+            }
+            if (_has_automatic_partition) {
+                return Status::EAgain("");
             }
             // Note: must padding char column after find_tablets.
             _padding_char_column(chunk);
@@ -996,9 +1163,28 @@ Status OlapTableSink::_fill_auto_increment_id_internal(Chunk* chunk, SlotDescrip
     return Status::OK();
 }
 
+Status OlapTableSink::try_close(RuntimeState* state) {
+    // Partition requests go first: both change the routing and open channels. is_close_done() stays false while one
+    // runs, so the caller calls again. A failed request fails the load, as it fails the resend. The partitions found
+    // full after the last fresh send do not go to FE: no row of this load is left for the partitions FE would give in
+    // their place, and a later load that writes to them reports them again.
+    if (_is_partition_request_running()) {
+        return Status::OK();
+    }
+    if (!_close_status_after_request.ok()) {
+        return close_wait(state, _close_status_after_request);
+    }
+    RETURN_IF_ERROR(_automatic_partition_status);
+    RETURN_IF_ERROR(_immutable_partition_update_status);
+    return _is_initialized && _tablet_sink_sender != nullptr ? _tablet_sink_sender->try_close(state) : Status::OK();
+}
+
 bool OlapTableSink::is_close_done() {
     if (!_is_initialized || _tablet_sink_sender == nullptr) {
         return true;
+    }
+    if (_is_partition_request_running()) {
+        return false;
     }
     return _tablet_sink_sender->is_close_done();
 }
@@ -1006,6 +1192,13 @@ bool OlapTableSink::is_close_done() {
 Status OlapTableSink::close(RuntimeState* state, const Status& close_status) {
     if (!_is_initialized) {
         return close_wait(state, close_status);
+    }
+    // A cancellation, which the pipeline poller can deliver. A partition request may still be opening channels on
+    // the token, so the channels cannot be cancelled yet, and the poller must not wait. is_close_done() stays false
+    // until the request is done, and the operator calls try_close() then, which cancels them.
+    if (!close_status.ok() && _is_partition_request_running()) {
+        _close_status_after_request = close_status;
+        return close_status;
     }
 
     Status mutable_close_status = close_status;
@@ -1027,6 +1220,9 @@ Status OlapTableSink::close_wait(RuntimeState* state, Status close_status) {
         return close_status.ok() ? _close_wait_status : close_status;
     }
     _close_wait_done = true;
+    // Give back the reference to the column-set dictionary taken in prepare(), on every way out: by now every
+    // node channel has acknowledged its eos, or the load failed.
+    DeferOp release_cset_dict([this] { _release_cset_dict(); });
 
     if (!_is_initialized) {
         _close_wait_status = close_status;
@@ -1059,6 +1255,137 @@ Status OlapTableSink::close_wait(RuntimeState* state, Status close_status) {
     }
     _close_wait_status = status;
     return status;
+}
+
+void OlapTableSink::_release_cset_dict() {
+    if (_cset_dict_retained) {
+        _cset_dict_retained = false;
+        _cset_dict.reset();
+        FlexiblePartialUpdateRegistry::instance()->release(_txn_id);
+    }
+}
+
+// A flexible row writes only the columns of its column set; the json scanner fills the others with NULL, which
+// FlexibleRowMerger and the publish (RowsetUpdateState::_rewrite_flexible_segment) never apply. _validate_data
+// sees that NULL first, and in a NOT NULL column would fail the row as "NULL value in non-nullable column",
+// although the row only leaves the column alone: an update that does not name it, a delete that names nothing
+// but the key. So such a NULL passes in every NOT NULL column but the keys, which every row must carry: a row
+// that omits a key still fails, and so does a NULL the row names.
+Status OlapTableSink::_prepare_flexible_validation() {
+    std::unordered_set<std::string> key_columns;
+    for (const OlapTableIndexSchema* index : _schema->indexes()) {
+        if (index == nullptr || index->column_param == nullptr) {
+            return Status::InternalError("flexible partial update: the sink schema does not describe the columns");
+        }
+        for (const TabletColumn* column : index->column_param->columns) {
+            if (column != nullptr && column->is_key()) {
+                key_columns.emplace(column->name());
+            }
+        }
+    }
+    if (key_columns.empty()) {
+        return Status::InternalError("flexible partial update: the sink schema has no key column");
+    }
+    const auto& slots = _output_tuple_desc->slots();
+    _omittable_slots.assign(slots.size(), 0);
+    _flexible_key_slots.assign(slots.size(), 0);
+    _flexible_always_slots.assign(slots.size(), 0);
+    _cset_slot_id = -1;
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const SlotDescriptor* slot = slots[i];
+        const std::string_view name = slot->col_name();
+        const bool is_key = key_columns.count(std::string(strip_shadow_column_prefix(name))) > 0;
+        _flexible_key_slots[i] = is_key ? 1 : 0;
+        _flexible_always_slots[i] = is_key || name == LOAD_CSET_COLUMN || name == "__op";
+        if (name == LOAD_CSET_COLUMN) {
+            _cset_slot_id = slot->id();
+        } else if (name != "__op" && !slot->is_nullable() && !is_key) {
+            _omittable_slots[i] = 1;
+        }
+    }
+    if (_cset_slot_id < 0) {
+        return Status::InternalError(
+                fmt::format("flexible partial update: the sink tuple has no \"{}\" slot", LOAD_CSET_COLUMN));
+    }
+    return Status::OK();
+}
+
+Status OlapTableSink::_resolve_flexible_column_sets(Chunk* chunk) {
+    const auto& slots = _output_tuple_desc->slots();
+    const size_t num_slots = slots.size();
+    const size_t num_rows = chunk->num_rows();
+    const int16_t* set_ids =
+            ColumnHelper::get_data_column_by_type<TYPE_SMALLINT>(chunk->get_column_by_slot_id(_cset_slot_id))
+                    ->immutable_data()
+                    .data();
+    _row_column_sets.resize(num_rows);
+    for (size_t r = 0; r < num_rows; ++r) {
+        if (UNLIKELY(set_ids[r] < 0)) {
+            return Status::InternalError(fmt::format("flexible partial update: invalid set-id {}", set_ids[r]));
+        }
+        const auto set_id = static_cast<size_t>(set_ids[r]);
+        if (UNLIKELY(set_id >= _num_resolved_csets)) {
+            // The json scanners of this plan intern a row's set before the row reaches the sink, and the
+            // dictionary only appends, so the entries from the first unresolved one on cover the row.
+            auto sets = _cset_dict->snapshot(_num_resolved_csets);
+            if (set_id >= _num_resolved_csets + sets.size()) {
+                return Status::InternalError(
+                        fmt::format("flexible partial update: set-id {} of txn {} is not in the column-set dictionary",
+                                    set_id, _txn_id));
+            }
+            _cset_covers.resize((_num_resolved_csets + sets.size()) * num_slots, 0);
+            for (size_t s = 0; s < sets.size(); ++s) {
+                uint8_t* covers = _cset_covers.data() + (_num_resolved_csets + s) * num_slots;
+                for (const auto& name : sets[s]) {
+                    // The sets name the destination slots, i.e. these slots. Matched like FlexibleRowMerger
+                    // matches them to the tablet columns, exactly first and case-insensitively as a fallback, so
+                    // that the sink never takes for omitted a column the writers apply.
+                    size_t slot = num_slots;
+                    for (size_t i = 0; i < num_slots && slot == num_slots; ++i) {
+                        if (slots[i]->col_name() == name) {
+                            slot = i;
+                        }
+                    }
+                    for (size_t i = 0; i < num_slots && slot == num_slots; ++i) {
+                        if (boost::iequals(slots[i]->col_name(), name)) {
+                            slot = i;
+                        }
+                    }
+                    if (slot < num_slots) {
+                        covers[slot] = 1;
+                    }
+                }
+            }
+            _num_resolved_csets += sets.size();
+        }
+        _row_column_sets[r] = static_cast<uint16_t>(set_id);
+    }
+    _flexible_slots_of_rows(nullptr, 0, num_rows, &_flexible_chunk_slots);
+    return Status::OK();
+}
+
+void OlapTableSink::_flexible_slots_of_rows(const uint32_t* indexes, uint32_t from, uint32_t size,
+                                            std::vector<uint8_t>* slots) const {
+    const size_t num_slots = _output_tuple_desc->slots().size();
+    *slots = _flexible_always_slots;
+    _flexible_seen_sets.resize(_num_resolved_csets, 0);
+    _flexible_seen_set_ids.clear();
+    for (uint32_t i = 0; i < size; ++i) {
+        const uint32_t row = indexes != nullptr ? indexes[from + i] : from + i;
+        const uint16_t set_id = _row_column_sets[row];
+        if (_flexible_seen_sets[set_id]) {
+            continue;
+        }
+        _flexible_seen_sets[set_id] = 1;
+        _flexible_seen_set_ids.push_back(set_id);
+        const uint8_t* covers = _cset_covers.data() + set_id * num_slots;
+        for (size_t s = 0; s < num_slots; ++s) {
+            (*slots)[s] |= covers[s];
+        }
+    }
+    for (const uint16_t set_id : _flexible_seen_set_ids) {
+        _flexible_seen_sets[set_id] = 0;
+    }
 }
 
 void OlapTableSink::_print_varchar_error_msg(RuntimeState* state, const Slice& str, SlotDescriptor* desc, Chunk* chunk,
@@ -1134,9 +1461,15 @@ void OlapTableSink::_validate_decimal(RuntimeState* state, Chunk* chunk, Column*
 }
 
 /// TODO: recursively validate columns for nested columns, including array, map, struct
-void OlapTableSink::_validate_data(RuntimeState* state, Chunk* chunk) {
+void OlapTableSink::_validate_data(RuntimeState* state, Chunk* chunk, bool check_char_bytes_after_nul) {
     size_t num_rows = chunk->num_rows();
+    const size_t num_slots = _output_tuple_desc->slots().size();
     for (int i = 0; i < _output_tuple_desc->slots().size(); ++i) {
+        // Flexible partial update: no row of the chunk declares the slot's column, so every cell is a placeholder
+        // that no node channel sends (see _flexible_chunk_slots), and none of the checks below applies to it.
+        if (_flexible_partial_update && !_flexible_chunk_slots.empty() && !_flexible_chunk_slots[i]) {
+            continue;
+        }
         SlotDescriptor* desc = _output_tuple_desc->slots()[i];
         auto& column_ptr = chunk->get_column_by_slot_id(desc->id());
 
@@ -1194,9 +1527,18 @@ void OlapTableSink::_validate_data(RuntimeState* state, Chunk* chunk) {
             // Non-nullable column shouldn't have null value,
             // If there is null value, which means expr compute has a error.
             if (nullable->has_null()) {
+                // Flexible partial update: the NULL of a column the row omits is the json scanner's placeholder,
+                // which the tablet writers never apply, so the row keeps the column's current value (a new key
+                // gets its default). Only a NULL the row names fails it. The unwrap below leaves the type's
+                // default value in the placeholder's cell.
+                const bool omittable = _flexible_partial_update && _omittable_slots[i];
                 NullData& nulls = nullable->null_column_data();
                 for (size_t j = 0; j < num_rows; ++j) {
                     if (nulls[j] && _validate_selection[j] != VALID_SEL_FAILED) {
+                        if (omittable && !_cset_covers[_row_column_sets[j] * num_slots + i]) {
+                            _validate_selection[j] = VALID_SEL_OK_AND_NULL;
+                            continue;
+                        }
                         _validate_selection[j] = VALID_SEL_FAILED;
                         std::stringstream ss;
                         ss << "NULL value in non-nullable column '" << desc->col_name() << "'";
@@ -1227,27 +1569,93 @@ void OlapTableSink::_validate_data(RuntimeState* state, Chunk* chunk) {
             }
         }
 
+        if (_flexible_partial_update) {
+            if (_flexible_key_slots[i]) {
+                // A row without its key cannot be applied. A key taken from the JSON key of its name is NULL when the
+                // row omits that key, which fails above. A key a columns mapping computes is in the row's set only when
+                // the row carries every key the mapping reads; otherwise its value, computed from the placeholders of
+                // the missing keys, would route the row to some other key.
+                for (size_t j = 0; j < num_rows; ++j) {
+                    if (_validate_selection[j] != VALID_SEL_FAILED &&
+                        !_cset_covers[_row_column_sets[j] * num_slots + i]) {
+                        _validate_selection[j] = VALID_SEL_FAILED;
+                        std::stringstream ss;
+                        ss << "No value for key column '" << desc->col_name()
+                           << "': the row lacks a key that its columns mapping reads";
+#if BE_TEST
+                        LOG(INFO) << ss.str();
+#else
+                        if (!state->has_reached_max_error_msg_num()) {
+                            LoadPathStateHelper::append_error_msg_to_file(state, chunk->debug_row(j), ss.str());
+                        }
+#endif
+                        if (state->enable_log_rejected_record()) {
+                            LoadPathStateHelper::append_rejected_record_to_file(state, chunk->rebuild_csv_row(j, ","),
+                                                                                ss.str(), "");
+                        }
+                    }
+                }
+            } else {
+                // The tablet writers never apply a cell of a column the row's set leaves out, so no check below applies
+                // to it either. For a column taken from a JSON key it is the NULL placeholder, skipped above; for a
+                // column a columns mapping computes it is the value computed from the placeholders of the keys the row
+                // omits, which may not fit the column.
+                for (size_t j = 0; j < num_rows; ++j) {
+                    if (_validate_selection[j] == VALID_SEL_OK && !_cset_covers[_row_column_sets[j] * num_slots + i]) {
+                        _validate_selection[j] = VALID_SEL_OK_AND_NULL;
+                    }
+                }
+            }
+        }
+
         Column* column = chunk->get_column_raw_ptr_by_slot_id(desc->id());
         switch (desc->type().type) {
         case TYPE_CHAR:
         case TYPE_VARCHAR:
         case TYPE_VARBINARY: {
-            if (!config::enable_check_string_lengths) {
-                continue;
+            if (config::enable_check_string_lengths) {
+                uint32_t len = desc->type().len;
+                Column* data_column = ColumnHelper::get_data_column(column);
+                auto* binary = down_cast<BinaryColumn*>(data_column);
+                Offsets& offset = binary->get_offset();
+                for (size_t j = 0; j < num_rows; ++j) {
+                    if (_validate_selection[j] == VALID_SEL_OK) {
+                        if (offset[j + 1] - offset[j] > len) {
+                            _validate_selection[j] = VALID_SEL_FAILED;
+                            _print_varchar_error_msg(state, binary->get_slice(j), desc, chunk, j);
+                            if (state->enable_log_rejected_record()) {
+                                std::string error_msg = strings::Substitute(
+                                        "String (length=$0) is too long. The max length of '$1' is $2",
+                                        binary->get_slice(j).size, desc->col_name(), desc->type().len);
+                                LoadPathStateHelper::append_rejected_record_to_file(
+                                        state, chunk->rebuild_csv_row(j, ","), error_msg, "");
+                            }
+                        }
+                    }
+                }
             }
-            uint32_t len = desc->type().len;
-            Column* data_column = ColumnHelper::get_data_column(column);
-            auto* binary = down_cast<BinaryColumn*>(data_column);
-            Offsets& offset = binary->get_offset();
-            for (size_t j = 0; j < num_rows; ++j) {
-                if (_validate_selection[j] == VALID_SEL_OK) {
-                    if (offset[j + 1] - offset[j] > len) {
+            // Every reader of a CHAR column returns its value cut at the first NUL. A value with other bytes after
+            // that NUL would lose them, so the row fails instead. Runs after the length check, which keeps its
+            // message for a value that fails both, and checks only rows still OK: never a NULL cell, nor the cell of
+            // a column that a flexible partial update row omits.
+            if (check_char_bytes_after_nul && desc->type().type == TYPE_CHAR) {
+                const auto* binary = down_cast<const BinaryColumn*>(ColumnHelper::get_data_column(column));
+                for (size_t j = 0; j < num_rows; ++j) {
+                    if (_validate_selection[j] == VALID_SEL_OK && has_bytes_after_nul(binary->get_slice(j))) {
                         _validate_selection[j] = VALID_SEL_FAILED;
-                        _print_varchar_error_msg(state, binary->get_slice(j), desc, chunk, j);
+                        std::string error_msg = strings::Substitute(
+                                "CHAR value has non-NUL bytes after a NUL byte. Column: '$0'. Set BE config "
+                                "enable_check_char_bytes_after_nul to false to keep the bytes before the first NUL "
+                                "instead.",
+                                desc->col_name());
+#if BE_TEST
+                        LOG(INFO) << error_msg;
+#else
+                        if (!state->has_reached_max_error_msg_num()) {
+                            LoadPathStateHelper::append_error_msg_to_file(state, chunk->debug_row(j), error_msg);
+                        }
+#endif
                         if (state->enable_log_rejected_record()) {
-                            std::string error_msg =
-                                    strings::Substitute("String (length=$0) is too long. The max length of '$1' is $2",
-                                                        binary->get_slice(j).size, desc->col_name(), desc->type().len);
                             LoadPathStateHelper::append_rejected_record_to_file(state, chunk->rebuild_csv_row(j, ","),
                                                                                 error_msg, "");
                         }
@@ -1334,10 +1742,75 @@ void pad_char_values(const Offsets& offset, const Bytes& bytes, uint32_t len, si
 }
 } // namespace
 
+size_t first_nul_offset(const Slice& value) {
+    // The data pointer of an empty slice may be null.
+    if (value.size == 0) {
+        return 0;
+    }
+    const void* nul = memchr(value.data, '\0', value.size);
+    return nul == nullptr ? value.size : static_cast<const char*>(nul) - value.data;
+}
+
+bool has_bytes_after_nul(const Slice& value) {
+    const size_t nul = first_nul_offset(value);
+    return nul + 1 < value.size &&
+           SIMD::contains_nonzero_bit(reinterpret_cast<const uint8_t*>(value.data) + nul + 1, value.size - nul - 1);
+}
+
+ColumnPtr cut_char_values_at_nul(const ColumnPtr& column, bool check_bytes_after_nul) {
+    DCHECK(!column->is_constant());
+    const BinaryColumn* binary = ColumnHelper::get_binary_column(column.get());
+    const size_t num_rows = binary->size();
+    // The values sit back to back in [offsets[0], offsets[num_rows]), so one scan covers all of them.
+    const auto& offsets = binary->get_offset();
+    const size_t num_bytes = offsets[num_rows] - offsets[0];
+    if (num_bytes == 0 || memchr(binary->get_string_begin() + offsets[0], '\0', num_bytes) == nullptr) {
+        return column;
+    }
+
+    // Reserve the offsets only: the raw bytes can be far more than the cut ones, and include rejected rows.
+    auto cut = BinaryColumn::create();
+    cut->reserve(num_rows);
+    for (size_t row = 0; row < num_rows; ++row) {
+        Slice value = binary->get_slice(row);
+        // With the check, the values with bytes after their first NUL stay whole, so that the second sink of a double
+        // write finds those bytes too (see the declaration).
+        if (!check_bytes_after_nul || !has_bytes_after_nul(value)) {
+            value.size = first_nul_offset(value);
+        }
+        cut->append(value);
+    }
+    if (column->is_nullable()) {
+        return NullableColumn::create(std::move(cut), down_cast<const NullableColumn*>(column.get())->null_column());
+    }
+    return cut;
+}
+
+void OlapTableSink::_cut_char_values_at_nul(Chunk* chunk, bool check_char_bytes_after_nul) {
+    const bool all_slots = !_flexible_partial_update || _flexible_chunk_slots.empty();
+    const auto& slots = _output_tuple_desc->slots();
+    for (size_t slot_index = 0; slot_index < slots.size(); ++slot_index) {
+        SlotDescriptor* desc = slots[slot_index];
+        if (desc->type().type == TYPE_CHAR && (all_slots || _flexible_chunk_slots[slot_index])) {
+            const ColumnPtr& column = chunk->get_column_by_slot_id(desc->id());
+            ColumnPtr cut = cut_char_values_at_nul(column, check_char_bytes_after_nul);
+            if (cut.get() != column.get()) {
+                chunk->update_column(std::move(cut), desc->id());
+            }
+        }
+    }
+}
+
 void OlapTableSink::_padding_char_column(Chunk* chunk) {
     size_t num_rows = chunk->num_rows();
-    for (auto desc : _output_tuple_desc->slots()) {
-        if (desc->type().type == TYPE_CHAR) {
+    // Flexible partial update: a CHAR column that no row of the chunk declares holds only the placeholders of
+    // the rows that omit it, which no node channel sends (see _flexible_chunk_slots), so it needs no padding.
+    // Padding allocates num_rows * len bytes for every such column of a wide table.
+    const bool all_slots = !_flexible_partial_update || _flexible_chunk_slots.empty();
+    const auto& slots = _output_tuple_desc->slots();
+    for (size_t slot_index = 0; slot_index < slots.size(); ++slot_index) {
+        SlotDescriptor* desc = slots[slot_index];
+        if (desc->type().type == TYPE_CHAR && (all_slots || _flexible_chunk_slots[slot_index])) {
             Column* column = chunk->get_column_raw_ptr_by_slot_id(desc->id());
             Column* data_column = ColumnHelper::get_data_column(column);
             auto* binary = down_cast<BinaryColumn*>(data_column);

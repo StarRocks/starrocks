@@ -48,6 +48,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 public class ExprUtils {
@@ -157,13 +158,17 @@ public class ExprUtils {
         }
     }
 
+    /** Whether an analyzed {@code slot} reads a field of a struct column rather than the column itself. */
+    public static boolean isStructFieldAccess(SlotRef slot) {
+        return slot.getUsedStructFieldPos() != null && !slot.getUsedStructFieldPos().isEmpty();
+    }
+
     /** Expose the root column to load/INSERT substitution while keeping analyzed struct field access. */
     public static Expr rewriteStructFieldSlotRefs(Expr expr) {
         ExprSubstitutionMap replacements = new ExprSubstitutionMap();
         boolean changed = false;
         for (SlotRef slot : collectAllSlotRefs(expr)) {
-            if (slot.getUsedStructFieldPos() == null || slot.getUsedStructFieldPos().isEmpty()
-                    || !slot.getTrueOriginType().isStructType()) {
+            if (!isStructFieldAccess(slot) || !slot.getTrueOriginType().isStructType()) {
                 continue;
             }
             Type type = slot.getOriginType();
@@ -403,7 +408,16 @@ public class ExprUtils {
     }
 
     public static Expr analyzeAndCastFold(Expr expr) {
+        return analyzeAndCastFold(expr, analyzed -> { });
+    }
+
+    /**
+     * Like {@link #analyzeAndCastFold(Expr)}, and hands the analyzed expression to {@code afterAnalyze} before it is
+     * translated, so that a check can reject it before any constant is folded.
+     */
+    public static Expr analyzeAndCastFold(Expr expr, Consumer<Expr> afterAnalyze) {
         ExpressionAnalyzer.analyzeExpressionIgnoreSlot(expr, ConnectContext.get());
+        afterAnalyze.accept(expr);
         // Translating expr to scalar in order to do some rewrites
         try {
             ScalarOperator scalarOperator = SqlToScalarOperatorTranslator.translate(expr);
@@ -459,6 +473,22 @@ public class ExprUtils {
         FunctionName fnName = new FunctionName(name);
         Function searchDesc = new Function(fnName, argTypes, retType, varArgs);
         return GlobalStateMgr.getCurrentState().getFunction(searchDesc, mode);
+    }
+
+    // Looks up the array_agg_distinct overload for rewriting array_agg(distinct x). Returns null when no overload
+    // takes x's type: the non-strict lookup would otherwise return any overload x is castable to (e.g. DECIMALV2
+    // for VARIANT), and since no cast is planned in between, the BE would read x's column as that type and crash.
+    public static Function getArrayAggDistinctFunction(Type[] argTypes) {
+        Function fn = getBuiltinFunction(FunctionSet.ARRAY_AGG_DISTINCT, argTypes,
+                Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF);
+        if (fn == null || argTypes.length != 1) {
+            return null;
+        }
+        Type argType = argTypes[0];
+        if (!argType.isNull() && !argType.matchesType(fn.getArgs()[0])) {
+            return null;
+        }
+        return fn;
     }
 
     public static boolean isAggregateFunction(String name) {

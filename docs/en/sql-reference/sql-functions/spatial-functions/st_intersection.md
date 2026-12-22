@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "Returns the shared area, edges, and isolated contact points of two native planar polygons."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # ST_Intersection
@@ -23,7 +24,7 @@ Area parts return `POLYGON` or `MULTIPOLYGON`. Shared edges return `LINESTRING` 
 
 These are Cartesian operations even for EPSG:4326 (straight edges in degrees); EPSG:3857 uses metres. Coordinates are never implicitly transformed. Input preparation and precision follow the [polygon overlay contract](st_union.md): local floating-point arithmetic without integer rescaling or snapping, with double coordinates in WKB. Polygon topology is checked after operand translation and output rounding. Collapsed line segments, nonfinite output, or distinct isolated points rounding to the same WKB point cause an error. Ring orientation, start vertex, component order, and line segmentation can change.
 
-Each input is limited to 256 KiB WKB and 5,000 coordinates, including ring-closing coordinates. For counts `n` and `m`, `n*n + m*m + n*m` must not exceed 25,000,000. The total output across all dimensions is limited to 5,000 coordinates. Exceeding a limit produces an error without truncation. Query memory limits apply to preparation and temporary allocations. Cancellation is checked between rows and around the area, boundary-intersection, and clipping calls; a single Boost call has no cancellation callback. These bounds are not a fixed peak-memory or wall-clock guarantee.
+Each input is limited to 256 KiB WKB. Exceeding the limit produces an error. Query memory limits apply to preparation and temporary allocations. Cancellation is checked between rows and around the area, boundary-intersection, and clipping calls; a single Boost call has no cancellation callback. This limit is not a fixed peak-memory or wall-clock guarantee.
 
 ## Examples
 

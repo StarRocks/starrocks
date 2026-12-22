@@ -40,7 +40,13 @@ CONF_mBool(enable_token_check, "true");
 // - Every other endpoint requires a user the FE leader authenticates, including the health probe
 //   and the Prometheus metrics (/api/health, /metrics, /metrics/memory), which need no privilege.
 //   Most admin endpoints also require a SYSTEM privilege, such as OPERATE.
+//   allow_anonymous_health_probe exempts /api/health.
 CONF_Bool(enable_http_auth, "false");
+
+// Whether /api/health answers requests without credentials when enable_http_auth is true. Set it
+// to true when an orchestrator, such as the kubelet running Kubernetes startup, liveness and
+// readiness probes, calls /api/health without credentials. No effect when enable_http_auth is false.
+CONF_mBool(allow_anonymous_health_probe, "false");
 
 // Whether to enable the BE `/api/_stop_be` HTTP endpoint. When `false`, requests
 // to that endpoint are rejected with HTTP 403 and the BE process is not exited.

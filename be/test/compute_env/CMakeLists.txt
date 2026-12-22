@@ -51,6 +51,7 @@ set(COMPUTE_ENV_SPILL_TEST_FILES
     spill/spill_block_manager_test.cpp
     spill/spill_metrics_test.cpp
     spill/spill_test.cpp
+    spill/nested_geo_serde_test.cpp
 )
 
 set(COMPUTE_ENV_STAROS_TEST_FILES
@@ -62,6 +63,8 @@ if (NOT APPLE)
 endif()
 
 if ("${USE_STAROS}" STREQUAL "ON")
+    list(APPEND COMPUTE_ENV_STAROS_TEST_FILES staros/cache_fill_fault_injector_test.cpp)
+    list(APPEND COMPUTE_ENV_STAROS_TEST_FILES staros/starlet_fast_retry_test.cpp)
     list(APPEND COMPUTE_ENV_STAROS_TEST_FILES staros/starlet_filesystem_test.cpp)
     list(APPEND COMPUTE_ENV_STAROS_TEST_FILES staros/staros_worker_test.cpp)
 endif()
@@ -75,6 +78,7 @@ add_executable(compute_env_test
         data_stream_mgr_test.cpp
         fragment_dict_state_test.cpp
         load/load_stream_mgr_test.cpp
+        load/stream_context_mgr_test.cpp
         load/stream_load_context_test.cpp
         load/stream_load_metrics_test.cpp
         load/stream_load_pipe_test.cpp
@@ -88,6 +92,7 @@ add_executable(compute_env_test
         query/partition_scan_range_pruner_test.cpp
         query/query_scan_metrics_test.cpp
         query/query_scan_helpers_test.cpp
+        query/query_remote_read_test.cpp
         query/query_runtime_state_test.cpp
         query_cache_test.cpp
         rejected_record_writer_test.cpp

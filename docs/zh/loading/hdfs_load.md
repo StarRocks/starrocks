@@ -4,6 +4,7 @@ displayed_sidebar: docs
 description: "从 HDFS 导入数据到 StarRocks，支持 Parquet、ORC 和 CSV 等格式。"
 toc_max_heading_level: 4
 keywords: ['Broker Load']
+products: [oss, enterprise, anywhere]
 ---
 
 # 从 HDFS 导入
@@ -458,6 +459,15 @@ Pipe 适用于大规模批量导入数据、以及持续导入数据的场景：
 ### 工作原理
 
 ![Pipe 工作原理](../_assets/pipe_data_flow.png)
+
+上图展示了 Pipe 导入作业将数据文件从 HDFS 导入到 StarRocks 的过程：
+
+1. 用户创建 Pipe 导入作业，指定源路径和目标表。
+2. Pipe 将源路径下的数据文件加入该作业的文件队列，并跳过文件名和文件摘要值已经处理过的文件。
+3. Pipe 从队列中分批取出文件。每批的文件数量和数据量分别受 `BATCH_FILES` 和 `BATCH_SIZE` 属性限制。
+4. Pipe 依次导入各批文件，并通过一个或多个事务提交数据。因此，在作业运行过程中即可查询已提交的数据。
+5. Pipe 将每个文件的导入状态记录到 `information_schema.pipe_files` 视图下。
+6. 如果 `AUTO_INGEST` 设置为 `TRUE`，Pipe 会按照 `POLL_INTERVAL` 设置的间隔轮询源路径，并导入新增或有变动的文件。如果 `AUTO_INGEST` 设置为 `FALSE`，则只导入作业创建时已存在的文件。
 
 ### Pipe 与 INSERT+FILES() 的区别
 

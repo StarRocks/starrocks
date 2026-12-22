@@ -20,13 +20,13 @@
 #include <memory>
 #include <set>
 
+#include "base/failpoint/fail_point.h"
 #include "base/testutil/assert.h"
 #include "base/utility/defer_op.h"
 #include "column/chunk_factory.h"
 #include "column/column_helper.h"
 #include "column/datum_tuple.h"
 #include "common/config_compaction_fwd.h"
-#include "common/config_exec_fwd.h"
 #include "common/config_primary_key_fwd.h"
 #include "common/config_storage_fwd.h"
 #include "fs/fs_memory.h"
@@ -43,6 +43,7 @@
 #include "storage/snapshot_manager.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet_manager.h"
+#include "storage/tablet_meta_manager.h"
 #include "storage/tablet_reader.h"
 #include "storage/tablet_reader_params.h"
 #include "storage/tablet_schema.h"
@@ -51,6 +52,7 @@
 #include "storage_primitive/column_predicate_factory.h"
 #include "storage_primitive/empty_iterator.h"
 #include "storage_primitive/union_iterator.h"
+#include "testutil/exprs_test_helper.h"
 #include "types/json_value.h"
 
 namespace starrocks {
@@ -113,11 +115,15 @@ public:
         return *writer->build();
     }
 
-    TabletSharedPtr create_tablet(int64_t tablet_id, int32_t schema_hash, bool add_v3 = false) {
+    TabletSharedPtr create_tablet(int64_t tablet_id, int32_t schema_hash, bool add_v3 = false,
+                                  bool enable_persistent_index = false) {
         TCreateTabletReq request;
         request.tablet_id = tablet_id;
         request.__set_version(1);
         request.__set_version_hash(0);
+        if (enable_persistent_index) {
+            request.__set_enable_persistent_index(true);
+        }
         request.tablet_schema.schema_hash = schema_hash;
         request.tablet_schema.short_key_column_count = 1;
         request.tablet_schema.keys_type = TKeysType::PRIMARY_KEYS;
@@ -126,19 +132,19 @@ public:
         TColumn k1;
         k1.column_name = "pk";
         k1.__set_is_key(true);
-        k1.column_type.type = TPrimitiveType::BIGINT;
+        k1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         request.tablet_schema.columns.push_back(k1);
 
         TColumn k2;
         k2.column_name = "v1";
         k2.__set_is_key(false);
-        k2.column_type.type = TPrimitiveType::SMALLINT;
+        k2.__set_type_desc(ExprsTestHelper::SmallIntTTypeDesc);
         request.tablet_schema.columns.push_back(k2);
 
         TColumn k3;
         k3.column_name = "v2";
         k3.__set_is_key(false);
-        k3.column_type.type = TPrimitiveType::INT;
+        k3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(k3);
 
         if (add_v3) {
@@ -146,7 +152,7 @@ public:
             k4.column_name = "v3";
             k4.__set_default_value("1");
             k4.__set_is_key(false);
-            k4.column_type.type = TPrimitiveType::INT;
+            k4.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
             request.tablet_schema.columns.push_back(k4);
         }
 
@@ -241,20 +247,20 @@ public:
         TColumn k1;
         k1.column_name = "pk";
         k1.__set_is_key(true);
-        k1.column_type.type = TPrimitiveType::BIGINT;
+        k1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         request.tablet_schema.columns.push_back(k1);
 
         TColumn k2;
         k2.column_name = "v1";
         k2.__set_is_key(false);
-        k2.column_type.type = TPrimitiveType::SMALLINT;
+        k2.__set_type_desc(ExprsTestHelper::SmallIntTTypeDesc);
         request.tablet_schema.columns.push_back(k2);
 
         TColumn k3;
         k3.column_name = "v2";
         k3.__set_is_key(false);
-        k3.column_type.type = TPrimitiveType::VARCHAR;
-        k3.column_type.__set_len(255);
+        k3.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, 255));
+        k3.__set_index_len(0);
         request.tablet_schema.columns.push_back(k3);
 
         TOlapTableIndex gin_index;
@@ -647,6 +653,62 @@ TEST_P(RowsetColumnPartialUpdateTest, partial_update_and_check) {
     auto st = tablet->rowset_commit(++version, partial_rowset, 10000);
     ASSERT_TRUE(st.ok()) << st.to_string();
     // check data
+    ASSERT_TRUE(check_tablet(tablet, version, N, [](int64_t k1, int64_t v1, int32_t v2, int32_t v3) {
+        return (int16_t)(k1 % 100 + 3) == v1 && (int32_t)(k1 % 1000 + 2) == v2;
+    }));
+}
+
+// Skip a column-mode partial update whose apply put the tablet in error state.
+TEST_P(RowsetColumnPartialUpdateTest, skip_failed_partial_update_apply) {
+    if (GetParam().primary_key_batch_get_index_memory_limit != 104857600) return;
+    const auto old_retry_timeout = config::retry_apply_timeout_second;
+    DeferOp restore_config([&]() { config::retry_apply_timeout_second = old_retry_timeout; });
+    // A failed apply puts the tablet in error state instead of retrying.
+    config::retry_apply_timeout_second = 0;
+
+    const int N = 100;
+    auto tablet = create_tablet(rand(), rand());
+    std::vector<int64_t> keys(N);
+    for (int i = 0; i < N; i++) {
+        keys[i] = i;
+    }
+    std::vector<RowsetSharedPtr> rowsets{create_rowset(tablet, keys)};
+    int64_t version = 1;
+    commit_rowsets(tablet, rowsets, version);
+    auto unchanged = [](int64_t k1, int64_t v1, int32_t v2, int32_t v3) {
+        return (int16_t)(k1 % 100 + 1) == v1 && (int32_t)(k1 % 1000 + 2) == v2;
+    };
+    ASSERT_TRUE(check_tablet(tablet, version, N, unchanged));
+
+    std::vector<int32_t> column_indexes = {0, 1};
+    auto v1_func = [](int64_t k1) { return (int16_t)(k1 % 100 + 3); };
+    auto v2_func = [](int64_t k1) { return (int32_t)(k1 % 1000 + 4); };
+    std::shared_ptr<TabletSchema> partial_schema = TabletSchema::create(tablet->tablet_schema(), column_indexes);
+    auto failed = create_partial_rowset(tablet, keys, column_indexes, v1_func, v2_func, partial_schema, 1);
+    ASSERT_GT(failed->num_update_files(), 0);
+
+    // The column-mode apply fails and puts the tablet in error state.
+    auto fp = failpoint::FailPointRegistry::GetInstance()->get(
+            "tablet_apply_column_partial_update_commit_internal_error");
+    PFailPointTriggerMode trigger_mode;
+    trigger_mode.set_mode(FailPointTriggerModeType::ENABLE);
+    fp->setMode(trigger_mode);
+    ASSERT_OK(tablet->rowset_commit(++version, failed, 0));
+    tablet->updates()->wait_apply_done();
+    trigger_mode.set_mode(FailPointTriggerModeType::DISABLE);
+    fp->setMode(trigger_mode);
+    ASSERT_TRUE(tablet->updates()->is_error());
+
+    // The skipped update leaves the data unchanged, and the same update applies normally afterwards.
+    int64_t skipped_txn_id = -1;
+    EditVersion skipped_version;
+    ASSERT_OK(tablet->updates()->skip_apply(&skipped_txn_id, &skipped_version));
+    ASSERT_EQ(failed->txn_id(), skipped_txn_id);
+    ASSERT_TRUE(skipped_version == EditVersion(version, 0));
+    ASSERT_FALSE(tablet->updates()->is_error());
+    ASSERT_TRUE(check_tablet(tablet, version, N, unchanged));
+    auto partial = create_partial_rowset(tablet, keys, column_indexes, v1_func, v2_func, partial_schema, 1);
+    ASSERT_OK(tablet->rowset_commit(++version, partial, 10000));
     ASSERT_TRUE(check_tablet(tablet, version, N, [](int64_t k1, int64_t v1, int32_t v2, int32_t v3) {
         return (int16_t)(k1 % 100 + 3) == v1 && (int32_t)(k1 % 1000 + 2) == v2;
     }));
@@ -1054,6 +1116,79 @@ TEST_P(RowsetColumnPartialUpdateTest, test_upsert) {
     }
 }
 
+// A column-mode apply must move the persistent index meta to the applied version even when it inserts no row.
+// Otherwise, once the index is evicted from the cache, the next load finds the meta behind the applied version
+// and rebuilds the whole index from all rowsets.
+TEST_P(RowsetColumnPartialUpdateTest, partial_update_keeps_persistent_index_version) {
+    const int N = 100;
+    auto tablet = create_tablet(rand(), rand(), false, true);
+    ASSERT_TRUE(tablet->get_enable_persistent_index());
+    auto* manager = StorageEngine::instance()->update_manager();
+
+    std::vector<int64_t> keys(N);
+    for (int i = 0; i < N; i++) {
+        keys[i] = i;
+    }
+    std::vector<RowsetSharedPtr> rowsets{create_rowset(tablet, keys)};
+    int64_t version = 1;
+    commit_rowsets(tablet, rowsets, version);
+    // rowset_commit() returns once the version is applied, but the apply thread may still hold
+    // the index cache entry. Wait for it before touching the cache.
+    tablet->updates()->wait_apply_done();
+
+    auto expect_index_meta_at_applied_version = [&]() {
+        EditVersion applied_version;
+        ASSERT_OK(tablet->updates()->get_latest_applied_version(&applied_version));
+        ASSERT_EQ(EditVersion(version, 0), applied_version);
+        PersistentIndexMetaPB index_meta;
+        ASSERT_OK(TabletMetaManager::get_persistent_index_meta(tablet->data_dir(), tablet->tablet_id(), &index_meta));
+        ASSERT_EQ(applied_version, EditVersion(index_meta.version()));
+    };
+    ASSERT_NO_FATAL_FAILURE(expect_index_meta_at_applied_version());
+
+    auto v1_func = [](int64_t k1) { return (int16_t)(k1 % 100 + 3); };
+    auto v2_func = [](int64_t k1) { return (int32_t)(k1 % 1000 + 4); };
+    std::vector<int32_t> column_indexes = {0, 1};
+    auto partial_schema = TabletSchema::create(tablet->tablet_schema(), column_indexes);
+    // UPDATE mode, then UPSERT mode where every key already exists: neither inserts a row.
+    for (auto mode : {PartialUpdateMode::COLUMN_UPDATE_MODE, PartialUpdateMode::COLUMN_UPSERT_MODE}) {
+        // Apply with the index cached. Then load the update state ahead of the apply, as the write-time
+        // preload does, and evict the index before the apply, so the apply finds the index unloaded.
+        for (bool evict_index : {false, true}) {
+            auto partial_rowset =
+                    create_partial_rowset(tablet, keys, column_indexes, v1_func, v2_func, partial_schema, 1, mode);
+            if (evict_index) {
+                ASSERT_OK(manager->on_rowset_finished(tablet.get(), partial_rowset.get()));
+                ASSERT_TRUE(manager->index_cache().try_remove_by_key(tablet->tablet_id()));
+            }
+            ASSERT_OK(tablet->rowset_commit(++version, partial_rowset, 10000));
+            tablet->updates()->wait_apply_done();
+            ASSERT_FALSE(tablet->updates()->is_error());
+            ASSERT_NO_FATAL_FAILURE(expect_index_meta_at_applied_version());
+            // An apply that loaded the index keeps it cached for the next apply.
+            auto index_entry = manager->index_cache().get(tablet->tablet_id());
+            ASSERT_NE(nullptr, index_entry);
+            manager->index_cache().release(index_entry);
+        }
+    }
+    ASSERT_TRUE(check_tablet(tablet, version, N, [](int64_t k1, int64_t v1, int32_t v2, int32_t v3) {
+        return (int16_t)(k1 % 100 + 3) == v1 && (int32_t)(k1 % 1000 + 2) == v2;
+    }));
+
+    // A normal load after eviction reuses the index on disk and still sees every key.
+    ASSERT_TRUE(manager->index_cache().try_remove_by_key(tablet->tablet_id()));
+    rowsets = {create_rowset(tablet, {0, N})};
+    commit_rowsets(tablet, rowsets, version);
+    tablet->updates()->wait_apply_done();
+    ASSERT_NO_FATAL_FAILURE(expect_index_meta_at_applied_version());
+    ASSERT_TRUE(check_tablet(tablet, version, N + 1, [](int64_t k1, int64_t v1, int32_t v2, int32_t v3) {
+        if (k1 == 0 || k1 == N) {
+            return (int16_t)(k1 % 100 + 1) == v1 && (int32_t)(k1 % 1000 + 2) == v2;
+        }
+        return (int16_t)(k1 % 100 + 3) == v1 && (int32_t)(k1 % 1000 + 2) == v2;
+    }));
+}
+
 TEST_P(RowsetColumnPartialUpdateTest, partial_update_two_rowset_and_check) {
     const int N = 100;
     const int M = N / 2;
@@ -1364,9 +1499,9 @@ TEST_P(RowsetColumnPartialUpdateTest, partial_update_with_source_chunk_limit) {
     }
 
     int64_t version = 1;
-    int64_t old_vector_chunk_size = config::vector_chunk_size;
+    int64_t old_pk_vector_chunk_size = config::pk_vector_chunk_size;
     int64_t old_partial_update_memory_limit_per_worker = config::partial_update_memory_limit_per_worker;
-    config::vector_chunk_size = 10;
+    config::pk_vector_chunk_size = 10;
     config::partial_update_memory_limit_per_worker = 0;
     commit_rowsets(tablet, rowsets, version);
     // check data
@@ -1381,7 +1516,7 @@ TEST_P(RowsetColumnPartialUpdateTest, partial_update_with_source_chunk_limit) {
     for (int i = 10; i < 20; i++) {
         ASSERT_TRUE(RowsetColumnUpdateState::calc_upt_memory_usage_per_row(rowsets[i].get()) > 0);
     }
-    config::vector_chunk_size = old_vector_chunk_size;
+    config::pk_vector_chunk_size = old_pk_vector_chunk_size;
     config::partial_update_memory_limit_per_worker = old_partial_update_memory_limit_per_worker;
     final_check(tablet, rowsets);
 }
@@ -1414,9 +1549,9 @@ TEST_P(RowsetColumnPartialUpdateTest, partial_update_source_chunk_limit_counts_s
                                                    partial_schemas[i], 1, PartialUpdateMode::COLUMN_UPDATE_MODE, true));
     }
 
-    int64_t old_vector_chunk_size = config::vector_chunk_size;
+    int64_t old_pk_vector_chunk_size = config::pk_vector_chunk_size;
     int64_t old_limit = config::partial_update_memory_limit_per_worker;
-    config::vector_chunk_size = 10;
+    config::pk_vector_chunk_size = 10;
     // Sized so that only the source half of the bound can reach it. The accumulator holds 2 * N
     // rows and the old bound was rows * upt_memory_usage_per_row, which for this schema stays well
     // under this budget for the whole segment -- so before the fix the segment was never split and
@@ -1433,7 +1568,7 @@ TEST_P(RowsetColumnPartialUpdateTest, partial_update_source_chunk_limit_counts_s
             return (int16_t)(k1 % 100 + 1) == v1 && (int32_t)(k1 % 1000 + 2) == v2;
         }
     }));
-    config::vector_chunk_size = old_vector_chunk_size;
+    config::pk_vector_chunk_size = old_pk_vector_chunk_size;
     config::partial_update_memory_limit_per_worker = old_limit;
     final_check(tablet, rowsets);
 }
@@ -1919,6 +2054,71 @@ static StatusOr<int64_t> count_rows_with_str_eq(const TabletSharedPtr& tablet, i
     return rows;
 }
 
+// Counts the rows `v2 == value` with the GIN index answering the predicate and v2 left out of the output, as for a
+// count(*): v2 is pruned after the index filter if |prune| is set. Returns the rows and the bytes the scan read.
+static StatusOr<std::pair<int64_t, int64_t>> count_rows_with_pruned_str_eq(const TabletSharedPtr& tablet,
+                                                                           int64_t version, ColumnId cid,
+                                                                           const std::string& value, bool prune) {
+    Schema schema = ChunkHelper::convert_schema(tablet->tablet_schema());
+    TabletReader reader(tablet, Version(0, version), schema);
+    RETURN_IF_ERROR(reader.prepare());
+    TabletReaderParams params;
+    params.enable_gin_filter = true;
+    params.prune_column_after_index_filter = prune;
+    params.use_page_cache = false;
+    const std::unordered_set<uint32_t> unused{cid};
+    params.unused_output_column_ids = &unused;
+    // The output chunk must have the same projection as the segment iterators.
+    RETURN_IF_ERROR(reader.init_output_schema(unused));
+    std::unique_ptr<ColumnPredicate> pred(new_column_eq_predicate(get_type_info(TYPE_VARCHAR), cid, Slice(value)));
+    PredicateAndNode and_node;
+    and_node.add_child(PredicateColumnNode(pred.get()));
+    params.pred_tree = PredicateTree::create(std::move(and_node));
+    RETURN_IF_ERROR(reader.open(params));
+    auto chunk = ChunkFactory::new_chunk(reader.output_schema(), 4096);
+    int64_t rows = 0;
+    while (true) {
+        chunk->reset();
+        auto st = reader.get_next(chunk.get());
+        if (st.is_end_of_file()) {
+            break;
+        }
+        RETURN_IF_ERROR(st);
+        rows += chunk->num_rows();
+    }
+    // Every page read counts here; compressed_bytes_read is not kept for local files.
+    const int64_t bytes = reader.stats().uncompressed_bytes_read;
+    reader.close();
+    return std::make_pair(rows, bytes);
+}
+
+// A column the inverted index answered and the scan does not output is pruned: none of its pages is read, neither by
+// the reads of the matched rows nor by the seeks to them.
+TEST_P(RowsetColumnPartialUpdateTest, gin_pruned_column_is_not_read) {
+    const int N = 100000;
+    auto tablet = create_tablet_with_gin_index(rand(), rand());
+    std::vector<int64_t> keys(N);
+    for (int i = 0; i < N; i++) {
+        keys[i] = i;
+    }
+    // One row in 1000 matches, and the rows between two matches fill more than a page of v2: each match is a row
+    // range of its own, on a page of its own.
+    const std::string filler(200, 'x');
+    std::vector<RowsetSharedPtr> rowsets;
+    rowsets.emplace_back(create_str_rowset(
+            tablet, keys, [&](int64_t k) { return k % 1000 == 0 ? std::string("hit") : filler + std::to_string(k); }));
+    int64_t version = 1;
+    commit_rowsets(tablet, rowsets, version);
+
+    ASSIGN_OR_ABORT(auto pruned, count_rows_with_pruned_str_eq(tablet, version, 2, "hit", true));
+    ASSIGN_OR_ABORT(auto read, count_rows_with_pruned_str_eq(tablet, version, 2, "hit", false));
+    EXPECT_EQ(N / 1000, pruned.first);
+    EXPECT_EQ(N / 1000, read.first);
+    // Reading v2 for the matched rows reads a page of it per match.
+    const int64_t v2_page_bytes = read.second - pruned.second;
+    EXPECT_GT(v2_page_bytes, (N / 1000) * 1024) << "pruned " << pruned.second << " read " << read.second;
+}
+
 TEST_P(RowsetColumnPartialUpdateTest, partial_update_with_gin_index_check) {
     // Column-mode partial update rewrites a column into a DCG (.cols) file while the base
     // segment's inverted index still reflects pre-update values. The reader must serve the
@@ -2031,20 +2231,20 @@ static TabletSharedPtr create_json_tablet(std::vector<TabletSharedPtr>* tablets,
     TColumn pk;
     pk.column_name = "pk";
     pk.__set_is_key(true);
-    pk.column_type.type = TPrimitiveType::BIGINT;
+    pk.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
     request.tablet_schema.columns.push_back(pk);
 
     TColumn j;
     j.column_name = "j";
     j.__set_is_key(false);
     j.__set_is_allow_null(true);
-    j.column_type.type = TPrimitiveType::JSON;
+    j.__set_type_desc(ExprsTestHelper::JsonTTypeDesc);
     request.tablet_schema.columns.push_back(j);
 
     TColumn v;
     v.column_name = "v";
     v.__set_is_key(false);
-    v.column_type.type = TPrimitiveType::INT;
+    v.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
     request.tablet_schema.columns.push_back(v);
 
     auto st = StorageEngine::instance()->create_tablet(request);
@@ -2165,7 +2365,7 @@ static void check_json_subfield(const TabletSharedPtr& tablet, int64_t version, 
                                 const std::function<int64_t(int64_t)>& expected_x, const std::string& expected_tag) {
     std::vector<ColumnAccessPathPtr> paths;
     // The extended TabletColumn keeps a raw pointer to this path, so it has to outlive the read.
-    paths.emplace_back(make_extended_json_path("j", "x", TypeDescriptor(TYPE_BIGINT)));
+    paths.emplace_back(make_extended_json_path("j", "x", TYPE_BIGINT_DESC));
     ASSERT_EQ("j.x", paths[0]->linear_path());
     ASSERT_TRUE(paths[0]->is_extended());
 

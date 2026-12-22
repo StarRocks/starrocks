@@ -23,20 +23,40 @@ import com.starrocks.common.MetaNotFoundException;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.UUIDUtil;
+import com.starrocks.common.util.concurrent.lock.LockHoldDepth;
+import com.starrocks.common.util.concurrent.lock.LockType;
+import com.starrocks.common.util.concurrent.lock.Locker;
+import com.starrocks.load.streamload.AbstractStreamLoadTask;
+import com.starrocks.load.streamload.StreamLoadMgr;
+import com.starrocks.planner.StreamLoadPlanner;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.DefaultCoordinator;
+import com.starrocks.qe.QeProcessorImpl;
+import com.starrocks.qe.scheduler.Coordinator;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.thrift.TExecPlanFragmentParams;
 import com.starrocks.thrift.TLoadJobType;
+import com.starrocks.thrift.TNetworkAddress;
 import com.starrocks.thrift.TRoutineLoadTask;
 import com.starrocks.thrift.TUniqueId;
+import com.starrocks.transaction.DatabaseTransactionMgr;
+import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.transaction.TransactionState;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
+import mockit.Invocation;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 public class RoutineLoadJobMetaTest {
     private static ConnectContext connectContext;
@@ -92,6 +112,55 @@ public class RoutineLoadJobMetaTest {
     }
 
     @Test
+    public void testPlanRegistersNothingWhenTheTxnIsGoneAfterPlanning() throws Exception {
+        // plan looks the txn up twice: OlapTableSink does while planning, then plan itself does. A txn aborted by its
+        // timeout while plan waited for the table lock can be evicted by LoadLabelCleaner between the two lookups; the
+        // failed plan must then leave nothing registered, since nothing would unregister it. The eviction here removes
+        // every finished txn of database test: the other tests of this class only read txns they begin themselves.
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+        Table table = GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(db.getFullName(), "site_access_auto");
+        GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+        DatabaseTransactionMgr dbTxnMgr = txnMgr.getDatabaseTransactionMgr(db.getId());
+        KafkaRoutineLoadJob job = new KafkaRoutineLoadJob(105L, "txn_gone_rl_job", db.getId(),
+                table.getId(), "localhost:9092", "topic1") {
+            @Override
+            Coordinator.Factory getCoordinatorFactory() {
+                return new DefaultCoordinator.Factory() {
+                    @Override
+                    public DefaultCoordinator createSyncStreamLoadScheduler(StreamLoadPlanner planner,
+                                                                            TNetworkAddress address) {
+                        // Planning is done and OlapTableSink found the txn: evict it before plan looks it up again.
+                        DefaultCoordinator coord = super.createSyncStreamLoadScheduler(planner, address);
+                        Config.label_keep_max_num = 0;
+                        dbTxnMgr.removeExpiredTxns(System.currentTimeMillis());
+                        return coord;
+                    }
+                };
+            }
+        };
+        String label = "txn_gone_rl_label";
+        long txnId = txnMgr.beginTransaction(db.getId(), Lists.newArrayList(table.getId()), label, null,
+                new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, "localhost"),
+                TransactionState.LoadJobSourceType.ROUTINE_LOAD_TASK, job.getId(),
+                60, job.getComputeResource());
+        txnMgr.abortTransaction(db.getId(), txnId, DatabaseTransactionMgr.TXN_TIMEOUT_BY_MANAGER);
+
+        TUniqueId loadId = UUIDUtil.genTUniqueId();
+        int savedLabelKeepMaxNum = Config.label_keep_max_num;
+        try {
+            StarRocksException e = Assertions.assertThrows(StarRocksException.class,
+                    () -> job.plan(loadId, txnId, label, -1L));
+            Assertions.assertEquals("txn does not exist: " + txnId, e.getMessage());
+        } finally {
+            Config.label_keep_max_num = savedLabelKeepMaxNum;
+        }
+        Assertions.assertNull(txnMgr.getTransactionState(db.getId(), txnId));
+        Assertions.assertNull(QeProcessorImpl.INSTANCE.getCoordinator(loadId));
+        Assertions.assertNull(GlobalStateMgr.getCurrentState().getStreamLoadMgr().getTaskByLabel(label));
+    }
+
+    @Test
     public void testPlanPipeline() throws Exception {
         // Cover the pipeline routine load path (Config.enable_pipeline_routine_load + a valid beId):
         // RoutineLoadJob.plan -> LoadPlanner(ROUTINE_LOAD, syncStreamLoad) pinned to the BE ->
@@ -119,6 +188,53 @@ public class RoutineLoadJobMetaTest {
         } finally {
             Config.enable_pipeline_routine_load = saved;
         }
+    }
+
+    @Test
+    public void testPlanRegistersTheStreamLoadTaskAfterReleasingTheTableLock() throws Exception {
+        // StreamLoadMgr.addLoadTask waits for the manager write lock, whose holder can in turn wait for this table's
+        // lock (aborting a transaction takes it in OlapTableTxnStateListener.postAbort). If plan still held the table
+        // READ lock there, a table writer queued behind it would complete a deadlock cycle.
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+        Table table = GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(db.getFullName(), "site_access_auto");
+        KafkaRoutineLoadJob job = new KafkaRoutineLoadJob(102L, "register_rl_job", db.getId(),
+                table.getId(), "localhost:9092", "topic1");
+        String label = "register_rl_label";
+        long txnId = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().beginTransaction(
+                db.getId(), Lists.newArrayList(table.getId()), label, null,
+                new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, "localhost"),
+                TransactionState.LoadJobSourceType.ROUTINE_LOAD_TASK, job.getId(),
+                60, job.getComputeResource());
+
+        int lockDepthBeforePlan = LockHoldDepth.current();
+        List<Boolean> writerTookTableLock = new ArrayList<>();
+        new MockUp<StreamLoadMgr>() {
+            @Mock
+            public void addLoadTask(Invocation invocation, AbstractStreamLoadTask task) throws Exception {
+                Assertions.assertEquals(lockDepthBeforePlan, LockHoldDepth.current());
+                ExecutorService writer = Executors.newSingleThreadExecutor();
+                try {
+                    writerTookTableLock.add(writer.submit(() -> {
+                        Locker locker = new Locker();
+                        if (!locker.tryLockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(table.getId()),
+                                LockType.WRITE, 10, TimeUnit.SECONDS)) {
+                            return false;
+                        }
+                        locker.unLockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(table.getId()),
+                                LockType.WRITE);
+                        return true;
+                    }).get());
+                } finally {
+                    writer.shutdownNow();
+                }
+                invocation.proceed(task);
+            }
+        };
+
+        Assertions.assertNotNull(job.plan(new TUniqueId(8, 9), txnId, label, -1L));
+        Assertions.assertEquals(List.of(true), writerTookTableLock);
+        Assertions.assertNotNull(GlobalStateMgr.getCurrentState().getStreamLoadMgr().getTaskByLabel(label));
     }
 
     @Test

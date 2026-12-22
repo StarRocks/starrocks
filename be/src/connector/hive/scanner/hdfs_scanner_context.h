@@ -27,7 +27,6 @@
 
 #include "cache/cache_options.h"
 #include "column/column_access_path.h"
-#include "column/global_dict/types.h"
 #include "common/runtime_profile.h"
 #include "compute_env/query/file_scan_split_context.h"
 #include "compute_env/query/scan_conjuncts_manager.h"
@@ -35,6 +34,7 @@
 #include "exprs/expr.h"
 #include "exprs/expr_context.h"
 #include "formats/scan_context.h"
+#include "formats/utils.h"
 #include "fs/fs.h"
 #include "runtime/descriptors.h"
 #include "storage_primitive/column_predicate_factory.h"
@@ -58,8 +58,12 @@ struct HdfsScannerProfile {
     RuntimeProfile::Counter* parquet_lazy_read_count_counter = nullptr;
     RuntimeProfile::Counter* parquet_lazy_read_timer = nullptr;
     RuntimeProfile::Counter* parquet_lazy_full_trigger_count_counter = nullptr;
+    RuntimeProfile::Counter* parquet_variant_typed_only_rows_counter = nullptr;
+    RuntimeProfile::Counter* parquet_variant_fast_path_fallback_rows_counter = nullptr;
+    RuntimeProfile::Counter* parquet_variant_base_payload_rows_counter = nullptr;
     RuntimeProfile::Counter* scan_ranges_counter = nullptr;
     RuntimeProfile::Counter* scan_ranges_size = nullptr;
+    RuntimeProfile::Counter* scan_ranges_pruned_by_file_stats_counter = nullptr;
 
     RuntimeProfile::Counter* reader_init_timer = nullptr;
     RuntimeProfile::Counter* open_file_timer = nullptr;
@@ -111,6 +115,7 @@ struct TableSpecificData {
     std::vector<const TIcebergDeleteFile*> iceberg_delete_files;
     std::shared_ptr<TDeletionVectorDescriptor> deletion_vector_descriptor;
     std::shared_ptr<TPaimonDeletionFile> paimon_deletion_file;
+    const TPaimonGlobalIndexRequest* paimon_global_index_request = nullptr;
 };
 
 // HdfsScannerContext carries all state needed by an HdfsScanner from creation
@@ -221,8 +226,8 @@ struct HdfsScannerContext {
     } predicates;
 
     // ===== methods =====
-    std::string formatted_name(const std::string& name) const {
-        return format_scan_context.options.case_sensitive ? name : boost::algorithm::to_lower_copy(name);
+    std::string formatted_name(std::string_view name) const {
+        return Utils::format_name(name, format_scan_context.options.case_sensitive);
     }
 };
 

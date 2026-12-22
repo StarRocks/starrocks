@@ -31,6 +31,7 @@
 #include "platform/key_cache.h"
 #include "runtime/current_thread.h"
 #include "storage/chunk_helper.h"
+#include "storage/pk_vector_chunk_size.h"
 #include "storage/row_store_encoder_factory.h"
 #include "storage/rowset/rowset.h"
 #include "storage/rowset/rowset_options.h"
@@ -125,7 +126,7 @@ Status RowsetUpdateState::_load_upserts(uint32_t idx, Column* pk_column) {
 
     // only hold pkey, so can use larger chunk size
     ChunkUniquePtr chunk_shared_ptr;
-    TRY_CATCH_BAD_ALLOC(chunk_shared_ptr = ChunkFactory::new_chunk(pkey_schema, 4096));
+    TRY_CATCH_BAD_ALLOC(chunk_shared_ptr = ChunkFactory::new_chunk(pkey_schema, get_pk_vector_chunk_size()));
     auto chunk = chunk_shared_ptr.get();
     auto& dest = _upserts[idx];
     auto col = pk_column->clone();
@@ -166,7 +167,8 @@ Status RowsetUpdateState::_do_load() {
         pk_columns.push_back((uint32_t)i);
     }
     Schema pkey_schema = ChunkHelper::convert_schema(schema, pk_columns);
-    auto res = _rowset->get_segment_iterators2(pkey_schema, schema, MetaLoadMode::NONE, 0, &_segment_iters_stats);
+    auto res = _rowset->get_segment_iterators2(pkey_schema, schema, MetaLoadMode::NONE, 0, &_segment_iters_stats,
+                                               get_pk_vector_chunk_size());
     if (!res.ok()) {
         return res.status();
     }
@@ -343,7 +345,8 @@ Status RowsetUpdateState::_prepare_partial_update_value_columns(uint32_t idx,
         _partial_update_value_columns_schema =
                 ChunkHelper::convert_schema(tablet_schema, _partial_update_value_column_ids);
         auto res = _rowset->get_segment_iterators2(_partial_update_value_columns_schema, tablet_schema,
-                                                   MetaLoadMode::NONE, 0, &_partial_update_value_column_read_stats);
+                                                   MetaLoadMode::NONE, 0, &_partial_update_value_column_read_stats,
+                                                   get_pk_vector_chunk_size());
         if (!res.ok()) {
             return res.status();
         }
@@ -355,7 +358,8 @@ Status RowsetUpdateState::_prepare_partial_update_value_columns(uint32_t idx,
         return Status::OK();
     }
     ChunkUniquePtr chunk;
-    TRY_CATCH_BAD_ALLOC(chunk = ChunkFactory::new_chunk(_partial_update_value_columns_schema, 4096));
+    TRY_CATCH_BAD_ALLOC(
+            chunk = ChunkFactory::new_chunk(_partial_update_value_columns_schema, get_pk_vector_chunk_size()));
     auto num_rows = _rowset->segments()[idx]->num_rows();
     _partial_update_states[idx].partial_update_value_columns =
             ChunkFactory::new_chunk(_partial_update_value_columns_schema, num_rows);
@@ -806,14 +810,16 @@ Status RowsetUpdateState::apply(Tablet* tablet, const TabletSchemaCSPtr& tablet_
         !_auto_increment_partial_update_states[segment_id].skip_rewrite) {
         MutableColumns* partial_update_columns =
                 _partial_update_states.size() != 0 ? &_partial_update_states[segment_id].write_columns : nullptr;
-        RETURN_IF_ERROR(SegmentRewriter::rewrite_auto_increment(
-                src_path, dest_path, _tablet_schema, _auto_increment_partial_update_states[segment_id], read_column_ids,
-                partial_update_columns, segment_file_mark));
+        RETURN_IF_ERROR(
+                SegmentRewriter::rewrite_auto_increment(src_path, dest_path, _tablet_schema, tablet->flat_json_config(),
+                                                        _auto_increment_partial_update_states[segment_id],
+                                                        read_column_ids, partial_update_columns, segment_file_mark));
     } else if (_partial_update_states.size() != 0) {
         FooterPointerPB partial_rowset_footer = txn_meta.partial_rowset_footers(segment_id);
         FileInfo src{.path = src_path};
         FileInfo dest{.path = dest_path};
-        RETURN_IF_ERROR(SegmentRewriter::rewrite_partial_update(src, &dest, _tablet_schema, read_column_ids,
+        RETURN_IF_ERROR(SegmentRewriter::rewrite_partial_update(src, &dest, _tablet_schema, tablet->flat_json_config(),
+                                                                read_column_ids,
                                                                 _partial_update_states[segment_id].write_columns,
                                                                 segment_id, partial_rowset_footer, segment_file_mark));
     }

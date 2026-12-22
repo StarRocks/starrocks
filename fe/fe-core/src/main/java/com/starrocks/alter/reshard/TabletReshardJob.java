@@ -14,11 +14,14 @@
 
 package com.starrocks.alter.reshard;
 
+import com.google.common.base.Preconditions;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.RecycleMaterializedIndexInfo;
+import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.io.Writable;
@@ -38,6 +41,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.function.ToIntFunction;
 
 /*
  * TabletReshardJob is for tablet splitting and merging.
@@ -157,8 +166,29 @@ public abstract class TabletReshardJob implements Writable {
     private transient LeaderLease admissionLease;
     // Published only after the installed replacement layout's CLEANING record is durable.
     private transient volatile boolean layoutReady;
-    // A failed CLEANING log must be retried without installing indexes or cleaning again.
-    private transient TabletReshardJob pendingCleaningLog;
+
+    // The PENDING step's StarOS shard creation: leader-session state, never journaled. StarMgr can take its whole
+    // scheduling budget (30 s) to answer, while one thread runs every reshard job in the cluster, so the request
+    // runs on the lake alter publish pool and later rounds poll it, as AlterJobV2#publishVersion does.
+    // createShardsFuture is the request in flight, createShardsLease the leader lease it was submitted under,
+    // createShardsSubmittedMs the time it was submitted, and createShardsRejectedNanos the System.nanoTime() at which
+    // the pool rejected the last submission, or null when it was not rejected. A rejected submission is retried
+    // once SHARD_CREATION_RESUBMIT_DELAY_MS has passed on that monotonic clock, so a wall-clock jump neither
+    // stalls nor hastens the retry.
+    private transient Future<Integer> createShardsFuture;
+    private transient LeaderLease createShardsLease;
+    private transient long createShardsSubmittedMs;
+    transient Long createShardsRejectedNanos;
+
+    static final long SHARD_CREATION_RESUBMIT_DELAY_MS = 1000L;
+
+    // Thrown by a shard creation worker that stopped because the leader session that submitted it has ended. The
+    // poll that finds it resubmits the request under the current lease instead of aborting the job.
+    static class ShardCreationSessionEndedException extends TabletReshardException {
+        public ShardCreationSessionEndedException(String message) {
+            super(message);
+        }
+    }
 
     public boolean isLayoutReady() {
         return layoutReady && (jobState == JobState.CLEANING || jobState == JobState.FINISHED);
@@ -175,7 +205,6 @@ public abstract class TabletReshardJob implements Writable {
     void initializeAfterRecovery() {
         admissionReady = true;
         layoutReady = jobState == JobState.CLEANING || jobState == JobState.FINISHED;
-        pendingCleaningLog = null;
     }
 
     public LeaderLease getAdmissionLease() {
@@ -264,27 +293,65 @@ public abstract class TabletReshardJob implements Writable {
             publishFinalState(jobState);
             return;
         }
+        if (jobState == JobState.CLEANING) {
+            // A job with no layout to install; split and merge install theirs through journalCleaningThenInstall.
+            journalCleaningThenInstall(newCleaningRecord(), () -> {
+            });
+            return;
+        }
         long currentTimeMs = System.currentTimeMillis();
         this.jobState = jobState;
 
         this.stateStartedTimeMs = currentTimeMs;
 
-        if (jobState == JobState.CLEANING) {
-            pendingCleaningLog = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(this), getClass());
-            retryPendingCleaningLog();
-        } else {
-            GlobalStateMgr.getCurrentState().getEditLog().logUpdateTabletReshardJob(this);
-        }
+        GlobalStateMgr.getCurrentState().getEditLog().logUpdateTabletReshardJob(this);
 
         LOG.info("Tablet reshard job set job state. {}", this);
     }
 
-    private void retryPendingCleaningLog() {
-        if (pendingCleaningLog != null) {
-            GlobalStateMgr.getCurrentState().getEditLog().logUpdateTabletReshardJob(pendingCleaningLog);
+    /**
+     * Moves the job to CLEANING, the state in which its new layout -- the replacement indexes, and the commit version
+     * they make visible -- is in place. The CLEANING record is journaled first; only once it is durable does the
+     * record's applier install the layout and change the state. The caller holds the table WRITE lock across the call
+     * and has checked that the layout can be installed.
+     *
+     * <p>The order matters because a load committed at the version right above the job's finishes, and journals its
+     * VISIBLE record, as soon as it sees the job's version visible, and replaying that record needs the job's version
+     * to be visible already. A load checks the version under the table READ lock and journals VISIBLE under the WRITE
+     * lock, so with the caller holding the WRITE lock, no load can do either before the CLEANING record is in the
+     * journal and the layout is installed.
+     *
+     * <p>If the record cannot be journaled, which short of a programming error happens only while this FE is giving up
+     * leadership (a failed commit on a serving leader exits the process), nothing has changed: the job is still
+     * RUNNING on the old layout, and whichever leader runs it next repeats the RUNNING step. The caller changes the
+     * job only from installNewLayout, which runs once the record is durable.
+     * The install cannot fail once the record is durable, because the caller checked it under the same lock: an
+     * install stopping halfway would leave this FE's catalog different from the one every replay of the record builds,
+     * and nothing would ever reconcile them.
+     *
+     * @param record the job's CLEANING record, from {@link #newCleaningRecord}
+     */
+    protected void journalCleaningThenInstall(TabletReshardJob record, Runnable installNewLayout) {
+        record.stateStartedTimeMs = System.currentTimeMillis();
+        GlobalStateMgr.getCurrentState().getEditLog().logUpdateTabletReshardJob(record, wal -> {
+            // Set before the install, which stamps the visible version with it, as the replay of the record does.
+            stateStartedTimeMs = record.stateStartedTimeMs;
+            installNewLayout.run();
+            jobState = JobState.CLEANING;
             layoutReady = true;
-            pendingCleaningLog = null;
-        }
+        });
+        LOG.info("Tablet reshard job set job state. {}", this);
+    }
+
+    /**
+     * A copy of the job as its CLEANING record, for {@link #journalCleaningThenInstall}. The copy carries every new
+     * tablet, so the caller takes it before the table lock it journals under, and adds under that lock only what is
+     * decided there.
+     */
+    protected TabletReshardJob newCleaningRecord() {
+        TabletReshardJob record = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(this), getClass());
+        record.jobState = JobState.CLEANING;
+        return record;
     }
 
     private void publishFinalState(JobState desiredState) {
@@ -303,6 +370,9 @@ public abstract class TabletReshardJob implements Writable {
                         if (isDone()) {
                             return;
                         }
+                        if (desiredState == JobState.FINISHED && table != null) {
+                            applyFinishedLocked(table);
+                        }
                         finishedTimeMs = snapshot.finishedTimeMs;
                         stateStartedTimeMs = snapshot.stateStartedTimeMs;
                         jobState = desiredState;
@@ -312,6 +382,14 @@ public abstract class TabletReshardJob implements Writable {
                     }));
         }
         LOG.info("Tablet reshard job set job state. {}", this);
+    }
+
+    /**
+     * Applies, on the leader, what the FINISHED record changes in the catalog beyond the job itself. Runs under the
+     * table WRITE lock once the record is durable, so nothing it changes can be seen before the record that makes
+     * every replaying FE change it too.
+     */
+    protected void applyFinishedLocked(OlapTable table) {
     }
 
     private void recordTerminalMetrics(JobState state) {
@@ -368,9 +446,142 @@ public abstract class TabletReshardJob implements Writable {
         return errorMessage;
     }
 
+    /**
+     * Polls the PENDING step's StarOS shard creation, submitting it to the lake alter publish pool when none is in
+     * flight. Returns true once the shards exist; until then the job stays PENDING and the next round polls again.
+     *
+     * <p>The request belongs to the leader session it was submitted under. Once that session ends, its outcome is
+     * dropped unread (the request is not cancelled; a worker still running starts no further (partition, index)
+     * batch, though a batch already started may finish, see {@link #checkShardCreationLease}), and a new request is
+     * submitted only under a valid lease. A worker that stopped because its session ended never aborts the job: the
+     * next round submits again.
+     *
+     * <p>A submission the pool rejects is retried no sooner than {@link #SHARD_CREATION_RESUBMIT_DELAY_MS} later,
+     * and the job is not aborted. A failed creation is rethrown here, on the scheduler thread, so {@code run()}
+     * aborts the still-PENDING job exactly as it did when the scheduler thread made the call itself.
+     *
+     * @param createShards creates the new shards on StarOS under the given lease and returns how many it sent;
+     *                     runs on a pool thread
+     */
+    protected boolean pollShardCreation(ToIntFunction<LeaderLease> createShards) {
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        if (createShardsFuture != null) {
+            // isDone() is read before the lease is checked, so a request is consumed only if its session was still
+            // current after it finished: a worker that stopped on seeing its session end is never taken for one
+            // that ran under a valid lease.
+            boolean done = createShardsFuture.isDone();
+            if (!globalStateMgr.isLeaderLeaseValid(createShardsLease)) {
+                LOG.info("Dropped the shard creation of tablet reshard job {} submitted under {}: "
+                        + "that leader session has ended", jobId, createShardsLease);
+                createShardsFuture = null;
+                createShardsLease = null;
+            } else if (!done) {
+                return false;
+            }
+        }
+        if (createShardsFuture == null) {
+            if (createShardsRejectedNanos != null && nowNanos() - createShardsRejectedNanos
+                    < TimeUnit.MILLISECONDS.toNanos(SHARD_CREATION_RESUBMIT_DELAY_MS)) {
+                return false;
+            }
+            LeaderLease lease = globalStateMgr.captureLeaderLease();
+            if (!globalStateMgr.isLeaderLeaseValid(lease)) {
+                return false;
+            }
+            ThreadPoolExecutor executor = globalStateMgr.getLakeAlterPublishExecutor();
+            long submittedMs = System.currentTimeMillis();
+            try {
+                createShardsFuture = executor.submit(() -> createShards.applyAsInt(lease));
+            } catch (RejectedExecutionException e) {
+                createShardsRejectedNanos = nowNanos();
+                LOG.warn("Failed to submit the shard creation of tablet reshard job {}, retrying in {} ms: "
+                                + "activeCount={}, poolSize={}, maximumPoolSize={}",
+                        jobId, SHARD_CREATION_RESUBMIT_DELAY_MS, executor.getActiveCount(), executor.getPoolSize(),
+                        executor.getMaximumPoolSize());
+                return false;
+            }
+            createShardsRejectedNanos = null;
+            createShardsLease = lease;
+            createShardsSubmittedMs = submittedMs;
+            // Also checked right after submitting, in the same order as above, so a request that has already
+            // finished is consumed in this round.
+            if (!createShardsFuture.isDone() || !globalStateMgr.isLeaderLeaseValid(lease)) {
+                return false;
+            }
+        }
+        int shardCount;
+        try {
+            shardCount = createShardsFuture.get();
+        } catch (InterruptedException e) {
+            // Not reachable once isDone() holds; keep the future for the next round.
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (ExecutionException e) {
+            createShardsFuture = null;
+            createShardsLease = null;
+            Throwable cause = e.getCause();
+            if (cause instanceof ShardCreationSessionEndedException) {
+                // A worker stops this way only after its lease has ended, which the lease check above already
+                // catches (isDone() is read before the lease), so this branch is defensive. If it is ever seen
+                // under a valid lease, submit again on the next round; never abort for it.
+                LOG.info("Shard creation of tablet reshard job {} stopped, submitting it again: {}",
+                        jobId, cause.getMessage());
+                return false;
+            }
+            if (cause instanceof RuntimeException runtimeException) {
+                throw runtimeException;
+            }
+            if (cause instanceof Error error) {
+                throw error;
+            }
+            throw new TabletReshardException("Failed to create new shards on StarOS: " + cause.getMessage(), cause);
+        }
+        createShardsFuture = null;
+        createShardsLease = null;
+        LOG.info("Created {} new shards on StarOS for tablet reshard job in {} ms. {}",
+                shardCount, System.currentTimeMillis() - createShardsSubmittedMs, this);
+        return true;
+    }
+
+    /**
+     * Called by a shard creation worker before it starts each (partition, index) batch: once the leader session that
+     * submitted it has ended, the worker starts no further batch. A batch already started may finish, including
+     * StarOSAgent's transport retry of the same request.
+     */
+    static void checkShardCreationLease(LeaderLease lease) {
+        if (!GlobalStateMgr.getCurrentState().isLeaderLeaseValid(lease)) {
+            throw new ShardCreationSessionEndedException(
+                    "Stopped creating new shards on StarOS: the leader session that started it has ended");
+        }
+    }
+
+    // The monotonic clock the resubmit delay is measured on; a method so tests can drive it.
+    long nowNanos() {
+        return System.nanoTime();
+    }
+
+    // Resolves the job's table for shard creation. Unlike the jobs' getOlapTable(), never changes the job when the
+    // table is gone: shard creation runs on a pool thread and may run after this FE lost and regained leadership and
+    // after the job left PENDING.
+    protected OlapTable findOlapTable() {
+        Table table = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(getDbId(), getTableId());
+        if (table == null) {
+            throw new TabletReshardException("Table not found. " + this);
+        }
+        return (OlapTable) table;
+    }
+
+    // Forgets the shard creation of a leader session that has ended: the request in flight, if any, is dropped (not
+    // cancelled) and the next leader session submits its own.
+    void resetShardCreation() {
+        createShardsFuture = null;
+        createShardsLease = null;
+        createShardsSubmittedMs = 0;
+        createShardsRejectedNanos = null;
+    }
+
     public void run() {
         try {
-            retryPendingCleaningLog();
             JobState prevState = null;
             do {
                 prevState = jobState;
@@ -490,6 +701,18 @@ public abstract class TabletReshardJob implements Writable {
 
     protected abstract void registerReshardingTabletsOnRestart();
 
+    // Puts the job's new tablets into the tablet inverted index when the job reserves its version, or replays that record.
+    protected abstract void addTabletsToInvertedIndex();
+
+    // On image load only. Image load rebuilds the inverted index from the indexes installed on partitions, and the new index is
+    // installed only at CLEANING. Without this, an FE started from an image of a PREPARING or RUNNING job installs it at CLEANING
+    // with tablets that loads write into but commits cannot resolve. From CLEANING on, the rebuild covers the installed index.
+    void addTabletsToInvertedIndexOnRestart() {
+        if (jobState == JobState.PREPARING || jobState == JobState.RUNNING) {
+            addTabletsToInvertedIndex();
+        }
+    }
+
     public abstract TTabletReshardJobsItem getInfo();
 
     /** Validates the source layout and reserves the aggregate table state under the caller's WRITE lock. */
@@ -530,6 +753,32 @@ public abstract class TabletReshardJob implements Writable {
     }
 
     /**
+     * Checks, under the caller's table WRITE lock, what installing the replacement indexes requires, so that a layout
+     * that cannot be installed is found before anything of it is journaled or changed: every partition still there is
+     * at the version right below the job's, and every replacement index can be added to its partition.
+     */
+    protected static void checkNewIndexesInstallable(OlapTable olapTable,
+            Map<Long, ReshardingPhysicalPartition> reshardingPhysicalPartitions) {
+        for (ReshardingPhysicalPartition reshardingPhysicalPartition : reshardingPhysicalPartitions.values()) {
+            PhysicalPartition physicalPartition = olapTable
+                    .getPhysicalPartition(reshardingPhysicalPartition.getPhysicalPartitionId());
+            if (physicalPartition == null) {
+                continue;
+            }
+            long commitVersion = reshardingPhysicalPartition.getCommitVersion();
+            Preconditions.checkState(commitVersion == physicalPartition.getVisibleVersion() + 1,
+                    "partition: " + physicalPartition.getId() + ", commit version: " + commitVersion
+                            + ", visible version: " + physicalPartition.getVisibleVersion());
+            for (ReshardingMaterializedIndex reshardingIndex : reshardingPhysicalPartition
+                    .getReshardingIndexes().values()) {
+                MaterializedIndex newIndex = reshardingIndex.getMaterializedIndex();
+                physicalPartition.checkMaterializedIndexAddable(newIndex,
+                        newIndex.getMetaId() == olapTable.getBaseIndexMetaId());
+            }
+        }
+    }
+
+    /**
      * Shared reshard-cleanup step for split and merge: for every superseded (old) materialized index,
      * schedule its removal in the {@code CatalogRecycleBin} at index granularity, so an in-flight query
      * planned against it can keep reading until the retention (partition_recycle_retention_period_secs)
@@ -547,8 +796,8 @@ public abstract class TabletReshardJob implements Writable {
      * never a partition-directory delete, which for a split would destroy the live child tablets that
      * share the parent's object-storage directory.
      *
-     * <p>Runs on both the leader (runCleaningJob) and the replay path (replayFinishedJob); it is
-     * deterministic (the index keeps its own id, no id allocation) and
+     * <p>Runs on both the leader (a merge from runCleaningJob, a split from applyFinishedLocked) and the replay
+     * path (replayFinishedJob); it is deterministic (the index keeps its own id, no id allocation) and
      * {@code recycleMaterializedIndex} is idempotent, so a re-run is safe. The caller holds the table
      * WRITE lock and passes the locked table.
      */

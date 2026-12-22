@@ -18,16 +18,17 @@
 #include "column/fixed_length_column.h"
 #include "common/logging.h"
 #include "connector/common/partition_chunk_writer_memory_manager.h"
+#include "runtime/runtime_state.h"
 
 namespace starrocks::connector {
 
 IcebergRowDeltaSink::IcebergRowDeltaSink(std::unique_ptr<ConnectorSink> delete_sink,
-                                         std::unique_ptr<ConnectorSink> data_sink, int32_t op_code_index,
+                                         std::unique_ptr<ConnectorSink> data_sink, int32_t op_code_slot_id,
                                          RuntimeState* state)
         : PartitionedConnectorChunkSink({}, {}, std::make_unique<NopPartitionChunkWriterFactory>(), state, true),
           _delete_sink(std::move(delete_sink)),
           _data_sink(std::move(data_sink)),
-          _op_code_index(op_code_index) {}
+          _op_code_slot_id(op_code_slot_id) {}
 
 IcebergRowDeltaSinkProvider::IcebergRowDeltaSinkProvider(std::shared_ptr<IcebergRowDeltaSinkContext> ctx)
         : _ctx(std::move(ctx)) {}
@@ -88,21 +89,28 @@ Status IcebergRowDeltaSink::add(const ChunkPtr& chunk) {
         return Status::OK();
     }
 
-    if (_op_code_index < 0) {
+    // The sub-sinks do not count loaded rows, so each statement row is counted once here.
+    // An update row writes both a delete row and a data row but counts as one affected row.
+    if (_op_code_slot_id < 0) {
         RETURN_IF_ERROR(_delete_sink->add(chunk));
         RETURN_IF_ERROR(_data_sink->add(chunk));
+        _state->update_num_rows_load_sink(num_rows);
         return Status::OK();
     }
 
-    auto op_code_column = chunk->get_column_by_index(_op_code_index);
+    auto op_code_column = chunk->get_column_by_slot_id(_op_code_slot_id);
     const auto* op_codes = ColumnHelper::get_data_column(op_code_column.get());
     const auto* op_code_data = down_cast<const FixedLengthColumn<int8_t>*>(op_codes)->get_data().data();
 
     _delete_rows.clear();
     _data_rows.clear();
+    int64_t num_affected_rows = 0;
 
     for (int i = 0; i < num_rows; ++i) {
         int8_t op = op_code_data[i];
+        if (op != OP_NO_OP) {
+            ++num_affected_rows;
+        }
         switch (op) {
         case OP_NO_OP:
             break;
@@ -134,6 +142,7 @@ Status IcebergRowDeltaSink::add(const ChunkPtr& chunk) {
         RETURN_IF_ERROR(_data_sink->add(all_to_data ? chunk : filter_chunk_by_rows(chunk, _data_rows)));
     }
 
+    _state->update_num_rows_load_sink(num_affected_rows);
     return Status::OK();
 }
 
@@ -169,8 +178,8 @@ StatusOr<std::unique_ptr<ConnectorSink>> IcebergRowDeltaSinkProvider::create_sin
     IcebergChunkSinkProvider data_provider(ctx->data_sink_ctx);
     ASSIGN_OR_RETURN(auto data_sink, data_provider.create_sink(driver_id));
 
-    auto sink = std::make_unique<IcebergRowDeltaSink>(std::move(delete_sink), std::move(data_sink), ctx->op_code_index,
-                                                      runtime_state);
+    auto sink = std::make_unique<IcebergRowDeltaSink>(std::move(delete_sink), std::move(data_sink),
+                                                      ctx->op_code_slot_id, runtime_state);
     return sink;
 }
 

@@ -18,6 +18,7 @@
 #include "column/chunk.h"
 #include "column/column_helper.h"
 #include "column/fixed_length_column.h"
+#include "exprs/column_ref.h"
 #include "exprs/condition_expr.h"
 #include "exprs/expr_factory.h"
 #include "exprs/mock_vectorized_expr.h"
@@ -89,7 +90,7 @@ TEST_F(VectorizedNullIfExprTest, nullIfEquals) {
         expr_node.type = desc;
         auto expr = VectorizedConditionExprFactory::create_null_if_expr(expr_node);
         std::unique_ptr<Expr> expr_ptr(expr);
-        expr->set_type(TypeDescriptor(TYPE_BIGINT));
+        expr->set_type(TYPE_BIGINT_DESC);
 
         MockVectorizedExpr<TYPE_BIGINT> col1(expr_node, 10, 10);
         MockVectorizedExpr<TYPE_BIGINT> col2(expr_node, 10, 10);
@@ -113,7 +114,7 @@ TEST_F(VectorizedNullIfExprTest, nullIfAllFalse) {
         expr_node.type = desc;
         auto expr = VectorizedConditionExprFactory::create_null_if_expr(expr_node);
         std::unique_ptr<Expr> expr_ptr(expr);
-        expr->set_type(TypeDescriptor(TYPE_BIGINT));
+        expr->set_type(TYPE_BIGINT_DESC);
 
         MockVectorizedExpr<TYPE_BIGINT> col1(expr_node, 10, 10);
         MockVectorizedExpr<TYPE_BIGINT> col2(expr_node, 10, 20);
@@ -141,7 +142,7 @@ TEST_F(VectorizedNullIfExprTest, nullIfLeftAllNull) {
         expr_node.type = desc;
         auto expr = VectorizedConditionExprFactory::create_null_if_expr(expr_node);
         std::unique_ptr<Expr> expr_ptr(expr);
-        expr->set_type(TypeDescriptor(TYPE_BIGINT));
+        expr->set_type(TYPE_BIGINT_DESC);
 
         MockNullVectorizedExpr<TYPE_BIGINT> col1(expr_node, 10, 10);
         MockNullVectorizedExpr<TYPE_BIGINT> col2(expr_node, 10, 20);
@@ -164,7 +165,7 @@ TEST_F(VectorizedNullIfExprTest, nullIfLeftAllNullConstNULL) {
         expr_node.type = desc;
         auto expr = VectorizedConditionExprFactory::create_null_if_expr(expr_node);
         std::unique_ptr<Expr> expr_ptr(expr);
-        expr->set_type(TypeDescriptor(TYPE_BIGINT));
+        expr->set_type(TYPE_BIGINT_DESC);
 
         MockNullVectorizedExpr<TYPE_BIGINT> col1(expr_node, 10, 10, true); // only null
         MockNullVectorizedExpr<TYPE_BIGINT> col2(expr_node, 10, 20);
@@ -187,7 +188,7 @@ TEST_F(VectorizedNullIfExprTest, nullIfLeftConst) {
         expr_node.type = desc;
         auto expr = VectorizedConditionExprFactory::create_null_if_expr(expr_node);
         std::unique_ptr<Expr> expr_ptr(expr);
-        expr->set_type(TypeDescriptor(TYPE_BIGINT));
+        expr->set_type(TYPE_BIGINT_DESC);
 
         MockConstVectorizedExpr<TYPE_BIGINT> col1(expr_node, 20); // only const
         MockNullVectorizedExpr<TYPE_BIGINT> col2(expr_node, 10, 20);
@@ -219,7 +220,7 @@ TEST_F(VectorizedNullIfExprTest, nullIfLeftNullRightNull) {
         expr_node.type = desc;
         auto expr = VectorizedConditionExprFactory::create_null_if_expr(expr_node);
         std::unique_ptr<Expr> expr_ptr(expr);
-        expr->set_type(TypeDescriptor(TYPE_BIGINT));
+        expr->set_type(TYPE_BIGINT_DESC);
 
         MockNullVectorizedExpr<TYPE_BIGINT> col1(expr_node, 10, 10);
         MockNullVectorizedExpr<TYPE_BIGINT> col2(expr_node, 10, 20);
@@ -243,6 +244,41 @@ TEST_F(VectorizedNullIfExprTest, nullIfLeftNullRightNull) {
                 }
             }
         }
+    }
+}
+
+// With an all-null rhs NULLIF returns lhs unchanged. The result must still be a column of its own: callers wrap or
+// filter it in place, and lhs may be a column of the input chunk.
+TEST_F(VectorizedNullIfExprTest, nullIfRightAllNullDoesNotShareLhs) {
+    expr_node.type = tttype_desc[0];
+    auto expr = VectorizedConditionExprFactory::create_null_if_expr(expr_node);
+    std::unique_ptr<Expr> expr_ptr(expr);
+    expr->set_type(TYPE_BIGINT_DESC);
+
+    ColumnRef lhs(TYPE_BIGINT_DESC, 1);
+    MockNullVectorizedExpr<TYPE_BIGINT> rhs(expr_node, 10, 20, true);
+    expr->_children.emplace_back(&lhs);
+    expr->_children.emplace_back(&rhs);
+
+    Chunk chunk;
+    auto input = Int64Column::create();
+    for (int64_t i = 0; i < 10; ++i) {
+        input->append(i);
+    }
+    chunk.append_column(std::move(input), 1);
+
+    ColumnPtr result = expr->evaluate(nullptr, &chunk);
+    ASSERT_NE(chunk.get_column_by_slot_id(1).get(), result.get());
+    ASSERT_EQ(10, result->size());
+    for (int64_t i = 0; i < 10; ++i) {
+        ASSERT_EQ(i, result->get(i).get_int64());
+    }
+
+    result->as_mutable_raw_ptr()->resize(0);
+    const auto& kept = chunk.get_column_by_slot_id(1);
+    ASSERT_EQ(10, kept->size());
+    for (int64_t i = 0; i < 10; ++i) {
+        ASSERT_EQ(i, kept->get(i).get_int64());
     }
 }
 

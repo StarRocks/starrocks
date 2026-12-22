@@ -134,7 +134,8 @@ public class RewriteToVectorPlanRule extends TransformationRule {
 
         opts.setEnableUseANN(true);
         opts.setRefineDistance(doRefine);
-        opts.setLimitK(topNOp.getLimit());
+        // The TopN above still skips OFFSET rows, so each segment has to return LIMIT + OFFSET candidates.
+        opts.setLimitK(topNOp.getLimit() + Math.max(0L, topNOp.getOffset()));
         opts.setResultOrder(info.isAscending);
         opts.setDistanceColumnName("__vector_" + info.outColumnRef.getName());
         opts.setQueryVector(info.vectorQuery);
@@ -366,20 +367,7 @@ public class RewriteToVectorPlanRule extends TransformationRule {
         }
         CallOperator inCallOperator = (CallOperator) inOperator;
 
-        boolean matchedFunc;
-        switch (metricType) {
-            case L2_DISTANCE:
-                matchedFunc = inCallOperator.getFnName().equalsIgnoreCase(APPROX_L2_DISTANCE) && isAscending;
-                break;
-            case COSINE_SIMILARITY:
-                matchedFunc = inCallOperator.getFnName().equalsIgnoreCase(APPROX_COSINE_SIMILARITY) && !isAscending;
-                break;
-            case INNER_PRODUCT:
-                matchedFunc = inCallOperator.getFnName().equalsIgnoreCase(APPROX_INNER_PRODUCT) && !isAscending;
-                break;
-            default:
-                matchedFunc = false;
-        }
+        boolean matchedFunc = metricType == VectorPlanRewriteUtils.resolveMetricType(inCallOperator.getFnName(), isAscending);
         if (!matchedFunc) {
             return Optional.empty();
         }
@@ -453,22 +441,8 @@ public class RewriteToVectorPlanRule extends TransformationRule {
         }
     }
 
-    /**
-     * True iff {@code op} is {@code CastOperator(ConstantOperator(VARCHAR/CHAR, "[..]"), ARRAY<FLOAT>)}.
-     */
     private static boolean isCastStringToArrayFloat(ScalarOperator op) {
-        if (!(op instanceof CastOperator) || !op.getType().isArrayType()) {
-            return false;
-        }
-        ArrayType arrayType = (ArrayType) op.getType();
-        if (!arrayType.getItemType().isFloatingPointType()) {
-            return false;
-        }
-        if (op.getChildren().size() != 1) {
-            return false;
-        }
-        ScalarOperator child = op.getChild(0);
-        return child instanceof ConstantOperator && child.getType() != null && child.getType().isStringType();
+        return VectorPlanRewriteUtils.isCastStringToArrayFloat(op);
     }
 
     private void extractValuesFromConstantArray(ScalarOperator scalarOperator, List<String> vectorQuery) {
@@ -481,7 +455,7 @@ public class RewriteToVectorPlanRule extends TransformationRule {
         if (isCastStringToArrayFloat(scalarOperator)) {
             ConstantOperator stringConst = (ConstantOperator) scalarOperator.getChild(0);
             String literal = String.valueOf(stringConst.getValue());
-            parseStringAsFloatList(literal, vectorQuery);
+            VectorPlanRewriteUtils.parseStringAsFloatList(literal, vectorQuery);
             return;
         }
 
@@ -492,61 +466,6 @@ public class RewriteToVectorPlanRule extends TransformationRule {
 
         for (ScalarOperator child : scalarOperator.getChildren()) {
             extractValuesFromConstantArray(child, vectorQuery);
-        }
-    }
-
-    /** Parse {@code "[f1, f2, ..., fN]"} into N decimal-string tokens appended to {@code out}. */
-    private static void parseStringAsFloatList(String literal, List<String> out) {
-        if (literal == null) {
-            throw new SemanticException("Vector array literal cannot be null");
-        }
-        String trimmed = literal.trim();
-        int open = trimmed.indexOf('[');
-        int close = trimmed.lastIndexOf(']');
-        if (open < 0 || close <= open) {
-            throw new SemanticException("Vector array literal must be enclosed in [..]: " + literal);
-        }
-        String body = trimmed.substring(open + 1, close);
-        int n = body.length();
-        int i = 0;
-        boolean expectAnother = false;
-        while (i < n) {
-            while (i < n && Character.isWhitespace(body.charAt(i))) {
-                i++;
-            }
-            if (i >= n) {
-                break;
-            }
-            int tokStart = i;
-            while (i < n && body.charAt(i) != ',') {
-                i++;
-            }
-            String tok = body.substring(tokStart, i).trim();
-            if (tok.isEmpty()) {
-                throw new SemanticException("Empty element in vector array literal: " + literal);
-            }
-            double parsed;
-            try {
-                parsed = Double.parseDouble(tok);
-            } catch (NumberFormatException e) {
-                throw new SemanticException("Invalid float in vector array literal: '" + tok + "'");
-            }
-            // BE cast_expr rejects NaN/Inf when casting string to float; mirror that here so
-            // `CAST(? AS ARRAY<FLOAT>)` has identical semantics regardless of whether the
-            // rewrite rule fires (cf. be/src/exprs/cast_expr.cpp string -> float).
-            if (!Double.isFinite(parsed)) {
-                throw new SemanticException("Non-finite float in vector array literal: '" + tok + "'");
-            }
-            out.add(tok);
-            if (i < n && body.charAt(i) == ',') {
-                i++;
-                expectAnother = true;
-            } else {
-                expectAnother = false;
-            }
-        }
-        if (expectAnother) {
-            throw new SemanticException("Trailing comma in vector array literal: " + literal);
         }
     }
 

@@ -39,11 +39,15 @@ import com.starrocks.common.FeConstants;
 import com.starrocks.common.util.DateUtils;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.connector.ConnectorPartitionTraits;
+import com.starrocks.connector.PartitionInfo;
+import com.starrocks.connector.PartitionUtil;
+import com.starrocks.connector.partitiontraits.DefaultTraits;
 import com.starrocks.http.HttpConnectContext;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.DmlType;
 import com.starrocks.qe.SimpleExecutor;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.ColumnDef;
@@ -59,6 +63,7 @@ import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.statistics.StatisticsEstimateCoefficient;
 import com.starrocks.summary.AuditLoaderMgr;
 import com.starrocks.thrift.TResultSinkType;
+import com.starrocks.thrift.TStatisticData;
 import com.starrocks.transaction.InsertOverwriteJobStats;
 import com.starrocks.transaction.TransactionState;
 import com.starrocks.type.DateType;
@@ -74,12 +79,17 @@ import org.apache.iceberg.PartitionField;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -94,6 +104,32 @@ import static com.starrocks.sql.optimizer.Utils.getLongFromDateTime;
 public class StatisticUtils {
     private static final Logger LOG = LogManager.getLogger(StatisticUtils.class);
 
+    // How many names a log line shows from a partition list. A table can have tens of thousands of partitions,
+    // and a whole list on one line makes it megabytes long; the full list is logged at DEBUG instead.
+    static final int LOG_NAMES_LIMIT = 10;
+
+    // Renders a name list for a log line as its size and its first LOG_NAMES_LIMIT names, e.g.
+    // "3 [p1, p2, p3]" or "5000 [p1, ..., p10, ...]". "null" stands for "no list" (e.g. the whole table).
+    public static String summarizeNamesForLog(Collection<String> names) {
+        if (names == null) {
+            return "null";
+        }
+        StringBuilder sb = new StringBuilder().append(names.size()).append(" [");
+        int i = 0;
+        for (String name : names) {
+            if (i == LOG_NAMES_LIMIT) {
+                sb.append(", ...");
+                break;
+            }
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append(name);
+            i++;
+        }
+        return sb.append(']').toString();
+    }
+
     // Databases whose tables are never auto-analyzed. The audit database belongs here for the same
     // reason query_history, task_run_history, loads_history and rejected_records all live in
     // _statistics_: every FE stream loads into it on a fixed interval, so its health never settles
@@ -105,29 +141,16 @@ public class StatisticUtils {
             .add("starrocks_monitor")
             .add("information_schema").build();
 
-    public static ConnectContext buildConnectContext() {
-        return buildConnectContext(TResultSinkType.MYSQL_PROTOCAL);
+    public static ConnectContext buildConnectContextWithWarehouse(long warehouseId) {
+        ConnectContext context = buildConnectContext();
+        context.setCurrentWarehouseId(warehouseId);
+        applyStatsSessionOverrides(context);
+        return context;
     }
 
-    public static ConnectContext buildConnectContext(TResultSinkType connectType) {
-        ConnectContext context;
-        switch (connectType) {
-            case MYSQL_PROTOCAL:
-                context = ConnectContext.buildInner();
-                break;
-            case HTTP_PROTOCAL:
-                context = new HttpConnectContext();
-                break;
-            default:
-                throw new IllegalStateException("Unexpected value: " + connectType);
-        }
-        // Set warehouse FIRST: ConnectContext.setCurrentWarehouse() replaces sessionVariable
-        // with a fresh clone of defaultSessionVariable, which would discard every override
-        // applied below (enable_profile, queryTimeoutS, parallelism, pipeline, CTE reuse, etc.).
-        WarehouseManager manager = GlobalStateMgr.getCurrentState().getWarehouseMgr();
-        Warehouse warehouse = manager.getBackgroundWarehouse();
-        context.setCurrentWarehouse(warehouse.getName());
-
+    // Re-apply the statistics session overrides after a warehouse switch: ConnectContext.setCurrentWarehouse()
+    // replaces sessionVariable with a fresh clone of defaultSessionVariable, discarding everything below.
+    public static void applyStatsSessionOverrides(ConnectContext context) {
         // Note: statistics query does not register query id to QeProcessorImpl::coordinatorMap,
         // but QeProcessorImpl::reportExecStatus will check query id,
         // So we must disable report query status from BE to FE
@@ -153,6 +176,31 @@ public class StatisticUtils {
         context.getSessionVariable().setEnableSPMRewrite(false);
         context.getSessionVariable().setSingleNodeExecPlan(false);
         context.getSessionVariable().setEnablePredicateColLateMaterialize(false);
+    }
+
+    public static ConnectContext buildConnectContext() {
+        return buildConnectContext(TResultSinkType.MYSQL_PROTOCAL);
+    }
+
+    public static ConnectContext buildConnectContext(TResultSinkType connectType) {
+        ConnectContext context;
+        switch (connectType) {
+            case MYSQL_PROTOCAL:
+                context = ConnectContext.buildInner();
+                break;
+            case HTTP_PROTOCAL:
+                context = new HttpConnectContext();
+                break;
+            default:
+                throw new IllegalStateException("Unexpected value: " + connectType);
+        }
+        // Set warehouse FIRST: ConnectContext.setCurrentWarehouse() replaces sessionVariable
+        // with a fresh clone of defaultSessionVariable, which would discard every override
+        // applied below (enable_profile, queryTimeoutS, parallelism, pipeline, CTE reuse, etc.).
+        WarehouseManager manager = GlobalStateMgr.getCurrentState().getWarehouseMgr();
+        Warehouse warehouse = manager.getBackgroundWarehouse();
+        context.setCurrentWarehouse(warehouse.getName());
+        applyStatsSessionOverrides(context);
 
         context.setStatisticsContext(true);
         context.setOnlyReadIcebergCache(true);
@@ -300,6 +348,34 @@ public class StatisticUtils {
             // ConnectorPartitionTraits do not support all type of table, ignore exception
         }
         return updatedPartitions;
+    }
+
+    /**
+     * The partitions updated since {@code checkTime} together with every partition of the table, both taken from
+     * one fetch of the partition info map - the same fetch {@link #getUpdatedPartitionNames} makes and then throws
+     * the full list of. Either field is null when the table's traits cannot list partitions with their info.
+     */
+    public record UpdatedPartitionNames(Set<String> updated, List<String> all) {
+    }
+
+    public static UpdatedPartitionNames getUpdatedAndAllPartitionNames(Table table, LocalDateTime checkTime) {
+        ConnectorPartitionTraits traits;
+        try {
+            traits = ConnectorPartitionTraits.build(table);
+        } catch (Exception e) {
+            return new UpdatedPartitionNames(null, null);
+        }
+        if (!(traits instanceof DefaultTraits)) {
+            return new UpdatedPartitionNames(getUpdatedPartitionNames(table, checkTime), null);
+        }
+        try {
+            Map<String, PartitionInfo> partitionInfos = traits.getPartitionNameWithPartitionInfo();
+            return new UpdatedPartitionNames(DefaultTraits.getUpdatedPartitionNames(partitionInfos, checkTime, 60),
+                    new ArrayList<>(partitionInfos.keySet()));
+        } catch (Exception e) {
+            // same as getUpdatedPartitionNames: traits that cannot list partition info answer "unknown"
+            return new UpdatedPartitionNames(null, null);
+        }
     }
 
     // Don't use PartitionVisibleTime for data update checks as it's ineffective for ShareData architecture
@@ -495,6 +571,94 @@ public class StatisticUtils {
         return Hashing.murmur3_128().hashUnencodedChars(tableUuid).toString();
     }
 
+    // Largest column_name that the BE accepts for the table's PK is the default of primary_key_limit_size (128B)
+    // column_statistics PK is (table_id BIGINT, partition_id BIGINT, column_name VARCHAR): 128 - 2 * 8
+    static final int COLUMN_NAME_PK_MAX_BYTES = 112;
+
+    // histogram_statistics PK is (table_id BIGINT, column_name VARCHAR): 128 - 8
+    static final int HISTOGRAM_COLUMN_NAME_PK_MAX_BYTES = 120;
+
+    // Marks a stored column_name as a hash. Raw names with this prefix are hashed as well, so a stored
+    // name that starts with it is always a hash and can never be the raw name of another column.
+    static final String HASHED_COLUMN_NAME_PREFIX = "__sr_pk_hash_";
+
+    // The column_name stored in column_statistics: the raw name, or HASHED_COLUMN_NAME_PREFIX plus a
+    // deterministic, fixed-length (32 hex chars) hash if it exceeds the PK size limit.
+    public static String toStoredColumnName(String columnName) {
+        return toStoredColumnName(columnName, COLUMN_NAME_PK_MAX_BYTES);
+    }
+
+    // The column_name stored in histogram_statistics, same as toStoredColumnName.
+    public static String toStoredHistogramColumnName(String columnName) {
+        return toStoredColumnName(columnName, HISTOGRAM_COLUMN_NAME_PK_MAX_BYTES);
+    }
+
+    static String toStoredName(String columnName, boolean histogram) {
+        return histogram ? toStoredHistogramColumnName(columnName) : toStoredColumnName(columnName);
+    }
+
+    static String toStoredColumnName(String columnName, int maxBytes) {
+        // The size limit only applies to PRIMARY_KEYS tables. column_statistics and histogram_statistics are
+        // PRIMARY_KEYS in shared-nothing and UNIQUE_KEYS in shared-data.
+        if (RunMode.isSharedDataMode()) {
+            return columnName;
+        }
+        if (columnName.getBytes(StandardCharsets.UTF_8).length <= maxBytes
+                && !columnName.startsWith(HASHED_COLUMN_NAME_PREFIX)) {
+            return columnName;
+        }
+        return HASHED_COLUMN_NAME_PREFIX + Hashing.murmur3_128().hashUnencodedChars(columnName);
+    }
+
+    // external_column_statistics PK is (table_uuid, partition_name, column_name). The BE counts a VARCHAR key that is
+    // not the last one as its length plus 2, so with table_uuid hashed to 32 chars the default primary_key_limit_size
+    // (128B) leaves 128 - (32 + 2) - 2 = 92 bytes for partition_name and column_name together. A partition name up to
+    // 48 bytes is kept as it is, so most names stay readable, and any column name up to 44 bytes fits; a longer one is
+    // stored as its 32-char hash, which leaves 60 bytes for the column name.
+    static final int EXTERNAL_PARTITION_NAME_PK_MAX_BYTES = 48;
+
+    // The partition_name stored in external_column_statistics: the name, or a deterministic, fixed-length (32 hex
+    // chars) hash if it exceeds EXTERNAL_PARTITION_NAME_PK_MAX_BYTES. Every comparison of a partition's name with the
+    // stored partition_name has to go through this. Like table_uuid (hashTableUuidForPkStorage), the hash carries no
+    // prefix: it is never turned back into the name, only compared with the hash of a name. A partition name has the
+    // form col=value and so is never 32 hex chars itself; an unpartitioned table has one partition only.
+    //
+    // Rows written before the hashing under a long name are not looked up any more: the name is no live partition's
+    // key, so the dropped-partition cleanup removes them and the partition is collected again under the hash.
+    public static String toStoredPartitionName(String partitionName) {
+        // Shared-data stats tables are UNIQUE_KEYS, without the key size limit (see toStoredColumnName).
+        if (RunMode.isSharedDataMode()
+                || partitionName.getBytes(StandardCharsets.UTF_8).length <= EXTERNAL_PARTITION_NAME_PK_MAX_BYTES) {
+            return partitionName;
+        }
+        return Hashing.murmur3_128().hashUnencodedChars(partitionName).toString();
+    }
+
+    // Statistics rows come back with the stored column_name, which is a hash for long names. The statistics caches
+    // match on the real name, and a hash cannot be reversed. We map the stored names of the requested columns back to
+    // the real ones. histogram selects the limit of histogram_statistics instead of column_statistics.
+    public static void restoreColumnNames(List<TStatisticData> rows, Collection<String> requestedNames,
+                                          boolean histogram) {
+        Map<String, String> storedToReal = new HashMap<>();
+        for (String name : requestedNames) {
+            String stored = toStoredName(name, histogram);
+            if (!stored.equals(name)) {
+                storedToReal.put(stored, name);
+            }
+        }
+        // If we have no hashed names we are done
+        if (storedToReal.isEmpty()) {
+            return;
+        }
+
+        for (TStatisticData row : rows) {
+            String real = storedToReal.get(row.getColumnName());
+            if (real != null) {
+                row.setColumnName(real);
+            }
+        }
+    }
+
     public static Optional<Double> convertStatisticsToDouble(Type type, String statistic) {
         if (!type.canStatistic()) {
             // No statistics for this type (e.g. VARBINARY): the caller estimates without a value, as for VARCHAR.
@@ -503,7 +667,8 @@ public class StatisticUtils {
         try {
             switch (type.getPrimitiveType()) {
                 case BOOLEAN:
-                    if (statistic.equalsIgnoreCase("TRUE")) {
+                    // a value cast to VARCHAR (the most common values of a histogram) reads "1" / "0"
+                    if (statistic.equalsIgnoreCase("TRUE") || statistic.trim().equals("1")) {
                         return Optional.of(1D);
                     } else {
                         return Optional.of(0D);
@@ -569,7 +734,9 @@ public class StatisticUtils {
     }
 
     public static boolean isUnsupportedHistogramColumnType(Type type) {
-        return type.isComplexType() || type.isJsonType() || type.isOnlyMetricType() || type.isBinaryType();
+        // the most common values are collected with a GROUP BY on the column (VARIANT, for one, cannot be grouped)
+        return type.isComplexType() || type.isJsonType() || type.isOnlyMetricType() || type.isBinaryType()
+                || !type.canGroupBy();
     }
 
     public static double multiplyRowCount(double left, double right) {
@@ -807,18 +974,140 @@ public class StatisticUtils {
         return Lists.newArrayList(result);
     }
 
+    private static boolean holdsNullValue(String partitionName, Collection<String> nullValues) {
+        try {
+            for (String value : PartitionUtil.toPartitionValues(partitionName)) {
+                if (nullValues.contains(value)) {
+                    return true;
+                }
+            }
+        } catch (Exception e) {
+            // Not a key=value name: nothing to tell, treat it as a regular partition.
+        }
+        return false;
+    }
+
+    // Outlier partitions for a stratified sample: those holding the null value of a partition column, and those
+    // larger than OUTLIER_SIZE_FACTOR times the median partition. Both are rarely like the rest - the writer puts
+    // every row it cannot place into the null partition - so the sample reads them as a stratum of their own
+    // instead of averaging them into the regular partitions. Null-value partitions are always taken (while the
+    // sample has room); the large ones are taken largest first while what they add to the read stays within
+    // `budgetRatio` of what the regular partitions are expected to read (the rest of the sample times their mean
+    // size), each counted at most `readCap` (the per-query scan cap in the unit of `sizes`; <= 0 means none). `sizes` (rows, or bytes when rows are unknown) must cover every partition; empty when there
+    // is nothing to go on.
+    public static final double OUTLIER_SIZE_FACTOR = 8;
+
+    public static List<String> pickOutlierPartitions(List<String> partitions, int sampleSize,
+                                                     Collection<String> nullValues, Map<String, Long> sizes,
+                                                     long readCap, double budgetRatio) {
+        if (sampleSize < 2 || partitions.size() <= sampleSize || sizes.isEmpty() || budgetRatio <= 0) {
+            return Collections.emptyList();
+        }
+        List<Long> sorted = partitions.stream().map(p -> sizes.getOrDefault(p, 0L)).sorted()
+                .collect(Collectors.toList());
+        double median = sorted.get(sorted.size() / 2);
+        List<String> candidates = new ArrayList<>();
+        for (String partition : partitions) {
+            long size = sizes.getOrDefault(partition, 0L);
+            if (size > 0 && (holdsNullValue(partition, nullValues) || size > OUTLIER_SIZE_FACTOR * median)) {
+                candidates.add(partition);
+            }
+        }
+        candidates.sort(Comparator.comparingLong((String p) -> sizes.getOrDefault(p, 0L)).reversed()
+                .thenComparing(Comparator.naturalOrder()));
+        // What the regular sample is expected to read is its partitions' mean size, not the median: sizes are
+        // skewed, and the median sits well below the mean.
+        Set<String> candidateSet = new HashSet<>(candidates);
+        double regularTotal = 0;
+        int regularCount = 0;
+        for (String partition : partitions) {
+            if (!candidateSet.contains(partition)) {
+                regularTotal += sizes.getOrDefault(partition, 0L);
+                regularCount++;
+            }
+        }
+        double mean = regularCount > 0 ? regularTotal / regularCount : median;
+        List<String> outliers = new ArrayList<>();
+        double used = 0;
+        // Null-value partitions first and regardless of the budget: whatever share of the table they hold, their
+        // nulls are not like the rest, and each is one query bounded by the scan cap (a truncated read is scaled
+        // back to the partition's total). The budget bounds the large ones, of which a skewed table can have many.
+        for (String partition : candidates) {
+            if (holdsNullValue(partition, nullValues) && outliers.size() + 1 < sampleSize) {
+                outliers.add(partition);
+            }
+        }
+        for (String partition : candidates) {
+            if (outliers.contains(partition)) {
+                continue;
+            }
+            long size = sizes.get(partition);
+            double read = readCap > 0 ? Math.min(size, readCap) : size;
+            double budget = budgetRatio * (sampleSize - outliers.size() - 1) * mean;
+            if (outliers.size() + 1 >= sampleSize || used + read > budget) {
+                continue;
+            }
+            outliers.add(partition);
+            used += read;
+        }
+        return outliers;
+    }
+
     public static List<String> getLatestPartitionsSample(List<String> partitions, int sampleSize) {
+        return getLatestPartitionsSample(partitions, sampleSize, Collections.emptySet());
+    }
+
+    // Same as above, but a partition holding the null value of some partition column (Iceberg `null`, Hive
+    // `__HIVE_DEFAULT_PARTITION__`; see `nullValues`) is only picked once every other partition is. Its name
+    // compares above every value of the column, so it would always be taken as the "latest" partition, and it is
+    // rarely like the others: rows the writer could not place in a partition all land in it, so it can be many
+    // times a regular partition's size, with a very different null rate in the other columns - and the read path
+    // scales the sampled partitions' average up to the whole table.
+    public static List<String> getLatestPartitionsSample(List<String> partitions, int sampleSize,
+                                                         Collection<String> nullValues) {
+        return getLatestPartitionsSample(partitions, sampleSize, nullValues, false);
+    }
+
+    // `nullAsCandidates`: the null-value partitions stay candidates of the hash stretches instead of being left
+    // out, though never the min/max boundary. A stratified sample needs this for those it could not afford to
+    // read as outliers: the estimate scales to every partition's rows, so none may be ruled out of the pick.
+    public static List<String> getLatestPartitionsSample(List<String> partitions, int sampleSize,
+                                                         Collection<String> nullValues, boolean nullAsCandidates) {
         checkArgument(sampleSize > 0, "sampleSize is expected to be greater than zero");
+        if (!nullValues.isEmpty() && partitions.size() > sampleSize) {
+            List<String> regular = new ArrayList<>();
+            List<String> withNull = new ArrayList<>();
+            for (String partition : partitions) {
+                if (holdsNullValue(partition, nullValues)) {
+                    withNull.add(partition);
+                } else {
+                    regular.add(partition);
+                }
+            }
+            if (!withNull.isEmpty()) {
+                if (regular.size() >= sampleSize) {
+                    return nullAsCandidates ? spreadSample(regular, partitions, sampleSize)
+                            : getLatestPartitionsSample(regular, sampleSize, Collections.emptySet());
+                }
+                List<String> result = new ArrayList<>(regular);
+                withNull.stream().sorted().limit(sampleSize - regular.size()).forEachOrdered(result::add);
+                return result;
+            }
+        }
 
         if (partitions.size() <= sampleSize) {
             return partitions;
         }
+        return spreadSample(partitions, partitions, sampleSize);
+    }
 
+    // max and min of `boundaries`, then one pick per equal stretch of the rest of `partitions`.
+    private static List<String> spreadSample(List<String> boundaries, List<String> partitions, int sampleSize) {
         LinkedHashSet<String> sortedSet = new LinkedHashSet<>();
         int left = sampleSize;
-        String min = partitions.get(0);
-        String max = partitions.get(0);
-        for (String partition : partitions) {
+        String min = boundaries.get(0);
+        String max = boundaries.get(0);
+        for (String partition : boundaries) {
             if (partition.compareTo(min) < 0) {
                 min = partition;
             } else if (partition.compareTo(max) > 0) {
@@ -833,12 +1122,38 @@ public class StatisticUtils {
             left--;
         }
 
+        // The rest is spread over the whole range instead of being the latest partitions: the remaining partitions,
+        // in name order, are cut into `left` equal stretches and each gives the one with the smallest hash. The
+        // latest partitions are one stretch of time - a seasonal table makes them larger than the average one,
+        // which the read path scales up to the whole table, and a column whose values change over time (a
+        // versioned dimension key, an id that keeps growing) has values there that older partitions never hold,
+        // which no extrapolation can recover from the sample. A plain hash pick fixes that too but clusters by
+        // chance when the sample is small; one pick per stretch covers the range evenly, and taking the smallest
+        // hash in each keeps the pick stable from one run to the next, where a fixed stride would shift every
+        // pick whenever a partition is added. The max and min above still bound columns that grow with the key.
         if (left > 0) {
-            partitions.stream()
+            HashFunction hashFunction = Hashing.murmur3_128();
+            List<String> rest = partitions.stream()
                     .filter(partition -> !sortedSet.contains(partition))
-                    .sorted(Comparator.reverseOrder())
-                    .limit(left)
-                    .forEachOrdered(sortedSet::add);
+                    .sorted()
+                    .collect(Collectors.toList());
+            int n = rest.size();
+            for (int i = 0; i < left && i < n; i++) {
+                int from = (int) ((long) i * n / left);
+                int to = (int) ((long) (i + 1) * n / left);
+                String pick = null;
+                long pickHash = 0;
+                for (int j = from; j < to; j++) {
+                    long h = hashFunction.hashUnencodedChars(rest.get(j)).asLong();
+                    if (pick == null || h < pickHash || (h == pickHash && rest.get(j).compareTo(pick) < 0)) {
+                        pick = rest.get(j);
+                        pickHash = h;
+                    }
+                }
+                if (pick != null) {
+                    sortedSet.add(pick);
+                }
+            }
         }
 
         return new ArrayList<>(sortedSet);

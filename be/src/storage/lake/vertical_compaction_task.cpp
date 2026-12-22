@@ -184,14 +184,7 @@ Status VerticalCompactionTask::execute(CancelFunc cancel_func, ThreadPool* flush
         SCOPED_RAW_TIMER(&_context->stats->txn_log_write_ns);
         RETURN_IF_ERROR(_tablet.tablet_manager()->put_txn_log(txn_log));
     }
-    if (_tablet_schema->keys_type() == KeysType::PRIMARY_KEYS) {
-        // preload primary key table's compaction state
-        SCOPED_RAW_TIMER(&_context->stats->preload_compaction_state_ns);
-        Tablet t(_tablet.tablet_manager(), _tablet.id());
-        _tablet.tablet_manager()->primary_key_mgr()->preload_compaction_state(*txn_log, t, _tablet_schema);
-    }
-
-    if (config::enable_tablet_write_log) {
+    if (config::enable_tablet_write_log || _context->enable_tablet_write_log) {
         SCOPED_RAW_TIMER(&_context->stats->tablet_write_log_ns);
         int64_t begin_time = _context->start_time.load(std::memory_order_relaxed) * 1000; // Convert to ms
         int64_t finish_time = UnixMillis();
@@ -219,6 +212,7 @@ StatusOr<int32_t> VerticalCompactionTask::calculate_chunk_size_for_column_group(
 
     int64_t total_mem_footprint = 0;
     int64_t held_segments_bytes = 0;
+    int64_t total_num_rows = 0;
     for (auto& rowset : _input_rowsets) {
         // in vertical compaction, there may be a lot of column groups, it will waste a lot of time to
         // load segments (footer and column index) every time if segments are not in the cache.
@@ -237,8 +231,10 @@ StatusOr<int32_t> VerticalCompactionTask::calculate_chunk_size_for_column_group(
         LakeIOOptions lake_io_opts{.fill_data_cache = config::lake_enable_vertical_compaction_fill_data_cache,
                                    .buffer_size = _stream_buffer_size,
                                    .fill_metadata_cache = reuse_via_shared_cache,
-                                   .hold_segments = _hold_input_segments};
+                                   .hold_segments = _hold_input_segments,
+                                   .remote_read = remote_read_context()};
         ASSIGN_OR_RETURN(auto segments, rowset->segments(lake_io_opts));
+        total_num_rows += num_rows_for_chunk_size(*rowset, segments);
         // Ask the rowset what it actually pins rather than re-measuring the vector: a rowset that
         // could not hold (segment-range / partial compaction) or that has given holding up reports
         // zero, and one whose held set is still pinned by the get_segments_checked() memo after a
@@ -269,7 +265,7 @@ StatusOr<int32_t> VerticalCompactionTask::calculate_chunk_size_for_column_group(
     // resident regardless of this group's width -- and it grows as later passes touch more column
     // indexes, so this re-decides every pass: once holding would starve the budget the task stops
     // holding, for this pass and every later one. See there.
-    return chunk_size_with_held_segments(held_segments_bytes, _total_num_rows, total_mem_footprint, _total_input_segs,
+    return chunk_size_with_held_segments(held_segments_bytes, total_num_rows, total_mem_footprint, _total_input_segs,
                                          num_streams * _stream_buffer_size);
 }
 
@@ -313,7 +309,9 @@ Status VerticalCompactionTask::compact_column_group(
     reader_params.column_access_paths = &_column_access_paths;
     reader_params.lake_io_opts = {.fill_data_cache = config::lake_enable_vertical_compaction_fill_data_cache,
                                   .buffer_size = _stream_buffer_size,
-                                  .hold_segments = _hold_input_segments};
+                                  .hold_segments = _hold_input_segments,
+                                  .remote_read = remote_read_context(),
+                                  .compaction_prefetch_blocks = prefetch_blocks_per_segment()};
 
     // Apply range filter to ALL column groups (key and non-key) so that segment
     // iterators produce the same row subsets. TabletReader requires start_key and
@@ -358,7 +356,8 @@ Status VerticalCompactionTask::compact_column_group(
     VLOG(3) << "Compact column group. tablet: " << _tablet.id() << ", column group: " << column_group_index
             << ", reader chunk size: " << chunk_size;
 
-    const bool enable_light_pk_compaction_publish = StorageEngine::instance()->enable_light_pk_compaction_publish();
+    // Collect rssid & rowid only when compact primary key columns
+    const bool collect_rssid_rowids = _tablet_schema->keys_type() == KeysType::PRIMARY_KEYS && is_key;
     while (true) {
         if (UNLIKELY(StorageEngine::instance()->bg_worker_stopped())) {
             return Status::Aborted("background worker stopped");
@@ -373,9 +372,7 @@ Status VerticalCompactionTask::compact_column_group(
             auto st = Status::OK();
             {
                 SCOPED_RAW_TIMER(&_context->stats->reader_get_next_ns);
-                // Collect rssid & rowid only when compact primary key columns
-                if (_tablet_schema->keys_type() == KeysType::PRIMARY_KEYS && is_key &&
-                    enable_light_pk_compaction_publish) {
+                if (collect_rssid_rowids) {
                     st = reader.get_next(chunk.get(), source_masks, &rssid_rowids);
                 } else {
                     st = reader.get_next(chunk.get(), source_masks);

@@ -3,6 +3,7 @@ sidebar_position: 20
 displayed_sidebar: docs
 description: "创建和管理 Routine Load 作业，从 Apache Kafka Topic 持续流式导入数据至 StarRocks 表。"
 keywords: ['Routine Load']
+products: [oss, enterprise, anywhere]
 ---
 
 # 使用 Routine Load 导入数据
@@ -21,7 +22,7 @@ Routine Load 支持在导入过程中做数据转换、以及通过 UPSERT 和 D
 
 ## 支持的数据文件格式
 
-Routine Load 目前支持从 Kakfa 集群中消费 CSV、JSON、Avro (自 v3.0.1) 格式的数据。
+Routine Load 目前支持从 Kafka 集群中消费 CSV、JSON、Avro (自 v3.0.1) 格式的数据。
 
 > **说明**
 >

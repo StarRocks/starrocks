@@ -2,9 +2,9 @@
 displayed_sidebar: docs
 hide_table_of_contents: true
 description: "Alphabetical i - p"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
-import MetricsIP from '../../../../_assets/commonMarkdown/metrics_i_p.mdx'
 
 # 指标 i 到 p
 
@@ -15,11 +15,40 @@ import MetricsIP from '../../../../_assets/commonMarkdown/metrics_i_p.mdx'
 - [异步物化视图指标](../metrics-materialized_view.md)
 - [存算分离仪表盘指标和 Starlet 仪表盘指标](../metrics-shared-data.md)
 
-有关如何为 StarRocks 集群构建监控服务的更多信息，请参阅 [监控与告警](../monitoring.md)。
+有关如何为 StarRocks 集群构建监控服务的更多信息，请参阅 [监控与告警](../prometheus_grafana.md)。
 
 :::
 
-<MetricsIP />
+## `iceberg_delete_bytes`
+
+- 单位：字节
+- 类型：累积
+- 标签：`delete_type` (`position` 或 `metadata`)
+- 描述：Iceberg `DELETE` 任务删除的总字节数。对于 `metadata` 删除，这表示已删除数据文件的大小。对于 `position` 删除，这表示创建的位置删除文件的大小。
+
+## `iceberg_delete_duration_ms_total`
+
+- 单位：毫秒
+- 类型：累积
+- 标签：`delete_type` (`position` 或 `metadata`)
+- 描述：Iceberg `DELETE` 任务的总执行时间（毫秒）。每个任务的持续时间在其结束后添加。`delete_type` 区分两种删除方法。
+
+## `iceberg_delete_rows`
+
+- 单位：行
+- 类型：累积
+- 标签：`delete_type` (`position` 或 `metadata`)
+- 描述：Iceberg `DELETE` 任务删除的总行数。对于 `metadata` 删除，这表示已删除数据文件中的行数。对于 `position` 删除，这表示创建的位置删除数。
+
+## `iceberg_delete_total`
+
+- 单位：计数
+- 类型：累积
+- 标签：
+  - `status` (`success` 或 `failed`)
+  - `reason` (`none`、`timeout`、`oom`、`access_denied`、`unknown`)
+  - `delete_type` (`position` 或 `metadata`)
+- 描述：针对 Iceberg 表的 `DELETE` 任务总数。无论任务成功或失败，每当任务结束时，该指标都会增加 1。`delete_type` 区分两种删除方法：`position`（生成位置删除文件）和 `metadata`（元数据级别删除）。
 
 ## `iceberg_compaction_duration_ms_total`
 
@@ -204,6 +233,20 @@ import MetricsIP from '../../../../_assets/commonMarkdown/metrics_i_p.mdx'
 - 单位：字节
 - 描述：INT8 列池使用的内存。
 
+## `internal_service_rpc_request_bytes`
+
+- 单位：字节
+- 类型：累积
+- 标签：`method` (BE 内部服务 bRPC 方法的名称，例如 `transmit_chunk`)
+- 描述：BE 内部服务接收的请求负载总大小，即请求消息的大小加上其附件的大小。
+
+## `internal_service_rpc_response_bytes`
+
+- 单位：字节
+- 类型：累积
+- 标签：`method` (BE 内部服务 bRPC 方法的名称，例如 `transmit_chunk`)
+- 描述：BE 内部服务发送的响应负载总大小，即响应消息的大小加上其附件的大小。
+
 ## `jwks_fetch_latency_ms`
 
 - 单位：毫秒
@@ -354,6 +397,13 @@ import MetricsIP from '../../../../_assets/commonMarkdown/metrics_i_p.mdx'
 - 单位：计数
 - 描述：成功的存算分离（lake）压缩任务计数。
 
+## `lake_idg_files_missing_total`
+
+- 单位：操作次数
+- 类型：Counter
+- 描述：在存算分离模式下，统计索引增量组（Index Delta Group，IDG）`.idx` 初始化期间因文件缺失而降级的次数，以及每个位图索引迭代器首次在延迟页面读取时遇到文件缺失的次数。布隆过滤器页的延迟读取失败不计入。重新打开同一缺失文件可以再次计数，因此该指标不是缺失文件的去重数量。指标增长表示索引过滤能力下降，例如 Vacuum 与查询并发，或降级后再次升级时可能出现这种情况。
+- 引入版本：v4.2.1
+
 ## `lake_pk_index_cache_delvec_bytes`
 
 - 单位：字节
@@ -384,6 +434,12 @@ import MetricsIP from '../../../../_assets/commonMarkdown/metrics_i_p.mdx'
 - 类型：瞬时值
 - 描述：仅存算分离模式。本 BE 上已缓存的主键索引中，MemTable（包括正在写入的和正在 Flush 的）占用的内存。`lake_pk_index_cache_index_block_bytes`、`lake_pk_index_cache_filter_bytes` 与本指标之和，即主键索引缓存计入的内存；`information_schema.be_tablets` 的 `INDEX_MEM` 按 tablet 给出的就是这部分内存。
 
+## `lake_pk_index_compaction_dropped_total`
+
+- 单位：计数
+- 类型：累积
+- 描述：仅存算分离模式。Publish 时被丢弃、未生效的主键索引 Compaction 结果数（包括并行 Compaction 中的 SST 部分）。丢弃的条件是：这次 Compaction 输入的各组 SST 文件，在 tablet 的主键索引中一组都找不到了。正常情况下，这是因为 Compaction 任务开始后发生了下列情况之一：跨集群数据迁移工具从存算一体集群全量复制了该 tablet；主键索引被重建，例如 `DROP PERSISTENT INDEX` 触发的重建；更早的一次 Compaction 已经替换了同一批 SST 文件，或者对它们重新分了组。被丢弃的结果写出的 SST 文件留给 Vacuum 清理。每丢弃一个结果计一次，一次 Publish 可能丢弃多个。Publish 重试时，重放中丢弃的每个结果都会再计一次，即使之前的尝试已经计过。如果该值的增长无法用上述原因解释，就需要排查，因为主键索引可能丢失了 SST 文件。可以在 BE 日志中查找对应的 WARNING `Drop index compaction whose input sstables were all replaced`，其中记录了 tablet 和事务。
+
 ## `lake_pk_index_load_duration_us`
 
 - 单位：us
@@ -395,6 +451,55 @@ import MetricsIP from '../../../../_assets/commonMarkdown/metrics_i_p.mdx'
 - 单位：计数
 - 类型：累积
 - 描述：仅存算分离模式。主键表 Publish 时，tablet 的主键索引不在主键索引缓存中、必须整体加载的次数。索引不在缓存中，要么是 BE 启动后尚未加载过，要么是已被淘汰。加载时会打开该 tablet 的全部主键索引 SST 文件，并重放这些文件尚未覆盖的 rowset。加载失败也会计入。如果写入的 tablet 集合不变而该值持续上升，说明主键索引在被反复淘汰和重新加载。
+
+## `lake_publish_batch_retry_total`
+
+- 单位：计数
+- 类型：累积
+- 描述：存算分离集群中重试批量发布的次数，即批次的首个事务在之前的尝试中已经发出、但那次尝试没有完成。`lake_enable_batch_publish_retry_freeze` 为 `true` 时，这类重试只包含上一次尝试中的事务。仅 Leader FE 递增该计数器。
+- 引入版本：v4.2.1
+
+## `lake_publish_partial_meta_written`
+
+- 单位：次数
+- 类型：Gauge
+- 描述：本 BE/CN 启动以来，把 Tablet 发布结果写入本节点 Data Cache 的累积次数。仅在 BE 配置项 `lake_enable_publish_partial_meta` 为 `true` 时统计，且只涉及开启 File Bundling 的表。某个 Tablet 的 Publish 在请求到达后超过 Publish RPC 超时时间加 3 秒才完成，或者本次 Publish 是重试，就会写入其结果；重试即使直接用了已保留的结果，也会再写一次。之后同一节点上的重试会直接读取这份结果，不再重新 apply，参见 `lake_publish_skipped_by_partial_meta`。仅适用于存算分离集群。启用 `dump_metrics_with_bvar` 后，通过 `/metrics` 导出。
+- 引入版本：v4.2.1
+
+## `lake_publish_skipped_by_partial_meta`
+
+- 单位：次数
+- 类型：Gauge
+- 描述：本 BE/CN 启动以来，重试的 Publish 直接使用本节点 Data Cache 中保留的 Tablet 发布结果（参见 `lake_publish_partial_meta_written`）、不再重新 apply 事务的 Tablet 累积次数。仅在 BE 配置项 `lake_enable_publish_partial_meta` 为 `true` 时统计，且只涉及开启 File Bundling 的表。仅适用于存算分离集群。启用 `dump_metrics_with_bvar` 后，通过 `/metrics` 导出。
+- 引入版本：v4.2.1
+
+## `lake_publish_version_skipped_durable`
+
+- 单位：次数
+- 类型：Gauge
+- 描述：本 BE/CN 启动以来，重试的 publish 直接使用存储中已写好的新版本 tablet 元数据、不再重新 apply 事务的 tablet 累积次数。只统计重试（该分区之前的 publish 请求已经发出、但没有完成）且新版本不在元数据缓存中的情况；命中元数据缓存的 tablet 和首次 publish 都不计入。仅适用于存算分离集群。启用 `dump_metrics_with_bvar` 后，通过 `/metrics` 导出。
+- 引入版本：v4.2.1
+
+## `lake_scan_read_ahead_blocks`
+
+- 单位：个
+- 类型：瞬时值
+- 描述：仅存算分离模式。本 BE/CN 上所有查询扫描合计已发出预读、但还没读到的缓存块数，包括每个 Segment 的预读窗口（`remote_prefetch_window_blocks`）和提前开始的 Segment（`lake_scan_read_ahead_segments`）。上限由 `lake_scan_read_ahead_max_blocks` 控制。
+- 引入版本：v4.2.1
+
+## `lake_scan_read_ahead_capped_total`
+
+- 单位：次数
+- 类型：累积
+- 描述：仅存算分离模式。本 BE/CN 已持有 `lake_scan_read_ahead_max_blocks` 个预读块，或者 Segment 已用满自己的那一份，查询扫描因此少发预读、或不提前开始下一个 Segment 的次数。该值持续增长说明上限正在压住预读，相应的数据改为读到时再取。
+- 引入版本：v4.2.1
+
+## `lake_scan_read_ahead_windows`
+
+- 单位：个
+- 类型：瞬时值
+- 描述：仅存算分离模式。本 BE/CN 上查询扫描中正在预读的 Segment 个数。设置了 `lake_scan_read_ahead_max_blocks` 时，每个 Segment 最多持有该上限除以此数的预读块。
+- 引入版本：v4.2.1
 
 ## `lake_segment_cache_hit_minute`
 
@@ -656,6 +761,12 @@ import MetricsIP from '../../../../_assets/commonMarkdown/metrics_i_p.mdx'
 
 ## `metadata_mem_bytes (Deprecated)`
 
+## `mv_sync_inactive_count`
+
+- 单位：计数
+- 类型：Gauge
+- 描述：集群中当前失效的同步物化视图数量（即 SHOW MATERIALIZED VIEWS 中 `is_active` 为 `false` 的同步物化视图），按标签 `state` 区分：`definition_changed`（需删除并重新创建物化视图）和 `unresolvable`（删除物化视图之前，导入基表会失败）。两个标签值始终输出，没有对应状态的物化视图时值为 `0`。详细信息请参见 [CREATE MATERIALIZED VIEW](../../../../sql-reference/sql-statements/materialized_view/CREATE_MATERIALIZED_VIEW.md)。
+
 ## `network_receive_bytes`
 
 - 单位：字节
@@ -675,6 +786,32 @@ import MetricsIP from '../../../../_assets/commonMarkdown/metrics_i_p.mdx'
 
 - 单位：计数
 - 描述：通过网络发送的数据包总数。
+
+## `object_storage_dns_lookup_total`
+
+- 单位：计数
+- 类型：累计
+- 描述：对象存储客户端在 DNS 缓存中没有找到解析结果、因而发起的 DNS 解析次数（`enable_object_storage_shared_dns_cache`）。在 `enable_poco_client_for_aws_sdk` 为 `false` 时注册。
+
+## `object_storage_dns_slow_lookup_total`
+
+- 单位：计数
+- 类型：累计
+- 描述：DNS 解析耗时 1 秒及以上的对象存储请求数，解析失败但已耗时 1 秒及以上的也计入。每次还会打一条 WARNING 日志。在 `enable_poco_client_for_aws_sdk` 为 `false` 时注册。
+
+## `object_storage_fast_retry_total`
+
+- 单位：计数
+- 类型：累计
+- 标签：`request`（`put_object`、`head_object` 或 `get_object`），`result`（`expired`、`resend_fast`、`resend_slow`、`resend_error` 或 `no_budget`）
+- 描述：发往存算分离对象存储的小请求的快速重发（`enable_object_storage_fast_retry`）的事件数。`expired`：带短超时的一次发送没有及时收到响应，被中止；对 `get_object` 来说，是一次发送超过空闲时间限制都没有收到数据。`resend_fast`：一次重发在短超时内收到响应。`resend_slow`：一次重发收到了响应，但用时超过短超时。`resend_error`：一次重发以网络错误结束，之后由 SDK 按原来的方式重试。`no_budget`：预算（`object_storage_fast_retry_budget_percent`、`object_storage_fast_retry_budget_max_tokens`）用完，一次发送没有带短超时；对 `get_object` 来说，是一次发送超过了空闲时间限制，但因为预算用完没有被中止。在 `enable_poco_client_for_aws_sdk` 为 `false` 时注册。
+- 引入版本：v4.2.1
+
+## `object_storage_new_socket_total`
+
+- 单位：计数
+- 类型：累计
+- 描述：对象存储客户端为新连接打开的 socket 数，每尝试一个地址算一个，不论地址来自 DNS 缓存还是新的解析。与 `object_storage_dns_lookup_total` 对比，可以看出有多少新连接直接用了缓存中的地址。在 `enable_poco_client_for_aws_sdk` 为 `false` 时注册。
 
 ## `ordinal_index_mem_bytes`
 
@@ -824,6 +961,25 @@ import MetricsIP from '../../../../_assets/commonMarkdown/metrics_i_p.mdx'
 - 描述：此进程使用的内存。
 
 此指标包含 `passthrough_mem_bytes` 统计的本机 pass-through 缓冲内存。pass-through 指标是进程总量的组成部分，而非额外内存；计算总用量时不要将两个指标相加。此记账指标不等同于容器 RSS。
+
+## `process_memory_bytes`
+
+- 单位：字节
+- 类型：瞬时值
+- 描述：FE 进程的常驻内存（RSS），取自 `/proc/self/status` 中的 `VmRSS`。它包含 Java 堆中已经使用过的部分，以及堆以外的全部内存，例如 direct buffer、Metaspace 和线程栈。
+  - 在 FE 的 Prometheus 输出中，该指标名为 `starrocks_fe_process_memory_bytes`；在 `information_schema.fe_metrics` 中，名为 `process_memory_bytes`。
+  - 无法读取 RSS 时（例如在非 Linux 操作系统上），该值为 `-1`。
+
+## `process_memory_ratio`
+
+- 单位：百分比
+- 类型：瞬时值
+- 描述：`process_memory_bytes` 占 FE 进程内存上限的百分比，取值范围为 0～100，保留两位小数。如果 FE 进程所在的 cgroup 设置了内存上限（例如容器的内存限制）且该上限小于机器的物理内存，内存上限取该 cgroup 上限，否则取机器的物理内存。
+  - 在 FE 的 Prometheus 输出中，该指标名为 `starrocks_fe_process_memory_ratio`；在 `information_schema.fe_metrics` 中，名为 `process_memory_ratio`。
+  - 与 `heap_memory_ratio` 不同，该指标也反映 Java 堆以外的内存。但堆被整体使用过之后，它不再反映堆内的占用情况。
+  - 内存上限只在 FE 启动时读取一次。FE 运行期间修改了内存上限的，需要重启 FE 后该指标才会按新的上限计算。
+  - 只设置在上级 cgroup 上、而没有设置在 FE 进程自身所在 cgroup 上的内存上限，不会被识别。
+  - 无法读取 RSS 或内存上限时（例如在非 Linux 操作系统上），该值为 `-1`。
 
 ## `process_thread_num`
 

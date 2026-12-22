@@ -251,6 +251,16 @@ inline bool BitReader::Advance(int num_bits) {
     return true;
 }
 
+inline bool BitReader::SkipBits(int64_t num_bits) {
+    DCHECK_GE(num_bits, 0);
+    const int64_t target = static_cast<int64_t>(byte_offset_) * 8 + bit_offset_ + num_bits;
+    if (PREDICT_FALSE(target > static_cast<int64_t>(max_bytes_) * 8)) return false;
+    byte_offset_ = static_cast<int>(target / 8);
+    bit_offset_ = static_cast<int>(target % 8);
+    BufferValues();
+    return true;
+}
+
 inline bool BitReader::SeekToBit(uint stream_position) {
     DCHECK_LT(stream_position, max_bytes_ * 8);
     int delta = static_cast<int>(stream_position) - position();

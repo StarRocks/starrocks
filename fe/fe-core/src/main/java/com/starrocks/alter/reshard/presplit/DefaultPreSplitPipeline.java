@@ -119,6 +119,10 @@ public final class DefaultPreSplitPipeline implements PreSplitPipeline {
     private final ComputeResource loadComputeResource;
     // Non-null only for a pipeline built by forDerivedBoundaries; null for every sampled pipeline.
     private final DerivedBoundarySource derivedBoundarySource;
+    // The load's size estimate may predate its source's latest load, so no sample is held to the pre-split floor.
+    private final boolean estimateMayBeStale;
+    // The reason preSubmit returned no job, already recorded in the skip metric; null otherwise.
+    private SkipReason preSubmitSkipReason;
 
     public DefaultPreSplitPipeline(
             MetaTierSampler metaTierSampler,
@@ -132,7 +136,8 @@ public final class DefaultPreSplitPipeline implements PreSplitPipeline {
             Clock clock,
             ComputeResource loadComputeResource) {
         this(metaTierSampler, dataTierSampler, tabletReshardJobManager, database, table, indexTargets,
-                fileTotalBytes, pollInterval, clock, loadComputeResource, /*derivedBoundarySource=*/ null);
+                fileTotalBytes, pollInterval, clock, loadComputeResource, /*derivedBoundarySource=*/ null,
+                /*estimateMayBeStale=*/ false);
     }
 
     DefaultPreSplitPipeline(
@@ -146,7 +151,8 @@ public final class DefaultPreSplitPipeline implements PreSplitPipeline {
             Duration pollInterval,
             Clock clock,
             ComputeResource loadComputeResource,
-            DerivedBoundarySource derivedBoundarySource) {
+            DerivedBoundarySource derivedBoundarySource,
+            boolean estimateMayBeStale) {
         this.metaTierSampler = Objects.requireNonNull(metaTierSampler, "metaTierSampler");
         this.dataTierSampler = Objects.requireNonNull(dataTierSampler, "dataTierSampler");
         this.tabletReshardJobManager = Objects.requireNonNull(tabletReshardJobManager, "tabletReshardJobManager");
@@ -161,6 +167,7 @@ public final class DefaultPreSplitPipeline implements PreSplitPipeline {
         this.clock = Objects.requireNonNull(clock, "clock");
         this.loadComputeResource = loadComputeResource;
         this.derivedBoundarySource = derivedBoundarySource;
+        this.estimateMayBeStale = estimateMayBeStale;
     }
 
     /**
@@ -188,10 +195,13 @@ public final class DefaultPreSplitPipeline implements PreSplitPipeline {
      * relies on per-row partition-value tuples that only the data tier
      * projects, so meta tier cannot serve the partitioned path even
      * defensively. Unpartitioned tables retain the meta-tier-first routing.
+     *
+     * <p>{@code estimateMayBeStale} is {@link PreSplitFlow.Prepared#estimateMayBeStale}: the base index's sample,
+     * which derives from {@code fileTotalBytes}'s source, is then not held to the pre-split floor.
      */
     public static DefaultPreSplitPipeline forLoadKind(
             Database database, OlapTable table, List<IndexPreSplitTarget> indexTargets, long fileTotalBytes,
-            LoadKind loadKind, ComputeResource loadComputeResource) {
+            LoadKind loadKind, ComputeResource loadComputeResource, boolean estimateMayBeStale) {
         MetaTierSampler metaTierSampler;
         if (loadKind == LoadKind.INSERT_FROM_TABLE || table.getPartitionInfo().isPartitioned()) {
             // INSERT_FROM_TABLE always uses the SQL data tier so internal OLAP and external
@@ -216,7 +226,8 @@ public final class DefaultPreSplitPipeline implements PreSplitPipeline {
         return new DefaultPreSplitPipeline(
                 metaTierSampler, dataTierSampler, tabletReshardJobManager,
                 database, table, indexTargets, fileTotalBytes,
-                DEFAULT_POLL_INTERVAL, Clock.systemUTC(), loadComputeResource);
+                DEFAULT_POLL_INTERVAL, Clock.systemUTC(), loadComputeResource, /*derivedBoundarySource=*/ null,
+                estimateMayBeStale);
     }
 
     /**
@@ -244,7 +255,8 @@ public final class DefaultPreSplitPipeline implements PreSplitPipeline {
         return new DefaultPreSplitPipeline(
                 metaTierSampler, dataTierSampler, tabletReshardJobManager,
                 database, table, indexTargets, estimatedBytes,
-                DEFAULT_POLL_INTERVAL, Clock.systemUTC(), loadComputeResource, derivedBoundarySource);
+                DEFAULT_POLL_INTERVAL, Clock.systemUTC(), loadComputeResource, derivedBoundarySource,
+                /*estimateMayBeStale=*/ false);
     }
 
     static RowGroupStatisticsProvider rowGroupStatisticsProviderFor(LoadKind loadKind) {
@@ -282,6 +294,7 @@ public final class DefaultPreSplitPipeline implements PreSplitPipeline {
             throws PreSplitPreSubmitTimeoutException, StarRocksException {
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(timeout, "timeout");
+        preSubmitSkipReason = null;
         if (derivedBoundarySource != null) {
             return preSubmitDerived(activeComputeNodeCount);
         }
@@ -290,14 +303,21 @@ public final class DefaultPreSplitPipeline implements PreSplitPipeline {
         recordSamplerInvocation();
 
         int requestedTabletCount = TabletPreSplitCoordinator.selectPreSplitTabletCount(
-                new Estimates(fileTotalBytes, 0L), activeComputeNodeCount);
+                new Estimates(fileTotalBytes, 0L), activeComputeNodeCount, table);
 
         Map<Long, List<TabletRange>> oldTabletIdToRanges = new LinkedHashMap<>();
         for (IndexPreSplitTarget indexTarget : indexTargets) {
             SampleRequest indexRequest = new SampleRequest(request.getScanContext(), indexTarget.sortKey(),
                     request.getSampleByteLimit(), request.getSeed());
+            // Only the base index is held to the pre-split floor: it is the first target and its sample
+            // estimates the whole load's input. A stale estimate is not held to it at all.
+            boolean checkInputFloor = !estimateMayBeStale && indexTarget == indexTargets.get(0);
             TierOutcome outcome = planBoundariesWithFallback(
-                    indexRequest, requestedTabletCount, activeComputeNodeCount, deadline);
+                    indexRequest, requestedTabletCount, activeComputeNodeCount, deadline, checkInputFloor);
+            if (outcome.inputTooSmall()) {
+                preSubmitSkipReason = SkipReason.INPUT_TOO_SMALL;
+                return Optional.empty();
+            }
             if (outcome.result().isNoSplit()) {
                 continue;
             }
@@ -329,7 +349,7 @@ public final class DefaultPreSplitPipeline implements PreSplitPipeline {
         PreSplitProfile.recordSourceTier(TIER_LABEL_DERIVED_TIER);
         PreSplitProfile.recordEstimatedInputBytes(fileTotalBytes);
         int requestedTabletCount = TabletPreSplitCoordinator.selectPreSplitTabletCount(
-                new Estimates(fileTotalBytes, 0L), activeComputeNodeCount);
+                new Estimates(fileTotalBytes, 0L), activeComputeNodeCount, table);
 
         Map<Long, List<TabletRange>> oldTabletIdToRanges = new LinkedHashMap<>();
         try (PreSplitProfile.Scope ignored = PreSplitProfile.startPhase(
@@ -339,8 +359,7 @@ public final class DefaultPreSplitPipeline implements PreSplitPipeline {
                 if (derived.skipReason() != null) {
                     LOG.info("Sample-Based Tablet Pre-Split: derived tier produced no boundaries for table {}: {}",
                             table.getName(), derived.skipReason());
-                    PreSplitMetrics.recordEligibilitySkip(derived.skipReason());
-                    return Optional.empty();
+                    return skipDerived(derived.skipReason());
                 }
                 List<Tuple> boundaries = derived.boundaries().getBoundaries();
                 validateDerivedBoundaries(boundaries, indexTarget.sortKey());
@@ -356,8 +375,7 @@ public final class DefaultPreSplitPipeline implements PreSplitPipeline {
         } catch (StarRocksException | RuntimeException derivationFailed) {
             LOG.warn("Sample-Based Tablet Pre-Split: derived boundaries unusable for table {}",
                     table.getName(), derivationFailed);
-            PreSplitMetrics.recordEligibilitySkip(SkipReason.DERIVATION_FAILED);
-            return Optional.empty();
+            return skipDerived(SkipReason.DERIVATION_FAILED);
         }
         // Job construction is reported separately from derivation, because by here the cuts ARE derived:
         // the factory rejects on table state, table type or colocate stability, none of which say anything
@@ -368,15 +386,29 @@ public final class DefaultPreSplitPipeline implements PreSplitPipeline {
             Optional<PreparedReshardJob> preparedJob = buildPreparedJob(oldTabletIdToRanges);
             if (preparedJob.isEmpty()) {
                 // Not "no useful cuts" -- cuts were derived. The visible-index set moved under us.
-                PreSplitMetrics.recordEligibilitySkip(SkipReason.STALE_CATALOG_STATE);
+                return skipDerived(SkipReason.STALE_CATALOG_STATE);
             }
             return preparedJob;
         } catch (StarRocksException | RuntimeException cannotBuildJob) {
             LOG.warn("Sample-Based Tablet Pre-Split: derived cuts could not be turned into a job for table {}",
                     table.getName(), cannotBuildJob);
-            PreSplitMetrics.recordEligibilitySkip(SkipReason.SUBMIT_FAILED);
-            return Optional.empty();
+            return skipDerived(SkipReason.SUBMIT_FAILED);
         }
+    }
+
+    /**
+     * Records why the derived preSubmit produces no job and keeps the reason, so the coordinator reports it as
+     * the outcome instead of the generic {@link SkipReason#NO_USEFUL_CUTS}.
+     */
+    private Optional<PreparedReshardJob> skipDerived(SkipReason reason) {
+        PreSplitMetrics.recordEligibilitySkip(reason);
+        preSubmitSkipReason = reason;
+        return Optional.empty();
+    }
+
+    @Override
+    public SkipReason emptyPreSubmitReason() {
+        return preSubmitSkipReason != null ? preSubmitSkipReason : SkipReason.NO_USEFUL_CUTS;
     }
 
     /**
@@ -499,7 +531,8 @@ public final class DefaultPreSplitPipeline implements PreSplitPipeline {
      * phase boundaries — no in-flight sampler RPC is preempted.
      */
     private TierOutcome planBoundariesWithFallback(SampleRequest request, int requestedTabletCount,
-                                                   int activeComputeNodeCount, Instant deadline)
+                                                   int activeComputeNodeCount, Instant deadline,
+                                                   boolean checkInputFloor)
             throws PreSplitPreSubmitTimeoutException, StarRocksException {
         try {
             return runMetaTier(request, requestedTabletCount, deadline);
@@ -507,7 +540,7 @@ public final class DefaultPreSplitPipeline implements PreSplitPipeline {
             PreSplitProfile.recordMetaTierFallbackReason(metaTierUnavailable);
             LOG.info("Sample-Based Tablet Pre-Split: meta tier unavailable for table {} — falling back to data tier: {}",
                     table.getName(), metaTierUnavailable.getMessage());
-            return runDataTier(request, requestedTabletCount, activeComputeNodeCount, deadline);
+            return runDataTier(request, requestedTabletCount, activeComputeNodeCount, deadline, checkInputFloor);
         }
     }
 
@@ -528,7 +561,7 @@ public final class DefaultPreSplitPipeline implements PreSplitPipeline {
     }
 
     private TierOutcome runDataTier(SampleRequest request, int requestedTabletCount,
-                                    int activeComputeNodeCount, Instant deadline)
+                                    int activeComputeNodeCount, Instant deadline, boolean checkInputFloor)
             throws PreSplitPreSubmitTimeoutException, StarRocksException {
         checkDeadline(deadline);
         PreSplitProfile.recordSourceTier(TIER_LABEL_DATA_TIER);
@@ -542,11 +575,17 @@ public final class DefaultPreSplitPipeline implements PreSplitPipeline {
         }
         PreSplitProfile.recordSample(sampleSet);
         checkDeadline(deadline);
+        if (checkInputFloor) {
+            long sampledBytes = sampleSet.getEstimates() == null ? 0L : sampleSet.getEstimates().totalBytes();
+            if (TabletPreSplitCoordinator.skipBelowPreSplitFloor(table, sampledBytes, "after sampling")) {
+                return new TierOutcome(BoundaryPlannerResult.NO_SPLIT, TIER_LABEL_DATA_TIER, true);
+            }
+        }
         BoundaryPlannerResult result;
         try (PreSplitProfile.Scope ignored = PreSplitProfile.startPhase(
                 PreSplitProfile.Phase.PARTITION_AND_BOUNDARY_PLANNING)) {
             result = BoundaryPlanner.planRowQuantileBoundaries(
-                    sampleSet, effectiveTabletCount(sampleSet, requestedTabletCount, activeComputeNodeCount),
+                    sampleSet, effectiveTabletCount(sampleSet, requestedTabletCount, activeComputeNodeCount, table),
                     request.getSortKey());
         }
         return new TierOutcome(result, TIER_LABEL_DATA_TIER);
@@ -569,12 +608,12 @@ public final class DefaultPreSplitPipeline implements PreSplitPipeline {
      * than collapsing to the two-tablet floor on no evidence.
      */
     private static int effectiveTabletCount(SampleSet sampleSet, int requestedTabletCount,
-                                            int activeComputeNodeCount) {
+                                            int activeComputeNodeCount, OlapTable table) {
         Estimates sampledEstimates = sampleSet.getEstimates();
         if (sampledEstimates == null || sampledEstimates.totalBytes() <= 0L) {
             return requestedTabletCount;
         }
-        return TabletPreSplitCoordinator.selectPreSplitTabletCount(sampledEstimates, activeComputeNodeCount);
+        return TabletPreSplitCoordinator.selectPreSplitTabletCount(sampledEstimates, activeComputeNodeCount, table);
     }
 
     /**
@@ -645,6 +684,9 @@ public final class DefaultPreSplitPipeline implements PreSplitPipeline {
     }
 
     /** Internal carrier for the chosen tier's result plus its metric label. */
-    private record TierOutcome(BoundaryPlannerResult result, String tier) {
+    private record TierOutcome(BoundaryPlannerResult result, String tier, boolean inputTooSmall) {
+        TierOutcome(BoundaryPlannerResult result, String tier) {
+            this(result, tier, false);
+        }
     }
 }

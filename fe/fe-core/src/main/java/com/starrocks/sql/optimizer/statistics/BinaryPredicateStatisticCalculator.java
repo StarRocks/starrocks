@@ -109,11 +109,13 @@ public class BinaryPredicateStatisticCalculator {
             double max = StatisticUtils.convertStatisticsToDouble(constantOperator.getType(), constantOperator.toString())
                     .orElse(POSITIVE_INFINITY);
 
+            // After col = constant the column holds one distinct value. Keeping the input NDV made a join on this
+            // column divide by it again.
             ColumnStatistic.Builder estimatedColumnStatisticBuilder = ColumnStatistic.buildFrom(columnStatistic)
                     .setNullsFraction(0)
                     .setMinValue(min)
                     .setMaxValue(max)
-                    .setDistinctValuesCount(columnStatistic.getDistinctValuesCount());
+                    .setDistinctValuesCount(1);
 
             double rows;
             Histogram columnHist = columnStatistic.getHistogram();
@@ -145,6 +147,12 @@ public class BinaryPredicateStatisticCalculator {
                     double predicateFactor = remainingHistogramRows * f / columnHist.getTotalRows();
                     rows = statistics.getOutputRowCount() * (1 - columnStatistic.getNullsFraction()) * predicateFactor;
                 }
+                // The input histogram describes other values only. Keep the constant as the one value left, as
+                // the branch above does, so a later `col = other` on this output finds no rows.
+                String key = constantOperator.getType() == BooleanType.BOOLEAN
+                        ? (constantOperator.getBoolean() ? "1" : "0") : constantOperator.toString();
+                estimatedColumnStatisticBuilder.setHistogram(new Histogram(new ArrayList<>(),
+                        Map.of(key, Math.max(1L, Math.round(rows)))));
             }
 
             return columnRefOperator.map(operator -> Statistics.buildFrom(statistics).setOutputRowCount(rows)
@@ -456,6 +464,11 @@ public class BinaryPredicateStatisticCalculator {
         Histogram rightHistogram = rightColumnStatistic.getHistogram();
 
         if (hasOnlyNonFiniteBuckets(leftHistogram) || hasOnlyNonFiniteBuckets(rightHistogram)) {
+            return Optional.empty();
+        }
+        // The estimate multiplies a count of one side by a count of the other (both at most the side's total rows):
+        // past Long.MAX_VALUE the product wraps negative, so large inputs fall back to the NDV estimate.
+        if (leftHistogram.getTotalRows() > Long.MAX_VALUE / rightHistogram.getTotalRows()) {
             return Optional.empty();
         }
 

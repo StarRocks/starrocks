@@ -48,7 +48,8 @@ using TFetchDataResultPtrs = std::vector<TFetchDataResultPtr>;
 class HttpResultWriter final : public BufferControlResultWriter {
 public:
     HttpResultWriter(BufferControlBlock* sinker, const std::vector<ExprContext*>& output_expr_ctxs,
-                     RuntimeProfile* parent_profile, TResultSinkFormatType::type format_type);
+                     RuntimeProfile* parent_profile, TResultSinkFormatType::type format_type,
+                     size_t max_row_buffer_size = 1024 * 1024 * 1024);
 
     Status init(RuntimeState* state) override;
 
@@ -63,7 +64,8 @@ private:
 
     raw::RawString _row_str;
 
-    const size_t _max_row_buffer_size = 1024 * 1024 * 1024;
+    // A batch is closed once its rows would reach this many bytes.
+    const size_t _max_row_buffer_size;
 
     // result's format, right now just support json format
     TResultSinkFormatType::type _format_type;

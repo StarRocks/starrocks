@@ -1,0 +1,151 @@
+name: MERGE PIPELINE (AWS shadow)
+
+# The image promotion of the merge pipeline, on AWS, next to the real one (ci-merged.yml: its job thirdparty-update-image; the other jobs of that file
+# change the pull request, the issues and the labels, which a shadow must not do twice). The dev-env image of a merged pull request that changes thirdparty/
+# becomes <branch>-latest (main-latest) in ECR, as elastic-update-image.sh does on Aliyun, and the multi-arch build is started on the Jenkins of AWS
+# (StarRocks-Dev-Env-Image: main-YYYYMMDD and latest, the tags of the Aliyun job, pushed to ECR and not to Docker Hub).
+#
+# The image <branch>-<pr> exists because the shadow of the pull request (ci-pipeline-aws-shadow.yml, thirdparty-update) builds it: a thirdparty
+# pull request always runs that shadow. A merge whose image was not built stops at "not in ECR".
+#
+# Only main: a push runs the file of the branch that was pushed, and the release branches have no copy of it. Off unless SHADOW_SR_ENABLED is true in
+# cloud/aws/conf/shadow.conf of ci-tool (read on the runner: nothing in the repository to switch).
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "number of the merged PR whose image <branch>-<pr> is promoted"
+        required: true
+      dry_run:
+        description: "only read and say what would be done"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# one promotion at a time per branch, in the order of the merges: the later merge must not be overwritten by an earlier one
+concurrency:
+  group: promote-shadow-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  thirdparty-filter:
+    if: github.repository == 'StarRocks/starrocks' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      thirdparty: ${{ steps.filter-info.outputs.thirdparty }}
+      pr: ${{ steps.pr.outputs.pr }}
+    steps:
+      # on a push the filter compares the commits with git, not through the API as it does for a pull request: it needs the history
+      # of the pushed commit (a squash merge: one commit and its parent), not the files
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          sparse-checkout: thirdparty
+
+      # the same files as the filter of ci-merged.yml. The base is the branch that was pushed to: the action then compares with the commit
+      # before the push (without it, with the default branch of the repository)
+      - uses: dorny/paths-filter@v3
+        id: linux-thirdparty-filter
+        with:
+          base: ${{ github.ref_name }}
+          predicate-quantifier: every
+          filters: |
+            thirdparty:
+              - 'thirdparty/**'
+              - '!thirdparty/build-thirdparty-darwin.sh'
+              - '!thirdparty/vars-darwin-aarch64.sh'
+            dev_env:
+              - 'docker/dockerfiles/dev-env/dev-env.Dockerfile'
+
+      - name: Prepare filter info
+        id: filter-info
+        run: |
+          thirdparty=false
+          if [[ "${{ steps.linux-thirdparty-filter.outputs.thirdparty }}" == 'true' || "${{ steps.linux-thirdparty-filter.outputs.dev_env }}" == 'true' ]]; then
+            thirdparty=true
+          fi
+          echo "thirdparty=${thirdparty}" >> $GITHUB_OUTPUT
+
+      # the PR of the commit that was pushed (a squash merge: one commit, one PR)
+      - name: The merged PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pr=$(gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/pulls" --jq '.[0].number // empty')
+          echo "pr=${pr}" >> $GITHUB_OUTPUT
+          echo "commit ${{ github.sha }}: PR '${pr}', thirdparty=${{ steps.filter-info.outputs.thirdparty }}"
+
+  promote-image:
+    needs: thirdparty-filter
+    if: >-
+      !cancelled() && github.repository == 'StarRocks/starrocks' && (github.event_name == 'workflow_dispatch' ||
+      (needs.thirdparty-filter.result == 'success' && needs.thirdparty-filter.outputs.thirdparty == 'true' && needs.thirdparty-filter.outputs.pr != ''))
+    runs-on: [self-hosted, aws-light]
+    name: Thirdparty Update Image
+    timeout-minutes: 15
+    # id-token: the OIDC token the role of the promotion is taken with; pull-requests: the check that the PR was merged
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    env:
+      REPO: ${{ github.repository }}
+      BRANCH: ${{ github.ref_name }}
+      PR_NUMBER: ${{ inputs.pr || needs.thirdparty-filter.outputs.pr }}
+      GH_TOKEN: ${{ github.token }}
+      # a push: the merge commit of the PR must be the commit that was pushed
+      PROMOTE_EXPECT_SHA: ${{ github.event_name == 'push' && github.sha || '' }}
+      PROMOTE_DRY_RUN: ${{ inputs.dry_run || 'false' }}
+      PROMOTE_ROLE_ARN: arn:aws:iam::878250098076:role/qa-ci-image-promoter
+    steps:
+      # whether the shadow of this repository is on: SHADOW_SR_ENABLED of cloud/aws/conf/shadow.conf in ci-tool, read on the runner
+      - name: Is the shadow on
+        id: switch
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh shadow-switch sr-main
+
+      # the distros the PR built (the thirdparty-update matrix of the pipeline of that branch): promoting one that was not built
+      # stops at "not in ECR". ubuntu always; rocky9 replaces centos7 from 4.2 onward (CentOS 7 EOL), as in ci-merged.yml.
+      - name: Decide distros by version
+        id: distro
+        if: steps.switch.outputs.enabled == 'true'
+        run: |
+          if [[ "${BRANCH}" == 'main' ]]; then
+            echo "centos7=false" >> $GITHUB_OUTPUT; echo "rocky9=true" >> $GITHUB_OUTPUT
+          else
+            ver=${BRANCH#branch-}; major=${ver%%.*}; rest=${ver#*.}; minor=${rest%%.*}
+            if (( major > 4 || (major == 4 && minor >= 2) )); then
+              echo "centos7=false" >> $GITHUB_OUTPUT; echo "rocky9=true" >> $GITHUB_OUTPUT
+            else
+              echo "centos7=true" >> $GITHUB_OUTPUT; echo "rocky9=false" >> $GITHUB_OUTPUT
+            fi
+          fi
+
+      - name: update image - ubuntu
+        if: steps.switch.outputs.enabled == 'true'
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh promote-image "$BRANCH" "$PR_NUMBER" ubuntu
+
+      - name: update image - centos7
+        if: steps.switch.outputs.enabled == 'true' && steps.distro.outputs.centos7 == 'true'
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh promote-image "$BRANCH" "$PR_NUMBER" centos7
+
+      - name: update image - rocky9
+        if: steps.switch.outputs.enabled == 'true' && steps.distro.outputs.rocky9 == 'true'
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh promote-image "$BRANCH" "$PR_NUMBER" rocky9
+
+      # The Aliyun chain (elastic-update-image.sh) starts the Jenkins job StarRocks-Dev-Env-Image too; here it is the one of AWS (jenkins-qa): it builds
+      # amd64 and arm64 and pushes main-YYYYMMDD and latest to ECR. Started, not waited for; the token is read with the role of the promotion.
+      - name: build the multi-arch image
+        if: steps.switch.outputs.enabled == 'true'
+        env:
+          TRIGGER_DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          OS_PLATFORM: ubuntu${{ steps.distro.outputs.centos7 == 'true' && ',centos7' || '' }}${{ steps.distro.outputs.rocky9 == 'true' && ',rocky9' || '' }}
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh trigger-dev-env-image "$BRANCH" "$OS_PLATFORM"
