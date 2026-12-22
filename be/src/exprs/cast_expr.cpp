@@ -134,8 +134,33 @@ struct CastFn {
     };
 // clang-format on
 
+// Converts a number [-]HHMMSS to int64_t. Returns false for a NaN, an infinity or a number out of the range of int64_t,
+// whose conversion to an integer would be undefined.
+template <typename Type>
+static inline bool time_literal_to_int64(const Type& value, int64_t* result) {
+    if constexpr (std::is_floating_point_v<Type>) {
+        // -2^63 and 2^63 are exact in a double, so every value strictly between them fits in int64_t.
+        if (!(value > -9223372036854775808.0 && value < 9223372036854775808.0)) {
+            return false;
+        }
+    } else if constexpr (std::is_same_v<Type, int128_t>) {
+        if (value < std::numeric_limits<int64_t>::min() || value > std::numeric_limits<int64_t>::max()) {
+            return false;
+        }
+    }
+    *result = static_cast<int64_t>(value);
+    return true;
+}
+
+// True if the number [-]HHMMSS is not a time: its minutes or seconds are above 59, or it doesn't fit in int64_t.
 DEFINE_UNARY_FN_WITH_IMPL(TimeCheck, value) {
-    return ((uint64_t)value % 100 > 59 || (uint64_t)value % 10000 > 5959);
+    int64_t literal;
+    if (!time_literal_to_int64(value, &literal)) {
+        return true;
+    }
+    // The absolute value, in unsigned arithmetic: -INT64_MIN does not fit in int64_t.
+    const uint64_t abs = literal < 0 ? 0 - static_cast<uint64_t>(literal) : literal;
+    return abs % 100 > 59 || abs % 10000 > 5959;
 }
 
 // boolean cast implements
@@ -954,11 +979,18 @@ DEFINE_UNARY_FN_WITH_IMPL(DateToTime, value) {
     return 0;
 }
 
+// The number [-]HHMMSS as a TIME in seconds: 4000 is 00:40:00 and -10 is -00:00:10.
 DEFINE_UNARY_FN_WITH_IMPL(NumberToTime, value) {
-    uint64_t data = value;
-    uint64_t hour = data / 10000;
-    uint64_t min = (data / 100) % 100;
-    uint64_t sec = data % 100;
+    int64_t literal;
+    if (!time_literal_to_int64(value, &literal)) {
+        // TimeCheck makes such a number NULL
+        return 0;
+    }
+    // Integer division and % truncate toward zero, so the hours, minutes and seconds all carry the sign of the number.
+    // |literal| < 2^63, so |hour| < 2^63 / 10000 and the seconds can't overflow.
+    const int64_t hour = literal / 10000;
+    const int64_t min = literal / 100 % 100;
+    const int64_t sec = literal % 100;
     return (hour * 60 + min) * 60 + sec;
 }
 
