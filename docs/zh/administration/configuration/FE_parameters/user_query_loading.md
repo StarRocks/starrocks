@@ -772,15 +772,6 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 单张外表的元数据汇总最多保存的分区数。分区更多的表不构建汇总，并且一小时内不再尝试（调大此参数后立即重试）；其扫描在没有汇总的情况下估算。
 - 引入版本: -
 
-### `iceberg_partition_summary_incremental_build`
-
-- 默认值: false
-- 类型: Boolean
-- 单位: -
-- 是否可变: Yes
-- 描述: 新的 Iceberg snapshot 只追加数据 manifest（两个 snapshot 都没有 delete manifest）时，是否在上一个 snapshot 的分区汇总基础上扩展，只读取新增的 manifest。关闭时每次都读取 snapshot 的所有 manifest 构建汇总。
-- 引入版本: -
-
 ### `paimon_scan_stats_planning_budget_ms`
 
 - 默认值: -1

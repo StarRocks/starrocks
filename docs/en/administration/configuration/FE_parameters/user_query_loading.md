@@ -773,15 +773,6 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Description: The most partitions the metadata summary of one external table may hold. A table with more partitions is not summarized and is not tried again for an hour, unless this limit is raised; its scans are estimated without a summary.
 - Introduced in: -
 
-### `iceberg_partition_summary_incremental_build`
-
-- Default: false
-- Type: Boolean
-- Unit: -
-- Is mutable: Yes
-- Description: Whether the partition summary of a new Iceberg snapshot that only appends data manifests (no delete manifest in either snapshot) is extended from the summary of the previous snapshot, reading only the added manifests. When disabled, every summary is built from all the manifests of the snapshot.
-- Introduced in: -
-
 ### `paimon_scan_stats_planning_budget_ms`
 
 - Default: -1
