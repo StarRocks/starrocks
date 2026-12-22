@@ -32,10 +32,12 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.task.TaskContext;
 import com.starrocks.sql.optimizer.transformer.MatchGinProperties;
 
-import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
-import java.util.List;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Function;
 
 /**
@@ -51,28 +53,34 @@ import java.util.function.Function;
 public class BindMatchGinPropertiesRule implements TreeRewriteRule {
     @Override
     public OptExpression rewrite(OptExpression root, TaskContext taskContext) {
+        // Each operator once, even where the plan shares a subtree between parents.
+        Set<OptExpression> operators = Collections.newSetFromMap(new IdentityHashMap<>());
+        collectOperators(root, operators);
         Map<Integer, OptExpression> cteProducers = new HashMap<>();
-        collectCteProducers(root, cteProducers);
-        bind(root, cteProducers);
+        for (OptExpression expr : operators) {
+            if (expr.getOp() instanceof PhysicalCTEProduceOperator) {
+                cteProducers.put(((PhysicalCTEProduceOperator) expr.getOp()).getCteId(), expr);
+            }
+        }
+        Lineage lineage = new Lineage(cteProducers);
+        for (OptExpression expr : operators) {
+            bind(expr, lineage);
+        }
         return root;
     }
 
-    private static void collectCteProducers(OptExpression expr, Map<Integer, OptExpression> producers) {
-        if (expr.getOp() instanceof PhysicalCTEProduceOperator) {
-            producers.put(((PhysicalCTEProduceOperator) expr.getOp()).getCteId(), expr);
-        }
-        for (OptExpression input : expr.getInputs()) {
-            collectCteProducers(input, producers);
+    private static void collectOperators(OptExpression expr, Set<OptExpression> operators) {
+        if (operators.add(expr)) {
+            for (OptExpression input : expr.getInputs()) {
+                collectOperators(input, operators);
+            }
         }
     }
 
-    private static void bind(OptExpression expr, Map<Integer, OptExpression> cteProducers) {
-        for (OptExpression input : expr.getInputs()) {
-            bind(input, cteProducers);
-        }
+    private static void bind(OptExpression expr, Lineage lineage) {
         Operator op = expr.getOp();
         // Predicates and projections of an operator read its own output, before its projection.
-        Function<MatchExprOperator, Map<String, String>> resolver = match -> resolve(expr, match, cteProducers);
+        Function<MatchExprOperator, Map<String, String>> resolver = match -> resolve(expr, match, lineage);
         if (op.getPredicate() != null) {
             ScalarOperator bound = MatchGinProperties.bind(op.getPredicate(), resolver);
             if (bound != op.getPredicate()) {
@@ -122,11 +130,10 @@ public class BindMatchGinPropertiesRule implements TreeRewriteRule {
      * Returns the properties of the GIN indexes the MATCH's column is read from in {@code expr}'s output, or null
      * when the column is not traced to scanned columns alone.
      */
-    private static Map<String, String> resolve(OptExpression expr, MatchExprOperator match,
-                                               Map<Integer, OptExpression> cteProducers) {
+    private static Map<String, String> resolve(OptExpression expr, MatchExprOperator match, Lineage lineage) {
         ColumnRefOperator column = (ColumnRefOperator) match.getChild(0);
-        List<Pair<Table, Column>> sources = new ArrayList<>();
-        if (!traceOwnOutput(expr, column, cteProducers, sources) || sources.isEmpty()) {
+        Set<Pair<Table, Column>> sources = lineage.traceOwnOutput(expr, column);
+        if (sources == null || sources.isEmpty()) {
             return null;
         }
         Map<String, String> properties = null;
@@ -143,61 +150,86 @@ public class BindMatchGinPropertiesRule implements TreeRewriteRule {
         return properties;
     }
 
-    // Traces a column of what expr outputs after its projection.
-    private static boolean traceOutput(OptExpression expr, ColumnRefOperator column,
-                                       Map<Integer, OptExpression> cteProducers, List<Pair<Table, Column>> sources) {
-        Projection projection = expr.getOp().getProjection();
-        if (projection != null) {
-            ScalarOperator projected = projection.resolveColumnRef(column);
-            if (!(projected instanceof ColumnRefOperator)) {
-                return false;
-            }
-            column = (ColumnRefOperator) projected;
-        }
-        return traceOwnOutput(expr, column, cteProducers, sources);
-    }
+    /**
+     * Traces columns down the plan to the scanned columns they take their values from. A CTE producer is reached
+     * through each of its consumers and a set operation's inputs may share subtrees, so every (operator, column) is
+     * traced once and its scanned columns are kept as a set: the work stays linear in the plan size.
+     */
+    private static final class Lineage {
+        // Absent from the inner map: not traced yet; mapped to UNTRACED: not traced to scanned columns alone.
+        private static final Set<Pair<Table, Column>> UNTRACED = Collections.emptySet();
 
-    // Traces a column of what expr outputs before its projection, adding the scanned columns it comes from.
-    private static boolean traceOwnOutput(OptExpression expr, ColumnRefOperator column,
-                                          Map<Integer, OptExpression> cteProducers,
-                                          List<Pair<Table, Column>> sources) {
-        Operator op = expr.getOp();
-        if (op instanceof PhysicalScanOperator) {
-            PhysicalScanOperator scan = (PhysicalScanOperator) op;
-            Column scanned = scan.getColRefToColumnMetaMap().get(column);
-            if (scanned == null) {
-                return false;
-            }
-            sources.add(Pair.create(scan.getTable(), scanned));
-            return true;
+        private final Map<Integer, OptExpression> cteProducers;
+        private final Map<OptExpression, Map<ColumnRefOperator, Set<Pair<Table, Column>>>> traced =
+                new IdentityHashMap<>();
+
+        Lineage(Map<Integer, OptExpression> cteProducers) {
+            this.cteProducers = cteProducers;
         }
-        if (op instanceof PhysicalSetOperation) {
-            PhysicalSetOperation setOperation = (PhysicalSetOperation) op;
-            int index = setOperation.getOutputColumnRefOp().indexOf(column);
-            if (index < 0) {
-                return false;
+
+        // Traces a column of what expr outputs after its projection; null when not traced to scanned columns alone.
+        Set<Pair<Table, Column>> traceOutput(OptExpression expr, ColumnRefOperator column) {
+            Map<ColumnRefOperator, Set<Pair<Table, Column>>> columns =
+                    traced.computeIfAbsent(expr, k -> new HashMap<>());
+            Set<Pair<Table, Column>> sources = columns.get(column);
+            if (sources == null) {
+                sources = traceOutputUncached(expr, column);
+                columns.put(column, sources == null ? UNTRACED : sources);
             }
-            for (int i = 0; i < expr.arity(); i++) {
-                if (!traceOutput(expr.inputAt(i), setOperation.getChildOutputColumns().get(i).get(index),
-                        cteProducers, sources)) {
-                    return false;
+            return sources == UNTRACED ? null : sources;
+        }
+
+        private Set<Pair<Table, Column>> traceOutputUncached(OptExpression expr, ColumnRefOperator column) {
+            Projection projection = expr.getOp().getProjection();
+            if (projection != null) {
+                ScalarOperator projected = projection.resolveColumnRef(column);
+                if (!(projected instanceof ColumnRefOperator)) {
+                    return null;
+                }
+                column = (ColumnRefOperator) projected;
+            }
+            return traceOwnOutput(expr, column);
+        }
+
+        // Traces a column of what expr outputs before its projection; null when not traced to scanned columns alone.
+        Set<Pair<Table, Column>> traceOwnOutput(OptExpression expr, ColumnRefOperator column) {
+            Operator op = expr.getOp();
+            if (op instanceof PhysicalScanOperator) {
+                PhysicalScanOperator scan = (PhysicalScanOperator) op;
+                Column scanned = scan.getColRefToColumnMetaMap().get(column);
+                return scanned == null ? null : Set.of(Pair.create(scan.getTable(), scanned));
+            }
+            if (op instanceof PhysicalSetOperation) {
+                PhysicalSetOperation setOperation = (PhysicalSetOperation) op;
+                int index = setOperation.getOutputColumnRefOp().indexOf(column);
+                if (index < 0) {
+                    return null;
+                }
+                Set<Pair<Table, Column>> sources = new LinkedHashSet<>();
+                for (int i = 0; i < expr.arity(); i++) {
+                    Set<Pair<Table, Column>> input =
+                            traceOutput(expr.inputAt(i), setOperation.getChildOutputColumns().get(i).get(index));
+                    if (input == null) {
+                        return null;
+                    }
+                    sources.addAll(input);
+                }
+                return sources;
+            }
+            if (op instanceof PhysicalCTEConsumeOperator) {
+                PhysicalCTEConsumeOperator consume = (PhysicalCTEConsumeOperator) op;
+                ColumnRefOperator produced = consume.getCteOutputColumnRefMap().get(column);
+                OptExpression producer = cteProducers.get(consume.getCteId());
+                return produced == null || producer == null ? null : traceOutput(producer, produced);
+            }
+            // Any other operator passes on the columns of its inputs unchanged, and outputs new ones for what it
+            // computes (aggregates, window functions, ...), which are not traced.
+            for (OptExpression input : expr.getInputs()) {
+                if (input.getOutputColumns().contains(column)) {
+                    return traceOutput(input, column);
                 }
             }
-            return true;
+            return null;
         }
-        if (op instanceof PhysicalCTEConsumeOperator) {
-            PhysicalCTEConsumeOperator consume = (PhysicalCTEConsumeOperator) op;
-            ColumnRefOperator produced = consume.getCteOutputColumnRefMap().get(column);
-            OptExpression producer = cteProducers.get(consume.getCteId());
-            return produced != null && producer != null && traceOutput(producer, produced, cteProducers, sources);
-        }
-        // Any other operator passes on the columns of its inputs unchanged, and outputs new ones for what it
-        // computes (aggregates, window functions, ...), which are not traced.
-        for (OptExpression input : expr.getInputs()) {
-            if (input.getOutputColumns().contains(column)) {
-                return traceOutput(input, column, cteProducers, sources);
-            }
-        }
-        return false;
     }
 }
