@@ -34,7 +34,15 @@ namespace starrocks {
 
 template <bool isConstC0, bool isConst1, LogicalType Type>
 struct SelectIfOP {
+    // Reads the values without get_data(), which would first copy the bytes of a column that only views them.
+    static auto immutable_data_of(const Column* column) {
+        return down_cast<const RunTimeColumnType<Type>*>(column)->immutable_data();
+    }
+
     static ColumnPtr eval(ColumnPtr& value0, ColumnPtr& value1, ColumnPtr& selector, const TypeDescriptor& type_desc) {
+        // merge_nullable_filter() writes the selector through get_data(), which copies the values of a column that
+        // only views them and drops the view. The selector may be an input too, as in if(b, b, c), so it runs before
+        // any input is read through immutable_data(): a view taken before it would point at the dropped values.
         [[maybe_unused]] Filter& select_vec = ColumnHelper::merge_nullable_filter(selector->as_mutable_raw_ptr());
         [[maybe_unused]] auto* input_data0 = ColumnHelper::get_data_column(value0.get());
         [[maybe_unused]] auto* input_data1 = ColumnHelper::get_data_column(value1.get());
@@ -49,21 +57,13 @@ struct SelectIfOP {
             SIMD_selector<Type>::select_if(select_vec.data(), res_data, v0, v1);
         } else if constexpr (isConstC0 && !isConst1) {
             auto v0 = ColumnHelper::get_const_value<Type>(value0);
-            // Use const_cast for read-only access to avoid data copy
-            auto* raw_col1 =
-                    const_cast<RunTimeColumnType<Type>*>(down_cast<const RunTimeColumnType<Type>*>(input_data1));
-            SIMD_selector<Type>::select_if(select_vec.data(), res_data, v0, raw_col1->get_data());
+            SIMD_selector<Type>::select_if(select_vec.data(), res_data, v0, immutable_data_of(input_data1));
         } else if constexpr (!isConstC0 && isConst1) {
-            auto* raw_col0 =
-                    const_cast<RunTimeColumnType<Type>*>(down_cast<const RunTimeColumnType<Type>*>(input_data0));
             auto v1 = ColumnHelper::get_const_value<Type>(value1);
-            SIMD_selector<Type>::select_if(select_vec.data(), res_data, raw_col0->get_data(), v1);
+            SIMD_selector<Type>::select_if(select_vec.data(), res_data, immutable_data_of(input_data0), v1);
         } else if constexpr (!isConstC0 && !isConst1) {
-            auto* raw_col0 =
-                    const_cast<RunTimeColumnType<Type>*>(down_cast<const RunTimeColumnType<Type>*>(input_data0));
-            auto* raw_col1 =
-                    const_cast<RunTimeColumnType<Type>*>(down_cast<const RunTimeColumnType<Type>*>(input_data1));
-            SIMD_selector<Type>::select_if(select_vec.data(), res_data, raw_col0->get_data(), raw_col1->get_data());
+            SIMD_selector<Type>::select_if(select_vec.data(), res_data, immutable_data_of(input_data0),
+                                           immutable_data_of(input_data1));
         }
         return res;
     }

@@ -134,7 +134,7 @@ void run_simd_multi_select_case(int row_size, SelectorPattern pattern, ConstMode
     Container dst2;
 
     SelectVec select_vecs[CASE_SIZE];
-    const Container* select_lists[CASE_SIZE + 1];
+    typename SIMD_muti_selector<TYPE>::ImmContainer select_lists[CASE_SIZE + 1];
 
     std::vector<bool> is_const(CASE_SIZE + 1, false);
     std::string const_mask_str;
@@ -220,7 +220,7 @@ void run_simd_multi_select_case(int row_size, SelectorPattern pattern, ConstMode
             }
         }
         inject_special_values<TYPE>(data_valus[i], i);
-        select_lists[i] = &data_valus[i];
+        select_lists[i] = data_valus[i];
     }
 
     // Size dst and dst2 with a single resize from empty, and poison both with 0xCD.
@@ -236,7 +236,7 @@ void run_simd_multi_select_case(int row_size, SelectorPattern pattern, ConstMode
         while (index < CASE_SIZE && !select_vecs[index][r]) {
             index++;
         }
-        dst2[r] = is_const[index] ? (*select_lists[index])[0] : (*select_lists[index])[r];
+        dst2[r] = is_const[index] ? select_lists[index][0] : select_lists[index][r];
     }
 
     SIMD_muti_selector<TYPE>::multi_select_if(select_vecs, CASE_SIZE, dst, select_lists, CASE_SIZE + 1, is_const,
@@ -347,7 +347,7 @@ void run_non_canonical_selector_bytes_case() {
                 Container dst;
                 Container dst2;
                 SelectVec select_vecs[CASE_SIZE];
-                const Container* select_lists[CASE_SIZE + 1];
+                typename SIMD_muti_selector<TYPE>::ImmContainer select_lists[CASE_SIZE + 1];
                 std::vector<bool> is_const(CASE_SIZE + 1, false);
 
                 for (int b = 0; b < CASE_SIZE; ++b) {
@@ -420,7 +420,7 @@ void run_non_canonical_selector_bytes_case() {
                             data_values[i][r] = RandomGenerator<RuntimeCppType, 128>::next_value();
                         }
                     }
-                    select_lists[i] = &data_values[i];
+                    select_lists[i] = data_values[i];
                 }
 
                 dst.resize(row_size);
@@ -433,7 +433,7 @@ void run_non_canonical_selector_bytes_case() {
                     while (idx < CASE_SIZE && !select_vecs[idx][r]) {
                         idx++;
                     }
-                    dst2[r] = is_const[idx] ? (*select_lists[idx])[0] : (*select_lists[idx])[r];
+                    dst2[r] = is_const[idx] ? select_lists[idx][0] : select_lists[idx][r];
                 }
 
                 SIMD_muti_selector<TYPE>::multi_select_if(select_vecs, CASE_SIZE, dst, select_lists, CASE_SIZE + 1,
@@ -468,7 +468,7 @@ void run_bit31_and_subchunk_divergence_case() {
             Container dst;
             Container dst2;
             SelectVec select_vecs[CASE_SIZE];
-            const Container* select_lists[CASE_SIZE + 1];
+            typename SIMD_muti_selector<TYPE>::ImmContainer select_lists[CASE_SIZE + 1];
             std::vector<bool> is_const(CASE_SIZE + 1, false);
 
             for (int b = 0; b < CASE_SIZE; ++b) {
@@ -511,7 +511,7 @@ void run_bit31_and_subchunk_divergence_case() {
                         data_values[i][r] = RandomGenerator<RuntimeCppType, 128>::next_value();
                     }
                 }
-                select_lists[i] = &data_values[i];
+                select_lists[i] = data_values[i];
             }
 
             dst.resize(row_size);
@@ -524,7 +524,7 @@ void run_bit31_and_subchunk_divergence_case() {
                 while (idx < CASE_SIZE && !select_vecs[idx][r]) {
                     idx++;
                 }
-                dst2[r] = is_const[idx] ? (*select_lists[idx])[0] : (*select_lists[idx])[r];
+                dst2[r] = is_const[idx] ? select_lists[idx][0] : select_lists[idx][r];
             }
 
             SIMD_muti_selector<TYPE>::multi_select_if(select_vecs, CASE_SIZE, dst, select_lists, CASE_SIZE + 1,
@@ -561,7 +561,7 @@ void run_first_when_all_true_and_exceed_max_when_for_type() {
             Container dst;
             Container dst2;
             SelectVec select_vecs[kArity];
-            const Container* select_lists[kArity + 1];
+            typename SIMD_muti_selector<TYPE>::ImmContainer select_lists[kArity + 1];
             std::vector<bool> is_const(kArity + 1, false);
 
             for (int b = 0; b < kArity; ++b) {
@@ -586,7 +586,7 @@ void run_first_when_all_true_and_exceed_max_when_for_type() {
                 for (int r = 0; r < row_size; ++r) {
                     data_values[i][r] = RandomGenerator<RuntimeCppType, 128>::next_value();
                 }
-                select_lists[i] = &data_values[i];
+                select_lists[i] = data_values[i];
             }
 
             dst.resize(row_size);
@@ -599,7 +599,7 @@ void run_first_when_all_true_and_exceed_max_when_for_type() {
                 while (idx < kArity && !select_vecs[idx][r]) {
                     idx++;
                 }
-                dst2[r] = (*select_lists[idx])[r];
+                dst2[r] = select_lists[idx][r];
             }
 
             SIMD_muti_selector<TYPE>::multi_select_if(select_vecs, kArity, dst, select_lists, kArity + 1, is_const,
@@ -617,7 +617,7 @@ void run_first_when_all_true_and_exceed_max_when_for_type() {
             Container dst;
             Container dst2;
             SelectVec select_vecs[kArity];
-            const Container* select_lists[kArity + 1];
+            typename SIMD_muti_selector<TYPE>::ImmContainer select_lists[kArity + 1];
             std::vector<bool> is_const(kArity + 1, false);
 
             for (int b = 0; b < kArity; ++b) {
@@ -646,7 +646,7 @@ void run_first_when_all_true_and_exceed_max_when_for_type() {
                         data_values[i][r] = RandomGenerator<RuntimeCppType, 128>::next_value();
                     }
                 }
-                select_lists[i] = &data_values[i];
+                select_lists[i] = data_values[i];
             }
 
             dst.resize(row_size);
@@ -659,7 +659,7 @@ void run_first_when_all_true_and_exceed_max_when_for_type() {
                 while (idx < kArity && !select_vecs[idx][r]) {
                     idx++;
                 }
-                dst2[r] = is_const[idx] ? (*select_lists[idx])[0] : (*select_lists[idx])[r];
+                dst2[r] = is_const[idx] ? select_lists[idx][0] : select_lists[idx][r];
             }
 
             SIMD_muti_selector<TYPE>::multi_select_if(select_vecs, kArity, dst, select_lists, kArity + 1, is_const,

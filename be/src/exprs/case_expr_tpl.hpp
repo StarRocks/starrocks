@@ -416,14 +416,12 @@ protected:
                         when_columns[i] = ColumnHelper::unpack_and_duplicate_const_column(size, when_columns[i]);
                     }
 
-                    using ResultContainer = typename RunTimeColumnType<ResultType>::Container;
-
-                    const ResultContainer* select_list[then_column_size];
+                    // immutable_data(), not get_data(), which would first copy the bytes of a column that
+                    // only views them.
+                    typename SIMD_muti_selector<ResultType>::ImmContainer select_list[then_column_size];
                     for (int i = 0; i < then_column_size; ++i) {
-                        auto* data_column = const_cast<Column*>(ColumnHelper::get_data_column(then_columns[i].get()));
-                        auto* typed_column = const_cast<RunTimeColumnType<ResultType>*>(
-                                down_cast<const RunTimeColumnType<ResultType>*>(data_column));
-                        select_list[i] = &typed_column->get_data();
+                        const auto* data_column = ColumnHelper::get_data_column(then_columns[i].get());
+                        select_list[i] = down_cast<const RunTimeColumnType<ResultType>*>(data_column)->immutable_data();
                     }
 
                     uint8_t* select_vec[when_column_size];

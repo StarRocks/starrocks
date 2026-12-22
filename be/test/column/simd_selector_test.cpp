@@ -190,7 +190,7 @@ void run_exact_batch_multiple_selector_tests_for_arity() {
                 Container dst(n);
                 Container expected(n);
                 SelectVec select_vecs[CASE_SIZE];
-                const Container* select_lists[CASE_SIZE + 1];
+                typename SIMD_muti_selector<TYPE>::ImmContainer select_lists[CASE_SIZE + 1];
                 std::vector<bool> is_const(CASE_SIZE + 1, false);
 
                 for (int b = 0; b < CASE_SIZE; ++b) {
@@ -239,7 +239,7 @@ void run_exact_batch_multiple_selector_tests_for_arity() {
                             inputs[i][r] = RandomGenerator<CppType, 128>::next_value();
                         }
                     }
-                    select_lists[i] = &inputs[i];
+                    select_lists[i] = inputs[i];
                 }
 
                 std::memset(dst.data(), 0xCD, n * sizeof(CppType));
@@ -248,7 +248,7 @@ void run_exact_batch_multiple_selector_tests_for_arity() {
                     while (idx < CASE_SIZE && !select_vecs[idx][r]) {
                         ++idx;
                     }
-                    expected[r] = is_const[idx] ? (*select_lists[idx])[0] : (*select_lists[idx])[r];
+                    expected[r] = is_const[idx] ? select_lists[idx][0] : select_lists[idx][r];
                 }
 
                 SIMD_muti_selector<TYPE>::multi_select_if(select_vecs, CASE_SIZE, dst, select_lists, CASE_SIZE + 1,
