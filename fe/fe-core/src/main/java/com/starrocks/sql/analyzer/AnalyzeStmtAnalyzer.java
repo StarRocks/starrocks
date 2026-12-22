@@ -140,14 +140,10 @@ public class AnalyzeStmtAnalyzer {
         if (analyzeTable.isNativeTableOrMaterializedView()) {
             OlapTable analyzedOlapTable = (OlapTable) analyzeTable;
             totalRows = analyzedOlapTable.getRowCount();
-        } else if (analyzeTable.isIcebergTable()) {
-            // The snapshot summary's record count instead of listing every partition, and no more than the
-            // rows cap lets the collection read.
-            totalRows = icebergHistogramInputRows(analyzeTable, properties);
-        } else if (analyzeTable.isDeltalakeTable()) {
-            // Delta has no snapshot summary row count; leave totalRows 0 so the configured (or
-            // user-supplied) sample ratio is kept instead of listing the whole transaction log here.
-            totalRows = 0;
+        } else if (analyzeTable.metadataRowCountForSampling().isPresent()) {
+            // The row count the table's metadata gives (0 when it cannot tell, which keeps the configured or
+            // user-supplied ratio), no more than the rows cap lets the collection read.
+            totalRows = cappedByScanRowsCap(analyzeTable.metadataRowCountForSampling().getAsDouble(), properties);
         } else {
             List<String> partitionNames = GlobalStateMgr.getCurrentState().getMetadataMgr()
                     .listPartitionNames(tableName.getCatalog(), tableName.getDb(),
@@ -189,21 +185,14 @@ public class AnalyzeStmtAnalyzer {
         }
     }
 
-    private static double icebergHistogramInputRows(Table table, Map<String, String> properties) {
-        double rows;
-        try {
-            rows = Double.parseDouble(table.getStatsCollectMetadata().getOrDefault("total_rows", "0"));
-        } catch (NumberFormatException e) {
-            rows = 0;
-        }
+    private static double cappedByScanRowsCap(double rows, Map<String, String> properties) {
         long rowsCap = ExternalFullStatisticsCollectJob.resolveScanCap(properties,
                 StatsConstants.EXTERNAL_ANALYZE_SCAN_ROWS_CAP, Config.connector_table_analyze_scan_rows_cap, -1);
         return rowsCap > 0 ? Math.min(rows, rowsCap) : rows;
     }
 
     public static boolean isSupportedHistogramAnalyzeTableType(Table table) {
-        return table.isNativeTableOrMaterializedView() || table.isHiveTable() || table.isIcebergTable()
-                || table.isDeltalakeTable();
+        return table.isNativeTableOrMaterializedView() || table.supportsHistogramStatistics();
     }
 
     static class AnalyzeStatementAnalyzerVisitor implements AstVisitorExtendInterface<Void, ConnectContext> {
@@ -536,10 +525,7 @@ public class AnalyzeStmtAnalyzer {
                     throw new SemanticException("Can't create histogram statistics on table type is %s",
                             analyzeTable.getType().name());
                 }
-                // A scheduled external job runs every non-FULL type as a SAMPLE column statistics job: an Iceberg
-                // or Delta Lake histogram is collected by a manual ANALYZE only.
-                if (statement instanceof CreateAnalyzeJobStmt
-                        && (analyzeTable.isIcebergTable() || analyzeTable.isDeltalakeTable())) {
+                if (statement instanceof CreateAnalyzeJobStmt && !analyzeTable.supportsScheduledHistogramJob()) {
                     throw new SemanticException("Can't create a scheduled histogram job on table type is %s, " +
                             "use ANALYZE TABLE ... UPDATE HISTOGRAM", analyzeTable.getType().name());
                 }
