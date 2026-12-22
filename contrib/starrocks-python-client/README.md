@@ -157,6 +157,27 @@ For a complete guide on defining tables (Core and ORM), executing queries, and u
 
 For a detailed reference on all StarRocks-specific table attributes and data types, please see the **[Table Definition Reference](./docs/usage_guide/tables.md)**.
 
+### FILES() property pass-through
+
+The `FILES()` storage, format and option helpers expose common properties as named arguments. Any additional keyword arguments are written verbatim, so you can set a property before the client adds a named argument for it. Use a dictionary expansion for dotted property names that are not Python identifiers:
+
+```python
+from starrocks.sql.dml import (
+    CSVFormat,
+    FilesSourceOptions,
+    GoogleCloudStorage,
+)
+
+storage = GoogleCloudStorage(
+    uri="gs://bucket/data/*",
+    **{"gcp.gcs.use_compute_engine_service_account": "true"},
+)
+file_format = CSVFormat(**{"csv.skip_header": "1"})
+options = FilesSourceOptions(**{"fill_mismatch_column_with": "null"})
+```
+
+Raw keys are full StarRocks property names, including any storage or format prefix. See the [`FILES()` reference](https://docs.starrocks.io/docs/sql-reference/sql-functions/table-functions/files/) for the available properties.
+
 ### Example: Views and Materialized Views
 
 Create a View and a Materialized View using the StarRocks helpers. These behave like SQLAlchemy `Table` objects and are created with `metadata.create_all(engine)`.
