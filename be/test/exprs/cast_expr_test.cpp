@@ -19,6 +19,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <vector>
@@ -30,6 +31,7 @@
 #include "column/chunk.h"
 #include "column/column_viewer.h"
 #include "column/const_column.h"
+#include "column/decimalv3_column.h"
 #include "column/fixed_length_column.h"
 #include "column/json_column.h"
 #include "column/nullable_column.h"
@@ -51,6 +53,8 @@
 #include "types/date_value.h"
 #include "types/datetime_value.h"
 #include "types/datum.h"
+#include "types/decimalv2_value.h"
+#include "types/decimalv3.h"
 #include "types/json_value.h"
 #include "types/logical_type.h"
 #include "types/time_types.h"
@@ -771,6 +775,85 @@ TEST_F(VectorizedCastExprTest, intCastStringExtremes) {
     ASSERT_EQ("-170141183460469231731687303715884105728", binary->get_slice(0).to_string());
     ASSERT_EQ("170141183460469231731687303715884105727", binary->get_slice(1).to_string());
     ASSERT_EQ("9223372036854775808", binary->get_slice(2).to_string());
+}
+
+// Casts a decimal column to VARCHAR and checks each row against the type's own to_string(), and
+// that the result does not keep much more capacity than it uses.
+static void check_decimal_cast_to_string(const TypeDescriptor& from, ColumnPtr input,
+                                         const std::function<std::string(size_t)>& expected) {
+    ObjectPool pool;
+    auto* ref = pool.add(new ColumnRef(from, 0));
+    Expr* expr = VectorizedCastExprFactory::from_type(from, TypeDescriptor::create_varchar_type(65533), ref, &pool);
+    ASSERT_NE(nullptr, expr);
+    const size_t num_rows = input->size();
+    Chunk chunk;
+    chunk.append_column(std::move(input), 0);
+
+    auto result = expr->evaluate_checked(nullptr, &chunk);
+    ASSERT_TRUE(result.ok()) << result.status();
+    ASSERT_TRUE(result.value()->is_binary());
+    const auto* binary = down_cast<const BinaryColumn*>(result.value().get());
+    ASSERT_EQ(num_rows, binary->size());
+    for (size_t i = 0; i < num_rows; ++i) {
+        ASSERT_EQ(expected(i), binary->get_slice(i).to_string()) << "row " << i;
+    }
+    const auto& bytes = const_cast<BinaryColumn*>(binary)->get_bytes();
+    ASSERT_LE(bytes.capacity(), bytes.size() + bytes.size() / 2);
+}
+
+template <LogicalType LT>
+static void check_decimalv3_cast_to_string(int precision, int scale, const std::vector<RunTimeCppType<LT>>& values) {
+    using T = RunTimeCppType<LT>;
+    auto make = [&](const std::vector<T>& vs) {
+        auto col = RunTimeColumnType<LT>::create(precision, scale);
+        for (const auto& v : vs) {
+            col->append(v);
+        }
+        return col;
+    };
+    const auto from = TypeDescriptor::create_decimalv3_type(LT, precision, scale);
+    auto expect = [&](const std::vector<T>& vs) {
+        return [&vs, scale, precision](size_t i) { return DecimalV3Cast::to_string<T>(vs[i], precision, scale); };
+    };
+    check_decimal_cast_to_string(from, make(values), expect(values));
+    // Every row far shorter than the longest value.
+    const std::vector<T> zeros(4096, T(0));
+    check_decimal_cast_to_string(from, make(zeros), expect(zeros));
+    const std::vector<T> empty;
+    check_decimal_cast_to_string(from, make(empty), expect(empty));
+}
+
+TEST_F(VectorizedCastExprTest, decimalCastStringInPlace) {
+    check_decimalv3_cast_to_string<TYPE_DECIMAL32>(9, 2, {0, 1, -1, 1205, -999999999, 999999999, 50});
+    check_decimalv3_cast_to_string<TYPE_DECIMAL64>(
+            18, 2, {0, 1, -1, 1205, -999999999999999999LL, 999999999999999999LL, 100000000});
+    const int128_t max38 = get_scale_factor<int128_t>(38) - 1;
+    const int128_t u64_max = std::numeric_limits<uint64_t>::max();
+    check_decimalv3_cast_to_string<TYPE_DECIMAL128>(38, 6,
+                                                    {0, 1, -1, max38, -max38, u64_max, u64_max + 1, -u64_max - 1});
+    check_decimalv3_cast_to_string<TYPE_DECIMAL128>(38, 20, {0, 1, -1, max38, -max38, u64_max, u64_max + 1});
+    const int256_t max76 = get_scale_factor<int256_t>(76) - 1;
+    check_decimalv3_cast_to_string<TYPE_DECIMAL256>(76, 10,
+                                                    {int256_t(0), int256_t(1), max76, -max76, int256_t(u64_max)});
+
+    // DECIMALV2 keeps its own formatting (no trailing zeros in the fraction).
+    const int128_t one_billion = 1000000000;
+    const std::vector<int128_t> v2 = {0,
+                                      1,
+                                      -1,
+                                      12050000000,
+                                      -12050000000,
+                                      (u64_max + 1) * one_billion + 500000000,
+                                      get_scale_factor<int128_t>(27) - 1,
+                                      -(get_scale_factor<int128_t>(27) - 1)};
+    for (const auto& values : {v2, std::vector<int128_t>(4096, 0), std::vector<int128_t>()}) {
+        auto col = DecimalColumn::create();
+        for (auto v : values) {
+            col->append(DecimalV2Value(v));
+        }
+        check_decimal_cast_to_string(TypeDescriptor::create_decimalv2_type(27, 9), std::move(col),
+                                     [&values](size_t i) { return DecimalV2Value(values[i]).to_string(); });
+    }
 }
 
 TEST_F(VectorizedCastExprTest, bigintCastCharTruncate) {

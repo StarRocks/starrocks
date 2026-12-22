@@ -17,6 +17,8 @@
 #include <gtest/gtest.h>
 
 #include <iostream>
+#include <limits>
+#include <random>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -606,6 +608,128 @@ TEST_F(TestDecimalV3, testDecimalToStringWithoutFraction) {
         fail = DecimalV3Cast::from_string<int128_t>(&dec128, 9, 0, from_s.c_str(), from_s.size());
         ASSERT_FALSE(fail);
         ASSERT_EQ(DecimalV3Cast::to_string<int128_t>(dec128, 9, 0), to_s);
+    }
+}
+
+// The digits of `value` with a point before the last `scale` of them, built without
+// DecimalV3Cast, to check to_string() against.
+template <typename T>
+static std::string reference_decimal_string(T value, int scale) {
+    const bool negative = value < 0;
+    std::string digits;
+    if constexpr (std::is_same_v<T, int256_t>) {
+        digits = value.to_string();
+        if (negative) {
+            digits.erase(0, 1);
+        }
+    } else {
+        using U = typename unsigned_type<T>::type;
+        U abs_value = negative ? U(0) - static_cast<U>(value) : static_cast<U>(value);
+        do {
+            digits.insert(digits.begin(), static_cast<char>('0' + abs_value % 10));
+            abs_value /= 10;
+        } while (abs_value != 0);
+    }
+    if (scale > 0) {
+        if (digits.size() <= static_cast<size_t>(scale)) {
+            digits.insert(0, scale + 1 - digits.size(), '0');
+        }
+        digits.insert(digits.size() - scale, ".");
+    }
+    return negative ? "-" + digits : digits;
+}
+
+template <typename T>
+static void check_decimal_to_string(T value, int scale) {
+    const std::string expected = reference_decimal_string<T>(value, scale);
+    ASSERT_EQ(expected, DecimalV3Cast::to_string<T>(value, decimal_precision_limit<T>, scale));
+
+    // The char* form writes the same bytes and stays within to_string_max_len.
+    constexpr size_t max_len = DecimalV3Cast::to_string_max_len<T>;
+    char buf[max_len + 8];
+    memset(buf, 'x', sizeof(buf));
+    const size_t len = DecimalV3Cast::to_string<T>(value, decimal_precision_limit<T>, scale, buf);
+    ASSERT_LE(len, max_len);
+    ASSERT_EQ(expected, std::string(buf, len));
+    for (size_t i = max_len; i < sizeof(buf); ++i) {
+        ASSERT_EQ('x', buf[i]);
+    }
+}
+
+template <typename T>
+static void check_decimal_to_string_values(const std::vector<T>& values) {
+    std::vector<int> scales;
+    for (int scale = 0; scale <= decimal_precision_limit<T>; ++scale) {
+        scales.push_back(scale);
+    }
+    for (T value : values) {
+        for (int scale : scales) {
+            SCOPED_TRACE(fmt::format("value={} scale={}", value, scale));
+            check_decimal_to_string<T>(value, scale);
+            if (value != std::numeric_limits<T>::min()) {
+                check_decimal_to_string<T>(-value, scale);
+            }
+        }
+    }
+}
+
+// Values on both sides of the 64-bit boundary, where to_string() changes its arithmetic, plus
+// the limits of each type and random values of every width.
+TEST_F(TestDecimalV3, testDecimalToStringMatchesReference) {
+    std::mt19937_64 rng(42);
+    std::vector<int32_t> v32 = {0,
+                                1,
+                                9,
+                                10,
+                                99,
+                                100,
+                                123456789,
+                                999999999,
+                                std::numeric_limits<int32_t>::max(),
+                                std::numeric_limits<int32_t>::min()};
+    std::vector<int64_t> v64 = {0,
+                                1,
+                                10,
+                                100,
+                                999999999999999999LL,
+                                1000000000000000000LL,
+                                std::numeric_limits<int64_t>::max(),
+                                std::numeric_limits<int64_t>::min()};
+    const int128_t u64_max = std::numeric_limits<uint64_t>::max();
+    std::vector<int128_t> v128 = {0,
+                                  1,
+                                  10,
+                                  std::numeric_limits<int64_t>::max(),
+                                  static_cast<int128_t>(std::numeric_limits<int64_t>::max()) + 1,
+                                  u64_max - 1,
+                                  u64_max,
+                                  u64_max + 1,
+                                  get_scale_factor<int128_t>(38) - 1,
+                                  std::numeric_limits<int128_t>::max(),
+                                  std::numeric_limits<int128_t>::min()};
+    std::vector<int256_t> v256 = {
+            int256_t(0), int256_t(1), int256_t(u64_max), int256_t(u64_max) + 1, get_scale_factor<int256_t>(76) - 1,
+            INT256_MAX};
+    for (int i = 0; i < 64; ++i) {
+        const int bits = 1 + i;
+        v32.push_back(static_cast<int32_t>(rng() >> (64 - std::min(bits, 31))));
+        v64.push_back(static_cast<int64_t>(rng() >> (64 - std::min(bits, 63))));
+        const int128_t wide = (static_cast<int128_t>(rng()) << 64) | rng();
+        v128.push_back(static_cast<int128_t>(static_cast<uint128_t>(wide) >> (128 - std::min(2 * bits, 127))));
+        v256.push_back(int256_t(v128.back()) * int256_t(rng()));
+    }
+    check_decimal_to_string_values(v32);
+    check_decimal_to_string_values(v64);
+    check_decimal_to_string_values(v128);
+    check_decimal_to_string_values(v256);
+
+    // INT256_MIN is one digit wider than DECIMAL256 allows; to_string() prints it as a plain integer
+    // whatever the scale, as it always has.
+    const std::string int256_min = "-57896044618658097711785492504343953926634992332820282019728792003956564819968";
+    for (int scale : {0, 10, 76}) {
+        ASSERT_EQ(int256_min, DecimalV3Cast::to_string<int256_t>(INT256_MIN, 76, scale));
+        char buf[DecimalV3Cast::to_string_max_len<int256_t>];
+        ASSERT_EQ(int256_min, std::string(buf, DecimalV3Cast::to_string<int256_t>(INT256_MIN, 76, scale, buf)));
     }
 }
 

@@ -19,7 +19,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <string>
+#include <string_view>
 #include <type_traits>
 
 #include "base/container/raw_container.h"
@@ -171,63 +174,50 @@ public:
         return false;
     }
 
+    // The longest string to_string() writes for a value of ST: a sign, one digit more than the
+    // precision limit (the widest value of ST), a decimal point and a leading 0 before it.
+    template <typename ST>
+    static constexpr size_t to_string_max_len = decimal_precision_limit<ST> + 4;
+
+    // Writes `value` with `scale` decimals to `buf`, which must have room for to_string_max_len<ST>
+    // chars, and returns the length written.
+    template <typename ST>
+    static inline size_t to_string(DecimalType<ST> const& value, int precision, int scale, char* buf) {
+        using T = typename unsigned_type<ST>::type;
+        char* p = buf;
+        T abs_value;
+        if constexpr (std::is_same_v<ST, int256_t>) {
+            abs_value = value;
+            if (value < 0) {
+                // Special handling for INT256_MIN to avoid double negative signs
+                if (value == INT256_MIN) {
+                    static constexpr std::string_view kMin =
+                            "-57896044618658097711785492504343953926634992332820282019728792003956564819968";
+                    memcpy(buf, kMin.data(), kMin.size());
+                    return kMin.size();
+                }
+                abs_value = -value;
+                *p++ = '-';
+            }
+        } else {
+            abs_value = static_cast<T>(value);
+            if (value < 0) {
+                abs_value = T(0) - abs_value;
+                *p++ = '-';
+            }
+            // Most values fit in 64 bits whatever the type, and so does 10^scale up to 18.
+            if (abs_value <= std::numeric_limits<uint64_t>::max() && scale <= 18) {
+                return write_uint64_decimal(static_cast<uint64_t>(abs_value), scale, p) - buf;
+            }
+        }
+        return write_decimal<ST>(abs_value, scale, p) - buf;
+    }
+
     template <typename ST>
     static inline std::string to_string(DecimalType<ST> const& value, int precision, int scale) {
-        using T = typename unsigned_type<ST>::type;
-        static constexpr size_t str_decimal_max_len = decimal_precision_limit<ST> + 10;
-        const T scale_factor = get_scale_factor<ST>(scale);
         std::string s;
-        raw::make_room(&s, str_decimal_max_len);
-        char* str_decimal = s.data();
-        int len = 0;
-
-        T abs_value = value;
-
-        if (value < 0) {
-            // Special handling for INT256_MIN to avoid double negative signs
-            if constexpr (std::is_same_v<ST, int256_t>) {
-                if (value == INT256_MIN) {
-                    return "-57896044618658097711785492504343953926634992332820282019728792003956564819968";
-                }
-            }
-            abs_value = -value;
-            str_decimal[len++] = '-';
-        }
-        // divmod optimization
-        T int_part = abs_value / scale_factor;
-        T frac_part = abs_value % scale_factor;
-
-        auto end = fmt::format_to(str_decimal + len, "{}", int_part);
-        len = end - str_decimal;
-
-        int low_scale = 0;
-        int high_scale = scale;
-        // bin search speedup computation for the number of dec-digits of the fraction part;
-        while (low_scale < high_scale) {
-            int mid_scale = (high_scale + low_scale) >> 1;
-            T mid_scale_factor = get_scale_factor<ST>(mid_scale);
-            if (mid_scale_factor <= frac_part) {
-                low_scale = mid_scale + 1;
-            } else {
-                high_scale = mid_scale;
-            }
-        }
-        // case 1: low_scale = scale, no zeros between decimal point and first non-zero dec-digit
-        //         of fraction part.
-        // case 2: low_scale < scale, (scale-low_scale) zeros are interpolated into str_decimal.
-        if (scale) {
-            str_decimal[len++] = '.';
-            const size_t zeros_interpolated = scale - low_scale;
-            for (size_t i = 0; i < zeros_interpolated; ++i) {
-                str_decimal[len++] = '0';
-            }
-            if (frac_part) {
-                end = fmt::format_to(str_decimal + len, "{}", frac_part);
-                len = end - str_decimal;
-            }
-        }
-
-        s.resize(len);
+        raw::make_room(&s, to_string_max_len<ST>);
+        s.resize(to_string<ST>(value, precision, scale, s.data()));
         return s;
     }
 
@@ -425,6 +415,68 @@ public:
     template <typename T, DecimalRoundRule rule, bool is_scale_up, bool check_overflow>
     static inline bool round(T const& value, T const& scale_factor, T* to_value) {
         return round<T, T, T, rule, is_scale_up, check_overflow>(value, scale_factor, to_value);
+    }
+
+private:
+    static inline char* write_uint64(uint64_t value, char* p) {
+        fmt::format_int digits(value);
+        memcpy(p, digits.data(), digits.size());
+        return p + digits.size();
+    }
+
+    // The integer part, then a decimal point and the fraction padded with zeros to `scale` digits.
+    static inline char* write_uint64_decimal(uint64_t abs_value, int scale, char* p) {
+        if (scale == 0) {
+            return write_uint64(abs_value, p);
+        }
+        const auto scale_factor = static_cast<uint64_t>(get_scale_factor<int64_t>(scale));
+        p = write_uint64(abs_value / scale_factor, p);
+        *p++ = '.';
+        fmt::format_int frac(abs_value % scale_factor);
+        const size_t zeros = scale - frac.size();
+        memset(p, '0', zeros);
+        p += zeros;
+        memcpy(p, frac.data(), frac.size());
+        return p + frac.size();
+    }
+
+    // Same output as write_uint64_decimal(), for magnitudes or scales beyond 64 bits.
+    template <typename ST>
+    static inline char* write_decimal(typename unsigned_type<ST>::type abs_value, int scale, char* p) {
+        using T = typename unsigned_type<ST>::type;
+        const T scale_factor = get_scale_factor<ST>(scale);
+        // divmod optimization
+        T int_part = abs_value / scale_factor;
+        T frac_part = abs_value % scale_factor;
+
+        p = fmt::format_to(p, "{}", int_part);
+
+        int low_scale = 0;
+        int high_scale = scale;
+        // bin search speedup computation for the number of dec-digits of the fraction part;
+        while (low_scale < high_scale) {
+            int mid_scale = (high_scale + low_scale) >> 1;
+            T mid_scale_factor = get_scale_factor<ST>(mid_scale);
+            if (mid_scale_factor <= frac_part) {
+                low_scale = mid_scale + 1;
+            } else {
+                high_scale = mid_scale;
+            }
+        }
+        // case 1: low_scale = scale, no zeros between decimal point and first non-zero dec-digit
+        //         of fraction part.
+        // case 2: low_scale < scale, (scale-low_scale) zeros are interpolated into str_decimal.
+        if (scale) {
+            *p++ = '.';
+            const size_t zeros_interpolated = scale - low_scale;
+            for (size_t i = 0; i < zeros_interpolated; ++i) {
+                *p++ = '0';
+            }
+            if (frac_part) {
+                p = fmt::format_to(p, "{}", frac_part);
+            }
+        }
+        return p;
     }
 };
 
