@@ -364,6 +364,14 @@ private:
     // Back-pressure releases on this: throttling only exists to wait for the filter to arrive, and the
     // selectivity-based release goes stale once storage zonemap pruning empties the pulled chunks.
     bool _topn_runtime_filter_arrived() const;
+    // IO tasks a scan may run while back-pressure waits for the TopN RF (topn_filter_back_pressure_io_tasks, <= 0 = no
+    // limit), and the limit in force now: 0 once the RF has arrived or back-pressure has given up.
+    int _topn_back_pressure_io_tasks = 0;
+    int _topn_back_pressure_io_task_limit() const;
+    // Set while parked at that limit. TopN RF descriptors skip precondition waiting, so a TopN RF observer clears it and
+    // wakes the driver, once: the TopN sink republishes the filter on every chunk.
+    std::shared_ptr<std::atomic<bool>> _topn_rf_wakeup_armed;
+    void _register_topn_rf_arrival_wakeup(RuntimeState* state);
     // Wakes this driver when the throttle window ends; without it a throttled driver is only re-checked
     // by the fallback poller (the throttle was never wired into the event scheduler). Re-armed per window.
     mutable std::shared_ptr<RFScanWaitTimeout> _bp_throttle_timer;

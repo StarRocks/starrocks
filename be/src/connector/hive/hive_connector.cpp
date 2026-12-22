@@ -173,6 +173,11 @@ std::string HiveDataSource::name() const {
 }
 
 Status HiveDataSource::open(RuntimeState* state) {
+#if !WITH_CONNECTOR_KUDU
+    if (_scan_range.__isset.use_kudu_jni_reader && _scan_range.use_kudu_jni_reader) {
+        return Status::NotSupported("Kudu is not included in this build; rebuild with --with-connector-kudu");
+    }
+#endif
     const auto& hdfs_scan_node = _provider->_hdfs_scan_node;
     if (_split_context != nullptr) {
         auto split_context = down_cast<FileScanSplitContext*>(_split_context);
@@ -1049,6 +1054,9 @@ Status HiveDataSource::_init_scanner(RuntimeState* state) {
     } else if (scan_range.__isset.paimon_global_index_scan_range) {
         // The virtual index table uses the Paimon descriptor for cloud credentials and
         // table metadata, but has its own result-producing scanner.
+        if (hdfs_scan_node.__isset.paimon_global_index_request) {
+            _scanner_ctx.table_specific.paimon_global_index_request = &hdfs_scan_node.paimon_global_index_request;
+        }
         ASSIGN_OR_RETURN(scanner, create_paimon_global_index_scanner());
     } else if (use_paimon_native_reader) {
         // Loads the paimon-cpp shim on first use; fails the query with an

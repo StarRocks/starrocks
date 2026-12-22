@@ -206,7 +206,7 @@ jobs:
     # Also after a failed review, to post its failure report, and after a cancelled or
     # timed-out one whose In progress summary is up, to mark it failed.
     if: ${{ always() && (needs.review.outputs.review_b64 != '' || needs.review.outputs.started == 'true') }}
-    runs-on: [self-hosted, quick]
+    runs-on: ${{ fromJSON(vars.RUNNER_QUICK || '["self-hosted","quick"]') }}
     env:
       PR_NUMBER: ${{ github.event.issue.number || inputs.pr_number }}
       STATUS: ${{ needs.review.outputs.status == 'ok' && 'ok' || 'failed' }}

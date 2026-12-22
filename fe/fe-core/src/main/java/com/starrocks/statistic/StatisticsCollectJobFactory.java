@@ -18,11 +18,13 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.common.Config;
+import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.ConnectorPartitionTraits;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
 import com.starrocks.monitor.unit.ByteSizeUnit;
@@ -49,6 +51,7 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -277,14 +280,20 @@ public class StatisticsCollectJobFactory {
         // refresh table to get latest table/partition info
         GlobalStateMgr.getCurrentState().getMetadataMgr().refreshTable(catalogName,
                 db.getFullName(), table, Lists.newArrayList(), true);
+        // A plain Delta Lake job holds the table object its partition row counts and snapshot checks are based on;
+        // refreshTable above moved the cache to a newer snapshot, so read the refreshed table to keep them aligned.
+        table = reloadPlainDeltaTable(catalogName, db, table);
+        final Table currentTable = table;
 
         if (columnNames == null || columnNames.isEmpty()) {
             columnNames = StatisticUtils.getCollectibleColumns(table);
-            columnTypes = columnNames.stream().map(col -> table.getColumn(col).getType()).collect(Collectors.toList());
+            columnTypes = columnNames.stream().map(col -> currentTable.getColumn(col).getType())
+                    .collect(Collectors.toList());
         }
         // for compatibility, if columnTypes is null, we will get column types from table
         if (columnTypes == null || columnTypes.isEmpty()) {
-            columnTypes = columnNames.stream().map(col -> table.getColumn(col).getType()).collect(Collectors.toList());
+            columnTypes = columnNames.stream().map(col -> currentTable.getColumn(col).getType())
+                    .collect(Collectors.toList());
         }
 
         List<String> allPartitionNames = null;
@@ -352,6 +361,26 @@ public class StatisticsCollectJobFactory {
                     new HashSet<>(tablePartitionNames).size());
         }
         return fullJob;
+    }
+
+    private static Table reloadPlainDeltaTable(String catalogName, Database db, Table table) {
+        if (table.getClass() != DeltaLakeTable.class) {
+            return table;
+        }
+        try {
+            Optional<ConnectorMetadata> metadata = GlobalStateMgr.getCurrentState().getMetadataMgr()
+                    .getOptionalMetadata(Optional.empty(), catalogName);
+            if (metadata.isPresent()) {
+                Table refreshed = metadata.get().getTable(ConnectContext.get(), db.getOriginName(), table.getName());
+                if (refreshed != null && refreshed.getClass() == DeltaLakeTable.class) {
+                    return refreshed;
+                }
+            }
+        } catch (Exception e) {
+            LOG.warn("Failed to reload Delta Lake table {}.{}.{} after refresh, using the passed table",
+                    catalogName, db.getOriginName(), table.getName(), e);
+        }
+        return table;
     }
 
     private static List<String> needCollectStatsColumns(ExternalBasicStatsMeta basicStatsMeta, Table table,
@@ -516,7 +545,11 @@ public class StatisticsCollectJobFactory {
                 StatisticUtils.getUpdatedAndAllPartitionNames(table, statisticsUpdateTime);
         Set<String> updatedPartitions = partitions.updated();
         LOG.info("[ExternalStats] create full job | table={} partitions={}",
-                table.getName(), updatedPartitions);
+                table.getName(), StatisticUtils.summarizeNamesForLog(updatedPartitions));
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("[ExternalStats] create full job | table={} all partitions={}",
+                    table.getName(), updatedPartitions);
+        }
         allTableJobMap.add(buildExternalStatisticsCollectJob(job.getCatalogName(), db, table,
                 updatedPartitions == null ? null : Lists.newArrayList(updatedPartitions),
                 columnNames, columnTypes, StatsConstants.AnalyzeType.FULL, job.getScheduleType(), Maps.newHashMap(),
@@ -529,7 +562,11 @@ public class StatisticsCollectJobFactory {
         // get updated partitions
         Set<String> updatedPartitions = StatisticUtils.getUpdatedPartitionNames(table, statisticsUpdateTime);
         LOG.info("[ExternalStats] create sample job | table={} partitions={}",
-                table.getName(), updatedPartitions);
+                table.getName(), StatisticUtils.summarizeNamesForLog(updatedPartitions));
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("[ExternalStats] create sample job | table={} all partitions={}",
+                    table.getName(), updatedPartitions);
+        }
         allTableJobMap.add(buildExternalStatisticsCollectJob(job.getCatalogName(), db, table,
                 null, columnNames, columnTypes, StatsConstants.AnalyzeType.SAMPLE, job.getScheduleType(),
                 Maps.newHashMap()));

@@ -126,21 +126,28 @@ public:
         }
     }
 
-    // calculate the intersection for _bitmaps's bitmap values
-    int64_t intersect_count() const {
+    // the intersection of _bitmaps's bitmap values
+    BitmapValue intersect() const {
+        BitmapValue result;
         if (_bitmaps.empty()) {
-            return 0;
+            return result;
         }
 
-        BitmapValue result;
         auto it = _bitmaps.begin();
         result |= it->second;
         it++;
         for (; it != _bitmaps.end(); it++) {
             result &= it->second;
         }
+        return result;
+    }
 
-        return result.cardinality();
+    int64_t intersect_count() const { return intersect().cardinality(); }
+
+    // the bitmap of a filter value, or nullptr if it is not a filter value
+    const BitmapValue* find(const T& key) const {
+        auto it = _bitmaps.find(key);
+        return it == _bitmaps.end() ? nullptr : &it->second;
     }
 
     // the serialize size

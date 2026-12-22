@@ -39,6 +39,7 @@ import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.connector.SerializedMetaSpec;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.hive.HiveMetadata;
+import com.starrocks.connector.kudu.KuduSupport;
 import com.starrocks.connector.metadata.MetadataTableName;
 import com.starrocks.connector.metadata.MetadataTableType;
 import com.starrocks.connector.paimon.PaimonUtils;
@@ -188,11 +189,15 @@ public class UnifiedMetadata implements ConnectorMetadata, DelegatingConnectorMe
 
     // Not every table type has an entry in metadataMap: PAIMON is only registered when the catalog was
     // created with "paimon.catalog.warehouse", while the table type is inferred from the metastore
-    // properties alone. Every caller dereferences the result right away, so report the missing
+    // properties alone. KUDU requires the client in the runtime package. Every caller dereferences
+    // the result right away, so report the missing
     // connector here instead of letting it surface as a NullPointerException.
     private ConnectorMetadata metadataOfType(Table.TableType type) {
         ConnectorMetadata metadata = metadataMap.get(type);
         if (metadata == null) {
+            if (type == KUDU) {
+                throw new StarRocksConnectorException(KuduSupport.UNAVAILABLE_MESSAGE);
+            }
             throw new StarRocksConnectorException("Table type %s is not available in this unified catalog, " +
                     "the corresponding connector is not configured", type);
         }
@@ -320,6 +325,21 @@ public class UnifiedMetadata implements ConnectorMetadata, DelegatingConnectorMe
     @Override
     public ScanStatsPlan planFileStatistics(ScanStatsRequest request) {
         return metadataOfTable(request.table()).planFileStatistics(request);
+    }
+
+    @Override
+    public Statistics metadataCount(ScanStatsRequest request) {
+        return metadataOfTable(request.table()).metadataCount(request);
+    }
+
+    @Override
+    public long fileStatisticsBudgetMs(Table table) {
+        return metadataOfTable(table).fileStatisticsBudgetMs(table);
+    }
+
+    @Override
+    public boolean analyzedStatisticsDescribe(Table table, TvrVersionRange version) {
+        return metadataOfTable(table).analyzedStatisticsDescribe(table, version);
     }
 
     @Override

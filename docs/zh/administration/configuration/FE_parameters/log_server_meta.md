@@ -1366,6 +1366,18 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 以逗号分隔的列表，支持正则表达式，用于通过 IANA 名称将 SSL 密码套件列入白名单。如果同时设置了白名单和黑名单，则黑名单优先。
 - 引入版本: v4.0
 
+:::product oss enterprise anywhere
+### `ssl_named_groups`
+
+- 默认值: 空字符串
+- 类型: String
+- 单位: -
+- 是否可变: No
+- 描述: FE 在 MySQL 协议连接和 HTTPS 连接上接受的密钥交换组，多个组之间用逗号分隔，例如 `secp384r1,secp521r1`。为空时沿用默认的密钥交换组。可以填写 FE 所在 JVM 启用的组，有限域（ffdhe）组除外；设置该参数后，FE 会拒绝 DHE 密钥交换。如果列表中有不符合上述要求的组，或者服务端证书的 EC 密钥所在曲线不在列表中，FE 无法启动。详见 [FE 节点 TLS 安全加固](../../user_privs/tls_hardening.md)。
+- 引入版本: -
+
+:::
+
 ### `task_runs_concurrency`
 
 - 默认值: 4

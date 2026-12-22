@@ -94,7 +94,9 @@ public class RangePartitionPruner implements PartitionPruner {
         // no filter in this column
         Column keyColumn = partitionColumns.get(columnIdx);
         PartitionColumnFilter filter = partitionColumnFilters.get(keyColumn.getName());
-        if (null == filter) {
+        // Range partition keys are integers or dates; a VARBINARY filter reaches one only through a cast partition
+        // expression and its bytes do not compare with those keys, so the column is not pruned.
+        if (null == filter || filter.hasVarBinaryLiteral()) {
             minKey.pushColumn(LiteralExprFactory.createInfinity(TypeFactory.createType(keyColumn.getPrimitiveType()), false),
                     keyColumn.getPrimitiveType());
             maxKey.pushColumn(LiteralExprFactory.createInfinity(TypeFactory.createType(keyColumn.getPrimitiveType()), true),

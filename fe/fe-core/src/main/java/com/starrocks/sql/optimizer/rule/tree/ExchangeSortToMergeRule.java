@@ -55,6 +55,8 @@ public class ExchangeSortToMergeRule extends OptExpressionVisitor<OptExpression,
                                 ImmutableMap.of()))
                         .setInputs(optExpr.inputAt(0).getInputs())
                         .setLogicalProperty(optExpr.inputAt(0).getLogicalProperty())
+                        // replaces the final sort below the exchange
+                        .setOutputProperty(optExpr.inputAt(0).getOutputProperty())
                         .setStatistics(optExpr.getStatistics())
                         .setCost(optExpr.getCost());
 
@@ -66,6 +68,8 @@ public class ExchangeSortToMergeRule extends OptExpressionVisitor<OptExpression,
                                         topN.getProjection(), null))
                         .setInputs(Lists.newArrayList(partialSortOptBuilder.build()))
                         .setLogicalProperty(optExpr.getLogicalProperty())
+                        // replaces the exchange
+                        .setOutputProperty(optExpr.getOutputProperty())
                         .setStatistics(optExpr.getStatistics())
                         .setCost(optExpr.getCost());
 

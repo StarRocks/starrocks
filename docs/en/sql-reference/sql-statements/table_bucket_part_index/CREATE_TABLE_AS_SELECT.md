@@ -257,3 +257,17 @@ Query the new table when the state of the TaskRun is `SUCCESS`.
 ```SQL
 SELECT * FROM order_statistics;
 ```
+
+### Experimental native GEO columns
+
+On an isolated shared-nothing or shared-data test cluster, set [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) to `true` before starting the FE. Native GEO CTAS supports nullable scalar `GEOGRAPHY` and `GEOMETRY` value columns in permanent internal OLAP `DUPLICATE KEY` tables. Put a supported key column first and keep GEO columns out of keys, partitioning, and distribution.
+
+```sql
+CREATE TABLE places
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ('replication_num' = '1')
+AS SELECT 1 AS id,
+          ST_GeogFromText('POINT (1 2)') AS location,
+          ST_GeomFromText('POINT (3 4)', 'EPSG:3857') AS shape;
+```

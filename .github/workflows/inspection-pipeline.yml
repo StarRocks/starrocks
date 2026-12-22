@@ -597,6 +597,30 @@ jobs:
       IS_ARM: ${{ needs.info.outputs.IS_ARM }}
       MULTI_FE: ${{ needs.info.outputs.MULTI_FE }}
 
+  system-test-release-ubuntu-random:
+    # Once a day on main (the 08:00 inspection): SQL-tester with random result-invariant session
+    # variables, run.py --random-settings with the seed of the day from a 30-day cycle. Kept out of
+    # Teardown, so its failures never reach save_unstable_cases; the same commit's
+    # system-test-release-ubuntu run is its default-settings baseline.
+    name: 'Release/Ubuntu Native (random settings)'
+    uses: ./.github/workflows/inspection-reusable-pipeline.yml
+    needs:
+      - info
+      - test_filter
+    secrets: inherit
+    if: "!cancelled() && github.event_name == 'schedule' && github.event.schedule == '0 0 * * 1-5' && needs.test_filter.outputs.UBUNTU_RELEASE_BE_TAR_PATH != '' && needs.test_filter.outputs.UBUNTU_RELEASE_FE_TAR_PATH != ''"
+    with:
+      BRANCH: ${{ needs.info.outputs.BRANCH }}
+      COMMIT_ID: ${{ needs.info.outputs.PR_NUMBER }}
+      BE_OUTPUT_TAR: ${{ needs.test_filter.outputs.UBUNTU_RELEASE_BE_TAR_PATH }}
+      FE_OUTPUT_TAR: ${{ needs.test_filter.outputs.UBUNTU_RELEASE_FE_TAR_PATH }}
+      BUILD_TYPE: Release
+      LINUX_DISTRO: ubuntu
+      SYSTEM_TEST_MODE: native
+      IS_SELF_BUILD: ${{ needs.test_filter.outputs.IS_SELF_BUILD }}
+      INCLUDE_ADMIT: ${{ 'false' }}
+      RANDOM_SETTINGS: ${{ 'true' }}
+
   system-test-release-ubuntu-cloud:
     name: 'Release/Ubuntu Cloud'
     uses: ./.github/workflows/inspection-reusable-pipeline.yml

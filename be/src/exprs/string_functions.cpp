@@ -45,6 +45,7 @@
 #include "base/container/raw_container.h"
 #include "base/crypto/blake3_hash.h"
 #include "base/crypto/sm3.h"
+#include "base/string/string_search.hpp"
 #include "base/string/utf8.h"
 #include "base/string/utf8_encoding.h"
 #include "base/types/int128.h"
