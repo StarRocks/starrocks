@@ -37,7 +37,7 @@ jobs:
     if: >-
       github.repository == 'StarRocks/starrocks' &&
       (github.event_name != 'pull_request_target' || github.event.sender.type != 'Bot')
-    runs-on: [self-hosted, quick]
+    runs-on: ${{ fromJSON(vars.RUNNER_QUICK || '["self-hosted","quick"]') }}
     steps:
       - name: starrocks-bot token
         id: bot-token
