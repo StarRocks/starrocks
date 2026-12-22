@@ -349,11 +349,11 @@ Typical scenarios that can make Exchange Operator the bottleneck of a query:
 | OverallTime | Total time for the entire transmission process, i.e., from sending the first data packet to confirming the correct reception of the last data packet. |
 | RpcAvgTime | Average time for RPC. |
 | RpcCount | Total number of RPCs. |
-| SkewRebalancePassCount | Number of actual rebalance passes executed by the skewed-partition rebalancer after crossing `connector_sink_skew_rebalance_min_data_processed`. Reported only when PartType is CONNECTOR_SINK_SKEW_HASH_PARTITIONED. |
-| SkewRebalanceSpreadEvents | Number of times the rebalancer added an extra downstream task to a hot logical partition. Stays 0 under uniform workloads. Reported only when PartType is CONNECTOR_SINK_SKEW_HASH_PARTITIONED. |
-| SkewRebalanceMaxAssignedTasks | Maximum number of downstream tasks assigned to any single logical partition. Equals 1 if no spread occurred. Reported only when PartType is CONNECTOR_SINK_SKEW_HASH_PARTITIONED. |
-| SkewRebalanceSpreadPartitionCount | Number of distinct logical partitions spread to more than one downstream task. Reported only when PartType is CONNECTOR_SINK_SKEW_HASH_PARTITIONED. |
-| SkewRebalanceDataProcessed | Cumulative data volume (in bytes) observed by the BE-shared rebalancer across all local sink drivers. Reported only when PartType is CONNECTOR_SINK_SKEW_HASH_PARTITIONED. |
+| SkewRebalancePassCount | Number of actual rebalance passes executed by the skewed-partition rebalancer after crossing `connector_sink_skew_rebalance_min_data_processed`. Reported only when PartType is CONNECTOR_SINK_SKEW_HASH_PARTITIONED and ChannelNum > 1. |
+| SkewRebalanceSpreadEvents | Number of times the rebalancer added an extra downstream task to a hot logical partition. Stays 0 under uniform workloads. Reported only when PartType is CONNECTOR_SINK_SKEW_HASH_PARTITIONED and ChannelNum > 1. |
+| SkewRebalanceMaxAssignedTasks | Maximum number of downstream tasks assigned to any single logical partition. Equals 1 if no spread occurred. Reported only when PartType is CONNECTOR_SINK_SKEW_HASH_PARTITIONED and ChannelNum > 1. |
+| SkewRebalanceSpreadPartitionCount | Number of distinct logical partitions spread to more than one downstream task. Reported only when PartType is CONNECTOR_SINK_SKEW_HASH_PARTITIONED and ChannelNum > 1. |
+| SkewRebalanceDataProcessed | Cumulative data volume (in bytes) observed by the BE-shared rebalancer across all local sink drivers. Reported only when PartType is CONNECTOR_SINK_SKEW_HASH_PARTITIONED and ChannelNum > 1. |
 
 #### Exchange Source Operator
 

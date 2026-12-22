@@ -972,7 +972,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Type: Int64
 - Unit: Bytes
 - Is mutable: Yes
-- Description: Global byte threshold between rebalance passes of the connector sink skewed-partition rebalancer. A new rebalance pass runs only after the accumulated data volume processed on the BE since the previous pass reaches this threshold. Crossing this threshold triggers a rebalance check; whether an individual partition is spread is governed by `connector_sink_skew_rebalance_min_partition_data_processed`. Default: 200 MB. Takes effect only when the FE plan specifies `CONNECTOR_SINK_SKEW_HASH_PARTITIONED`.
+- Description: Global byte threshold between rebalance passes of the connector sink skewed-partition rebalancer. A new rebalance pass runs only after the accumulated data volume processed on the BE since the previous pass reaches this threshold (floored at `connector_sink_skew_rebalance_min_partition_data_processed` at runtime). Crossing this threshold triggers a rebalance check; whether an individual partition is spread is governed by `connector_sink_skew_rebalance_min_partition_data_processed` and task load skewness. Default: 200 MB. Takes effect only when the FE plan specifies `CONNECTOR_SINK_SKEW_HASH_PARTITIONED`.
 - Introduced in: v4.2.1
 
 ### connector_sink_skew_rebalance_min_partition_data_processed

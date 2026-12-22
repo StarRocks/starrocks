@@ -179,7 +179,7 @@ TEST(SkewedPartitionRebalancerTest, SingleTaskAndInvalidInputsSafe) {
     EXPECT_EQ(single_task.get_task_id(0, 0), 0);
     EXPECT_EQ(single_task.max_assigned_tasks(), 1);
 
-    // Non-positive row counts / bytes and out-of-range partition IDs are ignored safely.
+    // Non-positive row counts and bytes are ignored safely.
     SkewedPartitionRebalancer guarded(2, 1, 1);
     guarded.add_data_processed(0);
     guarded.add_data_processed(-100);
@@ -187,6 +187,46 @@ TEST(SkewedPartitionRebalancerTest, SingleTaskAndInvalidInputsSafe) {
     guarded.add_partition_row_count(0, -10);
     EXPECT_EQ(guarded.total_data_processed(), 0);
     EXPECT_FALSE(guarded.rebalance());
+}
+
+TEST(SkewedPartitionRebalancerTest, SkewnessBoundaryAndProgressivePerPartitionGate) {
+    // 1) Exact skewness threshold boundary: (max - min) / max == 0.70 must NOT spread.
+    SkewedPartitionRebalancer boundary(2, 100 * kMB, 200 * kMB);
+    boundary.add_partition_row_count(0, 1000); // task 0: 1000 / 1300 of 260 MB = 200 MB
+    boundary.add_partition_row_count(1, 300);  // task 1: 300 / 1300 of 260 MB = 60 MB -> (200-60)/200 = 0.70
+    boundary.add_data_processed(260 * kMB);
+    EXPECT_FALSE(boundary.rebalance());
+    EXPECT_EQ(boundary.spread_events_count(), 0);
+
+    // Pushing skewness strictly above 0.70 triggers spread.
+    boundary.add_partition_row_count(0, 1000);
+    boundary.add_partition_row_count(1, 200);
+    boundary.add_data_processed(260 * kMB);
+    EXPECT_TRUE(boundary.rebalance());
+    EXPECT_EQ(boundary.spread_events_count(), 1);
+    EXPECT_EQ(boundary.partition_assignments()[0].size(), 2);
+
+    // 2) Progressive per-partition threshold when old_task_count == 2:
+    // Spread p=0 once (1 -> 2 tasks) at 120 MB, then give 100 MB more (total 220 MB < 120 MB * 2 = 240 MB)
+    // across a 3-task cluster so task 2 is completely idle (skewness = 1.0 > 0.7), yet p=0 must NOT expand to 3.
+    SkewedPartitionRebalancer gated(3, 120 * kMB, 120 * kMB);
+    gated.add_partition_row_count(0, 1000);
+    gated.add_data_processed(120 * kMB);
+    EXPECT_TRUE(gated.rebalance());
+    EXPECT_EQ(gated.partition_assignments()[0].size(), 2);
+
+    gated.add_partition_row_count(0, 1000);
+    gated.add_data_processed(110 * kMB); // below 120 MB global gate -> add 10 MB on p=1 to cross global gate
+    gated.add_partition_row_count(1, 100);
+    gated.add_data_processed(10 * kMB); // total 240 MB, p=0 estimated ~228 MB < 240 MB (= 120 MB * 2)
+    EXPECT_FALSE(gated.rebalance());
+    EXPECT_EQ(gated.partition_assignments()[0].size(), 2);
+
+    // One more pass brings p=0 well above 240 MB -> now expands from 2 to 3 tasks.
+    gated.add_partition_row_count(0, 1000);
+    gated.add_data_processed(120 * kMB);
+    EXPECT_TRUE(gated.rebalance());
+    EXPECT_EQ(gated.partition_assignments()[0].size(), 3);
 }
 
 } // namespace starrocks::pipeline

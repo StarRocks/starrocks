@@ -19,6 +19,7 @@
 #include <algorithm>
 
 #include "base/hash/hash_std.hpp"
+#include "common/config_connector_sink_fwd.h"
 #include "common/runtime_profile.h"
 
 namespace starrocks::pipeline {
@@ -30,6 +31,13 @@ SharedSkewedPartitionRebalancer::SharedSkewedPartitionRebalancer(
           _rebalancer(_task_count, min_partition_data_processed_rebalance_threshold,
                       min_data_processed_rebalance_threshold),
           _snapshot(_build_snapshot_locked()) {}
+
+std::shared_ptr<SharedSkewedPartitionRebalancer> SharedSkewedPartitionRebalancer::create_from_config(
+        int32_t task_count) {
+    return std::make_shared<SharedSkewedPartitionRebalancer>(
+            task_count, std::max<int64_t>(1, config::connector_sink_skew_rebalance_min_partition_data_processed),
+            std::max<int64_t>(1, config::connector_sink_skew_rebalance_min_data_processed));
+}
 
 std::shared_ptr<const SharedSkewedPartitionRebalancer::AssignmentSnapshot>
 SharedSkewedPartitionRebalancer::_build_snapshot_locked() const {

@@ -47,6 +47,10 @@ public:
     SharedSkewedPartitionRebalancer(int32_t task_count, int64_t min_partition_data_processed_rebalance_threshold,
                                     int64_t min_data_processed_rebalance_threshold);
 
+    // Builds a shared rebalancer from the current mutable BE configs, clamping
+    // non-positive values to at least 1 byte.
+    static std::shared_ptr<SharedSkewedPartitionRebalancer> create_from_config(int32_t task_count);
+
     int32_t task_count() const { return _task_count; }
 
     uint64_t version() const { return _version.load(std::memory_order_acquire); }

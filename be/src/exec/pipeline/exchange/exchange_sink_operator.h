@@ -101,6 +101,7 @@ public:
     void set_compress_codec_for_testing(const BlockCompressionCodec* codec) { _compress_codec = codec; }
     // For testing only: rows currently held by the shuffle partial chunks of this operator.
     size_t num_buffered_shuffle_rows_for_testing() const;
+    size_t num_buffered_shuffle_rows_for_channel_for_testing(size_t channel_idx) const;
     void set_enable_shuffle_buffer_flush_for_testing(bool enable) { _enable_shuffle_buffer_flush = enable; }
 #endif
 

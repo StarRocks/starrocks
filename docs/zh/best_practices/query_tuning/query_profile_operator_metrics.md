@@ -337,11 +337,11 @@ Exchange Operator 负责在 BE 节点之间传输数据。可以有几种交换�
 | OverallTime | 整个传输过程的总时间，即从发送第一个数据包到确认最后一个数据包正确接收的时间。 |
 | RpcAvgTime | RPC 的平均时间。 |
 | RpcCount | RPC 的总次数。 |
-| SkewRebalancePassCount | 倾斜分区重均衡器在跨过全局阈值 `connector_sink_skew_rebalance_min_data_processed` 后实际执行的 rebalance pass 次数。仅在 PartType 为 CONNECTOR_SINK_SKEW_HASH_PARTITIONED 时输出。 |
-| SkewRebalanceSpreadEvents | 重均衡器向热点逻辑分区追加下游 task 的总次数。均匀负载下为 0。仅在 PartType 为 CONNECTOR_SINK_SKEW_HASH_PARTITIONED 时输出。 |
-| SkewRebalanceMaxAssignedTasks | 单个逻辑分区被分配过的最大下游 task 数量。未发生扩写时为 1。仅在 PartType 为 CONNECTOR_SINK_SKEW_HASH_PARTITIONED 时输出。 |
-| SkewRebalanceSpreadPartitionCount | 被扩写到超过 1 个下游 task 的不同逻辑分区数量。仅在 PartType 为 CONNECTOR_SINK_SKEW_HASH_PARTITIONED 时输出。 |
-| SkewRebalanceDataProcessed | 本 BE 共享重均衡器累计观测到的总数据字节数。仅在 PartType 为 CONNECTOR_SINK_SKEW_HASH_PARTITIONED 时输出。 |
+| SkewRebalancePassCount | 倾斜分区重均衡器在跨过全局阈值 `connector_sink_skew_rebalance_min_data_processed` 后实际执行的 rebalance pass 次数。仅在 PartType 为 CONNECTOR_SINK_SKEW_HASH_PARTITIONED 且 ChannelNum > 1 时输出。 |
+| SkewRebalanceSpreadEvents | 重均衡器向热点逻辑分区追加下游 task 的总次数。均匀负载下为 0。仅在 PartType 为 CONNECTOR_SINK_SKEW_HASH_PARTITIONED 且 ChannelNum > 1 时输出。 |
+| SkewRebalanceMaxAssignedTasks | 单个逻辑分区被分配过的最大下游 task 数量。未发生扩写时为 1。仅在 PartType 为 CONNECTOR_SINK_SKEW_HASH_PARTITIONED 且 ChannelNum > 1 时输出。 |
+| SkewRebalanceSpreadPartitionCount | 被扩写到超过 1 个下游 task 的不同逻辑分区数量。仅在 PartType 为 CONNECTOR_SINK_SKEW_HASH_PARTITIONED 且 ChannelNum > 1 时输出。 |
+| SkewRebalanceDataProcessed | 本 BE 共享重均衡器累计观测到的总数据字节数。仅在 PartType 为 CONNECTOR_SINK_SKEW_HASH_PARTITIONED 且 ChannelNum > 1 时输出。 |
 
 #### Exchange Source Operator
 

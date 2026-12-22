@@ -334,11 +334,11 @@ OLAP_SCANオペレーターに似ていますが、Iceberg/Hive/Hudi/Deltaなど
 | OverallTime | 転送プロセス全体の合計時間。つまり、最初のデータパケットの送信から最後のデータパケットの正常受信確認までの時間。 |
 | RpcAvgTime | RPCの平均時間。 |
 | RpcCount | RPCの総数。 |
-| SkewRebalancePassCount | スキューパーティションリバランサーが `connector_sink_skew_rebalance_min_data_processed` を超えた後に実際に実行したリバランスパスの回数。PartType が CONNECTOR_SINK_SKEW_HASH_PARTITIONED の場合にのみ出力されます。 |
-| SkewRebalanceSpreadEvents | リバランサーがホットな論理パーティションに追加のダウンストリームタスクを割り当てた回数。均一なワークロードでは 0 のままになります。PartType が CONNECTOR_SINK_SKEW_HASH_PARTITIONED の場合にのみ出力されます。 |
-| SkewRebalanceMaxAssignedTasks | 単一の論理パーティションに割り当てられたダウンストリームタスクの最大数。分散が発生していない場合は 1 です。PartType が CONNECTOR_SINK_SKEW_HASH_PARTITIONED の場合にのみ出力されます。 |
-| SkewRebalanceSpreadPartitionCount | 複数のダウンストリームタスクに分散された一意の論理パーティション数。PartType が CONNECTOR_SINK_SKEW_HASH_PARTITIONED の場合にのみ出力されます。 |
-| SkewRebalanceDataProcessed | BE 内で共有されるリバランサーがすべてのローカルシンクドライバから観測した累積データ量（バイト単位）。PartType が CONNECTOR_SINK_SKEW_HASH_PARTITIONED の場合にのみ出力されます。 |
+| SkewRebalancePassCount | スキューパーティションリバランサーが `connector_sink_skew_rebalance_min_data_processed` を超えた後に実際に実行したリバランスパスの回数。PartType が CONNECTOR_SINK_SKEW_HASH_PARTITIONED かつ ChannelNum > 1 の場合にのみ出力されます。 |
+| SkewRebalanceSpreadEvents | リバランサーがホットな論理パーティションに追加のダウンストリームタスクを割り当てた回数。均一なワークロードでは 0 のままになります。PartType が CONNECTOR_SINK_SKEW_HASH_PARTITIONED かつ ChannelNum > 1 の場合にのみ出力されます。 |
+| SkewRebalanceMaxAssignedTasks | 単一の論理パーティションに割り当てられたダウンストリームタスクの最大数。分散が発生していない場合は 1 です。PartType が CONNECTOR_SINK_SKEW_HASH_PARTITIONED かつ ChannelNum > 1 の場合にのみ出力されます。 |
+| SkewRebalanceSpreadPartitionCount | 複数のダウンストリームタスクに分散された一意の論理パーティション数。PartType が CONNECTOR_SINK_SKEW_HASH_PARTITIONED かつ ChannelNum > 1 の場合にのみ出力されます。 |
+| SkewRebalanceDataProcessed | BE 内で共有されるリバランサーがすべてのローカルシンクドライバから観測した累積データ量（バイト単位）。PartType が CONNECTOR_SINK_SKEW_HASH_PARTITIONED かつ ChannelNum > 1 の場合にのみ出力されます。 |
 
 #### エクスチェンジソースオペレーター
 

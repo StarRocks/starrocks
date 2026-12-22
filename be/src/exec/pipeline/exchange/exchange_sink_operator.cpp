@@ -28,7 +28,6 @@
 #include "common/brpc/brpc_stub_cache.h"
 #include "common/brpc/internal_service_recoverable_stub.h"
 #include "common/config_compression_fwd.h"
-#include "common/config_connector_sink_fwd.h"
 #include "common/config_exec_flow_fwd.h"
 #include "common/config_network_fwd.h"
 #include "common/system/backend_options.h"
@@ -530,10 +529,8 @@ ExchangeSinkOperator::ExchangeSinkOperator(
 
     if (_part_type == TPartitionType::CONNECTOR_SINK_SKEW_HASH_PARTITIONED && _channels.size() > 1) {
         if (shared_skew_rebalancer == nullptr) {
-            shared_skew_rebalancer = std::make_shared<SharedSkewedPartitionRebalancer>(
-                    static_cast<int32_t>(_channels.size()),
-                    std::max<int64_t>(1, config::connector_sink_skew_rebalance_min_partition_data_processed),
-                    std::max<int64_t>(1, config::connector_sink_skew_rebalance_min_data_processed));
+            shared_skew_rebalancer =
+                    SharedSkewedPartitionRebalancer::create_from_config(static_cast<int32_t>(_channels.size()));
         }
         _scale_writer_shuffler =
                 std::make_unique<ScaleWriterShuffler>(std::move(shared_skew_rebalancer), _num_shuffles_per_channel,
@@ -882,6 +879,13 @@ size_t ExchangeSinkOperator::num_buffered_shuffle_rows_for_testing() const {
     }
     return num_rows;
 }
+
+size_t ExchangeSinkOperator::num_buffered_shuffle_rows_for_channel_for_testing(size_t channel_idx) const {
+    if (channel_idx >= _channels.size()) {
+        return 0;
+    }
+    return _channels[channel_idx]->num_buffered_rows();
+}
 #endif
 
 void ExchangeSinkOperator::_compute_hash_values_and_bucket_ids() {
@@ -898,6 +902,9 @@ void ExchangeSinkOperator::_compute_hash_values_and_bucket_ids() {
 void ExchangeSinkOperator::update_metrics(RuntimeState* state) {
     if (_driver_sequence == 0) {
         _buffer->update_profile(_unique_metrics.get());
+        if (_scale_writer_shuffler != nullptr) {
+            _scale_writer_shuffler->shared_rebalancer()->update_profile(_unique_metrics.get());
+        }
     }
 }
 
@@ -1084,10 +1091,8 @@ ExchangeSinkOperatorFactory::ExchangeSinkOperatorFactory(
           _output_columns(std::move(output_columns)),
           _bucket_properties(std::move(bucket_properties)) {
     if (_part_type == TPartitionType::CONNECTOR_SINK_SKEW_HASH_PARTITIONED && _destinations.size() > 1) {
-        _skew_rebalancer = std::make_shared<SharedSkewedPartitionRebalancer>(
-                static_cast<int32_t>(_destinations.size()),
-                std::max<int64_t>(1, config::connector_sink_skew_rebalance_min_partition_data_processed),
-                std::max<int64_t>(1, config::connector_sink_skew_rebalance_min_data_processed));
+        _skew_rebalancer =
+                SharedSkewedPartitionRebalancer::create_from_config(static_cast<int32_t>(_destinations.size()));
     }
 }
 

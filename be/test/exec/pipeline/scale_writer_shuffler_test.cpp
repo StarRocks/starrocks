@@ -196,4 +196,57 @@ TEST(ScaleWriterShufflerTest, UpdateProfileAndEmptyChunk) {
     EXPECT_EQ(bytes_counter->value(), 200 * kMB);
 }
 
+TEST(ScaleWriterShufflerTest, MultiPartitionChunkSparseScratchReset) {
+    // Mix a hot partition (p=0 -> task 0) and two cold partitions (p=1 -> task 1, p=2 -> task 2)
+    // in every chunk to verify _touched_partitions sparse scratch reset across consecutive chunks.
+    ScaleWriterShuffler shuffler(4, 120 * kMB, 200 * kMB);
+    constexpr size_t kHotRows = 950;
+    constexpr size_t kColdRows = 25;
+    constexpr size_t kTotalRows = kHotRows + 2 * kColdRows;
+
+    std::vector<uint32_t> hashes;
+    hashes.reserve(kTotalRows);
+    for (size_t i = 0; i < kHotRows; ++i) {
+        hashes.push_back(0);
+    }
+    for (size_t i = 0; i < kColdRows; ++i) {
+        hashes.push_back(1);
+    }
+    for (size_t i = 0; i < kColdRows; ++i) {
+        hashes.push_back(2);
+    }
+    std::vector<uint32_t> channel_ids(kTotalRows, 0);
+
+    // Chunk 1 crosses 200 MB -> spreads only hot partition 0 (estimated ~190 MB >= 120 MB).
+    shuffler.exchange_shuffle(channel_ids, hashes, kTotalRows, 200 * kMB);
+    for (size_t i = 0; i < kHotRows; ++i) {
+        EXPECT_EQ(channel_ids[i], 0U);
+    }
+    for (size_t i = kHotRows; i < kHotRows + kColdRows; ++i) {
+        EXPECT_EQ(channel_ids[i], 1U);
+    }
+    for (size_t i = kHotRows + kColdRows; i < kTotalRows; ++i) {
+        EXPECT_EQ(channel_ids[i], 2U);
+    }
+
+    // Subsequent chunks: hot partition rotates across 2 channels while cold partitions stay pinned to 1 and 2.
+    std::set<uint32_t> hot_channels;
+    for (int c = 0; c < 4; ++c) {
+        shuffler.exchange_shuffle(channel_ids, hashes, kTotalRows, 1 * kMB);
+        uint32_t hot_ch = channel_ids[0];
+        for (size_t i = 0; i < kHotRows; ++i) {
+            EXPECT_EQ(channel_ids[i], hot_ch);
+        }
+        for (size_t i = kHotRows; i < kHotRows + kColdRows; ++i) {
+            EXPECT_EQ(channel_ids[i], 1U);
+        }
+        for (size_t i = kHotRows + kColdRows; i < kTotalRows; ++i) {
+            EXPECT_EQ(channel_ids[i], 2U);
+        }
+        hot_channels.insert(hot_ch);
+    }
+    EXPECT_EQ(hot_channels.size(), 2);
+    EXPECT_EQ(shuffler.shared_rebalancer()->metrics().spread_partition_count, 1);
+}
+
 } // namespace starrocks::pipeline

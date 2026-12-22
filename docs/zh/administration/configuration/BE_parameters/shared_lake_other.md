@@ -978,7 +978,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 类型：Int64
 - 单位：字节
 - 是否动态：是
-- 描述：外表写入倾斜分区重均衡器（SkewedPartitionRebalancer）的全局触发阈值。单 BE 上距上次 rebalance pass 累计处理的字节数达到该值后，才会执行下一次 rebalance 检查。跨过该阈值仅触发检查，单个分区是否扩写仍由 `connector_sink_skew_rebalance_min_partition_data_processed` 与节点负载倾斜度共同决定。默认 200 MB。仅在 FE 执行计划下发 `CONNECTOR_SINK_SKEW_HASH_PARTITIONED` 分区类型时生效。
+- 描述：外表写入倾斜分区重均衡器（SkewedPartitionRebalancer）的全局触发阈值。单 BE 上距上次 rebalance pass 累计处理的字节数达到该值后，才会执行下一次 rebalance 检查（运行时生效值不低于 `connector_sink_skew_rebalance_min_partition_data_processed`）。跨过该阈值仅触发检查，单个分区是否扩写仍由 `connector_sink_skew_rebalance_min_partition_data_processed` 与节点负载倾斜度共同决定。默认 200 MB。仅在 FE 执行计划下发 `CONNECTOR_SINK_SKEW_HASH_PARTITIONED` 分区类型时生效。
 - 引入版本：v4.2.1
 
 ### connector_sink_skew_rebalance_min_partition_data_processed
