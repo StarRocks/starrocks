@@ -41,9 +41,25 @@ execute p_no_hint using @n;
 3
 4
 -- !result
+prepare p_mode_text from select /*+ SET_VAR(sql_mode=0) */ generate_series, count(*) from table(generate_series(1, 1));
+-- result:
+-- !result
+execute p_mode_text;
+-- result:
+1	1
+-- !result
+prepare p_mode_quoted from 'select /*+ SET_VAR(sql_mode=0) */ generate_series, count(*) from table(generate_series(1, 1))';
+-- result:
+-- !result
+execute p_mode_quoted;
+-- result:
+1	1
+-- !result
 CLEANUP {
     deallocate prepare p_text;
     deallocate prepare p_quoted;
     deallocate prepare p_no_param;
     deallocate prepare p_no_hint;
+    deallocate prepare p_mode_text;
+    deallocate prepare p_mode_quoted;
 } END CLEANUP

@@ -228,4 +228,26 @@ public class PreparedStmtTest{
             Assertions.assertEquals(List.of("7 true", "7 true"), PLANNED_WITH, prepare);
         }
     }
+
+    @Test
+    public void testPrepareAnalyzesWithSetVarHints() throws Exception {
+        ctx.setThreadLocalInfo();
+        long sessionSqlMode = ctx.getSessionVariable().getSqlMode();
+        String query = "select %s c1, c2, count(*) from demo.prepare_stmt group by c1";
+        // Without ONLY_FULL_GROUP_BY the analyzer accepts c2, which is neither grouped nor aggregated.
+        String hinted = String.format(query, "/*+ SET_VAR(sql_mode=0) */");
+        for (String prepare : List.of(hinted, "'" + hinted + "'", hinted + " having c1 > ?")) {
+            run("PREPARE stmt_mode FROM " + prepare);
+            Assertions.assertFalse(ctx.getState().isError(), prepare + ": " + ctx.getState().getErrorMessage());
+            Assertions.assertEquals(sessionSqlMode, ctx.getSessionVariable().getSqlMode(), prepare);
+        }
+
+        run("PREPARE stmt_mode FROM " + String.format(query, ""));
+        Assertions.assertTrue(ctx.getState().isError());
+
+        run("PREPARE stmt_mode FROM 'select /*+ SET_VAR(query_timeout=abc) */ 1'");
+        Assertions.assertTrue(ctx.getState().isError());
+        Assertions.assertTrue(ctx.getState().getErrorMessage().contains("query_timeout"),
+                ctx.getState().getErrorMessage());
+    }
 }

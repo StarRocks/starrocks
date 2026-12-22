@@ -11,9 +11,16 @@ execute p_no_param;
 -- the hint ends with the EXECUTE it belongs to
 prepare p_no_hint from select generate_series from table(generate_series(1, 5)) where generate_series <= ? order by 1;
 execute p_no_hint using @n;
+-- PREPARE analyzes the query with its hints too: this one is valid only without ONLY_FULL_GROUP_BY
+prepare p_mode_text from select /*+ SET_VAR(sql_mode=0) */ generate_series, count(*) from table(generate_series(1, 1));
+execute p_mode_text;
+prepare p_mode_quoted from 'select /*+ SET_VAR(sql_mode=0) */ generate_series, count(*) from table(generate_series(1, 1))';
+execute p_mode_quoted;
 CLEANUP {
     deallocate prepare p_text;
     deallocate prepare p_quoted;
     deallocate prepare p_no_param;
     deallocate prepare p_no_hint;
+    deallocate prepare p_mode_text;
+    deallocate prepare p_mode_quoted;
 } END CLEANUP

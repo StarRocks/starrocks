@@ -1054,6 +1054,9 @@ public class StmtExecutor {
             context.getState().setIsQuery(context.isQueryStmt(parsedStmt));
             if (parsedStmt.isExistQueryScopeHint()) {
                 processQueryScopeHint();
+            } else if (parsedStmt instanceof PrepareStmt) {
+                // The user variables of the hints are left to EXECUTE, which computes them when the statement runs.
+                processQueryScopeSetVarHint();
             }
 
             // set warehouse for auditLog
@@ -1542,6 +1545,10 @@ public class StmtExecutor {
 
     private Map<String, String> collectQueryScopeSetVarHints(StatementBase stmt) {
         Map<String, String> hintSvs = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        if (stmt instanceof PrepareStmt) {
+            // PREPARE analyzes the statement it prepares, so it needs the session variables that one will run with.
+            stmt = ((PrepareStmt) stmt).getInnerStmt();
+        }
         if (stmt == null || !stmt.isExistQueryScopeHint()) {
             return hintSvs;
         }
