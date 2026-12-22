@@ -31,6 +31,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "base/decimal_types.h"
 #include "base/string/utf8.h"
 #include "base/string/utf8_check.h"
 #include "base/time/timezone_utils.h"
@@ -418,7 +419,7 @@ StatusOr<Conversion> make_conversion(const TypeDescriptor& source, const std::sh
             // FE's ScalarType::matchesType omits casts between DecimalV3 types with the same storage width
             // and scale (e.g. DECIMAL(12,2) + 10.00 -> DECIMAL(13,2) or DECIMAL(14,2) -> DECIMAL(18,2)).
             // Allow differing DecimalV3 precisions when scale matches; append_decimal() enforces target
-            // precision bounds at runtime via arrow::Decimal128::FitsInPrecision().
+            // precision bounds at runtime.
             compatible = decimal.scale() == scale &&
                          (is_decimal_v3 ? precision > 0 : decimal.precision() == precision) &&
                          (source.type != TYPE_DECIMALV2 || scale == DecimalV2Value::SCALE);
@@ -612,8 +613,10 @@ Status append_decimal(const Cell& cell, const Conversion& conversion, arrow::Arr
     switch (conversion.source.type) {
     case TYPE_DECIMAL32: {
         const auto* column = dynamic_cast<const Decimal32Column*>(cell.data);
-        if (column == nullptr || column->scale() != conversion.source.scale ||
-            column->precision() != conversion.source.precision) {
+        // BE decimal arithmetic may produce a physical column with storage-width precision
+        // (e.g. DECIMAL32(9, s)) for a narrower FE declared type. Require matching scale and
+        // validate the actual numeric value against the target precision below.
+        if (column == nullptr || column->scale() != conversion.source.scale || column->precision() <= 0) {
             return Status::InvalidArgument("Source DECIMAL32 physical type/precision/scale mismatch");
         }
         value = column->immutable_data()[cell.row];
@@ -621,8 +624,7 @@ Status append_decimal(const Cell& cell, const Conversion& conversion, arrow::Arr
     }
     case TYPE_DECIMAL64: {
         const auto* column = dynamic_cast<const Decimal64Column*>(cell.data);
-        if (column == nullptr || column->scale() != conversion.source.scale ||
-            column->precision() != conversion.source.precision) {
+        if (column == nullptr || column->scale() != conversion.source.scale || column->precision() <= 0) {
             return Status::InvalidArgument("Source DECIMAL64 physical type/precision/scale mismatch");
         }
         value = column->immutable_data()[cell.row];
@@ -630,8 +632,7 @@ Status append_decimal(const Cell& cell, const Conversion& conversion, arrow::Arr
     }
     case TYPE_DECIMAL128: {
         const auto* column = dynamic_cast<const Decimal128Column*>(cell.data);
-        if (column == nullptr || column->scale() != conversion.source.scale ||
-            column->precision() != conversion.source.precision) {
+        if (column == nullptr || column->scale() != conversion.source.scale || column->precision() <= 0) {
             return Status::InvalidArgument("Source DECIMAL128 physical type/precision/scale mismatch");
         }
         value = column->immutable_data()[cell.row];
@@ -650,11 +651,16 @@ Status append_decimal(const Cell& cell, const Conversion& conversion, arrow::Arr
         break;
     }
     }
-    const arrow::Decimal128 decimal(static_cast<int64_t>(value >> 64), static_cast<uint64_t>(value));
     const auto& target = static_cast<const arrow::Decimal128Type&>(*conversion.target->type());
-    if (!decimal.FitsInPrecision(target.precision())) {
+    DCHECK_GE(target.precision(), 1);
+    DCHECK_LE(target.precision(), decimal_precision_limit<int128_t>);
+    // Check bounds directly in int128_t instead of arrow::Decimal128::FitsInPrecision(),
+    // which overflows on INT128_MIN (-2^127) and erroneously reports that it fits.
+    const int128_t max_value = get_max_decimal<int128_t>(target.precision());
+    if (value < -max_value || value > max_value) {
         return Status::InvalidArgument("Paimon decimal precision overflow");
     }
+    const arrow::Decimal128 decimal(static_cast<int64_t>(value >> 64), static_cast<uint64_t>(value));
     return from_arrow(static_cast<arrow::Decimal128Builder*>(builder)->Append(decimal));
 }
 
