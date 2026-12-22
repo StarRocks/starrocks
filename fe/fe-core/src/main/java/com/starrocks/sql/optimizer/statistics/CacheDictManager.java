@@ -48,6 +48,7 @@ import org.checkerframework.checker.nullness.qual.NonNull;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -533,9 +534,11 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
                         removeGlobalDict(table, columnName);
                         return;
                     }
-                    columnDict.updateVersion(versionTime);
+                    // A load that became visible out of commit order must not move the version back.
+                    long newVersion = Math.max(lastVersion, versionTime);
+                    columnDict.updateVersion(newVersion);
                     LOG.info("update dict for table {} column {} from version {} to {}", tableId, columnName,
-                            lastVersion, versionTime);
+                            lastVersion, newVersion);
                 }
             } catch (Exception e) {
                 LOG.warn(String.format("update dict cache for %d: %s failed", tableId, columnName), e);
@@ -616,19 +619,22 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
         }).flatMap(x -> x.getValue().stream()).toList();
     }
 
-    // Called before a load's partitions become visible on a table whose version time is the commit time
-    // (shared-nothing). Loads can become visible out of commit order, so a dict whose version is not older than
-    // the load's commit time was collected before the load was visible and may lack its values, and the
-    // planner's version check would keep accepting it. A collection still running gets the version of the
-    // table when it started, older than versionTime unless the table already held a load committed no earlier
-    // than this one; only then is it dropped, since its version is not known yet.
+    // Called once a load's partitions are visible: after the dicts it reported invalid are removed, before the ones
+    // it reported valid take its version. A dict is safe only while every load that became visible since it was
+    // collected was checked against it, which a load reports through ValidDictCacheColumns. So every dict of the
+    // table the load did not report valid is dropped, and so is every collection still running, which may or may
+    // not have read the load. When loads become visible in version order the planner's version check would refuse
+    // these dicts at its next lookup anyway. Dropping them here also covers what that check misses: a load that
+    // becomes visible out of commit order (shared-nothing, where the version time is the commit time) and leaves
+    // the table's version time where it was, and an unchecked load followed by a checked one whose version
+    // updateGlobalDict would then give the dict. Not counted toward the thrash guard: a load that was not checked
+    // against a dict says nothing about the column.
     @Override
-    public void removeGlobalDictsNotOlderThan(OlapTable table, long versionTime) {
+    public void removeGlobalDictsNotValidatedBy(OlapTable table, Collection<ColumnId> validColumns) {
         if (GlobalStateMgr.isCheckpointThread()) {
             return;
         }
         long tableId = table.getId();
-        Long tableVersionTime = null;
         // Looked up by the table's own columns, so a publish costs O(columns) whatever else the cache holds. JSON
         // subfield dicts are not looked up: every load drops them anyway (removeGlobalDictForJson).
         for (Column column : table.getFullSchema()) {
@@ -637,21 +643,19 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
             if (future == null) {
                 continue;
             }
-            boolean collectedBeforeTheLoad;
-            if (future.isDone()) {
-                Optional<ColumnDict> dict = future.isCompletedExceptionally() ? Optional.empty() : future.join();
-                collectedBeforeTheLoad = dict.isPresent() && dict.get().getVersion() >= versionTime;
+            String reason;
+            if (!future.isDone()) {
+                reason = "it was being collected";
+            } else if (future.isCompletedExceptionally() || !future.join().isPresent()
+                    || validColumns.contains(column.getColumnId())) {
+                // An empty entry is not used for planning, and hasGlobalDict drops it at the next lookup.
+                continue;
             } else {
-                if (tableVersionTime == null) {
-                    tableVersionTime = table.getGlobalDictVersionTime();
-                }
-                collectedBeforeTheLoad = versionTime <= tableVersionTime;
+                reason = "the load was not checked against it";
             }
-            if (collectedBeforeTheLoad) {
-                LOG.info("remove dict for table:{} column:{} because a load committed at {} became visible after " +
-                        "it was collected", tableId, column.getColumnId(), versionTime);
-                dictStatistics.synchronous().invalidate(columnIdentifier);
-            }
+            LOG.info("remove dict for table:{} column:{} because a load became visible while {}", tableId,
+                    column.getColumnId(), reason);
+            dictStatistics.synchronous().invalidate(columnIdentifier);
         }
     }
 

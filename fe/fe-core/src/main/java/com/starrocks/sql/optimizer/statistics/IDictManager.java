@@ -19,6 +19,7 @@ import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.common.FeConstants;
 
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
@@ -70,9 +71,9 @@ public interface IDictManager {
     default void removeGlobalDictForJson(long tableId, ColumnId columnName) {
     }
 
-    // Drops the table's dicts whose version is not older than versionTime, the commit time of a load about to
-    // become visible on a table whose version time is the commit time (shared-nothing).
-    default void removeGlobalDictsNotOlderThan(OlapTable table, long versionTime) {
+    // Drops the table's dicts that a load which just became visible was not checked against (validColumns are
+    // the ones it reported valid), and the table's collections still running.
+    default void removeGlobalDictsNotValidatedBy(OlapTable table, Collection<ColumnId> validColumns) {
     }
 
     static IDictManager getInstance() {

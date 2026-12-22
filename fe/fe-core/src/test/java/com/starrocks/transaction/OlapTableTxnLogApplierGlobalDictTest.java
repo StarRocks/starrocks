@@ -48,8 +48,9 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 
+// A cached dict is safe only while every load that became visible since it was collected was checked against it.
 // On a shared-nothing table a partition's visible version time is its load's commit time, and loads can become
-// visible out of commit order. A dict collected before such a load was visible must not outlive it.
+// visible out of commit order, so the planner's version check alone does not enforce that.
 public class OlapTableTxnLogApplierGlobalDictTest {
     private static final long DB_ID = 30201L;
     private static final long TABLE_ID = 30202L;
@@ -96,17 +97,30 @@ public class OlapTableTxnLogApplierGlobalDictTest {
         return table.getPartition(partitionId).getDefaultPhysicalPartition();
     }
 
-    // Makes one load into the partition visible, with the version time (the commit time) it was committed at.
-    private void publish(long partitionId, long commitTime) {
+    // One load into the partition, committed at commitTime. A load checked against the dict collected at
+    // dictCollectedVersion reports the column valid; null means it was not checked (no dict cached when planned).
+    private TableCommitInfo load(long partitionId, long commitTime, Long dictCollectedVersion) {
         PhysicalPartition partition = physicalPartition(partitionId);
+        PartitionCommitInfo partitionCommitInfo = dictCollectedVersion == null
+                ? new PartitionCommitInfo(partition.getId(), partition.getVisibleVersion() + 1, commitTime)
+                : new PartitionCommitInfo(partition.getId(), partition.getVisibleVersion() + 1, commitTime,
+                        List.of(), List.of(c1.getColumnId()), List.of(dictCollectedVersion));
+        TableCommitInfo tableCommitInfo = new TableCommitInfo(TABLE_ID);
+        tableCommitInfo.addPartitionCommitInfo(partitionCommitInfo);
+        return tableCommitInfo;
+    }
+
+    // Makes the load visible on this FE, as the leader does at publish.
+    private void publish(long partitionId, long commitTime, Long dictCollectedVersion) {
         TransactionState state = new TransactionState(DB_ID, Lists.newArrayList(TABLE_ID), nextTxnId++, "label",
                 null, TransactionState.LoadJobSourceType.BACKEND_STREAMING, null, 0, 60_000);
         state.setTransactionStatus(TransactionStatus.VISIBLE);
-        PartitionCommitInfo partitionCommitInfo =
-                new PartitionCommitInfo(partition.getId(), partition.getVisibleVersion() + 1, commitTime);
-        TableCommitInfo tableCommitInfo = new TableCommitInfo(TABLE_ID);
-        tableCommitInfo.addPartitionCommitInfo(partitionCommitInfo);
-        new OlapTableTxnLogApplier(table).applyVisibleLog(state, tableCommitInfo, db);
+        new OlapTableTxnLogApplier(table).applyVisibleLog(state, load(partitionId, commitTime, dictCollectedVersion),
+                db);
+    }
+
+    private void publish(long partitionId, long commitTime) {
+        publish(partitionId, commitTime, null);
     }
 
     private AsyncLoadingCache<ColumnIdentifier, Optional<ColumnDict>> cache() {
@@ -124,60 +138,70 @@ public class OlapTableTxnLogApplierGlobalDictTest {
                         versionTime))));
     }
 
+    // What the planner decides, without starting a collection when no dict is cached.
+    private boolean plannerAcceptsTheDict() {
+        return cache().asMap().containsKey(column())
+                && manager.hasGlobalDict(table, c1.getColumnId(), table.getGlobalDictVersionTime());
+    }
+
     @Test
-    public void testALoadVisibleAfterTheDictWasCollectedDropsIt() {
+    public void testAnUncheckedLoadFollowedByACheckedOneDoesNotRevalidateTheDict() {
+        publish(P1, 1000L);
+        cacheDictCollectedAt(1000L);
+
+        // L1 was planned while no dict was cached, so it reports nothing; L2 was checked against the dict and
+        // reports it valid. L2 must not give the dict a version that covers L1, whose values it lacks.
+        publish(P2, 2000L);
+        publish(P1, 3000L, 1000L);
+        Assertions.assertFalse(plannerAcceptsTheDict());
+    }
+
+    @Test
+    public void testALoadCheckedAgainstTheDictKeepsIt() {
+        publish(P1, 1000L);
+        cacheDictCollectedAt(1000L);
+
+        publish(P2, 2000L, 1000L);
+        Assertions.assertTrue(plannerAcceptsTheDict());
+        Assertions.assertEquals(2000L, cache().synchronous().getIfPresent(column()).get().getVersion());
+    }
+
+    @Test
+    public void testAnOutOfOrderLoadNotCheckedAgainstTheDictDropsIt() {
         // L2 into p2, committed at 2000, becomes visible first; the dict is collected at version 2000 without L1.
         publish(P2, 2000L);
-        Assertions.assertEquals(2000L, table.getGlobalDictVersionTime());
         cacheDictCollectedAt(table.getGlobalDictVersionTime());
 
         // L1 into p1, committed earlier at 1000, becomes visible now. The table's version time stays 2000, so the
-        // planner's version check would keep accepting the dict.
+        // planner's version check alone would keep accepting the dict.
         publish(P1, 1000L);
         Assertions.assertEquals(2000L, table.getGlobalDictVersionTime());
         Assertions.assertFalse(cache().asMap().containsKey(column()));
     }
 
     @Test
-    public void testALoadCommittedAtTheDictVersionDropsIt() {
-        publish(P2, 2000L);
-        cacheDictCollectedAt(2000L);
+    public void testAnOutOfOrderLoadCheckedAgainstTheDictDoesNotMoveItsVersionBack() {
+        publish(P1, 1000L);
+        cacheDictCollectedAt(1000L);
 
-        // Committed in the same millisecond as the load the dict saw: the version check cannot tell them apart.
-        publish(P1, 2000L);
-        Assertions.assertFalse(cache().asMap().containsKey(column()));
+        // L1 (committed at 1500) and L2 (2000) were both checked against the dict; L2 becomes visible first.
+        publish(P2, 2000L, 1000L);
+        publish(P1, 1500L, 1000L);
+        Assertions.assertEquals(2000L, cache().synchronous().getIfPresent(column()).get().getVersion());
+        Assertions.assertTrue(plannerAcceptsTheDict());
     }
 
     @Test
-    public void testLoadsVisibleInCommitOrderKeepTheDict() {
+    public void testACollectionRunningWhenALoadBecomesVisibleIsDropped() {
         publish(P2, 2000L);
-        cacheDictCollectedAt(2000L);
-
-        // A later load is caught by the planner's version check, as before: it is not dropped here.
-        publish(P1, 3000L);
-        Assertions.assertTrue(cache().asMap().containsKey(column()));
-        Assertions.assertFalse(manager.hasGlobalDict(table, c1.getColumnId(), table.getGlobalDictVersionTime()));
-    }
-
-    @Test
-    public void testACollectionRunningWhenAnOutOfOrderLoadBecomesVisibleIsDropped() {
-        publish(P2, 2000L);
-        // Its version is only known once it completes, and the table already holds a load committed after L1.
+        // It may or may not have read the load, whichever order the loads became visible in.
         cache().put(column(), new CompletableFuture<>());
+        publish(P1, 3000L);
+        Assertions.assertFalse(cache().asMap().containsKey(column()));
 
+        cache().put(column(), new CompletableFuture<>());
         publish(P1, 1000L);
         Assertions.assertFalse(cache().asMap().containsKey(column()));
-    }
-
-    @Test
-    public void testACollectionRunningWhenALaterLoadBecomesVisibleIsKept() {
-        publish(P2, 2000L);
-        // It started at version 2000 at the latest, older than the load: the version check refuses it later.
-        CompletableFuture<Optional<ColumnDict>> running = new CompletableFuture<>();
-        cache().put(column(), running);
-
-        publish(P1, 3000L);
-        Assertions.assertSame(running, cache().getIfPresent(column()));
     }
 
     @Test
@@ -195,16 +219,12 @@ public class OlapTableTxnLogApplierGlobalDictTest {
     }
 
     private void replayPublish(GlobalTransactionMgr transactionMgr, long partitionId, long commitTime) {
-        PhysicalPartition partition = physicalPartition(partitionId);
         long txnId = nextTxnId++;
         TransactionState state = new TransactionState(DB_ID, Lists.newArrayList(TABLE_ID), txnId, "label-" + txnId,
                 null, TransactionState.LoadJobSourceType.BACKEND_STREAMING, null, 0, 60_000);
         state.setTransactionStatus(TransactionStatus.VISIBLE);
         state.setFinishTime(System.currentTimeMillis());
-        TableCommitInfo tableCommitInfo = new TableCommitInfo(TABLE_ID);
-        tableCommitInfo.addPartitionCommitInfo(
-                new PartitionCommitInfo(partition.getId(), partition.getVisibleVersion() + 1, commitTime));
-        state.putIdToTableCommitInfo(TABLE_ID, tableCommitInfo);
+        state.putIdToTableCommitInfo(TABLE_ID, load(partitionId, commitTime, null));
         transactionMgr.replayUpsertTransactionState(state);
     }
 

@@ -105,18 +105,6 @@ public class OlapTableTxnLogApplier implements TransactionLogApplier {
 
         long maxPartitionVersionTime = -1;
 
-        // A partition's version time here is the commit time, and loads can become visible out of commit order:
-        // drop the dicts collected before this load became visible but versioned no older than it.
-        long minPartitionVersionTime = Long.MAX_VALUE;
-        for (PartitionCommitInfo partitionCommitInfo : commitInfo.getIdToPartitionCommitInfo().values()) {
-            if (table.getPhysicalPartition(partitionCommitInfo.getPhysicalPartitionId()) != null) {
-                minPartitionVersionTime = Math.min(minPartitionVersionTime, partitionCommitInfo.getVersionTime());
-            }
-        }
-        if (minPartitionVersionTime != Long.MAX_VALUE) {
-            IDictManager.getInstance().removeGlobalDictsNotOlderThan(table, minPartitionVersionTime);
-        }
-
         for (PartitionCommitInfo partitionCommitInfo : commitInfo.getIdToPartitionCommitInfo().values()) {
             long partitionId = partitionCommitInfo.getPhysicalPartitionId();
             PhysicalPartition partition = table.getPhysicalPartition(partitionId);
@@ -239,7 +227,14 @@ public class OlapTableTxnLogApplier implements TransactionLogApplier {
             IDictManager.getInstance().removeGlobalDictForJson(tableId, column.getColumnId());
         }
 
-        if (!GlobalStateMgr.isCheckpointThread() && dictCollectedVersions.size() == validDictCacheColumns.size()) {
+        boolean dictVersionsReported = dictCollectedVersions.size() == validDictCacheColumns.size();
+        if (maxPartitionVersionTime != -1) {
+            // Keep only the dicts the load was checked against, which updateGlobalDict gives its version below. A
+            // partition's version time here is the commit time, so loads can become visible out of commit order.
+            IDictManager.getInstance().removeGlobalDictsNotValidatedBy(table,
+                    dictVersionsReported ? validDictCacheColumns : List.of());
+        }
+        if (!GlobalStateMgr.isCheckpointThread() && dictVersionsReported) {
             boolean hasContentIdentities = !dictContentIdentities.isEmpty();
             for (int i = 0; i < validDictCacheColumns.size(); i++) {
                 ColumnId columnName = validDictCacheColumns.get(i);
