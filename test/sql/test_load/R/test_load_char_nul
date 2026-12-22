@@ -255,23 +255,23 @@ use db_${uuid0};
 create table t (id int, c char(4)) duplicate key(id) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
 -- result:
 -- !result
-select (select count(*) from information_schema.be_configs where name = 'enable_check_char_bytes_after_nul') = (select count(*) from information_schema.be_configs where name = 'enable_check_string_lengths'), (select group_concat(distinct value) from information_schema.be_configs where name = 'enable_check_char_bytes_after_nul'), (select count(*) from information_schema.be_configs where name = 'enable_rejected_record_sync') = (select count(*) from information_schema.be_configs where name = 'enable_check_string_lengths'), (select group_concat(distinct value) from information_schema.be_configs where name = 'enable_rejected_record_sync');
+select (select count(*) from information_schema.be_configs where name = 'enable_check_char_bytes_after_nul') = (select count(*) from information_schema.be_configs where name = 'enable_check_string_lengths'), (select group_concat(distinct value) from information_schema.be_configs where name = 'enable_check_char_bytes_after_nul');
 -- result:
-1	false	1	false
+1	false
 -- !result
-shell: if [ "$(${mysql_cmd} -Ne "select (select count(*) from information_schema.be_configs where name in ('enable_check_char_bytes_after_nul', 'enable_rejected_record_sync') and value = 'false') = 2 * (select count(*) from information_schema.be_configs where name = 'enable_check_string_lengths')")" = "1" ]; then touch /tmp/test_char_nul_check_bytes_after_nul_${uuid0} && echo 0; else echo 1; fi
--- result:
-0
-0
--- !result
-shell: if [ -f /tmp/test_char_nul_check_bytes_after_nul_${uuid0} ]; then ${mysql_cmd} -e "update information_schema.be_configs set value = 'true' where name = 'enable_check_char_bytes_after_nul'; update information_schema.be_configs set value = 'true' where name = 'enable_rejected_record_sync'" && echo 0; else echo 1; fi
+shell: if [ "$(${mysql_cmd} -Ne "select (select count(*) from information_schema.be_configs where name = 'enable_check_char_bytes_after_nul' and value = 'false') = (select count(*) from information_schema.be_configs where name = 'enable_check_string_lengths')")" = "1" ]; then touch /tmp/test_char_nul_check_bytes_after_nul_${uuid0} && echo 0; else echo 1; fi
 -- result:
 0
 0
 -- !result
-select (select count(*) from information_schema.be_configs where name = 'enable_check_char_bytes_after_nul') = (select count(*) from information_schema.be_configs where name = 'enable_check_string_lengths'), (select group_concat(distinct value) from information_schema.be_configs where name = 'enable_check_char_bytes_after_nul'), (select count(*) from information_schema.be_configs where name = 'enable_rejected_record_sync') = (select count(*) from information_schema.be_configs where name = 'enable_check_string_lengths'), (select group_concat(distinct value) from information_schema.be_configs where name = 'enable_rejected_record_sync');
+shell: if [ -f /tmp/test_char_nul_check_bytes_after_nul_${uuid0} ]; then ${mysql_cmd} -e "update information_schema.be_configs set value = 'true' where name = 'enable_check_char_bytes_after_nul'" && echo 0; else echo 1; fi
 -- result:
-1	true	1	true
+0
+0
+-- !result
+select (select count(*) from information_schema.be_configs where name = 'enable_check_char_bytes_after_nul') = (select count(*) from information_schema.be_configs where name = 'enable_check_string_lengths'), (select group_concat(distinct value) from information_schema.be_configs where name = 'enable_check_char_bytes_after_nul');
+-- result:
+1	true
 -- !result
 shell: curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "label:sl_${uuid0}" -H "format:json" -H "strip_outer_array:true" -H "max_filter_ratio:0.5" -H "log_rejected_record_num:-1" -d '[{"id": 1, "c": "b\u0000x"}, {"id": 2, "c": "b\u0000\u0000"}]' ${url}/api/db_${uuid0}/t/_stream_load | jq -r '.Status, .NumberLoadedRows, .NumberFilteredRows'
 -- result:
@@ -283,15 +283,6 @@ Success
 select id, hex(c), length(c) from t order by id;
 -- result:
 2	62	1
--- !result
-LOOP {
-  PROPERTY: {"timeout": 110, "interval": 2, "desc": "wait for the rejected record to be synced"}
-  result=select count(*) from _statistics_.rejected_records where target_database = 'db_${uuid0}';
-  CHECK: int(${result}[0][0]) >= 1
-} END LOOP
-select error_message, hex(get_json_string(raw_record, '$._raw')) from _statistics_.rejected_records where target_database = 'db_${uuid0}' and target_table = 't';
--- result:
-CHAR value has non-NUL bytes after a NUL byte. Column: 'c'. Set BE config enable_check_char_bytes_after_nul to false to keep the bytes before the first NUL instead.	312C2762007827
 -- !result
 set enable_insert_strict = true;
 -- result:
@@ -311,7 +302,7 @@ select count(*) from t;
 -- result:
 1
 -- !result
-shell: if [ -f /tmp/test_char_nul_check_bytes_after_nul_${uuid0} ]; then ${mysql_cmd} -e "update information_schema.be_configs set value = 'false' where name = 'enable_check_char_bytes_after_nul'; update information_schema.be_configs set value = 'false' where name = 'enable_rejected_record_sync'" && echo 0; else echo 1; fi
+shell: if [ -f /tmp/test_char_nul_check_bytes_after_nul_${uuid0} ]; then ${mysql_cmd} -e "update information_schema.be_configs set value = 'false' where name = 'enable_check_char_bytes_after_nul'" && echo 0; else echo 1; fi
 -- result:
 0
 0
@@ -321,6 +312,6 @@ select distinct value from information_schema.be_configs where name = 'enable_ch
 false
 -- !result
 CLEANUP {
-shell: if [ -f /tmp/test_char_nul_check_bytes_after_nul_${uuid0} ]; then ${mysql_cmd} -e "update information_schema.be_configs set value = 'false' where name = 'enable_check_char_bytes_after_nul'; update information_schema.be_configs set value = 'false' where name = 'enable_rejected_record_sync'" && rm -f /tmp/test_char_nul_check_bytes_after_nul_${uuid0}; fi
+shell: if [ -f /tmp/test_char_nul_check_bytes_after_nul_${uuid0} ]; then ${mysql_cmd} -e "update information_schema.be_configs set value = 'false' where name = 'enable_check_char_bytes_after_nul'" && rm -f /tmp/test_char_nul_check_bytes_after_nul_${uuid0}; fi
 drop database if exists db_${uuid0} force;
 } END CLEANUP

@@ -34,11 +34,7 @@
 
 #include "exec/tablet_sink.h"
 
-<<<<<<< HEAD:be/src/exec/tablet_sink.cpp
-=======
-#include <boost/algorithm/string/predicate.hpp>
 #include <cstring>
->>>>>>> 8a31ff5 ([BugFix] Cut CHAR values at their first NUL before a load routes and sorts them (#87663)):be/src/data_sink/tablet/olap_table_sink.cpp
 #include <memory>
 #include <numeric>
 #include <sstream>
@@ -1141,8 +1137,7 @@ void OlapTableSink::_validate_data(RuntimeState* state, Chunk* chunk, bool check
                                 std::string error_msg = strings::Substitute(
                                         "String (length=$0) is too long. The max length of '$1' is $2",
                                         binary->get_slice(j).size, desc->col_name(), desc->type().len);
-                                LoadPathStateHelper::append_rejected_record_to_file(
-                                        state, chunk->rebuild_csv_row(j, ","), error_msg, "");
+                                state->append_rejected_record_to_file(chunk->rebuild_csv_row(j, ","), error_msg, "");
                             }
                         }
                     }
@@ -1150,8 +1145,7 @@ void OlapTableSink::_validate_data(RuntimeState* state, Chunk* chunk, bool check
             }
             // Every reader of a CHAR column returns its value cut at the first NUL. A value with other bytes after
             // that NUL would lose them, so the row fails instead. Runs after the length check, which keeps its
-            // message for a value that fails both, and checks only rows still OK: never a NULL cell, nor the cell of
-            // a column that a flexible partial update row omits.
+            // message for a value that fails both, and checks only rows still OK: never a NULL cell.
             if (check_char_bytes_after_nul && desc->type().type == TYPE_CHAR) {
                 const auto* binary = down_cast<const BinaryColumn*>(ColumnHelper::get_data_column(column));
                 for (size_t j = 0; j < num_rows; ++j) {
@@ -1166,19 +1160,11 @@ void OlapTableSink::_validate_data(RuntimeState* state, Chunk* chunk, bool check
                         LOG(INFO) << error_msg;
 #else
                         if (!state->has_reached_max_error_msg_num()) {
-                            LoadPathStateHelper::append_error_msg_to_file(state, chunk->debug_row(j), error_msg);
+                            state->append_error_msg_to_file(chunk->debug_row(j), error_msg);
                         }
 #endif
                         if (state->enable_log_rejected_record()) {
-<<<<<<< HEAD:be/src/exec/tablet_sink.cpp
-                            std::string error_msg =
-                                    strings::Substitute("String (length=$0) is too long. The max length of '$1' is $2",
-                                                        binary->get_slice(j).size, desc->col_name(), desc->type().len);
                             state->append_rejected_record_to_file(chunk->rebuild_csv_row(j, ","), error_msg, "");
-=======
-                            LoadPathStateHelper::append_rejected_record_to_file(state, chunk->rebuild_csv_row(j, ","),
-                                                                                error_msg, "");
->>>>>>> 8a31ff5 ([BugFix] Cut CHAR values at their first NUL before a load routes and sorts them (#87663)):be/src/data_sink/tablet/olap_table_sink.cpp
                         }
                     }
                 }
@@ -1234,36 +1220,6 @@ void OlapTableSink::_validate_data(RuntimeState* state, Chunk* chunk, bool check
     }
 }
 
-<<<<<<< HEAD:be/src/exec/tablet_sink.cpp
-=======
-namespace {
-// Pad each CHAR value to a fixed `len`, writing into the pre-zeroed `new_bytes`.
-// When the null ratio is high enough to pay for the per-row branch, null rows skip
-// the memcpy entirely: their padding is already correct because the buffer is zeroed.
-void pad_char_values(const Offsets& offset, const Bytes& bytes, uint32_t len, size_t num_rows, const uint8_t* null_data,
-                     Bytes& new_bytes) {
-    size_t from = 0;
-    offset.visit_storage([&](const auto& offsets_buf) {
-        const auto* __restrict offset_data = offsets_buf.data();
-        if (null_data != nullptr && SIMD::count_nonzero(null_data, num_rows) > num_rows / 8) {
-            for (size_t j = 0; j < num_rows; ++j) {
-                if (!null_data[j]) {
-                    size_t copy_data_len = std::min<size_t>(len, offset_data[j + 1] - offset_data[j]);
-                    strings::memcpy_inlined(new_bytes.data() + from, bytes.data() + offset_data[j], copy_data_len);
-                }
-                from += len;
-            }
-        } else {
-            for (size_t j = 0; j < num_rows; ++j) {
-                size_t copy_data_len = std::min<size_t>(len, offset_data[j + 1] - offset_data[j]);
-                strings::memcpy_inlined(new_bytes.data() + from, bytes.data() + offset_data[j], copy_data_len);
-                from += len;
-            }
-        }
-    });
-}
-} // namespace
-
 size_t first_nul_offset(const Slice& value) {
     // The data pointer of an empty slice may be null.
     if (value.size == 0) {
@@ -1309,11 +1265,8 @@ ColumnPtr cut_char_values_at_nul(const ColumnPtr& column, bool check_bytes_after
 }
 
 void OlapTableSink::_cut_char_values_at_nul(Chunk* chunk, bool check_char_bytes_after_nul) {
-    const bool all_slots = !_flexible_partial_update || _flexible_chunk_slots.empty();
-    const auto& slots = _output_tuple_desc->slots();
-    for (size_t slot_index = 0; slot_index < slots.size(); ++slot_index) {
-        SlotDescriptor* desc = slots[slot_index];
-        if (desc->type().type == TYPE_CHAR && (all_slots || _flexible_chunk_slots[slot_index])) {
+    for (SlotDescriptor* desc : _output_tuple_desc->slots()) {
+        if (desc->type().type == TYPE_CHAR) {
             const ColumnPtr& column = chunk->get_column_by_slot_id(desc->id());
             ColumnPtr cut = cut_char_values_at_nul(column, check_char_bytes_after_nul);
             if (cut.get() != column.get()) {
@@ -1323,7 +1276,6 @@ void OlapTableSink::_cut_char_values_at_nul(Chunk* chunk, bool check_char_bytes_
     }
 }
 
->>>>>>> 8a31ff5 ([BugFix] Cut CHAR values at their first NUL before a load routes and sorts them (#87663)):be/src/data_sink/tablet/olap_table_sink.cpp
 void OlapTableSink::_padding_char_column(Chunk* chunk) {
     size_t num_rows = chunk->num_rows();
     for (auto desc : _output_tuple_desc->slots()) {

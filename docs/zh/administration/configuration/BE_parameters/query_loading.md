@@ -780,8 +780,6 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：控制 random bucketing 大小检查在 Lake metadata 缓存未命中时是否允许回退到对象存储 LIST。`true` 表示回退到 LIST 元数据文件计算 base size（历史行为、估算更准确）；`false` 表示跳过 LIST，直接使用 `base_size = 0`，可减少 LIST object 请求，但因大小估算精度下降，可能使 immutable 标记稍晚触发。
 - 引入版本：4.1.0, 4.0.7, 3.5.15
 
-<<<<<<< HEAD
-=======
 ### enable_check_char_bytes_after_nul
 
 - 默认值：false
@@ -791,16 +789,6 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：CHAR 值的第一个 NUL 字节（0x00）之后如果还有非 NUL 字节（例如 `'b\0x'`），导入时是否拒绝该行。CHAR 值到第一个 NUL 字节为止。取值为 `false` 时，导入只保留第一个 NUL 之前的字节，丢弃其后的字节。取值为 `true` 时，这样的行作为错误数据被过滤，导入是否失败由 `max_filter_ratio` 决定（INSERT 由 `enable_insert_strict` 和 `insert_max_filter_ratio` 决定）。第一个 NUL 之后全是 NUL 字节的值，只要不超过列长，无论该参数为 `true` 还是 `false` 都能正常导入，这些 NUL 字节会被丢弃。该参数作用于 INSERT、Stream Load、Broker Load、Routine Load、`FILES()` 和 Pipe，不作用于 Spark Load。各 BE 和 CN 分别使用自己的取值。修改后对之后校验的数据生效，因此修改时正在运行的导入，可能一部分数据按旧值校验，其余按新值校验。向正在进行在线优化（FE 配置项 `enable_online_optimize_table`）的表导入数据时，请勿修改此参数。在线优化期间，导入会把每一行同时写入表和优化作业的临时分区，两边的结果可能不一致：导入运行期间修改此参数，同一行可能在一边被拒绝、在另一边被写入；`enable_check_string_lengths` 为 `false` 时，被拒绝的行如果 CHAR 值超过列长，仍可能被写入临时分区。
 - 引入版本：-
 
-### enable_simd_csv
-
-- 默认值：true
-- 类型：Boolean
-- 单位：-
-- 是否动态：是
-- 描述：CSV 读取器将 CSV 数据的行拆分为字段时是否使用 SIMD 指令。该参数只影响 CSV 数据的解析速度，取 `true` 或 `false` 解析出的行相同。修改后对之后打开的数据文件和 Stream Load 作业生效。
-- 引入版本：-
-
->>>>>>> 8a31ff5 ([BugFix] Cut CHAR values at their first NUL before a load routes and sorts them (#87663))
 ### enable_stream_load_verbose_log
 
 - 默认值：false
