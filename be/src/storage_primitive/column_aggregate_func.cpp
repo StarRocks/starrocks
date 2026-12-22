@@ -165,7 +165,6 @@ struct ColumnRefState {
     }
 };
 
-// Array/Map/Struct/Json
 template <typename ColumnType>
 class ReplaceAggregator<ColumnType, ColumnRefState> final : public ValueColumnAggregator<ColumnType, ColumnRefState> {
 public:
@@ -187,7 +186,16 @@ public:
         }
     }
 
-    bool need_deep_copy() const override { return true; }
+    void preserve_source_value() override {
+        auto& state = this->data();
+        if (state.column.get() != this->_source_column.get()) {
+            return;
+        }
+        auto owned = state.column->clone_empty();
+        owned->append(*state.column, state.row, 1);
+        state.column = std::move(owned);
+        state.row = 0;
+    }
 };
 
 class ReplaceNullableColumnAggregator final : public ValueColumnAggregatorBase {
@@ -306,8 +314,6 @@ public:
     void aggregate_batch_impl(int start, int end, const ColumnPtr& input) override {
         _agg_func->merge_batch_single_state(_func_ctx, _state, input.get(), start, end - start);
     }
-
-    bool need_deep_copy() const override { return false; };
 
     void aggregate_values(int start, int nums, const uint32* aggregate_loops, bool previous_neq) override {
         if (nums <= 0) {
