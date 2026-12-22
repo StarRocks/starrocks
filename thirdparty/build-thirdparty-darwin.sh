@@ -2417,9 +2417,6 @@ build_formula_streamvbyte() {
     prefix="$(formula_prefix streamvbyte)"
     link_children_if_missing "${prefix}/include" "${TP_INCLUDE_DIR}"
     link_matching_if_missing "${TP_INSTALL_DIR}/lib" "${prefix}/lib/libstreamvbyte.a" "${prefix}/lib/libstreamvbyte"*.dylib
-    if [[ -e "${TP_INSTALL_DIR}/lib/libstreamvbyte.a" || -L "${TP_INSTALL_DIR}/lib/libstreamvbyte.a" ]]; then
-        ln -sf libstreamvbyte.a "${TP_INSTALL_DIR}/lib/libstreamvbyte_static.a"
-    fi
     sync_lib64_links
 }
 
@@ -2429,7 +2426,6 @@ build_streamvbyte() {
           -f "${TP_INCLUDE_DIR}/streamvbyte.h" &&
           ! -L "${TP_INCLUDE_DIR}/streamvbyte.h" ]] &&
        grep -q "streamvbyte_decode_unpadded" "${TP_INCLUDE_DIR}/streamvbyte.h"; then
-        ln -sf libstreamvbyte.a "${TP_INSTALL_DIR}/lib/libstreamvbyte_static.a"
         sync_lib64_links
         return 0
     fi
@@ -2456,7 +2452,6 @@ build_streamvbyte() {
           "${TP_INSTALL_DIR}/lib/libstreamvbyte"*.a "${TP_INSTALL_DIR}/lib/libstreamvbyte"*.dylib
     "${BUILD_SYSTEM}" install
     safe_remove_glob "${TP_INSTALL_DIR}/lib64/libstreamvbyte"*.dylib "${TP_INSTALL_DIR}/lib/libstreamvbyte"*.dylib
-    ln -sf libstreamvbyte.a "${TP_INSTALL_DIR}/lib/libstreamvbyte_static.a"
     sync_lib64_links
 }
 

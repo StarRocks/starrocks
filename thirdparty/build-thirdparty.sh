@@ -1607,9 +1607,8 @@ build_streamvbyte() {
         -DSTREAMVBYTE_ENABLE_EXAMPLES=OFF
 
     ${BUILD_SYSTEM} -j$PARALLEL
-    rm -f $TP_INSTALL_DIR/lib/libstreamvbyte.so*
+    rm -f $TP_INSTALL_DIR/lib/libstreamvbyte.so* $TP_INSTALL_DIR/lib/libstreamvbyte_static.a
     ${BUILD_SYSTEM} install
-    ln -sf libstreamvbyte.a $TP_INSTALL_DIR/lib/libstreamvbyte_static.a
 }
 
 # jansson
