@@ -36,12 +36,7 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.utils.JsonSerdeUtil;
 
 import java.util.ArrayList;
-<<<<<<< HEAD
-=======
 import java.util.Collection;
-import java.util.Collections;
-import java.util.EnumSet;
->>>>>>> cb11711 ([Refactor] Replace table-type checks in statistics with table capabilities and per-connector collect traits (#87818))
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
