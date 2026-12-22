@@ -34,6 +34,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
@@ -157,7 +158,12 @@ private:
 
         const size_t idx = shard_index();
         std::lock_guard<std::mutex> lock(_shards[idx].mu);
-        _shards[idx].contexts.emplace_back(std::move(ptr));
+        try {
+            _shards[idx].contexts.emplace_back(std::move(ptr));
+        } catch (const std::bad_alloc&) {
+            // Never let allocation failure escape ReturnToPoolDeleter (noexcept);
+            // emplace_back gives the strong guarantee so ptr is destroyed on exit.
+        }
     }
 
     Creator _creator;
