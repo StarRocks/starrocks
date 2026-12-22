@@ -36,6 +36,9 @@ public class MatchGinPropertiesTest extends PlanTestBase {
         starRocksAssert.withTable("CREATE TABLE gin_docs_std (k INT, content VARCHAR(200), " +
                 "INDEX gin_content(content) USING GIN(\"parser\"=\"standard\",\"imp_lib\"=\"clucene\")) " +
                 "DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES(\"replication_num\"=\"1\")");
+        starRocksAssert.withTable("CREATE TABLE gin_docs2 (k INT, content VARCHAR(200), " +
+                "INDEX gin_content(content) USING GIN(\"parser\"=\"english\",\"imp_lib\"=\"builtin\")) " +
+                "DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES(\"replication_num\"=\"1\")");
         starRocksAssert.withTable("CREATE TABLE gin_tags (k INT, tag INT) " +
                 "DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES(\"replication_num\"=\"1\")");
     }
@@ -166,6 +169,64 @@ public class MatchGinPropertiesTest extends PlanTestBase {
         // An aggregate output is not a base column: no properties are attached and nothing is rejected here.
         String thrift = getThriftPlan("SELECT * FROM (SELECT k, max(content) AS c FROM gin_docs GROUP BY k) t " +
                 "WHERE c MATCH 'fox'");
+        Assertions.assertFalse(thrift.contains("match_gin_properties:"), thrift);
+    }
+
+    @Test
+    public void testMatchInProjectionOverUnionGetsTheBranchesGinProperties() throws Exception {
+        for (String union : new String[] {"UNION ALL", "UNION"}) {
+            String thrift = getThriftPlan("SELECT k, content MATCH_PHRASE 'quick fox' FROM (SELECT k, content " +
+                    "FROM gin_docs " + union + " SELECT k, content FROM gin_docs2) u");
+            Assertions.assertEquals(1, count(thrift, "match_gin_properties:"), thrift);
+            Assertions.assertTrue(thrift.contains("parser=english"), thrift);
+        }
+    }
+
+    @Test
+    public void testMatchAboveJoinOverUnionGetsTheBranchesGinProperties() throws Exception {
+        String sql = "SELECT u.k FROM (SELECT k, content FROM gin_docs UNION ALL SELECT k, content FROM gin_docs2) u " +
+                "JOIN gin_tags t ON u.k = t.k WHERE u.content MATCH 'fox' OR t.tag = 20";
+        String thrift = getThriftPlan(sql);
+        Assertions.assertEquals(1, count(thrift, "match_gin_properties:"), thrift);
+        Assertions.assertTrue(thrift.contains("parser=english"), thrift);
+    }
+
+    @Test
+    public void testMatchInProjectionOverReusedCteGetsGinProperties() throws Exception {
+        double reuseRatio = connectContext.getSessionVariable().getCboCTERuseRatio();
+        connectContext.getSessionVariable().setCboCTERuseRatio(0);
+        try {
+            String sql = "WITH c AS (SELECT k, content FROM gin_docs) " +
+                    "SELECT a.k, a.content MATCH_ANY 'fox dog' FROM c a JOIN c b ON a.k = b.k";
+            assertContains(getFragmentPlan(sql), "MultiCastDataSinks");
+            String thrift = getThriftPlan(sql);
+            Assertions.assertEquals(1, count(thrift, "match_gin_properties:"), thrift);
+            Assertions.assertTrue(thrift.contains("parser=english"), thrift);
+        } finally {
+            connectContext.getSessionVariable().setCboCTERuseRatio(reuseRatio);
+        }
+    }
+
+    @Test
+    public void testMatchOverUnionOfDifferentIndexesIsRejected() {
+        // Pushed down to the scans, each branch uses its own index; above the UNION one tokenizer must fit all rows.
+        SemanticException e = Assertions.assertThrows(SemanticException.class,
+                () -> getThriftPlan("SELECT content MATCH 'fox' FROM (SELECT content FROM gin_docs UNION ALL " +
+                        "SELECT content FROM gin_docs_std) u"));
+        Assertions.assertTrue(e.getMessage().contains("MATCH on 'content' reads columns whose GIN indexes " +
+                "tokenize differently"), e.getMessage());
+
+        e = Assertions.assertThrows(SemanticException.class,
+                () -> getThriftPlan("SELECT content MATCH 'fox' FROM (SELECT content FROM gin_docs UNION ALL " +
+                        "SELECT plain FROM gin_docs) u"));
+        Assertions.assertTrue(e.getMessage().contains("MATCH requires a GIN index on column 'plain'"), e.getMessage());
+    }
+
+    @Test
+    public void testMatchOverUnionWithComputedBranchIsLeftAsIs() throws Exception {
+        // A branch that does not read a column: the MATCH is not traced to scans alone and gets no properties.
+        String thrift = getThriftPlan("SELECT content MATCH 'fox' FROM (SELECT content FROM gin_docs UNION ALL " +
+                "SELECT 'quick fox') u");
         Assertions.assertFalse(thrift.contains("match_gin_properties:"), thrift);
     }
 }

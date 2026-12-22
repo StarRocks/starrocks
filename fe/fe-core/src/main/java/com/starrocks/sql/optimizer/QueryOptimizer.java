@@ -112,6 +112,7 @@ import com.starrocks.sql.optimizer.rule.tree.AIQuantifiedApplyLoweringRule;
 import com.starrocks.sql.optimizer.rule.tree.AddIndexOnlyPredicateRule;
 import com.starrocks.sql.optimizer.rule.tree.ApplyMinMaxStatisticRule;
 import com.starrocks.sql.optimizer.rule.tree.ApplyTuningGuideRule;
+import com.starrocks.sql.optimizer.rule.tree.BindMatchGinPropertiesRule;
 import com.starrocks.sql.optimizer.rule.tree.CloneDuplicateColRefRule;
 import com.starrocks.sql.optimizer.rule.tree.DataCachePopulateRewriteRule;
 import com.starrocks.sql.optimizer.rule.tree.EliminateOveruseColumnAccessPathRule;
@@ -1077,6 +1078,10 @@ public class QueryOptimizer extends Optimizer {
                                               OptExpression result) {
         Preconditions.checkState(result.getOp().isPhysical());
         int planCount = result.getPlanCount();
+
+        // Before any rule reshapes the plan (dictionary decoding, late materialization): traces MATCH columns
+        // down to the columns they are scanned from.
+        result = new BindMatchGinPropertiesRule().rewrite(result, rootTaskContext);
 
         // Since there may be many different plans in the logic phase, it's possible
         // that this switch can't turned on after logical optimization, so we only determine
