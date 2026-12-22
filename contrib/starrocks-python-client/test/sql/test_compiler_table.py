@@ -359,6 +359,26 @@ class CreateTableCompileTest(fixtures.TestBase, AssertsCompiledSQL):
             ")",
         )
 
+    def test_bool_properties(self):
+        tbl = Table(
+            "props_bool_tbl",
+            MetaData(),
+            Column("k1", Integer),
+            starrocks_properties={"flag": True, "other": False},
+            starrocks_distributed_by="HASH(k1)",
+        )
+        self.assert_compile(
+            CreateTable(tbl),
+            "CREATE TABLE props_bool_tbl ("
+            "    k1 INTEGER"
+            ")"
+            "DISTRIBUTED BY HASH(k1)"
+            "PROPERTIES("
+            '    "flag"="true",'
+            '    "other"="false"'
+            ")",
+        )
+
     def test_comprehensive_table(self):
         tbl = Table(
             "comprehensive_table",
