@@ -43,6 +43,8 @@
 #include "column/chunk.h"
 #include "column/column.h"
 #include "column/column_helper.h"
+#include "column/const_column.h"
+#include "column/geo_column.h"
 #include "column/nullable_column.h"
 #include "column/vectorized_fwd.h"
 #include "common/config_diagnostic_fwd.h"
@@ -55,6 +57,7 @@
 #include "compute_env/load_path/rejected_record_writer.h"
 #include "data_sink/tablet/leader_rpc_retry.h"
 #include "data_sink/tablet/tablet_sink_index_channel.h"
+#include "data_sink/tablet/tablet_sink_sender.h"
 #include "exec/exec_env.h"
 #include "exprs/expr_executor.h"
 #include "gen_cpp/internal_service.pb.h"
@@ -66,6 +69,7 @@
 #include "storage_primitive/tablet_info.h"
 #include "testutil/exprs_test_helper.h"
 #include "types/decimalv2_value.h"
+#include "types/geo_wkb.h"
 
 namespace starrocks {
 
@@ -3059,6 +3063,296 @@ TEST(LeaderRpcRetryTest, backs_off_on_the_default_clock_within_the_budget) {
     EXPECT_GE(attempts, 3);
     EXPECT_GE(MonotonicMillis() - start_ms, 200);
     EXPECT_EQ(TStatusCode::SERVICE_UNAVAILABLE, result.status.status_code);
+}
+
+namespace {
+
+void put_geo_u32(std::string& bytes, uint32_t value, bool little) {
+    for (size_t i = 0; i < sizeof(value); ++i) {
+        const size_t index = little ? i : sizeof(value) - 1 - i;
+        bytes.push_back(static_cast<char>(value >> (index * 8)));
+    }
+}
+
+std::string geo_input(uint32_t type, bool little, uint32_t line_points = 2) {
+    std::string bytes(1, static_cast<char>(little));
+    put_geo_u32(bytes, type, little);
+    constexpr size_t kXyBytes = 2 * sizeof(double);
+    switch (type) {
+    case 1:
+        bytes.append(kXyBytes, '\0');
+        break;
+    case 2:
+        put_geo_u32(bytes, line_points, little);
+        bytes.append(kXyBytes * line_points, '\0');
+        break;
+    case 3:
+        put_geo_u32(bytes, 1, little);
+        put_geo_u32(bytes, 4, little);
+        bytes.append(kXyBytes * 4, '\0');
+        break;
+    default:
+        put_geo_u32(bytes, 1, little);
+        bytes += geo_input(type == 7 ? 1 : type - 3, !little);
+        break;
+    }
+    return bytes;
+}
+
+class CountingGeoSender final : public TabletSinkSender {
+public:
+    CountingGeoSender() : TabletSinkSender({}, 0, {}, nullptr, {}, {}, {}, false, TWriteQuorumType::MAJORITY, 1) {}
+
+    Status send_chunk(const OlapTableSchemaParam*, const std::vector<OlapTablePartition*>&,
+                      const std::vector<uint32_t>&, const std::vector<uint16_t>& selected,
+                      std::unordered_map<int64_t, std::set<int64_t>>&, Chunk*) override {
+        rows_sent += selected.size();
+        ++sends;
+        return Status::OK();
+    }
+
+    size_t rows_sent = 0;
+    size_t sends = 0;
+};
+
+} // namespace
+
+class OlapTableSinkGeoIngestTest : public OlapTableSinkAutomaticPartitionTest {
+protected:
+    void open_geo_sink(const std::vector<LogicalType>& types, bool projections, bool automatic = false) {
+        close_geo_sink();
+        TDescriptorTableBuilder dtb;
+        TTupleDescriptorBuilder tuple;
+        tuple.add_slot(
+                TSlotDescriptorBuilder().type(TYPE_BIGINT).column_name("k").column_pos(0).nullable(false).build());
+        tuple.add_slot(TSlotDescriptorBuilder().type(TYPE_INT).column_name("p").column_pos(1).nullable(false).build());
+        for (size_t i = 0; i < types.size(); ++i) {
+            const auto kind = types[i];
+            const bool geography = kind == TYPE_GEOGRAPHY;
+            const auto type = TypeDescriptor::create_geo_type(
+                    kind, GeoTypeDescriptor{geography ? GEO_LOGICAL_TYPE_GEOGRAPHY : GEO_LOGICAL_TYPE_GEOMETRY,
+                                            geography ? GEO_EDGE_ALGORITHM_SPHERICAL : GEO_EDGE_ALGORITHM_PLANAR,
+                                            geography ? "OGC:CRS84" : "EPSG:3857", geography ? 4326 : 3857});
+            tuple.add_slot(TSlotDescriptorBuilder()
+                                   .type(type)
+                                   .column_name("geo" + std::to_string(i))
+                                   .column_pos(i + 2)
+                                   .nullable(true)
+                                   .build());
+        }
+        tuple.build(&dtb);
+        _desc_tbl = dtb.desc_tbl();
+        _data_sink = _build_automatic_partition_data_sink();
+        auto& sink = _data_sink.olap_table_sink;
+        sink.keys_type = TKeysType::DUP_KEYS;
+        auto& columns = sink.schema.indexes[0].columns;
+        columns = {"k", "p"};
+        for (size_t i = 0; i < types.size(); ++i) {
+            columns.push_back("geo" + std::to_string(i));
+        }
+        if (!automatic) {
+            sink.partition.__set_enable_automatic_partition(false);
+            sink.partition.partitions = {_created_partition()};
+        }
+
+        _geo_state = _build_runtime_state();
+        DescriptorTbl* tbl = nullptr;
+        ASSERT_OK(DescriptorTbl::create(_geo_state.get(), _object_pool.get(), _desc_tbl, &tbl,
+                                        config::vector_chunk_size));
+        _geo_state->set_desc_tbl(tbl);
+        _geo_slots = &tbl->get_tuple_descriptor(0)->slots();
+        Status status;
+        _geo_sink = std::make_unique<OlapTableSink>(_object_pool.get(),
+                                                    projections ? _slot_ref_output_exprs() : std::vector<TExpr>(),
+                                                    &status, _geo_state.get());
+        ASSERT_OK(status);
+        ASSERT_OK(_geo_sink->init(_data_sink, _geo_state.get()));
+        ASSERT_OK(_geo_sink->prepare(_geo_state.get()));
+        ASSERT_OK(ExprExecutor::open(_geo_sink->_output_expr_ctxs, _geo_state.get()));
+        _geo_exprs_open = true;
+        auto sender = std::make_unique<CountingGeoSender>();
+        _geo_sender = sender.get();
+        _geo_sink->_tablet_sink_sender = std::move(sender);
+    }
+
+    void close_geo_sink() {
+        if (_geo_exprs_open) {
+            ExprExecutor::close(_geo_sink->_output_expr_ctxs, _geo_state.get());
+            _geo_exprs_open = false;
+        }
+        _geo_sink.reset();
+        _geo_state.reset();
+    }
+
+    void TearDown() override { close_geo_sink(); }
+
+    ChunkPtr geo_chunk(const std::vector<std::optional<std::string>>& values, bool nullable = true,
+                       bool constant = false, int32_t partition = 1) const {
+        auto chunk = std::make_shared<Chunk>();
+        auto ids = Int64Column::create();
+        auto partitions = Int32Column::create();
+        for (size_t row = 0; row < values.size(); ++row) {
+            ids->append(static_cast<int64_t>(row));
+            partitions->append(partition);
+        }
+        const auto& slots = *_geo_slots;
+        chunk->append_column(std::move(ids), slots[0]->id());
+        chunk->append_column(std::move(partitions), slots[1]->id());
+        for (size_t i = 2; i < slots.size(); ++i) {
+            auto data = ColumnHelper::create_column(slots[i]->type(), nullable);
+            data->reserve(constant ? 1 : values.size());
+            for (size_t row = 0; row < (constant ? 1 : values.size()); ++row) {
+                if (values[row]) {
+                    data->append_datum(Datum(Slice(*values[row])));
+                } else {
+                    data->append_nulls(1);
+                }
+            }
+            ColumnPtr value = std::move(data);
+            if (constant) {
+                value = ConstColumn::create(std::move(value), values.size());
+            }
+            chunk->append_column(std::move(value), slots[i]->id());
+        }
+        return chunk;
+    }
+
+    const Column* sent_geo(const Chunk& input, bool projections) const {
+        const auto& chunk = projections ? *_geo_sink->_output_chunk : input;
+        return chunk.get_column_raw_ptr_by_slot_id((*_geo_slots)[2]->id());
+    }
+
+    std::unique_ptr<RuntimeState> _geo_state;
+    std::unique_ptr<OlapTableSink> _geo_sink;
+    const std::vector<SlotDescriptor*>* _geo_slots = nullptr;
+    CountingGeoSender* _geo_sender = nullptr;
+    bool _geo_exprs_open = false;
+};
+
+TEST_F(OlapTableSinkGeoIngestTest, PreservesWkbAndDescriptor) {
+    std::vector<std::optional<std::string>> values;
+    for (auto little : {false, true}) {
+        for (uint32_t type = 1; type <= 7; ++type) {
+            values.emplace_back(geo_input(type, little));
+        }
+        values.emplace_back(geo_input(2, little, 0)); // LINESTRING EMPTY
+    }
+    values.emplace_back(std::nullopt);
+    for (auto type : {TYPE_GEOGRAPHY, TYPE_GEOMETRY}) {
+        for (auto projections : {false, true}) {
+            ASSERT_NO_FATAL_FAILURE(open_geo_sink({type}, projections));
+            auto chunk = geo_chunk(values);
+            ASSERT_OK(_geo_sink->send_chunk(_geo_state.get(), chunk.get()));
+            const auto* output = sent_geo(*chunk, projections);
+            const auto* geo = down_cast<const GeoColumn*>(ColumnHelper::get_data_column(output));
+            ASSERT_EQ((*_geo_slots)[2]->type().geo_type.value(), geo->descriptor().type);
+            for (size_t row = 0; row < values.size(); ++row) {
+                ASSERT_EQ(!values[row], output->is_null(row));
+                if (values[row]) {
+                    EXPECT_EQ(*values[row], geo->get_wkb(row).to_string());
+                }
+            }
+            for (auto test_values : {std::vector<std::optional<std::string>>(8, values[0]),
+                                     std::vector<std::optional<std::string>>(8, std::nullopt)}) {
+                // The normal project expands const columns. The no-expr production contract supplies materialized slots.
+                auto repeated = geo_chunk(test_values, !test_values[0], projections);
+                ASSERT_OK(_geo_sink->send_chunk(_geo_state.get(), repeated.get()));
+                EXPECT_EQ(!test_values[0], sent_geo(*repeated, projections)->is_null(7));
+            }
+        }
+    }
+}
+
+TEST_F(OlapTableSinkGeoIngestTest, MatchesStructuralInspectorForSelectedRows) {
+    std::string little_point = geo_input(1, true);
+    std::string bad_order = little_point;
+    bad_order[0] = 2;
+    std::string bad_type = little_point;
+    bad_type[1] = 0;
+    std::string over_depth = little_point;
+    std::string collection = geo_input(7, true);
+    collection.resize(sizeof(uint8_t) + sizeof(uint32_t) * 2);
+    for (size_t i = 0; i < GeoWkbLimits{}.max_depth; ++i) {
+        over_depth.insert(0, collection);
+    }
+    std::string over_count = geo_input(2, false, 0);
+    over_count.resize(sizeof(uint8_t) + sizeof(uint32_t));
+    put_geo_u32(over_count, GeoWkbLimits{}.max_coordinates + 1, false);
+    for (auto type : {TYPE_GEOGRAPHY, TYPE_GEOMETRY}) {
+        for (auto projections : {false, true}) {
+            ASSERT_NO_FATAL_FAILURE(open_geo_sink({type}, projections));
+            for (const auto& wkb : {little_point, geo_input(1, false), geo_input(7, true), std::string{},
+                                    std::string(1, '\0'), little_point.substr(0, little_point.size() - 1), bad_order,
+                                    bad_type, little_point + "x", over_depth, over_count}) {
+                const bool valid = inspect_geo_wkb(Slice(wkb)).ok();
+                auto chunk = geo_chunk({little_point, wkb});
+                auto sent_before = _geo_sender->sends;
+                const auto status = _geo_sink->send_chunk(_geo_state.get(), chunk.get());
+                EXPECT_EQ(valid, status.ok()) << status << ", size=" << wkb.size();
+                EXPECT_EQ(sent_before + valid, _geo_sender->sends);
+                if (!valid && !status.ok()) {
+                    EXPECT_NE(std::string_view::npos, status.message().find("WKB"));
+                }
+            }
+            _geo_sink->_ignore_out_of_partition = true;
+            auto unrouted = geo_chunk({std::string(1, '\0')}, false, false, 123);
+            ASSERT_OK(_geo_sink->send_chunk(_geo_state.get(), unrouted.get()));
+            EXPECT_TRUE(_geo_sink->_validate_select_idx.empty());
+        }
+    }
+}
+
+TEST_F(OlapTableSinkGeoIngestTest, ValidatesSelectedRowsAfterConstantChunk) {
+    const auto point = geo_input(1, true);
+    const std::string truncated(1, '\0');
+    const std::vector<uint16_t> selected{1, 2};
+    for (auto type : {TYPE_GEOGRAPHY, TYPE_GEOMETRY}) {
+        for (auto projections : {false, true}) {
+            SCOPED_TRACE(testing::Message() << "type=" << type << ", projections=" << projections);
+            ASSERT_NO_FATAL_FAILURE(open_geo_sink({type}, projections));
+            _geo_sink->_ignore_out_of_partition = true;
+            const auto send_partial_chunk = [&](const std::string& last) {
+                auto chunk = geo_chunk({truncated, std::nullopt, last});
+                auto* partitions =
+                        down_cast<Int32Column*>(chunk->get_column_raw_ptr_by_slot_id((*_geo_slots)[1]->id()));
+                partitions->get_data()[0] = 123; // The other two rows use partition value 1 in [0, 100).
+                return _geo_sink->send_chunk(_geo_state.get(), chunk.get());
+            };
+
+            ASSERT_OK(send_partial_chunk(point));
+            EXPECT_EQ(selected, _geo_sink->_validate_select_idx);
+            EXPECT_EQ(1, _geo_sender->sends);
+            EXPECT_EQ(2, _geo_sender->rows_sent);
+
+            auto constant = geo_chunk({point, point, point}, false, projections);
+            ASSERT_OK(_geo_sink->send_chunk(_geo_state.get(), constant.get()));
+            EXPECT_EQ(2, _geo_sender->sends);
+            EXPECT_EQ(5, _geo_sender->rows_sent);
+
+            const auto status = send_partial_chunk(truncated);
+            EXPECT_TRUE(status.is_invalid_argument()) << status;
+            EXPECT_NE(std::string_view::npos, status.message().find("Invalid WKB in GEO column 'geo0'"));
+            EXPECT_EQ(selected, _geo_sink->_validate_select_idx);
+            EXPECT_EQ(2, _geo_sender->sends);
+            EXPECT_EQ(5, _geo_sender->rows_sent);
+        }
+    }
+}
+
+TEST_F(OlapTableSinkGeoIngestTest, ValidatesOnceAfterAutomaticPartitionRetry) {
+    for (auto projections : {false, true}) {
+        ASSERT_NO_FATAL_FAILURE(open_geo_sink({TYPE_GEOGRAPHY}, projections, true));
+        auto chunk = geo_chunk({std::string(1, '\0'), std::string(1, '\0')}, false, projections);
+        ASSERT_TRUE(_geo_sink->send_chunk_nonblocking(_geo_state.get(), chunk.get()).is_eagain());
+        EXPECT_EQ(0, _geo_sender->sends);
+        ASSERT_OK(_geo_sink->_automatic_partition_token->wait());
+        _geo_sink->_automatic_partition_status = Status::OK();
+        ASSERT_OK(_geo_sink->_vectorized_partition->add_partitions({_created_partition()}));
+        const auto status = _geo_sink->send_chunk_nonblocking(_geo_state.get(), chunk.get());
+        EXPECT_FALSE(status.ok());
+        EXPECT_NE(std::string_view::npos, status.message().find("WKB"));
+        EXPECT_EQ(0, _geo_sender->sends);
+    }
 }
 
 } // namespace starrocks
