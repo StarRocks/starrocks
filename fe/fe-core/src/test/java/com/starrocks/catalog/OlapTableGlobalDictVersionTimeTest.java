@@ -91,33 +91,6 @@ public class OlapTableGlobalDictVersionTimeTest {
     }
 
     /**
-     * The planning copy's watermark is on the same clock as the dict version. On a shared-nothing table the visible
-     * version time is the commit time, so a load committed before an empty partition was created can be published
-     * after a query took its copy. A dict collected after that load must still be refused for the copy: had the
-     * watermark counted the empty partition, it would be newer than the dict and the dict would be accepted.
-     */
-    @Test
-    public void testDelayedPublicationAfterAnEmptyPartitionStillRefusesTheDict() {
-        OlapTable live = newTable();
-        Partition loaded = newPartition("p1", LOADED_VERSION, 1000L);
-        live.addPartition(loaded);
-        live.addPartition(newPartition("p2", PhysicalPartition.PARTITION_INIT_VERSION, 3000L));
-
-        OlapTable copy = new OlapTable();
-        live.copyOnlyForQuery(copy);
-        List<Long> read = List.of(loaded.getId());
-        // Nothing moved since the copy: a dict collected now is accepted.
-        Assertions.assertFalse(copy.planningCopyOlderThan(read).test(live.getGlobalDictVersionTime()));
-
-        // Committed at 2000, before p2 was created at 3000, but published after the copy was taken.
-        loaded.getDefaultPhysicalPartition().updateVisibleVersion(LOADED_VERSION + 1, 2000L);
-        long dictVersion = live.getGlobalDictVersionTime();
-        Assertions.assertEquals(2000L, dictVersion);
-        Assertions.assertTrue(copy.planningCopyOlderThan(read).test(dictVersion),
-                "a dict collected after a load the copy does not see must not be used for it");
-    }
-
-    /**
      * TRUNCATE swaps every partition for a new empty one: the version falls back, so an existing dict stays valid. It
      * holds every value the table can now contain (none), and the next load, from version 1 to 2, advances it again.
      */

@@ -310,28 +310,6 @@ public class OlapTable extends Table {
     // It's not persisted but resolved in QueryAnalyzer, so only exists if it's in the context of query
     public volatile Long dbId;
 
-<<<<<<< HEAD
-=======
-    // Not persisted. True on the private object copyOnlyForQuery fills, so copying it again is known not to
-    // read a published table -- see SnapshotCopyValidator for why this is a mark and not a metastore lookup.
-    private boolean planningSnapshot = false;
-
-    // Not persisted. On a planning copy: each physical partition's visible version when the copy was taken under the
-    // table's lock. The copy shares the PhysicalPartition objects, whose versions move once the lock is gone; a plan
-    // reads these instead, so it sees every transaction in all of its partitions or in none (StarRocksTest#12648).
-    // Keyed by object: a partition put into the copy later (a bookmark read's) is read at its own version.
-    private Reference2LongOpenHashMap<PhysicalPartition> planningVisibleVersions = null;
-
-    // Not persisted. The newest visible version time among the formal partitions when the copy was taken, on the
-    // global dict clock: never-loaded partitions are skipped, as in getGlobalDictVersionTime().
-    private long planningVisibleVersionTime = 0L;
-
-    // Not persisted. Set when an optimizer rule chose what the plan reads by live metadata; see PlanningVersionRecheck.
-    private volatile boolean planningVersionsMarkedForRecheck = false;
-
-    private static final long NO_PLANNING_VERSION = Long.MIN_VALUE;
-
->>>>>>> f7b5c2c ([BugFix] Stop empty partitions from invalidating low-cardinality global dicts  (#87543))
     public OlapTable() {
         this(TableType.OLAP);
     }
@@ -474,122 +452,6 @@ public class OlapTable extends Table {
         olapTable.maxColUniqueId = new AtomicInteger(this.maxColUniqueId.get());
     }
 
-<<<<<<< HEAD
-=======
-    /** Whether this object is a private planning copy made by {@link #copyOnlyForQuery}, not a published table. */
-    public boolean isPlanningSnapshot() {
-        return planningSnapshot;
-    }
-
-    /**
-     * The version a plan reads {@code physicalPartition} at: on a planning copy the one recorded when it was taken, on a
-     * published table, whose caller holds its lock, the live one. Planning code takes partition versions from here.
-     */
-    public long getVisibleVersionForQuery(PhysicalPartition physicalPartition) {
-        if (planningVisibleVersions != null) {
-            long version = planningVisibleVersions.getLong(physicalPartition);
-            if (version != NO_PLANNING_VERSION) {
-                return version;
-            }
-        }
-        return physicalPartition.getVisibleVersion();
-    }
-
-    /** Drops the recorded versions, for a copy that outlives its plan: a cached prepared plan reads live versions. */
-    public void forgetPlanningVisibleVersions() {
-        planningVisibleVersions = null;
-    }
-
-    /** Whether this is a planning copy that still holds the versions it recorded when it was taken. */
-    public boolean hasPlanningVisibleVersions() {
-        return planningVisibleVersions != null;
-    }
-
-    /**
-     * A test of whether metadata collected when the table's newest visible version time was the tested one, a global
-     * dict say, may describe a newer state than this planning copy and lack something the copy recorded for
-     * {@code partitionIds} (every partition if null). An older time cannot. A time no older can only once one of
-     * those partitions moved: while none did, whatever was collected read them as the copy recorded them, as after
-     * dropping the newest partition. The same time counts because shared-nothing labels a version with its commit
-     * time, and a transaction committed earlier can become visible after the copy. Whether they moved is read once,
-     * at the first test of such a time, so create the test after fetching what it tests. Never true on a table that
-     * records no versions or on a copy that recorded no partition.
-     */
-    public LongPredicate planningCopyOlderThan(Collection<Long> partitionIds) {
-        if (planningVisibleVersions == null || planningVisibleVersions.isEmpty()) {
-            return visibleVersionTime -> false;
-        }
-        long copiedTime = planningVisibleVersionTime;
-        Supplier<Boolean> moved = Suppliers.memoize(() -> anyPlanningVisibleVersionMoved(partitionIds));
-        return visibleVersionTime -> visibleVersionTime >= copiedTime && moved.get();
-    }
-
-    private boolean anyPlanningVisibleVersionMoved(Collection<Long> partitionIds) {
-        if (partitionIds == null) {
-            Reference2LongOpenHashMap<PhysicalPartition> recorded = planningVisibleVersions;
-            if (recorded != null) {
-                for (PhysicalPartition physicalPartition : recorded.keySet()) {
-                    if (isPlanningVisibleVersionMoved(physicalPartition)) {
-                        return true;
-                    }
-                }
-            }
-            return false;
-        }
-        for (long partitionId : partitionIds) {
-            Partition partition = getPartition(partitionId);
-            if (partition == null) {
-                continue;
-            }
-            for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
-                if (isPlanningVisibleVersionMoved(physicalPartition)) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    /** Marks a planning copy whose plan chose what it reads by live metadata. A no-op on a published table. */
-    public void markPlanningVersionsForRecheck() {
-        if (planningVisibleVersions != null) {
-            planningVersionsMarkedForRecheck = true;
-        }
-    }
-
-    public boolean isPlanningVersionsMarkedForRecheck() {
-        return planningVersionsMarkedForRecheck;
-    }
-
-    /** Whether {@code physicalPartition}'s live version differs from the recorded one; false if none was recorded. */
-    public boolean isPlanningVisibleVersionMoved(PhysicalPartition physicalPartition) {
-        if (planningVisibleVersions == null) {
-            return false;
-        }
-        long recorded = planningVisibleVersions.getLong(physicalPartition);
-        return recorded != NO_PLANNING_VERSION && recorded != physicalPartition.getVisibleVersion();
-    }
-
-    /** Records {@code physicalPartition}'s live version, under the table's READ lock when more than one is re-read. */
-    public void rereadPlanningVisibleVersion(PhysicalPartition physicalPartition) {
-        if (planningVisibleVersions != null && planningVisibleVersions.containsKey(physicalPartition)) {
-            planningVisibleVersions.put(physicalPartition, physicalPartition.getVisibleVersion());
-        }
-    }
-
-    // Records the version of each of the partition's physical partitions and returns their newest visible version
-    // time on the global dict clock (see getGlobalDictVersionTime), which planningCopyOlderThan compares a dict's
-    // collected version with. A copy of a copy records what its source recorded, not the live version.
-    private long recordVisibleVersions(Partition partition, Reference2LongOpenHashMap<PhysicalPartition> into) {
-        long newestVisibleVersionTime = 0L;
-        for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
-            into.put(physicalPartition, getVisibleVersionForQuery(physicalPartition));
-            newestVisibleVersionTime = Math.max(newestVisibleVersionTime, globalDictVersionTime(physicalPartition));
-        }
-        return newestVisibleVersionTime;
-    }
-
->>>>>>> f7b5c2c ([BugFix] Stop empty partitions from invalidating low-cardinality global dicts  (#87543))
     public void addDoubleWritePartition(long sourcePartitionId, long tempPartitionId) {
         doubleWritePartitions.put(sourcePartitionId, tempPartitionId);
     }
@@ -1705,11 +1567,7 @@ public class OlapTable extends Table {
      * so adding one (dynamic partitioning, automatic partitioning, a new random-bucket sub-partition) adds no value
      * to any column and must not make every dict of the table look out of date. Its first load moves it to
      * PARTITION_INIT_VERSION + 1 and sets its visible version time, so that load still advances this version.
-     * The dict collection and the planner's dict check must both use this method so they agree on the version, and
-     * the planning copy's watermark (planningVisibleVersionTime) must be on the same clock: on a shared-nothing table
-     * the visible version time is the commit time, so a load committed before an empty partition was created can
-     * become visible after a copy was taken, and a watermark that counted the empty partition would then be newer
-     * than a dict collected from that load and wrongly let planningCopyOlderThan accept it.
+     * The dict collection and the planner's dict check must both use this method so they agree on the version.
      */
     public long getGlobalDictVersionTime() {
         long versionTime = 0L;

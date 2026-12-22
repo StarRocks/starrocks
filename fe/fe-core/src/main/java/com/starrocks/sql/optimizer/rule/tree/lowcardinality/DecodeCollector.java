@@ -25,11 +25,7 @@ import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.OlapTable;
-<<<<<<< HEAD
-import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Table;
-=======
->>>>>>> f7b5c2c ([BugFix] Stop empty partitions from invalidating low-cardinality global dicts  (#87543))
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
 import com.starrocks.common.util.UnionFind;
