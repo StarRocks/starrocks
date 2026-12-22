@@ -338,7 +338,7 @@ StatusOr<std::vector<std::pair<int64_t, int64_t>>> ArrayColumnIterator::get_io_r
         std::tie(array_column, null_column) = unpack_array_column(dst);
         CHECK((_null_iterator == nullptr && null_column == nullptr) ||
               (_null_iterator != nullptr && null_column != nullptr));
-        offsets = array_column->offsets_column_raw_ptr();
+        offsets = array_column->offsets_column().get();
     } else {
         scratch_offsets = UInt32Column::create();
         scratch_offsets->append(0);
@@ -350,10 +350,6 @@ StatusOr<std::vector<std::pair<int64_t, int64_t>>> ArrayColumnIterator::get_io_r
     SparseRangeIterator<> iter = range.new_iterator();
     size_t to_read = range.span_size();
 
-<<<<<<< HEAD
-    UInt32Column* offsets = array_column->offsets_column().get();
-=======
->>>>>>> f2944bd ([BugFix] Fix CACHE SELECT crash on nested complex columns (#87378))
     // array column can be nested, range may be empty
     DCHECK(range.empty() || (range.begin() == _array_size_iterator->get_current_ordinal()));
     while (iter.has_more()) {
@@ -394,7 +390,7 @@ StatusOr<std::vector<std::pair<int64_t, int64_t>>> ArrayColumnIterator::get_io_r
         res.insert(res.end(), vec.begin(), vec.end());
     }
     if (_access_values) {
-        Column* elements = array_column != nullptr ? array_column->elements_column_raw_ptr() : nullptr;
+        Column* elements = array_column != nullptr ? array_column->elements_column().get() : nullptr;
         ASSIGN_OR_RETURN(auto vec, _element_iterator->get_io_range_vec(element_range, elements));
         res.insert(res.end(), vec.begin(), vec.end());
     }

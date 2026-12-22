@@ -286,8 +286,8 @@ StatusOr<std::vector<std::pair<int64_t, int64_t>>> MapColumnIterator::get_io_ran
     } else {
         map_column = down_cast<MapColumn*>(dst);
     }
-    Column* keys = dst != nullptr ? map_column->keys_column_raw_ptr() : nullptr;
-    Column* values = dst != nullptr ? map_column->values_column_raw_ptr() : nullptr;
+    Column* keys = dst != nullptr ? map_column->keys_column().get() : nullptr;
+    Column* values = dst != nullptr ? map_column->values_column().get() : nullptr;
 
     std::vector<std::pair<int64_t, int64_t>> res;
     if (_nulls != nullptr) {

@@ -14,6 +14,8 @@
 
 #include "storage/rowset/struct_column_iterator.h"
 
+#include <fmt/format.h>
+
 #include <unordered_map>
 
 #include "column/column_access_path.h"
@@ -196,19 +198,19 @@ StatusOr<std::vector<std::pair<int64_t, int64_t>>> StructColumnIterator::get_io_
 
     StructColumn* struct_column = nullptr;
     if (dst->is_nullable()) {
-        struct_column = down_cast<StructColumn*>(down_cast<NullableColumn*>(dst)->data_column_raw_ptr());
+        struct_column = down_cast<StructColumn*>(down_cast<NullableColumn*>(dst)->data_column().get());
     } else {
         struct_column = down_cast<StructColumn*>(dst);
     }
 
     // Each field iterator has to get its own field column: a nested complex iterator unpacks its `dst` and checks
     // its nullability against the field's on-disk null flag.
-    const size_t num_fields = struct_column->fields_size();
+    const size_t num_fields = struct_column->fields_column().size();
     if (num_fields == _access_iters.size()) {
         // The usual layout: `dst` has only the accessed fields, in order.
         for (size_t i = 0; i < _access_iters.size(); i++) {
             ASSIGN_OR_RETURN(auto vec,
-                             _access_iters[i]->get_io_range_vec(range, struct_column->field_column_raw_ptr(i)));
+                             _access_iters[i]->get_io_range_vec(range, struct_column->fields_column()[i].get()));
             res.insert(res.end(), vec.begin(), vec.end());
         }
     } else if (num_fields == _field_iters.size()) {
@@ -219,7 +221,7 @@ StatusOr<std::vector<std::pair<int64_t, int64_t>>> StructColumnIterator::get_io_
                 continue;
             }
             ASSIGN_OR_RETURN(auto vec, _access_iters[it->second]->get_io_range_vec(
-                                               range, struct_column->field_column_raw_ptr(field_idx)));
+                                               range, struct_column->fields_column()[field_idx].get()));
             res.insert(res.end(), vec.begin(), vec.end());
         }
     } else {
