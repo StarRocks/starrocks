@@ -57,11 +57,8 @@ public class ConnectorTableTriggerAnalyzeMgr {
     private static final Logger LOG = LogManager.getLogger(ConnectorTableTriggerAnalyzeMgr.class);
 
     private final ConnectorAnalyzeTaskQueue connectorAnalyzeTaskQueue = new ConnectorAnalyzeTaskQueue();
-<<<<<<< HEAD
     private final Map<ConnectorTableColumnKey, Optional<String>> keyToFileForGlobalDict = new ConcurrentHashMap<>();
-=======
     private final ConnectorHistogramTaskQueue histogramTaskQueue = new ConnectorHistogramTaskQueue();
->>>>>>> 9dda155 ([Enhancement] Collect external table histograms in the background when queries use their columns (#87728))
     private final ScheduledExecutorService dispatchScheduler = Executors.newScheduledThreadPool(1);
     private final AtomicBoolean isStart = new AtomicBoolean(false);
 
