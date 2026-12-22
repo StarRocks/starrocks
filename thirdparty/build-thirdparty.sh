@@ -1598,9 +1598,7 @@ build_streamvbyte() {
     cd $BUILD_DIR
     rm -rf CMakeCache.txt CMakeFiles/
 
-    # Pick the generator on the command line: assigning CMAKE_GENERATOR and
-    # BUILD_SYSTEM here would leak make to every package built after this one.
-    $CMAKE_CMD .. -G "Unix Makefiles" \
+    $CMAKE_CMD .. -G "${CMAKE_GENERATOR}" \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX:PATH=$TP_INSTALL_DIR/ \
         -DCMAKE_INSTALL_LIBDIR=lib \
@@ -1608,9 +1606,9 @@ build_streamvbyte() {
         -DSTREAMVBYTE_ENABLE_TESTS=OFF \
         -DSTREAMVBYTE_ENABLE_EXAMPLES=OFF
 
-    make -j$PARALLEL
+    ${BUILD_SYSTEM} -j$PARALLEL
     rm -f $TP_INSTALL_DIR/lib/libstreamvbyte.so*
-    make install
+    ${BUILD_SYSTEM} install
     ln -sf libstreamvbyte.a $TP_INSTALL_DIR/lib/libstreamvbyte_static.a
 }
 
