@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <future>
@@ -173,8 +174,10 @@ public:
     };
     paimon::Result<std::unique_ptr<paimon::ScoredGlobalIndexResult::ScoredIterator>> CreateScoredIterator()
             const override {
+        ++iterator_count;
         return std::unique_ptr<paimon::ScoredGlobalIndexResult::ScoredIterator>(new Iterator(_hits));
     }
+    mutable int iterator_count = 0;
 
 private:
     std::vector<std::pair<int64_t, float>> _hits;
@@ -429,13 +432,27 @@ TEST(PaimonGlobalIndexAnnResultTest, EncodesOffsetsScoresAndEmptyResultInLittleE
     EXPECT_EQ(std::string(4, '\0'), *encoded_empty);
     auto ip = paimon_global_index::serialize_ann_result(result, 5, 256, 511, true, 64, check);
     ASSERT_TRUE(ip.ok());
-    // Largest inner product comes first, and is represented as a negative score.
-    EXPECT_EQ(char(46), (*ip)[4]);
-    EXPECT_EQ(char(1), (*ip)[5]);
-    uint32_t minus33;
-    const float expected = -33;
-    std::memcpy(&minus33, &expected, sizeof(expected));
-    for (int i = 0; i < 4; ++i) EXPECT_EQ(uint8_t(minus33 >> (8 * i)), uint8_t((*ip)[12 + i]));
+    // Inner product negates the score without reordering the provider's hits.
+    ASSERT_EQ(64, ip->size());
+    const auto* last = reinterpret_cast<const uint8_t*>(ip->data()) + 4 + 4 * 12;
+    EXPECT_EQ(302, decode_fixed64_le(last));
+    EXPECT_EQ(std::bit_cast<uint32_t>(-33.0f), decode_fixed32_le(last + 8));
+}
+
+TEST(PaimonGlobalIndexAnnResultTest, ValidatesFilteredHitsWhileEncoding) {
+    paimon_global_index::AnnCandidateRanges membership(nullptr, 100, 103);
+    ASSERT_OK(membership.add(100));
+    ASSERT_OK(membership.add(102));
+    auto encode = [&](std::vector<std::pair<int64_t, float>> hits) {
+        auto result = std::make_shared<FakeScoredResult>(std::move(hits));
+        auto encoded = paimon_global_index::serialize_ann_result(
+                result, 4, 100, 103, false, 52, [] { return Status::OK(); }, &membership);
+        EXPECT_EQ(1, result->iterator_count);
+        return encoded;
+    };
+    ASSERT_TRUE(encode({{0, 2}, {2, 1}}).ok());
+    EXPECT_TRUE(encode({{0, 2}}).status().is_not_supported());
+    EXPECT_TRUE(encode({{0, 2}, {1, 1}}).status().is_internal_error());
 }
 
 TEST(PaimonGlobalIndexAnnResultTest, RejectsBrokenProviderResultsAndPropagatesCancellation) {
@@ -968,7 +985,7 @@ TEST_F(PaimonGlobalIndexScannerTest, EmitsCosineAndInnerProductAnnResultsWithNeg
         return hits;
     };
 
-    // Cosine: smaller distance first, tie-break by smaller global row ID.
+    // Equal scores and a later better hit stay in provider order.
     set_task(valid_ann_range());
     node_request().vector.__set_metric_type(TPaimonVectorMetricType::COSINE_SIMILARITY);
     request().index_files[0].__set_metadata(
@@ -981,11 +998,11 @@ TEST_F(PaimonGlobalIndexScannerTest, EmitsCosineAndInnerProductAnnResultsWithNeg
     ASSERT_OK(next(&chunk));
     auto cosine_hits = decode_hits(chunk->get_column_by_slot_id(2)->get(0).get_slice());
     ASSERT_EQ(3, cosine_hits.size());
-    EXPECT_EQ((std::pair<int64_t, float>{102, 0.0f}), cosine_hits[0]);
+    EXPECT_EQ((std::pair<int64_t, float>{103, 0.25f}), cosine_hits[0]);
     EXPECT_EQ((std::pair<int64_t, float>{101, 0.25f}), cosine_hits[1]);
-    EXPECT_EQ((std::pair<int64_t, float>{103, 0.25f}), cosine_hits[2]);
+    EXPECT_EQ((std::pair<int64_t, float>{102, 0.0f}), cosine_hits[2]);
 
-    // Inner product: largest raw inner product (positive, zero, negative) comes first after negation.
+    // Negate positive, zero and negative inner products for the FE comparator.
     _scanner.do_close(&_state);
     ASSERT_OK(_scanner.init(&_state, &_context));
     set_task(valid_range());
@@ -1004,11 +1021,10 @@ TEST_F(PaimonGlobalIndexScannerTest, EmitsCosineAndInnerProductAnnResultsWithNeg
     ASSERT_OK(next(&ip_chunk));
     auto ip_hits = decode_hits(ip_chunk->get_column_by_slot_id(2)->get(0).get_slice());
     ASSERT_EQ(4, ip_hits.size());
-    EXPECT_EQ((std::pair<int64_t, float>{103, -10.0f}), ip_hits[0]);
-    EXPECT_EQ((std::pair<int64_t, float>{102, -3.5f}), ip_hits[1]);
-    EXPECT_EQ(101, ip_hits[2].first);
-    EXPECT_FLOAT_EQ(0.0f, ip_hits[2].second);
-    EXPECT_EQ((std::pair<int64_t, float>{100, 5.0f}), ip_hits[3]);
+    EXPECT_EQ((std::pair<int64_t, float>{100, 5.0f}), ip_hits[0]);
+    EXPECT_EQ((std::pair<int64_t, float>{101, 0.0f}), ip_hits[1]);
+    EXPECT_EQ((std::pair<int64_t, float>{102, -3.5f}), ip_hits[2]);
+    EXPECT_EQ((std::pair<int64_t, float>{103, -10.0f}), ip_hits[3]);
 }
 
 TEST_F(PaimonGlobalIndexScannerTest, RejectsBruteforceAnnOpenWhenFileSizeExceedsMemTrackerHeadroom) {
@@ -1196,13 +1212,12 @@ TEST_F(PaimonGlobalIndexScannerTest, FiltersNonemptyCandidatesAcrossDifferentSeg
     ASSERT_EQ(1, chunk->num_rows());
     EXPECT_EQ(3, chunk->get_column_by_slot_id(1)->get(0).get_int64());
     const auto bytes = chunk->get_column_by_slot_id(2)->get(0).get_slice();
-    auto expected =
-            paimon_global_index::serialize_ann_result(result, 5, 100, 103, false, 64, [] { return Status::OK(); });
-    ASSERT_TRUE(expected.ok());
-    EXPECT_EQ(*expected, std::string(bytes.data, bytes.size));
+    EXPECT_EQ(1, result->iterator_count);
     ASSERT_EQ(28, bytes.size);
-    EXPECT_EQ(102, static_cast<unsigned char>(bytes.data[4]));
-    EXPECT_EQ(100, static_cast<unsigned char>(bytes.data[16]));
+    const auto* data = reinterpret_cast<const uint8_t*>(bytes.data);
+    EXPECT_EQ(2, decode_fixed32_le(data));
+    EXPECT_EQ(100, decode_fixed64_le(data + 4));
+    EXPECT_EQ(102, decode_fixed64_le(data + 16));
     EXPECT_TRUE(next(&chunk).is_end_of_file());
 }
 
