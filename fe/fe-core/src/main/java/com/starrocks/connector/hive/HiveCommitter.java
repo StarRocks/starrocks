@@ -80,6 +80,8 @@ public class HiveCommitter {
 
     private final List<UpdateStatisticsTask> updateStatisticsTasks = new ArrayList<>();
     private final Path stagingDir;
+    // Set once the files and the metastore change are published: the cleanup after it may still fail
+    private boolean committed = false;
 
     public HiveCommitter(HiveMetastoreOperations hmsOps, RemoteFileOperations fileOps, Executor updateStatsExecutor,
                          Executor refreshOthersFeExecutor, HiveTable table, Path stagingDir) {
@@ -96,6 +98,7 @@ public class HiveCommitter {
             prepare(partitionUpdates);
             doCommit();
             asyncRefreshOthersFeMetadataCache(partitionUpdates);
+            committed = true;
         } catch (Throwable t) {
             LOG.warn("Rolling back due to commit failure", t);
             try {
@@ -147,6 +150,10 @@ public class HiveCommitter {
         if (!insertExistsPartitions.isEmpty()) {
             prepareAppendPartition(insertExistsPartitions);
         }
+    }
+
+    public boolean isCommitted() {
+        return committed;
     }
 
     public void doCommit() {

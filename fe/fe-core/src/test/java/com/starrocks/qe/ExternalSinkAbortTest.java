@@ -14,18 +14,16 @@
 
 package com.starrocks.qe;
 
+import com.starrocks.analysis.DescriptorTable;
+import com.starrocks.analysis.TableName;
 import com.starrocks.catalog.Database;
-import com.starrocks.catalog.HiveTable;
-import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.Table;
-import com.starrocks.catalog.TableWriteTrait;
 import com.starrocks.common.Status;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.load.loadv2.LoadMgr;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.mysql.MysqlSerializer;
 import com.starrocks.planner.DataSink;
-import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.HiveTableSink;
 import com.starrocks.planner.IcebergTableSink;
 import com.starrocks.planner.PlanFragment;
@@ -34,10 +32,7 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.ast.InsertStmt;
-import com.starrocks.sql.ast.OriginStatement;
-import com.starrocks.sql.ast.QualifiedName;
 import com.starrocks.sql.ast.QueryStatement;
-import com.starrocks.sql.ast.TableRef;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.task.LoadEtlTask;
@@ -54,7 +49,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -98,7 +92,7 @@ public class ExternalSinkAbortTest {
             assertEquals(QueryState.MysqlStateType.ERR, fixture.queryState.getStateType());
             verify(fixture.metadata).abortSink("c", fixture.statement.getTargetTable(), "db", "t", fixture.commitInfos);
             verify(fixture.metadata, never()).finishSink(anyString(), anyString(), anyString(), anyList(), any(),
-                    any(), any());
+                    any());
         }
     }
 
@@ -133,7 +127,7 @@ public class ExternalSinkAbortTest {
         // A failed Iceberg commit can have an unknown outcome: the table may reference the files
         try (Fixture fixture = new Fixture(Table.TableType.ICEBERG, 1, 0)) {
             doThrow(new StarRocksConnectorException("commit state unknown")).when(fixture.metadata)
-                    .finishSink(eq("c"), eq("db"), eq("t"), anyList(), any(), any(), any());
+                    .finishSink(eq("c"), eq("db"), eq("t"), anyList(), any(), any());
 
             assertThrows(Exception.class, () -> fixture.executor.handleDMLStmt(fixture.plan, fixture.statement));
 
@@ -186,19 +180,18 @@ public class ExternalSinkAbortTest {
             when(context.getQueryId()).thenReturn(new UUID(5, 6));
             ConnectContext.threadLocalInfo.set(context);
 
-            TableRef target = new TableRef(QualifiedName.of(List.of("c", "db", "t")), null, NodePosition.ZERO);
-            statement = new InsertStmt(target, null, null, null, mock(QueryStatement.class), false,
-                    Map.of(), NodePosition.ZERO);
+            statement = new InsertStmt(new TableName("c", "db", "t"), null, null, null, mock(QueryStatement.class),
+                    false, Map.of(), NodePosition.ZERO);
             statement.setOrigStmt(new OriginStatement("insert into c.db.t select 1", 0));
             DataSink sink;
             TSinkCommitInfo commitInfo = new TSinkCommitInfo();
             if (type == Table.TableType.HIVE) {
-                statement.setTargetTable(tableWithTraits(type, HiveTable.WRITE_TRAITS));
+                statement.setTargetTable(new Table(type) { });
                 HiveTableSink hiveSink = mock(HiveTableSink.class);
                 when(hiveSink.getStagingDir()).thenReturn("/staging");
                 sink = hiveSink;
             } else {
-                statement.setTargetTable(tableWithTraits(type, IcebergTable.WRITE_TRAITS));
+                statement.setTargetTable(new Table(type) { });
                 sink = mock(IcebergTableSink.class);
                 commitInfo.setIceberg_data_file(new TIcebergDataFile().setPath("/data/f1.parquet"));
             }
@@ -230,14 +223,5 @@ public class ExternalSinkAbortTest {
             global.close();
             ConnectContext.remove();
         }
-    }
-
-    private static Table tableWithTraits(Table.TableType type, Set<TableWriteTrait> traits) {
-        return new Table(type) {
-            @Override
-            public Set<TableWriteTrait> getWriteTraits() {
-                return traits;
-            }
-        };
     }
 }
