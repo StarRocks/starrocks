@@ -377,6 +377,7 @@ Status SinkBuffer::_try_to_send_rpc(const TUniqueId& instance_id, const std::fun
     SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(nullptr);
     // must in the same scope following the above
 
+    // Send until the queue is empty or in-flight RPCs reach pipeline_sink_brpc_dop.
     for (;;) {
         if (_is_finishing) {
             return Status::OK();
@@ -561,7 +562,7 @@ Status SinkBuffer::_try_to_send_rpc(const TUniqueId& instance_id, const std::fun
             }
         }
 
-        return _send_rpc(closure, request);
+        RETURN_IF_ERROR(_send_rpc(closure, request));
     }
     return Status::OK();
 }
