@@ -761,6 +761,12 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 
 ## `metadata_mem_bytes (Deprecated)`
 
+## `mv_external_staleness_check_latency_us`
+
+- 単位: マイクロ秒
+- タイプ: サマリー
+- 説明: マテリアライズドビューの外部 Delta Lake 基底テーブルの列スキーマが、マテリアライズドビューの構築以降に変更されたかどうかのチェックに費やされた時間。このチェックはクエリの書き換え時に候補となる各マテリアライズドビューに対して実行され、外部カタログを呼び出すことがあります。`enable_mv_inactive_by_external_base_table_change` が `true` の場合にのみ実行されます。
+
 ## `mv_sync_inactive_count`
 
 - 単位: カウント

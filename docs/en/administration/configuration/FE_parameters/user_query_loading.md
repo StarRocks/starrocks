@@ -615,6 +615,15 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Description: When this item is set to `true`, StarRocks will attempt to automatically repair materialized view base-table metadata when a base external table is dropped and recreated or its table identifier changes. The repair flow can update the materialized view's base table information, collect partition-level repair information for external table partitions, and drive partition refresh decisions for async auto-refresh materialized views while honoring `autoRefreshPartitionsLimit`. Currently the automated repair supports Hive external tables; unsupported table types will cause the materialized view to be set inactive and a repair exception. Partition information collection is non-blocking and failures are logged.
 - Introduced in: v3.3.19, v3.4.8, v3.5.6
 
+### `enable_mv_inactive_by_external_base_table_change`
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether to set an asynchronous materialized view inactive when an external Delta Lake base table it reads changes its column schema (a column is added, dropped, renamed, or changes its type or column mapping) or is dropped and recreated. Until the leader FE sets the materialized view inactive, no FE uses it to rewrite queries. A materialized view set inactive for this reason is not activated again automatically: activate it manually with `ALTER MATERIALIZED VIEW ... ACTIVE`. It takes effect only when `enable_mv_automatic_inactive_by_base_table_changes` is also `true`.
+- Introduced in: -
+
 ### `enable_predicate_columns_collection`
 
 - Default: true
@@ -1087,6 +1096,15 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Is mutable: Yes
 - Description: When the background `active_checker` thread is enabled, the system will periodically detect and automatically reactivate materialized views that became Inactive due to schema changes or rebuilds of their base tables (or views). This parameter controls the scheduling interval of the checker thread, in seconds. The default value is system-defined.
 - Introduced in: v3.1.6
+
+### `mv_external_base_table_fingerprint_cache_max_size`
+
+- Default: 10000
+- Type: Long
+- Unit: -
+- Is mutable: No
+- Description: The maximum number of external Delta Lake base table schema fingerprints that each FE caches for the check controlled by `enable_mv_inactive_by_external_base_table_change`. A restart of the FE is required for a change to take effect.
+- Introduced in: -
 
 ### `mv_rewrite_consider_data_layout_mode`
 

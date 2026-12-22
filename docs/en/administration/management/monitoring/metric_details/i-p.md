@@ -761,6 +761,12 @@ Latency metrics expose percentile series such as `merge_commit_request_latency_9
 
 ## `metadata_mem_bytes (Deprecated)`
 
+## `mv_external_staleness_check_latency_us`
+
+- Unit: microsecond
+- Type: Summary
+- Description: Time spent checking whether the external Delta Lake base tables of a materialized view changed their column schema since the materialized view was built. The check runs for each candidate materialized view during query rewrite, and can call the external catalog. It runs only when `enable_mv_inactive_by_external_base_table_change` is `true`.
+
 ## `mv_sync_inactive_count`
 
 - Unit: Count
