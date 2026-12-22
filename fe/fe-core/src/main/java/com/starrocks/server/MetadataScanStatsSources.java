@@ -28,6 +28,7 @@ import com.starrocks.connector.statistics.ConnectorPartitionSummaryLoader;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
 import com.starrocks.connector.statistics.PartitionAnalyzedRows;
 import com.starrocks.connector.statistics.TableChangesSince;
+import com.starrocks.sql.analyzer.FeNameFormat;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
@@ -79,7 +80,7 @@ class MetadataScanStatsSources implements ScanStatsSources {
             return Map.of();
         }
         try {
-            List<ColumnRefOperator> refs = List.copyOf(request.columns().keySet());
+            List<ColumnRefOperator> refs = analyzedColumnRefs(request.columns());
             List<String> names = refs.stream().map(ref -> request.columns().get(ref).getName()).toList();
             List<ConnectorTableColumnStats> stats = GlobalStateMgr.getCurrentState().getStatisticStorage()
                     .getConnectorTableStatistics(request.table(), names, request.isQueryTriggerAnalyzeEnabled());
@@ -98,6 +99,14 @@ class MetadataScanStatsSources implements ScanStatsSources {
             LOG.warn("Failed to read the ANALYZE times of {}.{}", request.catalogName(), request.table().getName(), e);
             return Map.of();
         }
+    }
+
+    // The columns that can have ANALYZE statistics: a placeholder column such as the one count(*) scans with is not
+    // a table column, and asking the statistics cache for it fails a load query on every plan.
+    static List<ColumnRefOperator> analyzedColumnRefs(Map<ColumnRefOperator, Column> columns) {
+        return columns.keySet().stream()
+                .filter(ref -> !FeNameFormat.FORBIDDEN_COLUMN_NAMES.contains(ref.getName()))
+                .toList();
     }
 
     @Override
