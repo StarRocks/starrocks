@@ -5496,64 +5496,6 @@ TEST_F(TimeFunctionsTest, currentTimezoneTest) {
     ASSERT_EQ("America/Los_Angeles", v);
 }
 
-<<<<<<< HEAD
-=======
-// The date part of last_day is case-insensitive, but the per-row path must match it without rewriting the
-// argument column: the same column can be projected, filtered or grouped on after last_day has read it.
-TEST_F(TimeFunctionsTest, lastDayWithFormatKeepsFormatColumn) {
-    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
-
-    auto date_col = TimestampColumn::create();
-    auto format_col = BinaryColumn::create();
-    const std::vector<std::string> formats{"YEAR", "Month", "QUARTER", "month"};
-    for (const auto& format : formats) {
-        date_col->append(TimestampValue::create(2024, 5, 10, 0, 0, 0));
-        format_col->append(Slice(format));
-    }
-    Columns columns{std::move(date_col), std::move(format_col)};
-    ctx->set_constant_columns(columns);
-
-    ASSERT_OK(TimeFunctions::last_day_prepare(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
-    DeferOp close([&] {
-        (void)TimeFunctions::last_day_close(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL);
-    });
-    ASSIGN_OR_ABORT(auto result, TimeFunctions::last_day_with_format(ctx.get(), columns));
-    ASSERT_EQ("[2024-12-31, 2024-05-31, 2024-06-30, 2024-05-31]", result->debug_string());
-
-    auto* format_data = down_cast<const BinaryColumn*>(columns[1].get());
-    for (size_t i = 0; i < formats.size(); ++i) {
-        ASSERT_EQ(formats[i], format_data->get_slice(i).to_string());
-    }
-
-    // An unknown date part is still rejected.
-    auto bad_dates = TimestampColumn::create();
-    bad_dates->append(TimestampValue::create(2024, 5, 10, 0, 0, 0));
-    auto bad_formats = BinaryColumn::create();
-    bad_formats->append(Slice("week"));
-    ASSERT_FALSE(TimeFunctions::last_day_with_format(ctx.get(), {std::move(bad_dates), std::move(bad_formats)}).ok());
-}
-
-// A constant date part is lower-cased once in prepare, on a copy, and matched case-insensitively.
-TEST_F(TimeFunctionsTest, lastDayWithConstFormat) {
-    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
-
-    auto date_col = DateColumn::create();
-    date_col->append(DateValue::create(2024, 5, 10));
-    auto format_data = BinaryColumn::create();
-    format_data->append(Slice("Quarter"));
-    ColumnPtr format_col = ConstColumn::create(std::move(format_data), 1);
-    Columns columns{std::move(date_col), format_col};
-    ctx->set_constant_columns(columns);
-
-    ASSERT_OK(TimeFunctions::last_day_prepare(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
-    DeferOp close([&] {
-        (void)TimeFunctions::last_day_close(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL);
-    });
-    ASSIGN_OR_ABORT(auto result, TimeFunctions::last_day_date_with_format(ctx.get(), columns));
-    ASSERT_EQ("[2024-06-30]", result->debug_string());
-    ASSERT_EQ("Quarter", ColumnHelper::get_const_value<TYPE_VARCHAR>(format_col).to_string());
-}
-
 TEST_F(TimeFunctionsTest, unixtimeToDatetimeConstScaleMatchesPerRowScale) {
     std::mt19937_64 rng(20261216);
     const int64_t min_civil_second = -62135596800LL;
@@ -5673,5 +5615,4 @@ TEST_F(TimeFunctionsTest, unixtimeToDatetimeConstScaleMatchesPerRowScale) {
     }
 }
 
->>>>>>> b6d863032b1... [Enhancement][RB-2765] Convert unix timestamps with a constant scale in a specialized loop (#74248)
 } // namespace starrocks
