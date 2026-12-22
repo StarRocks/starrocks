@@ -267,6 +267,29 @@ class StarRocksTypeCompiler(MySQLTypeCompiler):
         return "BINARY"
 
 
+def _render_property_value(key: str, value: Any, context: str) -> str:
+    """Render one property value as the StarRocks literal string.
+
+    A bool is written ``true`` or ``false``, the form StarRocks parses, and a string or number with ``str``.
+    Any other value, ``None``, bytes or an enum among them, is refused rather than written as a string StarRocks
+    would misread. That includes an enum that subclasses ``str`` or ``int``, whose ``str`` can be its member's
+    name. The error names the value's type, not the value, which may be a credential. ``context`` only labels the
+    error message (for example ``"FILES()"`` or ``"PROPERTIES"``); it drives no branching.
+    """
+    from enum import Enum
+
+    if value is None:
+        raise exc.CompileError(f"{context} property {key!r} has no value; StarRocks properties are strings")
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (str, int, float)) and not isinstance(value, Enum):
+        return str(value)
+    raise exc.CompileError(
+        f"{context} property {key!r} is a {type(value).__name__}; StarRocks properties are strings, numbers or "
+        "booleans"
+    )
+
+
 class StarRocksSQLCompiler(MySQLCompiler):
     def visit_delete(self, delete_stmt: Delete, **kw: Any) -> str:
         result: str = super().visit_delete(delete_stmt, **kw)
@@ -339,24 +362,10 @@ class StarRocksSQLCompiler(MySQLCompiler):
     def _files_property_text(key: str, value: Any) -> str:
         """Return a FILES() property value as the string StarRocks' grammar requires.
 
-        A bool is written ``true`` or ``false``, the form StarRocks parses, and a string or number with ``str``, so
-        ``trim_space=True`` or a size of ``1024`` is quoted rather than rejected as a syntax error. Any other value,
-        ``None``, bytes or an enum among them, is refused rather than written as a string StarRocks would misread.
-        That includes an enum that subclasses ``str`` or ``int``, whose ``str`` can be its member's name. The error
-        names the value's type, not the value, which may be a credential.
+        Thin wrapper around :func:`_render_property_value`. It keeps the FILES() path's name, signature, call site
+        and error messages unchanged; ``context="FILES()"`` reproduces the previous messages verbatim.
         """
-        from enum import Enum
-
-        if value is None:
-            raise exc.CompileError(f"FILES() property {key!r} has no value; StarRocks properties are strings")
-        if isinstance(value, bool):
-            return "true" if value else "false"
-        if isinstance(value, (str, int, float)) and not isinstance(value, Enum):
-            return str(value)
-        raise exc.CompileError(
-            f"FILES() property {key!r} is a {type(value).__name__}; StarRocks properties are strings, numbers or "
-            "booleans"
-        )
+        return _render_property_value(key, value, "FILES()")
 
     def visit_cloud_storage(self, storage, **kw):
         return self._key_value_format(storage.options)
@@ -700,7 +709,10 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
         # if self.dialect.test_replication_num and "replication_num" not in props_dict:
         #     props_dict.setdefault("replication_num", str(self.dialect.test_replication_num))
         if props_dict:
-            props = ",\n".join([f'{self.indent}"{k}"="{v}"' for k, v in props_dict.items()])
+            props = ",\n".join([
+                f'{self.indent}"{k}"="{_render_property_value(k, v, "PROPERTIES")}"'
+                for k, v in props_dict.items()
+            ])
             table_opts.append(f"PROPERTIES(\n{props}\n)")
 
         logger.debug("table opts for table: %s, schema: %s, processed opts: %r", table.name, table.schema, table_opts)
@@ -1130,7 +1142,10 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
 
         # ALTER PROPERTIES
         if alter.properties is not None:
-            props_str = ", ".join([f'"{k}" = "{v}"' for k, v in alter.properties.items()])
+            props_str = ", ".join([
+                f'"{k}" = "{_render_property_value(k, v, "PROPERTIES")}"'
+                for k, v in alter.properties.items()
+            ])
             statements.append(f"ALTER MATERIALIZED VIEW {mv_name} SET ({props_str})")
 
         if not statements:
