@@ -65,6 +65,7 @@ import com.starrocks.proto.PQueryStatistics;
 import com.starrocks.qe.QueryDetail.QueryMemState;
 import com.starrocks.qe.QueryState.MysqlStateType;
 import com.starrocks.qe.scheduler.Coordinator;
+import com.starrocks.rpc.RpcException;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
 import com.starrocks.server.RunMode;
@@ -119,6 +120,7 @@ import org.apache.hadoop.fs.Path;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -132,7 +134,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 public class StmtExecutorTest {
     private static class DummyPlanNode extends PlanNode {
@@ -3108,6 +3112,217 @@ public class StmtExecutorTest {
             }
         } finally {
             Config.max_query_retry_time = oldRetryTime;
+        }
+    }
+
+    // ---- the state a query's profile reports ----
+
+    // Query State of the profile snapshots taken while an attempt runs, and of the final profiles.
+    private static final List<String> SNAPSHOT_STATES = Lists.newArrayList();
+    private static final List<String> FINAL_STATES = Lists.newArrayList();
+    // Whether the state said "running" each time a failed attempt was handed over to be retried.
+    private static final List<Boolean> RUNNING_AT_RETRY = Lists.newArrayList();
+
+    private interface FetchResult {
+        RowBatch next(ConnectContext ctx) throws Exception;
+    }
+
+    // What the coordinator hands out when a BE failed, or the query was killed, and the BE sent its statistics along:
+    // the state is an error by then, and the batch carries the failure instead of an exception.
+    private static RowBatch failedBatch(ConnectContext ctx, InternalErrorCode code, String msg) {
+        ctx.getState().setError(msg);
+        RowBatch batch = new RowBatch();
+        batch.setStatus(Status.internalError(msg));
+        batch.setInternalErrorCode(code);
+        PQueryStatistics statistics = new PQueryStatistics();
+        statistics.scanRows = 7L;
+        statistics.returnedRows = 0L;
+        batch.setQueryStatistics(statistics);
+        return batch;
+    }
+
+    private static String queryStateOf(RuntimeProfile profile) {
+        return profile.getChild("Summary").getInfoString(ProfileManager.QUERY_STATE);
+    }
+
+    // Runs "SELECT 1" with a profile through execute(). Attempt n ends the way fetches[n - 1] says.
+    private static ConnectContext runProfiledQuery(DefaultCoordinator coordinator, FetchResult... fetches)
+            throws Exception {
+        SNAPSHOT_STATES.clear();
+        FINAL_STATES.clear();
+        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+        ConnectContext.threadLocalInfo.set(ctx);
+        UUID queryId = UUIDUtil.genUUID();
+        ctx.setQueryId(queryId);
+        ctx.setExecutionId(UUIDUtil.toTUniqueId(queryId));
+        ctx.getSessionVariable().setEnableProfile(true);
+        // Keep the statement off the FE-side constant fast path so it goes through a coordinator.
+        ctx.getSessionVariable().setEnableConstantExecuteInFE(false);
+        // A command starts from a state that is neither finished nor failed.
+        ctx.getState().reset();
+        String sql = "SELECT 1";
+        StatementBase stmt = SqlParser.parseSingleStatement(sql, SqlModeHelper.MODE_DEFAULT);
+        stmt.setOrigStmt(new OriginStatement(sql, 0));
+        StmtExecutor executor = new StmtExecutor(ctx, stmt);
+
+        // This harness has no leader elected, so keep execute() on the local path.
+        new MockUp<StmtExecutor>() {
+            @Mock
+            public boolean isForwardToLeader() {
+                return false;
+            }
+        };
+        // No warehouse is registered in this harness; the counter is not what is under test.
+        new MockUp<WarehouseMetricMgr>() {
+            @Mock
+            public static void increaseUnfinishedQueries(Long warehouseId, Long delta) {
+            }
+        };
+        new MockUp<StatementPlanner>() {
+            @Mock
+            public static ExecPlan plan(StatementBase ignoredStmt, ConnectContext ignoredCtx) {
+                return buildMinimalExecPlan(1);
+            }
+        };
+        new MockUp<DefaultCoordinator.Factory>() {
+            @Mock
+            public DefaultCoordinator createQueryScheduler(ConnectContext context, List<PlanFragment> fragments,
+                                                           List<ScanNode> scanNodes, TDescriptorTable descTable,
+                                                           ExecPlan plan) {
+                return coordinator;
+            }
+        };
+        // The minimal plan has no sinks for the real conversion to visit.
+        new MockUp<ProfilingExecPlan>() {
+            @Mock
+            public static ProfilingExecPlan buildFrom(ExecPlan execPlan) {
+                return null;
+            }
+        };
+        AtomicInteger attempts = new AtomicInteger();
+        new MockUp<DefaultCoordinator>() {
+            @Mock
+            public void execWithQueryDeployExecutor(ConnectContext context) {
+            }
+
+            // Non-null so the wrap-up actually walks into profile processing.
+            @Mock
+            public RuntimeProfile getQueryProfile() {
+                return new RuntimeProfile("Execution");
+            }
+
+            @Mock
+            public void setTopProfileSupplier(Supplier<RuntimeProfile> supplier) {
+                if (supplier != null) {
+                    SNAPSHOT_STATES.add(queryStateOf(supplier.get()));
+                }
+            }
+
+            @Mock
+            public boolean tryProcessProfileAsync(Consumer<Boolean> task) {
+                FINAL_STATES.add(queryStateOf(Deencapsulation.getField(executor, "profile")));
+                return false;
+            }
+
+            @Mock
+            public RowBatch getNext() throws Exception {
+                return fetches[attempts.getAndIncrement()].next(ctx);
+            }
+        };
+
+        executor.execute();
+        Assertions.assertEquals(fetches.length, attempts.get());
+        return ctx;
+    }
+
+    @Test
+    public void testFinalProfileOfSucceededQueryIsFinished(@Mocked DefaultCoordinator coordinator) throws Exception {
+        ConnectContext ctx = runProfiledQuery(coordinator, c -> new RowBatch());
+
+        Assertions.assertEquals(List.of("Running"), SNAPSHOT_STATES);
+        Assertions.assertEquals(List.of("Finished"), FINAL_STATES);
+        Assertions.assertEquals(MysqlStateType.EOF, ctx.getState().getStateType());
+    }
+
+    @Test
+    public void testFinalProfileOfQueryFailedOnBackendIsError(@Mocked DefaultCoordinator coordinator) throws Exception {
+        ConnectContext ctx = runProfiledQuery(coordinator,
+                c -> failedBatch(c, InternalErrorCode.INTERNAL_ERR, "Expr evaluate meet error"));
+
+        Assertions.assertEquals(List.of("Error"), FINAL_STATES);
+        Assertions.assertTrue(ctx.getState().isError());
+        Assertions.assertTrue(ctx.getState().getErrorMessage().contains("Expr evaluate meet error"));
+    }
+
+    @Test
+    public void testFinalProfileOfQueryFailedInFrontendIsError(@Mocked DefaultCoordinator coordinator) throws Exception {
+        // Nothing but the exception tells that the client is gone: no BE reported a failure.
+        ConnectContext ctx = runProfiledQuery(coordinator, c -> {
+            throw new IOException("Broken pipe");
+        });
+
+        Assertions.assertEquals(List.of("Error"), FINAL_STATES);
+        Assertions.assertTrue(ctx.getState().isError());
+        Assertions.assertEquals(QueryState.ErrType.IO_ERR, ctx.getState().getErrType());
+    }
+
+    @Test
+    public void testProfileOfRetriedQueryReportsTheRunningAttempt(@Mocked DefaultCoordinator coordinator)
+            throws Exception {
+        int oldRetryTime = Config.max_query_retry_time;
+        Config.max_query_retry_time = 2;
+        try {
+            ConnectContext ctx = runProfiledQuery(coordinator,
+                    c -> failedBatch(c, InternalErrorCode.CANCEL_NODE_NOT_ALIVE_ERR, "Backend node not found."),
+                    c -> new RowBatch());
+
+            Assertions.assertEquals(List.of("Running", "Running"), SNAPSHOT_STATES);
+            Assertions.assertEquals(List.of("Finished"), FINAL_STATES);
+            Assertions.assertEquals(MysqlStateType.EOF, ctx.getState().getStateType());
+            Assertions.assertEquals("", ctx.getState().getErrorMessage());
+            Assertions.assertTrue(ctx.getState().isQuery(), "the retry is still audited as a query");
+        } finally {
+            Config.max_query_retry_time = oldRetryTime;
+        }
+    }
+
+    @Test
+    public void testQueryStaysRunningWhileItsRetryIsPrepared(@Mocked DefaultCoordinator coordinator) throws Exception {
+        RUNNING_AT_RETRY.clear();
+        new MockUp<ExecuteExceptionHandler>() {
+            @Mock
+            public static void handle(Exception e, ExecuteExceptionHandler.RetryContext context) {
+                // A client that disconnects now stops the query only if its state says it is running.
+                RUNNING_AT_RETRY.add(ConnectContext.get().getState().isRunning());
+            }
+        };
+        int oldRetryTime = Config.max_query_retry_time;
+        Config.max_query_retry_time = 2;
+        try {
+            runProfiledQuery(coordinator, c -> {
+                throw new RpcException("host", "connection refused");
+            }, c -> new RowBatch());
+
+            Assertions.assertEquals(List.of(true), RUNNING_AT_RETRY);
+            Assertions.assertEquals(List.of("Finished"), FINAL_STATES);
+        } finally {
+            Config.max_query_retry_time = oldRetryTime;
+        }
+    }
+
+    @Test
+    public void testStatisticsOfFailedBatchKeepTheErrorState() {
+        for (boolean isOutfileQuery : new boolean[] {false, true}) {
+            ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+            StatementBase stmt = SqlParser.parseSingleStatement("select 1", SqlModeHelper.MODE_DEFAULT);
+            stmt.setOrigStmt(new OriginStatement("select 1", 0));
+            StmtExecutor executor = new StmtExecutor(ctx, stmt);
+
+            RowBatch batch = failedBatch(ctx, InternalErrorCode.INTERNAL_ERR, "disk full");
+            executor.processQueryStatisticsFromResult(batch, null, isOutfileQuery);
+
+            Assertions.assertTrue(ctx.getState().isError(), "isOutfileQuery=" + isOutfileQuery);
+            Assertions.assertEquals(7L, executor.getQueryStatisticsForAuditLog().scanRows);
         }
     }
 

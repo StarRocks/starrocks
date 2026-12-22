@@ -1,0 +1,19 @@
+-- name: test_failed_query_profile_state
+-- The profile of a query says how the query ended: a query that failed on a BE is an Error, not Finished.
+create database db_${uuid0};
+use db_${uuid0};
+create table t0(v1 int, v2 int) duplicate key(v1) distributed by hash(v1) buckets 3 properties("replication_num" = "1");
+insert into t0 values (1, 1), (2, 2), (3, 3);
+set enable_profile = true;
+set enable_async_profile = false;
+select count(*) from t0 where v2 > 0;
+[UC]qid=select last_query_id();
+select get_query_profile('${qid}') like '%Query State: Finished%';
+-- the message names the BE, so the case only looks at the profile
+[UC]select assert_true(v1 < 0) from t0;
+[UC]qid=select last_query_id();
+select get_query_profile('${qid}') like '%Query State: Error%';
+[UC]select /*+ SET_VAR(query_timeout=1) */ sleep(3) from t0;
+[UC]qid=select last_query_id();
+select get_query_profile('${qid}') like '%Query State: Error%';
+drop database db_${uuid0} force;
