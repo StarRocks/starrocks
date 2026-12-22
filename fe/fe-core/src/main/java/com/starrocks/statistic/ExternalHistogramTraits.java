@@ -219,7 +219,9 @@ final class ExternalHistogramTraits extends HistogramCollectTraits {
                                String columnName, Type columnType) {
         VelocityContext context = buildBaseContext(db, table, catalogName, columnName);
         String quotedColumnName = StatisticUtils.quoting(table, columnName);
-        if (table.isIcebergTable() || table.isDeltalakeTable()) {
+        // under a capped scan, "not in (MCVs)" pushed down would change which files the cap picks, so the bucket
+        // query would not read the files the MCV query read
+        if (table.capsStatisticsScans()) {
             context.put("columnKey", HistogramStatisticsUtils.mcvNulledColumn(mostCommonValues, quotedColumnName,
                     columnType));
             context.put("MCVExclude", "");
