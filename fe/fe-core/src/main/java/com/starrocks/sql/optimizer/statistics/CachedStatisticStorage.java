@@ -818,6 +818,7 @@ public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable
 
     private <T> void waitForStatsFutureIfWaitEnabled(CompletableFuture<T> future, Supplier<String> contextSupplier)
             throws InterruptedException, ExecutionException {
+<<<<<<< HEAD
         if (!Config.enable_sync_statistics_load) {
             return;
         }
@@ -866,6 +867,20 @@ public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable
             return null;
         }
         return connectContext.getStatisticsLoadBudget();
+=======
+        try {
+            if (Config.enable_sync_statistics_load) {
+                final var timeoutMs = Config.sync_statistics_load_timeout_ms;
+                if (timeoutMs <= 0) {
+                    return;
+                }
+                future.get(timeoutMs, TimeUnit.MILLISECONDS);
+            }
+        } catch (TimeoutException e) {
+            LOG.warn("Timeout waiting for stats to be loaded into the cache. (timeout: {}ms, context: {})",
+                    Config.sync_statistics_load_timeout_ms, contextSupplier.get());
+        }
+>>>>>>> 3f34b33 ([Enhancement] Add timeout configuration for sync statistics load (#73902))
     }
 
     private static String stringifyColumnCacheKeys(Collection<ColumnStatsCacheKey> columnStatsCacheKeys) {
