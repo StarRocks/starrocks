@@ -202,7 +202,7 @@ final class IcebergPartitionSummary implements ConnectorMetadataSummary {
     /**
      * The build of the summary of {@code snapshot} for the store: nothing from a view of the table older than the one
      * the published summary was built from (a rollback to an earlier snapshot is newer metadata, and is built),
-     * extended from the published one when {@code iceberg_partition_summary_incremental_build} allows.
+     * extended from the published one when the snapshot only appended data manifests to it.
      */
     static ConnectorMetadataSummaryStore.Builder builder(org.apache.iceberg.Table table, Snapshot snapshot) {
         return published -> {
@@ -211,8 +211,8 @@ final class IcebergPartitionSummary implements ConnectorMetadataSummary {
                     && lastSequenceNumber(table) < previous.lastSequenceNumber) {
                 return null;
             }
-            return build(table, snapshot, previous, Config.iceberg_partition_summary_incremental_build,
-                    Config.connector_metadata_summary_max_partitions_per_table, maxBuildBytes(), () -> false);
+            return build(table, snapshot, previous, true, Config.connector_metadata_summary_max_partitions_per_table,
+                    maxBuildBytes(), () -> false);
         };
     }
 

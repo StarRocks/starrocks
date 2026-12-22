@@ -3797,13 +3797,6 @@ public class Config extends ConfigBase {
     public static long iceberg_scan_stats_planning_budget_ms = DEFAULT_ICEBERG_SCAN_STATS_BUDGET_MS;
 
     /**
-     * Whether the partition summary of an Iceberg table is extended from the previous snapshot's when the new snapshot
-     * only appends data manifests (no delete manifest in either). Off: every summary is built from all manifests.
-     */
-    @ConfField(mutable = true)
-    public static boolean iceberg_partition_summary_incremental_build = false;
-
-    /**
      * The most partitions the metadata summary of one external table may hold. A table with more is not summarized:
      * its scans estimate without it.
      */

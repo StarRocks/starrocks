@@ -43,6 +43,7 @@ import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.Metrics;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.hadoop.HadoopTables;
 import org.apache.iceberg.types.Conversions;
@@ -62,6 +63,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -82,13 +84,11 @@ public class IcebergMetadataCountTest {
     Path tempDir;
 
     private final ConnectorMetadataSummaryStore store = ConnectorMetadataSummaryStore.get();
-    private boolean incremental;
 
     @BeforeEach
     public void setUp() {
         store.clear();
         IcebergMetadataCount.clearManifestCounts();
-        incremental = Config.iceberg_partition_summary_incremental_build;
     }
 
     @AfterEach
@@ -97,7 +97,6 @@ public class IcebergMetadataCountTest {
         store.awaitBuilds(10_000);
         store.clear();
         IcebergMetadataCount.clearManifestCounts();
-        Config.iceberg_partition_summary_incremental_build = incremental;
     }
 
     private org.apache.iceberg.Table create(String name, PartitionSpec spec) {
@@ -255,6 +254,53 @@ public class IcebergMetadataCountTest {
         IcebergPartitionSummary rolledBack = buildNow("rollback", table);
         assertEquals(first, rolledBack.snapshotId);
         assertEquals(1, rolledBack.partitionCount);
+    }
+
+    @Test
+    public void testSummaryOfAnEarlierSnapshotStandsInAfterAppends() throws InterruptedException {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("tenant").build();
+        org.apache.iceberg.Table table = create("stale", spec);
+        DataFile first = file(spec, "tenant=1", 7);
+        table.newFastAppend().appendFile(first).appendFile(file(spec, "tenant=2", 9)).commit();
+        long built = table.currentSnapshot().snapshotId();
+        IcebergPartitionSummary summary = buildNow("stale", table);
+        table.newFastAppend().appendFile(file(spec, "tenant=3", 4)).commit();
+        Snapshot appended = table.currentSnapshot();
+        // only appended to: the summary stands in, one snapshot behind
+        assertEquals(1, IcebergMetadataCount.snapshotsBehind(table, summary, appended));
+        IcebergTable icebergTable = icebergTable(table, "stale", Set.of("tenant"));
+        // its tenant values miss tenant=3: no NDV is reported from it, unlike from the summary of the snapshot
+        Statistics all = count(icebergTable, null);
+        assertEquals(Statistics.RowCountGranularity.PARTITION, all.getRowCountGranularity());
+        assertEquals(16, all.getOutputRowCount());
+        assertFalse(all.getVersionDistinctValues().containsKey(TENANT));
+        store.awaitBuilds(10_000);
+        assertEquals(20, count(icebergTable, null).getOutputRowCount());
+        assertTrue(count(icebergTable, null).getVersionDistinctValues().containsKey(TENANT));
+        store.clear();
+        store.buildNow(IcebergPartitionSummary.tableKey("stale"), "stale",
+                IcebergPartitionSummary.builder(table, table.snapshot(built)));
+        // a single-table query counts over it too, rather than having no count
+        ScanStatsRequest single = request(icebergTable, tenant(BinaryType.EQ, 1));
+        single.session().getSessionVariable().setDisableTableStatsFromMetadataForSingleTable(true);
+        single.session().setSourceTablesCount(1);
+        Statistics statistics = IcebergMetadataCount.count(single, icebergTable, new IcebergStatisticProvider(), store);
+        assertEquals(Statistics.RowCountGranularity.PARTITION, statistics.getRowCountGranularity());
+        assertEquals(7, statistics.getOutputRowCount());
+
+        // a rewrite keeps the rows: still stands in
+        DataFile rewritten = file(spec, "tenant=1", 7);
+        table.newRewrite().rewriteFiles(Set.of(first), Set.of(rewritten)).commit();
+        assertEquals(2, IcebergMetadataCount.snapshotsBehind(table, summary, table.currentSnapshot()));
+        // a delete may remove rows the summary counts
+        table.newDelete().deleteFile(rewritten).commit();
+        assertEquals(-1, IcebergMetadataCount.snapshotsBehind(table, summary, table.currentSnapshot()));
+        // nor for a snapshot before the summary's
+        table.manageSnapshots().rollbackTo(built).commit();
+        table.newFastAppend().appendFile(file(spec, "tenant=4", 1)).commit();
+        IcebergPartitionSummary later = buildNow("stale", table);
+        assertEquals(-1, IcebergMetadataCount.snapshotsBehind(table, later, appended));
+        assertEquals(-1, IcebergMetadataCount.snapshotsBehind(table, later, table.snapshot(built)));
     }
 
     @Test
@@ -436,7 +482,6 @@ public class IcebergMetadataCountTest {
 
     @Test
     public void testIncrementalBuildMatchesAFullBuild() {
-        Config.iceberg_partition_summary_incremental_build = true;
         PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("tenant").build();
         org.apache.iceberg.Table table = create("incremental", spec);
         table.newFastAppend().appendFile(file(spec, "tenant=1", 7)).commit();
