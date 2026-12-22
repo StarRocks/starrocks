@@ -18,9 +18,11 @@
 #include <google/protobuf/util/message_differencer.h>
 
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <map>
 #include <set>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -94,59 +96,37 @@ private:
     // Only exact known structural tokens are printable. No arbitrary string, even in a
     // nominally structural field, is trusted. Preserve case rather than normalize values.
     static std::string string_value(const std::string& value, bool present, bool structural) {
-        static const std::unordered_set<std::string> tokens = {"BOOL",
-                                                               "BOOLEAN",
-                                                               "TINYINT",
-                                                               "SMALLINT",
-                                                               "INT",
-                                                               "BIGINT",
-                                                               "LARGEINT",
-                                                               "FLOAT",
-                                                               "DOUBLE",
-                                                               "DECIMAL",
-                                                               "DECIMALV2",
-                                                               "DECIMAL_V2",
-                                                               "DECIMAL32",
-                                                               "DECIMAL64",
-                                                               "DECIMAL128",
-                                                               "DECIMAL256",
-                                                               "INT256",
-                                                               "CHAR",
-                                                               "VARCHAR",
-                                                               "DATE",
-                                                               "DATE_V2",
-                                                               "DATETIME",
-                                                               "TIMESTAMP",
-                                                               "VARBINARY",
-                                                               "ARRAY",
-                                                               "MAP",
-                                                               "STRUCT",
-                                                               "JSON",
-                                                               "HLL",
-                                                               "OBJECT",
-                                                               "PERCENTILE",
-                                                               "AGG_STATE",
-                                                               "UNKNOWN",
-                                                               "NONE",
-                                                               "none",
-                                                               "SUM",
-                                                               "sum",
-                                                               "MIN",
-                                                               "min",
-                                                               "MAX",
-                                                               "max",
-                                                               "REPLACE",
-                                                               "replace",
-                                                               "REPLACE_IF_NOT_NULL",
-                                                               "replace_if_not_null",
-                                                               "HLL_UNION",
-                                                               "hll_union",
-                                                               "BITMAP_UNION",
-                                                               "bitmap_union",
-                                                               "PERCENTILE_UNION",
-                                                               "percentile_union"};
+        static constexpr std::array<std::string_view, 51> tokens = {"AGG_STATE",    "ARRAY",
+                                                                    "BIGINT",       "BITMAP_UNION",
+                                                                    "BOOL",         "BOOLEAN",
+                                                                    "CHAR",         "DATE",
+                                                                    "DATETIME",     "DATE_V2",
+                                                                    "DECIMAL",      "DECIMAL128",
+                                                                    "DECIMAL256",   "DECIMAL32",
+                                                                    "DECIMAL64",    "DECIMALV2",
+                                                                    "DECIMAL_V2",   "DOUBLE",
+                                                                    "FLOAT",        "HLL",
+                                                                    "HLL_UNION",    "INT",
+                                                                    "INT256",       "JSON",
+                                                                    "LARGEINT",     "MAP",
+                                                                    "MAX",          "MIN",
+                                                                    "NONE",         "OBJECT",
+                                                                    "PERCENTILE",   "PERCENTILE_UNION",
+                                                                    "REPLACE",      "REPLACE_IF_NOT_NULL",
+                                                                    "SMALLINT",     "STRUCT",
+                                                                    "SUM",          "TIMESTAMP",
+                                                                    "TINYINT",      "UNKNOWN",
+                                                                    "VARBINARY",    "VARCHAR",
+                                                                    "bitmap_union", "hll_union",
+                                                                    "max",          "min",
+                                                                    "none",         "percentile_union",
+                                                                    "replace",      "replace_if_not_null",
+                                                                    "sum"};
+        static_assert(std::is_sorted(tokens.begin(), tokens.end()));
         if (!present) return "absent";
-        if (structural && value.size() <= 32 && tokens.count(value)) return "present:" + value;
+        if (structural && value.size() <= 32 && std::binary_search(tokens.begin(), tokens.end(), value)) {
+            return "present:" + value;
+        }
         return fmt::format("present:redacted(bytes={})", value.size());
     }
 
@@ -195,12 +175,13 @@ private:
         SCALAR_DIFFERENCE(use_zstd_compression)
         SCALAR_DIFFERENCE(zstd_compression_page_size)
 #undef SCALAR_DIFFERENCE
-        if (!MessageDifferencer::Equivalent(a.agg_state_desc(), b.agg_state_desc())) {
+        if ((a.has_agg_state_desc() || b.has_agg_state_desc()) &&
+            !MessageDifferencer::Equivalent(a.agg_state_desc(), b.agg_state_desc())) {
             add(path + "agg_state_desc",
                 fmt::format("changed({}->{};redacted)", a.has_agg_state_desc() ? "present" : "absent",
                             b.has_agg_state_desc() ? "present" : "absent"));
         }
-        if (!MessageDifferencer::Equivalent(a.geo(), b.geo())) {
+        if ((a.has_geo() || b.has_geo()) && !MessageDifferencer::Equivalent(a.geo(), b.geo())) {
             add(path + "geo", fmt::format("changed({}->{};redacted)", a.has_geo() ? "present" : "absent",
                                           b.has_geo() ? "present" : "absent"));
         }
@@ -246,12 +227,13 @@ bool ordinary_value_column_attrs(const ColumnPB& column) {
 }
 
 bool ordinary_value_column(const ColumnPB& column) {
-    static const std::unordered_set<std::string> scalar_types = {
-            "BOOL",   "BOOLEAN", "TINYINT",   "SMALLINT",  "INT",        "BIGINT",     "LARGEINT", "FLOAT",
-            "DOUBLE", "DECIMAL", "DECIMALV2", "DECIMAL32", "DECIMAL64",  "DECIMAL128", "CHAR",     "VARCHAR",
-            "DATE",   "DATE_V2", "DATETIME",  "TIMESTAMP", "DECIMAL_V2", "VARBINARY"};
+    static constexpr std::array<std::string_view, 22> scalar_types = {
+            "BIGINT",     "BOOL",      "BOOLEAN",   "CHAR",      "DATE",       "DATETIME", "DATE_V2", "DECIMAL",
+            "DECIMAL128", "DECIMAL32", "DECIMAL64", "DECIMALV2", "DECIMAL_V2", "DOUBLE",   "FLOAT",   "INT",
+            "LARGEINT",   "SMALLINT",  "TIMESTAMP", "TINYINT",   "VARBINARY",  "VARCHAR"};
+    static_assert(std::is_sorted(scalar_types.begin(), scalar_types.end()));
     return ordinary_value_column_attrs(column) && column.children_columns().empty() &&
-           scalar_types.count(column.type()) != 0;
+           std::binary_search(scalar_types.begin(), scalar_types.end(), column.type());
 }
 
 bool json_or_array_value_column(const ColumnPB& column) {
@@ -265,13 +247,42 @@ bool can_drop_value_column(const ColumnPB& column) {
     return ordinary_value_column(column) || json_or_array_value_column(column);
 }
 
-bool can_add_value_column(const ColumnPB& column) {
-    if (ordinary_value_column(column)) return column.is_nullable() || column.has_default_value();
+Status validate_added_value_column(int64_t schema_id, int32_t column_uid, const ColumnPB& column,
+                                   std::string_view definition_origin) {
+    if (ordinary_value_column(column)) {
+        if (column.is_nullable() || column.has_default_value()) return Status::OK();
+        return unsupported(
+                fmt::format("added scalar column requires nullable or default value: schema_id={} "
+                            "column_uid={} definition={}",
+                            schema_id, column_uid, definition_origin));
+    }
     // Drops remove the entire footer entry. Additions must also support reads from older segments,
     // including offsets-only scans. Do not synthesize missing arrays with complex elements.
-    if (!json_or_array_value_column(column)) return false;
-    if (column.type() == "ARRAY" && !ordinary_value_column(column.children_columns(0))) return false;
-    return column.is_nullable() && (!column.has_default_value() || column.default_value() == "NULL");
+    if (!json_or_array_value_column(column)) {
+        return unsupported(
+                fmt::format("unsupported added column type/attributes: schema_id={} column_uid={} "
+                            "definition={}",
+                            schema_id, column_uid, definition_origin));
+    }
+    if (column.type() == "ARRAY" && !ordinary_value_column(column.children_columns(0))) {
+        return unsupported(
+                fmt::format("unsupported added ARRAY element type: schema_id={} column_uid={} "
+                            "definition={}",
+                            schema_id, column_uid, definition_origin));
+    }
+    if (!column.is_nullable()) {
+        return unsupported(
+                fmt::format("added JSON/ARRAY column must be nullable: schema_id={} column_uid={} "
+                            "definition={}",
+                            schema_id, column_uid, definition_origin));
+    }
+    if (column.has_default_value() && column.default_value() != "NULL") {
+        return unsupported(
+                fmt::format("added JSON/ARRAY column has non-NULL default: schema_id={} column_uid={} "
+                            "definition={}",
+                            schema_id, column_uid, definition_origin));
+    }
+    return Status::OK();
 }
 
 Status sort_columns(const TabletSchemaPB& schema, const Columns& columns, std::vector<int32_t>* uids) {
@@ -456,9 +467,11 @@ Status build_light_schema_change_uid_map(const TabletMetadataPB& source, const T
         for (const auto& [uid, column] : current) {
             if (historical.count(uid)) continue;
             stable_names.erase(column->name());
-            if (!can_add_value_column(*column)) {
-                return unsupported(fmt::format("added column has no compatible default/NULL: column_uid={}", uid));
-            }
+            RETURN_IF_ERROR(validate_added_value_column(schema_id, uid, *column, "source"));
+            // Protobuf Equivalent treats an absent default and an explicit empty bytes default ("")
+            // as equal, but normalized historical segments are read under the target schema where a
+            // present empty JSON default is parsed as "" rather than SQL NULL.
+            RETURN_IF_ERROR(validate_added_value_column(schema_id, uid, *target_by_name.at(column->name()), "target"));
         }
     }
     // Predicates are name-addressed. Never reinterpret a predicate on a dropped/re-added column.

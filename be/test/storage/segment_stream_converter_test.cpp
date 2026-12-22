@@ -367,6 +367,13 @@ TEST_F(SegmentStreamConverterTest, LightSchemaChangeReadsOldAndNewSegmentsAfterT
             ASSERT_EQ(historical, values->is_null(row));
             if (!historical) EXPECT_EQ(200 + row, values->get(row).get_int32());
         }
+        if (historical) {
+            ASSERT_TRUE(field_iter->only_nulls());
+            ASSERT_OK(field_iter->seek_to_first());
+            size_t nulls = 0;
+            ASSERT_OK(field_iter->null_count(&nulls));
+            EXPECT_EQ(2, nulls);
+        }
 
         // B now becomes a source: normalize its first snapshot, then add another
         // nullable scalar column while preserving the first-hop physical segments.

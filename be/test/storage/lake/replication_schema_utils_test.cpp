@@ -553,10 +553,112 @@ TEST_F(ReplicationSchemaUtilsTest, NestedArrayElementsAreOnlyAllowedForDrops) {
         // A same-name replacement has a new UID and must pass the addition checks.
         make_array(source.mutable_schema()->mutable_column(2));
         make_array(target.mutable_schema()->mutable_column(2));
-        EXPECT_TRUE(build().is_not_supported());
+        auto status = build();
+        ASSERT_TRUE(status.is_not_supported());
+        EXPECT_NE(std::string::npos,
+                  status.to_string().find("unsupported added ARRAY element type: schema_id=101 column_uid=4"));
         make_array(history()->mutable_column(2));
         EXPECT_TRUE(build().is_not_supported());
     }
+}
+
+TEST_F(ReplicationSchemaUtilsTest, TargetEmptyDefaultForAddedJsonOrArrayIsRejected) {
+    for (const auto& type : {"JSON", "ARRAY"}) {
+        SCOPED_TRACE(type);
+        source = source_metadata();
+        target = target_metadata(source);
+        for (auto* schema : {source.mutable_schema(), target.mutable_schema()}) {
+            auto* column = schema->mutable_column(2);
+            column->set_name("secret_payload_col");
+            column->set_type(type);
+            column->set_is_nullable(true);
+            column->clear_default_value();
+            if (column->type() == "ARRAY") {
+                auto* child = column->add_children_columns();
+                child->set_unique_id(10);
+                child->set_name("item");
+                child->set_type("INT");
+            }
+        }
+        // Control: both absent defaults and both explicit NULL sentinels are allowed.
+        ASSERT_OK(build());
+        source.mutable_schema()->mutable_column(2)->set_default_value("NULL");
+        target.mutable_schema()->mutable_column(2)->set_default_value("NULL");
+        ASSERT_OK(build());
+
+        // Regression: source absent default vs target explicit empty string default ("")
+        // passes protobuf Equivalent, but must be rejected because reads use the target schema.
+        source.mutable_schema()->mutable_column(2)->clear_default_value();
+        target.mutable_schema()->mutable_column(2)->set_default_value("");
+        const auto status = build();
+        ASSERT_TRUE(status.is_not_supported());
+        const auto message = status.to_string();
+        EXPECT_NE(std::string::npos, message.find("LAKE_REPLICATION_UNSUPPORTED_LIGHT_SCHEMA_CHANGE:"));
+        EXPECT_NE(std::string::npos,
+                  message.find("added JSON/ARRAY column has non-NULL default: schema_id=101 column_uid=4 "
+                               "definition=target"));
+        EXPECT_EQ(std::string::npos, message.find("secret_payload_col"));
+    }
+}
+
+TEST_F(ReplicationSchemaUtilsTest, AddedColumnDiagnosticsDistinguishReasonsWithoutLeakingValues) {
+    // 1. Non-nullable scalar without default.
+    source.mutable_schema()->mutable_column(2)->set_is_nullable(false);
+    target.mutable_schema()->mutable_column(2)->set_is_nullable(false);
+    auto status = build();
+    ASSERT_TRUE(status.is_not_supported());
+    EXPECT_NE(std::string::npos,
+              status.to_string().find("added scalar column requires nullable or default value: schema_id=101 "
+                                      "column_uid=4"));
+
+    // 2. Unsupported top-level added type (STRUCT).
+    source = source_metadata();
+    target = target_metadata(source);
+    for (auto* schema : {source.mutable_schema(), target.mutable_schema()}) {
+        auto* column = schema->mutable_column(2);
+        column->set_name("secret_struct_col");
+        column->set_type("STRUCT");
+        column->set_is_nullable(true);
+        auto* child = column->add_children_columns();
+        child->set_unique_id(10);
+        child->set_name("f");
+        child->set_type("INT");
+    }
+    status = build();
+    ASSERT_TRUE(status.is_not_supported());
+    EXPECT_NE(std::string::npos,
+              status.to_string().find("unsupported added column type/attributes: schema_id=101 column_uid=4"));
+    EXPECT_EQ(std::string::npos, status.to_string().find("secret_struct_col"));
+
+    // 3. Non-nullable JSON.
+    source = source_metadata();
+    target = target_metadata(source);
+    for (auto* schema : {source.mutable_schema(), target.mutable_schema()}) {
+        auto* column = schema->mutable_column(2);
+        column->set_type("JSON");
+        column->set_is_nullable(false);
+    }
+    status = build();
+    ASSERT_TRUE(status.is_not_supported());
+    EXPECT_NE(std::string::npos,
+              status.to_string().find("added JSON/ARRAY column must be nullable: schema_id=101 column_uid=4"));
+
+    // 4. Non-NULL default on JSON must not leak the raw default value or column name.
+    source = source_metadata();
+    target = target_metadata(source);
+    for (auto* schema : {source.mutable_schema(), target.mutable_schema()}) {
+        auto* column = schema->mutable_column(2);
+        column->set_name("secret_json_col");
+        column->set_type("JSON");
+        column->set_is_nullable(true);
+        column->set_default_value("{\"secret_token\":\"abc\"}");
+    }
+    status = build();
+    ASSERT_TRUE(status.is_not_supported());
+    EXPECT_NE(std::string::npos,
+              status.to_string().find("added JSON/ARRAY column has non-NULL default: schema_id=101 column_uid=4"));
+    EXPECT_EQ(std::string::npos, status.to_string().find("secret_token"));
+    EXPECT_EQ(std::string::npos, status.to_string().find("secret_json_col"));
 }
 
 TEST_F(ReplicationSchemaUtilsTest, MalformedJsonAndArrayAdditionsAreRejected) {

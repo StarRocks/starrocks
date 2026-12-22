@@ -636,6 +636,11 @@ Status SegmentMetaCollecter::_collect_count(ColumnId cid, Column* column, Logica
         return Status::InvalidArgument(fmt::format("Invalid Collect Params. column: {}", tablet_column->name()));
     }
 
+    if (_column_iterators[cid]->only_nulls()) {
+        column->append_datum(int64_t(0));
+        return Status::OK();
+    }
+
     uint32_t num_rows = _segment->num_rows();
     size_t nulls = 0;
     RETURN_IF_ERROR(_column_iterators[cid]->seek_to_first());
