@@ -49,6 +49,7 @@ import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.Index;
+import com.starrocks.catalog.MaterializedIndexMeta;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
@@ -68,6 +69,7 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.AnalyzeState;
 import com.starrocks.sql.analyzer.AstToSQLBuilder;
+import com.starrocks.sql.analyzer.CreateSyncMVStmtAnalyzer;
 import com.starrocks.sql.analyzer.ExpressionAnalyzer;
 import com.starrocks.sql.analyzer.Field;
 import com.starrocks.sql.analyzer.RelationFields;
@@ -1419,6 +1421,8 @@ public class Load {
             exprsByName.put(entry.getKey(), expr);
         }
 
+        // The fixed context of each synchronous materialized view, by index meta id, built once for its columns.
+        Map<Long, ConnectContext> definitionContexts = Maps.newHashMap();
         for (Map.Entry<String, Expr> entry : mvDefineExpr.entrySet()) {
             Expr definition = ExprUtils.rewriteStructFieldSlotRefs(entry.getValue());
             ExprSubstitutionMap smap = new ExprSubstitutionMap();
@@ -1442,7 +1446,13 @@ public class Load {
                 }
             }
             Expr expr = ExprSubstitutionVisitor.rewrite(definition, smap);
-            expr = ExprUtils.analyzeAndCastFold(expr);
+            // Folded in the fixed context of the view that defines the column, as the loading user.
+            MaterializedIndexMeta mvMeta = ((OlapTable) tbl).getIndexMetaOfColumn(entry.getKey());
+            ConnectContext definitionContext = definitionContexts.computeIfAbsent(mvMeta.getIndexMetaId(),
+                    id -> CreateSyncMVStmtAnalyzer.buildDefinitionContext(mvMeta, ConnectContext.get()));
+            try (var guard = definitionContext.bindScope()) {
+                expr = ExprUtils.analyzeAndCastFold(expr);
+            }
 
             rejectAIExpression(expr);
             exprsByName.put(entry.getKey(), expr);

@@ -268,6 +268,15 @@ public interface ConnectorMetadata {
     }
 
     /**
+     * The row count of a scan reading a whole table version, from the format's table-level metadata only (no file
+     * entry read on the planning thread), with the partition conjuncts it applies. Null when the format has none or it
+     * cannot answer this scan.
+     */
+    default Statistics metadataCount(ScanStatsRequest request) {
+        return null;
+    }
+
+    /**
      * Get statistics for the table.
      *
      * @param session           optimizer context

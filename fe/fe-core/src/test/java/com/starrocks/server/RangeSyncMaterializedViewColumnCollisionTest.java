@@ -15,7 +15,6 @@
 package com.starrocks.server;
 
 import com.starrocks.alter.LakeRangeRollupJob;
-import com.starrocks.alter.LakeRollupJob;
 import com.starrocks.alter.MaterializedViewHandler;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
@@ -150,12 +149,12 @@ public class RangeSyncMaterializedViewColumnCollisionTest {
     public void testDirectProjectionOfRealMvPrefixedColumnAllowed() throws Exception {
         OlapTable table = createTable("id INT, g BIGINT, mv_real BIGINT", "DUPLICATE KEY(id)", "ORDER BY(id)");
         LakeRangeRollupJob job = create(table, analyze("direct_mv", "SELECT g, MV_REAL AS alias FROM source"));
-        MaterializedIndexMeta meta = Deencapsulation.invoke(job, "restoredSyncIndexMeta", table);
+        MaterializedIndexMeta meta = resolvedCandidate(job);
         Column value = meta.getSchema().get(1);
         assertEquals("mv_real", value.getName().toLowerCase(java.util.Locale.ROOT));
         assertEquals(table.getBaseColumn("mv_real").getUniqueId(), value.getUniqueId());
         assertNull(value.getDefineExpr());
-        assertEquals("`mv_real`", meta.getSyncMvDefinition().projectionSql(value).toLowerCase(java.util.Locale.ROOT));
+        assertEquals("`mv_real`", sortKeyProjection(value).toLowerCase(java.util.Locale.ROOT));
     }
 
     @Test
@@ -163,10 +162,10 @@ public class RangeSyncMaterializedViewColumnCollisionTest {
         OlapTable table = createTable("id INT, g BIGINT, v BIGINT, mv_real BIGINT",
                 "DUPLICATE KEY(id)", "ORDER BY(id)");
         LakeRangeRollupJob job = create(table, analyze("sum_mv", "SELECT g, SUM(v) FROM source GROUP BY g"));
-        MaterializedIndexMeta meta = Deencapsulation.invoke(job, "restoredSyncIndexMeta", table);
+        MaterializedIndexMeta meta = resolvedCandidate(job);
         Column value = meta.getSchema().get(1);
         assertNotNull(value.getDefineExpr());
-        assertEquals("`v`", meta.getSyncMvDefinition().projectionSql(value));
+        assertEquals("`v`", sortKeyProjection(value));
         assertTrue(value.getUniqueId() > table.getBaseColumn("mv_real").getUniqueId());
     }
 
@@ -180,19 +179,29 @@ public class RangeSyncMaterializedViewColumnCollisionTest {
         assertNotNull(table.getColumn("mv_sum_v"));
         assertNull(table.getBaseColumn("mv_sum_v"));
         LakeRangeRollupJob second = create(table, analyze("second_mv", "SELECT g, SUM(v) FROM source GROUP BY g"));
-        MaterializedIndexMeta meta = Deencapsulation.invoke(second, "restoredSyncIndexMeta", table);
+        MaterializedIndexMeta meta = resolvedCandidate(second);
         assertNotNull(meta.getSchema().get(1).getDefineExpr());
-        assertEquals("`v`", meta.getSyncMvDefinition().projectionSql(meta.getSchema().get(1)));
+        assertEquals("`v`", sortKeyProjection(meta.getSchema().get(1)));
+    }
+
+    // The definition the job resolves against the base schema before it builds the index.
+    private static MaterializedIndexMeta resolvedCandidate(LakeRangeRollupJob job) {
+        Deencapsulation.invoke(job, "beforeShadowBuild");
+        MaterializedIndexMeta candidate = Deencapsulation.getField(job, "syncMvCandidate");
+        assertEquals(MaterializedIndexMeta.SyncMvState.NORMAL, candidate.getSyncMvStatus().state());
+        return candidate;
+    }
+
+    // What the job samples the base data by for a sort key column of the view.
+    private static String sortKeyProjection(Column column) {
+        return Deencapsulation.invoke(LakeRangeRollupJob.class, "sortKeyProjection", column);
     }
 
     @Test
-    public void testHashTableKeepsExistingCreationPath() throws Exception {
+    public void testHashTableCollisionRejected() throws Exception {
         OlapTable table = createTable("id INT, g BIGINT, v BIGINT, mv_sum_v BIGINT",
                 "DUPLICATE KEY(id)", "DISTRIBUTED BY HASH(id) BUCKETS 1");
         assertFalse(table.isRangeDistribution());
-        state.getRollupHandler().processCreateMaterializedView(
-                analyze("hash_mv", "SELECT g, SUM(v) FROM source GROUP BY g"), db, table);
-        assertEquals(1, state.getRollupHandler().getAlterJobsV2().size());
-        assertInstanceOf(LakeRollupJob.class, state.getRollupHandler().getAlterJobsV2().values().iterator().next());
+        assertCollisionRejected(table, "SELECT g, SUM(v) FROM source GROUP BY g", "mv_sum_v");
     }
 }
