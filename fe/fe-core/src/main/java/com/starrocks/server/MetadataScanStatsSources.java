@@ -15,13 +15,9 @@
 package com.starrocks.server;
 
 import com.starrocks.catalog.Column;
-import com.starrocks.catalog.DeltaLakeTable;
-import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Table;
-import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
-import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.connector.statistics.ConnectorPartitionSummary;
 import com.starrocks.connector.statistics.ConnectorPartitionSummaryLoader;
@@ -36,7 +32,6 @@ import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSources;
-import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSwitches;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -129,15 +124,9 @@ class MetadataScanStatsSources implements ScanStatsSources {
 
     @Override
     public long fileSourceBudgetMs(ScanStatsRequest request) {
-        if (request.table() instanceof DeltaLakeTable) {
-            // Delta keeps its own budget (default -1, no limit).
-            return Config.delta_lake_scan_stats_planning_budget_ms;
-        }
-        if (request.table() instanceof PaimonTable) {
-            // Paimon keeps its own budget (default -1, no limit): its split count was not bounded before.
-            return Config.paimon_scan_stats_planning_budget_ms;
-        }
-        return ScanStatsSwitches.configuredFileSourceBudgetMs();
+        // each format keeps its own budget; 0 for one without a file-level source
+        return metadataMgr.getOptionalMetadata(request.catalogName())
+                .map(metadata -> metadata.fileStatisticsBudgetMs(request.table())).orElse(0L);
     }
 
     @Override
@@ -152,10 +141,18 @@ class MetadataScanStatsSources implements ScanStatsSources {
     public double analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
                                         Supplier<Map<String, Pair<Double, Double>>> partitionSourceColumnRanges) {
         Table table = request.table();
+<<<<<<< HEAD
         // ANALYZE statistics are those of the main branch's latest data: a Paimon read of another snapshot or branch
         // (any range other than the latest snapshot) may hold other rows in the same partitions
         if (table.isPaimonTable() && !(request.versionRange() instanceof TvrTableSnapshot)) {
             return Double.NaN;
+=======
+        // ANALYZE statistics are those of the table's latest data: a read of another version may hold other rows in
+        // the same partitions
+        if (!metadataMgr.getOptionalMetadata(request.catalogName())
+                .map(metadata -> metadata.analyzedStatisticsDescribe(table, request.versionRange())).orElse(true)) {
+            return PartitionRowsEstimate.declined(DeclineReason.NOT_APPLICABLE);
+>>>>>>> 049fbfe ([Enhancement] Count Paimon and Delta Lake scan rows over an identity partition summary (#87773))
         }
         try {
             Map<String, Double> granules = table.getPartitionColumnGranules();
