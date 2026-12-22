@@ -25,6 +25,7 @@ import com.starrocks.catalog.MvPlanContext;
 import com.starrocks.catalog.MvUpdateInfo;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableProperty;
+import com.starrocks.catalog.mv.ExternalBaseTableChangeDetector;
 import com.starrocks.catalog.mv.MVTimelinessArbiter;
 import com.starrocks.common.Pair;
 import com.starrocks.common.util.DebugUtil;
@@ -335,6 +336,11 @@ public class TextMatchBasedRewriteRule extends Rule {
                     mv.getTableProperty().getMvQueryRewriteSwitch();
             logMVRewrite(context, this, message);
             return Pair.create(false, message);
+        }
+        // Checked last since it can issue remote metadata calls to the external catalog.
+        if (ExternalBaseTableChangeDetector.hasStaleExternalBase(mv)) {
+            logMVRewrite(context, this, "MV external base table changed: {}", mv.getName());
+            return Pair.create(false, "external base table changed");
         }
         return Pair.create(true, "");
     }

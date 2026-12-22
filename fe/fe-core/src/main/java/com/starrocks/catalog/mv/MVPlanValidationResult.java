@@ -41,7 +41,7 @@ public class MVPlanValidationResult {
         MV_INACTIVE,
         QUERY_REWRITE_DISABLED,
         UNSUPPORTED_DEFINITION,
-        // reserved; not yet produced
+        // an external base table changed since the mv was built, see ExternalBaseTableChangeDetector
         STALE,
         UNKNOWN
     }
