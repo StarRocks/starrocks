@@ -524,6 +524,19 @@ if [[ -d $TP_SOURCE_DIR/$ROCKSDB_SOURCE ]] ; then
     echo "Finished patching $ROCKSDB_SOURCE"
 fi
 
+# brpc patch
+if [[ -d $TP_SOURCE_DIR/$BRPC_SOURCE ]] ; then
+    cd $TP_SOURCE_DIR/$BRPC_SOURCE
+    if [ ! -f $PATCHED_MARK ] && [ $BRPC_SOURCE == "brpc-1.18.0" ]; then
+        # ServerSSLOptions::ecdhe_curve_name takes a TLS group list, for the hybrid post-quantum groups, and
+        # ServerSSLOptions::ciphersuites sets the TLS 1.3 cipher suites
+        apply_patch -p1 $TP_PATCH_DIR/brpc-1.18.0-ssl-groups-and-ciphersuites.patch
+        touch $PATCHED_MARK
+    fi
+    cd -
+    echo "Finished patching $BRPC_SOURCE"
+fi
+
 # s2 patch to disable shared library
 if [[ -d $TP_SOURCE_DIR/$S2_SOURCE ]] ; then
     cd $TP_SOURCE_DIR/$S2_SOURCE

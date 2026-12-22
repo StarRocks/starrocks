@@ -56,15 +56,13 @@ private:
     Status _parse_request();
     static Status _parse_request(const TPaimonGlobalIndexScanRange& scan_range,
                                  const TPaimonGlobalIndexRequest* request, rapidjson::Document* predicate,
-                                 bool* ann_is_diskann = nullptr, std::vector<float>* decoded_query_vector = nullptr,
-                                 TPaimonGlobalIndexRequest* legacy_request = nullptr);
+                                 bool* ann_is_diskann = nullptr, std::vector<float>* decoded_query_vector = nullptr);
     StatusOr<std::shared_ptr<paimon::GlobalIndexResult>> _evaluate(RuntimeState* runtime_state,
                                                                    bool require_exact = false);
     StatusOr<std::shared_ptr<paimon::ScoredGlobalIndexResult>> _evaluate_vector(RuntimeState* runtime_state);
     Status _emit_result(Slice bytes, ChunkPtr* chunk);
     Status _open_vector_reader(RuntimeState* runtime_state);
 
-    std::unique_ptr<TPaimonGlobalIndexRequest> _legacy_request;
     const TPaimonGlobalIndexRequest* _request = nullptr;
     bool _emitted = false;
     bool _ann_is_diskann = false;

@@ -30,6 +30,9 @@ std::optional<InvertedIndexQueryType> choose_inverted_index_query_type(bool vali
     if (valid_match && op == TExprOpcode::MATCH_ALL) {
         return InvertedIndexQueryType::MATCH_ALL_QUERY;
     }
+    if (valid_match && op == TExprOpcode::MATCH_PHRASE) {
+        return InvertedIndexQueryType::MATCH_PHRASE_QUERY;
+    }
     // TODO: push LIKE patterns containing '_' down to the inverted index. For now we
     // fall back to the canonical LIKE engine (correct, just not accelerated): the
     // builtin index could match '_' with a custom matcher, but CLucene WildcardQuery
@@ -185,6 +188,17 @@ bool ColumnExprPredicate::is_match_expr() const {
         root = root->get_child(0);
     }
     return root->node_type() == TExprNodeType::MATCH_EXPR;
+}
+
+bool ColumnExprPredicate::is_answered_exactly_by_inverted_index() const {
+    if (!is_match_expr()) {
+        return true;
+    }
+    Expr* root = _expr_ctxs[0]->root();
+    if (root->node_type() == TExprNodeType::COMPOUND_PRED && root->op() == TExprOpcode::COMPOUND_NOT) {
+        root = root->get_child(0);
+    }
+    return root->op() != TExprOpcode::MATCH_PHRASE;
 }
 
 bool ColumnExprPredicate::zone_map_filter(const ZoneMapDetail& detail) const {
@@ -385,6 +399,15 @@ StatusOr<std::optional<roaring::Roaring>> ColumnExprPredicate::read_inverted_ind
         return Status::NotSupported("LIKE pattern is not pushed down to the inverted index");
     }
     InvertedIndexQueryType query_type = *query_type_opt;
+    if (query_type == InvertedIndexQueryType::MATCH_PHRASE_QUERY) {
+        if (iterator->is_untokenized()) {
+            return Status::NotSupported("MATCH_PHRASE needs a tokenized GIN index");
+        }
+        // No GIN index keeps term positions (the CLucene writer writes no .prx file), so the index can only tell
+        // which rows hold every term of the phrase: a superset of the rows that match, which the caller checks
+        // row by row (is_answered_exactly_by_inverted_index).
+        query_type = InvertedIndexQueryType::MATCH_ALL_QUERY;
+    }
 
     roaring::Roaring roaring;
     RETURN_IF_ERROR(iterator->read_from_inverted_index(column_name, &padded_value, query_type, &roaring));
@@ -400,6 +423,10 @@ Status ColumnExprPredicate::seek_inverted_index(const std::string& column_name, 
     bool with_not = _expr_ctxs[0]->root()->node_type() == TExprNodeType::COMPOUND_PRED &&
                     _expr_ctxs[0]->root()->op() == TExprOpcode::COMPOUND_NOT;
 
+    if (with_not && !is_answered_exactly_by_inverted_index()) {
+        // Removing a superset of the matching rows would also remove rows the negation keeps.
+        return Status::OK();
+    }
     ASSIGN_OR_RETURN(auto roaring_opt, read_inverted_index(column_name, iterator));
 
     // nullopt means an empty match string, which matches no rows. Fall through

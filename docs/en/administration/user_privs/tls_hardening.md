@@ -14,13 +14,13 @@ This topic describes how to remove weak algorithms from TLS connections to the M
 
 For how to enable SSL on the FE and on clients, see [SSL Authentication](./ssl_authentication.md).
 
-### Choose a method {#choose-a-method}
+### Choose a method {/* #choose-a-method */}
 
 :::product oss
 From v4.2 onwards, limit the key exchange groups with the FE parameter `ssl_named_groups`. Earlier versions do not support it. On them, use the JVM option `-Djdk.tls.namedGroups` instead.
 :::
 
-### Understand what the settings cover {#understand-what-the-settings-cover}
+### Understand what the settings cover {/* #understand-what-the-settings-cover */}
 
 The settings apply only to TLS connections to `query_port` and `https_port` of FE nodes. They do not cover:
 
@@ -31,7 +31,7 @@ The settings apply only to TLS connections to `query_port` and `https_port` of F
 
 Protect the HTTP port and the traffic between cluster nodes at the network level, for example with firewall rules and a private network.
 
-### Prepare a certificate {#prepare-a-certificate}
+### Prepare a certificate {/* #prepare-a-certificate */}
 
 Use a server certificate with an RSA key of at least 3072 bits or an EC key on P-384. With an EC certificate on P-256, the FE does not start with `ssl_named_groups`, and it accepts no TLS 1.2 connections with the JVM option.
 
@@ -52,7 +52,7 @@ When the CA returns the certificate `fe.crt`, package it with the private key an
 openssl pkcs12 -export -in fe.crt -inkey fe.key -certfile ca.crt -name starrocks -out fe.p12
 ```
 
-### Check your clients {#check-your-clients}
+### Check your clients {/* #check-your-clients */}
 
 Clients must support TLS 1.2 or TLS 1.3 with key exchange on P-384 or P-521 and AES-256-GCM encryption. Java clients on JDK 17 or later, such as MySQL Connector/J, and clients built on OpenSSL 3.0 or later, such as the MySQL client of Ubuntu 24.04, support it with their default settings.
 
@@ -112,7 +112,7 @@ Verify the configuration from any host that can reach the FE, with OpenSSL 3.5 o
 | `openssl s_client -connect <fe_host>:<query_port> -starttls mysql -tls1_3 -ciphersuites TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256 </dev/null` | Fails. |
 | `openssl s_client -connect <fe_host>:<query_port> -starttls mysql -tls1_1 -cipher 'DEFAULT:@SECLEVEL=0' </dev/null` | Fails. |
 
-### Step 6 (optional): Refuse MySQL connections without TLS {#refuse-mysql-connections-without-tls}
+### Step 6 (optional): Refuse MySQL connections without TLS {/* #refuse-mysql-connections-without-tls */}
 
 To refuse clients that connect to `query_port` without TLS, add the following line to **fe.conf** of every FE node, and restart the FE nodes:
 
@@ -128,7 +128,7 @@ To check it, run the following command from a host other than the FE. It must fa
 mysql -h <fe_host> -P <query_port> -u <user> -p --ssl-mode=DISABLED
 ```
 
-## Limitations {#limitations}
+## Limitations {/* #limitations */}
 
 - `ssl_named_groups` cannot list the finite field groups `ffdhe2048` to `ffdhe8192`, and once it is set, the FE refuses DHE, so TLS 1.2 clients must use ECDHE. The JDK TLS implementation of JDK 17 and JDK 21 cannot limit DHE to selected groups.
 - The JDK TLS implementation of JDK 17 and JDK 21 does not support hybrid post-quantum key exchange groups, such as `X25519MLKEM768`.
@@ -138,7 +138,7 @@ mysql -h <fe_host> -P <query_port> -u <user> -p --ssl-mode=DISABLED
 
 Remove `ssl_named_groups` or the `-Djdk.tls.namedGroups` option, and `ssl_cipher_whitelist`, from **fe.conf**, and restart the FE nodes. To accept MySQL connections without TLS again, also remove `ssl_force_secure_transport`.
 
-## Parameters {#parameters}
+## Parameters {/* #parameters */}
 
 Configure these parameters in **fe.conf**. `ssl_named_groups`, `ssl_cipher_whitelist`, and `enable_https` take effect only at startup.
 
