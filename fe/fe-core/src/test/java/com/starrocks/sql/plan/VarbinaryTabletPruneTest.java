@@ -19,6 +19,7 @@ import com.google.common.collect.Range;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionKey;
+import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.planner.PartitionColumnFilter;
 import com.starrocks.planner.RangePartitionPruner;
 import com.starrocks.sql.ast.expression.IntLiteral;
@@ -63,6 +64,13 @@ public class VarbinaryTabletPruneTest extends PlanTestBase {
                 return true;
             }
         };
+        // It also skips the sub-partitions that were never loaded when it selects tablets.
+        new MockUp<PhysicalPartition>() {
+            @Mock
+            public boolean hasStorageData() {
+                return true;
+            }
+        };
 
         List<Long> tablets = tabletIdsInOrder("t_vb_hash");
         String plan = getFragmentPlan("select * from t_vb_hash where vb = X'DEADBEEF'");
@@ -91,6 +99,13 @@ public class VarbinaryTabletPruneTest extends PlanTestBase {
         new MockUp<Partition>() {
             @Mock
             public boolean hasData() {
+                return true;
+            }
+        };
+        // It also skips the sub-partitions that were never loaded when it selects tablets.
+        new MockUp<PhysicalPartition>() {
+            @Mock
+            public boolean hasStorageData() {
                 return true;
             }
         };
