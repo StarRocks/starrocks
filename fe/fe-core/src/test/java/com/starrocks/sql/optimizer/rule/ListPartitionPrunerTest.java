@@ -306,14 +306,31 @@ public class ListPartitionPrunerTest {
         Assertions.assertTrue(exactPruner.getNoEvalConjuncts().isEmpty());
         Assertions.assertTrue(exactPruner.getInexactPruningConjuncts().isEmpty());
 
-        // CAST(s AS INT) IS NOT NULL prunes only the NULL partitions, keeping 'hello' whose cast is NULL; it is not
-        // left for execution as it was before, but it is inexact
+        // CAST(s AS INT) IS NOT NULL prunes only the NULL partitions, keeping 'hello' whose cast is NULL, so it is
+        // inexact and stays for execution, alone or inside AND / OR
         ScalarOperator castIsNotNull = new IsNullPredicateOperator(true, castToInt);
-        ListPartitionPruner notNullPruner = new ListPartitionPruner(
-                Map.of(stringColumn, uncastableValues()), Map.of(stringColumn, Set.of(4L)), List.of(castIsNotNull),
-                null);
-        Assertions.assertEquals(Set.of(1L, 2L, 3L), new HashSet<>(notNullPruner.prune()));
-        Assertions.assertEquals(List.of(castIsNotNull), notNullPruner.getInexactPruningConjuncts());
+        ScalarOperator castIsNotNullAnd = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND,
+                castIsNotNull, new BinaryPredicateOperator(BinaryType.NE, stringColumn,
+                ConstantOperator.createVarchar("1")));
+        ScalarOperator castIsNotNullOr = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR,
+                castIsNotNull, plain);
+        for (ScalarOperator conjunct : List.of(castIsNotNull, castIsNotNullAnd, castIsNotNullOr)) {
+            ListPartitionPruner notNullPruner = new ListPartitionPruner(
+                    Map.of(stringColumn, uncastableValues()), Map.of(stringColumn, Set.of(4L)), List.of(conjunct),
+                    null);
+            List<Long> pruned = notNullPruner.prune();
+            Assertions.assertNotNull(pruned, conjunct.toString());
+            Assertions.assertFalse(pruned.contains(4L), conjunct.toString());
+            Assertions.assertEquals(List.of(conjunct), notNullPruner.getInexactPruningConjuncts(), conjunct.toString());
+            Assertions.assertEquals(List.of(conjunct), notNullPruner.getNoEvalConjuncts(), conjunct.toString());
+        }
+        // the bare column IS NOT NULL is exact
+        ListPartitionPruner bareNotNullPruner = new ListPartitionPruner(
+                Map.of(stringColumn, uncastableValues()), Map.of(stringColumn, Set.of(4L)),
+                List.of(new IsNullPredicateOperator(true, stringColumn)), null);
+        Assertions.assertEquals(Set.of(1L, 2L, 3L), new HashSet<>(bareNotNullPruner.prune()));
+        Assertions.assertTrue(bareNotNullPruner.getNoEvalConjuncts().isEmpty());
+        Assertions.assertTrue(bareNotNullPruner.getInexactPruningConjuncts().isEmpty());
 
         // a conjunct the pruner does not evaluate does not narrow the partitions
         ScalarOperator not = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.NOT, plain);
