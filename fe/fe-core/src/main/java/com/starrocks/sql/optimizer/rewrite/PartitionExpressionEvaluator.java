@@ -25,11 +25,16 @@ import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.rewrite.scalar.BottomUpScalarOperatorRewriteRule;
+import com.starrocks.sql.optimizer.rewrite.scalar.FoldConstantsRule;
+import com.starrocks.sql.optimizer.rewrite.scalar.ScalarOperatorRewriteRule;
+import com.starrocks.type.BooleanType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.Type;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -147,9 +152,43 @@ public final class PartitionExpressionEvaluator {
         return null;
     }
 
+    // FoldConstantsRule leaves AND / OR / NOT alone, so e.g. p = 'a' OR p = 'b' would never reach a constant.
+    private static final List<ScalarOperatorRewriteRule> FOLD_RULES =
+            List.of(new FoldConstantsRule(), new FoldConstantCompoundRule());
+
     // Folds a copy: the rewriter replaces folded children in place.
     private static ScalarOperator foldConstants(ScalarOperator operator) {
-        return new ScalarOperatorRewriter().rewrite(operator.clone(), ScalarOperatorRewriter.FOLD_CONSTANT_RULES);
+        return new ScalarOperatorRewriter().rewrite(operator.clone(), FOLD_RULES);
+    }
+
+    // Folds an AND / OR / NOT whose children are all constants, with SQL three-valued logic.
+    private static final class FoldConstantCompoundRule extends BottomUpScalarOperatorRewriteRule {
+        @Override
+        public ScalarOperator visitCompoundPredicate(CompoundPredicateOperator predicate,
+                                                     ScalarOperatorRewriteContext context) {
+            List<Boolean> values = new ArrayList<>();
+            for (ScalarOperator child : predicate.getChildren()) {
+                if (!(child instanceof ConstantOperator constant)
+                        || !(constant.isNull() || constant.getType().isBoolean())) {
+                    return predicate;
+                }
+                values.add(constant.isNull() ? null : constant.getBoolean());
+            }
+            Boolean result;
+            if (predicate.isNot()) {
+                result = values.get(0) == null ? null : !values.get(0);
+            } else {
+                // AND: a FALSE decides it, OR: a TRUE decides it; else a NULL makes it NULL
+                boolean decisive = !predicate.isAnd();
+                if (values.contains(decisive)) {
+                    result = decisive;
+                } else {
+                    result = values.contains(null) ? null : !decisive;
+                }
+            }
+            return result == null ? ConstantOperator.createNull(BooleanType.BOOLEAN)
+                    : ConstantOperator.createBoolean(result);
+        }
     }
 
     /**
