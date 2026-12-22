@@ -1266,8 +1266,6 @@ TEST_F(MetaFileTest, test_get_del_vec_crc32c_retries_after_dropping_cache) {
     config::enable_strict_delvec_crc_check = old_strict;
 }
 
-<<<<<<< HEAD
-=======
 namespace {
 
 // Serves files from memory and records what each random access open is told about the file.
@@ -1407,88 +1405,6 @@ TEST_F(MetaFileTest, test_get_del_vec_opens_without_unusable_recorded_size) {
     }
 }
 
-// lake_delvec_page_corrupt_from_local_cache flips a byte of the delvec page get_del_vec() read, on its
-// first read only. With the heal switched off the read fails the crc32c check. With the drop hook
-// standing in for a successful cache drop (as in the test above) the re-read is left alone and returns
-// the same delvec as an unarmed read. Without strict crc checking a mismatch would be tolerated and the
-// flipped page loaded, so the point must not fire there at all.
-TEST_F(MetaFileTest, test_get_del_vec_corrupt_from_local_cache_failpoint) {
-    const int64_t tablet_id = 10013;
-    const uint32_t segment_id = 5679;
-    const int64_t version = 11;
-    auto tablet = std::make_shared<Tablet>(_tablet_manager.get(), tablet_id);
-    auto metadata = std::make_shared<TabletMetadata>();
-    metadata->set_id(tablet_id);
-    metadata->set_version(version);
-    metadata->set_next_rowset_id(110);
-    metadata->mutable_schema()->set_keys_type(PRIMARY_KEYS);
-
-    MetaFileBuilder builder(*tablet, metadata);
-    DelVector dv;
-    dv.set_empty();
-    std::shared_ptr<DelVector> ndv;
-    std::vector<uint32_t> dels = {2, 4, 6, 8, 90001};
-    dv.add_dels_as_new_version(dels, version, &ndv);
-    const std::string expected_delvec = ndv->save();
-    builder.append_delvec(ndv, segment_id);
-    ASSERT_OK(builder.finalize(next_id()));
-
-    ASSIGN_OR_ABORT(auto metadata2, _tablet_manager->get_tablet_metadata(tablet_id, version));
-    auto page_iter = metadata2->delvec_meta().delvecs().find(segment_id);
-    ASSERT_TRUE(page_iter != metadata2->delvec_meta().delvecs().end());
-    const auto& delvec_page = page_iter->second;
-    ASSERT_TRUE(delvec_page.has_crc32c());
-    // Make sure the reads below hit the file, not a delvec primed into the metacache.
-    _tablet_manager->metacache()->prune();
-
-    const bool old_strict = config::enable_strict_delvec_crc_check;
-    const bool old_clear_corrupted_cache_data = config::lake_clear_corrupted_cache_data;
-    const std::string sync_point = "lake::drop_corrupted_delvec_file_cache";
-    DeferOp restore([&]() {
-        SyncPoint::GetInstance()->ClearCallBack(sync_point);
-        SyncPoint::GetInstance()->DisableProcessing();
-        config::enable_strict_delvec_crc_check = old_strict;
-        config::lake_clear_corrupted_cache_data = old_clear_corrupted_cache_data;
-    });
-    config::enable_strict_delvec_crc_check = true;
-    LakeIOOptions lake_io_opts;
-    ScopedFailPointArm arm("lake_delvec_page_corrupt_from_local_cache");
-
-    // Heal off: the flipped page fails the crc32c check and nothing re-reads it.
-    {
-        config::lake_clear_corrupted_cache_data = false;
-        DelVector read_delvec;
-        auto st = get_del_vec(_tablet_manager.get(), *metadata2, delvec_page, false, lake_io_opts, &read_delvec);
-        ASSERT_TRUE(st.is_corruption()) << st;
-        EXPECT_TRUE(st.message().find("delvec crc32c mismatch") != std::string::npos) << st;
-    }
-
-    // Heal on: the drop is attempted once and the re-read returns the delvec that was written.
-    config::lake_clear_corrupted_cache_data = true;
-    int drop_calls = 0;
-    SyncPoint::GetInstance()->SetCallBack(sync_point, [&](void* arg) {
-        ++drop_calls;
-        *(Status*)arg = Status::OK();
-    });
-    SyncPoint::GetInstance()->EnableProcessing();
-    {
-        DelVector read_delvec;
-        ASSERT_OK(get_del_vec(_tablet_manager.get(), *metadata2, delvec_page, false, lake_io_opts, &read_delvec));
-        EXPECT_EQ(expected_delvec, read_delvec.save());
-    }
-    EXPECT_EQ(1, drop_calls);
-
-    // Strict checking off: a mismatch would be tolerated, so the page must be left alone.
-    config::enable_strict_delvec_crc_check = false;
-    {
-        DelVector read_delvec;
-        ASSERT_OK(get_del_vec(_tablet_manager.get(), *metadata2, delvec_page, false, lake_io_opts, &read_delvec));
-        EXPECT_EQ(expected_delvec, read_delvec.save());
-    }
-    EXPECT_EQ(1, drop_calls);
-}
-
->>>>>>> c42b88e12e9... [Enhancement][RB-2893] Open delete-vector files with the size recorded in tablet metadata (#74670)
 TEST_F(MetaFileTest, test_delvec_read_loop) {
     // 1. generate metadata
     const int64_t tablet_id = 10002;
