@@ -3855,6 +3855,9 @@ public class StmtExecutor {
         TransactionStatus txnStatus = TransactionStatus.ABORTED;
         boolean insertError = false;
         boolean fileNamePrefixClaimed = false;
+        // Whether a failure may still delete the files an external file-system sink wrote. Cleared once the
+        // table may reference them: the publication is done, or its outcome can be unknown.
+        boolean externalSinkAbortable = true;
         String trackingSql = "";
         try {
             coord = getCoordinatorFactory().createInsertScheduler(
@@ -4018,6 +4021,13 @@ public class StmtExecutor {
                         // Retain the quality failure as the user-visible error if cleanup cannot be proven safe.
                         LOG.warn("Cannot abort filtered Paimon operation", abortException);
                     }
+                } else if (targetTable.isExternalTableWithFileSystem()) {
+                    try {
+                        abortExternalSink(targetTable, catalogName, dbName, tableName);
+                    } catch (Exception abortException) {
+                        // Keep the quality failure as the user-visible error
+                        LOG.warn("Cannot clean up the files of a filtered write", abortException);
+                    }
                 } else if (targetTable.getWriteTraits().contains(TableWriteTrait.NO_LOAD_TRANSACTION)) {
                     // schema table does not need txn
                 } else {
@@ -4070,8 +4080,10 @@ public class StmtExecutor {
                 // schema table does not need txn
                 txnStatus = TransactionStatus.VISIBLE;
             } else if (targetTable.isIcebergTable()) {
-                // TODO(stephen): support abort interface and delete data files when aborting.
                 List<TSinkCommitInfo> commitInfos = coord.getSinkCommitInfos();
+                // A failed Iceberg commit can leave the outcome unknown, and the connector cleans up the files
+                // of a commit it knows failed
+                externalSinkAbortable = false;
 
                 DataSink dataSink = execPlan.getFragments().get(0).getSink();
                 if (dataSink instanceof IcebergRowDeltaSink rowDeltaSink) {
@@ -4139,6 +4151,8 @@ public class StmtExecutor {
                 }
                 context.getGlobalStateMgr().getMetadataMgr()
                         .finishSink(catalogName, dbName, tableName, commitInfos, null);
+                // The Hive committer rolls back a commit that fails; once it returns, the files are published
+                externalSinkAbortable = false;
                 txnStatus = TransactionStatus.VISIBLE;
                 label = "FAKE_HIVE_SINK_LABEL";
             } else if (targetTable.isTableFunctionTable()) {
@@ -4257,9 +4271,9 @@ public class StmtExecutor {
                 } else if (targetTable.isPaimonTable()) {
                     abortPaimonSink(catalogName, dbName, tableName);
                 } else if (targetTable.isExternalTableWithFileSystem()) {
-                    GlobalStateMgr.getCurrentState().getMetadataMgr().abortSink(
-                            catalogName, dbName, tableName,
-                            coord == null ? Collections.emptyList() : coord.getSinkCommitInfos());
+                    if (externalSinkAbortable) {
+                        abortExternalSink(targetTable, catalogName, dbName, tableName);
+                    }
                     recordExternalSinkFailure(targetTable, dmlType, t);
                 } else if (targetTable.isTableFunctionTable() || targetTable.isBlackHoleTable()) {
                     // INSERT INTO FILES(...) (table function) and black hole tables begin no FE txn
@@ -4394,6 +4408,12 @@ public class StmtExecutor {
         } finally {
             table.releaseFileNamePrefix();
         }
+    }
+
+    // Deletes the files this statement wrote. Only before the sink is committed: the table references them after.
+    private void abortExternalSink(Table targetTable, String catalogName, String dbName, String tableName) {
+        GlobalStateMgr.getCurrentState().getMetadataMgr().abortSink(catalogName, targetTable, dbName, tableName,
+                coord == null ? Collections.emptyList() : coord.getSinkCommitInfos());
     }
 
     private void abortPaimonSink(String catalogName, String dbName, String tableName) {

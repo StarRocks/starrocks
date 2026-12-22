@@ -997,6 +997,12 @@ public class MetadataMgr {
         });
     }
 
+    public void abortSink(String catalogName, Table table, String dbName, String tableName,
+                          List<TSinkCommitInfo> sinkCommitInfos) {
+        getOptionalMetadata(catalogName).ifPresent(metadata -> metadata.abortSink(table, dbName, tableName,
+                sinkCommitInfos));
+    }
+
     public void abortSink(String catalogName, String dbName, String tableName, List<TSinkCommitInfo> sinkCommitInfos,
                           Object extra, ConnectContext context) {
         Optional<ConnectorMetadata> connectorMetadata = getOptionalMetadata(catalogName);
