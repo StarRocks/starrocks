@@ -2121,6 +2121,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             ConnectorTableTriggerAnalyzeMgr mgr = GlobalStateMgr.getCurrentState().getConnectorTableTriggerAnalyzeMgr();
             for (TTriggerExternalAnalyzeTable table : request.getTables()) {
                 mgr.addTriggeredColumns(table.getTable_uuid(), table.getColumns());
+                mgr.addTriggeredHistogramColumns(table.getTable_uuid(), table.getHistogram_columns());
             }
         }
         response.setStatus(new TStatus(OK));
