@@ -344,6 +344,60 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 调度器线程调度查询触发后台任务的间隔。此项旨在取代 v3.4.0 中引入的 `connector_table_query_trigger_analyze_schedule_interval`。在此处，后台任务指 v3.4 中的 `ANALYZE` 任务，以及 v3.4 之后版本中低基数列字典的收集任务。
 - 引入版本: v3.4.2
 
+### `enable_connector_query_trigger_histogram`
+
+- 默认值: false
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 是否由查询在后台收集外表列的直方图（MCV 和分桶）。当查询读取 Iceberg 或 Delta Lake 表上某个用于过滤或 Join 的列的统计信息，而该列没有直方图或直方图早于 `connector_query_trigger_histogram_interval` 时，Leader FE 会在后台为该列执行与 `ANALYZE TABLE ... UPDATE HISTOGRAM` 相同的收集。只考虑已有列统计信息的列；identity 分区列、接近唯一的列（见 `connector_query_trigger_histogram_max_ndv_ratio`）以及 Lake Formation Catalog 中的表会被跳过。同时需要开启会话变量 `enable_query_trigger_analyze`。
+- 引入版本: -
+
+### `connector_query_trigger_histogram_max_columns`
+
+- 默认值: 4
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: 一次查询触发的直方图收集中，同一张表最多收集的列数。不同值个数与行数之比最低的列优先。
+- 引入版本: -
+
+### `connector_query_trigger_histogram_max_ndv_ratio`
+
+- 默认值: 0.1
+- 类型: Double
+- 单位: -
+- 是否可变: Yes
+- 描述: 不同值个数超过表行数这一比例的列不做查询触发的直方图收集，因为其最常见值每个只对应约一行。
+- 引入版本: -
+
+### `connector_query_trigger_histogram_interval`
+
+- 默认值: 86400
+- 类型: Long
+- 单位: 秒
+- 是否可变: Yes
+- 描述: 查询触发的直方图保留多久后再由查询重新收集。
+- 引入版本: -
+
+### `connector_query_trigger_histogram_max_running_task_num`
+
+- 默认值: 2
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: Leader FE 上同时运行的查询触发直方图收集任务的最大数量。这些任务使用独立队列，不占用 `connector_table_query_trigger_analyze_max_running_task_num` 的名额。
+- 引入版本: -
+
+### `connector_query_trigger_histogram_max_pending_task_num`
+
+- 默认值: 100
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: FE 上等待查询触发直方图收集的表的最大数量。
+- 引入版本: -
+
 ### `create_table_max_serial_replicas`
 
 - 默认值: 128
@@ -702,11 +756,11 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 
 ### `delta_lake_scan_stats_planning_budget_ms`
 
-- 默认值: -1
+- 默认值: 500
 - 类型: Long
 - 单位: 毫秒
 - 是否可变: Yes
-- 描述: 表没有 ANALYZE 统计信息时，一个 Delta Lake 扫描为获取统计信息（行数；打开会话变量 `enable_delta_lake_column_statistics` 时还包括聚合后的列统计信息）读取其 snapshot 的 add-file 可花费的规划时间。文件以流式读取，只保留聚合结果，不保留文件列表。实际收集超过预算的 1.5 倍时放弃，扫描使用默认统计信息。预算在读取的文件和批次之间检查，不会打断单次读取：尚未进入元数据缓存的 checkpoint 或日志文件会先被完整读取，因此一次较慢的读取可能超出预算。设置为负值（如 `-1`）表示不限时；设置为 `0` 关闭该统计信息。
+- 描述: 一个 Delta Lake 扫描在其版本的分区汇总（FE 在后台根据最近读取的版本的 add-file 构建）上计算行数，以及没有分区汇总、表也没有 ANALYZE 统计信息时为获取统计信息（行数；打开会话变量 `enable_delta_lake_column_statistics` 时还包括聚合后的列统计信息）读取其 snapshot 的 add-file 可花费的规划时间。文件以流式读取，只保留聚合结果，不保留文件列表。实际收集超过预算的 1.5 倍时放弃，扫描使用默认统计信息。预算在读取的文件和批次之间检查，不会打断单次读取：尚未进入元数据缓存的 checkpoint 或日志文件会先被完整读取，因此一次较慢的读取可能超出预算。设置为负值（如 `-1`）表示不限时；设置为 `0` 关闭该统计信息。
 - 引入版本: -
 
 ### `external_scan_stats_planning_budget_ms`
@@ -715,7 +769,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Long
 - 单位: 毫秒
 - 是否可变: Yes
-- 描述: 已废弃，请使用 `iceberg_scan_stats_planning_budget_ms`。当 Iceberg 专用预算保持默认值时，该参数仍对 Iceberg 扫描生效；它也是其他格式文件级源的默认预算。一个外表扫描为获取文件级统计信息读取表元数据可花费的规划时间（目前是 Iceberg snapshot 的 manifest entry：选中分区的行数并扣除 deletion vector；打开会话变量 `enable_iceberg_column_statistics` 时还包括聚合后的列上下界）。只读取扫描在内存中缓存的 manifest entry：manifest 不在内存中的扫描使用开销更小的估算，因此一张表的第一次查询可能要等查询把其 manifest 缓存后才会用上文件级统计信息。读取前根据要打开的 manifest 数和要解码的 entry 数预估耗时；预估超过预算的扫描使用开销更小的估算（manifest list、ANALYZE 统计信息或默认值），实际收集超过预算的 1.5 倍时放弃。entry 以流式读取，不保留文件列表，不影响扫描的增量 scan range 下发。增量读和带 LIMIT 的扫描不使用。设置为 `0` 关闭文件级统计信息；设置为负值（如 `-1`）表示不限时，并且也会读取不在内存中的 manifest（用于需要稳定文件级统计信息的测试）。
+- 描述: 已废弃，设置后不生效，请使用 `iceberg_scan_stats_planning_budget_ms`。保留该参数仅为了让已有的配置仍能设置成功。
 - 引入版本: -
 
 ### `iceberg_scan_stats_planning_budget_ms`
@@ -724,16 +778,52 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Long
 - 单位: 毫秒
 - 是否可变: Yes
-- 描述: 一个 Iceberg 扫描为获取文件级统计信息读取表元数据可花费的规划时间（snapshot 的 manifest entry：选中分区的行数并扣除 deletion vector；打开会话变量 `enable_iceberg_column_statistics` 时还包括聚合后的列上下界）。只读取扫描在内存中缓存的 manifest entry：manifest 不在内存中的扫描使用开销更小的估算，因此一张表的第一次查询可能要等查询把其 manifest 缓存后才会用上文件级统计信息。读取前根据要打开的 manifest 数和要解码的 entry 数预估耗时；预估超过预算的扫描使用开销更小的估算（manifest list、ANALYZE 统计信息或默认值），实际收集超过预算的 1.5 倍时放弃。entry 以流式读取，不保留文件列表，不影响扫描的增量 scan range 下发。增量读和带 LIMIT 的扫描不使用。设置为 `0` 关闭文件级统计信息；设置为负值（如 `-1`）表示不限时，并且也会读取不在内存中的 manifest（用于需要稳定文件级统计信息的测试）。该参数优先于 `external_scan_stats_planning_budget_ms`；后者为兼容保留，在本参数保持默认值时仍然生效。
+- 描述: 一个 Iceberg 扫描从表元数据计算行数可花费的规划时间。在分区汇总上计数时不读取 manifest：按要判定的分区数和分区谓词数预估耗时，超过预算的不开始计算，实际超过预算的 1.5 倍时放弃，扫描改用 manifest list 计数。在 manifest list 上计数时，预估超过预算则把分区谓词留给优化器估算。设置为 `0` 时只用 manifest list 计数；负值（如 `-1`）表示不限时。
+- 引入版本: -
+
+### `connector_metadata_summary_build_queue_size`
+
+- 默认值: 256
+- 类型: Int
+- 单位: -
+- 是否可变: No
+- 描述: 等待线程的元数据汇总构建任务上限。超过时请求被丢弃，由之后的查询再次请求。
+- 引入版本: -
+
+### `connector_metadata_summary_build_threads`
+
+- 默认值: 2
+- 类型: Int
+- 单位: -
+- 是否可变: No
+- 描述: 在后台构建外表元数据汇总（Iceberg snapshot、Paimon snapshot 或 Delta Lake 版本的分区汇总，用于计算扫描的行数）的线程数，与规划扫描的线程和 ANALYZE 分开。
+- 引入版本: -
+
+### `connector_metadata_summary_memory_ratio`
+
+- 默认值: 0.05
+- 类型: Double
+- 单位: -
+- 是否可变: Yes
+- 描述: 本 FE 上所有外表的元数据汇总按估算大小（每个分区几百字节）合计最多占用的 FE 堆内存比例。超过时淘汰最近最少使用的汇总。汇总只保存在内存中，FE 重启后重新构建。
+- 引入版本: -
+
+### `connector_metadata_summary_max_partitions_per_table`
+
+- 默认值: 200000
+- 类型: Long
+- 单位: -
+- 是否可变: Yes
+- 描述: 单张外表的元数据汇总最多保存的分区数。分区更多的表不构建汇总，并且一小时内不再尝试（调大此参数后立即重试）；其扫描在没有汇总的情况下估算。
 - 引入版本: -
 
 ### `paimon_scan_stats_planning_budget_ms`
 
-- 默认值: -1
+- 默认值: 500
 - 类型: Long
 - 单位: 毫秒
 - 是否可变: Yes
-- 描述: 表没有 ANALYZE 统计信息、且不使用 Paimon 原生表统计时，一个 Paimon 扫描为获取行数规划 split 可花费的规划时间。split 规划不会被打断：超过预算的 1.5 倍才完成的结果会被丢弃，扫描使用默认统计信息。设置为负值（如 `-1`）表示不限时；设置为 `0` 关闭该统计信息。
+- 描述: 一个 Paimon 扫描在其 snapshot 的分区汇总（FE 在后台根据最近读取的 snapshot 的分区条目构建；没有分区汇总时使用 snapshot 的总行数）上计算行数，以及在无法从元数据得到行数时为获取行数规划 split 可花费的规划时间。split 规划不会被打断：超过预算的 1.5 倍才完成的结果会被丢弃，扫描使用默认统计信息。设置为负值（如 `-1`）表示不限时；设置为 `0` 关闭该统计信息。
 - 引入版本: -
 
 ### `histogram_batch_insert_buffer_size`

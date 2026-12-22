@@ -21,9 +21,11 @@ import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ReplaceColumnRefRewriter;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter;
+import com.starrocks.type.Type;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.List;
@@ -52,6 +54,9 @@ import java.util.Map;
  */
 public class PartitionCastPredicatePruner {
     private static final Logger LOG = LogManager.getLogger(PartitionCastPredicatePruner.class);
+
+    // the partition value that stands for NULL, see bindValue
+    private static final String PARTITION_NULL_VALUE = "null";
 
     private PartitionCastPredicatePruner() {
     }
@@ -98,6 +103,39 @@ public class PartitionCastPredicatePruner {
             }
         }
         return true;
+    }
+
+    /**
+     * The constant a partition column of {@code type} stands for in a partition with raw value {@code value}, or
+     * null when it cannot be bound: no value or {@code 'null'} (a NULL partition, see {@link #isNullPartitionValue}),
+     * an unsupported type, a value that does not parse.
+     */
+    public static ConstantOperator bindValue(Type type, String value) {
+        // 'null' stands for a NULL partition value in the Delta Lake and Iceberg partition keys (DeltaLakeTable /
+        // IcebergApiConverter.PARTITION_NULL_VALUE; the Delta Lake scanner reads it as NULL), so binding it as the
+        // string 'null' could fold differently from the scanner: keep the file.
+        if (isNullPartitionValue(value)) {
+            return null;
+        }
+        if (type.isStringType()) {
+            return ConstantOperator.createVarchar(value);
+        }
+        try {
+            if (type.isTinyint() || type.isSmallint() || type.isInt() || type.isBigint()) {
+                return ConstantOperator.createVarchar(value).castTo(type).orElse(null);
+            }
+            if (type.isDate()) {
+                return ConstantOperator.createDate(LocalDate.parse(value).atStartOfDay());
+            }
+        } catch (RuntimeException e) {
+            LOG.debug("partition value {} does not parse as {}, keep file", value, type, e);
+        }
+        return null;
+    }
+
+    /** Whether a raw partition value stands for NULL: none, or {@code 'null'}, which the scanner reads as NULL. */
+    public static boolean isNullPartitionValue(String value) {
+        return value == null || PARTITION_NULL_VALUE.equals(value);
     }
 
     private static Boolean tryFoldToBoolean(ScalarOperator conjunct,

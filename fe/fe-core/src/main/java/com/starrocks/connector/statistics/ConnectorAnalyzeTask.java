@@ -38,6 +38,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -136,12 +137,17 @@ public class ConnectorAnalyzeTask {
     }
 
     public Optional<AnalyzeStatus> run() {
-        // check analyze status first, if the table is analyzing, skip it
+        // check analyze status first, if the table is analyzing, skip it. Only a status started under this leader
+        // counts: one replayed from an earlier leader that died mid-collection stays PENDING or RUNNING with nobody
+        // running it, and would hold the table back until the status expires.
+        long leaderSinceMs = GlobalStateMgr.getCurrentState().getDominationStartTimeMs();
         Optional<ExternalAnalyzeStatus> lastAnalyzedStatus = GlobalStateMgr.getCurrentState().getAnalyzeMgr()
                 .getAnalyzeStatusMap().values().stream()
                 .filter(status -> status instanceof ExternalAnalyzeStatus)
                 .map(status -> (ExternalAnalyzeStatus) status)
                 .filter(status -> status.getTableUUID().equals(table.getUUID()))
+                .filter(status -> status.getStartTime() != null && status.getStartTime()
+                        .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli() >= leaderSinceMs)
                 .filter(status -> !status.getStatus().equals(StatsConstants.ScheduleStatus.FAILED))
                 .max(Comparator.comparing(ExternalAnalyzeStatus::getStartTime));
         if (lastAnalyzedStatus.isPresent()) {

@@ -24,7 +24,6 @@ import com.google.common.hash.Hashing;
 import com.starrocks.authorization.PrivilegeBuiltinConstants;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
-import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.LocalTablet;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
@@ -47,6 +46,7 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.DmlType;
 import com.starrocks.qe.SimpleExecutor;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.ColumnDef;
@@ -72,10 +72,10 @@ import com.starrocks.type.Type;
 import com.starrocks.type.TypeFactory;
 import com.starrocks.warehouse.Warehouse;
 import org.apache.commons.lang3.StringUtils;
-import org.apache.iceberg.PartitionField;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -98,6 +98,32 @@ import static com.starrocks.sql.optimizer.Utils.getLongFromDateTime;
 
 public class StatisticUtils {
     private static final Logger LOG = LogManager.getLogger(StatisticUtils.class);
+
+    // How many names a log line shows from a partition list. A table can have tens of thousands of partitions,
+    // and a whole list on one line makes it megabytes long; the full list is logged at DEBUG instead.
+    static final int LOG_NAMES_LIMIT = 10;
+
+    // Renders a name list for a log line as its size and its first LOG_NAMES_LIMIT names, e.g.
+    // "3 [p1, p2, p3]" or "5000 [p1, ..., p10, ...]". "null" stands for "no list" (e.g. the whole table).
+    public static String summarizeNamesForLog(Collection<String> names) {
+        if (names == null) {
+            return "null";
+        }
+        StringBuilder sb = new StringBuilder().append(names.size()).append(" [");
+        int i = 0;
+        for (String name : names) {
+            if (i == LOG_NAMES_LIMIT) {
+                sb.append(", ...");
+                break;
+            }
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append(name);
+            i++;
+        }
+        return sb.append(']').toString();
+    }
 
     private static final List<String> COLLECT_DATABASES_BLACKLIST = ImmutableList.<String>builder()
             .add(StatsConstants.STATISTICS_DB_NAME)
@@ -394,33 +420,10 @@ public class StatisticUtils {
     // ExternalSampleStatisticsCollectJob#buildCollectSQLList, which routes exactly these columns through
     // every partition instead of the sampled ones, and StatisticExecutor, which then records the column's
     // AnalyzeType as FULL so read-side estimation does not apply sample extrapolation to it.
-    //
-    // - Hive/Hudi/Delta: every partition column qualifies unconditionally - these formats only support
-    //   explicit-value partitioning, there's no transform concept to worry about.
-    // - Iceberg: only a column used as an IDENTITY-transform partition field qualifies. A composite spec
-    //   (e.g. identity(region), identity(dt)) is fine - every row in a partition still shares the same
-    //   value for each individual identity field, we just parse out the specific field for this column
-    //   rather than requiring the whole spec to be exactly one field. Non-identity transforms
-    //   (year/month/day/hour/bucket/truncate) do NOT qualify: the partition value is a function of the
-    //   raw value, not the raw value itself, so many distinct raw values can share one partition value.
-    //   Spec-evolved tables are excluded: partitions written under a different historical spec may not
-    //   carry this column as an identity field at all.
+    // Which columns qualify is up to the table (Table#isIdentityPartitionColumn): every partition column of
+    // Hive/Hudi/Delta, and an Iceberg column used as an IDENTITY-transform partition field.
     static boolean isDirectValuePartitionColumn(Table table, String columnName) {
-        if (table == null) {
-            return false;
-        }
-        if (table.isHiveTable() || table.isHudiTable() || table.isDeltalakeTable()) {
-            return table.getPartitionColumnNames().contains(columnName);
-        }
-        if (!(table instanceof IcebergTable)) {
-            return false;
-        }
-        IcebergTable icebergTable = (IcebergTable) table;
-        if (icebergTable.isUnPartitioned() || icebergTable.hasPartitionTransformedEvolution()) {
-            return false;
-        }
-        PartitionField field = icebergTable.getPartitionField(columnName);
-        return field != null && field.transform().isIdentity();
+        return table != null && table.isIdentityPartitionColumn(columnName);
     }
 
     public static List<ColumnDef> buildStatsColumnDef(String tableName) {
@@ -532,6 +535,31 @@ public class StatisticUtils {
     // separate non-key columns on every row, so no traceability is lost by hashing table_uuid.
     public static String hashTableUuidForPkStorage(String tableUuid) {
         return Hashing.murmur3_128().hashUnencodedChars(tableUuid).toString();
+    }
+
+    // external_column_statistics PK is (table_uuid, partition_name, column_name). The BE counts a VARCHAR key that is
+    // not the last one as its length plus 2, so with table_uuid hashed to 32 chars the default primary_key_limit_size
+    // (128B) leaves 128 - (32 + 2) - 2 = 92 bytes for partition_name and column_name together. A partition name up to
+    // 48 bytes is kept as it is, so most names stay readable, and any column name up to 44 bytes fits; a longer one is
+    // stored as its 32-char hash, which leaves 60 bytes for the column name.
+    static final int EXTERNAL_PARTITION_NAME_PK_MAX_BYTES = 48;
+
+    // The partition_name stored in external_column_statistics: the name, or a deterministic, fixed-length (32 hex
+    // chars) hash if it exceeds EXTERNAL_PARTITION_NAME_PK_MAX_BYTES. Every comparison of a partition's name with the
+    // stored partition_name has to go through this. Like table_uuid (hashTableUuidForPkStorage), the hash carries no
+    // prefix: it is never turned back into the name, only compared with the hash of a name. A partition name has the
+    // form col=value and so is never 32 hex chars itself; an unpartitioned table has one partition only.
+    //
+    // Rows written before the hashing under a long name are not looked up any more: the name is no live partition's
+    // key, so the dropped-partition cleanup removes them and the partition is collected again under the hash.
+    public static String toStoredPartitionName(String partitionName) {
+        // The size limit only applies to PRIMARY_KEYS tables. Shared-data stats tables are UNIQUE_KEYS,
+        // without the key size limit.
+        if (RunMode.isSharedDataMode()
+                || partitionName.getBytes(StandardCharsets.UTF_8).length <= EXTERNAL_PARTITION_NAME_PK_MAX_BYTES) {
+            return partitionName;
+        }
+        return Hashing.murmur3_128().hashUnencodedChars(partitionName).toString();
     }
 
     public static Optional<Double> convertStatisticsToDouble(Type type, String statistic) {
@@ -687,25 +715,15 @@ public class StatisticUtils {
         return sb.toString();
     }
 
+    // Called by the connectors whose tables keep external basic statistics meta and analyze jobs (Hive, Hudi,
+    // Iceberg): they decide whether a dropped table's statistics are cleaned.
     public static void dropStatisticsAfterDropTable(Table table) {
         GlobalStateMgr.getCurrentState().getAnalyzeMgr().dropExternalAnalyzeStatus(table.getUUID());
         GlobalStateMgr.getCurrentState().getAnalyzeMgr().dropExternalBasicStatsData(table.getUUID());
-
-        if (table.isHiveTable() || table.isHudiTable()) {
-            GlobalStateMgr.getCurrentState().getAnalyzeMgr().removeExternalBasicStatsMeta(table.getCatalogName(),
-                    table.getCatalogDBName(), table.getCatalogTableName());
-            GlobalStateMgr.getCurrentState().getAnalyzeMgr().dropAnalyzeJob(table.getCatalogName(),
-                    table.getCatalogDBName(), table.getCatalogTableName());
-        } else if (table.isIcebergTable()) {
-            IcebergTable icebergTable = (IcebergTable) table;
-            GlobalStateMgr.getCurrentState().getAnalyzeMgr().removeExternalBasicStatsMeta(icebergTable.getCatalogName(),
-                    icebergTable.getCatalogDBName(), icebergTable.getCatalogTableName());
-            GlobalStateMgr.getCurrentState().getAnalyzeMgr().dropAnalyzeJob(icebergTable.getCatalogName(),
-                    icebergTable.getCatalogDBName(), icebergTable.getCatalogTableName());
-        } else {
-            LOG.warn("drop statistics after drop table, table type is not supported, table type: {}",
-                    table.getType().name());
-        }
+        GlobalStateMgr.getCurrentState().getAnalyzeMgr().removeExternalBasicStatsMeta(table.getCatalogName(),
+                table.getCatalogDBName(), table.getCatalogTableName());
+        GlobalStateMgr.getCurrentState().getAnalyzeMgr().dropAnalyzeJob(table.getCatalogName(),
+                table.getCatalogDBName(), table.getCatalogTableName());
 
         List<String> columns = table.getBaseSchema().stream().map(Column::getName).collect(Collectors.toList());
         GlobalStateMgr.getCurrentState().getStatisticStorage().expireConnectorTableColumnStatistics(table, columns);

@@ -19,6 +19,7 @@ import com.google.common.collect.Maps;
 import com.starrocks.common.Config;
 import com.starrocks.common.util.FrontendDaemon;
 import com.starrocks.common.util.ProfileManager;
+import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
 import com.starrocks.memory.estimate.Estimator;
 import com.starrocks.monitor.jvm.JvmStats;
 import com.starrocks.monitor.unit.ByteSizeValue;
@@ -99,6 +100,8 @@ public class MemoryUsageTracker extends FrontendDaemon {
         if (qeProcessor != null) {
             registerMemoryTracker("Coordinator", qeProcessor);
         }
+
+        registerMemoryTracker("Statistics", ConnectorMetadataSummaryStore.get());
 
         IDictManager dictManager = IDictManager.getInstance();
         if (dictManager instanceof CacheDictManager) {

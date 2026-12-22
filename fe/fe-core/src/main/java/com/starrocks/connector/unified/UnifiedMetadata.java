@@ -323,6 +323,21 @@ public class UnifiedMetadata implements ConnectorMetadata, DelegatingConnectorMe
     }
 
     @Override
+    public Statistics metadataCount(ScanStatsRequest request) {
+        return metadataOfTable(request.table()).metadataCount(request);
+    }
+
+    @Override
+    public long fileStatisticsBudgetMs(Table table) {
+        return metadataOfTable(table).fileStatisticsBudgetMs(table);
+    }
+
+    @Override
+    public boolean analyzedStatisticsDescribe(Table table, TvrVersionRange version) {
+        return metadataOfTable(table).analyzedStatisticsDescribe(table, version);
+    }
+
+    @Override
     public Map<String, Pair<Double, Double>> getPartitionSourceColumnRanges(Table table, TvrVersionRange version) {
         return metadataOfTable(table).getPartitionSourceColumnRanges(table, version);
     }
@@ -424,6 +439,24 @@ public class UnifiedMetadata implements ConnectorMetadata, DelegatingConnectorMe
                            ConnectContext context) {
         ConnectorMetadata metadata = metadataOfTable(dbName, table);
         metadata.finishSink(dbName, table, commitInfos, branch, extra, context);
+    }
+
+    @Override
+    public void abortSink(String dbName, String table, List<TSinkCommitInfo> commitInfos) {
+        ConnectorMetadata metadata = metadataOfTable(dbName, table);
+        metadata.abortSink(dbName, table, commitInfos);
+    }
+
+    @Override
+    public void abortSink(String dbName, String table, List<TSinkCommitInfo> commitInfos, Object extra,
+                          ConnectContext context) {
+        ConnectorMetadata metadata = metadataOfTable(dbName, table);
+        metadata.abortSink(dbName, table, commitInfos, extra, context);
+    }
+
+    @Override
+    public void abortSink(Table table, String dbName, String tableName, List<TSinkCommitInfo> commitInfos) {
+        metadataOfTable(table).abortSink(table, dbName, tableName, commitInfos);
     }
 
     @Override

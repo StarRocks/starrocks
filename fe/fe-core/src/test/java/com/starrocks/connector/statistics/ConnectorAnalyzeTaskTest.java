@@ -141,6 +141,50 @@ public class ConnectorAnalyzeTaskTest {
     }
 
     @Test
+    public void testStatusReplayedFromAnEarlierLeaderDoesNotHoldTheTableBack() {
+        Table table = GlobalStateMgr.getCurrentState().getMetadataMgr().getTable(ctx, "hive0",
+                "partitioned_db", "orders");
+        String tableUUID = table.getUUID();
+        // a RUNNING status started before this FE became leader: nobody runs it any more
+        ExternalAnalyzeStatus orphan = new ExternalAnalyzeStatus(1, "hive0", "partitioned_db", "orders",
+                tableUUID, List.of("o_custkey"), StatsConstants.AnalyzeType.FULL,
+                StatsConstants.ScheduleType.ONCE, Maps.newHashMap(), LocalDateTime.now().minusDays(1));
+        orphan.setStatus(StatsConstants.ScheduleStatus.RUNNING);
+        GlobalStateMgr.getCurrentState().getAnalyzeMgr().addAnalyzeStatus(orphan);
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public long getDominationStartTimeMs() {
+                return System.currentTimeMillis() - 3600_000L;
+            }
+        };
+        new MockUp<ExternalSampleStatisticsCollectJob>() {
+            @Mock
+            public void collect(ConnectContext context, AnalyzeStatus analyzeStatus) throws Exception {
+                // do nothing
+            }
+        };
+        new MockUp<ExternalFullStatisticsCollectJob>() {
+            @Mock
+            public void collect(ConnectContext context, AnalyzeStatus analyzeStatus) throws Exception {
+                // do nothing
+            }
+        };
+
+        Triple<String, Database, Table> tableTriple = StatisticsUtils.getTableTripleByUUID(ctx, tableUUID);
+        ConnectorAnalyzeTask task = new ConnectorAnalyzeTask(tableTriple, Sets.newHashSet("o_custkey"));
+        Assertions.assertTrue(task.run().isPresent());
+
+        // one started under this leader still holds it back
+        ExternalAnalyzeStatus running = new ExternalAnalyzeStatus(2, "hive0", "partitioned_db", "orders",
+                tableUUID, List.of("o_custkey"), StatsConstants.AnalyzeType.FULL,
+                StatsConstants.ScheduleType.ONCE, Maps.newHashMap(), LocalDateTime.now().plusSeconds(1));
+        running.setStatus(StatsConstants.ScheduleStatus.RUNNING);
+        GlobalStateMgr.getCurrentState().getAnalyzeMgr().addAnalyzeStatus(running);
+        task = new ConnectorAnalyzeTask(tableTriple, Sets.newHashSet("o_custkey"));
+        Assertions.assertTrue(task.run().isEmpty());
+    }
+
+    @Test
     public void testTaskRunWithStructSubfield() {
         Table table = GlobalStateMgr.getCurrentState().getMetadataMgr().getTable(ctx, "hive0",
                 "subfield_db", "subfield");

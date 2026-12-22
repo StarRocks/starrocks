@@ -1,0 +1,13 @@
+-- name: test_derived_table_order_by_validated
+-- Test Point:
+--   The ORDER BY of a derived table without LIMIT was dropped before analysis, so an unknown column in
+--   it was accepted. It is analyzed first and dropped afterwards.
+create database db_${uuid0};
+use db_${uuid0};
+CREATE TABLE t1 (k INT, v INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t1 VALUES (1,10),(2,20),(3,30);
+SELECT * FROM (SELECT k FROM t1 ORDER BY no_such_col) sub ORDER BY k;
+SELECT * FROM ((SELECT k FROM t1) ORDER BY no_such_col) sub ORDER BY k;
+SELECT * FROM (SELECT k FROM t1 ORDER BY v DESC) sub ORDER BY k;
+SELECT * FROM (SELECT k FROM t1 ORDER BY v DESC LIMIT 2) sub ORDER BY k;
+drop database db_${uuid0};

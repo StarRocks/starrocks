@@ -53,8 +53,12 @@ import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.paimon.PaimonGlobalIndexCollectJob.CollectedIndex;
 import com.starrocks.connector.paimon.PaimonGlobalIndexPlanInfo.Reason;
 import com.starrocks.connector.paimon.PaimonGlobalIndexPlanInfo.Result;
+import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
 import com.starrocks.connector.statistics.ConnectorNdvEstimator;
+import com.starrocks.connector.statistics.IdentityPartitionCount;
+import com.starrocks.connector.statistics.IdentityPartitionSummary;
 import com.starrocks.connector.statistics.StatisticsUtils;
+import com.starrocks.connector.statistics.SummaryLineage;
 import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.qe.ConnectContext;
@@ -84,6 +88,7 @@ import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsReportKey;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSwitches;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsWork;
 import com.starrocks.thrift.TPaimonOverwriteMode;
 import com.starrocks.thrift.TSinkCommitInfo;
@@ -107,6 +112,7 @@ import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.stats.ColStats;
 import org.apache.paimon.table.DataTable;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.CommitMessage;
@@ -1084,7 +1090,9 @@ public class PaimonMetadata implements ConnectorMetadata {
         // withLimit stops at the first splits that pass the pushed filter, so it is only safe when every
         // partition conjunct was converted: one left to the BE (e.g. LIKE 'a_c%') would let Paimon pick
         // splits the BE then filters out entirely, while splits that match are never scanned.
-        boolean pruneManifestsByLimit = params.getLimit() != -1 && params.getLimit() < Integer.MAX_VALUE
+        boolean hasVectorSearchQuery = evaluateIndex && params instanceof PaimonScanRangeParams scanParams
+                && scanParams.getVectorSearchQuery() != null;
+        boolean pruneManifestsByLimit = !hasVectorSearchQuery && params.getLimit() != -1 && params.getLimit() < Integer.MAX_VALUE
                 && onlyHasPartitionPredicate(paimonTable, params.getPredicate())
                 && predicates.size() == conjuncts.size();
         // Pruning only: the column preimages of function predicates, and the partition expressions the converter
@@ -1110,7 +1118,8 @@ public class PaimonMetadata implements ConnectorMetadata {
                     SimpleExecutor.checkInternalQueryState(caller);
                     splits = planDataSplits(readBuilder, paimonMetricRegistry, collectedIndex.result());
                 } else {
-                    Tracers.record(EXTERNAL, "PaimonGlobalIndex.Result", "no supported indexed scalar predicate");
+                    Tracers.record(EXTERNAL, "PaimonGlobalIndex.Result",
+                            hasVectorSearchQuery ? "no eligible ANN snapshot" : "no supported indexed scalar predicate");
                 }
             } catch (RuntimeException e) {
                 if (mode != PaimonGlobalIndexMode.AUTO) {
@@ -1128,6 +1137,9 @@ public class PaimonMetadata implements ConnectorMetadata {
         boolean applied = splits != null;
         if (applied) {
             Tracers.record(EXTERNAL, "PaimonGlobalIndex.Result", "applied");
+            if (collectedIndex.ann()) {
+                Tracers.record(EXTERNAL, "PaimonGlobalIndex.ANN", "applied");
+            }
         } else {
             if (indexFailure != null) {
                 paimonMetricRegistry = new PaimonMetricRegistry();
@@ -1168,8 +1180,9 @@ public class PaimonMetadata implements ConnectorMetadata {
                                                       PaimonScanRangeParams params, long snapshotId,
                                                       ConnectContext caller) {
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "PaimonGlobalIndex.Evaluate")) {
-            PaimonGlobalIndexRequest request = PaimonGlobalIndexPlanner.request(
-                    fileStore, snapshotId, params.getPredicate(), params.getColumnNames());
+            PaimonGlobalIndexRequest request = PaimonGlobalIndexPlanner.planRequest(
+                    fileStore, snapshotId, params.getVectorSearchQuery(), params.getPredicate(),
+                    params.getColumnNames());
             if (request == null) {
                 return null;
             }
@@ -1200,7 +1213,7 @@ public class PaimonMetadata implements ConnectorMetadata {
                 || caller == null || !caller.isMetadataContext()) {
             throw new IllegalArgumentException("Unsupported Paimon metadata request");
         }
-        PaimonGlobalIndexRequest request = PaimonGlobalIndexRequest.parseTransport(predicate);
+        PaimonGlobalIndexRequest request = caller.requireMetadataRequest(predicate, PaimonGlobalIndexRequest.class);
         if (snapshotId != request.getSnapshotId()) {
             throw new IllegalArgumentException("Paimon Global Index snapshot binding mismatch");
         }
@@ -1275,11 +1288,138 @@ public class PaimonMetadata implements ConnectorMetadata {
                                          long limit,
                                          TvrVersionRange versionRange) {
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "GetPaimonTableStatistics")) {
-            Statistics statistics = properties.enableGetTableStatsFromExternalMetadata()
-                    && session.getSessionVariable().enablePaimonColumnStatistics()
+            Statistics statistics = session.getSessionVariable().enablePaimonColumnStatistics()
                     ? nativeStatistics(table, columns, versionRange) : null;
             return statistics != null ? statistics : StatisticsUtils.buildDefaultStatistics(columns.keySet());
         }
+    }
+
+    /**
+     * The row count of a scan reading a whole snapshot, from the snapshot's own metadata: over the partitions of its
+     * {@link IdentityPartitionSummary} when published (the partition conjuncts every partition decides applied), or
+     * over the kept summary of an earlier snapshot at most {@link SummaryLineage#MAX_VERSIONS_BEHIND} behind while
+     * the summary of the scanned one is built (missing the rows appended since, counting those removed since),
+     * otherwise the snapshot's total record count (none applied), which costs no I/O. A plain read of the latest
+     * snapshot asks for the summary to be built meanwhile. A single-table query that keeps the default statistics
+     * takes the count from a summary only. With {@code enable_paimon_column_statistics} the native column statistics
+     * of the table come with it. Null for an incremental read, a limit, a primary-key table (whose records are counted
+     * before they are merged, while its native statistics report the merged count), a table without snapshots, a
+     * failure, and with {@code paimon_scan_stats_planning_budget_ms} 0, which turns these statistics off.
+     */
+    @Override
+    public Statistics metadataCount(ScanStatsRequest request) {
+        if (!(request.table() instanceof PaimonTable paimonTable)
+                || request.isIncrementalRead() || request.limit() >= 0
+                || isIncremental(request.versionRange()) || Config.paimon_scan_stats_planning_budget_ms == 0
+                || isPrimaryKeyTable(paimonTable)) {
+            return null;
+        }
+        TvrVersionRange versionRange = request.versionRange();
+        // only a read of a snapshot pinned for the scan: the table of an unpinned one (an empty table when the scan was
+        // planned) would read whatever snapshot is latest when the summary is built
+        if (versionRange == null || versionRange.end().isEmpty() || versionRange.end().get() < 0
+                // a read falling back to another branch reads partitions of that branch, which the summary of the main
+                // one does not hold
+                || paimonTable.getNativeTable() instanceof FallbackReadFileStoreTable) {
+            return null;
+        }
+        String trace = "PAIMON.metadataCount." + paimonTable.getCatalogTableName();
+        try (Timer ignored = Tracers.watchScope(EXTERNAL, "PAIMON.metadataCount")) {
+            long snapshotId = versionRange.end().get();
+            String branch = PaimonVersionRange.branchOf(versionRange);
+            String tableKey = PaimonPartitionSummaries.tableKey(paimonTable, branch);
+            ConnectorMetadataSummaryStore store = ConnectorMetadataSummaryStore.get();
+            // the summary of the snapshot, else the kept one of an earlier snapshot not too far behind (the snapshots
+            // between are not read on the planning thread)
+            ConnectorMetadataSummaryStore.Lookup found = IdentityPartitionCount.lookup(request, store, tableKey,
+                    snapshotId, SummaryLineage.versionsBehind());
+            Statistics count = found == null ? null
+                    : IdentityPartitionCount.count(request, found, Config.paimon_scan_stats_planning_budget_ms, trace);
+            // the table of the snapshot read, resolved only to build a summary or to fall back to its record count
+            FileStoreTable fileStore = null;
+            if (found != null && !found.stale()) {
+                Tracers.record(EXTERNAL, trace + ".summary", "published");
+            } else if (versionRange instanceof TvrTableSnapshot) {
+                fileStore = fileStoreTable(paimonTable, versionRange);
+                if (fileStore == null) {
+                    return count;
+                }
+                // a plain read: the latest snapshot (getTableVersionRange); a time travel is not built for
+                String notQueued = store.request(tableKey, snapshotId,
+                        "Paimon table " + paimonTable.getCatalogDBName() + "." + paimonTable.getCatalogTableName()
+                                + " branch " + branch + " snapshot " + snapshotId,
+                        PaimonPartitionSummaries.builder(fileStore, snapshotId));
+                Tracers.record(EXTERNAL, trace + ".summary", notQueued == null ? "requested"
+                        : "not requested: " + notQueued);
+            } else {
+                Tracers.record(EXTERNAL, trace + ".summary", "not the latest snapshot");
+            }
+            if (count == null) {
+                if (ScanStatsSwitches.singleTableDefault(request)) {
+                    return null;
+                }
+                if (fileStore == null) {
+                    fileStore = fileStoreTable(paimonTable, versionRange);
+                }
+                Snapshot snapshot = fileStore == null ? null : fileStore.snapshotManager().snapshot(snapshotId);
+                if (snapshot == null) {
+                    return null;
+                }
+                long rows = snapshot.totalRecordCount();
+                Tracers.record(EXTERNAL, trace, "TABLE: " + rows + " rows in snapshot " + snapshotId);
+                Statistics.Builder builder = Statistics.builder().setOutputRowCount(Math.max(rows, 1))
+                        .setStatsSource(Statistics.StatsSource.TABLE_METADATA)
+                        .setRowCountGranularity(Statistics.RowCountGranularity.TABLE)
+                        .setAppliedConjuncts(List.of());
+                request.columns().keySet().forEach(column -> builder.addColumnStatistic(column,
+                        ColumnStatistic.unknown()));
+                count = builder.build();
+            }
+            OptimizerContext session = request.session();
+            if (session != null && session.getSessionVariable().enablePaimonColumnStatistics()) {
+                Statistics nativeStatistics = nativeStatistics(paimonTable, request.columns(), versionRange);
+                if (nativeStatistics != null) {
+                    // the whole table's distribution, but not over a partition column whose NDV the summary read
+                    // exactly for the partitions kept
+                    Map<ColumnRefOperator, ColumnStatistic> columnStatistics = new HashMap<>(
+                            nativeStatistics.getColumnStatistics());
+                    columnStatistics.keySet().removeAll(count.getVersionDistinctValues().keySet());
+                    count = Statistics.buildFrom(count).addColumnStatistics(columnStatistics).build();
+                }
+            }
+            return count;
+        } catch (RuntimeException e) {
+            LOG.warn("Failed to count Paimon rows from table metadata; using the other statistics sources", e);
+            return null;
+        }
+    }
+
+    // A primary-key table merges records by key: its snapshot's record count and partition summary count the records
+    // before that merge, while the table's native statistics (mergedRecordCount) report the merged row count the scan
+    // returns. Counts over the snapshot metadata are therefore left to the native statistics for such a table.
+    private static boolean isPrimaryKeyTable(PaimonTable paimonTable) {
+        org.apache.paimon.table.Table nativeTable = paimonTable.getNativeTable();
+        return nativeTable != null && !nativeTable.primaryKeys().isEmpty();
+    }
+
+    // The file store table of the snapshot read, with it pinned; null for another kind of table or a read falling back
+    // to another branch.
+    private FileStoreTable fileStoreTable(PaimonTable paimonTable, TvrVersionRange versionRange) {
+        org.apache.paimon.table.Table nativeTable = statisticsTable(paimonTable, versionRange);
+        return nativeTable instanceof FileStoreTable fileStore && !(nativeTable instanceof FallbackReadFileStoreTable)
+                ? fileStore : null;
+    }
+
+    @Override
+    public long fileStatisticsBudgetMs(Table table) {
+        return Config.paimon_scan_stats_planning_budget_ms;
+    }
+
+    // ANALYZE statistics are those of the main branch's latest data: a read of another snapshot or branch (any range
+    // other than the latest snapshot) may hold other rows in the same partitions.
+    @Override
+    public boolean analyzedStatisticsDescribe(Table table, TvrVersionRange version) {
+        return version instanceof TvrTableSnapshot;
     }
 
     // The table's native statistics of the snapshot read; null when it has none, or for an incremental read, which the
@@ -1315,8 +1455,7 @@ public class PaimonMetadata implements ConnectorMetadata {
      */
     @Override
     public ScanStatsPlan planFileStatistics(ScanStatsRequest request) {
-        if (!properties.enableGetTableStatsFromExternalMetadata()
-                || !(request.table() instanceof PaimonTable paimonTable)) {
+        if (!(request.table() instanceof PaimonTable paimonTable)) {
             return null;
         }
         OptimizerContext session = request.session();

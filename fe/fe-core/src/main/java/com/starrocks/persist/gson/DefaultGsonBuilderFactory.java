@@ -22,6 +22,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.Range;
 import com.starrocks.encryption.EncryptionKeyPBAdapter;
 import com.starrocks.persist.gson.internal.ColumnIdAdapter;
+import com.starrocks.persist.gson.internal.GeoTypeDeserializer;
 import com.starrocks.persist.gson.internal.GuavaMultimapAdapter;
 import com.starrocks.persist.gson.internal.GuavaTableAdapter;
 import com.starrocks.persist.gson.internal.MapTypeDeserializer;
@@ -32,6 +33,7 @@ import com.starrocks.persist.gson.internal.StructTypeDeserializer;
 import com.starrocks.proto.EncryptionKeyPB;
 import com.starrocks.sql.optimizer.dump.HiveTableDumpInfo;
 import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
+import com.starrocks.type.GeoType;
 import com.starrocks.type.MapType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.StructType;
@@ -63,7 +65,9 @@ public class DefaultGsonBuilderFactory implements IGsonBuilderFactory {
                 .registerTypeAdapterFactory(new ProcessHookTypeAdapterFactory())
                 // For call constructor with selectedFields
                 .registerTypeAdapter(MapType.class, new MapTypeDeserializer())
-                .registerTypeAdapter(StructType.class, new StructTypeDeserializer());
+                .registerTypeAdapter(StructType.class, new StructTypeDeserializer())
+                // For call constructor with validation
+                .registerTypeAdapter(GeoType.class, new GeoTypeDeserializer());
 
         clazz2Factory.forEach((k, v) -> {
             builder.registerTypeAdapterFactory(v);

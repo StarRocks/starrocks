@@ -649,7 +649,8 @@ public class HiveMetadataTest {
     @Test
     public void testFinishSinkTellsOtherFesWhenCleanupAfterCommitFails() {
         // The files and the metastore change are published once doCommit returns: a failure of the cleanup after
-        // it fails the statement, but the other FEs must still learn about the change
+        // it must not fail the statement, whose caller would then delete the published files, and the other FEs
+        // must still learn about the change
         new MockUp<HiveMetastoreOperations>() {
             @Mock
             public boolean partitionExists(Table table, List<String> partitionValues) {
@@ -685,7 +686,7 @@ public class HiveMetadataTest {
             }
         };
 
-        assertThrows(StarRocksConnectorException.class, () ->
+        Assertions.assertDoesNotThrow(() ->
                 hiveMetadata.finishSink("hive_db", "hive_table", Lists.newArrayList(appendCommitInfo()), null));
         Assertions.assertEquals(List.of("refresh [col1=2]", "invalidate"), events);
     }

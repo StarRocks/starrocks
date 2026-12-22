@@ -39,6 +39,8 @@ public class MetadataExecutor {
             try {
                 SimpleExecutor.checkInternalQueryState(context);
                 parsedStmt = SqlParser.parseOneWithStarRocksDialect(sql, context.getSessionVariable());
+                this.executor = StmtExecutor.newInternalExecutor(context, parsedStmt);
+                context.setExecutor(executor);
                 execPlan = StatementPlanner.plan(parsedStmt, context, job.getSinkType());
             } catch (Exception e) {
                 LOG.error("Failed to execute metadata collect job", e);
@@ -46,8 +48,6 @@ public class MetadataExecutor {
                 return;
             }
 
-            this.executor = StmtExecutor.newInternalExecutor(context, parsedStmt);
-            context.setExecutor(executor);
             ConnectContext parent = context.getParent();
             if (parent != null && parent.getExecutor() != null) {
                 parent.getExecutor().registerSubStmtExecutor(executor);

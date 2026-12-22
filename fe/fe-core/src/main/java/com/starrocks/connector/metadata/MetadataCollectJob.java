@@ -89,6 +89,7 @@ public abstract class MetadataCollectJob {
         var variables = context.getSessionVariable();
         variables.copyQueryResourcePolicyFrom(caller.getSessionVariable());
         variables.copyQueryQueuePolicyFrom(caller.getSessionVariable());
+        variables.copyDataCachePolicyFrom(caller.getSessionVariable());
         // Classify with the caller before the trusted metadata identity can select a different group.
         var group = caller.getResourceGroup();
         if (group == null) {
@@ -149,7 +150,6 @@ public abstract class MetadataCollectJob {
         context.getSessionVariable().setParallelExecInstanceNum(1);
         context.getSessionVariable().setQueryTimeoutS(originSessionVariable.getMetadataCollectQueryTimeoutS());
         context.getSessionVariable().setEnablePipelineEngine(true);
-        context.getSessionVariable().setEnableIcebergColumnStatistics(originSessionVariable.enableIcebergColumnStatistics());
         context.setMetadataContext(true);
         context.setCurrentCatalog(catalogName);
         context.setDatabase(dbName);

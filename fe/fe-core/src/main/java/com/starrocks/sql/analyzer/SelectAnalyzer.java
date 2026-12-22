@@ -456,11 +456,14 @@ public class SelectAnalyzer {
         return null;
     }
 
+    // ORDER BY ALL stands for ORDER BY 1, 2, ..., n over the select list, so it is expanded to those positions and
+    // resolved like them: to the output expressions themselves, not to copies that would be checked again as ORDER
+    // BY expressions (and rejected when they hold a subquery, or an aggregate under SELECT DISTINCT).
     private List<OrderByElement> expandOrderByAll(OrderByElement orderByElement,
                                                   List<Expr> outputExpressions) {
         List<OrderByElement> newOrderByElements = new ArrayList<>();
-        for (Expr expr : outputExpressions) {
-            OrderByElement newElement = new OrderByElement(expr.clone(),
+        for (int i = 1; i <= outputExpressions.size(); i++) {
+            OrderByElement newElement = new OrderByElement(new IntLiteral(i, orderByElement.getPos()),
                     orderByElement.getIsAsc(),
                     orderByElement.getNullsFirstParam(),
                     orderByElement.getPos());
@@ -518,7 +521,8 @@ public class SelectAnalyzer {
                 expressionAnalyzer.analyzeWithoutUpdateState(expression, analyzeState, orderByScope);
                 List<Expr> aggregations = Lists.newArrayList();
                 expression.collectAll(e -> ExprUtils.isAggregate(e), aggregations);
-                if (isDistinct && !aggregations.isEmpty()) {
+                // an aggregate in the select list is a DISTINCT output column, so ordering by it is fine
+                if (isDistinct && !aggregations.isEmpty() && outputExpressions.stream().noneMatch(expression::equals)) {
                     throw new SemanticException("for SELECT DISTINCT, ORDER BY expressions must appear in select list",
                             expression.getPos());
                 }
@@ -592,7 +596,7 @@ public class SelectAnalyzer {
                         expression, AIFunctionUsageAnalyzer.PlacementContext.WINDOW_FUNCTION));
     }
 
-    private void analyzeWhere(Expr whereClause, AnalyzeState analyzeState, Scope scope) {
+    void analyzeWhere(Expr whereClause, AnalyzeState analyzeState, Scope scope) {
         if (whereClause == null) {
             return;
         }

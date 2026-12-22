@@ -97,31 +97,34 @@ download_func() {
     fi
 
 
+    if [ -r "$DESC_DIR/$FILENAME" ]; then
+        if md5sum_func "$FILENAME" "$DESC_DIR" "$MD5SUM"; then
+            echo "Archive $FILENAME already exist."
+            return 1
+        fi
+        echo "Archive $FILENAME will be removed and download again."
+        rm -f "$DESC_DIR/$FILENAME"
+    fi
+
+    local part_file="$DESC_DIR/$FILENAME.part"
+    rm -f "$part_file"
+
     SUCCESS=0
     for attemp in 1 2; do
-        if [ -r "$DESC_DIR/$FILENAME" ]; then
-            if md5sum_func $FILENAME $DESC_DIR $MD5SUM; then
-                echo "Archive $FILENAME already exist."
+        echo "Downloading $FILENAME from $DOWNLOAD_URL to $DESC_DIR"
+        wget --progress=dot:mega --tries=5 --waitretry=5 --connect-timeout=30 --read-timeout=60 "$DOWNLOAD_URL" -O "$part_file"
+        if [ "$?"x == "0"x ]; then
+            if md5sum_func "$FILENAME.part" "$DESC_DIR" "$MD5SUM"; then
+                mv -f "$part_file" "$DESC_DIR/$FILENAME"
                 SUCCESS=1
+                echo "Success to download $FILENAME"
                 break;
             fi
             echo "Archive $FILENAME will be removed and download again."
-            rm -f "$DESC_DIR/$FILENAME"
         else
-            echo "Downloading $FILENAME from $DOWNLOAD_URL to $DESC_DIR"
-            wget --progress=dot:mega --tries=3 $DOWNLOAD_URL -O $DESC_DIR/$FILENAME
-            if [ "$?"x == "0"x ]; then
-                if md5sum_func $FILENAME $DESC_DIR $MD5SUM; then
-                    SUCCESS=1
-                    echo "Success to download $FILENAME"
-                    break;
-                fi
-                echo "Archive $FILENAME will be removed and download again."
-                rm -f "$DESC_DIR/$FILENAME"
-            else
-                echo "Failed to download $FILENAME. attemp: $attemp"
-            fi
+            echo "Failed to download $FILENAME. attemp: $attemp"
         fi
+        rm -f "$part_file"
     done
 
     if [ $SUCCESS -ne 1 ]; then
@@ -519,6 +522,19 @@ if [[ -d $TP_SOURCE_DIR/$ROCKSDB_SOURCE ]] ; then
     fi
     cd -
     echo "Finished patching $ROCKSDB_SOURCE"
+fi
+
+# brpc patch
+if [[ -d $TP_SOURCE_DIR/$BRPC_SOURCE ]] ; then
+    cd $TP_SOURCE_DIR/$BRPC_SOURCE
+    if [ ! -f $PATCHED_MARK ] && [ $BRPC_SOURCE == "brpc-1.18.0" ]; then
+        # ServerSSLOptions::ecdhe_curve_name takes a TLS group list, for the hybrid post-quantum groups, and
+        # ServerSSLOptions::ciphersuites sets the TLS 1.3 cipher suites
+        apply_patch -p1 $TP_PATCH_DIR/brpc-1.18.0-ssl-groups-and-ciphersuites.patch
+        touch $PATCHED_MARK
+    fi
+    cd -
+    echo "Finished patching $BRPC_SOURCE"
 fi
 
 # s2 patch to disable shared library

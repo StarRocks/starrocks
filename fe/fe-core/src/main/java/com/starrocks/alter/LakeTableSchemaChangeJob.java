@@ -392,7 +392,8 @@ public class LakeTableSchemaChangeJob extends LakeTableSchemaChangeJobBase {
             rebuildMaterializedIndexMeta(orgIndexMeta, indexMeta);
         }
 
-        table.rebuildFullSchema();
+        // Once every shadow is registered, so a shadow MV binds to the base shadow whatever the order.
+        table.resolveSyncMvDefinitions();
     }
 
     @VisibleForTesting
@@ -1244,6 +1245,8 @@ public class LakeTableSchemaChangeJob extends LakeTableSchemaChangeJobBase {
             } else if (jobState == JobState.FINISHED) {
                 table.onReload();
                 visualiseShadowIndex(table);
+                // The live path resolves in onReload after the promotion.
+                table.resolveSyncMvDefinitions();
             } else if (jobState == JobState.CANCELLED) {
                 // FORCE-cancel left BE with no-op tablet_metadata at commitVersion
                 // and the live path bumped partition.VisibleVersion to match.

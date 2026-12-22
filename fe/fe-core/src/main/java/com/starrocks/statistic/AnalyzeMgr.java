@@ -280,6 +280,15 @@ public class AnalyzeMgr implements Writable {
                 basicStatsMeta, wal -> basicStatsMetaMap.put(basicStatsMeta.getTableId(), basicStatsMeta));
     }
 
+    void addBasicStatsMeta(BasicStatsMeta meta, List<Long> partitions) {
+        if (partitions == null) {
+            addBasicStatsMeta(meta);
+            return;
+        }
+        GlobalStateMgr.getCurrentState().getEditLog().logAddBasicStatsMeta(
+                meta, partitions, wal -> basicStatsMetaMap.put(meta.getTableId(), meta));
+    }
+
     public void replayAddBasicStatsMeta(BasicStatsMeta basicStatsMeta) {
         basicStatsMetaMap.put(basicStatsMeta.getTableId(), basicStatsMeta);
     }
@@ -370,18 +379,23 @@ public class AnalyzeMgr implements Writable {
     }
 
     public void refreshBasicStatisticsCache(Long dbId, Long tableId, List<String> columns, boolean async) {
+        refreshBasicStatisticsCache(dbId, tableId, columns, async, null);
+    }
+
+    public void refreshBasicStatisticsCache(Long dbId, Long tableId, List<String> columns, boolean async,
+                                            List<Long> partitions) {
         Table table = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(dbId, tableId);
         if (table == null) {
             return;
         }
 
-        if (async) {
-            GlobalStateMgr.getCurrentState().getStatisticStorage().refreshTableStatistic(table, false);
-            GlobalStateMgr.getCurrentState().getStatisticStorage().refreshColumnStatistics(table, columns, false);
+        var storage = GlobalStateMgr.getCurrentState().getStatisticStorage();
+        if (partitions == null) {
+            storage.refreshTableStatistic(table, !async);
         } else {
-            GlobalStateMgr.getCurrentState().getStatisticStorage().refreshTableStatistic(table, true);
-            GlobalStateMgr.getCurrentState().getStatisticStorage().refreshColumnStatistics(table, columns, true);
+            storage.refreshTableStatistic(table, partitions, !async);
         }
+        storage.refreshColumnStatistics(table, columns, !async);
     }
 
     public void expireTableAndColumnStatistics(Long dbId, Long tableId, List<String> columns) {

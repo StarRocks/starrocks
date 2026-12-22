@@ -1,0 +1,10 @@
+{"id":101,"note":"json_wkt","raw_g":"POINT (1 2)","raw_p":"POINT (1 2)"}
+{"id":102,"note":"json_wkt","raw_g":"LINESTRING (1 2, 3 4)","raw_p":"LINESTRING (1 2, 3 4)"}
+{"id":103,"note":"json_wkt","raw_g":"POLYGON ((0 0, 0 10, 10 10, 10 0, 0 0))","raw_p":"POLYGON ((0 0, 0 10, 10 10, 10 0, 0 0))"}
+{"id":104,"note":"json_wkt","raw_g":"MULTIPOINT ((1 2), (3 4))","raw_p":"MULTIPOINT ((1 2), (3 4))"}
+{"id":105,"note":"json_wkt","raw_g":"MULTILINESTRING ((1 2, 3 4))","raw_p":"MULTILINESTRING ((1 2, 3 4))"}
+{"id":106,"note":"json_wkt","raw_g":"MULTIPOLYGON (((0 0, 0 10, 10 10, 10 0, 0 0)))","raw_p":"MULTIPOLYGON (((0 0, 0 10, 10 10, 10 0, 0 0)))"}
+{"id":107,"note":"json_wkt","raw_g":"GEOMETRYCOLLECTION (POINT (1 2), LINESTRING (1 2, 3 4))","raw_p":"GEOMETRYCOLLECTION (POINT (1 2), LINESTRING (1 2, 3 4))"}
+{"id":108,"note":"json_wkt","raw_g":"POINT EMPTY","raw_p":"POINT EMPTY"}
+{"id":109,"note":"json_wkt","raw_g":"GEOMETRYCOLLECTION (POINT EMPTY, LINESTRING EMPTY)","raw_p":"GEOMETRYCOLLECTION (POINT EMPTY, LINESTRING EMPTY)"}
+{"id":110,"note":"json_wkt","raw_g":null,"raw_p":null}

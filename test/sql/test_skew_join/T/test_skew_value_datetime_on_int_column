@@ -1,0 +1,15 @@
+-- name: test_skew_value_datetime_on_int_column
+CREATE TABLE t_skew_dt (
+  k INT NOT NULL,
+  v INT NULL
+) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 3 PROPERTIES ("replication_num" = "1");
+INSERT INTO t_skew_dt SELECT generate_series, generate_series FROM TABLE(generate_series(1, 30));
+
+-- a DATETIME skew value that cannot be converted to INT is reported with a message
+SELECT count(*) FROM t_skew_dt a JOIN [skew|a.k(DATETIME '2024-01-15 10:20:30')] t_skew_dt b ON a.k = b.k;
+SELECT count(*) FROM t_skew_dt a JOIN [skew|a.k(DATETIME '2024-01-15T10:20:30.123456')] t_skew_dt b ON a.k = b.k;
+
+-- an INT skew value still works
+SELECT count(*) FROM t_skew_dt a JOIN [skew|a.k(1, 2)] t_skew_dt b ON a.k = b.k;
+
+DROP TABLE t_skew_dt;
