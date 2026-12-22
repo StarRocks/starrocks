@@ -368,9 +368,9 @@ public abstract class JoinNode extends PlanNode implements RuntimeFilterBuildNod
     // whether the outer join outputs expr as null for the preserved rows that find no match
     private boolean isNullSuppliedSlot(Expr expr) {
         return (joinOp.isAnyLeftOuterJoin() || joinOp.isFullOuterJoin())
-                && ExprUtils.isBoundByTupleIds(expr, getChild(1).getTupleIds())
+                && expr.isBoundByTupleIds(getChild(1).getTupleIds())
                 || (joinOp.isRightOuterJoin() || joinOp.isFullOuterJoin())
-                && ExprUtils.isBoundByTupleIds(expr, getChild(0).getTupleIds());
+                && expr.isBoundByTupleIds(getChild(0).getTupleIds());
     }
 
     private Optional<Boolean> pushDownRuntimeFilterUnilaterally(RuntimeFilterPushDownContext context,
