@@ -1653,30 +1653,16 @@ Status TabletMetaManager::get_stats(DataDir* store, MetaStoreStats* stats, bool 
 
 Status TabletMetaManager::remove_primary_key_meta(DataDir* store, WriteBatch* batch, TTabletId tablet_id) {
     Status ret;
-    if (auto st = clear_log(store, batch, tablet_id); !st.ok()) {
-        LOG(WARNING) << "clear_log add to batch failed";
+    auto check = [&](const Status& st, const char* what) {
+        LOG_IF(WARNING, !st.ok()) << "clear " << what << " add to batch failed, tablet:" << tablet_id << " " << st;
         ret.update(st);
-    }
-    if (auto st = clear_del_vector(store, batch, tablet_id); !st.ok()) {
-        LOG(WARNING) << "clear delvec add to batch failed";
-        ret.update(st);
-    }
-    if (auto st = clear_delta_column_group(store, batch, tablet_id); !st.ok()) {
-        LOG(WARNING) << "clear dcg add to batch failed";
-        ret.update(st);
-    }
-    if (auto st = clear_rowset(store, batch, tablet_id); !st.ok()) {
-        LOG(WARNING) << "clear rowset add to batch failed";
-        ret.update(st);
-    }
-    if (auto st = clear_pending_rowset(store, batch, tablet_id); !st.ok()) {
-        LOG(WARNING) << "clear rowset add to batch failed";
-        ret.update(st);
-    }
-    if (auto st = clear_persistent_index(store, batch, tablet_id); !st.ok()) {
-        LOG(WARNING) << "clear persistent index add to batch failed";
-        ret.update(st);
-    }
+    };
+    check(clear_log(store, batch, tablet_id), "log");
+    check(clear_del_vector(store, batch, tablet_id), "delvec");
+    check(clear_delta_column_group(store, batch, tablet_id), "dcg");
+    check(clear_rowset(store, batch, tablet_id), "rowset");
+    check(clear_pending_rowset(store, batch, tablet_id), "pending rowset");
+    check(clear_persistent_index(store, batch, tablet_id), "persistent index");
     return ret;
 }
 
