@@ -335,6 +335,60 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：スケジューラースレッドがクエリトリガーバックグラウンドタスクをスケジュールする間隔。この項目は v3.4.0 で導入された `connector_table_query_trigger_analyze_schedule_interval` を置き換えるものです。ここで、バックグラウンドタスクとは v3.4 の `ANALYZE` タスクと、v3.4 以降の低カーディナリティ列の辞書収集タスクを指します。
 - 導入時期：v3.4.2
 
+### `enable_connector_query_trigger_histogram`
+
+- デフォルト：false
+- タイプ：Boolean
+- 単位：-
+- 変更可能：Yes
+- 説明：クエリが外部テーブル列のヒストグラム（最頻値とバケット）をバックグラウンドで収集するかどうか。Iceberg、Delta Lake テーブルに対するクエリが、フィルタまたは Join に使う列の統計情報を読み取り、その列にヒストグラムがないか、ヒストグラムが `connector_query_trigger_histogram_interval` より古い場合、Leader FE はその列に対して `ANALYZE TABLE ... UPDATE HISTOGRAM` と同じ収集をバックグラウンドで実行します。列統計情報が既にある列のみが対象で、identity パーティション列、ほぼ一意な列（`connector_query_trigger_histogram_max_ndv_ratio` を参照）、および Lake Formation Catalog のテーブルはスキップされます。セッション変数 `enable_query_trigger_analyze` も有効である必要があります。
+- 導入時期：-
+
+### `connector_query_trigger_histogram_max_columns`
+
+- デフォルト：4
+- タイプ：Int
+- 単位：-
+- 変更可能：Yes
+- 説明：1 回のクエリトリガーヒストグラム収集で、1 つのテーブルについて収集する列の最大数。異なる値の数と行数の比が最も低い列から収集します。
+- 導入時期：-
+
+### `connector_query_trigger_histogram_max_ndv_ratio`
+
+- デフォルト：0.1
+- タイプ：Double
+- 単位：-
+- 変更可能：Yes
+- 説明：異なる値の数がテーブル行数のこの割合を超える列は、クエリトリガーヒストグラム収集の対象外です。最頻値がそれぞれ約 1 行しか持たないためです。
+- 導入時期：-
+
+### `connector_query_trigger_histogram_interval`
+
+- デフォルト：86400
+- タイプ：Long
+- 単位：Second
+- 変更可能：Yes
+- 説明：クエリトリガーヒストグラムを保持し、その後クエリが再収集するまでの時間。
+- 導入時期：-
+
+### `connector_query_trigger_histogram_max_running_task_num`
+
+- デフォルト：2
+- タイプ：Int
+- 単位：-
+- 変更可能：Yes
+- 説明：Leader FE で同時に実行されるクエリトリガーヒストグラム収集タスクの最大数。これらのタスクは専用のキューを使用し、`connector_table_query_trigger_analyze_max_running_task_num` の枠を使用しません。
+- 導入時期：-
+
+### `connector_query_trigger_histogram_max_pending_task_num`
+
+- デフォルト：100
+- タイプ：Int
+- 単位：-
+- 変更可能：Yes
+- 説明：FE 上でクエリトリガーヒストグラム収集を待つテーブルの最大数。
+- 導入時期：-
+
 ### `create_table_max_serial_replicas`
 
 - デフォルト：128
