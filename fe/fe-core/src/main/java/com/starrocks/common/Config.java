@@ -4950,6 +4950,16 @@ public class Config extends ConfigBase {
     public static boolean ssl_force_secure_transport = false;
 
     /**
+     * Whether the MySQL port asks TLS clients for a certificate: none, want (verify a certificate when the client
+     * sends one) or need (refuse a TLS client without one). A certificate is verified against ssl_truststore_location,
+     * which must be set unless the value is none.
+     * Static: the FE checks the value and the truststore when it builds the TLS context at startup.
+     */
+    @ConfField(comment = "Whether the MySQL port asks TLS clients for a certificate: none, want or need. " +
+            "Certificates are verified against ssl_truststore_location, which must be set unless the value is none.")
+    public static String ssl_client_auth = "none";
+
+    /**
      * Comma-separated key exchange groups that the FE MySQL and HTTPS listeners accept, such as
      * secp384r1,secp521r1. Empty keeps the JDK defaults. The list takes the groups that the JVM enables, except
      * the finite field (ffdhe) groups: a list also refuses DHE, because the JDK TLS cannot limit DHE to selected

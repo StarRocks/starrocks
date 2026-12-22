@@ -1184,6 +1184,15 @@ This topic introduces the following types of FE configurations:
 - Description: The path of the security provider JAR. Multiple paths can be separated by the system path separator. Leave it empty if the provider class is already available in the FE classpath.
 - Introduced in: -
 
+### `ssl_client_auth`
+
+- Default: `none`
+- Type: String
+- Unit: -
+- Is mutable: No
+- Description: Whether the FE asks clients for a certificate on TLS connections to the MySQL protocol port. Valid values: `none` (do not ask), `want` (ask, and verify the certificate if the client presents one), and `need` (refuse TLS connections whose client presents no certificate). The FE verifies client certificates against `ssl_truststore_location`. The FE does not start if this parameter is set to `want` or `need` while `ssl_keystore_location` or `ssl_truststore_location` is empty. For details, see [SSL Authentication](../../user_privs/ssl_authentication.md#verify-client-certificates).
+- Introduced in: -
+
 ### `max_mysql_service_task_threads_num`
 
 - Default: 4096

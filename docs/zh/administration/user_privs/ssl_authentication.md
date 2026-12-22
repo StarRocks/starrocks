@@ -28,6 +28,7 @@ products: [oss, enterprise, anywhere]
 - `ssl_security_provider_name`：期望的 provider 名称。该参数为可选项。
 - `ssl_security_provider_path`：provider JAR 路径。该参数为可选项。如果 provider JAR 已添加到 FE classpath 中，则无需配置该参数。
 - `ssl_force_secure_transport`: 是否强制启用 SSL 认证，默认为 `FALSE`。如设置为 `TRUE`，则系统会拒绝未通过 SSL 加密的连接。
+- `ssl_client_auth`：FE 是否要求客户端提供证书。有效值：`none`、`want` 和 `need`。默认值：`none`。参见[验证客户端证书](#verify-client-certificates)。
 
 示例：
 
@@ -87,6 +88,23 @@ StarRocks 兼容 MySQL 协议。对于 MySQL 客户端，SSL 认证默认启用�
 useSSL=true
 verifyServerCertificate=false
 ```
+
+## 验证客户端证书 {/* #verify-client-certificates */}
+
+默认情况下，FE 不要求客户端提供证书。如需 FE 在 MySQL 协议端口的 TLS 连接上验证客户端证书，需要配置 `ssl_client_auth`，以及包含签发客户端证书的 CA 证书的 truststore：
+
+```Properties
+ssl_client_auth = need
+ssl_truststore_location = // 包含客户端 CA 证书的 truststore 文件的路径
+ssl_truststore_password = // truststore 文件的密码
+```
+
+- `want`：FE 要求客户端提供证书。未提供证书的客户端仍可连接。提供的证书无法通过 truststore 验证的客户端将被拒绝。
+- `need`：FE 拒绝未提供证书或提供的证书无法通过 truststore 验证的 TLS 连接。
+
+`ssl_client_auth` 仅作用于 TLS 连接。如需拒绝未使用 TLS 的 MySQL 连接，还需要将 `ssl_force_secure_transport` 设置为 `true`。
+
+如果 `ssl_client_auth` 设置为 `want` 或 `need`，而 `ssl_keystore_location` 或 `ssl_truststore_location` 为空，FE 将无法启动。修改后需要重启 FE。
 
 ## 配置 TLS 密钥交换 {/* #configure-tls-key-exchange */}
 

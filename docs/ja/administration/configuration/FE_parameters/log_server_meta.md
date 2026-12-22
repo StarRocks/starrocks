@@ -1166,6 +1166,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：セキュリティ provider JAR のパス。複数のパスはシステムのパス区切り文字で区切ることができます。provider クラスがすでに FE classpath で利用可能な場合は空のままにします。
 - 導入時期：-
 
+### `ssl_client_auth`
+
+- デフォルト：`none`
+- タイプ：String
+- 単位：-
+- 変更可能：No
+- 説明：MySQL プロトコルポートへの TLS 接続で、FE がクライアントに証明書を要求するかどうか。有効な値：`none`（要求しない）、`want`（要求し、クライアントが証明書を提示した場合は検証する）、`need`（証明書を提示しないクライアントの TLS 接続を拒否する）。FE は `ssl_truststore_location` を使用してクライアント証明書を検証します。このパラメータを `want` または `need` に設定し、`ssl_keystore_location` または `ssl_truststore_location` が空の場合、FE は起動しません。詳細は [SSL 認証](../../user_privs/ssl_authentication.md#verify-client-certificates) を参照してください。
+- 導入時期：-
+
 ### `max_mysql_service_task_threads_num`
 
 - デフォルト：4096

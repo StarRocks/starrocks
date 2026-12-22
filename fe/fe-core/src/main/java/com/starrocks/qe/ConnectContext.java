@@ -1870,6 +1870,7 @@ public class ConnectContext {
             return false;
         } else {
             mysqlChannel.setSSLChannel(sslChannel);
+            accessControlContext.setPeerCertificate(sslChannel.getPeerCertificate());
             return true;
         }
     }
