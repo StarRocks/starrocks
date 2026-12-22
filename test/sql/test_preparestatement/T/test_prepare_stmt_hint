@@ -11,7 +11,9 @@ execute p_no_param;
 -- the hint ends with the EXECUTE it belongs to
 prepare p_no_hint from select generate_series from table(generate_series(1, 5)) where generate_series <= ? order by 1;
 execute p_no_hint using @n;
-deallocate prepare p_text;
-deallocate prepare p_quoted;
-deallocate prepare p_no_param;
-deallocate prepare p_no_hint;
+CLEANUP {
+    deallocate prepare p_text;
+    deallocate prepare p_quoted;
+    deallocate prepare p_no_param;
+    deallocate prepare p_no_hint;
+} END CLEANUP

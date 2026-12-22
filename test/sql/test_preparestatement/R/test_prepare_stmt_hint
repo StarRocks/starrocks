@@ -41,15 +41,9 @@ execute p_no_hint using @n;
 3
 4
 -- !result
-deallocate prepare p_text;
--- result:
--- !result
-deallocate prepare p_quoted;
--- result:
--- !result
-deallocate prepare p_no_param;
--- result:
--- !result
-deallocate prepare p_no_hint;
--- result:
--- !result
+CLEANUP {
+    deallocate prepare p_text;
+    deallocate prepare p_quoted;
+    deallocate prepare p_no_param;
+    deallocate prepare p_no_hint;
+} END CLEANUP
