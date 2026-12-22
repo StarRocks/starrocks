@@ -585,6 +585,38 @@ public class MvRewriteTest extends MVTestBase {
     }
 
     @Test
+    public void testDistinctSumOverProjectionMv() throws Exception {
+        String name = "mv_distinct_projection";
+        String previousMode = connectContext.getSessionVariable().getMaterializedViewRewriteMode();
+        createAndRefreshMv("create materialized view " + name +
+                " distributed by hash(v1) as select v1, v2 from t0");
+        try {
+            connectContext.getSessionVariable().setMaterializedViewRewriteMode("force");
+            String plan = getFragmentPlan("select /*+set_var(new_planner_agg_stage=2) */ " +
+                    "sum(distinct v2), count(distinct v2) from t0");
+            PlanTestBase.assertContains(plan, "TABLE: " + name, "multi_distinct_sum", "multi_distinct_count");
+        } finally {
+            connectContext.getSessionVariable().setMaterializedViewRewriteMode(previousMode);
+            dropMv(DB_NAME, name);
+        }
+    }
+
+    @Test
+    public void testDistinctSumDoesNotUseStoredOrdinarySum() throws Exception {
+        String name = "mv_ordinary_sum";
+        createAndRefreshMv("create materialized view " + name +
+                " distributed by hash(v1) as select v1, sum(v2) s from t0 group by v1");
+        try {
+            String plan = getFragmentPlan("select /*+set_var(new_planner_agg_stage=2) */ " +
+                    "v1, sum(distinct v2) from t0 group by v1");
+            PlanTestBase.assertNotContains(plan, "TABLE: " + name);
+            PlanTestBase.assertContains(plan, "TABLE: t0", "multi_distinct_sum");
+        } finally {
+            dropMv(DB_NAME, name);
+        }
+    }
+
+    @Test
     public void testAggregateMvRewrite() throws Exception {
         createAndRefreshMv("create materialized view agg_join_mv_1" +
                 " distributed by hash(v1) as SELECT t0.v1 as v1," +

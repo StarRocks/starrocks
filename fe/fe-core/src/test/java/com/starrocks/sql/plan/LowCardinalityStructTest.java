@@ -521,7 +521,7 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 "  |  cardinality: 1\n" +
                 "  |  \n" +
                 "  6:AGGREGATE (merge finalize)\n" +
-                "  |  aggregate: array_agg[([7: array_agg, struct<col1 array<int(11)>, col2 array<int(11)>, " +
+                "  |  aggregate: array_agg[(distinct [7: array_agg, struct<col1 array<int(11)>, col2 array<int(11)>, " +
                 "col3 array<int(11)>>, true]); args: INT,INT,INT; result: ARRAY<INT>; args nullable: true; " +
                 "result nullable: true]"), plan);
     }
@@ -543,9 +543,9 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 "  |  cardinality: 1\n" +
                 "  |  \n" +
                 "  6:AGGREGATE (merge finalize)\n" +
-                "  |  aggregate: array_agg[([9: array_agg, struct<col1 array<int(11)>, col2 array<int(11)>, " +
-                "col3 array<int(11)>>, true]); args: INT,INT,INT; result: ARRAY<INT>; args nullable: true; " +
-                "result nullable: true]"), plan);
+                "  |  aggregate: array_agg[(distinct [9: array_agg, struct<col1 array<int(11)>, col2 array<int(11)>, " +
+                "col3 array<int(11)>>, true]); args: INT,INT,INT; result: ARRAY<INT>; args nullable: true;" +
+                " result nullable: true]"), plan);
     }
 
     @Test
@@ -557,7 +557,8 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 """;
         String plan = getVerboseExplain(sql);
         Assertions.assertTrue(plan.contains("  6:AGGREGATE (merge finalize)\n" +
-                "  |  aggregate: array_agg[([8: array_agg, struct<col1 array<int(11)>, col2 array<int(11)>>, true]);" +
+                "  |  aggregate: array_agg[(distinct [8: array_agg, struct<col1 array<int(11)>, " +
+                "col2 array<int(11)>>, true]);" +
                 " args: INT,INT; result: ARRAY<INT>; args nullable: true; result nullable: true], " +
                 "array_agg[([9: array_agg, struct<col1 array<int(11)>, col2 array<int(11)>>, true]); args: INT,INT;" +
                 " result: ARRAY<INT>; args nullable: true; result nullable: true]\n"), plan);
