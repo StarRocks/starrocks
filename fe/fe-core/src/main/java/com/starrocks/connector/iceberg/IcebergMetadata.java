@@ -154,6 +154,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -1618,6 +1619,45 @@ public class IcebergMetadata implements ConnectorMetadata {
     @Override
     public void finishSink(String dbName, String tableName, List<TSinkCommitInfo> commitInfos, String branch) {
         finishSink(dbName, tableName, commitInfos, branch, null);
+    }
+
+    // Deletes the data and delete files a failed write produced. The caller must only abort a write it never tried
+    // to commit: after a commit attempt the outcome may be unknown and the table may reference these files.
+    @Override
+    public void abortSink(String dbName, String tableName, List<TSinkCommitInfo> commitInfos) {
+        abortSink(null, dbName, tableName, commitInfos);
+    }
+
+    @Override
+    public void abortSink(Table table, String dbName, String tableName, List<TSinkCommitInfo> commitInfos) {
+        if (commitInfos == null) {
+            return;
+        }
+        // Several deletion vectors can share one Puffin file
+        Set<String> paths = new LinkedHashSet<>();
+        for (TSinkCommitInfo commitInfo : commitInfos) {
+            if (commitInfo.isSetIceberg_data_file() && commitInfo.getIceberg_data_file().isSetPath()) {
+                paths.add(commitInfo.getIceberg_data_file().getPath());
+            }
+        }
+        if (paths.isEmpty()) {
+            return;
+        }
+        if (table == null) {
+            table = getTable(new ConnectContext(), dbName, tableName);
+        }
+        if (!(table instanceof IcebergTable icebergTable)) {
+            LOG.warn("Cannot clean up the files of an aborted write on {}.{}: table not found", dbName, tableName);
+            return;
+        }
+        FileIO io = icebergTable.getNativeTable().io();
+        for (String path : paths) {
+            try {
+                io.deleteFile(path);
+            } catch (RuntimeException e) {
+                LOG.warn("Failed to delete file {} of an aborted write on {}.{}", path, dbName, tableName, e);
+            }
+        }
     }
 
     @Override

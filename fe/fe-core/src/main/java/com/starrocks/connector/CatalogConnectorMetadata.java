@@ -279,6 +279,11 @@ public class CatalogConnectorMetadata implements ConnectorMetadata {
     }
 
     @Override
+    public void abortSink(Table table, String dbName, String tableName, List<TSinkCommitInfo> commitInfos) {
+        normal.abortSink(table, dbName, tableName, commitInfos);
+    }
+
+    @Override
     public ShowResultSet alterTable(ConnectContext context, AlterTableStmt stmt) throws StarRocksException {
         return normal.alterTable(context, stmt);
     }
