@@ -15,10 +15,7 @@
 package com.starrocks.qe;
 
 import com.starrocks.catalog.Database;
-import com.starrocks.catalog.HiveTable;
-import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.Table;
-import com.starrocks.catalog.TableWriteTrait;
 import com.starrocks.common.Status;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.load.loadv2.LoadMgr;
@@ -54,7 +51,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -193,12 +189,14 @@ public class ExternalSinkAbortTest {
             DataSink sink;
             TSinkCommitInfo commitInfo = new TSinkCommitInfo();
             if (type == Table.TableType.HIVE) {
-                statement.setTargetTable(tableWithTraits(type, HiveTable.WRITE_TRAITS));
+                statement.setTargetTable(new Table(type) {
+                });
                 HiveTableSink hiveSink = mock(HiveTableSink.class);
                 when(hiveSink.getStagingDir()).thenReturn("/staging");
                 sink = hiveSink;
             } else {
-                statement.setTargetTable(tableWithTraits(type, IcebergTable.WRITE_TRAITS));
+                statement.setTargetTable(new Table(type) {
+                });
                 sink = mock(IcebergTableSink.class);
                 commitInfo.setIceberg_data_file(new TIcebergDataFile().setPath("/data/f1.parquet"));
             }
@@ -230,14 +228,5 @@ public class ExternalSinkAbortTest {
             global.close();
             ConnectContext.remove();
         }
-    }
-
-    private static Table tableWithTraits(Table.TableType type, Set<TableWriteTrait> traits) {
-        return new Table(type) {
-            @Override
-            public Set<TableWriteTrait> getWriteTraits() {
-                return traits;
-            }
-        };
     }
 }

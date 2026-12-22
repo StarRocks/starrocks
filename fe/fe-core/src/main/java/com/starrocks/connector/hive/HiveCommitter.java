@@ -68,6 +68,7 @@ public class HiveCommitter {
     private final RemoteFileOperations fileOps;
     private final Executor updateStatsExecutor;
     private final AtomicBoolean fsTaskCancelled = new AtomicBoolean(false);
+    private final AtomicBoolean committed = new AtomicBoolean(false);
     private final List<CompletableFuture<?>> fsTaskFutures = new ArrayList<>();
     private final Queue<DirectoryCleanUpTask> clearTasksForAbort = new ConcurrentLinkedQueue<>();
     private final List<Path> clearPathsForFinish = new ArrayList<>();
@@ -98,6 +99,7 @@ public class HiveCommitter {
             prepare(partitionUpdates);
             doCommit();
             asyncRefreshOthersFeMetadataCache(partitionUpdates);
+            committed.set(true);
         } catch (Throwable t) {
             LOG.warn("Rolling back due to commit failure", t);
             try {
@@ -116,6 +118,10 @@ public class HiveCommitter {
             runClearPathsForFinish();
             clearStagingDir();
         }
+    }
+
+    public boolean isCommitted() {
+        return committed.get();
     }
 
     public void prepare(List<PartitionUpdate> partitionUpdates) {

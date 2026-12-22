@@ -3451,13 +3451,9 @@ public class StmtExecutor {
         long estimateScanFileSize = 0;
         TransactionStatus txnStatus = TransactionStatus.ABORTED;
         boolean insertError = false;
-<<<<<<< HEAD
-=======
-        boolean fileNamePrefixClaimed = false;
         // Whether a failure may still delete the files an external file-system sink wrote. Cleared once the
         // table may reference them: the publication is done, or its outcome can be unknown.
         boolean externalSinkAbortable = true;
->>>>>>> 5294d73 ([BugFix] Clean up external sink files on failed writes and never after publication (#87802))
         String trackingSql = "";
         try {
             coord = getCoordinatorFactory().createInsertScheduler(
@@ -3601,27 +3597,15 @@ public class StmtExecutor {
                             TransactionCommitFailedException.FILTER_DATA_ERR + ", tracking sql = " + trackingSql,
                             coord == null ? Collections.emptyList() : coord.getCommitInfos(),
                             coord == null ? Collections.emptyList() : coord.getFailInfos());
-<<<<<<< HEAD
-                } else if (targetTable instanceof SystemTable || targetTable.isHiveTable() ||
-                        targetTable.isIcebergTable() ||
-                        targetTable.isTableFunctionTable() || targetTable.isBlackHoleTable()) {
-=======
-                } else if (targetTable.isPaimonTable()) {
-                    try {
-                        abortPaimonSink(catalogName, dbName, tableName);
-                    } catch (Exception abortException) {
-                        // Retain the quality failure as the user-visible error if cleanup cannot be proven safe.
-                        LOG.warn("Cannot abort filtered Paimon operation", abortException);
-                    }
-                } else if (targetTable.isExternalTableWithFileSystem()) {
+                } else if (targetTable.isHiveTable() || targetTable.isIcebergTable()) {
                     try {
                         abortExternalSink(targetTable, catalogName, dbName, tableName);
                     } catch (Exception abortException) {
                         // Keep the quality failure as the user-visible error
                         LOG.warn("Cannot clean up the files of a filtered write", abortException);
                     }
-                } else if (targetTable.getWriteTraits().contains(TableWriteTrait.NO_LOAD_TRANSACTION)) {
->>>>>>> 5294d73 ([BugFix] Clean up external sink files on failed writes and never after publication (#87802))
+                } else if (targetTable instanceof SystemTable ||
+                        targetTable.isTableFunctionTable() || targetTable.isBlackHoleTable()) {
                     // schema table does not need txn
                 } else {
                     transactionMgr.abortTransaction(database.getId(), transactionId,
@@ -3812,14 +3796,9 @@ public class StmtExecutor {
                             coord == null ? Collections.emptyList() : coord.getCommitInfos(),
                             coord == null ? Collections.emptyList() : coord.getFailInfos());
                 } else if (targetTable.isExternalTableWithFileSystem()) {
-<<<<<<< HEAD
-                    GlobalStateMgr.getCurrentState().getMetadataMgr().abortSink(
-                            catalogName, dbName, tableName, coord.getSinkCommitInfos());
-=======
                     if (externalSinkAbortable) {
                         abortExternalSink(targetTable, catalogName, dbName, tableName);
                     }
->>>>>>> 5294d73 ([BugFix] Clean up external sink files on failed writes and never after publication (#87802))
                     recordExternalSinkFailure(targetTable, dmlType, t);
                 } else if (targetTable.isTableFunctionTable() || targetTable.isBlackHoleTable()) {
                     // INSERT INTO FILES(...) (table function) and black hole tables begin no FE txn
@@ -3910,57 +3889,12 @@ public class StmtExecutor {
         context.getState().setOk(loadedRows, Ints.saturatedCast(filteredRows), sb.toString());
     }
 
-<<<<<<< HEAD
-=======
-    /**
-     * The files of an unload with file_name_prefix carry no query id, and a cancelled sink deletes the files it
-     * committed by name. A failed, timed-out or killed unload has only asked its backends to stop, so its claim on
-     * the path and prefix is held until every writer has stopped: an unload started right after it would otherwise
-     * write files that these writers still replace or delete. After a successful unload the writers have stopped
-     * already and nothing is waited for. The wait is bounded so that the statement returns even when a backend
-     * cannot be reached; the claim is released then although such a writer may still run.
-     */
-    private void releaseFileNamePrefixOnceWritersStop(TableFunctionTable table) {
-        try {
-            if (coord != null && !coord.waitForTableFunctionTableSinksToStop(FILE_NAME_PREFIX_RELEASE_WAIT_MS)) {
-                LOG.warn("release file_name_prefix \"{}\" under \"{}\" of query {} while some writers have not " +
-                                "reported that they stopped after {}ms", table.getFileNamePrefix(), table.getPath(),
-                        DebugUtil.printId(context.getExecutionId()), FILE_NAME_PREFIX_RELEASE_WAIT_MS);
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            LOG.warn("release file_name_prefix \"{}\" under \"{}\" of query {} without waiting for its writers: " +
-                            "interrupted", table.getFileNamePrefix(), table.getPath(),
-                    DebugUtil.printId(context.getExecutionId()));
-        } finally {
-            table.releaseFileNamePrefix();
-        }
-    }
-
     // Deletes the files this statement wrote. Only before the sink is committed: the table references them after.
     private void abortExternalSink(Table targetTable, String catalogName, String dbName, String tableName) {
         GlobalStateMgr.getCurrentState().getMetadataMgr().abortSink(catalogName, targetTable, dbName, tableName,
                 coord == null ? Collections.emptyList() : coord.getSinkCommitInfos());
     }
 
-    private void abortPaimonSink(String catalogName, String dbName, String tableName) {
-        // Publication may already be durable. Never abort files on an unknown outcome, even when the
-        // client saw cancellation/failure. The contextual connector repeats this guard under its lock.
-        if (paimonOperation != null && paimonOperation.canAbort()) {
-            context.getGlobalStateMgr().getMetadataMgr().abortSink(catalogName, dbName, tableName,
-                    coord == null ? Collections.emptyList() : coord.getSinkCommitInfos(), paimonOperation, context);
-        }
-    }
-
-    private boolean shouldStopPublishWaitAfterCommit() {
-        if (context == null || context.getGlobalStateMgr() == null) {
-            return false;
-        }
-        GlobalStateMgr globalStateMgr = context.getGlobalStateMgr();
-        return globalStateMgr.shouldStopPublishWaitAfterCommit();
-    }
-
->>>>>>> 5294d73 ([BugFix] Clean up external sink files on failed writes and never after publication (#87802))
     private void recordExternalSinkFailure(Table targetTable, DmlType dmlType, Throwable t) {
         String connectorType = null;
         if (targetTable.isIcebergTable()) {

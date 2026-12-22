@@ -344,20 +344,12 @@ public interface ConnectorMetadata {
     default void abortSink(String dbName, String table, List<TSinkCommitInfo> commitInfos) {
     }
 
-<<<<<<< HEAD
-=======
-    default void abortSink(String dbName, String table, List<TSinkCommitInfo> commitInfos,
-                           Object extra, ConnectContext context) {
-        abortSink(dbName, table, commitInfos);
-    }
-
     // Aborts a write to the table the statement wrote, without resolving the name again: the lookup can fail or
     // find another table by then.
     default void abortSink(Table table, String dbName, String tableName, List<TSinkCommitInfo> commitInfos) {
         abortSink(dbName, tableName, commitInfos);
     }
 
->>>>>>> 5294d73 ([BugFix] Clean up external sink files on failed writes and never after publication (#87802))
     default ShowResultSet alterTable(ConnectContext context, AlterTableStmt stmt) throws StarRocksException {
         throw new StarRocksConnectorException("This connector doesn't support alter table");
     }

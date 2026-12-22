@@ -982,28 +982,12 @@ public class MetadataMgr {
         });
     }
 
-<<<<<<< HEAD
-=======
     public void abortSink(String catalogName, Table table, String dbName, String tableName,
                           List<TSinkCommitInfo> sinkCommitInfos) {
         getOptionalMetadata(catalogName).ifPresent(metadata -> metadata.abortSink(table, dbName, tableName,
                 sinkCommitInfos));
     }
 
-    public void abortSink(String catalogName, String dbName, String tableName, List<TSinkCommitInfo> sinkCommitInfos,
-                          Object extra, ConnectContext context) {
-        Optional<ConnectorMetadata> connectorMetadata = getOptionalMetadata(catalogName);
-        connectorMetadata.ifPresent(metadata -> {
-            try {
-                metadata.abortSink(dbName, tableName, sinkCommitInfos, extra, context);
-            } catch (StarRocksConnectorException e) {
-                LOG.error("table sink abort failed", e);
-                throw e;
-            }
-        });
-    }
-
->>>>>>> 5294d73 ([BugFix] Clean up external sink files on failed writes and never after publication (#87802))
     public Optional<Procedure> getProcedure(String catalogName, String dbName, String procedureName) {
         Optional<ConnectorMetadata> connectorMetadata = getOptionalMetadata(catalogName);
         return connectorMetadata.map(metadata -> metadata.getProcedure(DatabaseTableName.of(dbName, procedureName)));

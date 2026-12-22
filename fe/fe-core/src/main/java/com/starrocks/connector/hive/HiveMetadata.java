@@ -529,9 +529,6 @@ public class HiveMetadata implements ConnectorMetadata {
         String writeType = isOverwrite ? "overwrite" : "insert";
         long startMs = System.currentTimeMillis();
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "HIVE.SINK.commit")) {
-<<<<<<< HEAD
-            committer.commit(partitionUpdates);
-=======
             try {
                 committer.commit(partitionUpdates);
             } catch (RuntimeException e) {
@@ -542,13 +539,7 @@ public class HiveMetadata implements ConnectorMetadata {
                 // delete files the table already references.
                 LOG.warn("Hive sink on {}.{} committed, but the cleanup after the commit failed",
                         dbName, tableName, e);
-            } finally {
-                // Also when the cleanup after the commit fails: the change is published by then
-                if (committer.isCommitted()) {
-                    notifyOthersFeTableChanged(table, committer.getPartitionNamesToRefresh(partitionUpdates));
-                }
             }
->>>>>>> 5294d73 ([BugFix] Clean up external sink files on failed writes and never after publication (#87802))
             long totalRows = partitionUpdates.stream().mapToLong(PartitionUpdate::getRowCount).sum();
             long totalBytes = partitionUpdates.stream().mapToLong(PartitionUpdate::getTotalSizeInBytes).sum();
             long totalFiles = partitionUpdates.stream().mapToLong(PartitionUpdate::getFileCount).sum();
