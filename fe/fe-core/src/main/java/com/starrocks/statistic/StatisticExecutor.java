@@ -741,15 +741,23 @@ public class StatisticExecutor {
                 }
             } else {
                 // for external table
+                // The time the committed statistics are current as of. It must not be later than when the job
+                // read its partition list: the next incremental run collects only partitions modified after this
+                // time, so a partition committed while the job was queued or running, absent from its list,
+                // would otherwise never be collected. Stamping earlier only makes the next run re-collect
+                // partitions changed in that window.
+                LocalDateTime externalUpdateTime = statsJob instanceof ExternalFullStatisticsCollectJob
+                        ? ((ExternalFullStatisticsCollectJob) statsJob).getCreateTime()
+                        : (analyzeStatus.getStartTime() == null ? LocalDateTime.now() : analyzeStatus.getStartTime());
                 ExternalBasicStatsMeta externalBasicStatsMeta = analyzeMgr.getExternalTableBasicStatsMeta(
                         statsJob.getCatalogName(), db.getFullName(), table.getName());
                 if (externalBasicStatsMeta == null) {
                     externalBasicStatsMeta = new ExternalBasicStatsMeta(statsJob.getCatalogName(), db.getFullName(),
                             table.getName(), Lists.newArrayList(statsJob.getColumnNames()), statsJob.getAnalyzeType(),
-                            analyzeStatus.getEndTime(), statsJob.getProperties());
+                            externalUpdateTime, statsJob.getProperties());
                 } else {
                     externalBasicStatsMeta = externalBasicStatsMeta.clone();
-                    externalBasicStatsMeta.setUpdateTime(analyzeStatus.getEndTime());
+                    externalBasicStatsMeta.setUpdateTime(externalUpdateTime);
                     externalBasicStatsMeta.setProperties(statsJob.getProperties());
                     externalBasicStatsMeta.setAnalyzeType(statsJob.getAnalyzeType());
                     // set columns to the latest collect job's columns
@@ -770,7 +778,7 @@ public class StatisticExecutor {
                                 getSampledPartitionsHashValue());
                     }
                     ColumnStatsMeta meta =
-                            new ColumnStatsMeta(column, statsJob.getAnalyzeType(), analyzeStatus.getEndTime(),
+                            new ColumnStatsMeta(column, statsJob.getAnalyzeType(), externalUpdateTime,
                                     sampledPartitions, allPartitionSize);
                     externalBasicStatsMeta.addColumnStatsMeta(meta);
                 }

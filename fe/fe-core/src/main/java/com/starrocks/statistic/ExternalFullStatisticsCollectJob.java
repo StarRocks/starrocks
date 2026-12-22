@@ -60,6 +60,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.velocity.VelocityContext;
 
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -100,6 +101,13 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
     private static final int EXTERNAL_STATS_PK_LIMIT_ESTIMATE = 128;
     private static final int PK_FIELD_OVERHEAD_ESTIMATE = 12;
 
+    // When this job was built, which is right after its partition list was read (see
+    // StatisticsCollectJobFactory#createExternalFullStatsJob). The statistics it commits are stamped with this
+    // time, not with when the job ended: the next incremental run only collects partitions modified after the
+    // stamp, so a partition committed while this job was queued or running - and therefore missing from its
+    // list - would otherwise be skipped until it changed again.
+    private final LocalDateTime createTime = LocalDateTime.now();
+
     public ExternalFullStatisticsCollectJob(String catalogName, Database db, Table table, List<String> partitionNames,
                                             List<String> columnNames, List<Type> columnTypes,
                                             StatsConstants.AnalyzeType type, StatsConstants.ScheduleType scheduleType,
@@ -116,6 +124,10 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
 
     public List<String> getPartitionNames() {
         return partitionNames;
+    }
+
+    public LocalDateTime getCreateTime() {
+        return createTime;
     }
 
     @Override

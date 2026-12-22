@@ -1320,6 +1320,20 @@ public class ExpressionTest extends PlanTestBase {
         Assertions.assertTrue(StringUtils.containsIgnoreCase(getFragmentPlan(sql25),
                 "'a'"));
 
+        // 2.5.1 a WHEN TRUE arm can't match a FALSE case value, so it must not end the CASE
+        String sql251 = "select case 1 = 2 when true then v1 else v2 end from t0";
+        String plan251 = getFragmentPlan(sql251);
+        Assertions.assertTrue(plan251.contains("OUTPUT EXPRS:2: v2"), plan251);
+
+        String sql252 = "select case 1 = 2 when v3 = 1 then 'x' when true then 'y' else 'z' end from t0";
+        String plan252 = getFragmentPlan(sql252);
+        Assertions.assertTrue(plan252.contains("if(3: v3 = 1 = FALSE, 'x', 'z')"), plan252);
+
+        // 2.5.2 a TRUE case value still ends the CASE at its WHEN TRUE arm
+        String sql253 = "select case 1 = 1 when v3 = 1 then 'x' when true then 'y' else 'z' end from t0";
+        String plan253 = getFragmentPlan(sql253);
+        Assertions.assertTrue(plan253.contains("if(3: v3 = 1, 'x', 'y')"), plan253);
+
         // 2.6 when expr equals case expr in middle
         String sql26 = "select case 'a' when substr(k7,2,1) then 2 " +
                 "when 'a' then 'b' else 'other' end as col2 from test.baseall;";

@@ -8640,7 +8640,13 @@ public class AstBuilder extends StarRocksBaseVisitor<ParseNode> {
         } else if (ctx.string() != null) {
             alias = ((StringLiteral) visit(ctx.string())).getStringValue();
         }
-        FunctionCallExpr functionCallExpr = (FunctionCallExpr) visit(ctx.functionCall());
+        // functionCall also covers window functions (OVER), which are an AnalyticExpr, not a
+        // FunctionCallExpr; a window function is not an aggregate measure
+        ParseNode measure = visit(ctx.functionCall());
+        if (!(measure instanceof FunctionCallExpr functionCallExpr)) {
+            throw new ParsingException("Measure expression in PIVOT must use aggregate function",
+                    createPos(ctx.functionCall()));
+        }
         return new PivotAggregation(functionCallExpr, alias, createPos(ctx));
     }
 
@@ -9484,6 +9490,13 @@ public class AstBuilder extends StarRocksBaseVisitor<ParseNode> {
         List<StarRocksParser.SubfieldDescContext> subfields =
                 context.subfieldDescs().subfieldDesc();
         for (StarRocksParser.SubfieldDescContext type : subfields) {
+            if (type.identifier() == null) {
+                // subfieldDesc also accepts a dotted path, which only ALTER ... ADD FIELD a.b uses; a STRUCT field
+                // is one name
+                String name = type.nestedFieldName().getText();
+                throw new ParsingException("Struct field name '%s' must be a single identifier, " +
+                        "quote it as `%s` to use the dotted name", name, name);
+            }
             Identifier fieldIdentifier = (Identifier) visit(type.identifier());
             String fieldName = fieldIdentifier.getValue();
             fields.add(new StructField(fieldName, getType(type.type()), null));

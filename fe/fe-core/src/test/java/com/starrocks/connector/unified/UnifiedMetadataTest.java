@@ -239,6 +239,29 @@ public class UnifiedMetadataTest {
     }
 
     @Test
+    public void testAbortSinkRoutesToTableConnector() {
+        new Expectations() {
+            {
+                hiveMetadata.abortSink("test_db", "test_tbl", ImmutableList.of());
+                times = 1;
+            }
+        };
+        unifiedMetadata.abortSink("test_db", "test_tbl", ImmutableList.of());
+    }
+
+    @Test
+    public void testAbortSinkWithTableRoutesByItsTypeWithoutLookup() {
+        Table table = new IcebergTable();
+        new Expectations() {
+            {
+                icebergMetadata.abortSink(table, "test_db", "test_tbl", ImmutableList.of());
+                times = 1;
+            }
+        };
+        unifiedMetadata.abortSink(table, "test_db", "test_tbl", ImmutableList.of());
+    }
+
+    @Test
     public void testRouteToIcebergConnector(@Mocked HiveTable hiveTable) throws DdlException {
         Table icebergTable = new IcebergTable();
 
