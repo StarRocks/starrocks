@@ -48,16 +48,21 @@ public class Catalog implements Writable {
         if (parts[0].isEmpty() || parts[1].isEmpty() || parts[2].isEmpty()) {
             return uuid;
         }
-        if (parts.length == 4 && parts[3].isEmpty()) {
-            return uuid;
-        }
-        if (PrivilegeBuiltinConstants.ALL_TABLES_UUID.equalsIgnoreCase(parts[2])) {
+        if (PrivilegeBuiltinConstants.ALL_TABLES_UUID.equals(parts[2])) {
             return uuid;
         }
         if (catalogName != null && !catalogName.isEmpty() && !parts[0].equals(catalogName)) {
             return uuid;
         }
         if (dbName != null && !dbName.isEmpty() && !parts[1].equalsIgnoreCase(dbName)) {
+            return uuid;
+        }
+        boolean hasContext = (catalogName != null && !catalogName.isEmpty())
+                && (dbName != null && !dbName.isEmpty());
+        // Legacy IcebergTable.getUUID() may emit a trailing empty 4th segment ("cat.db.tbl.")
+        // when the native table UUID is absent; accept it when catalog+db context matches,
+        // otherwise require a non-empty 4th segment.
+        if (parts.length == 4 && parts[3].isEmpty() && !hasContext) {
             return uuid;
         }
         // Without catalog or database context, only treat 4-part catalog.db.table.suffix
@@ -84,7 +89,7 @@ public class Catalog implements Writable {
         if (parts.length != 2 || parts[0].isEmpty() || parts[1].isEmpty()) {
             return uuid;
         }
-        if (PrivilegeBuiltinConstants.ALL_DATABASES_UUID.equalsIgnoreCase(parts[1])) {
+        if (PrivilegeBuiltinConstants.ALL_DATABASES_UUID.equals(parts[1])) {
             return uuid;
         }
         if (catalogName != null && !catalogName.isEmpty() && !parts[0].equals(catalogName)) {
