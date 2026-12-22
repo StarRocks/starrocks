@@ -99,7 +99,7 @@ jobs:
     name: CASE FILES RERUN
     # Self-hosted, like ci-sql-tester-case-files.yml: ci-tool is private and the runners carry
     # it at /var/lib/ci-tool.
-    runs-on: [self-hosted, quick]
+    runs-on: ${{ fromJSON(vars.RUNNER_QUICK || '["self-hosted","quick"]') }}
     if: >
       contains(github.event.issue.pull_request.html_url, 'pull') &&
       contains(github.event.comment.body, 'Re-run CASE FILES')
@@ -135,7 +135,7 @@ jobs:
     # Also when the check failed: a failed check is a result to report. No sha means the PR
     # was closed or the check never got that far, and there is nothing to report on.
     if: always() && needs.case-files-rerun.outputs.sha != ''
-    runs-on: [self-hosted, quick]
+    runs-on: ${{ fromJSON(vars.RUNNER_QUICK || '["self-hosted","quick"]') }}
     # The only job holding a token that can write statuses; it never checks out the PR.
     permissions:
       statuses: write
