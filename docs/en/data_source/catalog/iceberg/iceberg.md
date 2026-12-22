@@ -866,11 +866,7 @@ From v3.3.3 onwards, StarRocks supports the [periodic metadata refresh strategy]
 | iceberg_delete_file_cache_memory_usage_ratio  | 0.1                   | The maximum memory usage ratio for the delete file Manifest cache. Ignored when the FE configuration item `iceberg_delete_file_cache_global_memory_ratio` is greater than `0`. Supported from v3.5.6 onwards. |
 | iceberg_table_cache_refresh_interval_sec      | 60                    | The interval (in seconds) at which the asynchronous refresh of the Iceberg table cache is triggered. Supported from v3.5.7 onwards. |
 
-<<<<<<< StarRocks
-Starting from v3.4, StarRocks can obtain statistics of Iceberg tables by reading Iceberg metadata through setting the following parameters, without actively triggering the collection of Iceberg table statistics.
-=======
-StarRocks obtains statistics of Iceberg tables by reading Iceberg metadata, without actively triggering the collection of Iceberg table statistics.
->>>>>>> celerdata-enterprise
+Starting from v3.4, StarRocks obtains statistics of Iceberg tables by reading Iceberg metadata, without actively triggering the collection of Iceberg table statistics.
 
 | **Parameter**                                 | **Default**           | **Description**                                         |
 | :-------------------------------------------- | :-------------------- | :-------------------------------------------------------|

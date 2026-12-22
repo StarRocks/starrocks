@@ -862,11 +862,7 @@ v3.3.3 以降、StarRocks は [定期的なメタデータリフレッシュ戦�
 | iceberg_delete_file_cache_memory_usage_ratio  | 0.1                   | Delete File Manifest キャッシュの最大メモリ使用率。FE 設定項目 `iceberg_delete_file_cache_global_memory_ratio` が `0` より大きい場合は無視されます。v3.5.6 以降でサポートされています。 |
 | iceberg_table_cache_refresh_interval_sec      | 60                    | Iceberg テーブルキャッシュの非同期更新がトリガーされる間隔（秒単位）。v3.5.7 以降でサポートされています。 |
 
-<<<<<<< StarRocks
-v3.4 以降、StarRocks は、以下のパラメーターを設定することで、Iceberg メタデータを読み取ることで Iceberg テーブルの統計情報を取得できます。これにより、Iceberg テーブルの統計情報の収集を積極的にトリガーする必要はありません。
-=======
-StarRocks は、Iceberg メタデータを読み取ることで Iceberg テーブルの統計情報を取得します。これにより、Iceberg テーブルの統計情報の収集を積極的にトリガーする必要はありません。
->>>>>>> celerdata-enterprise
+v3.4 以降、StarRocks は、Iceberg メタデータを読み取ることで Iceberg テーブルの統計情報を取得します。これにより、Iceberg テーブルの統計情報の収集を積極的にトリガーする必要はありません。
 
 | **パラメーター**                                 | **デフォルト**           | **説明**                                                   |
 | :-------------------------------------------- | :-------------------- | :----------------------------------------------------------- |

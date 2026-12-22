@@ -906,11 +906,7 @@ Google GCS 的 `StorageCredentialParams`：
 | iceberg_delete_file_cache_memory_usage_ratio  | 0.1                   | Delete File Manifest 缓存的最大内存使用率。FE 配置项 `iceberg_delete_file_cache_global_memory_ratio` 大于 `0` 时该属性不生效。从 v3.5.6 版本开始支持。 |
 | iceberg_table_cache_refresh_interval_sec      | 60                    | 触发 Iceberg 表缓存异步刷新操作的时间间隔（单位：秒）。从 v3.5.7 版本开始支持。 |
 
-<<<<<<< StarRocks
-从 v3.4 起，StarRocks 在没有主动触发收集 Iceberg 表统计信息的情况下，可以通过设置以下参数读取 Iceberg 的元数据来获取 Iceberg 表的统计信息。
-=======
-StarRocks 在没有主动触发收集 Iceberg 表统计信息的情况下，会读取 Iceberg 的元数据来获取 Iceberg 表的统计信息。
->>>>>>> celerdata-enterprise
+从 v3.4 起，StarRocks 在没有主动触发收集 Iceberg 表统计信息的情况下，会读取 Iceberg 的元数据来获取 Iceberg 表的统计信息。
 
 | **参数**                                       | **默认值**             | **描述**                       |
 | :-------------------------------------------- | :-------------------- | :----------------------------- |
