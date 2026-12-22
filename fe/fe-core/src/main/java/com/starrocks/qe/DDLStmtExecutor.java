@@ -643,11 +643,8 @@ public class DDLStmtExecutor {
                                                                      ConnectContext context) {
             ErrorReport.wrapWithRuntimeException(() -> {
                 AuthenticationMgr authenticationMgr = GlobalStateMgr.getCurrentState().getAuthenticationMgr();
-                if (stmt.isIfNotExists() && authenticationMgr.getSecurityIntegration(stmt.getName()) != null) {
-                    LOG.info("security integration '{}' already exists, skip creating", stmt.getName());
-                    return;
-                }
-                authenticationMgr.createSecurityIntegration(stmt.getName(), stmt.getPropertyMap());
+                authenticationMgr.createSecurityIntegration(stmt.getName(), stmt.getPropertyMap(),
+                        stmt.isIfNotExists());
             });
 
             return null;
