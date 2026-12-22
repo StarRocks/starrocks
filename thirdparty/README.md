@@ -32,3 +32,19 @@ installation through `StarRocksLance_ROOT`.
 SDK upgrades are explicit dependency updates: release and test the wrapper in its
 own repository, then update the artifact URL and checksums here. The wrapper ABI
 version is independent of the upstream Lance SDK version.
+
+## Wasmtime (WebAssembly UDFs)
+
+Wasmtime is an optional prebuilt dependency for WebAssembly UDFs:
+
+```bash
+./thirdparty/build-thirdparty.sh wasmtime
+```
+
+The build verifies the pinned checksum of the official wasmtime C API release
+(`wasmtime-v52.0.0-<arch>-linux-c-api.tar.xz`) and copies its headers and static
+library to `thirdparty/installed/wasmtime`. Those packages need glibc 2.28 or
+later, so Ubuntu 22.04/24.04 and Rocky9 are covered and CentOS7 is not; for other
+platforms, build the wasmtime C API from source and install it to the same layout.
+Installing the library does not enable the feature: build the BE with
+`WITH_WASM_UDF=ON`.

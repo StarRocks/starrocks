@@ -598,6 +598,17 @@ if [[ "$(uname -s)" == "Linux" ]]; then
     fi
 fi
 
+# The official wasmtime C API packages are built against glibc 2.28.
+WASMTIME_SUPPORTED=0
+if [[ "$(uname -s)" == "Linux" ]]; then
+    wasmtime_glibc_version="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
+    if [[ "${wasmtime_glibc_version}" =~ ^glibc\ ([0-9]+)\.([0-9]+) ]] && \
+            (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 28) )); then
+        WASMTIME_SUPPORTED=1
+        TP_ARCHIVES="${TP_ARCHIVES} WASMTIME"
+    fi
+fi
+
 if [[ -n "${STARROCKS_TP_VARS_OVERRIDE:-}" ]]; then
     . "${STARROCKS_TP_VARS_OVERRIDE}"
 fi

@@ -103,6 +103,9 @@ Usage: $0 [options...] [packages...]
 
     # Install the optional, prebuilt Lance shared library
     $0 -j2 lance
+
+    # Install the optional, prebuilt wasmtime static library (WebAssembly UDFs)
+    $0 wasmtime
   "
     exit 1
 }
@@ -2034,6 +2037,21 @@ build_lance() {
     echo "${LANCE_SHA256}  ${TP_SOURCE_DIR}/${LANCE_NAME}" | sha256sum --check --status
     rm -rf "${TP_INSTALL_DIR}/lance"
     cp -a "${TP_SOURCE_DIR}/${LANCE_SOURCE}" "${TP_INSTALL_DIR}/lance"
+}
+
+# wasmtime: the official prebuilt C API release. No Rust toolchain is needed here.
+build_wasmtime() {
+    if [[ "${WASMTIME_SUPPORTED:-0}" != "1" ]]; then
+        echo "Prebuilt wasmtime requires Linux with glibc >= 2.28; build the wasmtime C API from source for other platforms."
+        return 1
+    fi
+    check_if_source_exist "${WASMTIME_SOURCE}"
+    echo "${WASMTIME_SHA256}  ${TP_SOURCE_DIR}/${WASMTIME_NAME}" | sha256sum --check --status
+    rm -rf "${TP_INSTALL_DIR}/wasmtime"
+    mkdir -p "${TP_INSTALL_DIR}/wasmtime/lib"
+    cp -a "${TP_SOURCE_DIR}/${WASMTIME_SOURCE}/include" "${TP_INSTALL_DIR}/wasmtime/"
+    # Link statically: the BE should not need another shared library at runtime.
+    cp -a "${TP_SOURCE_DIR}/${WASMTIME_SOURCE}/lib/libwasmtime.a" "${TP_INSTALL_DIR}/wasmtime/lib/"
 }
 
 # paimon-cpp
