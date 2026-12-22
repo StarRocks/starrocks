@@ -33,6 +33,7 @@ import com.starrocks.metric.IMaterializedViewMetricsEntity;
 import com.starrocks.metric.MaterializedViewMetricsRegistry;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
+import com.starrocks.qe.StatementCancellation;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.analyzer.mv.IvmSchemaCompat;
 import com.starrocks.sql.ast.ParseNode;
@@ -207,6 +208,8 @@ public class TextMatchBasedRewriteRule extends Rule {
                 for (CachingMvPlanContextBuilder.AstKey cacheKey : candidates) {
                     LOG.warn("Cached Key: {}", cacheKey);
                 }
+            } catch (StatementCancellation.Cancelled e) {
+                throw e;
             } catch (Exception ignored) {
                 LOG.warn("Get related mvs failed: {}", DebugUtil.getStackTrace(ignored));
             }
@@ -312,6 +315,8 @@ public class TextMatchBasedRewriteRule extends Rule {
                     return rewritten;
                 }
             }
+        } catch (StatementCancellation.Cancelled e) {
+            throw e;
         } catch (Exception e) {
             logMVRewrite(context, this, "TEXT_BASED_REWRITE rewrite failed:{}", DebugUtil.getStackTrace(e));
             return null;

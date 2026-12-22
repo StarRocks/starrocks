@@ -41,6 +41,7 @@ import com.starrocks.http.HttpConnectContext;
 import com.starrocks.planner.PlanFragment;
 import com.starrocks.planner.ResultSink;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.StatementCancellation;
 import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.service.FrontendOptions;
@@ -130,6 +131,7 @@ public class StatementPlanner {
     public static ExecPlan plan(StatementBase stmt, ConnectContext session,
                                 TResultSinkType resultSinkType) {
         if (stmt instanceof QueryStatement) {
+            session.checkQueryCancelled();
             OptimizerTraceUtil.logQueryStatement("after parse:\n%s", (QueryStatement) stmt);
         } else if (stmt instanceof DmlStmt) {
             try {
@@ -151,6 +153,9 @@ public class StatementPlanner {
             plannerMetaLocker = new PlannerMetaLocker(session, stmt);
             // Analyze
             analyzeStatement(stmt, session, plannerMetaLocker);
+            if (stmt instanceof QueryStatement) {
+                session.checkQueryCancelled();
+            }
             RangeScanExecutionValidator.validateStatement(stmt, session);
 
             // Whether planning will run off private snapshots is decided here, before the authorization
@@ -169,6 +174,7 @@ public class StatementPlanner {
                 Authorizer.check(stmt, session);
             }
             if (stmt instanceof QueryStatement) {
+                session.checkQueryCancelled();
                 OptimizerTraceUtil.logQueryStatement("after analyze:\n%s", (QueryStatement) stmt);
             }
 
@@ -763,6 +769,7 @@ public class StatementPlanner {
                 ? originalOlapTables
                 : collectOriginalOlapTables(session, queryStmt, plannerMetaLocker);
         for (int i = 0; i < Config.max_query_retry_time; ++i) {
+            session.checkQueryCancelled();
             if (!isSchemaValid) {
                 planStartTime = OptimisticVersion.generate();
                 reAnalyzeStmt(queryStmt, session, plannerMetaLocker);
@@ -822,6 +829,8 @@ public class StatementPlanner {
                         return plan;
                     }
                 }
+            } catch (StatementCancellation.Cancelled cancelled) {
+                throw cancelled;
             } catch (RuntimeException exception) {
                 isSchemaValid = checkOlapTableSchemaValid(olapTables, planStartTime);
                 if (isSchemaValid) {

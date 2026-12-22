@@ -19,16 +19,25 @@ import com.starrocks.authentication.AuthenticationMgr;
 import com.starrocks.authorization.PrivilegeBuiltinConstants;
 import com.starrocks.catalog.UserIdentity;
 import com.starrocks.metric.MetricRepo;
+import com.starrocks.mysql.MysqlCommand;
+import com.starrocks.proto.PPlanFragmentCancelReason;
 import com.starrocks.proto.PQueryStatistics;
 import com.starrocks.qe.ConnectProcessor;
+import com.starrocks.qe.StatementCancellation;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.utframe.UtFrameUtils;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelHandlerContext;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
+import java.net.InetSocketAddress;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 
 public class HttpConnectProcessorTest {
@@ -65,5 +74,42 @@ public class HttpConnectProcessorTest {
 
         Assertions.assertTrue(baselineAtAudit.get() >= allocatedBefore,
                 "baseline " + baselineAtAudit.get() + " was not set at the start of the query");
+    }
+
+    @Test
+    public void testHttpConnectContextCheckTimeoutPreservesNettyCleanupAndStatementCancel() {
+        ChannelHandlerContext channelCtx = Mockito.mock(ChannelHandlerContext.class);
+        Channel channel = Mockito.mock(Channel.class);
+        ChannelFuture closeFuture = Mockito.mock(ChannelFuture.class);
+        Mockito.when(channelCtx.channel()).thenReturn(channel);
+        Mockito.when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 12345));
+        Mockito.when(channelCtx.close()).thenReturn(closeFuture);
+
+        // 1. Active query timeout cancels statement with TIMEOUT and keeps Netty channel open.
+        HttpConnectContext queryCtx = new HttpConnectContext();
+        queryCtx.setNettyChannel(channelCtx);
+        queryCtx.setCommand(MysqlCommand.COM_QUERY);
+        queryCtx.setStartTime();
+        queryCtx.getSessionVariable().setQueryTimeoutS(1);
+        queryCtx.beginStatement(UUID.randomUUID());
+
+        Assertions.assertTrue(queryCtx.checkTimeout(queryCtx.getStartTime() + 5_000L));
+        Assertions.assertTrue(queryCtx.isStatementCancelled());
+        StatementCancellation.Cancelled cancelled =
+                Assertions.assertThrows(StatementCancellation.Cancelled.class, queryCtx::checkQueryCancelled);
+        Assertions.assertEquals(PPlanFragmentCancelReason.TIMEOUT, cancelled.getCancelReason());
+        Assertions.assertFalse(queryCtx.isKilled());
+        Mockito.verify(channelCtx, Mockito.never()).close();
+
+        // 2. Idle keep-alive wait timeout closes Netty channel instead of falling back to MysqlChannel kill.
+        HttpConnectContext idleCtx = new HttpConnectContext();
+        idleCtx.setNettyChannel(channelCtx);
+        idleCtx.setCommand(MysqlCommand.COM_SLEEP);
+        idleCtx.setStartTime();
+        long afterWaitTimeout = idleCtx.getStartTime() + (idleCtx.getSessionVariable().getWaitTimeoutS() + 5L) * 1000L;
+
+        Assertions.assertTrue(idleCtx.checkTimeout(afterWaitTimeout));
+        Assertions.assertTrue(idleCtx.isKilled());
+        Mockito.verify(channelCtx, Mockito.times(1)).close();
     }
 }

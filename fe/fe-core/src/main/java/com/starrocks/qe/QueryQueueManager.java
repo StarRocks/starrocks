@@ -100,6 +100,10 @@ public class QueryQueueManager {
             context.setPendingTimeSecond(queryQueuePendingTimeout);
 
             while (allocatedSlot == null) {
+                if (coord.isCancelled()) {
+                    slotProvider.cancelSlotRequirement(slotRequirement);
+                    throw new StarRocksException("Query has been cancelled");
+                }
                 // Check timeout.
                 if (slotRequirement.isPendingTimeout()) {
                     MetricRepo.COUNTER_QUERY_QUEUE_TIMEOUT.increase(1L);
@@ -113,6 +117,12 @@ public class QueryQueueManager {
                 }
 
                 Future<LogicalSlot> slotFuture = slotProvider.requireSlot(slotRequirement);
+                // Re-check cancellation after enqueueing so a KILL that arrived between setSlot and requireSlot
+                // does not leave this query blocked until query_queue_pending_timeout.
+                if (coord.isCancelled()) {
+                    slotProvider.cancelSlotRequirement(slotRequirement);
+                    throw new StarRocksException("Query has been cancelled");
+                }
 
                 // Wait for slot allocated.
                 try {

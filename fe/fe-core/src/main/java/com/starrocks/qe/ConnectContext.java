@@ -69,6 +69,7 @@ import com.starrocks.mysql.ssl.SSLChannel;
 import com.starrocks.mysql.ssl.SSLChannelImp;
 import com.starrocks.mysql.ssl.SSLContextLoader;
 import com.starrocks.plugin.AuditEvent.AuditEventBuilder;
+import com.starrocks.proto.PPlanFragmentCancelReason;
 import com.starrocks.qe.QueryDetail.QuerySource;
 import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
@@ -146,7 +147,10 @@ public class ConnectContext {
     // in the entire StarRocks system. in some scenarios, a user request may be forwarded to multiple
     // nodes for processing or be processed repeatedly, but each execution instance will have
     // the same queryId
-    protected UUID queryId;
+    protected volatile UUID queryId;
+    private volatile StatementCancellation activeStatement;
+    private volatile boolean statementManaged;
+    private final Object statementStateLock = new Object();
 
     // A request will be executed multiple times because of retry or redirect.
     // This id is used to distinguish between different execution instances
@@ -191,7 +195,7 @@ public class ConnectContext {
     protected Map<String, UserVariable> userVariables;
     protected Map<String, UserVariable> userVariablesCopyInWrite;
     // Executor
-    protected StmtExecutor executor;
+    protected volatile StmtExecutor executor;
     // Command this connection is processing.
     protected MysqlCommand command;
     // last command start time
@@ -1039,6 +1043,142 @@ public class ConnectContext {
         this.executor = executor;
     }
 
+    public StatementCancellation beginStatement(UUID id) {
+        String customId = getCustomQueryId();
+        StatementCancellation next = new StatementCancellation(id, customId);
+        StatementCancellation previous;
+        synchronized (statementStateLock) {
+            statementManaged = true;
+            previous = activeStatement;
+            activeStatement = next;
+            queryId = id;
+            executor = null;
+        }
+        if (previous != null) {
+            previous.detach();
+        }
+        return next;
+    }
+
+    public void installExecutor(StmtExecutor target) {
+        StatementCancellation current = activeStatement;
+        this.executor = target;
+        if (current != null && target != null) {
+            current.attach(target::cancel);
+        }
+    }
+
+    void bindActiveStatementCustomQueryId(String customQueryId) {
+        StatementCancellation current = activeStatement;
+        if (current != null) {
+            current.setCustomQueryId(customQueryId);
+        }
+    }
+
+    void beginSubQuery(UUID subQueryId) {
+        StatementCancellation current = activeStatement;
+        if (current != null) {
+            current.setSubQueryId(subQueryId);
+        }
+        this.queryId = subQueryId;
+    }
+
+    void endSubQuery(UUID originalQueryId) {
+        StatementCancellation current = activeStatement;
+        if (current != null) {
+            current.clearSubQueryId();
+        }
+        this.queryId = originalQueryId;
+    }
+
+    public void detachActiveStatement() {
+        StatementCancellation current;
+        synchronized (statementStateLock) {
+            current = activeStatement;
+            activeStatement = null;
+        }
+        if (current != null) {
+            current.detach();
+        }
+    }
+
+    public void finishStatement() {
+        StatementCancellation current;
+        synchronized (statementStateLock) {
+            current = activeStatement;
+            activeStatement = null;
+            queryId = null;
+        }
+        if (current != null) {
+            current.detach();
+        }
+    }
+
+    public StatementCancellation getActiveStatement() {
+        return activeStatement;
+    }
+
+    boolean isStatementManaged() {
+        return statementManaged;
+    }
+
+    public boolean matchesQueryId(String id) {
+        if (id == null) {
+            return false;
+        }
+        StatementCancellation current = activeStatement;
+        if (current != null) {
+            return current.matchesQueryId(id);
+        }
+        if (statementManaged) {
+            return false;
+        }
+        UUID currentQueryId = queryId;
+        return currentQueryId != null && id.equals(currentQueryId.toString());
+    }
+
+    public boolean matchesCustomQueryId(String customId) {
+        if (customId == null || customId.isEmpty()) {
+            return false;
+        }
+        StatementCancellation current = activeStatement;
+        if (current != null) {
+            return current.matchesCustomQueryId(customId);
+        }
+        if (statementManaged) {
+            return false;
+        }
+        return customId.equals(getCustomQueryId());
+    }
+
+    void setErrorCodeIfActive(StatementCancellation target, ErrorCode errorCode) {
+        synchronized (statementStateLock) {
+            if (activeStatement == target) {
+                state.setErrorCode(errorCode);
+            }
+        }
+    }
+
+    public void checkQueryCancelled() {
+        StatementCancellation statement = activeStatement;
+        if (statement != null) {
+            StmtExecutor current = executor;
+            if (current != null) {
+                current.checkQueryCancelled();
+            } else {
+                statement.check();
+            }
+            return;
+        }
+        if (statementManaged) {
+            return;
+        }
+        StmtExecutor current = executor;
+        if (current != null) {
+            current.checkQueryCancelled();
+        }
+    }
+
     public synchronized void cleanup() {
         if (closed) {
             return;
@@ -1074,6 +1214,13 @@ public class ConnectContext {
     public boolean isStatementCancelled() {
         if (isKilled()) {
             return true;
+        }
+        StatementCancellation statement = activeStatement;
+        if (statement != null) {
+            return statement.isCancelled() || (parent != null && parent.isStatementCancelled());
+        }
+        if (statementManaged) {
+            return parent != null && parent.isStatementCancelled();
         }
         StmtExecutor executorRef = executor;
         if (executorRef != null && executorRef.isCancelled()) {
@@ -1595,8 +1742,21 @@ public class ConnectContext {
         mysqlChannel.stopAcceptQuery();
     }
 
+    protected boolean cancelActiveStatement(PPlanFragmentCancelReason cancelReason, String cancelledMessage) {
+        StatementCancellation statement = activeStatement;
+        if (statement != null) {
+            statement.cancel(cancelReason, cancelledMessage);
+            return true;
+        }
+        return false;
+    }
+
     // kill operation with no protect.
     public void kill(boolean killConnection, String cancelledMessage) {
+        kill(killConnection, PPlanFragmentCancelReason.USER_CANCEL, cancelledMessage);
+    }
+
+    public void kill(boolean killConnection, PPlanFragmentCancelReason cancelReason, String cancelledMessage) {
         LOG.warn("kill query, {}, kill connection: {}",
                 getMysqlChannel().getRemoteHostPortString(), killConnection);
         // Now, cancel running process.
@@ -1604,8 +1764,8 @@ public class ConnectContext {
         if (killConnection) {
             isKilled = true;
         }
-        if (executorRef != null) {
-            executorRef.cancel(cancelledMessage);
+        if (!cancelActiveStatement(cancelReason, cancelledMessage) && !statementManaged && executorRef != null) {
+            executorRef.cancel(cancelReason, cancelledMessage);
         }
         if (killConnection) {
             int times = 0;
@@ -1760,7 +1920,7 @@ public class ConnectContext {
             }
         }
         if (killFlag) {
-            kill(killConnection, errMsg);
+            kill(killConnection, PPlanFragmentCancelReason.TIMEOUT, errMsg);
         }
         return killFlag;
     }
