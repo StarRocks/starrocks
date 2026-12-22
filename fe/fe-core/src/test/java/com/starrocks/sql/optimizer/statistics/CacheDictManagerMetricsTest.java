@@ -156,6 +156,28 @@ public class CacheDictManagerMetricsTest {
     }
 
     @Test
+    public void testATimedOutDictQueryIsCountedAsFailed() {
+        // A timed-out dict query returns no rows with a non-OK status instead of throwing.
+        new MockUp<StatisticExecutor>() {
+            @Mock
+            public Pair<List<TStatisticData>, Status> queryDictSync(Long dbId, Long tableId, ColumnId columnId) {
+                return Pair.create(List.of(), new Status(TStatusCode.TIMEOUT, "query timeout"));
+            }
+        };
+        CacheDictManager manager = new CacheDictManager();
+        ColumnIdentifier column = new ColumnIdentifier(30151L, ColumnId.create("c1"));
+        long failed = count(MetricRepo.COUNTER_LOW_CARDINALITY_DICT_COLLECT, CacheDictManager.COLLECT_FAILED);
+        long empty = count(MetricRepo.COUNTER_LOW_CARDINALITY_DICT_COLLECT, CacheDictManager.COLLECT_EMPTY);
+
+        Assertions.assertFalse(cacheOf(manager).get(column).join().isPresent());
+
+        Assertions.assertEquals(failed + 1,
+                count(MetricRepo.COUNTER_LOW_CARDINALITY_DICT_COLLECT, CacheDictManager.COLLECT_FAILED));
+        Assertions.assertEquals(empty,
+                count(MetricRepo.COUNTER_LOW_CARDINALITY_DICT_COLLECT, CacheDictManager.COLLECT_EMPTY));
+    }
+
+    @Test
     public void testInvalidationsAreCountedByReason() throws Exception {
         UtFrameUtils.setUpForPersistTest();
         try {

@@ -164,6 +164,10 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
                                 NO_DICT_STRING_COLUMNS.add(columnIdentifier);
                                 collectResult = COLLECT_NO_DICT;
                                 return Optional.empty();
+                            } else if (!result.second.ok()) {
+                                // A timeout, cancellation or execution error comes back as a status, not an
+                                // exception: it stays counted as failed.
+                                return Optional.empty();
                             } else {
                                 // check TStatisticData is not empty, There may be no such column Statistics in BE
                                 if (!result.first.isEmpty()) {
