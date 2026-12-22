@@ -151,6 +151,13 @@ Status ScanOperator::prepare(RuntimeState* state) {
                     _topn_filter_back_pressure = std::make_unique<TopnRfBackPressure>(
                             0.1, upper_bound_ms, max_rounds, throttle_time_ms, static_cast<size_t>(num_rows));
                 }
+                const auto& query_options = state->query_options();
+                _topn_back_pressure_io_tasks = query_options.__isset.topn_filter_back_pressure_io_tasks
+                                                       ? query_options.topn_filter_back_pressure_io_tasks
+                                                       : 1;
+                if (_topn_back_pressure_io_tasks > 0) {
+                    _register_topn_rf_arrival_wakeup(state);
+                }
             }
         }
     }
@@ -281,6 +288,31 @@ bool ScanOperator::_topn_runtime_filter_arrived() const {
     return false;
 }
 
+void ScanOperator::_register_topn_rf_arrival_wakeup(RuntimeState* state) {
+    auto* driver_observer = observer();
+    if (!state->enable_event_scheduler() || driver_observer == nullptr) {
+        return;
+    }
+    _topn_rf_wakeup_armed = std::make_shared<std::atomic<bool>>(false);
+    for (const auto& [_, desc] : get_factory()->get_runtime_bloom_filters()->descriptors()) {
+        if (desc->is_stream_build_filter()) {
+            desc->add_observer(state, [driver_observer, armed = _topn_rf_wakeup_armed]() {
+                if (armed->exchange(false)) {
+                    driver_observer->source_trigger();
+                }
+            });
+        }
+    }
+}
+
+int ScanOperator::_topn_back_pressure_io_task_limit() const {
+    if (_topn_filter_back_pressure == nullptr || _topn_back_pressure_io_tasks <= 0 || _topn_runtime_filter_arrived() ||
+        _topn_filter_back_pressure->is_pass_through()) {
+        return 0;
+    }
+    return _topn_back_pressure_io_tasks;
+}
+
 bool ScanOperator::_self_enable_topn_back_pressure(RuntimeState* state) const {
     // Self-enable TopN back-pressure for any scan that a TopN RF targets, even when the FE
     // topn_filter_back_pressure_mode is 0. Gated by the enable_topn_filter_back_pressure session
@@ -347,6 +379,23 @@ bool ScanOperator::has_output() const {
 
     if (is_running_all_io_tasks()) {
         return false;
+    }
+
+    // Under the back-pressure IO limit pull_chunk cannot submit another IO task, so only buffered chunks can be
+    // pulled; reporting output anyway makes the driver pull nothing until its time slice ends. The driver parks until
+    // a chunk is buffered or the TopN RF lifts the limit.
+    if (const int limit = _topn_back_pressure_io_task_limit(); limit > 0 && _num_running_io_tasks >= limit) {
+        if (chunk_number > 0) {
+            return true;
+        }
+        if (_topn_rf_wakeup_armed == nullptr) {
+            return false;
+        }
+        // Armed before the re-check, so an RF published in between still wakes the driver.
+        _topn_rf_wakeup_armed->store(true);
+        if (!_topn_runtime_filter_arrived()) {
+            return false;
+        }
     }
 
     // Can pick up more morsels or submit more tasks
@@ -537,13 +586,8 @@ Status ScanOperator::_try_to_trigger_next_scan(RuntimeState* state) {
     // TopN RF is never published (e.g. an aggregation whose group count stays below the limit) would
     // stay clamped to a single IO task for its entire lifetime.
     int effective_io_tasks = _io_tasks_per_scan_operator;
-    if (_topn_filter_back_pressure != nullptr && !_topn_runtime_filter_arrived() &&
-        !_topn_filter_back_pressure->is_pass_through()) {
-        const auto& opts = state->query_options();
-        const int clamp = opts.__isset.topn_filter_back_pressure_io_tasks ? opts.topn_filter_back_pressure_io_tasks : 1;
-        if (clamp > 0) {
-            effective_io_tasks = std::min(effective_io_tasks, clamp);
-        }
+    if (const int limit = _topn_back_pressure_io_task_limit(); limit > 0) {
+        effective_io_tasks = std::min(effective_io_tasks, limit);
     }
     total_cnt = std::min(total_cnt, effective_io_tasks);
 
