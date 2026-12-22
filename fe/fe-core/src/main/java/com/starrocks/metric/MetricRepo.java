@@ -129,6 +129,7 @@ public final class MetricRepo {
 
     private static final MetricRegistry METRIC_REGISTER = new MetricRegistry();
     private static final StarRocksMetricRegistry STARROCKS_METRIC_REGISTER = new StarRocksMetricRegistry();
+    private static final Object BACKEND_TABLET_METRICS_LOCK = new Object();
 
     public static volatile boolean hasInit = false;
     public static final SystemMetrics SYSTEM_METRICS = new SystemMetrics();
@@ -140,6 +141,7 @@ public final class MetricRepo {
 
     public static final String TABLET_NUM = "tablet_num";
     public static final String TABLET_MAX_COMPACTION_SCORE = "tablet_max_compaction_score";
+    private static final Set<String> BACKEND_TABLET_METRIC_NAMES = Set.of(TABLET_NUM, TABLET_MAX_COMPACTION_SCORE);
     public static final String HEAP_ACTUAL_SIZE_BYTES = "heap_actual_size_bytes";
     public static final String HEAP_MEMORY_RATIO = "heap_memory_ratio";
     public static final String PROCESS_MEMORY_BYTES = "process_memory_bytes";
@@ -1737,78 +1739,79 @@ public final class MetricRepo {
         }
     }
 
-    // to generate the metrics related to tablets of each backend
-    // this metric is reentrant, so that we can add or remove metric along with the backend add or remove
-    // at runtime.
+    // Generate the metrics related to tablets of each backend / compute node.
+    // Serialized by BACKEND_TABLET_METRICS_LOCK and published via atomic replaceMetrics() so
+    // concurrent callers (e.g. leader transfer, BE/CN DDL, decommission) cannot produce duplicate
+    // series or expose a partially-cleared registry to concurrent /metrics scrapes, without
+    // contending with MetricRepo.class held by slow scrapes.
     public static void generateBackendsTabletMetrics() {
-        // remove all previous 'tablet' metric
-        STARROCKS_METRIC_REGISTER.removeMetrics(TABLET_NUM);
-        STARROCKS_METRIC_REGISTER.removeMetrics(TABLET_MAX_COMPACTION_SCORE);
+        synchronized (BACKEND_TABLET_METRICS_LOCK) {
+            List<Metric<?>> newMetrics = new ArrayList<>();
 
-        SystemInfoService infoService = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
-        TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
+            SystemInfoService infoService = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
+            TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
 
-        for (Long beId : infoService.getBackendIds(false)) {
-            Backend be = infoService.getBackend(beId);
-            if (be == null) {
-                continue;
-            }
-
-            // tablet number of each backend
-            Metric<Long> tabletNum = new LeaderAwareGaugeMetricLong(TABLET_NUM,
-                    MetricUnit.NOUNIT, "tablet number") {
-                @Override
-                public Long getValueLeader() {
-                    return invertedIndex.getTabletNumByBackendId(beId);
+            for (Long beId : infoService.getBackendIds(false)) {
+                Backend be = infoService.getBackend(beId);
+                if (be == null) {
+                    continue;
                 }
-            };
-            tabletNum.addLabel(new MetricLabel("backend",
-                    NetUtils.getHostPortInAccessibleFormat(be.getHost(), be.getHeartbeatPort())));
-            STARROCKS_METRIC_REGISTER.addMetric(tabletNum);
 
-            // max compaction score of tablets on each backend
-            Metric<Long> tabletMaxCompactionScore = new LeaderAwareGaugeMetricLong(
-                    TABLET_MAX_COMPACTION_SCORE, MetricUnit.NOUNIT, "tablet max compaction score") {
-                @Override
-                public Long getValueLeader() {
-                    return be.getTabletMaxCompactionScore();
-                }
-            };
-            tabletMaxCompactionScore.addLabel(new MetricLabel("backend",
-                    NetUtils.getHostPortInAccessibleFormat(be.getHost(), be.getHeartbeatPort())));
-            STARROCKS_METRIC_REGISTER.addMetric(tabletMaxCompactionScore);
+                // tablet number of each backend
+                Metric<Long> tabletNum = new LeaderAwareGaugeMetricLong(TABLET_NUM,
+                        MetricUnit.NOUNIT, "tablet number") {
+                    @Override
+                    public Long getValueLeader() {
+                        return invertedIndex.getTabletNumByBackendId(beId);
+                    }
+                };
+                tabletNum.addLabel(new MetricLabel("backend",
+                        NetUtils.getHostPortInAccessibleFormat(be.getHost(), be.getHeartbeatPort())));
+                newMetrics.add(tabletNum);
 
-        } // end for backends
+                // max compaction score of tablets on each backend
+                Metric<Long> tabletMaxCompactionScore = new LeaderAwareGaugeMetricLong(
+                        TABLET_MAX_COMPACTION_SCORE, MetricUnit.NOUNIT, "tablet max compaction score") {
+                    @Override
+                    public Long getValueLeader() {
+                        return be.getTabletMaxCompactionScore();
+                    }
+                };
+                tabletMaxCompactionScore.addLabel(new MetricLabel("backend",
+                        NetUtils.getHostPortInAccessibleFormat(be.getHost(), be.getHeartbeatPort())));
+                newMetrics.add(tabletMaxCompactionScore);
+            } // end for backends
 
-        if (!RunMode.isSharedDataMode()) {
-            return;
-        }
-        StarOSAgent starOsAgent = GlobalStateMgr.getCurrentState().getStarOSAgent();
+            if (RunMode.isSharedDataMode()) {
+                StarOSAgent starOsAgent = GlobalStateMgr.getCurrentState().getStarOSAgent();
 
-        for (Long cnId : infoService.getComputeNodeIds(false)) {
-            ComputeNode cn = infoService.getComputeNode(cnId);
-            if (cn == null) {
-                continue;
-            }
-
-            // tablet number of each compute node
-            Metric<Long> tabletNum = new LeaderAwareGaugeMetricLong(TABLET_NUM,
-                    MetricUnit.NOUNIT, "tablet number") {
-                @Override
-                public Long getValueLeader() {
+                for (Long cnId : infoService.getComputeNodeIds(false)) {
                     ComputeNode cn = infoService.getComputeNode(cnId);
                     if (cn == null) {
-                        return 0L;
+                        continue;
                     }
-                    String workerAddr = cn.getHost() + ":" + cn.getStarletPort();
-                    return starOsAgent.getWorkerTabletNum(workerAddr);
-                }
-            };
-            tabletNum.addLabel(new MetricLabel("backend",
-                    NetUtils.getHostPortInAccessibleFormat(cn.getHost(), cn.getHeartbeatPort())));
-            STARROCKS_METRIC_REGISTER.addMetric(tabletNum);
 
-        } // end for compute nodes
+                    // tablet number of each compute node
+                    Metric<Long> tabletNum = new LeaderAwareGaugeMetricLong(TABLET_NUM,
+                            MetricUnit.NOUNIT, "tablet number") {
+                        @Override
+                        public Long getValueLeader() {
+                            ComputeNode cn = infoService.getComputeNode(cnId);
+                            if (cn == null) {
+                                return 0L;
+                            }
+                            String workerAddr = cn.getHost() + ":" + cn.getStarletPort();
+                            return starOsAgent.getWorkerTabletNum(workerAddr);
+                        }
+                    };
+                    tabletNum.addLabel(new MetricLabel("backend",
+                            NetUtils.getHostPortInAccessibleFormat(cn.getHost(), cn.getHeartbeatPort())));
+                    newMetrics.add(tabletNum);
+                } // end for compute nodes
+            }
+
+            STARROCKS_METRIC_REGISTER.replaceMetrics(BACKEND_TABLET_METRIC_NAMES, newMetrics);
+        }
     }
 
     public static void updateMemoryUsageMetrics() {
