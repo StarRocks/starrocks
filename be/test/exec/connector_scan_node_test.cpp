@@ -18,6 +18,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <thread>
 
 #include "base/testutil/assert.h"
@@ -40,13 +41,17 @@
 #include "exec/pipeline/scan/morsel.h"
 #include "exec/pipeline/scan/morsel_queue_factory.h"
 #include "exec_primitive/pipeline/primitives/pipeline_metrics.h"
+#include "exec_primitive/pipeline/runtime_filter_core_types.h"
 #include "exec_primitive/pipeline/scan/dynamic_morsel_queue.h"
+#include "exec_primitive/runtime_filter/runtime_filter_probe.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "runtime/descriptor_helper.h"
+#include "runtime/runtime_filter.h"
 #include "runtime/runtime_state.h"
 #include "storage/query/olap_morsel_queue.h"
 #include "storage/query/split_scan_morsel.h"
 #include "storage/rowset/rowid_range_option.h"
+#include "testutil/exprs_test_helper.h"
 
 namespace starrocks {
 
@@ -728,6 +733,9 @@ protected:
         factory->set_scan_mem_limit(arb->scan_mem_limit);
         factory->set_data_source_mem_bytes(connector::DataSourceProvider::MIN_DATA_SOURCE_MEM_BYTES);
         factory->set_chunk_source_mem_bytes(connector::DataSourceProvider::MIN_DATA_SOURCE_MEM_BYTES);
+        if (before_prepare) {
+            before_prepare();
+        }
         ASSERT_OK(factory->prepare(state.get()));
         std::unique_ptr<ThreadPool> pool;
         ASSERT_OK(ThreadPoolBuilder("connector_input_scope").set_min_threads(0).set_max_threads(1).build(&pool));
@@ -738,6 +746,9 @@ protected:
         op->add_morsel_queue(queues->create(1));
         op->set_scan_executor(executor.get());
         op->set_query_ctx(query);
+        if (op_observer != nullptr) {
+            op->set_observer(op_observer);
+        }
         ASSERT_OK(op->prepare(state.get()));
         ASSERT_TRUE(queues->create(1)->empty());
         ASSERT_FALSE(queues->create(1)->has_more());
@@ -782,6 +793,9 @@ protected:
     pipeline::ScanExecutorMetrics metrics;
     std::unique_ptr<workgroup::ScanExecutor> executor;
     std::shared_ptr<pipeline::ConnectorScanOperator> op;
+    // Runs before the factory is prepared, and observes the operator from its prepare on.
+    std::function<void()> before_prepare;
+    pipeline::PipelineObserver* op_observer = nullptr;
 };
 
 TEST_F(ConnectorInputScopeTest, OwnRegisteredSourcePreventsEos) {
@@ -867,6 +881,69 @@ TEST_F(ConnectorInputScopeTest, ClosingLastSplitSourceWakesParkedSibling) {
 
     EXPECT_TRUE(op->is_finished());
     EXPECT_EQ(1, parked.source_triggers);
+}
+
+// A scan held at the TopN back-pressure IO limit parks while nothing is buffered. The TopN RF lifting that limit must
+// wake it, since the RF descriptor skips precondition waiting, and only once, since the TopN sink republishes the RF
+// on every chunk.
+class TopnRfWakeupTest : public ConnectorInputScopeTest {
+protected:
+    void init_with_topn_rf() {
+        before_prepare = [this] {
+            TRuntimeFilterDescription desc;
+            desc.__set_filter_id(1);
+            desc.__set_has_remote_targets(false);
+            desc.__set_build_plan_node_id(2);
+            desc.__set_filter_type(TRuntimeFilterBuildType::TOPN_FILTER);
+            desc.__isset.plan_node_id_to_target_expr = true;
+            desc.plan_node_id_to_target_expr.emplace(1,
+                                                     ExprsTestHelper::create_column_ref_t_expr<TYPE_BIGINT>(1, true));
+            topn_rf_desc = state->obj_pool()->add(new RuntimeFilterProbeDescriptor());
+            ASSERT_OK(topn_rf_desc->init(state->obj_pool(), desc, 1, state.get()));
+            RuntimeFilterProbeCollector collector;
+            collector.add_descriptor(topn_rf_desc);
+            factory->init_runtime_filter(
+                    nullptr, {}, {}, node->record_desc(),
+                    std::make_shared<pipeline::RefCountedRuntimeFilterProbeCollector>(1, std::move(collector)), {}, {});
+            state->set_enable_event_scheduler(true);
+        };
+        op_observer = &observer;
+        init();
+        ASSERT_FALSE(HasFatalFailure());
+        ASSERT_NE(nullptr, op->_topn_filter_back_pressure);
+        ASSERT_EQ(1, op->_topn_back_pressure_io_task_limit());
+        state->set_fragment_prepared(true);
+        topn_rf = state->obj_pool()->add(new ComposedRuntimeBloomFilter<TYPE_BIGINT>());
+    }
+
+    CountingSourceObserver observer;
+    RuntimeFilterProbeDescriptor* topn_rf_desc = nullptr;
+    RuntimeFilter* topn_rf = nullptr;
+};
+
+TEST_F(TopnRfWakeupTest, ParkedScanIsWokenOnceWhenTheFilterLiftsTheLimit) {
+    init_with_topn_rf();
+    ASSERT_FALSE(HasFatalFailure());
+    // One IO task runs and nothing is buffered: under the limit the driver parks instead of pulling nothing.
+    op->_num_running_io_tasks = 1;
+    DeferOp reset([&] { op->_num_running_io_tasks = 0; });
+    ASSERT_FALSE(op->is_running_all_io_tasks());
+    EXPECT_FALSE(op->has_output());
+    EXPECT_EQ(0, observer.source_triggers);
+
+    topn_rf_desc->set_runtime_filter(topn_rf);
+    EXPECT_EQ(1, observer.source_triggers);
+    EXPECT_EQ(0, op->_topn_back_pressure_io_task_limit());
+    topn_rf_desc->set_runtime_filter(topn_rf);
+    EXPECT_EQ(1, observer.source_triggers);
+}
+
+TEST_F(TopnRfWakeupTest, UnparkedScanIsNotWokenByTheFilter) {
+    init_with_topn_rf();
+    ASSERT_FALSE(HasFatalFailure());
+    topn_rf_desc->set_runtime_filter(topn_rf);
+    EXPECT_EQ(0, observer.source_triggers);
+    EXPECT_EQ(0, op->_topn_back_pressure_io_task_limit());
 }
 
 TEST_F(ConnectorInputScopeTest, UnknownQueueFactoryWaitsForForeignSource) {
