@@ -440,6 +440,302 @@ public class HiveMetadataTest {
         });
     }
 
+<<<<<<< HEAD
+=======
+    private TSinkCommitInfo appendCommitInfo() {
+        THiveFileInfo fileInfo = new THiveFileInfo();
+        fileInfo.setFile_name("myfile.parquet");
+        fileInfo.setPartition_path("hdfs://127.0.0.1:10000/tmp/starrocks/queryid/col1=2");
+        fileInfo.setRecord_count(10);
+        fileInfo.setFile_size_in_bytes(100);
+        TSinkCommitInfo commitInfo = new TSinkCommitInfo();
+        commitInfo.setStaging_dir("hdfs://127.0.0.1:10000/tmp/starrocks/queryid");
+        commitInfo.setIs_overwrite(false);
+        commitInfo.setHive_file_info(fileInfo);
+        return commitInfo;
+    }
+
+    @Test
+    public void testFinishSinkInvalidatesOtherFesOnceCommitted() {
+        // A Hive commit writes no edit log: the other FEs must drop the pre-commit table before the statement returns
+        new MockUp<HiveMetastoreOperations>() {
+            @Mock
+            public boolean partitionExists(Table table, List<String> partitionValues) {
+                return true;
+            }
+        };
+        AtomicBoolean committed = new AtomicBoolean(false);
+        new MockUp<HiveCommitter>() {
+            @Mock
+            public void commit(List<PartitionUpdate> partitionUpdates) {
+                committed.set(true);
+            }
+
+            @Mock
+            public boolean isCommitted() {
+                return committed.get();
+            }
+        };
+        List<TableName> invalidated = new ArrayList<>();
+        List<Integer> timeouts = new ArrayList<>();
+        List<Boolean> committedWhenInvalidated = new ArrayList<>();
+        List<String> events = new ArrayList<>();
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public Future<?> refreshOthersFeTableAsync(TableName tableName, List<String> partitions) {
+                events.add("refresh " + tableName + " " + partitions + " committed=" + committed.get());
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Mock
+            public void invalidateOthersFeTable(TableName tableName, int timeoutMs) {
+                invalidated.add(tableName);
+                timeouts.add(timeoutMs);
+                committedWhenInvalidated.add(committed.get());
+                events.add("invalidate");
+            }
+        };
+
+        hiveMetadata.finishSink("hive_db", "hive_table", Lists.newArrayList(appendCommitInfo()), null);
+
+        Assertions.assertEquals(List.of(new TableName("hive_catalog", "hive_db", "hive_table")), invalidated);
+        Assertions.assertEquals(List.of(Config.external_table_commit_invalidate_other_fe_timeout_ms), timeouts);
+        Assertions.assertEquals(List.of(true), committedWhenInvalidated);
+        // the other FEs, including one of an earlier version, reload only the written partitions, before the wait
+        Assertions.assertEquals(List.of("refresh " + new TableName("hive_catalog", "hive_db", "hive_table")
+                + " [col1=2] committed=true", "invalidate"), events);
+    }
+
+    @Test
+    public void testFinishSinkDoesNotInvalidateOtherFesWhenCommitFails() {
+        new MockUp<HiveMetastoreOperations>() {
+            @Mock
+            public boolean partitionExists(Table table, List<String> partitionValues) {
+                return true;
+            }
+        };
+        new MockUp<HiveCommitter>() {
+            @Mock
+            public void commit(List<PartitionUpdate> partitionUpdates) {
+                throw new StarRocksConnectorException("commit refused");
+            }
+        };
+        AtomicInteger invalidations = new AtomicInteger();
+        AtomicInteger refreshes = new AtomicInteger();
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public Future<?> refreshOthersFeTableAsync(TableName tableName, List<String> partitions) {
+                refreshes.incrementAndGet();
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Mock
+            public void invalidateOthersFeTable(TableName tableName, int timeoutMs) {
+                invalidations.incrementAndGet();
+            }
+        };
+
+        assertThrows(StarRocksConnectorException.class, () ->
+                hiveMetadata.finishSink("hive_db", "hive_table", Lists.newArrayList(appendCommitInfo()), null));
+        Assertions.assertEquals(0, invalidations.get());
+        Assertions.assertEquals(0, refreshes.get());
+    }
+
+    @Test
+    public void testFinishSinkTellsOtherFesWhenCleanupAfterCommitFails() {
+        // The files and the metastore change are published once doCommit returns: a failure of the cleanup after
+        // it must not fail the statement, whose caller would then delete the published files, and the other FEs
+        // must still learn about the change
+        new MockUp<HiveMetastoreOperations>() {
+            @Mock
+            public boolean partitionExists(Table table, List<String> partitionValues) {
+                return true;
+            }
+        };
+        new MockUp<HiveCommitter>() {
+            @Mock
+            public void prepare(List<PartitionUpdate> partitionUpdates) {
+            }
+
+            @Mock
+            public void doCommit() {
+            }
+        };
+        new MockUp<RemoteFileOperations>() {
+            @Mock
+            public boolean deleteIfExists(Path path, boolean recursive) {
+                throw new StarRocksConnectorException("staging dir cleanup failed");
+            }
+        };
+        List<String> events = new ArrayList<>();
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public Future<?> refreshOthersFeTableAsync(TableName tableName, List<String> partitions) {
+                events.add("refresh " + partitions);
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Mock
+            public void invalidateOthersFeTable(TableName tableName, int timeoutMs) {
+                events.add("invalidate");
+            }
+        };
+
+        Assertions.assertDoesNotThrow(() ->
+                hiveMetadata.finishSink("hive_db", "hive_table", Lists.newArrayList(appendCommitInfo()), null));
+        Assertions.assertEquals(List.of("refresh [col1=2]", "invalidate"), events);
+    }
+
+    @Test
+    public void testInvalidateCachedTableDropsTableAndFilesWithoutLoading() {
+        // Run on the other FEs when a commit asks them to drop the table: by name, and loading nothing
+        HiveCacheUpdateProcessor processor = new HiveCacheUpdateProcessor("hive_catalog", cachingHiveMetastore,
+                cachingRemoteFileIO, executorForHmsRefresh, false, false);
+        HiveMetadata metadata = new HiveMetadata("hive_catalog", new HdfsEnvironment(), hmsOps, fileOps,
+                statisticsProvider, Optional.of(processor), executorForHmsRefresh, executorForHmsRefresh,
+                new ConnectorProperties(ConnectorType.HIVE));
+        AtomicInteger tableLoads = new AtomicInteger();
+        new MockUp<HiveMetastoreTest.MockedHiveMetaClient>() {
+            @Mock
+            public org.apache.hadoop.hive.metastore.api.Table getTable(Invocation inv, String dbName, String tblName) {
+                tableLoads.incrementAndGet();
+                return inv.proceed(dbName, tblName);
+            }
+        };
+
+        String location = hmsOps.getTable("db1", "unpartitioned_table").getTableLocation();
+        cachingRemoteFileIO.getRemoteFiles(RemotePathKey.of(location, false));
+        int loadsWhenCached = tableLoads.get();
+        hmsOps.getTable("db1", "unpartitioned_table");
+        Assertions.assertEquals(loadsWhenCached, tableLoads.get());
+        Assertions.assertFalse(cachingRemoteFileIO.getPresentPathKeyInCache(location, false).isEmpty());
+
+        metadata.invalidateCachedTable("db1", "unpartitioned_table");
+        Assertions.assertEquals(loadsWhenCached, tableLoads.get());
+        Assertions.assertTrue(cachingRemoteFileIO.getPresentPathKeyInCache(location, false).isEmpty());
+        hmsOps.getTable("db1", "unpartitioned_table");
+        Assertions.assertTrue(tableLoads.get() > loadsWhenCached);
+
+        // A table this FE has not cached is not loaded just to be dropped
+        int loadsBefore = tableLoads.get();
+        metadata.invalidateCachedTable("db1", "never_read_table");
+        Assertions.assertEquals(loadsBefore, tableLoads.get());
+    }
+
+    @Test
+    public void testInvalidateCachedTableFindsFilesThroughPartitionsWhenTableIsNotCached() {
+        // The table entry can expire before its partitions: the file lists of the cached partitions must still go
+        String partitionPath = "hdfs://127.0.0.1:10000/hive/col1=1";
+        cachingRemoteFileIO.getRemoteFiles(RemotePathKey.of(partitionPath, false));
+        Assertions.assertFalse(cachingRemoteFileIO.getPresentPathKeyInCache(partitionPath, false).isEmpty());
+        Partition partition = new Partition(Maps.newHashMap(), RemoteFileInputFormat.PARQUET,
+                new TextFileFormatDesc("a", "b", "c", "d"), partitionPath, true);
+        new MockUp<CachingHiveMetastore>() {
+            @Mock
+            public Table getTableIfPresent(String dbName, String tableName) {
+                return null;
+            }
+
+            @Mock
+            public Map<HivePartitionName, Partition> getCachedPartitionsOfTable(String dbName, String tableName) {
+                return Map.of(HivePartitionName.of(dbName, tableName, List.of("1")), partition);
+            }
+        };
+        HiveCacheUpdateProcessor processor = new HiveCacheUpdateProcessor("hive_catalog", cachingHiveMetastore,
+                cachingRemoteFileIO, executorForHmsRefresh, false, false);
+
+        processor.invalidateCachedTable("db1", "table1");
+
+        Assertions.assertTrue(cachingRemoteFileIO.getPresentPathKeyInCache(partitionPath, false).isEmpty());
+    }
+
+    @Test
+    public void testInvalidateCachedTableDropsFilesWithoutReadingTheMetastoreWhenItsCacheIsOff() {
+        // enable_metastore_cache=false with enable_remote_file_cache=true: no cached table or partition to find the
+        // file lists by, and the metastore is not read (the table may be dropped, the metastore slow, or the table one
+        // of another connector in a unified catalog)
+        HiveCacheUpdateProcessor processor = new HiveCacheUpdateProcessor("hive_catalog", metastore,
+                cachingRemoteFileIO, executorForHmsRefresh, false, false);
+        RemotePathKey key = scannedFileList(metastore.getTable("db1", "unpartitioned_table"));
+        Assertions.assertTrue(cachingRemoteFileIO.getPresentRemoteFiles(List.of(key)).containsKey(key));
+        new MockUp<HiveMetastoreTest.MockedHiveMetaClient>() {
+            @Mock
+            public org.apache.hadoop.hive.metastore.api.Table getTable(String dbName, String tblName) {
+                throw new IllegalStateException("the metastore must not be read to drop a cached table");
+            }
+        };
+
+        processor.invalidateCachedTable("db1", "unpartitioned_table");
+
+        Assertions.assertFalse(cachingRemoteFileIO.getPresentRemoteFiles(List.of(key)).containsKey(key));
+    }
+
+    @Test
+    public void testInvalidateCachedTableWithMetastoreCacheOffDropsFileListsCachedForAnotherTable() {
+        // A file list is keyed by path, not owned by a table: with two tables at one location, the list a scan of one
+        // cached is also the other's. Without a metastore cache nothing tells which tables share it, so dropping either
+        // table must not leave it behind
+        HiveCacheUpdateProcessor processor = new HiveCacheUpdateProcessor("hive_catalog", metastore,
+                cachingRemoteFileIO, executorForHmsRefresh, false, false);
+        RemotePathKey cachedForOtherTable = scannedFileList(metastore.getTable("db1", "unpartitioned_table"));
+
+        processor.invalidateCachedTable("db1", "table1");
+
+        Assertions.assertFalse(
+                cachingRemoteFileIO.getPresentRemoteFiles(List.of(cachedForOtherTable)).containsKey(cachedForOtherTable));
+    }
+
+    @Test
+    public void testInvalidateCachedTableFindsFilesByNameWhenTableAndPartitionsHaveExpired() {
+        // The metastore cache and the file cache expire independently: with neither the table nor a partition of it
+        // cached, its file lists are still found by its name
+        RemotePathKey key = scannedFileList(metastore.getTable("db1", "unpartitioned_table"));
+        new MockUp<CachingHiveMetastore>() {
+            @Mock
+            public Table getTableIfPresent(String dbName, String tableName) {
+                return null;
+            }
+
+            @Mock
+            public Map<HivePartitionName, Partition> getCachedPartitionsOfTable(String dbName, String tableName) {
+                return Map.of();
+            }
+        };
+        HiveCacheUpdateProcessor processor = new HiveCacheUpdateProcessor("hive_catalog", cachingHiveMetastore,
+                cachingRemoteFileIO, executorForHmsRefresh, false, false);
+
+        processor.invalidateCachedTable("db1", "unpartitioned_table");
+
+        Assertions.assertFalse(cachingRemoteFileIO.getPresentRemoteFiles(List.of(key)).containsKey(key));
+    }
+
+    @Test
+    public void testInvalidatingAnotherConnectorsTableInUnifiedCatalogReadsNoMetastore() {
+        // A unified catalog asks every connector to drop a changed table, whatever its type: an Iceberg commit must not
+        // cost the Hive side a metastore read on each other FE, even with its metastore cache off
+        HiveCacheUpdateProcessor processor = new HiveCacheUpdateProcessor("hive_catalog", metastore,
+                cachingRemoteFileIO, executorForHmsRefresh, false, false);
+        HiveMetadata hive = new HiveMetadata("hive_catalog", new HdfsEnvironment(), hmsOps, fileOps,
+                statisticsProvider, Optional.of(processor), executorForHmsRefresh, executorForHmsRefresh,
+                new ConnectorProperties(ConnectorType.HIVE));
+        ConnectorMetadata iceberg = Mockito.mock(ConnectorMetadata.class);
+        AtomicInteger tableReads = new AtomicInteger();
+        new MockUp<HiveMetastoreTest.MockedHiveMetaClient>() {
+            @Mock
+            public org.apache.hadoop.hive.metastore.api.Table getTable(Invocation inv, String dbName, String tblName) {
+                tableReads.incrementAndGet();
+                return inv.proceed(dbName, tblName);
+            }
+        };
+
+        new UnifiedMetadata(Map.of(Table.TableType.HIVE, hive, Table.TableType.ICEBERG, iceberg))
+                .invalidateCachedTable("db1", "unpartitioned_table");
+
+        Assertions.assertEquals(0, tableReads.get());
+        Mockito.verify(iceberg).invalidateCachedTable("db1", "unpartitioned_table");
+    }
+
+>>>>>>> 5294d73 ([BugFix] Clean up external sink files on failed writes and never after publication (#87802))
     @Test
     public void testAbortSink() {
         TSinkCommitInfo tSinkCommitInfo = new TSinkCommitInfo();
