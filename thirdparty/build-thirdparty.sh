@@ -2042,7 +2042,7 @@ build_lance() {
 # wasmtime: the official prebuilt C API release. No Rust toolchain is needed here.
 build_wasmtime() {
     if [[ "${WASMTIME_SUPPORTED:-0}" != "1" ]]; then
-        echo "Prebuilt wasmtime requires Linux with glibc >= 2.28; build the wasmtime C API from source for other platforms."
+        echo "Prebuilt wasmtime requires Linux with glibc >= 2.17; build the wasmtime C API from source for other platforms."
         return 1
     fi
     check_if_source_exist "${WASMTIME_SOURCE}"

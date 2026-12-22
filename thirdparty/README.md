@@ -43,8 +43,9 @@ Wasmtime is an optional prebuilt dependency for WebAssembly UDFs:
 
 The build verifies the pinned checksum of the official wasmtime C API release
 (`wasmtime-v52.0.0-<arch>-linux-c-api.tar.xz`) and copies its headers and static
-library to `thirdparty/installed/wasmtime`. Those packages need glibc 2.28 or
-later, so Ubuntu 22.04/24.04 and Rocky9 are covered and CentOS7 is not; for other
-platforms, build the wasmtime C API from source and install it to the same layout.
+library to `thirdparty/installed/wasmtime`. Packages exist for x86_64 and aarch64
+and need glibc 2.17 or later, so CentOS7, Ubuntu 22.04/24.04 and Rocky9 are all
+covered; for other platforms, build the wasmtime C API from source and install it
+to the same layout.
 Installing the library does not enable the feature: build the BE with
 `WITH_WASM_UDF=ON`.

@@ -598,12 +598,13 @@ if [[ "$(uname -s)" == "Linux" ]]; then
     fi
 fi
 
-# The official wasmtime C API packages are built against glibc 2.28.
+# The official wasmtime C API packages (x86_64 and aarch64) need only the CentOS7 glibc floor:
+# the symbols newer than glibc 2.17 that they use (statx, getrandom) are weak, with fallbacks.
 WASMTIME_SUPPORTED=0
 if [[ "$(uname -s)" == "Linux" ]]; then
     wasmtime_glibc_version="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
     if [[ "${wasmtime_glibc_version}" =~ ^glibc\ ([0-9]+)\.([0-9]+) ]] && \
-            (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 28) )); then
+            (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 17) )); then
         WASMTIME_SUPPORTED=1
         TP_ARCHIVES="${TP_ARCHIVES} WASMTIME"
     fi
