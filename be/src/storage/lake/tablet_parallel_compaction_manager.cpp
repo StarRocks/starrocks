@@ -755,7 +755,7 @@ StatusOr<int> TabletParallelCompactionManager::create_parallel_tasks(
     // and again in step 3 if the limiter has fewer tokens free than that plan needs.
     auto plan_subtask_groups = [&](int32_t width) -> StatusOr<std::vector<SubtaskGroup>> {
         auto groups = is_unshare ? _create_unshare_subtask_groups(tablet_id, all_rowsets, width, max_bytes)
-                                 : _create_subtask_groups(tablet_id, all_rowsets, width, max_bytes);
+                                 : _create_subtask_groups(tablet_id, all_rowsets, width, max_bytes, is_pk_table);
         if (is_unshare && !groups.empty()) {
             RETURN_IF_ERROR(_validate_unshare_group_coverage(all_rowsets, groups));
         }
@@ -2274,7 +2274,8 @@ std::vector<SubtaskGroup> TabletParallelCompactionManager::_split_large_rowset(c
 }
 
 std::vector<SubtaskGroup> TabletParallelCompactionManager::_group_small_rowsets(std::vector<RowsetPtr> rowsets,
-                                                                                int64_t target_bytes_per_subtask) {
+                                                                                int64_t target_bytes_per_subtask,
+                                                                                bool is_pk_table) {
     std::vector<SubtaskGroup> groups;
 
     if (rowsets.empty()) {
@@ -2288,16 +2289,12 @@ std::vector<SubtaskGroup> TabletParallelCompactionManager::_group_small_rowsets(
     for (auto& rowset : rowsets) {
         int64_t rowset_bytes = rowset->data_size();
 
-        // If adding this rowset would exceed the target and current group has content,
-        // start a new group
-        if (!current_group.rowsets.empty() && current_group.total_bytes + rowset_bytes > target_bytes_per_subtask) {
-            // Only add groups with at least 1 rowset that needs compaction
-            if (!current_group.rowsets.empty()) {
-                groups.push_back(std::move(current_group));
-                current_group = SubtaskGroup();
-                current_group.type = SubtaskType::NORMAL;
-                current_group.total_bytes = 0;
-            }
+        // Splitting a large rowset can leave a gap. Non-PK publish requires adjacent inputs in tablet metadata.
+        if (!current_group.rowsets.empty() &&
+            ((!is_pk_table && rowset->index() != current_group.rowsets.back()->index() + 1) ||
+             current_group.total_bytes + rowset_bytes > target_bytes_per_subtask)) {
+            groups.push_back(std::move(current_group));
+            current_group = SubtaskGroup();
         }
 
         current_group.rowsets.push_back(std::move(rowset));
@@ -2493,7 +2490,8 @@ Status TabletParallelCompactionManager::_validate_unshare_group_coverage(const s
 std::vector<SubtaskGroup> TabletParallelCompactionManager::_create_subtask_groups(int64_t tablet_id,
                                                                                   std::vector<RowsetPtr> rowsets,
                                                                                   int32_t max_parallel,
-                                                                                  int64_t max_bytes_per_subtask) {
+                                                                                  int64_t max_bytes_per_subtask,
+                                                                                  bool is_pk_table) {
     // Perform validation checks similar to split_rowsets_into_groups
     RowsetStats stats = _calculate_rowset_stats(rowsets);
 
@@ -2589,7 +2587,7 @@ std::vector<SubtaskGroup> TabletParallelCompactionManager::_create_subtask_group
 
     // Group small rowsets into the remaining parallel slots
     if (remaining_parallel > 0 && !small_rowsets.empty()) {
-        auto small_groups = _group_small_rowsets(std::move(small_rowsets), max_bytes_per_subtask);
+        auto small_groups = _group_small_rowsets(std::move(small_rowsets), max_bytes_per_subtask, is_pk_table);
         for (auto& g : small_groups) {
             if (remaining_parallel <= 0) {
                 VLOG(1) << "Skipping remaining small rowset groups - no remaining parallel slots";
