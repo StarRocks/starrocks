@@ -17,11 +17,8 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
-<<<<<<< HEAD
-=======
 #include <cmath>
 #include <cstring>
->>>>>>> 1ac34d7 ([BugFix] Cast a negative TIME to a number as [-]HHMMSS (#87353))
 #include <limits>
 #include <optional>
 #include <vector>
@@ -1905,7 +1902,7 @@ TEST_F(VectorizedCastExprTest, bigintToTime) {
 // Casts each value to TIME, one by one: the seconds, or nullopt for NULL.
 template <LogicalType FromType>
 static std::vector<std::optional<double>> cast_to_time(TExprNode expr_node, TPrimitiveType::type from_type,
-                                                       const std::vector<RunTimeCppType<FromType>>& values) {
+                                                     const std::vector<RunTimeCppType<FromType>>& values) {
     expr_node.child_type = from_type;
     expr_node.type = gen_type_desc(TPrimitiveType::TIME);
     std::vector<std::optional<double>> result;
@@ -1944,7 +1941,7 @@ TEST_F(VectorizedCastExprTest, doubleToTime) {
 TEST_F(VectorizedCastExprTest, largeintToTime) {
     // Out of the range of int64_t: not a time
     auto result = cast_to_time<TYPE_LARGEINT>(expr_node, TPrimitiveType::LARGEINT,
-                                              {int128_t(-212102), int128_t(1) << 100, -(int128_t(1) << 100)});
+                                             {int128_t(-212102), int128_t(1) << 100, -(int128_t(1) << 100)});
     std::vector<std::optional<double>> expected{-76862, std::nullopt, std::nullopt};
     ASSERT_EQ(expected, result);
 }
