@@ -344,6 +344,60 @@ This topic introduces the following types of FE configurations:
 - Description: The interval at which the Scheduler thread schedules the query-trigger background tasks. This item is to replace `connector_table_query_trigger_analyze_schedule_interval` introduced in v3.4.0. Here, the background tasks refer `ANALYZE` tasks in v3.4，and the collection task of low-cardinality columns' dictionary in versions later than v3.4.  
 - Introduced in: v3.4.2
 
+### `enable_connector_query_trigger_histogram`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether a query collects histograms (most common values and buckets) of external table columns in the background. When a query on an Iceberg or Delta Lake table reads the statistics of a column that it filters or joins on, and the column has no histogram or its histogram is older than `connector_query_trigger_histogram_interval`, the leader FE runs the same collection as `ANALYZE TABLE ... UPDATE HISTOGRAM` for that column in the background. Only columns that already have column statistics are considered; identity partition columns, nearly unique columns (see `connector_query_trigger_histogram_max_ndv_ratio`), and tables in Lake Formation catalogs are skipped. Also requires the session variable `enable_query_trigger_analyze`.
+- Introduced in: -
+
+### `connector_query_trigger_histogram_max_columns`
+
+- Default: 4
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of columns of one table in one query-triggered histogram collection. Columns with the lowest ratio of distinct values to rows are collected first.
+- Introduced in: -
+
+### `connector_query_trigger_histogram_max_ndv_ratio`
+
+- Default: 0.1
+- Type: Double
+- Unit: -
+- Is mutable: Yes
+- Description: A column whose number of distinct values is above this fraction of its table's rows is not collected by query-triggered histogram collection, because its most common values each hold about one row.
+- Introduced in: -
+
+### `connector_query_trigger_histogram_interval`
+
+- Default: 86400
+- Type: Long
+- Unit: Second
+- Is mutable: Yes
+- Description: How long a query-triggered histogram is kept before a query collects it again.
+- Introduced in: -
+
+### `connector_query_trigger_histogram_max_running_task_num`
+
+- Default: 2
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of query-triggered histogram collections running at the same time on the leader FE. These collections use their own queue and do not take the slots of `connector_table_query_trigger_analyze_max_running_task_num`.
+- Introduced in: -
+
+### `connector_query_trigger_histogram_max_pending_task_num`
+
+- Default: 100
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of tables waiting for a query-triggered histogram collection on the FE.
+- Introduced in: -
+
 ### `create_table_max_serial_replicas`
 
 - Default: 128
