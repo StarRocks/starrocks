@@ -1183,8 +1183,8 @@ StatusOr<ColumnPtr> geo_overlay(FunctionContext* context, const Columns& columns
         RETURN_IF_ERROR(WkbCodec::to_wkb(geometry, &wkb, WkbCoordinateSemantics::GEOMETRY_CARTESIAN));
         result.append(Slice(wkb));
     }
-    if (constant) return ConstColumn::create(result.build_nullable_column(), size);
-    return result.build_nullable_column();
+    if (constant) return ConstColumn::create(std::move(result).release_nullable_column(), size);
+    return std::move(result).release_nullable_column();
 }
 
 struct NativeGeoBufferState {
@@ -1236,8 +1236,8 @@ StatusOr<ColumnPtr> geo_buffer(FunctionContext* context, const Columns& columns)
         RETURN_IF_ERROR(WkbCodec::to_wkb(geometry, &wkb, WkbCoordinateSemantics::GEOMETRY_CARTESIAN));
         result.append(Slice(wkb));
     }
-    if (constant && size != 0) return ConstColumn::create(result.build_nullable_column(), size);
-    return result.build_nullable_column();
+    if (constant && size != 0) return ConstColumn::create(std::move(result).release_nullable_column(), size);
+    return std::move(result).release_nullable_column();
 }
 
 struct NativeGeoTopologySimplifyState {
@@ -1289,8 +1289,8 @@ StatusOr<ColumnPtr> geo_simplify(FunctionContext* context, const Columns& column
         ASSIGN_OR_RETURN(auto wkb, model->simplify(tolerance));
         result.append(Slice(wkb));
     }
-    if (constant && size != 0) return ConstColumn::create(result.build_nullable_column(), size);
-    return result.build_nullable_column();
+    if (constant && size != 0) return ConstColumn::create(std::move(result).release_nullable_column(), size);
+    return std::move(result).release_nullable_column();
 }
 
 bool is_valid_canonical_geography_point(Slice wkb) {
@@ -1329,8 +1329,8 @@ StatusOr<ColumnPtr> construct_geography(FunctionContext* context, const Columns&
             result.append(Slice(wkb));
         }
     }
-    if (constant) return ConstColumn::create(result.build_nullable_column(), size);
-    return result.build_nullable_column();
+    if (constant) return ConstColumn::create(std::move(result).release_nullable_column(), size);
+    return std::move(result).release_nullable_column();
 }
 
 template <LogicalType InputType>
@@ -1375,8 +1375,8 @@ StatusOr<ColumnPtr> construct_geometry(FunctionContext* context, const Columns& 
             result.append(Slice(wkb));
         }
     }
-    if (constant) return ConstColumn::create(result.build_nullable_column(), size);
-    return result.build_nullable_column();
+    if (constant) return ConstColumn::create(std::move(result).release_nullable_column(), size);
+    return std::move(result).release_nullable_column();
 }
 
 struct NativeGeoUnaryState {
@@ -1520,8 +1520,8 @@ StatusOr<ColumnPtr> geo_centroid(FunctionContext* context, const Columns& column
         RETURN_IF_ERROR(WkbCodec::to_wkb(point, &wkb, semantics));
         result.append(Slice(wkb));
     }
-    if (input.is_constant()) return ConstColumn::create(result.build_nullable_column(), size);
-    return result.build_nullable_column();
+    if (input.is_constant()) return ConstColumn::create(std::move(result).release_nullable_column(), size);
+    return std::move(result).release_nullable_column();
 }
 template <LogicalType OutputType, LogicalType GeoType>
 StatusOr<ColumnPtr> serialize_geo(const Columns& columns, bool text) {
@@ -2379,8 +2379,8 @@ StatusOr<ColumnPtr> GeoFunctions::st_geometry_set_srid(FunctionContext* context,
         // Re-tag the existing WKB; ST_SetSRID never changes its coordinate bytes.
         result.append(input.value(row));
     }
-    if (constant) return ConstColumn::create(result.build_nullable_column(), size);
-    return result.build_nullable_column();
+    if (constant) return ConstColumn::create(std::move(result).release_nullable_column(), size);
+    return std::move(result).release_nullable_column();
 }
 
 StatusOr<ColumnPtr> GeoFunctions::st_geometry_transform(FunctionContext* context, const Columns& columns) {
@@ -2416,8 +2416,8 @@ StatusOr<ColumnPtr> GeoFunctions::st_geometry_transform(FunctionContext* context
         RETURN_IF_ERROR(WkbCodec::to_wkb(geometry, &wkb, WkbCoordinateSemantics::GEOMETRY_CARTESIAN));
         result.append(Slice(wkb));
     }
-    if (constant) return ConstColumn::create(result.build_nullable_column(), size);
-    return result.build_nullable_column();
+    if (constant) return ConstColumn::create(std::move(result).release_nullable_column(), size);
+    return std::move(result).release_nullable_column();
 }
 
 Status GeoFunctions::native_geo_buffer_prepare(FunctionContext* context, FunctionContext::FunctionStateScope scope) {
