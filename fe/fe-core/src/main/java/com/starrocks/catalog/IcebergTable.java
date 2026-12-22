@@ -31,6 +31,7 @@ import com.starrocks.connector.iceberg.IcebergApiConverter;
 import com.starrocks.connector.iceberg.IcebergCatalogType;
 import com.starrocks.connector.iceberg.IcebergPartitionSourceRanges;
 import com.starrocks.connector.iceberg.IcebergTableOperation;
+import com.starrocks.connector.iceberg.ScalarOperatorToIcebergExpr;
 import com.starrocks.connector.iceberg.cost.IcebergMetricsReporter;
 import com.starrocks.connector.iceberg.procedure.AddEqualityDeleteFilesProcedure;
 import com.starrocks.connector.iceberg.procedure.AddFilesProcedure;
@@ -62,6 +63,9 @@ import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.SlotRef;
+import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
+import com.starrocks.sql.optimizer.rewrite.FunctionPreimage;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatisticsPreimages;
 import com.starrocks.thrift.TBucketFunction;
 import com.starrocks.thrift.TColumn;
 import com.starrocks.thrift.TCompressedPartitionMap;
@@ -94,6 +98,7 @@ import org.apache.thrift.TSerializer;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashSet;
@@ -102,6 +107,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalDouble;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
@@ -868,6 +874,86 @@ public class IcebergTable extends Table {
     @Override
     public boolean isSupported() {
         return true;
+    }
+
+    // its statistics source reports the conjuncts it counted with
+    @Override
+    public boolean reportsCountedConjuncts() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsHistogramStatistics() {
+        return true;
+    }
+
+    // a scheduled external job runs every non-FULL type as a SAMPLE column statistics job: an Iceberg histogram is
+    // collected by a manual ANALYZE only
+    @Override
+    public boolean supportsScheduledHistogramJob() {
+        return false;
+    }
+
+    // the snapshot summary's record count, instead of listing every partition
+    @Override
+    public OptionalDouble metadataRowCountForSampling() {
+        try {
+            return OptionalDouble.of(Double.parseDouble(getStatsCollectMetadata().getOrDefault("total_rows", "0")));
+        } catch (NumberFormatException e) {
+            return OptionalDouble.of(0);
+        }
+    }
+
+    // the statistics keep an Iceberg partition name as it is listed
+    @Override
+    public boolean keepsListedPartitionNames() {
+        return true;
+    }
+
+    @Override
+    public Collection<String> partitionNullValues() {
+        return Collections.singleton(IcebergApiConverter.PARTITION_NULL_VALUE);
+    }
+
+    // Only a column used as an IDENTITY-transform partition field qualifies; a composite spec is fine, as every row
+    // of a partition still shares the value of each identity field. A non-identity transform (year/month/day/hour/
+    // bucket/truncate) maps many raw values to one partition value, and a spec-evolved table may hold partitions
+    // written under a spec that does not carry the column as an identity field at all.
+    @Override
+    public boolean isIdentityPartitionColumn(String columnName) {
+        if (isUnPartitioned() || hasPartitionTransformedEvolution()) {
+            return false;
+        }
+        PartitionField field = getPartitionField(columnName);
+        return field != null && field.transform().isIdentity();
+    }
+
+    // the references to an Iceberg table in one query read the same snapshot
+    @Override
+    public boolean pinsSnapshotAcrossScans() {
+        return true;
+    }
+
+    // a capped scan can pick a size-aware weighted sample (IcebergMetadata#pickWeightedSampleTasks)
+    @Override
+    public boolean supportsWeightedStatisticsSample() {
+        return true;
+    }
+
+    // the preimages Iceberg file skipping prunes with
+    @Override
+    public ScanStatisticsPreimages statisticsPreimages() {
+        org.apache.iceberg.Table nativeTable = getNativeTable();
+        if (nativeTable == null) {
+            return null;
+        }
+        FunctionPreimage.ColumnResolver resolver =
+                ScalarOperatorToIcebergExpr.preimageResolver(nativeTable.schema().asStruct());
+        return ScanStatisticsPreimages.of(
+                conjuncts -> ExternalScanPredicates.forFileSkipping(ExternalScanPredicates.Connector.ICEBERG,
+                        conjuncts, resolver),
+                conjuncts -> ExternalScanPredicates.jointForFileSkipping(
+                        ExternalScanPredicates.Connector.ICEBERG, conjuncts, resolver));
     }
 
     // its statistics scans honor the connector_table_analyze_scan_* caps

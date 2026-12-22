@@ -14,27 +14,24 @@
 
 package com.starrocks.sql.optimizer.statistics.scan;
 
+<<<<<<< HEAD
 import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.HudiTable;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.PaimonTable;
+=======
+>>>>>>> bea8a14256e... [Refactor][RB-1306] Replace table-type checks in statistics with table capabilities and per-connector collect traits (#74850)
 import com.starrocks.catalog.Table;
-import com.starrocks.connector.delta.DeltaLakePreimagePredicates;
-import com.starrocks.connector.iceberg.ScalarOperatorToIcebergExpr;
-import com.starrocks.connector.paimon.PaimonPartitionPredicates;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
-import com.starrocks.sql.optimizer.rewrite.FunctionPreimage;
-import io.delta.kernel.internal.actions.Metadata;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Function;
 
 /**
  * The scan predicate as the statistics of an Iceberg, Delta Lake or Paimon scan use it. A function predicate with a
@@ -70,7 +67,7 @@ public final class ScanStatisticsPredicates {
             return null;
         }
         List<ScalarOperator> conjuncts = Utils.extractConjuncts(predicate);
-        if (excludesDerivedRanges(table)) {
+        if (table.reportsCountedConjuncts()) {
             List<ScalarOperator> withoutDerived = conjuncts.stream()
                     .filter(conjunct -> !conjunct.isFromPredicateRangeDerive()).toList();
             if (withoutDerived.size() != conjuncts.size()) {
@@ -81,7 +78,7 @@ public final class ScanStatisticsPredicates {
                 }
             }
         }
-        Preimages preimages = preimages(table);
+        ScanStatisticsPreimages preimages = preimages(table);
         if (preimages == null) {
             return predicate;
         }
@@ -116,7 +113,7 @@ public final class ScanStatisticsPredicates {
     }
 
     // What a conjunct not in a group is estimated as: its own preimage; empty to keep it as it is (month(c) = 3 alone).
-    private static List<ScalarOperator> own(Preimages preimages, ScalarOperator conjunct) {
+    private static List<ScalarOperator> own(ScanStatisticsPreimages preimages, ScalarOperator conjunct) {
         if (conjunct.getChildren().isEmpty() || !(conjunct.getChild(0) instanceof CallOperator)) {
             return List.of();
         }
@@ -129,6 +126,7 @@ public final class ScanStatisticsPredicates {
         }
     }
 
+<<<<<<< HEAD
     // Whether the statistics of a scan of `table` come from a source that reports the conjuncts it counted with.
     private static boolean excludesDerivedRanges(Table table) {
         return table instanceof IcebergTable || table instanceof DeltaLakeTable || table instanceof PaimonTable
@@ -158,44 +156,16 @@ public final class ScanStatisticsPredicates {
         };
     }
 
+=======
+>>>>>>> bea8a14256e... [Refactor][RB-1306] Replace table-type checks in statistics with table capabilities and per-connector collect traits (#74850)
     // The preimages of the connector of `table`, as it prunes with them; null for a table whose statistics take the
     // predicate as it is.
-    private static Preimages preimages(Table table) {
+    private static ScanStatisticsPreimages preimages(Table table) {
         try {
-            if (table instanceof IcebergTable icebergTable) {
-                org.apache.iceberg.Table nativeTable = icebergTable.getNativeTable();
-                if (nativeTable == null) {
-                    return null;
-                }
-                FunctionPreimage.ColumnResolver resolver =
-                        ScalarOperatorToIcebergExpr.preimageResolver(nativeTable.schema().asStruct());
-                return preimages(
-                        conjuncts -> ExternalScanPredicates.forFileSkipping(ExternalScanPredicates.Connector.ICEBERG,
-                                conjuncts, resolver),
-                        conjuncts -> ExternalScanPredicates.jointForFileSkipping(
-                                ExternalScanPredicates.Connector.ICEBERG, conjuncts, resolver));
-            }
-            if (table instanceof DeltaLakeTable deltaLakeTable) {
-                Metadata metadata = deltaLakeTable.getDeltaMetadata();
-                if (metadata == null) {
-                    return null;
-                }
-                return preimages(
-                        conjuncts -> DeltaLakePreimagePredicates.forFileSkipping(conjuncts, metadata.getSchema()),
-                        conjuncts -> DeltaLakePreimagePredicates.jointForFileSkipping(conjuncts, metadata.getSchema()));
-            }
-            if (table instanceof PaimonTable paimonTable) {
-                org.apache.paimon.table.Table nativeTable = paimonTable.getNativeTable();
-                if (nativeTable == null) {
-                    return null;
-                }
-                return preimages(conjuncts -> PaimonPartitionPredicates.preimages(nativeTable, conjuncts),
-                        conjuncts -> PaimonPartitionPredicates.jointPreimages(nativeTable, conjuncts));
-            }
+            return table.statisticsPreimages();
         } catch (RuntimeException e) {
             // the table's schema could not be read: the statistics take the predicate as it is
             return null;
         }
-        return null;
     }
 }
