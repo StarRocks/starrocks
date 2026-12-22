@@ -16,4 +16,6 @@ select get_query_profile('${qid}') like '%Query State: Error%';
 [UC]select /*+ SET_VAR(query_timeout=1) */ sleep(3) from t0;
 [UC]qid=select last_query_id();
 select get_query_profile('${qid}') like '%Query State: Error%';
-drop database db_${uuid0} force;
+CLEANUP {
+    drop database if exists db_${uuid0} force;
+} END CLEANUP

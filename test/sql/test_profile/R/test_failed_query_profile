@@ -38,6 +38,6 @@ select get_query_profile('${qid}') like '%Query State: Error%';
 -- result:
 1
 -- !result
-drop database db_${uuid0} force;
--- result:
--- !result
+CLEANUP {
+    drop database if exists db_${uuid0} force;
+} END CLEANUP
