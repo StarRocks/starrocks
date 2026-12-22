@@ -14,10 +14,11 @@
 
 package com.starrocks.sql.optimizer.rule.transformation;
 
+import com.starrocks.analysis.BinaryType;
+import com.starrocks.analysis.Expr;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
-import com.starrocks.sql.ast.expression.BinaryType;
-import com.starrocks.sql.ast.expression.ExprUtils;
+import com.starrocks.catalog.Type;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.OptimizerFactory;
@@ -35,8 +36,6 @@ import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.task.TaskContext;
 import com.starrocks.sql.plan.PlanTestBase;
-import com.starrocks.type.IntegerType;
-import com.starrocks.type.Type;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -49,9 +48,9 @@ import java.util.Map;
 public class AggregateRewriteKeepPredicateTest extends PlanTestBase {
 
     private static CallOperator sum(ColumnRefOperator arg) {
-        Function fn = ExprUtils.getBuiltinFunction(FunctionSet.SUM, new Type[] {IntegerType.BIGINT},
+        Function fn = Expr.getBuiltinFunction(FunctionSet.SUM, new Type[] {Type.BIGINT},
                 Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF);
-        return new CallOperator(FunctionSet.SUM, IntegerType.BIGINT, List.of(arg), fn);
+        return new CallOperator(FunctionSet.SUM, Type.BIGINT, List.of(arg), fn);
     }
 
     private static OptimizerContext context(ColumnRefFactory factory) {
@@ -64,16 +63,16 @@ public class AggregateRewriteKeepPredicateTest extends PlanTestBase {
     @Test
     public void testDuplicateAggregateKeepsPredicateAndLimit() {
         ColumnRefFactory factory = new ColumnRefFactory();
-        ColumnRefOperator g = factory.create("g", IntegerType.INT, true);
-        ColumnRefOperator v = factory.create("v", IntegerType.BIGINT, true);
-        ColumnRefOperator sum1 = factory.create("sum1", IntegerType.BIGINT, true);
-        ColumnRefOperator sum2 = factory.create("sum2", IntegerType.BIGINT, true);
+        ColumnRefOperator g = factory.create("g", Type.INT, true);
+        ColumnRefOperator v = factory.create("v", Type.BIGINT, true);
+        ColumnRefOperator sum1 = factory.create("sum1", Type.BIGINT, true);
+        ColumnRefOperator sum2 = factory.create("sum2", Type.BIGINT, true);
 
         Map<ColumnRefOperator, CallOperator> aggregations = new LinkedHashMap<>();
         aggregations.put(sum1, sum(v));
         aggregations.put(sum2, sum(v));
         ScalarOperator having = new BinaryPredicateOperator(BinaryType.GT,
-                new CallOperator(FunctionSet.ADD, IntegerType.BIGINT, List.of(sum1, sum2)),
+                new CallOperator(FunctionSet.ADD, Type.BIGINT, List.of(sum1, sum2)),
                 ConstantOperator.createBigint(10));
         LogicalAggregationOperator agg = LogicalAggregationOperator.builder()
                 .setType(AggType.GLOBAL)
@@ -104,13 +103,13 @@ public class AggregateRewriteKeepPredicateTest extends PlanTestBase {
     @Test
     public void testSumByAssociativeKeepsPredicateAndLimit() {
         ColumnRefFactory factory = new ColumnRefFactory();
-        ColumnRefOperator v = factory.create("v", IntegerType.BIGINT, true);
-        ColumnRefOperator expr = factory.create("expr", IntegerType.BIGINT, true);
-        ColumnRefOperator sum1 = factory.create("sum1", IntegerType.BIGINT, true);
+        ColumnRefOperator v = factory.create("v", Type.BIGINT, true);
+        ColumnRefOperator expr = factory.create("expr", Type.BIGINT, true);
+        ColumnRefOperator sum1 = factory.create("sum1", Type.BIGINT, true);
 
-        Function addFn = ExprUtils.getBuiltinFunction(FunctionSet.ADD,
-                new Type[] {IntegerType.BIGINT, IntegerType.BIGINT}, Function.CompareMode.IS_IDENTICAL);
-        CallOperator add = new CallOperator(FunctionSet.ADD, IntegerType.BIGINT,
+        Function addFn = Expr.getBuiltinFunction(FunctionSet.ADD,
+                new Type[] {Type.BIGINT, Type.BIGINT}, Function.CompareMode.IS_IDENTICAL);
+        CallOperator add = new CallOperator(FunctionSet.ADD, Type.BIGINT,
                 List.of(v, ConstantOperator.createBigint(1)), addFn);
         Map<ColumnRefOperator, ScalarOperator> preAggProjections = new LinkedHashMap<>();
         preAggProjections.put(expr, add);
