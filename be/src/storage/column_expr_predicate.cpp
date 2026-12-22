@@ -32,7 +32,9 @@ std::optional<InvertedIndexQueryType> choose_inverted_index_query_type(bool vali
     // fall back to the canonical LIKE engine (correct, just not accelerated): the
     // builtin index could match '_' with a custom matcher, but CLucene WildcardQuery
     // has no escape and can't faithfully handle a literal '?'/'*'.
-    if (valid_like && pattern.find('_') != std::string_view::npos) {
+    // Neither index implements LIKE's escape character either: '\%' is a literal '%' for LIKE, but the index reads
+    // a literal backslash and a wildcard, so a pattern with a backslash falls back as well.
+    if (valid_like && pattern.find_first_of("_\\") != std::string_view::npos) {
         return std::nullopt;
     }
     bool has_wildcard = pattern.find('%') != std::string_view::npos;
@@ -357,7 +359,7 @@ Status ColumnExprPredicate::seek_inverted_index(const std::string& column_name, 
 
         auto query_type_opt = choose_inverted_index_query_type(valid_like, valid_match, expr->op(), str_v);
         if (!query_type_opt) {
-            // A LIKE pattern containing '_' is not pushed down (see
+            // A LIKE pattern containing '_' or a backslash is not pushed down (see
             // choose_inverted_index_query_type); fall back to the canonical LIKE engine.
             return Status::NotSupported("LIKE pattern is not pushed down to the inverted index");
         }
