@@ -336,6 +336,26 @@ Stream Load では、SHOW LOAD ステートメントを使用してロードジ�
 
 Stream Load では、ロードジョブをキャンセルすることはできません。ロードジョブがタイムアウトしたりエラーが発生した場合、StarRocks は自動的にジョブをキャンセルします。
 
+### ネイティブ GEO 値のロード（実験的）
+
+分離されたテストクラスターで、各 FE の起動前にその `fe.conf` に `enable_experimental_geo_table=true` を設定します。`geo_demo` というテストデータベースに、NULL を許容するスカラー GEO 値列を持つ Duplicate Key テーブルを作成します。 `columns` ヘッダーで `raw_g` と `raw_p` をテキストとして読み込み、両方の GEO 値を明示的に構築します。CSV の例では WKT を使い、JSON の例では 16 進数でエンコードした WKB を使います。
+
+```sql
+CREATE TABLE geo_demo.places (id INT NOT NULL, g GEOGRAPHY NULL, p GEOMETRY('EPSG:3857') NULL)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+```
+
+```bash
+curl --location-trusted -u root: -X PUT -H 'Expect: 100-continue' -H 'format: csv' -H 'column_separator: |' \
+  -H "columns: id,raw_g,raw_p,g=ST_GeogFromText(raw_g),p=ST_GeomFromText(raw_p,'EPSG:3857')" \
+  --data-binary '1|POINT (1 2)|POINT (1 2)' http://127.0.0.1:8030/api/geo_demo/places/_stream_load
+curl --location-trusted -u root: -X PUT -H 'Expect: 100-continue' -H 'format: json' \
+  -H "columns: id,raw_g,raw_p,g=ST_GeogFromWKB(to_binary(raw_g,'hex'),4326),p=ST_GeomFromWKB(to_binary(raw_p,'hex'),'EPSG:3857')" \
+  --data-binary '{"id":2,"raw_g":"0101000000000000000000f03f0000000000000040","raw_p":"0101000000000000000000f03f0000000000000040"}' http://127.0.0.1:8030/api/geo_demo/places/_stream_load
+```
+
+CSV の `\N` や JSON の `null` は SQL `NULL` になります。`POINT EMPTY` は NULL ではない空間値です。不正な WKT やデコード済み WKB に対しても、これらのコンストラクターは SQL `NULL` を返します。`strict_mode: true` でも、マッピング式が返す `NULL` は NULL を許容する GEO 列に書き込めます。`max_filter_ratio` はロード時に除外された行を数えるので、`max_filter_ratio: 0` でもこの結果は書き込めます。
+
 ### パラメータ設定
 
 このセクションでは、Stream Load 方法を選択した場合に設定する必要があるいくつかのシステムパラメータについて説明します。これらのパラメータ設定は、すべての Stream Load ジョブに適用されます。
