@@ -3621,13 +3621,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = ENABLE_READ_ICEBERG_PUFFIN_NDV)
     private boolean enableReadIcebergPuffinNdv = true;
 
-    @VarAttr(name = ENABLE_ICEBERG_COLUMN_STATISTICS)
+    // Deprecated: the statistics of an Iceberg scan no longer depend on it. Kept, and ignored, so that `SET` of it
+    // still succeeds.
+    @VarAttr(name = ENABLE_ICEBERG_COLUMN_STATISTICS, flag = VariableMgr.INVISIBLE)
     private boolean enableIcebergColumnStatistics = false;
 
-    // Count the rows of an Iceberg scan from table-level metadata (a background partition summary, else the manifest
-    // list), each partition conjunct owned by the count or left to the optimizer. Off, the scan is planned from
-    // ANALYZE statistics, else the manifest-list row count.
-    @VarAttr(name = ENABLE_ICEBERG_METADATA_COUNT)
+    // Deprecated: an Iceberg scan always counts its rows from table-level metadata first. Kept, and ignored, so that
+    // `SET` of it still succeeds.
+    @VarAttr(name = ENABLE_ICEBERG_METADATA_COUNT, flag = VariableMgr.INVISIBLE)
     private boolean enableIcebergMetadataCount = true;
 
     @VarAttr(name = ENABLE_READ_ICEBERG_EQUALITY_DELETE_WITH_PARTITION_EVOLUTION)
@@ -3822,18 +3823,6 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.disableTableStatsFromMetadataForSingleTable = value;
     }
 
-    public boolean enableIcebergColumnStatistics() {
-        return enableIcebergColumnStatistics;
-    }
-
-    public boolean enableIcebergMetadataCount() {
-        return enableIcebergMetadataCount;
-    }
-
-    public void setEnableIcebergMetadataCount(boolean enableIcebergMetadataCount) {
-        this.enableIcebergMetadataCount = enableIcebergMetadataCount;
-    }
-
     public boolean enableReadIcebergEqDeleteWithPartitionEvolution() {
         return enableReadIcebergEqDeleteWithPartitionEvolution;
     }
@@ -3896,10 +3885,6 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableDeltaLakeColumnStatistics(boolean enableDeltaLakeColumnStatistics) {
         this.enableDeltaLakeColumnStatistics = enableDeltaLakeColumnStatistics;
-    }
-
-    public void setEnableIcebergColumnStatistics(boolean enableIcebergColumnStatistics) {
-        this.enableIcebergColumnStatistics = enableIcebergColumnStatistics;
     }
 
     public boolean isEnableQueryTriggerAnalyze() {

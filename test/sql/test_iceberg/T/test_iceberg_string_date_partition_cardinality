@@ -34,7 +34,6 @@ insert into t_card select generate_series, '2020-06-14' from table(generate_seri
 insert into t_card select generate_series, '2020-06-22' from table(generate_series(1, 23));
 insert into t_card select generate_series, '2020-01-02' from table(generate_series(1, 5));
 
-set enable_iceberg_column_statistics = false;
 set disable_table_stats_from_metadata_for_single_table = false;
 set enable_query_trigger_analyze = false;
 
