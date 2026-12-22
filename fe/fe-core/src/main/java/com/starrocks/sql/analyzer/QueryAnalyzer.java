@@ -1707,7 +1707,22 @@ public class QueryAnalyzer {
                 return;
             }
             List<Expr> outputExpressions = query.getOutputExpression();
-            for (OrderByElement orderByElement : query.getOrderBy()) {
+            List<OrderByElement> orderByElements = query.getOrderBy();
+            if (orderByElements.stream().anyMatch(OrderByElement::isOrderByAll)) {
+                // ORDER BY ALL is ORDER BY 1, ..., n over the output columns, as SelectAnalyzer expands it for a SELECT
+                if (orderByElements.size() > 1) {
+                    throw new SemanticException("ORDER BY ALL cannot be used with other ORDER BY elements",
+                            orderByElements.get(0).getPos());
+                }
+                OrderByElement all = orderByElements.get(0);
+                orderByElements = new ArrayList<>();
+                for (int i = 1; i <= outputExpressions.size(); i++) {
+                    orderByElements.add(new OrderByElement(new IntLiteral(i, all.getPos()), all.getIsAsc(),
+                            all.getNullsFirstParam(), all.getPos()));
+                }
+                query.setOrderBy(orderByElements);
+            }
+            for (OrderByElement orderByElement : orderByElements) {
                 Expr expression = orderByElement.getExpr();
                 AnalyzerUtils.verifyNoGroupingFunctions(expression, "ORDER BY");
                 // like the ORDER BY of a SELECT: this ORDER BY is translated without a plan to attach a subquery to
