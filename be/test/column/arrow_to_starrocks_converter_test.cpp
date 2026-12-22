@@ -2784,7 +2784,9 @@ PARALLEL_TEST(ArrowConverterTest, test_string_max_length_override) {
     ASSERT_EQ(filter[0], 1);
     ASSERT_EQ(char_col->get_slice(0).to_string(), values[0]);
 
-    // VARBINARY must ignore string_max_length and keep current_type_length.
+    // VARBINARY must ignore string_max_length and keep current_type_length when explicitly set,
+    // while using binary_default_max_length when current_type_length is unbounded (0).
+    ctx.binary_default_max_length = std::numeric_limits<int32_t>::max();
     TypeDescriptor bin_type = TYPE_VARBINARY_DESC;
     bin_type.len = 2;
     ctx.set_current_column("bin_col", bin_type);
@@ -2797,6 +2799,20 @@ PARALLEL_TEST(ArrowConverterTest, test_string_max_length_override) {
     ASSERT_EQ(bin_filter[0], 0);
     ASSERT_EQ(bin_filter[1], 1);
     ASSERT_EQ(bin_col->get_slice(1).to_string(), "ab");
+
+    // Unbounded VARBINARY (len = -1 -> current_type_length = 0) falls back to binary_default_max_length.
+    ctx.set_current_column("unbounded_bin_col", TypeDescriptor(TYPE_VARBINARY));
+    const std::string large_bytes(static_cast<size_t>(TypeDescriptor::MAX_VARCHAR_LENGTH) + 1, 'z');
+    arrow::BinaryBuilder large_bin_builder;
+    ASSERT_TRUE(large_bin_builder.Append(large_bytes).ok());
+    std::shared_ptr<arrow::Array> large_bin_array;
+    ASSERT_TRUE(large_bin_builder.Finish(&large_bin_array).ok());
+    auto large_bin_col = BinaryColumn::create();
+    Filter large_bin_filter(1, 1);
+    ASSERT_STATUS_OK(
+            bin_conv(large_bin_array.get(), 0, 1, large_bin_col.get(), 0, nullptr, &large_bin_filter, &ctx, nullptr));
+    ASSERT_EQ(large_bin_filter[0], 1);
+    ASSERT_EQ(large_bin_col->get_slice(0).to_string(), large_bytes);
 }
 
 // Coverage for the Parquet rejected-record anchor lambda (the consumer of

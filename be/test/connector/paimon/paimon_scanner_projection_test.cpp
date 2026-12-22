@@ -320,6 +320,82 @@ TEST_F(PaimonScannerProjectionTest, nested_varchar_preserves_large_external_valu
     ASSERT_EQ(large_text, entries.begin()->second.get_slice().to_string());
 }
 
+TEST_F(PaimonScannerProjectionTest, unbounded_varbinary_preserves_large_top_level_and_nested_values) {
+    const std::string large_bytes(static_cast<size_t>(TypeDescriptor::MAX_VARCHAR_LENGTH) + 1, 'x');
+    TypeDescriptor unbounded_binary(TYPE_VARBINARY);
+    ASSERT_EQ(-1, unbounded_binary.len);
+
+    // Top-level Paimon BYTES/VARBINARY (len == -1) preserves values > 1 MiB.
+    {
+        arrow::BinaryBuilder builder;
+        ASSERT_TRUE(builder.Append(large_bytes).ok());
+        std::shared_ptr<arrow::Array> array;
+        ASSERT_TRUE(builder.Finish(&array).ok());
+
+        SlotDescriptor slot(1, "v", unbounded_binary);
+        HdfsScannerContext context;
+        PaimonScanner scanner;
+        prepare(&scanner, &context, &slot, arrow::binary(), array);
+        ChunkPtr chunk;
+        ASSERT_TRUE(scanner.do_get_next(nullptr, &chunk).ok());
+        ASSERT_EQ(1, chunk->num_rows());
+        ASSERT_EQ(large_bytes, chunk->get_column_by_slot_id(1)->get(0).get_slice().to_string());
+    }
+
+    // Nested STRUCT/ARRAY/MAP with Paimon BYTES/VARBINARY preserves values > 1 MiB.
+    {
+        auto bin_field_builder = std::make_shared<arrow::BinaryBuilder>();
+        ASSERT_TRUE(bin_field_builder->Append(large_bytes).ok());
+
+        auto list_elem_builder = std::make_shared<arrow::BinaryBuilder>();
+        auto list_builder = std::make_shared<arrow::ListBuilder>(arrow::default_memory_pool(), list_elem_builder);
+        ASSERT_TRUE(list_builder->Append().ok());
+        ASSERT_TRUE(list_elem_builder->Append(large_bytes).ok());
+
+        auto map_key_builder = std::make_shared<arrow::BinaryBuilder>();
+        auto map_val_builder = std::make_shared<arrow::BinaryBuilder>();
+        auto map_builder =
+                std::make_shared<arrow::MapBuilder>(arrow::default_memory_pool(), map_key_builder, map_val_builder);
+        ASSERT_TRUE(map_builder->Append().ok());
+        ASSERT_TRUE(map_key_builder->Append(large_bytes).ok());
+        ASSERT_TRUE(map_val_builder->Append(large_bytes).ok());
+
+        auto type = arrow::struct_({arrow::field("s", arrow::binary()), arrow::field("a", arrow::list(arrow::binary())),
+                                    arrow::field("m", arrow::map(arrow::binary(), arrow::binary()))});
+        arrow::StructBuilder struct_builder(type, arrow::default_memory_pool(),
+                                            {bin_field_builder, list_builder, map_builder});
+        ASSERT_TRUE(struct_builder.Append().ok());
+        std::shared_ptr<arrow::Array> array;
+        ASSERT_TRUE(struct_builder.Finish(&array).ok());
+
+        TypeDescriptor projected_list(TYPE_ARRAY);
+        projected_list.children = {unbounded_binary};
+        TypeDescriptor projected_map(TYPE_MAP);
+        projected_map.children = {unbounded_binary, unbounded_binary};
+        TypeDescriptor projected(TYPE_STRUCT);
+        projected.field_names = {"s", "a", "m"};
+        projected.children = {unbounded_binary, projected_list, projected_map};
+
+        SlotDescriptor slot(1, "v", projected);
+        HdfsScannerContext context;
+        PaimonScanner scanner;
+        prepare(&scanner, &context, &slot, type, array);
+
+        ChunkPtr chunk;
+        ASSERT_TRUE(scanner.do_get_next(nullptr, &chunk).ok());
+        ASSERT_EQ(1, chunk->num_rows());
+        const auto row = chunk->get_column_by_slot_id(1)->get(0).get_struct();
+        ASSERT_EQ(large_bytes, row[0].get_slice().to_string());
+        const auto elements = row[1].get_array();
+        ASSERT_EQ(1, elements.size());
+        ASSERT_EQ(large_bytes, elements[0].get_slice().to_string());
+        const auto entries = row[2].get_map();
+        ASSERT_EQ(1, entries.size());
+        ASSERT_EQ(large_bytes, std::get<Slice>(entries.begin()->first).to_string());
+        ASSERT_EQ(large_bytes, entries.begin()->second.get_slice().to_string());
+    }
+}
+
 TEST_F(PaimonScannerProjectionTest, binary_bounds_remain_in_bytes) {
     TypeDescriptor binary = TYPE_VARBINARY_DESC;
     binary.len = 2;

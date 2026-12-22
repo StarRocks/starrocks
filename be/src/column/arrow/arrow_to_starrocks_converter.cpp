@@ -256,6 +256,11 @@ static inline size_t resolve_binary_max_length(const ArrowConvertContext* ctx) {
     if (ctx != nullptr && ctx->current_type_length > 0) {
         return ctx->current_type_length;
     }
+    if constexpr (LT == TYPE_VARBINARY) {
+        if (ctx != nullptr && ctx->binary_default_max_length > 0) {
+            return ctx->binary_default_max_length;
+        }
+    }
     return binary_max_length<LT>;
 }
 
