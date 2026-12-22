@@ -438,6 +438,8 @@ public class OlapTableTest {
         Database db = UnitTestUtil.createDb(1, 2, 3, 4, 5, 6, 7, KeysType.AGG_KEYS);
         OlapTable live = (OlapTable) db.getTable(UnitTestUtil.TABLE_NAME);
         PhysicalPartition physical = live.getPhysicalPartitions().iterator().next();
+        // Loaded once: a never-loaded partition does not count toward the copy's newest time (the global dict clock).
+        physical.updateVisibleVersion(physical.getVisibleVersion() + 1, physical.getVisibleVersionTime());
         long copiedAt = physical.getVisibleVersion();
         long copiedTime = physical.getVisibleVersionTime();
 
