@@ -277,6 +277,7 @@ public class SubmitTaskStmtTest extends MVTestBase {
         connectContext.executeSql("CREATE USER 'test2' IDENTIFIED BY ''");
         connectContext.executeSql("GRANT all on DATABASE test to test2");
         connectContext.executeSql("GRANT all on test.* to test2");
+        connectContext.executeSql("GRANT CREATE TASK on SYSTEM to test2");
         connectContext.executeSql("EXECUTE AS test2 WITH NO REVERT");
         connectContext.executeSql(("submit task task_with_user as create table t_tmp as select * from test.tbl1"));
         Assertions.assertEquals("test2", tm.getTask("task_with_user").getCreateUser());

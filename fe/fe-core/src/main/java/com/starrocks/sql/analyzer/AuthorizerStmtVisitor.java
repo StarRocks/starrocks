@@ -138,6 +138,7 @@ import com.starrocks.sql.ast.DropSnapshotStmt;
 import com.starrocks.sql.ast.DropStatsStmt;
 import com.starrocks.sql.ast.DropStorageVolumeStmt;
 import com.starrocks.sql.ast.DropTableStmt;
+import com.starrocks.sql.ast.DropTaskStmt;
 import com.starrocks.sql.ast.DropUserStmt;
 import com.starrocks.sql.ast.ExecuteAsStmt;
 import com.starrocks.sql.ast.ExecuteScriptStmt;
@@ -2388,6 +2389,7 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
 
     @Override
     public Void visitSubmitTaskStatement(SubmitTaskStmt statement, ConnectContext context) {
+        checkTaskSystemPrivilege(context, PrivilegeType.CREATE_TASK);
         if (statement.getCreateTableAsSelectStmt() != null) {
             visitCreateTableAsSelectStatement(statement.getCreateTableAsSelectStmt(), context);
         } else if (statement.getDataCacheSelectStmt() != null) {
@@ -2396,6 +2398,22 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
             visitInsertStatement(statement.getInsertStmt(), context);
         }
         return null;
+    }
+
+    @Override
+    public Void visitDropTaskStmt(DropTaskStmt statement, ConnectContext context) {
+        checkTaskSystemPrivilege(context, PrivilegeType.DROP_TASK);
+        return null;
+    }
+
+    private void checkTaskSystemPrivilege(ConnectContext context, PrivilegeType privilege) {
+        try {
+            Authorizer.checkSystemAction(context, privilege);
+        } catch (AccessDeniedException e) {
+            AccessDeniedException.reportAccessDenied(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME,
+                    context.getCurrentUserIdentity(), context.getCurrentRoleIds(),
+                    privilege.name(), ObjectType.SYSTEM.name(), null);
+        }
     }
 
     @Override
