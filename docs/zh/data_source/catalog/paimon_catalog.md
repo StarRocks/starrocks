@@ -873,7 +873,7 @@ SELECT 2, 'two';
 主键表还支持 `UPDATE` 和 `DELETE`：
 
 - `UPDATE <table_name> SET <col> = <expr> [, ...] WHERE <condition>` 更新主键表中满足条件的行（支持 `WITH` CTE）。必须指定 `WHERE` 子句，且不允许更新主键列、分区列、分桶列或 `sequence.field` 列；暂不支持 `FROM` 子句、Unified Catalog 目标、设置了 `deletion-vectors.enabled = true` 或 `rowkind.field` 的表，以及包含精度大于 6 的 `TIMESTAMP` 或 `TIMESTAMP_LTZ` 列的表。
-- `DELETE FROM <table_name> [WHERE <condition>]` 删除主键表中满足条件的行。当省略 `WHERE` 子句，或 `WHERE` 子句仅由 `AND` 连接的 `partition_col = literal` 分区等值谓词组成（且未启用 `delete.force-produce-changelog`）时，StarRocks 会直接执行元数据级整表或分区清空；否则写入行级删除记录。暂不支持 `PARTITION (...)`、`USING`、`WITH` 子句，以及设置了 `ignore-delete = true` 的表；此外，当主键列或 `sequence.field` 包含精度大于 6 的 `TIMESTAMP` 或 `TIMESTAMP_LTZ` 时，不支持行级 `DELETE`（元数据级整表及分区删除不受影响）。
+- `DELETE FROM <table_name> [WHERE <condition>]` 删除主键表中满足条件的行。当省略 `WHERE` 子句，或 `WHERE` 子句仅由 `AND` 连接的 `partition_col = literal` 分区等值谓词组成（且未启用 `delete.force-produce-changelog`）时，StarRocks 会直接执行元数据级整表或分区清空；否则写入行级删除记录。暂不支持 `PARTITION (...)`、`USING`、`WITH` 子句，以及设置了 `ignore-delete = true` 的表；此外，对于设置了 `deletion-vectors.enabled = true` 的表，或主键列 / `sequence.field` 包含精度大于 6 的 `TIMESTAMP` 或 `TIMESTAMP_LTZ` 的表，不支持行级 `DELETE`（元数据级整表及分区删除不受影响）。
 
 ```sql
 UPDATE paimon_catalog_fs.ddl_demo.pk_demo
