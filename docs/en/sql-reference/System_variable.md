@@ -853,6 +853,11 @@ Default value: `true`, which means global RF is enabled. If this feature is disa
 * **Default**: false, which means this feature is disabled.
 * **Introduced in**: v3.1.4
 
+### hive_partition_topn_threshold
+
+* **Default**: `0` (disabled).
+* **Description**: Maximum positive LIMIT for a direct Hive scan ordered by a single partition column without filters or OFFSET. Each eligible ORC or Parquet scan range can stop after producing LIMIT rows. The final TopN remains in the plan. This does not limit the number of partitions opened. Negative values are invalid.
+
 ### enable_hive_function_predicate_pruning
 
 * **Description**: Whether a predicate on a function of a date or datetime column of a Hive or Hudi table can prune partitions. StarRocks converts such a predicate into a condition on the column itself, for example `year(dt) = 2024` into `dt >= '2024-01-01' AND dt < '2025-01-01'`, so that partitions are pruned on a partition column and row groups are skipped through their column statistics. It applies to the date and time functions listed for `enable_iceberg_function_predicate_pruning`. Any other deterministic predicate that references only partition columns, for example `concat(y, m, d) = '20260901'` or `p % 2 = 0`, is evaluated against each partition's values, and a partition is skipped only when the predicate is definitely false for it. The original predicate is still evaluated on the rows. Set it to `false` to plan such queries as before, for example to compare results.

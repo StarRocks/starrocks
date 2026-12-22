@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <unordered_map>
 
 #include "column/column_access_path.h"
@@ -69,6 +70,24 @@ protected:
     const RefreshableCloudConfiguration _cloud_configuration;
     int64_t _max_file_length = 0;
     mutable std::atomic<int32_t> _lazy_column_coalesce_counter = 0;
+};
+
+// Each data source owns its budget. A negative budget leaves ordinary scans unchanged.
+class HivePartitionTopNBudget {
+public:
+    void reset(int64_t limit) { _remaining = limit > 0 ? limit : -1; }
+    size_t take(size_t rows) {
+        if (_remaining < 0) {
+            return rows;
+        }
+        const size_t count = std::min(rows, static_cast<size_t>(_remaining));
+        _remaining -= static_cast<int64_t>(count);
+        return count;
+    }
+    bool exhausted() const { return _remaining == 0; }
+
+private:
+    int64_t _remaining = -1;
 };
 
 class HiveDataSource final : public DataSource {
@@ -140,6 +159,7 @@ private:
     // Scan ranges skipped at open because a conjunct or a runtime filter rejects their partition values.
     RuntimeProfile::Counter* _scan_ranges_pruned_by_partition_value_counter = nullptr;
 
+    HivePartitionTopNBudget _partition_topn;
     bool _no_more_chunks = false;
 };
 

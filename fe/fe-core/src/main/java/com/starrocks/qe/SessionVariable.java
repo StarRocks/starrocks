@@ -1172,6 +1172,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String CBO_PUSHDOWN_TOPN_LIMIT = "cbo_push_down_topn_limit";
 
     public static final String ENABLE_AI_TOPN_PUSHDOWN = "enable_ai_topn_pushdown";
+    public static final String HIVE_PARTITION_TOPN_THRESHOLD = "hive_partition_topn_threshold";
     public static final String AI_TOPN_PUSHDOWN_MAX_GLOBAL_LIMIT = "ai_topn_pushdown_max_global_limit";
 
     public static final String CBO_PUSHDOWN_DISTINCT_LIMIT = "cbo_push_down_distinct_limit";
@@ -2509,6 +2510,21 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     // Larger limits use per-instance candidates; zero selects the local path for all eligible limits.
     @VarAttr(name = AI_TOPN_PUSHDOWN_MAX_GLOBAL_LIMIT)
     private long aiTopnPushdownMaxGlobalLimit = 1000;
+
+    @VariableMgr.VarAttr(name = HIVE_PARTITION_TOPN_THRESHOLD)
+    private long hivePartitionTopnThreshold = 0;
+
+    public long getHivePartitionTopnThreshold() {
+        return hivePartitionTopnThreshold;
+    }
+
+    public void setHivePartitionTopnThreshold(long value) {
+        if (value < 0) {
+            ErrorReport.reportSemanticException(ErrorCode.ERR_INVALID_VALUE, HIVE_PARTITION_TOPN_THRESHOLD, value,
+                    "a non-negative integer");
+        }
+        hivePartitionTopnThreshold = value;
+    }
 
     @VarAttr(name = CBO_PUSHDOWN_DISTINCT_LIMIT)
     private long cboPushDownDistinctLimit = 4096;

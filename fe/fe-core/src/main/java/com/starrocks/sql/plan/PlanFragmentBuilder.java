@@ -1758,6 +1758,7 @@ public class PlanFragmentBuilder {
                 throw new StarRocksPlannerException(e.getMessage(), INTERNAL_ERROR);
             }
 
+            HivePartitionTopNRule.apply(context, optExpression, hdfsScanNode);
             hdfsScanNode.setLimit(node.getLimit());
             hdfsScanNode.setDataCacheOptions(node.getDataCacheOptions());
 

@@ -169,6 +169,10 @@ public class SetStmtAnalyzer {
             checkRangeLongVariable(resolvedExpression, SessionVariable.LOAD_MEM_LIMIT, 0L, null);
         }
 
+        if (variable.equalsIgnoreCase(SessionVariable.HIVE_PARTITION_TOPN_THRESHOLD)) {
+            checkRangeLongVariable(resolvedExpression, SessionVariable.HIVE_PARTITION_TOPN_THRESHOLD, 0L, null);
+        }
+
         if (variable.equalsIgnoreCase(SessionVariable.QUERY_MEM_LIMIT)) {
             checkRangeLongVariable(resolvedExpression, SessionVariable.QUERY_MEM_LIMIT, 0L, null);
         }

@@ -38,6 +38,33 @@ public class HivePartitionPruneLimitTest extends ConnectorPlanTestBase {
     }
 
     @Test
+    public void testHivePartitionTopN() throws Exception {
+        var session = connectContext.getSessionVariable();
+        long previous = session.getHivePartitionTopnThreshold();
+        boolean previousAllowScan = session.isAllowLakeWithoutPartitionFilter();
+        session.setAllowLakeWithoutPartitionFilter(true);
+        String query = "select * from t1 ";
+        String marker = "HIVE PARTITION TOPN:";
+        try {
+            session.setHivePartitionTopnThreshold(0);
+            Assertions.assertFalse(getFragmentPlan(query + "order by par_col desc limit 3").contains(marker));
+            session.setHivePartitionTopnThreshold(100);
+            assertContains(getFragmentPlan(query + "order by par_col desc limit 100"), marker + " 100");
+            for (String direction : List.of("asc", "desc", "asc nulls last", "desc nulls first")) {
+                assertContains(getFragmentPlan(query + "order by par_col " + direction + " limit 3"), marker + " 3");
+            }
+            for (String suffix : List.of("order by c1 limit 3", "order by par_col, c1 limit 3",
+                    "order by par_col limit 1, 3", "where c1 > 1 order by par_col limit 3",
+                    "order by par_col limit 101", "limit 3")) {
+                Assertions.assertFalse(getFragmentPlan(query + suffix).contains(marker), suffix);
+            }
+        } finally {
+            session.setHivePartitionTopnThreshold(previous);
+            session.setAllowLakeWithoutPartitionFilter(previousAllowScan);
+        }
+    }
+
+    @Test
     public void testHivePartitionPrune() throws Exception {
         String sql = "select * from t1 where par_col = 0;";
         String plan = getFragmentPlan(sql);

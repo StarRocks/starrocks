@@ -1597,6 +1597,9 @@ struct THdfsScanNode {
     // while some BE/CN runs another build.
     30: optional string iceberg_metadata_payload
     31: optional string iceberg_predicate_json
+
+    // Each eligible Hive range has a constant sort key. Never use this as a scan-wide limit.
+    33: optional i64 hive_partition_topn_limit
 }
 
 struct TProjectNode {
