@@ -1587,6 +1587,86 @@ TEST_F(AggregateTest, test_intersect_count) {
     ASSERT_EQ(1, result_column->get_data()[0]);
 }
 
+// Runs a bitmap intersect function on rows (key 1 -> {1, 5}, key 2 -> {1, 2, 5, 6}, key 3 -> {1}) with filter
+// values (2, 1, 3), then finalizes either in the update phase, whose constants are (bitmap, key, 2, 1, 3), or after a
+// merge, whose constants are (intermediate, 2, 1, 3).
+static void run_bitmap_intersect_function(const std::string& name, LogicalType ret_type, bool two_phase,
+                                          Column* result) {
+    const AggregateFunction* func = get_aggregate_function(name, TYPE_INT, ret_type, false);
+    ASSERT_NE(nullptr, func) << name;
+
+    auto bitmap_column = BitmapColumn::create();
+    auto key_column = Int32Column::create();
+    for (const auto& [key, values] :
+         std::vector<std::pair<int32_t, std::vector<uint64_t>>>{{1, {1, 5}}, {2, {1, 2, 5, 6}}, {3, {1}}}) {
+        BitmapValue bitmap;
+        for (auto v : values) {
+            bitmap.add(v);
+        }
+        bitmap_column->append(&bitmap);
+        key_column->append(key);
+    }
+    Columns filter_values = {ColumnHelper::create_const_column<TYPE_INT>(2, 1),
+                             ColumnHelper::create_const_column<TYPE_INT>(1, 1),
+                             ColumnHelper::create_const_column<TYPE_INT>(3, 1)};
+
+    std::unique_ptr<FunctionContext> update_ctx(FunctionContext::create_test_context());
+    Columns update_constants = {nullptr, nullptr};
+    update_constants.insert(update_constants.end(), filter_values.begin(), filter_values.end());
+    update_ctx->set_constant_columns(update_constants);
+
+    std::vector<const Column*> raw_columns = {bitmap_column.get(), key_column.get()};
+    for (auto& value : filter_values) {
+        raw_columns.emplace_back(value.get());
+    }
+    auto state = ManagedAggrState::create(update_ctx.get(), func);
+    func->update_batch_single_state(update_ctx.get(), bitmap_column->size(), raw_columns.data(), state->state());
+
+    if (!two_phase) {
+        func->finalize_to_column(update_ctx.get(), state->state(), result);
+        return;
+    }
+
+    auto serialized = BinaryColumn::create();
+    func->serialize_to_column(update_ctx.get(), state->state(), serialized.get());
+
+    std::unique_ptr<FunctionContext> merge_ctx(FunctionContext::create_test_context());
+    Columns merge_constants = {nullptr};
+    merge_constants.insert(merge_constants.end(), filter_values.begin(), filter_values.end());
+    merge_ctx->set_constant_columns(merge_constants);
+
+    auto merged = ManagedAggrState::create(merge_ctx.get(), func);
+    func->merge(merge_ctx.get(), serialized.get(), merged->state(), 0);
+    func->finalize_to_column(merge_ctx.get(), merged->state(), result);
+}
+
+static std::string array_result_to_string(const std::string& name, bool two_phase) {
+    auto result =
+            ArrayColumn::create(ColumnHelper::cast_to_nullable_column(Int64Column::create()), UInt32Column::create(1));
+    run_bitmap_intersect_function(name, TYPE_ARRAY, two_phase, result.get());
+    return result->debug_item(0);
+}
+
+TEST_F(AggregateTest, test_orthogonal_bitmap_functions) {
+    for (bool two_phase : {false, true}) {
+        SCOPED_TRACE(two_phase ? "two phase" : "one phase");
+
+        auto intersect = BitmapColumn::create();
+        run_bitmap_intersect_function("orthogonal_bitmap_intersect", TYPE_OBJECT, two_phase, intersect.get());
+        ASSERT_EQ("1", intersect->get_pool()[0].to_string());
+
+        // {1, 2, 5, 6} - ({1, 2, 5, 6} & {1, 5} & {1})
+        auto difference = BitmapColumn::create();
+        run_bitmap_intersect_function("orthogonal_bitmap_difference", TYPE_OBJECT, two_phase, difference.get());
+        ASSERT_EQ("2,5,6", difference->get_pool()[0].to_string());
+
+        // [|{1, 2, 5, 6}|, |head & {1, 5}|, |head & {1}|]
+        ASSERT_EQ("[4,2,1]", array_result_to_string("bitmap_intersect_count_each_column", two_phase));
+        // [|{1, 2, 5, 6}|, |head - {1, 5}|, |head - {1}|]
+        ASSERT_EQ("[4,2,3]", array_result_to_string("bitmap_difference_count_each_column", two_phase));
+    }
+}
+
 TEST_F(AggregateTest, test_bitmap_intersect) {
     const AggregateFunction* group_concat_function =
             get_aggregate_function("bitmap_intersect", TYPE_OBJECT, TYPE_OBJECT, false);
