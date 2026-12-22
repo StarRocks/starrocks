@@ -589,4 +589,48 @@ public class AnalyzeAggregateTest {
         analyzeSuccess("select count(distinct b1) from test_object");
         analyzeSuccess("select count(distinct h1) from test_object");
     }
+
+    @Test
+    public void testArrayAggDistinctRejectsMetricValues() {
+        for (String value : List.of("to_bitmap(v1)", "hll_hash(cast(v1 as varchar))",
+                "percentile_hash(cast(v1 as double))")) {
+            String error = "DISTINCT ARRAY_AGG is not supported for";
+            analyzeFail("select array_agg(distinct " + value + ") from t0", error);
+            analyzeFail("select array_agg(distinct " + value + " order by v2) from t0", error);
+            analyzeFail("select array_agg(distinct " + value + "), array_agg(distinct " +
+                    value + " order by v2) from t0", error);
+            analyzeFail("select array_agg(distinct " + value + ") over (partition by v2) from t0", error);
+            analyzeSuccess("select array_agg(" + value + ") from t0");
+        }
+        // These different singleton bitmaps collide in the native DISTINCT hash. They must never reach its
+        // unsupported equality implementation, which would report one value in release builds or assert in debug.
+        analyzeFail("select /*+set_var(new_planner_agg_stage=1) */ array_agg(distinct to_bitmap(x)) " +
+                        "from (values (878205294), (325291348)) t(x)",
+                "DISTINCT ARRAY_AGG is not supported for BITMAP type");
+    }
+
+    @Test
+    public void testArrayAggDistinctRejectsNestedMetricValues() {
+        for (String value : List.of("to_bitmap(v1)", "hll_hash(cast(v1 as varchar))",
+                "percentile_hash(cast(v1 as double))")) {
+            for (String nested : List.of("[" + value + "]", "named_struct('x', " + value + ")",
+                    "map(1, " + value + ")", "named_struct('x', [map(1, " + value + ")])")) {
+                String error = "DISTINCT ARRAY_AGG is not supported for";
+                analyzeFail("select array_agg(distinct " + nested + ") from t0", error);
+                analyzeFail("select array_agg(distinct " + nested + ") over (partition by v2) from t0", error);
+                analyzeSuccess("select array_agg(" + nested + ") from t0");
+            }
+        }
+    }
+
+    @Test
+    public void testMetricArrayCheckPreservesOtherDistinctPaths() {
+        analyzeSuccess("select count(distinct b1), count(distinct h1) from test_object");
+        analyzeSuccess("select count(distinct cast(v1 as variant)) from t0");
+        analyzeSuccess("select group_concat(distinct cast(v1 as variant)) from t0");
+        analyzeSuccess("select array_agg(distinct cast(v1 as variant)) from t0");
+        analyzeSuccess("select array_agg(distinct cast(v1 as variant) order by v2) from t0");
+        analyzeSuccess("select array_agg(distinct to_binary(cast(v1 as varchar))) from t0");
+        analyzeSuccess("select array_agg(distinct curtime()) from t0");
+    }
 }

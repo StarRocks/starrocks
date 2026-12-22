@@ -1396,7 +1396,7 @@ public class AST2StringVisitor implements AstVisitorExtendInterface<String, Void
         if (fnParams.isStar()) {
             sb.append("*");
         }
-        if (fnParams.isDistinct()) {
+        if (node.shouldPrintDistinct()) {
             sb.append("DISTINCT ");
         }
 
