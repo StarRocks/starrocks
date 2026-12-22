@@ -1,0 +1,30 @@
+-- name: test_monotonic_minmax_rewrite_keeps_args
+-- min/max(to_datetime(t, scale)) is rewritten to to_datetime(min/max(t), scale) once the column has MinMax
+-- stats; the scale must survive the rewrite. Compare every query with the rewrite on and off.
+create table q (k int, ms bigint, us bigint) duplicate key(k) distributed by hash(k) buckets 1 properties("replication_num" = "1");
+insert into q values (1, 1700000000123, 1700000000123456), (2, 1700090000456, 1700090000456789), (3, 1700180000789, 1700180000789012), (4, NULL, NULL);
+set time_zone = "Asia/Shanghai";
+set cbo_rewrite_monotonic_minmax_aggregation = true;
+function: wait_plan_contains("select max(to_datetime(ms, 3)) from q", "max(2: ms)")
+function: wait_plan_contains("select max(to_datetime(us, 6)) from q", "max(3: us)")
+select max(to_datetime(ms, 3)) from q;
+select min(to_datetime(ms, 3)) from q;
+select max(to_datetime(us, 6)), min(to_datetime(us, 6)) from q;
+select k, max(to_datetime(ms, 3)) from q group by k order by k;
+set cbo_rewrite_monotonic_minmax_aggregation = false;
+select max(to_datetime(ms, 3)) from q;
+select min(to_datetime(ms, 3)) from q;
+select max(to_datetime(us, 6)), min(to_datetime(us, 6)) from q;
+select k, max(to_datetime(ms, 3)) from q group by k order by k;
+
+-- name: test_monotonic_minmax_rewrite_clock_rollback
+-- America/New_York falls back an hour at 2021-11-07 06:00 UTC: the later row renders as 01:10, the earlier as
+-- 01:30. min/max over a range straddling the rollback must not be rewritten there.
+create table d (k int, ms bigint) duplicate key(k) distributed by hash(k) buckets 1 properties("replication_num" = "1");
+insert into d values (1, 1636263000123), (2, 1636265400456);
+set time_zone = "Asia/Shanghai";
+set cbo_rewrite_monotonic_minmax_aggregation = true;
+function: wait_plan_contains("select max(to_datetime(ms, 3)) from d", "max(2: ms)")
+set time_zone = "America/New_York";
+function: assert_explain_not_contains("select max(to_datetime(ms, 3)) from d", "max(2: ms)")
+select max(to_datetime(ms, 3)), min(to_datetime(ms, 3)) from d;
