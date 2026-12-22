@@ -14,7 +14,6 @@
 
 package com.starrocks.connector;
 
-import com.google.common.collect.Lists;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
@@ -22,16 +21,16 @@ import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ReplaceColumnRefRewriter;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter;
+import com.starrocks.type.Type;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 
 /**
  * StarRocks-side residual partition pruning for STRING partition columns compared against a temporal value.
@@ -44,86 +43,27 @@ import java.util.Set;
  * partition value, so every data file is pruned and the query wrongly returns empty.
  *
  * <p>To keep pruning consistent with the backend filter, such conjuncts are kept out of the pushed predicate
+ * (classified by {@link com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates#splitStringPartitionCast})
  * and evaluated here against each file's partition values, reusing StarRocks' own {@code CAST(VARCHAR AS
  * DATETIME)} folding (identical parsing semantics to the backend). A file is dropped only when a residual
  * conjunct definitively folds to {@code false}; anything indeterminate (unfoldable, parse failure, non-boolean)
  * keeps the file, so the pruning can only ever be more conservative than the backend filter (never unsound).
  *
+ * <p>The same evaluation serves other deterministic conjuncts on identity partition columns that the native
+ * engine cannot evaluate, e.g. {@code CAST(concat(year, month, day) AS INT) = 20260901} (see
+ * {@link com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates#splitPartitionResidual}). A column of such a
+ * conjunct is bound to its partition value as a constant of the column's type (see {@link #isBindableType}).
+ *
  * <p>The connector supplies the identity string partition column names and, per file, the raw string partition
- * values; the split/evaluation logic here is connector agnostic.
+ * values; the evaluation logic here is connector agnostic.
  */
 public class PartitionCastPredicatePruner {
     private static final Logger LOG = LogManager.getLogger(PartitionCastPredicatePruner.class);
 
+    // the partition value that stands for NULL, see bind
+    private static final String PARTITION_NULL_VALUE = "null";
+
     private PartitionCastPredicatePruner() {
-    }
-
-    /**
-     * A conjunct "contains a string-to-temporal cast" if somewhere in it a string column is wrapped in a cast to
-     * a temporal type, e.g. {@code CAST(<string col> AS DATETIME)}. Native pushdown unwraps such casts and then
-     * compares in the STRING domain, which over-prunes, so these conjuncts must not be pushed.
-     */
-    public static boolean containsStringToTemporalCast(ScalarOperator operator) {
-        if (operator instanceof CastOperator) {
-            ScalarOperator child = operator.getChild(0);
-            if (child instanceof ColumnRefOperator && child.getType().isStringType()
-                    && (operator.getType().isDate() || operator.getType().isDatetime())) {
-                return true;
-            }
-        }
-        for (ScalarOperator child : operator.getChildren()) {
-            if (containsStringToTemporalCast(child)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean allColumnsAreIdentityStringPartition(ScalarOperator conjunct,
-                                                                Set<String> identityStringPartitionColumns) {
-        List<ColumnRefOperator> refs = conjunct.getColumnRefs();
-        if (refs.isEmpty()) {
-            return false;
-        }
-        for (ColumnRefOperator ref : refs) {
-            if (!identityStringPartitionColumns.contains(ref.getName().toLowerCase(Locale.ROOT))) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
-     * Classifies conjuncts for a connector that pushes predicates to a native engine:
-     * <ul>
-     *   <li>no string-to-temporal cast -> {@code pushable} (pushed to the native engine as usual);</li>
-     *   <li>has such a cast and every referenced column is an identity string partition column -> {@code residual}
-     *       (not pushed; pruned here against partition values, consistent with the backend filter);</li>
-     *   <li>has such a cast but references a non-(identity string partition) column - e.g. a data column or a
-     *       mixed OR - is dropped from both: not pushed (so the native engine cannot over-prune in the string
-     *       domain) and not residual (it cannot be evaluated from partition values alone). Correctness is kept by
-     *       the backend filter; only that conjunct's native pruning is given up.</li>
-     * </ul>
-     * {@code identityStringPartitionColumns} may be passed in any case; membership is case-insensitive.
-     */
-    public static PartitionResidual split(List<ScalarOperator> conjuncts, Set<String> identityStringPartitionColumns) {
-        // Normalize to lower case here so callers need not pre-normalize the set.
-        Set<String> normalizedPartitionColumns = new HashSet<>();
-        for (String name : identityStringPartitionColumns) {
-            normalizedPartitionColumns.add(name.toLowerCase(Locale.ROOT));
-        }
-        List<ScalarOperator> pushable = Lists.newArrayList();
-        List<ScalarOperator> residual = Lists.newArrayList();
-        for (ScalarOperator conjunct : conjuncts) {
-            if (!containsStringToTemporalCast(conjunct)) {
-                pushable.add(conjunct);
-            } else if (allColumnsAreIdentityStringPartition(conjunct, normalizedPartitionColumns)) {
-                residual.add(conjunct);
-            }
-            // else: contains a string-to-temporal cast that cannot be evaluated against partition values;
-            // drop it from pushdown to avoid unsound native pruning (the backend filter still applies it).
-        }
-        return new PartitionResidual(pushable, residual);
     }
 
     /**
@@ -150,12 +90,12 @@ public class PartitionCastPredicatePruner {
             Map<ColumnRefOperator, ScalarOperator> replaceMap = new HashMap<>();
             boolean allBound = true;
             for (ColumnRefOperator ref : conjunct.getColumnRefs()) {
-                String value = lowerValues.get(ref.getName().toLowerCase(Locale.ROOT));
+                ConstantOperator value = bind(ref, lowerValues.get(ref.getName().toLowerCase(Locale.ROOT)));
                 if (value == null) {
                     allBound = false;
                     break;
                 }
-                replaceMap.put(ref, ConstantOperator.createVarchar(value));
+                replaceMap.put(ref, value);
             }
             if (!allBound) {
                 // Cannot bind every reference to a partition value; be conservative and keep the file.
@@ -168,6 +108,55 @@ public class PartitionCastPredicatePruner {
             }
         }
         return true;
+    }
+
+    /**
+     * Whether a partition column of {@code type} can be bound to its partition value: a string column to the value
+     * itself, an integer or DATE column to the value parsed in its canonical form ({@code 42}, {@code 2026-09-01}).
+     * Other types (e.g. TIMESTAMP, whose partition value depends on the writer's time zone) are not bound.
+     */
+    public static boolean isBindableType(Type type) {
+        return type.isStringType() || type.isTinyint() || type.isSmallint() || type.isInt() || type.isBigint()
+                || type.isDate();
+    }
+
+    // The constant a column reference stands for in a partition with raw value `value`, or null when it cannot be
+    // bound (no value, i.e. a NULL partition; an unsupported type; a value that does not parse), which keeps the file.
+    private static ConstantOperator bind(ColumnRefOperator ref, String value) {
+        return bindValue(ref.getType(), value);
+    }
+
+    /**
+     * The constant a partition column of {@code type} stands for in a partition with raw value {@code value}, or
+     * null when it cannot be bound: no value or {@code 'null'} (a NULL partition, see {@link #isNullPartitionValue}),
+     * an unsupported type, a value that does not parse.
+     */
+    public static ConstantOperator bindValue(Type type, String value) {
+        // 'null' stands for a NULL partition value in the Delta Lake and Iceberg partition keys (DeltaLakeTable /
+        // IcebergApiConverter.PARTITION_NULL_VALUE; the Delta Lake scanner reads it as NULL), so binding it as the
+        // string 'null' could fold differently from the scanner: keep the file.
+        if (isNullPartitionValue(value)) {
+            return null;
+        }
+        if (type.isStringType()) {
+            return ConstantOperator.createVarchar(value);
+        }
+        try {
+            if (type.isTinyint() || type.isSmallint() || type.isInt() || type.isBigint()) {
+                return ConstantOperator.createVarchar(value).castTo(type).orElse(null);
+            }
+            if (type.isDate()) {
+                return ConstantOperator.createDate(LocalDate.parse(value).atStartOfDay());
+            }
+        } catch (RuntimeException e) {
+            LOG.debug("partition value {} does not parse as {}, keep file", value, type, e);
+        }
+        return null;
+    }
+
+    /** Whether a raw partition value stands for NULL: none, or {@code 'null'}, which the scanner reads as NULL. */
+    public static boolean isNullPartitionValue(String value) {
+        return value == null || PARTITION_NULL_VALUE.equals(value);
     }
 
     private static Boolean tryFoldToBoolean(ScalarOperator conjunct,
@@ -216,12 +205,12 @@ public class PartitionCastPredicatePruner {
         for (ScalarOperator conjunct : residualConjuncts) {
             Map<ColumnRefOperator, ScalarOperator> replaceMap = new HashMap<>();
             for (ColumnRefOperator ref : conjunct.getColumnRefs()) {
-                String value = lowerValues.get(ref.getName().toLowerCase(Locale.ROOT));
+                ConstantOperator value = bind(ref, lowerValues.get(ref.getName().toLowerCase(Locale.ROOT)));
                 if (value == null) {
                     // Cannot bind every reference to a partition value -> not a definite match -> do not delete.
                     return false;
                 }
-                replaceMap.put(ref, ConstantOperator.createVarchar(value));
+                replaceMap.put(ref, value);
             }
             Boolean result = tryFoldToBoolean(conjunct, replaceMap);
             if (result == null || !result) {
@@ -253,6 +242,28 @@ public class PartitionCastPredicatePruner {
             }
         }
         return true;
+    }
+
+    /**
+     * Whether {@link #rangeMayMatch} can prune a group with this conjunct, i.e. it has the
+     * {@code CAST(<string col> AS DATETIME) <op> <temporal const>} shape with {@code op} one of {@code =, <, <=, >, >=}.
+     * Any other residual conjunct keeps every group.
+     */
+    public static boolean isRangePrunable(ScalarOperator conjunct) {
+        if (!(conjunct instanceof BinaryPredicateOperator)) {
+            return false;
+        }
+        BinaryPredicateOperator bp = (BinaryPredicateOperator) conjunct;
+        switch (bp.getBinaryType()) {
+            case EQ:
+            case LT:
+            case LE:
+            case GT:
+            case GE:
+                return temporalCastColumnName(bp.getChild(0)) != null && asTemporalConstant(bp.getChild(1)) != null;
+            default:
+                return false;
+        }
     }
 
     // False only if the conjunct provably cannot be satisfied by any value within the ranges. Handles the simple
@@ -323,20 +334,5 @@ public class PartitionCastPredicatePruner {
             }
         }
         return null;
-    }
-
-    /** Result of splitting conjuncts for partition pruning. */
-    public static class PartitionResidual {
-        public final List<ScalarOperator> pushable;
-        public final List<ScalarOperator> residual;
-
-        public PartitionResidual(List<ScalarOperator> pushable, List<ScalarOperator> residual) {
-            this.pushable = pushable;
-            this.residual = residual;
-        }
-
-        public boolean hasResidual() {
-            return !residual.isEmpty();
-        }
     }
 }

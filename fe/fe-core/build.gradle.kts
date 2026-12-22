@@ -22,6 +22,11 @@ plugins {
     id("com.baidu.jprotobuf") version "1.2.1"
 }
 
+val kuduDependencyScope = providers.gradleProperty("kudu.dependency.scope").orElse("compile").get()
+require(kuduDependencyScope in setOf("compile", "provided")) {
+    "kudu.dependency.scope must be compile or provided"
+}
+
 java {
     sourceCompatibility = JavaVersion.VERSION_17
     targetCompatibility = JavaVersion.VERSION_17
@@ -30,6 +35,7 @@ java {
             java {
                 srcDir("src/main/java")
                 srcDir("build/generated-sources/proto")
+                srcDir("build/generated-sources/protobuf/java")
                 srcDir("build/generated-sources/thrift")
                 srcDir("build/generated-sources/genscript")
             }
@@ -37,6 +43,7 @@ java {
         test {
             java {
                 srcDir("src/test/java")
+                srcDir("build/generated-test-sources/protobuf/java")
             }
             resources {
                 srcDir("src/test/resources")
@@ -90,9 +97,12 @@ dependencies {
     implementation("com.fasterxml.uuid:java-uuid-generator")
     implementation("com.github.ben-manes.caffeine:caffeine")
     testImplementation("com.github.hazendaz.jmockit:jmockit")
+    // Must precede paimon-bundle which embeds unrelocated com.github.luben.zstd classes
+    implementation("com.github.luben:zstd-jni")
     implementation("com.github.oshi:oshi-core")
     implementation("com.github.seancfoley:ipaddress")
     implementation("com.google.cloud.bigdataoss:gcs-connector")
+    implementation("com.google.code.findbugs:jsr305")
     implementation("com.google.code.gson:gson")
     implementation("com.google.guava:guava")
     implementation("com.google.protobuf:protobuf-java")
@@ -119,6 +129,7 @@ dependencies {
         exclude(group = "org.checkerframework", module = "checker-qual")
     }
     implementation("com.sun.activation:javax.activation")
+    testImplementation("com.unboundid:unboundid-ldapsdk")
     implementation("com.zaxxer:HikariCP:${project.ext["hikaricp.version"]}")
     implementation("commons-cli:commons-cli")
     implementation("commons-codec:commons-codec")
@@ -166,6 +177,11 @@ dependencies {
     testImplementation("org.apache.commons:commons-dbcp2")
     implementation("org.apache.commons:commons-lang3")
     implementation("org.apache.commons:commons-pool2")
+    implementation("org.apache.flink:flink-core")
+    implementation("org.apache.fluss:fluss-client")
+    implementation("org.apache.fluss:fluss-common")
+    implementation("org.apache.fluss:fluss-flink-common")
+    implementation("org.apache.fluss:fluss-lake-paimon")
     implementation("org.apache.groovy:groovy-groovysh")
     implementation("org.apache.hadoop:hadoop-aliyun") {
         exclude(group = "org.jdom", module = "jdom2")
@@ -213,10 +229,9 @@ dependencies {
     implementation("org.apache.iceberg:iceberg-common")
     implementation("org.apache.iceberg:iceberg-core")
     implementation("org.apache.iceberg:iceberg-hive-metastore")
+    // Registers Parquet with Iceberg's InternalData: format-version 4 manifests are Parquet files.
+    implementation("org.apache.iceberg:iceberg-parquet")
     implementation("org.apache.ivy:ivy")
-    implementation("org.apache.kudu:kudu-client") {
-        exclude(group = "io.netty", module = "netty-handler")
-    }
     implementation("org.apache.logging.log4j:log4j-1.2-api")
     implementation("org.apache.logging.log4j:log4j-api")
     implementation("org.apache.logging.log4j:log4j-core")
@@ -293,10 +308,12 @@ dependencies {
     // for HangingTestWatchdog, a TestExecutionListener
     testImplementation("org.junit.platform:junit-platform-launcher")
     implementation("org.mariadb.jdbc:mariadb-java-client")
-    testImplementation("org.mockito:mockito-inline:4.11.0")
-    // Force ByteBuddy 1.14.9+ for Java 21 class file format support
-    testImplementation("net.bytebuddy:byte-buddy:1.14.9")
-    testImplementation("net.bytebuddy:byte-buddy-agent:1.14.9")
+    // Keep in step with mockito.version and bytebuddy.version in fe/pom.xml. Mockito 5 makes the inline mock maker
+    // the default, so mockito-inline is no longer needed, and its jar can be loaded as a -javaagent (see jvmArgs below).
+    testImplementation("org.mockito:mockito-core:5.23.0")
+    // Mockito 5's Byte Buddy reads Java 21 class files; pin both artifacts to the version mockito-core declares
+    testImplementation("net.bytebuddy:byte-buddy:1.17.7")
+    testImplementation("net.bytebuddy:byte-buddy-agent:1.17.7")
     testImplementation("org.openjdk.jmh:jmh-core:1.37")
     testImplementation("org.openjdk.jmh:jmh-generator-annprocess:1.37")
     implementation("org.owasp.encoder:encoder")
@@ -324,6 +341,20 @@ dependencies {
     implementation("com.github.vertical-blank:sql-formatter:2.0.4")
     implementation("at.yawk.lz4:lz4-java")
     // dependency sync end
+
+    // Keep this outside the sync block so the optional runtime dependency is preserved.
+    val kuduClient = "org.apache.kudu:kudu-client:${project.ext["kudu.version"]}"
+    compileOnly(kuduClient) {
+        exclude(group = "io.netty", module = "netty-handler")
+    }
+    testImplementation(kuduClient) {
+        exclude(group = "io.netty", module = "netty-handler")
+    }
+    if (kuduDependencyScope == "compile") {
+        runtimeOnly(kuduClient) {
+            exclude(group = "io.netty", module = "netty-handler")
+        }
+    }
 
     // extra dependencies pom.xml does not have
     implementation("com.starrocks:jprotobuf-starrocks:${project.ext["jprotobuf-starrocks.version"]}")
@@ -435,6 +466,73 @@ tasks.register<Task>("generateThriftSources") {
     }
 }
 
+// protoc -> Java for the FE-owned .proto files, the counterpart of the protobuf-maven-plugin execution in
+// pom.xml: src/main/proto/<domain>/ goes to build/generated-sources/protobuf/java and src/test/proto/<domain>/
+// to build/generated-test-sources/protobuf/java, with imports resolved against those roots. protoc is the
+// Maven artifact pinned to the protobuf-java runtime version, so the generated code is never newer than the
+// runtime.
+val protocArtifact = configurations.create("protocArtifact")
+dependencies {
+    protocArtifact("com.google.protobuf:protoc:${project.ext["protobuf-java.version"]}:${protocClassifier()}@exe")
+}
+
+// The artifact classifier of the protoc binary for this machine, as os-maven-plugin derives
+// ${os.detected.classifier} for the Maven build.
+fun protocClassifier(): String {
+    val osName = System.getProperty("os.name").lowercase()
+    val os = when {
+        osName.startsWith("linux") -> "linux"
+        osName.startsWith("mac") -> "osx"
+        osName.startsWith("windows") -> "windows"
+        else -> throw GradleException("no protoc binary is published for OS '$osName'")
+    }
+    val archName = System.getProperty("os.arch").lowercase()
+    val arch = when (archName) {
+        "amd64", "x86_64" -> "x86_64"
+        "aarch64", "arm64" -> "aarch_64"
+        "ppc64le" -> "ppcle_64"
+        "s390x" -> "s390_64"
+        else -> throw GradleException("no protoc binary is published for CPU architecture '$archName'")
+    }
+    return "$os-$arch"
+}
+
+fun registerProtocTask(name: String, protoRoot: File, includeRoots: List<File>, outputDir: File) =
+    tasks.register<Task>(name) {
+        description = "Generates Java source files from the .proto files under ${protoRoot.name}"
+        group = "build"
+
+        val protoFiles = fileTree(protoRoot) { include("**/*.proto") }
+        inputs.files(protoFiles)
+        inputs.files(protocArtifact)
+        outputs.dir(outputDir)
+
+        doFirst {
+            // Regenerate from scratch so that a deleted .proto leaves no stale Java behind.
+            delete(outputDir)
+            mkdir(outputDir)
+            if (protoFiles.isEmpty) {
+                return@doFirst
+            }
+            val protoc = protocArtifact.singleFile
+            protoc.setExecutable(true)
+            val args = mutableListOf(protoc.absolutePath, "--java_out=${outputDir.absolutePath}")
+            includeRoots.forEach { args += listOf("-I", it.absolutePath) }
+            protoFiles.files.sorted().forEach { args += it.absolutePath }
+            project.exec {
+                commandLine(args)
+            }
+        }
+    }
+
+registerProtocTask(
+    "generateProtobufSources", file("src/main/proto"), listOf(file("src/main/proto")),
+    layout.buildDirectory.get().dir("generated-sources/protobuf/java").asFile
+)
+registerProtocTask(
+    "generateTestProtobufSources", file("src/test/proto"), listOf(file("src/test/proto"), file("src/main/proto")),
+    layout.buildDirectory.get().dir("generated-test-sources/protobuf/java").asFile
+)
 
 tasks.register<Task>("generateByScripts") {
     description = "Generates java code by scripts"
@@ -480,6 +578,8 @@ tasks.named<ProcessResources>("processTestResources") {
 // Configure test task
 tasks.test {
     useJUnitPlatform()
+    // Isolated-classloader tests need the application classpath, not the Gradle worker JAR.
+    systemProperty("starrocks.test.class.path", classpath.asPath)
     maxParallelForks = (project.findProperty("fe_ut_parallel") as String? ?: "16").toInt()
 
     // Don't reuse JVM processes for tests
@@ -504,14 +604,16 @@ tasks.test {
         showCauses = false // Show underlying causes for exceptions
     }
 
-    // HangingTestWatchdog prints the thread stacks of a hung test JVM to stderr. The test output streams are not
-    // shown above, and the report is written only when a test class finishes, which a hung one never does, so
-    // forward the watchdog's lines (each starts with this prefix) to the build log as they come.
+    // HangingTestWatchdog prints the thread stacks of a hung test JVM to stderr, and ExitTraceHook prints them when
+    // a test JVM is killed by System.exit. The test output streams are not shown above, and the report is written
+    // only when a test class finishes, which a hung or killed one never does, so forward their lines (each starts
+    // with one of these prefixes) to the build log as they come.
     addTestOutputListener(object : TestOutputListener {
         override fun onOutput(testDescriptor: TestDescriptor, outputEvent: TestOutputEvent) {
+            val message = outputEvent.message
             if (outputEvent.destination == TestOutputEvent.Destination.StdErr &&
-                    outputEvent.message.contains("[HangingTestWatchdog]")) {
-                logger.lifecycle(outputEvent.message.trimEnd())
+                    (message.contains("[HangingTestWatchdog]") || message.contains("[ExitTraceHook]"))) {
+                logger.lifecycle(message.trimEnd())
             }
         }
     })
@@ -524,13 +626,20 @@ tasks.test {
         .orElse(providers.gradleProperty("starrocks.ut.hang.dump.seconds"))
         .orNull
         ?.let { systemProperty("starrocks.ut.hang.dump.seconds", it) }
+    // the same for the directory ExitTraceHook writes its dump to, e.g. -Dstarrocks.ut.exit.dump.dir=/tmp/dumps
+    providers.systemProperty("starrocks.ut.exit.dump.dir")
+        .orElse(providers.gradleProperty("starrocks.ut.exit.dump.dir"))
+        .orNull
+        ?.let { systemProperty("starrocks.ut.exit.dump.dir", it) }
 
-    // Add JMockit Java agent to JVM arguments
+    // Add the JMockit and Mockito Java agents to JVM arguments, as the Maven surefire argLine does
     val jmockitPath = configurations.testCompileClasspath.get().find { it.name.contains("jmockit") }?.absolutePath
+    val mockitoPath = configurations.testCompileClasspath.get().find { it.name.startsWith("mockito-core") }?.absolutePath
     jvmArgs(
         "-Djdk.attach.allowAttachSelf",
         "-Duser.timezone=Asia/Shanghai",
         "-javaagent:${jmockitPath}",
+        "-javaagent:${mockitoPath}",
         // JIT tuning to match Maven surefire config
         "-XX:TieredStopAtLevel=1",
         "-XX:CICompilerCount=1",
@@ -580,6 +689,7 @@ tasks.withType<Checkstyle>().configureEach {
     // Don't check generated source files
     setSource(source.filter {
         !it.path.contains("/generated-sources/") &&
+                !it.path.contains("/generated-test-sources/") &&
                 !it.path.contains("/sql/parser/gen/")
     })
 
@@ -601,13 +711,14 @@ tasks.register("checkstyle") {
 // Bind checkstyle to run before compilation
 tasks.compileJava {
     dependsOn("checkstyleMain")
-    dependsOn("generateThriftSources", "generateProtoSources", "generateByScripts")
+    dependsOn("generateThriftSources", "generateProtoSources", "generateProtobufSources", "generateByScripts")
     // Add explicit dependency on hive-udf shadowJar task
     dependsOn(":plugin:hive-udf:shadowJar")
 }
 
 tasks.named<JavaCompile>("compileTestJava") {
     dependsOn("checkstyleTest")
+    dependsOn("generateTestProtobufSources")
 }
 
 // Configure JAR task

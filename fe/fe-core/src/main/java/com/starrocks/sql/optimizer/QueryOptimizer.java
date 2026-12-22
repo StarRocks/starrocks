@@ -44,7 +44,7 @@ import com.starrocks.sql.optimizer.rule.ivm.IvmRewriter;
 import com.starrocks.sql.optimizer.rule.join.JoinReorderFactory;
 import com.starrocks.sql.optimizer.rule.join.ReorderJoinRule;
 import com.starrocks.sql.optimizer.rule.mv.MaterializedViewRule;
-import com.starrocks.sql.optimizer.rule.transformation.AiFunctionExtractor;
+import com.starrocks.sql.optimizer.rule.transformation.AIFunctionExtractor;
 import com.starrocks.sql.optimizer.rule.transformation.ApplyExceptionRule;
 import com.starrocks.sql.optimizer.rule.transformation.ArrayDistinctAfterAggRule;
 import com.starrocks.sql.optimizer.rule.transformation.CTEProduceAddProjectionRule;
@@ -68,6 +68,7 @@ import com.starrocks.sql.optimizer.rule.transformation.MergeProjectWithChildRule
 import com.starrocks.sql.optimizer.rule.transformation.MergeTwoAggRule;
 import com.starrocks.sql.optimizer.rule.transformation.MergeTwoProjectRule;
 import com.starrocks.sql.optimizer.rule.transformation.OnPredicateMoveAroundRule;
+import com.starrocks.sql.optimizer.rule.transformation.OuterJoinSemiJoinReductionRule;
 import com.starrocks.sql.optimizer.rule.transformation.PartitionColumnMinMaxRewriteRule;
 import com.starrocks.sql.optimizer.rule.transformation.PartitionColumnValueOnlyOnScanRule;
 import com.starrocks.sql.optimizer.rule.transformation.PruneEmptyWindowRule;
@@ -108,7 +109,6 @@ import com.starrocks.sql.optimizer.rule.transformation.pruner.RboTablePruneRule;
 import com.starrocks.sql.optimizer.rule.transformation.pruner.UniquenessBasedTablePruneRule;
 import com.starrocks.sql.optimizer.rule.tree.AIFunctionLoweringRule;
 import com.starrocks.sql.optimizer.rule.tree.AIQuantifiedApplyLoweringRule;
-import com.starrocks.sql.optimizer.rule.tree.AddDecodeNodeForDictStringRule;
 import com.starrocks.sql.optimizer.rule.tree.AddIndexOnlyPredicateRule;
 import com.starrocks.sql.optimizer.rule.tree.ApplyMinMaxStatisticRule;
 import com.starrocks.sql.optimizer.rule.tree.ApplyTuningGuideRule;
@@ -132,6 +132,7 @@ import com.starrocks.sql.optimizer.rule.tree.PushDownAggregateRule;
 import com.starrocks.sql.optimizer.rule.tree.PushDownDistinctAggregateRule;
 import com.starrocks.sql.optimizer.rule.tree.PushDownNonGroupedAggregateBelowUnion;
 import com.starrocks.sql.optimizer.rule.tree.RemoveUselessScanOutputPropertyRule;
+import com.starrocks.sql.optimizer.rule.tree.RewriteDistinctAggregateRule;
 import com.starrocks.sql.optimizer.rule.tree.SemiJoinDeduplicateRule;
 import com.starrocks.sql.optimizer.rule.tree.SimplifyCaseWhenPredicateRule;
 import com.starrocks.sql.optimizer.rule.tree.SkewShuffleJoinEliminationRule;
@@ -144,8 +145,8 @@ import com.starrocks.sql.optimizer.rule.tree.lazymaterialize.GlobalLateMateriali
 import com.starrocks.sql.optimizer.rule.tree.lowcardinality.LowCardinalityRewriteRule;
 import com.starrocks.sql.optimizer.rule.tree.prunesubfield.PruneSubfieldRule;
 import com.starrocks.sql.optimizer.rule.tree.prunesubfield.PushDownSubfieldRule;
+import com.starrocks.sql.optimizer.statistics.JoinKeyContainmentBound;
 import com.starrocks.sql.optimizer.task.OptimizeGroupTask;
-import com.starrocks.sql.optimizer.task.PrepareCollectMetaTask;
 import com.starrocks.sql.optimizer.task.TaskContext;
 import com.starrocks.sql.optimizer.task.TaskScheduler;
 import com.starrocks.sql.optimizer.validate.AIFunctionPlacementValidator;
@@ -268,6 +269,10 @@ public class QueryOptimizer extends Optimizer {
             logicOperatorTree = rewriteAndValidatePlan(logicOperatorTree, rootTaskContext);
         }
 
+        // the bounds only matter to the cost-based reorder that cbo_join_reorder_with_unknown_stats turns on
+        if (context.getSessionVariable().isCboJoinReorderWithUnknownStats()) {
+            context.setJoinKeyNdvBounds(JoinKeyContainmentBound.compute(logicOperatorTree, context));
+        }
         Preconditions.checkNotNull(memo);
         memo.init(logicOperatorTree);
         OptimizerTraceUtil.log("after logical rewrite, root group:\n%s", memo.getRootGroup());
@@ -321,6 +326,11 @@ public class QueryOptimizer extends Optimizer {
             OptimizerTraceUtil.logOptExpression("final plan after dynamic rewrite:\n%s", finalPlan);
         }
 
+        try (Timer ignored = Tracers.watchScope("DistinctAggregateLowering")) {
+            finalPlan = new RewriteDistinctAggregateRule().rewrite(finalPlan, rootTaskContext);
+            OptimizerTraceUtil.logOptExpression("final plan after DISTINCT lowering:\n%s", finalPlan);
+        }
+
         // collect all mv scan operator
         List<PhysicalOlapScanOperator> mvScan = collectAllPhysicalOlapScanOperators(result).stream().
                 filter(scan -> scan.getTable().isMaterializedView()).collect(Collectors.toList());
@@ -360,6 +370,13 @@ public class QueryOptimizer extends Optimizer {
                     "Skip mv rewrite because the query reads a table at an explicit time-travel version");
             return;
         }
+        // MV rewrite would change the plan of an ANN search (approx_* vector function): the search needs the scanned
+        // table's vector index, which a union with an MV, or an MV without that index, does not offer.
+        if (MvUtils.containsApproxVectorFunction(logicOperatorTree)) {
+            OptimizerTraceUtil.logMVPrepare(connectContext,
+                    "Skip mv rewrite because the query runs an ANN search (approx_* vector function)");
+            return;
+        }
         // prepare related mvs if needed and initialize mv rewrite strategy
         new MvRewritePreprocessor(connectContext, columnRefFactory, context, requiredColumns)
                 .prepare(logicOperatorTree);
@@ -385,7 +402,12 @@ public class QueryOptimizer extends Optimizer {
             scheduler.rewriteIterative(tree, rootTaskContext, new MergeProjectWithChildRule(false));
             CTEUtils.collectForceCteStatisticsOutsideMemo(tree, context);
             deriveLogicalProperty(tree);
-            scheduler.rewriteOnce(tree, rootTaskContext, new InnerToSemiRule());
+            // Same condition under which the memo optimization registers the join commutativity rules.
+            SessionVariable sessionVariable = rootTaskContext.getOptimizerContext().getSessionVariable();
+            boolean canCommuteInnerJoin = !sessionVariable.isDisableJoinReorder() &&
+                    Utils.countJoinNodeSize(tree, JoinOperator.innerCrossJoinSet()) <
+                            sessionVariable.getCboMaxReorderNode();
+            scheduler.rewriteOnce(tree, rootTaskContext, new InnerToSemiRule(canCommuteInnerJoin));
             tree = new SeparateProjectRule().rewrite(tree, rootTaskContext);
             tree.clearStatsAndInitOutputInfo();
             deriveLogicalProperty(tree);
@@ -552,7 +574,7 @@ public class QueryOptimizer extends Optimizer {
         scheduler.rewriteIterative(tree, rootTaskContext, new EliminateConstantCTERule());
         CTEUtils.collectCteOperators(tree, context);
         scheduler.rewriteOnce(tree, rootTaskContext,
-                ForceCTEReuseRule.forCallsMatching(AiFunctionExtractor::isAICall));
+                ForceCTEReuseRule.forCallsMatching(AIFunctionExtractor::isAICall));
         // inline CTE if consume use once
         while (cteContext.hasInlineCTE()) {
             scheduler.rewriteOnce(tree, rootTaskContext, RuleSet.INLINE_CTE_RULES);
@@ -650,9 +672,11 @@ public class QueryOptimizer extends Optimizer {
 
         scheduler.rewriteOnce(tree, rootTaskContext, new PushDownLimitRankingWindowRule());
         rewriteGroupingSets(tree, rootTaskContext, sessionVariable);
-
-        // No heavy metadata operation before external table partition prune
-        prepareMetaOnlyOnce(tree, rootTaskContext);
+        if (sessionVariable.isEnableOuterJoinSemiJoinReduction()) {
+            // After predicate pushdown and column pruning, before the CTE phase re-collects the CTEs it adds.
+            deriveLogicalProperty(tree);
+            scheduler.rewriteOnce(tree, rootTaskContext, new OuterJoinSemiJoinReductionRule());
+        }
 
         // Apply merge-sort execution to window operators with skewed composite partition keys.
         // This rule only annotates windows, so it can run after predicate pushdown.
@@ -804,7 +828,12 @@ public class QueryOptimizer extends Optimizer {
             scheduler.rewriteIterative(tree, rootTaskContext, new RewriteGroupingSetsByCTERule());
         }
         if (sessionVariable.isCboPushDownGroupingSet()) {
-            scheduler.rewriteOnce(tree, rootTaskContext, new PushDownAggregateGroupingSetsRule());
+            // Iterative, not once: the rule's own output matches its pattern again, so re-applying it
+            // peels one more grouping set and builds the next level of the rollup cascade. The rule's
+            // own guards bound this - it stops when the repeat is down to 3 grouping sets, when a
+            // level would peel no key (CUBE and other non-prefix-nested sets), or at
+            // cbo_push_down_groupingset_cascade_level.
+            scheduler.rewriteIterative(tree, rootTaskContext, new PushDownAggregateGroupingSetsRule());
         }
     }
 
@@ -1060,7 +1089,6 @@ public class QueryOptimizer extends Optimizer {
         result = new PruneShuffleDistributionNodeRule().rewrite(result, rootTaskContext);
         result = new PruneShuffleColumnRule().rewrite(result, rootTaskContext);
         result = new PhysicalDistributionAggOptRule().rewrite(result, rootTaskContext);
-        result = new AddDecodeNodeForDictStringRule().rewrite(result, rootTaskContext);
         result = new LowCardinalityRewriteRule().rewrite(result, rootTaskContext);
         result = new ApplyMinMaxStatisticRule().rewrite(result, rootTaskContext);
         // Put before ScalarOperatorsReuseRule
@@ -1158,12 +1186,5 @@ public class QueryOptimizer extends Optimizer {
         List<PhysicalOlapScanOperator> list = Lists.newArrayList();
         Utils.extractOperator(tree, list, op -> op instanceof PhysicalOlapScanOperator);
         return list;
-    }
-
-    private void prepareMetaOnlyOnce(OptExpression tree, TaskContext rootTaskContext) {
-        if (rootTaskContext.getOptimizerContext().getSessionVariable().enableParallelPrepareMetadata()) {
-            scheduler.pushTask(new PrepareCollectMetaTask(rootTaskContext, tree));
-            scheduler.executeTasks(rootTaskContext);
-        }
     }
 }

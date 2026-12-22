@@ -41,6 +41,7 @@
 #include "column/chunk.h"
 #include "column/fixed_length_column.h"
 #include "column/nullable_column.h"
+#include "column/schema.h"
 #include "common/memory/column_allocator.h"
 #include "compute_env/query/query_runtime_state.h"
 #include "exec/pipeline/ai/ai_chunk_buffer.h"
@@ -49,6 +50,7 @@
 #include "platform/llm/ai_task_dispatcher.h"
 #include "runtime/query_context_lifetime.h"
 #include "runtime/runtime_state.h"
+#include "testutil/type_test_helper.h"
 #include "types/json_value.h"
 
 namespace starrocks::pipeline {
@@ -73,6 +75,20 @@ ChunkPtr make_input_chunk(size_t begin, size_t rows) {
     auto chunk = std::make_shared<Chunk>();
     chunk->append_column(std::move(ids), kInputIdSlot);
     chunk->append_column(std::move(prompts), kPromptSlot);
+    return chunk;
+}
+
+// Shape of the empty last chunk an OLAP scan publishes at EOF. The chunk is allocated from the
+// scan's output schema, so it holds one empty column while the slot-id map stays empty:
+// OlapChunkSource::_read_chunk_from_storage returns before mapping slots once get_next() hits EOF.
+ChunkPtr make_scan_eos_chunk() {
+    Fields fields;
+    fields.emplace_back(std::make_shared<Field>(kPromptSlot, "prompt", TYPE_VARCHAR, /*nullable=*/true));
+    Columns columns;
+    columns.emplace_back(BinaryColumn::create());
+    auto chunk = std::make_shared<Chunk>(std::move(columns), std::make_shared<Schema>(fields));
+    chunk->owner_info().set_owner_id(43, true);
+    chunk->owner_info().set_passthrough(true);
     return chunk;
 }
 
@@ -133,6 +149,7 @@ public:
         output.slot_id = kAIOutputSlot;
         output.result_type = result_type;
         output.result_kind = result_kind;
+        output.input.options = options;
         const auto& prompts = down_cast<const BinaryColumn&>(*input->get_column_by_slot_id(kPromptSlot));
         output.input.rows.reserve(input->num_rows());
         for (size_t row = 0; row < input->num_rows(); ++row) {
@@ -149,13 +166,14 @@ public:
     }
 
     std::optional<size_t> throw_on_prepare_call;
-    TypeDescriptor result_type = TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH);
+    TypeDescriptor result_type = TYPE_VARCHAR_DESC;
     AIFunctionResultKind result_kind = AIFunctionResultKind::STRING;
     PrepareException prepare_exception = PrepareException::NONE;
     std::optional<size_t> output_chunk_rows;
     bool output_chunk_contains_ai_slot = false;
     std::vector<AIFunctionRowAction> row_actions;
-    std::optional<AIMediaInput> media;
+    std::shared_ptr<const AIProviderOptions> options;
+    std::shared_ptr<const AIMediaInput> media;
     size_t prepare_calls = 0;
     std::vector<int32_t> observed_driver_sequences;
     std::vector<size_t> observed_rows;
@@ -245,6 +263,8 @@ public:
     struct Pending {
         std::string model;
         std::string prompt;
+        std::shared_ptr<const AIProviderOptions> options;
+        std::shared_ptr<const AIMediaInput> media;
         AITaskCallback callback;
         std::shared_ptr<ManualHandleState> handle_state;
     };
@@ -267,9 +287,6 @@ public:
         auto handle_state = std::make_shared<ManualHandleState>();
         handle_states.emplace_back(handle_state);
         submitted_prompts.emplace_back(request.prompt);
-        if (request.media != nullptr) {
-            submitted_media.emplace_back(*request.media);
-        }
 
         {
             std::unique_lock lock(block_mutex);
@@ -290,6 +307,7 @@ public:
         } else {
             const auto [iterator, inserted] =
                     pending.emplace(request.task_id, Pending{std::string(request.model), std::string(request.prompt),
+                                                             std::move(request.options), std::move(request.media),
                                                              std::move(callback), handle_state});
             if (!inserted) {
                 return Status::InternalError("duplicate test task id");
@@ -371,7 +389,6 @@ public:
     SubmitException submit_exception = SubmitException::NONE;
     size_t submit_calls = 0;
     std::vector<std::string> submitted_prompts;
-    std::vector<AIMediaInput> submitted_media;
     std::vector<std::shared_ptr<ManualHandleState>> handle_states;
     std::unordered_map<uint64_t, Pending> pending;
 
@@ -471,7 +488,7 @@ private:
 };
 
 std::shared_ptr<AIProjectProcessor> make_processor(const std::shared_ptr<AIChunkBuffer>& input_buffer,
-                                                   const std::shared_ptr<RecordingProjection>& projection,
+                                                   const std::shared_ptr<AIProjectProjection>& projection,
                                                    const std::shared_ptr<ManualTaskSubmitter>& submitter,
                                                    std::string on_error = "ignore", int32_t dop = 1) {
     auto processor =
@@ -515,7 +532,7 @@ std::string ai_value(const ChunkPtr& chunk, size_t row) {
 TEST(AIProjectProcessorTest, MaterializesEmbeddingWithNullableElementsAndSqlNullRows) {
     auto buffer = make_input_buffer();
     auto projection = std::make_shared<RecordingProjection>();
-    projection->result_type = TypeDescriptor::create_array_type(TypeDescriptor(TYPE_FLOAT));
+    projection->result_type = TYPE_ARRAY_FLOAT_DESC;
     projection->result_kind = AIFunctionResultKind::EMBEDDING;
     projection->row_actions = {AIFunctionRowAction::DISPATCH, AIFunctionRowAction::SQL_NULL};
     auto submitter = std::make_shared<ManualTaskSubmitter>();
@@ -545,7 +562,7 @@ TEST(AIProjectProcessorTest, TypedResponseValidationRespectsOnErrorOnTheSourceDr
         SCOPED_TRACE(on_error);
         auto buffer = make_input_buffer();
         auto projection = std::make_shared<RecordingProjection>();
-        projection->result_type = TypeDescriptor(TYPE_BOOLEAN);
+        projection->result_type = TYPE_BOOLEAN_DESC;
         projection->result_kind = AIFunctionResultKind::BOOLEAN;
         auto submitter = std::make_shared<ManualTaskSubmitter>();
         auto processor = make_processor(buffer, projection, submitter, on_error);
@@ -658,7 +675,7 @@ TEST(AIProjectProcessorTest, TypedFailureStatisticsSurviveLaterMaterializationFa
 TEST(AIProjectProcessorTest, TypedFailureStatisticsStayLaneLocalAndAggregateAtQueryLevel) {
     auto buffer = make_input_buffer();
     auto projection = std::make_shared<RecordingProjection>();
-    projection->result_type = TypeDescriptor(TYPE_BOOLEAN);
+    projection->result_type = TYPE_BOOLEAN_DESC;
     projection->result_kind = AIFunctionResultKind::BOOLEAN;
     auto submitter = std::make_shared<ManualTaskSubmitter>();
     auto processor = make_processor(buffer, projection, submitter, "ignore", 2);
@@ -689,7 +706,7 @@ TEST(AIProjectProcessorTest, TypedFailureStatisticsStayLaneLocalAndAggregateAtQu
 TEST(AIProjectProcessorTest, TypedFailureAccountingDoesNotRecountDispatcherFailuresOrNullInputs) {
     auto buffer = make_input_buffer();
     auto projection = std::make_shared<RecordingProjection>();
-    projection->result_type = TypeDescriptor(TYPE_BOOLEAN);
+    projection->result_type = TYPE_BOOLEAN_DESC;
     projection->result_kind = AIFunctionResultKind::BOOLEAN;
     projection->row_actions = {AIFunctionRowAction::DISPATCH, AIFunctionRowAction::DISPATCH,
                                AIFunctionRowAction::SQL_NULL};
@@ -718,7 +735,7 @@ TEST(AIProjectProcessorTest, TypedFailureAccountingDoesNotRecountDispatcherFailu
 TEST(AIProjectProcessorTest, SourceFinishDoesNotValidateDiscardedTypedResponses) {
     auto buffer = make_input_buffer();
     auto projection = std::make_shared<RecordingProjection>();
-    projection->result_type = TypeDescriptor(TYPE_BOOLEAN);
+    projection->result_type = TYPE_BOOLEAN_DESC;
     projection->result_kind = AIFunctionResultKind::BOOLEAN;
     auto submitter = std::make_shared<ManualTaskSubmitter>();
     auto processor = make_processor(buffer, projection, submitter);
@@ -833,6 +850,56 @@ TEST(AIProjectProcessorTest, EmptyLastChunkPreservesOwnerInfoWithoutSubmitting) 
     auto finished = processor->lane_finished(0);
     ASSERT_TRUE(finished.ok()) << finished.status();
     EXPECT_TRUE(finished.value());
+}
+
+// A zero-row scan chunk carries no slot-id map, so this projection must not resolve input columns by
+// slot id. It mirrors the rows == 0 branch of AIProjectExpressionProjection.
+class EmptyLastChunkProjection final : public AIProjectProjection {
+public:
+    StatusOr<AIProjectPreparedSubchunk> prepare_subchunk(RuntimeState*, int32_t, const ChunkPtr& input) override {
+        ++prepare_calls;
+        if (input->num_rows() != 0 || input->get_slot_id_to_index_map().size() != 0) {
+            return Status::InternalError("empty last chunk projection expects a zero-row chunk without slots");
+        }
+        AIProjectPreparedSubchunk prepared;
+        prepared.output_chunk = std::make_shared<Chunk>();
+        prepared.output_chunk->append_column(BinaryColumn::create(), kAIOutputSlot);
+        AIProjectPreparedOutput output;
+        output.slot_id = kAIOutputSlot;
+        output.replace_existing = true;
+        prepared.ai_outputs.emplace_back(std::move(output));
+        return prepared;
+    }
+
+    size_t prepare_calls = 0;
+};
+
+TEST(AIProjectProcessorTest, EmptyScanLastChunkWithoutSlotMapIsProcessedAsEos) {
+    auto buffer = make_input_buffer();
+    auto projection = std::make_shared<EmptyLastChunkProjection>();
+    auto submitter = std::make_shared<ManualTaskSubmitter>();
+    auto processor = make_processor(buffer, projection, submitter);
+    ASSERT_NE(nullptr, processor);
+
+    auto input = make_scan_eos_chunk();
+    EXPECT_EQ(0, input->num_rows());
+    EXPECT_EQ(1, input->num_columns());
+    EXPECT_EQ(0, input->get_slot_id_to_index_map().size());
+    put_and_finish(buffer, input);
+
+    RuntimeState state;
+    ASSERT_OK(processor->try_process(&state, 0));
+    EXPECT_EQ(1, projection->prepare_calls);
+    EXPECT_EQ(0, submitter->submit_calls);
+    EXPECT_TRUE(processor->has_output(0));
+
+    auto output = processor->pull_chunk(&state, 0);
+    ASSERT_TRUE(output.ok()) << output.status();
+    ASSERT_NE(nullptr, output.value());
+    EXPECT_EQ(0, output.value()->num_rows());
+    EXPECT_EQ(43, output.value()->owner_info().owner_id());
+    EXPECT_TRUE(output.value()->owner_info().is_passthrough());
+    EXPECT_TRUE(output.value()->owner_info().is_last_chunk());
 }
 
 TEST(AIProjectProcessorTest, IgnoreTurnsOnlySanitizedRowFailureIntoNull) {
@@ -1019,11 +1086,15 @@ TEST(AIProjectProcessorTest, EarlyFinishCancelsExactlyOnceButWaitsForEveryCallba
     EXPECT_TRUE(buffer->all_sources_finished());
 }
 
-TEST(AIProjectProcessorTest, MediaIsConsumedBeforeSourceFinishAndCancellationDrainsOnce) {
+TEST(AIProjectProcessorTest, PendingTaskSharesMediaAndOptionsAcrossSourceFinish) {
     auto buffer = make_input_buffer();
     auto projection = std::make_shared<RecordingProjection>();
     const std::string png("\x89PNG\r\n\x1a\n", 8);
-    projection->media = AIMediaInput{.mime_type = "image/png", .bytes = png};
+    projection->media =
+            std::make_shared<const AIMediaInput>(AIMediaInput{.content_type = "image/png", .inline_bytes = png});
+    projection->options = std::make_shared<const AIProviderOptions>();
+    std::weak_ptr<const AIMediaInput> media = projection->media;
+    std::weak_ptr<const AIProviderOptions> options = projection->options;
     projection->row_actions = {AIFunctionRowAction::DISPATCH, AIFunctionRowAction::SQL_NULL};
     auto submitter = std::make_shared<ManualTaskSubmitter>();
     auto processor = make_processor(buffer, projection, submitter);
@@ -1033,16 +1104,22 @@ TEST(AIProjectProcessorTest, MediaIsConsumedBeforeSourceFinishAndCancellationDra
     RuntimeState state;
     ASSERT_OK(processor->try_process(&state, 0));
     ASSERT_EQ(1, submitter->pending_count());
-    ASSERT_EQ(1, submitter->submitted_media.size());
+    const auto& pending = submitter->pending.begin()->second;
+    ASSERT_EQ(projection->media, pending.media);
+    ASSERT_EQ(projection->options, pending.options);
     projection->media.reset();
-    EXPECT_EQ("image/png", submitter->submitted_media.front().mime_type);
-    EXPECT_EQ(png, submitter->submitted_media.front().bytes);
+    projection->options.reset();
 
     ASSERT_OK(processor->set_source_finished(0));
     ASSERT_OK(processor->set_source_finished(0));
     EXPECT_EQ(1, submitter->cancel_calls("prompt-0"));
     EXPECT_TRUE(processor->pending_finish(0));
+    EXPECT_EQ("image/png", pending.media->content_type);
+    EXPECT_EQ(png, pending.media->inline_bytes);
+    EXPECT_TRUE(pending.options->members().empty());
     submitter->complete_remaining_as_cancelled();
+    EXPECT_TRUE(media.expired());
+    EXPECT_TRUE(options.expired());
     EXPECT_FALSE(processor->pending_finish(0));
     EXPECT_FALSE(processor->has_output(0));
     EXPECT_TRUE(processor->status(0).ok());

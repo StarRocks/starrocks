@@ -65,6 +65,8 @@ Usage: $0 <options>
      --without-connector-elasticsearch
                                     build without the Elasticsearch connector
      --without-connector-jdbc       build without the JDBC connector
+     --with-connector-kudu          build with Kudu support (default)
+     --without-connector-kudu       build without Kudu support
      --without-connector-mysql
                                     build without the MySQL connector
      --excluding-test-suit          don't run cases of specific suit
@@ -128,6 +130,8 @@ OPTS=$(${GETOPT_BIN} \
   -l 'without-connector-benchmark' \
   -l 'without-connector-elasticsearch' \
   -l 'without-connector-jdbc' \
+  -l 'with-connector-kudu' \
+  -l 'without-connector-kudu' \
   -l 'without-connector-mysql' \
   -l 'excluding-test-suit:' \
   -l 'use-staros' \
@@ -166,7 +170,9 @@ WITH_GCOV=OFF
 WITH_CONNECTOR_BENCHMARK=ON
 WITH_CONNECTOR_ELASTICSEARCH=ON
 WITH_CONNECTOR_JDBC=ON
+WITH_CONNECTOR_KUDU=ON
 WITH_CONNECTOR_MYSQL=ON
+WITH_CONNECTOR_LANCE=${WITH_CONNECTOR_LANCE:-OFF}
 if starrocks_is_darwin; then
     WITH_STARCACHE=OFF
 else
@@ -246,6 +252,8 @@ while true; do
         --without-connector-benchmark) WITH_CONNECTOR_BENCHMARK=OFF; shift ;;
         --without-connector-elasticsearch) WITH_CONNECTOR_ELASTICSEARCH=OFF; shift ;;
         --without-connector-jdbc) WITH_CONNECTOR_JDBC=OFF; shift ;;
+        --with-connector-kudu) WITH_CONNECTOR_KUDU=ON; shift ;;
+        --without-connector-kudu) WITH_CONNECTOR_KUDU=OFF; shift ;;
         --without-connector-mysql) WITH_CONNECTOR_MYSQL=OFF; shift ;;
         --without-starcache) WITH_STARCACHE=OFF; shift ;;
         --excluding-test-suit) EXCLUDING_TEST_SUIT=$2; shift 2;;
@@ -270,9 +278,10 @@ if [[ "${BUILD_TYPE}" == "ASAN" && "${WITH_GCOV}" == "ON" ]]; then
     exit 1
 fi
 
-# paimon-cpp is not supported on macOS
+# paimon-cpp and Lance are not supported on macOS
 if starrocks_is_darwin; then
     WITH_PAIMON_CPP=OFF
+    WITH_CONNECTOR_LANCE=OFF
 fi
 
 if [ ${HELP} -eq 1 ]; then
@@ -358,7 +367,9 @@ ${CMAKE_CMD}  -G "${CMAKE_GENERATOR}" \
             -DWITH_CONNECTOR_BENCHMARK=${WITH_CONNECTOR_BENCHMARK} \
             -DWITH_CONNECTOR_ELASTICSEARCH=${WITH_CONNECTOR_ELASTICSEARCH} \
             -DWITH_CONNECTOR_JDBC=${WITH_CONNECTOR_JDBC} \
+            -DWITH_CONNECTOR_KUDU=${WITH_CONNECTOR_KUDU} \
             -DWITH_CONNECTOR_MYSQL=${WITH_CONNECTOR_MYSQL} \
+            -DWITH_CONNECTOR_LANCE=${WITH_CONNECTOR_LANCE} \
             -DWITH_STARCACHE=${WITH_STARCACHE} \
             -DWITH_TENANN=${WITH_TENANN} \
             -DWITH_PAIMON_CPP=${WITH_PAIMON_CPP} \
@@ -423,6 +434,7 @@ append_runtime_library_path "${STARROCKS_THIRDPARTY}/installed/lib"
 append_runtime_library_path "${STARROCKS_THIRDPARTY}/installed/lib64"
 append_runtime_library_path "${STARROCKS_THIRDPARTY}/installed/llvm/lib"
 append_runtime_library_path "${STARROCKS_THIRDPARTY}/installed/paimon-cpp/lib"
+append_runtime_library_path "${STARROCKS_THIRDPARTY}/installed/lance/lib"
 
 while IFS= read -r runtime_lib_dir; do
     append_runtime_library_path "${runtime_lib_dir}"

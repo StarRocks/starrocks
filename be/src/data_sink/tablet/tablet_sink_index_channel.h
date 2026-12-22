@@ -138,6 +138,9 @@ struct AddChunksChannelSpec {
     bool enable_colocate_mv_index = false;
     // Looked up at eos time only. Owned by OlapTableSink, borrowed here.
     const std::unordered_map<int64_t, std::set<int64_t>>* index_id_to_partition_ids = nullptr;
+    // Flexible partial update (TOlapTableSink.flexible_partial_update): the requests carry the entries of
+    // the load's per-row column-set dictionary that their rows use for the first time.
+    bool flexible_partial_update = false;
 };
 
 // One batched send unit: a chunk plus the tablet_ids it routes to per index.
@@ -171,11 +174,15 @@ public:
     // whatever scope was active at build() time.
     // The caller must serialize the chunk into requests(0)->mutable_chunk()
     // afterwards when chunk->num_rows() > 0.
+    // Not const: a flexible partial update ships each dictionary entry once, with the first request built
+    // after the entry was interned.
     PTabletWriterAddChunksRequest build(const std::vector<std::vector<int64_t>>& tablet_ids,
-                                        const AddChunksSendOptions& opts) const;
+                                        const AddChunksSendOptions& opts);
 
 private:
     AddChunksChannelSpec _spec;
+    // Flexible partial update: the number of column-set dictionary entries the requests built so far carry.
+    size_t _column_sets_sent = 0;
 };
 
 // Owns the in-progress per-index tablet_ids for the current (un-enqueued) batch.
@@ -287,6 +294,10 @@ private:
 
     void _reset_cur_chunk(Chunk* input);
     void _append_data_to_cur_chunk(const Chunk& src, const uint32_t* indexes, uint32_t from, uint32_t size);
+    // Flexible partial update: appends the rows indexes[from, from + size) of `src` to _cur_chunk, which holds
+    // only the output slots that its rows need (OlapTableSink::_flexible_slots_of_rows) and gains a slot when a
+    // row needs it. A row's cell in a slot it does not need is a placeholder.
+    void _append_flexible_rows(const Chunk& src, const uint32_t* indexes, uint32_t from, uint32_t size);
 
     void _try_diagnose(const std::string& error_text);
     bool _is_diagnose_done();
@@ -353,6 +364,10 @@ private:
     std::vector<ReusableClosure<PTabletWriterAddBatchResult>*> _add_batch_closures;
     ChunkUniquePtr _cur_chunk;
     int64_t _cur_chunk_mem_usage = 0;
+    // Flexible partial update: per output slot, 1 when _cur_chunk holds the slot; and the slots that the rows
+    // being appended need.
+    std::vector<uint8_t> _cur_chunk_slots;
+    std::vector<uint8_t> _appended_rows_slots;
 
     AddChunksRequestBuilder _builder;
     AddChunksBatchAccumulator _accumulator;

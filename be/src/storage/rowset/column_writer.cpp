@@ -36,11 +36,14 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <memory>
+#include <type_traits>
 
 #include "base/simd/simd.h"
 #include "column/binary_column.h"
 #include "column/column_helper.h"
+#include "column/geo_column.h"
 #include "column/nullable_column.h"
 #include "column/raw_data_visitor.h"
 #include "common/config_compression_fwd.h"
@@ -64,6 +67,7 @@
 #include "storage/rowset/bitmap_index_writer.h"
 #include "storage/rowset/bitshuffle_page.h"
 #include "storage/rowset/bloom_filter_index_writer.h"
+#include "storage/rowset/dict_page.h"
 #include "storage/rowset/encoding_info.h"
 #include "storage/rowset/json_column_writer.h"
 #include "storage/rowset/map_column_writer.h"
@@ -74,9 +78,18 @@
 #include "storage/rowset/struct_column_writer.h"
 #include "storage/rowset/zone_map_index.h"
 #include "storage/storage_metrics.h"
+#include "types/geo_type_info.h"
 #include "types/logical_type.h"
 
 namespace starrocks {
+
+namespace {
+
+// The v2 write path checks the value slots of NULL rows, and zeroes them where needed, this many bytes at a time, in a
+// block on the stack.
+constexpr size_t kNullSlotBlockBytes = 4096;
+
+} // namespace
 
 ColumnWriterOptions::ColumnWriterOptions()
         : data_page_size(config::data_page_size),
@@ -185,6 +198,8 @@ public:
             _encode_buf.resize(bitshuffle::compress_lz4_bound(_null_map.size(), sizeof(uint8_t), 0));
             int64_t r = bitshuffle::compress_lz4(_null_map.data(), _encode_buf.data(), _null_map.size(),
                                                  sizeof(uint8_t), 0);
+            // Page format selection counts the original flags, without the codec's padding.
+            _null_map.resize(old_size);
             if (r < 0) {
                 LOG(ERROR) << "bitshuffle compress failed: " << bitshuffle_error_msg(r);
                 return {};
@@ -257,8 +272,9 @@ public:
     // Speculate char/varchar encoding and reset encoding
     void speculate_column_and_set_encoding(const Column& column);
 
-    // Speculate char/varchar encoding
-    EncodingTypePB speculate_string_encoding(const BinaryColumn& bin_col);
+    // Speculate char/varchar encoding. For dictionary encoding, |dict_bytes| is set to the size estimate of the
+    // dictionary page of the distinct values in |bin_col| (0 when the column is too short to speculate on).
+    EncodingTypePB speculate_string_encoding(const BinaryColumn& bin_col, size_t* dict_bytes);
 
     Status finish_current_page() override { return _scalar_column_writer->finish_current_page(); };
 
@@ -397,6 +413,12 @@ ScalarColumnWriter::ScalarColumnWriter(const ColumnWriterOptions& opts, TypeInfo
     DCHECK(opts.meta->has_compression());
     DCHECK(opts.meta->has_is_nullable());
     DCHECK(wfile != nullptr);
+    // Only fixed-length values. String, binary and object types write a Slice per row, built from the row's value: an
+    // empty string or a default object for a NULL row that NullableColumn::append_nulls() made, the old value for one
+    // that set_null() made.
+    const LogicalType type = this->type_info()->type();
+    _zero_null_slots = opts.zero_null_slots && is_nullable() && !is_string_type(type) && !is_binary_type(type) &&
+                       !is_object_type(type) && this->type_info()->size() <= kNullSlotBlockBytes;
 }
 
 ScalarColumnWriter::~ScalarColumnWriter() {
@@ -614,6 +636,12 @@ inline Status ScalarColumnWriter::set_encoding(const EncodingTypePB& encoding) {
     DCHECK_NE(_opts.meta->encoding(), DEFAULT_ENCODING);
     _page_builder.reset(page_builder);
     return Status::OK();
+}
+
+void ScalarColumnWriter::reserve_dictionary(size_t bytes) {
+    if (_page_builder != nullptr) {
+        _page_builder->reserve_dictionary(bytes);
+    }
 }
 
 Status ScalarColumnWriter::write_ordinal_index() {
@@ -844,7 +872,10 @@ Status ScalarColumnWriter::finish_current_page() {
         // is swaped to the encoded_values for opt the memory allocation.
         // In this scenario, the page is all 256K, bug actual data size is 6K.
         // So, we should shrink the page to the right size.
-        if (space_saving >= _opts.compression_min_space_saving) {
+        // A plain page whose buffer has room for the next pages is also shrunk when its size takes a smaller allocator
+        // size class than its buffer, the memory the page holds until the segment is written.
+        if (space_saving >= _opts.compression_min_space_saving ||
+            _page_builder->shrinking_saves_a_size_class(*encoded_values)) {
             encoded_values->shrink_to_fit();
         }
 
@@ -891,6 +922,11 @@ Status ScalarColumnWriter::append(const Column& column) {
     // TODO: Remove slice cache from column writer
     if (data_column->is_binary()) {
         down_cast<const BinaryColumn*>(data_column)->build_slices(_slice_buf);
+        ptr = reinterpret_cast<const uint8_t*>(_slice_buf.data());
+    } else if (data_column->is_geo()) {
+        const auto* geo = down_cast<const GeoColumn*>(data_column);
+        DCHECK(geo->descriptor().type == *get_geo_type_descriptor(_type_info.get()));
+        geo->build_slices(_slice_buf);
         ptr = reinterpret_cast<const uint8_t*>(_slice_buf.data());
     } else {
         RawDataVisitor visitor;
@@ -948,6 +984,124 @@ Status ScalarColumnWriter::append_array_offsets(const Column& column) {
     return Status::OK();
 }
 
+namespace {
+
+// The word a value of N bytes is read and written in: the widest unsigned type that divides N.
+template <size_t N>
+using NullSlotWord =
+        std::conditional_t<N % 8 == 0, uint64_t,
+                           std::conditional_t<N % 4 == 0, uint32_t, std::conditional_t<N % 2 == 0, uint16_t, uint8_t>>>;
+
+// Whether a NULL row among |count| values of N bytes holds anything but zero. ORs the words of the NULL rows under a
+// mask, with no branch on the NULL flags, so the compiler can vectorize it.
+template <size_t N>
+bool null_slots_hold_bytes(const uint8_t* src, const uint8_t* null_flags, size_t count) {
+    using Word = NullSlotWord<N>;
+    constexpr size_t kWords = N / sizeof(Word);
+    Word bits = 0;
+    for (size_t i = 0; i < count; i++) {
+        const auto mask = static_cast<Word>(Word(0) - static_cast<Word>(null_flags[i] != 0));
+        for (size_t w = 0; w < kWords; w++) {
+            Word value;
+            memcpy(&value, src + i * N + w * sizeof(Word), sizeof(Word));
+            bits = static_cast<Word>(bits | (value & mask));
+        }
+    }
+    return bits != 0;
+}
+
+// Copies |count| values of N bytes from |src| to |dst| with the values of NULL rows set to zero. Branch-free.
+template <size_t N>
+void copy_zeroing_null_slots(const uint8_t* src, const uint8_t* null_flags, size_t count, uint8_t* dst) {
+    using Word = NullSlotWord<N>;
+    constexpr size_t kWords = N / sizeof(Word);
+    for (size_t i = 0; i < count; i++) {
+        const auto mask = static_cast<Word>(Word(0) - static_cast<Word>(null_flags[i] == 0));
+        for (size_t w = 0; w < kWords; w++) {
+            Word value;
+            memcpy(&value, src + i * N + w * sizeof(Word), sizeof(Word));
+            value = static_cast<Word>(value & mask);
+            memcpy(dst + i * N + w * sizeof(Word), &value, sizeof(Word));
+        }
+    }
+}
+
+template <size_t N>
+bool zero_null_slots(const uint8_t* src, const uint8_t* null_flags, size_t count, uint8_t* dst) {
+    if (!null_slots_hold_bytes<N>(src, null_flags, count)) {
+        return false;
+    }
+    copy_zeroing_null_slots<N>(src, null_flags, count, dst);
+    return true;
+}
+
+} // namespace
+
+bool ScalarColumnWriter::zero_null_slots_of_block(const uint8_t* src, const uint8_t* null_flags, size_t count,
+                                                  size_t field_size, uint8_t* dst) {
+    switch (field_size) {
+    case 1:
+        return zero_null_slots<1>(src, null_flags, count, dst);
+    case 2:
+        return zero_null_slots<2>(src, null_flags, count, dst);
+    case 3:
+        return zero_null_slots<3>(src, null_flags, count, dst);
+    case 4:
+        return zero_null_slots<4>(src, null_flags, count, dst);
+    case 8:
+        return zero_null_slots<8>(src, null_flags, count, dst);
+    case 12:
+        return zero_null_slots<12>(src, null_flags, count, dst);
+    case 16:
+        return zero_null_slots<16>(src, null_flags, count, dst);
+    case 32:
+        return zero_null_slots<32>(src, null_flags, count, dst);
+    default:
+        break;
+    }
+    bool holds_bytes = false;
+    for (size_t i = 0; i < count && !holds_bytes; i++) {
+        if (null_flags[i] != 0) {
+            const uint8_t* value = src + i * field_size;
+            holds_bytes = std::any_of(value, value + field_size, [](uint8_t b) { return b != 0; });
+        }
+    }
+    if (!holds_bytes) {
+        return false;
+    }
+    memcpy(dst, src, count * field_size);
+    for (size_t i = 0; i < count; i++) {
+        if (null_flags[i] != 0) {
+            memset(dst + i * field_size, 0, field_size);
+        }
+    }
+    return true;
+}
+
+size_t ScalarColumnWriter::_add_values_zeroing_null_slots(const uint8_t* data, const uint8_t* null_flags, size_t count,
+                                                          size_t field_size) {
+    // The page builder copies or encodes the values inside add(), so the same block serves every add().
+    alignas(64) uint8_t block[kNullSlotBlockBytes];
+    const size_t rows_per_block = kNullSlotBlockBytes / field_size;
+    size_t num_written = 0;
+    while (num_written < count) {
+        const size_t num_rows = std::min(count - num_written, rows_per_block);
+        const uint8_t* values = data + num_written * field_size;
+        const uint8_t* flags = null_flags + num_written;
+        // A block without NULL rows, or whose NULL rows already hold zero, goes to the page builder as it is.
+        if (memchr(flags, 1, num_rows) != nullptr &&
+            zero_null_slots_of_block(values, flags, num_rows, field_size, block)) {
+            values = block;
+        }
+        const size_t num_added = _page_builder->add(values, num_rows);
+        num_written += num_added;
+        if (num_added < num_rows) {
+            break;
+        }
+    }
+    return num_written;
+}
+
 Status ScalarColumnWriter::_append(const uint8_t* data, const uint8_t* null_flags, size_t count, bool has_null) {
     const size_t field_size = type_info()->size();
     size_t remaining = count;
@@ -956,7 +1110,13 @@ Status ScalarColumnWriter::_append(const uint8_t* data, const uint8_t* null_flag
         bool has_null_in_page = false;
         size_t num_written = 0;
         if (_curr_page_format == 2) {
-            num_written = _page_builder->add(data, remaining);
+            // A v2 page encodes the value slot of every row, and that of a NULL row holds whatever the column's
+            // memory held. Hand the page builder those slots zeroed where they hold anything else.
+            if (_zero_null_slots && has_null) {
+                num_written = _add_values_zeroing_null_slots(data, null_flags, remaining, field_size);
+            } else {
+                num_written = _page_builder->add(data, remaining);
+            }
             page_full = num_written < remaining;
             if (_null_map_builder_v2 != nullptr) {
                 _null_map_builder_v2->add_null_flags(null_flags, num_written);
@@ -980,7 +1140,7 @@ Status ScalarColumnWriter::_append(const uint8_t* data, const uint8_t* null_flag
                 size_t num_add = run;
                 if (!is_null) {
                     num_add = _page_builder->add(ptr, run);
-                    _null_map_builder_v1->add_run(false, run);
+                    _null_map_builder_v1->add_run(false, num_add);
                 } else {
                     _null_map_builder_v1->add_run(true, run);
                     has_null_in_page = true;
@@ -1078,20 +1238,27 @@ Status StringColumnWriter::append(const Column& column) {
 
 inline void StringColumnWriter::speculate_column_and_set_encoding(const Column& column) {
     Status st;
+    size_t dict_bytes = 0;
     if (column.is_nullable()) {
         const auto& data_col = down_cast<const NullableColumn&>(column).data_column();
         const auto& bin_col = down_cast<const BinaryColumn&>(*data_col);
-        const auto detect_encoding = speculate_string_encoding(bin_col);
+        const auto detect_encoding = speculate_string_encoding(bin_col, &dict_bytes);
         st = _scalar_column_writer->set_encoding(detect_encoding);
     } else if (column.is_binary()) {
         const auto& bin_col = down_cast<const BinaryColumn&>(column);
-        auto detect_encoding = speculate_string_encoding(bin_col);
+        auto detect_encoding = speculate_string_encoding(bin_col, &dict_bytes);
         st = _scalar_column_writer->set_encoding(detect_encoding);
     }
     CHECK(st.ok()) << st;
+    // The values the speculation went through are the first the column writer adds (all of them when the segment has
+    // fewer rows than a speculation takes), so their dictionary is reserved once instead of grown value by value.
+    if (dict_bytes > 0) {
+        _scalar_column_writer->reserve_dictionary(dict_bytes);
+    }
 }
 
-inline EncodingTypePB StringColumnWriter::speculate_string_encoding(const BinaryColumn& bin_col) {
+inline EncodingTypePB StringColumnWriter::speculate_string_encoding(const BinaryColumn& bin_col, size_t* dict_bytes) {
+    *dict_bytes = 0;
     auto row_count = bin_col.size();
     auto ratio = config::dictionary_encoding_ratio;
     auto max_card = static_cast<size_t>(static_cast<double>(row_count) * ratio);
@@ -1105,13 +1272,18 @@ inline EncodingTypePB StringColumnWriter::speculate_string_encoding(const Binary
 
     if (row_count > dictionary_min_rowcount) {
         phmap::flat_hash_set<size_t> hash_set;
+        // The size estimate of a dictionary page of the distinct values: their bytes, one offset each and the count.
+        size_t distinct_bytes = sizeof(uint32_t);
         for (size_t i = 0; i < row_count; i++) {
-            size_t hash = SliceHash()(bin_col.get_slice(i));
-            hash_set.insert(hash);
+            Slice value = bin_col.get_slice(i);
+            if (hash_set.insert(SliceHash()(value)).second) {
+                distinct_bytes += value.size + sizeof(uint32_t);
+            }
             if (hash_set.size() > max_card) {
                 return plain_encoding;
             }
         }
+        *dict_bytes = distinct_bytes;
     }
 
     return DICT_ENCODING;
@@ -1268,7 +1440,11 @@ inline EncodingTypePB DictColumnWriter::speculate_encoding(const Column& column)
 
     if (row_count > dictionary_min_rowcount) {
         using CppType = typename RunTimeTypeTraits<Type>::CppType;
-        phmap::flat_hash_set<CppType> hash_set;
+        // Count distinct values the way DictPageBuilder keys its dictionary, so the count matches the number of
+        // entries the dictionary will take (for FLOAT and DOUBLE, +0.0 and -0.0 are two values and the copies of
+        // one NaN are one).
+        phmap::flat_hash_set<CppType, typename DictKeyTraits<CppType>::Hash, typename DictKeyTraits<CppType>::Eq>
+                hash_set;
         for (size_t i = 0; i < row_count; i++) {
             CppType value = numerical_col->immutable_data()[i];
             hash_set.insert(value);

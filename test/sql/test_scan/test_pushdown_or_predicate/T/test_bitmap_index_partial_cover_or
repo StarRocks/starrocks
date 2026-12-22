@@ -34,8 +34,10 @@ select id, a, b from t_or_bitmap where (a = 1 and b = 2) or (a = 2 and b = 3) or
 -- control: bitmap disabled must give the same answer.
 update information_schema.be_configs set value="false" where name= "enable_index_bitmap_filter";
 select count(1) from t_or_bitmap where (a = 1 and b = 2) or (a = 2 and b = 3);
--- restore BE configs.
-update information_schema.be_configs set value="true" where name= "enable_index_segment_level_zonemap_filter";
-update information_schema.be_configs set value="true" where name= "enable_index_page_level_zonemap_filter";
-update information_schema.be_configs set value="true" where name= "enable_index_bloom_filter";
-update information_schema.be_configs set value="true" where name= "enable_index_bitmap_filter";
+-- restore BE configs even when the case fails midway.
+CLEANUP {
+  update information_schema.be_configs set value="true" where name= "enable_index_segment_level_zonemap_filter";
+  update information_schema.be_configs set value="true" where name= "enable_index_page_level_zonemap_filter";
+  update information_schema.be_configs set value="true" where name= "enable_index_bloom_filter";
+  update information_schema.be_configs set value="true" where name= "enable_index_bitmap_filter";
+} END CLEANUP

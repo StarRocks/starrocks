@@ -100,6 +100,12 @@ public class DataCachePopulateRewriteRule implements TreeRewriteRule {
         }
 
         @Override
+        public Void visitPhysicalMetadataScan(OptExpression optExpression, TaskContext context) {
+            PhysicalScanOperator scanOperator = (PhysicalScanOperator) optExpression.getOp();
+            return rewritePhysicalScanOperator(scanOperator, populateMode != DataCachePopulateMode.NEVER);
+        }
+
+        @Override
         public Void visitPhysicalScan(OptExpression optExpression, TaskContext context) {
             PhysicalScanOperator scanOperator = (PhysicalScanOperator) optExpression.getOp();
 

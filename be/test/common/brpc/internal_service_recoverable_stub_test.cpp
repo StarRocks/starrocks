@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include "base/brpc/ref_count_closure.h"
+#include "common/brpc/brpc_connection_load.h"
 
 using namespace starrocks;
 
@@ -97,4 +98,56 @@ TEST_F(PInternalService_RecoverableStubTest, test_get_load_replica_status) {
     PLoadReplicaStatusRequest request;
     auto* closure = new starrocks::RefCountClosure<starrocks::PLoadReplicaStatusResult>();
     stub->get_load_replica_status(&closure->cntl, &request, &closure->result, closure);
+}
+
+TEST_F(PInternalService_RecoverableStubTest, connection_load_guard) {
+    auto load = std::make_shared<BrpcConnectionLoad>();
+    ASSERT_EQ(0, load->num_in_flight_rpcs());
+    ASSERT_EQ(0, load->num_in_flight_payload_bytes());
+
+    auto first = load->reserve(1024);
+    ASSERT_EQ(1, load->num_in_flight_rpcs());
+    ASSERT_EQ(1024, load->num_in_flight_payload_bytes());
+
+    auto second = load->reserve(512);
+    ASSERT_EQ(2, load->num_in_flight_rpcs());
+    ASSERT_EQ(1536, load->num_in_flight_payload_bytes());
+
+    // Moving a guard transfers the reservation without releasing it.
+    BrpcConnectionLoadGuard moved = std::move(second);
+    ASSERT_EQ(2, load->num_in_flight_rpcs());
+
+    moved.reset();
+    ASSERT_EQ(1, load->num_in_flight_rpcs());
+    ASSERT_EQ(1024, load->num_in_flight_payload_bytes());
+    // reset() is idempotent.
+    moved.reset();
+    ASSERT_EQ(1, load->num_in_flight_rpcs());
+
+    { BrpcConnectionLoadGuard scoped = std::move(first); }
+    ASSERT_EQ(0, load->num_in_flight_rpcs());
+    ASSERT_EQ(0, load->num_in_flight_payload_bytes());
+}
+
+namespace {
+class RecordLoadClosure : public google::protobuf::Closure {
+public:
+    explicit RecordLoadClosure(const BrpcConnectionLoad* load) : _load(load) {}
+    void Run() override { in_flight_when_run = _load->num_in_flight_rpcs(); }
+
+    int64_t in_flight_when_run = -1;
+
+private:
+    const BrpcConnectionLoad* _load;
+};
+} // namespace
+
+TEST_F(PInternalService_RecoverableStubTest, in_flight_closure_releases_before_done) {
+    auto load = std::make_shared<BrpcConnectionLoad>();
+    RecordLoadClosure done(load.get());
+    auto* closure = new BrpcInFlightClosure(load->reserve(100), &done);
+    ASSERT_EQ(1, load->num_in_flight_rpcs());
+    closure->Run(); // deletes itself
+    ASSERT_EQ(0, done.in_flight_when_run);
+    ASSERT_EQ(0, load->num_in_flight_payload_bytes());
 }

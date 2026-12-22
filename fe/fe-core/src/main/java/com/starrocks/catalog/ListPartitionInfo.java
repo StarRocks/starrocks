@@ -25,6 +25,13 @@ import com.starrocks.common.DdlException;
 import com.starrocks.common.Pair;
 import com.starrocks.lake.DataCacheInfo;
 import com.starrocks.persist.ListPartitionPersistInfo;
+import com.starrocks.persist.image.ProtoLists;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.ColumnPB;
+import com.starrocks.persist.proto.ListPartitionInfoPB;
+import com.starrocks.persist.proto.MultiValuesPB;
+import com.starrocks.persist.proto.PartitionInfoPB;
+import com.starrocks.persist.proto.StringListPB;
 import com.starrocks.server.RunMode;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.MultiItemListPartitionDesc;
@@ -402,7 +409,7 @@ public class ListPartitionInfo extends PartitionInfo {
                 .collect(Collectors.joining(",")));
         sb.append(")");
         if (!isAutomaticPartition) {
-            List<Long> partitionIds = getPartitionIds(false);
+            Set<Long> partitionIds = Sets.newHashSet(getPartitionIds(false));
             sb.append("(\n");
             if (!idToValues.isEmpty()) {
                 sb.append(this.singleListPartitionSql(table, partitionIds, tableReplicationNum));
@@ -434,7 +441,7 @@ public class ListPartitionInfo extends PartitionInfo {
         return partitionExprs;
     }
 
-    private String singleListPartitionSql(OlapTable table, List<Long> partitionIds, short tableReplicationNum) {
+    private String singleListPartitionSql(OlapTable table, Set<Long> partitionIds, short tableReplicationNum) {
         StringBuilder sb = new StringBuilder();
         this.idToLiteralExprValues.forEach((partitionId, values) -> {
             if (partitionIds.contains(partitionId)) {
@@ -462,7 +469,7 @@ public class ListPartitionInfo extends PartitionInfo {
                 .collect(Collectors.joining(", ")) + ")";
     }
 
-    private String multiListPartitionSql(OlapTable table, List<Long> partitionIds, short tableReplicationNum) {
+    private String multiListPartitionSql(OlapTable table, Set<Long> partitionIds, short tableReplicationNum) {
         StringBuilder sb = new StringBuilder();
         this.idToMultiLiteralExprValues.forEach((partitionId, multiValues) -> {
             if (partitionIds.contains(partitionId)) {
@@ -805,5 +812,63 @@ public class ListPartitionInfo extends PartitionInfo {
         if (partitionColumnIds.size() <= 0) {
             partitionColumnIds = deprecatedColumns.stream().map(Column::getColumnId).collect(Collectors.toList());
         }
+    }
+
+    @Override
+    protected void fillProtoVariant(PartitionInfoPB.Builder builder) {
+        ListPartitionInfoPB.Builder list = ListPartitionInfoPB.newBuilder();
+        if (deprecatedColumns != null) {
+            for (Column column : deprecatedColumns) {
+                list.addPartitionColumns(column.toProto());
+            }
+        }
+        if (partitionColumnIds != null) {
+            for (ColumnId columnId : partitionColumnIds) {
+                list.addPartitionColumnIds(columnId.getId());
+            }
+        }
+        ProtoMaps.forEachNonNull(idToMultiValues, (id, rows) -> {
+            MultiValuesPB.Builder values = MultiValuesPB.newBuilder();
+            for (List<String> row : rows) {
+                if (row != null) {
+                    values.addRows(ProtoLists.stringList(row));
+                }
+            }
+            list.putIdToMultiValues(id, values.build());
+        });
+        ProtoMaps.forEachNonNull(idToValues, (id, values) -> list.putIdToValues(id, ProtoLists.stringList(values)));
+        list.putAllIdToTemp(ProtoMaps.withoutNullValues(idToIsTempPartition));
+        if (automaticPartition != null) {
+            list.setAutomaticPartition(automaticPartition);
+        }
+        builder.setKind(PartitionInfoPB.Kind.KIND_LIST).setList(list);
+    }
+
+    void fillFromVariantProto(ListPartitionInfoPB pb) {
+        deprecatedColumns = new ArrayList<>();
+        for (ColumnPB column : pb.getPartitionColumnsList()) {
+            deprecatedColumns.add(Column.fromProto(column));
+        }
+        partitionColumnIds = new ArrayList<>();
+        for (String columnId : pb.getPartitionColumnIdsList()) {
+            partitionColumnIds.add(ColumnId.create(columnId));
+        }
+        idToMultiValues = new HashMap<>();
+        for (Map.Entry<Long, MultiValuesPB> entry : pb.getIdToMultiValuesMap().entrySet()) {
+            List<List<String>> rows = new ArrayList<>(entry.getValue().getRowsCount());
+            for (StringListPB row : entry.getValue().getRowsList()) {
+                rows.add(new ArrayList<>(row.getValuesList()));
+            }
+            idToMultiValues.put(entry.getKey(), rows);
+        }
+        idToValues = new HashMap<>();
+        for (Map.Entry<Long, StringListPB> entry : pb.getIdToValuesMap().entrySet()) {
+            idToValues.put(entry.getKey(), new ArrayList<>(entry.getValue().getValuesList()));
+        }
+        idToIsTempPartition = new HashMap<>(pb.getIdToTempMap());
+        if (pb.hasAutomaticPartition()) {
+            automaticPartition = pb.getAutomaticPartition();
+        }
+        // The literal values are derived from the table columns by OlapTable once the table is assembled.
     }
 }

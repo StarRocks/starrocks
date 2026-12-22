@@ -47,10 +47,10 @@ public class PipeListener extends LeaderDaemon {
     }
 
     private void process() throws StarRocksException {
-        List<Pipe> pipes = pipeManager.getRunnablePipes();
-        for (Pipe pipe : pipes) {
+        List<FilePipeRunner> runners = pipeManager.getRunnableFileRunners();
+        for (FilePipeRunner runner : runners) {
             try {
-                pipe.poll();
+                runner.poll();
             } catch (Throwable e) {
                 LOG.warn("Poll pipe failed due to ", e);
             }

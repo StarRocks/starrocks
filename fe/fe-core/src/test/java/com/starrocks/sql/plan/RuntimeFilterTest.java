@@ -19,10 +19,14 @@ import com.starrocks.common.FeConstants;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
+import java.util.List;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -81,7 +85,7 @@ public class RuntimeFilterTest extends PlanTestBase {
     // A probe runtime filter parked on a node is only useful if that node's operator either
     // evaluates the global bloom filter (Operator::eval_runtime_bloom_filters) ...
     private static final Set<String> BLOOM_FILTER_EVALUATING_NODES = ImmutableSet.of(
-            "EXCHANGE", "MERGING-EXCHANGE", "AGGREGATE", "ANALYTIC");
+            "EXCHANGE", "MERGING-EXCHANGE", "AGGREGATE", "ANALYTIC", "HASH");
 
     // ... or consumes a local runtime in-filter (Operator::eval_conjuncts_and_in_filters). The
     // placement seeds localRfWaitingSet, which is what tells the operator whose in-filter to wait
@@ -131,6 +135,49 @@ public class RuntimeFilterTest extends PlanTestBase {
                 "expected a widening-CAST probe expr to be pushed down, plan was:\n" + plan);
     }
 
+    /**
+     * A partitioned global filter needs every partition-by column to route a row to its partition.
+     * Here the shuffle join partitions by (v1, v8): v1 comes from t0 but v8 only appears once t2 is
+     * joined in. The filter on v1 must therefore stay on the join with t2, not descend to t0 x t1,
+     * whose output has no v8 and where the BE would skip it.
+     */
+    @Test
+    public void testPartitionedRuntimeFilterStaysWherePartitionExprsAreBound() throws Exception {
+        String sql = "select count(*) from t0 join [broadcast] t1 on v1 = v4"
+                + " join [broadcast] t2 on v2 = v7"
+                + " join [shuffle] t3 on v1 = v10 and v8 = v11";
+        boolean prev = connectContext.getSessionVariable().isDisableJoinReorder();
+        try {
+            connectContext.getSessionVariable().disableJoinReorder();
+            String plan = getVerboseExplain(sql);
+            String joinT2 = probeFiltersOfNode(plan, "[7: v7, BIGINT, true]");
+            assertTrue(joinT2.contains("probe_expr = (1: v1), partition_exprs = (1: v1,8: v8)"), plan);
+            assertTrue(joinT2.contains("probe_expr = (8: v8), partition_exprs = (1: v1,8: v8)"), plan);
+            String joinT1 = probeFiltersOfNode(plan, "[4: v4, BIGINT, true]");
+            assertTrue(!joinT1.contains("partition_exprs = (1: v1,8: v8)"), plan);
+        } finally {
+            if (!prev) {
+                connectContext.getSessionVariable().enableJoinReorder();
+            }
+        }
+    }
+
+    // Returns the lines of the plan node whose equal join conjunct mentions `joinKey`.
+    private static String probeFiltersOfNode(String verbosePlan, String joinKey) {
+        StringBuilder node = new StringBuilder();
+        for (String line : verbosePlan.split("\n")) {
+            if (NODE_HEADER.matcher(line).find()) {
+                if (node.indexOf("equal join conjunct:") >= 0 && node.indexOf(joinKey) >= 0) {
+                    return node.toString();
+                }
+                node.setLength(0);
+            }
+            node.append(line).append('\n');
+        }
+        fail("no join on " + joinKey + " in plan:\n" + verbosePlan);
+        return "";
+    }
+
     @Test
     public void testNoRuntimeFilterParkedOnNonEvaluatingNode() throws Exception {
         String[] queries = new String[] {
@@ -171,5 +218,49 @@ public class RuntimeFilterTest extends PlanTestBase {
         } finally {
             connectContext.getSessionVariable().setEnableMultiColumnsOnGlobbalRuntimeFilter(prev);
         }
+    }
+
+    // Probe placements, one line each, of the filter that the join on `<=> [7: v7, ...]` builds.
+    private static List<String> nullSafeFilterProbes(String verbosePlan) {
+        Matcher build = Pattern.compile("filter_id = (\\d+), build_expr = \\(7: v7\\)").matcher(verbosePlan);
+        assertTrue(build.find(), verbosePlan);
+        String probe = "filter_id = " + build.group(1) + ", probe_expr = ";
+        return Arrays.stream(verbosePlan.split("\n")).filter(line -> line.contains(probe)).collect(Collectors.toList());
+    }
+
+    /**
+     * A null-safe filter passes null keys. On a preserved row of an outer join that finds no match, the column of the
+     * null-supplying side is null, so the row passes a `<=>` filter built above the join; pushing that filter into the
+     * join's inputs used to test the preserved row's own key (dropping it) or drop its partners instead.
+     */
+    @Test
+    public void testNullSafeRuntimeFilterStaysOffNullSupplyingSideOfOuterJoin() throws Exception {
+        String[][] cases = {
+                // {query, probe slot of the null-supplying side}
+                {"select x.v1, x.v4 from (select v1, v4 from t0 left join [shuffle] t1 on v4 = v1) x"
+                        + " join [broadcast] t2 on x.v4 <=> t2.v7", "4: v4"},
+                {"select x.v1, x.v4 from (select v1, v4 from t0 right join [shuffle] t1 on v4 = v1) x"
+                        + " join [broadcast] t2 on x.v1 <=> t2.v7", "1: v1"},
+                {"select x.v1, x.v4 from (select v1, v4 from t0 full join [shuffle] t1 on v4 = v1) x"
+                        + " join [broadcast] t2 on x.v4 <=> t2.v7", "4: v4"},
+        };
+        for (String[] c : cases) {
+            String plan = getVerboseExplain(c[0]);
+            assertContains(plan, "<=> [7: v7, BIGINT, true]");
+            // the filter stays on the outer join, which outputs the null-supplied column
+            List<String> probes = nullSafeFilterProbes(plan);
+            assertEquals(1, probes.size(), plan);
+            String outerJoin = probeFiltersOfNode(plan, "[1: v1, BIGINT, true] = [4: v4, BIGINT, true]");
+            assertTrue(outerJoin.contains(probes.get(0)), plan);
+            assertTrue(probes.get(0).contains("probe_expr = (" + c[1] + ")"), plan);
+            assertNoUselessRuntimeFilterPlacement(plan);
+        }
+
+        // a null-safe filter on the preserved side still reaches both inputs: the preserved column passes through
+        // unchanged, and the partners it drops only match preserved rows the filter drops as well
+        String plan = getVerboseExplain("select x.v1, x.v4 from (select v1, v4 from t0 left join [shuffle] t1"
+                + " on v4 = v1) x join [broadcast] t2 on x.v1 <=> t2.v7");
+        String probes = String.join("\n", nullSafeFilterProbes(plan));
+        assertTrue(probes.contains("probe_expr = (1: v1)") && probes.contains("probe_expr = (4: v4)"), plan);
     }
 }

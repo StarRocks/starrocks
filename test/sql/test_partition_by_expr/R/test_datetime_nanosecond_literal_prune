@@ -1,0 +1,117 @@
+-- name: test_datetime_nanosecond_literal_prune
+CREATE DATABASE db_datetime_nano_${uuid0};
+-- result:
+-- !result
+USE db_datetime_nano_${uuid0};
+-- result:
+-- !result
+CREATE TABLE events (dt DATETIME NOT NULL, id INT NOT NULL)
+DUPLICATE KEY(dt, id)
+PARTITION BY date_trunc('hour', dt)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ('replication_num' = '1');
+-- result:
+-- !result
+INSERT INTO events VALUES
+('2026-11-18 17:30:00', 1),
+('2026-11-18 18:17:00.263831', 2),
+('2026-11-18 18:17:00.263832', 3),
+('2026-11-18 18:17:00.263833', 4),
+('2026-11-18 18:59:59.999999', 5),
+('2026-11-18 19:00:00', 6);
+-- result:
+-- !result
+SELECT id FROM events WHERE dt >= '2026-11-18 18:17:00.263832618' ORDER BY id;
+-- result:
+3
+4
+5
+6
+-- !result
+SELECT id FROM events WHERE dt = '2026-11-18 18:17:00.2638326';
+-- result:
+3
+-- !result
+SELECT id FROM events WHERE dt = '2026-11-18 18:17:00.26383261';
+-- result:
+3
+-- !result
+SELECT id FROM events WHERE dt = '2026-11-18 18:17:00.263832000';
+-- result:
+3
+-- !result
+SELECT id FROM events WHERE dt BETWEEN '2026-11-18 18:17:00.263832618' AND '2026-11-18 18:50:00.263832000' ORDER BY id;
+-- result:
+3
+4
+-- !result
+SELECT id FROM events WHERE dt >= CAST('2026-11-18 18:17:00.263832618' AS DATETIME) ORDER BY id;
+-- result:
+3
+4
+5
+6
+-- !result
+SELECT id FROM events WHERE dt < '2026-11-18 18:00:00.000000999' ORDER BY id;
+-- result:
+1
+-- !result
+function: assert_explain_contains("SELECT id FROM events WHERE dt >= '2026-11-18 18:17:00.263832618'", "partitions=2/3")
+-- result:
+None
+-- !result
+function: assert_explain_contains("SELECT id FROM events WHERE dt = '2026-11-18 18:17:00.2638326'", "partitions=1/3")
+-- result:
+None
+-- !result
+function: assert_explain_contains("SELECT id FROM events WHERE dt = '2026-11-18 18:17:00.26383261'", "partitions=1/3")
+-- result:
+None
+-- !result
+function: assert_explain_contains("SELECT id FROM events WHERE dt = '2026-11-18 18:17:00.263832000'", "partitions=1/3")
+-- result:
+None
+-- !result
+function: assert_explain_contains("SELECT id FROM events WHERE dt BETWEEN '2026-11-18 18:17:00.263832618' AND '2026-11-18 18:50:00.263832000'", "partitions=1/3")
+-- result:
+None
+-- !result
+function: assert_explain_contains("SELECT id FROM events WHERE dt >= CAST('2026-11-18 18:17:00.263832618' AS DATETIME)", "partitions=2/3")
+-- result:
+None
+-- !result
+function: assert_explain_contains("SELECT id FROM events WHERE dt < '2026-11-18 18:00:00.000000999'", "partitions=1/3")
+-- result:
+None
+-- !result
+CREATE TABLE literals (id INT, value VARCHAR(40))
+DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1');
+-- result:
+-- !result
+INSERT INTO literals VALUES
+(1, '2026-11-18 23:59:59.2638326'),
+(2, '2026-11-18 23:59:59.26383261'),
+(3, '2026-11-18 23:59:59.263832618'),
+(4, '2026-11-18 23:59:59.263832000'),
+(5, '2026-11-18 23:59:59.999999999'),
+(6, '2026-11-18 23:59:59.000000999');
+-- result:
+-- !result
+SELECT id, CAST(value AS DATETIME) FROM literals ORDER BY id;
+-- result:
+1	2026-11-18 23:59:59.263832
+2	2026-11-18 23:59:59.263832
+3	2026-11-18 23:59:59.263832
+4	2026-11-18 23:59:59.263832
+5	2026-11-18 23:59:59.999999
+6	2026-11-18 23:59:59
+-- !result
+SELECT CAST('2026-11-18 23:59:59.263832618' AS DATETIME),
+       CAST('2026-11-18 23:59:59.999999999' AS DATETIME),
+       CAST('2026-11-18 23:59:59.000000999' AS DATETIME);
+-- result:
+2026-11-18 23:59:59.263832	2026-11-18 23:59:59.999999	2026-11-18 23:59:59
+-- !result
+DROP DATABASE db_datetime_nano_${uuid0};
+-- result:
+-- !result

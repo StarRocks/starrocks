@@ -16,6 +16,7 @@ package com.starrocks.statistic;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.gson.JsonObject;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.OlapTable;
@@ -48,6 +49,37 @@ public class BasicStatsMeta implements Writable {
     private static final List<String> STATS_COUNTER_KEYS = List.of(
             SAMPLE_ONCE_TIMES, SAMPLE_SCHEDULE_TIMES, FULL_ONCE_TIMES, FULL_SCHEDULE_TIMES
     );
+
+    // Bounded event payload, not the table's statistics coverage. Old records have no scope.
+    private static final int MAX_ROW_COUNT_REFRESH_PARTITIONS = 64;
+    private static final String ROW_COUNT_SCOPE = "rowCountRefreshPartitionIds";
+    @SerializedName(ROW_COUNT_SCOPE)
+    private List<Long> journalRowCountPartitions;
+
+    static List<Long> boundedRefreshPartitions(List<Long> ids) {
+        if (ids == null || ids.size() > MAX_ROW_COUNT_REFRESH_PARTITIONS || ids.stream().anyMatch(id -> id == null || id <= 0)) {
+            return null;
+        }
+        return List.copyOf(ids);
+    }
+
+    // Serialize a detached event; the Leader's live metadata and checkpoint must never retain the scope.
+    public JsonObject toRowCountRefreshJournal(List<Long> ids) {
+        JsonObject result = GsonUtils.GSON.toJsonTree(this).getAsJsonObject();
+        List<Long> scope = boundedRefreshPartitions(ids);
+        if (scope != null) {
+            result.add(ROW_COUNT_SCOPE, GsonUtils.GSON.toJsonTree(scope));
+        } else {
+            result.remove(ROW_COUNT_SCOPE);
+        }
+        return result;
+    }
+
+    public List<Long> takeRowCountRefreshPartitions() {
+        List<Long> ids = journalRowCountPartitions;
+        journalRowCountPartitions = null;
+        return boundedRefreshPartitions(ids);
+    }
 
     @SerializedName("dbId")
     private long dbId;
@@ -155,8 +187,13 @@ public class BasicStatsMeta implements Writable {
     public double getHealthy() {
         Database database = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbId);
         OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(database.getId(), tableId);
-        TableHealthyMetrics metrics = getTableHealthyMetrics(table);
-        LocalDateTime tableUpdateTime = StatisticUtils.getTableLastUpdateTime(table);
+        return getHealthy(getTableHealthyMetrics(table), StatisticUtils.getTableLastUpdateTime(table));
+    }
+
+    /**
+     * Same as {@link #getHealthy()}, but reuses metrics and update time the caller already computed.
+     */
+    public double getHealthy(TableHealthyMetrics metrics, LocalDateTime tableUpdateTime) {
         double updateRatio;
         // 1. If none updated partitions, health is 1
         // 2. If there are few updated partitions, the health only to calculated on rows

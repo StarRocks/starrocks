@@ -19,8 +19,10 @@ import com.google.common.collect.ImmutableList;
 import com.starrocks.catalog.Column;
 import com.starrocks.connector.delta.DeltaDataType;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.kudu.KuduColumnTypeConverter;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.FileType;
+import com.starrocks.type.GeoType;
 import com.starrocks.type.GeoTypeDescriptor;
 import com.starrocks.type.MapType;
 import com.starrocks.type.NullType;
@@ -44,7 +46,6 @@ import org.apache.hadoop.hive.serde2.typeinfo.DecimalTypeInfo;
 import org.apache.hadoop.hive.serde2.typeinfo.TypeInfo;
 import org.apache.iceberg.types.Types;
 import org.apache.kudu.ColumnSchema;
-import org.apache.kudu.ColumnTypeAttributes;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.BinaryType;
 import org.apache.paimon.types.BooleanType;
@@ -812,56 +813,7 @@ public class ColumnTypeConverter {
     }
 
     public static Type fromKuduType(ColumnSchema columnSchema) {
-        org.apache.kudu.Type kuduType = columnSchema.getType();
-        if (kuduType == null) {
-            return NullType.NULL;
-        }
-
-        PrimitiveType primitiveType;
-
-        switch (kuduType) {
-            case BOOL:
-                primitiveType = PrimitiveType.BOOLEAN;
-                break;
-            case INT8:
-                primitiveType = PrimitiveType.TINYINT;
-                break;
-            case INT16:
-                primitiveType = PrimitiveType.SMALLINT;
-                break;
-            case INT32:
-                primitiveType = PrimitiveType.INT;
-                break;
-            case INT64:
-                primitiveType = PrimitiveType.BIGINT;
-                break;
-            case FLOAT:
-                primitiveType = PrimitiveType.FLOAT;
-                break;
-            case DOUBLE:
-                primitiveType = PrimitiveType.DOUBLE;
-                break;
-            case DATE:
-                primitiveType = PrimitiveType.DATE;
-                break;
-            case UNIXTIME_MICROS:
-                primitiveType = PrimitiveType.DATETIME;
-                break;
-            case STRING:
-                return TypeFactory.createDefaultCatalogString();
-            case VARCHAR:
-                return TypeFactory.createVarcharType(columnSchema.getTypeAttributes().getLength());
-            case DECIMAL:
-                ColumnTypeAttributes typeAttributes = columnSchema.getTypeAttributes();
-                int precision = typeAttributes.getPrecision();
-                int scale = typeAttributes.getScale();
-                return TypeFactory.createUnifiedDecimalType(precision, scale);
-            case BINARY:
-                return VarbinaryType.VARBINARY;
-            default:
-                primitiveType = PrimitiveType.UNKNOWN_TYPE;
-        }
-        return TypeFactory.createType(primitiveType);
+        return KuduColumnTypeConverter.fromKuduType(columnSchema);
     }
 
     public static Type fromIcebergType(org.apache.iceberg.types.Type icebergType) {
@@ -946,18 +898,20 @@ public class ColumnTypeConverter {
                 return NullType.NULL;
             case GEOGRAPHY:
                 Types.GeographyType geography = (Types.GeographyType) icebergType;
-                if ((geography.crs() == null || geography.crs().equals("OGC:CRS84"))
+                GeoTypeDescriptor geographyDescriptor = GeoTypeDescriptor.geography(
+                        geography.crs() == null ? "OGC:CRS84" : geography.crs());
+                if (geographyDescriptor.crs().equals("OGC:CRS84")
                         && (geography.algorithm() == null || geography.algorithm().name().equals("SPHERICAL"))) {
-                    return ScalarType.createGeoType(PrimitiveType.GEOGRAPHY,
-                            new GeoTypeDescriptor(GeoTypeDescriptor.LogicalType.GEOGRAPHY,
-                                    GeoTypeDescriptor.CoordinateSystem.SPHERICAL,
-                                    GeoTypeDescriptor.EdgeAlgorithm.SPHERICAL, "OGC:CRS84", 4326));
+                    return GeoType.createGeographyType(geographyDescriptor);
                 }
                 return UnknownType.UNKNOWN_TYPE;
-            case FIXED:
             case GEOMETRY:
-                // External geo metadata is transported separately by IcebergApiConverter.
-                // Recognition must not expose WKB as ordinary SQL binary values.
+                String crs = ((Types.GeometryType) icebergType).crs();
+                GeoTypeDescriptor descriptor = GeoTypeDescriptor.geometry(crs == null ? Types.GeometryType.DEFAULT_CRS : crs);
+                Integer srid = descriptor.srid();
+                return srid != null && srid > 0 ? GeoType.createGeometryType(descriptor)
+                        : UnknownType.UNKNOWN_TYPE;
+            case FIXED:
                 return UnknownType.UNKNOWN_TYPE;
             default:
                 primitiveType = PrimitiveType.UNKNOWN_TYPE;
@@ -966,14 +920,14 @@ public class ColumnTypeConverter {
     }
 
     private static Type convertToArrayTypeForIceberg(org.apache.iceberg.types.Type icebergType) {
-        Type elementType = fromIcebergType(icebergType.asNestedType().asListType().elementType());
+        Type elementType = fromIcebergType(icebergType.asListType().elementType());
         return elementType.isUnknown() ? UnknownType.UNKNOWN_TYPE : new ArrayType(elementType);
     }
 
     private static Type convertToMapTypeForIceberg(org.apache.iceberg.types.Type icebergType) {
         Type keyType = fromIcebergType(icebergType.asMapType().keyType());
-        // iceberg support complex type as key type, but sr is not supported now
-        if (keyType.isComplexType() || keyType.isUnknown()) {
+        // Iceberg also allows complex and GEO keys, which StarRocks cannot use as MAP keys.
+        if (keyType.isComplexType() || keyType.isUnknown() || keyType.isGeoType()) {
             return UnknownType.UNKNOWN_TYPE;
         }
         Type valueType = fromIcebergType(icebergType.asMapType().valueType());

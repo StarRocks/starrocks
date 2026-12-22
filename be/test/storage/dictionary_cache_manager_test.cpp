@@ -69,21 +69,21 @@ public:
         k1.column_name = "k1";
         k1.__set_is_key(true);
         k1.__set_default_value("1");
-        k1.column_type.type = TPrimitiveType::BIGINT;
+        k1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         request.tablet_schema.columns.push_back(k1);
 
         TColumn k2;
         k2.column_name = "k2";
         k2.__set_is_key(true);
         k2.__set_default_value("2");
-        k2.column_type.type = TPrimitiveType::BIGINT;
+        k2.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         request.tablet_schema.columns.push_back(k2);
 
         TColumn k3;
         k3.column_name = "k3";
         k3.__set_is_key(true);
         k3.__set_default_value("3");
-        k3.column_type.type = TPrimitiveType::BIGINT;
+        k3.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         request.tablet_schema.columns.push_back(k3);
 
         if (tcolumns != nullptr) {
@@ -276,8 +276,7 @@ public:
 
         auto dictionary_get_expr = std::make_unique<DictionaryGetExpr>(node);
 
-        TypeDescriptor type_varchar(LogicalType::TYPE_VARCHAR);
-        type_varchar.len = 100;
+        TypeDescriptor type_varchar = TypeDescriptor::create_varchar_type(100);
         std::string dictionary_name("dictionary_name");
         Slice slice(dictionary_name);
         dictionary_get_expr->add_child(
@@ -349,7 +348,8 @@ TEST_F(DictionaryCacheManagerTest, large_column_refresh_and_read) {
         k.column_name = "large_column_" + std::to_string(i);
         k.__set_is_key(true);
         k.__set_default_value("");
-        k.column_type.type = TPrimitiveType::VARCHAR;
+        k.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR));
+        k.__set_index_len(0);
         large_string_column.emplace_back(k);
     }
     auto test_tablet = create_tablet(9144, 6544, &large_string_column);

@@ -14,7 +14,6 @@
 
 #pragma once
 
-#include <functional>
 #include <memory>
 
 #include "common/statusor.h"
@@ -24,17 +23,11 @@ namespace starrocks {
 
 enum class GeoOverlayKind { UNION, DIFFERENCE, SYMMETRIC_DIFFERENCE, INTERSECTION };
 
-// Fixed scalar limits bound validation and candidate work, not elapsed time or peak bytes.
-inline constexpr size_t kGeoOverlayMaxCoordinates = 5'000;
-inline constexpr size_t kGeoOverlayMaxWork = 25'000'000;
-inline constexpr size_t kGeoOverlayMaxOutputCoordinates = 5'000;
-
 class PreparedGeoPolygon {
 public:
     ~PreparedGeoPolygon();
     static StatusOr<std::unique_ptr<PreparedGeoPolygon>> prepare(Slice wkb);
-    StatusOr<WkbGeometry> overlay(const PreparedGeoPolygon& right, GeoOverlayKind kind,
-                                  const std::function<Status()>& checkpoint = {}) const;
+    StatusOr<WkbGeometry> overlay(const PreparedGeoPolygon& right, GeoOverlayKind kind) const;
 
 private:
     struct Impl;

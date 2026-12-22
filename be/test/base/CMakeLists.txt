@@ -40,6 +40,7 @@ set(BASE_TEST_FILES
     concurrency/once_test.cpp
     concurrency/shared_mutex_test.cpp
     concurrency/core_local_test.cpp
+    concurrency/spinlock_test.cpp
     compression/block_compression_test.cpp
     container/heap_test.cpp
     lru_cache_test.cpp
@@ -57,6 +58,7 @@ set(BASE_TEST_FILES
     phmap_test.cpp
     crypto/aes_util_test.cpp
     crypto/md5_test.cpp
+    crypto/sm3_test.cpp
     failpoint/fail_point_test.cpp
     metrics_test.cpp
     debug/trace_test.cpp
@@ -72,6 +74,7 @@ set(BASE_TEST_FILES
     path/path_trie_test.cpp
     process/lite_exec_test.cpp
     random/random_test.cpp
+    simd/byte_match_mask_test.cpp
     simd/byte_stream_split_test.cpp
     simd/batch_run_counter_test.cpp
     simd/filter_test.cpp
@@ -101,6 +104,7 @@ set(BASE_TEST_FILES
     time/timezone_utils_test.cpp
     time/tz_offset_cache_test.cpp
     types/numeric_types_test.cpp
+    utility/enum_set_test.cpp
     utility/integer_util_test.cpp
     utility/pretty_printer_test.cpp
     utility/scoped_cleanup_test.cpp

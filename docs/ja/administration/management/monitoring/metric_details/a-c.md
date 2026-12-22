@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 hide_table_of_contents: true
 description: "Alphabetical a - c"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # メトリクス a から c
@@ -13,7 +14,7 @@ description: "Alphabetical a - c"
 - [非同期マテリアライズドビューのメトリクス](../metrics-materialized_view.md)
 - [共有データダッシュボードのメトリクス、およびStarletダッシュボードのメトリクス](../metrics-shared-data.md)
 
-StarRocksクラスターの監視サービスを構築する方法の詳細については、以下を参照してください。[監視とアラート](../monitoring.md)。
+StarRocksクラスターの監視サービスを構築する方法の詳細については、以下を参照してください。[監視とアラート](../prometheus_grafana.md)。
 
 :::
 
@@ -430,6 +431,14 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 
 - 単位: カウント
 - 説明: メモリチャンクの割り当て/キャッシュメトリクス。
+
+## `cleanup_failed_total`
+
+- 単位: カウント
+- タイプ: Counter
+- ラベル:
+  - `module`（`txn`）
+- 説明: 履歴オブジェクトの定期クリーンアップで発生した失敗の回数。`module="txn"` の場合、クリーンアップできなかった完了済みトランザクションごとに 1、クリーンアップが中断されたデータベースごとに 1 が加算されます。各 FE は自身の失敗のみをカウントします。値が増加している場合はクリーンアップでエラーが発生しているため、FE ログで原因を確認してください。
 
 ## `clone_mem_bytes`
 

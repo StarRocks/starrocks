@@ -49,21 +49,47 @@ import java.io.PrintStream;
 public class IOUtils {
 
     /**
+     * Makes durable what {@link #copyBytes(InputStream, OutputStream, int, int, boolean, long, Sync)} has
+     * written so far.
+     */
+    @FunctionalInterface
+    public interface Sync {
+        void sync() throws IOException;
+    }
+
+    /**
      * Copies from one stream to another.
      *
      * @param in       InputStrem to read from
      * @param out      OutputStream to write to
      * @param buffSize the size of the buffer
-     * @param speed    limit of the copy (B/s)
+     * @param speed    limit of the copy (B/s), or no limit if it is not positive
      * @param close    whether or not close the InputStream and OutputStream at the
      *                 end. The streams are closed in the finally clause.
      */
     public static long copyBytes(InputStream in, OutputStream out,
                                  int buffSize, int speed, boolean close) throws IOException {
+        return copyBytes(in, out, buffSize, speed, close, 0, null);
+    }
+
+    /**
+     * Copies from one stream to another like
+     * {@link #copyBytes(InputStream, OutputStream, int, int, boolean)}, and calls {@code sync} each time the
+     * number of bytes written reaches or passes another multiple of {@code syncIntervalBytes}. What is
+     * written after the last call is left for the caller to sync.
+     *
+     * @param syncIntervalBytes the number of bytes to write between two calls of {@code sync}, or no call if
+     *                          it is not positive
+     * @param sync              what to call, or null to call nothing
+     */
+    public static long copyBytes(InputStream in, OutputStream out,
+                                 int buffSize, int speed, boolean close,
+                                 long syncIntervalBytes, Sync sync) throws IOException {
 
         PrintStream ps = out instanceof PrintStream ? (PrintStream) out : null;
         byte[] buf = new byte[buffSize];
         long bytesReadTotal = 0;
+        long bytesUnsynced = 0;
         long startTime = 0;
         long sleepTime = 0;
         long curTime = 0;
@@ -78,9 +104,16 @@ public class IOUtils {
                     throw new IOException("Unable to write to output stream.");
                 }
                 bytesReadTotal += bytesRead;
+                if (sync != null && syncIntervalBytes > 0) {
+                    bytesUnsynced += bytesRead;
+                    if (bytesUnsynced >= syncIntervalBytes) {
+                        sync.sync();
+                        bytesUnsynced %= syncIntervalBytes;
+                    }
+                }
                 if (speed > 0) {
                     curTime = System.currentTimeMillis();
-                    sleepTime = bytesReadTotal / speed * 1000 / 1024
+                    sleepTime = bytesReadTotal * 1000 / speed
                             - (curTime - startTime);
                     if (sleepTime > 0) {
                         try {

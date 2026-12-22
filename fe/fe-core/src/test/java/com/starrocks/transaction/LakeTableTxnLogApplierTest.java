@@ -15,6 +15,8 @@
 package com.starrocks.transaction;
 
 import com.google.common.collect.Lists;
+import com.starrocks.alter.reshard.ReshardingPhysicalPartition;
+import com.starrocks.alter.reshard.SplitTabletJob;
 import com.starrocks.alter.reshard.TabletReshardJobMgr;
 import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.Database;
@@ -28,6 +30,9 @@ import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.lake.LakeTable;
 import com.starrocks.lake.LakeTablet;
 import com.starrocks.lake.compaction.CompactionTxnCommitAttachment;
+import com.starrocks.lake.compaction.PartitionIdentifier;
+import com.starrocks.lake.compaction.PartitionStatistics;
+import com.starrocks.lake.compaction.Quantiles;
 import com.starrocks.proto.TabletStatPB;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.optimizer.statistics.IDictManager;
@@ -122,6 +127,65 @@ public class LakeTableTxnLogApplierTest extends LakeTableTestHelper {
         Assertions.assertEquals(partitionCommitInfo.getVersionTime(),
                 table.getPartition(partitionId).getDefaultPhysicalPartition()
                         .getVisibleVersionTime());
+    }
+
+    @Test
+    public void testApplyVisibleLogReleasesCompactionScore() {
+        for (boolean compaction : new boolean[] {false, true}) {
+            LakeTable table = buildLakeTable();
+            TransactionState state = compaction ? newCompactionTransactionState() : newTransactionState();
+            state.setTransactionStatus(TransactionStatus.VISIBLE);
+            Quantiles score = new Quantiles(1.0, 2.0, 3.0);
+            PartitionCommitInfo partitionCommitInfo = new PartitionCommitInfo(physicalPartitionId, 2, 200);
+            partitionCommitInfo.setCompactionScore(score);
+            TableCommitInfo tableCommitInfo = new TableCommitInfo(tableId);
+            tableCommitInfo.addPartitionCommitInfo(partitionCommitInfo);
+
+            new LakeTableTxnLogApplier(table).applyVisibleLog(state, tableCommitInfo, /*unused*/null);
+
+            // CompactionMgr has taken the score over, and the transaction does not hold it any longer.
+            Assertions.assertSame(score, compactionScoreInCompactionMgr());
+            Assertions.assertNull(partitionCommitInfo.getCompactionScore());
+        }
+    }
+
+    @Test
+    public void testApplyVisibleLogBatchReleasesCompactionScore() {
+        LakeTable table = buildLakeTable();
+        List<PartitionCommitInfo> partitionCommitInfos = Lists.newArrayList();
+        List<TransactionState> states = Lists.newArrayList();
+        for (long version = 2; version <= 4; version++) {
+            TransactionState state = newTransactionState();
+            state.setTransactionStatus(TransactionStatus.VISIBLE);
+            PartitionCommitInfo partitionCommitInfo = new PartitionCommitInfo(physicalPartitionId, version, 200 + version);
+            partitionCommitInfo.setCompactionScore(new Quantiles(version, version, version));
+            partitionCommitInfos.add(partitionCommitInfo);
+            TableCommitInfo tableCommitInfo = new TableCommitInfo(tableId);
+            tableCommitInfo.addPartitionCommitInfo(partitionCommitInfo);
+            state.putIdToTableCommitInfo(tableId, tableCommitInfo);
+            states.add(state);
+        }
+        Quantiles lastScore = partitionCommitInfos.get(2).getCompactionScore();
+
+        new LakeTableTxnLogApplier(table).applyVisibleLogBatch(new TransactionStateBatch(states), /*unused*/null);
+
+        // The batch publishes the version from its last commit info once every transaction is applied, which
+        // has to keep working after the scores are released.
+        Assertions.assertEquals(4, table.getPartition(partitionId).getDefaultPhysicalPartition().getVisibleVersion());
+        Assertions.assertSame(lastScore, compactionScoreInCompactionMgr());
+        for (PartitionCommitInfo partitionCommitInfo : partitionCommitInfos) {
+            Assertions.assertNull(partitionCommitInfo.getCompactionScore());
+        }
+    }
+
+    private Quantiles compactionScoreInCompactionMgr() {
+        PartitionIdentifier identifier = new PartitionIdentifier(dbId, tableId, physicalPartitionId);
+        for (PartitionStatistics statistics : GlobalStateMgr.getCurrentState().getCompactionMgr().getAllStatistics()) {
+            if (statistics.getPartition().equals(identifier)) {
+                return statistics.getCompactionScore();
+            }
+        }
+        return null;
     }
 
     @Test
@@ -391,16 +455,20 @@ public class LakeTableTxnLogApplierTest extends LakeTableTestHelper {
         partition.pinQueryableIndex(indexId, indexId);
         Assertions.assertTrue(partition.isUnsharing());
 
-        // Visible version the partition carried at the moment the query-layout cutover ran.
+        // Visible version the partition carried at the moment the query-layout cutover ran, and the table's
+        // plan-invalidation stamp at that moment.
         List<Long> versionAtCutover = Lists.newArrayList();
+        List<Long> invalidationAtCutover = Lists.newArrayList();
         new MockUp<PhysicalPartition>() {
             @Mock
             public boolean finishUnshare(Invocation invocation) {
                 PhysicalPartition self = invocation.getInvokedInstance();
                 versionAtCutover.add(self.getVisibleVersion());
+                invalidationAtCutover.add(table.lastSchemaUpdateTime.get());
                 return invocation.proceed();
             }
         };
+        long schemaUpdateBefore = table.lastSchemaUpdateTime.get();
 
         // Batch of three: a load at version 2, an UNSHARE compaction at version 3, a load at version 4.
         long baseVersionTime = System.currentTimeMillis();
@@ -431,6 +499,10 @@ public class LakeTableTxnLogApplierTest extends LakeTableTestHelper {
         Assertions.assertEquals(1, versionAtCutover.size(), "unshare cutover should run exactly once");
         Assertions.assertEquals(4L, versionAtCutover.get(0),
                 "unshare cutover must not run before the batch's final version is visible");
+        // A lock-free plan reads the visible version it copied with the table and may resolve the layout after
+        // the cutover, so the invalidation has to be in place before the cutover is.
+        Assertions.assertTrue(invalidationAtCutover.get(0) > schemaUpdateBefore,
+                "optimistic plans must be invalidated before the query-layout cutover");
         Assertions.assertEquals(4, partition.getVisibleVersion());
         Assertions.assertFalse(partition.isUnsharing(), "the query-layout pin must be cleared by the batch");
     }
@@ -443,11 +515,13 @@ public class LakeTableTxnLogApplierTest extends LakeTableTestHelper {
         partition.pinQueryableIndex(indexId, indexId);
 
         List<Long> versionAtCutover = Lists.newArrayList();
+        List<Long> invalidationAtCutover = Lists.newArrayList();
         new MockUp<PhysicalPartition>() {
             @Mock
             public boolean finishUnshare(Invocation invocation) {
                 PhysicalPartition self = invocation.getInvokedInstance();
                 versionAtCutover.add(self.getVisibleVersion());
+                invalidationAtCutover.add(table.lastSchemaUpdateTime.get());
                 return invocation.proceed();
             }
         };
@@ -472,6 +546,8 @@ public class LakeTableTxnLogApplierTest extends LakeTableTestHelper {
         Assertions.assertFalse(partition.isUnsharing(), "the query-layout pin must be cleared");
         Assertions.assertTrue(table.lastSchemaUpdateTime.get() > schemaUpdateBefore,
                 "the layout cutover must invalidate optimistic plans that captured the parent layout");
+        Assertions.assertTrue(invalidationAtCutover.get(0) > schemaUpdateBefore,
+                "optimistic plans must be invalidated before the query-layout cutover, not after it");
     }
 
     // ---------- nextVersion is derived from the journal, not counted ----------
@@ -788,6 +864,9 @@ public class LakeTableTxnLogApplierTest extends LakeTableTestHelper {
         applier.applyCommitLog(state, tableCommitInfo);
 
         table.setState(OlapTable.OlapTableState.TABLET_RESHARD);
+        TabletReshardJobMgr manager = new TabletReshardJobMgr();
+        manager.getTabletReshardJobs().put(1L, new SplitTabletJob(1L, dbId, table.getId(),
+                Map.of(physicalPartitionId, new ReshardingPhysicalPartition(physicalPartitionId, Map.of()))));
 
         state.setTransactionStatus(TransactionStatus.VISIBLE);
         partitionCommitInfo.setVersionTime(System.currentTimeMillis());
@@ -807,6 +886,11 @@ public class LakeTableTxnLogApplierTest extends LakeTableTestHelper {
             public static boolean isCheckpointThread() {
                 return false;
             }
+
+            @Mock
+            public TabletReshardJobMgr getTabletReshardJobMgr() {
+                return manager;
+            }
         };
 
         applier.applyVisibleLog(state, tableCommitInfo, /*unused*/null);
@@ -815,4 +899,5 @@ public class LakeTableTxnLogApplierTest extends LakeTableTestHelper {
         // Size and row statistics may still be updated; only the shared-file state is gated.
         Assertions.assertTrue(lakeTablet.getDataSize(true) > 0);
     }
+
 }

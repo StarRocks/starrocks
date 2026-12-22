@@ -16,6 +16,7 @@ package com.starrocks.sql.analyzer;
 
 import com.starrocks.sql.ast.expression.TypeDef;
 import com.starrocks.type.ArrayType;
+import com.starrocks.type.GeoType;
 import com.starrocks.type.MapType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
@@ -42,6 +43,10 @@ public class TypeDefAnalyzer {
      *                            declarations always record an explicit size.
      */
     public static void analyze(TypeDef typeDef, boolean requireExplicitSize) {
+        analyze(typeDef, requireExplicitSize, false);
+    }
+
+    static void analyze(TypeDef typeDef, boolean requireExplicitSize, boolean allowNativeGeo) {
         Type parsedType = typeDef.getType();
 
         // Check the max nesting depth before calling the recursive analyze() to avoid
@@ -51,7 +56,14 @@ public class TypeDefAnalyzer {
                     "Type exceeds the maximum nesting depth of %s:\n%s",
                     Type.MAX_NESTING_DEPTH, parsedType.toSql()));
         }
-        analyze(parsedType, requireExplicitSize);
+        if (allowNativeGeo && parsedType.hasNestedGeoType()) {
+            throw new SemanticException("Nested GEO columns are not supported in CREATE TABLE", typeDef.getPos());
+        }
+        if (allowNativeGeo && parsedType instanceof GeoType geoType) {
+            analyzeScalarType(geoType, requireExplicitSize);
+        } else {
+            analyze(parsedType, requireExplicitSize);
+        }
     }
 
     private static void analyze(Type type, boolean requireExplicitSize) {

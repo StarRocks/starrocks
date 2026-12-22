@@ -16,6 +16,8 @@ package com.starrocks.connector.paimon;
 
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.qe.SessionVariable.PaimonReaderMode;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FallbackReadFileStoreTable.FallbackDataSplit;
@@ -41,14 +43,16 @@ import java.util.Set;
 import java.util.function.LongFunction;
 import java.util.function.Predicate;
 
-/** Reader selection with ordered compatibility checks for the packaged paimon-cpp 0.3.0 reader. */
+/** Reader selection with ordered compatibility checks for the packaged paimon-cpp 0.4.0 reader. */
 public final class PaimonReaderSelector {
+    private static final Logger LOG = LogManager.getLogger(PaimonReaderSelector.class);
+
     public enum Reader { STARROCKS, NATIVE, JNI }
 
     public enum Reason {
         RAW_FILES, NATIVE_SUPPORTED, EXPLICIT_MODE, SYSTEM_SPLIT, INDEXED_SPLIT,
         UNKNOWN_SCHEMA, FILE_FORMAT, TABLE_SCHEMA, SCHEMA_EVOLUTION, MERGE_FUNCTION,
-        DELETION_VECTOR, ORC_LEGACY_TIMESTAMP, TIMESTAMP, NULLABLE_MAP_KEY, SPLIT_PROTOCOL,
+        ORC_LEGACY_TIMESTAMP, TIMESTAMP, NULLABLE_MAP_KEY, SPLIT_PROTOCOL,
         PRIMARY_KEY_INDEXED_SPLIT
     }
 
@@ -114,8 +118,15 @@ public final class PaimonReaderSelector {
         }
         Decision decision = selectMode(split);
         if (mode == PaimonReaderMode.NATIVE && decision.reader() != Reader.NATIVE) {
+            String details = "additional diagnostics unavailable";
+            try {
+                details = nativeFailureDetails(split, decision.reason());
+            } catch (Exception e) {
+                LOG.warn("Failed to collect Paimon native reader diagnostics for reason {}", decision.reason(), e);
+            }
             throw new StarRocksConnectorException(
-                    "Paimon native reader cannot read this split: %s", decision.reason());
+                    "Paimon native reader cannot read this split: %s; %s", decision.reason(),
+                    details);
         }
         if (decision.reader() == Reader.JNI) {
             checkJniSupported(decision.reason());
@@ -155,6 +166,9 @@ public final class PaimonReaderSelector {
         }
 
         Set<String> required = selector.requiredFields(needsMerge);
+        if (!selector.supportsSelectedNativeTypes(required)) {
+            return new Decision(Reader.JNI, Reason.TABLE_SCHEMA);
+        }
         if (!selector.supportsAggregateFunctions(needsMerge, required)) {
             return new Decision(Reader.JNI, Reason.MERGE_FUNCTION);
         }
@@ -165,16 +179,13 @@ public final class PaimonReaderSelector {
         if (!selector.supportsHistoricalSchemaTypes(data)) {
             return new Decision(Reader.JNI, Reason.TABLE_SCHEMA);
         }
-        if (!selector.supportsDeletionVectors(data)) {
-            return new Decision(Reader.JNI, Reason.DELETION_VECTOR);
-        }
         if (!selector.supportsOrcTimestampEncoding(data)) {
             return new Decision(Reader.JNI, Reason.ORC_LEGACY_TIMESTAMP);
         }
         if (!selector.supportsSchemaEvolution(data, required)) {
             return new Decision(Reader.JNI, Reason.SCHEMA_EVOLUTION);
         }
-        if (!selector.supportsTimestampConversion(required)) {
+        if (!selector.supportsTimestampConversion(data, required)) {
             return new Decision(Reader.JNI, Reason.TIMESTAMP);
         }
         if (!selector.supportsNullableMapKeys(data, required)) {
@@ -274,7 +285,31 @@ public final class PaimonReaderSelector {
         if (!nativeSchemaSupported(schema) || (fallback != null && !nativeSchemaSupported(fallback.schema))) {
             return nativeInitializationReason = Reason.TABLE_SCHEMA;
         }
+        if (!supportsPrimaryKeyComparators() || (fallback != null && !fallback.supportsPrimaryKeyComparators())) {
+            return nativeInitializationReason = Reason.TABLE_SCHEMA;
+        }
         return nativeInitializationReason = Reason.NATIVE_SUPPORTED;
+    }
+
+    private boolean supportsPrimaryKeyComparators() {
+        // KeyValueTableRead initializes key/sequence comparators even when a split is raw-convertible.
+        if (schema.primaryKeys().isEmpty()) {
+            return true;
+        }
+        Set<String> comparatorFields = new HashSet<>(schema.primaryKeys());
+        addNames(comparatorFields, schema.options().get("sequence.field"));
+        if ("partial-update".equals(schema.options().get("merge-engine"))) {
+            Set<String> closure = new HashSet<>(fields);
+            addNames(closure, schema.options().get("sequence.field"));
+            expandSequenceGroups(closure, comparatorFields);
+        }
+        for (String name : comparatorFields) {
+            DataField field = fieldMaps(schema).names().get(name);
+            if (field != null && !isNativeComparableType(field.type())) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean supportsFileFormatOptions(TableSchema schema) {
@@ -304,7 +339,11 @@ public final class PaimonReaderSelector {
     private boolean supportsHistoricalSchemaTypes(DataSplit split) {
         // CPP parses complete schemas before applying the selected columns.
         for (var file : split.dataFiles()) {
-            if (!nativeSchemaSupported(fileSchema(file.schemaId()))) {
+            TableSchema historical = fileSchema(file.schemaId());
+            if (!nativeSchemaSupported(historical)) {
+                return false;
+            }
+            if (file.fileFormat().equals("avro") && containsDeferredUnsupportedType(historical)) {
                 return false;
             }
         }
@@ -338,22 +377,7 @@ public final class PaimonReaderSelector {
             DataField field = fieldMaps(schema).names().get(name);
             String function = schema.options().getOrDefault("fields." + name + ".aggregate-function",
                     schema.options().getOrDefault("fields.default-aggregate-function", "last_non_null_value"));
-            if (field != null && !aggregateSupported(function, field.type())) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private boolean supportsDeletionVectors(DataSplit split) {
-        if (split.deletionFiles().isEmpty() || split.deletionFiles().get().stream().noneMatch(file -> file != null)) {
-            return true;
-        }
-        if (option(schema, "deletion-vectors.bitmap64", false)) {
-            return false;
-        }
-        for (var file : split.dataFiles()) {
-            if (option(fileSchema(file.schemaId()), "deletion-vectors.bitmap64", false)) {
+            if (field != null && !aggregateSupported(function, name, field.type())) {
                 return false;
             }
         }
@@ -393,11 +417,27 @@ public final class PaimonReaderSelector {
         return true;
     }
 
-    private boolean supportsTimestampConversion(Set<String> required) {
-        // Negative fractional values and nanosecond overflow cannot be ruled out by type alone.
+    private boolean supportsSelectedNativeTypes(Set<String> required) {
         for (String name : required) {
             DataField field = fieldMaps(schema).names().get(name);
-            if (field != null && contains(field.type(), PaimonReaderSelector::isTimestamp)) {
+            if (field != null && contains(field.type(), PaimonReaderSelector::isDeferredUnsupportedType)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean supportsTimestampConversion(DataSplit split, Set<String> required) {
+        // paimon-cpp 0.4.0 ParquetReadTypeAdapter only rescales MILLI -> SECOND and treats INT96
+        // timestamps as View-cast nanoseconds without scaling, corrupting TIMESTAMP_LTZ(0/3/6)
+        // or failing TIMESTAMP(0/3/6) at runtime. Reject selected Parquet timestamps in SDK mode
+        // while keeping precision 0/3/6 enabled on ORC (non-legacy) and Avro. Precision 9 overflows
+        // Arrow int64 nanoseconds outside 1677-2262 across all formats.
+        boolean hasParquetFile = split.dataFiles().stream().anyMatch(file -> file.fileFormat().equals("parquet"));
+        for (String name : required) {
+            DataField field = fieldMaps(schema).names().get(name);
+            if (field != null && contains(field.type(),
+                    type -> hasUnsupportedNativeTimestampValuePrecision(type, hasParquetFile))) {
                 return false;
             }
         }
@@ -432,34 +472,83 @@ public final class PaimonReaderSelector {
         required.addAll(schema.primaryKeys());
         addNames(required, schema.options().get("sequence.field"));
         // Sequence groups may depend on other groups. Expand until no dependencies remain.
-        int previousSize;
-        do {
-            previousSize = required.size();
-            schema.options().forEach((key, value) -> {
-                if (key.startsWith("fields.") && key.endsWith(".sequence-group") &&
-                        Arrays.stream(value.split(",")).map(String::trim).anyMatch(required::contains)) {
-                    String sequenceFields = key.substring("fields.".length(), key.length() - ".sequence-group".length());
-                    addNames(required, sequenceFields);
-                }
-            });
-        } while (required.size() != previousSize);
+        expandSequenceGroups(required, required);
         return required;
     }
 
-    private static boolean aggregateSupported(String function, DataType type) {
+    private void expandSequenceGroups(Set<String> closure, Set<String> sequenceGroupKeys) {
+        int previousSize;
+        do {
+            previousSize = closure.size();
+            schema.options().forEach((key, value) -> {
+                if (key.startsWith("fields.") && key.endsWith(".sequence-group") &&
+                        Arrays.stream(value.split(",")).map(String::trim).anyMatch(closure::contains)) {
+                    String sequenceFields = key.substring("fields.".length(), key.length() - ".sequence-group".length());
+                    addNames(closure, sequenceFields);
+                    addNames(sequenceGroupKeys, sequenceFields);
+                }
+            });
+        } while (closure.size() != previousSize);
+    }
+
+    private boolean aggregateSupported(String function, String fieldName, DataType type) {
         if (VALUE_AGGREGATES.contains(function)) {
             return true;
         }
         boolean numeric = integralRank(type.getTypeRoot()) > 0 ||
                 type.isAnyOf(DataTypeRoot.FLOAT, DataTypeRoot.DOUBLE, DataTypeRoot.DECIMAL);
         return switch (function) {
-            case "sum" -> numeric;
+            case "sum", "product" -> numeric;
             case "bool_or", "bool_and" -> type.is(DataTypeRoot.BOOLEAN);
             case "listagg" -> type.isAnyOf(DataTypeRoot.CHAR, DataTypeRoot.VARCHAR);
-            case "min", "max" -> numeric || isTimestamp(type) || type.isAnyOf(
-                    DataTypeRoot.CHAR, DataTypeRoot.VARCHAR, DataTypeRoot.BINARY, DataTypeRoot.VARBINARY, DataTypeRoot.DATE);
+            case "min", "max" -> isNativeComparableType(type) && !type.is(DataTypeRoot.BOOLEAN);
+            // Java Paimon compares byte[] by reference in collect/merge_map, whereas paimon-cpp compares bytes by value.
+            case "collect" -> type instanceof ArrayType arrayType && !containsBinary(arrayType.getElementType());
+            case "merge_map" -> type instanceof MapType mapType && !containsBinary(mapType.getKeyType());
+            case "nested_update" -> supportsNestedUpdate(fieldName, type);
+            // paimon-cpp 0.4.0 FieldThetaSketchAgg only decodes CompactSketch, rejecting Java UpdateSketch bytes.
+            case "hll_sketch" -> type.isAnyOf(DataTypeRoot.BINARY, DataTypeRoot.VARBINARY);
             default -> false;
         };
+    }
+
+    private boolean supportsNestedUpdate(String fieldName, DataType type) {
+        if (!(type instanceof ArrayType arrayType && arrayType.getElementType() instanceof RowType rowType)) {
+            return false;
+        }
+        Set<String> nestedKeys = new HashSet<>();
+        addNames(nestedKeys, schema.options().get("fields." + fieldName + ".nested-key"));
+        Set<String> nestedSequences = new HashSet<>();
+        addNames(nestedSequences, schema.options().get("fields." + fieldName + ".nested-sequence-field"));
+        boolean hasNullStrategy = schema.options().containsKey("fields." + fieldName + ".nested-key-null-strategy");
+        if (nestedKeys.isEmpty() && (!nestedSequences.isEmpty() || hasNullStrategy)) {
+            return false;
+        }
+        if (nestedSequences.isEmpty()) {
+            return true;
+        }
+        Map<String, DataField> rowFields = new HashMap<>();
+        for (DataField field : rowType.getFields()) {
+            rowFields.put(field.name(), field);
+        }
+        for (String seqName : nestedSequences) {
+            DataField seqField = rowFields.get(seqName);
+            if (seqField == null || !isNativeComparableType(seqField.type())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean containsBinary(DataType type) {
+        return contains(type, nested -> nested.isAnyOf(DataTypeRoot.BINARY, DataTypeRoot.VARBINARY));
+    }
+
+    private static boolean isNativeComparableType(DataType type) {
+        return integralRank(type.getTypeRoot()) > 0 || isTimestamp(type) || type.isAnyOf(
+                DataTypeRoot.BOOLEAN, DataTypeRoot.FLOAT, DataTypeRoot.DOUBLE, DataTypeRoot.DECIMAL,
+                DataTypeRoot.CHAR, DataTypeRoot.VARCHAR, DataTypeRoot.BINARY, DataTypeRoot.VARBINARY,
+                DataTypeRoot.DATE);
     }
 
     private static boolean safeNativeEvolution(DataType old, DataType current) {
@@ -472,8 +561,49 @@ public final class PaimonReaderSelector {
     }
 
     private static boolean nativeSchemaSupported(TableSchema schema) {
-        return schema.fields().stream().noneMatch(field -> contains(field.type(), t -> t.isAnyOf(
-                DataTypeRoot.TIME_WITHOUT_TIME_ZONE, DataTypeRoot.MULTISET, DataTypeRoot.VECTOR)));
+        boolean rejectAvroTypes = schemaUsesAvro(schema);
+        return schema.fields().stream().noneMatch(field -> contains(field.type(),
+                t -> t.is(DataTypeRoot.MULTISET) ||
+                        hasUnsupportedNativeTimestampParsePrecision(t) ||
+                        (rejectAvroTypes && isDeferredUnsupportedType(t))));
+    }
+
+    private static boolean schemaUsesAvro(TableSchema schema) {
+        var options = new CoreOptions(schema.options());
+        return "avro".equals(options.fileFormatString()) ||
+                options.fileFormatPerLevel().values().contains("avro");
+    }
+
+    private static boolean containsDeferredUnsupportedType(TableSchema schema) {
+        return schema.fields().stream().anyMatch(field -> contains(field.type(),
+                PaimonReaderSelector::isDeferredUnsupportedType));
+    }
+
+    private static boolean isDeferredUnsupportedType(DataType type) {
+        return type.isAnyOf(DataTypeRoot.TIME_WITHOUT_TIME_ZONE, DataTypeRoot.VECTOR);
+    }
+
+    private static int timestampPrecision(DataType type) {
+        if (type instanceof TimestampType ts) {
+            return ts.getPrecision();
+        }
+        if (type instanceof LocalZonedTimestampType ltz) {
+            return ltz.getPrecision();
+        }
+        return -1;
+    }
+
+    private static boolean hasUnsupportedNativeTimestampParsePrecision(DataType type) {
+        int precision = timestampPrecision(type);
+        return precision != -1 && precision != 0 && precision != 3 && precision != 6 && precision != 9;
+    }
+
+    private static boolean hasUnsupportedNativeTimestampValuePrecision(DataType type, boolean hasParquetFile) {
+        int precision = timestampPrecision(type);
+        if (precision == -1) {
+            return false;
+        }
+        return hasParquetFile || (precision != 0 && precision != 3 && precision != 6);
     }
 
     private static int integralRank(DataTypeRoot type) {
@@ -515,6 +645,66 @@ public final class PaimonReaderSelector {
                 }
             }
         }
+    }
+
+    // ==================== Error diagnostics ====================
+
+    // Called only when throwing an explicit NATIVE error. Never load metadata for diagnostics.
+    private String nativeFailureDetails(Split split, Reason reason) {
+        DataSplit data = PaimonSplitUtils.getDataSplit(split).orElse(null);
+        if (data == null) {
+            return "split=" + split.getClass().getSimpleName();
+        }
+        PaimonReaderSelector source = data instanceof FallbackDataSplit && ((FallbackDataSplit) data).isFallback()
+                ? fallbackSelector : this;
+        if (source == null || source.schema == null) {
+            return "split=" + split.getClass().getSimpleName() + ", schema unavailable";
+        }
+        Set<String> required = source.requiredFields(source.requiresMerge(data));
+        Set<Integer> fieldIds = new HashSet<>();
+        source.schema.fields().stream().filter(field -> required.contains(field.name()))
+                .forEach(field -> fieldIds.add(field.id()));
+        var fileFormats = data.dataFiles().stream().map(file -> file.fileFormat()).distinct().sorted().limit(8).toList();
+        var fileSchemas = data.dataFiles().stream().map(file -> file.schemaId()).distinct().sorted().limit(8).toList();
+        StringBuilder details = new StringBuilder("split=").append(split.getClass().getSimpleName())
+                .append(", file formats=").append(fileFormats).append(", file schemas=").append(fileSchemas)
+                .append(", current {").append(schemaDetails(schema, required, fieldIds, reason)).append('}');
+        if (fallbackSelector != null) {
+            details.append(", fallback branch=").append(schema.options().get("scan.fallback-branch"))
+                    .append(", fallback {")
+                    .append(schemaDetails(fallbackSelector.schema, required, fieldIds, reason)).append('}');
+        }
+        for (long id : fileSchemas) {
+            TableSchema historical = source.schemas.get(id);
+            if (historical != null && id != source.schema.id()) {
+                details.append(", historical {").append(schemaDetails(historical, required, fieldIds, reason)).append('}');
+            }
+        }
+        return details.toString();
+    }
+
+    private static String schemaDetails(TableSchema schema, Set<String> required, Set<Integer> fieldIds, Reason reason) {
+        if (schema == null) {
+            return "schema unavailable";
+        }
+        // Bound error size on wide tables; include field ids to correlate renamed historical fields.
+        var columns = schema.fields().stream()
+                .filter(field -> reason == Reason.TABLE_SCHEMA || reason == Reason.SCHEMA_EVOLUTION ||
+                        required.contains(field.name()) || fieldIds.contains(field.id()))
+                .limit(16).map(field -> field.name() + "#" + field.id() + "=" + field.type().asSQLString()).toList();
+        String details = "schema=" + schema.id() + ", columns(first 16)=" + columns +
+                ", file.format=" + schema.options().getOrDefault("file.format", "parquet") +
+                ", file.format.per.level=" + schema.options().getOrDefault("file.format.per.level", "");
+        if (reason == Reason.MERGE_FUNCTION) {
+            var aggregates = schema.options().entrySet().stream()
+                    .filter(entry -> entry.getKey().startsWith("fields.") && entry.getKey().endsWith(".aggregate-function"))
+                    .sorted(Map.Entry.comparingByKey()).limit(16).toList();
+            details += ", merge-engine=" + schema.options().getOrDefault("merge-engine", "deduplicate") +
+                    ", fields.default-aggregate-function=" +
+                    schema.options().getOrDefault("fields.default-aggregate-function", "") +
+                    ", aggregate-functions(first 16)=" + aggregates;
+        }
+        return details;
     }
 
     // ==================== Shared schema and type helpers ====================

@@ -66,11 +66,15 @@ public final class IvmSchemaCompat {
     // DECIMAL(10,2) → DECIMAL(18,2) (both DECIMAL64, same scale) would pass — overflow at
     // refresh INSERT instead. Explicit precision check guards against this.
     public static boolean isColumnCompatible(Column existed, Type derivedType) {
-        if (!existed.getType().matchesType(derivedType)) {
+        return isTypeCompatible(existed.getType(), derivedType);
+    }
+
+    public static boolean isTypeCompatible(Type existedType, Type derivedType) {
+        if (!existedType.matchesType(derivedType)) {
             return false;
         }
-        if (existed.getType().isDecimalOfAnyVersion() && derivedType.isDecimalOfAnyVersion()) {
-            ScalarType existedScalar = (ScalarType) existed.getType();
+        if (existedType.isDecimalOfAnyVersion() && derivedType.isDecimalOfAnyVersion()) {
+            ScalarType existedScalar = (ScalarType) existedType;
             ScalarType derivedScalar = (ScalarType) derivedType;
             if (existedScalar.getScalarPrecision() != derivedScalar.getScalarPrecision()
                     || existedScalar.getScalarScale() != derivedScalar.getScalarScale()) {

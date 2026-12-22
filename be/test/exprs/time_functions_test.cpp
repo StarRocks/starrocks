@@ -20,6 +20,8 @@
 
 #include <array>
 #include <cstring>
+#include <limits>
+#include <optional>
 #include <random>
 #include <utility>
 #include <vector>
@@ -38,6 +40,7 @@
 #include "exprs/mock_vectorized_expr.h"
 #include "gen_cpp/InternalService_types.h"
 #include "runtime/runtime_state.h"
+#include "testutil/column_test_helper.h"
 #include "testutil/function_utils.h"
 #include "types/date_value.h"
 #include "types/datetime_value.h"
@@ -144,6 +147,41 @@ TEST_F(TimeFunctionsTest, yearAddTest) {
         ASSERT_EQ(TimestampValue::create(2000 + k, 1, 1, 0, 30, 30), v->immutable_data()[k]);
         ASSERT_FALSE(result->is_null(k));
     }
+}
+
+// An offset that leaves [0000-01-01, 9999-12-31] returns NULL. It used to come back as a plausible but
+// wrong date, e.g. months_add('2020-01-01', 141206412) = 9999-12-13.
+TEST_F(TimeFunctionsTest, addOutOfRangeReturnsNull) {
+    using Fn = StatusOr<ColumnPtr> (*)(FunctionContext*, const Columns&);
+    auto call = [this](Fn fn, const TimestampValue& ts, int32_t count) -> std::optional<TimestampValue> {
+        Columns columns;
+        auto tc = TimestampColumn::create();
+        tc->append(ts);
+        auto ic = Int32Column::create();
+        ic->append(count);
+        columns.emplace_back(std::move(tc));
+        columns.emplace_back(std::move(ic));
+        ColumnPtr result = fn(_utils->get_fn_ctx(), columns).value();
+        if (result->is_null(0)) {
+            return std::nullopt;
+        }
+        const Column* data = result->is_nullable()
+                                     ? ColumnHelper::as_raw_column<NullableColumn>(result)->data_column().get()
+                                     : result.get();
+        return ColumnHelper::cast_to_raw<TYPE_DATETIME>(data)->immutable_data()[0];
+    };
+    const TimestampValue base = TimestampValue::create(2020, 1, 1, 0, 0, 0);
+    const int32_t int_min = std::numeric_limits<int32_t>::min();
+
+    ASSERT_EQ(std::nullopt, call(&TimeFunctions::months_add, base, 141206412));
+    ASSERT_EQ(std::nullopt, call(&TimeFunctions::quarters_add, base, 47068804));
+    ASSERT_EQ(std::nullopt, call(&TimeFunctions::weeks_add, base, 613566757));
+    ASSERT_EQ(std::nullopt, call(&TimeFunctions::months_sub, base, int_min));
+    ASSERT_EQ(std::nullopt, call(&TimeFunctions::months_add, TimestampValue::create(9999, 12, 1, 0, 0, 0), 1));
+    ASSERT_EQ(TimestampValue::create(9999, 12, 31, 0, 0, 0),
+              call(&TimeFunctions::months_add, TimestampValue::create(9999, 1, 31, 0, 0, 0), 11));
+    // seconds_sub(ts, INT_MIN) adds 2^31 seconds; negating INT_MIN in 32 bits used to subtract them.
+    ASSERT_EQ(TimestampValue::create(2088, 1, 19, 3, 14, 8), call(&TimeFunctions::seconds_sub, base, int_min));
 }
 
 TEST_F(TimeFunctionsTest, quarterAddTest) {
@@ -407,15 +445,7 @@ TEST_F(TimeFunctionsTest, weekWithModeTest) {
     tc->append(TimestampValue::create(2005, 2, 3, 0, 0, 0));
     tc->append(TimestampValue::create(2003, 9, 3, 0, 0, 0));
 
-    auto mode_column = Int32Column::create();
-    mode_column->append(3);
-    mode_column->append(2);
-    mode_column->append(1);
-    mode_column->append(0);
-    mode_column->append(5);
-    mode_column->append(7);
-    mode_column->append(4);
-    mode_column->append(6);
+    auto mode_column = ColumnTestHelper::build_column<int32_t>({3, 2, 1, 0, 5, 7, 4, 6});
 
     int weeks[] = {1, 18, 39, 41, 49, 18, 5, 36};
 
@@ -1294,12 +1324,8 @@ TEST_F(TimeFunctionsTest, toUnixFromDatetimeWithFormat) {
     {
         Columns columns;
         //     ASSERT_EQ(1565080737, TimestampFunctions::to_unix(ctx, StringVal("2019-08-06 01:38:57"), "%Y-%m-%d %H:%i:%S").val);
-        auto tc1 = BinaryColumn::create();
-        tc1->append("2019-08-06 01:38:57");
-        tc1->append("2019-08-06 01:38:58");
-        auto tc2 = BinaryColumn::create();
-        tc2->append("%Y-%m-%d %H:%i:%S");
-        tc2->append("%Y-%m-%d %H:%i:%S");
+        auto tc1 = ColumnTestHelper::build_column<Slice>({"2019-08-06 01:38:57", "2019-08-06 01:38:58"});
+        auto tc2 = ColumnTestHelper::build_column<Slice>({"%Y-%m-%d %H:%i:%S", "%Y-%m-%d %H:%i:%S"});
 
         columns.emplace_back(tc1);
         columns.emplace_back(tc2);
@@ -1318,10 +1344,7 @@ TEST_F(TimeFunctionsTest, fromUnixToDatetime) {
     {
         Columns columns;
         //     ASSERT_EQ(1565080737, TimestampFunctions::to_unix(ctx, StringVal("2019-08-06 01:38:57"), "%Y-%m-%d %H:%i:%S").val);
-        auto tc1 = Int32Column::create();
-        tc1->append(1565080737);
-        tc1->append(1565080797);
-        tc1->append(1565084337);
+        auto tc1 = ColumnTestHelper::build_column<int32_t>({1565080737, 1565080797, 1565084337});
 
         columns.emplace_back(tc1);
 
@@ -1342,10 +1365,8 @@ TEST_F(TimeFunctionsTest, fromUnixToDatetimeWithFormat) {
         tc1->append(24 * 60 * 60);
         tc1->append(61 + 24 * 60 * 60);
         tc1->append(3789 + 24 * 60 * 60);
-        auto tc2 = BinaryColumn::create();
-        tc2->append("%Y-%m-%d %H:%i:%S");
-        tc2->append("%Y-%m-%d %H:%i:%S");
-        tc2->append("%Y-%m-%d %H:%i:%S");
+        auto tc2 =
+                ColumnTestHelper::build_column<Slice>({"%Y-%m-%d %H:%i:%S", "%Y-%m-%d %H:%i:%S", "%Y-%m-%d %H:%i:%S"});
 
         columns.emplace_back(tc1);
         columns.emplace_back(tc2);
@@ -1419,6 +1440,201 @@ TEST_F(TimeFunctionsTest, fromUnixToDatetimeWithConstFormat) {
     }
 }
 
+// from_unixtime and friends show each instant in the session (or given) zone with the offset at that instant, the
+// same as the per-row cctz conversion they used before, across DST changes, out-of-range and null inputs, in zones
+// with and without daylight saving time.
+TEST_F(TimeFunctionsTest, unixtimeFunctionsMatchCctzInDstZones) {
+    constexpr int64_t kMaxUnix = 253402243199L; // TimeFunctions::MAX_UNIX_TIMESTAMP
+    std::mt19937_64 rng(13);
+    std::vector<int64_t> seconds = {
+            0, 1, -1, kMaxUnix, kMaxUnix + 1, 1711846800 - 1, 1711846800, 1729990800 - 1, 1729990800};
+    for (int i = 0; i < 3000; i++) {
+        seconds.push_back(static_cast<int64_t>(rng() % (i % 2 ? 4000000000ULL : static_cast<uint64_t>(kMaxUnix))));
+    }
+    auto make_input = [&](auto scale) {
+        auto data = Int64Column::create();
+        auto nulls = NullColumn::create();
+        for (size_t i = 0; i < seconds.size(); i++) {
+            data->append(scale(seconds[i], i));
+            nulls->append(i % 11 == 5);
+        }
+        return NullableColumn::create(std::move(data), std::move(nulls));
+    };
+    auto expect_strings = [&](const ColumnPtr& result, auto want) {
+        ASSERT_EQ(seconds.size(), result->size());
+        for (size_t i = 0; i < seconds.size(); i++) {
+            std::optional<std::string> w = i % 11 == 5 ? std::nullopt : want(i);
+            if (!w.has_value()) {
+                ASSERT_TRUE(result->is_null(i)) << i << " " << seconds[i];
+            } else {
+                ASSERT_FALSE(result->is_null(i)) << i << " " << seconds[i];
+                ASSERT_EQ("'" + w.value() + "'", result->debug_item(i)) << seconds[i];
+            }
+        }
+    };
+
+    RuntimeState* state = _utils->get_fn_ctx()->state();
+    const std::string prev_timezone = state->timezone();
+    DeferOp defer([&]() { state->set_timezone(prev_timezone); });
+    for (const std::string zone : {"America/Los_Angeles", "Europe/London", "Asia/Shanghai", "+05:30"}) {
+        SCOPED_TRACE(zone);
+        ASSERT_TRUE(state->set_timezone(zone));
+        cctz::time_zone ctz;
+        ASSERT_TRUE(TimezoneUtils::find_cctz_time_zone(zone, ctz));
+        auto reference = [&](int64_t second) {
+            DateTimeValue dtv;
+            dtv.from_unixtime(second, ctz);
+            return dtv;
+        };
+        auto in_range = [&](int64_t second) { return second >= 0 && second <= kMaxUnix; };
+
+        // from_unixtime(BIGINT)
+        Columns columns{make_input([](int64_t s, size_t) { return s; })};
+        expect_strings(TimeFunctions::from_unix_to_datetime_64(_utils->get_fn_ctx(), columns).value(),
+                       [&](size_t i) -> std::optional<std::string> {
+                           if (!in_range(seconds[i])) return std::nullopt;
+                           char buf[64];
+                           reference(seconds[i]).to_string(buf);
+                           return std::string(buf);
+                       });
+
+        // from_unixtime_ms(BIGINT): milliseconds truncated to seconds
+        auto millis = [](int64_t s, size_t i) { return s * 1000 + static_cast<int64_t>(i % 1000); };
+        Columns ms_columns{make_input(millis)};
+        expect_strings(TimeFunctions::from_unix_to_datetime_ms_64(_utils->get_fn_ctx(), ms_columns).value(),
+                       [&](size_t i) -> std::optional<std::string> {
+                           const int64_t second = millis(seconds[i], i) / 1000;
+                           if (!in_range(second)) return std::nullopt;
+                           char buf[64];
+                           reference(second).to_string(buf);
+                           return std::string(buf);
+                       });
+
+        // from_unixtime(BIGINT, format) with a constant format, and with a format column
+        const std::string format = "%Y-%m-%d %H:%i:%s %W";
+        auto expected_formatted = [&](size_t i) -> std::optional<std::string> {
+            if (!in_range(seconds[i])) return std::nullopt;
+            std::string converted = TimeFunctions::convert_format(Slice(format));
+            char buf[128];
+            reference(seconds[i]).to_format_string(converted.c_str(), converted.size(), buf);
+            return std::string(buf);
+        };
+        for (bool const_format : {true, false}) {
+            ColumnPtr format_column =
+                    const_format ? ColumnHelper::create_const_column<TYPE_VARCHAR>(Slice(format), seconds.size())
+                                 : [&]() {
+                                       auto c = BinaryColumn::create();
+                                       for (size_t i = 0; i < seconds.size(); i++) c->append(format);
+                                       return ColumnPtr(std::move(c));
+                                   }();
+            Columns format_columns{columns[0], format_column};
+            _utils->get_fn_ctx()->set_constant_columns(format_columns);
+            ASSERT_OK(TimeFunctions::from_unix_prepare(_utils->get_fn_ctx(),
+                                                       FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
+            expect_strings(
+                    TimeFunctions::from_unix_to_datetime_with_format_64(_utils->get_fn_ctx(), format_columns).value(),
+                    expected_formatted);
+            ASSERT_OK(TimeFunctions::from_unix_close(_utils->get_fn_ctx(),
+                                                     FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
+        }
+
+        // from_unixtime(BIGINT, format, timezone) with a constant zone, in another zone than the session's
+        {
+            const std::string other = zone == "Europe/London" ? "America/Los_Angeles" : "Europe/London";
+            cctz::time_zone other_ctz;
+            ASSERT_TRUE(TimezoneUtils::find_cctz_time_zone(other, other_ctz));
+            Columns tz_columns{columns[0], ColumnHelper::create_const_column<TYPE_VARCHAR>(Slice(format), 1),
+                               ColumnHelper::create_const_column<TYPE_VARCHAR>(Slice(other), 1)};
+            _utils->get_fn_ctx()->set_constant_columns(tz_columns);
+            ASSERT_OK(TimeFunctions::from_unix_timezone_prepare(_utils->get_fn_ctx(),
+                                                                FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
+            expect_strings(
+                    TimeFunctions::from_unix_to_datetime_with_format_timezone(_utils->get_fn_ctx(), tz_columns).value(),
+                    [&](size_t i) -> std::optional<std::string> {
+                        if (!in_range(seconds[i])) return std::nullopt;
+                        std::string converted = TimeFunctions::convert_format(Slice(format));
+                        DateTimeValue dtv;
+                        dtv.from_unixtime(seconds[i], other_ctz);
+                        char buf[128];
+                        dtv.to_format_string(converted.c_str(), converted.size(), buf);
+                        return std::string(buf);
+                    });
+            ASSERT_OK(TimeFunctions::from_unix_close(_utils->get_fn_ctx(),
+                                                     FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
+        }
+
+        // hour_from_unixtime(BIGINT)
+        {
+            ColumnPtr result = TimeFunctions::hour_from_unixtime(_utils->get_fn_ctx(), columns).value();
+            ASSERT_EQ(seconds.size(), result->size());
+            for (size_t i = 0; i < seconds.size(); i++) {
+                if (i % 11 == 5 || !in_range(seconds[i])) {
+                    ASSERT_TRUE(result->is_null(i)) << seconds[i];
+                } else {
+                    ASSERT_EQ(std::to_string(reference(seconds[i]).hour()), result->debug_item(i)) << seconds[i];
+                }
+            }
+        }
+
+        // unixtime_to_datetime(BIGINT, scale), constant and per-row scale, including values beyond year 9999
+        for (bool const_scale : {true, false}) {
+            for (int scale : {0, 3, 6}) {
+                const int64_t factor = scale == 0 ? 1 : (scale == 3 ? 1000 : 1000000);
+                std::vector<int64_t> raw;
+                auto data = Int64Column::create();
+                for (size_t i = 0; i < seconds.size(); i++) {
+                    int64_t sub = factor > 1 ? static_cast<int64_t>(i % factor) : 0;
+                    int64_t v = i % 97 == 0 ? (i % 2 ? std::numeric_limits<int64_t>::max() / factor
+                                                     : std::numeric_limits<int64_t>::min() / factor)
+                                            : seconds[i] * factor + (i % 3 == 0 ? -sub : sub);
+                    raw.push_back(v);
+                    data->append(v);
+                }
+                ColumnPtr scale_column;
+                if (const_scale) {
+                    scale_column = ColumnHelper::create_const_column<TYPE_INT>(scale, seconds.size());
+                } else {
+                    auto c = Int32Column::create();
+                    for (size_t i = 0; i < seconds.size(); i++) c->append(scale);
+                    scale_column = std::move(c);
+                }
+                FunctionContext::TypeDesc return_type;
+                return_type.type = TYPE_DATETIME;
+                FunctionContext::TypeDesc bigint_type;
+                bigint_type.type = TYPE_BIGINT;
+                FunctionContext::TypeDesc int_type;
+                int_type.type = TYPE_INT;
+                std::unique_ptr<FunctionContext> fn_ctx(
+                        FunctionContext::create_context(state, nullptr, return_type, {bigint_type, int_type}));
+                Columns unix_columns{std::move(data), scale_column};
+                fn_ctx->set_constant_columns(unix_columns);
+                ASSERT_OK(TimeFunctions::unixtime_to_datetime_prepare(
+                        fn_ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
+                ColumnPtr result = TimeFunctions::unixtime_to_datetime(fn_ctx.get(), unix_columns).value();
+                ASSERT_EQ(raw.size(), result->size());
+                for (size_t i = 0; i < raw.size(); i++) {
+                    int64_t second = raw[i] / factor;
+                    int64_t micro = raw[i] % factor * (1000000 / factor);
+                    if (micro < 0) {
+                        second -= 1;
+                        micro += 1000000;
+                    }
+                    TimestampValue want;
+                    want.from_unixtime(second, micro, ctz);
+                    if (!want.is_valid()) {
+                        ASSERT_TRUE(result->is_null(i)) << "scale=" << scale << " raw=" << raw[i];
+                    } else {
+                        ASSERT_FALSE(result->is_null(i)) << "scale=" << scale << " raw=" << raw[i];
+                        ASSERT_EQ(want.to_string(), result->debug_item(i)) << "scale=" << scale << " raw=" << raw[i];
+                    }
+                }
+                ASSERT_OK(TimeFunctions::unixtime_to_datetime_close(
+                        fn_ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
+            }
+        }
+    }
+}
+
 TEST_F(TimeFunctionsTest, from_days) {
     FunctionContext* ctx = FunctionContext::create_test_context();
     std::unique_ptr<FunctionContext> x(ctx);
@@ -1428,7 +1644,7 @@ TEST_F(TimeFunctionsTest, from_days) {
     DateValue date = DateValue::create(Year, Month, Day);
     // nullable
     {
-        auto tc = ColumnHelper::create_column(TypeDescriptor(TYPE_INT), true);
+        auto tc = ColumnHelper::create_column(TYPE_INT_DESC, true);
         tc->append_datum((RunTimeTypeTraits<TYPE_INT>::CppType)dtv.daynr());
         (void)tc->append_nulls(1);
 
@@ -1465,8 +1681,7 @@ TEST_F(TimeFunctionsTest, from_days) {
     }
     // normal
     {
-        auto col = Int32Column::create();
-        col->append(730850);
+        auto col = ColumnTestHelper::build_column<int32_t>({730850});
 
         Columns columns;
         columns.emplace_back(col);
@@ -1480,8 +1695,7 @@ TEST_F(TimeFunctionsTest, from_days) {
     }
     // overflow
     {
-        auto tc = Int32Column::create();
-        tc->append(3652425);
+        auto tc = ColumnTestHelper::build_column<int32_t>({3652425});
 
         Columns columns;
         columns.emplace_back(tc);
@@ -1494,10 +1708,7 @@ TEST_F(TimeFunctionsTest, from_days) {
     }
     // from_days(negative) return "0000-00-00"
     {
-        auto tc = Int32Column::create();
-        tc->append(-1);
-        tc->append(-2);
-        tc->append(-2147483648);
+        auto tc = ColumnTestHelper::build_column<int32_t>({-1, -2, -2147483648});
         Columns columns;
         columns.emplace_back(tc);
 
@@ -1540,11 +1751,10 @@ TEST_F(TimeFunctionsTest, str_to_date) {
     TimestampValue ts1 = TimestampValue::create(2013, 5, 1, 0, 0, 0);
     TimestampValue ts2 = TimestampValue::create(2020, 6, 24, 17, 10, 25);
 
-    const auto& varchar_type_desc = TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH);
     // nullable
     {
-        auto str_col = ColumnHelper::create_column(varchar_type_desc, true);
-        auto fmt_col = ColumnHelper::create_column(varchar_type_desc, true);
+        auto str_col = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
+        auto fmt_col = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
         str_col->append_datum(Slice(str1)); // str1 <=> fmt1
         fmt_col->append_datum(Slice(fmt1));
         str_col->append_datum(Slice(str2)); // str2 <=> fmt2
@@ -1587,7 +1797,7 @@ TEST_F(TimeFunctionsTest, str_to_date) {
     }
     // const <=> non-const
     {
-        auto str_col = ColumnHelper::create_column(varchar_type_desc, true);
+        auto str_col = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
         auto fmt_col = ColumnHelper::create_const_column<TYPE_VARCHAR>(fmt1, 1);
         str_col->append_datum(Slice(str1));
         (void)str_col->append_nulls(1);
@@ -1615,10 +1825,9 @@ TEST_F(TimeFunctionsTest, str_to_date_of_dateformat) {
     const char* str1 = "2013-05-01";
     const char* fmt1 = "%Y-%m-%d";
     TimestampValue ts1 = TimestampValue::create(2013, 5, 1, 0, 0, 0);
-    const auto& varchar_type_desc = TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH);
     // const <=> non-const
     {
-        auto str_col = ColumnHelper::create_column(varchar_type_desc, true);
+        auto str_col = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
         auto fmt_col = ColumnHelper::create_const_column<TYPE_VARCHAR>(fmt1, 1);
         str_col->append_datum(Slice(str1));
         (void)str_col->append_nulls(1);
@@ -1694,10 +1903,9 @@ TEST_F(TimeFunctionsTest, str_to_date_of_datetimeformat) {
     const char* fmt1 = "%Y-%m-%d %H:%i:%s";
     TimestampValue ts1 = TimestampValue::create(2013, 5, 1, 11, 12, 13);
     [[maybe_unused]] TimestampValue ts2 = TimestampValue::create(2020, 6, 24, 17, 10, 25);
-    const auto& varchar_type_desc = TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH);
     // const <=> non-const
     {
-        auto str_col = ColumnHelper::create_column(varchar_type_desc, true);
+        auto str_col = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
         auto fmt_col = ColumnHelper::create_const_column<TYPE_VARCHAR>(fmt1, 1);
         str_col->append_datum(Slice(str1));
         (void)str_col->append_nulls(1);
@@ -1729,10 +1937,9 @@ TEST_F(TimeFunctionsTest, str_to_date_microsecond) {
     auto ptr = std::unique_ptr<FunctionContext>(ctx);
 
     const char* fmt = "%Y-%m-%dT%H:%i:%s.%f";
-    const auto& varchar_type_desc = TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH);
     // const fmt <=> non-const input (simulates Routine Load / Stream Load column mapping)
     {
-        auto str_col = ColumnHelper::create_column(varchar_type_desc, true);
+        auto str_col = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
         auto fmt_col = ColumnHelper::create_const_column<TYPE_VARCHAR>(fmt, 1);
         (void)str_col->append_nulls(1);
         str_col->append_datum(Slice("2026-02-09T00:15:01.535569"));
@@ -2558,19 +2765,10 @@ TEST_F(TimeFunctionsTest, convertTzGeneralTest) {
     tc->append(TimestampValue::create(2019, 8, 1, 8, 21, 3));
     tc->append(TimestampValue::create(2019, 8, 1, 8, 21, 3));
 
-    auto tc_from = BinaryColumn::create();
-    tc_from->append(Slice("Asia/Shanghai"));
-    tc_from->append(Slice("Asia/Urumqi"));
-    tc_from->append(Slice("America/Los_Angeles"));
-    tc_from->append(Slice("Asia/Shanghai"));
-    tc_from->append(Slice("Asia/Shanghai"));
-
-    auto tc_to = BinaryColumn::create();
-    tc_to->append(Slice("America/Los_Angeles"));
-    tc_to->append(Slice("America/Los_Angeles"));
-    tc_to->append(Slice("Asia/Urumqi"));
-    tc_to->append(Slice("UTC"));
-    tc_to->append(Slice("+08:00"));
+    auto tc_from = ColumnTestHelper::build_column<Slice>(
+            {"Asia/Shanghai", "Asia/Urumqi", "America/Los_Angeles", "Asia/Shanghai", "Asia/Shanghai"});
+    auto tc_to = ColumnTestHelper::build_column<Slice>(
+            {"America/Los_Angeles", "America/Los_Angeles", "Asia/Urumqi", "UTC", "+08:00"});
 
     TimestampValue res[] = {TimestampValue::create(2019, 7, 31, 22, 21, 3),
                             TimestampValue::create(2019, 8, 1, 0, 21, 3), TimestampValue::create(2019, 8, 2, 2, 21, 3),
@@ -3080,8 +3278,7 @@ TEST_F(TimeFunctionsTest, datetimeTruncTest) {
 
     //second
     {
-        auto text = BinaryColumn::create();
-        text->append("second");
+        auto text = ColumnTestHelper::build_column<Slice>({"second"});
         auto format = ConstColumn::create(text, 1);
 
         Columns columns;
@@ -3113,8 +3310,7 @@ TEST_F(TimeFunctionsTest, datetimeTruncTest) {
 
     //minute
     {
-        auto text = BinaryColumn::create();
-        text->append("minute");
+        auto text = ColumnTestHelper::build_column<Slice>({"minute"});
         auto format = ConstColumn::create(text, 1);
 
         Columns columns;
@@ -3146,8 +3342,7 @@ TEST_F(TimeFunctionsTest, datetimeTruncTest) {
 
     //hour
     {
-        auto text = BinaryColumn::create();
-        text->append("hour");
+        auto text = ColumnTestHelper::build_column<Slice>({"hour"});
         auto format = ConstColumn::create(text, 1);
 
         Columns columns;
@@ -3179,8 +3374,7 @@ TEST_F(TimeFunctionsTest, datetimeTruncTest) {
 
     //day
     {
-        auto text = BinaryColumn::create();
-        text->append("day");
+        auto text = ColumnTestHelper::build_column<Slice>({"day"});
         auto format = ConstColumn::create(text, 1);
 
         Columns columns;
@@ -3212,8 +3406,7 @@ TEST_F(TimeFunctionsTest, datetimeTruncTest) {
 
     //month
     {
-        auto text = BinaryColumn::create();
-        text->append("month");
+        auto text = ColumnTestHelper::build_column<Slice>({"month"});
         auto format = ConstColumn::create(text, 1);
 
         Columns columns;
@@ -3245,8 +3438,7 @@ TEST_F(TimeFunctionsTest, datetimeTruncTest) {
 
     //year
     {
-        auto text = BinaryColumn::create();
-        text->append("year");
+        auto text = ColumnTestHelper::build_column<Slice>({"year"});
         auto format = ConstColumn::create(text, 1);
 
         Columns columns;
@@ -3278,8 +3470,7 @@ TEST_F(TimeFunctionsTest, datetimeTruncTest) {
 
     //week
     {
-        auto text = BinaryColumn::create();
-        text->append("week");
+        auto text = ColumnTestHelper::build_column<Slice>({"week"});
         auto format = ConstColumn::create(text, 1);
 
         Columns columns;
@@ -3311,8 +3502,7 @@ TEST_F(TimeFunctionsTest, datetimeTruncTest) {
 
     //quarter
     {
-        auto text = BinaryColumn::create();
-        text->append("quarter");
+        auto text = ColumnTestHelper::build_column<Slice>({"quarter"});
         auto format = ConstColumn::create(text, 1);
 
         Columns columns;
@@ -3420,11 +3610,10 @@ TEST_F(TimeFunctionsTest, str2date) {
     DateValue ts1 = DateValue::create(2013, 5, 1);
     DateValue ts2 = DateValue::create(2020, 6, 24);
 
-    const auto& varchar_type_desc = TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH);
     // nullable
     {
-        auto str_col = ColumnHelper::create_column(varchar_type_desc, true);
-        auto fmt_col = ColumnHelper::create_column(varchar_type_desc, true);
+        auto str_col = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
+        auto fmt_col = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
         str_col->append_datum(Slice(str1)); // str1 <=> fmt1
         fmt_col->append_datum(Slice(fmt1));
         str_col->append_datum(Slice(str2)); // str2 <=> fmt2
@@ -3467,7 +3656,7 @@ TEST_F(TimeFunctionsTest, str2date) {
     }
     // const <=> non-const
     {
-        auto str_col = ColumnHelper::create_column(varchar_type_desc, true);
+        auto str_col = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
         auto fmt_col = ColumnHelper::create_const_column<TYPE_VARCHAR>(fmt1, 1);
         str_col->append_datum(Slice(str1));
         (void)str_col->append_nulls(1);
@@ -3495,10 +3684,9 @@ TEST_F(TimeFunctionsTest, str2date_of_dateformat) {
     const char* str1 = "2013-05-01";
     const char* fmt1 = "%Y-%m-%d";
     DateValue ts1 = DateValue::create(2013, 5, 1);
-    const auto& varchar_type_desc = TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH);
     // const <=> non-const
     {
-        auto str_col = ColumnHelper::create_column(varchar_type_desc, true);
+        auto str_col = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
         auto fmt_col = ColumnHelper::create_const_column<TYPE_VARCHAR>(fmt1, 1);
         str_col->append_datum(Slice(str1));
         (void)str_col->append_nulls(1);
@@ -3533,10 +3721,9 @@ TEST_F(TimeFunctionsTest, str2date_of_datetimeformat) {
     const char* fmt1 = "%Y-%m-%d %H:%i:%s";
     DateValue ts1 = DateValue::create(2013, 5, 1);
     [[maybe_unused]] DateValue ts2 = DateValue::create(2020, 6, 24);
-    const auto& varchar_type_desc = TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH);
     // const <=> non-const
     {
-        auto str_col = ColumnHelper::create_column(varchar_type_desc, true);
+        auto str_col = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
         auto fmt_col = ColumnHelper::create_const_column<TYPE_VARCHAR>(fmt1, 1);
         str_col->append_datum(Slice(str1));
         (void)str_col->append_nulls(1);
@@ -3572,19 +3759,17 @@ TEST_F(TimeFunctionsTest, timeSliceFloorTest) {
     tc->append(TimestampValue::create(2022, 9, 9, 8, 8, 16));
     tc->append(TimestampValue::create(2022, 11, 3, 23, 41, 37));
 
-    std::vector<FunctionContext::TypeDesc> arg_types = {TypeDescriptor::from_logical_type(TYPE_DATETIME)};
-    auto return_type = TypeDescriptor::from_logical_type(TYPE_DATETIME);
+    std::vector<FunctionContext::TypeDesc> arg_types = {TYPE_DATETIME_DESC};
+    auto return_type = TYPE_DATETIME_DESC;
     std::unique_ptr<FunctionContext> time_slice_context(
             FunctionContext::create_test_context(std::move(arg_types), return_type));
 
     //second
     {
-        auto period_value = Int32Column::create();
-        period_value->append(5);
+        auto period_value = ColumnTestHelper::build_column<int32_t>({5});
         auto period_column = ConstColumn::create(period_value, 1);
 
-        auto unit_text = BinaryColumn::create();
-        unit_text->append("second");
+        auto unit_text = ColumnTestHelper::build_column<Slice>({"second"});
         auto unit_column = ConstColumn::create(unit_text, 1);
 
         Columns columns;
@@ -3619,16 +3804,13 @@ TEST_F(TimeFunctionsTest, timeSliceFloorTest) {
 
     //minute
     {
-        auto period_value = Int32Column::create();
-        period_value->append(5);
+        auto period_value = ColumnTestHelper::build_column<int32_t>({5});
         auto period_column = ConstColumn::create(period_value, 1);
 
-        auto unit_text = BinaryColumn::create();
-        unit_text->append("minute");
+        auto unit_text = ColumnTestHelper::build_column<Slice>({"minute"});
         auto unit_column = ConstColumn::create(unit_text, 1);
 
-        auto boundary_text = BinaryColumn::create();
-        boundary_text->append("floor");
+        auto boundary_text = ColumnTestHelper::build_column<Slice>({"floor"});
         auto boundary_column = ConstColumn::create(boundary_text, 1);
 
         Columns columns;
@@ -3664,16 +3846,13 @@ TEST_F(TimeFunctionsTest, timeSliceFloorTest) {
 
     //hour
     {
-        auto period_value = Int32Column::create();
-        period_value->append(5);
+        auto period_value = ColumnTestHelper::build_column<int32_t>({5});
         auto period_column = ConstColumn::create(period_value, 1);
 
-        auto unit_text = BinaryColumn::create();
-        unit_text->append("hour");
+        auto unit_text = ColumnTestHelper::build_column<Slice>({"hour"});
         auto unit_column = ConstColumn::create(unit_text, 1);
 
-        auto boundary_text = BinaryColumn::create();
-        boundary_text->append("floor");
+        auto boundary_text = ColumnTestHelper::build_column<Slice>({"floor"});
         auto boundary_column = ConstColumn::create(boundary_text, 1);
 
         Columns columns;
@@ -3709,16 +3888,13 @@ TEST_F(TimeFunctionsTest, timeSliceFloorTest) {
 
     //day
     {
-        auto period_value = Int32Column::create();
-        period_value->append(5);
+        auto period_value = ColumnTestHelper::build_column<int32_t>({5});
         auto period_column = ConstColumn::create(period_value, 1);
 
-        auto unit_text = BinaryColumn::create();
-        unit_text->append("day");
+        auto unit_text = ColumnTestHelper::build_column<Slice>({"day"});
         auto unit_column = ConstColumn::create(unit_text, 1);
 
-        auto boundary_text = BinaryColumn::create();
-        boundary_text->append("floor");
+        auto boundary_text = ColumnTestHelper::build_column<Slice>({"floor"});
         auto boundary_column = ConstColumn::create(boundary_text, 1);
 
         Columns columns;
@@ -3754,16 +3930,13 @@ TEST_F(TimeFunctionsTest, timeSliceFloorTest) {
 
     //month
     {
-        auto period_value = Int32Column::create();
-        period_value->append(5);
+        auto period_value = ColumnTestHelper::build_column<int32_t>({5});
         auto period_column = ConstColumn::create(period_value, 1);
 
-        auto unit_text = BinaryColumn::create();
-        unit_text->append("month");
+        auto unit_text = ColumnTestHelper::build_column<Slice>({"month"});
         auto unit_column = ConstColumn::create(unit_text, 1);
 
-        auto boundary_text = BinaryColumn::create();
-        boundary_text->append("floor");
+        auto boundary_text = ColumnTestHelper::build_column<Slice>({"floor"});
         auto boundary_column = ConstColumn::create(boundary_text, 1);
 
         Columns columns;
@@ -3799,16 +3972,13 @@ TEST_F(TimeFunctionsTest, timeSliceFloorTest) {
 
     //year
     {
-        auto period_value = Int32Column::create();
-        period_value->append(5);
+        auto period_value = ColumnTestHelper::build_column<int32_t>({5});
         auto period_column = ConstColumn::create(period_value, 1);
 
-        auto unit_text = BinaryColumn::create();
-        unit_text->append("year");
+        auto unit_text = ColumnTestHelper::build_column<Slice>({"year"});
         auto unit_column = ConstColumn::create(unit_text, 1);
 
-        auto boundary_text = BinaryColumn::create();
-        boundary_text->append("floor");
+        auto boundary_text = ColumnTestHelper::build_column<Slice>({"floor"});
         auto boundary_column = ConstColumn::create(boundary_text, 1);
 
         Columns columns;
@@ -3844,16 +4014,13 @@ TEST_F(TimeFunctionsTest, timeSliceFloorTest) {
 
     //week
     {
-        auto period_value = Int32Column::create();
-        period_value->append(5);
+        auto period_value = ColumnTestHelper::build_column<int32_t>({5});
         auto period_column = ConstColumn::create(period_value, 1);
 
-        auto unit_text = BinaryColumn::create();
-        unit_text->append("week");
+        auto unit_text = ColumnTestHelper::build_column<Slice>({"week"});
         auto unit_column = ConstColumn::create(unit_text, 1);
 
-        auto boundary_text = BinaryColumn::create();
-        boundary_text->append("floor");
+        auto boundary_text = ColumnTestHelper::build_column<Slice>({"floor"});
         auto boundary_column = ConstColumn::create(boundary_text, 1);
 
         Columns columns;
@@ -3889,16 +4056,13 @@ TEST_F(TimeFunctionsTest, timeSliceFloorTest) {
 
     //quarter
     {
-        auto period_value = Int32Column::create();
-        period_value->append(5);
+        auto period_value = ColumnTestHelper::build_column<int32_t>({5});
         auto period_column = ConstColumn::create(period_value, 1);
 
-        auto unit_text = BinaryColumn::create();
-        unit_text->append("quarter");
+        auto unit_text = ColumnTestHelper::build_column<Slice>({"quarter"});
         auto unit_column = ConstColumn::create(unit_text, 1);
 
-        auto boundary_text = BinaryColumn::create();
-        boundary_text->append("floor");
+        auto boundary_text = ColumnTestHelper::build_column<Slice>({"floor"});
         auto boundary_column = ConstColumn::create(boundary_text, 1);
 
         Columns columns;
@@ -3942,23 +4106,20 @@ TEST_F(TimeFunctionsTest, timeSliceCeilTest) {
     tc->append(TimestampValue::create(2022, 9, 9, 8, 8, 16));
     tc->append(TimestampValue::create(2022, 11, 3, 23, 41, 37));
 
-    std::vector<FunctionContext::TypeDesc> arg_types = {TypeDescriptor::from_logical_type(TYPE_DATETIME)};
-    auto return_type = TypeDescriptor::from_logical_type(TYPE_DATETIME);
+    std::vector<FunctionContext::TypeDesc> arg_types = {TYPE_DATETIME_DESC};
+    auto return_type = TYPE_DATETIME_DESC;
     std::unique_ptr<FunctionContext> time_slice_context(
             FunctionContext::create_test_context(std::move(arg_types), return_type));
 
     //second
     {
-        auto period_value = Int32Column::create();
-        period_value->append(5);
+        auto period_value = ColumnTestHelper::build_column<int32_t>({5});
         auto period_column = ConstColumn::create(period_value, 1);
 
-        auto unit_text = BinaryColumn::create();
-        unit_text->append("second");
+        auto unit_text = ColumnTestHelper::build_column<Slice>({"second"});
         auto unit_column = ConstColumn::create(unit_text, 1);
 
-        auto boundary_text = BinaryColumn::create();
-        boundary_text->append("ceil");
+        auto boundary_text = ColumnTestHelper::build_column<Slice>({"ceil"});
         auto boundary_column = ConstColumn::create(boundary_text, 1);
 
         Columns columns;
@@ -3997,23 +4158,20 @@ TEST_F(TimeFunctionsTest, timeSliceTestWithThrowExceptions) {
     auto tc = TimestampColumn::create();
     tc->append(TimestampValue::create(0000, 1, 1, 0, 0, 0));
 
-    std::vector<FunctionContext::TypeDesc> arg_types = {TypeDescriptor::from_logical_type(TYPE_DATETIME)};
-    auto return_type = TypeDescriptor::from_logical_type(TYPE_DATETIME);
+    std::vector<FunctionContext::TypeDesc> arg_types = {TYPE_DATETIME_DESC};
+    auto return_type = TYPE_DATETIME_DESC;
     std::unique_ptr<FunctionContext> time_slice_context(
             FunctionContext::create_test_context(std::move(arg_types), return_type));
 
     //second
     {
-        auto period_value = Int32Column::create();
-        period_value->append(5);
+        auto period_value = ColumnTestHelper::build_column<int32_t>({5});
         auto period_column = ConstColumn::create(period_value, 1);
 
-        auto unit_text = BinaryColumn::create();
-        unit_text->append("second");
+        auto unit_text = ColumnTestHelper::build_column<Slice>({"second"});
         auto unit_column = ConstColumn::create(unit_text, 1);
 
-        auto boundary_text = BinaryColumn::create();
-        boundary_text->append("floor");
+        auto boundary_text = ColumnTestHelper::build_column<Slice>({"floor"});
         auto boundary_column = ConstColumn::create(boundary_text, 1);
 
         Columns columns;
@@ -4048,23 +4206,20 @@ TEST_F(TimeFunctionsTest, DateSliceFloorTest) {
     tc->append(DateValue::create(2022, 9, 9));
     tc->append(DateValue::create(2022, 11, 3));
 
-    std::vector<FunctionContext::TypeDesc> arg_types = {TypeDescriptor::from_logical_type(TYPE_DATE)};
-    auto return_type = TypeDescriptor::from_logical_type(TYPE_DATE);
+    std::vector<FunctionContext::TypeDesc> arg_types = {TYPE_DATE_DESC};
+    auto return_type = TYPE_DATE_DESC;
     std::unique_ptr<FunctionContext> time_slice_context(
             FunctionContext::create_test_context(std::move(arg_types), return_type));
 
     //day
     {
-        auto period_value = Int32Column::create();
-        period_value->append(5);
+        auto period_value = ColumnTestHelper::build_column<int32_t>({5});
         auto period_column = ConstColumn::create(period_value, 1);
 
-        auto unit_text = BinaryColumn::create();
-        unit_text->append("day");
+        auto unit_text = ColumnTestHelper::build_column<Slice>({"day"});
         auto unit_column = ConstColumn::create(unit_text, 1);
 
-        auto boundary_text = BinaryColumn::create();
-        boundary_text->append("floor");
+        auto boundary_text = ColumnTestHelper::build_column<Slice>({"floor"});
         auto boundary_column = ConstColumn::create(boundary_text, 1);
 
         Columns columns;
@@ -4099,16 +4254,13 @@ TEST_F(TimeFunctionsTest, DateSliceFloorTest) {
 
     //month
     {
-        auto period_value = Int32Column::create();
-        period_value->append(5);
+        auto period_value = ColumnTestHelper::build_column<int32_t>({5});
         auto period_column = ConstColumn::create(period_value, 1);
 
-        auto unit_text = BinaryColumn::create();
-        unit_text->append("month");
+        auto unit_text = ColumnTestHelper::build_column<Slice>({"month"});
         auto unit_column = ConstColumn::create(unit_text, 1);
 
-        auto boundary_text = BinaryColumn::create();
-        boundary_text->append("floor");
+        auto boundary_text = ColumnTestHelper::build_column<Slice>({"floor"});
         auto boundary_column = ConstColumn::create(boundary_text, 1);
 
         Columns columns;
@@ -4143,16 +4295,13 @@ TEST_F(TimeFunctionsTest, DateSliceFloorTest) {
 
     //year
     {
-        auto period_value = Int32Column::create();
-        period_value->append(5);
+        auto period_value = ColumnTestHelper::build_column<int32_t>({5});
         auto period_column = ConstColumn::create(period_value, 1);
 
-        auto unit_text = BinaryColumn::create();
-        unit_text->append("year");
+        auto unit_text = ColumnTestHelper::build_column<Slice>({"year"});
         auto unit_column = ConstColumn::create(unit_text, 1);
 
-        auto boundary_text = BinaryColumn::create();
-        boundary_text->append("floor");
+        auto boundary_text = ColumnTestHelper::build_column<Slice>({"floor"});
         auto boundary_column = ConstColumn::create(boundary_text, 1);
 
         Columns columns;
@@ -4187,16 +4336,13 @@ TEST_F(TimeFunctionsTest, DateSliceFloorTest) {
 
     //week
     {
-        auto period_value = Int32Column::create();
-        period_value->append(5);
+        auto period_value = ColumnTestHelper::build_column<int32_t>({5});
         auto period_column = ConstColumn::create(period_value, 1);
 
-        auto unit_text = BinaryColumn::create();
-        unit_text->append("week");
+        auto unit_text = ColumnTestHelper::build_column<Slice>({"week"});
         auto unit_column = ConstColumn::create(unit_text, 1);
 
-        auto boundary_text = BinaryColumn::create();
-        boundary_text->append("floor");
+        auto boundary_text = ColumnTestHelper::build_column<Slice>({"floor"});
         auto boundary_column = ConstColumn::create(boundary_text, 1);
 
         Columns columns;
@@ -4231,16 +4377,13 @@ TEST_F(TimeFunctionsTest, DateSliceFloorTest) {
 
     //quarter
     {
-        auto period_value = Int32Column::create();
-        period_value->append(5);
+        auto period_value = ColumnTestHelper::build_column<int32_t>({5});
         auto period_column = ConstColumn::create(period_value, 1);
 
-        auto unit_text = BinaryColumn::create();
-        unit_text->append("quarter");
+        auto unit_text = ColumnTestHelper::build_column<Slice>({"quarter"});
         auto unit_column = ConstColumn::create(unit_text, 1);
 
-        auto boundary_text = BinaryColumn::create();
-        boundary_text->append("floor");
+        auto boundary_text = ColumnTestHelper::build_column<Slice>({"floor"});
         auto boundary_column = ConstColumn::create(boundary_text, 1);
 
         Columns columns;
@@ -4283,23 +4426,20 @@ TEST_F(TimeFunctionsTest, DateSliceCeilTest) {
     tc->append(DateValue::create(2022, 9, 9));
     tc->append(DateValue::create(2022, 11, 3));
 
-    std::vector<FunctionContext::TypeDesc> arg_types = {TypeDescriptor::from_logical_type(TYPE_DATE)};
-    auto return_type = TypeDescriptor::from_logical_type(TYPE_DATE);
+    std::vector<FunctionContext::TypeDesc> arg_types = {TYPE_DATE_DESC};
+    auto return_type = TYPE_DATE_DESC;
     std::unique_ptr<FunctionContext> time_slice_context(
             FunctionContext::create_test_context(std::move(arg_types), return_type));
 
     //day
     {
-        auto period_value = Int32Column::create();
-        period_value->append(5);
+        auto period_value = ColumnTestHelper::build_column<int32_t>({5});
         auto period_column = ConstColumn::create(period_value, 1);
 
-        auto unit_text = BinaryColumn::create();
-        unit_text->append("day");
+        auto unit_text = ColumnTestHelper::build_column<Slice>({"day"});
         auto unit_column = ConstColumn::create(unit_text, 1);
 
-        auto boundary_text = BinaryColumn::create();
-        boundary_text->append("ceil");
+        auto boundary_text = ColumnTestHelper::build_column<Slice>({"ceil"});
         auto boundary_column = ConstColumn::create(boundary_text, 1);
 
         Columns columns;
@@ -4334,38 +4474,8 @@ TEST_F(TimeFunctionsTest, DateSliceCeilTest) {
 }
 
 TEST_F(TimeFunctionsTest, MakeDateTest) {
-    auto year_value = Int32Column::create();
-    auto day_of_year_value = Int32Column::create();
-
-    year_value->append(0);
-    day_of_year_value->append(1);
-
-    year_value->append(2023);
-    day_of_year_value->append(0);
-
-    year_value->append(2023);
-    day_of_year_value->append(32);
-
-    year_value->append(2023);
-    day_of_year_value->append(365);
-
-    year_value->append(2023);
-    day_of_year_value->append(366);
-
-    year_value->append(9999);
-    day_of_year_value->append(1);
-
-    year_value->append(9999);
-    day_of_year_value->append(365);
-
-    year_value->append(9999);
-    day_of_year_value->append(366);
-
-    year_value->append(10000);
-    day_of_year_value->append(1);
-
-    year_value->append(1);
-    day_of_year_value->append(-1);
+    auto year_value = ColumnTestHelper::build_column<int32_t>({0, 2023, 2023, 2023, 2023, 9999, 9999, 9999, 10000, 1});
+    auto day_of_year_value = ColumnTestHelper::build_column<int32_t>({1, 0, 32, 365, 366, 1, 365, 366, 1, -1});
 
     Columns columns;
     columns.emplace_back(year_value);
@@ -4661,6 +4771,39 @@ TEST_F(TimeFunctionsTest, IcebergTimestamptzTransTest) {
                         .value();
         auto hours = ColumnHelper::as_column<Int64Column>(hour_result);
         ASSERT_EQ(-7, hours->get_data()[0]);
+
+        Columns identity_cols;
+        auto ts_col = TimestampColumn::create();
+        ts_col->append(TimestampValue::create(2026, 3, 1, 2, 0, 0, 123456));
+        ts_col->append(TimestampValue::create(2026, 3, 1, 2, 0, 0, 123456));
+        auto nulls = NullColumn::create();
+        nulls->append(0);
+        nulls->append(1);
+        identity_cols.emplace_back(NullableColumn::create(std::move(ts_col), std::move(nulls)));
+
+        ColumnPtr id_result =
+                TimeFunctions::iceberg_timestamptz_identity_datetime(_utils->get_fn_ctx(), identity_cols).value();
+        ColumnViewer<TYPE_DATETIME> id_viewer(id_result);
+        ASSERT_FALSE(id_viewer.is_null(0));
+        ASSERT_EQ(TimestampValue::create(2026, 2, 28, 18, 0, 0, 123456), id_viewer.value(0));
+        ASSERT_TRUE(id_viewer.is_null(1));
+    }
+
+    {
+        RuntimeState* state = _utils->get_fn_ctx()->state();
+        std::string prev_timezone = state->timezone();
+        ASSERT_TRUE(state->set_timezone("-05:00"));
+        DeferOp defer([&]() { state->set_timezone(prev_timezone); });
+
+        // 9999-12-31 23:59:59 in -05:00 overflows DATETIME upper bound (10000-01-01 04:59:59 UTC);
+        // reject instead of silently routing a non-null value into the NULL partition.
+        Columns overflow_cols;
+        auto ts_col = TimestampColumn::create();
+        ts_col->append(TimestampValue::create(9999, 12, 31, 23, 59, 59, 0));
+        overflow_cols.emplace_back(std::move(ts_col));
+
+        auto overflow_st = TimeFunctions::iceberg_timestamptz_identity_datetime(_utils->get_fn_ctx(), overflow_cols);
+        ASSERT_FALSE(overflow_st.ok());
     }
 }
 
@@ -4764,15 +4907,8 @@ TEST_F(TimeFunctionsTest, unixtimeToDatetimeNonConstantScale) {
 
         auto* fn_ctx = FunctionContext::create_context(state.get(), nullptr, return_type, arg_types);
 
-        auto timestamp_col = Int64Column::create();
-        timestamp_col->append(1598306400);
-        timestamp_col->append(1598306401000);
-        timestamp_col->append(1598306402000000);
-
-        auto scale_col = Int32Column::create();
-        scale_col->append(0);
-        scale_col->append(3);
-        scale_col->append(6);
+        auto timestamp_col = ColumnTestHelper::build_column<int64_t>({1598306400, 1598306401000, 1598306402000000});
+        auto scale_col = ColumnTestHelper::build_column<int32_t>({0, 3, 6});
 
         Columns columns;
         columns.emplace_back(timestamp_col);
@@ -4824,15 +4960,8 @@ TEST_F(TimeFunctionsTest, unixtimeToDatetimeRuntimeInvalidScale) {
 
         auto* fn_ctx = FunctionContext::create_context(state.get(), nullptr, return_type, arg_types);
 
-        auto timestamp_col = Int64Column::create();
-        timestamp_col->append(1598306400);
-        timestamp_col->append(1598306401);
-        timestamp_col->append(1598306402);
-
-        auto scale_col = Int32Column::create();
-        scale_col->append(0);
-        scale_col->append(5);
-        scale_col->append(6);
+        auto timestamp_col = ColumnTestHelper::build_column<int64_t>({1598306400, 1598306401, 1598306402});
+        auto scale_col = ColumnTestHelper::build_column<int32_t>({0, 5, 6});
 
         Columns columns;
         columns.emplace_back(timestamp_col);
@@ -4877,8 +5006,7 @@ TEST_F(TimeFunctionsTest, unixtimeToDatetimeNullContext) {
 
         auto* fn_ctx = FunctionContext::create_context(state.get(), nullptr, return_type, arg_types);
 
-        auto timestamp_col = Int64Column::create();
-        timestamp_col->append(1598306400);
+        auto timestamp_col = ColumnTestHelper::build_column<int64_t>({1598306400});
 
         Columns columns;
         columns.emplace_back(timestamp_col);
@@ -4935,8 +5063,7 @@ TEST_F(TimeFunctionsTest, unixtimeToDatetimeInvalidTimestamp) {
 
         auto* fn_ctx = FunctionContext::create_context(state.get(), nullptr, return_type, arg_types);
 
-        auto timestamp_col = Int64Column::create();
-        timestamp_col->append(253402300800);
+        auto timestamp_col = ColumnTestHelper::build_column<int64_t>({253402300800});
 
         Columns columns;
         columns.emplace_back(timestamp_col);
@@ -4980,17 +5107,13 @@ TEST_F(TimeFunctionsTest, unixtimeToDatetimeNullScale) {
 
         auto* fn_ctx = FunctionContext::create_context(state.get(), nullptr, return_type, arg_types);
 
-        auto timestamp_col = Int64Column::create();
-        timestamp_col->append(1598306400);
-        timestamp_col->append(1598306401);
+        auto timestamp_col = ColumnTestHelper::build_column<int64_t>({1598306400, 1598306401});
 
         auto scale_null_col = NullColumn::create();
         scale_null_col->append(0);
         scale_null_col->append(1);
 
-        auto scale_data_col = Int32Column::create();
-        scale_data_col->append(3);
-        scale_data_col->append(6);
+        auto scale_data_col = ColumnTestHelper::build_column<int32_t>({3, 6});
 
         auto scale_col = NullableColumn::create(scale_data_col, scale_null_col);
 
@@ -5039,13 +5162,8 @@ TEST_F(TimeFunctionsTest, unixtimeToDatetimeNtzAdditionalCases) {
 
         auto* fn_ctx = FunctionContext::create_context(state.get(), nullptr, return_type, arg_types);
 
-        auto timestamp_col = Int64Column::create();
-        timestamp_col->append(1598306400);
-        timestamp_col->append(1598306401000);
-
-        auto scale_col = Int32Column::create();
-        scale_col->append(0);
-        scale_col->append(3);
+        auto timestamp_col = ColumnTestHelper::build_column<int64_t>({1598306400, 1598306401000});
+        auto scale_col = ColumnTestHelper::build_column<int32_t>({0, 3});
 
         Columns columns;
         columns.emplace_back(timestamp_col);
@@ -5087,8 +5205,7 @@ TEST_F(TimeFunctionsTest, unixtimeToDatetimeNtzAdditionalCases) {
 
         auto* fn_ctx = FunctionContext::create_context(state.get(), nullptr, return_type, arg_types);
 
-        auto timestamp_col = Int64Column::create();
-        timestamp_col->append(1598306400);
+        auto timestamp_col = ColumnTestHelper::build_column<int64_t>({1598306400});
 
         Columns columns;
         columns.emplace_back(timestamp_col);
@@ -5215,7 +5332,7 @@ TEST_F(TimeFunctionsTest, hourFromUnixTime) {
         DeferOp defer([&]() { state->set_timezone(prev_timezone); });
 
         // Create a nullable column with nulls interspersed
-        auto tc = ColumnHelper::create_column(TypeDescriptor(TYPE_BIGINT), true);
+        auto tc = ColumnHelper::create_column(TYPE_BIGINT_DESC, true);
 
         tc->append_datum((int64_t)0);     // hour 3
         tc->append_nulls(1);              // null
@@ -5255,7 +5372,7 @@ TEST_F(TimeFunctionsTest, hourFromUnixTime) {
         DeferOp defer([&]() { state->set_timezone(prev_timezone); });
 
         // Use a nullable column to allow negative input
-        auto tc = ColumnHelper::create_column(TypeDescriptor(TYPE_BIGINT), true);
+        auto tc = ColumnHelper::create_column(TYPE_BIGINT_DESC, true);
 
         // 1970-01-01 00:00:00 UTC, in UTC-2, it's 22:00:00 previous day, so hour = 22
         tc->append_datum((int64_t)0);
@@ -5300,7 +5417,7 @@ TEST_F(TimeFunctionsTest, hourFromUnixTime) {
 // Tests for sec_to_time function
 TEST_F(TimeFunctionsTest, secToTimeTest) {
     {
-        auto int_value = ColumnHelper::create_column(TypeDescriptor(TYPE_BIGINT), false);
+        auto int_value = ColumnHelper::create_column(TYPE_BIGINT_DESC, false);
 
         int_value->append_datum(Datum(int64_t(0)));
         int_value->append_datum(Datum(int64_t(1)));
@@ -5328,7 +5445,7 @@ TEST_F(TimeFunctionsTest, secToTimeTest) {
         EXPECT_EQ(3023999, v->get_data()[7]);
     }
     {
-        auto int_value = ColumnHelper::create_column(TypeDescriptor(TYPE_BIGINT), false);
+        auto int_value = ColumnHelper::create_column(TYPE_BIGINT_DESC, false);
 
         int_value->append_datum(Datum(int64_t(0)));
         int_value->append_datum(Datum(int64_t(-1)));
@@ -5358,7 +5475,7 @@ TEST_F(TimeFunctionsTest, secToTimeTest) {
 
     {
         // Create null column
-        auto null_value = ColumnHelper::create_column(TypeDescriptor(TYPE_BIGINT), true);
+        auto null_value = ColumnHelper::create_column(TYPE_BIGINT_DESC, true);
 
         (void)null_value->append_nulls(1);
 
@@ -5377,6 +5494,125 @@ TEST_F(TimeFunctionsTest, currentTimezoneTest) {
     ASSERT_TRUE(result->is_constant());
     auto v = ColumnHelper::get_const_value<TYPE_VARCHAR>(result);
     ASSERT_EQ("America/Los_Angeles", v);
+}
+
+TEST_F(TimeFunctionsTest, unixtimeToDatetimeConstScaleMatchesPerRowScale) {
+    std::mt19937_64 rng(20261216);
+    const int64_t min_civil_second = -62135596800LL;
+    const int64_t max_civil_second = 253402300799LL;
+    // 2024-03-10 10:00 UTC and 2024-11-03 09:00 UTC: Los Angeles daylight saving changes.
+    const std::vector<int64_t> pivot_seconds = {
+            0, 1700000000, 1710064800, 1730624400, min_civil_second, max_civil_second, -2208988800LL, 4102444800LL};
+
+    for (const char* zone : {"America/Los_Angeles", "Asia/Shanghai", "UTC"}) {
+        TQueryGlobals globals;
+        globals.__set_now_string("2019-08-06 01:38:57");
+        globals.__set_timestamp_ms(1565080737805);
+        globals.__set_time_zone(zone);
+        auto state = std::make_shared<RuntimeState>(globals);
+
+        for (bool timezone_aware : {true, false}) {
+            for (int scale : {0, 3, 6}) {
+                const int64_t factor = scale == 0 ? 1 : (scale == 3 ? 1000 : 1000000);
+                for (bool nullable : {false, true}) {
+                    auto data = Int64Column::create();
+                    for (int64_t v : {int64_t(0), int64_t(1), int64_t(-1), std::numeric_limits<int64_t>::min(),
+                                      std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::min() / factor,
+                                      std::numeric_limits<int64_t>::max() / factor}) {
+                        data->append(v);
+                    }
+                    for (int64_t second : pivot_seconds) {
+                        for (int64_t delta_seconds : {int64_t(-2 * 86400 - 1), int64_t(-3601), int64_t(-1), int64_t(0),
+                                                      int64_t(1), int64_t(3601), int64_t(2 * 86400 + 1)}) {
+                            const int64_t base = (second + delta_seconds) * factor;
+                            for (int64_t sub : {int64_t(0), int64_t(1), factor - 1, int64_t(-1), 1 - factor}) {
+                                data->append(base + sub);
+                            }
+                        }
+                    }
+                    std::uniform_int_distribution<int64_t> civil(min_civil_second - 10 * 86400,
+                                                                 max_civil_second + 10 * 86400);
+                    std::uniform_int_distribution<int64_t> sub_second(-factor + 1, factor - 1);
+                    std::uniform_int_distribution<int64_t> any(std::numeric_limits<int64_t>::min(),
+                                                               std::numeric_limits<int64_t>::max());
+                    for (int i = 0; i < 3000; i++) {
+                        data->append(i % 10 == 0 ? any(rng) : civil(rng) * factor + sub_second(rng));
+                    }
+                    const size_t size = data->size();
+
+                    ColumnPtr timestamps;
+                    if (nullable) {
+                        auto nulls = NullColumn::create();
+                        std::bernoulli_distribution is_null(0.15);
+                        for (size_t i = 0; i < size; i++) {
+                            nulls->append(is_null(rng));
+                        }
+                        timestamps = NullableColumn::create(std::move(data), std::move(nulls));
+                    } else {
+                        timestamps = std::move(data);
+                    }
+
+                    auto run = [&](const Columns& columns) {
+                        FunctionContext::TypeDesc return_type;
+                        return_type.type = TYPE_DATETIME;
+                        FunctionContext::TypeDesc bigint_type;
+                        bigint_type.type = TYPE_BIGINT;
+                        FunctionContext::TypeDesc int_type;
+                        int_type.type = TYPE_INT;
+                        std::vector<FunctionContext::TypeDesc> arg_types{bigint_type};
+                        if (columns.size() == 2) {
+                            arg_types.push_back(int_type);
+                        }
+                        std::unique_ptr<FunctionContext> fn_ctx(
+                                FunctionContext::create_context(state.get(), nullptr, return_type, arg_types));
+                        fn_ctx->set_constant_columns(columns);
+                        const auto scope = FunctionContext::FunctionStateScope::FRAGMENT_LOCAL;
+                        ColumnPtr result;
+                        if (timezone_aware) {
+                            EXPECT_OK(TimeFunctions::unixtime_to_datetime_prepare(fn_ctx.get(), scope));
+                            result = TimeFunctions::unixtime_to_datetime(fn_ctx.get(), columns).value();
+                            EXPECT_OK(TimeFunctions::unixtime_to_datetime_close(fn_ctx.get(), scope));
+                        } else {
+                            EXPECT_OK(TimeFunctions::unixtime_to_datetime_ntz_prepare(fn_ctx.get(), scope));
+                            result = TimeFunctions::unixtime_to_datetime_ntz(fn_ctx.get(), columns).value();
+                            EXPECT_OK(TimeFunctions::unixtime_to_datetime_ntz_close(fn_ctx.get(), scope));
+                        }
+                        return result;
+                    };
+
+                    auto per_row_scale = Int32Column::create();
+                    for (size_t i = 0; i < size; i++) {
+                        per_row_scale->append(scale);
+                    }
+                    ColumnPtr expected = run({timestamps, std::move(per_row_scale)});
+
+                    std::vector<ColumnPtr> actuals;
+                    actuals.push_back(run({timestamps, ColumnHelper::create_const_column<TYPE_INT>(scale, size)}));
+                    if (scale == 0) {
+                        actuals.push_back(run({timestamps}));
+                    }
+
+                    for (const ColumnPtr& actual : actuals) {
+                        ASSERT_EQ(expected->size(), actual->size());
+                        ASSERT_EQ(expected->is_nullable(), actual->is_nullable())
+                                << zone << " tz_aware=" << timezone_aware << " scale=" << scale;
+                        const auto& expected_values =
+                                ColumnHelper::cast_to_raw<TYPE_DATETIME>(ColumnHelper::get_data_column(expected.get()))
+                                        ->immutable_data();
+                        const auto& actual_values =
+                                ColumnHelper::cast_to_raw<TYPE_DATETIME>(ColumnHelper::get_data_column(actual.get()))
+                                        ->immutable_data();
+                        for (size_t i = 0; i < size; i++) {
+                            ASSERT_EQ(expected->is_null(i), actual->is_null(i))
+                                    << zone << " tz_aware=" << timezone_aware << " scale=" << scale << " row=" << i;
+                            ASSERT_EQ(expected_values[i], actual_values[i])
+                                    << zone << " tz_aware=" << timezone_aware << " scale=" << scale << " row=" << i;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 } // namespace starrocks

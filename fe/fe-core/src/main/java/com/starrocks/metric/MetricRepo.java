@@ -79,6 +79,7 @@ import com.starrocks.load.routineload.KafkaRoutineLoadJob;
 import com.starrocks.load.routineload.RoutineLoadJob;
 import com.starrocks.load.routineload.RoutineLoadMgr;
 import com.starrocks.memory.MemoryUsageTracker;
+import com.starrocks.memory.ProcessMemoryStats;
 import com.starrocks.metric.Metric.MetricType;
 import com.starrocks.metric.Metric.MetricUnit;
 import com.starrocks.monitor.jvm.JvmStatCollector;
@@ -131,9 +132,18 @@ public final class MetricRepo {
 
     public static volatile boolean hasInit = false;
     public static final SystemMetrics SYSTEM_METRICS = new SystemMetrics();
+    // Read once at the start of every scrape, in updateMetrics(), so that the bytes and the ratio of one
+    // scrape come from the same reading: heap_actual_size_bytes with heap_memory_ratio, and
+    // process_memory_bytes with process_memory_ratio.
+    private static volatile ProcessMemoryStats.Usage heapUsage = ProcessMemoryStats.getInstance().getHeapUsage();
+    private static volatile ProcessMemoryStats.Usage processUsage = ProcessMemoryStats.getInstance().getProcessUsage();
 
     public static final String TABLET_NUM = "tablet_num";
     public static final String TABLET_MAX_COMPACTION_SCORE = "tablet_max_compaction_score";
+    public static final String HEAP_ACTUAL_SIZE_BYTES = "heap_actual_size_bytes";
+    public static final String HEAP_MEMORY_RATIO = "heap_memory_ratio";
+    public static final String PROCESS_MEMORY_BYTES = "process_memory_bytes";
+    public static final String PROCESS_MEMORY_RATIO = "process_memory_ratio";
     private static final String ICEBERG_TIME_TRAVEL_QUERY_TOTAL_METRIC_NAME = "iceberg_time_travel_query_total";
     private static final String ICEBERG_TIME_TRAVEL_QUERY_TOTAL_METRIC_DESC = "total iceberg time travel query";
     private static final String PLAN_ADVISOR_GUIDE_GENERATED_TOTAL_METRIC_NAME = "plan_advisor_guide_generated_total";
@@ -326,6 +336,10 @@ public final class MetricRepo {
             new LongCounterMetric("publish_version_daemon_loop_total",
                     MetricUnit.OPERATIONS, "counter of publish version daemon loop runs");
 
+    public static final LongCounterMetric COUNTER_LAKE_PUBLISH_BATCH_RETRY =
+            new LongCounterMetric("lake_publish_batch_retry_total", MetricUnit.OPERATIONS,
+                    "counter of lake publish batches whose first txn was already sent by an earlier attempt");
+
     public static final LongCounterMetric SYNC_STATS_LOAD_BUDGET_EXHAUSTED_TOTAL =
             new LongCounterMetric("sync_stats_load_budget_exhausted_total", Metric.MetricUnit.OPERATIONS,
                     "Times we have exhausted the budget");
@@ -384,10 +398,17 @@ public final class MetricRepo {
     public static LeaderAwareCounterMetricLong COUNTER_LAKE_COMPACTION_FAILED;
     public static LeaderAwareGaugeMetric<Long> GAUGE_LAKE_COMPACTION_RUNNING;
     public static LeaderAwareGaugeMetric<Long> GAUGE_LAKE_COMPACTION_RUNNING_TASKS;
+    // Number of failures while cleaning up finished transactions: one for each transaction that could not be
+    // cleaned, and one for each database whose cleanup round was aborted. Every FE cleans its own copy of the
+    // transactions and reports its own failures, so this is not a leader-aware metric.
+    public static LongCounterMetric COUNTER_TXN_CLEANUP_FAILED;
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_ROWS;
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_RECEIVED_BYTES;
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_ERROR_ROWS;
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_PAUSED;
+    public static LongCounterMetric COUNTER_ROUTINE_LOAD_COORDINATED_ROUNDS;
+    public static LongCounterMetric COUNTER_ROUTINE_LOAD_CLASSIC_ROUNDS;
+    public static LongCounterMetric COUNTER_ROUTINE_LOAD_ROUND_BACKOFFS;
     public static LongCounterMetric COUNTER_SHORTCIRCUIT_QUERY;
     public static LongCounterMetric COUNTER_SHORTCIRCUIT_RPC;
     public static LongCounterMetric COUNTER_BACKEND_SERVICE_RPC;
@@ -521,6 +542,7 @@ public final class MetricRepo {
     public static GaugeMetricImpl<Double> GAUGE_QUERY_LATENCY_P999;
     public static LeaderAwareGaugeMetricLong GAUGE_SPM_BASELINE_COUNT;
     public static LeaderAwareGaugeMetricLong GAUGE_MAX_JOURNAL_REPLAY_LAG;
+    public static LeaderAwareGaugeMetricLong GAUGE_GTID_TIMESTAMP_AHEAD_OF_CLOCK_MS;
     public static LeaderAwareGaugeMetric<Long> GAUGE_MAX_TABLET_COMPACTION_SCORE;
     public static GaugeMetricImpl<Long> GAUGE_STACKED_JOURNAL_NUM;
 
@@ -730,6 +752,17 @@ public final class MetricRepo {
         };
         STARROCKS_METRIC_REGISTER.addMetric(GAUGE_MAX_JOURNAL_REPLAY_LAG);
 
+        GAUGE_GTID_TIMESTAMP_AHEAD_OF_CLOCK_MS = new LeaderAwareGaugeMetricLong(
+                "gtid_timestamp_ahead_of_clock_ms", MetricUnit.MILLISECONDS,
+                "gtid generator lastTimestamp minus the local wall clock, floored at 0; " +
+                "positive means the generator is ahead") {
+            @Override
+            public Long getValueLeader() {
+                return GlobalStateMgr.getCurrentState().getGtidGenerator().getTimestampAheadOfClockMs();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(GAUGE_GTID_TIMESTAMP_AHEAD_OF_CLOCK_MS);
+
         GAUGE_SPM_BASELINE_COUNT = new LeaderAwareGaugeMetricLong(
                 SPM_BASELINE_COUNT_METRIC_NAME,
                 MetricUnit.NOUNIT,
@@ -798,6 +831,21 @@ public final class MetricRepo {
             }
         };
         STARROCKS_METRIC_REGISTER.addMetric(recycleBinDatabaseNum);
+
+        // Finished transactions kept in memory. Most of them are inside the retention window on purpose
+        // (label_keep_max_second, label_keep_max_num), so the value is not zero on a healthy FE: what shows a
+        // cleanup that has stopped or cannot keep up is the value growing past what the retention allows.
+        // Read without any transaction lock, so collecting metrics never waits for a cleanup round.
+        GaugeMetric<Long> txnHistoricalObjectNum = new GaugeMetric<Long>(
+                "historical_object_num", MetricUnit.NOUNIT,
+                "number of historical objects kept in memory, bounded by the retention policy of the module") {
+            @Override
+            public Long getValue() {
+                return GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getFinalStatusTxnNum();
+            }
+        };
+        txnHistoricalObjectNum.addLabel(new MetricLabel("module", "txn"));
+        STARROCKS_METRIC_REGISTER.addMetric(txnHistoricalObjectNum);
 
         // routine load jobs
         for (RoutineLoadJob.JobState state : RoutineLoadJob.JobState.values()) {
@@ -1144,7 +1192,12 @@ public final class MetricRepo {
             }
         };
         STARROCKS_METRIC_REGISTER.addMetric(GAUGE_LAKE_COMPACTION_RUNNING_TASKS);
+        COUNTER_TXN_CLEANUP_FAILED = new LongCounterMetric("cleanup_failed_total", MetricUnit.OPERATIONS,
+                "total number of failures while cleaning up historical objects");
+        COUNTER_TXN_CLEANUP_FAILED.addLabel(new MetricLabel("module", "txn"));
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_TXN_CLEANUP_FAILED);
         STARROCKS_METRIC_REGISTER.addMetric(COUNTER_PUBLISH_VERSION_DAEMON_LOOP);
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_LAKE_PUBLISH_BATCH_RETRY);
         COUNTER_ROUTINE_LOAD_ROWS =
                 new LongCounterMetric("routine_load_rows", MetricUnit.ROWS, "total rows of routine load");
         STARROCKS_METRIC_REGISTER.addMetric(COUNTER_ROUTINE_LOAD_ROWS);
@@ -1154,6 +1207,18 @@ public final class MetricRepo {
         COUNTER_ROUTINE_LOAD_ERROR_ROWS = new LongCounterMetric("routine_load_error_rows", MetricUnit.ROWS,
                 "total error rows of routine load");
         STARROCKS_METRIC_REGISTER.addMetric(COUNTER_ROUTINE_LOAD_ERROR_ROWS);
+        // the rounds of routine load jobs by the way they ran; their rate is the cluster's round frequency
+        COUNTER_ROUTINE_LOAD_COORDINATED_ROUNDS = new LongCounterMetric("routine_load_rounds", MetricUnit.REQUESTS,
+                "total rounds of routine load jobs by the way they ran");
+        COUNTER_ROUTINE_LOAD_COORDINATED_ROUNDS.addLabel(new MetricLabel("execution_path", "coordinated"));
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_ROUTINE_LOAD_COORDINATED_ROUNDS);
+        COUNTER_ROUTINE_LOAD_CLASSIC_ROUNDS = new LongCounterMetric("routine_load_rounds", MetricUnit.REQUESTS,
+                "total rounds of routine load jobs by the way they ran");
+        COUNTER_ROUTINE_LOAD_CLASSIC_ROUNDS.addLabel(new MetricLabel("execution_path", "classic"));
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_ROUTINE_LOAD_CLASSIC_ROUNDS);
+        COUNTER_ROUTINE_LOAD_ROUND_BACKOFFS = new LongCounterMetric("routine_load_round_backoffs",
+                MetricUnit.REQUESTS, "total failed rounds of coordinated routine load jobs that retry after a backoff");
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_ROUTINE_LOAD_ROUND_BACKOFFS);
 
         COUNTER_UNFINISHED_BACKUP_JOB = new LongCounterMetric("unfinished_backup_job", MetricUnit.REQUESTS,
                 "current unfinished backup job");
@@ -1309,6 +1374,9 @@ public final class MetricRepo {
         // init system metrics
         initSystemMetrics();
 
+        // init process memory metrics
+        initProcessMemoryMetrics();
+
         // init clone metrics
         initCloneMetrics();
 
@@ -1451,6 +1519,55 @@ public final class MetricRepo {
         };
         tpcOutSegs.addLabel(new MetricLabel("name", "tcp_out_segs"));
         STARROCKS_METRIC_REGISTER.addMetric(tpcOutSegs);
+    }
+
+    private static void initProcessMemoryMetrics() {
+        // What the old generation holds once the garbage in it is gone, as opposed to jvm_old_size_bytes,
+        // which is its usage at the moment of the scrape. Shown for diagnosis only.
+        GaugeMetric<Long> heapActualSize = new GaugeMetric<Long>(
+                HEAP_ACTUAL_SIZE_BYTES, MetricUnit.BYTES,
+                "bytes the old generation still held when the last GC that collected it ended") {
+            @Override
+            public Long getValue() {
+                return heapUsage.getUsedBytes();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(heapActualSize);
+
+        // heap_actual_size_bytes over the maximum heap size. A percentage between 0 and 100 rather than a
+        // fraction: information_schema.fe_metrics keeps only the integer part of a value.
+        GaugeMetric<Double> heapMemoryRatio = new GaugeMetric<Double>(
+                HEAP_MEMORY_RATIO, MetricUnit.PERCENT,
+                "heap_actual_size_bytes as a percentage of the maximum heap size") {
+            @Override
+            public Double getValue() {
+                return heapUsage.getUsedPercent();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(heapMemoryRatio);
+
+        // The whole process: its resident set size, by itself and against the memory it may use, which is
+        // the limit of its cgroup or else the physical memory. This covers what the two heap metrics can
+        // not see, the memory outside the heap.
+        GaugeMetric<Long> processMemoryBytes = new GaugeMetric<Long>(
+                PROCESS_MEMORY_BYTES, MetricUnit.BYTES,
+                "resident set size of the FE process") {
+            @Override
+            public Long getValue() {
+                return processUsage.getUsedBytes();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(processMemoryBytes);
+
+        GaugeMetric<Double> processMemoryRatio = new GaugeMetric<Double>(
+                PROCESS_MEMORY_RATIO, MetricUnit.PERCENT,
+                "resident set size of the FE process as a percentage of its memory limit") {
+            @Override
+            public Double getValue() {
+                return processUsage.getUsedPercent();
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(processMemoryRatio);
     }
 
     private static void initCloneMetrics() {
@@ -1874,6 +1991,8 @@ public final class MetricRepo {
 
         // global MV count: low-cardinality, always emitted (not gated by the per-MV metrics auth above)
         MaterializedViewMetricsRegistry.collectGlobalMvCount(visitor);
+        // inactive synchronous MV count: two series, always emitted
+        MaterializedViewMetricsRegistry.collectSyncMvInactiveCount(visitor);
         // global MV refresh gauges: low-cardinality, always emitted (not gated by the per-MV metrics auth above)
         MaterializedViewMetricsRegistry.collectGlobalGauges(visitor);
         // global MV refresh duration histogram: low-cardinality, always emitted (not gated like per-MV histograms)
@@ -1934,6 +2053,8 @@ public final class MetricRepo {
     // update some metrics to make a ready to be visited
     private static void updateMetrics() {
         SYSTEM_METRICS.update();
+        heapUsage = ProcessMemoryStats.getInstance().getHeapUsage();
+        processUsage = ProcessMemoryStats.getInstance().getProcessUsage();
     }
 
     // collect table-level metrics

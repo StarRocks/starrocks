@@ -438,6 +438,36 @@ ChunkPtr SingleHashJoinBuilder::convert_to_spill_schema(const ChunkPtr& chunk) c
 
 enum class CacheLevel { L2, L3, MEMORY };
 
+// Creates the builder and its hash table on the first -> access. ht_mem_usage() and close() never do, so polling
+// memory while the build side buffers does not create the partition hash tables.
+class LazySingleHashJoinBuilder {
+public:
+    LazySingleHashJoinBuilder(HashJoiner* hash_joiner, const HashTableParam* param)
+            : _hash_joiner(hash_joiner), _param(param) {}
+    explicit LazySingleHashJoinBuilder(std::unique_ptr<SingleHashJoinBuilder> builder) : _builder(std::move(builder)) {}
+
+    SingleHashJoinBuilder* operator->() const {
+        if (_builder == nullptr) {
+            _builder = std::make_unique<SingleHashJoinBuilder>(*_hash_joiner);
+            _builder->create(*_param);
+        }
+        return _builder.get();
+    }
+
+    int64_t ht_mem_usage() const { return _builder == nullptr ? 0 : _builder->ht_mem_usage(); }
+
+    void close() {
+        if (_builder != nullptr) {
+            _builder->close();
+        }
+    }
+
+private:
+    HashJoiner* _hash_joiner = nullptr;
+    const HashTableParam* _param = nullptr;
+    mutable std::unique_ptr<SingleHashJoinBuilder> _builder;
+};
+
 class AdaptivePartitionHashJoinBuilder final : public HashJoinBuilder {
 public:
     explicit AdaptivePartitionHashJoinBuilder(HashJoiner& hash_joiner);
@@ -492,7 +522,9 @@ private:
     bool _need_partition_join_for_append(size_t ht_num_rows) const;
 
 private:
-    std::vector<std::unique_ptr<SingleHashJoinBuilder>> _builders;
+    std::vector<LazySingleHashJoinBuilder> _builders;
+    // The lazy builders point at this copy.
+    HashTableParam _hash_table_param;
 
     // Split append chunk into two stages:
     // - BUFFERING: buffers chunks without partitioning until the number of rows exceeds _partition_join_l2_max_rows or _partition_join_l3_max_rows.
@@ -704,15 +736,15 @@ void AdaptivePartitionHashJoinBuilder::create(const HashTableParam& param) {
     if (_partition_num > 1) {
         _partition_input_channels.resize(_partition_num, PartitionChunkChannel(&_mem_tracker));
     }
+    _hash_table_param = param;
     for (size_t i = 0; i < _partition_num; ++i) {
-        _builders.emplace_back(std::make_unique<SingleHashJoinBuilder>(_hash_joiner));
-        _builders.back()->create(param);
+        _builders.emplace_back(&_hash_joiner, &_hash_table_param);
     }
 }
 
 void AdaptivePartitionHashJoinBuilder::close() {
-    for (const auto& builder : _builders) {
-        builder->close();
+    for (auto& builder : _builders) {
+        builder.close();
     }
     _builders.clear();
     _partition_input_channels.clear();
@@ -774,7 +806,7 @@ size_t AdaptivePartitionHashJoinBuilder::get_output_build_column_count() const {
 
 int64_t AdaptivePartitionHashJoinBuilder::ht_mem_usage() const {
     return std::accumulate(_builders.begin(), _builders.end(), 0L,
-                           [](int64_t sum, const auto& builder) { return sum + builder->ht_mem_usage(); });
+                           [](int64_t sum, const auto& builder) { return sum + builder.ht_mem_usage(); });
 }
 
 Status AdaptivePartitionHashJoinBuilder::_convert_to_single_partition(RuntimeState* state) {
@@ -805,7 +837,7 @@ Status AdaptivePartitionHashJoinBuilder::_convert_to_single_partition(RuntimeSta
         }
         _partition_input_channels.clear();
     }
-    _builders.resize(1);
+    _builders.erase(_builders.begin() + 1, _builders.end());
 
     _partition_num = 1;
     COUNTER_SET(_hash_joiner.build_metrics().partition_nums, static_cast<int64_t>(1));
@@ -1017,8 +1049,9 @@ void AdaptivePartitionHashJoinBuilder::clone_readable(HashJoinBuilder* other_bui
     other->_partition_join_l3_max_rows = _partition_join_l3_max_rows;
     other->_ready = _ready;
     for (size_t i = 0; i < _partition_num; ++i) {
-        other->_builders.emplace_back(std::make_unique<SingleHashJoinBuilder>(_hash_joiner));
-        _builders[i]->clone_readable(other->_builders[i].get());
+        auto readable_builder = std::make_unique<SingleHashJoinBuilder>(_hash_joiner);
+        _builders[i]->clone_readable(readable_builder.get());
+        other->_builders.emplace_back(std::move(readable_builder));
     }
 }
 

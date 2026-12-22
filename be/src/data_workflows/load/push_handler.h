@@ -28,6 +28,7 @@ namespace starrocks {
 struct TabletVars {
     TabletSharedPtr tablet;
     RowsetSharedPtr rowset_to_add;
+    TabletSchemaCSPtr request_schema;
 };
 
 // Vectorized push handler for spark load.

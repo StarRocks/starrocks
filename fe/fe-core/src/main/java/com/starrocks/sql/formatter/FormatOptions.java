@@ -37,11 +37,18 @@ public class FormatOptions {
 
     private boolean printActualSelectItem = true;
 
+    // CTE column lists may be copied from the query's derived names, which carry the original expression text
+    private boolean hideCteColumnNames = false;
+
     private boolean printLevelCompound = true;
 
     private boolean enableHints = true;
 
     private boolean enablePrettyFormat = false;
+
+    // INSERT PROPERTIES (e.g. merge_condition) change how the load runs, so SQL that is executed again keeps
+    // them; logs and profiles leave them out because analysis fills in session defaults
+    private boolean printInsertProperties = false;
 
     private int indentLevel = 0;
     
@@ -86,6 +93,10 @@ public class FormatOptions {
         return printActualSelectItem;
     }
 
+    public boolean isHideCteColumnNames() {
+        return hideCteColumnNames;
+    }
+
     public boolean isPrintLevelCompound() {
         return printLevelCompound;
     }
@@ -96,6 +107,10 @@ public class FormatOptions {
 
     public boolean isEnablePrettyFormat() {
         return enablePrettyFormat;
+    }
+
+    public boolean isPrintInsertProperties() {
+        return printInsertProperties;
     }
 
     public FormatOptions setColumnSimplifyTableName(boolean columnSimplifyTableName) {
@@ -143,6 +158,11 @@ public class FormatOptions {
         return this;
     }
 
+    public FormatOptions setHideCteColumnNames(boolean hideCteColumnNames) {
+        this.hideCteColumnNames = hideCteColumnNames;
+        return this;
+    }
+
     public FormatOptions setPrintLevelCompound(boolean printLevelCompound) {
         this.printLevelCompound = printLevelCompound;
         return this;
@@ -155,6 +175,11 @@ public class FormatOptions {
 
     public FormatOptions setEnablePrettyFormat(boolean enablePrettyFormat) {
         this.enablePrettyFormat = enablePrettyFormat;
+        return this;
+    }
+
+    public FormatOptions setPrintInsertProperties(boolean printInsertProperties) {
+        this.printInsertProperties = printInsertProperties;
         return this;
     }
 

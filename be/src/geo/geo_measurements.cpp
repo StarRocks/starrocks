@@ -43,7 +43,7 @@ GeoCoordinateList coordinates(const std::vector<WkbCoordinate>& input) {
 
 GeoParseStatus spherical_polygon(const WkbGeometry& geometry, GeoPolygon* output) {
     GeoCoordinateListList rings;
-    for (const auto& ring : geometry.rings) rings.add(new GeoCoordinateList(coordinates(ring)));
+    for (const auto& ring : geometry.rings) rings.add(coordinates(ring));
     return output->from_coords(rings);
 }
 
@@ -52,7 +52,7 @@ bool spherical_polygon_has_valid_hole_relationships(const WkbGeometry& geometry)
     holes.reserve(geometry.rings.size() > 1 ? geometry.rings.size() - 1 : 0);
     for (size_t i = 1; i < geometry.rings.size(); ++i) {
         GeoCoordinateListList ring;
-        ring.add(new GeoCoordinateList(coordinates(geometry.rings[i])));
+        ring.add(coordinates(geometry.rings[i]));
         auto hole = std::make_unique<GeoPolygon>();
         if (hole->from_coords(ring) != GEO_PARSE_OK) return false;
         for (const auto& previous : holes) {
@@ -146,6 +146,12 @@ bool spherical_valid_impl(const WkbGeometry& geometry) {
                line_family.add_component(coordinates(geometry.coordinates)) == GEO_PARSE_OK;
     }
     case WkbGeometryType::POLYGON: {
+        // A one-ring polygon is valid iff S2Loop::IsValid() accepts the ring: to_s2polygon has no
+        // hole to check and the hole-relationship pass is vacuous. is_valid_ring_direct applies
+        // the same predicates without building an S2Loop/S2Polygon or a shape index.
+        if (geometry.rings.size() == 1) {
+            return GeoPolygon::is_valid_ring_direct(coordinates(geometry.rings[0]));
+        }
         GeoPolygon polygon;
         return spherical_polygon(geometry, &polygon) == GEO_PARSE_OK &&
                spherical_polygon_has_valid_hole_relationships(geometry);
@@ -235,6 +241,11 @@ StatusOr<long double> spherical_measurement_impl(const WkbGeometry& geometry, Ge
         return static_cast<long double>(line.length_meters());
     }
     case WkbGeometryType::POLYGON: {
+        // A polygon has no length (OGC). spherical_measurement has already validated the whole
+        // geometry, so building the polygon could not fail here and would only be thrown away.
+        if (kind == GeoMeasurementKind::LENGTH) {
+            return 0;
+        }
         GeoPolygon polygon;
         if (spherical_polygon(geometry, &polygon) != GEO_PARSE_OK) {
             return Status::InvalidArgument("Invalid GEOGRAPHY POLYGON");

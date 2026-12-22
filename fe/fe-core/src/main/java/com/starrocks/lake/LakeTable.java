@@ -20,7 +20,6 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Range;
 import com.staros.proto.FileCacheInfo;
 import com.staros.proto.FilePathInfo;
-import com.staros.proto.ShardInfo;
 import com.starrocks.alter.AlterJobV2Builder;
 import com.starrocks.catalog.CatalogUtils;
 import com.starrocks.catalog.Column;
@@ -38,6 +37,8 @@ import com.starrocks.common.DdlException;
 import com.starrocks.common.InvalidOlapTableStateException;
 import com.starrocks.common.io.DeepCopy;
 import com.starrocks.common.util.PropertyAnalyzer;
+import com.starrocks.persist.proto.LakeTablePB;
+import com.starrocks.persist.proto.TablePB;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.StorageVolumeMgr;
 import com.starrocks.sql.ast.KeysType;
@@ -45,11 +46,9 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
-import java.util.stream.Collectors;
 
 /**
  * Metadata for StarRocks lake table
@@ -221,6 +220,16 @@ public class LakeTable extends OlapTable {
     }
 
     @Override
+    protected void fillProtoVariant(TablePB.Builder builder) throws IOException {
+        builder.setLake(LakeTablePB.newBuilder().setOlap(toOlapCoreProto()));
+    }
+
+    // Public because Table.fromProto, in another package, dispatches to it.
+    public void fillFromVariantProto(LakeTablePB pb) throws IOException {
+        fillFromOlapCoreProto(pb.getOlap());
+    }
+
+    @Override
     public boolean getUseFastSchemaEvolution() {
         return !hasRowStorageType() && Config.enable_fast_schema_evolution_in_share_data_mode;
     }
@@ -230,34 +239,6 @@ public class LakeTable extends OlapTable {
         if (state != OlapTableState.NORMAL) {
             throw InvalidOlapTableStateException.of(state, getName());
         }
-    }
-
-    public boolean checkLakeRollupAllowFileBundling() {
-        return getPartitions().stream()
-            .flatMap(partition -> partition.getSubPartitions().stream())
-            .allMatch(physicalPartition -> {
-                long physicalPartitionId = physicalPartition.getId();
-                List<Long> shardIds = physicalPartition.getAllMaterializedIndices(MaterializedIndex.IndexExtState.ALL).stream()
-                        .flatMap(index -> index.getTablets().stream())
-                        .map(tablet -> ((LakeTablet) tablet).getShardId())
-                        .collect(Collectors.toList());
-            
-                if (shardIds.isEmpty()) {
-                    return true;
-                }
-                List<ShardInfo> shardInfos = new ArrayList<>();
-                try {
-                    shardInfos = GlobalStateMgr.getCurrentState().getStarOSAgent()
-                            .getShardInfo(shardIds, StarOSAgent.DEFAULT_WORKER_GROUP_ID);
-                } catch (Exception e) {
-                    LOG.warn("checkLakeRollupAllowFileBundling got exception: {}", e.getMessage());
-                    return false;
-                }
-                return shardInfos.stream()
-                    .allMatch(shardInfo -> LakeTableHelper.extractIdFromPath(shardInfo.getFilePath().getFullPath())
-                        .map(id -> id == physicalPartitionId)
-                        .orElse(false));
-            });
     }
 
     public void setFastSchemaEvolutionV2(boolean enabled) {

@@ -266,6 +266,15 @@ public class ScalarOperatorFunctionsTest {
     }
 
     @Test
+    public void microsecondsAdd() {
+        assertEquals("2015-03-23T09:23:55.000010",
+                ScalarOperatorFunctions.microsecondsAdd(O_DT_20150323_092355, O_INT_10).getDatetime().toString());
+        assertEquals("2015-03-23T09:23:54.500",
+                ScalarOperatorFunctions.microsecondsAdd(O_DT_20150323_092355, ConstantOperator.createInt(-500000))
+                        .getDatetime().toString());
+    }
+
+    @Test
     public void dateTrunc() {
         String[][] testCases = {
                 {"second", "2015-03-23 09:23:55", "2015-03-23T09:23:55"},
@@ -667,6 +676,12 @@ public class ScalarOperatorFunctionsTest {
     public void millisecondsSub() {
         assertEquals("2015-03-23T09:23:54.990",
                 ScalarOperatorFunctions.millisecondsSub(O_DT_20150323_092355, O_INT_10).getDatetime().toString());
+    }
+
+    @Test
+    public void microsecondsSub() {
+        assertEquals("2015-03-23T09:23:54.999990",
+                ScalarOperatorFunctions.microsecondsSub(O_DT_20150323_092355, O_INT_10).getDatetime().toString());
     }
 
     @Test
@@ -1584,6 +1599,28 @@ public class ScalarOperatorFunctionsTest {
         assertEquals("", ScalarOperatorFunctions.substring(
                 new ConstantOperator("starrocks", VarcharType.VARCHAR),
                 new ConstantOperator(10, IntegerType.INT)).getVarchar());
+    }
+
+    @Test
+    public void testSubStringCountsCharacters() {
+        // positions and lengths count characters, as in the BE, not UTF-16 code units
+        assertEquals("a", substr("😀a", 2, 1));
+        assertEquals("abc", substr("😀abc", 2));
+        assertEquals("😀", substr("a😀b", 2, 1));
+        assertEquals("😀b", substr("a😀b", -2));
+        assertEquals("b", substr("a😀b", -1, 1));
+        assertEquals("😁", substr("😀😁", 2));
+        assertEquals("😀", substr("😀", 1, 1));
+        assertEquals("", substr("😀", 2, 1));
+        assertEquals("中😀", substr("一中😀", 2, 5));
+        // the end position does not overflow for a large length
+        assertEquals("bc", substr("abc", 2, Integer.MAX_VALUE));
+    }
+
+    private static String substr(String value, int... index) {
+        ConstantOperator[] args = Arrays.stream(index).mapToObj(ConstantOperator::createInt)
+                .toArray(ConstantOperator[]::new);
+        return ScalarOperatorFunctions.substring(ConstantOperator.createVarchar(value), args).getVarchar();
     }
 
     @Test

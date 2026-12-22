@@ -12,9 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <barrier>
 #include <chrono>
 #include <memory>
 #include <random>
+#include <thread>
+#include <vector>
 
 #include "base/testutil/assert.h"
 #include "compute_env/workgroup/work_group.h"
@@ -47,6 +50,46 @@ TEST(QueryContextManagerTest, QueryCancelReleasesRunningQueryTokenOnce) {
 
     query_ctx->cancel(Status::Cancelled("duplicate cancel"), true);
     EXPECT_EQ(0, workgroup->num_running_queries());
+}
+
+TEST(QueryContextManagerTest, LateFragmentReceivesQueryCancellationCause) {
+    QueryContextManager manager(6);
+    ASSERT_OK(manager.init());
+    std::vector<QueryContext*> queries;
+    for (int i = 0; i < 256; ++i) {
+        TUniqueId id;
+        id.hi = 100;
+        id.lo = i;
+        ASSIGN_OR_ASSERT_FAIL(auto* query, manager.get_or_register(id));
+        queries.push_back(query);
+    }
+
+    const auto cause = Status::BigQueryCpuSecondLimitExceeded("exceed big query cpu limit");
+    std::barrier start_cancel(2);
+    std::thread canceller([&] {
+        for (auto* query : queries) {
+            start_cancel.arrive_and_wait();
+            query->cancel(cause, false);
+        }
+    });
+    for (auto* query : queries) {
+        start_cancel.arrive_and_wait();
+        while (!query->is_cancelled()) {
+            std::this_thread::yield();
+        }
+        auto late_fragment = manager.get_or_register(query->query_id());
+        EXPECT_EQ(cause.code(), late_fragment.status().code());
+        EXPECT_EQ(cause.message(), late_fragment.status().message());
+        EXPECT_EQ(1, query->num_active_fragments());
+    }
+    canceller.join();
+
+    auto* query = queries.front();
+    query->cancel(Status::Cancelled("cancelled by FE"), true);
+    EXPECT_TRUE(query->is_cancelled_by_fe());
+    auto late_fragment = manager.get_or_register(query->query_id());
+    EXPECT_EQ(cause.code(), late_fragment.status().code());
+    EXPECT_EQ(cause.message(), late_fragment.status().message());
 }
 
 TEST(QueryContextManagerTest, testSingleThreadOperations) {

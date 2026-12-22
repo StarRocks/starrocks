@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 toc_max_heading_level: 5
 description: "Table function for defining data files in remote storage (HDFS, S3, GCS) for use in loading data into or unloading data from StarRocks."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # `FILES`
@@ -383,9 +384,10 @@ The following table describes the parameters you need to configure in `StorageCr
 
 | Parameter                   | Required | Description                                                  |
 | --------------------------- | -------- | ------------------------------------------------------------ |
+| `aws.s3.use_aws_sdk_default_behavior` | No | Whether to use the default authentication credential of AWS SDK. Valid values: `true` and `false` (Default). |
 | `aws.s3.use_instance_profile` | Yes      | Specifies whether to enable the credential methods instance profile and assumed role. Valid values: `true` and `false`. Default value: `false`. |
 | `aws.s3.iam_role_arn`         | No       | The ARN of the IAM role that has privileges on your AWS S3 bucket. If you choose assumed role as the credential method for accessing AWS S3, you must specify this parameter. |
-| `aws.s3.region`               | Yes      | The region in which your AWS S3 bucket resides. Example: `us-west-1`. |
+| `aws.s3.region`               | No       | The region in which your AWS S3 bucket resides. Example: `us-west-1`. If you do not specify this parameter, `us-east-1` is used. |
 | `aws.s3.access_key`           | No       | The access key of your IAM user. If you choose IAM user as the credential method for accessing AWS S3, you must specify this parameter. |
 | `aws.s3.secret_key`           | No       | The secret key of your IAM user. If you choose IAM user as the credential method for accessing AWS S3, you must specify this parameter. |
 
@@ -1061,6 +1063,8 @@ unload_data_param ::=
     "partition_by" = "<column_name> [, ...]",
     "single" = { "true" | "false" } ,
     "target_max_file_size" = "<int>",
+    "file_name_prefix" = "<file_name_prefix>",
+    "allow_overwrite" = { "true" | "false" },
     "csv.column_separator" = "<column_separator>",
     "csv.row_delimiter" = "<row_delimiter>",
     "csv.include_header" = { "true" | "false" },
@@ -1074,11 +1078,17 @@ unload_data_param ::=
 | `partition_by`     | No           | The list of columns that are used to partition data files into different storage paths. Multiple columns are separated by commas (,). `FILES()` extracts the key/value information of the specified columns and stores the data files under the storage paths featured with the extracted key/value pair. For further instructions, see Example 7. |
 | `single`           | No           | Whether to unload the data into a single file. Valid values:<ul><li>`true`: The data is stored in a single data file.</li><li>`false` (Default): The data is stored in multiple files if the amount of data unloaded exceeds 512 MB.</li></ul>                  |
 | `target_max_file_size` | No           | The best-effort maximum size of each file in the batch to be unloaded. Unit: Bytes. Default value: 1073741824 (1 GB). When the size of data to be unloaded exceeds this value, the data will be divided into multiple files, and the size of each file will not significantly exceed this value. Introduced in v3.2.7. |
+| `file_name_prefix` | No           | The prefix of the names of the unloaded files. By default, the file names start with the query ID. If this item is specified, the files in the directory specified by `path` (or in each partition directory if `partition_by` is specified) are named `<file_name_prefix><n>.<extension>` if `single` is `true`, and `<file_name_prefix><instance>_<driver>_<n>.<extension>` otherwise. It can contain only letters, digits, underscores (`_`), hyphens (`-`), and periods (`.`). With this item, the directories in `path` cannot contain `*`, `?`, `[`, `]`, `{`, `}`, `\`, or consecutive slashes (`//`), and the names of the `partition_by` columns cannot contain `/`. If files whose names start with this prefix already exist in these directories, the unload fails before it writes any data, unless `allow_overwrite` is `true`. For a `file://` path, it fails only when a file that it writes already exists. It also fails while another unload with the same `path` and an overlapping prefix is running. |
+| `allow_overwrite`  | No           | Whether the unload can replace existing files that have the names it writes. Files whose names start with `file_name_prefix` but that the unload does not write are kept. Valid values: `true` and `false` (Default). It can be specified as `true` only together with `file_name_prefix`. If it is `false`, the FE node lists the target directories before the unload starts, so it needs permission to list `path`, except for a `file://` path. |
 | `csv.column_separator` | No       | The column separator used in CSV-format output files. Default value: `\t`. Only applicable when `format` is `csv`.                       |
 | `csv.row_delimiter` | No          | The row delimiter used in CSV-format output files. Default value: `\n`. Only applicable when `format` is `csv`.                          |
 | `csv.include_header` | No         | Whether to include column names as the first row of CSV-format output files. Valid values: `true`, `false` (default). Only applicable when `format` is `csv`. |
 | `csv.enclose`      | No           | The character used to enclose each field value in CSV-format output files. When specified, all non-NULL fields are wrapped with this character, and occurrences of the enclose/escape characters within field values are escaped using the `csv.escape` character. NULL values are output as `\N` without enclosing. Type: single-byte ASCII character. Multi-character or multi-byte (non-ASCII) values are rejected with a semantic error. Default: `NONE` (disabled). Only applicable when `format` is `csv`. |
 | `csv.escape`       | No           | The character used to escape the enclose character and the escape character itself within field values. Type: single-byte ASCII character. Multi-character or multi-byte (non-ASCII) values are rejected with a semantic error. Default: `NONE`. Common combinations:<ul><li>`"csv.enclose"="\""`, `"csv.escape"="\""`: RFC 4180 style (doubled quotes).</li><li>`"csv.enclose"="\""`, `"csv.escape"="\\"`: backslash escape style.</li></ul>**NOTE**<br />When re-importing RFC 4180 doubled-quote output (where `escape` equals `enclose`) back into StarRocks, set only `csv.enclose` without `csv.escape` on the read side. StarRocks' CSV reader natively handles doubled quotes via its ENCLOSE state. |
+
+:::product oss enterprise
+For how `file_name_prefix` and `allow_overwrite` name and replace the unloaded files, see [Name the unloaded files](../../../unloading/unload_using_insert_into_files.md#name-the-unloaded-files).
+:::
 
 ## Examples
 

@@ -156,13 +156,6 @@ static AggregateFunctionPtr get_function(const std::string& name, LogicalType ar
                                          bool is_window_function, bool is_null, TFunctionBinaryType::type binary_type,
                                          int func_version, bool is_arrow_input = false) {
     std::string func_name = name;
-    if (func_version > 1) {
-        if (name == "multi_distinct_sum") {
-            func_name = "multi_distinct_sum2";
-        } else if (name == "multi_distinct_count") {
-            func_name = "multi_distinct_count2";
-        }
-    }
 
     auto is_decimal_type = [](LogicalType lt) {
         return lt == TYPE_DECIMAL32 || lt == TYPE_DECIMAL64 || lt == TYPE_DECIMAL128 || lt == TYPE_DECIMAL256;
@@ -222,10 +215,11 @@ AggregateFunctionPtr get_aggregate_function(const std::string& agg_func_name, co
         DCHECK_GE(arg_types.size(), 1);
         TypeDescriptor arg_type = arg_types[0];
         TypeDescriptor ret_type = return_type;
-        // Because intersect_count have two input types.
-        // And intersect_count's first argument's type is alwasy Bitmap,
-        // so we use its second arguments type as input.
-        if (agg_func_name == "intersect_count") {
+        // These functions have two input families. The first argument is always Bitmap, while the registry is
+        // specialized by the filter key type from the second argument.
+        if (agg_func_name == "intersect_count" || agg_func_name == "orthogonal_bitmap_intersect" ||
+            agg_func_name == "orthogonal_bitmap_difference" || agg_func_name == "bitmap_intersect_count_each_column" ||
+            agg_func_name == "bitmap_difference_count_each_column") {
             arg_type = arg_types[1];
         }
 
@@ -244,7 +238,7 @@ AggregateFunctionPtr get_aggregate_function(const std::string& agg_func_name, co
 
         // hack for accepting various arguments
         if (agg_func_name == "exchange_bytes" || agg_func_name == "exchange_speed") {
-            arg_type = TypeDescriptor(TYPE_BIGINT);
+            arg_type = TYPE_BIGINT_DESC;
         }
 
         if (agg_func_name == "array_union_agg" || agg_func_name == "array_unique_agg") {

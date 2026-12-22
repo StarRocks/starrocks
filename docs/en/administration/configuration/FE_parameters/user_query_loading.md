@@ -3,6 +3,7 @@ sidebar_position: 20
 displayed_sidebar: docs
 sidebar_label: "Authentication, Query, and Loading"
 description: "FE configuration parameters for authentication, query execution, and data loading."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # FE Configuration - Authentication, Query, and Loading
@@ -63,6 +64,15 @@ This topic introduces the following types of FE configurations:
 - Description: Whether to restrict who can read cached query profiles. When set to `true`, SHOW PROFILELIST, ANALYZE PROFILE, the `get_query_profile` function, the `/api/profile` and `/api/query/progress` HTTP endpoints, and the `/query` and `/query_profile` Web UI pages return a profile only to the user who ran the query or to a user with the SYSTEM-level OPERATE privilege. Profiles that record no user (for example, EXPORT jobs and stream loads) are readable only with OPERATE. The `/api/query_detail` and `/api/v2/query_detail` endpoints keep listing every query but omit the `profile` field, and the `explain` field when it holds a plan rendered from that profile, under the same rule. When `authorization_enable_admin_user_protection` is also enabled, profiles of queries run by `root` are readable only by `root`. When set to `false` (the default), every authenticated user can read every profile, which is the behavior of earlier versions. Each FE enforces the check for the profiles it holds, so to restrict access cluster-wide, set this item in `fe.conf` on every FE after all FEs have been upgraded to a version that supports it. Enabling it has two further consequences to plan for: `/api/query/progress` stops accepting anonymous requests, because the rule needs a caller identity, so an existing anonymous poller of that endpoint starts receiving `401`; and `get_query_profile()` requires the OPERATE privilege for a `query_id` whose profile is not cached on the FE the session is connected to, because the RPC that fetches it from the other FEs carries no caller identity to authorize there, which restricts the cross-FE lookup to OPERATE holders while the check is on.
 - Introduced in: v4.1
 
+### `enable_new_load_job_privilege_check`
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether load jobs are shown according to the privileges on their target tables. When set to `true` (the default), `information_schema.loads`, `load_tracking_logs`, `routine_load_jobs` and `stream_loads`, SHOW LOAD, SHOW STREAM LOAD, SHOW ROUTINE LOAD, their SHOW PROC nodes, and the `/api/{db}/_load_info` HTTP endpoint show a load job only to users who hold at least one privilege on each of its target tables, or the OPERATE privilege, and show the rejected rows, error-log URLs, error messages and properties only to users who hold the SELECT privilege on each of them. Set it to `false` to roll this back without restarting FE: every one of these places returns to the checks it had before, that is, the four `information_schema` views, SHOW LOAD and SHOW PROC check no privilege, SHOW STREAM LOAD and SHOW ROUTINE LOAD require the INSERT privilege on the target table, and `/api/{db}/_load_info` requires the INSERT privilege in the database, and all of them show every field. In that mode, the rejected rows and error-log URLs of a load job are again exposed to users who hold no SELECT privilege on its target tables. The random part of error-log file names does not depend on this item.
+- Introduced in: v4.2.1
+
 ### `enable_task_info_mask_credential`
 
 - Default: true
@@ -87,7 +97,7 @@ This topic introduces the following types of FE configurations:
 - Type: Int
 - Unit:
 - Is mutable: Yes
-- Description: The maximum number of roles a user can have.
+- Description: The maximum number of roles a user can have, including the roles inherited through the roles granted to the user. This limit is checked when a role is granted to a user.
 - Introduced in: v3.0.0
 
 ### `ranger_hive_catalog_prefix_enabled`
@@ -110,62 +120,6 @@ This topic introduces the following types of FE configurations:
 
 ## Query engine
 
-### `ai_default_chat_endpoint`
-
-- Default: Empty string
-- Type: String
-- Unit: -
-- Is mutable: Yes
-- Description: The complete HTTPS POST URL used by SYSTEM `ai_complete` calls. The URL must include a host and cannot contain user information, a query string, a fragment, or control characters. When the port is omitted, HTTPS uses its default port. An explicitly specified port must be in the range 1 through 65535. An empty value disables SYSTEM `ai_complete` analysis until the endpoint is configured. Changes take effect dynamically without an FE restart, but only for queries analyzed and planned after the change. Already constructed plans retain the endpoint, model, and provider snapshot captured during planning. The API key is not an FE configuration item; each BE reads `AI_FUNCTION_MODEL_API_KEY` locally, and FE does not send the key in the query plan. Every BE that executes AI queries must set `AI_FUNCTION_MODEL_ENDPOINT` to exactly this URL so the BE can bind its local credential to the administrator-approved endpoint. Changing the FE endpoint therefore also requires updating this environment variable and restarting each affected BE before new AI queries run there.
-- Introduced in: -
-
-### `ai_default_chat_model`
-
-- Default: Empty string
-- Type: String
-- Unit: -
-- Is mutable: Yes
-- Description: The default model used by SYSTEM `ai_complete` calls without an explicit model, including FILE overloads. The value cannot contain C0 control characters (`U+0000` through `U+001F`) or DEL (`U+007F`). It may remain empty when every call supplies an explicit, non-blank model. Changes take effect dynamically without an FE restart, but only for queries analyzed and planned after the change. Already constructed plans retain the endpoint, model, and provider snapshot captured during planning.
-- Introduced in: -
-
-### `ai_default_chat_provider`
-
-- Default: Empty string
-- Type: String
-- Unit: -
-- Valid values: `openai_compatible`, `qwen_compatible`
-- Is mutable: Yes
-- Description: The provider protocol used by SYSTEM `ai_complete`. The value must be exactly `openai_compatible` or `qwen_compatible`; empty or unrecognized values cause analysis to fail. Both protocols support text and inline image FILE inputs; only `qwen_compatible` supports inline MP4 video. The selected model must support the input modality. The protocol is not inferred from the endpoint or model name. Changes take effect dynamically without an FE restart, but only for queries analyzed and planned after the change. Already constructed plans retain the endpoint, model, and provider snapshot captured during planning.
-- Introduced in: -
-
-### `ai_default_embedding_endpoint`
-
-- Default: Empty string
-- Type: String
-- Unit: -
-- Is mutable: Yes
-- Description: Complete HTTPS POST URL for SYSTEM `ai_embed` calls. Required independently of the chat endpoint. It must contain a host, with no user information, query string, fragment, or control characters; an explicit port must be 1 through 65535. Changes need no FE restart and apply to newly analyzed and planned queries; existing plans retain their snapshot. Every executing BE must bind `AI_FUNCTION_EMBEDDING_ENDPOINT` to exactly this URL and provision `AI_FUNCTION_EMBEDDING_API_KEY` locally. Changing either BE environment variable requires restarting that BE. Credentials are not FE configuration and are not sent in plans. See [ai_embed](../../../sql-reference/sql-functions/ai-functions/ai_embed.md).
-- Introduced in: -
-
-### `ai_default_embedding_model`
-
-- Default: Empty string
-- Type: String
-- Unit: -
-- Is mutable: Yes
-- Description: Default model for SYSTEM `ai_embed` calls without an explicit model. Must be nonblank for those calls and must not contain C0 control characters or DEL. It may remain empty when every embedding call supplies a model. There is no fallback to the chat default model. Changes need no FE restart and apply to newly analyzed and planned queries; existing plans retain their snapshot.
-- Introduced in: -
-
-### `ai_default_embedding_provider`
-
-- Default: Empty string
-- Type: String
-- Unit: -
-- Valid values: `openai_compatible`, `dashscope_multimodal`
-- Is mutable: Yes
-- Description: Provider protocol for SYSTEM `ai_embed`. Must be exactly `openai_compatible` for text or `dashscope_multimodal` for text and inline JPEG, PNG, or WebP image FILE inputs. The selected model must support the input modality. Video FILE embedding is unsupported. The empty default prevents SYSTEM embedding calls until configured. Chat provider configuration is not reused, and the protocol is not inferred from the endpoint or model name. Changes need no FE restart and apply to newly analyzed and planned queries; existing plans retain their snapshot.
-- Introduced in: -
-
 ### `brpc_send_plan_fragment_timeout_ms`
 
 - Default: 60000
@@ -174,6 +128,24 @@ This topic introduces the following types of FE configurations:
 - Is mutable: Yes
 - Description: Timeout in milliseconds applied to the BRPC TalkTimeoutController before sending a plan fragment. `BackendServiceClient.sendPlanFragmentAsync` sets this value prior to calling the backend `execPlanFragmentAsync`. It governs how long BRPC will wait when borrowing an idle connection from the connection pool and while performing the send; if exceeded, the RPC will fail and may trigger the method's retry logic. Set this lower to fail fast under contention, or raise it to tolerate transient pool exhaustion or slow networks. Be cautious: very large values can delay failure detection and block request threads.
 - Introduced in: v3.3.11, v3.4.1, v3.5.0
+
+### `connector_partition_summary_max_partitions`
+
+- Default: 200000
+- Type: Long
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of analyzed partitions of an external table column whose per-partition statistics (row count, NULL count, NDV and value range of each partition) the FE keeps in the statistics cache to estimate the rows a partition filter selects. Each partition takes about 48 bytes per column. For a column analyzed over more partitions, the estimate falls back to the table-wide statistics. Applies to tables that cannot merge a partition column per value; see `connector_partition_summary_mergeable_max_partitions` for the others. `0` disables the per-partition statistics. A change applies to the statistics loaded after it.
+- Introduced in: v26.4
+
+### `connector_partition_summary_mergeable_max_partitions`
+
+- Default: 20000
+- Type: Long
+- Unit: -
+- Is mutable: Yes
+- Description: The same limit as `connector_partition_summary_max_partitions`, for a table that can merge the per-partition statistics of a partition column per value of the column (an identity partition column of an Iceberg table). Over the limit, such a column keeps one entry per value, all the partitions of one value (for example one tenant across many dates) merged into it, so a filter on that column is still estimated from the analyzed rows and the limit can be lower than for other tables, which saves FE memory and planning time. The merge runs in the background when the statistics are loaded. A column with more values than the limit, or a filter on another partition column, falls back to the table-wide statistics. `0` disables the per-partition statistics of these tables. A change applies to the statistics loaded after it.
+- Introduced in: v26.4
 
 ### `connector_row_size_estimate_bytes`
 
@@ -190,7 +162,7 @@ This topic introduces the following types of FE configurations:
 - Type: Long
 - Unit: Bytes
 - Is mutable: Yes
-- Description: The primary per-scan byte budget for external-table statistics collection (Iceberg). Each per-(partition, column) statistics scan accumulates the byte size of the splits it opens and stops early once this budget is reached (a soft cap: the last split may overshoot), so an oversized single partition or unpartitioned table is collected as a bounded, degraded sample instead of failing or timing out. A value of `0` or less means this dimension is unlimited. Calibrate against the number of columns collected, because a partition runs one independent scan per column. Set this and `connector_table_analyze_scan_files_cap` and `connector_table_analyze_scan_rows_cap` all to `0` or less to disable bounded-cost collection entirely and fall back to full scans. Can be overridden per statement with `ANALYZE TABLE ... PROPERTIES("scan_bytes_cap" = "...")`.
+- Description: The primary per-scan byte budget for external-table statistics collection (Iceberg and Delta Lake). Each per-(partition, column) statistics scan accumulates the byte size of the splits it opens and stops early once this budget is reached (a soft cap: the last split may overshoot), so an oversized single partition or unpartitioned table is collected as a bounded, degraded sample instead of failing or timing out. A value of `0` or less means this dimension is unlimited. Calibrate against the number of columns collected, because a partition runs one independent scan per column. Set this and `connector_table_analyze_scan_files_cap` and `connector_table_analyze_scan_rows_cap` all to `0` or less to disable bounded-cost collection entirely and fall back to full scans. Can be overridden per statement with `ANALYZE TABLE ... PROPERTIES("scan_bytes_cap" = "...")`.
 - Introduced in: v4.1
 
 ### `connector_table_analyze_scan_files_cap`
@@ -199,7 +171,7 @@ This topic introduces the following types of FE configurations:
 - Type: Long
 - Unit: -
 - Is mutable: Yes
-- Description: The secondary per-scan file-count budget for external-table statistics collection (Iceberg). A statistics scan stops early once it has opened this many files, which caps the cost of a partition made up of a very large number of small files. A value of `0` or less means this dimension is unlimited. Can be overridden per statement with `ANALYZE TABLE ... PROPERTIES("scan_files_cap" = "...")`.
+- Description: The secondary per-scan file-count budget for external-table statistics collection (Iceberg and Delta Lake). A statistics scan stops early once it has opened this many files, which caps the cost of a partition made up of a very large number of small files. A value of `0` or less means this dimension is unlimited. Can be overridden per statement with `ANALYZE TABLE ... PROPERTIES("scan_files_cap" = "...")`.
 - Introduced in: v4.1
 
 ### `connector_table_analyze_scan_rows_cap`
@@ -208,7 +180,7 @@ This topic introduces the following types of FE configurations:
 - Type: Long
 - Unit: -
 - Is mutable: Yes
-- Description: The auxiliary per-scan estimated-row budget for external-table statistics collection (Iceberg). A statistics scan stops early once the estimated number of rows it has scanned reaches this budget. Because per-split row counts can only be estimated (the record count is recorded per file, not per split), this is an auxiliary soft budget rather than the primary control. The default aligns with `connector_table_query_trigger_analyze_small_table_rows`. A value of `0` or less means this dimension is unlimited. Can be overridden per statement with `ANALYZE TABLE ... PROPERTIES("scan_rows_cap" = "...")`.
+- Description: The auxiliary per-scan estimated-row budget for external-table statistics collection (Iceberg and Delta Lake). A statistics scan stops early once the estimated number of rows it has scanned reaches this budget. Because per-split row counts can only be estimated (the record count is recorded per file, not per split), this is an auxiliary soft budget rather than the primary control. The default aligns with `connector_table_query_trigger_analyze_small_table_rows`. A value of `0` or less means this dimension is unlimited. Can be overridden per statement with `ANALYZE TABLE ... PROPERTIES("scan_rows_cap" = "...")`.
 - Introduced in: v4.1
 
 ### `connector_table_analyze_query_timeout`
@@ -219,6 +191,104 @@ This topic introduces the following types of FE configurations:
 - Is mutable: Yes
 - Description: The maximum time a single external-table statistics collection query may run. Statistics collection issues one query per (partition, column group); each of them reads one partition under the scan caps above into fixed-size sketches and normally returns in well under a second. Without this ceiling every such query inherits whatever is left of `statistic_collect_query_timeout`, which is the budget for the whole collection job, so one query stuck behind an overloaded backend can consume the entire budget and leave every remaining partition uncollected. Raise this for cold or distant object storage where a capped scan can legitimately take longer. A value of `0` or less removes the separate ceiling, so a query may again use the job's whole remaining budget. The effective timeout is always the smaller of this value and the job's remaining budget.
 - Introduced in: v4.1
+
+### `connector_table_analyze_min_column_coverage_ratio`
+
+- Default: 0.5
+- Type: Double
+- Is mutable: Yes
+- Description: The least fraction of the partitions an external-table statistics collection asked for that must actually be collected before a column's statistics are recorded. A collection that is cut short - some queries tolerated away, or the job failing partway - still writes rows for the partitions it read and records how many that was, so the read path scales them correctly. Below some coverage that stops being worthwhile: row counts extrapolate from the partitions collected, but NDV does not, and NDV is what join cardinality estimates are most sensitive to. A column collected from a twentieth of its partitions would hand the optimizer an NDV roughly twenty times too small, presented as fact. A column below this ratio is left without metadata instead, so the optimizer falls back to the connector's own table metadata: an accurate row count and no NDV, which gives a default selectivity rather than a confidently wrong one. Measured against what the collection asked for, not against the table, so a sample is not treated as sparse merely for being a sample. A value of `0` or less records whatever was collected.
+- Introduced in: v4.2.0
+
+### `connector_table_analyze_partitions_per_query`
+
+- Default: 16
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of partitions that one external-table (Iceberg) statistics collection query collects. Small partitions are collected several to one query, grouped by partition, as long as their metadata row counts, file counts, and data sizes fit the scan caps (`connector_table_analyze_scan_rows_cap`, `connector_table_analyze_scan_files_cap`, `connector_table_analyze_scan_bytes_cap`) together. This cuts the number of collection queries for tables with many small partitions. A value of `1` collects one partition per query.
+- Introduced in: -
+
+### `connector_table_analyze_collect_sql_shape`
+
+- Default: agg
+- Type: String
+- Unit: -
+- Is mutable: Yes
+- Description: The SQL shape of external-table statistics collection queries. `agg` computes the statistics of all columns in one aggregation and then turns the result into one row per column, which uses less backend CPU. `cte` scans the data once and runs one aggregation per column over the shared scan. Valid values: `agg` and `cte`.
+- Introduced in: -
+
+### `connector_table_analyze_columns_per_branch`
+
+- Default: 0
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The minimum number of columns in one scan branch when a single partition is collected with the `agg` SQL shape and `statistic_collect_parallel` is greater than 1 on an Iceberg table with all scan caps disabled. With the `agg` shape, the columns are split into independent scan branches combined with `UNION ALL` in one query. The branch width is `max(this value, ceil(column_count / statistic_collect_parallel))`; a value of `0` or less uses `ceil(column_count / statistic_collect_parallel)`. The number of branches is therefore at most `statistic_collect_parallel`. When any scan cap is positive or the connector is not Iceberg, the query keeps the single-scan shape.
+- Introduced in: -
+
+### `connector_table_analyze_branch_pipeline_dop_limit`
+
+- Default: 4
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum `pipeline_dop` assigned to an external-table statistics collection query split into independent column scan branches. A split task gets `min(this value, max(1, statistic_collect_parallel / branch_count))`; single-scan queries keep the configured parallelism. The cap prevents a small number of branches from receiving an overly large per-branch pipeline DOP while still raising parallelism when branches are few. Values less than `1` are treated as `1`.
+- Introduced in: -
+
+### `connector_table_analyze_sample_enumeration_ratio`
+
+- Default: 100
+- Type: Long
+- Unit: -
+- Is mutable: Yes
+- Description: Bounds how many files an external-table (Iceberg and Delta Lake) statistics scan lists when it is cut by the scan caps (`connector_table_analyze_scan_rows_cap`, `connector_table_analyze_scan_files_cap`, `connector_table_analyze_scan_bytes_cap`), as a multiple of `connector_table_analyze_scan_files_cap`. Such a scan picks the files it reads by file-path hash over every file in its scope, which means listing them all. After listing this many times the files cap, FE stops listing and picks the files among those listed so far, which keeps FE planning work bounded on tables with very many files. Because the limit follows the files cap, changing the files cap does not change the share of listed files that is read. A value of `0` or less, or no files cap, means no limit.
+- Introduced in: -
+
+### `connector_table_analyze_sample_outlier_budget_ratio`
+
+- Default: 0.05
+- Type: Double
+- Unit: -
+- Is mutable: Yes
+- Description: The share of the sampled read that ANALYZE SAMPLE on an external table may add to read partitions much larger than the others. These partitions, and the partitions holding the null value of a partition column, form their own stratum. Null-value partitions are always read, each within the per-query scan caps, and the row count, null count, and NDV of the table are estimated by stratum from the partition sizes in the connector's metadata. A value of `0` disables stratified sampling.
+- Introduced in: -
+
+### `connector_table_analyze_dropped_partition_stats_cleanup_interval_second`
+
+- Default: 3600
+- Type: Long
+- Unit: Seconds
+- Is mutable: Yes
+- Description: Interval at which the Leader FE periodically deletes the column statistics of dropped partitions of external tables, independent of statistics collections. The cleanup at the end of a collection misses partitions dropped after the table's last collection, or still within `connector_table_analyze_dropped_partition_stats_grace_second` at that time; the periodic cleanup applies the same rule to a bounded number of tables per round. It only cleans columns whose statistics were last collected by a FULL collection; sampled columns are cleaned by their own next collection. Tables with a pending or running collection are skipped. A value of `0` or less disables the periodic cleanup. The periodic cleanup is also disabled when `connector_table_analyze_dropped_partition_stats_grace_second` is `0` or less.
+- Introduced in: v4.2.1
+
+### `connector_table_analyze_dropped_partition_stats_grace_second`
+
+- Default: 86400
+- Type: Long
+- Unit: Seconds
+- Is mutable: Yes
+- Description: How long the column statistics of an external-table partition that no longer exists are kept. At the end of each successful statistics collection, the statistics of partitions missing from the table's current partition list are deleted once none of their rows has been written for longer than this value. Without the cleanup, the statistics of dropped partitions (for example, partitions expired or deleted in Iceberg) keep contributing to the table's row count, NDV, and min/max values. The grace period protects partitions that a concurrent collection has just written but that the current collection's partition list does not include yet. A value of `0` or less disables the cleanup.
+- Introduced in: v4.2.1
+
+### `connector_table_analyze_memory_backoff_budget_second`
+
+- Default: 300
+- Type: Long
+- Unit: Seconds
+- Is mutable: Yes
+- Description: The total time one external-table statistics collection job may spend waiting for a backend to free memory. A collection query that a backend rejects because the backend as a whole is out of memory is retried after a pause rather than counted as a failed partition, because the shortage is caused by other work and passes on its own. That is only true of a short spike: under a sustained shortage every query is rejected, and without this ceiling the job would sleep away its entire `statistic_collect_query_timeout` budget while holding one of the `connector_table_query_trigger_analyze_max_running_task_num` slots, collecting nothing and preventing any other table from being collected. Once the budget is used up the job stops waiting; its failures then count against `statistic_full_statistics_failure_tolerance_ratio` as they did before retries existed, and the job ends early enough to be triggered again after the cluster recovers. A value of `0` or less means unlimited waiting, bounded only by `statistic_collect_query_timeout`.
+- Introduced in: v4.2.0
+
+### `connector_table_query_trigger_analyze_failure_backoff_max_second`
+
+- Default: 1800
+- Type: Long
+- Unit: Seconds
+- Is mutable: Yes
+- Description: The longest a table whose query-triggered analyze keeps failing is left alone before being tried again. A failed collection commits no metadata, so the statistics it was collecting are still missing and the next query asks for them again; the scheduler then runs the same job one tick later, every `connector_table_query_trigger_task_schedule_interval` seconds, for as long as the failure lasts. The interval settings above cannot prevent this, because they are measured against metadata a failed job never wrote. After each consecutive failure the table is left alone for twice as long, starting at one minute and stopping at this ceiling; one successful collection resets it. Manual `ANALYZE` is never held back. A value of `0` or less disables the backoff, restoring a retry on every schedule tick.
+- Introduced in: v4.2.0
 
 ### `connector_table_query_trigger_analyze_large_table_interval`
 
@@ -274,6 +344,60 @@ This topic introduces the following types of FE configurations:
 - Description: The interval at which the Scheduler thread schedules the query-trigger background tasks. This item is to replace `connector_table_query_trigger_analyze_schedule_interval` introduced in v3.4.0. Here, the background tasks refer `ANALYZE` tasks in v3.4，and the collection task of low-cardinality columns' dictionary in versions later than v3.4.  
 - Introduced in: v3.4.2
 
+### `enable_connector_query_trigger_histogram`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether a query collects histograms (most common values and buckets) of external table columns in the background. When a query on an Iceberg or Delta Lake table reads the statistics of a column that it filters or joins on, and the column has no histogram or its histogram is older than `connector_query_trigger_histogram_interval`, the leader FE runs the same collection as `ANALYZE TABLE ... UPDATE HISTOGRAM` for that column in the background. Only columns that already have column statistics are considered; identity partition columns, nearly unique columns (see `connector_query_trigger_histogram_max_ndv_ratio`), and tables in Lake Formation catalogs are skipped. Also requires the session variable `enable_query_trigger_analyze`.
+- Introduced in: -
+
+### `connector_query_trigger_histogram_max_columns`
+
+- Default: 4
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of columns of one table in one query-triggered histogram collection. Columns with the lowest ratio of distinct values to rows are collected first.
+- Introduced in: -
+
+### `connector_query_trigger_histogram_max_ndv_ratio`
+
+- Default: 0.1
+- Type: Double
+- Unit: -
+- Is mutable: Yes
+- Description: A column whose number of distinct values is above this fraction of its table's rows is not collected by query-triggered histogram collection, because its most common values each hold about one row.
+- Introduced in: -
+
+### `connector_query_trigger_histogram_interval`
+
+- Default: 86400
+- Type: Long
+- Unit: Second
+- Is mutable: Yes
+- Description: How long a query-triggered histogram is kept before a query collects it again.
+- Introduced in: -
+
+### `connector_query_trigger_histogram_max_running_task_num`
+
+- Default: 2
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of query-triggered histogram collections running at the same time on the leader FE. These collections use their own queue and do not take the slots of `connector_table_query_trigger_analyze_max_running_task_num`.
+- Introduced in: -
+
+### `connector_query_trigger_histogram_max_pending_task_num`
+
+- Default: 100
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of tables waiting for a query-triggered histogram collection on the FE.
+- Introduced in: -
+
 ### `create_table_max_serial_replicas`
 
 - Default: 128
@@ -301,6 +425,15 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Is mutable: Yes
 - Description: Whether to refresh an asynchronous materialized view immediately after creation. When this item is set to `true`, newly created materialized view will be refreshed immediately.
 - Introduced in: v3.2.3
+
+### `default_mv_refresh_mode`
+
+- Default: pct
+- Type: String
+- Unit: -
+- Is mutable: Yes
+- Description: Deprecated and has no effect. A materialized view created without the `refresh_mode` property uses `PCT` and reports `PCT`, whatever this value is. To create an incremental materialized view, specify `refresh_mode` in its properties. Valid values are still `pct` and `incremental` (case-insensitive), so an existing setting is still accepted.
+- Introduced in: v4.1
 
 ### `dynamic_partition_check_interval_seconds`
 
@@ -353,7 +486,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Type: Boolean
 - Unit: -
 - Is mutable: Yes
-- Description: Whether to enable the BACKUP and RESTORE of asynchronous materialized views when backing up or restoring a specific database. If this item is set to `false`, StarRocks will skip backing up asynchronous materialized views.
+- Description: Whether BACKUP includes asynchronous materialized views when you do not specify them by name, that is, when you back up a whole database or use `ON (ALL MATERIALIZED VIEWS)`. If this item is set to `false`, StarRocks skips them, and `ON (ALL MATERIALIZED VIEWS)` backs up nothing. Asynchronous materialized views specified by name are backed up regardless of this item. This item does not affect RESTORE.
 - Introduced in: v3.2.0
 
 ### `enable_collect_full_statistic`
@@ -464,6 +597,15 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Description: Whether to enable the system to automatically check and re-activate the asynchronous materialized views that are set inactive because their base tables (views) had undergone Schema Change or had been dropped and re-created. Please note that this feature will not re-activate the materialized views that are manually set inactive by users.
 - Introduced in: v3.1.6
 
+### `enable_mv_automatic_inactive_by_base_table_changes`
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether to set the asynchronous materialized views on a base table (view) inactive when the base table (view) is dropped, undergoes a Schema Change, or the view is redefined. Renaming or swapping a base table, and renaming a base materialized view, always set the materialized views on it inactive, regardless of this item.
+- Introduced in: v3.3.10, v3.4.1, v3.5.0
+
 ### `enable_mv_automatic_repairing_for_broken_base_tables`
 
 - Default: true
@@ -536,7 +678,13 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
     - Else, if `targetRows > statistic_sample_collect_rows` (Default: 200000), SAMPLE statistics collection is used.
     - Else, FULL statistics collection is used.
   
-  - For First Load: `deltaRatio = loadRows / (totalRows + 1)`
+  - For First Load by INSERT: `deltaRatio = loadRows / (totalRows + 1)`, where `totalRows` is the sum of FE row counts of the candidate first-load logical partitions. Candidates are selected from physical partitions with commit version 2.
+    - If `loadRows` is unavailable or non-positive, statistics collection will not be performed.
+    - If `deltaRatio < statistic_sample_collect_ratio_threshold_of_first_load` (Default: 0.1), statistics collection will not be performed.
+    - Else, if `loadRows > statistic_sample_collect_rows` (Default: 200000), SAMPLE statistics collection is used.
+    - Else, FULL statistics collection is used.
+
+  - For UPDATE, when `enable_statistic_collect_on_update` is enabled: `deltaRatio = loadRows / (totalRows + 1)`. `totalRows` uses a positive table statistics row count, otherwise the sum of FE row counts of the affected partitions.
     - If `deltaRatio < statistic_sample_collect_ratio_threshold_of_first_load` (Default: 0.1), statistics collection will not be performed.
     - Else, if `loadRows > statistic_sample_collect_rows` (Default: 200000), SAMPLE statistics collection is used.
     - Else, FULL statistics collection is used.
@@ -577,7 +725,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Unit: Milliseconds
 - Is mutable: Yes
 - Description: Timeout to synchronously wait for stats (when `enable_sync_statistics_load` is enabled). When the stats are not available during this time, the query will proceed without the stats, which may lead to suboptimal plans. Set this value to a reasonable time based on your cluster's performance and workload characteristics.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `sync_statistics_load_per_query_budget_ms`
 
@@ -586,7 +734,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Unit: Milliseconds
 - Is mutable: Yes
 - Description: Total per-query budget for synchronously waiting for statistics when `enable_sync_statistics_load` is enabled. `-1` uses `sync_statistics_load_timeout_ms` as the total budget. `0` disables synchronous waiting for statistics. A positive value sets an explicit total budget. Each individual statistics wait is still capped by `sync_statistics_load_timeout_ms`, and when the budget is exhausted, the query proceeds without unavailable statistics.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 
 ### `enable_udf`
@@ -605,7 +753,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Unit: -
 - Is mutable: Yes
 - Description: Whether to expose virtual columns such as `_tablet_id_` on native tables. Virtual columns are read-only metadata columns that are computed at query time and are not stored. When this parameter is set to `false`, a query that references a virtual column fails because the column cannot be resolved. For more information, see [Virtual columns](../../../table_design/virtual_columns.md).
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `expr_children_limit`
 
@@ -616,6 +764,78 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Description: The maximum number of child expressions allowed in an expression.
 - Introduced in: -
 
+### `delta_lake_scan_stats_planning_budget_ms`
+
+- Default: 500
+- Type: Long
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: The planning time one Delta Lake scan may spend counting its rows over the partition summary of its version, which the FE builds in the background from the add-files of the latest version read, and, while there is none, reading the add-files of its snapshot for its statistics (row count and, with the session variable `enable_delta_lake_column_statistics`, the aggregated column statistics) when the table has no ANALYZE statistics. The files are read as a stream and only their aggregate is kept, not the file list. A collection running past the budget by half again gives up and the scan is planned with the default statistics. The budget is checked between the files and batches read, not inside one read: a checkpoint or log file that is not yet in the metadata cache is read in full first, so a single slow read can exceed the budget. A negative value such as `-1` sets no limit; `0` turns these statistics off.
+- Introduced in: -
+
+### `external_scan_stats_planning_budget_ms`
+
+- Default: 500
+- Type: Long
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: Deprecated and has no effect: use `iceberg_scan_stats_planning_budget_ms`. The parameter is kept so that existing configurations that set it still succeed.
+- Introduced in: -
+
+### `iceberg_scan_stats_planning_budget_ms`
+
+- Default: 500
+- Type: Long
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: The planning time one Iceberg scan may spend counting its rows from table metadata. Over the partition summary the count reads no manifest: a count predicted above the budget (from the partitions and the partition predicates to evaluate) is not started, a count running past the budget by half again gives up, and the scan counts over the manifest list instead. Over the manifest list, a count predicted above the budget leaves its partition predicates to the optimizer. `0` counts over the manifest list only; a negative value such as `-1` sets no limit.
+- Introduced in: -
+
+### `connector_metadata_summary_build_queue_size`
+
+- Default: 256
+- Type: Int
+- Unit: -
+- Is mutable: No
+- Description: The metadata summary builds that may wait for a thread. A request past it is dropped and asked again by a later query.
+- Introduced in: -
+
+### `connector_metadata_summary_build_threads`
+
+- Default: 2
+- Type: Int
+- Unit: -
+- Is mutable: No
+- Description: The threads that build the metadata summaries of external tables (the partition summary of an Iceberg snapshot, a Paimon snapshot or a Delta Lake version, used to count the rows of a scan) in the background, apart from the threads that plan scans and from ANALYZE.
+- Introduced in: -
+
+### `connector_metadata_summary_memory_ratio`
+
+- Default: 0.05
+- Type: Double
+- Unit: -
+- Is mutable: Yes
+- Description: The share of the FE heap that the metadata summaries of all external tables of this FE may take together, by their estimated size (a few hundred bytes per partition). The least recently used summaries are dropped past it. Summaries are kept in memory only and are built again after the FE restarts.
+- Introduced in: -
+
+### `connector_metadata_summary_max_partitions_per_table`
+
+- Default: 200000
+- Type: Long
+- Unit: -
+- Is mutable: Yes
+- Description: The most partitions the metadata summary of one external table may hold. A table with more partitions is not summarized and is not tried again for an hour, unless this limit is raised; its scans are estimated without a summary.
+- Introduced in: -
+
+### `paimon_scan_stats_planning_budget_ms`
+
+- Default: 500
+- Type: Long
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: The planning time one Paimon scan may spend counting its rows over the partition summary of its snapshot, which the FE builds in the background from the partition entries of the latest snapshot read (while there is none, the snapshot's total record count is used), and planning its splits for its row count when no count from metadata is available. The split planning is not interrupted: a result finished past the budget by half again is dropped and the scan is planned with the default statistics. A negative value such as `-1` sets no limit; `0` turns these statistics off.
+- Introduced in: -
+
 ### `histogram_batch_insert_buffer_size`
 
 - Default: 20971520
@@ -623,7 +843,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Unit: Bytes
 - Is mutable: Yes
 - Description: The maximum SQL statement size buffered for a histogram statistics batch insert. This parameter applies to both StarRocks tables and external tables. StarRocks splits a multi-column insert into multiple statements when the buffered size would exceed this value. A single row larger than the limit is inserted separately.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `histogram_buckets_size`
 
@@ -660,6 +880,51 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Is mutable: Yes
 - Description: The sampling ratio for a histogram.
 - Introduced in: -
+
+### `http_request_allow_private_in_allowlist`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether the `http_request` function can access a private IP address (for example, an address in `10.0.0.0/8` or `192.168.0.0/16`) that is in the allowlist set by `http_request_ip_allowlist` or `http_request_host_allowlist_regexp`. Takes effect at security levels `2` and `3`.
+- Introduced in: v4.2.0
+
+### `http_request_host_allowlist_regexp`
+
+- Default: Empty string
+- Type: String
+- Unit: -
+- Is mutable: Yes
+- Description: Comma-separated regular expressions for the host names that the `http_request` function can access, for example, `api\.example\.com,.*\.trusted\.org`. At security level `3`, the function can access only the hosts that match one of these expressions or whose IP addresses are in `http_request_ip_allowlist`.
+- Introduced in: v4.2.0
+
+### `http_request_ip_allowlist`
+
+- Default: Empty string
+- Type: String
+- Unit: -
+- Is mutable: Yes
+- Description: Comma-separated IPv4 addresses that the `http_request` function can access, for example, `203.0.113.1,198.51.100.10`. Each item must be a valid IPv4 address. Otherwise, setting this item fails. At security level `3`, the function can access only these addresses and the hosts that match `http_request_host_allowlist_regexp`.
+- Introduced in: v4.2.0
+
+### `http_request_security_level`
+
+- Default: 3
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The SSRF (server-side request forgery) protection level of the `http_request` function. Valid values: `1` (TRUSTED) allows all requests, including requests to private IP addresses. `2` (PUBLIC) blocks private IP addresses and allows all public hosts. `3` (RESTRICTED) allows only the hosts in the allowlist set by `http_request_ip_allowlist` and `http_request_host_allowlist_regexp`. `4` (PARANOID) blocks all requests. For more information, see [http_request](../../../sql-reference/sql-functions/scalar-functions/http_request.md#security-configuration).
+- Introduced in: v4.2.0
+
+### `http_request_ssl_verification_required`
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether to enforce SSL certificate and host name verification for the `http_request` function. When it is `true`, users cannot disable the verification, and a call that sets the `ssl_verify` parameter of the function to `false` returns an error response.
+- Introduced in: v4.2.0
 
 ### `http_slow_request_threshold_ms`
 
@@ -722,7 +987,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Unit: -
 - Is mutable: Yes
 - Description: When set to `true`, a successful `DELETE` against a non-Primary-Key OLAP table (Duplicate Key, Aggregate, Unique Key) returns an informational notice in the MySQL OK packet's `info` field, reminding the user that `DELETE` writes delete predicates and incurs merge-on-read cost until base compaction runs, and recommending `ALTER TABLE ... TRUNCATE PARTITION` for bulk partition removal. Set to `false` to suppress the notice. The notice does not change DELETE semantics or affect execution; it only adds an info string visible to the client. See [DELETE](../../../sql-reference/sql-statements/table_bucket_part_index/DELETE.md) for context.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `max_create_table_timeout_second`
 
@@ -804,6 +1069,15 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Is mutable: Yes
 - Description: The maximum depth that ScalarOperator optimization can be applied.
 - Introduced in: -
+
+### `minmax_n_max_size`
+
+- Default: 10000
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum value of `n` in the [`min_n` and `max_n`](../../../sql-reference/sql-functions/aggregate-functions/min_n_max_n.md) functions. A query that specifies a larger `n` returns an error.
+- Introduced in: v4.2.0
 
 ### `mv_active_checker_interval_seconds`
 
@@ -923,7 +1197,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Type: String
 - Unit: -
 - Is mutable: Yes
-- Description: The end time of automatic collection. Value range: `00:00:00` - `23:59:59`.
+- Description: The end time of automatic collection. Value range: `00:00:00` - `23:59:59`. Both the start time and the end time are inclusive at second granularity. For example, if the end time is `17:00:00`, collection is allowed until `17:00:00` ends. If the start time is later than the end time, the period spans midnight.
 - Introduced in: -
 
 ### `statistic_auto_analyze_start_time`
@@ -932,7 +1206,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Type: String
 - Unit: -
 - Is mutable: Yes
-- Description: The start time of automatic collection. Value range: `00:00:00` - `23:59:59`.
+- Description: The start time of automatic collection. Value range: `00:00:00` - `23:59:59`. Both the start time and the end time are inclusive at second granularity. For example, if the end time is `17:00:00`, collection is allowed until `17:00:00` ends. If the start time is later than the end time, the period spans midnight.
 - Introduced in: -
 
 ### `statistic_auto_collect_ratio`
@@ -978,7 +1252,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Unit: -
 - Is mutable: No
 - Description: Whether to enable statistics recording on the statistics caches held by `CachedStatisticStorage` (column, table, partition, histogram, connector, and multi-column statistics). 
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `statistic_collect_interval_sec`
 
@@ -1052,6 +1326,15 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Description: Minimum allowed schedule interval (in seconds) for task schedules checked by the SQL layer. When a task is submitted, TaskAnalyzer converts the schedule period to seconds and rejects the submission with `ERR_INVALID_PARAMETER` if the period is smaller than `task_min_schedule_interval_s`. This prevents creating tasks that run too frequently and protects the scheduler from high-frequency tasks. If a schedule has no explicit start time, TaskAnalyzer sets the start time to the current epoch seconds.
 - Introduced in: v3.3.0, v3.4.0, v3.5.0
 
+### `task_runs_dispatch_interval_ms`
+
+- Default: 1000
+- Type: Int
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: Interval at which the Leader FE checks whether running TaskRuns have finished and starts pending TaskRuns. You can change this item with `ADMIN SET FRONTEND CONFIG` without restarting the FE. The new interval takes effect after the current dispatch cycle finishes. A smaller value starts pending TaskRuns sooner and updates completion status faster, at higher FE CPU cost; a larger value reduces overhead but delays starting pending TaskRuns. Negative values are treated as `1000`. `0` is treated as `1`.
+- Introduced in: -
+
 ### `task_runs_timeout_second`
 
 - Default: 4 * 3600
@@ -1062,6 +1345,15 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Introduced in: -
 
 ## Loading and unloading
+
+### `auto_partition_wait_alter_finish_timeout_ms`
+
+- Default: 5000
+- Type: Long
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: In a shared-data cluster, the maximum time that automatic partition creation waits for a schema change job in the `FINISHED_REWRITING` state to finish. Automatic partition creation cancels a schema change job that conflicts with it, but a job in the `FINISHED_REWRITING` state has finished rewriting data and will complete on its own, so automatic partition creation waits for it instead. The actual wait time is capped at half of the request timeout. `0` disables waiting, and automatic partition creation fails immediately.
+- Introduced in: v4.2.0
 
 ### `broker_load_default_timeout_second`
 
@@ -1107,7 +1399,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Type: Boolean
 - Unit: -
 - Is mutable: Yes
-- Description: Whether to enable the File Bundling optimization for the cloud-native table. When this feature is enabled (set to `true`), the system automatically bundles the data files generated by loading, Compaction, or Publish operations, thereby reducing the API cost caused by high-frequency access to the external storage system. You can also control this behavior on the table level using the CREATE TABLE property `file_bundling`. For detailed instructions, see CREATE TABLE.
+- Description: Whether to enable the File Bundling optimization for the cloud-native table, and from v4.2.1 onwards also for the asynchronous materialized view in shared-data clusters. When this feature is enabled (set to `true`), the system automatically bundles the data files generated by loading, Compaction, or Publish operations, thereby reducing the API cost caused by high-frequency access to the external storage system. You can also control this behavior on the table level using the CREATE TABLE property `file_bundling`, or on the materialized view level using the CREATE MATERIALIZED VIEW property `file_bundling`. For detailed instructions, see CREATE TABLE.
 - Introduced in: v4.1
 
 ### `enable_pipeline_routine_load`
@@ -1117,7 +1409,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Unit: -
 - Is mutable: Yes
 - Description: Whether Routine Load tasks execute on the pipeline engine. When enabled, each task runs in-process on its assigned BE (which consumes data from Kafka/Pulsar) instead of on the legacy non-pipeline engine. When set to `false` (default), Routine Load uses the legacy execution path, so the behavior is identical to before. Enable this only after **all BE nodes have been upgraded** to a version that supports pipeline load; enabling it while some BEs still run an older version can cause a load to silently commit zero rows (the older BE ignores the pipeline scan ranges).
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `enable_pipeline_stream_load`
 
@@ -1126,7 +1418,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Unit: -
 - Is mutable: Yes
 - Description: Whether the classic synchronous Stream Load executes on the pipeline engine instead of on the legacy non-pipeline engine. When set to `false` (default), Stream Load uses the legacy execution path, so the behavior is identical to before. (For Routine Load, use `enable_pipeline_routine_load`.) Enable this only after **all BE nodes have been upgraded** to a version that supports pipeline load; enabling it while some BEs still run an older version can cause a load to silently commit zero rows (the older BE ignores the pipeline scan ranges).
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `enable_routine_load_lag_metrics`
 
@@ -1235,7 +1527,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Type: Int
 - Unit: Seconds
 - Is mutable: Yes
-- Description: The timeout duration for the INSERT INTO statement that is used to load data.
+- Description: Deprecated. This item does not control the timeout of INSERT statements. Use the session variable `insert_timeout` instead.
 - Introduced in: -
 
 ### `label_clean_interval_second`
@@ -1437,6 +1729,15 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Description: The interval at which Routine Load jobs are automatically recovered.
 - Introduced in: -
 
+### `pipe_max_consecutive_failed_task_executions`
+
+- Default: 5
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of task executions in a row that can fail in a pipe. When more task executions than this fail in a row, the pipe changes to the `ERROR` state and stops loading data until you resume it. Each retry of a failed task counts as one execution. The count is reset when a task loads its files successfully, and when you run `ALTER PIPE <pipe_name> RESUME` or `ALTER PIPE <pipe_name> { RETRY ALL | RETRY FILE '<file_name>' }`. A failed task is retried up to 5 times. If you set this item to a value greater than 5, a task that still fails after its retries is given up: its files are marked as `ERROR`, you can load them again with `RETRY`, and the pipe goes on to the next files.
+- Introduced in: v4.2.1
+
 ### `prepared_transaction_default_timeout_second`
 
 - Default: 86400
@@ -1453,7 +1754,25 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Unit: Days
 - Is mutable: Yes
 - Description: Number of daily partitions to keep in the internal `_statistics_.rejected_records` system table. The value is passed to `TableKeeper` (clamped to a minimum of 1) and reconciled into the target table's `partition_live_number` property on every keeper tick. Adjust this value when you need rejected row history beyond the default week (for audit or longer replay windows) or when storage budgets are tight. The value only affects new daily partitions and the keeper's TTL reconciliation; it does not retroactively restore already-dropped partitions.
+- Introduced in: v4.2.0
+
+### `routine_load_default_execution_mode`
+
+- Default: classic
+- Type: String
+- Unit: -
+- Is mutable: Yes
+- Description: The execution mode of a new Kafka Routine Load job that does not set the job property `execution_mode`. Valid values: `coordinated` and `classic`. In `coordinated` mode, each round of the job loads the partitions with new data in one transaction, executed on several nodes and committed by the FE. In `classic` mode, each task of the job loads some of the partitions on one BE. Changing this value does not affect existing jobs. Jobs created before this parameter existed run in `classic` mode.
 - Introduced in: -
+
+### `routine_load_max_backoff_interval_second`
+
+- Default: 60
+- Type: Long
+- Unit: Seconds
+- Is mutable: Yes
+- Description: The upper bound of the wait before a Routine Load job in `coordinated` mode retries after consecutive failed rounds. The wait doubles from 1 second with each failure, and is reset when a round succeeds. While the failed rounds all ran out of time, for example while the object storage is slow, the wait is at most 1 second or the job's `max_consume_duration`, whichever is longer, and each such round halves how long the rounds after it consume, until rounds succeed again. The next round starts after this wait or the job's `load_interval`, whichever is longer.
+- Introduced in: v4.2.1
 
 ### `routine_load_task_consume_second`
 

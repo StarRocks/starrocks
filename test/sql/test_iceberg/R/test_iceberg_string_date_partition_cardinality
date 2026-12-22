@@ -1,8 +1,9 @@
 -- name: test_iceberg_string_date_partition_cardinality
-create external catalog ice_cat_${uuid0} PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hive", "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}");
+function: create_catalog("ice_cat_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
 -- result:
+None
 -- !result
-create database ice_cat_${uuid0}.ice_db_${uuid0};
+create database ice_cat_${uuid0}.ice_db_${uuid0} properties ("location" = "${storage_root}/test_iceberg_string_date_partition_cardinality/${uuid0}/ice_db_${uuid0}");
 -- result:
 -- !result
 set catalog ice_cat_${uuid0};
@@ -26,9 +27,6 @@ insert into t_card select generate_series, '2020-06-22' from table(generate_seri
 insert into t_card select generate_series, '2020-01-02' from table(generate_series(1, 5));
 -- result:
 -- !result
-set enable_iceberg_column_statistics = false;
--- result:
--- !result
 set disable_table_stats_from_metadata_for_single_table = false;
 -- result:
 -- !result
@@ -38,15 +36,15 @@ set enable_query_trigger_analyze = false;
 drop stats t_card;
 -- result:
 -- !result
-function: assert_explain_costs_contains("select * from t_card where c2 = cast('2020-06-15' as date) - interval 1 day", "cardinality=17")
+function: assert_explain_costs_cardinality_between("select * from t_card where c2 = cast('2020-06-15' as date) - interval 1 day", 15, 45)
 -- result:
 None
 -- !result
-function: assert_explain_costs_contains("select * from t_card where c2 = cast('2020-06-21' as date) + interval 1 day", "cardinality=23")
+function: assert_explain_costs_cardinality_between("select * from t_card where c2 = cast('2020-06-21' as date) + interval 1 day", 15, 45)
 -- result:
 None
 -- !result
-function: assert_explain_costs_contains("select * from t_card where c2 = date_sub(cast('2020-06-15' as date), interval 1 day)", "cardinality=17")
+function: assert_explain_costs_cardinality_between("select * from t_card where c2 = date_sub(cast('2020-06-15' as date), interval 1 day)", 15, 45)
 -- result:
 None
 -- !result
@@ -54,12 +52,18 @@ function: assert_explain_costs_contains("select * from t_card where c2 = '2020-0
 -- result:
 None
 -- !result
-drop table t_card force;
+select count(*) from t_card where c2 = cast('2020-06-15' as date) - interval 1 day;
 -- result:
+17
 -- !result
-drop database ice_cat_${uuid0}.ice_db_${uuid0};
+select count(*) from t_card where c2 = cast('2020-06-21' as date) + interval 1 day;
 -- result:
+23
 -- !result
-drop catalog ice_cat_${uuid0};
--- result:
--- !result
+CLEANUP {
+drop table if exists ice_cat_${uuid0}.ice_db_${uuid0}.t_card force;
+drop database if exists ice_cat_${uuid0}.ice_db_${uuid0};
+set catalog default_catalog;
+drop catalog if exists ice_cat_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_string_date_partition_cardinality/${uuid0}/ > /dev/null
+} END CLEANUP

@@ -22,6 +22,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.starrocks.authorization.SecurityPolicyRewriteRule;
+import com.starrocks.catalog.Catalog;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ConnectorView;
 import com.starrocks.catalog.Database;
@@ -31,6 +32,7 @@ import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.JDBCTable;
 import com.starrocks.catalog.MaterializedIndexMeta;
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.Resource;
 import com.starrocks.catalog.Table;
@@ -43,10 +45,14 @@ import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
+import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
+import com.starrocks.common.util.concurrent.lock.SnapshotCopyValidator;
 import com.starrocks.connector.ConnectorMetadata;
+import com.starrocks.connector.ConnectorType;
+import com.starrocks.connector.metadata.MetadataTable;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
@@ -99,6 +105,7 @@ import com.starrocks.sql.ast.expression.BoolLiteral;
 import com.starrocks.sql.ast.expression.CaseExpr;
 import com.starrocks.sql.ast.expression.CaseWhenClause;
 import com.starrocks.sql.ast.expression.CompoundPredicate;
+import com.starrocks.sql.ast.expression.DefaultValueExpr;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprToSql;
 import com.starrocks.sql.ast.expression.ExprUtils;
@@ -106,9 +113,11 @@ import com.starrocks.sql.ast.expression.FieldReference;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.FunctionParams;
 import com.starrocks.sql.ast.expression.IntLiteral;
+import com.starrocks.sql.ast.expression.LimitElement;
 import com.starrocks.sql.ast.expression.LiteralExprFactory;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
+import com.starrocks.sql.ast.expression.UserVariableExpr;
 import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.sql.common.TypeManager;
 import com.starrocks.sql.optimizer.dump.HiveMetaStoreTableDumpInfo;
@@ -166,7 +175,16 @@ public class QueryAnalyzer {
      * while deferring normal table analysis to the locked phase.
      */
     public void analyzeFilesOnly(StatementBase node) {
-        new FilesOnlyVisitor().process(node, new Scope(RelationId.anonymous(), new RelationFields()));
+        // The planner calls this when AnalyzerUtils#collectFileTableFunctionRelation finds a files() call; resolving
+        // what that same walk finds leaves none of them to the analyzer, which runs under the planner lock.
+        AnalyzerUtils.collectFileTableFunctionRelation(node).forEach(this::initializeFileTableIfAbsent);
+    }
+
+    private void initializeFileTableIfAbsent(FileTableFunctionRelation relation) {
+        if (relation.getTable() instanceof TableFunctionTable) {
+            return;
+        }
+        relation.setTable(resolveTableFunctionTable(relation.getProperties(), relation.getPushDownSchemaFunc()));
     }
 
     /**
@@ -186,6 +204,20 @@ public class QueryAnalyzer {
      */
     public void analyzeExternalTablesOnly(StatementBase node, boolean refreshFilesystemExternalTables) {
         new ExternalTablesOnlyVisitor(refreshFilesystemExternalTables).process(node);
+    }
+
+    public void preResolvePaimonInsertTarget(InsertStmt statement) {
+        new ExternalTablesOnlyVisitor(false).preResolveInsertTarget(statement, true);
+    }
+
+    public void preResolvePaimonWriteTarget(StatementBase statement) {
+        if (statement instanceof InsertStmt insertStmt) {
+            preResolvePaimonInsertTarget(insertStmt);
+        } else if (statement instanceof UpdateStmt updateStmt) {
+            new ExternalTablesOnlyVisitor(false).preResolveExternalWriteTarget(updateStmt.getTableRef(), true, true);
+        } else if (statement instanceof DeleteStmt deleteStmt) {
+            new ExternalTablesOnlyVisitor(false).preResolveExternalWriteTarget(deleteStmt.getTableRef(), true, true);
+        }
     }
 
     public void analyze(StatementBase node, Scope parent) {
@@ -435,12 +467,14 @@ public class QueryAnalyzer {
     }
 
     private class Visitor implements AstVisitorExtendInterface<Scope, Scope> {
-        // Names of the recursive CTEs whose recursive members are currently being analyzed, innermost
-        // on top. A stack, not a single value: a recursive CTE nested inside another one must not
-        // overwrite the outer name and then clear it, or a reference back to the outer CTE stops being
-        // recognized as recursive and its definition gets expanded without end (StackOverflowError /
-        // hang in the table collectors).
-        private final Deque<String> recursiveCteStack = new ArrayDeque<>();
+        // The recursive CTEs whose recursive members are currently being analyzed, innermost on top. A
+        // stack, not a single value: a recursive CTE nested inside another one must not overwrite the
+        // outer one and then clear it, or a reference back to the outer CTE stops being recognized as
+        // recursive and its definition gets expanded without end (StackOverflowError / hang in the table
+        // collectors). It holds the CTE definitions, not their names, and is matched by identity: a
+        // reference is recursive only if it resolves to the CTE being defined, not to a same-named CTE
+        // that shadows it (e.g. one defined in a subquery of a member). CTERelation does not override equals.
+        private final Deque<CTERelation> recursiveCteStack = new ArrayDeque<>();
         // Fallback for cyclic view detection when there is no session; the shared path lives on the
         // session (see viewExpansionStack()) so it survives the fresh QueryAnalyzer that each
         // scalar/IN/EXISTS subquery spawns.
@@ -449,7 +483,7 @@ public class QueryAnalyzer {
         // recursiveCteAnalysisPath(). recursiveCteStack above is per-Visitor and cannot see a
         // recursive reference that a subquery resolves in its own fresh Visitor, so the shared path
         // on the session is what catches those.
-        private final Set<String> localRecursiveCtePath = new HashSet<>();
+        private final Set<CTERelation> localRecursiveCtePath = Sets.newIdentityHashSet();
         private final Deque<AnalyzeState> queryBlockAnalyzeStates = new ArrayDeque<>();
 
         public Visitor() {
@@ -466,7 +500,7 @@ public class QueryAnalyzer {
         // reference routed through a scalar/IN/EXISTS subquery (which gets its own QueryAnalyzer/Visitor,
         // hence an empty recursiveCteStack) is still observed; only when session is null do we fall back
         // to the per-Visitor set.
-        private Set<String> recursiveCteAnalysisPath() {
+        private Set<CTERelation> recursiveCteAnalysisPath() {
             return session != null ? session.getRecursiveCteAnalysisPath() : localRecursiveCtePath;
         }
 
@@ -528,9 +562,14 @@ public class QueryAnalyzer {
                 return false;
             }
             QueryRelation anchor = unionRelation.getRelations().get(0);
+            // The UNION's own WITH clause (WITH x AS (...) SELECT ... UNION ALL ...) is visible to every member,
+            // as it is when the definition is analyzed as an ordinary CTE. Analyze it into a child scope first,
+            // otherwise a member would resolve x to a same-named table (or fail) and the WITH body would stay
+            // unanalyzed. The recursive CTE itself is registered on cteScope, which the child scope can see.
+            Scope memberScope = analyzeCTE(unionRelation, cteScope);
             // process is like union operator
             // analyze cte anchor
-            Scope anchorScope = process(anchor, cteScope);
+            Scope anchorScope = process(anchor, memberScope);
             Type[] outputTypes = anchorScope.getRelationFields().getAllFields().stream().map(Field::getType).toArray(Type[]::new);
 
             if (withQuery.getColumnOutputNames() == null) {
@@ -558,14 +597,14 @@ public class QueryAnalyzer {
             withQuery.setScope(new Scope(RelationId.of(withQuery), new RelationFields(cteOutputs)));
             cteScope.addCteQueries(cteName, withQuery);
             int outputSize = anchorScope.getRelationFields().size();
-            this.recursiveCteStack.push(cteName);
+            this.recursiveCteStack.push(withQuery);
             // Also mark it on the session-shared path so a reference resolved inside a subquery's own
-            // Visitor can still tell this CTE is mid-analysis. addedToPath guards a same-named CTE
-            // nested inside another so only the outermost occurrence clears the entry.
-            boolean addedToPath = recursiveCteAnalysisPath().add(cteName);
+            // Visitor can still tell this CTE is mid-analysis. addedToPath guards the same definition
+            // being analyzed again inside itself so only the outermost occurrence clears the entry.
+            boolean addedToPath = recursiveCteAnalysisPath().add(withQuery);
             try {
                 for (int i = 1; i < unionRelation.getRelations().size(); ++i) {
-                    Scope relation = process(unionRelation.getRelations().get(i), cteScope);
+                    Scope relation = process(unionRelation.getRelations().get(i), memberScope);
                     if (relation.getRelationFields().size() != outputSize) {
                         throw new SemanticException("Operands have unequal number of columns");
                     }
@@ -587,7 +626,7 @@ public class QueryAnalyzer {
             } finally {
                 this.recursiveCteStack.pop();
                 if (addedToPath) {
-                    recursiveCteAnalysisPath().remove(cteName);
+                    recursiveCteAnalysisPath().remove(withQuery);
                 }
             }
             if (!withQuery.isRecursive()) {
@@ -622,7 +661,7 @@ public class QueryAnalyzer {
                         originField.getRelationAlias() == null ? session.getDatabase() : originField.getRelationAlias().getDb();
                 TableName tableName = new TableName(database, cteName);
                 outputFields.add(new Field(withQuery.getColumnOutputNames().get(fieldIdx), originField.getType(), tableName,
-                        originField.getOriginExpression()));
+                        originField.getOriginExpression(), true, originField.isNullable()));
             }
 
             /*
@@ -831,7 +870,7 @@ public class QueryAnalyzer {
                             Field originField = withRelationFields.getAllFields().get(fieldIdx);
                             outputFields.add(new Field(
                                     originField.getName(), originField.getType(), tableRelation.getResolveTableName(),
-                                    originField.getOriginExpression()));
+                                    originField.getOriginExpression(), true, originField.isNullable()));
                         }
 
                         // The CTERelation stored in the Scope is not used directly here, but a new Relation is copied.
@@ -848,8 +887,10 @@ public class QueryAnalyzer {
                         newCteRelation.setResolvedInFromClause(true);
                         newCteRelation.setScope(
                                 new Scope(RelationId.of(newCteRelation), new RelationFields(outputFields.build())));
-                        if (!recursiveCteStack.isEmpty() && recursiveCteStack.contains(tableName.getTbl())) {
-                            if (tableName.getTbl().equals(recursiveCteStack.peek())) {
+                        // Match the CTE the name resolved to, not the name: a same-named CTE that shadows the
+                        // recursive one (e.g. defined in a subquery of a member) is an ordinary reference.
+                        if (!recursiveCteStack.isEmpty() && recursiveCteStack.contains(withRelation)) {
+                            if (withRelation == recursiveCteStack.peek()) {
                                 // Direct self-reference in the recursive member of the CTE being analyzed.
                                 newCteRelation.setRecursive(true);
                                 withRelation.setRecursive(true);
@@ -862,7 +903,7 @@ public class QueryAnalyzer {
                                 throw new SemanticException("Doesn't support multi-level recursive CTE",
                                         tableRelation.getPos());
                             }
-                        } else if (recursiveCteAnalysisPath().contains(tableName.getTbl())) {
+                        } else if (recursiveCteAnalysisPath().contains(withRelation)) {
                             // The name is a recursive CTE whose recursive member is still being analyzed in
                             // an enclosing scope, yet this reference is resolved by a nested QueryAnalyzer
                             // whose own recursiveCteStack does not contain it -- i.e. the reference sits
@@ -1024,6 +1065,10 @@ public class QueryAnalyzer {
         public Scope visitTable(TableRelation node, Scope outerScope) {
             TableName tableName = node.getResolveTableName();
             Table table = node.getTable();
+            if (table instanceof MetadataTable metadata
+                    && metadata.isInternalOnly() && !session.isMetadataContext()) {
+                throw new SemanticException("This metadata relation is only available to internal collection queries");
+            }
 
             ImmutableList.Builder<Field> fields = ImmutableList.builder();
             ImmutableMap.Builder<Field, Column> columns = ImmutableMap.builder();
@@ -1200,7 +1245,7 @@ public class QueryAnalyzer {
                         originField.getName() : cteRelation.getColumnOutputNames().get(fieldIdx),
                         originField.getType(),
                         cteRelation.getResolveTableName(),
-                        originField.getOriginExpression()));
+                        originField.getOriginExpression(), true, originField.isNullable()));
             }
             Scope scope = new Scope(RelationId.of(cteRelation), new RelationFields(outputFields.build()));
             cteRelation.setScope(scope);
@@ -1268,7 +1313,9 @@ public class QueryAnalyzer {
                             throw new SemanticException(Type.NOT_SUPPORT_JOIN_ERROR_MSG);
                         }
                         
-                        Type compatibleType = TypeManager.getCompatibleTypeForBinary(true, leftType, rightType);
+                        // USING is an equi-join, so ask for the equality compatible type, as the merged output
+                        // column does below; the range one has no common type for MAP or STRUCT.
+                        Type compatibleType = TypeManager.getCompatibleTypeForBinary(false, leftType, rightType);
                         if (!canCastTo(leftType, compatibleType) || !canCastTo(rightType, compatibleType)) {
                             throw new SemanticException(
                                     "USING column '%s' has incompatible types: %s and %s",
@@ -1615,6 +1662,12 @@ public class QueryAnalyzer {
             }
 
             Scope queryOutputScope = process(subquery.getQueryStatement(), context);
+            // An ORDER BY without LIMIT does not change what a derived table returns, so it is dropped -- after the
+            // query has been analyzed with it, so that an ORDER BY on an unknown column is still an error
+            QueryRelation subqueryRelation = subquery.getQueryStatement().getQueryRelation();
+            if (!subqueryRelation.hasLimit() && subqueryRelation.hasOrderByClause()) {
+                subqueryRelation.setOrderBy(new ArrayList<>());
+            }
 
             ImmutableList.Builder<Field> outputFields = ImmutableList.builder();
 
@@ -1637,12 +1690,13 @@ public class QueryAnalyzer {
                 }
 
                 outputFields.add(new Field(fieldResolveName, field.getType(), subquery.getResolveTableName(),
-                        field.getOriginExpression()));
+                        field.getOriginExpression(), true, field.isNullable()));
 
             }
             Scope scope = new Scope(RelationId.of(subquery), new RelationFields(outputFields.build()));
 
             analyzeOrderByClause(subquery, scope);
+            analyzeLimitClause(subquery);
             subquery.setScope(scope);
 
             GeneratedColumnExprMappingCollector collector = new GeneratedColumnExprMappingCollector();
@@ -1656,9 +1710,26 @@ public class QueryAnalyzer {
                 return;
             }
             List<Expr> outputExpressions = query.getOutputExpression();
-            for (OrderByElement orderByElement : query.getOrderBy()) {
+            List<OrderByElement> orderByElements = query.getOrderBy();
+            if (orderByElements.stream().anyMatch(OrderByElement::isOrderByAll)) {
+                // ORDER BY ALL is ORDER BY 1, ..., n over the output columns, as SelectAnalyzer expands it for a SELECT
+                if (orderByElements.size() > 1) {
+                    throw new SemanticException("ORDER BY ALL cannot be used with other ORDER BY elements",
+                            orderByElements.get(0).getPos());
+                }
+                OrderByElement all = orderByElements.get(0);
+                orderByElements = new ArrayList<>();
+                for (int i = 1; i <= outputExpressions.size(); i++) {
+                    orderByElements.add(new OrderByElement(new IntLiteral(i, all.getPos()), all.getIsAsc(),
+                            all.getNullsFirstParam(), all.getPos()));
+                }
+                query.setOrderBy(orderByElements);
+            }
+            for (OrderByElement orderByElement : orderByElements) {
                 Expr expression = orderByElement.getExpr();
                 AnalyzerUtils.verifyNoGroupingFunctions(expression, "ORDER BY");
+                // like the ORDER BY of a SELECT: this ORDER BY is translated without a plan to attach a subquery to
+                AnalyzerUtils.verifyNoSubQuery(expression, "ORDER BY");
 
                 if (expression instanceof IntLiteral) {
                     long ordinal = ((IntLiteral) expression).getLongValue();
@@ -1670,11 +1741,43 @@ public class QueryAnalyzer {
 
                 analyzeExpression(expression, new AnalyzeState(), scope);
 
+                // This ORDER BY sorts the rows the set operation / parenthesized query already produced; nothing
+                // aggregates them or computes a window over them here, so neither can be evaluated.
+                AnalyzerUtils.verifyNoWindowFunctions(expression, "ORDER BY");
+                List<Expr> aggregations = Lists.newArrayList();
+                expression.collectAll(e -> ExprUtils.isAggregate(e), aggregations);
+                if (!aggregations.isEmpty()) {
+                    throw new SemanticException("ORDER BY clause cannot contain aggregations", expression.getPos());
+                }
+
                 if (!expression.getType().canOrderBy()) {
                     throw new SemanticException(Type.NOT_SUPPORT_ORDER_ERROR_MSG);
                 }
 
                 orderByElement.setExpr(expression);
+            }
+        }
+
+        // The LIMIT / OFFSET of a set operation or a parenthesized query belongs to that relation, and SelectAnalyzer
+        // only analyzes the LIMIT of a SELECT. A user variable there (LIMIT @v) has to be analyzed here, which fills
+        // in the value LimitElement.getLimit() / getOffset() read, and checked to be an integer, as
+        // SelectAnalyzer.analyzeLimit does.
+        private void analyzeLimitClause(QueryRelation query) {
+            LimitElement limitElement = query.getLimit();
+            if (limitElement == null) {
+                return;
+            }
+            analyzeLimitUserVariable(limitElement.getLimitExpr(), "LIMIT");
+            analyzeLimitUserVariable(limitElement.getOffsetExpr(), "OFFSET");
+        }
+
+        private void analyzeLimitUserVariable(Expr expr, String clause) {
+            if (!(expr instanceof UserVariableExpr)) {
+                return;
+            }
+            ExpressionAnalyzer.analyzeExpressionIgnoreSlot(expr, session);
+            if (!(((UserVariableExpr) expr).getValue() instanceof IntLiteral)) {
+                throw new SemanticException("%s clause %s must be number", clause, ExprToSql.toMySql(expr));
             }
         }
 
@@ -1688,12 +1791,23 @@ public class QueryAnalyzer {
                 throw new CyclicViewException(
                         "View " + node.getName() + " contains a cycle in its definition");
             }
+            ConnectContext aliasContext = ConnectContext.get();
             boolean isRelationAliasCaseInSensitive = false;
-            if (ConnectContext.get() != null) {
-                isRelationAliasCaseInSensitive = ConnectContext.get().isRelationAliasCaseInsensitive();
-                // For hive view, relation alias is case-insensitive
-                if (node.getView().isHiveView()) {
-                    ConnectContext.get().setRelationAliasCaseInSensitive(true);
+            Boolean aliasModeOutsideConnectorView = null;
+            if (aliasContext != null) {
+                isRelationAliasCaseInSensitive = aliasContext.isRelationAliasCaseInsensitive();
+                aliasModeOutsideConnectorView = aliasContext.getRelationAliasCaseInsensitiveOutsideConnectorView();
+                if (node.getView().isConnectorView()) {
+                    // Views defined by external engines (Hive, Spark, Trino) resolve relation aliases
+                    // case-insensitively
+                    if (aliasModeOutsideConnectorView == null) {
+                        aliasContext.setRelationAliasCaseInsensitiveOutsideConnectorView(
+                                isRelationAliasCaseInSensitive);
+                    }
+                    aliasContext.setRelationAliasCaseInSensitive(true);
+                } else if (aliasModeOutsideConnectorView != null) {
+                    // A native view keeps the alias rule of the query that references the connector view
+                    aliasContext.setRelationAliasCaseInSensitive(aliasModeOutsideConnectorView);
                 }
             }
             Scope queryOutputScope;
@@ -1708,8 +1822,9 @@ public class QueryAnalyzer {
                         "function(s) or definer/invoker of view lack rights to use them: " + e.getMessage(), e);
             } finally {
                 viewExpansionStack.remove(viewKey);
-                if (ConnectContext.get() != null && node.getView().isHiveView()) {
-                    ConnectContext.get().setRelationAliasCaseInSensitive(isRelationAliasCaseInSensitive);
+                if (aliasContext != null) {
+                    aliasContext.setRelationAliasCaseInSensitive(isRelationAliasCaseInSensitive);
+                    aliasContext.setRelationAliasCaseInsensitiveOutsideConnectorView(aliasModeOutsideConnectorView);
                 }
             }
 
@@ -1820,6 +1935,10 @@ public class QueryAnalyzer {
             ArrayList<Field> fields = new ArrayList<>();
             for (int fieldIdx = 0; fieldIdx < outputSize; ++fieldIdx) {
                 Field oldField = leftChildScope.getRelationFields().getFieldByIndex(fieldIdx);
+                if ((outputTypes[fieldIdx].isGeoType() || outputTypes[fieldIdx].hasNestedGeoType()) &&
+                        !(node instanceof UnionRelation && node.getQualifier().equals(SetQualifier.ALL))) {
+                    throw new SemanticException("%s not support set operation", outputTypes[fieldIdx]);
+                }
                 fields.add(new Field(oldField.getName(), outputTypes[fieldIdx], oldField.getRelationAlias(),
                         oldField.getOriginExpression(), true, nullables.get(fieldIdx)));
             }
@@ -1827,6 +1946,7 @@ public class QueryAnalyzer {
             Scope setOpOutputScope = new Scope(RelationId.of(node), new RelationFields(fields));
 
             analyzeOrderByClause(node, setOpOutputScope);
+            analyzeLimitClause(node);
             node.setScope(setOpOutputScope);
             return setOpOutputScope;
         }
@@ -1834,38 +1954,66 @@ public class QueryAnalyzer {
         @Override
         public Scope visitValues(ValuesRelation node, Scope scope) {
             Type[] outputTypes;
+            boolean[] nullableColumns;
             List<List<Expr>> rows = node.getRows();
             List<Type> outputColumnTypes = node.getOutputColumnTypes();
             if (!outputColumnTypes.isEmpty()) {
                 outputTypes = outputColumnTypes.toArray(new Type[0]);
+                nullableColumns = new boolean[outputTypes.length];
+                // Pretyped VALUES may have no rows from which to infer nullability.
+                Arrays.fill(nullableColumns, true);
             } else {
                 Preconditions.checkState(!rows.isEmpty());
                 AnalyzeState analyzeState = new AnalyzeState();
 
                 List<Expr> firstRow = node.getRow(0);
                 firstRow.forEach(e -> analyzeExpression(e, analyzeState, scope));
-                outputTypes = firstRow.stream().map(Expr::getType).toArray(Type[]::new);
+                outputTypes = new Type[firstRow.size()];
+                for (int fieldIdx = 0; fieldIdx < firstRow.size(); ++fieldIdx) {
+                    Expr value = firstRow.get(fieldIdx);
+                    if (!(value instanceof DefaultValueExpr)) {
+                        outputTypes[fieldIdx] = value.getType();
+                    }
+                }
+                nullableColumns = new boolean[outputTypes.length];
                 for (List<Expr> row : rows) {
                     if (row.size() != firstRow.size()) {
                         throw new SemanticException("Values have unequal number of columns");
                     }
                     for (int fieldIdx = 0; fieldIdx < row.size(); ++fieldIdx) {
-                        analyzeExpression(row.get(fieldIdx), analyzeState, scope);
-                        Type commonType =
-                                TypeManager.getCommonSuperType(outputTypes[fieldIdx], row.get(fieldIdx).getType());
+                        Expr value = row.get(fieldIdx);
+                        analyzeExpression(value, analyzeState, scope);
+                        nullableColumns[fieldIdx] |= value.isNullable();
+                        if (value instanceof DefaultValueExpr) {
+                            continue;
+                        }
+                        Type valueType = value.getType();
+                        Type previousType = outputTypes[fieldIdx];
+                        Type commonType = previousType == null ? valueType
+                                : TypeManager.getCommonSuperType(previousType, valueType);
                         if (!commonType.isValid()) {
                             throw new SemanticException(String.format("Incompatible return types '%s' and '%s'",
-                                    outputTypes[fieldIdx], row.get(fieldIdx).getType()));
+                                    outputTypes[fieldIdx], value.getType()));
                         }
                         outputTypes[fieldIdx] = commonType;
                     }
                 }
             }
 
+            List<String> columnNames = node.getColumnOutputNames();
+            if (columnNames.size() != outputTypes.length) {
+                throw new SemanticException("In definition of view, derived table or common table expression, " +
+                        "VALUES list and column names list have different column counts", node.getPos());
+            }
+
             List<Field> fields = new ArrayList<>();
             for (int fieldIdx = 0; fieldIdx < outputTypes.length; ++fieldIdx) {
-                fields.add(new Field(node.getColumnOutputNames().get(fieldIdx), outputTypes[fieldIdx],
-                        node.getResolveTableName(), rows.isEmpty() ? null : rows.get(0).get(fieldIdx)));
+                Expr firstValue = rows.isEmpty() ? null : rows.get(0).get(fieldIdx);
+                // A column containing only DEFAULT keeps the placeholder's analyzed type until INSERT planning.
+                Type outputType = outputTypes[fieldIdx] == null ? firstValue.getType() : outputTypes[fieldIdx];
+                fields.add(new Field(columnNames.get(fieldIdx), outputType,
+                        node.getResolveTableName(), firstValue,
+                        true, nullableColumns[fieldIdx]));
             }
 
             Scope valuesScope = new Scope(RelationId.of(node), new RelationFields(fields));
@@ -1951,8 +2099,30 @@ public class QueryAnalyzer {
                     List<CaseWhenClause> clauses = Lists.newArrayList(caseWhenClause);
 
                     CaseExpr caseWhen = new CaseExpr(null, clauses, null);
-                    FunctionCallExpr functionCallExpr = new FunctionCallExpr(
-                            pivotAggregation.getFunctionCallExpr().getFnName().toString(), Lists.newArrayList(caseWhen));
+                    // Keep DISTINCT and the constant arguments after the first, as in count(DISTINCT x) or
+                    // percentile_approx(x, 0.5); they were dropped, so count(DISTINCT x) counted every row.
+                    // Only the first argument is limited to the rows of the pivot value, so a later argument that
+                    // reads a column, as in max_by(x, y), would see every row: reject it.
+                    // The ORDER BY of the measure (array_agg(x ORDER BY y)) is kept: it only orders the rows, so
+                    // reading every row there does not change the result.
+                    FunctionCallExpr measure = pivotAggregation.getFunctionCallExpr();
+                    FunctionParams measureParams = measure.getParams();
+                    List<Expr> args = Lists.newArrayList(caseWhen);
+                    if (measureParams.exprs() != null) {
+                        // the ORDER BY keys of the measure follow its arguments
+                        int argCount = measureParams.exprs().size() - measureParams.getOrderByElemNum();
+                        for (int j = 1; j < argCount; j++) {
+                            Expr arg = measure.getChild(j);
+                            if (!arg.isConstant()) {
+                                throw new SemanticException("PIVOT aggregate function %s supports a column only in " +
+                                        "its first argument, got %s", measure.getFnName(), ExprToSql.toSql(arg));
+                            }
+                            args.add(arg);
+                        }
+                        args.addAll(measureParams.exprs().subList(argCount, measureParams.exprs().size()));
+                    }
+                    FunctionCallExpr functionCallExpr = new FunctionCallExpr(measure.getFnName().toString(),
+                            new FunctionParams(measure.isDistinct(), args, measureParams.getOrderByElements()));
                     analyzeExpression(functionCallExpr, analyzeState, queryScope);
                     node.addRewrittenAggFunction(functionCallExpr);
                 }
@@ -1962,7 +2132,12 @@ public class QueryAnalyzer {
             Set<String> usedColumns = node.getUsedColumns().keySet();
             ImmutableList.Builder<Field> outputFields = ImmutableList.builder();
             for (Field field : queryFields) {
-                if (!usedColumns.contains(field.getName())) {
+                // Only the columns SELECT * expands to are the input's columns. Hidden ones, such as the virtual
+                // _row_id_, the columns of a synchronous MV or the generated column of an expression partition, would
+                // split the rows into extra groups, and an MV column does not exist in the base index the scan reads
+                // (RB-1425).
+                if (field.isVisible() && !field.getName().startsWith(FeConstants.GENERATED_PARTITION_COLUMN_PREFIX) &&
+                        !usedColumns.contains(field.getName())) {
                     outputFields.add(field);
                     Expr expr = new SlotRef(field.getRelationAlias(), field.getName());
                     analyzeExpression(expr, analyzeState, queryScope);
@@ -2007,6 +2182,15 @@ public class QueryAnalyzer {
 
             String[] namesArray = null;
             if (names != null && !names.isEmpty()) {
+                // A repeated name (start => 1, start => 2) matches no signature, so report it as the scalar
+                // function path does instead of as an unknown table function
+                Set<String> seenNames = new HashSet<>();
+                for (String name : names) {
+                    if (!seenNames.add(name)) {
+                        throw new SemanticException(String.format("%s() duplicate parameter '%s'",
+                                node.getFunctionName().getFunction(), name));
+                    }
+                }
                 namesArray = names.toArray(String[]::new);
             }
             Function fn = ExprUtils.getBuiltinFunction(node.getFunctionName().getFunction(), argTypes, namesArray,
@@ -2188,6 +2372,8 @@ public class QueryAnalyzer {
      */
     private class ExternalTablesOnlyVisitor extends AstTraverser<Void, Void> {
         private final Deque<Set<String>> cteNameStack = new ArrayDeque<>();
+        // Whether the with clause whose CTEs are being walked is WITH RECURSIVE; see visitCTE.
+        private boolean inRecursiveWithClause = false;
         private final boolean refreshFilesystemExternalTables;
         private int viewExpansionDepth;
 
@@ -2201,28 +2387,97 @@ public class QueryAnalyzer {
 
         @Override
         public Void visitSelect(SelectRelation node, Void context) {
-            if (node.hasWithClause()) {
-                cteNameStack.push(collectCteNames(node.getCteRelations()));
-                try {
-                    return super.visitSelect(node, context);
-                } finally {
-                    cteNameStack.pop();
-                }
-            }
-            return super.visitSelect(node, context);
+            inWithClauseOf(node, () -> super.visitSelect(node, context));
+            return null;
         }
 
         @Override
         public Void visitSetOp(SetOperationRelation node, Void context) {
-            if (node.hasWithClause()) {
-                cteNameStack.push(collectCteNames(node.getCteRelations()));
-                try {
-                    return super.visitSetOp(node, context);
-                } finally {
+            inWithClauseOf(node, () -> super.visitSetOp(node, context));
+            return null;
+        }
+
+        /**
+         * In {@code WITH x AS (...) (SELECT ...)} the parser puts the with clause on the parenthesized query, a
+         * subquery, and the analyzer reads it there as on any query. {@link AstTraverser} walks only the subquery's
+         * query, so walk its CTEs here: an external table they read is fetched whether or not the query uses them,
+         * and a name the query reads that they define is a CTE, not a table to look up in the current catalog.
+         */
+        @Override
+        public Void visitSubqueryRelation(SubqueryRelation node, Void context) {
+            inWithClauseOf(node, () -> {
+                node.getCteRelations().forEach(cte -> visit(cte, context));
+                super.visitSubqueryRelation(node, context);
+            });
+            return null;
+        }
+
+        /** Run {@code body} in the scope of the with clause of {@code node}, which {@link #visitCTE} fills. */
+        private void inWithClauseOf(QueryRelation node, Runnable body) {
+            boolean scoped = node.hasWithClause();
+            boolean enclosingRecursive = inRecursiveWithClause;
+            if (scoped) {
+                cteNameStack.push(new HashSet<>());
+            }
+            inRecursiveWithClause = node.isHasRecursiveCTE();
+            try {
+                body.run();
+            } finally {
+                inRecursiveWithClause = enclosingRecursive;
+                if (scoped) {
                     cteNameStack.pop();
                 }
             }
-            return super.visitSetOp(node, context);
+        }
+
+        /**
+         * A CTE's name comes into scope where the analyzer brings it in: after its own definition, so in
+         * {@code WITH t0 AS (SELECT * FROM t0)} the inner {@code t0} is the table, but before the recursive members
+         * of a recursive one, where a self-reference is the CTE. Taking the first for the CTE would leave an
+         * external table of that name to the locked analyzer; taking the second for a table would look it up in the
+         * current catalog, a connector round trip for a table that is not there.
+         */
+        @Override
+        public Void visitCTE(CTERelation node, Void context) {
+            if (node.isRecursive() && !node.isAnchor()) {
+                // A reference to a recursive CTE, in an analyzed statement: it shares the definition's query, which
+                // contains it. AstTraverser#visitCTE stops here too; walking on would go round the cycle for good.
+                return null;
+            }
+            UnionRelation union = AnalyzerUtils.recursiveCteUnion(node, inRecursiveWithClause);
+            if (union == null) {
+                super.visitCTE(node, context);
+                declareCte(node);
+                return null;
+            }
+            // The union's own with clause is in scope for all its operands, as the analyzer has it, so a name an
+            // operand reads that the clause defines is that CTE: looking it up in the current catalog would be a
+            // connector round trip for a table the statement does not read. The recursive CTE's own name belongs to
+            // the enclosing with clause, which has to keep it once the union's scope is left.
+            Set<String> enclosingScope = cteNameStack.peek();
+            List<QueryRelation> operands = union.getRelations();
+            inWithClauseOf(union, () -> {
+                union.getCteRelations().forEach(cte -> visit(cte, context));
+                // The anchor, the first operand, comes before the name; the recursive members after it.
+                visit(operands.get(0), context);
+                declareCte(enclosingScope, node);
+                for (QueryRelation member : operands.subList(1, operands.size())) {
+                    visit(member, context);
+                }
+            });
+            return null;
+        }
+
+        /** Bring the name of {@code cte} into scope in the with clause being walked. */
+        private void declareCte(CTERelation cte) {
+            declareCte(cteNameStack.peek(), cte);
+        }
+
+        /** Bring the name of {@code cte} into {@code scope}, a with clause's scope; none when null. */
+        private void declareCte(Set<String> scope, CTERelation cte) {
+            if (scope != null && cte.getName() != null) {
+                scope.add(cte.getName());
+            }
         }
 
         /**
@@ -2240,7 +2495,7 @@ public class QueryAnalyzer {
          */
         @Override
         public Void visitUpdateStatement(UpdateStmt node, Void context) {
-            preResolveExternalWriteTarget(node.getTableRef());
+            preResolveExternalWriteTarget(node.getTableRef(), true, false);
             if (node.getQueryStatement() != null) {
                 return super.visitUpdateStatement(node, context);
             }
@@ -2256,7 +2511,7 @@ public class QueryAnalyzer {
 
         @Override
         public Void visitDeleteStatement(DeleteStmt node, Void context) {
-            preResolveExternalWriteTarget(node.getTableRef());
+            preResolveExternalWriteTarget(node.getTableRef(), true, false);
             if (node.getQueryStatement() != null) {
                 return super.visitDeleteStatement(node, context);
             }
@@ -2344,6 +2599,17 @@ public class QueryAnalyzer {
          * error at the same place.
          */
         private void preResolveExternalWriteTarget(TableRef tableRef) {
+            preResolveExternalWriteTarget(tableRef, false, false);
+        }
+
+        private void preResolveInsertTarget(InsertStmt statement, boolean paimonOnly) {
+            if (!statement.useTableFunctionAsTargetTable() && !statement.useBlackHoleTableAsTargetTable()) {
+                // The CTAS write is planned after CREATE TABLE. Resolve its Paimon UUID before locking.
+                preResolveExternalWriteTarget(statement.getTableRef(), true, paimonOnly || statement.isForCTAS());
+            }
+        }
+
+        private void preResolveExternalWriteTarget(TableRef tableRef, boolean paimonWriteTarget, boolean paimonOnly) {
             if (tableRef == null) {
                 return;
             }
@@ -2359,32 +2625,52 @@ public class QueryAnalyzer {
                     || CatalogMgr.isInternalCatalog(tableName.getCatalog())) {
                 return;
             }
+            if (paimonOnly) {
+                Catalog catalog = GlobalStateMgr.getCurrentState().getCatalogMgr().getCatalogByName(tableName.getCatalog());
+                if (catalog == null || !ConnectorType.PAIMON.getName().equalsIgnoreCase(catalog.getType())) {
+                    return;
+                }
+            }
             try (Timer ignored = Tracers.watchScope("AnalyzeTable")) {
-                Table table = metadataMgr.getTable(session, tableName.getCatalog(), tableName.getDb(),
-                        tableName.getTbl());
+                Table table;
+                try {
+                    table = metadataMgr.getTable(session, tableName.getCatalog(), tableName.getDb(), tableName.getTbl());
+                } catch (RuntimeException e) {
+                    // Leave lookup errors to the analyzer so it can report them in the usual way.
+                    return;
+                }
+                if (paimonWriteTarget && table instanceof PaimonTable paimonTable && paimonTable.supportInsert()) {
+                    // Capture the schema and identity from one native table before entering the metadata lock.
+                    table = paimonTable.copyForWrite();
+                }
                 if (table != null) {
                     session.getPreResolvedState().put(PreResolvedState.WRITE_TARGET, tableName, table);
+                    Authorizer.preResolvePolicyTarget(session,
+                            new TableName(tableName.getCatalog(), tableName.getDb(), tableName.getTbl()), table);
                 }
-            } catch (RuntimeException e) {
-                // left to the locked analyzer, which reports it the way it always has
             }
         }
 
         /**
-         * Run {@code body} with these CTE names in scope, the way {@link #visitSelect} does for a with
-         * clause: a name that resolves to a CTE must not be pre-resolved as a table.
+         * Run {@code body} with these CTEs in scope, the way {@link #visitSelect} does for a with clause: a
+         * name that resolves to a CTE must not be pre-resolved as a table. {@link #visitCTE} brings each name
+         * into scope once its definition has been walked.
          */
         private void withCteScope(List<CTERelation> cteRelations, Runnable body) {
             boolean scoped = cteRelations != null && !cteRelations.isEmpty();
+            boolean enclosingRecursive = inRecursiveWithClause;
             if (scoped) {
-                cteNameStack.push(collectCteNames(cteRelations));
+                cteNameStack.push(new HashSet<>());
             }
+            // A DML's with clause is not WITH RECURSIVE.
+            inRecursiveWithClause = false;
             try {
                 if (scoped) {
                     cteRelations.forEach(this::visit);
                 }
                 body.run();
             } finally {
+                inRecursiveWithClause = enclosingRecursive;
                 if (scoped) {
                     cteNameStack.pop();
                 }
@@ -2574,12 +2860,8 @@ public class QueryAnalyzer {
             // An internal target's metadata is deliberately not touched here -- that is the object the lock
             // is taken for. An external one is pre-resolved, because the lock covers nothing about it and
             // resolving it under the lock only binds the hold time to that catalog. Not for the targets
-            // that are not catalog objects at all: a CTAS target does not exist yet, and files() / blackhole
-            // are built from the statement rather than looked up.
-            if (!statement.isForCTAS() && !statement.useTableFunctionAsTargetTable()
-                    && !statement.useBlackHoleTableAsTargetTable()) {
-                preResolveExternalWriteTarget(statement.getTableRef());
-            }
+            // that are built from the statement, such as files() and blackhole.
+            preResolveInsertTarget(statement, false);
             if (statement.getQueryStatement() != null) {
                 visit(statement.getQueryStatement());
             }
@@ -2653,16 +2935,6 @@ public class QueryAnalyzer {
             return null;
         }
 
-        private Set<String> collectCteNames(List<CTERelation> cteRelations) {
-            Set<String> names = Sets.newHashSet();
-            for (CTERelation cteRelation : cteRelations) {
-                if (cteRelation.getName() != null) {
-                    names.add(cteRelation.getName());
-                }
-            }
-            return names;
-        }
-
         private boolean isCteName(String name) {
             if (cteNameStack.isEmpty()) {
                 return false;
@@ -2673,113 +2945,6 @@ public class QueryAnalyzer {
                 }
             }
             return false;
-        }
-    }
-
-    /**
-     * A lightweight visitor that only resolves FileTableFunctionRelation so that
-     * files() schema can be inferred without acquiring DB/table locks. Normal tables/views are skipped.
-     */
-    private class FilesOnlyVisitor implements AstVisitorExtendInterface<Scope, Scope> {
-        public FilesOnlyVisitor() {}
-
-        public Scope process(ParseNode node, Scope scope) {
-            return node.accept(this, scope);
-        }
-
-        @Override
-        public Scope visitQueryStatement(QueryStatement node, Scope parent) {
-            QueryRelation queryRelation = node.getQueryRelation();
-            if (queryRelation != null && !queryRelation.getCteRelations().isEmpty()) {
-                for (CTERelation cteRelation : queryRelation.getCteRelations()) {
-                    process(cteRelation.getCteQueryStatement(), parent);
-                }
-            }
-            return process(queryRelation, parent);
-        }
-
-        @Override
-        public Scope visitQueryRelation(QueryRelation node, Scope parent) {
-            return process(node, parent);
-        }
-
-        @Override
-        public Scope visitSelect(SelectRelation selectRelation, Scope scope) {
-            Relation r = selectRelation.getRelation();
-            // Only touch files(); keep others intact
-            if (r instanceof FileTableFunctionRelation) {
-                FileTableFunctionRelation f = (FileTableFunctionRelation) r;
-                initializeFileTableIfAbsent(f);
-            } else if (r instanceof JoinRelation) {
-                visitJoin((JoinRelation) r, scope);
-            } else if (r instanceof SubqueryRelation) {
-                visitSubqueryRelation((SubqueryRelation) r, scope);
-            } else if (r instanceof SetOperationRelation) {
-                visitSetOp((SetOperationRelation) r, scope);
-            } else if (r instanceof PivotRelation) {
-                PivotRelation p = (PivotRelation) r;
-                process(p.getQuery(), scope);
-            }
-            return scope;
-        }
-
-        public Scope visitJoin(JoinRelation join, Scope scope) {
-            Relation l = join.getLeft();
-            Relation r = join.getRight();
-            // SubqueryRelation/SetOperationRelation/PivotRelation are intentionally skipped here, because
-            // pre-analyzing them would still require table metadata and locks; the full analyzer pass will
-            // revisit them after files() has been resolved where necessary.
-            if (l instanceof FileTableFunctionRelation) {
-                FileTableFunctionRelation f = (FileTableFunctionRelation) l;
-                initializeFileTableIfAbsent(f);
-            } else if (l instanceof JoinRelation) {
-                visitJoin((JoinRelation) l, scope);
-            } else if (l instanceof SelectRelation) {
-                visitSelect((SelectRelation) l, scope);
-            } else if (l instanceof SubqueryRelation) {
-                visitSubqueryRelation((SubqueryRelation) l, scope);
-            } else if (l instanceof SetOperationRelation) {
-                visitSetOp((SetOperationRelation) l, scope);
-            }
-
-            // Same as the left side. We continue to recurse into joins, subqueries and set operations to locate
-            // nested files() invocations, while still avoiding any metadata access for normal table relations.
-            if (r instanceof FileTableFunctionRelation) {
-                FileTableFunctionRelation f = (FileTableFunctionRelation) r;
-                initializeFileTableIfAbsent(f);
-                // Do NOT mark lateral here: the relation remains a FileTableFunctionRelation, and the main analyzer
-                // will decide whether lateral semantics are required once it has the final relation type.
-            } else if (r instanceof JoinRelation) {
-                visitJoin((JoinRelation) r, scope);
-            } else if (r instanceof SelectRelation) {
-                visitSelect((SelectRelation) r, scope);
-            } else if (r instanceof SubqueryRelation) {
-                visitSubqueryRelation((SubqueryRelation) r, scope);
-            } else if (r instanceof SetOperationRelation) {
-                visitSetOp((SetOperationRelation) r, scope);
-            }
-            return scope;
-        }
-
-        private void initializeFileTableIfAbsent(FileTableFunctionRelation relation) {
-            if (relation.getTable() instanceof TableFunctionTable) {
-                return;
-            }
-
-            Table table = resolveTableFunctionTable(relation.getProperties(), relation.getPushDownSchemaFunc());
-            relation.setTable(table);
-        }
-
-        public Scope visitSubqueryRelation(SubqueryRelation subquery, Scope scope) {
-            process(subquery.getQueryStatement(), scope);
-            return scope;
-        }
-
-        public Scope visitSetOp(SetOperationRelation set, Scope scope) {
-            for (QueryRelation qr : set.getRelations()) {
-                process(qr, scope);
-            }
-            return scope;
         }
     }
 
@@ -2816,15 +2981,38 @@ public class QueryAnalyzer {
             Table table = null;
             if (tableRelation.isSyncMVQuery()) {
                 try (Timer ignored = Tracers.watchScope("AnalyzeSyncMV")) {
+                    // [_SYNC_MV_] gives a materialized index name where a table name goes.
+                    String indexName = tbName;
+                    List<Pair<Table, MaterializedIndexMeta>> materializedIndexes =
+                            GlobalStateMgr.getCurrentState().getLocalMetastore().getMaterializedViewIndexes(dbName,
+                                    indexName, session.getSessionId());
+                    if (materializedIndexes.size() > 1) {
+                        // A rollup's name is unique only in its table. Which of them a read would get is up to the
+                        // order of a hash map, and can change as tables come and go: refuse to pick one.
+                        throw new SemanticException("Duplicate rollup name '%s': more than one table has a rollup "
+                                + "of that name", indexName);
+                    }
                     Pair<Table, MaterializedIndexMeta> materializedIndex =
-                            GlobalStateMgr.getCurrentState().getLocalMetastore().getMaterializedViewIndex(dbName, tbName);
+                            materializedIndexes.isEmpty() ? null : materializedIndexes.get(0);
                     if (materializedIndex != null) {
+                        if (!materializedIndex.second.isSyncMvUsable()) {
+                            // No reason here: analysis runs before authorization. SHOW MATERIALIZED VIEWS has it.
+                            throw new SemanticException("Synchronous materialized view %s is not available; "
+                                    + "see SHOW MATERIALIZED VIEWS", indexName);
+                        }
                         Table mvTable = materializedIndex.first;
                         Preconditions.checkState(mvTable != null);
                         Preconditions.checkState(mvTable instanceof OlapTable);
-                        // Add read lock to avoid concurrent problems.
                         OlapTable mvOlapTable = new OlapTable(mvTable.getType());
-                        ((OlapTable) mvTable).copyOnlyForQuery(mvOlapTable);
+                        // Known: when a statement is planned, PlannerMetaLocker collects the base table of a
+                        // [_SYNC_MV_] relation by its index name, so this copy is taken under its READ lock. But not
+                        // every analysis runs under the planner lock -- CREATE VIEW analyzes its query holding none --
+                        // and the copy is taken all the same. Tracked as 2-g in the FE lock todo: the analyzer is to
+                        // stop copying, leaving the copy to the planner.
+                        try (SnapshotCopyValidator.KnownViolation known = SnapshotCopyValidator.exemptKnownViolation(
+                                "[_SYNC_MV_] base table copied by analysis outside the planner lock (2-g)")) {
+                            ((OlapTable) mvTable).copyOnlyForQuery(mvOlapTable);
+                        }
                         // Copy the necessary olap table meta to avoid changing original meta;
                         mvOlapTable.setBaseIndexMetaId(materializedIndex.second.getIndexMetaId());
                         // The selected index can give same-named columns different key or aggregate properties.
@@ -2866,6 +3054,13 @@ public class QueryAnalyzer {
             PartitionRef partitionNamesObject = tableRelation.getPartitionNames();
             if (table.isExternalTableWithFileSystem() && partitionNamesObject != null) {
                 throw unsupportedException("Unsupported table type for partition clause, type: " + table.getType());
+            }
+            // PARTITION (col = value) keeps the value apart from the partition names, and no read path resolves it,
+            // so it would read no partition of a partitioned table and every row of an unpartitioned one.
+            if (partitionNamesObject != null && partitionNamesObject.isKeyPartitionNames()) {
+                throw unsupportedException(String.format("PARTITION (column = value) is not supported when reading "
+                        + "table '%s'; specify partition names, as in PARTITION (p1), or filter the rows with WHERE",
+                        table.getName()));
             }
 
             if (partitionNamesObject != null && table.isNativeTable()) {
@@ -2922,7 +3117,7 @@ public class QueryAnalyzer {
     // eg: select trim(c1) as a, trim(c2) as b, concat(a,',', b) from t1
     // Note: alias in where clause is not handled now
     // eg: select trim(c1) as a, trim(c2) as b, concat(a,',', b) from t1 where a != 'x'
-    private static class RewriteAliasVisitor implements AstVisitorExtendInterface<Expr, Void> {
+    static class RewriteAliasVisitor implements AstVisitorExtendInterface<Expr, Void> {
         private final Map<String, Expr> aliases = new HashMap<>();
         private final Set<String> aliasesMaybeAmbiguous = new HashSet<>();
         private final Map<String, Expr> resolvedAliases = new HashMap<>();

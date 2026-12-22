@@ -2,6 +2,7 @@
 sidebar_position: 110
 displayed_sidebar: docs
 description: "通过 Apache Flink connector 持续加载数据到 StarRocks，支持 DataStream、Table API 和 Python API。"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # 从 Apache Flink® 持续导入
@@ -24,10 +25,9 @@ StarRocks 提供的 Flink connector，相比于 Flink 提供的 [flink-connector
 
 | Connector | Flink                         | StarRocks     | Java | Scala     |
 |-----------|-------------------------------|---------------| ---- |-----------|
+| 1.2.17    | 1.16,1.17,1.18,1.19,1.20      | 2.1 及更高版本 | 8    | 2.11,2.12 |
+| 1.2.16    | 1.16,1.17,1.18,1.19,1.20      | 2.1 及更高版本 | 8    | 2.11,2.12 |
 | 1.2.15    | 1.16,1.17,1.18,1.19,1.20      | 2.1 及更高版本 | 8    | 2.11,2.12 |
-| 1.2.14    | 1.16,1.17,1.18,1.19,1.20      | 2.1 及更高版本 | 8    | 2.11,2.12 |
-| 1.2.12    | 1.16,1.17,1.18,1.19,1.20      | 2.1 及更高版本 | 8    | 2.11,2.12 |
-| 1.2.11    | 1.15,1.16,1.17,1.18,1.19,1.20 | 2.1 及更高版本 | 8    | 2.11,2.12 |
 
 ## 获取 Flink connector
 
@@ -189,8 +189,14 @@ Flink connector JAR 文件的命名格式如下：
 #### sink.max-retries
 
 - **是否必填**：否
-- **默认值**：3
-- **描述**：系统重试执行 Stream Load 作业的次数。仅当您将 `sink.version` 设置为 `V1` 时，此参数才可用。有效值：0 到 10。
+- **默认值**：3（启用 Merge Commit 时为 `0`）
+- **描述**：系统重试执行 Stream Load 作业的次数。当您将 `sink.version` 设置为 `V1` 或启用 Merge Commit 时，此参数生效。有效值：0 到 10。启用 Merge Commit 时，除非显式设置此参数（例如 `'sink.max-retries' = '3'`），否则 connector 不会重试失败的导入请求。启用重试后，connector 会将每个导入请求的数据保留在内存中，直到该请求成功，因此会增加内存使用。由于 Merge Commit 仅保证 at-least-once 语义，如果原始请求实际已成功（例如其响应丢失），重试的请求可能导致数据被导入两次。
+
+#### sink.retry.interval-ms
+
+- **是否必填**：否
+- **默认值**：10000
+- **描述**：启用 Merge Commit 时，失败的导入请求两次重试之间的间隔。单位：ms。仅当 `sink.max-retries` 大于 `0` 时，此参数才生效。当 `sink.version` 设置为 `V1` 时，此参数不生效。
 
 #### sink.connect.timeout-ms
 
@@ -215,6 +221,18 @@ Flink connector JAR 文件的命名格式如下：
 - **是否必填**：否
 - **默认值**：10000
 - **描述**：自 1.2.7 版本起支持。等待 FE 返回 HTTP 100-continue 响应的超时时间。取值范围：`3000` 到 `60000`。单位：毫秒（ms）。
+
+#### sink.http.keep-alive.enabled
+
+- **是否必填**：否
+- **默认值**：false
+- **描述**：自 1.2.17 版本起支持。Stream Load 请求和事务请求（begin、prepare、commit、rollback）是否复用 HTTP 连接（keep-alive），而不是为每个请求新建一个连接。每个 sink 子任务到每个主机最多保持 `sink.io.thread-count` + 2 个连接。当 `sink.version` 为 `V2` 时生效。默认关闭：除非将此参数设置为 `true`，否则与早期版本一样，每个请求都会新建一个连接。
+
+#### sink.http.keep-alive.idle-timeout-ms
+
+- **是否必填**：否
+- **默认值**：60000
+- **描述**：自 1.2.17 版本起支持。空闲时间超过此值的 keep-alive 连接将不再被复用，并会在超时后 10 秒内关闭。单位：毫秒。该值必须小于 Flink 与 StarRocks 之间每个代理或负载均衡器的空闲超时时间。例如，AWS Network Load Balancer 默认会断开空闲 350 秒的 TCP 连接。
 
 #### sink.ignore.update-before
 
@@ -385,7 +403,7 @@ Flink connector JAR 文件的命名格式如下：
   
   - 如果 Flink connector 版本为 1.2.8 及更高，则建议指定 `sink.label-prefix` 的值。需要注意的是，label 前缀在 StarRocks 的所有类型的导入作业中必须是唯一的，包括 Flink job、Routine Load 和 Broker Load。
 
-    - 如果指定了 label 前缀，Flink connector 将使用 label 前缀清理因为 Flink job 失败而生成的未完成事务，例如在checkpoint 进行过程中 Flink job 失败。如果使用 `SHOW PROC '/transactions/<db_id>/running';` 查看这些事务在 StarRock 的状态，则返回结果会显示事务通常处于 `PREPARED` 状态。当 Flink job 从 checkpoint 恢复时，Flink connector 将根据 label 前缀和 checkpoint 中的信息找到这些未完成的事务，并中止事务。当 Flink job 因某种原因退出时，由于采用了两阶段提交机制来实现 exactly-once语义，Flink connector 无法中止事务。当 Flink 作业退出时，Flink connector 尚未收到来自 Flink checkpoint coordinator 的通知，说明这些事务是否应包含在成功的 checkpoint 中，如果中止这些事务，则可能导致数据丢失。您可以在这篇[文章](https://flink.apache.org/2018/02/28/an-overview-of-end-to-end-exactly-once-processing-in-apache-flink-with-apache-kafka-too/)中了解如何在 Flink 中实现端到端的 exactly-once。
+    - 如果指定了 label 前缀，Flink connector 将使用 label 前缀清理因为 Flink job 失败而生成的未完成事务，例如在checkpoint 进行过程中 Flink job 失败。如果使用 `SHOW PROC '/transactions/<db_id>/running';` 查看这些事务在 StarRocks 的状态，则返回结果会显示事务通常处于 `PREPARED` 状态。当 Flink job 从 checkpoint 恢复时，Flink connector 将根据 label 前缀和 checkpoint 中的信息找到这些未完成的事务，并中止事务。当 Flink job 因某种原因退出时，由于采用了两阶段提交机制来实现 exactly-once语义，Flink connector 无法中止事务。当 Flink 作业退出时，Flink connector 尚未收到来自 Flink checkpoint coordinator 的通知，说明这些事务是否应包含在成功的 checkpoint 中，如果中止这些事务，则可能导致数据丢失。您可以在这篇[文章](https://flink.apache.org/2018/02/28/an-overview-of-end-to-end-exactly-once-processing-in-apache-flink-with-apache-kafka-too/)中了解如何在 Flink 中实现端到端的 exactly-once。
 
     - 若未指定 label 前缀，StarRocks 仅会在超时后清理滞留事务。但若 Flink 作业在事务超时前频繁失败，运行中的事务数量可能达到 StarRocks `max_running_txn_num_per_db` 的限制。当标签前缀未指定时，可为 `PREPARED` 事务设置更短的超时时间使其更快失效。关于预备状态超时设置方法，请参阅以下说明。
 
@@ -397,7 +415,7 @@ Flink connector JAR 文件的命名格式如下：
 
     请注意：当您将此配置值设为较大数值时，建议同时指定 `sink.label-prefix` 的值，以便根据标签前缀和检查点中的信息清理滞留事务，而非依赖超时机制（后者可能导致数据丢失）。
 
-  - `label_keep_max_second` 和 `label_keep_max_num`：StarRocks FE 参数，默认值分别为 `259200` 和 `1000`。更多信息，参见[FE 配置](./loading_introduction/loading_considerations.md#fe-配置)。`label_keep_max_second` 的值需要大于 Flink job 的停止时间。否则，Flink connector 无法使用保存在 Flink 的 savepoint 或 checkpoint 中的事务 label 来检查事务在 StarRocks 中的状态，并判断这些事务是否已提交，最终可能导致数据丢失。
+  - `label_keep_max_second` 和 `label_keep_max_num`：StarRocks FE 参数，默认值分别为 `259200` 和 `1000`。更多信息，参见[FE 配置](../administration/configuration/FE_parameters/user_query_loading.md#label_keep_max_second)。`label_keep_max_second` 的值需要大于 Flink job 的停止时间。否则，Flink connector 无法使用保存在 Flink 的 savepoint 或 checkpoint 中的事务 label 来检查事务在 StarRocks 中的状态，并判断这些事务是否已提交，最终可能导致数据丢失。
 
 - 如何设置 `PREPARED` 事务的超时时间
 
@@ -432,6 +450,10 @@ Merge Commit 有助于扩展吞吐量，而不会成比例地增加 StarRocks �
 
   Merge Commit 仅保证 at-least-once 语义。它不支持 exactly-once 语义。启用 Merge Commit 后，请勿将 `sink.semantic` 设置为 `exactly-once`。
 
+- **默认不重试**
+
+  启用 Merge Commit 时，`sink.max-retries` 默认为 `0`。因此，因瞬时错误（例如 StarRocks 节点缩容）而失败的导入请求不会被重试，sink 会直接失败。如需重试失败的导入请求，请显式设置 `sink.max-retries`，例如 `'sink.max-retries' = '3'`。您可以通过 `sink.retry.interval-ms` 控制重试间隔。
+
 - **主键表的排序**
 
   默认情况下，`sink.merge-commit.max-concurrent-requests` 为 `Integer.MAX_VALUE`，这意味着单个 sink 子任务可能会并发发送多个 Stream Load 请求。这可能会导致乱序导入，这对于主键表来说可能存在问题。为了确保按顺序导入，请将 `sink.merge-commit.max-concurrent-requests` 设置为 `0`，但这会降低吞吐量。或者，您可以使用条件更新来防止较新的数据被较旧的数据覆盖。有关配置示例，请参见 [主键表的顺序导入](#in-order-loading-for-primary-key-tables)。
@@ -447,7 +469,7 @@ Merge Commit 有助于扩展吞吐量，而不会成比例地增加 StarRocks �
 
   这两个参数控制不同层的并行度，应独立调整：
   - `sink.parallelism` 控制 Flink sink 子任务的数量。每个子任务缓冲数据并将其发送到 StarRocks。当 Flink sink operator 受到 CPU 或内存限制时，增加此值——您可以监视 Flink 的每个 operator 的 CPU 和内存使用情况，以确定是否需要更多子任务。
-  - `sink.properties.merge_commit_parallel` 控制 StarRocks 为每个 Merge Commit 事务创建的导入计划的并行度。当 StarRocks 成为瓶颈时，增加此值。您可以监视 StarRocks 指标 [merge_commit_pending_total](../administration/management/monitoring/metrics.md#merge_commit_pending_total)（待处理的 Merge Commit 任务数）和 [merge_commit_pending_bytes](../administration/management/monitoring/metrics.md#merge_commit_pending_bytes)（待处理任务持有的字节数），以确定是否需要在 StarRocks 端增加并行度——持续的高值表示导入计划无法跟上输入数据。
+  - `sink.properties.merge_commit_parallel` 控制 StarRocks 为每个 Merge Commit 事务创建的导入计划的并行度。当 StarRocks 成为瓶颈时，增加此值。您可以监视 StarRocks 指标 [merge_commit_pending_total](../administration/management/monitoring/metric_details/i-p.md#merge_commit_pending_total)（待处理的 Merge Commit 任务数）和 [merge_commit_pending_bytes](../administration/management/monitoring/metric_details/i-p.md#merge_commit_pending_bytes)（待处理任务持有的字节数），以确定是否需要在 StarRocks 端增加并行度——持续的高值表示导入计划无法跟上输入数据。
 
 - **`sink.merge-commit.chunk.size` 和 `sink.buffer-flush.max-bytes` 之间的关系**：
   - `sink.merge-commit.chunk.size` 控制每个 Stream Load 请求（每个 chunk）的最大数据大小。当 chunk 中的数据达到此大小时，将立即刷新。
@@ -481,6 +503,7 @@ Flink connector 提供以下指标来监控导入情况。
 | totalFlushSucceededTimes | Counter |  flush 数据的成功次数。                           |
 | totalFlushFailedTimes    | Counter | flush 数据的失败次数。                                   |
 | totalFilteredRows        | Counter | 已过滤的行数，这些行数也包含在 totalFlushRows 中。 |
+| sharedTxnLatencyMs       | Histogram | 仅适用于多表事务模式：从共享事务的最早一行进入 sink 缓冲区到该事务提交所经过的时间（毫秒）。 |
 
 ## 使用示例
 

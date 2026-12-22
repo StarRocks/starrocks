@@ -14,6 +14,7 @@
 
 #include "exprs/string_functions.h"
 
+#include "base/hs_platform.h"
 #include "base/utility/defer_op.h"
 #include "column/bytes.h"
 #include "function_context.h"
@@ -38,11 +39,13 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 
 #include "base/container/raw_container.h"
 #include "base/crypto/blake3_hash.h"
 #include "base/crypto/sm3.h"
+#include "base/string/string_search.hpp"
 #include "base/string/utf8.h"
 #include "base/string/utf8_encoding.h"
 #include "base/types/int128.h"
@@ -60,6 +63,7 @@
 #include "exprs/math_functions.h"
 #include "exprs/regexp_split.h"
 #include "exprs/unary_function.h"
+#include "gutil/strings/escaping.h"
 #include "gutil/strings/fastmem.h"
 #include "gutil/strings/strip.h"
 #include "gutil/strings/substitute.h"
@@ -116,12 +120,14 @@ template <bool off_is_negative, bool allow_out_of_left_bound, typename EmptyOp, 
 static inline void ascii_substr_per_slice(Slice* s, int off, int len, EmptyOp empty_op, NonEmptyOp non_empty_op,
                                           Args&&... args) {
     const char* begin = s->data;
-    auto from_pos = off;
+    // Positions are 64-bit: a string may be 2 GiB or longer, past what int off and len can reach.
+    const auto size = static_cast<int64_t>(s->size);
+    int64_t from_pos = off;
     if constexpr (off_is_negative) {
         // negative offset, count bytes from right side;
-        from_pos = from_pos + s->size;
+        from_pos = from_pos + size;
         if constexpr (allow_out_of_left_bound) {
-            from_pos = std::max(0, from_pos);
+            from_pos = std::max<int64_t>(0, from_pos);
         }
         if (UNLIKELY(from_pos < 0)) {
             empty_op(std::forward<Args>(args)...);
@@ -129,15 +135,15 @@ static inline void ascii_substr_per_slice(Slice* s, int off, int len, EmptyOp em
         }
     } else {
         from_pos -= 1;
-        if (UNLIKELY(from_pos >= s->size)) {
+        if (UNLIKELY(from_pos >= size)) {
             empty_op(std::forward<Args>(args)...);
             return;
         }
     }
     // set end to s.size when end exceeds the string tail.
-    auto to_pos = from_pos + len;
-    if (to_pos < 0 || to_pos > s->size) {
-        to_pos = s->size;
+    int64_t to_pos = from_pos + len;
+    if (to_pos < 0 || to_pos > size) {
+        to_pos = size;
     }
     // In GCC 7.3, inserting uint8_t* iterator into std::vector<uint8_t> is +65% faster than
     // other iterators, such as char*, int8_t* and default(no type casting);
@@ -271,19 +277,47 @@ static inline void binary_column_non_empty_op_fast(uint8_t* begin, uint8_t* end,
     offsets[i + 1] = static_cast<OffsetValue>(bytes->size());
 }
 
+// max_bytes bounds the size of the result. When it is within the initial reservation limit, the bytes are sized for it
+// once and each result is copied in through a pointer: appending it with bytes->insert() costs a call that is not
+// inlined, for every row.
 template <bool off_is_negative, bool allow_out_of_left_bound>
-static inline void ascii_substr(const BinaryColumn* src, Bytes* bytes, Offsets* offsets, int off, int len) {
+static inline void ascii_substr(const BinaryColumn* src, Bytes* bytes, Offsets* offsets, int off, int len,
+                                size_t max_bytes) {
     const auto size = src->size();
+    if (UNLIKELY(max_bytes > STRING_FUNCTION_INITIAL_RESERVE_LIMIT)) {
+        offsets->visit_storage([&](auto& dst_offsets) {
+            using DstOffset = typename std::decay_t<decltype(dst_offsets)>::value_type;
+            auto* __restrict dst_offset_data = dst_offsets.data();
+            for (size_t i = 0; i < size; ++i) {
+                auto s = src->get_slice(i);
+                ascii_substr_per_slice<off_is_negative, allow_out_of_left_bound>(
+                        &s, off, len, binary_column_empty_op_fast<DstOffset>,
+                        binary_column_non_empty_op_fast<DstOffset>, bytes, dst_offset_data, i);
+            }
+        });
+        return;
+    }
+    const size_t start = bytes->size();
+    bytes->resize(start + max_bytes);
+    uint8_t* const data = bytes->data();
+    uint8_t* out = data + start;
     offsets->visit_storage([&](auto& dst_offsets) {
         using DstOffset = typename std::decay_t<decltype(dst_offsets)>::value_type;
         auto* __restrict dst_offset_data = dst_offsets.data();
         for (size_t i = 0; i < size; ++i) {
             auto s = src->get_slice(i);
             ascii_substr_per_slice<off_is_negative, allow_out_of_left_bound>(
-                    &s, off, len, binary_column_empty_op_fast<DstOffset>, binary_column_non_empty_op_fast<DstOffset>,
-                    bytes, dst_offset_data, i);
+                    &s, off, len, [&]() { dst_offset_data[i + 1] = static_cast<DstOffset>(out - data); },
+                    [&](uint8_t* begin, uint8_t* end) {
+                        const size_t n = end - begin;
+                        strings::memcpy_inlined(out, begin, n);
+                        out += n;
+                        dst_offset_data[i + 1] = static_cast<DstOffset>(out - data);
+                    });
         }
     });
+    DCHECK_LE(static_cast<size_t>(out - data), start + max_bytes);
+    bytes->resize(out - data);
 }
 
 static inline void utf8_substr_from_left(const BinaryColumn* src, Bytes* bytes, Offsets* offsets, int off, int len) {
@@ -359,8 +393,9 @@ Status StringFunctions::left_or_right_prepare(FunctionContext* context, Function
     if (scope != FunctionContext::FRAGMENT_LOCAL) {
         return Status::OK();
     }
-    // const null case is handled by non_const implementation.
-    if (!context->is_notnull_constant_column(0) || !context->is_notnull_constant_column(1)) {
+    // Only the length has to be constant: the string may be any column. A constant NULL length is handled by the
+    // non_const implementation.
+    if (!context->is_notnull_constant_column(1)) {
         return Status::OK();
     }
 
@@ -486,11 +521,11 @@ ColumnPtr substr_const_not_null(const Columns& columns, const BinaryColumn* src,
         if (off > 0) {
             // off_is_negative=false
             // allow_out_of_left_bound=false
-            ascii_substr<false, false>(src, &bytes, &offsets, off, len);
+            ascii_substr<false, false>(src, &bytes, &offsets, off, len, reserved);
         } else {
             // off_is_negative=true
             // allow_out_of_left_bound=false
-            ascii_substr<true, false>(src, &bytes, &offsets, off, len);
+            ascii_substr<true, false>(src, &bytes, &offsets, off, len, reserved);
         }
     } else {
         if (off > 0) {
@@ -531,7 +566,7 @@ ColumnPtr right_const_not_null(const Columns& columns, const BinaryColumn* src, 
     if (is_ascii) {
         // off_is_negative=true, off=-len
         // allow_out_of_left_bound=true
-        ascii_substr<true, true>(src, &bytes, &offsets, -len, len);
+        ascii_substr<true, true>(src, &bytes, &offsets, -len, len, reserved);
     } else {
         // allow_out_of_left_bound=true
         utf8_substr_from_right<true>(src, &bytes, &offsets, len, len);
@@ -924,14 +959,23 @@ static inline ColumnPtr repeat_const_not_null(const Columns& columns, const Bina
         dst_offsets.resize(num_rows + 1);
         return builder.build(ColumnHelper::is_all_const(columns));
     } else {
-        size_t reserved = static_cast<size_t>(times) * src_offsets.back();
-        if (reserved > get_olap_string_max_length() * num_rows) {
-            reserved = 0;
-            for (int i = 0; i < num_rows; ++i) {
-                size_t slice_sz = src_offsets[i + 1] - src_offsets[i];
-                if (slice_sz * times < get_olap_string_max_length()) {
-                    reserved += slice_sz * times;
-                }
+        // Size the single allocation below from what the rows actually produce. The estimate used
+        // to be `times * total_input_bytes`, corrected by a per-row recount only when it exceeded
+        // `max_length * num_rows` - but a row whose repeated length exceeds the string limit is
+        // turned into NULL by the loop below and contributes nothing, while the estimate still
+        // counts it. A skewed chunk - most rows tiny, a few long enough to be dropped - stays
+        // under that guard, so one long row can reserve gigabytes for a result of a few
+        // megabytes. That reservation is charged to the query's memory limit like any other
+        // allocation, so the query can fail on memory it was never going to use. Counting exactly
+        // is one pass over the offsets - O(rows) against the O(bytes) copy that follows - and it
+        // also keeps make_room() from widening the offsets to 64 bits for a size that never
+        // materializes.
+        const size_t max_length = get_olap_string_max_length();
+        size_t reserved = 0;
+        for (size_t i = 0; i < num_rows; ++i) {
+            const size_t repeated_size = (src_offsets[i + 1] - src_offsets[i]) * times;
+            if (repeated_size <= max_length) {
+                reserved += repeated_size;
             }
         }
         dst_offsets.make_room(num_rows + 1, reserved);
@@ -2802,7 +2846,11 @@ DEFINE_STRING_UNARY_FN_WITH_IMPL(url_decodeImpl, str) {
     return StringFunctions::url_decode_func(str.to_string());
 }
 
-static Status url_decode_slice(const char* value, size_t len, std::string* to) {
+enum class UrlDecodeResult { OK, INCOMPLETE_ENCODING, ILLEGAL_HEX };
+
+// Keep expected TRY failures free of exception and Status construction overhead.
+static UrlDecodeResult try_url_decode_slice(const char* value, size_t len, std::string* to,
+                                            size_t* error_pos = nullptr) {
     to->clear();
     to->reserve(len);
     for (size_t i = 0; i < len; i++) {
@@ -2812,35 +2860,37 @@ static Status url_decode_slice(const char* value, size_t len, std::string* to) {
             // slice is not NUL-terminated for column input (e.g. url_extract_parameter), so this
             // is an out-of-bounds read of adjacent memory whose result depends on neighbouring data.
             if (i + 2 >= len) {
-                return Status::RuntimeError("decode string contains an incomplete percent-encoding");
+                return UrlDecodeResult::INCOMPLETE_ENCODING;
             }
             char l = value[i + 1];
             char r = value[i + 2];
-            if ((l < 'A' || l > 'F') && (l < '0' || l > '9')) {
-                return Status::RuntimeError(
-                        strings::Substitute("decode string contains illegal hex chars: $0$1", l, r));
+            if (!ascii_isxdigit(l) || !ascii_isxdigit(r)) {
+                if (error_pos != nullptr) {
+                    *error_pos = i;
+                }
+                return UrlDecodeResult::ILLEGAL_HEX;
             }
-            if ((r < 'A' || r > 'F') && (r < '0' || r > '9')) {
-                return Status::RuntimeError(
-                        strings::Substitute("decode string contains illegal hex chars: $0$1", l, r));
-            }
-            // if l in 'A'..'F', then l-'A' > 0; otherwise l-'A' < 0; we arithmetic shift right 8 bit
-            // yields mask, so all bits of mask are 0 if l in 'A'..'F', all bits are 1 if l in '0'..'9'
-            auto mask = (l - 'A') >> 8;
-            // so mask is all zeros, we choose l - '0'; otherwise we choose l - 'A' + 10; the result is the
-            // just the value that '0..9','A'..'F' represent in hexadecimal.
-            auto ch = ((l - 'A' + 10) & (~mask)) + ((l - '0') & mask);
-            // use the same way get the value of r in hexadecimal
-            mask = (r - 'A') >> 8;
-            // finally, high*16 + low is the value the string represent.
-            ch = (ch << 4) + ((r - 'A' + 10) & (~mask)) + ((r - '0') & mask);
-            to->push_back(ch);
+            to->push_back(static_cast<char>((strings::hex_digit_to_int(l) << 4) | strings::hex_digit_to_int(r)));
             i = i + 2;
         } else {
             to->push_back(value[i]);
         }
     }
-    return Status::OK();
+    return UrlDecodeResult::OK;
+}
+
+static Status url_decode_slice(const char* value, size_t len, std::string* to) {
+    size_t error_pos = 0;
+    switch (try_url_decode_slice(value, len, to, &error_pos)) {
+    case UrlDecodeResult::OK:
+        return Status::OK();
+    case UrlDecodeResult::INCOMPLETE_ENCODING:
+        return Status::RuntimeError("decode string contains an incomplete percent-encoding");
+    case UrlDecodeResult::ILLEGAL_HEX:
+        return Status::RuntimeError(strings::Substitute("decode string contains illegal hex chars: $0$1",
+                                                        value[error_pos + 1], value[error_pos + 2]));
+    }
+    __builtin_unreachable();
 }
 
 std::string StringFunctions::url_decode_func(const std::string& value) {
@@ -2855,6 +2905,33 @@ std::string StringFunctions::url_decode_func(const std::string& value) {
 
 StatusOr<ColumnPtr> StringFunctions::url_decode(FunctionContext* context, const starrocks::Columns& columns) {
     return VectorizedStringStrictUnaryFunction<url_decodeImpl>::evaluate<TYPE_VARCHAR, TYPE_VARCHAR>(columns[0]);
+}
+
+StatusOr<ColumnPtr> StringFunctions::try_url_decode(FunctionContext* context, const Columns& columns) {
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
+    const size_t num_rows = columns[0]->size();
+    const bool is_const = columns[0]->is_constant();
+    const size_t size = is_const ? 1 : num_rows;
+    ColumnViewer<TYPE_VARCHAR> viewer(columns[0]);
+    ColumnBuilder<TYPE_VARCHAR> builder(size);
+    std::string decoded;
+    for (size_t row = 0; row < size; ++row) {
+        if (viewer.is_null(row)) {
+            builder.append_null();
+            continue;
+        }
+        const Slice value = viewer.value(row);
+        if (try_url_decode_slice(value.data, value.size, &decoded) == UrlDecodeResult::OK) {
+            builder.append(Slice(decoded));
+        } else {
+            builder.append_null();
+        }
+    }
+    auto result = builder.build(is_const);
+    if (is_const) {
+        result->resize(num_rows);
+    }
+    RETURN_COLUMN(std::move(result), "try_url_decode");
 }
 
 DEFINE_STRING_UNARY_FN_WITH_IMPL(sm3Impl, str) {
@@ -3060,12 +3137,13 @@ static inline ColumnPtr concat_const_not_null(Columns const& columns, const Bina
     auto& tail = state->tail;
     const auto tail_begin = (uint8_t*)tail.data();
     const auto tail_size = tail.size();
+    const size_t max_length = get_olap_string_max_length();
     size_t dst_off = 0;
     // first pass: compute offsets and nulls
     for (int i = 0; i < num_rows; ++i) {
         auto s = src->get_slice(i);
         const auto dst_slice_size = s.size + tail_size;
-        if (LIKELY(dst_slice_size <= get_olap_string_max_length())) {
+        if (LIKELY(dst_slice_size <= max_length)) {
             dst_off += dst_slice_size;
             dst_offsets.set(i + 1, dst_off);
         } else {
@@ -3083,7 +3161,7 @@ static inline ColumnPtr concat_const_not_null(Columns const& columns, const Bina
     for (int i = 0; i < num_rows; ++i) {
         auto s = src->get_slice(i);
         const auto dst_slice_size = s.size + tail_size;
-        if (LIKELY(dst_slice_size <= get_olap_string_max_length())) {
+        if (LIKELY(dst_slice_size <= max_length)) {
             strings::memcpy_inlined(dst_begin + dst_off, s.data, s.size);
             dst_off += s.size;
             strings::memcpy_inlined(dst_begin + dst_off, tail_begin, tail_size);
@@ -3422,7 +3500,7 @@ int StringFunctions::index_of(const char* source, int source_count, const char* 
 Status StringFunctions::hs_compile_and_alloc_scratch(const std::string& pattern, StringFunctionsState* state,
                                                      FunctionContext* context, const Slice& slice) {
     if (hs_compile(pattern.c_str(), HS_FLAG_ALLOWEMPTY | HS_FLAG_DOTALL | HS_FLAG_UTF8 | HS_FLAG_SOM_LEFTMOST,
-                   HS_MODE_BLOCK, nullptr, &state->database, &state->compile_err) != HS_SUCCESS) {
+                   HS_MODE_BLOCK, hs_per_row_platform(), &state->database, &state->compile_err) != HS_SUCCESS) {
         std::stringstream error;
         error << "Invalid regex expression: " << slice << ": " << state->compile_err->message;
         context->set_error(error.str().c_str());
@@ -4844,14 +4922,24 @@ Status StringFunctions::replace_close(FunctionContext* context, FunctionContext:
     return Status::OK();
 }
 
-static void replace_all(std::string& str, const std::string& ptn, const std::string& rpl) {
-    if (ptn.empty()) {
-        return;
+// Appends `str` to `dst`, replacing every occurrence of `ptn` with `rpl`. `first` is the
+// offset of the first occurrence, which the caller has already located.
+//
+// The scan runs left to right over the source and never looks back into what it has
+// emitted, which matches the semantics of an in-place replace loop that skips over each
+// text it just inserted. Building the result instead of editing it in place keeps the
+// cost linear in the input length: an in-place std::string::replace has to shift the
+// whole unmatched tail on every match whenever `rpl` and `ptn` differ in length, so a
+// string with many matches used to cost O(length * matches).
+static void append_replaced(std::string* dst, std::string_view str, size_t first, std::string_view ptn,
+                            std::string_view rpl) {
+    size_t pos = 0;
+    for (size_t found = first; found != std::string_view::npos; found = str.find(ptn, pos)) {
+        dst->append(str, pos, found - pos);
+        dst->append(rpl);
+        pos = found + ptn.size();
     }
-
-    for (auto found = str.find(ptn); found != std::string::npos; found = str.find(ptn, found + rpl.length())) {
-        str.replace(found, ptn.length(), rpl);
-    }
+    dst->append(str, pos, str.size() - pos);
 }
 
 StatusOr<ColumnPtr> StringFunctions::replace(FunctionContext* context, const Columns& columns) {
@@ -4877,6 +4965,8 @@ StatusOr<ColumnPtr> StringFunctions::replace(FunctionContext* context, const Col
     const auto rpl_viewer = ColumnViewer<TYPE_VARCHAR>(columns[2]);
 
     ColumnBuilder<TYPE_VARCHAR> result(num_rows);
+    // Reused across rows so that rows containing a match do not each allocate a buffer.
+    std::string buffer;
     for (int row = 0; row < num_rows; ++row) {
         if (str_viewer.is_null(row) || (!state->const_pattern && ptn_viewer.is_null(row)) ||
             (!state->const_repl && rpl_viewer.is_null(row))) {
@@ -4885,15 +4975,21 @@ StatusOr<ColumnPtr> StringFunctions::replace(FunctionContext* context, const Col
         }
 
         const auto str_slice = str_viewer.value(row);
-        if (str_slice.empty()) {
+        const auto ptn_slice = state->const_pattern ? Slice(state->pattern) : ptn_viewer.value(row);
+        const std::string_view str(str_slice.data, str_slice.size);
+        const std::string_view ptn(ptn_slice.data, ptn_slice.size);
+
+        // An empty pattern matches nothing, mirroring the constant-pattern short circuit above.
+        const size_t first = ptn.empty() ? std::string_view::npos : str.find(ptn);
+        if (first == std::string_view::npos) {
             result.append(str_slice);
             continue;
         }
 
-        std::string str = str_slice.to_string();
-        replace_all(str, state->const_pattern ? state->pattern : ptn_viewer.value(row).to_string(),
-                    state->const_repl ? state->repl : rpl_viewer.value(row).to_string());
-        result.append(Slice(str.data(), str.size()));
+        const auto rpl_slice = state->const_repl ? Slice(state->repl) : rpl_viewer.value(row);
+        buffer.clear();
+        append_replaced(&buffer, str, first, ptn, std::string_view(rpl_slice.data, rpl_slice.size));
+        result.append(Slice(buffer.data(), buffer.size()));
     }
 
     return result.build(ColumnHelper::is_all_const(columns));

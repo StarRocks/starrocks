@@ -22,6 +22,8 @@ import com.google.common.collect.Sets;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.catalog.FlussTable;
+import com.starrocks.catalog.HiveTable;
+import com.starrocks.catalog.HudiTable;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.PartitionInfo;
@@ -37,7 +39,6 @@ import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.elasticsearch.EsShardPartitions;
 import com.starrocks.connector.elasticsearch.EsTablePartitions;
 import com.starrocks.connector.paimon.PaimonRemoteFileDesc;
-import com.starrocks.connector.paimon.PaimonSplitUtils;
 import com.starrocks.planner.PartitionColumnFilter;
 import com.starrocks.planner.PartitionPruner;
 import com.starrocks.planner.RangePartitionPruner;
@@ -63,7 +64,6 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rule.transformation.ListPartitionPruner;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.table.source.Split;
 
 import java.util.ArrayList;
@@ -430,11 +430,60 @@ public class OptExternalPartitionPruner {
                 columnToPartitionValuesMap, columnToNullPartitions);
     }
 
+    /**
+     * The scan's conjuncts, and the column predicates implied by its function predicates, so {@code year(dt) = 2024}
+     * prunes partitions on {@code dt}; pruning only, never failing the query. For a Hive or Hudi scan (Hive Metastore
+     * tables, sharing the Hive switch) they also prune row groups on data columns; for a Fluss scan only those on
+     * partition columns are added.
+     */
+    private static List<ScalarOperator> conjunctsToClassify(LogicalScanOperator operator,
+                                                            Set<ColumnRefOperator> partitionColumns) {
+        List<ScalarOperator> conjuncts = Utils.extractConjuncts(operator.getPredicate());
+        ExternalScanPredicates.Connector connector = functionPruningConnector(operator.getTable());
+        if (connector == null) {
+            return conjuncts;
+        }
+        List<ScalarOperator> preimages = ExternalScanPredicates.forPartitionPruning(connector, conjuncts,
+                ExternalScanPredicates.scanTemporalColumns(operator.getColRefToColumnMetaMap()), partitionColumns);
+        if (connector == ExternalScanPredicates.Connector.FLUSS) {
+            preimages = preimages.stream()
+                    .filter(p -> partitionColumns.containsAll(Utils.extractColumnRef(p)))
+                    .collect(Collectors.toList());
+        }
+        if (preimages.isEmpty()) {
+            return conjuncts;
+        }
+        List<ScalarOperator> result = new ArrayList<>(conjuncts);
+        result.addAll(preimages);
+        return result;
+    }
+
+    // The connector whose function-pruning switch covers a list-partitioned external table, or null for none.
+    private static ExternalScanPredicates.Connector functionPruningConnector(Table table) {
+        if (table instanceof HiveTable || table instanceof HudiTable) {
+            return ExternalScanPredicates.Connector.HIVE;
+        }
+        if (table instanceof FlussTable) {
+            return ExternalScanPredicates.Connector.FLUSS;
+        }
+        return null;
+    }
+
+    // Prune partitions by any expression over partition columns (see ListPartitionPruner) where the table's
+    // function-pruning switch is on.
+    private static void enablePartitionExpressionPruning(ListPartitionPruner pruner, Table table) {
+        ExternalScanPredicates.Connector connector = table.isHMSTable()
+                ? ExternalScanPredicates.Connector.HIVE : functionPruningConnector(table);
+        if (connector != null && ExternalScanPredicates.isFunctionPruningEnabled(connector)) {
+            pruner.enablePartitionExpressionPruning();
+        }
+    }
+
     private static void classifyConjuncts(LogicalScanOperator operator,
                                           Map<ColumnRefOperator,
                                                   ConcurrentNavigableMap<LiteralExpr, Set<Long>>> columnToPartitionValuesMap)
             throws AnalysisException {
-        for (ScalarOperator scalarOperator : Utils.extractConjuncts(operator.getPredicate())) {
+        for (ScalarOperator scalarOperator : conjunctsToClassify(operator, columnToPartitionValuesMap.keySet())) {
             List<ColumnRefOperator> columnRefOperatorList = Utils.extractColumnRef(scalarOperator);
             if (!columnRefOperatorList.isEmpty() && !columnRefOperatorList.retainAll(columnToPartitionValuesMap.keySet())) {
                 operator.getScanOperatorPredicates().getPartitionConjuncts().add(scalarOperator);
@@ -506,6 +555,7 @@ public class OptExternalPartitionPruner {
                     new ListPartitionPruner(columnToPartitionValuesMap, columnToNullPartitions,
                             scanOperatorPredicates.getPartitionConjuncts(), null);
             partitionPruner.setScanOperator(operator);
+            enablePartitionExpressionPruning(partitionPruner, table);
             Collection<Long> selectedPartitionIds = partitionPruner.prune();
             if (selectedPartitionIds == null) {
                 selectedPartitionIds = scanOperatorPredicates.getIdToPartitionKey().keySet();
@@ -521,6 +571,11 @@ public class OptExternalPartitionPruner {
 
             scanOperatorPredicates.setSelectedPartitionIds(selectedPartitionIds);
             scanOperatorPredicates.getNoEvalPartitionConjuncts().addAll(partitionPruner.getNoEvalConjuncts());
+            scanOperatorPredicates.getFullyAppliedPartitionConjuncts()
+                    .addAll(partitionPruner.getFullyAppliedExpressionConjuncts());
+            scanOperatorPredicates.getInexactPruningPartitionConjuncts()
+                    .addAll(partitionPruner.getInexactPruningConjuncts());
+            scanOperatorPredicates.setPartitionsKeptByExactConjuncts(partitionPruner.isKeptByExactConjuncts());
         } else if (table instanceof PaimonTable) {
             List<String> fieldNames = operator.getColRefToColumnMetaMap().keySet().stream()
                     .map(ColumnRefOperator::getName)
@@ -545,27 +600,12 @@ public class OptExternalPartitionPruner {
             if (rowCount > 0) {
                 scanOperatorPredicates.getSelectedPartitionIds().add(1L);
             }
-
-            //check scan partition num
-            Set<BinaryRow> selectedPartitions = new HashSet<>();
-            for (Split split : splits) {
-                PaimonSplitUtils.getDataSplit(split)
-                        .ifPresent(dataSplit -> selectedPartitions.add(dataSplit.partition()));
-            }
-            int scanLakePartitionNumLimit = context.getSessionVariable().getScanLakePartitionNumLimit();
-            if (scanLakePartitionNumLimit > 0 && selectedPartitions.size() > scanLakePartitionNumLimit) {
-                String msg = "Exceeded the limit of number of paimon table partitions to be scanned. " +
-                        "Number of partitions allowed: " + scanLakePartitionNumLimit +
-                        ", number of partitions to be scanned: " + selectedPartitions.size() +
-                        ". Please adjust the SQL or change the limit by set variable scan_lake_partition_num_limit.";
-                LOG.warn("{} queryId: {}", msg, DebugUtil.printId(context.getQueryId()));
-                throw new AnalysisException(msg);
-            }
         } else if (table instanceof FlussTable) {
             ListPartitionPruner partitionPruner =
                     new ListPartitionPruner(columnToPartitionValuesMap, columnToNullPartitions,
                             scanOperatorPredicates.getPartitionConjuncts(), null);
             partitionPruner.setScanOperator(operator);
+            enablePartitionExpressionPruning(partitionPruner, table);
             Collection<Long> selectedPartitionIds = partitionPruner.prune();
             if (selectedPartitionIds == null) {
                 selectedPartitionIds = scanOperatorPredicates.getIdToPartitionKey().keySet();

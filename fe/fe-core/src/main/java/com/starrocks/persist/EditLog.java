@@ -185,6 +185,11 @@ public class EditLog {
                             .initTransactionId(idInfo.getTxnId() + 1);
                     break;
                 }
+                case OperationType.OP_SAVE_GTID: {
+                    GtidInfo info = (GtidInfo) journal.data();
+                    globalStateMgr.getGtidGenerator().init(info.getBatchEndGtid());
+                    break;
+                }
                 case OperationType.OP_SAVE_AUTO_INCREMENT_ID:
                 case OperationType.OP_DELETE_AUTO_INCREMENT_ID: {
                     AutoIncrementInfo info = (AutoIncrementInfo) journal.data();
@@ -301,6 +306,11 @@ public class EditLog {
                     LOG.info("Begin to unprotect modify partition. db = " + info.getDbId()
                             + " table = " + info.getTableId() + " partitionId = " + info.getPartitionId());
                     globalStateMgr.getAlterJobMgr().replayModifyPartition(info);
+                    break;
+                }
+                case OperationType.OP_MODIFY_PARTITION_VACUUM_STATE: {
+                    PartitionVacuumStateInfo info = (PartitionVacuumStateInfo) journal.data();
+                    globalStateMgr.getLocalMetastore().replayModifyPartitionVacuumState(info);
                     break;
                 }
                 case OperationType.OP_BATCH_MODIFY_PARTITION: {
@@ -924,13 +934,14 @@ public class EditLog {
                 }
                 case OperationType.OP_ADD_BASIC_STATS_META: {
                     BasicStatsMeta basicStatsMeta = (BasicStatsMeta) journal.data();
+                    List<Long> partitions = basicStatsMeta.takeRowCountRefreshPartitions();
                     globalStateMgr.getAnalyzeMgr().replayAddBasicStatsMeta(basicStatsMeta);
                     // The follower replays the stats meta log, indicating that the master has re-completed
                     // statistic, and the follower's should refresh cache here.
                     // We don't need to refresh statistics when checkpointing
                     if (!GlobalStateMgr.isCheckpointThread()) {
                         globalStateMgr.getAnalyzeMgr().refreshBasicStatisticsCache(basicStatsMeta.getDbId(),
-                                basicStatsMeta.getTableId(), basicStatsMeta.getColumns(), true);
+                                basicStatsMeta.getTableId(), basicStatsMeta.getColumns(), true, partitions);
                     }
                     break;
                 }
@@ -1453,6 +1464,27 @@ public class EditLog {
         }
     }
 
+    /** Keeps provisional metadata changes and their commit/rollback inside the existing WAL fence. */
+    public final class WalScope implements AutoCloseable {
+        private boolean closed;
+
+        private WalScope() {
+            enterGate();
+        }
+
+        @Override
+        public void close() {
+            if (!closed) {
+                closed = true;
+                exitGate();
+            }
+        }
+    }
+
+    public WalScope openWalScope() {
+        return new WalScope();
+    }
+
     private void exitGate() {
         synchronized (editLogFenceLock) {
             if (inFlight <= 0) {
@@ -1676,6 +1708,10 @@ public class EditLog {
         logJsonObject(OperationType.OP_SAVE_TRANSACTION_ID_V2, new TransactionIdInfo(transactionId), walApplier);
     }
 
+    public void logSaveGtid(long batchEndGtid, WALApplier walApplier) {
+        logJsonObject(OperationType.OP_SAVE_GTID, new GtidInfo(batchEndGtid), walApplier);
+    }
+
     public void logSaveAutoIncrementId(AutoIncrementInfo info, WALApplier walApplier) {
         logJsonObject(OperationType.OP_SAVE_AUTO_INCREMENT_ID, info, walApplier);
     }
@@ -1767,6 +1803,10 @@ public class EditLog {
 
     public void logModifyPartition(ModifyPartitionInfo info, WALApplier walApplier) {
         logJsonObject(OperationType.OP_MODIFY_PARTITION_V2, info, walApplier);
+    }
+
+    public void logModifyPartitionVacuumState(PartitionVacuumStateInfo info) {
+        logJsonObject(OperationType.OP_MODIFY_PARTITION_VACUUM_STATE, info);
     }
 
     public void logBatchModifyPartition(BatchModifyPartitionsInfo info, WALApplier walApplier) {
@@ -2195,6 +2235,16 @@ public class EditLog {
         logJsonObject(OperationType.OP_ADD_BASIC_STATS_META, meta, walApplier);
     }
 
+    public void logAddBasicStatsMeta(BasicStatsMeta meta, List<Long> partitions, WALApplier applier) {
+        if (partitions == null) {
+            logAddBasicStatsMeta(meta, applier);
+            return;
+        }
+        // Keep the same opcode and WAL gate. The applier sees the original metadata, not the JSON event.
+        logJsonObject(OperationType.OP_ADD_BASIC_STATS_META, meta.toRowCountRefreshJournal(partitions),
+                applier == null ? null : ignored -> applier.apply(meta));
+    }
+
     public void logRemoveBasicStatsMeta(BasicStatsMeta meta, WALApplier walApplier) {
         logJsonObject(OperationType.OP_REMOVE_BASIC_STATS_META, meta, walApplier);
     }
@@ -2491,6 +2541,10 @@ public class EditLog {
 
     public void logUpdateTabletReshardJob(TabletReshardJob job) {
         logJsonObject(OperationType.OP_UPDATE_TABLET_RESHARD_JOB_LOG, job);
+    }
+
+    public void logUpdateTabletReshardJob(TabletReshardJob snapshot, WALApplier applier) {
+        logJsonObject(OperationType.OP_UPDATE_TABLET_RESHARD_JOB_LOG, snapshot, applier);
     }
 
     public void logRemoveTabletReshardJob(long jobId, WALApplier walApplier) {

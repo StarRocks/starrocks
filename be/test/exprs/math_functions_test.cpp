@@ -14,6 +14,7 @@
 
 #include "exprs/math_functions.h"
 
+#include <fmt/format.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
@@ -24,10 +25,12 @@
 #include "column/const_column.h"
 #include "column/nullable_column.h"
 #include "exprs/binary_functions.h"
+#include "exprs/builtin_functions.h"
 #include "exprs/mock_vectorized_expr.h"
 #include "exprs/time_functions.h"
 #include "gen_cpp/InternalService_types.h"
 #include "runtime/runtime_state.h"
+#include "testutil/column_test_helper.h"
 
 #define PI acos(-1)
 
@@ -998,10 +1001,7 @@ TEST_F(VecMathFunctionsTest, InfNanTest) {
     {
         Columns columns;
 
-        auto tc1 = DoubleColumn::create();
-        tc1->append(710.0);
-        tc1->append(2.47498282E8);
-        tc1->append(2.47498282E3);
+        auto tc1 = ColumnTestHelper::build_column<double>({710.0, 2.47498282E8, 2.47498282E3});
         columns.emplace_back(std::move(tc1));
 
         std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
@@ -1313,9 +1313,7 @@ TEST_F(VecMathFunctionsTest, AbsDecimalNullableAllNullPreservesScale) {
 
     ColumnPtr result = MathFunctions::abs_decimal128(ctx.get(), columns).value();
     ASSERT_TRUE(result->is_nullable());
-    ASSERT_EQ(2, result->size());
-    ASSERT_TRUE(result->is_null(0));
-    ASSERT_TRUE(result->is_null(1));
+    ASSERT_EQ("[NULL, NULL]", result->debug_string());
 
     auto result_data =
             ColumnHelper::cast_to<TYPE_DECIMAL128>(FunctionHelper::get_data_column_of_nullable(result)).get();
@@ -1361,16 +1359,10 @@ TEST_F(VecMathFunctionsTest, CotTest) {
 TEST_F(VecMathFunctionsTest, Atan2Test) {
     {
         Columns columns;
-        auto tc1 = DoubleColumn::create();
-        tc1->append(0.1);
-        tc1->append(0.2);
-        tc1->append(0.3);
+        auto tc1 = ColumnTestHelper::build_column<double>({0.1, 0.2, 0.3});
         columns.emplace_back(std::move(tc1));
 
-        auto tc2 = DoubleColumn::create();
-        tc2->append(0.1);
-        tc2->append(0.2);
-        tc2->append(0.3);
+        auto tc2 = ColumnTestHelper::build_column<double>({0.1, 0.2, 0.3});
         columns.emplace_back(std::move(tc2));
 
         std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
@@ -1535,10 +1527,7 @@ TEST_F(VecMathFunctionsTest, OutputNanTest) {
         tc1->append(0.3);
         binary_columns.emplace_back(std::move(tc1));
 
-        auto tc2 = DoubleColumn::create();
-        tc2->append(0.8);
-        tc2->append(0.2);
-        tc2->append(0.3);
+        auto tc2 = ColumnTestHelper::build_column<double>({0.8, 0.2, 0.3});
         binary_columns.emplace_back(std::move(tc2));
 
         std::vector<bool> null_expect = {true, false, false};
@@ -1557,10 +1546,8 @@ TEST_F(VecMathFunctionsTest, IcbergTransTest) {
 
     {
         Columns columns;
-        auto col1 = Int32Column::create();
-        auto col2 = Int32Column::create();
-        col1->append(123);
-        col2->append(33);
+        auto col1 = ColumnTestHelper::build_column<int32_t>({123});
+        auto col2 = ColumnTestHelper::build_column<int32_t>({33});
         columns.emplace_back(std::move(col1));
         columns.emplace_back(std::move(col2));
 
@@ -1572,9 +1559,8 @@ TEST_F(VecMathFunctionsTest, IcbergTransTest) {
     }
     {
         Columns columns;
-        auto col1 = Int32Column::create();
+        auto col1 = ColumnTestHelper::build_column<int32_t>({123});
         auto col2 = Int32Column::create();
-        col1->append(123);
         auto col3 = NullableColumn::create(std::move(col1), NullColumn::create(col1->size(), DATUM_NOT_NULL));
         col3->append_nulls(1);
         col2->append(33);
@@ -1589,10 +1575,8 @@ TEST_F(VecMathFunctionsTest, IcbergTransTest) {
     }
     {
         Columns columns_const;
-        auto col1 = Int32Column::create();
-        auto col2 = Int32Column::create();
-        col1->append(123);
-        col2->append(15);
+        auto col1 = ColumnTestHelper::build_column<int32_t>({123});
+        auto col2 = ColumnTestHelper::build_column<int32_t>({15});
         auto const_col1 = ConstColumn::create(std::move(col1), 1);
         columns_const.emplace_back(std::move(const_col1));
         columns_const.emplace_back(std::move(col2));
@@ -1658,10 +1642,8 @@ TEST_F(VecMathFunctionsTest, IcbergTransTest) {
     }
     {
         Columns columns;
-        auto col1 = BinaryColumn::create();
-        auto col2 = Int32Column::create();
-        col1->append("我是");
-        col2->append(1);
+        auto col1 = ColumnTestHelper::build_column<Slice>({"我是"});
+        auto col2 = ColumnTestHelper::build_column<int32_t>({1});
         columns.emplace_back(std::move(col1));
         columns.emplace_back(std::move(col2));
 
@@ -1675,10 +1657,8 @@ TEST_F(VecMathFunctionsTest, IcbergTransTest) {
 
     {
         Columns columns;
-        auto col1 = Int32Column::create();
-        auto col2 = Int32Column::create();
-        col1->append(123);
-        col2->append(10);
+        auto col1 = ColumnTestHelper::build_column<int32_t>({123});
+        auto col2 = ColumnTestHelper::build_column<int32_t>({10});
         columns.emplace_back(std::move(col1));
         columns.emplace_back(std::move(col2));
 
@@ -1913,6 +1893,41 @@ TEST_F(VecMathFunctionsTest, IcbergTransTest) {
         columns_const.emplace_back(std::move(col2));
         auto result = MathFunctions::iceberg_truncate_int<TYPE_INT>(ctx.get(), columns_const);
         ASSERT_EQ(result.status().message(), "Truncate to integer failed, because the result is overflow.");
+    }
+}
+
+// Iceberg year/month ordinals are floor(units since epoch), i.e. calendar fields only.
+TEST_F(VecMathFunctionsTest, icebergYearMonthTransformBeforeEpoch) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+    struct Case {
+        int y, m, d;
+        int64_t year, month;
+    };
+    const std::vector<Case> cases = {
+            {1, 1, 1, -1969, -23628},   {999, 1, 1, -971, -11652}, {999, 12, 31, -971, -11641},
+            {1000, 1, 1, -970, -11640}, {1969, 1, 1, -1, -12},     {1969, 6, 15, -1, -7},
+            {1969, 11, 15, -1, -2},     {1969, 12, 15, -1, -1},    {1969, 12, 31, -1, -1},
+            {1970, 1, 1, 0, 0},         {1970, 6, 15, 0, 5},       {2026, 12, 31, 56, 683},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(fmt::format("{:04d}-{:02d}-{:02d}", c.y, c.m, c.d));
+        auto date_col = DateColumn::create();
+        date_col->append(DateValue::create(c.y, c.m, c.d));
+        Columns dates{std::move(date_col)};
+        auto ts_col = TimestampColumn::create();
+        ts_col->append(TimestampValue::create(c.y, c.m, c.d, 23, 59, 59, 999999));
+        Columns timestamps{std::move(ts_col)};
+
+        auto value = [](const StatusOr<ColumnPtr>& r) {
+            return ColumnHelper::as_column<Int64Column>(r.value())->get_data()[0];
+        };
+        EXPECT_EQ(c.year, value(TimeFunctions::iceberg_years_since_epoch_date(ctx.get(), dates)));
+        EXPECT_EQ(c.month, value(TimeFunctions::iceberg_months_since_epoch_date(ctx.get(), dates)));
+        EXPECT_EQ(c.year, value(TimeFunctions::iceberg_years_since_epoch_datetime(ctx.get(), timestamps)));
+        EXPECT_EQ(c.month, value(TimeFunctions::iceberg_months_since_epoch_datetime(ctx.get(), timestamps)));
+        EXPECT_EQ(c.year, value(TimeFunctions::iceberg_timestamptz_years_since_epoch_datetime(ctx.get(), timestamps)));
+        EXPECT_EQ(c.month,
+                  value(TimeFunctions::iceberg_timestamptz_months_since_epoch_datetime(ctx.get(), timestamps)));
     }
 }
 
@@ -2183,6 +2198,117 @@ TEST_F(VecMathFunctionsTest, intToByteArray) {
     Bytes int128_max(16, 0xFF);
     int128_max[0] = 0x7F;
     ASSERT_EQ(int128_max, MathFunctions::int_to_byte_array<int128_t>(std::numeric_limits<int128_t>::max()));
+}
+
+// DECIMAL256 has its own round / round_up_to / truncate, which keep the 256-bit width of the argument.
+static ColumnPtr decimal256_column(const std::vector<std::string>& values, int scale) {
+    auto column = DecimalV3Column<int256_t>::create(decimal_precision_limit<int256_t>, scale);
+    for (const auto& value : values) {
+        int256_t v;
+        CHECK(!DecimalV3Cast::from_string<int256_t>(&v, decimal_precision_limit<int256_t>, scale, value.data(),
+                                                    value.size()))
+                << value;
+        column->append(v);
+    }
+    return column;
+}
+
+static std::vector<std::string> decimal256_strings(const ColumnPtr& column, int scale) {
+    std::vector<std::string> res;
+    ColumnPtr data = FunctionHelper::get_data_column_of_const(column);
+    const NullColumn* nulls = nullptr;
+    if (data->is_nullable()) {
+        nulls = down_cast<const NullableColumn*>(data.get())->null_column().get();
+        data = FunctionHelper::get_data_column_of_nullable(data);
+    }
+    const auto& values = ColumnHelper::cast_to_raw<TYPE_DECIMAL256>(data)->get_data();
+    for (size_t i = 0; i < column->size(); i++) {
+        size_t row = column->is_constant() ? 0 : i;
+        if (nulls != nullptr && nulls->get_data()[row]) {
+            res.emplace_back("NULL");
+        } else {
+            res.emplace_back(DecimalV3Cast::to_string<int256_t>(values[row], decimal_precision_limit<int256_t>, scale));
+        }
+    }
+    return res;
+}
+
+static std::unique_ptr<FunctionContext> decimal256_context(int scale) {
+    FunctionContext::TypeDesc return_type;
+    return_type.type = TYPE_DECIMAL256;
+    return_type.precision = decimal_precision_limit<int256_t>;
+    return_type.scale = scale;
+    return std::unique_ptr<FunctionContext>(
+            FunctionContext::create_test_context(std::vector<FunctionContext::TypeDesc>(), return_type));
+}
+
+TEST_F(VecMathFunctionsTest, Decimal256RoundUpToTest) {
+    // 60 integer digits, more than DECIMAL128 can hold
+    const std::string big = "123456789012345678901234567890123456789012345678901234567890";
+    Columns columns{
+            decimal256_column({big + ".1250000000", "-" + big + ".1250000000", "0.0049999999", "-1.0050000000"}, 10),
+            ColumnHelper::create_const_column<TYPE_INT>(2, 4)};
+    auto ctx = decimal256_context(2);
+    auto res = MathFunctions::round_up_to_decimal256(ctx.get(), columns).value();
+    ASSERT_EQ((std::vector<std::string>{big + ".13", "-" + big + ".13", "0.00", "-1.01"}), decimal256_strings(res, 2));
+}
+
+TEST_F(VecMathFunctionsTest, Decimal256RoundTest) {
+    Columns columns{decimal256_column({"2.5", "-2.5", "2.4", "99999999999999999999999999999999999999999999.5"}, 1)};
+    auto ctx = decimal256_context(0);
+    auto res = MathFunctions::round_decimal256(ctx.get(), columns).value();
+    ASSERT_EQ((std::vector<std::string>{"3", "-3", "2", "100000000000000000000000000000000000000000000"}),
+              decimal256_strings(res, 0));
+}
+
+TEST_F(VecMathFunctionsTest, Decimal256TruncateTest) {
+    // a negative scale truncates digits left of the point
+    Columns columns{decimal256_column({"12345.6789", "-12399.9999"}, 4),
+                    ColumnHelper::create_const_column<TYPE_INT>(-2, 2)};
+    auto ctx = decimal256_context(0);
+    auto res = MathFunctions::truncate_decimal256(ctx.get(), columns).value();
+    ASSERT_EQ((std::vector<std::string>{"12300", "-12300"}), decimal256_strings(res, 0));
+}
+
+TEST_F(VecMathFunctionsTest, Decimal256TruncateByColTest) {
+    // a non-constant scale keeps the scale of the argument
+    auto scales = Int32Column::create();
+    scales->append(1);
+    scales->append(3);
+    Columns columns{decimal256_column({"1.2345678900", "-1.2345678900"}, 10), std::move(scales)};
+    auto ctx = decimal256_context(10);
+    auto res = MathFunctions::truncate_decimal256(ctx.get(), columns).value();
+    ASSERT_EQ((std::vector<std::string>{"1.2000000000", "-1.2340000000"}), decimal256_strings(res, 10));
+}
+
+TEST_F(VecMathFunctionsTest, Decimal256RoundUpToOverflowTest) {
+    // scaling a 60-digit value up by 10^66 does not fit in 256 bits, the row becomes NULL
+    const std::string big = "123456789012345678901234567890123456789012345678901234567890";
+    auto c0 = decimal256_column({big + ".0000000000", "1.5000000000"}, 10);
+    Columns columns{c0, ColumnHelper::create_const_column<TYPE_INT>(76, 2)};
+    auto ctx = decimal256_context(76);
+    auto res = MathFunctions::round_up_to_decimal256(ctx.get(), columns).value();
+    ASSERT_TRUE(res->is_nullable());
+    ASSERT_TRUE(res->is_null(0));
+    ASSERT_FALSE(res->is_null(1));
+}
+
+TEST_F(VecMathFunctionsTest, Decimal256RoundRegistryTest) {
+    // the ids the FE resolves round / dround / truncate on a DECIMAL256 argument to
+    using FnPtr = StatusOr<ColumnPtr> (*)(FunctionContext*, const Columns&);
+    const std::vector<std::tuple<uint64_t, uint8_t, FnPtr>> expected{
+            {101253, 1, &MathFunctions::round_decimal256},    {101263, 2, &MathFunctions::round_up_to_decimal256},
+            {101273, 1, &MathFunctions::round_decimal256},    {101283, 2, &MathFunctions::round_up_to_decimal256},
+            {101293, 2, &MathFunctions::truncate_decimal256},
+    };
+    for (const auto& [id, args, fn] : expected) {
+        const auto* descriptor = BuiltinFunctions::find_builtin_function(id);
+        ASSERT_NE(nullptr, descriptor) << id;
+        EXPECT_EQ(args, descriptor->args_nums) << id;
+        const auto* target = descriptor->scalar_function.target<FnPtr>();
+        ASSERT_NE(nullptr, target) << id;
+        EXPECT_EQ(fn, *target) << id;
+    }
 }
 
 } // namespace starrocks

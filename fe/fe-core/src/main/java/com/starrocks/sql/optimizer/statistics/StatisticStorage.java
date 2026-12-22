@@ -35,6 +35,10 @@ public interface StatisticStorage {
     default void refreshTableStatistic(Table table, boolean isSync) {
     }
 
+    default void refreshTableStatistic(Table table, List<Long> partitions, boolean isSync) {
+        refreshTableStatistic(table, isSync);
+    }
+
     default void refreshColumnStatistics(Table table, List<String> columns, boolean isSync) {
     }
 
@@ -68,6 +72,16 @@ public interface StatisticStorage {
     default List<ConnectorTableColumnStats> getConnectorTableStatistics(Table table, List<String> columns) {
         return columns.stream().
                 map(col -> ConnectorTableColumnStats.unknown()).collect(Collectors.toList());
+    }
+
+    /**
+     * As {@link #getConnectorTableStatistics(Table, List)}, except that with {@code queryTriggerAnalyzeEnabled}
+     * false the lookup must not queue a query-triggered analyze for the table
+     * (see {@link com.starrocks.sql.optimizer.OptimizerOptions#isQueryTriggerAnalyzeEnabled()}).
+     */
+    default List<ConnectorTableColumnStats> getConnectorTableStatistics(Table table, List<String> columns,
+                                                                        boolean queryTriggerAnalyzeEnabled) {
+        return getConnectorTableStatistics(table, columns);
     }
 
     default List<ConnectorTableColumnStats> getConnectorTableStatisticsSync(Table table, List<String> columns) {

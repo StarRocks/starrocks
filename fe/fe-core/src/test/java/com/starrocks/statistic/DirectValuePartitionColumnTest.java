@@ -18,6 +18,9 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Column;
+import com.starrocks.catalog.DeltaLakeTable;
+import com.starrocks.catalog.HiveTable;
+import com.starrocks.catalog.HudiTable;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.connector.iceberg.TableTestBase;
@@ -100,53 +103,38 @@ public class DirectValuePartitionColumnTest extends TableTestBase {
 
     @Test
     public void testHivePartitionColumnIsUnconditionallyEligible() {
-        new MockUp<Table>() {
-            @Mock
-            public boolean isHiveTable() {
-                return true;
-            }
-
+        new MockUp<HiveTable>() {
             @Mock
             public List<String> getPartitionColumnNames() {
                 return ImmutableList.of("dt");
             }
         };
-        Table hiveTable = new Table(Table.TableType.HIVE);
+        Table hiveTable = new HiveTable();
         Assertions.assertTrue(StatisticUtils.isDirectValuePartitionColumn(hiveTable, "dt"));
         Assertions.assertFalse(StatisticUtils.isDirectValuePartitionColumn(hiveTable, "not_a_partition_col"));
     }
 
     @Test
     public void testHudiPartitionColumnIsUnconditionallyEligible() {
-        new MockUp<Table>() {
-            @Mock
-            public boolean isHudiTable() {
-                return true;
-            }
-
+        new MockUp<HudiTable>() {
             @Mock
             public List<String> getPartitionColumnNames() {
                 return ImmutableList.of("dt");
             }
         };
-        Table hudiTable = new Table(Table.TableType.HUDI);
+        Table hudiTable = new HudiTable();
         Assertions.assertTrue(StatisticUtils.isDirectValuePartitionColumn(hudiTable, "dt"));
     }
 
     @Test
     public void testDeltaLakePartitionColumnIsUnconditionallyEligible() {
-        new MockUp<Table>() {
-            @Mock
-            public boolean isDeltalakeTable() {
-                return true;
-            }
-
+        new MockUp<DeltaLakeTable>() {
             @Mock
             public List<String> getPartitionColumnNames() {
                 return ImmutableList.of("dt");
             }
         };
-        Table deltaTable = new Table(Table.TableType.DELTALAKE);
+        Table deltaTable = new DeltaLakeTable();
         Assertions.assertTrue(StatisticUtils.isDirectValuePartitionColumn(deltaTable, "dt"));
     }
 }

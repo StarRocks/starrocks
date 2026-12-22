@@ -2,9 +2,9 @@
 displayed_sidebar: docs
 hide_table_of_contents: true
 description: "Alphabetical i - p"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
-import MetricsIP from '../../../../_assets/commonMarkdown/metrics_i_p.mdx'
 
 # Metrics i through p
 
@@ -15,11 +15,40 @@ Metrics for materialized views and shared-data clusters are detailed in the corr
 - [Metrics for asynchronous materialized view metrics](../metrics-materialized_view.md)
 - [Metrics for Shared-data Dashboard metrics, and Starlet Dashboard metrics](../metrics-shared-data.md)
 
-For more information on how to build a monitoring service for your StarRocks cluster, see [Monitor and Alert](../monitoring.md).
+For more information on how to build a monitoring service for your StarRocks cluster, see [Monitor and Alert](../prometheus_grafana.md).
 
 :::
 
-<MetricsIP />
+## `iceberg_delete_bytes`
+
+- Unit: Bytes
+- Type: Cumulative
+- Labels: `delete_type` (`position` or `metadata`)
+- Description: Total deleted bytes from Iceberg `DELETE` tasks. For `metadata` delete, this represents the size of deleted data files. For `position` delete, this represents the size of position delete files created.
+
+## `iceberg_delete_duration_ms_total`
+
+- Unit: Millisecond
+- Type: Cumulative
+- Labels: `delete_type` (`position` or `metadata`)
+- Description: Total execution time of Iceberg `DELETE` tasks in milliseconds. The duration of each task is added after it ends. `delete_type` distinguishes between two delete methods.
+
+## `iceberg_delete_rows`
+
+- Unit: Rows
+- Type: Cumulative
+- Labels: `delete_type` (`position` or `metadata`)
+- Description: Total deleted rows from Iceberg `DELETE` tasks. For `metadata` delete, this represents the number of rows in deleted data files. For `position` delete, this represents the number of position deletes created.
+
+## `iceberg_delete_total`
+
+- Unit: Count
+- Type: Cumulative
+- Labels:
+  - `status` (`success` or `failed`)
+  - `reason` (`none`, `timeout`, `oom`, `access_denied`, `unknown`)
+  - `delete_type` (`position` or `metadata`)
+- Description: Total number of `DELETE` tasks that target Iceberg tables. The metric is incremented by 1 after each task ends, regardless of success or failure. `delete_type` distinguishes between two delete methods: `position` (generates position delete files) and `metadata` (metadata-level delete).
 
 ## `iceberg_compaction_duration_ms_total`
 
@@ -204,6 +233,20 @@ For more information on how to build a monitoring service for your StarRocks clu
 - Unit: Bytes
 - Description: Memory used by the INT8 column pool.
 
+## `internal_service_rpc_request_bytes`
+
+- Unit: Bytes
+- Type: Cumulative
+- Labels: `method` (the name of the BE internal service bRPC method, for example, `transmit_chunk`)
+- Description: Total size of the request payloads that the BE internal service received, that is, the size of the request message plus the size of its attachment.
+
+## `internal_service_rpc_response_bytes`
+
+- Unit: Bytes
+- Type: Cumulative
+- Labels: `method` (the name of the BE internal service bRPC method, for example, `transmit_chunk`)
+- Description: Total size of the response payloads that the BE internal service sent, that is, the size of the response message plus the size of its attachment.
+
 ## `jwks_fetch_latency_ms`
 
 - Unit: ms
@@ -268,6 +311,55 @@ For more information on how to build a monitoring service for your StarRocks clu
 - Unit: Bytes
 - Description: Memory used by jit compiled function cache.
 
+## `jvm_heap_size_bytes`
+
+- Unit: Bytes
+- Type: Instantaneous
+- Labels: `type` (`used`, `committed`, or `max`)
+- Description: Heap memory of the JVM embedded in the BE process. `used` is the memory occupied by objects, `committed` is the memory the JVM has reserved from the operating system, and `max` is the maximum heap size. FE nodes export metrics with the same name for their own JVM; this entry describes the BE metric.
+  - The BE JVM metrics (all `jvm_*_size_bytes` metrics in this section) are exported only when the BE configuration item `enable_jvm_metrics` is `true` (default) and the environment variable `JAVA_HOME` is set when BE starts.
+  - The BE does not start a JVM to collect these metrics. All values stay `0` until a JVM is created in the BE process, for example by HDFS access, a JNI-based scanner, or a Java UDF.
+  - The values are refreshed every 15 seconds when the BE configuration item `enable_metric_calculator` is `true` (default), and when the metrics are scraped otherwise.
+  - The committed heap and non-heap memory is also counted in the `jvm` memory tracker of the BE when `enable_jvm_memory_tracker` is `true` (default).
+
+## `jvm_non_heap_size_bytes`
+
+- Unit: Bytes
+- Type: Instantaneous
+- Labels: `type` (`used` or `committed`)
+- Description: Non-heap memory of the JVM embedded in the BE process, such as Metaspace and the code cache. No `max` value is exported. See [`jvm_heap_size_bytes`](#jvm_heap_size_bytes) for when the BE JVM metrics are exported.
+
+## `jvm_old_size_bytes`
+
+- Unit: Bytes
+- Type: Instantaneous
+- Labels: `type` (`used`, `committed`, `max`, `peak_used`, or `peak_max`)
+- Description: Old generation memory pool of the JVM embedded in the BE process. See [`jvm_young_size_bytes`](#jvm_young_size_bytes) for the meaning of each `type` and the supported garbage collectors.
+
+## `jvm_perm_size_bytes`
+
+- Unit: Bytes
+- Type: Instantaneous
+- Labels: `type` (`used`, `committed`, `max`, `peak_used`, or `peak_max`)
+- Description: Metaspace (permanent generation on Java 7 and earlier) of the JVM embedded in the BE process. Metaspace has no defined maximum unless the JVM option `-XX:MaxMetaspaceSize` is set, so `max` and `peak_max` are usually `-1`. See [`jvm_young_size_bytes`](#jvm_young_size_bytes) for the meaning of each `type`.
+
+## `jvm_survivor_size_bytes`
+
+- Unit: Bytes
+- Type: Instantaneous
+- Labels: `type` (`used`, `committed`, `max`, `peak_used`, or `peak_max`)
+- Description: Survivor space memory pool of the JVM embedded in the BE process. With the default G1 collector, `max` and `peak_max` are `-1`. See [`jvm_young_size_bytes`](#jvm_young_size_bytes) for the meaning of each `type` and the supported garbage collectors.
+
+## `jvm_young_size_bytes`
+
+- Unit: Bytes
+- Type: Instantaneous
+- Labels: `type` (`used`, `committed`, `max`, `peak_used`, or `peak_max`)
+- Description: Young generation (Eden space) memory pool of the JVM embedded in the BE process. With the default G1 collector, `max` and `peak_max` are `-1`. See [`jvm_heap_size_bytes`](#jvm_heap_size_bytes) for when the BE JVM metrics are exported.
+  - `used`, `committed`, and `max` are the current usage of the pool. `peak_used` and `peak_max` come from the peak usage that the JVM records for the pool (`MemoryPoolMXBean.getPeakUsage()`): `peak_used` is the highest `used` value, and `peak_max` is the `max` field of that peak usage record. `peak_max` is not a separately tracked high-water mark of `max`, so use `max`, not `peak_max`, to monitor the capacity of the pool. The peak usage is recorded since the JVM started or since it was last reset. The BE never resets it, so it is reset only when the BE restarts.
+  - A `max` or `peak_max` of `-1` means that the pool has no defined maximum size. It does not indicate an error.
+  - `jvm_young_size_bytes`, `jvm_survivor_size_bytes`, and `jvm_old_size_bytes` are populated only when the JVM uses the Serial, Parallel, CMS, or G1 garbage collector, because they are matched by the memory pool names of these collectors. Under ZGC or Shenandoah, they stay `0`. `jvm_heap_size_bytes` and `jvm_non_heap_size_bytes` are not affected.
+
 ## `lake_compaction_held_segment_bytes`
 
 - Unit: Bytes
@@ -305,6 +397,13 @@ For more information on how to build a monitoring service for your StarRocks clu
 - Unit: Count
 - Description: Counter of successful lake compaction jobs.
 
+## `lake_idg_files_missing_total`
+
+- Unit: Operations
+- Type: Counter
+- Description: In shared-data mode, counts missing-file fallbacks during Index Delta Group (IDG) `.idx` initialization and the first missing lazy page read per bitmap-index iterator. Lazy bloom-filter page failures are excluded. Reopening the same missing file can increment the counter again; this is not a distinct-file count. An increase indicates reduced index pruning, for example after vacuum races with a query or after a downgrade and re-upgrade.
+- Introduced in: v4.2.1
+
 ## `lake_pk_index_cache_delvec_bytes`
 
 - Unit: Bytes
@@ -335,6 +434,12 @@ For more information on how to build a monitoring service for your StarRocks clu
 - Type: Instantaneous
 - Description: Shared-data only. Memory used by the MemTables, both active and being flushed, of the Primary Key indexes cached on this BE. `lake_pk_index_cache_index_block_bytes`, `lake_pk_index_cache_filter_bytes`, and this metric add up to the memory charged to the Primary Key index cache, which `INDEX_MEM` in `information_schema.be_tablets` reports per tablet.
 
+## `lake_pk_index_compaction_dropped_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Shared-data only. Number of Primary Key index Compaction results, including the SST part of a parallel Compaction, that a publish discarded instead of applying because none of the input SST file groups of the Compaction could be found in the tablet's Primary Key index any more. Expected causes, each happening after the Compaction task started: the Cross-cluster Data Migration Tool copied the tablet in full from a shared-nothing cluster; the Primary Key index was rebuilt, for example at the request of `DROP PERSISTENT INDEX`; or an earlier Compaction already replaced or regrouped the same SST files. The SST files written for a discarded result are left to vacuum. Each discarded result counts once, and a single publish can discard several. A retried publish counts every result it discards again, including results an earlier attempt already counted. Increases that none of these causes explains are worth investigating, because the Primary Key index may have lost SST files. The matching `Drop index compaction whose input sstables were all replaced` WARNING in the BE log names the tablet and the transaction.
+
 ## `lake_pk_index_load_duration_us`
 
 - Unit: us
@@ -346,6 +451,55 @@ For more information on how to build a monitoring service for your StarRocks clu
 - Unit: Count
 - Type: Cumulative
 - Description: Shared-data only. Number of times a publish on a Primary Key table had to load the whole Primary Key index of a tablet because the index was not in the Primary Key index cache, either because it had not been loaded since the BE started or because it had been evicted. A load opens all Primary Key index SST files of the tablet and replays the rowsets those files do not cover yet. Failed loads are also counted. If this value keeps rising while the set of tablets being loaded into does not change, indexes are being evicted and loaded again.
+
+## `lake_publish_batch_retry_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Total number of batch publishes in shared-data clusters that retry an attempt that did not finish, that is, whose first transaction was already sent by an earlier attempt. When `lake_enable_batch_publish_retry_freeze` is `true`, such a retry contains only the transactions of the earlier attempt. Only the Leader FE increments this counter.
+- Introduced in: v4.2.1
+
+## `lake_publish_partial_meta_written`
+
+- Unit: Count
+- Type: Gauge
+- Description: Cumulative number of times since this BE/CN started that it wrote a tablet's publish result to its local data cache. Counted only when the BE configuration item `lake_enable_publish_partial_meta` is `true`, and only for tables with file bundling. A result is written when the tablet's publish finished more than the publish RPC timeout plus 3 seconds after the request arrived, or when the publish is a retry; a retry answered from the kept result writes it again. A later retry on the same node reads it back instead of applying again, see `lake_publish_skipped_by_partial_meta`. Shared-data clusters only. Exported through `/metrics` when `dump_metrics_with_bvar` is enabled.
+- Introduced in: v4.2.1
+
+## `lake_publish_skipped_by_partial_meta`
+
+- Unit: Count
+- Type: Gauge
+- Description: Cumulative number of tablet publishes since this BE/CN started that a retried publish answered from the tablet's publish result kept in this node's local data cache (see `lake_publish_partial_meta_written`), instead of applying the transactions again. Counted only when the BE configuration item `lake_enable_publish_partial_meta` is `true`, and only for tables with file bundling. Shared-data clusters only. Exported through `/metrics` when `dump_metrics_with_bvar` is enabled.
+- Introduced in: v4.2.1
+
+## `lake_publish_version_skipped_durable`
+
+- Unit: Count
+- Type: Gauge
+- Description: Cumulative number of tablet publishes since this BE/CN started that a retried publish answered from the new version's tablet metadata already written in storage, instead of applying the transactions again. Only a retry (a publish of a partition whose earlier request was sent and did not finish) whose new version is not in the metadata cache is counted; tablets answered from the metadata cache and first attempts are not. Shared-data clusters only. Exported through `/metrics` when `dump_metrics_with_bvar` is enabled.
+- Introduced in: v4.2.1
+
+## `lake_scan_read_ahead_blocks`
+
+- Unit: Count
+- Type: Instantaneous
+- Description: Shared-data only. Cache blocks that the query scans on this BE/CN have asked to fetch ahead of their reads and have not read yet, all scans together. This covers the read-ahead window of each segment (`remote_prefetch_window_blocks`) and the segments started early (`lake_scan_read_ahead_segments`). `lake_scan_read_ahead_max_blocks` limits it.
+- Introduced in: v4.2.1
+
+## `lake_scan_read_ahead_capped_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Shared-data only. Number of times a query scan on this BE/CN asked for fewer blocks ahead, or did not start the next segment early, because the node already held `lake_scan_read_ahead_max_blocks` blocks ahead, or the segment already held its share of them. A steadily growing value means the limit is holding read-ahead back; those reads fetch their data when they reach it.
+- Introduced in: v4.2.1
+
+## `lake_scan_read_ahead_windows`
+
+- Unit: Count
+- Type: Instantaneous
+- Description: Shared-data only. Segments of the query scans on this BE/CN that are reading ahead. While `lake_scan_read_ahead_max_blocks` is set, each of them keeps at most that limit divided by this number of blocks ahead.
+- Introduced in: v4.2.1
 
 ## `lake_segment_cache_hit_minute`
 
@@ -607,6 +761,12 @@ Latency metrics expose percentile series such as `merge_commit_request_latency_9
 
 ## `metadata_mem_bytes (Deprecated)`
 
+## `mv_sync_inactive_count`
+
+- Unit: Count
+- Type: Gauge
+- Description: Current number of inactive synchronous materialized views in the cluster, that is, those for which SHOW MATERIALIZED VIEWS reports `is_active` as `false`, with label `state`: `definition_changed` (drop the materialized view and create it again) or `unresolvable` (loads into the base table fail until the materialized view is dropped). Both series are always emitted, with the value `0` when no materialized view is in that state. For details, see [CREATE MATERIALIZED VIEW](../../../../sql-reference/sql-statements/materialized_view/CREATE_MATERIALIZED_VIEW.md).
+
 ## `network_receive_bytes`
 
 - Unit: Bytes
@@ -626,6 +786,32 @@ Latency metrics expose percentile series such as `merge_commit_request_latency_9
 
 - Unit: Count
 - Description: Total number of packets sent through the network.
+
+## `object_storage_dns_lookup_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: DNS lookups that the object storage clients started because the answer was not in a DNS cache (`enable_object_storage_shared_dns_cache`). Registered when `enable_poco_client_for_aws_sdk` is `false`.
+
+## `object_storage_dns_slow_lookup_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Object storage requests whose DNS lookup took 1 second or longer, including lookups that failed after 1 second or more. Each one is also logged as a warning. Registered when `enable_poco_client_for_aws_sdk` is `false`.
+
+## `object_storage_fast_retry_total`
+
+- Unit: Count
+- Type: Cumulative
+- Labels: `request` (`put_object`, `head_object`, or `get_object`), `result` (`expired`, `resend_fast`, `resend_slow`, `resend_error`, or `no_budget`)
+- Description: Events of the fast retry for small requests to shared-data object storage (`enable_object_storage_fast_retry`). `expired`: a send that carried the short timeout got no response in time and was aborted; for `get_object`, a send that went longer than the idle limit without receiving a byte. `resend_fast`: a resend got a response within the short timeout. `resend_slow`: a resend got a response but took longer than the short timeout. `resend_error`: a resend ended with a network error, and the SDK retries the request as usual. `no_budget`: a send went without the short timeout because the budget (`object_storage_fast_retry_budget_percent`, `object_storage_fast_retry_budget_max_tokens`) had run out; for `get_object`, a send that went past the idle limit was not aborted because the budget had run out. Registered when `enable_poco_client_for_aws_sdk` is `false`.
+- Introduced in: v4.2.1
+
+## `object_storage_new_socket_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Sockets that the object storage clients opened for new connections, one for each address tried, whether the address came from a DNS cache or from a lookup. Compared with `object_storage_dns_lookup_total`, it shows how many new connections took their address from the cache. Registered when `enable_poco_client_for_aws_sdk` is `false`.
 
 ## `ordinal_index_mem_bytes`
 
@@ -773,6 +959,27 @@ Latency metrics expose percentile series such as `merge_commit_request_latency_9
 
 - Unit: Bytes
 - Description: Memory used by this process.
+
+This metric includes local pass-through buffers tracked by `passthrough_mem_bytes`. The pass-through metric is a component of the process total, not additional memory; do not add the two metrics when calculating total usage. This accounting metric is not container RSS.
+
+## `process_memory_bytes`
+
+- Unit: Bytes
+- Type: Instantaneous
+- Description: Resident set size (RSS) of the FE process, which is the `VmRSS` value in `/proc/self/status`. It covers the part of the Java heap that has been used and all memory outside the heap, such as direct buffers, Metaspace, and thread stacks.
+  - In the Prometheus output of the FE, this metric is named `starrocks_fe_process_memory_bytes`. In `information_schema.fe_metrics`, it is named `process_memory_bytes`.
+  - The value is `-1` if RSS cannot be read, for example, on an operating system other than Linux.
+
+## `process_memory_ratio`
+
+- Unit: Percent
+- Type: Instantaneous
+- Description: `process_memory_bytes` as a percentage of the memory limit of the FE process, from 0 to 100, rounded to two decimal places. The memory limit is the cgroup memory limit of the FE process (for example, the memory limit of its container) when one is set and is lower than the physical memory of the machine. Otherwise, it is the physical memory of the machine.
+  - In the Prometheus output of the FE, this metric is named `starrocks_fe_process_memory_ratio`. In `information_schema.fe_metrics`, it is named `process_memory_ratio`.
+  - Unlike `heap_memory_ratio`, this metric also follows the memory outside the Java heap. It does not show how full the heap is once the heap has been used throughout.
+  - The memory limit is read once, when the FE starts. A limit that is changed while the FE is running takes effect in this metric after the FE is restarted.
+  - A memory limit that is set only on a parent cgroup, and not on the cgroup of the FE process itself, is not detected.
+  - The value is `-1` if RSS or the memory limit cannot be read, for example, on an operating system other than Linux.
 
 ## `process_thread_num`
 

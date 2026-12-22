@@ -1,5 +1,10 @@
 -- name: test_insert_generated_partition_column_pre_split @cloud @sequential
+[UC]function: original_pre_split_target_size=execute_sql("admin show frontend config like 'tablet_pre_split_target_size'", True)["result"][0][2]
+[UC]function: original_min_split_size=execute_sql("admin show frontend config like 'tablet_reshard_min_split_size'", True)["result"][0][2]
 admin set frontend config ("tablet_pre_split_target_size" = "1048576");
+-- result:
+-- !result
+admin set frontend config ("tablet_reshard_min_split_size" = "65536");
 -- result:
 -- !result
 create database db_${uuid0};
@@ -8,15 +13,16 @@ create database db_${uuid0};
 use db_${uuid0};
 -- result:
 -- !result
-create table src (account_id bigint, activity_date datetime, tenant_id bigint) properties('replication_num' = '1');
+create table src (account_id bigint, activity_date datetime, tenant_id bigint, pad varchar(32)) properties('replication_num' = '1');
 -- result:
 -- !result
 insert into src
-select x, hours_add(days_add(cast('2025-11-01 00:00:00' as datetime), x % 60), x % 24), 1 + x % 2
+select x, hours_add(days_add(cast('2025-11-01 00:00:00' as datetime), x % 60), x % 24), 1 + x % 2,
+    md5(cast(x as varchar))
 from table(generate_series(1, 400000)) as g(x);
 -- result:
 -- !result
-insert into src values (400001, NULL, 1);
+insert into src values (400001, NULL, 1, NULL);
 -- result:
 -- !result
 select count(*), sum(account_id), count(activity_date) from src;
@@ -125,9 +131,6 @@ group by tenant_id, activity_date_month order by tenant_id, activity_date_month;
 2	2025-11-01 00:00:00	100005	20000499975
 2	2025-12-01 00:00:00	1	31
 -- !result
-admin set frontend config ("tablet_pre_split_target_size" = "0");
--- result:
--- !result
 drop table dst_overwrite;
 -- result:
 -- !result
@@ -140,3 +143,7 @@ drop table src;
 drop database db_${uuid0};
 -- result:
 -- !result
+CLEANUP {
+    admin set frontend config ("tablet_pre_split_target_size" = "${original_pre_split_target_size}");
+    admin set frontend config ("tablet_reshard_min_split_size" = "${original_min_split_size}");
+} END CLEANUP

@@ -68,12 +68,12 @@ import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.GlobalFunctionMgr;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.MetaReplayState;
+import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PartitionAccessTimeMgr;
 import com.starrocks.catalog.PartitionAccessTimePersister;
 import com.starrocks.catalog.RefreshDictionaryCacheTaskDaemon;
 import com.starrocks.catalog.ResourceGroupMgr;
 import com.starrocks.catalog.ResourceMgr;
-import com.starrocks.catalog.SyncMaterializedViewRecoveryException;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.catalog.TabletInvertedIndex;
@@ -95,7 +95,6 @@ import com.starrocks.common.FeConstants;
 import com.starrocks.common.InvalidConfException;
 import com.starrocks.common.LogCleaner;
 import com.starrocks.common.Pair;
-import com.starrocks.common.StarRocksException;
 import com.starrocks.common.ThreadPoolManager;
 import com.starrocks.common.io.Text;
 import com.starrocks.common.io.Writable;
@@ -106,7 +105,6 @@ import com.starrocks.common.util.LeaderDaemon;
 import com.starrocks.common.util.LogUtil;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.SmallFileMgr;
-import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.common.util.Util;
 import com.starrocks.common.util.concurrent.QueryableReentrantLock;
 import com.starrocks.common.util.concurrent.lock.LockManager;
@@ -201,7 +199,6 @@ import com.starrocks.qe.DDLStmtExecutor;
 import com.starrocks.qe.GlobalVariable;
 import com.starrocks.qe.JournalObservable;
 import com.starrocks.qe.QueryStatisticsInfo;
-import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.ShowExecutor;
 import com.starrocks.qe.SimpleScheduler;
 import com.starrocks.qe.VariableMgr;
@@ -222,10 +219,7 @@ import com.starrocks.sql.analyzer.Analyzer;
 import com.starrocks.sql.analyzer.Authorizer;
 import com.starrocks.sql.analyzer.AuthorizerStmtVisitor;
 import com.starrocks.sql.ast.RefreshTableStmt;
-import com.starrocks.sql.ast.SetType;
-import com.starrocks.sql.ast.SystemVariable;
 import com.starrocks.sql.ast.TableRef;
-import com.starrocks.sql.ast.expression.LiteralExprFactory;
 import com.starrocks.sql.optimizer.CachingMvPlanContextBuilder;
 import com.starrocks.sql.optimizer.statistics.CachedStatisticStorage;
 import com.starrocks.sql.optimizer.statistics.StatisticStorage;
@@ -244,6 +238,7 @@ import com.starrocks.system.ComputeNode;
 import com.starrocks.system.Frontend;
 import com.starrocks.system.HeartbeatMgr;
 import com.starrocks.system.HistoricalNodeMgr;
+import com.starrocks.system.NodeAddressRefresher;
 import com.starrocks.system.PortConnectivityChecker;
 import com.starrocks.system.SystemInfoService;
 import com.starrocks.task.LeaderTaskExecutor;
@@ -258,7 +253,6 @@ import com.starrocks.thrift.TStatusCode;
 import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.transaction.GtidGenerator;
 import com.starrocks.transaction.PublishVersionDaemon;
-import com.starrocks.type.BooleanType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.warehouse.WarehouseIdleChecker;
 import com.starrocks.warehouse.cngroup.ComputeResource;
@@ -289,6 +283,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -335,6 +330,7 @@ public class GlobalStateMgr {
     private final BatchWriteMgr batchWriteMgr;
     private final ExportMgr exportMgr;
     private final MaterializedViewMgr materializedViewMgr;
+    private final MvStartupActivationCoordinator mvStartupActivationCoordinator = new MvStartupActivationCoordinator();
 
     private final ConsistencyChecker consistencyChecker;
     private BackupHandler backupHandler;
@@ -434,6 +430,7 @@ public class GlobalStateMgr {
     private AuthorizationMgr authorizationMgr;
 
     private DomainResolver domainResolver;
+    private final NodeAddressRefresher nodeAddressRefresher = new NodeAddressRefresher();
 
     private final TabletSchedulerStat stat;
 
@@ -572,6 +569,8 @@ public class GlobalStateMgr {
     private final ExecutorService queryDeployExecutor;
     private final ThreadPoolExecutor refreshOtherFeDispatchExecutor;
     private final ThreadPoolExecutor refreshOtherFeRpcExecutor;
+    // Kept apart from refreshOtherFeRpcExecutor, whose threads can be held by full refreshes for minutes
+    private final ThreadPoolExecutor invalidateOtherFeRpcExecutor;
     private final WarehouseIdleChecker warehouseIdleChecker;
 
     private final ClusterSnapshotMgr clusterSnapshotMgr;
@@ -937,6 +936,9 @@ public class GlobalStateMgr {
                 Math.max(16, Config.refresh_other_fe_rpc_executor_thread_num * 4),
                 "refresh-other-fe-rpc",
                 true);
+        this.invalidateOtherFeRpcExecutor = ThreadPoolManager.newDaemonFixedThreadPoolWithAbortPolicy(
+                16, 64, "invalidate-other-fe-rpc", true);
+        this.invalidateOtherFeRpcExecutor.allowCoreThreadTimeOut(true);
         getConfigRefreshDaemon().registerListener(this::refreshOtherFeExecutorConfig);
 
         this.warehouseIdleChecker = new WarehouseIdleChecker();
@@ -1474,41 +1476,34 @@ public class GlobalStateMgr {
         feType = FrontendNodeType.LEADER;
         dominationStartTimeMs = System.currentTimeMillis();
 
-        try {
-            publishLeaderLease(getEpoch());
+        // No rollback: a half-done activation cannot be un-done reliably. Any failure below escapes
+        // to StateChangeExecutor, which exits the process for a clean restart.
+        publishLeaderLease(getEpoch());
 
-            runLeaderBootstrapActions();
+        runLeaderBootstrapActions();
 
-            // MUST set leader ip before starting checkpoint thread.
-            // because checkpoint thread need this info to select non-leader FE to push image
-            nodeMgr.setLeaderInfo();
+        // MUST set leader ip before starting checkpoint thread.
+        // because checkpoint thread need this info to select non-leader FE to push image
+        nodeMgr.setLeaderInfo();
 
-            // start all daemon threads that only running on MASTER FE
-            startLeaderOnlyDaemonThreads();
-            // start other daemon threads that should run on all FEs
-            startAllNodeTypeDaemonThreads();
-            insertOverwriteJobMgr.cancelRunningJobs();
+        // start all daemon threads that only running on MASTER FE
+        startLeaderOnlyDaemonThreads();
+        // start other daemon threads that should run on all FEs
+        startAllNodeTypeDaemonThreads();
+        insertOverwriteJobMgr.cancelRunningJobs();
 
-            MetricRepo.init();
+        MetricRepo.init();
 
-            isReady.set(true);
+        isReady.set(true);
 
-            String msg = "leader finished to replay journal, can write now.";
-            Util.stdoutWithTime(msg);
-            LOG.info(msg);
+        String msg = "leader finished to replay journal, can write now.";
+        Util.stdoutWithTime(msg);
+        LOG.info(msg);
 
-            // for leader, there are some new thread pools need to register metric
-            ThreadPoolManager.registerAllThreadPoolMetric();
+        // for leader, there are some new thread pools need to register metric
+        ThreadPoolManager.registerAllThreadPoolMetric();
 
-            checkCaseInsensitive();
-        } catch (StarRocksException e) {
-            LOG.warn("Failed to set ENABLE_ADAPTIVE_SINK_DOP", e);
-            if (!isReady.get()) {
-                // No rollback: a half-done activation cannot be un-done reliably. Let the failure
-                // escape to StateChangeExecutor, which exits the process for a clean restart.
-                throw new RuntimeException("transfer to leader failed", e);
-            }
-        }
+        checkCaseInsensitive();
 
         createBuiltinStorageVolume();
         resourceGroupMgr.createBuiltinResourceGroupsIfNotExist();
@@ -1519,7 +1514,7 @@ public class GlobalStateMgr {
     }
 
     @VisibleForTesting
-    void runLeaderBootstrapActions() throws StarRocksException {
+    void runLeaderBootstrapActions() {
         boolean shouldResetFrontends =
                 (nodeMgr.isFirstTimeStartUp() || Config.bdbje_reset_election_group) && !leaderBootstrapActionsDone;
         boolean runBootStrapActions = nodeMgr.isFirstTimeStartUp() && !leaderBootstrapActionsDone;
@@ -1529,22 +1524,10 @@ public class GlobalStateMgr {
         }
         if (runBootStrapActions) {
             initCaseInsensitive();
-            enableAdaptiveSinkDopForFirstStartup();
         }
         if (shouldResetFrontends || runBootStrapActions) {
             leaderBootstrapActionsDone = true;
         }
-    }
-
-    @VisibleForTesting
-    void enableAdaptiveSinkDopForFirstStartup() throws StarRocksException {
-        // When the cluster is initially deployed, set ENABLE_ADAPTIVE_SINK_DOP so that load is
-        // automatically configured for best performance. For upgraded clusters, retain the
-        // original value to avoid stability risk from concurrency changes.
-        variableMgr.setSystemVariable(variableMgr.getDefaultSessionVariable(), new SystemVariable(SetType.GLOBAL,
-                        SessionVariable.ENABLE_ADAPTIVE_SINK_DOP,
-                        LiteralExprFactory.create("true", BooleanType.BOOLEAN)),
-                false);
     }
 
     private void triggerOnTransferToLeader() {
@@ -2004,6 +1987,8 @@ public class GlobalStateMgr {
 
         // domain resolver
         domainResolver.start();
+        // keeps the IPs of all nodes resolved, so request paths never wait on DNS
+        nodeAddressRefresher.start();
         if (RunMode.isSharedDataMode()) {
             compactionMgr.start();
             StarMgrServer.getCurrentState().startCheckpointWorker();
@@ -2217,6 +2202,7 @@ public class GlobalStateMgr {
                 .put(SRMetaBlockID.BLACKLIST_MGR, sqlBlackList::load)
                 .put(SRMetaBlockID.DIGEST_BLACKLIST_MGR, sqlDigestBlackList::load)
                 .put(SRMetaBlockID.AI_PROVIDER_MGR, aiProviderMgr::load)
+                .put(SRMetaBlockID.GTID_GENERATOR, gtidGenerator::load)
                 .put(SRMetaBlockID.HISTORICAL_NODE_MGR, historicalNodeMgr::load)
                 .put(SRMetaBlockID.TABLET_RESHARD_JOB_MGR, tabletReshardJobMgr::load)
                 .build();
@@ -2291,14 +2277,14 @@ public class GlobalStateMgr {
     void postLoadImageWithRecoveryPolicy() {
         try {
             postLoadImage();
-        } catch (SyncMaterializedViewRecoveryException e) {
-            throw e;
         } catch (Exception t) {
             LOG.warn("there is an exception during processing after load image. exception:", t);
         }
     }
 
     private void postLoadImage() {
+        // Legacy image migration; see removeStaleTableBindings for when this hook can be removed.
+        storageVolumeMgr.removeStaleTableBindings(localMetastore, recycleBin.getAllTableIds());
         onReloadTables();
         processMvRelatedMeta();
     }
@@ -2307,7 +2293,6 @@ public class GlobalStateMgr {
      * Call Table::onReload after load all tables, some properties like FK may depend on other databases/catalogs
      */
     private void onReloadTables() {
-        TemporaryTableMgr temporaryTableMgr = GlobalStateMgr.getCurrentState().getTemporaryTableMgr();
         for (Database db : localMetastore.getIdToDb().values()) {
             for (Table table : db.getTables()) {
                 try {
@@ -2319,14 +2304,14 @@ public class GlobalStateMgr {
                     table.onReload();
 
                     if (table.isTemporaryTable()) {
-                        temporaryTableMgr.addTemporaryTable(UUIDUtil.genUUID(), db.getId(), table.getName(),
-                                table.getId());
+                        // Under the session that created it, which can still be alive on another FE: once this FE
+                        // is the leader, the statements that session forwards here must find the table, and the
+                        // cleaner must leave it until the session is gone.
+                        temporaryTableMgr.addLoadedTemporaryTable(((OlapTable) table).getSessionId(), db.getId(),
+                                table.getName(), table.getId());
                     }
                 } catch (Throwable e) {
                     LOG.error("reload table failed: {}", table, e);
-                    if (e instanceof SyncMaterializedViewRecoveryException recoveryException) {
-                        throw recoveryException;
-                    }
                 }
             }
         }
@@ -2342,28 +2327,52 @@ public class GlobalStateMgr {
             }
         }
 
+        // only load image async when FE restart and it's not checkpoint thread to avoid changing original behavior.
+        boolean isReloadAsync = Config.enable_mv_post_image_reload_cache && !isCheckpointThread();
+        if (!isReloadAsync) {
+            reloadMvsSynchronously(allMVs, startMillis);
+            return;
+        }
+
+        // Asynchronous reload: hand the mvs over to the startup coordinator, which activates them layer by layer so
+        // that an mv only starts once every mv it is built on has finished -- submitted all at once, upper mvs could
+        // occupy every mv-plan-cache thread waiting for base mvs queued behind them. The layers are built before any
+        // mv is reloaded, since a reload may rewrite an mv's base table infos. Nothing is awaited here on purpose:
+        // this runs on the image loading thread and journal replay only starts after it returns.
+        List<List<MaterializedView>> layers = MaterializedViewDependencyGraph.buildTopologicalLayers(allMVs);
+        long topoBuildDuration = System.currentTimeMillis() - startMillis;
+        for (MaterializedView mv : allMVs) {
+            mv.prepareForStartupActivation();
+        }
+        int largestLayer = layers.stream().mapToInt(List::size).max().orElse(0);
+        LOG.info("handing {} materialized views in {} topological layers to the startup activation coordinator, " +
+                "largest layer: {}, topo build cost(ms): {}", allMVs.size(), layers.size(), largestLayer,
+                topoBuildDuration);
+        mvStartupActivationCoordinator.schedule(layers, MaterializedView::activateOnStartup);
+
+        LOG.info("finish handing over all materialized views for startup activation in {}ms, total mv count: {}",
+                System.currentTimeMillis() - startMillis, allMVs.size());
+    }
+
+    private void reloadMvsSynchronously(List<MaterializedView> allMVs, long startMillis) {
         // Process in topological order
         List<MaterializedView> topoOrder = Config.enable_mv_post_image_reload_cache ?
                 MaterializedViewDependencyGraph.buildTopologicalOrder(allMVs) : allMVs;
         long topoBuildDuration = System.currentTimeMillis() - startMillis;
-
-        // only load image async when FE restart and it's not checkpoint thread to avoid changing original behavior.
-        boolean isReloadAsync = Config.enable_mv_post_image_reload_cache && !isCheckpointThread();
         int size = topoOrder.size();
         for (int i = 0; i < size; i++) {
             MaterializedView mv = topoOrder.get(i);
             String dbName = Optional.ofNullable(localMetastore.getDb(mv.getDbId()))
                     .map(Database::getFullName)
                     .orElse(String.valueOf(mv.getDbId()));
-            LOG.info("start to reload mv {}/{}: {}.{} after load image, isReloadAsync:{}",
-                    i + 1, size, dbName, mv.getName(), isReloadAsync);
-            // set `postLoadImage` flag to true to indicate that this is called after image loading
-            mv.onReload(isReloadAsync);
+            LOG.info("start to reload mv {}/{}: {}.{} after load image, isReloadAsync:false",
+                    i + 1, size, dbName, mv.getName());
+            mv.onReload(false);
         }
 
         long duration = System.currentTimeMillis() - startMillis;
         LOG.info("finish processing all tables' related materialized views in {}ms, " +
-                "isReLoadAsync:{}, total mv count: {}, topo mv order:{}, topo build cost(ms):{}", duration, isReloadAsync,
+                "isReLoadAsync:false, total mv count: {}, topo mv order:{}, topo build cost(ms):{}", duration,
                 allMVs.size(), topoOrder.size(), topoBuildDuration);
     }
 
@@ -2466,6 +2475,7 @@ public class GlobalStateMgr {
                 tabletReshardJobMgr.save(imageWriter);
                 sqlDigestBlackList.save(imageWriter);
                 aiProviderMgr.save(imageWriter);
+                gtidGenerator.save(imageWriter);
             } catch (SRMetaBlockException e) {
                 LOG.error("Save meta block failed ", e);
                 throw new IOException("Save meta block failed ", e);
@@ -3522,6 +3532,106 @@ public class GlobalStateMgr {
         }
     }
 
+    /**
+     * Tell every other FE that a table of an external catalog changed: dispatch the asynchronous refresh, which
+     * also reaches an FE of an earlier version, then wait up to {@code timeoutMs} for the other FEs to drop their
+     * cached copy ({@link #invalidateOthersFeTable}). A connector calls this after a write or DDL instead of the
+     * two calls, so that no path does only one of them. Never throws.
+     */
+    public void notifyOthersFeTableChanged(TableName tableName, int timeoutMs) {
+        notifyOthersFeTableChanged(tableName, new ArrayList<>(), timeoutMs);
+    }
+
+    /**
+     * Same as {@link #notifyOthersFeTableChanged(TableName, int)}, but the asynchronous refresh only reloads the
+     * given partitions; an empty list refreshes the whole table. The invalidation always drops the whole table.
+     */
+    public void notifyOthersFeTableChanged(TableName tableName, List<String> partitions, int timeoutMs) {
+        refreshOthersFeTableAsync(tableName, partitions);
+        invalidateOthersFeTable(tableName, timeoutMs);
+    }
+
+    /**
+     * Make every other alive FE drop its cached copy of the table, waiting up to {@code timeoutMs} for them.
+     * A connector commit writes no edit log, so this is how the other FEs stop serving the pre-commit table
+     * before the statement returns. Best effort: a peer that fails or does not answer in time is only logged
+     * and keeps its copy until the background refresh reaches it.
+     */
+    public void invalidateOthersFeTable(TableName tableName, int timeoutMs) {
+        if (timeoutMs <= 0) {
+            return;
+        }
+        try {
+            invalidateOthersFeTableAndWait(tableName, timeoutMs);
+        } catch (Exception e) {
+            // The commit already succeeded: never fail the statement for this
+            LOG.warn("Invalidate {}.{}.{} on other fes failed, it is left to the background refresh",
+                    tableName.getCatalog(), tableName.getDb(), tableName.getTbl(), e);
+        }
+    }
+
+    private void invalidateOthersFeTableAndWait(TableName tableName, int timeoutMs) {
+        String selfHost = getNodeMgr().getSelfNode().first;
+        Map<String, Future<TStatus>> resultMap = Maps.newHashMap();
+        for (Frontend fe : getNodeMgr().getFrontends(null)) {
+            if (fe.getHost().equals(selfHost) || !fe.isAlive()) {
+                continue;
+            }
+            TNetworkAddress thriftAddress = new TNetworkAddress(fe.getHost(), fe.getRpcPort());
+            try {
+                resultMap.put(fe.getHost(), invalidateOtherFeRpcExecutor.submit(
+                        () -> invalidateOtherFeTableRpc(thriftAddress, tableName, timeoutMs)));
+            } catch (RejectedExecutionException e) {
+                LOG.warn("Invalidate {}.{}.{} on fe {} rejected", tableName.getCatalog(), tableName.getDb(),
+                        tableName.getTbl(), fe.getHost());
+            }
+        }
+
+        long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        for (Map.Entry<String, Future<TStatus>> entry : resultMap.entrySet()) {
+            Future<TStatus> future = entry.getValue();
+            String err;
+            try {
+                TStatus status = future.get(Math.max(0, deadlineNs - System.nanoTime()), TimeUnit.NANOSECONDS);
+                if (status.getStatus_code() == TStatusCode.OK) {
+                    continue;
+                }
+                err = String.valueOf(status.getError_msgs());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                resultMap.values().forEach(f -> f.cancel(false));
+                LOG.warn("Interrupted invalidating {}.{}.{} on other fes", tableName.getCatalog(), tableName.getDb(),
+                        tableName.getTbl());
+                return;
+            } catch (TimeoutException e) {
+                future.cancel(false);
+                err = "no response in " + timeoutMs + "ms";
+            } catch (Exception e) {
+                err = e.getMessage();
+            }
+            LOG.warn("Invalidate {}.{}.{} on fe {} failed, it is left to the background refresh: {}",
+                    tableName.getCatalog(), tableName.getDb(), tableName.getTbl(), entry.getKey(), err);
+        }
+    }
+
+    private TStatus invalidateOtherFeTableRpc(TNetworkAddress thriftAddress, TableName tableName, int timeoutMs) {
+        TRefreshTableRequest request = new TRefreshTableRequest();
+        request.setCatalog_name(tableName.getCatalog());
+        request.setDb_name(tableName.getDb());
+        request.setTable_name(tableName.getTbl());
+        request.setInvalidate_only(true);
+        try {
+            TRefreshTableResponse response = ThriftRPCRequestExecutor.call(
+                    ThriftConnectionPool.frontendPool, thriftAddress, timeoutMs, 1,
+                    client -> client.refreshTable(request));
+            return response.getStatus();
+        } catch (Exception e) {
+            TStatus status = new TStatus(TStatusCode.INTERNAL_ERROR);
+            status.setError_msgs(Lists.newArrayList(e.getMessage()));
+            return status;
+        }
+    }
+
     private Future<TStatus> submitRefreshOtherFeRpc(Frontend fe, TableName tableName, List<String> partitions) {
         TNetworkAddress thriftAddress = new TNetworkAddress(fe.getHost(), fe.getRpcPort());
         try {
@@ -3576,6 +3686,10 @@ public class GlobalStateMgr {
         String catalogName = tableName.getCatalog();
         String dbName = tableName.getDb();
         String tblName = tableName.getTbl();
+        // Before resolving: a table deleted from the data source cannot be resolved, but must leave the caches.
+        if (CatalogMgr.isExternalCatalog(catalogName) && metadataMgr.refreshTableByName(catalogName, dbName, tblName)) {
+            return;
+        }
         Database db = metadataMgr.getDb(context, catalogName, tableName.getDb());
         if (db == null) {
             throw new StarRocksConnectorException("db: " + tableName.getDb() + " not exists");

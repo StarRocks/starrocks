@@ -17,8 +17,12 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include "base/hash/hash_util.hpp"
+#include "base/hash/xxh3.h"
 #include "column/array_column.h"
+#include "column/column_viewer.h"
 #include "exprs/mock_vectorized_expr.h"
+#include "testutil/column_test_helper.h"
 
 namespace starrocks {
 class HashFunctionsTest : public ::testing::Test {
@@ -29,8 +33,7 @@ public:
 TEST_F(HashFunctionsTest, hashTest) {
     {
         Columns columns;
-        auto tc1 = BinaryColumn::create();
-        tc1->append("test1234567");
+        auto tc1 = ColumnTestHelper::build_column<Slice>({"test1234567"});
 
         columns.emplace_back(std::move(tc1));
 
@@ -44,11 +47,8 @@ TEST_F(HashFunctionsTest, hashTest) {
 
     {
         Columns columns;
-        auto tc1 = BinaryColumn::create();
-        tc1->append("test1234567");
-
-        auto tc2 = BinaryColumn::create();
-        tc2->append("asdf213");
+        auto tc1 = ColumnTestHelper::build_column<Slice>({"test1234567"});
+        auto tc2 = ColumnTestHelper::build_column<Slice>({"asdf213"});
 
         columns.emplace_back(std::move(tc1));
         columns.emplace_back(std::move(tc2));
@@ -63,11 +63,8 @@ TEST_F(HashFunctionsTest, hashTest) {
 
     {
         Columns columns;
-        auto tc1 = BinaryColumn::create();
-        tc1->append("test1234567");
-
-        auto tc2 = BinaryColumn::create();
-        tc2->append("asdf213");
+        auto tc1 = ColumnTestHelper::build_column<Slice>({"test1234567"});
+        auto tc2 = ColumnTestHelper::build_column<Slice>({"asdf213"});
 
         auto tc3 = ColumnHelper::create_const_null_column(1);
 
@@ -85,9 +82,7 @@ TEST_F(HashFunctionsTest, hashTest) {
 TEST_F(HashFunctionsTest, test_xx_hash3_64) {
     {
         Columns columns;
-        auto tc1 = BinaryColumn::create();
-        tc1->append("hello");
-        tc1->append("starrocks");
+        auto tc1 = ColumnTestHelper::build_column<Slice>({"hello", "starrocks"});
         columns.emplace_back(std::move(tc1));
 
         std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
@@ -100,13 +95,8 @@ TEST_F(HashFunctionsTest, test_xx_hash3_64) {
 
     {
         Columns columns;
-        auto tc1 = BinaryColumn::create();
-        tc1->append("hello");
-        tc1->append("hello");
-
-        auto tc2 = BinaryColumn::create();
-        tc2->append("world");
-        tc2->append("starrocks");
+        auto tc1 = ColumnTestHelper::build_column<Slice>({"hello", "hello"});
+        auto tc2 = ColumnTestHelper::build_column<Slice>({"world", "starrocks"});
 
         columns.emplace_back(std::move(tc1));
         columns.emplace_back(std::move(tc2));
@@ -121,13 +111,11 @@ TEST_F(HashFunctionsTest, test_xx_hash3_64) {
 
     {
         Columns columns;
-        auto tc1 = BinaryColumn::create();
-        tc1->append("hello");
+        auto tc1 = ColumnTestHelper::build_column<Slice>({"hello"});
 
         auto tc2 = ColumnHelper::create_const_null_column(1);
 
-        auto tc3 = BinaryColumn::create();
-        tc3->append("world");
+        auto tc3 = ColumnTestHelper::build_column<Slice>({"world"});
 
         columns.emplace_back(std::move(tc1));
         columns.emplace_back(std::move(tc2));
@@ -143,9 +131,7 @@ TEST_F(HashFunctionsTest, test_xx_hash3_64) {
 TEST_F(HashFunctionsTest, test_xx_hash32) {
     {
         Columns columns;
-        auto tc1 = BinaryColumn::create();
-        tc1->append("hello");
-        tc1->append("starrocks");
+        auto tc1 = ColumnTestHelper::build_column<Slice>({"hello", "starrocks"});
         columns.emplace_back(std::move(tc1));
 
         std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
@@ -158,13 +144,8 @@ TEST_F(HashFunctionsTest, test_xx_hash32) {
 
     {
         Columns columns;
-        auto tc1 = BinaryColumn::create();
-        tc1->append("hello");
-        tc1->append("hello");
-
-        auto tc2 = BinaryColumn::create();
-        tc2->append("world");
-        tc2->append("starrocks");
+        auto tc1 = ColumnTestHelper::build_column<Slice>({"hello", "hello"});
+        auto tc2 = ColumnTestHelper::build_column<Slice>({"world", "starrocks"});
 
         columns.emplace_back(std::move(tc1));
         columns.emplace_back(std::move(tc2));
@@ -179,13 +160,11 @@ TEST_F(HashFunctionsTest, test_xx_hash32) {
 
     {
         Columns columns;
-        auto tc1 = BinaryColumn::create();
-        tc1->append("hello");
+        auto tc1 = ColumnTestHelper::build_column<Slice>({"hello"});
 
         auto tc2 = ColumnHelper::create_const_null_column(1);
 
-        auto tc3 = BinaryColumn::create();
-        tc3->append("world");
+        auto tc3 = ColumnTestHelper::build_column<Slice>({"world"});
 
         columns.emplace_back(std::move(tc1));
         columns.emplace_back(std::move(tc2));
@@ -201,9 +180,7 @@ TEST_F(HashFunctionsTest, test_xx_hash32) {
 TEST_F(HashFunctionsTest, test_xx_hash64) {
     {
         Columns columns;
-        auto tc1 = BinaryColumn::create();
-        tc1->append("hello");
-        tc1->append("starrocks");
+        auto tc1 = ColumnTestHelper::build_column<Slice>({"hello", "starrocks"});
         columns.emplace_back(std::move(tc1));
 
         std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
@@ -216,13 +193,8 @@ TEST_F(HashFunctionsTest, test_xx_hash64) {
 
     {
         Columns columns;
-        auto tc1 = BinaryColumn::create();
-        tc1->append("hello");
-        tc1->append("hello");
-
-        auto tc2 = BinaryColumn::create();
-        tc2->append("world");
-        tc2->append("starrocks");
+        auto tc1 = ColumnTestHelper::build_column<Slice>({"hello", "hello"});
+        auto tc2 = ColumnTestHelper::build_column<Slice>({"world", "starrocks"});
 
         columns.emplace_back(std::move(tc1));
         columns.emplace_back(std::move(tc2));
@@ -237,13 +209,11 @@ TEST_F(HashFunctionsTest, test_xx_hash64) {
 
     {
         Columns columns;
-        auto tc1 = BinaryColumn::create();
-        tc1->append("hello");
+        auto tc1 = ColumnTestHelper::build_column<Slice>({"hello"});
 
         auto tc2 = ColumnHelper::create_const_null_column(1);
 
-        auto tc3 = BinaryColumn::create();
-        tc3->append("world");
+        auto tc3 = ColumnTestHelper::build_column<Slice>({"world"});
 
         columns.emplace_back(std::move(tc1));
         columns.emplace_back(std::move(tc2));
@@ -261,9 +231,7 @@ TEST_F(HashFunctionsTest, test_xx_hash64) {
 TEST_F(HashFunctionsTest, test_xx_hash3_128) {
     {
         Columns columns;
-        auto tc1 = BinaryColumn::create();
-        tc1->append("hello");
-        tc1->append("starrocks");
+        auto tc1 = ColumnTestHelper::build_column<Slice>({"hello", "starrocks"});
         columns.emplace_back(std::move(tc1));
 
         std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
@@ -276,13 +244,8 @@ TEST_F(HashFunctionsTest, test_xx_hash3_128) {
 
     {
         Columns columns;
-        auto tc1 = BinaryColumn::create();
-        tc1->append("hello");
-        tc1->append("hello");
-
-        auto tc2 = BinaryColumn::create();
-        tc2->append("world");
-        tc2->append("starrocks");
+        auto tc1 = ColumnTestHelper::build_column<Slice>({"hello", "hello"});
+        auto tc2 = ColumnTestHelper::build_column<Slice>({"world", "starrocks"});
 
         columns.emplace_back(std::move(tc1));
         columns.emplace_back(std::move(tc2));
@@ -297,13 +260,11 @@ TEST_F(HashFunctionsTest, test_xx_hash3_128) {
 
     {
         Columns columns;
-        auto tc1 = BinaryColumn::create();
-        tc1->append("hello");
+        auto tc1 = ColumnTestHelper::build_column<Slice>({"hello"});
 
         auto tc2 = ColumnHelper::create_const_null_column(1);
 
-        auto tc3 = BinaryColumn::create();
-        tc3->append("world");
+        auto tc3 = ColumnTestHelper::build_column<Slice>({"world"});
 
         columns.emplace_back(std::move(tc1));
         columns.emplace_back(std::move(tc2));
@@ -313,6 +274,71 @@ TEST_F(HashFunctionsTest, test_xx_hash3_128) {
         ColumnPtr result = HashFunctions::xx_hash3_128(ctx.get(), columns).value();
 
         ASSERT_TRUE(result->is_null(0));
+    }
+}
+
+// The streaming XXH3 API over the concatenated values, which xx_hash3_128 used for every row before.
+static int128_t xxh3_128_streaming(const std::vector<Slice>& values) {
+    XXH3_state_t state;
+    XXH3_INITSTATE(&state);
+    XXH3_128bits_reset_withSeed(&state, HashUtil::XXHASH3_64_SEED);
+    for (const auto& v : values) {
+        XXH3_128bits_update(&state, v.data, v.size);
+    }
+    XXH128_hash_t h = XXH3_128bits_digest(&state);
+    return INT128_LITERAL(h.high64, h.low64);
+}
+
+TEST_F(HashFunctionsTest, test_xx_hash3_128_same_as_streaming) {
+    // Lengths cover each input-size branch of XXH3: 0, 1-3, 4-8, 9-16, 17-128, 129-240 and > 240 bytes.
+    std::vector<std::string> strs;
+    for (size_t len : {0, 1, 3, 4, 8, 9, 16, 17, 128, 129, 240, 241, 1000}) {
+        std::string s(len, ' ');
+        for (size_t i = 0; i < len; ++i) {
+            s[i] = static_cast<char>('a' + (i * 7 + len) % 26);
+        }
+        strs.push_back(std::move(s));
+    }
+    const size_t n = strs.size();
+    std::vector<Slice> a;
+    std::vector<Slice> b;
+    for (size_t i = 0; i < n; ++i) {
+        a.emplace_back(strs[i]);
+        b.emplace_back(strs[n - 1 - i]);
+    }
+    std::vector<uint8_t> a_null(n, 0);
+    std::vector<uint8_t> b_null(n, 0);
+    a_null[2] = 1;
+    b_null[5] = 1;
+
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+    {
+        Columns columns;
+        columns.emplace_back(ColumnTestHelper::build_nullable_column<Slice>(a, a_null));
+        ColumnPtr result = HashFunctions::xx_hash3_128(ctx.get(), columns).value();
+        ASSERT_EQ(n, result->size());
+        ColumnViewer<TYPE_LARGEINT> viewer(result);
+        for (size_t i = 0; i < n; ++i) {
+            ASSERT_EQ(a_null[i] != 0, viewer.is_null(i)) << "row " << i;
+            if (!a_null[i]) {
+                ASSERT_EQ(xxh3_128_streaming({a[i]}), viewer.value(i)) << "row " << i;
+            }
+        }
+    }
+    {
+        Columns columns;
+        columns.emplace_back(ColumnTestHelper::build_nullable_column<Slice>(a, a_null));
+        columns.emplace_back(ColumnTestHelper::build_nullable_column<Slice>(b, b_null));
+        ColumnPtr result = HashFunctions::xx_hash3_128(ctx.get(), columns).value();
+        ASSERT_EQ(n, result->size());
+        ColumnViewer<TYPE_LARGEINT> viewer(result);
+        for (size_t i = 0; i < n; ++i) {
+            bool is_null = a_null[i] || b_null[i];
+            ASSERT_EQ(is_null, viewer.is_null(i)) << "row " << i;
+            if (!is_null) {
+                ASSERT_EQ(xxh3_128_streaming({a[i], b[i]}), viewer.value(i)) << "row " << i;
+            }
+        }
     }
 }
 

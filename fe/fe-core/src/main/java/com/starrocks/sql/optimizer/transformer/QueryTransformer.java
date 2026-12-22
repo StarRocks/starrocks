@@ -14,7 +14,6 @@
 
 package com.starrocks.sql.optimizer.transformer;
 
-import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
@@ -199,9 +198,11 @@ public class QueryTransformer {
         List<Integer> outputExprInOrderByScope = queryBlock.getOutputExprInOrderByScope();
         Scope scope = queryBlock.getOrderScope();
         ExpressionMapping outputTranslations = new ExpressionMapping(scope);
+        keepOuterScope(subOpt, outputTranslations);
         Map<ColumnRefOperator, ScalarOperator> projections = Maps.newHashMap();
         Map<Expr, ColumnRefOperator> currentExpressionMappings = Maps.newHashMap();
         Map<ColumnRefOperator, ScalarOperator> currentConstOperators = Maps.newHashMap();
+        Map<ScalarOperator, ColumnRefOperator> expressionColumns = Maps.newHashMap();
         List<Expr> outputExprList = Lists.newArrayList(outputExpression);
 
         int outputExprIdx = 0;
@@ -214,7 +215,8 @@ public class QueryTransformer {
                     SubqueryUtils.rewriteScalarOperator(scalarOperator, subOpt, subqueryPlaceholders);
             scalarOperator = pair.first;
             subOpt = pair.second;
-            ColumnRefOperator columnRefOperator = getOrCreateColumnRefOperator(expression, scalarOperator, projections);
+            ColumnRefOperator columnRefOperator =
+                    getOrCreateColumnRefOperator(expression, scalarOperator, expressionColumns);
             projections.put(columnRefOperator, scalarOperator);
 
             if (outputExprInOrderByScope.contains(outputExprIdx)) {
@@ -286,17 +288,28 @@ public class QueryTransformer {
         return new OptExprBuilder(projectOperator, Lists.newArrayList(subOpt), outputTranslations);
     }
 
-    private OptExprBuilder project(OptExprBuilder subOpt, Iterable<Expr> expressions) {
+    OptExprBuilder project(OptExprBuilder subOpt, Iterable<Expr> expressions) {
         return project(subOpt, expressions, -1);
+    }
+
+    /**
+     * A mapping rebuilt over subOpt's scope still reaches the outer query through the scope's parents. Keep the outer
+     * scope id with it, so that a later clause (such as the ORDER BY of a subquery) reports an outer column as
+     * correlation instead of planning it inside the subquery.
+     */
+    private static void keepOuterScope(OptExprBuilder subOpt, ExpressionMapping rebuilt) {
+        rebuilt.setOuterScopeRelationId(subOpt.getExpressionMapping().getOuterScopeRelationId());
     }
 
     private OptExprBuilder project(OptExprBuilder subOpt, Iterable<Expr> expressions, long limit) {
         ExpressionMapping outputTranslations = new ExpressionMapping(subOpt.getScope(), subOpt.getFieldMappings(),
                 subOpt.getColumnRefToConstOperators());
+        keepOuterScope(subOpt, outputTranslations);
 
         Map<ColumnRefOperator, ScalarOperator> projections = Maps.newHashMap();
         Map<Expr, ColumnRefOperator> currentExpressionMappings = Maps.newHashMap();
         Map<ColumnRefOperator, ScalarOperator> currentConstOperators = Maps.newHashMap();
+        Map<ScalarOperator, ColumnRefOperator> expressionColumns = Maps.newHashMap();
         for (Expr expression : expressions) {
             Map<ScalarOperator, SubqueryOperator> subqueryPlaceholders = Maps.newHashMap();
             ScalarOperator scalarOperator = SqlToScalarOperatorTranslator.translate(expression,
@@ -306,7 +319,8 @@ public class QueryTransformer {
                     SubqueryUtils.rewriteScalarOperator(scalarOperator, subOpt, subqueryPlaceholders);
             scalarOperator = pair.first;
             subOpt = pair.second;
-            ColumnRefOperator columnRefOperator = getOrCreateColumnRefOperator(expression, scalarOperator, projections);
+            ColumnRefOperator columnRefOperator =
+                    getOrCreateColumnRefOperator(expression, scalarOperator, expressionColumns);
             projections.put(columnRefOperator, scalarOperator);
             outputTranslations.put(expression, columnRefOperator);
             currentExpressionMappings.put(expression, columnRefOperator);
@@ -394,6 +408,7 @@ public class QueryTransformer {
          */
         if (!allColumnRef) {
             ExpressionMapping outputTranslations = new ExpressionMapping(subOpt.getScope());
+            keepOuterScope(subOpt, outputTranslations);
             List<ColumnRefOperator> fieldMappings = new ArrayList<>();
             Map<ColumnRefOperator, ScalarOperator> projections = Maps.newHashMap();
 
@@ -443,7 +458,7 @@ public class QueryTransformer {
                 if (rewriteOperator.isForceMergeSort()) {
                     windowOperator.setForceMergeSort();
                 }
-                windowOperator.addFunction(analyticExpr);
+                windowOperator.addFunction(analyticExpr, rewriteOperator);
             } else {
                 windowOperators.add(rewriteOperator);
             }
@@ -563,6 +578,7 @@ public class QueryTransformer {
         ExpressionMapping groupingTranslations =
                 new ExpressionMapping(subOpt.getScope(), subOpt.getFieldMappings(),
                         subOpt.getColumnRefToConstOperators());
+        keepOuterScope(subOpt, groupingTranslations);
 
         List<ColumnRefOperator> groupByColumnRefs = new ArrayList<>();
 
@@ -847,21 +863,19 @@ public class QueryTransformer {
         }
     }
 
+    // A variable expression that repeats in a projection reuses the column of its first occurrence.
+    // |expressionColumns| maps each variable expression of the projection so far to its column; finding the
+    // column by hash keeps a projection of N expressions linear, where scanning the projection's expressions for
+    // each one made it quadratic (5,000 JSON path functions spent about 1.6 s here).
     private ColumnRefOperator getOrCreateColumnRefOperator(Expr expression, ScalarOperator scalarOperator,
-                                                           Map<ColumnRefOperator, ScalarOperator> projections) {
-        ColumnRefOperator columnRefOperator;
+                                                           Map<ScalarOperator, ColumnRefOperator> expressionColumns) {
         if (scalarOperator.isColumnRef()) {
-            columnRefOperator = (ColumnRefOperator) scalarOperator;
-        } else if (scalarOperator.isVariable() && projections.containsValue(scalarOperator)) {
-            columnRefOperator = projections.entrySet().stream()
-                    .filter(e -> scalarOperator.equals(e.getValue()))
-                    .findAny()
-                    .map(Map.Entry::getKey)
-                    .orElse(null);
-            Preconditions.checkNotNull(columnRefOperator);
-        } else {
-            columnRefOperator = columnRefFactory.create(expression, expression.getType(), scalarOperator.isNullable());
+            return (ColumnRefOperator) scalarOperator;
         }
-        return columnRefOperator;
+        if (!scalarOperator.isVariable()) {
+            return columnRefFactory.create(expression, expression.getType(), scalarOperator.isNullable());
+        }
+        return expressionColumns.computeIfAbsent(scalarOperator,
+                op -> columnRefFactory.create(expression, expression.getType(), op.isNullable()));
     }
 }

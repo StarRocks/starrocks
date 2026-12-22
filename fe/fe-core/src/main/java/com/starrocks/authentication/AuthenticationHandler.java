@@ -106,11 +106,24 @@ public class AuthenticationHandler {
     }
 
     private static void recordAuthFailure(AuthCredentials cred, AuthenticationException e) {
+        AuthFailureReason reason = (e.getReason() == null) ? AuthFailureReason.BAD_CREDENTIAL : e.getReason();
+        recordAuthFailure(cred, reason);
+    }
+
+    /**
+     * Counts a credential the caller could not even parse (a Basic header that is not Base64, or
+     * that names no user) as a {@link AuthFailureReason#MALFORMED} failure. The caller refuses such
+     * a request without calling {@link #authenticate}, which otherwise counts every failure.
+     */
+    public static void recordMalformedCredential(AuthCredentials cred) {
+        recordAuthFailure(cred, AuthFailureReason.MALFORMED);
+    }
+
+    private static void recordAuthFailure(AuthCredentials cred, AuthFailureReason reason) {
         if (!MetricRepo.hasInit) {
             return;
         }
         MetricRepo.COUNTER_AUTH_FAILURE.getMetric(cred.channelLabel(), cred.kindLabel()).increase(1L);
-        AuthFailureReason reason = (e.getReason() == null) ? AuthFailureReason.BAD_CREDENTIAL : e.getReason();
         MetricRepo.COUNTER_AUTH_FAILURE_REASON.getMetric(reason.label()).increase(1L);
     }
 
@@ -120,9 +133,8 @@ public class AuthenticationHandler {
 
         // The context outlives one authentication (COM_CHANGE_USER authenticates again on the same
         // one), and only a provider that resolves groups by itself writes this field. Every
-        // authentication starts from an empty set, so a provider that reports authenticator groups
-        // but resolves none for this login - LDAP skipping memberOf for a legacy `AS '<dn>'` user -
-        // cannot hand the previous user's groups to the new one.
+        // authentication starts from an empty set, so whatever this login resolves - or does not -
+        // the previous user's authenticator groups are never carried over to the new one.
         authContext.setAuthenticatorGroups(Set.of());
 
         // Input validation, not dispatch: anything but a token has to name the user it is for.
@@ -325,8 +337,47 @@ public class AuthenticationHandler {
         }
     }
 
+    /**
+     * The security-integration chain, with one twist in front of it for the MySQL protocol: a
+     * clear-text password that has the shape of a JWT is first offered to the chain as a Bearer
+     * token, so a client that cannot speak the OpenID Connect plugin can still log in through a
+     * JWT integration by handing the token over as its password. MySQL needs this because a
+     * handshake carries nothing but a user and a password; HTTP and Arrow Flight already say
+     * which credential they carry (Basic or Bearer), so a Basic password there stays a password.
+     * The token attempt runs first because the alternative - binding to the directory with a token
+     * as the password - would count as a failed login on the user's directory account. It stays
+     * away from the rejected-credential cache in both directions: it is keyed by the same bytes as
+     * the password attempt, so a rejection it wrote would refuse the password attempt before any
+     * integration saw it, and one the password attempt wrote earlier would refuse the token.
+     */
     private static AuthenticationResult authenticateWithSecurityIntegration(AccessControlContext authContext,
                                                                             AuthCredentials cred)
+            throws AuthenticationException {
+        if (Config.authentication_chain_accept_jwt_as_password && cred.channel() == AuthChannel.MYSQL
+                && cred.kind() == AuthCredentialKind.PLAIN_PASSWORD && cred.looksLikeJwt()) {
+            AuthCredentials asToken = AuthCredentials.ofBearer(cred.userDeclared(), cred.tokenString(),
+                    cred.channel(), cred.remoteHost());
+            AuthenticationProvider providerBefore = authContext.getAuthenticationProvider();
+            try {
+                AuthenticationResult result = authenticateWithSecurityIntegration(authContext, asToken, false);
+                if (result != null) {
+                    return result;
+                }
+            } catch (AuthenticationException e) {
+                LOG.debug("password of user {} looks like a JWT but no token integration accepted it: {}",
+                        cred.userDeclared(), e.getMessage());
+            }
+            // Undo what the token attempt left on the context, so the password attempt starts from the
+            // same state as without this switch. COM_CHANGE_USER keeps the old session when the
+            // password attempt fails, and that session still needs its own provider.
+            authContext.setAuthenticationProvider(providerBefore);
+        }
+        return authenticateWithSecurityIntegration(authContext, cred, true);
+    }
+
+    private static AuthenticationResult authenticateWithSecurityIntegration(AccessControlContext authContext,
+                                                                            AuthCredentials cred,
+                                                                            boolean useRejectionCache)
             throws AuthenticationException {
         List<Pair<String, AuthenticationException>> exceptions = Lists.newArrayList();
         AuthenticationResult authenticationResult = null;
@@ -358,7 +409,7 @@ public class AuthenticationHandler {
         // on the user finishing the browser flow, not on any bytes it sent. Remembering a timeout as
         // a rejected credential would refuse the retry the user makes right after authorizing, for
         // the whole TTL.
-        boolean cacheable = cred.kind() != AuthCredentialKind.MYSQL_OAUTH2_CLIENT;
+        boolean cacheable = useRejectionCache && cred.kind() != AuthCredentialKind.MYSQL_OAUTH2_CLIENT;
         String cachedRejection = cacheable
                 ? RejectedCredentialCache.getRejection(cred.userDeclared(), cred.rawSecret()) : null;
         if (cachedRejection != null) {

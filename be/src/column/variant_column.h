@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -88,6 +89,7 @@ public:
     void append_value_multiple_times(const Column& src, uint32_t index, uint32_t size) override;
     void append_value_multiple_times(const void* value, size_t count) override;
     void append_selective(const Column& src, const uint32_t* indexes, uint32_t from, uint32_t size) override;
+    bool append_strings(const Slice* data, size_t size) override;
 
     void append(const VariantRowValue* object);
     void append(const VariantRowValue& object);
@@ -97,10 +99,17 @@ public:
     bool append_nulls(size_t count) override;
     void append_default() override;
     void append_default(size_t count) override;
+    void fill_default(const Filter& filter) override;
+    void update_rows(const Column& src, const uint32_t* indexes) override;
 
     size_t size() const override;
     size_t capacity() const override;
+    size_t container_memory_usage() const override;
+    size_t reference_memory_usage() const override;
+    size_t reference_memory_usage(size_t from, size_t size) const override;
     size_t byte_size(size_t from, size_t size) const override;
+    Datum get(size_t n) const override;
+    void reserve(size_t n) override;
     void resize(size_t n) override;
     void assign(size_t n, size_t idx) override;
     void remove_first_n_values(size_t count) override;
@@ -109,6 +118,7 @@ public:
     int equals(size_t left, const Column& rhs, size_t right, bool safe_eq = true) const override;
     void swap_column(Column& rhs) override;
     void reset_column() override;
+    Status capacity_limit_reached() const override;
     void check_or_die() const override;
 
     bool is_variant() const override { return true; }
@@ -122,6 +132,11 @@ public:
     bool try_get_row_ref(size_t idx, VariantRowRef* out) const;
     const VariantRowValue* get_row_value(size_t idx, VariantRowValue* output) const;
     bool try_materialize_row(size_t idx, VariantRowValue* output) const;
+    // Write-side materialization: reject malformed residuals/overlays instead of falling back
+    // to a partial base row. SQL NULL belongs to the caller's nullable wrapper; encoded VARIANT
+    // null is a real value. Empty/absent residuals require at least one effective overlay.
+    // The source columns are never modified.
+    StatusOr<VariantRowValue> materialize_row_strict(size_t idx) const;
 
     std::string get_name() const override { return "variant"; }
 
@@ -231,7 +246,13 @@ private:
     template <typename AppendFunc>
     void _append_container_rows_impl(const VariantColumn& src, size_t count, AppendFunc&& append_func);
 
-    const VariantColumn* _prepare_append_source(const VariantColumn& src, MutableColumnPtr* src_working_copy);
+    // Returns `src` when the schemas match, else a copy of the rows `copy_rows` selects, made to fit this column.
+    template <typename CopyRows>
+    const VariantColumn* _prepare_append_source(const VariantColumn& src, CopyRows&& copy_rows,
+                                                MutableColumnPtr* src_working_copy);
+
+    // Moves the shredded paths not in `keep` back into remain.
+    Status _fold_shredded_paths_into_remain(const std::unordered_set<std::string>& keep);
 
     bool _is_shredded_schema_valid() const;
 
@@ -262,6 +283,9 @@ private:
     // not as NullableColumn null flags.
     BinaryColumn::MutablePtr _metadata_column;
     BinaryColumn::MutablePtr _remain_value_column;
+    // Untyped paths that may have values in remain (found there or folded there), so append need not scan for them.
+    // A stale entry only makes append fold a path it could have kept typed.
+    std::unordered_set<std::string> _paths_known_in_remain;
 };
 
 } // namespace starrocks

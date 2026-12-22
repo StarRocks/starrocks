@@ -25,8 +25,10 @@ import com.google.common.collect.Sets;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.DataProperty;
+import com.starrocks.catalog.Database;
 import com.starrocks.catalog.DistributionInfo;
 import com.starrocks.catalog.ExternalOlapTable;
+import com.starrocks.catalog.FlatJsonConfig;
 import com.starrocks.catalog.HashDistributionInfo;
 import com.starrocks.catalog.ListPartitionInfo;
 import com.starrocks.catalog.LocalTablet;
@@ -51,17 +53,21 @@ import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.lake.LakeTable;
 import com.starrocks.lake.LakeTablet;
 import com.starrocks.lake.qe.scheduler.DefaultSharedDataWorkerProvider;
+import com.starrocks.load.Load;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.LocalMetastore;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.SessionVariableConstants;
 import com.starrocks.qe.SimpleScheduler;
+import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.PartitionValue;
 import com.starrocks.sql.common.MetaUtils;
+import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.system.Backend;
 import com.starrocks.system.BackendHbResponse;
 import com.starrocks.system.ComputeNode;
@@ -71,6 +77,7 @@ import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.thrift.TExpr;
 import com.starrocks.thrift.TExprNode;
 import com.starrocks.thrift.TExprNodeType;
+import com.starrocks.thrift.TFlatJsonConfig;
 import com.starrocks.thrift.TOlapTableIndexSchema;
 import com.starrocks.thrift.TOlapTableIndexTablets;
 import com.starrocks.thrift.TOlapTableLocationParam;
@@ -88,8 +95,10 @@ import com.starrocks.thrift.TWriteQuorumType;
 import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.transaction.TransactionState;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.StringType;
 import com.starrocks.type.TypeFactory;
+import com.starrocks.type.TypeSerializer;
 import com.starrocks.type.VarcharType;
 import com.starrocks.utframe.MockedWarehouseManager;
 import com.starrocks.utframe.UtFrameUtils;
@@ -766,6 +775,184 @@ public class OlapTableSinkTest {
 
         Assertions.assertEquals(1, sink.toThrift().getOlap_table_sink().getNum_replicas(),
                 "shared-data sink must report a single replica so any node channel failure aborts the load");
+    }
+
+    /**
+     * The CN writer takes the table's flat_json.* properties from the sink. Without them it reads
+     * its tablet metadata cache and falls back to be.conf on a miss, which under
+     * light_weight_tablet_creation is every tablet's first write.
+     */
+    @Test
+    public void testCloudNativeSinkCarriesTableFlatJsonConfig(@Mocked GlobalStateMgr globalStateMgr,
+                                                            @Mocked GlobalTransactionMgr globalTransactionMgr)
+            throws StarRocksException {
+        TupleDescriptor tuple = getTuple();
+        FlatJsonConfig flatJsonConfig = new FlatJsonConfig(false, 0.25, 0.75, 12);
+        flatJsonConfig.setVersion(3);
+        new Expectations() {
+            {
+                GlobalStateMgr.getCurrentState();
+                result = globalStateMgr;
+                minTimes = 0;
+                globalStateMgr.getGlobalTransactionMgr();
+                result = globalTransactionMgr;
+                minTimes = 0;
+                globalTransactionMgr.reserveExplicitTransactionLayout(anyLong, anyLong, anyLong);
+                result = null;
+                minTimes = 0;
+                globalTransactionMgr.getTransactionState(anyLong, anyLong);
+                result = new TransactionState();
+                minTimes = 0;
+                globalStateMgr.getNodeMgr().getClusterInfo();
+                result = new SystemInfoService();
+                minTimes = 0;
+                dstTable.isCloudNativeTableOrMaterializedView();
+                result = true;
+                minTimes = 0;
+                dstTable.getFlatJsonConfig();
+                result = flatJsonConfig;
+                minTimes = 0;
+            }
+        };
+
+        OlapTableSink sink = buildSinkForReplicaCountTest(tuple, (short) 3);
+        sink.init(new TUniqueId(1, 2), 3, 4, 1000);
+        sink.complete();
+
+        TOlapTableSink tSink = sink.toThrift().getOlap_table_sink();
+        Assertions.assertTrue(tSink.isSetFlat_json_config(), "a table with flat_json.* properties must send them");
+        TFlatJsonConfig tConfig = tSink.getFlat_json_config();
+        Assertions.assertFalse(tConfig.isFlat_json_enable());
+        Assertions.assertEquals(0.25, tConfig.getFlat_json_null_factor(), 1e-9);
+        Assertions.assertEquals(0.75, tConfig.getFlat_json_sparsity_factor(), 1e-9);
+        Assertions.assertEquals(12, tConfig.getFlat_json_column_max());
+        Assertions.assertEquals(3, tConfig.getVersion());
+    }
+
+    /**
+     * A table without flat_json.* properties sends none, so the CN keeps following be.conf exactly as
+     * an eagerly created tablet (whose version 1 carries no flat_json_config) does.
+     */
+    @Test
+    public void testCloudNativeSinkWithoutTableFlatJsonConfigSendsNone(@Mocked GlobalStateMgr globalStateMgr,
+                                                                       @Mocked GlobalTransactionMgr globalTransactionMgr)
+            throws StarRocksException {
+        TupleDescriptor tuple = getTuple();
+        new Expectations() {
+            {
+                GlobalStateMgr.getCurrentState();
+                result = globalStateMgr;
+                minTimes = 0;
+                globalStateMgr.getGlobalTransactionMgr();
+                result = globalTransactionMgr;
+                minTimes = 0;
+                globalTransactionMgr.reserveExplicitTransactionLayout(anyLong, anyLong, anyLong);
+                result = null;
+                minTimes = 0;
+                globalTransactionMgr.getTransactionState(anyLong, anyLong);
+                result = new TransactionState();
+                minTimes = 0;
+                globalStateMgr.getNodeMgr().getClusterInfo();
+                result = new SystemInfoService();
+                minTimes = 0;
+                dstTable.isCloudNativeTableOrMaterializedView();
+                result = true;
+                minTimes = 0;
+                dstTable.getFlatJsonConfig();
+                result = null;
+                minTimes = 0;
+            }
+        };
+
+        OlapTableSink sink = buildSinkForReplicaCountTest(tuple, (short) 3);
+        sink.init(new TUniqueId(1, 2), 3, 4, 1000);
+        sink.complete();
+
+        Assertions.assertFalse(sink.toThrift().getOlap_table_sink().isSetFlat_json_config());
+    }
+
+    /**
+     * The CN writers record their writes in be_tablet_write_log when the table set enable_tablet_write_log, whatever
+     * the CN's enable_tablet_write_log config says, so the property travels on the sink.
+     */
+    @Test
+    public void testCloudNativeSinkCarriesEnableTabletWriteLog(@Mocked GlobalStateMgr globalStateMgr,
+            @Mocked GlobalTransactionMgr globalTransactionMgr) throws StarRocksException {
+        TupleDescriptor tuple = getTuple();
+        new Expectations() {
+            {
+                GlobalStateMgr.getCurrentState();
+                result = globalStateMgr;
+                minTimes = 0;
+                globalStateMgr.getGlobalTransactionMgr();
+                result = globalTransactionMgr;
+                minTimes = 0;
+                globalTransactionMgr.reserveExplicitTransactionLayout(anyLong, anyLong, anyLong);
+                result = null;
+                minTimes = 0;
+                globalTransactionMgr.getTransactionState(anyLong, anyLong);
+                result = new TransactionState();
+                minTimes = 0;
+                globalStateMgr.getNodeMgr().getClusterInfo();
+                result = new SystemInfoService();
+                minTimes = 0;
+                dstTable.isCloudNativeTableOrMaterializedView();
+                result = true;
+                minTimes = 0;
+                dstTable.enableTabletWriteLog();
+                result = true;
+                minTimes = 0;
+            }
+        };
+
+        OlapTableSink sink = buildSinkForReplicaCountTest(tuple, (short) 3);
+        sink.init(new TUniqueId(1, 2), 3, 4, 1000);
+        sink.complete();
+
+        TOlapTableSink tSink = sink.toThrift().getOlap_table_sink();
+        Assertions.assertTrue(tSink.isSetEnable_tablet_write_log());
+        Assertions.assertTrue(tSink.isEnable_tablet_write_log());
+    }
+
+    /**
+     * A table that did not set enable_tablet_write_log sends nothing, leaving the CN to its own config.
+     */
+    @Test
+    public void testCloudNativeSinkWithoutEnableTabletWriteLogSendsNone(@Mocked GlobalStateMgr globalStateMgr,
+            @Mocked GlobalTransactionMgr globalTransactionMgr) throws StarRocksException {
+        TupleDescriptor tuple = getTuple();
+        new Expectations() {
+            {
+                GlobalStateMgr.getCurrentState();
+                result = globalStateMgr;
+                minTimes = 0;
+                globalStateMgr.getGlobalTransactionMgr();
+                result = globalTransactionMgr;
+                minTimes = 0;
+                globalTransactionMgr.reserveExplicitTransactionLayout(anyLong, anyLong, anyLong);
+                result = null;
+                minTimes = 0;
+                globalTransactionMgr.getTransactionState(anyLong, anyLong);
+                result = new TransactionState();
+                minTimes = 0;
+                globalStateMgr.getNodeMgr().getClusterInfo();
+                result = new SystemInfoService();
+                minTimes = 0;
+                dstTable.isCloudNativeTableOrMaterializedView();
+                result = true;
+                minTimes = 0;
+                dstTable.enableTabletWriteLog();
+                result = false;
+                minTimes = 0;
+            }
+        };
+
+        OlapTableSink sink = buildSinkForReplicaCountTest(tuple, (short) 3);
+        sink.init(new TUniqueId(1, 2), 3, 4, 1000);
+        sink.complete();
+
+        TOlapTableSink tSink = sink.toThrift().getOlap_table_sink();
+        Assertions.assertFalse(tSink.isSetEnable_tablet_write_log());
     }
 
     /**
@@ -1577,7 +1764,8 @@ public class OlapTableSinkTest {
     /**
      * In shared-data mode the backup of an unavailable tablet owner follows the session's blacklist_backup_routing and
      * is keyed on the tablet, as the scan is: under TABLET_HASH the owner's tablets spread over the other nodes, each
-     * on the backup a scan of it picks. A load without a session keeps the default CIRCULAR policy.
+     * on the backup a scan of it picks. TABLET_HASH is the default, for a session that does not set the variable and
+     * for a load without a session. CIRCULAR sends all of them to the next node.
      */
     @Test
     public void testCreateLocationWithSharedDataModeRoutesBackupBySessionPolicy(@Mocked GlobalStateMgr globalStateMgr)
@@ -1654,18 +1842,9 @@ public class OlapTableSinkTest {
         tPartition.setId(physicalPartitionId);
         partitionParam.addToPartitions(tPartition);
 
-        ConnectContext context = new ConnectContext();
-        SessionVariable sessionVariable = new SessionVariable();
-        sessionVariable.setBlacklistBackupRouting("tablet_hash");
-        context.setSessionVariable(sessionVariable);
-        context.setThreadLocalInfo();
-        Map<Long, List<Long>> tabletHashNodes = new HashMap<>();
-        try {
-            OlapTableSink.createLocation(table, partitionParam, false, null).getTablets()
-                    .forEach(location -> tabletHashNodes.put(location.getTablet_id(), location.getNode_ids()));
-        } finally {
-            ConnectContext.remove();
-        }
+        SessionVariable tabletHashSession = new SessionVariable();
+        tabletHashSession.setBlacklistBackupRouting("tablet_hash");
+        Map<Long, List<Long>> tabletHashNodes = createLocationNodeIds(table, partitionParam, tabletHashSession);
 
         DefaultSharedDataWorkerProvider scanProvider = new DefaultSharedDataWorkerProvider(allNodes, aliveNodes,
                 WarehouseManager.DEFAULT_RESOURCE, SessionVariableConstants.BlacklistBackupRoutingPolicy.TABLET_HASH);
@@ -1676,10 +1855,35 @@ public class OlapTableSinkTest {
         tabletHashNodes.values().forEach(tabletHashBackups::addAll);
         Assertions.assertEquals(aliveNodes.keySet(), tabletHashBackups);
 
-        Set<Long> defaultBackups = new HashSet<>();
-        OlapTableSink.createLocation(table, partitionParam, false, null).getTablets()
-                .forEach(location -> defaultBackups.addAll(location.getNode_ids()));
-        Assertions.assertEquals(Set.of(10002L), defaultBackups);
+        Assertions.assertEquals(tabletHashNodes, createLocationNodeIds(table, partitionParam, new SessionVariable()));
+        Assertions.assertEquals(tabletHashNodes, createLocationNodeIds(table, partitionParam, null));
+
+        SessionVariable circularSession = new SessionVariable();
+        circularSession.setBlacklistBackupRouting("circular");
+        Set<Long> circularBackups = new HashSet<>();
+        createLocationNodeIds(table, partitionParam, circularSession).values().forEach(circularBackups::addAll);
+        Assertions.assertEquals(Set.of(10002L), circularBackups);
+    }
+
+    /**
+     * Runs OlapTableSink.createLocation with {@code sessionVariable} in the thread's ConnectContext, or without a
+     * ConnectContext if it is null, and returns the node ids of every tablet.
+     */
+    private static Map<Long, List<Long>> createLocationNodeIds(OlapTable table, TOlapTablePartitionParam partitionParam,
+                                                               SessionVariable sessionVariable) throws Exception {
+        if (sessionVariable != null) {
+            ConnectContext context = new ConnectContext();
+            context.setSessionVariable(sessionVariable);
+            context.setThreadLocalInfo();
+        }
+        Map<Long, List<Long>> tabletToNodeIds = new HashMap<>();
+        try {
+            OlapTableSink.createLocation(table, partitionParam, false, null).getTablets()
+                    .forEach(location -> tabletToNodeIds.put(location.getTablet_id(), location.getNode_ids()));
+        } finally {
+            ConnectContext.remove();
+        }
+        return tabletToNodeIds;
     }
 
     /**
@@ -1756,6 +1960,7 @@ public class OlapTableSinkTest {
                 ConnectContext context = new ConnectContext();
                 SessionVariable sessionVariable = new SessionVariable();
                 Deencapsulation.setField(sessionVariable, "skipBlackList", skipBlackList);
+                sessionVariable.setBlacklistBackupRouting("circular");
                 context.setSessionVariable(sessionVariable);
                 context.setThreadLocalInfo();
                 Set<Long> nodeIds = new HashSet<>();
@@ -1924,6 +2129,58 @@ public class OlapTableSinkTest {
         } finally {
             Config.lake_enable_per_partition_coordinator_txn_log = original;
         }
+    }
+
+    // complete() writes the flexible partial update flag onto the thrift sink, and leaves it unset otherwise.
+    @Test
+    public void testCompleteWritesFlexiblePartialUpdateFlag(@Mocked GlobalStateMgr globalStateMgr,
+                                                            @Mocked GlobalTransactionMgr globalTransactionMgr)
+            throws StarRocksException {
+        TupleDescriptor tuple = getTuple();
+        SinglePartitionInfo partInfo = new SinglePartitionInfo();
+        partInfo.setReplicationNum(2, (short) 3);
+        MaterializedIndex index = new MaterializedIndex(2, MaterializedIndex.IndexState.NORMAL);
+        HashDistributionInfo distInfo = new HashDistributionInfo(
+                2, Lists.newArrayList(new Column("k1", IntegerType.BIGINT)));
+        Partition partition = new Partition(2, 22, "p1", index, distInfo);
+
+        new Expectations() {
+            {
+                GlobalStateMgr.getCurrentState();
+                result = globalStateMgr;
+                globalStateMgr.getGlobalTransactionMgr();
+                result = globalTransactionMgr;
+                globalTransactionMgr.reserveExplicitTransactionLayout(anyLong, anyLong, anyLong);
+                result = null;
+                globalTransactionMgr.getTransactionState(anyLong, anyLong);
+                result = new TransactionState();
+                globalStateMgr.getNodeMgr().getClusterInfo();
+                result = new SystemInfoService();
+                dstTable.getId();
+                result = 1;
+                dstTable.getPartitionInfo();
+                result = partInfo;
+                dstTable.getPartitions();
+                result = Lists.newArrayList(partition);
+                dstTable.getPartition(2L);
+                result = partition;
+                dstTable.getDefaultDistributionInfo();
+                result = distInfo;
+            }
+        };
+
+        OlapTableSink flexibleSink = new OlapTableSink(dstTable, tuple, Lists.newArrayList(2L),
+                TWriteQuorumType.MAJORITY, false, false, false);
+        flexibleSink.setFlexiblePartialUpdate(true);
+        flexibleSink.init(new TUniqueId(1, 2), 3, 4, 1000);
+        flexibleSink.complete();
+        Assertions.assertTrue(flexibleSink.toThrift().getOlap_table_sink().isFlexible_partial_update());
+
+        OlapTableSink plainSink = new OlapTableSink(dstTable, tuple, Lists.newArrayList(2L),
+                TWriteQuorumType.MAJORITY, false, false, false);
+        plainSink.init(new TUniqueId(1, 2), 3, 4, 1000);
+        plainSink.complete();
+        Assertions.assertFalse(plainSink.toThrift().getOlap_table_sink().isSetFlexible_partial_update());
     }
 
     // Build the sink output tuple from the table schema, mirroring how
@@ -2165,6 +2422,7 @@ public class OlapTableSinkTest {
     private static final long TARGET_BASE_INDEX_ID = 10L;
     private static final long TARGET_ROLLUP_INDEX_ID = 20L;
     private static final long TARGET_TABLE_ID = 1L;
+    private static final long TARGET_DB_ID = 1000L;
     private static final long TARGET_PHYSICAL_PARTITION_ID = 1100L;
 
     private List<Column> targetIndexSchema() {
@@ -2483,6 +2741,221 @@ public class OlapTableSinkTest {
         int streamingWidth = Deencapsulation.invoke(sink, "writerNodeCount", new TOlapTableSink(), txnState);
         Assertions.assertEquals(OlapTableSink.NO_MULTI_NODE_WRITE, streamingWidth,
                 "a stream or routine load must stay on one node whatever the mode says");
+    }
+
+    @Test
+    public void testFlexiblePartialUpdateFlagDefaultsOffAndFollowsSetter() {
+        OlapTableSink sink = new OlapTableSink(dstTable, getTuple(), Lists.newArrayList(1L),
+                TWriteQuorumType.MAJORITY, false, false, false);
+        Assertions.assertFalse(sink.isFlexiblePartialUpdate(), "a new sink is not a flexible partial update");
+
+        sink.setFlexiblePartialUpdate(true);
+        Assertions.assertTrue(sink.isFlexiblePartialUpdate());
+
+        sink.setFlexiblePartialUpdate(false);
+        Assertions.assertFalse(sink.isFlexiblePartialUpdate());
+    }
+
+    // A PRIMARY_KEYS table with two index metas over the same schema, so the hidden column names are
+    // checked on every index column list createSchema emits, not only on the base one.
+    private static final long FLEXIBLE_BASE_INDEX_ID = 50L;
+    private static final long FLEXIBLE_OTHER_INDEX_ID = 60L;
+
+    private List<Column> flexiblePrimaryKeySchema() {
+        return Lists.newArrayList(
+                new Column("k1", IntegerType.INT, true, null, false, null, ""),
+                new Column("v1", IntegerType.INT, false, null, true, null, ""),
+                new Column("v2", IntegerType.BIGINT, false, null, true, null, ""));
+    }
+
+    private void expectFlexiblePrimaryKeySchema(List<Column> schema) {
+        MaterializedIndexMeta baseMeta = new MaterializedIndexMeta(FLEXIBLE_BASE_INDEX_ID, schema, 0, 0,
+                (short) 1, TStorageType.COLUMN, KeysType.PRIMARY_KEYS, null);
+        MaterializedIndexMeta otherMeta = new MaterializedIndexMeta(FLEXIBLE_OTHER_INDEX_ID, schema, 0, 0,
+                (short) 1, TStorageType.COLUMN, KeysType.PRIMARY_KEYS, null);
+        Map<Long, MaterializedIndexMeta> indexMetaIdToMeta = Maps.newLinkedHashMap();
+        indexMetaIdToMeta.put(FLEXIBLE_BASE_INDEX_ID, baseMeta);
+        indexMetaIdToMeta.put(FLEXIBLE_OTHER_INDEX_ID, otherMeta);
+
+        new Expectations() {
+            {
+                dstTable.getId();
+                result = 1L;
+                dstTable.getBaseIndexMetaId();
+                result = FLEXIBLE_BASE_INDEX_ID;
+                dstTable.getIndexMetaByMetaId(FLEXIBLE_BASE_INDEX_ID);
+                result = baseMeta;
+                dstTable.getIndexMetaIdToMeta();
+                result = indexMetaIdToMeta;
+                dstTable.getKeysType();
+                result = KeysType.PRIMARY_KEYS;
+                dstTable.getIndexes();
+                result = Lists.newArrayList();
+                dstTable.getBfColumnIds();
+                result = Sets.newHashSet();
+                dstTable.isRangeDistribution();
+                result = false;
+                minTimes = 0;
+            }
+        };
+    }
+
+    // The sink tuple of a primary-key load as LoadPlanner lays it out: the table's columns, then (flexible
+    // only) the hidden per-row column-set slot, then "__op" last.
+    private static TupleDescriptor buildPrimaryKeyLoadTuple(List<Column> schema, boolean flexiblePartialUpdate) {
+        List<Column> columns = Lists.newArrayList(schema);
+        if (flexiblePartialUpdate) {
+            columns.add(new Column(Load.LOAD_CSET_COLUMN, IntegerType.SMALLINT));
+        }
+        columns.add(new Column(Load.LOAD_OP_COLUMN, IntegerType.TINYINT));
+        return buildOutputTuple(columns);
+    }
+
+    @Test
+    public void testFlexiblePartialUpdateSchemaNamesCsetRightBeforeOp() {
+        List<Column> schema = flexiblePrimaryKeySchema();
+        expectFlexiblePrimaryKeySchema(schema);
+        TupleDescriptor tuple = buildPrimaryKeyLoadTuple(schema, true);
+
+        TOlapTableSchemaParam schemaParam = OlapTableSink.createSchema(1L, dstTable, tuple, null, true, true);
+
+        List<String> expected = Lists.newArrayList("k1", "v1", "v2", Load.LOAD_CSET_COLUMN, Load.LOAD_OP_COLUMN);
+        Assertions.assertEquals(2, schemaParam.getIndexes().size());
+        for (TOlapTableIndexSchema indexSchema : schemaParam.getIndexes()) {
+            Assertions.assertEquals(expected, indexSchema.getColumns(),
+                    "a flexible primary-key index lists the column-set column right before __op, which stays last");
+            // Both hidden columns are only named in the list; the column descriptors stay the table's own.
+            Assertions.assertEquals(schema.size(), indexSchema.getColumn_param().getColumns().size());
+        }
+
+        // The index column list names the hidden slots in the same order the tuple carries them.
+        List<TSlotDescriptor> slotDescs = schemaParam.getSlot_descs();
+        Assertions.assertEquals(Load.LOAD_CSET_COLUMN, slotDescs.get(slotDescs.size() - 2).getColName());
+        Assertions.assertEquals(Load.LOAD_OP_COLUMN, slotDescs.get(slotDescs.size() - 1).getColName());
+    }
+
+    @Test
+    public void testNonFlexibleSchemaKeepsOpLastWithoutCset() {
+        List<Column> schema = flexiblePrimaryKeySchema();
+        expectFlexiblePrimaryKeySchema(schema);
+        TupleDescriptor tuple = buildPrimaryKeyLoadTuple(schema, false);
+
+        TOlapTableSchemaParam explicitlyOff = OlapTableSink.createSchema(1L, dstTable, tuple, null, true, false);
+        // The 5-arg overload every non-flexible caller uses must behave exactly like flexible == false.
+        TOlapTableSchemaParam fiveArg = OlapTableSink.createSchema(1L, dstTable, tuple, null, true);
+
+        List<String> expected = Lists.newArrayList("k1", "v1", "v2", Load.LOAD_OP_COLUMN);
+        for (TOlapTableSchemaParam schemaParam : Lists.newArrayList(explicitlyOff, fiveArg)) {
+            Assertions.assertEquals(2, schemaParam.getIndexes().size());
+            for (TOlapTableIndexSchema indexSchema : schemaParam.getIndexes()) {
+                Assertions.assertEquals(expected, indexSchema.getColumns(),
+                        "a non-flexible primary-key index has no column-set column and keeps __op last");
+                Assertions.assertFalse(indexSchema.getColumns().contains(Load.LOAD_CSET_COLUMN));
+            }
+        }
+    }
+
+    /**
+     * A flexible partial update never spreads a tablet's write, independently of the streaming flag: its
+     * per-row column-set dictionary is delivered on the assumption that one node writes each tablet. The
+     * control arm (same sink, same table, same settings, flag off) does spread, so the assertion is about
+     * the flag and not some unrelated precondition.
+     */
+    @Test
+    public void testFlexiblePartialUpdateNeverSpreadsAcrossNodes(@Injectable OlapTable table) {
+        new Expectations() {
+            {
+                table.isCloudNativeTableOrMaterializedView();
+                result = true;
+                minTimes = 0;
+                table.isFileBundling();
+                result = true;
+                minTimes = 0;
+            }
+        };
+
+        TransactionState txnState = new TransactionState();
+        txnState.setUseCombinedTxnLog(true);
+
+        OlapTableSink sink = new OlapTableSink(table, getTuple(), Lists.newArrayList(1L),
+                TWriteQuorumType.MAJORITY, false, false, false);
+        sink.setMultiNodeWriteSettings(new OlapTableSink.MultiNodeWriteSettings(
+                SessionVariable.MultiNodeTabletWriteMode.FORCE, 6, 0));
+
+        int spreadWidth = Deencapsulation.invoke(sink, "writerNodeCount", new TOlapTableSink(), txnState);
+        Assertions.assertEquals(6, spreadWidth,
+                "control: a non-flexible load with every precondition met spreads to the node bound");
+
+        sink.setFlexiblePartialUpdate(true);
+        int flexibleWidth = Deencapsulation.invoke(sink, "writerNodeCount", new TOlapTableSink(), txnState);
+        Assertions.assertEquals(OlapTableSink.NO_MULTI_NODE_WRITE, flexibleWidth,
+                "a flexible partial update must stay on one node per tablet whatever the mode says");
+    }
+
+    @Test
+    public void testWhereFoldedInDefinitionContext() {
+        List<Column> schema = Lists.newArrayList(
+                new Column("k", IntegerType.INT, true, null, false, null, ""),
+                new Column("d", TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL64, 18, 4), false, null, true,
+                        null, ""));
+        MaterializedIndexMeta baseMeta = rangeIndexMeta(TARGET_BASE_INDEX_ID, schema);
+        MaterializedIndexMeta mvMeta = rangeIndexMeta(TARGET_ROLLUP_INDEX_ID, schema);
+        mvMeta.setDbId(TARGET_DB_ID);
+        mvMeta.setWhereClause(SqlParser.parseSqlToExpr("d * d * d * d > 1", SqlModeHelper.MODE_DEFAULT));
+        Map<Long, MaterializedIndexMeta> indexMetaIdToMeta = Maps.newLinkedHashMap();
+        indexMetaIdToMeta.put(TARGET_BASE_INDEX_ID, baseMeta);
+        indexMetaIdToMeta.put(TARGET_ROLLUP_INDEX_ID, mvMeta);
+        Database db = new Database(TARGET_DB_ID, "sink_where_db");
+        new MockUp<LocalMetastore>() {
+            @Mock
+            public Database getDb(long dbId) {
+                return dbId == TARGET_DB_ID ? db : null;
+            }
+        };
+        new Expectations() {
+            {
+                dstTable.getId();
+                result = TARGET_TABLE_ID;
+                minTimes = 0;
+                dstTable.getName();
+                result = "sink_where";
+                minTimes = 0;
+                dstTable.getBaseIndexMetaId();
+                result = TARGET_BASE_INDEX_ID;
+                minTimes = 0;
+                dstTable.getIndexMetaByMetaId(TARGET_BASE_INDEX_ID);
+                result = baseMeta;
+                minTimes = 0;
+                dstTable.getIndexMetaIdToMeta();
+                result = indexMetaIdToMeta;
+                dstTable.getBaseSchema();
+                result = schema;
+                minTimes = 0;
+                dstTable.getKeysType();
+                result = KeysType.DUP_KEYS;
+                dstTable.getIndexes();
+                result = Lists.newArrayList();
+                dstTable.getBfColumnIds();
+                result = Sets.newHashSet();
+                dstTable.isRangeDistribution();
+                result = false;
+                minTimes = 0;
+            }
+        };
+
+        ConnectContext session = new ConnectContext();
+        session.getSessionVariable().setDecimalOverflowToDouble(true);
+        TOlapTableSchemaParam schemaParam;
+        try (var guard = session.bindScope()) {
+            schemaParam = OlapTableSink.createSchema(TARGET_DB_ID, dstTable, buildOutputTuple(schema), null);
+        }
+
+        TOlapTableIndexSchema mvSchema = schemaParam.getIndexes().stream()
+                .filter(index -> index.getId() == TARGET_ROLLUP_INDEX_ID).findFirst().orElseThrow();
+        // The comparison's left operand, d * d * d * d, as the definition context types it.
+        Assertions.assertEquals(TypeSerializer.toThrift(
+                        TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL128, 38, 16)),
+                mvSchema.getWhere_clause().getNodes().get(1).getType());
     }
 
 }

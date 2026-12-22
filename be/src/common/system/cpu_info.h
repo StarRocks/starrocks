@@ -104,6 +104,7 @@ public:
     static std::string debug_string();
 
     static const std::vector<long>& get_cache_sizes() { return cache_sizes; }
+    static const std::vector<long>& get_cache_line_sizes() { return cache_line_sizes; }
 
     static long get_l2_cache_size() {
         const auto& cache_sizes = CpuInfo::get_cache_sizes();
@@ -162,8 +163,21 @@ public:
         return _resolve_arm_flags(aux_available, aux_flags, procfs_flags);
     }
     static bool TEST_hwcap_available(unsigned long hwcap) { return _hwcap_available(hwcap); }
+#if defined(__linux__)
+    static void TEST_parse_sysfs_cache_info(const std::string& sysfs_cache_root, long cache_sizes[NUM_CACHE_LEVELS],
+                                            long cache_line_sizes[NUM_CACHE_LEVELS]) {
+        _parse_sysfs_cache_info(sysfs_cache_root, cache_sizes, cache_line_sizes);
+    }
+#endif
 
 private:
+    // OS probes and architecture decoding are supplied by the selected source files.
+    static void _init_cpu_info();
+    static void _init_max_num_cores();
+    static int64_t _detect_hardware_flags(const std::string& cpuinfo_content);
+    static int64_t _compiled_hardware_flags();
+    static int64_t _parse_procfs_flags(const std::string& cpuinfo_content);
+
 #if defined(__aarch64__)
     static int64_t _init_arm_auxval(unsigned long hwcap, unsigned long hwcap2);
     static int64_t _init_arm_procfs(std::istream& stream);
@@ -171,12 +185,12 @@ private:
 #endif
     static int64_t _resolve_arm_flags(bool aux_available, int64_t aux_flags, int64_t procfs_flags);
 
-    // Arch-independent precedence/predicate helpers — no dependency on ARM_*/x86 constants,
+    // Arch-independent precedence/predicate helpers -- no dependency on ARM_*/x86 constants,
     // so they stay testable on any host regardless of which vocabulary Task 3 compiles in.
     static bool _hwcap_available(unsigned long hwcap);
 
-    // This build's single feature vocabulary (see cpu_info.cpp). Exactly one definition exists
-    // per compiled binary -- x86 and ARM64 tokens are never in the same table.
+    // This build's single feature vocabulary (see cpu_info_x86.cpp or cpu_info_arm64.cpp).
+    // Exactly one definition exists per binary; x86 and ARM64 tokens are never in the same table.
     static const std::vector<FlagMapping>& _flag_mappings();
 
     // Arch-independent parsing primitives -- table-driven so unit tests can exercise the
@@ -205,6 +219,10 @@ private:
     /// The values returned are not reliable in some environments, e.g. RHEL5 on EC2, so
     /// so we will keep this as a private method.
     static void _get_cache_info(long cache_sizes[NUM_CACHE_LEVELS], long cache_line_sizes[NUM_CACHE_LEVELS]);
+#if defined(__linux__)
+    static void _parse_sysfs_cache_info(const std::string& sysfs_cache_root, long cache_sizes[NUM_CACHE_LEVELS],
+                                        long cache_line_sizes[NUM_CACHE_LEVELS]);
+#endif
     static void _init_cache_info();
 
     static bool initialized_;

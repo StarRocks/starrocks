@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -27,6 +28,7 @@
 
 #include "column/flat_json/json_flat_path.h"
 #include "column/vectorized_fwd.h"
+#include "common/status.h"
 #include "common/statusor.h"
 #include "types/logical_type.h"
 
@@ -51,6 +53,21 @@ public:
     StatusOr<size_t> check_null_factor(const std::vector<const Column*>& json_datas);
 
     void derived(const std::vector<const ColumnReader*>& json_readers);
+
+    // Why derived() gave up before it looked at the documents, when it gave up on a rule of its own
+    // rather than because there was nothing to extract. OK() means no such decision was taken, which
+    // covers both a successful derivation and an ordinary empty result.
+    //
+    // An empty flat_paths() alone cannot tell the two apart, and the difference matters: "these
+    // documents have no common structure" is the expected outcome for a column of unstructured
+    // documents and is deliberately silent, while "I refused to look because of a configured
+    // threshold" is a decision the user asked for flattening and did not get, with a knob behind it.
+    // Before this existed the reason survived only as a VLOG(8), i.e. only reachable by editing
+    // be.conf and restarting the BE.
+    //
+    // The message is meant to be logged verbatim, so a reason must be composed out of row counts and
+    // configuration values only -- never out of document content.
+    const Status& declined_reason() const { return _declined_reason; }
 
     bool has_remain_json() const { return _has_remain; }
 
@@ -83,6 +100,12 @@ private:
     // Keeps the trie within _max_nodes between rows. See _derived().
     void _shrink_path_tree(size_t current_row);
     size_t _drop_singleton_paths(JsonFlatPath* node, size_t current_row);
+
+    // After a derivation: drops the paths an input cannot be read into and, from metadata, types JSON the paths
+    // some input may hold in its remain. Each input is given as its sub-column paths and whether it has a remain.
+    // With `type_from_remain` false the types stay as derived (the remain values were visited).
+    void _keep_readable_paths(const std::vector<std::pair<std::set<std::string>, bool>>& input_layouts,
+                              bool type_from_remain);
     static size_t _count_nodes(const JsonFlatPath* node);
     // A key left out of the trie ends up in the remain column, so the remain filter must report it.
     void _add_remain_key(const std::string_view& key);
@@ -114,6 +137,9 @@ private:
     bool _generate_filter = false;
     std::shared_ptr<BloomFilter> _remain_filter = nullptr;
     std::unordered_set<std::string_view> _remain_keys;
+
+    // see declined_reason()
+    Status _declined_reason;
 };
 
 } // namespace starrocks

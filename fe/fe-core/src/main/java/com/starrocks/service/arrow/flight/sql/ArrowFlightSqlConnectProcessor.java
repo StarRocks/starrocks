@@ -14,11 +14,13 @@
 
 package com.starrocks.service.arrow.flight.sql;
 
+import com.starrocks.authorization.SecurityPolicyRewriteRule;
 import com.starrocks.common.Config;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.common.util.DebugUtil;
+import com.starrocks.common.util.LogUtil;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.mysql.MysqlCommand;
@@ -76,12 +78,7 @@ public class ArrowFlightSqlConnectProcessor extends ConnectProcessor {
 
         try {
             ArrowFlightSqlServiceImpl.submitTask(() -> {
-                final boolean prevUseLowCardOptimizeOnLake = arrowCtx.getSessionVariable().isUseLowCardinalityOptimizeOnLake();
                 try {
-                    // The Lake low-cardinality optimization relies on a retry mechanism on the FE side: when the BE discovers at
-                    // execution time that the dictionary cannot be used, it reports this to the FE, and the FE re-plans the query.
-                    // However, with Arrow Flight SQL the client talks directly to the BE, so this retry mechanism is not available.
-                    arrowCtx.getSessionVariable().setUseLowCardinalityOptimizeOnLake(false);
                     arrowCtx.setThreadLocalInfo();
 
                     processOnce();
@@ -92,7 +89,6 @@ public class ArrowFlightSqlConnectProcessor extends ConnectProcessor {
                     deploymentFinished.completeExceptionally(t);
                     processorFinished.completeExceptionally(t);
                 } finally {
-                    arrowCtx.getSessionVariable().setUseLowCardinalityOptimizeOnLake(prevUseLowCardOptimizeOnLake);
                     arrowCtx.releaseRunningToken();
                 }
             });
@@ -188,14 +184,15 @@ public class ArrowFlightSqlConnectProcessor extends ConnectProcessor {
             ctx.getState().setError("StarRocks process failed");
             ctx.getState().setErrType(QueryState.ErrType.IO_ERR);
         } catch (StarRocksException e) {
-            LOG.warn("Process one query failed. SQL: {}, because ", originStmt, e);
+            LOG.warn("Process one query failed. SQL: {}, because ", LogUtil.desensitizeText(originStmt), LogUtil.desensitize(e));
             ctx.getState().setError(e.getMessage());
             // set is as ANALYSIS_ERR so that it won't be treated as a query failure.
             ctx.getState().setErrType(QueryState.ErrType.ANALYSIS_ERR);
         } catch (Throwable e) {
             // Catch all throwable.
             // If reach here, maybe StarRocks bug.
-            LOG.warn("Process one query failed. SQL: {}, because unknown reason: ", originStmt, e);
+            LOG.warn("Process one query failed. SQL: {}, because unknown reason: ", LogUtil.desensitizeText(originStmt),
+                    LogUtil.desensitize(e));
             ctx.getState().setError("Unexpected exception: " + e.getMessage());
             if (parsedStmt instanceof KillStmt) {
                 // ignore kill stmt execute err(not monitor it)
@@ -229,18 +226,13 @@ public class ArrowFlightSqlConnectProcessor extends ConnectProcessor {
 
         try {
             ArrowFlightSqlServiceImpl.submitTask(() -> {
-                final boolean prevUseLowCardinalityOptimizeOnLake =
-                        ctx.getSessionVariable().isUseLowCardinalityOptimizeOnLake();
                 try (var scope = ctx.bindScope()) {
-                    ctx.getSessionVariable().setUseLowCardinalityOptimizeOnLake(false);
                     executor.execute();
                     deploymentFinished.complete(null);
                     processorFinished.complete(null);
                 } catch (Exception e) {
                     deploymentFinished.completeExceptionally(e);
                     processorFinished.completeExceptionally(e);
-                } finally {
-                    ctx.getSessionVariable().setUseLowCardinalityOptimizeOnLake(prevUseLowCardinalityOptimizeOnLake);
                 }
             });
 
@@ -252,8 +244,9 @@ public class ArrowFlightSqlConnectProcessor extends ConnectProcessor {
             notifyForwardDeploymentFinished(requestFE, backendResult);
             return executor;
         } catch (Exception e) {
-            LOG.warn("Process one query failed. SQL: {}", originStmt, e);
-            ctx.kill(true, "Proxy execute one query failed. SQL: " + originStmt + ", error: " + e.getMessage());
+            LOG.warn("Process one query failed. SQL: {}", LogUtil.desensitizeText(originStmt), LogUtil.desensitize(e));
+            ctx.kill(true, "Proxy execute one query failed. SQL: " + LogUtil.desensitizeText(originStmt)
+                    + ", error: " + LogUtil.desensitizeMessage(e));
             throw e;
         } finally {
             processorFinished.get(); // Wait for `executor.execute()` to finish
@@ -322,7 +315,7 @@ public class ArrowFlightSqlConnectProcessor extends ConnectProcessor {
         return parsedStmt;
     }
 
-    private StatementBase parse(String sql, SessionVariable sessionVariables) throws StarRocksException {
+    StatementBase parse(String sql, SessionVariable sessionVariables) throws StarRocksException {
         List<StatementBase> stmts;
         try (Timer ignored = Tracers.watchScope(Tracers.Module.PARSER, "Parser")) {
             stmts = com.starrocks.sql.parser.SqlParser.parse(sql, sessionVariables);
@@ -334,6 +327,7 @@ public class ArrowFlightSqlConnectProcessor extends ConnectProcessor {
 
         StatementBase parsedStmt = stmts.get(0);
         parsedStmt.setOrigStmt(new OriginStatement(sql));
+        SecurityPolicyRewriteRule.markRelationsForRewrite(parsedStmt);
         return parsedStmt;
     }
 

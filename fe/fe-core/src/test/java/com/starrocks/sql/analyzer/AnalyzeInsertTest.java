@@ -30,11 +30,15 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
 import com.starrocks.sql.ast.InsertStmt;
 import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.ast.ValuesRelation;
+import com.starrocks.sql.ast.expression.DefaultValueExpr;
 import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.NullType;
+import com.starrocks.type.VarcharType;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Delegate;
@@ -45,6 +49,8 @@ import mockit.Mocked;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.util.List;
 
@@ -103,6 +109,57 @@ public class AnalyzeInsertTest {
         analyzeFail("insert into tmc (id,name,mc) values (1,2,3)", "generated column 'mc' can not be specified.");
     }
 
+    @Test
+    public void testMixedValuesDefaultInference() throws Exception {
+        getStarRocksAssert().withTable("""
+                CREATE TABLE t_mixed_defaults (
+                    id INT NOT NULL, a ARRAY<INT> NULL DEFAULT NULL, m MAP<INT,INT> NULL,
+                    s STRUCT<a INT,b INT> NULL, d INT NULL DEFAULT '17', n INT NULL
+                ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+                PROPERTIES ('replication_num' = '1')
+                """);
+        InsertStmt stmt = (InsertStmt) analyzeSuccess("""
+                INSERT INTO t_mixed_defaults VALUES
+                (1, DEFAULT, MAP<INT,INT>{1:2}, DEFAULT, DEFAULT, DEFAULT),
+                (2, DEFAULT, DEFAULT, DEFAULT, DEFAULT, NULL),
+                (3, ARRAY<INT>[7,8], DEFAULT, named_struct('a',1,'b',2), DEFAULT, DEFAULT),
+                (4, DEFAULT, NULL, named_struct('a',3,'b',4), DEFAULT, DEFAULT)
+                """);
+        ValuesRelation values = (ValuesRelation) stmt.getQueryStatement().getQueryRelation();
+        for (int i = 1; i <= 3; i++) {
+            Field field = values.getRelationFields().getFieldByIndex(i);
+            Assertions.assertEquals(values.getRow(i == 2 ? 0 : 2).get(i).getType(), field.getType());
+            Assertions.assertSame(values.getRow(0).get(i), field.getOriginExpression());
+            Assertions.assertTrue(field.isNullable());
+        }
+        DefaultValueExpr marker = Assertions.assertInstanceOf(DefaultValueExpr.class, values.getRow(0).get(1));
+        Assertions.assertEquals(VarcharType.VARCHAR, marker.getType());
+        Assertions.assertTrue(values.getRelationFields().getFieldByIndex(4).isNullable());
+        Assertions.assertEquals(VarcharType.VARCHAR, values.getRelationFields().getFieldByIndex(4).getType());
+        Assertions.assertTrue(values.getRelationFields().getFieldByIndex(5).isNullable());
+        Assertions.assertEquals(NullType.NULL, values.getRelationFields().getFieldByIndex(5).getType());
+    }
+
+    @Test
+    public void testMixedValuesDefaultDoesNotHideIncompatibleTypes() throws Exception {
+        getStarRocksAssert().withTable("""
+                CREATE TABLE t_mixed_coercion (id INT NOT NULL, v VARCHAR(100) DEFAULT 'x')
+                DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')
+                """);
+        String date = "DATE '2024-01-01'";
+        String json = "parse_json('42')";
+        for (int[] order : new int[][] { {0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0} }) {
+            String template = "INSERT INTO t_mixed_coercion VALUES (1, %s), (2, %s), (3, %s)";
+            String[] input = {"DEFAULT", date, json};
+            String expected = (order[0] == 2 || order[0] == 0 && order[1] == 2)
+                    ? "Incompatible return types 'JSON' and 'DATE'" : "Incompatible return types 'DATE' and 'JSON'";
+            analyzeFail(template.formatted(input[order[0]], input[order[1]], input[order[2]]), expected);
+            input[1] = "CAST(" + date + " AS VARCHAR(100))";
+            input[2] = "CAST(" + json + " AS VARCHAR(100))";
+            analyzeSuccess(template.formatted(input[order[0]], input[order[1]], input[order[2]]));
+        }
+    }
+
     /**
      * An internal shadow-rewrite INSERT writes only the target rollup index via a column-subset target
      * list, so a base required (NOT NULL, no-default) column that the rollup does not carry must NOT be
@@ -128,14 +185,18 @@ public class AnalyzeInsertTest {
         Analyzer.analyze(insertStmt, getConnectContext());
     }
 
-    @Test
-    public void testInsertOverwriteWhenSchemaChange() throws Exception {
+    @ParameterizedTest
+    @EnumSource(value = OlapTable.OlapTableState.class, names = {"SCHEMA_CHANGE", "ROLLUP", "TABLET_RESHARD"})
+    public void testInsertOverwriteWhenSchemaChange(OlapTable.OlapTableState state) throws Exception {
         OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState()
                 .getLocalMetastore().getDb("test").getTable("t0");
-        table.setState(OlapTable.OlapTableState.SCHEMA_CHANGE);
-        analyzeFail("insert overwrite t0 select * from t0;",
-                "table state is SCHEMA_CHANGE, please wait to insert overwrite until table state is normal");
-        table.setState(OlapTable.OlapTableState.NORMAL);
+        table.setState(state);
+        try {
+            analyzeFail("insert overwrite t0 select * from t0;",
+                    "table state is " + state + ", please wait to insert overwrite until table state is normal");
+        } finally {
+            table.setState(OlapTable.OlapTableState.NORMAL);
+        }
     }
 
     @Test
@@ -188,15 +249,17 @@ public class AnalyzeInsertTest {
                 result = new Database();
 
                 icebergTable.getBaseSchema();
-                result = ImmutableList.of(new Column("c1", IntegerType.INT));
+                result = ImmutableList.of(new Column("c1", IntegerType.INT, true));
                 minTimes = 0;
 
                 icebergTable.getFullSchema();
-                result = ImmutableList.of(new Column("c1", IntegerType.INT));
+                result = ImmutableList.of(new Column("c1", IntegerType.INT, true));
                 minTimes = 0;
             }
         };
         analyzeSuccess("insert into iceberg_catalog.db.iceberg_tbl values (1)");
+        analyzeFail("insert into iceberg_catalog.db.iceberg_tbl values (default)",
+                "Column has no default value, column=c1");
     }
 
     @Test
@@ -237,6 +300,10 @@ public class AnalyzeInsertTest {
 
                 icebergTable.isIcebergTable();
                 result = true;
+                minTimes = 0;
+
+                icebergTable.getWriteTraits();
+                result = IcebergTable.WRITE_TRAITS;
                 minTimes = 0;
             }
         };
@@ -333,6 +400,10 @@ public class AnalyzeInsertTest {
                 result = true;
                 minTimes = 0;
 
+                icebergTable.getWriteTraits();
+                result = IcebergTable.WRITE_TRAITS;
+                minTimes = 0;
+
                 // Non-partitioned table: no partition columns at all.
                 icebergTable.getPartitionColumnNames();
                 result = Lists.newArrayList();
@@ -392,6 +463,10 @@ public class AnalyzeInsertTest {
                 result = true;
                 minTimes = 0;
 
+                icebergTable.getWriteTraits();
+                result = IcebergTable.WRITE_TRAITS;
+                minTimes = 0;
+
                 icebergTable.getPartitionColumnNames();
                 result = Lists.newArrayList("p1");
                 minTimes = 0;
@@ -448,6 +523,10 @@ public class AnalyzeInsertTest {
 
                 hiveTable.isHiveTable();
                 result = true;
+                minTimes = 0;
+
+                hiveTable.getWriteTraits();
+                result = HiveTable.WRITE_TRAITS;
                 minTimes = 0;
 
                 hiveTable.isUnPartitioned();

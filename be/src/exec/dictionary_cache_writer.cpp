@@ -14,9 +14,12 @@
 
 #include "exec/dictionary_cache_writer.h"
 
+#include "base/brpc/ref_count_closure.h"
+#include "column/vectorized_fwd.h"
 #include "common/brpc/brpc_stub_cache.h"
 #include "common/brpc_helper.h"
 #include "common/config_exec_flow_fwd.h"
+#include "common/thread/threadpool.h"
 #include "compute_env/dictionary_cache/chunk_util.h"
 #include "exec/pipeline/fragment_context.h"
 #include "exec/pipeline/fragment_context_cancel.h"

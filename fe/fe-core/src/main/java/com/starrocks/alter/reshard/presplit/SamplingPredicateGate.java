@@ -30,6 +30,7 @@ import com.starrocks.sql.analyzer.Scope;
 import com.starrocks.sql.ast.expression.ArrayExpr;
 import com.starrocks.sql.ast.expression.CastExpr;
 import com.starrocks.sql.ast.expression.CollectionElementExpr;
+import com.starrocks.sql.ast.expression.DateLiteral;
 import com.starrocks.sql.ast.expression.DecimalLiteral;
 import com.starrocks.sql.ast.expression.DictionaryGetExpr;
 import com.starrocks.sql.ast.expression.Expr;
@@ -148,7 +149,7 @@ final class SamplingPredicateGate {
             return foldInPlace(projection.clone(), context);
         }
         Expr folded = foldToLiteral(projection.clone(), context);
-        return folded == null || folded.getChild(0) instanceof NullLiteral ? null : folded;
+        return folded == null || (folded instanceof CastExpr && folded.getChild(0) instanceof NullLiteral) ? null : folded;
     }
 
     private static Expr foldInPlace(Expr expr, ConnectContext context) {
@@ -197,8 +198,12 @@ final class SamplingPredicateGate {
         }
         Expr literal = ScalarOperatorToExpr.buildExprIgnoreSlot(scalar,
                 new ScalarOperatorToExpr.FormatterContext(Maps.newHashMap()));
-        // Keep the folded type: '2026-01-01' re-parses as VARCHAR, and comparing a VARCHAR column
-        // with a VARCHAR literal is not the comparison the INSERT makes against a DATE.
+        // A date literal prints as DATE '...' / DATETIME '...' and reads back as its own type. Its type is
+        // checked as well, so a literal that does not carry the folded type keeps the cast.
+        if (literal instanceof DateLiteral && literal.getType().equals(scalar.getType())) {
+            return literal;
+        }
+        // Any other literal keeps a cast to the folded type, which its text alone may not carry.
         return new CastExpr(new TypeDef(scalar.getType()), literal);
     }
 
@@ -369,7 +374,15 @@ final class SamplingPredicateGate {
      * ({@link #restoredBy}).
      */
     static boolean literalReadBackDifferently(Expr expr, ConnectContext context) {
-        return readBackDifferently(expr, /*parent*/ null, /*childIndex*/ -1, context.getSessionVariable().getSqlMode());
+        return literalReadBackDifferently(expr, context.getSessionVariable().getSqlMode());
+    }
+
+    /**
+     * {@link #literalReadBackDifferently(Expr, ConnectContext)} for a sampler that parses in {@code sqlMode} rather than
+     * in the sql_mode a live session holds now.
+     */
+    static boolean literalReadBackDifferently(Expr expr, long sqlMode) {
+        return readBackDifferently(expr, /*parent*/ null, /*childIndex*/ -1, sqlMode);
     }
 
     private static boolean readBackDifferently(Expr expr, Expr parent, int childIndex, long sqlMode) {
@@ -454,9 +467,19 @@ final class SamplingPredicateGate {
      * Renders the predicate to re-parseable SQL.
      *
      * <p>Callers should only invoke this after {@link #isDeterministicAndSafe} has returned
-     * {@code true}.
+     * {@code true}. No caller hands it a column name holding a backtick
+     * ({@link #readsBackAsAnotherName}).
      */
     static String toSql(Expr wherePredicate) {
         return AstToSQLBuilder.toSQL(wherePredicate);
+    }
+
+    /**
+     * Whether {@code columnName} cannot be spelled in the SQL the sampler re-parses. The parser drops every
+     * backtick of a quoted identifier, doubled or not, so a name holding one would bind to another column or
+     * to none. A route declines a column whose name this accepts instead of rendering it.
+     */
+    static boolean readsBackAsAnotherName(String columnName) {
+        return columnName.indexOf('`') >= 0;
     }
 }

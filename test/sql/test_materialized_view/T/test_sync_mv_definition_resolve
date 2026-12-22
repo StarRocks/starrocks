@@ -1,0 +1,63 @@
+-- name: test_sync_mv_definition_resolve
+-- A synchronous MV computes its columns as its CREATE statement means them, whatever the session that loads the
+-- table: with the sql_mode the statement was parsed with, in DECIMAL where the statement computes in DECIMAL, and
+-- with struct fields projected. An ALTER of the base table that would change what the MV computes is rejected,
+-- and the MV stays active.
+create database db_${uuid0};
+use db_${uuid0};
+create table t (k int, dt datetime, d decimal(10, 4), s varchar(20), c smallint, st struct<a int, b varchar(10)> not null) duplicate key(k) distributed by hash(k) buckets 1 properties('replication_num' = '1');
+-- The MV builds compute this row.
+insert into t values (1, '2024-03-05 10:20:30', 1.238, 'a', 7, row(1, 'p'));
+-- || concatenates under PIPES_AS_CONCAT. The session goes back to the default sql_mode once the MV is built.
+set sql_mode = 'PIPES_AS_CONCAT';
+create materialized view mv_expr as select k, date_trunc('day', dt) as dt_day, round(d, 2) as d_round, truncate(d, 2) as d_trunc, s || 'x' as s_x, c + 1 as c_inc from t;
+function: wait_materialized_view_finish()
+set sql_mode = 'ONLY_FULL_GROUP_BY';
+create materialized view mv_struct as select k, st.a as sa from t;
+function: wait_materialized_view_finish()
+-- The load computes this row.
+insert into t values (2, '2024-03-06 23:59:59', 0.29, 'bc', -3, row(null, 'q'));
+-- truncate(0.29, 2) is 0.29 in DECIMAL (0.28 in DOUBLE), and s || 'x' is still a concatenation.
+[ORDER]select k, mv_dt_day, mv_d_round, mv_d_trunc, mv_s_x, mv_c_inc from mv_expr [_SYNC_MV_] order by k;
+-- The MV holds the field values, NULL too although the struct is NOT NULL.
+[ORDER]select * from mv_struct [_SYNC_MV_] order by k;
+-- Queries on the base table still read the field by its name.
+[ORDER]select k, st.a from t where st.a is null or st.a > 0 order by k;
+-- c + 1 would become BIGINT.
+alter table t modify column c int;
+-- c + 1 reads c.
+alter table t rename column c to c2;
+-- A base column named like a derived column would hide it.
+alter table t add column mv_s_x varchar(20);
+show materialized views like 'mv_expr';
+show materialized views like 'mv_struct';
+
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_sync_mv_definition_resolve_multi_fe @multi_fe
+-- Another FE replays the CREATE, a schema change of the base table and a load, and analyzes the definition with
+-- the sql_mode recorded at CREATE, so the MV is usable there too: the other FE plans a [_SYNC_MV_] read itself and
+-- rejects it unless the MV is usable on that FE. SHOW MATERIALIZED VIEWS is answered by the leader from any FE.
+create database db_${uuid0};
+use db_${uuid0};
+create table t (k int, d decimal(10, 4), s varchar(20), c smallint, w int) duplicate key(k) distributed by hash(k) buckets 1 properties('replication_num' = '1');
+set sql_mode = 'PIPES_AS_CONCAT';
+create materialized view mv_expr as select k, truncate(d, 2) as d_trunc, s || 'x' as s_x, c + 1 as c_inc from t;
+function: wait_materialized_view_finish()
+set sql_mode = 'ONLY_FULL_GROUP_BY';
+-- The MV does not read w.
+alter table t drop column w;
+[UC]function: wait_alter_table_finish()
+insert into t values (1, 0.29, 'a', 7), (2, 1.238, 'bc', -3);
+-- Once, after the setup: let the other FE replay the CREATE, the schema change and the load.
+other_fe: sync;
+other_fe: [ORDER]select k, mv_d_trunc, mv_s_x, mv_c_inc from mv_expr [_SYNC_MV_] order by k;
+[ORDER]select k, mv_d_trunc, mv_s_x, mv_c_inc from mv_expr [_SYNC_MV_] order by k;
+other_fe: show materialized views like 'mv_expr';
+show materialized views like 'mv_expr';
+
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP

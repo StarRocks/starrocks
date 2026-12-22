@@ -20,6 +20,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -27,6 +28,7 @@
 #include <vector>
 
 #include "base/string/string_parser.hpp"
+#include "column/column_helper.h"
 #include "column/flat_json/flat_json_internal.h"
 #include "column/json_column.h"
 #include "column/nullable_column.h"
@@ -107,8 +109,20 @@ static BigintRange bigint_range_of(const Column& sub) {
 // The layout derived from sub-columns is read by casting each source sub-column to the derived type, so the
 // derived type must hold every source value exactly; dfs_keep_numbers_exact() checks that from the value range
 // of the path. A LARGEINT sub-column only exists for values past INT64_MAX; a BIGINT sub-column contributes its
-// value range, or the whole BIGINT range when it is unknown.
-static void add_flat_sub_column(JsonFlatPath* leaf, LogicalType type, uint64_t hits, const BigintRange& range) {
+// value range, or the whole BIGINT range when it is unknown. A JSON sub-column with value stats contributes
+// what deriving from its values would have found; without them it leaves the path JSON.
+static void add_flat_sub_column(JsonFlatPath* leaf, LogicalType type, uint64_t hits, const BigintRange& range,
+                                const flat_json::JsonValueStats* stats) {
+    if (type == LogicalType::TYPE_JSON && stats != nullptr) {
+        leaf->json_type &= stats->json_type;
+        leaf->max_uint = std::max(leaf->max_uint, stats->max_uint);
+        leaf->min_int = std::min(leaf->min_int, stats->min_int);
+        leaf->hits += hits;
+        // A NULL row holds no value at the path, as a row without it in a typed sub-column.
+        const uint64_t non_base = stats->values - std::min(stats->values, stats->base_type_count);
+        leaf->flat_base_type_hits += hits - std::min(hits, non_base);
+        return;
+    }
     leaf->json_type &= flat_json::LOGICAL_TYPE_TO_JSON_BITS.at(type);
     if (type == LogicalType::TYPE_LARGEINT) {
         leaf->max_uint = std::numeric_limits<uint64_t>::max();
@@ -157,6 +171,25 @@ StatusOr<size_t> JsonPathDeriver::check_null_factor(const std::vector<const Colu
     if (null_count > total_rows * _max_json_null_factor) {
         VLOG(8) << "flat json, null_count[" << null_count << "], row[" << total_rows
                 << "], null_factor: " << _max_json_null_factor;
+        // Record WHY, so that the caller can report it: the returned status is swallowed by
+        // derived(), and what the caller used to see -- an empty path list -- is indistinguishable
+        // from "these documents had nothing worth extracting", which is deliberately silent.
+        //
+        // But only when the decision is worth reporting. A column in which EVERY row is NULL has
+        // genuinely nothing to flatten, so declining it is not a decision the user would want to
+        // hear about; reporting it would put a line in the log on every flush of any JSON column
+        // that is simply not populated yet. The interesting case is the one in between: real
+        // documents are there, and the threshold is the only thing keeping them from being
+        // flattened.
+        //
+        // Counts and a config value only -- see JsonPathDeriver::declined_reason(): this message is
+        // logged verbatim and must never carry document content.
+        if (null_count < total_rows) {
+            _declined_reason = Status::InternalError(
+                    fmt::format("too many NULL rows to flatten: {} of {} rows are NULL, which is above "
+                                "json_flat_null_factor {}",
+                                null_count, total_rows, _max_json_null_factor));
+        }
         return Status::InternalError("json flat null factor too high");
     }
 
@@ -200,9 +233,12 @@ void JsonPathDeriver::derived(const std::vector<const Column*>& json_datas) {
     DCHECK(_path_root == nullptr);
 
     if (json_datas.empty()) {
+        // No input at all, so there is nothing to say about it: leave _declined_reason OK.
         return;
     }
 
+    // check_null_factor() has already recorded the reason in _declined_reason when the decision it
+    // took is one the caller should report; the status itself only says whether to stop here.
     auto res = check_null_factor(json_datas);
     if (!res.ok()) {
         return;
@@ -223,6 +259,19 @@ void JsonPathDeriver::derived(const std::vector<const Column*>& json_datas) {
     }
 
     _finalize();
+    // Flat inputs (a compaction's chunks) are read into the layout by whole sub-columns: leave a path that one of them
+    // holds a prefix of, or a path below, to the remain. Whole-JSON inputs fit any layout.
+    std::vector<std::pair<std::set<std::string>, bool>> flat_layouts;
+    for (const auto* col : json_datas) {
+        const auto* json_col = down_cast<const JsonColumn*>(ColumnHelper::get_data_column(col));
+        if (json_col->is_flat_json()) {
+            const auto& paths = json_col->flat_column_paths();
+            flat_layouts.emplace_back(std::set<std::string>(paths.begin(), paths.end()), json_col->has_remain());
+        }
+    }
+    if (!flat_layouts.empty()) {
+        _keep_readable_paths(flat_layouts, false);
+    }
 }
 
 JsonFlatPath* JsonPathDeriver::_normalize_exists_path(const std::string_view& path, JsonFlatPath* root, uint64_t hits) {
@@ -254,6 +303,8 @@ void JsonPathDeriver::derived(const std::vector<const ColumnReader*>& json_reade
 
     _path_root = std::make_shared<JsonFlatPath>();
     _total_rows = 0;
+    // The sub-column paths of each input, and whether it has a remain column.
+    std::vector<std::pair<std::set<std::string>, bool>> input_layouts;
 
     // extract flat paths
     for (const auto& reader : json_readers) {
@@ -261,21 +312,94 @@ void JsonPathDeriver::derived(const std::vector<const ColumnReader*>& json_reade
         DCHECK(!reader->sub_readers()->empty());
         _total_rows += reader->num_rows();
 
-        int start = reader->is_nullable() ? 1 : 0;
-        int end = reader->has_remain_json() ? reader->sub_readers()->size() - 1 : reader->sub_readers()->size();
+        auto [start, end] = reader->user_sub_reader_range();
         _has_remain |= reader->has_remain_json();
+        auto& [input_paths, input_remain] = input_layouts.emplace_back();
+        input_remain = reader->has_remain_json();
         for (size_t i = start; i < end; i++) {
             const auto& sub = (*reader->sub_readers())[i];
+            input_paths.emplace(sub->name());
             // compaction only extract common leaf, extract parent node need more compute on remain, it's bad performance
             auto leaf = _normalize_exists_path(sub->name(), _path_root.get(), 0);
+            std::optional<flat_json::JsonValueStats> stats;
+            if (const auto* pb = sub->json_value_stats(); pb != nullptr) {
+                stats.emplace();
+                // Bits a writer of another version stored may not be a value of the type lattice; read those as JSON.
+                const uint32_t bits = pb->json_type();
+                stats->json_type =
+                        bits <= 31 && flat_json::JSON_BITS_TO_LOGICAL_TYPE.contains(static_cast<uint8_t>(bits))
+                                ? static_cast<uint8_t>(bits)
+                                : flat_json::JSON_BASE_TYPE_BITS;
+                stats->values = pb->values();
+                stats->base_type_count = pb->base_type_count();
+                stats->max_uint = pb->max_uint();
+                stats->min_int = pb->min_int();
+            }
             add_flat_sub_column(
                     leaf, sub->column_type(), reader->num_rows(),
-                    sub->column_type() == LogicalType::TYPE_BIGINT ? bigint_range_of(sub.get()) : std::nullopt);
+                    sub->column_type() == LogicalType::TYPE_BIGINT ? bigint_range_of(sub.get()) : std::nullopt,
+                    stats.has_value() ? &*stats : nullptr);
         }
     }
 
-    _min_json_sparsity_factory = 1; // only extract common schema
+    if (!config::enable_compaction_flat_json_partial_paths) {
+        _min_json_sparsity_factory = 1; // only extract common schema
+        _finalize();
+        return;
+    }
+    // Keep a path that enough rows hold as a sub-column, as a load does, not only the paths every input holds as
+    // one: a key that one input keeps in its remain, or lacks (a key added later), would otherwise go to the
+    // remain of the output, and no later compaction derived from metadata could flatten it again.
     _finalize();
+    _keep_readable_paths(input_layouts, true);
+}
+
+void JsonPathDeriver::_keep_readable_paths(const std::vector<std::pair<std::set<std::string>, bool>>& input_layouts,
+                                           bool type_from_remain) {
+    std::vector<std::string> paths;
+    std::vector<LogicalType> types;
+    bool dropped = false;
+    for (size_t i = 0; i < _paths.size(); i++) {
+        const std::string& path = _paths[i];
+        bool readable = true;
+        bool from_remain = false;
+        for (const auto& [input_paths, input_remain] : input_layouts) {
+            if (input_paths.contains(path)) {
+                continue;
+            }
+            // An input that holds a prefix of the path, or a path below it, as a sub-column cannot be read into
+            // this path (HyperJsonTransformer maps whole sub-columns); leave the path to the remain.
+            auto below = input_paths.lower_bound(path + ".");
+            if (below != input_paths.end() && below->starts_with(path + ".")) {
+                readable = false;
+                break;
+            }
+            for (size_t dot = path.find('.'); dot != std::string::npos; dot = path.find('.', dot + 1)) {
+                if (input_paths.contains(path.substr(0, dot))) {
+                    readable = false;
+                    break;
+                }
+            }
+            if (!readable) {
+                break;
+            }
+            // Otherwise the input's value is in its remain, of any type, or absent.
+            from_remain |= input_remain;
+        }
+        if (!readable) {
+            _has_remain = true;
+            dropped = true;
+            continue;
+        }
+        paths.emplace_back(path);
+        types.emplace_back(type_from_remain && from_remain ? LogicalType::TYPE_JSON : _types[i]);
+    }
+    _paths = std::move(paths);
+    _types = std::move(types);
+    if (dropped) {
+        // The remain filter was built for the paths before; without it a reader always reads the remain.
+        _remain_filter.reset();
+    }
 }
 
 void JsonPathDeriver::_derived_on_flat_json(const std::vector<const Column*>& json_datas) {
@@ -302,9 +426,15 @@ void JsonPathDeriver::_derived_on_flat_json(const std::vector<const Column*>& js
 
         for (size_t i = 0; i < paths.size(); i++) {
             auto leaf = _normalize_exists_path(paths[i], _path_root.get(), hits);
-            add_flat_sub_column(leaf, types[i], hits,
-                                types[i] == LogicalType::TYPE_BIGINT ? bigint_range_of(*json_col->get_flat_field(i))
-                                                                     : std::nullopt);
+            std::optional<flat_json::JsonValueStats> stats;
+            if (types[i] == LogicalType::TYPE_JSON) {
+                stats.emplace();
+                stats->update(*json_col->get_flat_field(i));
+            }
+            add_flat_sub_column(
+                    leaf, types[i], hits,
+                    types[i] == LogicalType::TYPE_BIGINT ? bigint_range_of(*json_col->get_flat_field(i)) : std::nullopt,
+                    stats.has_value() ? &*stats : nullptr);
         }
     }
 }
@@ -339,10 +469,12 @@ void JsonPathDeriver::_derived(const Column* col, size_t mark_row) {
         JsonValue* json = json_col->get_object(i);
         auto vslice = json->to_vslice();
 
-        if (vslice.isNull() || vslice.isNone()) {
+        if (vslice.isNone()) {
             continue;
         }
 
+        // A top-level JSON null has no extractable keys, but still needs remain to preserve its
+        // value. SQL NULL rows and internal None placeholders are handled separately above.
         if (vslice.isEmptyObject() || !vslice.isObject()) {
             _has_remain = true;
             continue;
@@ -442,6 +574,9 @@ size_t JsonPathDeriver::_drop_singleton_paths(JsonFlatPath* node, size_t current
             _add_remain_key(iter->first);
             _add_remain_subtree(child);
             node->remain = true;
+            // Unlike a path _clean_sparsity_path drops, this one can still reach the sparsity threshold if it
+            // shows up again; it then comes back without the values seen so far. See _visit_json_paths().
+            node->partial_children = true;
             iter = node->children.erase(iter);
             dropped++;
         } else {
@@ -482,6 +617,13 @@ void JsonPathDeriver::_visit_json_paths(const vpack::Slice& value, JsonFlatPath*
             }
             iter = root->children.emplace(k, std::make_unique<JsonFlatPath>()).first;
             _num_nodes++;
+            if (root->partial_children) {
+                // This may be a path _drop_singleton_paths() dropped. Its stats miss the values seen before, and
+                // JsonFlattener writes a value its column type cannot hold as NULL without keeping it in the
+                // remain, so a type taken from the later values alone would lose the earlier ones: type it JSON.
+                iter->second->partial_children = true;
+                iter->second->json_type = flat_json::JSON_BASE_TYPE_BITS;
+            }
         }
         auto child = iter->second.get();
         child->hits++;
@@ -559,6 +701,25 @@ static void dfs_mark_remain(JsonFlatPath* node) {
     }
 }
 
+// A flat JSON sub-column is addressed by a PATH STRING whose levels are joined with '.', and a key
+// that carries the separator itself is wrapped in quotes (the FE wraps it, see
+// SubfieldAccessPathNormalizer.formatJsonPath) and unwrapped again by JsonFlatPath::split_path().
+// A key whose own text is already quote-wrapped, or that opens a quote it never closes, therefore
+// builds a path string that split_path() reads back as a DIFFERENT key: the tree the flattener walks
+// would be keyed by that other name, the raw key would never be found in it, and its value would be
+// dropped on write. So extract a key only if its path string survives the round trip, in both the
+// positions a level can take: alone as the last level, and followed by the separator of a descendant.
+static bool key_survives_path_round_trip(const std::string_view& key) {
+    auto [leaf_key, leaf_next] = JsonFlatPath::split_path(key);
+    if (leaf_key != key || !leaf_next.empty()) {
+        return false;
+    }
+    // the descendant name is arbitrary, split_path() only has to find the separator in front of it
+    const std::string as_level = std::string(key) + ".probe";
+    auto [level_key, level_next] = JsonFlatPath::split_path(as_level);
+    return level_key == key && level_next == "probe";
+}
+
 // why dfs? because need compute parent isn't extract base on bottom-up, stack is not suitable
 uint32_t JsonPathDeriver::_dfs_finalize(JsonFlatPath* node, const std::string& absolute_path,
                                         std::vector<std::pair<JsonFlatPath*, std::string>>* hit_leaf) {
@@ -585,13 +746,15 @@ uint32_t JsonPathDeriver::_dfs_finalize(JsonFlatPath* node, const std::string& a
 
     uint32_t flat_count = 0;
     for (auto& [key, child] : node->children) {
-        if (!key.empty() && key.find('.') == std::string::npos) {
+        if (!key.empty() && key.find('.') == std::string::npos && key_survives_path_round_trip(key)) {
             // ignore empty key/quote key, it's can't handle in SQL
             // why not support `.` in key?
             // FE will add `"`. e.g: `a.b` -> `"a.b"`, in binary `\"a.b\"`
             // but BE is hard to handle `"`, because vpackjson don't add escape for `"` and `\`
             // input string `a\"b` -> in binary `a\\\"b` -> vpack json binary `a\"b`
             // it's take us can't identify `"` and `\` corrently
+            // the quote half of that is key_survives_path_round_trip(): a key that split_path() hands
+            // back as another key can't be addressed by the path string built from it here
             std::string abs_path = fmt::format("{}.{}", absolute_path, key);
             flat_count += _dfs_finalize(child.get(), abs_path, hit_leaf);
         } else {

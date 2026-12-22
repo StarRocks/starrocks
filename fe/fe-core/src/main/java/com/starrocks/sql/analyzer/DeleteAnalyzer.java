@@ -20,11 +20,15 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.catalog.TableOperation;
 import com.starrocks.common.Config;
+import com.starrocks.common.ErrorCode;
+import com.starrocks.common.ErrorReport;
 import com.starrocks.common.FeConstants;
+import com.starrocks.connector.paimon.PaimonUtils;
 import com.starrocks.load.Load;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.DeleteStmt;
@@ -53,13 +57,16 @@ import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.ast.expression.VariableExpr;
 import com.starrocks.sql.common.MetaUtils;
+import com.starrocks.sql.common.TypeManager;
 import com.starrocks.type.IntegerType;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.paimon.CoreOptions;
 import org.jetbrains.annotations.NotNull;
 
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 public class DeleteAnalyzer {
     private static final Logger LOG = LogManager.getLogger(DeleteAnalyzer.class);
@@ -238,12 +245,6 @@ public class DeleteAnalyzer {
             throw new SemanticException("Delete for Iceberg table do not support specifying partitions",
                     deleteStatement.getPartitionNames().getPos());
         }
-        if (deleteStatement.getUsingRelations() != null) {
-            throw new SemanticException("Delete for Iceberg table do not support `using` clause");
-        }
-        if (deleteStatement.getCommonTableExpressions() != null) {
-            throw new SemanticException("Delete for Iceberg table do not support `with` clause");
-        }
 
         TableName tableName = TableName.fromTableRef(deleteStatement.getTableRef());
         // Create select list: SELECT _file, _pos, partition_col1, partition_col2, ...
@@ -265,13 +266,27 @@ public class DeleteAnalyzer {
 
         // Create table relation with WHERE predicate
         TableRelation tableRelation = new TableRelation(tableName);
+        AnalyzerUtils.setIcebergWriteBranch(tableRelation, table, deleteStatement.getTargetBranch());
+        Relation relation = tableRelation;
+        if (deleteStatement.getUsingRelations() != null) {
+            List<Relation> usingRelations = deleteStatement.getUsingRelations();
+            for (int i = 0; i < usingRelations.size(); i++) {
+                relation = new JoinRelation(null, relation, usingRelations.get(i), null,
+                        deleteStatement.isLateralUsingRelation(i));
+            }
+            // a row joined to several USING rows must be deleted once, or the delete file counts it twice
+            selectList.setIsDistinct(true);
+        }
         SelectRelation selectRelation = new SelectRelation(
                 selectList,
-                tableRelation,
+                relation,
                 deleteStatement.getWherePredicate(),
                 null,
                 null
         );
+        if (deleteStatement.getCommonTableExpressions() != null) {
+            deleteStatement.getCommonTableExpressions().forEach(selectRelation::addCTERelation);
+        }
 
         // Create query statement
         QueryStatement queryStatement = new QueryStatement(selectRelation);
@@ -279,6 +294,60 @@ public class DeleteAnalyzer {
 
         // Analyze the query statement
         new QueryAnalyzer(session).analyze(queryStatement);
+        deleteStatement.setQueryStatement(queryStatement);
+    }
+
+    private static void analyzePaimonTable(DeleteStmt deleteStatement, PaimonTable paimonTable,
+                                           ConnectContext session) {
+        PaimonTable writeTarget = PaimonUtils.prepareDmlWriteTarget(
+                paimonTable, session, deleteStatement.getTargetBranch(), "DELETE");
+        if (writeTarget.getPrimaryKeyColumnNames().isEmpty()) {
+            throw new SemanticException("Paimon DELETE is only supported for primary-key tables");
+        }
+        if (new CoreOptions(writeTarget.getNativeTable().options()).ignoreDelete()) {
+            throw new SemanticException("Paimon DELETE is not supported when table option 'ignore-delete' is true");
+        }
+        if (deleteStatement.getPartitionNames() != null) {
+            throw new SemanticException("Delete for Paimon table does not support specifying partitions",
+                    deleteStatement.getPartitionNames().getPos());
+        }
+        if (deleteStatement.getUsingRelations() != null) {
+            throw new SemanticException("Delete for Paimon table does not support `using` clause");
+        }
+        if (deleteStatement.getCommonTableExpressions() != null) {
+            throw new SemanticException("Delete for Paimon table does not support `with` clause");
+        }
+
+        TableName tableName = TableName.fromTableRef(deleteStatement.getTableRef());
+        List<Column> targetColumns = writeTarget.getFullSchema();
+        SelectList selectList = new SelectList();
+        for (Column col : targetColumns) {
+            selectList.addItem(new SelectListItem(new SlotRef(tableName, col.getName()), col.getName()));
+        }
+
+        TableRelation tableRelation = new TableRelation(tableName);
+        tableRelation.setTable(writeTarget);
+        SelectRelation selectRelation = new SelectRelation(
+                selectList,
+                tableRelation,
+                deleteStatement.getWherePredicate(),
+                null,
+                null
+        );
+        QueryStatement queryStatement = new QueryStatement(selectRelation);
+        queryStatement.setIsExplain(deleteStatement.isExplain(), deleteStatement.getExplainLevel());
+        new QueryAnalyzer(session).analyze(queryStatement);
+
+        List<Expr> outputExprs = queryStatement.getQueryRelation().getOutputExpression();
+        List<Expr> castOutputExprs = Lists.newArrayListWithCapacity(targetColumns.size());
+        for (int i = 0; i < targetColumns.size(); i++) {
+            castOutputExprs.add(TypeManager.addCastExpr(outputExprs.get(i), targetColumns.get(i).getType()));
+        }
+        ((SelectRelation) queryStatement.getQueryRelation()).setOutputExpr(castOutputExprs);
+        ((SelectRelation) queryStatement.getQueryRelation()).setColumnOutputNames(
+                targetColumns.stream().map(Column::getName).collect(Collectors.toList()));
+
+        deleteStatement.setTable(writeTarget);
         deleteStatement.setQueryStatement(queryStatement);
     }
 
@@ -297,6 +366,16 @@ public class DeleteAnalyzer {
             return;
         }
 
+        // Handle Paimon table delete
+        if (table instanceof PaimonTable paimonTable) {
+            analyzePaimonTable(deleteStatement, paimonTable, session);
+            return;
+        }
+
+        if (deleteStatement.getTargetBranch() != null) {
+            throw new SemanticException("Only an Iceberg table can be written on a branch");
+        }
+
         if (table instanceof MaterializedView) {
             String msg = String.format("The data of '%s' cannot be deleted because it is a materialized view," +
                     "and the data of materialized view must be consistent with the base table.", tableName.getTbl());
@@ -304,6 +383,12 @@ public class DeleteAnalyzer {
         }
 
         if (!(table instanceof OlapTable && ((OlapTable) table).getKeysType() == KeysType.PRIMARY_KEYS)) {
+            // Such a DELETE runs as a DeleteMgr job that begins and commits a transaction of its own. Inside an
+            // explicit transaction it would take effect at once, and ROLLBACK could not undo it.
+            if (session.getTxnId() != 0) {
+                ErrorReport.reportSemanticException(
+                        ErrorCode.ERR_EXPLICIT_TXN_DELETE_ON_NON_PRIMARY_KEY_TABLE, table.getName());
+            }
             if (table instanceof OlapTable && Config.enable_non_primary_key_delete_warning) {
                 deleteStatement.setOkInfoMessage(buildNonPrimaryKeyDeleteInfo((OlapTable) table));
             }
@@ -338,8 +423,10 @@ public class DeleteAnalyzer {
 
         Relation relation = new TableRelation(tableName);
         if (deleteStatement.getUsingRelations() != null) {
-            for (Relation r : deleteStatement.getUsingRelations()) {
-                relation = new JoinRelation(null, relation, r, null, false);
+            List<Relation> usingRelations = deleteStatement.getUsingRelations();
+            for (int i = 0; i < usingRelations.size(); i++) {
+                relation = new JoinRelation(null, relation, usingRelations.get(i), null,
+                        deleteStatement.isLateralUsingRelation(i));
             }
         }
         SelectRelation selectRelation =

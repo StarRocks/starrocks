@@ -15,6 +15,7 @@
 package com.starrocks.planner;
 
 import com.starrocks.catalog.MaterializedView;
+import com.starrocks.catalog.OlapTable;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.ParseNode;
@@ -51,6 +52,19 @@ public class MaterializedViewTextBasedRewriteTest extends MaterializedViewTestBa
                 " tag_id int" +
                 ")  partition by range (time) (partition p1 values less than MAXVALUE) " +
                 "   distributed by hash(time)");
+    }
+
+    @Test
+    public void testTextMatchRewriteKeepsTabletAndReplicaHints() {
+        // RB-1181: the query text compared with the MV's defining query does not carry TABLET (...) / REPLICA (...)
+        // hints, so a hinted query was answered from an MV on the whole table and read every tablet.
+        String mv = "select user_id, time, user_name, tag_id from user_tags";
+        testRewriteOK(mv, mv);
+        OlapTable table = (OlapTable) getTable(MATERIALIZED_DB_NAME, "user_tags");
+        long tabletId = table.getAllPhysicalPartitions().iterator().next().getLatestBaseIndex().getTablets().get(0).getId();
+        testRewriteFail(mv, "select user_id, time, user_name, tag_id from user_tags TABLET (" + tabletId + ")")
+                .contains("tabletRatio=1/");
+        testRewriteFail(mv, "select user_id, time, user_name, tag_id from user_tags TABLET (" + tabletId + ") t");
     }
 
     @Test
@@ -360,6 +374,38 @@ public class MaterializedViewTextBasedRewriteTest extends MaterializedViewTestBa
         String query = String.format("with cte1 as (select * from (%s) as t) select user_id, count(time) " +
                 "  from cte1 as t group by user_id limit 3;", mv);
         testRewriteOK(mv, query);
+    }
+
+    @Test
+    public void testTextMatchRewriteWithCteBody() {
+        String mv = "select user_id, time from user_tags where tag_id = 1 " +
+                "union all " +
+                "select user_id, time from user_tags where tag_id = 2";
+        {
+            // single reference, inlined CTE
+            String query = String.format("with events as (%s) select user_id, count(*) from events group by user_id", mv);
+            testRewriteOK(mv, query).notContain("TABLE: user_tags");
+        }
+        {
+            // multiple references, CTE may be reused
+            String query = String.format("with events as (%s) " +
+                    "select user_id, count(*) from events group by user_id " +
+                    "union all " +
+                    "select user_id, count(*) from events where user_id > 10 group by user_id", mv);
+            testRewriteOK(mv, query).notContain("TABLE: user_tags");
+        }
+        {
+            // forced CTE producer
+            String query = String.format("with events as (%s) [materialized] " +
+                    "select user_id, count(*) from events group by user_id", mv);
+            testRewriteOK(mv, query).notContain("TABLE: user_tags");
+        }
+        {
+            // CTE body differs from mv definition
+            String query = String.format("with events as (%s and user_id > 1) " +
+                    "select user_id, count(*) from events group by user_id", mv);
+            testRewriteNonmatch(mv, query);
+        }
     }
 
     @Test

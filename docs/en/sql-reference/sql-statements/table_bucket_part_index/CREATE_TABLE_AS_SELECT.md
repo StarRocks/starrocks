@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 keywords: ['CTAS']
 description: "CREATE TABLE AS SELECT (CTAS) creates a new table and populates it with query results, supporting synchronous and asynchronous modes."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # CREATE TABLE AS SELECT
@@ -61,9 +62,9 @@ You can submit an asynchronous CTAS task using [SUBMIT TASK](../loading_unloadin
 
 ## Usage notes
 
-- The CTAS statement can only create a new table that meets the following requirements:
-  - `ENGINE` is `OLAP`.
+- Paimon CTAS is supported from v4.2.1 onwards. For Paimon CTAS, use a Paimon catalog for the target table. StarRocks rejects a Unified Catalog target before creating the table. If you omit the catalog or database from the target name, StarRocks uses the session's current catalog or database. See [Paimon CTAS](../../../data_source/catalog/paimon_catalog.md#create-table-as-select) for supported options and failure behavior.
 
+- The following defaults apply to OLAP targets.
   - The table is a Duplicate Key table by default. You can also specify it as a Primary Key table in `key_desc`.
 
   - The sort keys are the first three columns, and the storage space of the data types of these three columns does not exceed 36 bytes.
@@ -255,4 +256,18 @@ Query the new table when the state of the TaskRun is `SUCCESS`.
 
 ```SQL
 SELECT * FROM order_statistics;
+```
+
+### Experimental native GEO columns
+
+On an isolated shared-nothing or shared-data test cluster, set [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) to `true` before starting the FE. Native GEO CTAS supports nullable scalar `GEOGRAPHY` and `GEOMETRY` value columns in permanent internal OLAP `DUPLICATE KEY` tables. Put a supported key column first and keep GEO columns out of keys, partitioning, and distribution.
+
+```sql
+CREATE TABLE places
+DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ('replication_num' = '1')
+AS SELECT 1 AS id,
+          ST_GeogFromText('POINT (1 2)') AS location,
+          ST_GeomFromText('POINT (3 4)', 'EPSG:3857') AS shape;
 ```

@@ -801,12 +801,6 @@ build_brpc() {
 
     check_if_source_exist "${BRPC_SOURCE}"
     cd "${TP_SOURCE_DIR}/${BRPC_SOURCE}"
-    if ! grep -q "Force C++17 for glog 0.7.1 compatibility on macOS" CMakeLists.txt; then
-        perl -0pi -e 's/set\(CMAKE_CXX_STANDARD_REQUIRED ON\)/set(CMAKE_CXX_STANDARD_REQUIRED ON)\n\n# Force C++17 for glog 0.7.1 compatibility on macOS\nset(CMAKE_CXX_STANDARD 17)\nset(CMAKE_CXX_STANDARD_REQUIRED ON)/' CMakeLists.txt
-    fi
-    if ! grep -q "Respect caller-provided OpenSSL root on macOS" CMakeLists.txt; then
-        perl -0pi -e 's/if\(CMAKE_SYSTEM_NAME STREQUAL "Darwin"\)\n        set\(OPENSSL_ROOT_DIR\n            "\/usr\/local\/opt\/openssl" # Homebrew installed OpenSSL\n        \)\n    endif\(\)/if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND NOT OPENSSL_ROOT_DIR)\n        # Respect caller-provided OpenSSL root on macOS.\n        set(OPENSSL_ROOT_DIR\n            "\/usr\/local\/opt\/openssl" # Homebrew installed OpenSSL\n        )\n    endif()/' CMakeLists.txt
-    fi
 
     local old_path="${PATH}"
     local old_pkg_config_path="${PKG_CONFIG_PATH:-}"
@@ -830,12 +824,15 @@ build_brpc() {
     brpc_c_flags="$(append_flags "${brpc_c_flags}" "${CFLAGS}")"
     brpc_linker_flags="$(append_flags "${brpc_linker_flags}" "${LDFLAGS:-}")"
 
+    # With protobuf 3.x brpc defaults to C++14. Build it as C++17 like the Linux build, for
+    # glog 0.7.1 and because butil::optional is std::optional only under C++17.
     "${CMAKE_CMD}" .. \
         -G "${CMAKE_GENERATOR}" \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
         -DCMAKE_INSTALL_LIBDIR=lib \
         -DCMAKE_PREFIX_PATH="${TP_INSTALL_DIR}" \
+        -DCMAKE_CXX_STANDARD=17 \
         -DCMAKE_CXX_FLAGS="${brpc_cxx_flags}" \
         -DCMAKE_C_FLAGS="${brpc_c_flags}" \
         -DCMAKE_EXE_LINKER_FLAGS="${brpc_linker_flags}" \
@@ -1902,8 +1899,13 @@ build_formula_flatbuffers() {
 }
 
 build_brotli() {
+    local brotli_version="${BROTLI_SOURCE#brotli-}"
     if [[ -f "${TP_INSTALL_DIR}/lib/libbrotlicommon.a" &&
-          -f "${TP_INCLUDE_DIR}/brotli/decode.h" ]]; then
+          ! -L "${TP_INSTALL_DIR}/lib/libbrotlicommon.a" &&
+          -f "${TP_INCLUDE_DIR}/brotli/decode.h" &&
+          ! -L "${TP_INCLUDE_DIR}/brotli/decode.h" &&
+          -f "${TP_INSTALL_DIR}/lib/pkgconfig/libbrotlidec.pc" ]] &&
+       grep -qx "Version: ${brotli_version}" "${TP_INSTALL_DIR}/lib/pkgconfig/libbrotlidec.pc"; then
         return 0
     fi
 
@@ -1917,30 +1919,25 @@ build_brotli() {
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
         -DCMAKE_INSTALL_LIBDIR=lib \
-        -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DBROTLI_DISABLE_TESTS=ON \
+        -DBROTLI_BUNDLED_MODE=OFF
     "${BUILD_SYSTEM}" -j "${PARALLEL}"
+    rm -rf "${TP_INCLUDE_DIR}/brotli"
+    rm -f "${TP_INSTALL_DIR}/lib64/libbrotli"*.a "${TP_INSTALL_DIR}/lib64/libbrotli"*.dylib \
+          "${TP_INSTALL_DIR}/lib/libbrotli"*.a "${TP_INSTALL_DIR}/lib/libbrotli"*.dylib
     "${BUILD_SYSTEM}" install
-    for lib in brotlienc brotlidec brotlicommon; do
-        if [[ -f "${TP_INSTALL_DIR}/lib/lib${lib}-static.a" ]]; then
-            mv -f "${TP_INSTALL_DIR}/lib/lib${lib}-static.a" "${TP_INSTALL_DIR}/lib/lib${lib}.a"
-        fi
-    done
+    safe_remove_glob "${TP_INSTALL_DIR}/lib64/libbrotli"*.dylib
     safe_remove_glob "${TP_INSTALL_DIR}/lib/libbrotli"*.dylib
     sync_lib64_links
 }
 
 build_formula_brotli() {
-    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
-        build_brotli
-        return 0
-    fi
-
-    ensure_formula brotli
-    local prefix
-    prefix="$(formula_prefix brotli)"
-    link_children_if_missing "${prefix}/include/brotli" "${TP_INCLUDE_DIR}/brotli"
-    link_matching_if_missing "${TP_INSTALL_DIR}/lib" "${prefix}/lib/libbrotli"*.a "${prefix}/lib/libbrotli"*.dylib
-    sync_lib64_links
+    # Always build pinned brotli from source on macOS so CVE-2026-111497 is
+    # remediated regardless of the host's Homebrew brotli version.
+    build_brotli
 }
 
 build_arrow() {
@@ -1999,7 +1996,7 @@ build_arrow() {
     # Adding _Protobuf (capital) would break Flight configure.
 
     local formula
-    for formula in rapidjson zlib lz4 snappy brotli flatbuffers; do
+    for formula in rapidjson zlib lz4 snappy flatbuffers; do
         ensure_formula "${formula}"
     done
 
@@ -2039,12 +2036,8 @@ build_arrow() {
         ensure_formula zstd
         zstd_prefix="$(formula_prefix zstd)"
     fi
-    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
-        build_brotli
-        brotli_prefix="${TP_INSTALL_DIR}"
-    else
-        brotli_prefix="$(formula_prefix brotli)"
-    fi
+    build_brotli
+    brotli_prefix="${TP_INSTALL_DIR}"
     flatbuffers_prefix="$(formula_prefix flatbuffers)"
 
     local arrow_simd_level="DEFAULT"
@@ -2696,7 +2689,7 @@ build_xxhash() {
         "${TP_INSTALL_DIR}/lib/pkgconfig/libxxhash.pc"
 
     "${CMAKE_CMD}" -G "${CMAKE_GENERATOR}" \
-        -S cmake_unofficial -B "${BUILD_DIR}" \
+        -S build/cmake -B "${BUILD_DIR}" \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
         -DCMAKE_INSTALL_LIBDIR=lib \

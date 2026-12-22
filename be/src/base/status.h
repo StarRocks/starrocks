@@ -130,7 +130,7 @@ public:
     DEFINE_STATUS(VariantError, DATA_QUALITY_ERROR);
     // used for global dict collection
     DEFINE_STATUS(GlobalDictError, GLOBAL_DICT_ERROR);
-    // used for global dict match
+    // returned to an older FE that still plans global dicts on external table scans
     DEFINE_STATUS(GlobalDictNotMatch, GLOBAL_DICT_NOT_MATCH);
 
     DEFINE_STATUS(TransactionInProcessing, TXN_IN_PROCESSING);

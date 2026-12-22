@@ -49,11 +49,17 @@ public:
 
     void handle(HttpRequest* req) override;
 
-    // AuthN-only: require Basic identity when `config::enable_http_auth` is on (the
-    // injected verifier short-circuits when it is off). No extra privilege required —
-    // `required_privilege()` stays NONE. Defined out-of-line in the .cpp so BE
-    // incremental-coverage attributes the line to a be/src translation unit; a
-    // header-inline override is inlined into callers and not counted.
+    // Returns !config::allow_anonymous_health_probe, but the result only matters when
+    // `config::enable_http_auth` is on. When it is off, no credential is checked whatever
+    // this returns: the injected verifier (verify_http_auth) lets every request through,
+    // so /api/health is always anonymous.
+    // When `config::enable_http_auth` is on, /api/health requires a Basic identity
+    // (AuthN-only: `required_privilege()` stays NONE) unless
+    // `config::allow_anonymous_health_probe` lets orchestrators such as the kubelet probe
+    // it without credentials.
+    // Defined out-of-line in the .cpp so BE incremental-coverage attributes the line to a
+    // be/src translation unit; a header-inline override is inlined into callers and not
+    // counted.
     bool need_auth() const override;
 
 private:

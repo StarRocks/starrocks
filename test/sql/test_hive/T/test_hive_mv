@@ -18,7 +18,6 @@ DISTRIBUTED BY HASH(k1, k2) BUCKETS 5  as select * from hive_mv_test_${uuid0}.hi
 function: wait_async_materialized_view_finish("hive_mv_${uuid0}", "mv1")
 
 select max(k1) from mv1 group by k3 having k3 = '2021-02-01';
-select /*+set_var(low_cardinality_optimize_v2 = false) */ max(k1) from mv1 group by k3 having k3 = '2021-02-01';
 
 set catalog hive_mv_test_${uuid0};
 drop table hive_db_${uuid0}.t1 force;

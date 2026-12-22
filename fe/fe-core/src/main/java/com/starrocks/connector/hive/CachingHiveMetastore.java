@@ -18,6 +18,7 @@ import com.github.benmanes.caffeine.cache.AsyncCacheLoader;
 import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.annotations.GwtIncompatible;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheLoader;
@@ -29,6 +30,7 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Streams;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.HiveTable;
@@ -51,6 +53,9 @@ import java.lang.reflect.InvocationTargetException;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -59,6 +64,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -79,6 +85,21 @@ public class CachingHiveMetastore extends CachingMetastore implements IHiveMetas
     private final Executor partitionStatsCacheExecutor;
 
     private final Map<DatabaseTableName, Long> lastAccessTimeMap;
+
+    // Partition entries due for a refresh, per table, waiting for the one task that reloads them together.
+    //
+    // The cache refreshes an entry once it is older than the refresh interval, one entry at a time. A caller
+    // that reads many partitions of a table (query planning, or the table's last update time for a statistics
+    // check) therefore used to send one get_partition per partition. Queue them instead, and let a single task
+    // on partitionReloadExecutor load everything queued for the table with getPartitionsByNames, which batches
+    // by max_hive_partitions_per_rpc.
+    private final Map<DatabaseTableName, Map<HivePartitionName, SettableFuture<Partition>>> pendingPartitionReloads =
+            new HashMap<>();
+    private final Executor partitionReloadExecutor;
+    // Tables whose batched reload this thread is holding back until its multi-partition read has queued every
+    // stale entry (see getPartitionsByNames). The cache calls reload() on the reading thread, so without this a
+    // fast executor could flush the first entry before the read reaches the others, one request per entry.
+    private final ThreadLocal<Set<DatabaseTableName>> deferredPartitionReloads = new ThreadLocal<>();
     private final Set<DatabaseTableName> refreshingPartitionStatsTables;
 
     // eg: HivePartitionValue -> List("year=2022/month=10", "year=2022/month=11")
@@ -165,8 +186,11 @@ public class CachingHiveMetastore extends CachingMetastore implements IHiveMetas
         }
 
         hmsExternalTableCache = newCacheBuilder(expireAfterWriteSec, NEVER_REFRESH, maxSize).build();
+        this.partitionReloadExecutor = partitionExecutor;
+        // Not wrapped in asyncReloading: reload() only queues the entry, and the reloads of one table are
+        // loaded together on partitionExecutor (see reloadPartitionInBatch).
         partitionCache = newCacheBuilder(expireAfterWriteSec, refreshIntervalSec, maxSize)
-                .build(asyncReloading(new CacheLoader<HivePartitionName, Partition>() {
+                .build(new CacheLoader<HivePartitionName, Partition>() {
                     @Override
                     public Partition load(@NotNull HivePartitionName key) {
                         return loadPartition(key);
@@ -177,7 +201,7 @@ public class CachingHiveMetastore extends CachingMetastore implements IHiveMetas
                     public ListenableFuture<Partition> reload(
                             @NotNull HivePartitionName key, @NotNull Partition oldValue) {
                         if (isCachedExternalTable(key.getDatabaseTableName())) {
-                            return Futures.immediateFuture(loadPartition(key));
+                            return reloadPartitionInBatch(key);
                         }
                         return Futures.immediateFuture(oldValue);
                     }
@@ -187,7 +211,7 @@ public class CachingHiveMetastore extends CachingMetastore implements IHiveMetas
                             @NotNull Iterable<? extends HivePartitionName> partitionKeys) {
                         return loadPartitionsByNames(partitionKeys);
                     }
-                }, partitionExecutor));
+                });
 
         tableStatsCache = newCacheBuilder(expireAfterWriteSec, refreshIntervalSec, maxSize)
                 .build(asyncReloading(CacheLoader.from(this::loadTableStatistics), executor));
@@ -333,6 +357,11 @@ public class CachingHiveMetastore extends CachingMetastore implements IHiveMetas
         return get(tableCache, DatabaseTableName.of(dbName, tableName));
     }
 
+    // The cached table, or null: never loads it
+    public Table getTableIfPresent(String dbName, String tableName) {
+        return tableCache.getIfPresent(DatabaseTableName.of(dbName, tableName));
+    }
+
     public boolean tableExists(String dbName, String tableName) {
         return metastore.tableExists(dbName, tableName);
     }
@@ -364,6 +393,80 @@ public class CachingHiveMetastore extends CachingMetastore implements IHiveMetas
 
     public Partition loadPartition(HivePartitionName key) {
         return metastore.getPartition(key.getDatabaseName(), key.getTableName(), key.getPartitionValues());
+    }
+
+    // Queues the entry for the table's next batched reload; see pendingPartitionReloads.
+    @VisibleForTesting
+    ListenableFuture<Partition> reloadPartitionInBatch(HivePartitionName key) {
+        DatabaseTableName tableName = key.getDatabaseTableName();
+        SettableFuture<Partition> future;
+        boolean scheduleFlush;
+        synchronized (pendingPartitionReloads) {
+            Map<HivePartitionName, SettableFuture<Partition>> pending = pendingPartitionReloads.get(tableName);
+            scheduleFlush = pending == null;
+            if (scheduleFlush) {
+                pending = new LinkedHashMap<>();
+                pendingPartitionReloads.put(tableName, pending);
+            }
+            future = pending.computeIfAbsent(key, k -> SettableFuture.create());
+        }
+        if (scheduleFlush) {
+            Set<DatabaseTableName> deferred = deferredPartitionReloads.get();
+            if (deferred != null) {
+                deferred.add(tableName);
+            } else {
+                schedulePartitionReloads(tableName);
+            }
+        }
+        return future;
+    }
+
+    private void schedulePartitionReloads(DatabaseTableName tableName) {
+        try {
+            partitionReloadExecutor.execute(() -> flushPartitionReloads(tableName));
+        } catch (RejectedExecutionException e) {
+            flushPartitionReloads(tableName);
+        }
+    }
+
+    // Reloads everything queued for the table in one getPartitionsByNames. Entries cached by partition values
+    // (no partition name), and every entry when the request fails as a whole (a partition dropped meanwhile fails
+    // the entire request), are reloaded one by one as before, so one bad partition does not keep the others
+    // stale.
+    private void flushPartitionReloads(DatabaseTableName tableName) {
+        Map<HivePartitionName, SettableFuture<Partition>> batch;
+        synchronized (pendingPartitionReloads) {
+            batch = pendingPartitionReloads.remove(tableName);
+        }
+        if (batch == null) {
+            return;
+        }
+        Map<HivePartitionName, SettableFuture<Partition>> oneByOne = new LinkedHashMap<>();
+        List<HivePartitionName> named = Lists.newArrayList();
+        batch.forEach((name, future) -> {
+            if (name.getPartitionNames().isPresent()) {
+                named.add(name);
+            } else {
+                oneByOne.put(name, future);
+            }
+        });
+        if (!named.isEmpty()) {
+            try {
+                Map<HivePartitionName, Partition> loaded = loadPartitionsByNames(named);
+                named.forEach(name -> batch.get(name).set(loaded.get(name)));
+            } catch (Throwable e) {
+                LOG.warn("Failed to reload {} partitions of {}.{} in one request, reloading them one by one: {}",
+                        named.size(), tableName.getDatabaseName(), tableName.getTableName(), e.getMessage());
+                named.forEach(name -> oneByOne.put(name, batch.get(name)));
+            }
+        }
+        oneByOne.forEach((name, future) -> {
+            try {
+                future.set(loadPartition(name));
+            } catch (Throwable e) {
+                future.setException(e);
+            }
+        });
     }
 
     public void addPartitions(String dbName, String tableName, List<HivePartitionWithStats> partitions) {
@@ -401,7 +504,7 @@ public class CachingHiveMetastore extends CachingMetastore implements IHiveMetas
                         "partition name is missing"))
                 .collect(Collectors.toList());
 
-        Map<HivePartitionName, Partition> all = getAll(partitionCache, hivePartitionNames);
+        Map<HivePartitionName, Partition> all = getAllDeferringReloads(hivePartitionNames);
         ImmutableMap.Builder<String, Partition> partitionsByName = ImmutableMap.builder();
         for (Map.Entry<HivePartitionName, Partition> entry : all.entrySet()) {
             Optional<String> optPartitionNames = entry.getKey().getPartitionNames();
@@ -644,7 +747,7 @@ public class CachingHiveMetastore extends CachingMetastore implements IHiveMetas
                         i, Math.min(i + Config.max_hive_partitions_per_rpc, presentPartitionStatistics.size()));
                 Map<HivePartitionName, HivePartitionStats> updatedPartitionStats =
                         loadPartitionsStatistics(partsToFetch);
-                partitionStatsCache.synchronous().putAll(updatedPartitionStats);
+                putReloadedPartitionStatistics(updatedPartitionStats);
             }
         }, partitionStatsCacheExecutor).whenComplete((ignored, throwable) -> {
             refreshingPartitionStatsTables.remove(databaseTableName);
@@ -652,6 +755,36 @@ public class CachingHiveMetastore extends CachingMetastore implements IHiveMetas
                 LOG.warn("Failed to refresh partition statistics for {}", databaseTableName, throwable);
             }
         });
+    }
+
+    /**
+     * Puts reloaded partition statistics into the cache. When the column statistics of a partition could not be
+     * fetched, its cached column statistics are kept (with the reloaded common statistics), so a failed refresh
+     * does not replace good statistics with empty ones. The partition is fetched again on the next refresh.
+     */
+    private void putReloadedPartitionStatistics(Map<HivePartitionName, HivePartitionStats> reloaded) {
+        Map<HivePartitionName, HivePartitionStats> toPut = Maps.newHashMapWithExpectedSize(reloaded.size());
+        int keptCount = 0;
+        for (Map.Entry<HivePartitionName, HivePartitionStats> entry : reloaded.entrySet()) {
+            HivePartitionStats stats = entry.getValue();
+            if (stats.isColumnStatsFetchFailed()) {
+                CompletableFuture<HivePartitionStats> cachedFuture = partitionStatsCache.getIfPresent(entry.getKey());
+                // Only look at an entry that is already loaded; never wait for an in-flight load here.
+                HivePartitionStats cached = cachedFuture == null || cachedFuture.isCompletedExceptionally() ?
+                        null : cachedFuture.getNow(null);
+                if (cached != null && !cached.isColumnStatsFetchFailed() && !cached.getColumnStats().isEmpty()) {
+                    stats = new HivePartitionStats(stats.getCommonStats(), cached.getColumnStats());
+                    keptCount++;
+                }
+            }
+            toPut.put(entry.getKey(), stats);
+        }
+        partitionStatsCache.synchronous().putAll(toPut);
+        if (keptCount > 0) {
+            HivePartitionName name = reloaded.keySet().iterator().next();
+            LOG.warn("Failed to refresh column statistics of {} partitions on [{}.{}], keep the cached ones",
+                    keptCount, name.getDatabaseName(), name.getTableName());
+        }
     }
 
     private <T> List<HivePartitionName> refreshPartitions(List<HivePartitionName> presentInCache,
@@ -689,7 +822,7 @@ public class CachingHiveMetastore extends CachingMetastore implements IHiveMetas
             partitionCache.putAll(updatedPartitions);
 
             Map<HivePartitionName, HivePartitionStats> updatePartitionStats = loadPartitionsStatistics(partitionNames);
-            partitionStatsCache.synchronous().putAll(updatePartitionStats);
+            putReloadedPartitionStatistics(updatePartitionStats);
 
             if (enableListNameCache && !partitionNames.isEmpty()) {
                 HivePartitionName firstName = partitionNames.get(0);
@@ -699,6 +832,21 @@ public class CachingHiveMetastore extends CachingMetastore implements IHiveMetas
                         databaseTableName, HivePartitionValue.ALL_PARTITION_VALUES);
                 partitionKeysCache.put(hivePartitionValue, loadPartitionKeys(hivePartitionValue));
             }
+        }
+    }
+
+    // Reads the partitions, holding the batched reloads of their stale entries back until all of them are queued.
+    private Map<HivePartitionName, Partition> getAllDeferringReloads(List<HivePartitionName> names) {
+        if (deferredPartitionReloads.get() != null) {
+            return getAll(partitionCache, names);
+        }
+        Set<DatabaseTableName> deferred = new LinkedHashSet<>();
+        deferredPartitionReloads.set(deferred);
+        try {
+            return getAll(partitionCache, names);
+        } finally {
+            deferredPartitionReloads.remove();
+            deferred.forEach(this::schedulePartitionReloads);
         }
     }
 

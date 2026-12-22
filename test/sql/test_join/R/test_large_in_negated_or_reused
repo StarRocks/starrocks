@@ -1,0 +1,61 @@
+-- name: test_large_in_negated_or_reused @sequential
+CREATE DATABASE test_large_in_negated_or_reused_${uuid0};
+-- result:
+-- !result
+USE test_large_in_negated_or_reused_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t (id INT, v INT, s VARCHAR(10)) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 3, 'c'), (4, 500, 'z'), (5, NULL, NULL);
+-- result:
+-- !result
+set large_in_predicate_threshold = 3;
+-- result:
+-- !result
+SELECT id, v IN (1, 2, 3, 7, 9), NOT (v IN (1, 2, 3, 7, 9)), v NOT IN (1, 2, 3, 7, 9) FROM t ORDER BY id;
+-- result:
+1	1	0	0
+2	1	0	0
+3	1	0	0
+4	0	1	1
+5	None	None	None
+-- !result
+SELECT id, if(NOT (v IN (1, 2, 3, 7, 9)), 1, 0), NOT (s IN ('a', 'b', 'c', 'x')) FROM t ORDER BY id;
+-- result:
+1	0	0
+2	0	0
+3	0	0
+4	1	1
+5	0	None
+-- !result
+SELECT id, (v IN (1, 2, 3, 7, 9)) + (v IN (1, 2, 3, 7, 9)) FROM t ORDER BY id;
+-- result:
+1	2
+2	2
+3	2
+4	0
+5	None
+-- !result
+SELECT NOT (v IN (1, 2, 3, 7, 9)) k, count(*) FROM t GROUP BY NOT (v IN (1, 2, 3, 7, 9)) ORDER BY k;
+-- result:
+None	1
+0	3
+1	1
+-- !result
+SELECT id, sum(id) OVER (PARTITION BY NOT (v IN (1, 2, 3, 7, 9))) FROM t ORDER BY id;
+-- result:
+1	6
+2	6
+3	6
+4	4
+5	5
+-- !result
+SELECT id FROM t WHERE NOT (v IN (1, 2, 3, 7, 9)) ORDER BY id;
+-- result:
+4
+-- !result
+DROP DATABASE test_large_in_negated_or_reused_${uuid0};
+-- result:
+-- !result

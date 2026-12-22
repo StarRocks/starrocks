@@ -619,6 +619,8 @@ public:
     int64_t get_last_scan_rows_num() override { return _last_scan_rows_num.exchange(0); }
     int64_t get_last_scan_bytes() override { return _last_scan_bytes.exchange(0); }
     int64_t get_scan_table_id() const override { return _table_id; }
+    int32_t get_scan_plan_node_id() const override { return get_plan_node_id(); }
+    ScanAuditCounters take_scan_audit_counters() override { return {}; }
 
     void begin_driver_process() override { ++begin_driver_process_count; }
     void end_driver_process(DriverState driver_state) override {
@@ -852,8 +854,7 @@ TEST(PipelineDriverFragmentRuntimeStateTest, test_cancelled_state_uses_fragment_
     Operators operators{source_factory.create(1, 0), operator_factory.create(1, 0)};
 
     auto& fragment_runtime_state = harness.fragment_ctx.fragment_runtime_state();
-    fragment_runtime_state._s_status = Status::Cancelled("cancelled by test");
-    fragment_runtime_state._final_status.store(&fragment_runtime_state._s_status);
+    ASSERT_NE(nullptr, fragment_runtime_state.try_publish_final_status(Status::Cancelled("cancelled by test")));
 
     TestPipelineDriver driver(operators, &harness.query_ctx.query_runtime_state(), &fragment_runtime_state,
                               harness.pipeline.pipeline_event(), &harness.pipeline, nullptr, -1);

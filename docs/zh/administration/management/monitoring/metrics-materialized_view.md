@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 description: "Asynchronous materialized view monitoring metrics support from v3.1 onwards."
 sidebar_position: 20
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # 异步物化视图监控指标
@@ -118,6 +119,11 @@ scrape_configs:
 
 - 类型：Gauge
 - 描述：集群中异步物化视图的当前数量，包含标签 `refresh_mode`（物化视图的刷新模式）和 `status`（`ACTIVE` 或 `INACTIVE`）。该指标始终输出，不受单个物化视图指标权限的限制。
+
+### mv_sync_inactive_count
+
+- 类型：Gauge
+- 描述：集群中当前失效的同步物化视图数量（即 SHOW MATERIALIZED VIEWS 中 `is_active` 为 `false` 的同步物化视图），按标签 `state` 区分：`definition_changed`（需删除并重新创建物化视图）和 `unresolvable`（删除物化视图之前，导入基表会失败）。两个标签值始终输出，不受单个物化视图指标权限的限制；没有对应状态的物化视图时值为 `0`。详细信息请参见 [CREATE MATERIALIZED VIEW](../../../sql-reference/sql-statements/materialized_view/CREATE_MATERIALIZED_VIEW.md)。
 
 ### mv_global_query_rewrite_queries_total
 
