@@ -72,7 +72,7 @@ public interface IDictManager {
     }
 
     // Drops the table's dicts that a load which just became visible was not checked against (validColumns are
-    // the ones it reported valid), and the table's collections still running.
+    // the ones it reported valid), and discards the result of the table's collections still running.
     default void removeGlobalDictsNotValidatedBy(OlapTable table, Collection<ColumnId> validColumns) {
     }
 

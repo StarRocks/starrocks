@@ -192,16 +192,31 @@ public class OlapTableTxnLogApplierGlobalDictTest {
     }
 
     @Test
-    public void testACollectionRunningWhenALoadBecomesVisibleIsDropped() {
+    public void testACollectionRunningWhenALoadBecomesVisibleFinishesButIsNotUsed() {
         publish(P2, 2000L);
         // It may or may not have read the load, whichever order the loads became visible in.
-        cache().put(column(), new CompletableFuture<>());
-        publish(P1, 3000L);
-        Assertions.assertFalse(cache().asMap().containsKey(column()));
+        assertARunningCollectionIsNotUsed(() -> publish(P1, 3000L));
+        assertARunningCollectionIsNotUsed(() -> publish(P1, 1000L));
+    }
 
-        cache().put(column(), new CompletableFuture<>());
-        publish(P1, 1000L);
-        Assertions.assertFalse(cache().asMap().containsKey(column()));
+    private void assertARunningCollectionIsNotUsed(Runnable publishALoad) {
+        CompletableFuture<Optional<ColumnDict>> running = new CompletableFuture<>();
+        cache().put(column(), running);
+        publishALoad.run();
+
+        // The entry stays while the collection runs, so a planner lookup does not start a second one.
+        CompletableFuture<Optional<ColumnDict>> entry = cache().getIfPresent(column());
+        Assertions.assertNotNull(entry);
+        Assertions.assertFalse(entry.isDone());
+        Assertions.assertFalse(plannerAcceptsTheDict());
+        Assertions.assertSame(entry, cache().getIfPresent(column()));
+
+        // Its result is not used, even with a version the planner would accept.
+        running.complete(Optional.of(new ColumnDict(
+                ImmutableMap.of(ByteBuffer.wrap("a".getBytes(StandardCharsets.UTF_8)), 1),
+                table.getGlobalDictVersionTime())));
+        Assertions.assertFalse(plannerAcceptsTheDict());
+        cache().synchronous().invalidate(column());
     }
 
     @Test

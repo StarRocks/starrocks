@@ -14,11 +14,14 @@
 
 package com.starrocks.transaction;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
 import com.google.common.primitives.Ints;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
+import com.starrocks.catalog.TabletInvertedIndex;
+import com.starrocks.catalog.TabletMeta;
 import com.starrocks.common.Config;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReportException;
@@ -76,8 +79,11 @@ import com.starrocks.warehouse.cngroup.ComputeResource;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import static com.starrocks.common.ErrorCode.ERR_TXN_NOT_EXIST;
@@ -230,6 +236,47 @@ public class TransactionStmtExecutor {
         }
     }
 
+    // A column counts as checked against a dict only if every statement that wrote to the table reported it valid.
+    // The commit merges all the statements' tablet reports, and the txn state listener takes the valid columns from
+    // the first tablet that reports any, so one statement planned with the dict would vouch for another planned
+    // without it. A table written by more than one statement (shared-data tables allow it) therefore reports no
+    // valid columns, and its dicts are collected again after the commit. Its invalid reports are kept. A column left
+    // unreported does not count toward the dict thrash guard.
+    @VisibleForTesting
+    static void ignoreValidDictReportsOfTablesWrittenMoreThanOnce(List<ExplicitTxnState.ExplicitTxnStateItem> items) {
+        if (items.size() < 2) {
+            return;
+        }
+        TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
+        Map<Long, Long> tableIdOfTablet = new HashMap<>();
+        Map<Long, Integer> statementsPerTable = new HashMap<>();
+        for (ExplicitTxnState.ExplicitTxnStateItem item : items) {
+            if (item.getTabletCommitInfos() == null) {
+                continue;
+            }
+            Set<Long> tableIds = new HashSet<>();
+            for (TabletCommitInfo info : item.getTabletCommitInfos()) {
+                TabletMeta tabletMeta = invertedIndex.getTabletMeta(info.getTabletId());
+                if (tabletMeta != null) {
+                    tableIdOfTablet.put(info.getTabletId(), tabletMeta.getTableId());
+                    tableIds.add(tabletMeta.getTableId());
+                }
+            }
+            tableIds.forEach(tableId -> statementsPerTable.merge(tableId, 1, Integer::sum));
+        }
+        for (ExplicitTxnState.ExplicitTxnStateItem item : items) {
+            if (item.getTabletCommitInfos() == null) {
+                continue;
+            }
+            for (TabletCommitInfo info : item.getTabletCommitInfos()) {
+                Long tableId = tableIdOfTablet.get(info.getTabletId());
+                if (tableId != null && statementsPerTable.get(tableId) > 1) {
+                    info.clearValidDictCacheColumns();
+                }
+            }
+        }
+    }
+
     public static void loadData(long dbId, long tableId, ExplicitTxnState.ExplicitTxnStateItem item,
             ConnectContext context) throws StarRocksException {
         GlobalTransactionMgr globalTransactionMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
@@ -318,6 +365,7 @@ public class TransactionStmtExecutor {
             int timeout = context.getSessionVariable().getQueryTimeoutS();
             long jobDeadLineMs = System.currentTimeMillis() + timeout * 1000L;
 
+            ignoreValidDictReportsOfTablesWrittenMoreThanOnce(explicitTxnState.getTransactionStateItems());
             List<TabletCommitInfo> commitInfos = Lists.newArrayList();
             List<TabletFailInfo> failInfos = Lists.newArrayList();
             long loadedRows = 0;
