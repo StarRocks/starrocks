@@ -221,8 +221,9 @@ final class IcebergMetadataCount {
                 ? Map.of() : count.identityNdv();
         Map<Integer, IcebergStatisticProvider.PuffinNdv> puffinNdv = IcebergStatisticProvider.readFreshPuffinNdvs(
                 table, request.columns(), request.session(), request.versionRange());
-        Map<ColumnRefOperator, ColumnStatistic> columnStatistics = provider.buildFileLevelColumnStatistics(table,
-                request.columns(), request.session(), request.versionRange(), null, identityNdv, puffinNdv);
+        // the count reads no data file: the column statistics stay unknown, the NDVs of the version go apart
+        Map<ColumnRefOperator, ColumnStatistic> columnStatistics =
+                provider.buildUnknownColumnStatistics(request.columns().keySet());
         Map<ColumnRefOperator, Statistics.VersionNdv> versionNdv = new HashMap<>(
                 IcebergStatisticProvider.versionDistinctValues(table, request.columns(), puffinNdv, identityNdv, rows));
         // an applied `column = constant` leaves one value of the column in the scan

@@ -84,13 +84,13 @@ public class IcebergManifestCacheStatsTest extends TableTestBase {
     // No limit: a manifest not in the cache is read from storage, so the non-caching catalog serves as the oracle.
     @BeforeEach
     public void readManifestsFromStorage() {
-        previousBudget = Config.external_scan_stats_planning_budget_ms;
-        Config.external_scan_stats_planning_budget_ms = -1;
+        previousBudget = Config.iceberg_scan_stats_planning_budget_ms;
+        Config.iceberg_scan_stats_planning_budget_ms = -1;
     }
 
     @AfterEach
     public void restoreBudget() {
-        Config.external_scan_stats_planning_budget_ms = previousBudget;
+        Config.iceberg_scan_stats_planning_budget_ms = previousBudget;
     }
 
     private CachingIcebergCatalog newCatalog(Map<String, String> extraProperties) {

@@ -3804,22 +3804,14 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static int iceberg_metadata_table_payload_mode = 1;
 
-    /** The default of {@link #iceberg_scan_stats_planning_budget_ms}, and the value that makes the legacy
-     * {@link #external_scan_stats_planning_budget_ms} apply. */
-    public static final long DEFAULT_ICEBERG_SCAN_STATS_BUDGET_MS = 500L;
-
     /**
-     * The planning time, in milliseconds, one Iceberg scan may spend counting its rows from table metadata
-     * ({@code enable_iceberg_metadata_count}). Over the partition summary a count predicted above it is not started
-     * and one running past it by half again gives up, the scan then counting over the manifest list; over the
-     * manifest list a count predicted above it leaves its partition conjuncts to the optimizer. 0 counts over the
-     * manifest list only; a negative value sets no limit.
-     * <p>
-     * It takes precedence over the legacy {@link #external_scan_stats_planning_budget_ms}, which still applies while
-     * this one is left at its default.
+     * The planning time, in milliseconds, one Iceberg scan may spend counting its rows from table metadata. Over the
+     * partition summary a count predicted above it is not started and one running past it by half again gives up, the
+     * scan then counting over the manifest list; over the manifest list a count predicted above it leaves its partition
+     * conjuncts to the optimizer. 0 counts over the manifest list only; a negative value sets no limit.
      */
     @ConfField(mutable = true)
-    public static long iceberg_scan_stats_planning_budget_ms = DEFAULT_ICEBERG_SCAN_STATS_BUDGET_MS;
+    public static long iceberg_scan_stats_planning_budget_ms = 500L;
 
     /**
      * The most partitions the metadata summary of one external table may hold. A table with more is not summarized:
@@ -3847,9 +3839,8 @@ public class Config extends ConfigBase {
     public static int connector_metadata_summary_build_queue_size = 256;
 
     /**
-     * Deprecated: use {@link #iceberg_scan_stats_planning_budget_ms}. Kept for compatibility: a value set here still
-     * applies to Iceberg scans while the Iceberg-specific budget is left at its default, so existing configurations
-     * keep their meaning. It is also the default budget of any other format's file-level source.
+     * Deprecated and ignored: use {@link #iceberg_scan_stats_planning_budget_ms}. Kept so that an existing fe.conf or
+     * ADMIN SET FRONTEND CONFIG naming it still succeeds.
      */
     @ConfField(mutable = true)
     public static long external_scan_stats_planning_budget_ms = 500L;
@@ -3864,7 +3855,7 @@ public class Config extends ConfigBase {
      * off.
      */
     @ConfField(mutable = true)
-    public static long delta_lake_scan_stats_planning_budget_ms = -1L;
+    public static long delta_lake_scan_stats_planning_budget_ms = 500L;
 
     /**
      * The planning time, in milliseconds, one Paimon scan may spend counting its rows over the partition summary of its
@@ -3874,7 +3865,7 @@ public class Config extends ConfigBase {
      * A negative value sets no limit; 0 turns these statistics off.
      */
     @ConfField(mutable = true)
-    public static long paimon_scan_stats_planning_budget_ms = -1L;
+    public static long paimon_scan_stats_planning_budget_ms = 500L;
 
     /**
      * iceberg metadata cache dir

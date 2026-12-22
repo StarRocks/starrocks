@@ -766,7 +766,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 
 ### `delta_lake_scan_stats_planning_budget_ms`
 
-- Default: -1
+- Default: 500
 - Type: Long
 - Unit: Milliseconds
 - Is mutable: Yes
@@ -779,7 +779,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Type: Long
 - Unit: Milliseconds
 - Is mutable: Yes
-- Description: Deprecated: use `iceberg_scan_stats_planning_budget_ms`. It still applies to the Iceberg metadata count while the Iceberg-specific budget is left at its default, and it is the default planning budget of other formats' file-level statistics sources.
+- Description: Deprecated and has no effect: use `iceberg_scan_stats_planning_budget_ms`. The parameter is kept so that existing configurations that set it still succeed.
 - Introduced in: -
 
 ### `iceberg_scan_stats_planning_budget_ms`
@@ -788,7 +788,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Type: Long
 - Unit: Milliseconds
 - Is mutable: Yes
-- Description: The planning time one Iceberg scan may spend counting its rows from table metadata (the session variable `enable_iceberg_metadata_count`). Over the partition summary the count reads no manifest: a count predicted above the budget (from the partitions and the partition predicates to evaluate) is not started, a count running past the budget by half again gives up, and the scan counts over the manifest list instead. Over the manifest list, a count predicted above the budget leaves its partition predicates to the optimizer. `0` counts over the manifest list only; a negative value such as `-1` sets no limit. It takes precedence over `external_scan_stats_planning_budget_ms`, which is kept for compatibility and still applies while this parameter is at its default.
+- Description: The planning time one Iceberg scan may spend counting its rows from table metadata. Over the partition summary the count reads no manifest: a count predicted above the budget (from the partitions and the partition predicates to evaluate) is not started, a count running past the budget by half again gives up, and the scan counts over the manifest list instead. Over the manifest list, a count predicted above the budget leaves its partition predicates to the optimizer. `0` counts over the manifest list only; a negative value such as `-1` sets no limit.
 - Introduced in: -
 
 ### `connector_metadata_summary_build_queue_size`
@@ -829,7 +829,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 
 ### `paimon_scan_stats_planning_budget_ms`
 
-- Default: -1
+- Default: 500
 - Type: Long
 - Unit: Milliseconds
 - Is mutable: Yes
