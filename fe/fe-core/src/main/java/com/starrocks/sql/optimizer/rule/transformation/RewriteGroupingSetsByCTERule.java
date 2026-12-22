@@ -77,6 +77,13 @@ public class RewriteGroupingSetsByCTERule extends TransformationRule {
         if (aggregate.getType() != AggType.GLOBAL || repeatOperator.getRepeatColumnRef().size() <= 1) {
             return false;
         }
+        // Every grouping set becomes its own aggregation keyed by that set's columns. For the empty set () of
+        // a query without aggregate functions that aggregation would have neither keys nor aggregations, which no
+        // later rule or the BE can handle; keep the repeat plan for such a query.
+        if (aggregate.getAggregations().isEmpty() &&
+                repeatOperator.getRepeatColumnRef().stream().anyMatch(List::isEmpty)) {
+            return false;
+        }
         // The predicate of the repeat is re-applied above the union, whose outputs are the grouping keys and
         // aggregations of the aggregation: it can only be moved there when it reads grouping keys alone.
         ScalarOperator repeatPredicate = repeatOperator.getPredicate();

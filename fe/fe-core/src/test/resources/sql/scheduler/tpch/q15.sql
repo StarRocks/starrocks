@@ -277,7 +277,7 @@ PLAN FRAGMENT 3
          |
          7:Project
          |  <slot 29> : 29: L_SUPPKEY
-         |  <slot 44> : 32: L_EXTENDEDPRICE * 1.0 - 33: L_DISCOUNT
+         |  <slot 44> : 32: L_EXTENDEDPRICE * (1.0 - 33: L_DISCOUNT)
          |
          6:OlapScanNode
          TABLE: lineitem
@@ -305,7 +305,7 @@ PLAN FRAGMENT 3
          |
          2:Project
          |  <slot 10> : 10: L_SUPPKEY
-         |  <slot 25> : 13: L_EXTENDEDPRICE * 1.0 - 14: L_DISCOUNT
+         |  <slot 25> : 13: L_EXTENDEDPRICE * (1.0 - 14: L_DISCOUNT)
          |
          1:OlapScanNode
          TABLE: lineitem

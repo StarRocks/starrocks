@@ -21,7 +21,7 @@ OutPut Partition: UNPARTITIONED
 OutPut Exchange Id: 08
 
 7:AGGREGATE (update serialize)
-|  aggregate: sum[([6: L_EXTENDEDPRICE, DOUBLE, false] * 1.0 - [7: L_DISCOUNT, DOUBLE, false]); args: DOUBLE; result: DOUBLE; args nullable: false; result nullable: true]
+|  aggregate: sum[([6: L_EXTENDEDPRICE, DOUBLE, false] * (1.0 - [7: L_DISCOUNT, DOUBLE, false])); args: DOUBLE; result: DOUBLE; args nullable: false; result nullable: true]
 |  cardinality: 1
 |  column statistics:
 |  * sum-->[810.9, 104949.5, 0.0, 8.0, 1.0] ESTIMATE
@@ -49,7 +49,7 @@ OutPut Exchange Id: 08
 |  * L_EXTENDEDPRICE-->[901.0, 104949.5, 0.0, 8.0, 22756.420688533337] ESTIMATE
 |  * L_DISCOUNT-->[0.0, 0.1, 0.0, 8.0, 11.0] MCV: [[0.05:54639500][0.07:54619200][0.02:54617300][0.01:54583400][0.10:54581500]] ESTIMATE
 |  * P_PARTKEY-->[1.0, 2.0E7, 0.0, 8.0, 22756.420688533337] ESTIMATE
-|  * P_BRAND-->[-Infinity, Infinity, 0.0, 10.0, 25.0] MCV: [[Brand#45:797800]] ESTIMATE
+|  * P_BRAND-->[-Infinity, Infinity, 0.0, 10.0, 3.0] MCV: [[Brand#45:797800]] ESTIMATE
 |  * P_SIZE-->[1.0, 15.0, 0.0, 4.0, 50.0] MCV: [[3:412300][5:406200][2:406000][1:402000][4:400600]] ESTIMATE
 |  * P_CONTAINER-->[-Infinity, Infinity, 0.0, 10.0, 12.0] MCV: [[SM BOX:505500][SM PACK:499300][SM PKG:499200][SM CASE:486600]] ESTIMATE
 |  * expr-->[810.9, 104949.5, 0.0, 8.0, 22756.420688533337] ESTIMATE
@@ -116,6 +116,6 @@ column statistics:
 * L_QUANTITY-->[5.0, 35.0, 0.0, 8.0, 50.0] MCV: [[35.00:12075300][25.00:12063500][32.00:12063000][23.00:12059300][16.00:12051800]] ESTIMATE
 * L_EXTENDEDPRICE-->[901.0, 104949.5, 0.0, 8.0, 932377.0] ESTIMATE
 * L_DISCOUNT-->[0.0, 0.1, 0.0, 8.0, 11.0] MCV: [[0.05:54639500][0.07:54619200][0.02:54617300][0.01:54583400][0.10:54581500]] ESTIMATE
-* L_SHIPINSTRUCT-->[-Infinity, Infinity, 0.0, 25.0, 4.0] MCV: [[DELIVER IN PERSON:150004800]] ESTIMATE
+* L_SHIPINSTRUCT-->[-Infinity, Infinity, 0.0, 25.0, 1.0] MCV: [[DELIVER IN PERSON:150004800]] ESTIMATE
 * L_SHIPMODE-->[-Infinity, Infinity, 0.0, 10.0, 2.0] ESTIMATE
 [end]

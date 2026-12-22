@@ -51,6 +51,12 @@ bool contains(const std::vector<std::string>& terms, const std::string& term) {
     return std::find(terms.begin(), terms.end(), term) != terms.end();
 }
 
+// Whether `phrase` occurs in `terms` as consecutive terms; an empty phrase occurs nowhere.
+template <typename Term>
+bool contains_phrase(const std::vector<Term>& terms, const std::vector<Term>& phrase) {
+    return !phrase.empty() && std::search(terms.begin(), terms.end(), phrase.begin(), phrase.end()) != terms.end();
+}
+
 // A MATCH of an empty string matches no row (ColumnExprPredicate::seek_inverted_index).
 class EmptyQueryMatcher final : public GinRowMatcher {
 public:
@@ -83,6 +89,7 @@ public:
             return Status::OK();
         case InvertedIndexQueryType::MATCH_ANY_QUERY:
         case InvertedIndexQueryType::MATCH_ALL_QUERY:
+        case InvertedIndexQueryType::MATCH_PHRASE_QUERY:
             return _tokenizer.tokenize(Slice(_query), &_query_terms);
         default:
             return Status::NotSupported("unsupported MATCH query type for the builtin GIN index");
@@ -118,6 +125,10 @@ public:
             return !_query_terms.empty() &&
                    std::all_of(_query_terms.begin(), _query_terms.end(),
                                [this](const std::string& term) { return contains(_terms, term); });
+        case InvertedIndexQueryType::MATCH_PHRASE_QUERY:
+            // No GIN index keeps positions: the phrase is the query's terms as consecutive terms of the value, which
+            // the scan checks on the rows the index finds holding them all (MATCH_ALL).
+            return contains_phrase(_terms, _query_terms);
         default:
             return Status::NotSupported("unsupported MATCH query type for the builtin GIN index");
         }
@@ -134,6 +145,7 @@ private:
         case InvertedIndexQueryType::MATCH_ANY_QUERY:
             return std::any_of(_query_terms.begin(), _query_terms.end(), may_produce);
         case InvertedIndexQueryType::MATCH_ALL_QUERY:
+        case InvertedIndexQueryType::MATCH_PHRASE_QUERY:
             return std::all_of(_query_terms.begin(), _query_terms.end(), may_produce);
         default:
             return true;
@@ -224,6 +236,12 @@ public:
                     _filter_terms.push_back(boost::locale::conv::utf_to_utf<char>(term));
                 }
                 return Status::OK();
+            case InvertedIndexQueryType::MATCH_PHRASE_QUERY:
+                RETURN_IF_ERROR(tokenize_text(_parser_type, query, _query_terms));
+                for (const auto& term : _query_terms) {
+                    _filter_terms.push_back(boost::locale::conv::utf_to_utf<char>(term));
+                }
+                return Status::OK();
             default:
                 return Status::NotSupported("unsupported MATCH query type for the CLucene GIN index");
             }
@@ -249,6 +267,10 @@ public:
             return std::any_of(_query_terms.begin(), _query_terms.end(), [this](const std::wstring& term) {
                 return std::find(_terms.begin(), _terms.end(), term) != _terms.end();
             });
+        case InvertedIndexQueryType::MATCH_PHRASE_QUERY:
+            // No GIN index keeps positions: the phrase is the query's terms as consecutive terms of the value,
+            // which the scan checks on the rows the index finds holding them all (MATCH_ALL).
+            return contains_phrase(_terms, _query_terms);
         case InvertedIndexQueryType::MATCH_ALL_QUERY:
             // A BooleanQuery without clauses matches no document.
             return !_query_terms.empty() &&
@@ -272,6 +294,7 @@ private:
         case InvertedIndexQueryType::MATCH_ANY_QUERY:
             return std::any_of(_filter_terms.begin(), _filter_terms.end(), may_produce);
         case InvertedIndexQueryType::MATCH_ALL_QUERY:
+        case InvertedIndexQueryType::MATCH_PHRASE_QUERY:
             return std::all_of(_filter_terms.begin(), _filter_terms.end(), may_produce);
         default:
             return true;
@@ -321,7 +344,8 @@ private:
 
 StatusOr<std::unique_ptr<GinRowMatcher>> GinRowMatcher::create(const std::map<std::string, std::string>& gin_properties,
                                                                TExprOpcode::type op, const Slice& query) {
-    if (op != TExprOpcode::MATCH && op != TExprOpcode::MATCH_ANY && op != TExprOpcode::MATCH_ALL) {
+    if (op != TExprOpcode::MATCH && op != TExprOpcode::MATCH_ANY && op != TExprOpcode::MATCH_ALL &&
+        op != TExprOpcode::MATCH_PHRASE) {
         return Status::InvalidArgument(fmt::format("not a MATCH operator: {}", static_cast<int>(op)));
     }
 
@@ -338,6 +362,10 @@ StatusOr<std::unique_ptr<GinRowMatcher>> GinRowMatcher::create(const std::map<st
             get_inverted_index_parser_type_from_string(get_parser_string_from_properties(gin_properties));
     if (parser_type == InvertedIndexParserType::PARSER_UNKNOWN) {
         return Status::NotSupported("unknown GIN index parser");
+    }
+    if (op == TExprOpcode::MATCH_PHRASE && parser_type == InvertedIndexParserType::PARSER_NONE) {
+        // An untokenized value is a single term: it holds no phrase.
+        return Status::NotSupported("MATCH_PHRASE needs a tokenized GIN index");
     }
 
     if (query.empty()) {

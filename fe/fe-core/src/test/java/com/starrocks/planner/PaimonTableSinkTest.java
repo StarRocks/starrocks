@@ -177,42 +177,67 @@ public class PaimonTableSinkTest {
     @Test
     public void testDeleteContractsAndExplainDmlType() {
         FileStoreTable appendOnly = nativeTable(-1);
-        PaimonTable appendTarget = table(appendOnly).copyForWrite();
+        PaimonTable appendTable = table(appendOnly);
+        Assertions.assertFalse(appendTable.supportsUpdate());
+        PaimonTable appendTarget = appendTable.copyForWrite();
         Assertions.assertThrows(StarRocksConnectorException.class,
                 () -> PaimonSinkExtra.from(appendTarget, APPEND, TPaimonDmlType.DELETE, Map.of(), "op_del", "UTC"));
+        Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonSinkExtra.from(appendTarget, APPEND, TPaimonDmlType.UPDATE, Map.of(), "op_upd", "UTC"));
 
         FileStoreTable pkNative = pkNativeTable(4, Map.of());
         PaimonTable pkTable = table(pkNative);
-        Assertions.assertFalse(pkTable.supportsUpdate());
+        Assertions.assertTrue(pkTable.supportsUpdate());
         Assertions.assertTrue(pkTable.supportsOperation(TableOperation.DELETE));
-        Assertions.assertFalse(pkTable.supportsOperation(TableOperation.UPDATE));
+        Assertions.assertTrue(pkTable.supportsOperation(TableOperation.UPDATE));
         PaimonTable pkTarget = pkTable.copyForWrite();
-        Assertions.assertThrows(StarRocksConnectorException.class,
-                () -> PaimonSinkExtra.from(pkTarget, FULL, TPaimonDmlType.DELETE, Map.of(), "op_del_full", "UTC"));
-        Assertions.assertThrows(StarRocksConnectorException.class,
-                () -> PaimonSinkExtra.from(pkTarget, APPEND, TPaimonDmlType.DELETE, Map.of("p", "2026-10-29"),
-                        "op_del_static", "UTC"));
+        for (TPaimonDmlType dmlType : List.of(TPaimonDmlType.DELETE, TPaimonDmlType.UPDATE)) {
+            Assertions.assertThrows(StarRocksConnectorException.class,
+                    () -> PaimonSinkExtra.from(pkTarget, FULL, dmlType, Map.of(), "op_full_" + dmlType, "UTC"));
+            Assertions.assertThrows(StarRocksConnectorException.class,
+                    () -> PaimonSinkExtra.from(pkTarget, APPEND, dmlType, Map.of("p", "2026-10-29"),
+                            "op_static_" + dmlType, "UTC"));
+        }
 
         FileStoreTable ignoreDeleteNative = pkNativeTable(4, Map.of("ignore-delete", "true"));
         PaimonTable ignoreDeleteTarget = table(ignoreDeleteNative).copyForWrite();
         Assertions.assertThrows(StarRocksConnectorException.class,
                 () -> PaimonSinkExtra.from(ignoreDeleteTarget, APPEND, TPaimonDmlType.DELETE, Map.of(),
                         "op_ignore_del", "UTC"));
+        Assertions.assertDoesNotThrow(() -> PaimonSinkExtra.from(ignoreDeleteTarget, APPEND, TPaimonDmlType.UPDATE,
+                Map.of(), "op_ignore_del_upd", "UTC"));
+
+        FileStoreTable dvNative = pkNativeTable(4, Map.of("deletion-vectors.enabled", "true"));
+        PaimonTable dvTarget = table(dvNative).copyForWrite();
+        Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonSinkExtra.from(dvTarget, APPEND, TPaimonDmlType.DELETE, Map.of(), "op_dv_del", "UTC"));
+        Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> PaimonSinkExtra.from(dvTarget, APPEND, TPaimonDmlType.UPDATE, Map.of(), "op_dv_upd", "UTC"));
 
         GlobalStateMgr state = mock(GlobalStateMgr.class, RETURNS_DEEP_STUBS);
         when(state.getConnectorMgr().getConnector("paimon_write").getMetadata().getCloudConfiguration())
                 .thenReturn(new CloudConfiguration());
         try (MockedStatic<GlobalStateMgr> globals = mockStatic(GlobalStateMgr.class)) {
             globals.when(GlobalStateMgr::getCurrentState).thenReturn(state);
-            PaimonSinkExtra dmlExtra = PaimonSinkExtra.from(pkTarget, APPEND, TPaimonDmlType.DELETE, Map.of(),
+            PaimonSinkExtra deleteExtra = PaimonSinkExtra.from(pkTarget, APPEND, TPaimonDmlType.DELETE, Map.of(),
                     "op_DELETE", "UTC");
-            PaimonTableSink sink = new PaimonTableSink(pkTarget, new TupleDescriptor(new TupleId(3)), dmlExtra);
-            sink.setBucketRouting(12);
-            TPaimonTableSink thrift = sink.toThrift().getPaimon_table_sink();
-            Assertions.assertEquals(TPaimonDmlType.DELETE, thrift.getDml_type());
+            PaimonTableSink deleteSink = new PaimonTableSink(pkTarget, new TupleDescriptor(new TupleId(3)), deleteExtra);
+            deleteSink.setBucketRouting(12);
+            TPaimonTableSink deleteThrift = deleteSink.toThrift().getPaimon_table_sink();
+            Assertions.assertEquals(TPaimonDmlType.DELETE, deleteThrift.getDml_type());
             Assertions.assertEquals(PaimonSinkExtra.DELETE_WRITER_PROTOCOL_VERSION,
-                    thrift.getWriter_protocol_version());
-            Assertions.assertTrue(sink.getExplainString("", TExplainLevel.NORMAL).contains("DML TYPE: DELETE"));
+                    deleteThrift.getWriter_protocol_version());
+            Assertions.assertTrue(deleteSink.getExplainString("", TExplainLevel.NORMAL).contains("DML TYPE: DELETE"));
+
+            PaimonSinkExtra updateExtra = PaimonSinkExtra.from(pkTarget, APPEND, TPaimonDmlType.UPDATE, Map.of(),
+                    "op_UPDATE", "UTC");
+            PaimonTableSink updateSink = new PaimonTableSink(pkTarget, new TupleDescriptor(new TupleId(4)), updateExtra);
+            updateSink.setBucketRouting(13);
+            TPaimonTableSink updateThrift = updateSink.toThrift().getPaimon_table_sink();
+            Assertions.assertEquals(TPaimonDmlType.UPDATE, updateThrift.getDml_type());
+            Assertions.assertEquals(PaimonSinkExtra.UPDATE_WRITER_PROTOCOL_VERSION,
+                    updateThrift.getWriter_protocol_version());
+            Assertions.assertTrue(updateSink.getExplainString("", TExplainLevel.NORMAL).contains("DML TYPE: UPDATE"));
         }
     }
 

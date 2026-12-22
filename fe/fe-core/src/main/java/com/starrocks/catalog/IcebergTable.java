@@ -45,6 +45,9 @@ import com.starrocks.connector.iceberg.procedure.RollbackToSnapshotProcedure;
 import com.starrocks.connector.iceberg.procedure.RollbackToTimestampProcedure;
 import com.starrocks.connector.iceberg.procedure.SetCurrentSnapshotProcedure;
 import com.starrocks.persist.ColumnIdExpr;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.IcebergTablePB;
+import com.starrocks.persist.proto.TablePB;
 import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.expression.ExprToThrift;
 import com.starrocks.qe.ConnectContext;
@@ -92,6 +95,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -110,6 +114,12 @@ import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT;
 import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT_DEFAULT;
 
 public class IcebergTable extends Table {
+    public static final Set<TableWriteTrait> WRITE_TRAITS = Collections.unmodifiableSet(EnumSet.of(
+            TableWriteTrait.DATA_FILE_SINK, TableWriteTrait.PIPELINE_SINK, TableWriteTrait.TABLE_SINK_FRAGMENT,
+            TableWriteTrait.HIVE_STYLE_STATIC_PARTITION, TableWriteTrait.EXTERNAL_WRITE_TARGET,
+            TableWriteTrait.CONNECTOR_SINK_OVERWRITE, TableWriteTrait.INTERNAL_CATALOG_UNSUPPORTED,
+            TableWriteTrait.NO_LOAD_TRANSACTION));
+
     private static final Logger LOG = LogManager.getLogger(IcebergTable.class);
 
     private static final String PARQUET_FORMAT = "parquet";
@@ -122,9 +132,11 @@ public class IcebergTable extends Table {
     public static final String LAST_UPDATED_SEQUENCE_NUMBER = "_last_updated_sequence_number";
     public static final String FILE_PATH = MetadataColumns.FILE_PATH.name();
     public static final String ROW_POSITION = MetadataColumns.ROW_POSITION.name();
+    // rows of the table a row read by a weighted statistics sample stands for; 1 outside such a sample
+    public static final String SAMPLE_WEIGHT = "$sample_weight";
 
     public static final Set<String> ICEBERG_META_COLUMNS = Set.of(
-            DATA_SEQUENCE_NUMBER, SPEC_ID, ROW_ID, LAST_UPDATED_SEQUENCE_NUMBER, FILE_PATH, ROW_POSITION
+            DATA_SEQUENCE_NUMBER, SPEC_ID, ROW_ID, LAST_UPDATED_SEQUENCE_NUMBER, FILE_PATH, ROW_POSITION, SAMPLE_WEIGHT
     );
 
     private String catalogName;
@@ -149,6 +161,37 @@ public class IcebergTable extends Table {
 
     public IcebergTable() {
         super(TableType.ICEBERG);
+    }
+
+    @Override
+    protected void fillProtoVariant(TablePB.Builder builder) {
+        IcebergTablePB.Builder iceberg = IcebergTablePB.newBuilder();
+        if (catalogDBName != null) {
+            iceberg.setCatalogDbName(catalogDBName);
+        }
+        if (catalogTableName != null) {
+            iceberg.setCatalogTableName(catalogTableName);
+        }
+        if (resourceName != null) {
+            iceberg.setResourceName(resourceName);
+        }
+        if (icebergProperties != null) {
+            iceberg.putAllIcebergProperties(ProtoMaps.withoutNullValues(icebergProperties));
+        }
+        builder.setIceberg(iceberg);
+    }
+
+    void fillFromVariantProto(IcebergTablePB pb) {
+        if (pb.hasCatalogDbName()) {
+            catalogDBName = pb.getCatalogDbName();
+        }
+        if (pb.hasCatalogTableName()) {
+            catalogTableName = pb.getCatalogTableName();
+        }
+        if (pb.hasResourceName()) {
+            resourceName = pb.getResourceName();
+        }
+        icebergProperties = Maps.newHashMap(pb.getIcebergPropertiesMap());
     }
 
     public IcebergTable(long id, String srTableName, String catalogName, String resourceName, String catalogDBName,
@@ -393,6 +436,12 @@ public class IcebergTable extends Table {
             }
         }
         return identity == null ? Set.of() : identity;
+    }
+
+    // What was written since ANALYZE comes from the snapshot history, not from the analyzed partitions' names.
+    @Override
+    public Set<String> getPartitionSummaryMergeableColumnNames() {
+        return getIdentityPartitionColumnNames();
     }
 
     @Override
@@ -966,5 +1015,10 @@ public class IcebergTable extends Table {
             return new IcebergTable(id, srTableName, catalogName, resourceName, catalogDBName, catalogTableName,
                     comment, fullSchema, nativeTable, icebergProperties);
         }
+    }
+
+    @Override
+    public Set<TableWriteTrait> getWriteTraits() {
+        return WRITE_TRAITS;
     }
 }

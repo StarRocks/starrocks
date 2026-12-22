@@ -36,6 +36,8 @@ import org.apache.logging.log4j.Logger;
 import org.checkerframework.checker.nullness.qual.NonNull;
 
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -44,6 +46,8 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
+import java.util.function.Predicate;
+import java.util.stream.Collectors;
 
 import static com.starrocks.connector.statistics.StatisticsUtils.getTableByUUID;
 
@@ -180,15 +184,13 @@ public class ConnectorColumnStatsCacheLoader implements
         if (partitionColumns.isEmpty()) {
             return;
         }
-        long maxPartitions = ConnectorPartitionSummaryLoader.maxPartitions;
+        long maxPartitions = ConnectorPartitionSummaryLoader.maxPartitions(table);
         ExternalBasicStatsMeta basicStatsMeta = null;
         boolean basicStatsMetaResolved = false;
         List<String> columns = new ArrayList<>();
+        List<String> overLimit = new ArrayList<>();
         for (Map.Entry<String, ConnectorTableColumnStats> entry : stats.entrySet()) {
             if (!partitionColumns.contains(entry.getKey().toLowerCase(Locale.ROOT))) {
-                continue;
-            }
-            if (!isWithinPartitionLimit(entry.getValue(), maxPartitions)) {
                 continue;
             }
             if (!basicStatsMetaResolved) {
@@ -197,15 +199,32 @@ public class ConnectorColumnStatsCacheLoader implements
             }
             ColumnStatsMeta columnStatsMeta = basicStatsMeta == null ? null
                     : basicStatsMeta.getColumnStatsMetaMap().get(entry.getKey());
-            if (!isSampled(columnStatsMeta)) {
-                columns.add(entry.getKey());
+            if (isSampled(columnStatsMeta)) {
+                continue;
+            }
+            (isWithinPartitionLimit(entry.getValue(), maxPartitions) ? columns : overLimit).add(entry.getKey());
+        }
+        Map<String, ConnectorPartitionSummary> summaries = new HashMap<>();
+        List<String> overBudget = new ArrayList<>();
+        if (!columns.isEmpty()) {
+            summaries.putAll(ConnectorPartitionSummaryLoader.load(context, table, tableUUID, columns, overBudget));
+            overLimit.addAll(unreportedOverLimit(columns, stats, summaries));
+        }
+        // A mergeable partition column over the limit (a tenant next to a date) keeps one entry per value instead,
+        // which answers a predicate on that column alone. A column it cannot bring under the limit falls back to the
+        // other statistics, as one over the limit always did.
+        Set<String> mergeable = overLimit.isEmpty() && overBudget.isEmpty() ? Set.of()
+                : ConnectorPartitionSummaryLoader.mergeableColumns(table);
+        if (!mergeable.isEmpty()) {
+            List<String> grouped = groupedCandidates(overLimit, overBudget, summaries.keySet(), mergeable, stats,
+                    maxPartitions);
+            if (!grouped.isEmpty()) {
+                summaries.putAll(ConnectorPartitionSummaryLoader.loadGrouped(context, table, tableUUID, grouped));
             }
         }
-        if (columns.isEmpty()) {
+        if (summaries.isEmpty()) {
             return;
         }
-        Map<String, ConnectorPartitionSummary> summaries =
-                ConnectorPartitionSummaryLoader.load(context, table, tableUUID, columns);
         // a summary that would take a large share of the cache is dropped, not the aggregate it rides on
         long maxWeight = Math.max(1, Config.statistic_cache_columns / 10);
         summaries.forEach((column, summary) -> {
@@ -220,6 +239,59 @@ public class ConnectorColumnStatsCacheLoader implements
     @VisibleForTesting
     static boolean isWithinPartitionLimit(ConnectorTableColumnStats stats, long maxPartitions) {
         return maxPartitions > 0 && stats.getCollectedPartitionCount() <= maxPartitions;
+    }
+
+    // A backend that did not report the partition count lets a column over the limit through: its rows were read up
+    // to the limit and dropped, so it gets the same second chance as one known to be over it.
+    @VisibleForTesting
+    static List<String> unreportedOverLimit(List<String> loaded, Map<String, ConnectorTableColumnStats> stats,
+                                            Map<String, ConnectorPartitionSummary> summaries) {
+        return loaded.stream()
+                .filter(column -> stats.get(column).getCollectedPartitionCount() <= 0 && !summaries.containsKey(column))
+                .collect(Collectors.toList());
+    }
+
+    // The columns to read merged per value, in order: those over the limit first, the fewest values first, then those
+    // the per-partition load left out for its row budget alone, though within the limit (same order among them). They
+    // share one read budget, and a column only cut by the budget must not crowd out one that has no other way.
+    @VisibleForTesting
+    static List<String> groupedCandidates(List<String> overLimit, List<String> overBudget, Set<String> loaded,
+                                          Set<String> mergeable, Map<String, ConnectorTableColumnStats> stats,
+                                          long maxPartitions) {
+        Predicate<String> mayMerge = column -> mergeable.contains(column.toLowerCase(Locale.ROOT))
+                && mayFitWhenGrouped(stats.get(column), maxPartitions);
+        List<String> first = overLimit.stream().filter(mayMerge).collect(Collectors.toList());
+        List<String> then = overBudget.stream()
+                .filter(column -> !loaded.contains(column) && !overLimit.contains(column))
+                .filter(mayMerge)
+                .collect(Collectors.toList());
+        List<String> result = new ArrayList<>(fewestValuesFirst(first, stats));
+        result.addAll(fewestValuesFirst(then, stats));
+        return result;
+    }
+
+    // Merged per value, a column keeps one entry per distinct value: one whose table-wide NDV is well over the limit
+    // (an HLL estimate, hence the margin) would be aggregated in full only to be thrown away. An unknown NDV is tried.
+    @VisibleForTesting
+    static boolean mayFitWhenGrouped(ConnectorTableColumnStats stats, long maxPartitions) {
+        double ndv = stats.getColumnStatistic().getDistinctValuesCount();
+        return !(ndv > 1.5 * maxPartitions);
+    }
+
+    // The columns to merge, the fewest values (table-wide NDV) first, unknown last, then by name: they share one read
+    // budget, and a column with many values must not crowd out one with few (a tenant beside two wide keys).
+    @VisibleForTesting
+    static List<String> fewestValuesFirst(List<String> columns, Map<String, ConnectorTableColumnStats> stats) {
+        return columns.stream()
+                .sorted(Comparator.comparingDouble((String column) -> expectedGroups(stats.get(column)))
+                        .thenComparing(Comparator.naturalOrder()))
+                .collect(Collectors.toList());
+    }
+
+    private static double expectedGroups(ConnectorTableColumnStats stats) {
+        ColumnStatistic statistic = stats.getColumnStatistic();
+        double ndv = statistic.getDistinctValuesCount();
+        return statistic.isUnknown() || Double.isNaN(ndv) ? Double.MAX_VALUE : ndv;
     }
 
     // A SAMPLE analysis covers some partitions and scales the rest, so the per-partition rows never add up to the

@@ -198,16 +198,14 @@ public class SelectAnalyzer {
              * ORDER BY  expressions should only be resolvable against output scope,
              * group by expressions and aggregation expressions.
              */
-            List<FunctionCallExpr> aggregationsInOrderBy = Lists.newArrayList();
-            TreeNode.collect(orderByExpressions, ExprUtils.isAggregatePredicate(), aggregationsInOrderBy);
+            List<FunctionCallExpr> aggregationsInOrderBy = AggregateCollector.collect(orderByExpressions);
 
             /*
              * Prohibit the use of aggregate sorting for non-aggregated query,
              * To prevent the generation of incorrect data during non-scalar aggregation (at least 1 row in no-scalar agg)
              * eg. select 1 from t0 order by sum(v)
              */
-            List<FunctionCallExpr> aggregationsInOutput = Lists.newArrayList();
-            TreeNode.collect(sourceExpressions, ExprUtils.isAggregatePredicate(), aggregationsInOutput);
+            List<FunctionCallExpr> aggregationsInOutput = AggregateCollector.collect(sourceExpressions);
             if (!AnalyzerUtils.isAggregate(aggregationsInOutput, groupByExpressions) &&
                     !aggregationsInOrderBy.isEmpty()) {
                 throw new SemanticException(
@@ -458,11 +456,14 @@ public class SelectAnalyzer {
         return null;
     }
 
+    // ORDER BY ALL stands for ORDER BY 1, 2, ..., n over the select list, so it is expanded to those positions and
+    // resolved like them: to the output expressions themselves, not to copies that would be checked again as ORDER
+    // BY expressions (and rejected when they hold a subquery, or an aggregate under SELECT DISTINCT).
     private List<OrderByElement> expandOrderByAll(OrderByElement orderByElement,
                                                   List<Expr> outputExpressions) {
         List<OrderByElement> newOrderByElements = new ArrayList<>();
-        for (Expr expr : outputExpressions) {
-            OrderByElement newElement = new OrderByElement(expr.clone(),
+        for (int i = 1; i <= outputExpressions.size(); i++) {
+            OrderByElement newElement = new OrderByElement(new IntLiteral(i, orderByElement.getPos()),
                     orderByElement.getIsAsc(),
                     orderByElement.getNullsFirstParam(),
                     orderByElement.getPos());
@@ -520,7 +521,8 @@ public class SelectAnalyzer {
                 expressionAnalyzer.analyzeWithoutUpdateState(expression, analyzeState, orderByScope);
                 List<Expr> aggregations = Lists.newArrayList();
                 expression.collectAll(e -> ExprUtils.isAggregate(e), aggregations);
-                if (isDistinct && !aggregations.isEmpty()) {
+                // an aggregate in the select list is a DISTINCT output column, so ordering by it is fine
+                if (isDistinct && !aggregations.isEmpty() && outputExpressions.stream().noneMatch(expression::equals)) {
                     throw new SemanticException("for SELECT DISTINCT, ORDER BY expressions must appear in select list",
                             expression.getPos());
                 }
@@ -594,7 +596,7 @@ public class SelectAnalyzer {
                         expression, AIFunctionUsageAnalyzer.PlacementContext.WINDOW_FUNCTION));
     }
 
-    private void analyzeWhere(Expr whereClause, AnalyzeState analyzeState, Scope scope) {
+    void analyzeWhere(Expr whereClause, AnalyzeState analyzeState, Scope scope) {
         if (whereClause == null) {
             return;
         }
@@ -636,8 +638,7 @@ public class SelectAnalyzer {
 
     private List<FunctionCallExpr> analyzeAggregations(AnalyzeState analyzeState, Scope sourceScope,
                                                        List<Expr> outputAndOrderByExpressions) {
-        List<FunctionCallExpr> aggregations = Lists.newArrayList();
-        TreeNode.collect(outputAndOrderByExpressions, ExprUtils.isAggregatePredicate()::apply, aggregations);
+        List<FunctionCallExpr> aggregations = AggregateCollector.collect(outputAndOrderByExpressions);
         aggregations.forEach(e -> analyzeExpression(e, analyzeState, sourceScope));
 
         for (FunctionCallExpr agg : aggregations) {

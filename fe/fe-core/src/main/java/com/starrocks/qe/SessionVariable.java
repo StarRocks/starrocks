@@ -712,6 +712,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_EXCHANGE_PERF = "enable_exchange_perf";
     public static final String ENABLE_EXCHANGE_SINK_BUFFER_FLUSH =
             "enable_exchange_sink_buffer_flush";
+    public static final String ENABLE_SLEEP_FUNCTION = "enable_sleep_function";
 
     public static final String SINGLE_NODE_EXEC_PLAN = "single_node_exec_plan";
 
@@ -726,6 +727,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_READ_ICEBERG_PUFFIN_NDV = "enable_read_iceberg_puffin_ndv";
 
     public static final String ENABLE_ICEBERG_COLUMN_STATISTICS = "enable_iceberg_column_statistics";
+    public static final String ENABLE_ICEBERG_METADATA_COUNT = "enable_iceberg_metadata_count";
     public static final String ENABLE_READ_ICEBERG_EQUALITY_DELETE_WITH_PARTITION_EVOLUTION =
             "enable_read_iceberg_equality_delete_with_partition_evolution";
     public static final String ENABLE_ICEBERG_EQ_DELETE_RUNTIME_FILTER_PRUNING =
@@ -818,6 +820,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String EXTERNAL_STATS_SCAN_BYTES_CAP = "external_stats_scan_bytes_cap";
     public static final String EXTERNAL_STATS_SCAN_FILES_CAP = "external_stats_scan_files_cap";
     public static final String EXTERNAL_STATS_SCAN_ROWS_CAP = "external_stats_scan_rows_cap";
+    public static final String EXTERNAL_STATS_SCAN_WEIGHTED = "external_stats_scan_weighted";
 
     public static final String ENABLE_ANALYZE_PHASE_PRUNE_COLUMNS = "enable_analyze_phase_prune_columns";
 
@@ -2269,6 +2272,11 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = ENABLE_EXCHANGE_SINK_BUFFER_FLUSH)
     private boolean enableExchangeSinkBufferFlush = true;
 
+    // When false, sleep() returns at once without sleeping. Lets an admin (SET GLOBAL) take away a function that a
+    // per-row predicate can use to hold every scan thread of a BE.
+    @VariableMgr.VarAttr(name = ENABLE_SLEEP_FUNCTION)
+    private boolean enableSleepFunction = true;
+
     @VariableMgr.VarAttr(name = ENABLE_EXCHANGE_PERF, flag = VariableMgr.INVISIBLE)
     private boolean enableExchangePerf = false;
 
@@ -2339,6 +2347,11 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VarAttr(name = EXTERNAL_STATS_SCAN_ROWS_CAP, flag = VariableMgr.INVISIBLE)
     private long externalStatsScanRowsCap = -1;
+
+    // Under a scan cap, pick a size-aware weighted sample (the external histogram job; see
+    // IcebergMetadata#pickWeightedSampleTasks). Honored only on a statistics connection.
+    @VarAttr(name = EXTERNAL_STATS_SCAN_WEIGHTED, flag = VariableMgr.INVISIBLE)
+    private boolean externalStatsScanWeighted = false;
 
     @VarAttr(name = STATISTIC_META_COLLECT_PARALLEL, flag = VariableMgr.INVISIBLE)
     private int statisticMetaCollectParallelism = 10;
@@ -3628,6 +3641,12 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = ENABLE_ICEBERG_COLUMN_STATISTICS)
     private boolean enableIcebergColumnStatistics = false;
 
+    // Count the rows of an Iceberg scan from table-level metadata (a background partition summary, else the manifest
+    // list), each partition conjunct owned by the count or left to the optimizer. Off, the scan is planned from
+    // ANALYZE statistics, else the manifest-list row count.
+    @VarAttr(name = ENABLE_ICEBERG_METADATA_COUNT)
+    private boolean enableIcebergMetadataCount = true;
+
     @VarAttr(name = ENABLE_READ_ICEBERG_EQUALITY_DELETE_WITH_PARTITION_EVOLUTION)
     private boolean enableReadIcebergEqDeleteWithPartitionEvolution = true;
 
@@ -3822,6 +3841,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public boolean enableIcebergColumnStatistics() {
         return enableIcebergColumnStatistics;
+    }
+
+    public boolean enableIcebergMetadataCount() {
+        return enableIcebergMetadataCount;
+    }
+
+    public void setEnableIcebergMetadataCount(boolean enableIcebergMetadataCount) {
+        this.enableIcebergMetadataCount = enableIcebergMetadataCount;
     }
 
     public boolean enableReadIcebergEqDeleteWithPartitionEvolution() {
@@ -4371,6 +4398,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.externalStatsScanRowsCap = externalStatsScanRowsCap;
     }
 
+    public boolean isExternalStatsScanWeighted() {
+        return externalStatsScanWeighted;
+    }
+
+    public void setExternalStatsScanWeighted(boolean externalStatsScanWeighted) {
+        this.externalStatsScanWeighted = externalStatsScanWeighted;
+    }
+
     public int getStatisticMetaCollectParallelism() {
         return statisticMetaCollectParallelism;
     }
@@ -4519,6 +4554,20 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         maxExecMemByte = caller.maxExecMemByte;
         resourceGroup = caller.resourceGroup;
         resourceGroupId = caller.resourceGroupId;
+    }
+
+    public void copyDataCachePolicyFrom(SessionVariable caller) {
+        enableScanDataCache = caller.enableScanDataCache;
+        enablePopulateDataCache = caller.enablePopulateDataCache;
+        dataCachePopulateMode = caller.dataCachePopulateMode;
+        enableDataCacheAsyncPopulateMode = caller.enableDataCacheAsyncPopulateMode;
+        enableDataCacheIOAdaptor = caller.enableDataCacheIOAdaptor;
+        datacacheEvictProbability = caller.datacacheEvictProbability;
+        datacachePriority = caller.datacachePriority;
+        datacacheTTLSeconds = caller.datacacheTTLSeconds;
+        enableDataCacheSharing = caller.enableDataCacheSharing;
+        datacacheSharingWorkPeriod = caller.datacacheSharingWorkPeriod;
+        hdfsBackendSelectorCacheReplicaNum = caller.hdfsBackendSelectorCacheReplicaNum;
     }
 
     public int getQueryTimeoutS() {
@@ -5709,6 +5758,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableExchangeSinkBufferFlush(boolean enable) {
         this.enableExchangeSinkBufferFlush = enable;
+    }
+
+    public boolean isEnableSleepFunction() {
+        return enableSleepFunction;
+    }
+
+    public void setEnableSleepFunction(boolean enable) {
+        this.enableSleepFunction = enable;
     }
 
     public boolean isEnableExchangePerf() {
@@ -7371,6 +7428,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         tResult.setEnable_collect_table_level_scan_stats(enableCollectTableLevelScanStats);
         tResult.setEnable_pipeline_level_shuffle(enablePipelineLevelShuffle);
         tResult.setEnable_exchange_sink_buffer_flush(enableExchangeSinkBufferFlush);
+        tResult.setEnable_sleep_function(enableSleepFunction);
         tResult.setExchange_hash_function_version(exchangeHashFunctionVersion);
         tResult.setEnable_hyperscan_vec(enableHyperscanVec);
         tResult.setJit_level(jitLevel);

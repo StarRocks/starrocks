@@ -227,6 +227,7 @@ public class ConnectContext {
     protected boolean isStatisticsContext = false;
 
     protected boolean isMetadataContext = false;
+    private MetadataRequestBinding metadataRequest;
     protected boolean needQueued = true;
 
     protected DumpInfo dumpInfo;
@@ -372,6 +373,31 @@ public class ConnectContext {
 
     public boolean isOptimizeRewrite() {
         return optimizeRewrite;
+    }
+
+    // Set on the context that analyzes synchronous materialized view definitions. FE metadata functions and
+    // presigned functions fail to resolve in it, so an analyzer that folds constant arguments never runs them.
+    private boolean syncMvDefinitionContext = false;
+
+    public void setSyncMvDefinitionContext(boolean syncMvDefinitionContext) {
+        this.syncMvDefinitionContext = syncMvDefinitionContext;
+    }
+
+    public boolean isSyncMvDefinitionContext() {
+        return syncMvDefinitionContext;
+    }
+
+    // Set while the definition of an existing synchronous materialized view is derived again: its dictionaries may
+    // not be refreshed yet, for example when the image loads, so dictionary_get does not check their state, also in
+    // the body of a SQL function.
+    private boolean skipDictionaryStateCheck = false;
+
+    public void setSkipDictionaryStateCheck(boolean skipDictionaryStateCheck) {
+        this.skipDictionaryStateCheck = skipDictionaryStateCheck;
+    }
+
+    public boolean isSkipDictionaryStateCheck() {
+        return skipDictionaryStateCheck;
     }
 
     public void setTxnId(long txnId) {
@@ -1396,6 +1422,32 @@ public class ConnectContext {
 
     public void setMetadataContext(boolean metadataContext) {
         isMetadataContext = metadataContext;
+    }
+
+    private record MetadataRequestBinding(String token, Object request) {
+    }
+
+    // The internal SQL carries only the token. A request belongs to this child, never its parent.
+    public AutoCloseable bindMetadataRequest(String token, Object request) {
+        Preconditions.checkState(isMetadataContext() && metadataRequest == null,
+                "Metadata request requires an unbound metadata context");
+        Preconditions.checkArgument(!Strings.isNullOrEmpty(token) && request != null);
+        var binding = new MetadataRequestBinding(token, request);
+        metadataRequest = binding;
+        return () -> {
+            if (metadataRequest == binding) {
+                metadataRequest = null;
+            }
+        };
+    }
+
+    public <T> T requireMetadataRequest(String token, Class<T> type) {
+        var binding = metadataRequest;
+        if (!isMetadataContext() || binding == null || !binding.token().equals(token)
+                || !type.isInstance(binding.request())) {
+            throw new IllegalArgumentException("Missing or mismatched internal metadata request");
+        }
+        return type.cast(binding.request());
     }
 
     public boolean isNeedQueued() {

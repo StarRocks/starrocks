@@ -765,6 +765,14 @@ FROM test;
 * 默认值：true
 * 引入版本：v4.2.1
 
+### enable_iceberg_metadata_count
+
+* **范围**: Session
+* **描述**: Iceberg 扫描是否只从表级元数据计算行数，在规划查询时不读取 snapshot 的 manifest entry。计数使用 FE 在后台为最新 snapshot 构建的分区汇总（见 FE 参数 `connector_metadata_summary_*`）；汇总就绪前使用 snapshot 的 manifest list。每个分区谓词要么由计数应用（每个分区或 manifest 都被整体保留、整体排除，或者对分区源列上的范围谓词部分保留并按范围估算），要么计数完全不使用它，交给优化器估算。在分区汇总上计数时扣除存活数据文件的 deletion vector；position delete 和 equality delete 文件不扣除。列的值分布来自 ANALYZE 统计信息；没有 ANALYZE 时只使用表版本记录的 NDV（identity 分区值、Puffin NDV）。增量读和带 LIMIT 的扫描不使用。关闭时扫描使用 ANALYZE 统计信息，没有则使用 manifest list 的行数。
+* **默认值**: `true`
+* **数据类型**: boolean
+* **引入版本**: -
+
 ### enable_iceberg_parallel_scan_planning
 
 * **范围**: Session
@@ -1089,6 +1097,13 @@ FROM test;
 * 描述：是否启用短路径查询。默认值：`false`。如果将其设置为 `true`，当[查询满足条件](../table_design/hybrid_table.md#查询数据)（用于评估是否为点查）：WHERE 子句的条件列必须包含所有主键列，并且运算符为 `=` 或者 `IN`，则该查询才会走短路径。
 * 默认值：false
 * 引入版本：v3.2.3
+
+### enable_sleep_function
+
+* **作用范围**：Session，Global
+* **描述**：`sleep()` 是否真正休眠。设为 `false` 时，`sleep(n)` 立即返回原本的结果（`true`；参数为 `NULL` 时返回 `NULL`），不再休眠。`WHERE` 子句中的 `sleep()` 会逐行执行并在整个查询期间占住扫描线程。为防止经由应用注入的 SQL 卡住所有 BE 的扫描线程，管理员可以执行 `SET GLOBAL enable_sleep_function = false`。与其他全局变量一样，新值只对当前会话和后续新建的会话生效。执行 [REFRESH CONNECTIONS](sql-statements/cluster-management/config_vars/REFRESH_CONNECTIONS.md) 可以让已有连接（例如应用连接池中的连接）也使用新值。已在运行的语句不受影响。
+* **默认值**：`true`
+* **类型**：Boolean
 
 ### enable_sort_aggregate
 

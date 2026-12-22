@@ -16,7 +16,6 @@ package com.starrocks.server;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.DeltaLakeTable;
-import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
@@ -25,9 +24,11 @@ import com.starrocks.common.Pair;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.connector.statistics.ConnectorPartitionSummary;
+import com.starrocks.connector.statistics.ConnectorPartitionSummaryLoader;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
 import com.starrocks.connector.statistics.PartitionAnalyzedRows;
 import com.starrocks.connector.statistics.TableChangesSince;
+import com.starrocks.sql.analyzer.FeNameFormat;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
@@ -79,7 +80,7 @@ class MetadataScanStatsSources implements ScanStatsSources {
             return Map.of();
         }
         try {
-            List<ColumnRefOperator> refs = List.copyOf(request.columns().keySet());
+            List<ColumnRefOperator> refs = analyzedColumnRefs(request.columns());
             List<String> names = refs.stream().map(ref -> request.columns().get(ref).getName()).toList();
             List<ConnectorTableColumnStats> stats = GlobalStateMgr.getCurrentState().getStatisticStorage()
                     .getConnectorTableStatistics(request.table(), names, request.isQueryTriggerAnalyzeEnabled());
@@ -100,6 +101,14 @@ class MetadataScanStatsSources implements ScanStatsSources {
         }
     }
 
+    // The columns that can have ANALYZE statistics: a placeholder column such as the one count(*) scans with is not
+    // a table column, and asking the statistics cache for it fails a load query on every plan.
+    static List<ColumnRefOperator> analyzedColumnRefs(Map<ColumnRefOperator, Column> columns) {
+        return columns.keySet().stream()
+                .filter(ref -> !FeNameFormat.FORBIDDEN_COLUMN_NAMES.contains(ref.getName()))
+                .toList();
+    }
+
     @Override
     public Statistics connectorMetadata(ScanStatsRequest request) {
         return metadataMgr.getOptionalMetadata(request.catalogName())
@@ -115,13 +124,16 @@ class MetadataScanStatsSources implements ScanStatsSources {
     }
 
     @Override
+    public Statistics metadataCount(ScanStatsRequest request) {
+        return metadataMgr.getOptionalMetadata(request.catalogName())
+                .map(metadata -> metadata.metadataCount(request)).orElse(null);
+    }
+
+    @Override
     public long fileSourceBudgetMs(ScanStatsRequest request) {
         if (request.table() instanceof DeltaLakeTable) {
             // Delta keeps its own budget (default -1, no limit).
             return Config.delta_lake_scan_stats_planning_budget_ms;
-        }
-        if (request.table() instanceof IcebergTable) {
-            return ScanStatsSwitches.configuredIcebergFileSourceBudgetMs();
         }
         if (request.table() instanceof PaimonTable) {
             // Paimon keeps its own budget (default -1, no limit): its split count was not bounded before.
@@ -166,8 +178,11 @@ class MetadataScanStatsSources implements ScanStatsSources {
             // the scanned partition columns with a summary; the estimate uses those that agree, and a conjunct on
             // another one is left to the optimizer
             Map<String, ConnectorTableColumnStats> statsByColumn = new HashMap<>();
+            long maxPartitions = ConnectorPartitionSummaryLoader.maxPartitions(table);
             for (int i = 0; i < columnNames.size() && i < columnStats.size(); i++) {
-                if (!columnStats.get(i).isUnknown() && columnStats.get(i).getPartitionSummary() != null) {
+                // a summary loaded under a higher limit is not walked past the current one
+                if (!columnStats.get(i).isUnknown() && columnStats.get(i).getPartitionSummary() != null
+                        && columnStats.get(i).getPartitionSummary().size() <= maxPartitions) {
                     statsByColumn.put(columnNames.get(i).toLowerCase(Locale.ROOT), columnStats.get(i));
                 }
             }

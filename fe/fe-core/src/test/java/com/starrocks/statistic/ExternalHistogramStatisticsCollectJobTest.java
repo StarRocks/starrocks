@@ -62,14 +62,95 @@ public class ExternalHistogramStatisticsCollectJobTest extends HistogramStatisti
                 .contains("in (1.5)"));
     }
 
+    @Test
+    public void testIcebergWeightedSampleWeightsTheQueries() {
+        ExternalHistogramTraits traits = icebergTraits();
+        // the MCV counts sum the sample weight, the histogram's row sample scales its ratio by it
+        String mcv = traits.buildMcvQuery("c1");
+        // a value whose weighted count rounds to 0 is no MCV
+        Assertions.assertTrue(mcv.contains("cast(round(sum(`$sample_weight`)) as bigint) as column_value"), mcv);
+        // ranked by the unrounded weighted count
+        Assertions.assertTrue(mcv.contains(
+                "group by `c1` having sum(`$sample_weight`) >= 0.5 order by sum(`$sample_weight`) desc"), mcv);
+        String histogram = traits.buildHistogramQuery(0.1, 64L, Map.of(), "c1", IntegerType.BIGINT);
+        Assertions.assertTrue(histogram.contains("where rand() <= 0.1 * `$sample_weight` and `c1` is not null"),
+                histogram);
+        // a char column's tail bucket sums the weight of the non-MCV rows and rounds once; an empty sample keeps a
+        // zero count, not NULL
+        String tail = traits.buildBucketsQuery(null, null, "c1", VarcharType.VARCHAR, Map.of("a", "3"));
+        Assertions.assertTrue(tail.contains(
+                "greatest(0, coalesce(round(sum(if(`c1` in (\"a\"), 0, `$sample_weight`))), 0) - 0)"), tail);
+        String noMcv = traits.buildBucketsQuery(null, null, "c1", VarcharType.VARCHAR, Map.of());
+        Assertions.assertTrue(noMcv.contains("greatest(0, coalesce(round(sum(`$sample_weight`)), 0) - 0)"), noMcv);
+    }
+
+    @Test
+    public void testWeightedSampleCanBeTurnedOff() {
+        Map<String, String> properties = new HashMap<>();
+        properties.put(StatsConstants.EXTERNAL_HISTOGRAM_WEIGHTED_SAMPLE, "false");
+        ExternalHistogramTraits traits = icebergTraits(properties);
+        String mcv = traits.buildMcvQuery("c1");
+        Assertions.assertTrue(mcv.contains("count(`c1`) as column_value"), mcv);
+        Assertions.assertFalse(mcv.contains("$sample_weight"), mcv);
+        Assertions.assertFalse(mcv.contains("having"), mcv);
+        String histogram = traits.buildHistogramQuery(0.1, 64L, Map.of(), "c1", IntegerType.BIGINT);
+        Assertions.assertTrue(histogram.contains("where rand() <= 0.1 and `c1` is not null"), histogram);
+    }
+
+    @Test
+    public void testWeightedSampleIsIcebergOnly() {
+        Table table = Mockito.mock(Table.class);
+        Mockito.when(table.isIcebergTable()).thenReturn(false);
+        ExternalHistogramStatisticsCollectJob job = new ExternalHistogramStatisticsCollectJob("hive0",
+                new Database(1, "db1"), table, List.of("c1"), List.of(IntegerType.BIGINT),
+                StatsConstants.AnalyzeType.HISTOGRAM, StatsConstants.ScheduleType.ONCE, Maps.newHashMap());
+        Assertions.assertFalse(job.isWeightedSample());
+        Assertions.assertTrue(icebergJob(Maps.newHashMap()).isWeightedSample());
+        // without a files cap the scan takes the uniform pick, so the queries stay unweighted
+        Map<String, String> noFilesCap = new HashMap<>();
+        noFilesCap.put(StatsConstants.EXTERNAL_ANALYZE_SCAN_FILES_CAP, "0");
+        Assertions.assertFalse(icebergJob(noFilesCap).isWeightedSample());
+    }
+
+    @Test
+    public void testDeltaHistogramNullsTheMostCommonValuesInTheProjection() {
+        ExternalHistogramTraits traits = deltaTraits();
+        String sql = traits.buildHistogramQuery(0.1, 64L, Map.of("1", "10"), "c1", IntegerType.BIGINT);
+        Assertions.assertTrue(sql.contains("SELECT if(`c1` in (1), NULL, `c1`) as column_key"), sql);
+        Assertions.assertFalse(sql.contains("not in"), sql);
+    }
+
+    private static ExternalHistogramTraits deltaTraits() {
+        Table table = Mockito.mock(Table.class);
+        Mockito.when(table.isDeltalakeTable()).thenReturn(true);
+        Mockito.when(table.getName()).thenReturn("t1");
+        Mockito.when(table.getUUID()).thenReturn("delta0.db1.t1");
+        ExternalHistogramStatisticsCollectJob job = new ExternalHistogramStatisticsCollectJob("delta0",
+                new Database(1, "db1"), table, List.of("c1"), List.of(IntegerType.BIGINT),
+                StatsConstants.AnalyzeType.HISTOGRAM, StatsConstants.ScheduleType.ONCE, Maps.newHashMap());
+        return new ExternalHistogramTraits(job, new HistogramCollectParams(Map.of(
+                StatsConstants.HISTOGRAM_SAMPLE_RATIO, "0.1",
+                StatsConstants.HISTOGRAM_BUCKET_NUM, "64",
+                StatsConstants.HISTOGRAM_MCV_SIZE, "100",
+                StatsConstants.HISTOGRAM_COLLECT_BUCKET_NDV_MODE, "none")));
+    }
+
     private static ExternalHistogramTraits icebergTraits() {
+        return icebergTraits(Maps.newHashMap());
+    }
+
+    private static ExternalHistogramStatisticsCollectJob icebergJob(Map<String, String> properties) {
         Table table = Mockito.mock(Table.class);
         Mockito.when(table.isIcebergTable()).thenReturn(true);
         Mockito.when(table.getName()).thenReturn("t1");
         Mockito.when(table.getUUID()).thenReturn("iceberg0.db1.t1");
-        ExternalHistogramStatisticsCollectJob job = new ExternalHistogramStatisticsCollectJob("iceberg0",
+        return new ExternalHistogramStatisticsCollectJob("iceberg0",
                 new Database(1, "db1"), table, List.of("c1"), List.of(IntegerType.BIGINT),
-                StatsConstants.AnalyzeType.HISTOGRAM, StatsConstants.ScheduleType.ONCE, Maps.newHashMap());
+                StatsConstants.AnalyzeType.HISTOGRAM, StatsConstants.ScheduleType.ONCE, properties);
+    }
+
+    private static ExternalHistogramTraits icebergTraits(Map<String, String> properties) {
+        ExternalHistogramStatisticsCollectJob job = icebergJob(properties);
         return new ExternalHistogramTraits(job, new HistogramCollectParams(Map.of(
                 StatsConstants.HISTOGRAM_SAMPLE_RATIO, "0.1",
                 StatsConstants.HISTOGRAM_BUCKET_NUM, "64",

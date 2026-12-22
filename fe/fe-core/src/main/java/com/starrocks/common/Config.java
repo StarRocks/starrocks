@@ -3360,6 +3360,31 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static long connector_table_query_trigger_task_schedule_interval = 30; // unit: second, default 30s
 
+    // Query-triggered histogram (MCV + buckets) collection for Iceberg and Delta Lake tables (not Hive yet: its
+    // statistics scans are not capped). A query whose statistics lookup finds a filtered or joined column without a
+    // fresh histogram queues a background ANALYZE ... UPDATE HISTOGRAM for it on the leader, in a queue separate from
+    // the column statistics one. Also needs the session's enable_query_trigger_analyze.
+    @ConfField(mutable = true, comment = "Collect MCV and histogram buckets of external table predicate columns in " +
+            "the background when a query uses them")
+    public static boolean enable_connector_query_trigger_histogram = false;
+
+    @ConfField(mutable = true, comment = "At most this many columns of a table per query-triggered histogram " +
+            "collection, the lowest NDV/rows first")
+    public static int connector_query_trigger_histogram_max_columns = 4;
+
+    @ConfField(mutable = true, comment = "A column whose NDV is above this fraction of its table's rows gets no " +
+            "query-triggered histogram: its values are nearly unique, so most common values tell nothing")
+    public static double connector_query_trigger_histogram_max_ndv_ratio = 0.1;
+
+    @ConfField(mutable = true, comment = "Seconds a query-triggered histogram is kept before it is collected again")
+    public static long connector_query_trigger_histogram_interval = 86400; // unit: second, default 1 day
+
+    @ConfField(mutable = true, comment = "Maximum number of query-triggered histogram collections running at once")
+    public static int connector_query_trigger_histogram_max_running_task_num = 2;
+
+    @ConfField(mutable = true, comment = "Maximum number of tables waiting for a query-triggered histogram collection")
+    public static int connector_query_trigger_histogram_max_pending_task_num = 100;
+
     // Bounded-cost external-table statistics collection (Iceberg first). Each per-(partition, column)
     // statistics scan carries these caps; a scan stops as soon as any positive cap is reached (soft cap:
     // the last split may overshoot). Small partitions/tables finish within budget and stay complete, while
@@ -3397,6 +3422,22 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true, comment = "Max partitions collected by one external-table analyze query; " +
             "1 means one query per partition.")
     public static int connector_table_analyze_partitions_per_query = 16;
+
+    // The most analyzed partitions of an external table column whose per-partition statistics the FE keeps one by
+    // one (about 48 bytes each) for row count estimates; over it the estimate falls back to the whole-table
+    // statistics. 0 turns them off. A change applies to the statistics loaded after it.
+    @ConfField(mutable = true, comment = "Max analyzed partitions of an external table column whose per-partition " +
+            "statistics the FE keeps for row count estimates.")
+    public static long connector_partition_summary_max_partitions = 200000;
+
+    // The same limit for a table that can merge a partition column per value (an Iceberg identity partition column):
+    // over it, that column keeps one entry per value (all the partitions of a tenant in one) instead of one per
+    // partition, so a filter on it is still counted exactly and the limit can be much lower. Over as many values, or
+    // on another column, the estimate falls back. 0 turns them off.
+    @ConfField(mutable = true, comment = "Max analyzed partitions of an external table column whose per-partition " +
+            "statistics the FE keeps for row count estimates, for a table that can merge them per value of a " +
+            "partition column above it (Iceberg identity partition columns).")
+    public static long connector_partition_summary_mergeable_max_partitions = 20000;
 
     // "cte": one scan shared by one aggregation per column; "agg": one aggregation for all columns, unpivoted.
     @ConfField(mutable = true, comment = "SQL shape of external-table analyze collection queries: cte or agg.")
@@ -3768,19 +3809,42 @@ public class Config extends ConfigBase {
     public static final long DEFAULT_ICEBERG_SCAN_STATS_BUDGET_MS = 500L;
 
     /**
-     * The planning time, in milliseconds, one Iceberg scan may spend reading table metadata for its file-level
-     * statistics (the manifest entries of a snapshot). The time is predicted before anything is read, from the
-     * manifests to open and the entries to decode: a scan predicted above it keeps the cheaper estimates (manifest
-     * list, ANALYZE, defaults), and a collection running past it by half again gives up. Only the manifest entries the
-     * scan planner keeps in memory are read, so a scan whose manifests are not in memory keeps the cheaper estimates
-     * until a query has cached them. 0 turns file-level statistics off; a negative value sets no limit and reads the
-     * manifests not in memory too (for tests that want stable file-level statistics).
+     * The planning time, in milliseconds, one Iceberg scan may spend counting its rows from table metadata
+     * ({@code enable_iceberg_metadata_count}). Over the partition summary a count predicted above it is not started
+     * and one running past it by half again gives up, the scan then counting over the manifest list; over the
+     * manifest list a count predicted above it leaves its partition conjuncts to the optimizer. 0 counts over the
+     * manifest list only; a negative value sets no limit.
      * <p>
      * It takes precedence over the legacy {@link #external_scan_stats_planning_budget_ms}, which still applies while
      * this one is left at its default.
      */
     @ConfField(mutable = true)
     public static long iceberg_scan_stats_planning_budget_ms = DEFAULT_ICEBERG_SCAN_STATS_BUDGET_MS;
+
+    /**
+     * The most partitions the metadata summary of one external table may hold. A table with more is not summarized:
+     * its scans estimate without it.
+     */
+    @ConfField(mutable = true)
+    public static long connector_metadata_summary_max_partitions_per_table = 200_000L;
+
+    /**
+     * Share of the FE heap the metadata summaries of all external tables of this FE may take together, by their
+     * estimated size; the least recently used summaries are dropped past it.
+     */
+    @ConfField(mutable = true)
+    public static double connector_metadata_summary_memory_ratio = 0.05;
+
+    /**
+     * The threads building the metadata summaries of external tables in the background, apart from the pools that
+     * plan scans and from ANALYZE. Read when the pool is first used.
+     */
+    @ConfField
+    public static int connector_metadata_summary_build_threads = 2;
+
+    /** The metadata summary builds that may wait for a thread; a request past it is dropped. */
+    @ConfField
+    public static int connector_metadata_summary_build_queue_size = 256;
 
     /**
      * Deprecated: use {@link #iceberg_scan_stats_planning_budget_ms}. Kept for compatibility: a value set here still
@@ -4891,6 +4955,19 @@ public class Config extends ConfigBase {
      **/
     @ConfField
     public static boolean ssl_force_secure_transport = false;
+
+    /**
+     * Comma-separated key exchange groups that the FE MySQL and HTTPS listeners accept, such as
+     * secp384r1,secp521r1. Empty keeps the JDK defaults. The list takes the groups that the JVM enables, except
+     * the finite field (ffdhe) groups: a list also refuses DHE, because the JDK TLS cannot limit DHE to selected
+     * groups.
+     * Static: the FE checks the list against the server certificate when it builds the TLS context at startup;
+     * a runtime change would skip that check.
+     */
+    @ConfField(comment = "Comma-separated key exchange groups that the FE MySQL and HTTPS listeners accept, " +
+            "such as secp384r1,secp521r1. Empty keeps the JDK defaults. Groups that the JVM enables, " +
+            "except ffdhe groups; a list also refuses DHE.")
+    public static String ssl_named_groups = "";
 
     /**
      * ignore check db status when show proc '/catalog/catalog_name'

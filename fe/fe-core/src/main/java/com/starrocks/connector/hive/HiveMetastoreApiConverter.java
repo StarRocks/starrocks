@@ -33,6 +33,7 @@ import com.starrocks.connector.ColumnTypeConverter;
 import com.starrocks.connector.ConnectorTableId;
 import com.starrocks.connector.HdfsEnvironment;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.kudu.KuduSupport;
 import com.starrocks.connector.metastore.MetastoreTable;
 import com.starrocks.connector.trino.TrinoViewColumnTypeConverter;
 import com.starrocks.connector.trino.TrinoViewDefinition;
@@ -226,6 +227,7 @@ public class HiveMetastoreApiConverter {
     }
 
     public static KuduTable toKuduTable(Table table, String catalogName) {
+        KuduSupport.checkAvailable();
         List<Column> fullSchema = toFullSchemasForHiveTable(table);
         List<String> partColNames = table.getPartitionKeys().stream()
                 .map(FieldSchema::getName)

@@ -871,6 +871,14 @@ Default value: `true`, which means global RF is enabled. If this feature is disa
 * **Default**: true
 * **Introduced in**: v4.2.1
 
+### enable_iceberg_metadata_count
+
+* **Scope**: Session
+* **Description**: Whether an Iceberg scan counts its rows from table-level metadata only, without reading the manifest entries of the snapshot while the query is planned. The count uses a partition summary of the latest snapshot that the FE builds in the background (see the FE parameters `connector_metadata_summary_*`); until it is ready, the count uses the manifest list of the snapshot. Each partition predicate is either applied by the count, when every partition (or manifest) is kept whole, dropped, or, for a range on a partition source column, kept in part and estimated over its range, or not used by the count at all and estimated by the optimizer. The deletion vectors of live data files are subtracted over the partition summary; position and equality delete files are not. The value distribution of the columns comes from ANALYZE statistics; without them, only the NDVs the table version records (identity partition values, Puffin NDVs) are used. Incremental reads and scans with LIMIT do not use it. When disabled, the scan is planned from ANALYZE statistics, else from the row count of the manifest list.
+* **Default**: `true`
+* **Data Type**: boolean
+* **Introduced in**: -
+
 ### enable_iceberg_parallel_scan_planning
 
 * **Scope**: Session
@@ -1251,6 +1259,13 @@ If a Join (other than Broadcast Join and Replicated Join) has multiple equi-join
 * **Description**: Whether to enable short circuiting for queries. Default: `false`. If it is set to `true`, when the query meets the criteria (to evaluate whether the query is a point query): the conditional columns in the WHERE clause include all primary key columns, and the operators in the WHERE clause are `=` or `IN`, the query takes the short circuit.
 * **Default**: false
 * **Introduced in**: v3.2.3
+
+### enable_sleep_function
+
+* **Scope**: Session, Global
+* **Description**: Whether `sleep()` actually sleeps. When set to `false`, `sleep(n)` returns its usual result (`true`, or `NULL` for a `NULL` argument) at once without sleeping. A `sleep()` in a `WHERE` clause runs once per row and holds a scan thread for the whole query. To stop SQL injected through an application from stalling the scan threads of every BE, an administrator can run `SET GLOBAL enable_sleep_function = false`. Like other global variables, the new value applies only to the current session and new sessions. Run [REFRESH CONNECTIONS](sql-statements/cluster-management/config_vars/REFRESH_CONNECTIONS.md) to apply it to existing connections, such as those in an application's connection pool. Statements that are already running are not affected.
+* **Default**: `true`
+* **Data Type**: boolean
 
 ### enable_sort_aggregate
 

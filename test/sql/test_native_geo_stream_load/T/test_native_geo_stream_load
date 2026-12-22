@@ -1,0 +1,37 @@
+-- name: test_native_geo_stream_load
+CREATE DATABASE native_geo_stream_${uuid0};
+USE native_geo_stream_${uuid0};
+CREATE TABLE stream_dst (
+    id INT NOT NULL, note VARCHAR(64), g GEOGRAPHY NULL, p GEOMETRY('EPSG:3857') NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+
+shell: curl -fsS --max-time 30 --location-trusted -u root: -H 'Expect: 100-continue' -H 'strict_mode: true' -H 'max_filter_ratio: 0' -H 'format: csv' -H 'column_separator: |' -H "columns: id,note,raw_g,raw_p,g=ST_GeogFromText(raw_g),p=ST_GeomFromText(raw_p,'EPSG:3857')" -T "${root_path}/sql/test_native_geo_stream_load/data/csv_wkt.csv" ${url}/api/native_geo_stream_${uuid0}/stream_dst/_stream_load | jq -r '[.Status,.NumberLoadedRows,.NumberFilteredRows] | @tsv'
+shell: curl -fsS --max-time 30 --location-trusted -u root: -H 'Expect: 100-continue' -H 'strict_mode: true' -H 'max_filter_ratio: 0' -H 'format: json' -H "columns: id,note,raw_g,raw_p,g=ST_GeogFromText(raw_g),p=ST_GeomFromText(raw_p,'EPSG:3857')" -T "${root_path}/sql/test_native_geo_stream_load/data/json_wkt.json" ${url}/api/native_geo_stream_${uuid0}/stream_dst/_stream_load | jq -r '[.Status,.NumberLoadedRows,.NumberFilteredRows] | @tsv'
+shell: curl -fsS --max-time 30 --location-trusted -u root: -H 'Expect: 100-continue' -H 'strict_mode: true' -H 'max_filter_ratio: 0' -H 'format: csv' -H 'column_separator: |' -H "columns: id,note,raw_g,raw_p,g=ST_GeogFromWKB(to_binary(raw_g,'hex'),4326),p=ST_GeomFromWKB(to_binary(raw_p,'hex'),'epsg:3857')" -T "${root_path}/sql/test_native_geo_stream_load/data/csv_wkb.csv" ${url}/api/native_geo_stream_${uuid0}/stream_dst/_stream_load | jq -r '[.Status,.NumberLoadedRows,.NumberFilteredRows] | @tsv'
+shell: curl -fsS --max-time 30 --location-trusted -u root: -H 'Expect: 100-continue' -H 'strict_mode: true' -H 'max_filter_ratio: 0' -H 'format: json' -H "columns: id,note,raw_g,raw_p,g=ST_GeogFromWKB(to_binary(raw_g,'hex'),4326),p=ST_GeomFromWKB(to_binary(raw_p,'hex'),'epsg:3857')" -T "${root_path}/sql/test_native_geo_stream_load/data/json_wkb.json" ${url}/api/native_geo_stream_${uuid0}/stream_dst/_stream_load | jq -r '[.Status,.NumberLoadedRows,.NumberFilteredRows] | @tsv'
+
+[ORDER]SELECT column_name,column_type,is_nullable FROM information_schema.columns
+    WHERE table_schema = DATABASE() AND table_name = 'stream_dst' ORDER BY ordinal_position;
+[ORDER]SELECT id, note, HEX(ST_AsBinary(g)), HEX(ST_AsBinary(p)), g IS NULL, p IS NULL, ST_SRID(p)
+    FROM stream_dst ORDER BY id;
+[ORDER]SELECT id,ST_AsText(g),ST_AsText(p) FROM stream_dst WHERE id % 100 IN (8,9) ORDER BY id;
+
+shell: curl -fsS --max-time 30 --location-trusted -u root: -H 'Expect: 100-continue' -H 'strict_mode: true' -H 'max_filter_ratio: 0' -H 'format: csv' -H 'column_separator: |' -H "columns: id,note,raw_g,raw_p,g=ST_GeogFromText(raw_g),p=ST_GeomFromText(raw_p,'EPSG:3857')" -X PUT --data-binary "$(printf '401|bad_geog|POINT nope|POINT (1 2)\n402|bad_geom|POINT (1 2)|POINT nope')" ${url}/api/native_geo_stream_${uuid0}/stream_dst/_stream_load | jq -r '[.Status,.NumberLoadedRows,.NumberFilteredRows] | @tsv'
+shell: curl -fsS --max-time 30 --location-trusted -u root: -H 'Expect: 100-continue' -H 'strict_mode: true' -H 'max_filter_ratio: 0' -H 'format: json' -H "columns: id,note,raw_g,raw_p,g=ST_GeogFromWKB(to_binary(raw_g,'hex'),4326),p=ST_GeomFromWKB(to_binary(raw_p,'hex'),'EPSG:3857')" -X PUT --data-binary "$(printf '%s\n' '{"id":405,"note":"bad_geog","raw_g":"0101000000","raw_p":"0101000000000000000000f03f0000000000000040"}' '{"id":406,"note":"bad_geom","raw_g":"0101000000000000000000f03f0000000000000040","raw_p":"0101000000"}')" ${url}/api/native_geo_stream_${uuid0}/stream_dst/_stream_load | jq -r '[.Status,.NumberLoadedRows,.NumberFilteredRows] | @tsv'
+[ORDER]SELECT id,g IS NULL,p IS NULL FROM stream_dst WHERE id >= 400 ORDER BY id;
+shell: curl -fsS --max-time 30 --location-trusted -u root: -H 'Expect: 100-continue' -H 'strict_mode: true' -H 'max_filter_ratio: 0' -H 'format: csv' -H 'column_separator: |' -H "columns: id,note,raw_g,g=ST_GeomFromText(raw_g,'EPSG:3857')" -X PUT -d '403|bad_kind|POINT (1 2)' ${url}/api/native_geo_stream_${uuid0}/stream_dst/_stream_load | jq -r '[.Status, (.Message | (contains("from GEOMETRY") and contains("to GEOGRAPHY")))] | @tsv'
+shell: curl -fsS --max-time 30 --location-trusted -u root: -H 'Expect: 100-continue' -H 'strict_mode: true' -H 'max_filter_ratio: 0' -H 'format: json' -H 'columns: id,note,raw_p,p=ST_GeogFromText(raw_p)' -X PUT -d '{"id":404,"note":"bad_kind","raw_p":"POINT (1 2)"}' ${url}/api/native_geo_stream_${uuid0}/stream_dst/_stream_load | jq -r '[.Status, (.Message | contains("from GEOGRAPHY to GEOMETRY"))] | @tsv'
+[ORDER]SELECT id,g IS NULL,p IS NULL FROM stream_dst WHERE id >= 400 ORDER BY id;
+
+CREATE TABLE fault_dst (id INT NOT NULL,g GEOGRAPHY NULL)
+    DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+INSERT INTO fault_dst VALUES (1, ST_GeogFromText('POINT (1 2)'));
+[ORDER]SELECT id,HEX(ST_AsBinary(g)) FROM fault_dst ORDER BY id;
+shell: curl -fsS --max-time 30 --location-trusted -u root: -H 'Expect: 100-continue' -H 'format: csv' -H 'column_separator: |' -H 'strict_mode: true' -H 'max_filter_ratio: 1' -H "columns: id,raw_g,g=ST_GeogFromText(CONCAT('POINT (', CAST(ST_X(ST_GeogFromText(raw_g)) AS VARCHAR), ' 2)'))" -X PUT --data-binary "$(printf '2|POINT (1 2)\n3|POINT (1 2)\n4|LINESTRING (1 2, 3 4)')" ${url}/api/native_geo_stream_${uuid0}/fault_dst/_stream_load | jq -r '[.Status, (.Message | contains("ST_X requires a non-empty POINT GEOGRAPHY"))] | @tsv'
+[ORDER]SELECT id,HEX(ST_AsBinary(g)) FROM fault_dst ORDER BY id;
+shell: curl -fsS --max-time 30 --location-trusted -u root: -H 'Expect: 100-continue' -H 'format: csv' -H 'column_separator: |' -H 'strict_mode: true' -H 'max_filter_ratio: 0' -H "columns: id,raw_g,g=ST_GeogFromText(raw_g)" -X PUT --data-binary "$(printf '2|POINT (1 2)\n3|POINT (1 2)\n4|LINESTRING (1 2, 3 4)')" ${url}/api/native_geo_stream_${uuid0}/fault_dst/_stream_load | jq -r '[.Status,.NumberLoadedRows,.NumberFilteredRows] | @tsv'
+[ORDER]SELECT id,HEX(ST_AsBinary(g)) FROM fault_dst ORDER BY id;
+
+CLEANUP {
+    DROP DATABASE IF EXISTS default_catalog.native_geo_stream_${uuid0} FORCE;
+} END CLEANUP

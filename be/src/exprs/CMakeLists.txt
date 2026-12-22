@@ -44,6 +44,7 @@ set(EXPR_FILES
   agg/factory/aggregate_resolver_variance.cpp
   agg/factory/aggregate_resolver_window.cpp
   arithmetic_expr.cpp
+  int_div_by_const.cpp
   function_context.cpp
   expr_context.cpp
   expr.cpp

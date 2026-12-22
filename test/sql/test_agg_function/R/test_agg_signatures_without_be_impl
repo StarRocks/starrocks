@@ -1,0 +1,67 @@
+-- name: test_agg_signatures_without_be_impl
+CREATE TABLE t_agg_sig (k INT, v BIGINT, s VARCHAR(20), c CHAR(5), d DECIMAL(10, 2))
+DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
+PROPERTIES("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_agg_sig VALUES (1, 10, "a", "a", 1.5), (2, 20, "b", "b", 2.5), (3, 30, "c", "c", 3.5);
+-- result:
+-- !result
+SELECT percentile_disc_lc(s, 0.5) FROM t_agg_sig;
+-- result:
+E: (1064, 'Getting analyzing error. Detail message: No matching function with signature: percentile_disc_lc(varchar(20), double).')
+-- !result
+SELECT percentile_disc_lc(c, 0.5) FROM t_agg_sig;
+-- result:
+E: (1064, 'Getting analyzing error. Detail message: No matching function with signature: percentile_disc_lc(char(5), double).')
+-- !result
+SELECT k, fused_multi_distinct_count(v) FROM t_agg_sig GROUP BY k;
+-- result:
+E: (1064, 'Getting analyzing error from line 1, column 10 to line 1, column 38. Detail message: fused_multi_distinct_count is an internal function and cannot be called directly.')
+-- !result
+SELECT fused_multi_distinct_count_sum_avg(v) FROM t_agg_sig;
+-- result:
+E: (1064, 'Getting analyzing error from line 1, column 7 to line 1, column 43. Detail message: fused_multi_distinct_count_sum_avg is an internal function and cannot be called directly.')
+-- !result
+SELECT percentile_disc_lc(v, 0.5), percentile_disc_lc(d, 0.5), percentile_disc(s, 0.5), percentile_disc(d, 0.5) FROM t_agg_sig;
+-- result:
+20	2.50	b	2.50
+-- !result
+SELECT k, count(DISTINCT v) OVER (ORDER BY k), sum(DISTINCT v) OVER (ORDER BY k), avg(DISTINCT v) OVER (ORDER BY k) FROM t_agg_sig ORDER BY k;
+-- result:
+1	1	10	10.0
+2	2	30	15.0
+3	3	60	20.0
+-- !result
+-- name: test_percentile_disc_decimal256
+CREATE TABLE t_pd256 (k INT, g INT, d DECIMAL(50, 2), d76 DECIMAL(76, 0))
+DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 4
+PROPERTIES("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_pd256 VALUES
+    (1, 1, -123456789012345678901234567890123456789012345.67, -9999999999999999999999999999999999999999999999999999999999999999999999999999),
+    (2, 1, 1.50, 1),
+    (3, 1, 2.50, 2),
+    (4, 2, 123456789012345678901234567890123456789012345.67, 9999999999999999999999999999999999999999999999999999999999999999999999999999),
+    (5, 2, 2.50, 3),
+    (6, 2, NULL, NULL);
+-- result:
+-- !result
+SELECT percentile_disc(d, 0), percentile_disc(d, 0.5), percentile_disc(d, 1), percentile_disc_lc(d, 0.5), percentile_disc(d76, 0.5), percentile_disc_lc(d76, 1) FROM t_pd256;
+-- result:
+-123456789012345678901234567890123456789012345.67	2.50	123456789012345678901234567890123456789012345.67	2.50	2	9999999999999999999999999999999999999999999999999999999999999999999999999999
+-- !result
+SELECT /*+ SET_VAR(new_planner_agg_stage=2) */ g, percentile_disc(d, 0.5), percentile_disc_lc(d, 0.5), percentile_disc(d76, 0) FROM t_pd256 GROUP BY g ORDER BY g;
+-- result:
+1	1.50	1.50	-9999999999999999999999999999999999999999999999999999999999999999999999999999
+2	123456789012345678901234567890123456789012345.67	123456789012345678901234567890123456789012345.67	3
+-- !result
+SELECT /*+ SET_VAR(new_planner_agg_stage=2) */ percentile_disc(d, 0.5), percentile_disc_lc(d76, 0.5) FROM t_pd256;
+-- result:
+2.50	2
+-- !result
+SELECT percentile_disc(d, 0.5), percentile_disc_lc(d76, 0.5) FROM t_pd256 WHERE k > 100;
+-- result:
+None	None
+-- !result

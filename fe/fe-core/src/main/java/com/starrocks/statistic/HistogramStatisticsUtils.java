@@ -80,12 +80,19 @@ public final class HistogramStatisticsUtils {
      */
     static String buildDefaultBucketSql(Database database, Table table, String catalogName, String columnName,
                                         Map<String, String> mostCommonValues, double sampleRatio, String template) {
+        return buildDefaultBucketSql(database, table, catalogName, columnName, mostCommonValues, sampleRatio, template,
+                "count(" + StatisticUtils.quoting(table, columnName) + ")");
+    }
+
+    // countExpr: the row count of the column's non-null values, e.g. a weighted sum for a weighted sample.
+    static String buildDefaultBucketSql(Database database, Table table, String catalogName, String columnName,
+                                        Map<String, String> mostCommonValues, double sampleRatio, String template,
+                                        String countExpr) {
         VelocityContext context = buildBaseContext(database, table, catalogName, columnName);
         // The query templates reference neither of these; only the INSERT ones do.
         putMcv(context, mostCommonValues);
         putDefaultBucketSampleClause(context, sampleRatio);
-        context.put("bucketExpr",
-                buildDefaultBucketExpr(StatisticUtils.quoting(table, columnName), sampleRatio, mostCommonValues));
+        context.put("bucketExpr", buildDefaultBucketExprFromCount(countExpr, sampleRatio, mostCommonValues));
 
         return StatisticsCollectJob.build(context, template);
     }
@@ -155,7 +162,7 @@ public final class HistogramStatisticsUtils {
                 + quotedColumnName + ")";
     }
 
-    private static String mcvList(Map<String, String> mostCommonValues, Type columnType) {
+    static String mcvList(Map<String, String> mostCommonValues, Type columnType) {
         if (columnType.isFloatingPointType()) {
             // NaN and the infinities have no SQL literal: the bucket query could not exclude them
             for (String value : mostCommonValues.keySet()) {
@@ -186,7 +193,11 @@ public final class HistogramStatisticsUtils {
      */
     static String buildDefaultBucketExpr(String quotedColumnName, double sampleRatio,
                                          Map<String, String> mostCommonValues) {
-        String countExpr = "count(" + quotedColumnName + ")";
+        return buildDefaultBucketExprFromCount("count(" + quotedColumnName + ")", sampleRatio, mostCommonValues);
+    }
+
+    static String buildDefaultBucketExprFromCount(String countExpr, double sampleRatio,
+                                                  Map<String, String> mostCommonValues) {
         if (isSampled(sampleRatio)) {
             countExpr += " / cast(" + formatSampleRatio(sampleRatio) + " as double)";
         }
