@@ -616,6 +616,47 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
         }).flatMap(x -> x.getValue().stream()).toList();
     }
 
+    // Called before a load's partitions become visible on a table whose version time is the commit time
+    // (shared-nothing). Loads can become visible out of commit order, so a dict whose version is not older than
+    // the load's commit time was collected before the load was visible and may lack its values, and the
+    // planner's version check would keep accepting it. A collection still running gets the version of the
+    // table when it started, older than versionTime unless the table already held a load committed no earlier
+    // than this one; only then is it dropped, since its version is not known yet.
+    @Override
+    public void removeGlobalDictsNotOlderThan(OlapTable table, long versionTime) {
+        if (GlobalStateMgr.isCheckpointThread()) {
+            return;
+        }
+        long tableId = table.getId();
+        Long tableVersionTime = null;
+        List<ColumnIdentifier> toRemove = new ArrayList<>();
+        for (Map.Entry<ColumnIdentifier, CompletableFuture<Optional<ColumnDict>>> entry :
+                dictStatistics.asMap().entrySet()) {
+            if (entry.getKey().getTableId() != tableId) {
+                continue;
+            }
+            CompletableFuture<Optional<ColumnDict>> future = entry.getValue();
+            if (future.isDone()) {
+                Optional<ColumnDict> dict = future.isCompletedExceptionally() ? Optional.empty() : future.join();
+                if (dict.isPresent() && dict.get().getVersion() >= versionTime) {
+                    toRemove.add(entry.getKey());
+                }
+            } else {
+                if (tableVersionTime == null) {
+                    tableVersionTime = table.getGlobalDictVersionTime();
+                }
+                if (versionTime <= tableVersionTime) {
+                    toRemove.add(entry.getKey());
+                }
+            }
+        }
+        for (ColumnIdentifier column : toRemove) {
+            LOG.info("remove dict for table:{} column:{} because a load committed at {} became visible after it " +
+                    "was collected", tableId, column.getColumnName(), versionTime);
+            dictStatistics.synchronous().invalidate(column);
+        }
+    }
+
     // TODO(murphy) support an efficient dict cache for JSON subfields
     @Override
     public void removeGlobalDictForJson(long tableId, ColumnId columnName) {

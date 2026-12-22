@@ -70,6 +70,11 @@ public interface IDictManager {
     default void removeGlobalDictForJson(long tableId, ColumnId columnName) {
     }
 
+    // Drops the table's dicts whose version is not older than versionTime, the commit time of a load about to
+    // become visible on a table whose version time is the commit time (shared-nothing).
+    default void removeGlobalDictsNotOlderThan(OlapTable table, long versionTime) {
+    }
+
     static IDictManager getInstance() {
         if (FeConstants.USE_MOCK_DICT_MANAGER) {
             return MockDictManager.getInstance();

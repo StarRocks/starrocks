@@ -105,6 +105,18 @@ public class OlapTableTxnLogApplier implements TransactionLogApplier {
 
         long maxPartitionVersionTime = -1;
 
+        // A partition's version time here is the commit time, and loads can become visible out of commit order:
+        // drop the dicts collected before this load became visible but versioned no older than it.
+        long minPartitionVersionTime = Long.MAX_VALUE;
+        for (PartitionCommitInfo partitionCommitInfo : commitInfo.getIdToPartitionCommitInfo().values()) {
+            if (table.getPhysicalPartition(partitionCommitInfo.getPhysicalPartitionId()) != null) {
+                minPartitionVersionTime = Math.min(minPartitionVersionTime, partitionCommitInfo.getVersionTime());
+            }
+        }
+        if (minPartitionVersionTime != Long.MAX_VALUE) {
+            IDictManager.getInstance().removeGlobalDictsNotOlderThan(table, minPartitionVersionTime);
+        }
+
         for (PartitionCommitInfo partitionCommitInfo : commitInfo.getIdToPartitionCommitInfo().values()) {
             long partitionId = partitionCommitInfo.getPhysicalPartitionId();
             PhysicalPartition partition = table.getPhysicalPartition(partitionId);
