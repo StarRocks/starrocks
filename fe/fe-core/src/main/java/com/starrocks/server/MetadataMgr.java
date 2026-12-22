@@ -35,6 +35,7 @@ import com.starrocks.catalog.MvId;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
+import com.starrocks.catalog.mv.ExternalBaseTableChangeDetector;
 import com.starrocks.catalog.mv.PreResolvedBaseTables;
 import com.starrocks.common.AlreadyExistsException;
 import com.starrocks.common.Config;
@@ -536,6 +537,7 @@ public class MetadataMgr {
         if (connectorTable != null && !connectorTable.isMetadataTable()) {
             // Load meta information from ConnectorTblMetaInfoMgr for each external table.
             connectorTblMetaInfoMgr.setTableInfoForConnectorTable(catalogName, dbName, connectorTable);
+            ExternalBaseTableChangeDetector.onExternalBaseLoad(connectorTable);
         }
 
         if (connectorTable != null && connectorTable.isMetadataTable()) {

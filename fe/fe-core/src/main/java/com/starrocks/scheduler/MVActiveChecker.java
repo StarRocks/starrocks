@@ -22,6 +22,7 @@ import com.starrocks.catalog.Database;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.MvId;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.mv.ExternalBaseTableChangeDetector;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.MaterializedViewExceptions;
@@ -72,13 +73,22 @@ public class MVActiveChecker extends LeaderDaemon {
             MaterializedViewExceptions.INACTIVE_REASON_FOR_BASE_TABLE_OPTIMIZED,
             MaterializedViewExceptions.INACTIVE_REASON_FOR_CONSECUTIVE_FAILURES,
             MaterializedViewExceptions.INACTIVE_REASON_FOR_INCREMENTAL_BREAKING,
-            MaterializedViewExceptions.INACTIVE_REASON_FOR_MV_SCHEMA_MISMATCH
+            MaterializedViewExceptions.INACTIVE_REASON_FOR_MV_SCHEMA_MISMATCH,
+            // the mv's data was built on a schema its external base table no longer has
+            MaterializedViewExceptions.INACTIVE_REASON_FOR_EXTERNAL_BASE_TABLE_CHANGED
     );
 
     @Override
     protected void runAfterLeaseValid() {
         // reset if the interval has been changed
         setInterval(Config.mv_active_checker_interval_seconds * 1000L);
+
+        // Independent of the automatic activation below: this inactivates, and has its own switch.
+        try {
+            ExternalBaseTableChangeDetector.processPending();
+        } catch (Throwable e) {
+            LOG.warn("Failed to check the materialized views whose external base tables were reloaded", e);
+        }
 
         if (!Config.enable_mv_automatic_active_check || FeConstants.runningUnitTest) {
             return;
