@@ -107,20 +107,16 @@ public class JDBCScanNode extends ScanNode {
         if (tbl.isQueryTable()) {
             tableName = tbl.getCatalogTableName();
         } else {
-            String objectIdentifier = getIdentifierSymbol();
-            tableName = wrapWithIdentifier(tbl.getCatalogTableName(), objectIdentifier);
+            tableName = wrapTableName(tbl.getCatalogTableName(), getIdentifierQuotes());
         }
     }
 
-    private String wrapWithIdentifier(String name, String identifier) {
+    private static String wrapTableName(String name, String[] quotes) {
         if (name == null) {
             return "";
         }
-        if (identifier.isEmpty()) {
-            return name;
-        }
         // If name already have identifier wrapped, just return
-        if (name.length() > 2 && name.startsWith(identifier) && name.endsWith(identifier)) {
+        if (isWrapped(name, quotes)) {
             return name;
         }
 
@@ -130,14 +126,22 @@ public class JDBCScanNode extends ScanNode {
             if (i > 0) {
                 sb.append(".");
             }
-            String part = parts[i];
-            if (part.length() > 2 && part.startsWith(identifier) && part.endsWith(identifier)) {
-                sb.append(part);
-            } else {
-                sb.append(identifier).append(part).append(identifier);
-            }
+            sb.append(wrapIdentifier(parts[i], quotes));
         }
         return sb.toString();
+    }
+
+    private static boolean isWrapped(String name, String[] quotes) {
+        return name.length() > 2 && name.startsWith(quotes[0]) && name.endsWith(quotes[1]);
+    }
+
+    // Quote a name for the source, unless it is already quoted (the PostgreSQL resolver
+    // quotes the names that are not lowercase).
+    private static String wrapIdentifier(String name, String[] quotes) {
+        if (quotes[0].isEmpty() || isWrapped(name, quotes)) {
+            return name;
+        }
+        return quotes[0] + name + quotes[1];
     }
 
     @Override
@@ -180,18 +184,12 @@ public class JDBCScanNode extends ScanNode {
     }
 
     private void createJDBCTableColumns() {
-        String objectIdentifier = getIdentifierSymbol();
+        String[] quotes = getIdentifierQuotes();
         for (SlotDescriptor slot : desc.getSlots()) {
             if (!slot.isMaterialized()) {
                 continue;
             }
-            String colName = slot.getColumn().getName();
-            if (objectIdentifier.isEmpty() || (
-                    colName.startsWith(objectIdentifier) && colName.endsWith(objectIdentifier))) {
-                columns.add(colName);
-            } else {
-                columns.add(objectIdentifier + colName + objectIdentifier);
-            }
+            columns.add(wrapIdentifier(slot.getColumn().getName(), quotes));
         }
         // this happens when count(*)
         if (columns.isEmpty()) {
@@ -206,21 +204,25 @@ public class JDBCScanNode extends ScanNode {
         return resource != null ? resource.getProperty(JDBCResource.URI) : table.getConnectInfo(JDBCResource.URI);
     }
 
-    private String getIdentifierSymbol() {
+    // The opening and closing quote of an identifier in the source database.
+    private String[] getIdentifierQuotes() {
         String jdbcUri = getJdbcUri();
         if (jdbcUri == null) {
-            return "";
+            return new String[] {"", ""};
         }
         if (jdbcUri.startsWith("jdbc:mysql") ||
                 jdbcUri.startsWith("jdbc:mariadb") ||
                 jdbcUri.startsWith("jdbc:clickhouse")) {
-            return "`";
+            return new String[] {"`", "`"};
         }
         if (jdbcUri.startsWith("jdbc:postgresql") ||
                 jdbcUri.startsWith("jdbc:postgres")) {
-            return "\"";
+            return new String[] {"\"", "\""};
         }
-        return "";
+        if (jdbcUri.startsWith("jdbc:sqlserver")) {
+            return new String[] {"[", "]"};
+        }
+        return new String[] {"", ""};
     }
 
     private boolean isOracleJdbcUri() {
@@ -395,11 +397,11 @@ public class JDBCScanNode extends ScanNode {
         List<SlotRef> slotRefs = Lists.newArrayList();
         ExprUtils.collectList(conjuncts, SlotRef.class, slotRefs);
         ExprSubstitutionMap sMap = new ExprSubstitutionMap();
-        String identifier = getIdentifierSymbol();
+        String[] quotes = getIdentifierQuotes();
         for (SlotRef slotRef : slotRefs) {
             SlotRef tmpRef = (SlotRef) slotRef.clone();
             tmpRef.setTblName(null);
-            tmpRef.setLabel(identifier + tmpRef.getLabel() + identifier);
+            tmpRef.setLabel(wrapIdentifier(tmpRef.getLabel(), quotes));
             sMap.put(slotRef, tmpRef);
         }
 
