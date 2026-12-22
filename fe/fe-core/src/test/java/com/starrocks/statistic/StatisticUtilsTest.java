@@ -392,4 +392,26 @@ class StatisticUtilsTest extends PlanTestBase {
             starRocksAssert.dropTable("test.varbinary_filter");
         }
     }
+
+    @Test
+    void testToStoredPartitionName() {
+        int max = StatisticUtils.EXTERNAL_PARTITION_NAME_PK_MAX_BYTES;
+        Assertions.assertEquals("p=1", StatisticUtils.toStoredPartitionName("p=1"));
+
+        String atLimit = "p=" + "x".repeat(max - 2);
+        Assertions.assertEquals(atLimit, StatisticUtils.toStoredPartitionName(atLimit));
+
+        // a longer name is stored as its hash: 32 hex chars, no prefix
+        String overLimit = atLimit + "x";
+        String hashed = StatisticUtils.toStoredPartitionName(overLimit);
+        Assertions.assertTrue(hashed.matches("[0-9a-f]{32}"), hashed);
+        Assertions.assertEquals(hashed, StatisticUtils.toStoredPartitionName(overLimit));
+        Assertions.assertNotEquals(hashed, StatisticUtils.toStoredPartitionName(atLimit + "y"));
+
+        // counted in UTF-8 bytes, like the BE does
+        String multiByte = "p=" + "é".repeat(24);
+        Assertions.assertTrue(multiByte.length() <= max);
+        Assertions.assertTrue(StatisticUtils.toStoredPartitionName(multiByte).matches("[0-9a-f]{32}"));
+    }
+
 }
