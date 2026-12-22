@@ -127,6 +127,6 @@ SELECT id FROM t_gin_like_escape WHERE msg LIKE '%b%' ORDER BY id;
 SET enable_gin_filter = true;
 -- result:
 -- !result
-DROP DATABASE test_gin_like_escape_${uuid0};
--- result:
--- !result
+CLEANUP {
+  DROP DATABASE IF EXISTS test_gin_like_escape_${uuid0} FORCE;
+} END CLEANUP
