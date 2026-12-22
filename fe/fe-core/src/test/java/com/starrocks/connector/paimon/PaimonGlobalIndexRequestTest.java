@@ -137,7 +137,7 @@ public class PaimonGlobalIndexRequestTest {
         String path = "界".repeat((96 * 1024 - 3) / 3);
         var valid = PaimonGlobalIndexRequest.builder(path, 42, 3, 1000)
                 .withVector(7, "vec", VectorIndexParams.MetricsType.L2_DISTANCE, List.of(1f), 1).build();
-        Assertions.assertEquals(path, valid.toBeThrift().getTable_path());
+        Assertions.assertEquals(path, valid.getTablePath());
         Assertions.assertThrows(IllegalArgumentException.class, () -> PaimonGlobalIndexRequest.builder(path + "x", 42, 3, 1000)
                 .withVector(7, "vec", VectorIndexParams.MetricsType.L2_DISTANCE, List.of(1f), 1).build());
         Assertions.assertThrows(IllegalArgumentException.class, () -> PaimonGlobalIndexRequest.builder(path, 42, 3, 1000)
@@ -293,7 +293,10 @@ public class PaimonGlobalIndexRequestTest {
     public void testTypedBeThriftAndSchemaBinding() {
         var request = PaimonGlobalIndexRequest.builder("file:/tmp/orders", 42L, 3L, 1000L)
                 .withScalarPredicate(filterPredicate(), Map.of(101, DataTypes.FIELD(7, "k", DataTypes.INT()))).build();
-        Assertions.assertEquals(42L, request.toBeThrift().getSnapshot_id());
+        Assertions.assertEquals(42L, request.getSnapshotId());
+        var other = PaimonGlobalIndexRequest.builder("file:/tmp/other", 43L, 4L, 2000L)
+                .withScalarPredicate(filterPredicate(), Map.of(101, DataTypes.FIELD(7, "k", DataTypes.INT()))).build();
+        Assertions.assertEquals(request.toBeThrift(), other.toBeThrift());
         Assertions.assertTrue(request.matchesSchema(3L, 1000L));
         Assertions.assertFalse(request.matchesSchema(4L, 1000L));
         Assertions.assertFalse(request.matchesSchema(3L, 1001L));

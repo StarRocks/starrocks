@@ -1627,6 +1627,49 @@ TEST_F(ColumnReaderWriterTest, test_struct_with_array_io_ranges) {
     ASSERT_NO_FATAL_FAILURE(check_io_ranges(iter.get(), kNumRows, new_column));
 }
 
+// A NOT NULL map<int, int>. Collecting its IO ranges without a destination column builds a scratch map column,
+// whose keys and values must be nullable like any map column's.
+TEST_F(ColumnReaderWriterTest, test_map_io_ranges) {
+    const size_t kNumRows = 20000;
+    TabletColumn map_column = create_map(0, false);
+    map_column.add_sub_column(create_int_value(1, STORAGE_AGGREGATE_NONE, true));
+    map_column.add_sub_column(create_int_value(2, STORAGE_AGGREGATE_NONE, true));
+
+    auto keys = new_int_elements();
+    auto values = new_int_elements();
+    auto offsets = UInt32Column::create();
+    offsets->append(0);
+    for (size_t i = 0; i < kNumRows; i++) {
+        for (size_t k = 0; k < i % 3; k++) {
+            keys->append_datum(static_cast<int32_t>(k));
+            values->append_datum(static_cast<int32_t>(i));
+        }
+        offsets->append(keys->size());
+    }
+    ColumnPtr src = MapColumn::create(std::move(keys), std::move(values), std::move(offsets));
+
+    ColumnMetaPB meta;
+    const std::string fname = TEST_DIR + "/" + generate_uuid_string() + ".data";
+    auto segment = create_dummy_segment(fname);
+    {
+        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(fname));
+        ColumnWriterOptions writer_opts = make_writer_opts<TYPE_MAP, DEFAULT_ENCODING, 2>(&meta, false, false);
+        add_child_meta(writer_opts.meta, TYPE_INT, true);
+        add_child_meta(writer_opts.meta, TYPE_INT, true);
+        ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(writer_opts, &map_column, wfile.get()));
+        ASSERT_OK(writer->init());
+        ASSERT_OK(writer->append(*src));
+        flush_column_writer(writer.get());
+        ASSERT_OK(wfile->close());
+    }
+
+    auto iter = create_and_init_iterator(meta, segment.get(), fname);
+    auto new_column = []() -> MutableColumnPtr {
+        return MapColumn::create(new_int_elements(), new_int_elements(), UInt32Column::create());
+    };
+    ASSERT_NO_FATAL_FAILURE(check_io_ranges(iter.get(), kNumRows, new_column));
+}
+
 // A NOT NULL map<int, array<int>> whose values are nullable arrays.
 TEST_F(ColumnReaderWriterTest, test_map_with_array_value_io_ranges) {
     const size_t kNumRows = 20000;

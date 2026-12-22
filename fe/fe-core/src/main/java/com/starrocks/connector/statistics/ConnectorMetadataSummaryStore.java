@@ -34,11 +34,12 @@ import java.util.concurrent.TimeUnit;
  * The metadata summaries of the external tables of this FE, at most one per table: that of the latest version a query
  * asked for. Connectors build them on a pool of their own, apart from the pools that plan scans and from ANALYZE.
  * <p>
- * The planner only reads ({@link #published}): it never builds a summary nor waits for one. A query that finds none
- * for the version it reads asks for it ({@link #request}) and estimates without it meanwhile. One build per table runs
- * at a time, with a bounded queue; a table that fails is not tried again for a while. All summaries together take at
- * most {@code connector_metadata_summary_memory_ratio} of the FE heap by their estimated size: the least recently used
- * are dropped. Nothing is persisted or sent to other FEs; a restarted FE builds them again.
+ * The planner only reads ({@link #published}, {@link #kept}): it never builds a summary nor waits for one. A query that
+ * finds none for the version it reads asks for it ({@link #request}) and estimates without it meanwhile, or from the
+ * kept summary of an earlier version. One build per table runs at a time, with a bounded queue; a table that fails is
+ * not tried again for a while. All summaries together take at most {@code connector_metadata_summary_memory_ratio} of
+ * the FE heap by their estimated size: the least recently used are dropped. Nothing is persisted or sent to other
+ * FEs; a restarted FE builds them again.
  */
 public final class ConnectorMetadataSummaryStore implements MemoryTrackable {
     private static final Logger LOG = LogManager.getLogger(ConnectorMetadataSummaryStore.class);
@@ -54,6 +55,16 @@ public final class ConnectorMetadataSummaryStore implements MemoryTrackable {
     @FunctionalInterface
     public interface Builder {
         ConnectorMetadataSummary build(ConnectorMetadataSummary previous);
+    }
+
+    /**
+     * The summary a scan of a version counts over: the one of that version ({@code commitsBehind} 0), or the kept one of
+     * an earlier version the scanned one only appended to, {@code commitsBehind} commits back.
+     */
+    public record Lookup(ConnectorMetadataSummary summary, int commitsBehind) {
+        public boolean stale() {
+            return commitsBehind > 0;
+        }
     }
 
     private static final class Entry {
@@ -92,6 +103,47 @@ public final class ConnectorMetadataSummaryStore implements MemoryTrackable {
         }
         // one built before the per-table limit was lowered below it is not used
         if (entry.summary.partitionCount() > Config.connector_metadata_summary_max_partitions_per_table) {
+            return null;
+        }
+        entry.lastAccessMillis = System.currentTimeMillis();
+        return entry.summary;
+    }
+
+    /**
+     * The summary to count a scan of {@code version} over: the published one of that version, else the kept one of an
+     * earlier version when {@code lineage} tells the scanned version only appended to it; null otherwise.
+     */
+    public Lookup lookup(String tableKey, long version, SummaryLineage lineage) {
+        Entry entry = summaries.get(tableKey);
+        if (entry == null
+                || entry.summary.partitionCount() > Config.connector_metadata_summary_max_partitions_per_table) {
+            return null;
+        }
+        entry.lastAccessMillis = System.currentTimeMillis();
+        long keptVersion = entry.summary.version();
+        if (keptVersion == version) {
+            return new Lookup(entry.summary, 0);
+        }
+        // asked again by every query: a version number may be committed again after a rollback, and a failure to
+        // read the history now is not one later
+        int behind;
+        try {
+            behind = lineage.appendOnlyCommitsSince(keptVersion, version);
+        } catch (RuntimeException e) {
+            LOG.debug("Failed to tell the commits of {} from version {} to {}", tableKey, keptVersion, version, e);
+            behind = -1;
+        }
+        return behind > 0 ? new Lookup(entry.summary, behind) : null;
+    }
+
+    /**
+     * The summary kept for the table, whatever version it is of; null when none is kept. While the summary of a newer
+     * version is built, a connector may estimate from this one when it knows how the versions differ.
+     */
+    public ConnectorMetadataSummary kept(String tableKey) {
+        Entry entry = summaries.get(tableKey);
+        if (entry == null
+                || entry.summary.partitionCount() > Config.connector_metadata_summary_max_partitions_per_table) {
             return null;
         }
         entry.lastAccessMillis = System.currentTimeMillis();

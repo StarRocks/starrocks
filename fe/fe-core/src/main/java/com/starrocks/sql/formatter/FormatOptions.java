@@ -46,6 +46,10 @@ public class FormatOptions {
 
     private boolean enablePrettyFormat = false;
 
+    // INSERT PROPERTIES (e.g. merge_condition) change how the load runs, so SQL that is executed again keeps
+    // them; logs and profiles leave them out because analysis fills in session defaults
+    private boolean printInsertProperties = false;
+
     private int indentLevel = 0;
     
     // Two spaces for indentation
@@ -103,6 +107,10 @@ public class FormatOptions {
 
     public boolean isEnablePrettyFormat() {
         return enablePrettyFormat;
+    }
+
+    public boolean isPrintInsertProperties() {
+        return printInsertProperties;
     }
 
     public FormatOptions setColumnSimplifyTableName(boolean columnSimplifyTableName) {
@@ -167,6 +175,11 @@ public class FormatOptions {
 
     public FormatOptions setEnablePrettyFormat(boolean enablePrettyFormat) {
         this.enablePrettyFormat = enablePrettyFormat;
+        return this;
+    }
+
+    public FormatOptions setPrintInsertProperties(boolean printInsertProperties) {
+        this.printInsertProperties = printInsertProperties;
         return this;
     }
 

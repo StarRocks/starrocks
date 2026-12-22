@@ -277,10 +277,6 @@ public final class PaimonGlobalIndexRequest {
         TPaimonGlobalIndexRequest thrift = new TPaimonGlobalIndexRequest();
         thrift.setVersion(version);
         thrift.setResult_bytes_limit(resultBytesLimit);
-        thrift.setSnapshot_id(snapshotId);
-        thrift.setSchema_id(schemaId);
-        thrift.setSchema_time_millis(schemaTimeMillis);
-        thrift.setTable_path(tablePath);
         thrift.setKind(kind);
         if (predicateJson != null) {
             thrift.setPredicate_json(predicateJson);

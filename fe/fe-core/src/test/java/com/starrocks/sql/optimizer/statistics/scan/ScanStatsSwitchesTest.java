@@ -37,20 +37,16 @@ public class ScanStatsSwitchesTest {
     }
 
     @Test
-    public void testIcebergBudgetTakesPrecedenceOverTheExternalOne() {
+    public void testIcebergBudgetIgnoresTheDeprecatedExternalOne() {
         long iceberg = Config.iceberg_scan_stats_planning_budget_ms;
         long external = Config.external_scan_stats_planning_budget_ms;
         try {
-            Config.external_scan_stats_planning_budget_ms = 1000;
             Config.iceberg_scan_stats_planning_budget_ms = 250;
+            Config.external_scan_stats_planning_budget_ms = 1000;
             assertEquals(250, ScanStatsSwitches.configuredIcebergPlanningBudgetMs());
-
-            // the legacy name still applies while the Iceberg one is at its default
-            Config.iceberg_scan_stats_planning_budget_ms = Config.DEFAULT_ICEBERG_SCAN_STATS_BUDGET_MS;
-            assertEquals(1000, ScanStatsSwitches.configuredIcebergPlanningBudgetMs());
-
-            Config.iceberg_scan_stats_planning_budget_ms = 0;
-            assertEquals(0, ScanStatsSwitches.configuredIcebergPlanningBudgetMs());
+            // the deprecated name no longer applies, even with the Iceberg budget at its default
+            Config.iceberg_scan_stats_planning_budget_ms = 500;
+            assertEquals(500, ScanStatsSwitches.configuredIcebergPlanningBudgetMs());
         } finally {
             Config.iceberg_scan_stats_planning_budget_ms = iceberg;
             Config.external_scan_stats_planning_budget_ms = external;

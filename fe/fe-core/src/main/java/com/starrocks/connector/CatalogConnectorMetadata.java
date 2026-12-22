@@ -284,6 +284,16 @@ public class CatalogConnectorMetadata implements ConnectorMetadata, DelegatingCo
     }
 
     @Override
+    public long fileStatisticsBudgetMs(Table table) {
+        return normal.fileStatisticsBudgetMs(table);
+    }
+
+    @Override
+    public boolean analyzedStatisticsDescribe(Table table, TvrVersionRange version) {
+        return normal.analyzedStatisticsDescribe(table, version);
+    }
+
+    @Override
     public Map<String, Pair<Double, Double>> getPartitionSourceColumnRanges(Table table, TvrVersionRange version) {
         return normal.getPartitionSourceColumnRanges(table, version);
     }
@@ -391,6 +401,17 @@ public class CatalogConnectorMetadata implements ConnectorMetadata, DelegatingCo
     @Override
     public void abortSink(String dbName, String table, List<TSinkCommitInfo> commitInfos) {
         normal.abortSink(dbName, table, commitInfos);
+    }
+
+    @Override
+    public void abortSink(String dbName, String table, List<TSinkCommitInfo> commitInfos, Object extra,
+                          ConnectContext context) {
+        normal.abortSink(dbName, table, commitInfos, extra, context);
+    }
+
+    @Override
+    public void abortSink(Table table, String dbName, String tableName, List<TSinkCommitInfo> commitInfos) {
+        normal.abortSink(table, dbName, tableName, commitInfos);
     }
 
     @Override

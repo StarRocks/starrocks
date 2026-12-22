@@ -26,7 +26,7 @@ jobs:
     # would need a PAT to clone it -- and secrets are not available to a `pull_request` run
     # from a fork, which is most contributions. The self-hosted runners carry the checkout
     # at /var/lib/ci-tool, the same way every other check in this repo reaches it.
-    runs-on: [self-hosted, quick]
+    runs-on: ${{ fromJSON(vars.RUNNER_QUICK || '["self-hosted","quick"]') }}
     name: CASE FILES
     steps:
       # Shallow on purpose: the script deepens the history itself, and only once it has

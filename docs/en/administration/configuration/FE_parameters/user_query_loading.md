@@ -344,6 +344,60 @@ This topic introduces the following types of FE configurations:
 - Description: The interval at which the Scheduler thread schedules the query-trigger background tasks. This item is to replace `connector_table_query_trigger_analyze_schedule_interval` introduced in v3.4.0. Here, the background tasks refer `ANALYZE` tasks in v3.4，and the collection task of low-cardinality columns' dictionary in versions later than v3.4.  
 - Introduced in: v3.4.2
 
+### `enable_connector_query_trigger_histogram`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether a query collects histograms (most common values and buckets) of external table columns in the background. When a query on an Iceberg or Delta Lake table reads the statistics of a column that it filters or joins on, and the column has no histogram or its histogram is older than `connector_query_trigger_histogram_interval`, the leader FE runs the same collection as `ANALYZE TABLE ... UPDATE HISTOGRAM` for that column in the background. Only columns that already have column statistics are considered; identity partition columns, nearly unique columns (see `connector_query_trigger_histogram_max_ndv_ratio`), and tables in Lake Formation catalogs are skipped. Also requires the session variable `enable_query_trigger_analyze`.
+- Introduced in: -
+
+### `connector_query_trigger_histogram_max_columns`
+
+- Default: 4
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of columns of one table in one query-triggered histogram collection. Columns with the lowest ratio of distinct values to rows are collected first.
+- Introduced in: -
+
+### `connector_query_trigger_histogram_max_ndv_ratio`
+
+- Default: 0.1
+- Type: Double
+- Unit: -
+- Is mutable: Yes
+- Description: A column whose number of distinct values is above this fraction of its table's rows is not collected by query-triggered histogram collection, because its most common values each hold about one row.
+- Introduced in: -
+
+### `connector_query_trigger_histogram_interval`
+
+- Default: 86400
+- Type: Long
+- Unit: Second
+- Is mutable: Yes
+- Description: How long a query-triggered histogram is kept before a query collects it again.
+- Introduced in: -
+
+### `connector_query_trigger_histogram_max_running_task_num`
+
+- Default: 2
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of query-triggered histogram collections running at the same time on the leader FE. These collections use their own queue and do not take the slots of `connector_table_query_trigger_analyze_max_running_task_num`.
+- Introduced in: -
+
+### `connector_query_trigger_histogram_max_pending_task_num`
+
+- Default: 100
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of tables waiting for a query-triggered histogram collection on the FE.
+- Introduced in: -
+
 ### `create_table_max_serial_replicas`
 
 - Default: 128
@@ -712,11 +766,11 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 
 ### `delta_lake_scan_stats_planning_budget_ms`
 
-- Default: -1
+- Default: 500
 - Type: Long
 - Unit: Milliseconds
 - Is mutable: Yes
-- Description: The planning time one Delta Lake scan may spend reading the add-files of its snapshot for its statistics (row count and, with the session variable `enable_delta_lake_column_statistics`, the aggregated column statistics) when the table has no ANALYZE statistics. The files are read as a stream and only their aggregate is kept, not the file list. A collection running past the budget by half again gives up and the scan is planned with the default statistics. The budget is checked between the files and batches read, not inside one read: a checkpoint or log file that is not yet in the metadata cache is read in full first, so a single slow read can exceed the budget. A negative value such as `-1` sets no limit; `0` turns these statistics off.
+- Description: The planning time one Delta Lake scan may spend counting its rows over the partition summary of its version, which the FE builds in the background from the add-files of the latest version read, and, while there is none, reading the add-files of its snapshot for its statistics (row count and, with the session variable `enable_delta_lake_column_statistics`, the aggregated column statistics) when the table has no ANALYZE statistics. The files are read as a stream and only their aggregate is kept, not the file list. A collection running past the budget by half again gives up and the scan is planned with the default statistics. The budget is checked between the files and batches read, not inside one read: a checkpoint or log file that is not yet in the metadata cache is read in full first, so a single slow read can exceed the budget. A negative value such as `-1` sets no limit; `0` turns these statistics off.
 - Introduced in: -
 
 ### `external_scan_stats_planning_budget_ms`
@@ -725,7 +779,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Type: Long
 - Unit: Milliseconds
 - Is mutable: Yes
-- Description: Deprecated: use `iceberg_scan_stats_planning_budget_ms`. It still applies to the Iceberg metadata count while the Iceberg-specific budget is left at its default, and it is the default planning budget of other formats' file-level statistics sources.
+- Description: Deprecated and has no effect: use `iceberg_scan_stats_planning_budget_ms`. The parameter is kept so that existing configurations that set it still succeed.
 - Introduced in: -
 
 ### `iceberg_scan_stats_planning_budget_ms`
@@ -734,7 +788,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Type: Long
 - Unit: Milliseconds
 - Is mutable: Yes
-- Description: The planning time one Iceberg scan may spend counting its rows from table metadata (the session variable `enable_iceberg_metadata_count`). Over the partition summary the count reads no manifest: a count predicted above the budget (from the partitions and the partition predicates to evaluate) is not started, a count running past the budget by half again gives up, and the scan counts over the manifest list instead. Over the manifest list, a count predicted above the budget leaves its partition predicates to the optimizer. `0` counts over the manifest list only; a negative value such as `-1` sets no limit. It takes precedence over `external_scan_stats_planning_budget_ms`, which is kept for compatibility and still applies while this parameter is at its default.
+- Description: The planning time one Iceberg scan may spend counting its rows from table metadata. Over the partition summary the count reads no manifest: a count predicted above the budget (from the partitions and the partition predicates to evaluate) is not started, a count running past the budget by half again gives up, and the scan counts over the manifest list instead. Over the manifest list, a count predicted above the budget leaves its partition predicates to the optimizer. `0` counts over the manifest list only; a negative value such as `-1` sets no limit.
 - Introduced in: -
 
 ### `connector_metadata_summary_build_queue_size`
@@ -752,7 +806,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Type: Int
 - Unit: -
 - Is mutable: No
-- Description: The threads that build the metadata summaries of external tables (currently the partition summary of an Iceberg snapshot, used by the session variable `enable_iceberg_metadata_count`) in the background, apart from the threads that plan scans and from ANALYZE.
+- Description: The threads that build the metadata summaries of external tables (the partition summary of an Iceberg snapshot, a Paimon snapshot or a Delta Lake version, used to count the rows of a scan) in the background, apart from the threads that plan scans and from ANALYZE.
 - Introduced in: -
 
 ### `connector_metadata_summary_memory_ratio`
@@ -773,22 +827,13 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Description: The most partitions the metadata summary of one external table may hold. A table with more partitions is not summarized and is not tried again for an hour, unless this limit is raised; its scans are estimated without a summary.
 - Introduced in: -
 
-### `iceberg_partition_summary_incremental_build`
-
-- Default: false
-- Type: Boolean
-- Unit: -
-- Is mutable: Yes
-- Description: Whether the partition summary of a new Iceberg snapshot that only appends data manifests (no delete manifest in either snapshot) is extended from the summary of the previous snapshot, reading only the added manifests. When disabled, every summary is built from all the manifests of the snapshot.
-- Introduced in: -
-
 ### `paimon_scan_stats_planning_budget_ms`
 
-- Default: -1
+- Default: 500
 - Type: Long
 - Unit: Milliseconds
 - Is mutable: Yes
-- Description: The planning time one Paimon scan may spend planning its splits for its row count when the table has no ANALYZE statistics and no native Paimon table statistics are used. The split planning is not interrupted: a result finished past the budget by half again is dropped and the scan is planned with the default statistics. A negative value such as `-1` sets no limit; `0` turns these statistics off.
+- Description: The planning time one Paimon scan may spend counting its rows over the partition summary of its snapshot, which the FE builds in the background from the partition entries of the latest snapshot read (while there is none, the snapshot's total record count is used), and planning its splits for its row count when no count from metadata is available. The split planning is not interrupted: a result finished past the budget by half again is dropped and the scan is planned with the default statistics. A negative value such as `-1` sets no limit; `0` turns these statistics off.
 - Introduced in: -
 
 ### `histogram_batch_insert_buffer_size`

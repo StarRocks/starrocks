@@ -3360,6 +3360,31 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static long connector_table_query_trigger_task_schedule_interval = 30; // unit: second, default 30s
 
+    // Query-triggered histogram (MCV + buckets) collection for Iceberg and Delta Lake tables (not Hive yet: its
+    // statistics scans are not capped). A query whose statistics lookup finds a filtered or joined column without a
+    // fresh histogram queues a background ANALYZE ... UPDATE HISTOGRAM for it on the leader, in a queue separate from
+    // the column statistics one. Also needs the session's enable_query_trigger_analyze.
+    @ConfField(mutable = true, comment = "Collect MCV and histogram buckets of external table predicate columns in " +
+            "the background when a query uses them")
+    public static boolean enable_connector_query_trigger_histogram = false;
+
+    @ConfField(mutable = true, comment = "At most this many columns of a table per query-triggered histogram " +
+            "collection, the lowest NDV/rows first")
+    public static int connector_query_trigger_histogram_max_columns = 4;
+
+    @ConfField(mutable = true, comment = "A column whose NDV is above this fraction of its table's rows gets no " +
+            "query-triggered histogram: its values are nearly unique, so most common values tell nothing")
+    public static double connector_query_trigger_histogram_max_ndv_ratio = 0.1;
+
+    @ConfField(mutable = true, comment = "Seconds a query-triggered histogram is kept before it is collected again")
+    public static long connector_query_trigger_histogram_interval = 86400; // unit: second, default 1 day
+
+    @ConfField(mutable = true, comment = "Maximum number of query-triggered histogram collections running at once")
+    public static int connector_query_trigger_histogram_max_running_task_num = 2;
+
+    @ConfField(mutable = true, comment = "Maximum number of tables waiting for a query-triggered histogram collection")
+    public static int connector_query_trigger_histogram_max_pending_task_num = 100;
+
     // Bounded-cost external-table statistics collection (Iceberg first). Each per-(partition, column)
     // statistics scan carries these caps; a scan stops as soon as any positive cap is reached (soft cap:
     // the last split may overshoot). Small partitions/tables finish within budget and stay complete, while
@@ -3779,29 +3804,14 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static int iceberg_metadata_table_payload_mode = 1;
 
-    /** The default of {@link #iceberg_scan_stats_planning_budget_ms}, and the value that makes the legacy
-     * {@link #external_scan_stats_planning_budget_ms} apply. */
-    public static final long DEFAULT_ICEBERG_SCAN_STATS_BUDGET_MS = 500L;
-
     /**
-     * The planning time, in milliseconds, one Iceberg scan may spend counting its rows from table metadata
-     * ({@code enable_iceberg_metadata_count}). Over the partition summary a count predicted above it is not started
-     * and one running past it by half again gives up, the scan then counting over the manifest list; over the
-     * manifest list a count predicted above it leaves its partition conjuncts to the optimizer. 0 counts over the
-     * manifest list only; a negative value sets no limit.
-     * <p>
-     * It takes precedence over the legacy {@link #external_scan_stats_planning_budget_ms}, which still applies while
-     * this one is left at its default.
+     * The planning time, in milliseconds, one Iceberg scan may spend counting its rows from table metadata. Over the
+     * partition summary a count predicted above it is not started and one running past it by half again gives up, the
+     * scan then counting over the manifest list; over the manifest list a count predicted above it leaves its partition
+     * conjuncts to the optimizer. 0 counts over the manifest list only; a negative value sets no limit.
      */
     @ConfField(mutable = true)
-    public static long iceberg_scan_stats_planning_budget_ms = DEFAULT_ICEBERG_SCAN_STATS_BUDGET_MS;
-
-    /**
-     * Whether the partition summary of an Iceberg table is extended from the previous snapshot's when the new snapshot
-     * only appends data manifests (no delete manifest in either). Off: every summary is built from all manifests.
-     */
-    @ConfField(mutable = true)
-    public static boolean iceberg_partition_summary_incremental_build = false;
+    public static long iceberg_scan_stats_planning_budget_ms = 500L;
 
     /**
      * The most partitions the metadata summary of one external table may hold. A table with more is not summarized:
@@ -3829,15 +3839,15 @@ public class Config extends ConfigBase {
     public static int connector_metadata_summary_build_queue_size = 256;
 
     /**
-     * Deprecated: use {@link #iceberg_scan_stats_planning_budget_ms}. Kept for compatibility: a value set here still
-     * applies to Iceberg scans while the Iceberg-specific budget is left at its default, so existing configurations
-     * keep their meaning. It is also the default budget of any other format's file-level source.
+     * Deprecated and ignored: use {@link #iceberg_scan_stats_planning_budget_ms}. Kept so that an existing fe.conf or
+     * ADMIN SET FRONTEND CONFIG naming it still succeeds.
      */
     @ConfField(mutable = true)
     public static long external_scan_stats_planning_budget_ms = 500L;
 
     /**
-     * The planning time, in milliseconds, one Delta Lake scan may spend reading the add-files of its snapshot for its
+     * The planning time, in milliseconds, one Delta Lake scan may spend counting its rows over the partition summary of
+     * its version (built in the background) and, while there is none, reading the add-files of its snapshot for its
      * statistics when the table has no ANALYZE statistics. The files are read as a stream and only their aggregate is
      * kept; a collection running past the budget by half again gives up and the scan is planned with the default
      * statistics. The budget is checked between the files and batches read, not inside one read: a checkpoint or log
@@ -3845,16 +3855,17 @@ public class Config extends ConfigBase {
      * off.
      */
     @ConfField(mutable = true)
-    public static long delta_lake_scan_stats_planning_budget_ms = -1L;
+    public static long delta_lake_scan_stats_planning_budget_ms = 500L;
 
     /**
-     * The planning time, in milliseconds, one Paimon scan may spend planning its splits for its row count when the
-     * table has no ANALYZE statistics (and no native table statistics are used). The SDK planning is not interrupted:
+     * The planning time, in milliseconds, one Paimon scan may spend counting its rows over the partition summary of its
+     * snapshot (built in the background; while there is none, the snapshot's total record count is used) and planning
+     * its splits for its row count when no count from metadata is available. The SDK planning is not interrupted:
      * a result finished past the budget by half again is dropped and the scan is planned with the default statistics.
      * A negative value sets no limit; 0 turns these statistics off.
      */
     @ConfField(mutable = true)
-    public static long paimon_scan_stats_planning_budget_ms = -1L;
+    public static long paimon_scan_stats_planning_budget_ms = 500L;
 
     /**
      * iceberg metadata cache dir

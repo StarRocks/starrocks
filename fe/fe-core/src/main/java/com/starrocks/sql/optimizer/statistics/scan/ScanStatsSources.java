@@ -66,10 +66,10 @@ public interface ScanStatsSources {
 
     /**
      * The planning budget of the scan's file-level metadata source in milliseconds: 0 turns the source off, a
-     * negative value sets no limit. A format with its own configuration overrides this.
+     * negative value sets no limit. A format with a file-level source overrides this with its own configuration.
      */
     default long fileSourceBudgetMs(ScanStatsRequest request) {
-        return ScanStatsSwitches.configuredFileSourceBudgetMs();
+        return 0;
     }
 
 

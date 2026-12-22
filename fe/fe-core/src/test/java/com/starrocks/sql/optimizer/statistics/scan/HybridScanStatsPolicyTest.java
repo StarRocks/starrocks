@@ -15,7 +15,6 @@ package com.starrocks.sql.optimizer.statistics.scan;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Table;
-import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.connector.statistics.StatisticsUtils;
@@ -35,8 +34,6 @@ import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Histogram;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.type.IntegerType;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
@@ -58,20 +55,6 @@ public class HybridScanStatsPolicyTest {
     // the partition source column: the table is partitioned by day(ts) or identity(ts)
     private static final ColumnRefOperator TS = new ColumnRefOperator(2, IntegerType.INT, "ts", true);
 
-    private long previousBudget;
-
-    // 1 s for one scan
-    @BeforeEach
-    public void setBudget() {
-        previousBudget = Config.external_scan_stats_planning_budget_ms;
-        Config.external_scan_stats_planning_budget_ms = 1000;
-    }
-
-    @AfterEach
-    public void restoreBudget() {
-        Config.external_scan_stats_planning_budget_ms = previousBudget;
-    }
-
     // A file-level plan reading `coldManifests` manifests and `entries` entries, not shared with other scans.
     private static ScanStatsPlan plan(long coldManifests, long entries, List<ScalarOperator> applied,
                                       Function<ScanStatsDeadline, Statistics> collect) {
@@ -84,6 +67,8 @@ public class HybridScanStatsPolicyTest {
 
     private static final class FakeSources implements ScanStatsSources {
         final Statistics metadata;
+        // the planning budget of the file-level source: 1 s for one scan
+        long budgetMs = 1000;
         int metadataCalls;
         boolean blocked;
         boolean hasAnalyze = true;
@@ -153,6 +138,11 @@ public class HybridScanStatsPolicyTest {
 
         // what the table-level metadata count answers
         Statistics count;
+
+        @Override
+        public long fileSourceBudgetMs(ScanStatsRequest request) {
+            return budgetMs;
+        }
 
         @Override
         public Statistics metadataCount(ScanStatsRequest request) {
@@ -238,7 +228,7 @@ public class HybridScanStatsPolicyTest {
     }
 
     @Test
-    public void testMetadataCountIsCombinedAsItIsWithTheSwitch() {
+    public void testMetadataCountIsCombinedAsItIs() {
         ScalarOperator day = new BinaryPredicateOperator(BinaryType.GE, TS, ConstantOperator.createInt(3));
         ScalarOperator hour = new BinaryPredicateOperator(BinaryType.LT, TS, ConstantOperator.createInt(5));
         // the count owns `ts >= 3` and leaves `ts < 5` whole: no fallback, the count kept with what it applied
@@ -246,11 +236,6 @@ public class HybridScanStatsPolicyTest {
         FakeSources sources = new FakeSources(metadata(true));
         sources.count = count;
         ScanStatsRequest request = request(true, Utils.compoundAnd(day, hour), false);
-        // off: the count is not asked
-        request.session().getSessionVariable().setEnableIcebergMetadataCount(false);
-        assertNotEquals(700, estimate(request, sources).scanStatistics().getOutputRowCount(), 0.001);
-        request.session().getSessionVariable().setEnableIcebergMetadataCount(true);
-        sources.metadataCalls = 0;
         ScanStatsResult result = estimate(request, sources);
         assertEquals(700, result.scanStatistics().getOutputRowCount(), 0.001);
         assertEquals(List.of(day), result.scanStatistics().getAppliedConjuncts());
@@ -273,7 +258,7 @@ public class HybridScanStatsPolicyTest {
         sources.count = Statistics.buildFrom(metadata(false, List.of(day))).setOutputRowCount(700)
                 .setRowCountGranularity(Statistics.RowCountGranularity.MANIFEST).build();
         assertNotEquals(700, estimate(request, sources).scanStatistics().getOutputRowCount(), 0.001);
-        // a count it cannot give: the path without the switch
+        // a count it cannot give: the analyze policy
         sources.count = null;
         assertNotEquals(700, estimate(request, sources).scanStatistics().getOutputRowCount(), 0.001);
     }
@@ -286,8 +271,7 @@ public class HybridScanStatsPolicyTest {
         ScanStatsRequest request = request(true, day, false);
         request.session().getSessionVariable().setDisableTableStatsFromMetadataForSingleTable(true);
         request.session().setSourceTablesCount(1);
-        request.session().getSessionVariable().setEnableIcebergMetadataCount(true);
-        // over the manifests, before the summary is built: the default statistics, as without the switch
+        // over the manifests, before the summary is built: the default statistics
         sources.count = Statistics.buildFrom(metadata(false, List.of(day))).setOutputRowCount(700)
                 .setRowCountGranularity(Statistics.RowCountGranularity.MANIFEST).build();
         assertNotEquals(700, estimate(request, sources).scanStatistics().getOutputRowCount(), 0.001);
@@ -375,8 +359,23 @@ public class HybridScanStatsPolicyTest {
     }
 
     @Test
+    public void testAnyConnectorCountTaken() {
+        // not an Iceberg table: the count is taken whenever its connector answers one (Paimon, Delta Lake)
+        ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(3));
+        ScanStatsRequest request = request(false, eq);
+        FakeSources sources = new FakeSources(metadata(true));
+        sources.count = Statistics.buildFrom(metadata(true, List.of(eq))).setOutputRowCount(700).build();
+        ScanStatsResult result = estimate(request, sources);
+        assertEquals(700, result.scanStatistics().getOutputRowCount(), 0.001);
+        assertEquals(List.of(eq), result.scanStatistics().getAppliedConjuncts());
+        // no count (a Delta table without a summary): the analyze policy, as before
+        sources.count = null;
+        assertNotEquals(700, estimate(request, sources).scanStatistics().getOutputRowCount(), 0.001);
+    }
+
+    @Test
     public void testZeroBudgetDoesNotPrepareFileSource() {
-        Config.external_scan_stats_planning_budget_ms = 0;
+        // a mock gives a budget of 0
         ScanStatsSources sources = Mockito.mock(ScanStatsSources.class);
         ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
         assertEquals(null, collect(request(true, eq), sources));
@@ -426,7 +425,8 @@ public class HybridScanStatsPolicyTest {
         sources.count = metadata(true);
         Histogram hybrid = estimate(request(true), sources).scanStatistics().getColumnStatistic(C1).getHistogram();
         assertEquals(4500L, hybrid.getMCV().get("3"));
-        // the ANALYZE row count of a table without file-level metadata
+        // the ANALYZE row count of a table whose connector does not count
+        sources.count = null;
         Histogram analyze = estimate(request(false), sources).scanStatistics().getColumnStatistic(C1).getHistogram();
         assertEquals(90L, analyze.getMCV().get("3"));
     }
@@ -560,8 +560,8 @@ public class HybridScanStatsPolicyTest {
     @Test
     public void testPlanningCountsAgainstTheDeadline() {
         ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
-        Config.external_scan_stats_planning_budget_ms = 10;
         FakeSources sources = new FakeSources(metadata(false));
+        sources.budgetMs = 10;
         // planning the source alone runs past the deadline (1.5 x 10 ms): nothing is collected
         sources.planningMillis = 50;
         sources.partitionPlan = plan(0, 1, null, deadline -> {
@@ -576,7 +576,7 @@ public class HybridScanStatsPolicyTest {
         ScanStatsRequest request = request(true, eq);
         Statistics collected = metadata(false);
         FakeSources sources = new FakeSources(collected);
-        Config.external_scan_stats_planning_budget_ms = 10;
+        sources.budgetMs = 10;
         int[] calls = new int[1];
         // the collection finishes, but past its deadline: its result is dropped
         sources.partitionPlan = new ScanStatsPlan("t1@1|ts=1", new ScanStatsWork(0, 1, false), null,
@@ -592,7 +592,7 @@ public class HybridScanStatsPolicyTest {
         assertEquals(null, collect(request, sources));
         assertEquals(1, calls[0]);
         // under another budget it is tried again
-        Config.external_scan_stats_planning_budget_ms = 20;
+        sources.budgetMs = 20;
         assertEquals(null, collect(request, sources));
         assertEquals(2, calls[0]);
     }

@@ -5264,7 +5264,10 @@ Status SegmentIterator::_apply_inverted_index() {
                 pred->type() == PredicateType::kExpr) {
                 Status res = pred->seek_inverted_index(column_name, _inverted_index_ctx->inverted_index_iterators[cid],
                                                        &row_bitmap);
-                if (res.ok()) {
+                if (res.ok() && pred->type() == PredicateType::kExpr &&
+                    !down_cast<const ColumnExprPredicate*>(pred)->is_answered_exactly_by_inverted_index()) {
+                    // The index only narrowed the rows to candidates; the predicate checks them row by row.
+                } else if (res.ok()) {
                     erased_preds.emplace(pred);
                     erased_pred_col_ids.emplace(cid);
                 } else {

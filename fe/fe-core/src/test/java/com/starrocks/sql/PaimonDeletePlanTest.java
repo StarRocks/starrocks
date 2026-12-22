@@ -216,6 +216,15 @@ public class PaimonDeletePlanTest extends PlanTestBase {
                 .option("bucket", "2")
                 .option("sequence.field", "seq_ts")
                 .build());
+        register("pk_dv", Schema.newBuilder()
+                .column("p", DataTypes.DATE().notNull())
+                .column("id", DataTypes.INT().notNull())
+                .column("value", DataTypes.STRING())
+                .partitionKeys("p")
+                .primaryKey("p", "id")
+                .option("bucket", "2")
+                .option("deletion-vectors.enabled", "true")
+                .build());
 
         PaimonMetadata paimonDelegate = mock(PaimonMetadata.class);
         when(paimonDelegate.canDeleteUsingMetadata(org.mockito.ArgumentMatchers.any(),
@@ -465,6 +474,18 @@ public class PaimonDeletePlanTest extends PlanTestBase {
         // TIMESTAMP(6) PK + sequence.field remains supported for row-level DELETE.
         Planned allowed = planSink("delete from " + target("pk_ts6_seq") + " where ts = '2026-10-29 12:00:00'");
         Assertions.assertEquals(TPaimonDmlType.DELETE, allowed.sink().getPaimonSinkExtra().getDmlType());
+    }
+
+    @Test
+    public void testRowLevelDeleteRejectsDeletionVectorsButAllowsMetadataDelete() {
+        ExecPlan wholePlan = planRaw("delete from " + target("pk_dv"));
+        Assertions.assertTrue(wholePlan.isPaimonMetadataDelete());
+        ExecPlan partPlan = planRaw("delete from " + target("pk_dv") + " where p = date '2026-10-29'");
+        Assertions.assertTrue(partPlan.isPaimonMetadataDelete());
+
+        SemanticException err = Assertions.assertThrows(SemanticException.class,
+                () -> planRaw("delete from " + target("pk_dv") + " where id = 1"));
+        Assertions.assertTrue(err.getMessage().contains("deletion-vectors.enabled"), err.getMessage());
     }
 
     @Test

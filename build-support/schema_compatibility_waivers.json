@@ -9,5 +9,86 @@
     "reason": "Reviewed compatibility exception after a multi-release deprecation window.",
     "owner": "engprod"
   },
-  "waivers": []
+  "waivers": [
+    {
+      "path": "gensrc/thrift/PlanNodes.thrift",
+      "container_or_method": "TPaimonGlobalIndexRequest",
+      "field_number": 3,
+      "field_name": "kind",
+      "rule": "field_type_changed",
+      "base_signature": "3: optional i64 snapshot_id",
+      "reason": "Replace FE-only snapshot_id with kind at ID 3 in the unreleased v6 request from #79729. The v5 protocol has no node request.",
+      "owner": "dontknow9179"
+    },
+    {
+      "path": "gensrc/thrift/PlanNodes.thrift",
+      "container_or_method": "TPaimonGlobalIndexRequest",
+      "field_number": 4,
+      "field_name": "predicate_json",
+      "rule": "field_type_changed",
+      "base_signature": "4: optional i64 schema_id",
+      "reason": "Replace FE-only schema_id with predicate_json at ID 4 in the unreleased v6 request from #79729. The v5 protocol has no node request.",
+      "owner": "dontknow9179"
+    },
+    {
+      "path": "gensrc/thrift/PlanNodes.thrift",
+      "container_or_method": "TPaimonGlobalIndexRequest",
+      "field_number": 5,
+      "field_name": "indexes",
+      "rule": "field_type_changed",
+      "base_signature": "5: optional i64 schema_time_millis",
+      "reason": "Replace FE-only schema_time_millis with indexes at ID 5 in the unreleased v6 request from #79729. The v5 protocol has no node request.",
+      "owner": "dontknow9179"
+    },
+    {
+      "path": "gensrc/thrift/PlanNodes.thrift",
+      "container_or_method": "TPaimonGlobalIndexRequest",
+      "field_number": 6,
+      "field_name": "vector",
+      "rule": "field_type_changed",
+      "base_signature": "6: optional string table_path",
+      "reason": "Replace FE-only table_path with vector at ID 6 in the unreleased v6 request from #79729. The v5 protocol has no node request.",
+      "owner": "dontknow9179"
+    },
+    {
+      "path": "gensrc/thrift/PlanNodes.thrift",
+      "container_or_method": "TPaimonGlobalIndexRequest",
+      "field_number": 7,
+      "field_name": "kind",
+      "rule": "field_deleted",
+      "base_signature": "7: optional TPaimonGlobalIndexRequestKind kind",
+      "reason": "Move kind from ID 7 to 3 in the unreleased v6 request from #79729. The v5 protocol has no node request.",
+      "owner": "dontknow9179"
+    },
+    {
+      "path": "gensrc/thrift/PlanNodes.thrift",
+      "container_or_method": "TPaimonGlobalIndexRequest",
+      "field_number": 8,
+      "field_name": "predicate_json",
+      "rule": "field_deleted",
+      "base_signature": "8: optional string predicate_json",
+      "reason": "Move predicate_json from ID 8 to 4 in the unreleased v6 request from #79729. The v5 protocol has no node request.",
+      "owner": "dontknow9179"
+    },
+    {
+      "path": "gensrc/thrift/PlanNodes.thrift",
+      "container_or_method": "TPaimonGlobalIndexRequest",
+      "field_number": 9,
+      "field_name": "indexes",
+      "rule": "field_deleted",
+      "base_signature": "9: optional map<string, TPaimonGlobalIndexFieldBinding> indexes",
+      "reason": "Move indexes from ID 9 to 5 in the unreleased v6 request from #79729. The v5 protocol has no node request.",
+      "owner": "dontknow9179"
+    },
+    {
+      "path": "gensrc/thrift/PlanNodes.thrift",
+      "container_or_method": "TPaimonGlobalIndexRequest",
+      "field_number": 10,
+      "field_name": "vector",
+      "rule": "field_deleted",
+      "base_signature": "10: optional TPaimonGlobalIndexVectorQuery vector",
+      "reason": "Move vector from ID 10 to 6 in the unreleased v6 request from #79729. The v5 protocol has no node request.",
+      "owner": "dontknow9179"
+    }
+  ]
 }

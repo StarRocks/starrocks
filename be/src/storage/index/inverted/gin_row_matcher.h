@@ -24,11 +24,12 @@
 
 namespace starrocks {
 
-// Answers `value MATCH|MATCH_ANY|MATCH_ALL query` for one value the way the column's GIN index answers it:
-// the value is split into terms as the index writer splits it, and the query is applied to those terms as
-// the index reader applies it (term equality, '%' wildcard, any / all query tokens). Lets a MATCH that the
-// scan cannot answer from the index, e.g. one evaluated above a join or in a projection, still return the
-// rows the index would have returned.
+// Answers `value MATCH|MATCH_ANY|MATCH_ALL|MATCH_PHRASE query` for one value the way the column's GIN index
+// answers it: the value is split into terms as the index writer splits it, and the query is applied to those
+// terms as the index reader applies it (term equality, '%' wildcard, any / all query tokens). A phrase, which no
+// index can answer for want of term positions, is the query tokens as consecutive terms of the value. Lets a
+// MATCH that the scan cannot answer from the index, e.g. one evaluated above a join or in a projection, still
+// return the rows the index would have returned.
 //
 // Not thread-safe: it keeps tokenizer state between calls. Create one per evaluation.
 class GinRowMatcher {
