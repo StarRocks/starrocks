@@ -1,0 +1,98 @@
+-- name: test_gin_match_over_union
+CREATE DATABASE db_${uuid0};
+-- result:
+-- !result
+USE db_${uuid0};
+-- result:
+-- !result
+CREATE TABLE docs (
+  id INT NOT NULL,
+  en VARCHAR(1000) NULL,
+  INDEX idx_en (en) USING GIN ("imp_lib" = "builtin", "parser" = "english")
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+CREATE TABLE docs2 (
+  id INT NOT NULL,
+  en VARCHAR(1000) NULL,
+  INDEX idx_en (en) USING GIN ("imp_lib" = "builtin", "parser" = "english")
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+CREATE TABLE docs_none (
+  id INT NOT NULL,
+  en VARCHAR(1000) NULL,
+  INDEX idx_en (en) USING GIN ("imp_lib" = "builtin", "parser" = "none")
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+CREATE TABLE tags (
+  id INT NOT NULL,
+  tag VARCHAR(100) NULL
+) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO docs VALUES (1, 'the Quick Brown fox'), (2, 'brown quick fox'), (3, 'lazy dog'), (4, NULL);
+-- result:
+-- !result
+INSERT INTO docs2 VALUES (1, 'quick brown dog'), (2, 'a fox'), (3, '');
+-- result:
+-- !result
+INSERT INTO docs_none VALUES (1, 'quick brown');
+-- result:
+-- !result
+INSERT INTO tags VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (101, 'a'), (102, 'b'), (103, 'c');
+-- result:
+-- !result
+SELECT id, en MATCH 'fox', en MATCH_PHRASE 'quick brown' FROM (SELECT id, en FROM docs UNION ALL SELECT id + 100, en FROM docs2) u ORDER BY id;
+-- result:
+1	1	1
+2	1	0
+3	0	0
+4	None	None
+101	0	1
+102	1	0
+103	0	0
+-- !result
+SELECT en, en MATCH_ANY 'dog fox' FROM (SELECT en FROM docs UNION SELECT en FROM docs2) u ORDER BY en;
+-- result:
+None	None
+	0
+a fox	1
+brown quick fox	1
+lazy dog	1
+quick brown dog	1
+the Quick Brown fox	1
+-- !result
+SELECT u.id FROM (SELECT id, en FROM docs UNION ALL SELECT id + 100, en FROM docs2) u JOIN tags t ON u.id = t.id WHERE u.en MATCH_PHRASE 'quick brown' OR t.tag = 'c' ORDER BY u.id;
+-- result:
+1
+3
+101
+103
+-- !result
+SET cbo_cte_reuse_rate = 0;
+-- result:
+-- !result
+WITH c AS (SELECT id, en FROM docs) SELECT a.id, a.en MATCH_ALL 'quick fox' FROM c a JOIN c b ON a.id = b.id ORDER BY a.id;
+-- result:
+1	1
+2	1
+3	0
+4	None
+-- !result
+SET cbo_cte_reuse_rate = 1.15;
+-- result:
+-- !result
+SELECT id FROM (SELECT id, en FROM docs UNION ALL SELECT id + 100, en FROM docs_none) u WHERE en MATCH 'quick' ORDER BY id;
+-- result:
+1
+2
+-- !result
+SELECT id, en MATCH 'quick' FROM (SELECT id, en FROM docs UNION ALL SELECT id + 100, en FROM docs_none) u ORDER BY id;
+-- result:
+E: (1064, "Getting analyzing error. Detail message: MATCH on 'en' reads columns whose GIN indexes tokenize differently; filter each of them before they are combined instead.")
+-- !result
+CLEANUP {
+    DROP DATABASE IF EXISTS db_${uuid0} FORCE;
+} END CLEANUP
