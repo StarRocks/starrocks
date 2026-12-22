@@ -15,6 +15,8 @@
 package com.starrocks.replication;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.staros.proto.FilePathInfo;
 import com.staros.proto.FileStoreType;
 import com.starrocks.catalog.Database;
@@ -22,6 +24,7 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.MetaNotFoundException;
+import com.starrocks.common.StarRocksException;
 import com.starrocks.common.io.DeepCopy;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.lake.StarOSAgent;
@@ -44,9 +47,15 @@ import com.starrocks.thrift.TFinishTaskRequest;
 import com.starrocks.thrift.TReplicateSnapshotRequest;
 import com.starrocks.thrift.TStatus;
 import com.starrocks.thrift.TStatusCode;
+import com.starrocks.transaction.GlobalTransactionMgr;
+import com.starrocks.transaction.TabletCommitInfo;
+import com.starrocks.transaction.TabletFailInfo;
 import com.starrocks.transaction.TransactionState;
+import com.starrocks.transaction.TransactionStatus;
+import com.starrocks.transaction.TxnCommitAttachment;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
+import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.AfterEach;
@@ -55,11 +64,14 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class LakeReplicationJobTest {
     protected static StarRocksAssert starRocksAssert;
@@ -69,6 +81,10 @@ public class LakeReplicationJobTest {
     protected static OlapTable srcTable;
     protected static Partition partition;
     protected static Partition srcPartition;
+    protected static OlapTable multiBucketTable;
+    protected static OlapTable multiBucketSrcTable;
+    protected static Partition multiBucketPartition;
+    protected static Partition multiBucketSrcPartition;
     protected ReplicationJob job;
 
     @BeforeAll
@@ -93,6 +109,18 @@ public class LakeReplicationJobTest {
         partition = table.getPartitions().iterator().next();
         srcPartition = srcTable.getPartitions().iterator().next();
 
+        String multiSql = "create table lake_three_bucket_duplicate_key (key1 int, key2 varchar(10))\n" +
+                "distributed by hash(key1) buckets 3\n" +
+                "properties('replication_num' = '1'); ";
+        CreateTableStmt multiStmt = (CreateTableStmt) UtFrameUtils.parseStmtWithNewParser(multiSql,
+                AnalyzeTestUtil.getConnectContext());
+        StarRocksAssert.utCreateTableWithRetry(multiStmt);
+        multiBucketTable = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(db.getFullName(), "lake_three_bucket_duplicate_key");
+        multiBucketSrcTable = DeepCopy.copyWithGson(multiBucketTable, OlapTable.class);
+        multiBucketPartition = multiBucketTable.getPartitions().iterator().next();
+        multiBucketSrcPartition = multiBucketSrcTable.getPartitions().iterator().next();
+
         new MockUp<AgentTaskExecutor>() {
             @Mock
             public void submit(AgentBatchTask task) {
@@ -110,6 +138,19 @@ public class LakeReplicationJobTest {
         srcPartition.getDefaultPhysicalPartition().setDataVersion(98);
         srcPartition.getDefaultPhysicalPartition().setNextDataVersion(99);
 
+        multiBucketPartition.getDefaultPhysicalPartition().updateVersionForRestore(10);
+        multiBucketSrcPartition.getDefaultPhysicalPartition().updateVersionForRestore(100);
+        multiBucketPartition.getDefaultPhysicalPartition().setDataVersion(8);
+        multiBucketPartition.getDefaultPhysicalPartition().setNextDataVersion(9);
+        multiBucketSrcPartition.getDefaultPhysicalPartition().setDataVersion(98);
+        multiBucketSrcPartition.getDefaultPhysicalPartition().setNextDataVersion(99);
+
+        new MockUp<ReplicationMgr>() {
+            @Mock
+            protected void runAfterLeaseValid() {
+            }
+        };
+
         long virtualTabletId = 1000;
         long srcDatabaseId = 100;
         long srcTableId = 100;
@@ -124,7 +165,11 @@ public class LakeReplicationJobTest {
         // the versions set by the next test's setUp() and fail the "publish version not finished" check.
         // Wait on the visible latch instead of polling the status: the status becomes VISIBLE before
         // updateCatalogAfterVisible() updates the partition, while notifyVisible() is called after it.
-        if (job == null || job.getState() != ReplicationJobState.COMMITTED) {
+        if (job == null) {
+            return;
+        }
+        GlobalStateMgr.getCurrentState().getReplicationMgr().removeRunningJob(job);
+        if (job.getState() != ReplicationJobState.COMMITTED) {
             return;
         }
         TransactionState txnState = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
@@ -272,34 +317,65 @@ public class LakeReplicationJobTest {
         Assertions.assertEquals("Replicate snapshot task failed with status code: INTERNAL_ERROR", job.getErrorMessage());
     }
 
+    private TFinishTaskRequest buildFinishTaskRequestForTask(AgentTask task, TStatusCode statusCode,
+                                                             String errorMessage) {
+        ComputeNode node = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo()
+                .getBackendOrComputeNode(task.getBackendId());
+        TFinishTaskRequest request = buildFinishTaskRequest(statusCode, errorMessage);
+        request.setBackend(new TBackend(node.getHost(), node.getBePort(), node.getHttpPort()));
+        request.setTask_type(task.getTaskType());
+        request.setSignature(task.getSignature());
+        return request;
+    }
+
+    private void registerRunningJob(ReplicationJob runningJob) {
+        Map<Long, ReplicationJob> runningJobs = Deencapsulation.getField(
+                GlobalStateMgr.getCurrentState().getReplicationMgr(), "runningJobs");
+        runningJobs.put(runningJob.getTableId(), runningJob);
+    }
+
     @Test
     public void testMixedTaskResultsAbortBeforeAllTasksFinish() throws Exception {
+        job = new LakeReplicationJob(null, 1000, 100, 100, db.getId(), multiBucketTable, multiBucketSrcTable,
+                GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo());
+        registerRunningJob(job);
         job.run();
         Assertions.assertEquals(ReplicationJobState.REPLICATING, job.getState());
+        Assertions.assertEquals(3, job.getTotalTaskNum());
+        Assertions.assertEquals(3, job.getRunningTaskNum());
 
-        Map<AgentTask, AgentTask> runningTasks = Deencapsulation.getField(job, "runningTasks");
-        ReplicateSnapshotTask successTask = (ReplicateSnapshotTask) runningTasks.values().iterator().next();
-        ReplicateSnapshotTask failedTask = copyLakeTaskWithTabletId(successTask, successTask.getTabletId() + 1);
-        ReplicateSnapshotTask unfinishedTask = copyLakeTaskWithTabletId(successTask, successTask.getTabletId() + 2);
-        runningTasks.put(failedTask, failedTask);
-        runningTasks.put(unfinishedTask, unfinishedTask);
-        Deencapsulation.setField(job, "taskNum", runningTasks.size());
+        List<ReplicateSnapshotTask> dispatched = new ArrayList<>();
+        for (AgentTask task : job.runningTasks.values()) {
+            dispatched.add((ReplicateSnapshotTask) task);
+        }
+        Assertions.assertEquals(3, dispatched.size());
 
-        job.finishReplicateSnapshotTask(successTask, buildFinishTaskRequest(TStatusCode.OK, null));
+        ReplicateSnapshotTask successTask = dispatched.get(0);
+        ReplicateSnapshotTask failedTask = dispatched.get(1);
+        ReplicateSnapshotTask unfinishedTask = dispatched.get(2);
+
+        LeaderImpl leader = new LeaderImpl();
+        Assertions.assertEquals(TStatusCode.OK, leader.finishTask(
+                buildFinishTaskRequestForTask(successTask, TStatusCode.OK, null)).getStatus().getStatus_code());
         String failure = "LAKE_REPLICATION_SOURCE_HAS_HISTORICAL_ROWSET_SCHEMA: tablet test failure";
-        job.finishReplicateSnapshotTask(failedTask,
-                buildFinishTaskRequest(TStatusCode.NOT_IMPLEMENTED_ERROR, failure));
+        Assertions.assertEquals(TStatusCode.OK, leader.finishTask(
+                buildFinishTaskRequestForTask(failedTask, TStatusCode.NOT_IMPLEMENTED_ERROR, failure))
+                .getStatus().getStatus_code());
 
         Assertions.assertEquals(1, job.getRunningTaskNum());
         Assertions.assertEquals(2, job.getFinishedTaskNum());
+        Assertions.assertSame(unfinishedTask, AgentTaskQueue.getTask(
+                unfinishedTask.getBackendId(), unfinishedTask.getTaskType(), unfinishedTask.getSignature()));
 
         job.run();
 
         Assertions.assertEquals(ReplicationJobState.ABORTED, job.getState());
         Assertions.assertEquals(failure, job.getErrorMessage());
         Assertions.assertEquals(0, job.getRunningTaskNum());
-        Assertions.assertEquals(10, partition.getDefaultPhysicalPartition().getVisibleVersion());
-        Assertions.assertEquals(8, partition.getDefaultPhysicalPartition().getDataVersion());
+        Assertions.assertNull(AgentTaskQueue.getTask(
+                unfinishedTask.getBackendId(), unfinishedTask.getTaskType(), unfinishedTask.getSignature()));
+        Assertions.assertEquals(10, multiBucketPartition.getDefaultPhysicalPartition().getVisibleVersion());
+        Assertions.assertEquals(8, multiBucketPartition.getDefaultPhysicalPartition().getDataVersion());
     }
 
     @Test
@@ -352,18 +428,139 @@ public class LakeReplicationJobTest {
 
     @Test
     public void testFailureDoesNotSurviveLeaderSessionReset() {
+        registerRunningJob(job);
         job.run();
         ReplicateSnapshotTask oldTask = (ReplicateSnapshotTask) job.runningTasks.values().iterator().next();
-        job.finishReplicateSnapshotTask(oldTask, buildFinishTaskRequest(TStatusCode.INTERNAL_ERROR, "old failure"));
+        LeaderImpl leader = new LeaderImpl();
+        Assertions.assertEquals(TStatusCode.OK, leader.finishTask(
+                buildFinishTaskRequestForTask(oldTask, TStatusCode.INTERNAL_ERROR, "old failure"))
+                .getStatus().getStatus_code());
+
+        // Simulate leader demotion clearing the task queue and leader-session state.
+        AgentTaskQueue.removeTask(oldTask.getBackendId(), oldTask.getTaskType(), oldTask.getSignature());
         job.resetLeaderSessionTaskState();
         job.finishReplicateSnapshotTask(oldTask, buildFinishTaskRequest(TStatusCode.INTERNAL_ERROR, "late failure"));
         job.run();
         Assertions.assertEquals(ReplicationJobState.REPLICATING, job.getState());
         ReplicateSnapshotTask retry = (ReplicateSnapshotTask) job.runningTasks.values().iterator().next();
         Assertions.assertEquals(oldTask.getSignature(), retry.getSignature());
-        job.finishReplicateSnapshotTask(retry, buildFinishTaskRequest(TStatusCode.OK, null));
+        Assertions.assertSame(retry, AgentTaskQueue.getTask(
+                retry.getBackendId(), retry.getTaskType(), retry.getSignature()));
+
+        Assertions.assertEquals(TStatusCode.OK, leader.finishTask(
+                buildFinishTaskRequestForTask(retry, TStatusCode.OK, null)).getStatus().getStatus_code());
         job.run();
         Assertions.assertEquals(ReplicationJobState.COMMITTED, job.getState());
+    }
+
+    @Test
+    public void testStaleCallbackDoesNotRemoveRecoveredTaskFromQueue() throws Exception {
+        registerRunningJob(job);
+        job.run();
+        ReplicateSnapshotTask oldTask = (ReplicateSnapshotTask) job.runningTasks.values().iterator().next();
+
+        // Simulate demotion abandoning queued tasks and a re-elected leader re-dispatching the same signature.
+        AgentTaskQueue.removeTask(oldTask.getBackendId(), oldTask.getTaskType(), oldTask.getSignature());
+        job.resetLeaderSessionTaskState();
+        job.run();
+        Assertions.assertEquals(ReplicationJobState.REPLICATING, job.getState());
+        ReplicateSnapshotTask replacement = (ReplicateSnapshotTask) job.runningTasks.values().iterator().next();
+        Assertions.assertNotSame(oldTask, replacement);
+        Assertions.assertEquals(oldTask.getSignature(), replacement.getSignature());
+        Assertions.assertSame(replacement, AgentTaskQueue.getTask(
+                replacement.getBackendId(), replacement.getTaskType(), replacement.getSignature()));
+
+        // Resume an in-flight RPC that had already looked up oldTask before demotion.
+        LeaderImpl leader = new LeaderImpl();
+        Deencapsulation.invoke(leader, "finishReplicateSnapshotTask",
+                oldTask, buildFinishTaskRequest(TStatusCode.OK, null));
+        Assertions.assertEquals(1, job.getRunningTaskNum());
+        Assertions.assertSame(replacement, AgentTaskQueue.getTask(
+                replacement.getBackendId(), replacement.getTaskType(), replacement.getSignature()));
+
+        Assertions.assertEquals(TStatusCode.OK, leader.finishTask(
+                buildFinishTaskRequestForTask(replacement, TStatusCode.OK, null)).getStatus().getStatus_code());
+        job.run();
+        Assertions.assertEquals(ReplicationJobState.COMMITTED, job.getState());
+    }
+
+    @Test
+    public void testAbortFailureRetainsOriginalReasonAndRetriesOnNextPass() throws Exception {
+        registerRunningJob(job);
+        job.run();
+        Assertions.assertEquals(ReplicationJobState.REPLICATING, job.getState());
+        ReplicateSnapshotTask task = (ReplicateSnapshotTask) job.runningTasks.values().iterator().next();
+        String originalFailure = "original BE snapshot failure";
+        LeaderImpl leader = new LeaderImpl();
+        Assertions.assertEquals(TStatusCode.OK, leader.finishTask(
+                buildFinishTaskRequestForTask(task, TStatusCode.INTERNAL_ERROR, originalFailure))
+                .getStatus().getStatus_code());
+
+        AtomicBoolean failAbort = new AtomicBoolean(true);
+        new MockUp<GlobalTransactionMgr>() {
+            @Mock
+            public void abortTransaction(Invocation invocation, long dbId, long transactionId, String reason,
+                                         List<TabletCommitInfo> tabletCommitInfos, List<TabletFailInfo> tabletFailInfos,
+                                         TxnCommitAttachment attachment) throws StarRocksException {
+                if (failAbort.get()) {
+                    throw new StarRocksException("transient abort error");
+                }
+                invocation.proceed(dbId, transactionId, reason, tabletCommitInfos, tabletFailInfos, attachment);
+            }
+        };
+
+        job.run();
+        Assertions.assertEquals(ReplicationJobState.REPLICATING, job.getState());
+        TransactionState txnState = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
+                .getTransactionState(db.getId(), job.getTransactionId());
+        Assertions.assertNotNull(txnState);
+        Assertions.assertEquals(TransactionStatus.PREPARE, txnState.getTransactionStatus());
+
+        failAbort.set(false);
+        job.run();
+        Assertions.assertEquals(ReplicationJobState.ABORTED, job.getState());
+        Assertions.assertEquals(originalFailure, job.getErrorMessage());
+        txnState = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
+                .getTransactionState(db.getId(), job.getTransactionId());
+        Assertions.assertNotNull(txnState);
+        Assertions.assertEquals(TransactionStatus.ABORTED, txnState.getTransactionStatus());
+    }
+
+    @Test
+    public void testLegacyPersistedJobKeepsTabletSignatureAcrossRecovery() throws Exception {
+        job.run();
+        Assertions.assertEquals(ReplicationJobState.REPLICATING, job.getState());
+        ReplicateSnapshotTask initialTask = (ReplicateSnapshotTask) job.runningTasks.values().iterator().next();
+        Assertions.assertNotEquals(initialTask.getTabletId(), initialTask.getSignature());
+        AgentTaskQueue.removeTaskIfSame(initialTask);
+
+        // Simulate a legacy journal/image entry persisted before useTransactionScopedTaskSignature existed.
+        LakeReplicationJob persistCopy = ((LakeReplicationJob) job).copyForPersist();
+        persistCopy.gsonPreProcess();
+        JsonObject json = JsonParser.parseString(GsonUtils.GSON.toJson(persistCopy)).getAsJsonObject();
+        json.remove("useTransactionScopedTaskSignature");
+        LakeReplicationJob recovered = GsonUtils.GSON.fromJson(json, LakeReplicationJob.class);
+        Assertions.assertEquals(ReplicationJobState.REPLICATING, recovered.getState());
+
+        // Recovering the legacy job must dispatch with tabletId as signature to preserve BE deduplication.
+        recovered.run();
+        ReplicateSnapshotTask recoveredTask = (ReplicateSnapshotTask) recovered.runningTasks.values().iterator().next();
+        Assertions.assertEquals(recoveredTask.getTabletId(), recoveredTask.getSignature());
+        Assertions.assertSame(recoveredTask, AgentTaskQueue.getTask(
+                recoveredTask.getBackendId(), recoveredTask.getTaskType(), recoveredTask.getSignature()));
+
+        // Abort the legacy job and verify a subsequent retry uses a transaction-scoped signature distinct from tabletId.
+        recovered.finishReplicateSnapshotTask(recoveredTask, buildFinishTaskRequest(TStatusCode.INTERNAL_ERROR, "fail"));
+        recovered.run();
+        Assertions.assertEquals(ReplicationJobState.ABORTED, recovered.getState());
+
+        job = new LakeReplicationJob(null, 1000, 100, 100, db.getId(), table, srcTable,
+                GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo());
+        job.run();
+        ReplicateSnapshotTask retryTask = (ReplicateSnapshotTask) job.runningTasks.values().iterator().next();
+        Assertions.assertEquals(recoveredTask.getTabletId(), retryTask.getTabletId());
+        Assertions.assertNotEquals(recoveredTask.getSignature(), retryTask.getSignature());
+        job.cancel();
     }
 
     @Test

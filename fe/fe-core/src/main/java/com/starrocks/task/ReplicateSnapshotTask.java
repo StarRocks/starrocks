@@ -87,8 +87,24 @@ public class ReplicateSnapshotTask extends AgentTask {
                                           byte[] encryptionMeta, long virtualTabletId,
                                           long srcDbId, long srcTableId, long srcPartitionId,
                                           String srcPartitionFullPath) {
+        this(backendId, dbId, tableId, partitionId, indexId, tabletId, tabletType, transactionId,
+                schemaHash, visibleVersion, dataVersion, srcTabletId, srcTabletType, srcSchemaHash,
+                srcVisibleVersion, encryptionMeta, virtualTabletId, srcDbId, srcTableId, srcPartitionId,
+                srcPartitionFullPath, true);
+    }
+
+    // for lake
+    public ReplicateSnapshotTask(long backendId, long dbId, long tableId, long partitionId, long indexId,
+                                          long tabletId, TTabletType tabletType, long transactionId,
+                                          int schemaHash, long visibleVersion, long dataVersion,
+                                          long srcTabletId, TTabletType srcTabletType,
+                                          int srcSchemaHash, long srcVisibleVersion,
+                                          byte[] encryptionMeta, long virtualTabletId,
+                                          long srcDbId, long srcTableId, long srcPartitionId,
+                                          String srcPartitionFullPath, boolean useTransactionScopedSignature) {
         super(null, backendId, TTaskType.REPLICATE_SNAPSHOT, dbId, tableId, partitionId, indexId, tabletId,
-                lakeTaskSignature(transactionId, tabletId), System.currentTimeMillis());
+                useTransactionScopedSignature ? lakeTaskSignature(transactionId, tabletId) : tabletId,
+                System.currentTimeMillis());
         this.transactionId = transactionId;
         this.tabletType = tabletType;
         this.schemaHash = schemaHash;

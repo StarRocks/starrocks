@@ -118,8 +118,9 @@ TEST_F(FilenamesTest, gen_segment_filename_from) {
     {
         std::string old_file_name = "6bc1edf0-fba6-4aa1-b0d4-ee5b88ef156b.sst";
         std::string new_file_name = gen_filename_from(new_txn_id, old_file_name);
-        // file name never changed
-        ASSERT_EQ(old_file_name, new_file_name);
+        ASSERT_EQ("0000000000000004_6bc1edf0-fba6-4aa1-b0d4-ee5b88ef156b.sst", new_file_name);
+        ASSERT_EQ(extract_uuid_from(old_file_name), extract_uuid_from(new_file_name));
+        ASSERT_NE(new_file_name, gen_filename_from(new_txn_id + 1, old_file_name));
     }
 
     // Test valid sst file input with a txn id
