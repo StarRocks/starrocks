@@ -6544,7 +6544,8 @@ TEST_F(TabletParallelCompactionManagerTest, test_group_small_rowsets_basic) {
 
     // Target 3MB per subtask: should create 2 groups (3+2 rowsets)
     int64_t target_bytes = 3 * 1024 * 1024;
-    auto groups = TabletParallelCompactionManager::_group_small_rowsets(std::move(rowsets), target_bytes);
+    auto groups = TabletParallelCompactionManager::_group_small_rowsets(std::move(rowsets), target_bytes,
+                                                                        /*is_pk_table=*/false);
 
     ASSERT_EQ(2, groups.size());
     EXPECT_EQ(SubtaskType::NORMAL, groups[0].type);
@@ -6555,7 +6556,8 @@ TEST_F(TabletParallelCompactionManagerTest, test_group_small_rowsets_basic) {
 
 TEST_F(TabletParallelCompactionManagerTest, test_group_small_rowsets_empty) {
     std::vector<RowsetPtr> empty;
-    auto groups = TabletParallelCompactionManager::_group_small_rowsets(std::move(empty), 1024 * 1024);
+    auto groups =
+            TabletParallelCompactionManager::_group_small_rowsets(std::move(empty), 1024 * 1024, /*is_pk_table=*/false);
     EXPECT_TRUE(groups.empty());
 }
 
@@ -6575,10 +6577,57 @@ TEST_F(TabletParallelCompactionManagerTest, test_group_small_rowsets_single_larg
 
     // Target 5MB, but single rowset is 10MB -- should still create 1 group
     int64_t target_bytes = 5 * 1024 * 1024;
-    auto groups = TabletParallelCompactionManager::_group_small_rowsets(std::move(rowsets), target_bytes);
+    auto groups = TabletParallelCompactionManager::_group_small_rowsets(std::move(rowsets), target_bytes,
+                                                                        /*is_pk_table=*/false);
 
     ASSERT_EQ(1, groups.size());
     EXPECT_EQ(1, groups[0].rowsets.size());
+}
+
+TEST_F(TabletParallelCompactionManagerTest, test_small_groups_do_not_cross_a_split_rowset_for_non_pk) {
+    constexpr int64_t kMiB = 1LL << 20;
+    constexpr int64_t kGiB = 1LL << 30;
+    ConfigResetGuard<bool> range_split(&config::enable_lake_compaction_range_split, false);
+    ConfigResetGuard<int64_t> max_size(&config::lake_compaction_max_rowset_size, 4 * kGiB);
+
+    auto metadata = generate_simple_tablet_metadata(DUP_KEYS);
+    for (int i = 0; i < 5; ++i) {
+        auto* rowset = metadata->add_rowsets();
+        // Adjacent metadata positions need not have consecutive rowset IDs.
+        rowset->set_id(10 * (i + 1));
+        rowset->set_num_rows(100);
+        rowset->set_overlapped(i == 2);
+        rowset->set_data_size(i == 2 ? 9 * kGiB : 50 * kMiB);
+        int segments = i == 2 ? 4 : 1;
+        for (int j = 0; j < segments; ++j) {
+            auto* segment = rowset->add_segment_metas();
+            segment->set_filename(fmt::format("seg_{}_{}.dat", i, j));
+            segment->set_size(rowset->data_size() / segments);
+        }
+    }
+    auto rowsets = Rowset::get_rowsets(_tablet_mgr.get(), metadata);
+
+    // The middle rowset takes two slots. With one slot left, defer the right pair.
+    for (int parallel : {3, 4}) {
+        auto groups =
+                _manager->_create_subtask_groups(metadata->id(), rowsets, parallel, 5 * kGiB, /*is_pk_table=*/false);
+        ASSERT_EQ(parallel, groups.size());
+        for (int i = 0; i < 2; ++i) {
+            ASSERT_EQ(SubtaskType::LARGE_ROWSET_PART, groups[i].type);
+            EXPECT_EQ(rowsets[2]->id(), groups[i].large_rowset_id);
+        }
+        ASSERT_EQ(SubtaskType::NORMAL, groups[2].type);
+        EXPECT_EQ((std::vector<RowsetPtr>{rowsets[0], rowsets[1]}), groups[2].rowsets);
+        if (parallel == 4) {
+            ASSERT_EQ(SubtaskType::NORMAL, groups[3].type);
+            EXPECT_EQ((std::vector<RowsetPtr>{rowsets[3], rowsets[4]}), groups[3].rowsets);
+        }
+    }
+
+    // Primary-key publish continues to accept non-adjacent inputs.
+    auto pk_groups = _manager->_create_subtask_groups(metadata->id(), rowsets, 4, 5 * kGiB, /*is_pk_table=*/true);
+    ASSERT_EQ(3, pk_groups.size());
+    EXPECT_EQ((std::vector<RowsetPtr>{rowsets[0], rowsets[1], rowsets[3], rowsets[4]}), pk_groups[2].rowsets);
 }
 
 // Test 10: tablet_splitter.cpp edge cases
