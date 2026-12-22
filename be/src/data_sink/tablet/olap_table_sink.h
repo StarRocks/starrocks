@@ -157,6 +157,7 @@ private:
     // This method will change _validate_selection. With `check_char_bytes_after_nul`, it also fails a row whose CHAR
     // value has a byte other than NUL after a NUL (BE config enable_check_char_bytes_after_nul, read once per chunk).
     void _validate_data(RuntimeState* state, Chunk* chunk, bool check_char_bytes_after_nul);
+    Status _validate_geo_data(const Chunk& chunk) const;
 
     Status _init_node_channels(RuntimeState* state, IndexIdToTabletBEMap& index_id_to_tablet_be_map);
 
@@ -282,6 +283,7 @@ private:
     // this is tuple descriptor of destination OLAP table
     TupleDescriptor* _output_tuple_desc = nullptr;
     std::vector<ExprContext*> _output_expr_ctxs;
+    std::vector<size_t> _geo_slot_indexes;
 
     // number of senders used to insert into OlapTable, if we only support single node insert,
     // all data from select should collectted and then send to OlapTable.
