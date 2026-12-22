@@ -344,6 +344,60 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 调度器线程调度查询触发后台任务的间隔。此项旨在取代 v3.4.0 中引入的 `connector_table_query_trigger_analyze_schedule_interval`。在此处，后台任务指 v3.4 中的 `ANALYZE` 任务，以及 v3.4 之后版本中低基数列字典的收集任务。
 - 引入版本: v3.4.2
 
+### `enable_connector_query_trigger_histogram`
+
+- 默认值: false
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 是否由查询在后台收集外表列的直方图（MCV 和分桶）。当查询读取 Iceberg 或 Delta Lake 表上某个用于过滤或 Join 的列的统计信息，而该列没有直方图或直方图早于 `connector_query_trigger_histogram_interval` 时，Leader FE 会在后台为该列执行与 `ANALYZE TABLE ... UPDATE HISTOGRAM` 相同的收集。只考虑已有列统计信息的列；identity 分区列、接近唯一的列（见 `connector_query_trigger_histogram_max_ndv_ratio`）以及 Lake Formation Catalog 中的表会被跳过。同时需要开启会话变量 `enable_query_trigger_analyze`。
+- 引入版本: -
+
+### `connector_query_trigger_histogram_max_columns`
+
+- 默认值: 4
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: 一次查询触发的直方图收集中，同一张表最多收集的列数。不同值个数与行数之比最低的列优先。
+- 引入版本: -
+
+### `connector_query_trigger_histogram_max_ndv_ratio`
+
+- 默认值: 0.1
+- 类型: Double
+- 单位: -
+- 是否可变: Yes
+- 描述: 不同值个数超过表行数这一比例的列不做查询触发的直方图收集，因为其最常见值每个只对应约一行。
+- 引入版本: -
+
+### `connector_query_trigger_histogram_interval`
+
+- 默认值: 86400
+- 类型: Long
+- 单位: 秒
+- 是否可变: Yes
+- 描述: 查询触发的直方图保留多久后再由查询重新收集。
+- 引入版本: -
+
+### `connector_query_trigger_histogram_max_running_task_num`
+
+- 默认值: 2
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: Leader FE 上同时运行的查询触发直方图收集任务的最大数量。这些任务使用独立队列，不占用 `connector_table_query_trigger_analyze_max_running_task_num` 的名额。
+- 引入版本: -
+
+### `connector_query_trigger_histogram_max_pending_task_num`
+
+- 默认值: 100
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: FE 上等待查询触发直方图收集的表的最大数量。
+- 引入版本: -
+
 ### `create_table_max_serial_replicas`
 
 - 默认值: 128

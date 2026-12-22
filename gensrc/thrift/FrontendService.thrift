@@ -2604,6 +2604,9 @@ struct TRefreshScanCredentialsResponse {
 struct TTriggerExternalAnalyzeTable {
     1: optional string table_uuid;
     2: optional list<string> columns;
+    // Columns due for a query-triggered histogram (enable_connector_query_trigger_histogram), queued apart from
+    // the column statistics in `columns`.
+    3: optional list<string> histogram_columns;
 }
 
 // Sent by a follower to the leader: query-triggered external table analyze runs only on the leader, because

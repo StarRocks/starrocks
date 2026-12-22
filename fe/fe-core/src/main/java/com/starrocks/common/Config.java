@@ -3349,6 +3349,31 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static long connector_table_query_trigger_task_schedule_interval = 30; // unit: second, default 30s
 
+    // Query-triggered histogram (MCV + buckets) collection for Iceberg and Delta Lake tables (not Hive yet: its
+    // statistics scans are not capped). A query whose statistics lookup finds a filtered or joined column without a
+    // fresh histogram queues a background ANALYZE ... UPDATE HISTOGRAM for it on the leader, in a queue separate from
+    // the column statistics one. Also needs the session's enable_query_trigger_analyze.
+    @ConfField(mutable = true, comment = "Collect MCV and histogram buckets of external table predicate columns in " +
+            "the background when a query uses them")
+    public static boolean enable_connector_query_trigger_histogram = false;
+
+    @ConfField(mutable = true, comment = "At most this many columns of a table per query-triggered histogram " +
+            "collection, the lowest NDV/rows first")
+    public static int connector_query_trigger_histogram_max_columns = 4;
+
+    @ConfField(mutable = true, comment = "A column whose NDV is above this fraction of its table's rows gets no " +
+            "query-triggered histogram: its values are nearly unique, so most common values tell nothing")
+    public static double connector_query_trigger_histogram_max_ndv_ratio = 0.1;
+
+    @ConfField(mutable = true, comment = "Seconds a query-triggered histogram is kept before it is collected again")
+    public static long connector_query_trigger_histogram_interval = 86400; // unit: second, default 1 day
+
+    @ConfField(mutable = true, comment = "Maximum number of query-triggered histogram collections running at once")
+    public static int connector_query_trigger_histogram_max_running_task_num = 2;
+
+    @ConfField(mutable = true, comment = "Maximum number of tables waiting for a query-triggered histogram collection")
+    public static int connector_query_trigger_histogram_max_pending_task_num = 100;
+
     // Bounded-cost external-table statistics collection (Iceberg first). Each per-(partition, column)
     // statistics scan carries these caps; a scan stops as soon as any positive cap is reached (soft cap:
     // the last split may overshoot). Small partitions/tables finish within budget and stay complete, while
