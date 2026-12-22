@@ -70,7 +70,7 @@ Usage: $0 <options>
      --without-connector-mysql
                                     build without the MySQL connector
      --excluding-test-suit          don't run cases of specific suit
-     --module                       module to run uts
+     --module                       module to run uts (exact binary for a matching --build-target)
      --build-target TARGET          only build the specified target (e.g. base_test)
      --enable-shared-data           enable to build with shared-data feature support
      --without-starcache            build without starcache library
@@ -520,8 +520,6 @@ if [ -d ${STARROCKS_TEST_BINARY_DIR}/util/test_data ]; then
 fi
 cp -r ${STARROCKS_HOME}/be/test/util/test_data ${STARROCKS_TEST_BINARY_DIR}/util/
 
-test_files=$(starrocks_collect_test_binaries "${STARROCKS_TEST_BINARY_DIR}" "${TEST_MODULE}")
-
 echo "[INFO] gtest_filter: $TEST_NAME"
 
 run_test_module() {
@@ -541,6 +539,44 @@ run_test_module() {
         fi
     fi
 }
+
+# A focused build can leave other modules' binaries in the same tree. A pattern
+# like base_test would also pick up storage_base_test, even if base_test is absent.
+if [[ $DRY_RUN == 0 && $BUILD_TARGET == "$TEST_MODULE" && $TEST_MODULE =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]; then
+    if [[ $TEST_MODULE != *test ]]; then
+        echo "Not a test binary: $TEST_MODULE" >&2
+        exit 1
+    fi
+    if [[ -n $RUN_FILE && $RUN_FILE != "$TEST_MODULE" ]]; then
+        echo "RUN_FILE=$RUN_FILE conflicts with --module $TEST_MODULE" >&2
+        exit 1
+    fi
+    test_bin=$(find "$STARROCKS_TEST_BINARY_DIR" -type f -name "$TEST_MODULE")
+    if [[ -z $test_bin || $test_bin == *$'\n'* || ! -x $test_bin ]]; then
+        echo "Expected one executable named $TEST_MODULE under $STARROCKS_TEST_BINARY_DIR" >&2
+        exit 1
+    fi
+    case "$TEST_MODULE" in
+        starrocks_test|starrocks_dw_test)
+            if [[ $test_bin != "$STARROCKS_TEST_BINARY_DIR/$TEST_MODULE" ]]; then
+                echo "Unexpected location for $TEST_MODULE: $test_bin" >&2
+                exit 1
+            fi
+            run_test_module "$TEST_MODULE"
+            ;;
+        *bench_test*|*builtin_functions_fuzzy_test*|*starrocks_test*|*starrocks_dw_test*)
+            echo "Excluded test binary: $TEST_MODULE" >&2
+            exit 1
+            ;;
+        *)
+            echo "Run test: $test_bin"
+            "$test_bin" $GTEST_OPTIONS "--gtest_filter=$TEST_NAME"
+            ;;
+    esac
+    exit 0
+fi
+
+test_files=$(starrocks_collect_test_binaries "${STARROCKS_TEST_BINARY_DIR}" "${TEST_MODULE}")
 
 run_test_module starrocks_test
 run_test_module starrocks_dw_test
