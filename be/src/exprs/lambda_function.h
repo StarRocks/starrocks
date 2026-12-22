@@ -85,7 +85,7 @@ public:
         // calls extract_outer_common_exprs (ArrayMapExpr / ArraySortLambdaExpr), NOT by RuntimeState::obj_pool():
         // that pool is cleared in reverse insertion order, so ColumnRefs added at prepare time are freed
         // before the ExprContext that was created at plan-init time, and ~ExprContext -> close() would walk
-        // the tree through dangling `_children` entries. If null, falls back to state->obj_pool().
+        // the tree through dangling `_children` entries. Must be set by the caller.
         ObjectPool* column_ref_pool = nullptr;
     };
 
