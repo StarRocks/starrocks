@@ -30,7 +30,6 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.catalog.ResourceGroup;
 import com.starrocks.catalog.Table;
-import com.starrocks.catalog.TableProperty;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
 import com.starrocks.common.MaterializedViewExceptions;
@@ -79,6 +78,7 @@ import com.starrocks.sql.optimizer.rule.transformation.materialization.MvUtils;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.plan.ExecPlan;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
@@ -97,12 +97,6 @@ public abstract class MVRefreshProcessor {
     // session.enable_spill
     protected static final String MV_SESSION_ENABLE_SPILL =
             PropertyAnalyzer.PROPERTIES_MATERIALIZED_VIEW_SESSION_PREFIX + SessionVariable.ENABLE_SPILL;
-    // session.query_timeout. Deprecated, only for compatibility with old version
-    protected static final String MV_SESSION_QUERY_TIMEOUT =
-            PropertyAnalyzer.PROPERTIES_MATERIALIZED_VIEW_SESSION_PREFIX + SessionVariable.QUERY_TIMEOUT;
-    // session.insert_timeout
-    protected static final String MV_SESSION_INSERT_TIMEOUT =
-            PropertyAnalyzer.PROPERTIES_MATERIALIZED_VIEW_SESSION_PREFIX + SessionVariable.INSERT_TIMEOUT;
 
     protected final Database db;
     protected final MaterializedView mv;
@@ -439,12 +433,26 @@ public abstract class MVRefreshProcessor {
                 !mvProperty.getProperties().containsKey(MV_SESSION_ENABLE_SPILL)) {
             mvSessionVariable.setEnableSpill(true);
         }
+<<<<<<< HEAD
+=======
+    }
 
-        if (!mvProperty.getProperties().containsKey(MV_SESSION_INSERT_TIMEOUT)
-                && mvProperty.getProperties().containsKey(MV_SESSION_QUERY_TIMEOUT)) {
-            // for compatibility
-            mvProperty.getProperties().put(MV_SESSION_INSERT_TIMEOUT,
-                    mvProperty.getProperties().get(MV_SESSION_QUERY_TIMEOUT));
+    /**
+     * Change default connect context when for mv refresh this is because:
+     * - MV Refresh may take much resource to load base tables' data into the final materialized view.
+     * - Those changes are set by default and also able to be changed by users for their needs.
+     *
+     * @param mvConnectCtx the connect context for the materialized view refresh
+     */
+    protected void changeDefaultConnectContextIfNeeded(ConnectContext mvConnectCtx,
+                                                       Set<Table> baseTables) {
+        applyMvExecutionPolicy(mvConnectCtx);
+        final SessionVariable mvSessionVariable = mvConnectCtx.getSessionVariable();
+>>>>>>> 0969142629f... [BugFix][RB-2881] Apply query_timeout as the MV refresh INSERT timeout on the refresh session only (#74635)
+
+        // Session only: persisting it as session.insert_timeout would pin it past later query_timeout changes.
+        if (isMVPropertyContains(SessionVariable.QUERY_TIMEOUT) && !isInsertTimeoutSetForRun()) {
+            mvSessionVariable.setInsertTimeoutS(mvSessionVariable.getQueryTimeoutS());
         }
 
         // set insert_max_filter_ratio by default
@@ -481,6 +489,19 @@ public abstract class MVRefreshProcessor {
         // always exclude the current mv name from rewrite
         mvSessionVariable.setQueryExcludingMVNames(mv.getName());
         mvConnectCtx.setUseConnectorMetadataCache(Optional.of(true));
+    }
+
+    private boolean isInsertTimeoutSetForRun() {
+        if (isMVPropertyContains(SessionVariable.INSERT_TIMEOUT)) {
+            return true;
+        }
+        TaskRun taskRun = mvContext.getTaskRun();
+        if (taskRun == null || taskRun.getProperties() == null) {
+            return false;
+        }
+        return taskRun.getProperties().keySet().stream()
+                .map(key -> StringUtils.removeStart(key, PropertyAnalyzer.PROPERTIES_MATERIALIZED_VIEW_SESSION_PREFIX))
+                .anyMatch(key -> key.equalsIgnoreCase(SessionVariable.INSERT_TIMEOUT));
     }
 
     private boolean isMVPropertyContains(String key) {
