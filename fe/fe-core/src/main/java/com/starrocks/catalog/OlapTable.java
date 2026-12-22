@@ -1561,6 +1561,30 @@ public class OlapTable extends Table {
                 .collect(Collectors.toList());
     }
 
+    /**
+     * The version time of the table's low-cardinality global dicts: the newest visible version time among the
+     * formal physical partitions that were ever loaded. A partition still at PARTITION_INIT_VERSION holds no rows,
+     * so adding one (dynamic partitioning, automatic partitioning, a new random-bucket sub-partition) adds no value
+     * to any column and must not make every dict of the table look out of date. Its first load moves it to
+     * PARTITION_INIT_VERSION + 1 and sets its visible version time, so that load still advances this version.
+     * The dict collection and the planner's dict check must both use this method so they agree on the version.
+     */
+    public long getGlobalDictVersionTime() {
+        long versionTime = 0L;
+        for (Partition partition : idToPartition.values()) {
+            for (PhysicalPartition physicalPartition : partition.getSubPartitions()) {
+                versionTime = Math.max(versionTime, globalDictVersionTime(physicalPartition));
+            }
+        }
+        return versionTime;
+    }
+
+    // A physical partition's visible version time on the global dict clock: 0 while it was never loaded.
+    private static long globalDictVersionTime(PhysicalPartition physicalPartition) {
+        return physicalPartition.getVisibleVersion() == PhysicalPartition.PARTITION_INIT_VERSION
+                ? 0L : physicalPartition.getVisibleVersionTime();
+    }
+
     public Collection<PhysicalPartition> getAllPhysicalPartitions() {
         List<PhysicalPartition> physicalPartitions = idToPartition.values().stream()
                 .flatMap(partition -> partition.getSubPartitions().stream()).collect(Collectors.toList());

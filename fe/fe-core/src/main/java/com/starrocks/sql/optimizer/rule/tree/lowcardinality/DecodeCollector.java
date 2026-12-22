@@ -25,7 +25,6 @@ import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.OlapTable;
-import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
@@ -921,8 +920,7 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
     public DecodeInfo visitPhysicalOlapScan(OptExpression optExpression, DecodeInfo context) {
         PhysicalOlapScanOperator scan = optExpression.getOp().cast();
         OlapTable table = (OlapTable) scan.getTable();
-        long version = table.getPartitions().stream().flatMap(p -> p.getSubPartitions().stream()).map(
-                PhysicalPartition::getVisibleVersionTime).max(Long::compareTo).orElse(0L);
+        long version = table.getGlobalDictVersionTime();
 
         if (table.hasForbiddenGlobalDict()) {
             return DecodeInfo.empty();

@@ -24,7 +24,6 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.OlapTable;
-import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
 import com.starrocks.qe.ConnectContext;
@@ -957,8 +956,7 @@ public class AddDecodeNodeForDictStringRule implements TreeRewriteRule {
 
         for (PhysicalOlapScanOperator scanOperator : scanOperators) {
             OlapTable table = (OlapTable) scanOperator.getTable();
-            long version = table.getPartitions().stream().flatMap(p -> p.getSubPartitions().stream()).map(
-                    PhysicalPartition::getVisibleVersionTime).max(Long::compareTo).orElse(0L);
+            long version = table.getGlobalDictVersionTime();
 
             if ((table.getKeysType().equals(KeysType.PRIMARY_KEYS))) {
                 continue;
