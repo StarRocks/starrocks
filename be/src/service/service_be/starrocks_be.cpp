@@ -77,6 +77,7 @@ DECLARE_uint64(max_body_size);
 DECLARE_int64(socket_max_unwritten_bytes);
 DECLARE_bool(socket_keepalive);
 DECLARE_int32(max_connection_pool_size);
+DECLARE_int32(idle_timeout_second);
 
 } // namespace brpc
 
@@ -336,6 +337,7 @@ void start_be(const std::vector<StorePath>& paths, bool as_cn) {
     // Client-side flag, only consulted when brpc_connection_type is "pooled". brpc re-reads it on every
     // pooled get/return, so it can also be tuned at runtime through brpc's builtin /flags page.
     brpc::FLAGS_max_connection_pool_size = config::brpc_max_connection_pool_size;
+    brpc::FLAGS_idle_timeout_second = config::brpc_idle_timeout_second;
 
     auto brpc_server = std::make_unique<brpc::Server>();
 

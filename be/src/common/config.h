@@ -1301,6 +1301,8 @@ CONF_String_enum(brpc_connection_type, "single", "single,pooled,short");
 // ephemeral ports. Set it no lower than the peak number of in-flight RPCs to a single peer.
 // brpc re-reads the flag on every pooled get/return, so updating this config takes effect immediately.
 CONF_mInt32(brpc_max_connection_pool_size, "100");
+// Pooled brpc connections without data transmission for so many seconds are closed. Non-positive disables it.
+CONF_Int32(brpc_idle_timeout_second, "30");
 // If the amount of data to be sent by a single channel of brpc exceeds brpc_socket_max_unwritten_bytes
 // it will cause rpc to report an error. We add configuration to ignore rpc overload.
 // This may cause process memory usage to rise.

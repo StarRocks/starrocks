@@ -220,6 +220,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: BE がキャッシュされた bRPC stub を確認し、接続が失敗した stub をリセットする間隔。bRPC は失敗した接続が解放されるまで数秒ごとにヘルスチェックを行い、到達不能なアドレス（Kubernetes で再起動された BE Pod の古い IP アドレスなど）に対しては、チェックのたびに `Fail to wait EPOLLOUT` をログに出力します。stub をリセットすると失敗した接続が解放され、stub は次の RPC で新しい接続を確立します。`0` 以下の値を指定すると、このチェックは無効になります。
 - 導入バージョン: v4.2.0
 
+### brpc_idle_timeout_second
+
+- デフォルト: 30
+- タイプ: Int
+- 単位: 秒
+- 変更可能: いいえ
+- 説明: BE の起動時に bRPC の `idle_timeout_second` フラグを設定します。この秒数の間データ転送がないプール接続はクローズされます。0 以下の値を指定すると、アイドル接続はクローズされません。`brpc_connection_type` が `"pooled"` の場合にのみ有効です。再起動せずに変更するには、bRPC ポートの flags ページ `/flags/idle_timeout_second?setvalue=<秒数>` を使用します。この方法で設定した値は BE の再起動後に失われます。
+- 導入バージョン: -
+
 ### brpc_max_body_size
 
 - デフォルト: 2147483648
