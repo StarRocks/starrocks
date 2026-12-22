@@ -18,7 +18,6 @@ import com.google.common.base.Preconditions;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.catalog.Catalog;
 import com.starrocks.catalog.Database;
-import com.starrocks.catalog.ExternalCatalog;
 import com.starrocks.catalog.InternalCatalog;
 import com.starrocks.catalog.Table;
 import com.starrocks.connector.exception.StarRocksConnectorException;
@@ -173,25 +172,63 @@ public class TablePEntryObject implements PEntryObject {
     }
 
     private boolean matchDatabaseUUID(TablePEntryObject other) {
-        if (isExternalCatalog(this.catalogId)) {
-            return Catalog.getCompatibleDbUUID(this.databaseUUID)
-                    .equalsIgnoreCase(Catalog.getCompatibleDbUUID(other.databaseUUID));
+        String thisDb = getNormalizedDatabaseUUID();
+        String otherDb = other.getNormalizedDatabaseUUID();
+        if (thisDb == null || otherDb == null) {
+            return Objects.equals(thisDb, otherDb);
         }
-        return Catalog.getCompatibleDbUUID(this.databaseUUID)
-                .equals(Catalog.getCompatibleDbUUID(other.databaseUUID));
+        if (isExternalCatalog(this.catalogId)) {
+            return thisDb.equalsIgnoreCase(otherDb);
+        }
+        return thisDb.equals(otherDb);
     }
 
     private boolean matchTableUUID(TablePEntryObject other) {
-        if (isExternalCatalog(this.catalogId) || GlobalVariable.enableTableNameCaseInsensitive) {
-            return Catalog.getCompatibleTableUUID(this.tableUUID)
-                    .equalsIgnoreCase(Catalog.getCompatibleTableUUID(other.tableUUID));
+        String thisTable = getNormalizedTableUUID();
+        String otherTable = other.getNormalizedTableUUID();
+        if (thisTable == null || otherTable == null) {
+            return Objects.equals(thisTable, otherTable);
         }
-        return Catalog.getCompatibleTableUUID(this.tableUUID)
-                .equals(Catalog.getCompatibleTableUUID(other.tableUUID));
+        if (isExternalCatalog(this.catalogId) || GlobalVariable.enableTableNameCaseInsensitive) {
+            return thisTable.equalsIgnoreCase(otherTable);
+        }
+        return thisTable.equals(otherTable);
     }
 
     private boolean isExternalCatalog(long catalogId) {
-        return catalogId != InternalCatalog.DEFAULT_INTERNAL_CATALOG_ID;
+        return catalogId != InternalCatalog.DEFAULT_INTERNAL_CATALOG_ID
+                && catalogId != PrivilegeBuiltinConstants.ALL_CATALOGS_ID;
+    }
+
+    private String getNormalizedDatabaseUUID() {
+        if (!isExternalCatalog(this.catalogId) || this.databaseUUID == null || !this.databaseUUID.contains(".")) {
+            return this.databaseUUID;
+        }
+        return Catalog.getCompatibleDbUUID(this.databaseUUID, DbPEntryObject.resolveCatalogName(this.catalogId));
+    }
+
+    private String getNormalizedTableUUID() {
+        if (!isExternalCatalog(this.catalogId) || this.tableUUID == null || !this.tableUUID.contains(".")) {
+            return this.tableUUID;
+        }
+        String catalogName = DbPEntryObject.resolveCatalogName(this.catalogId);
+        String normalizedDb = getNormalizedDatabaseUUID();
+        if (PrivilegeBuiltinConstants.ALL_DATABASES_UUID.equals(normalizedDb)) {
+            normalizedDb = null;
+        }
+        return Catalog.getCompatibleTableUUID(this.tableUUID, catalogName, normalizedDb);
+    }
+
+    private static int compareNullableStrings(String a, String b) {
+        if (Objects.equals(a, b)) {
+            return 0;
+        } else if (a == null) {
+            return -1;
+        } else if (b == null) {
+            return 1;
+        } else {
+            return a.compareTo(b);
+        }
     }
 
     @Override
@@ -226,29 +263,27 @@ public class TablePEntryObject implements PEntryObject {
         if (this.catalogId == o.catalogId) {
             // Always put the fuzzy matching object at the front of the privilege entry list
             // when sorting in ascendant order.
-            if (Objects.equals(this.databaseUUID, o.databaseUUID)) {
-                if (Objects.equals(this.tableUUID, o.tableUUID)) {
-                    return 0;
-                } else if (Objects.equals(this.tableUUID, PrivilegeBuiltinConstants.ALL_TABLES_UUID)) {
-                    return -1;
-                } else if (Objects.equals(o.tableUUID, PrivilegeBuiltinConstants.ALL_TABLES_UUID)) {
-                    return 1;
-                } else {
-                    return this.tableUUID.compareTo(o.tableUUID);
-                }
-            } else if (Objects.equals(this.databaseUUID, PrivilegeBuiltinConstants.ALL_DATABASES_UUID)) {
-                return -1;
-            } else if (Objects.equals(o.databaseUUID, PrivilegeBuiltinConstants.ALL_DATABASES_UUID)) {
-                return 1;
-            } else {
-                return this.databaseUUID.compareTo(o.databaseUUID);
+            boolean thisAllDb = Objects.equals(this.databaseUUID, PrivilegeBuiltinConstants.ALL_DATABASES_UUID);
+            boolean otherAllDb = Objects.equals(o.databaseUUID, PrivilegeBuiltinConstants.ALL_DATABASES_UUID);
+            if (thisAllDb != otherAllDb) {
+                return thisAllDb ? -1 : 1;
             }
+            boolean thisAllTables = Objects.equals(this.tableUUID, PrivilegeBuiltinConstants.ALL_TABLES_UUID);
+            boolean otherAllTables = Objects.equals(o.tableUUID, PrivilegeBuiltinConstants.ALL_TABLES_UUID);
+            if (thisAllTables != otherAllTables) {
+                return thisAllTables ? -1 : 1;
+            }
+            int dbCmp = compareNullableStrings(getNormalizedDatabaseUUID(), o.getNormalizedDatabaseUUID());
+            if (dbCmp != 0) {
+                return dbCmp;
+            }
+            return compareNullableStrings(getNormalizedTableUUID(), o.getNormalizedTableUUID());
         } else if (this.catalogId == PrivilegeBuiltinConstants.ALL_CATALOGS_ID) {
             return -1;
         } else if (o.catalogId == PrivilegeBuiltinConstants.ALL_CATALOGS_ID) {
             return 1;
         } else {
-            return (int) (this.catalogId - o.catalogId);
+            return Long.compare(this.catalogId, o.catalogId);
         }
     }
 
@@ -262,13 +297,13 @@ public class TablePEntryObject implements PEntryObject {
         }
         TablePEntryObject that = (TablePEntryObject) o;
         return this.catalogId == that.catalogId &&
-                Objects.equals(Catalog.getCompatibleDbUUID(this.databaseUUID), Catalog.getCompatibleDbUUID(that.databaseUUID)) &&
-                Objects.equals(Catalog.getCompatibleTableUUID(this.tableUUID), Catalog.getCompatibleTableUUID(that.tableUUID));
+                Objects.equals(this.getNormalizedDatabaseUUID(), that.getNormalizedDatabaseUUID()) &&
+                Objects.equals(this.getNormalizedTableUUID(), that.getNormalizedTableUUID());
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(catalogId, Catalog.getCompatibleDbUUID(databaseUUID), Catalog.getCompatibleTableUUID(tableUUID));
+        return Objects.hash(catalogId, getNormalizedDatabaseUUID(), getNormalizedTableUUID());
     }
 
     @Override
@@ -292,7 +327,7 @@ public class TablePEntryObject implements PEntryObject {
                 }
                 dbName = database.getFullName();
             } else {
-                dbName = ExternalCatalog.getDbNameFromUUID(databaseUUID);
+                dbName = getNormalizedDatabaseUUID();
             }
 
             if (Objects.equals(getTableUUID(), PrivilegeBuiltinConstants.ALL_TABLES_UUID)) {
@@ -307,7 +342,7 @@ public class TablePEntryObject implements PEntryObject {
                     }
                     tblName = table.getName();
                 } else {
-                    tblName = ExternalCatalog.getTableNameFromUUID(tableUUID);
+                    tblName = getNormalizedTableUUID();
                 }
                 sb.append(dbName).append(".").append(tblName);
             }

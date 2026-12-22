@@ -27,13 +27,21 @@ public class ExternalCatalog extends Catalog {
     // new database uuid format: db_name
     public static String getDbNameFromUUID(String uuid) {
         // To be in compatible with code before external table privilege is supported
-        return uuid.contains(".") ? uuid.split("\\.")[1] : uuid;
+        return Catalog.getCompatibleDbUUID(uuid);
+    }
+
+    public static String getDbNameFromUUID(String uuid, String catalogName) {
+        return Catalog.getCompatibleDbUUID(uuid, catalogName);
     }
 
     // old table uuid format: external_catalog_name.db_name.table_name.creation_time
     // new table uuid format: table_name
     public static String getTableNameFromUUID(String uuid) {
         // To be in compatible with code before external table privilege is supported
-        return uuid.contains(".") ? uuid.split("\\.")[2] : uuid;
+        return Catalog.getCompatibleTableUUID(uuid);
+    }
+
+    public static String getTableNameFromUUID(String uuid, String catalogName, String dbName) {
+        return Catalog.getCompatibleTableUUID(uuid, catalogName, dbName);
     }
 }
