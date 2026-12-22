@@ -14,13 +14,13 @@ products: [oss, enterprise, anywhere]
 
 如何在 FE 和客户端上开启 SSL，参见 [SSL 认证](./ssl_authentication.md)。
 
-### 选择配置方式 {#choose-a-method}
+### 选择配置方式 {/* #choose-a-method */}
 
 :::product oss
 自 v4.2 起，通过 FE 参数 `ssl_named_groups` 限制密钥交换组。更早的版本不支持该参数，请改用 JVM 参数 `-Djdk.tls.namedGroups`。
 :::
 
-### 了解配置的适用范围 {#understand-what-the-settings-cover}
+### 了解配置的适用范围 {/* #understand-what-the-settings-cover */}
 
 本文的配置只作用于 FE 节点 `query_port` 和 `https_port` 上的 TLS 连接，不涵盖以下内容：
 
@@ -31,7 +31,7 @@ products: [oss, enterprise, anywhere]
 
 HTTP 端口和集群节点之间的通信请在网络层面加以保护，例如配置防火墙规则，或将集群节点部署在私有网络中。
 
-### 准备证书 {#prepare-a-certificate}
+### 准备证书 {/* #prepare-a-certificate */}
 
 服务端证书须使用不少于 3072 位的 RSA 密钥，或 P-384 曲线上的 EC 密钥。如果使用 P-256 曲线上的 EC 证书，配置 `ssl_named_groups` 后 FE 无法启动；改用 JVM 参数时，FE 不再接受 TLS 1.2 连接。
 
@@ -52,13 +52,13 @@ CA 签发证书 `fe.crt` 后，将它与私钥、CA 证书 `ca.crt` 一起打包
 openssl pkcs12 -export -in fe.crt -inkey fe.key -certfile ca.crt -name starrocks -out fe.p12
 ```
 
-### 检查客户端 {#check-your-clients}
+### 检查客户端 {/* #check-your-clients */}
 
 客户端须支持 TLS 1.2 或 TLS 1.3、基于 P-384 或 P-521 的密钥交换以及 AES-256-GCM 加密。JDK 17 及以上版本的 Java 客户端（例如 MySQL Connector/J），以及基于 OpenSSL 3.0 及以上版本的客户端（例如 Ubuntu 24.04 自带的 MySQL 客户端），使用默认设置即可满足要求。
 
-## 移除弱算法 {#remove-weak-algorithms}
+## 移除弱算法 {/* #remove-weak-algorithms */}
 
-### 步骤一：复制 keystore {#step-1-copy-the-keystore}
+### 步骤一：复制 keystore {/* #step-1-copy-the-keystore */}
 
 将 keystore 复制到每个 FE 节点，并设置为只有运行 FE 的用户可读。
 
@@ -112,7 +112,7 @@ TLS key exchange of the HTTPS port: named groups=secp384r1,secp521r1, refused gr
 | `openssl s_client -connect <fe_host>:<query_port> -starttls mysql -tls1_3 -ciphersuites TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256 </dev/null` | 失败。 |
 | `openssl s_client -connect <fe_host>:<query_port> -starttls mysql -tls1_1 -cipher 'DEFAULT:@SECLEVEL=0' </dev/null` | 失败。 |
 
-### 步骤六（可选）：拒绝未使用 TLS 的 MySQL 连接 {#refuse-mysql-connections-without-tls}
+### 步骤六（可选）：拒绝未使用 TLS 的 MySQL 连接 {/* #refuse-mysql-connections-without-tls */}
 
 如需拒绝不使用 TLS 连接 `query_port` 的客户端，请在每个 FE 节点的 **fe.conf** 中添加以下配置，然后重启 FE：
 
@@ -128,7 +128,7 @@ ssl_force_secure_transport = true
 mysql -h <fe_host> -P <query_port> -u <user> -p --ssl-mode=DISABLED
 ```
 
-## 使用限制 {#limitations}
+## 使用限制 {/* #limitations */}
 
 - `ssl_named_groups` 不能填写有限域组（`ffdhe2048` 至 `ffdhe8192`）。设置后 FE 会拒绝 DHE，TLS 1.2 客户端须使用 ECDHE。原因是 JDK 17 和 JDK 21 自带的 TLS 实现无法只放行指定的 DHE 组。
 - JDK 17 和 JDK 21 自带的 TLS 实现不支持混合后量子密钥交换组，例如 `X25519MLKEM768`。
@@ -138,7 +138,7 @@ mysql -h <fe_host> -P <query_port> -u <user> -p --ssl-mode=DISABLED
 
 从 **fe.conf** 中删除 `ssl_named_groups`（或 JVM 参数 `-Djdk.tls.namedGroups`）和 `ssl_cipher_whitelist`，然后重启 FE。如需重新接受不使用 TLS 的 MySQL 连接，也请删除 `ssl_force_secure_transport`。
 
-## 参数说明 {#parameters}
+## 参数说明 {/* #parameters */}
 
 以下参数均在 **fe.conf** 中配置。其中 `ssl_named_groups`、`ssl_cipher_whitelist` 和 `enable_https` 只在启动时生效。
 
