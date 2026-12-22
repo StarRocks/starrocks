@@ -281,6 +281,34 @@ public class UnifiedMetadata implements ConnectorMetadata {
     }
 
     @Override
+<<<<<<< HEAD
+=======
+    public void finishSink(String dbName, String table, List<TSinkCommitInfo> commitInfos, String branch, Object extra,
+                           ConnectContext context) {
+        ConnectorMetadata metadata = metadataOfTable(dbName, table);
+        metadata.finishSink(dbName, table, commitInfos, branch, extra, context);
+    }
+
+    @Override
+    public void abortSink(String dbName, String table, List<TSinkCommitInfo> commitInfos) {
+        ConnectorMetadata metadata = metadataOfTable(dbName, table);
+        metadata.abortSink(dbName, table, commitInfos);
+    }
+
+    @Override
+    public void abortSink(String dbName, String table, List<TSinkCommitInfo> commitInfos, Object extra,
+                          ConnectContext context) {
+        ConnectorMetadata metadata = metadataOfTable(dbName, table);
+        metadata.abortSink(dbName, table, commitInfos, extra, context);
+    }
+
+    @Override
+    public void abortSink(Table table, String dbName, String tableName, List<TSinkCommitInfo> commitInfos) {
+        metadataOfTable(table).abortSink(table, dbName, tableName, commitInfos);
+    }
+
+    @Override
+>>>>>>> 5294d73 ([BugFix] Clean up external sink files on failed writes and never after publication (#87802))
     public CloudConfiguration getCloudConfiguration() {
         return hiveMetadata.getCloudConfiguration();
     }
