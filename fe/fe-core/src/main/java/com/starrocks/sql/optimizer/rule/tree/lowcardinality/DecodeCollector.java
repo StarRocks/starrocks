@@ -199,7 +199,11 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
         this.sessionVariable = session;
         this.isQuery = isQuery;
         unionDictionaryManager = new UnionDictionaryManager(
+<<<<<<< HEAD
                 sessionVariable, stringRefToDefineExprMap, globalDicts, Collections.emptySet());
+=======
+                sessionVariable, stringRefToDefineExprMap, globalDicts, joinEqColumnGroupIds);
+>>>>>>> f2b7d10 ([Refactor] Refactoring struct handling in dictification to a new class (#75314))
         structManager = new StructManager(sessionVariable.isEnableStructLowCardinalityOptimize());
     }
 
@@ -1217,7 +1221,11 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
         }
         DictExpressionCollector dictExpressionCollector = new DictExpressionCollector(info.outputStringColumns,
                 structManager);
+<<<<<<< HEAD
         predicates.forEach(dictExpressionCollector::collect);
+=======
+        dictExpressionCollector.collect(operator.getPredicate());
+>>>>>>> f2b7d10 ([Refactor] Refactoring struct handling in dictification to a new class (#75314))
 
         info.outputStringColumns.getStream().forEach(c -> {
             List<ScalarOperator> expressions = dictExpressionCollector.getDictExpressions(c);
