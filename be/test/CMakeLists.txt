@@ -33,6 +33,8 @@ set(EXEC_FILES
         ./exec/data_sinks/pipeline_sink_builder_test.cpp
         ./exec/pipeline/exchange_sink_operator_test.cpp
         ./exec/pipeline/exchange_compression_strategy_test.cpp
+        ./exec/pipeline/skewed_partition_rebalancer_test.cpp
+        ./exec/pipeline/scale_writer_shuffler_test.cpp
         ./exec/pipeline/sink/export_sink_operator_test.cpp
         ./exec/pipeline/sink/memory_scratch_sink_operator_test.cpp
         ./exec/pipeline/sink/olap_table_sink_operator_test.cpp

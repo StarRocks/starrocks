@@ -24,6 +24,7 @@
 #include "common/runtime_profile.h"
 #include "common/status.h"
 #include "exec/pipeline/exchange/exchange_compression_strategy.h"
+#include "exec/pipeline/exchange/scale_writer_shuffler.h"
 #include "exec/pipeline/exchange/shuffler.h"
 #include "exec/pipeline/exchange/sink_buffer.h"
 #include "exec/pipeline/fragment_context.h"
@@ -53,7 +54,8 @@ public:
                          const std::vector<ExprContext*>& partition_expr_ctxs, bool enable_exchange_pass_through,
                          bool enable_exchange_perf, FragmentContext* const fragment_ctx,
                          const std::vector<int32_t>& output_columns,
-                         const std::vector<TBucketProperty>& bucket_properties, std::atomic<int32_t>& num_sinkers);
+                         const std::vector<TBucketProperty>& bucket_properties, std::atomic<int32_t>& num_sinkers,
+                         std::shared_ptr<SharedSkewedPartitionRebalancer> shared_skew_rebalancer = nullptr);
 
     ~ExchangeSinkOperator() override = default;
 
@@ -259,6 +261,7 @@ private:
     std::vector<uint32_t> _bucket_ids;
 
     std::unique_ptr<Shuffler> _shuffler;
+    std::unique_ptr<ScaleWriterShuffler> _scale_writer_shuffler;
 
     std::atomic<int32_t>& _num_sinkers;
 };
@@ -306,6 +309,8 @@ private:
 
     const std::vector<int32_t> _output_columns;
     const std::vector<TBucketProperty> _bucket_properties;
+
+    std::shared_ptr<SharedSkewedPartitionRebalancer> _skew_rebalancer;
 
     std::atomic<int32_t> _num_sinkers = 0;
 };

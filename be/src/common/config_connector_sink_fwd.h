@@ -30,4 +30,10 @@ CONF_mDouble(connector_sink_mem_urgent_space_ratio, "0.05");
 // Whether enable spill intermediate data for connector sink.
 CONF_mBool(enable_connector_sink_spill, "true");
 
+// Global byte threshold between connector sink skew rebalance passes (200 MB).
+CONF_mInt64(connector_sink_skew_rebalance_min_data_processed, "209715200");
+
+// Per-partition byte threshold per assigned task before spreading a skewed partition (120 MB).
+CONF_mInt64(connector_sink_skew_rebalance_min_partition_data_processed, "125829120");
+
 } // namespace starrocks::config

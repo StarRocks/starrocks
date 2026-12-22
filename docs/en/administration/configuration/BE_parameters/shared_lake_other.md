@@ -966,6 +966,24 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Description: The safe level of disk usage (in percentage) for Data Cache. When Data Cache performs automatic scaling, the system adjusts the cache capacity with the goal of maintaining disk usage as close to this value as possible. From v3.4.0 onwards, the default value is changed from `70` to `80`. This item is renamed from `datacache_disk_safe_level` to `disk_safe_level` from v4.0 onwards.
 - Introduced in: v3.3.0
 
+### connector_sink_skew_rebalance_min_data_processed
+
+- Default: 209715200
+- Type: Int64
+- Unit: Bytes
+- Is mutable: Yes
+- Description: Global byte threshold between rebalance passes of the connector sink skewed-partition rebalancer. A new rebalance pass runs only after the accumulated data volume processed on the BE since the previous pass reaches this threshold. Crossing this threshold triggers a rebalance check; whether an individual partition is spread is governed by `connector_sink_skew_rebalance_min_partition_data_processed`. Default: 200 MB. Takes effect only when the FE plan specifies `CONNECTOR_SINK_SKEW_HASH_PARTITIONED`.
+- Introduced in: v4.2.1
+
+### connector_sink_skew_rebalance_min_partition_data_processed
+
+- Default: 125829120
+- Type: Int64
+- Unit: Bytes
+- Is mutable: Yes
+- Description: Per-partition byte threshold for the connector sink skewed-partition rebalancer. A logical partition's estimated cumulative data size must reach at least this threshold multiplied by the number of tasks currently assigned to that partition before an additional idle task is assigned. Default: 120 MB. Takes effect only when the FE plan specifies `CONNECTOR_SINK_SKEW_HASH_PARTITIONED`.
+- Introduced in: v4.2.1
+
 ### enable_connector_sink_spill
 
 - Default: true

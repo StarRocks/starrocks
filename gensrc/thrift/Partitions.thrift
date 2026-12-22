@@ -57,7 +57,12 @@ enum TPartitionType {
   BUCKET_SHUFFLE_HASH_PARTITIONED,
 
   // Part of the data is hashed, and the other part is broadcast or randomly sent
-  HYBRID_HASH_PARTITIONED
+  HYBRID_HASH_PARTITIONED,
+
+  // Connector sink hash shuffle with dynamic skew rebalancing.
+  // Routes rows via SkewedPartitionRebalancer so small partitions stay pinned
+  // to a single downstream task while hot partitions spread across idle tasks.
+  CONNECTOR_SINK_SKEW_HASH_PARTITIONED
 }
 
 enum TDistributionType {

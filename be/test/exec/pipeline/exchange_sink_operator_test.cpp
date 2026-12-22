@@ -37,6 +37,7 @@
 #include "column/flat_json/json_flattener.h"
 #include "column/json_column.h"
 #include "common/brpc/internal_service_recoverable_stub.h"
+#include "common/config_connector_sink_fwd.h"
 #include "common/config_exec_flow_fwd.h"
 #include "common/config_network_fwd.h"
 #include "common/config_rpc_client_fwd.h"
@@ -1113,6 +1114,113 @@ TEST_F(SinkBufferCancelTest, notify_when_last_sender_leaves_after_cancel) {
 
     EXPECT_TRUE(buffer->is_finished());
     EXPECT_TRUE(observer.notified_finished);
+}
+
+TEST_F(ExchangeSinkOperatorTest, connector_sink_skew_hash_rebalance_shared_across_drivers) {
+    int64_t prev_min_data = config::connector_sink_skew_rebalance_min_data_processed;
+    int64_t prev_min_part = config::connector_sink_skew_rebalance_min_partition_data_processed;
+    DeferOp restore_cfg([&] {
+        config::connector_sink_skew_rebalance_min_data_processed = prev_min_data;
+        config::connector_sink_skew_rebalance_min_partition_data_processed = prev_min_part;
+    });
+    config::connector_sink_skew_rebalance_min_data_processed = 2048;
+    config::connector_sink_skew_rebalance_min_partition_data_processed = 1024;
+
+    ObjectPool pool;
+    TExprNode node;
+    node.node_type = TExprNodeType::SLOT_REF;
+    node.type = gen_type_desc(TPrimitiveType::INT);
+    node.num_children = 0;
+    TSlotRef slot_ref;
+    slot_ref.slot_id = 0;
+    slot_ref.tuple_id = 0;
+    node.__set_slot_ref(slot_ref);
+    node.is_nullable = false;
+    TExpr t_expr;
+    t_expr.nodes.emplace_back(node);
+    std::vector<ExprContext*> partition_exprs;
+    ASSERT_OK(ExprFactory::create_expr_trees(&pool, {t_expr}, &partition_exprs, nullptr));
+
+    // Two destinations with distinct fragment instance IDs (lo = -1 skips RPC sends after shuffling,
+    // so use real distinct lo IDs with small row counts below chunk_size so partial chunks stay buffered).
+    std::vector<TPlanFragmentDestination> dests(2, _destination);
+    dests[0].fragment_instance_id.__set_lo(1001);
+    dests[1].fragment_instance_id.__set_lo(1002);
+    auto sink_buffer = std::make_shared<SinkBuffer>(_fragment_context.get(), dests, /*is_dest_merge*/ false);
+    _fragment_context->prepare_pass_through_chunk_buffer();
+    DeferOp cleanup([&] { _fragment_context->destroy_pass_through_chunk_buffer(); });
+
+    auto factory = std::make_shared<ExchangeSinkOperatorFactory>(
+            0, 0, sink_buffer, TPartitionType::CONNECTOR_SINK_SKEW_HASH_PARTITIONED, dests,
+            /*is_pipeline_level_shuffle*/ false, /*num_shuffles_per_channel*/ 1,
+            /*sender_id*/ 0, /*dest_node_id*/ 0, partition_exprs,
+            /*enable_exchange_pass_through*/ false, /*enable_exchange_perf*/ false, _fragment_context.get(),
+            /*output_columns*/ std::vector<int32_t>(), /*bucket_properties*/ std::vector<TBucketProperty>());
+    factory->set_runtime_state(_runtime_state.get());
+    ASSERT_OK(factory->prepare(_runtime_state.get()));
+
+    auto op0 = factory->create(2, 0);
+    auto op1 = factory->create(2, 1);
+    ASSERT_OK(op0->prepare(_runtime_state.get()));
+    ASSERT_OK(op1->prepare(_runtime_state.get()));
+    ASSERT_OK(op0->prepare_local_state(_runtime_state.get()));
+    ASSERT_OK(op1->prepare_local_state(_runtime_state.get()));
+
+    auto* sink0 = down_cast<ExchangeSinkOperator*>(op0.get());
+    auto* sink1 = down_cast<ExchangeSinkOperator*>(op1.get());
+    ASSERT_NE(sink0->_scale_writer_shuffler, nullptr);
+    ASSERT_NE(sink1->_scale_writer_shuffler, nullptr);
+    // Both drivers on the same BE must share the exact same rebalancer instance.
+    EXPECT_EQ(sink0->_scale_writer_shuffler->shared_rebalancer().get(),
+              sink1->_scale_writer_shuffler->shared_rebalancer().get());
+    auto hash_fn = sink0->unique_metrics()->get_info_string("HashFunction");
+    ASSERT_TRUE(hash_fn.has_value());
+    EXPECT_EQ(*hash_fn, "crc32");
+
+    auto make_hot_chunk = [](int num_rows) {
+        auto chunk = std::make_shared<Chunk>();
+        std::vector<int32_t> part_vals(num_rows, 42);
+        auto part_col = ColumnTestHelper::build_column<int32_t>(part_vals);
+        auto payload_col = BinaryColumn::create();
+        std::string payload(64, 'x');
+        for (int i = 0; i < num_rows; ++i) {
+            payload_col->append(Slice(payload));
+        }
+        chunk->append_column(std::move(part_col), 0);
+        chunk->append_column(std::move(payload_col), 1);
+        return chunk;
+    };
+
+    // Push chunks through both drivers; each chunk is ~2 KB so combined bytes cross the 2048 B threshold.
+    ASSERT_OK(op0->push_chunk(_runtime_state.get(), make_hot_chunk(32)));
+    ASSERT_OK(op1->push_chunk(_runtime_state.get(), make_hot_chunk(32)));
+    ASSERT_OK(op0->push_chunk(_runtime_state.get(), make_hot_chunk(32)));
+    ASSERT_OK(op1->push_chunk(_runtime_state.get(), make_hot_chunk(32)));
+
+    // Driver 1 closes first, then driver 0 closes and publishes the shared profile counters.
+    op1->close(_runtime_state.get());
+    op0->close(_runtime_state.get());
+    factory->close(_runtime_state.get());
+
+    auto* pass_counter = sink0->unique_metrics()->get_counter("SkewRebalancePassCount");
+    auto* spread_counter = sink0->unique_metrics()->get_counter("SkewRebalanceSpreadEvents");
+    auto* max_tasks_counter = sink0->unique_metrics()->get_counter("SkewRebalanceMaxAssignedTasks");
+    auto* spread_parts_counter = sink0->unique_metrics()->get_counter("SkewRebalanceSpreadPartitionCount");
+    auto* bytes_counter = sink0->unique_metrics()->get_counter("SkewRebalanceDataProcessed");
+
+    ASSERT_NE(pass_counter, nullptr);
+    ASSERT_NE(spread_counter, nullptr);
+    ASSERT_NE(max_tasks_counter, nullptr);
+    ASSERT_NE(spread_parts_counter, nullptr);
+    ASSERT_NE(bytes_counter, nullptr);
+
+    EXPECT_GE(pass_counter->value(), 1);
+    EXPECT_EQ(spread_counter->value(), 1);
+    EXPECT_EQ(max_tasks_counter->value(), 2);
+    EXPECT_EQ(spread_parts_counter->value(), 1);
+    EXPECT_GT(bytes_counter->value(), 4096);
+    // Driver 1 should not duplicate the shared counters.
+    EXPECT_EQ(sink1->unique_metrics()->get_counter("SkewRebalancePassCount"), nullptr);
 }
 
 } // namespace starrocks::pipeline

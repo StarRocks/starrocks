@@ -28,6 +28,7 @@
 #include "common/brpc/brpc_stub_cache.h"
 #include "common/brpc/internal_service_recoverable_stub.h"
 #include "common/config_compression_fwd.h"
+#include "common/config_connector_sink_fwd.h"
 #include "common/config_exec_flow_fwd.h"
 #include "common/config_network_fwd.h"
 #include "common/system/backend_options.h"
@@ -464,7 +465,8 @@ ExchangeSinkOperator::ExchangeSinkOperator(
         const int32_t num_shuffles_per_channel, int32_t sender_id, PlanNodeId dest_node_id,
         const std::vector<ExprContext*>& partition_expr_ctxs, bool enable_exchange_pass_through,
         bool enable_exchange_perf, FragmentContext* const fragment_ctx, const std::vector<int32_t>& output_columns,
-        const std::vector<TBucketProperty>& bucket_properties, std::atomic<int32_t>& num_sinkers)
+        const std::vector<TBucketProperty>& bucket_properties, std::atomic<int32_t>& num_sinkers,
+        std::shared_ptr<SharedSkewedPartitionRebalancer> shared_skew_rebalancer)
         : Operator(factory, id, "exchange_sink", plan_node_id, false, driver_sequence),
           _buffer(buffer),
           _part_type(part_type),
@@ -525,6 +527,18 @@ ExchangeSinkOperator::ExchangeSinkOperator(
     _shuffler = std::make_unique<Shuffler>(get_factory()->runtime_state()->func_version() <= 3,
                                            !_is_channel_bound_driver_sequence, _part_type, _channels.size(),
                                            _num_shuffles_per_channel, !bucket_properties.empty());
+
+    if (_part_type == TPartitionType::CONNECTOR_SINK_SKEW_HASH_PARTITIONED && _channels.size() > 1) {
+        if (shared_skew_rebalancer == nullptr) {
+            shared_skew_rebalancer = std::make_shared<SharedSkewedPartitionRebalancer>(
+                    static_cast<int32_t>(_channels.size()),
+                    std::max<int64_t>(1, config::connector_sink_skew_rebalance_min_partition_data_processed),
+                    std::max<int64_t>(1, config::connector_sink_skew_rebalance_min_data_processed));
+        }
+        _scale_writer_shuffler =
+                std::make_unique<ScaleWriterShuffler>(std::move(shared_skew_rebalancer), _num_shuffles_per_channel,
+                                                      !_is_channel_bound_driver_sequence, driver_sequence);
+    }
 }
 
 Status ExchangeSinkOperator::prepare(RuntimeState* state) {
@@ -580,12 +594,21 @@ Status ExchangeSinkOperator::prepare_local_state(RuntimeState* state) {
     _unique_metrics->add_info_string("ChannelNum", std::to_string(_channels.size()));
 
     if (_part_type == TPartitionType::HASH_PARTITIONED ||
-        _part_type == TPartitionType::BUCKET_SHUFFLE_HASH_PARTITIONED) {
+        _part_type == TPartitionType::BUCKET_SHUFFLE_HASH_PARTITIONED ||
+        _part_type == TPartitionType::CONNECTOR_SINK_SKEW_HASH_PARTITIONED) {
         _partitions_columns.resize(_partition_expr_ctxs.size());
         _unique_metrics->add_info_string("ShuffleNumPerChannel", std::to_string(_num_shuffles_per_channel));
         _unique_metrics->add_info_string("TotalShuffleNum", std::to_string(_num_shuffles));
         _unique_metrics->add_info_string("PipelineLevelShuffle", _is_pipeline_level_shuffle ? "Yes" : "No");
-        _unique_metrics->add_info_string("HashFunction", _exchange_hash_function_version == 1 ? "xxh3" : "fnv");
+        const char* hash_fn = "fnv";
+        if (_part_type == TPartitionType::HASH_PARTITIONED) {
+            hash_fn = _exchange_hash_function_version == 1 ? "xxh3" : "fnv";
+        } else if (_part_type == TPartitionType::CONNECTOR_SINK_SKEW_HASH_PARTITIONED) {
+            hash_fn = "crc32";
+        } else {
+            hash_fn = _bucket_properties.empty() ? "crc32" : "murmur";
+        }
+        _unique_metrics->add_info_string("HashFunction", hash_fn);
     }
 
     // Randomize the order we open/transmit to channels to avoid thundering herd problems.
@@ -731,7 +754,8 @@ Status ExchangeSinkOperator::push_chunk(RuntimeState* state, const ChunkPtr& chu
             _curr_random_channel_idx = (_curr_random_channel_idx + 1) % local_channels.size();
         }
     } else if (_part_type == TPartitionType::HASH_PARTITIONED ||
-               _part_type == TPartitionType::BUCKET_SHUFFLE_HASH_PARTITIONED) {
+               _part_type == TPartitionType::BUCKET_SHUFFLE_HASH_PARTITIONED ||
+               _part_type == TPartitionType::CONNECTOR_SINK_SKEW_HASH_PARTITIONED) {
         // hash-partition batch's rows across channels
         {
             SCOPED_TIMER(_shuffle_hash_timer);
@@ -755,6 +779,11 @@ Status ExchangeSinkOperator::push_chunk(RuntimeState* state, const ChunkPtr& chu
                         column->fnv_hash(&_hash_values[0], 0, num_rows);
                     }
                 }
+            } else if (_part_type == TPartitionType::CONNECTOR_SINK_SKEW_HASH_PARTITIONED) {
+                _hash_values.assign(num_rows, 0);
+                for (const ColumnPtr& column : _partitions_columns) {
+                    column->crc32_hash(&_hash_values[0], 0, num_rows);
+                }
             } else if (_bucket_properties.empty()) {
                 // The data distribution was calculated using CRC32_HASH,
                 // and bucket shuffle need to use the same hash function when sending data
@@ -768,7 +797,12 @@ Status ExchangeSinkOperator::push_chunk(RuntimeState* state, const ChunkPtr& chu
 
             // Compute row indexes for each channel's each shuffle
             _channel_row_idx_start_points.assign(_num_shuffles + 1, 0);
-            _shuffler->exchange_shuffle(_shuffle_channel_ids, _hash_values, _bucket_ids, num_rows);
+            if (_scale_writer_shuffler != nullptr) {
+                _scale_writer_shuffler->exchange_shuffle(_shuffle_channel_ids, _hash_values, num_rows,
+                                                         static_cast<int64_t>(send_chunk->bytes_usage()));
+            } else {
+                _shuffler->exchange_shuffle(_shuffle_channel_ids, _hash_values, _bucket_ids, num_rows);
+            }
 
             for (size_t i = 0; i < num_rows; ++i) {
                 _channel_row_idx_start_points[_shuffle_channel_ids[i]]++;
@@ -895,6 +929,9 @@ Status ExchangeSinkOperator::set_finishing(RuntimeState* state) {
 void ExchangeSinkOperator::close(RuntimeState* state) {
     if (_driver_sequence == 0) {
         _buffer->update_profile(_unique_metrics.get());
+        if (_scale_writer_shuffler != nullptr) {
+            _scale_writer_shuffler->shared_rebalancer()->update_profile(_unique_metrics.get());
+        }
     }
     if (_num_sinkers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
         state->query_ctx()->incr_transmitted_bytes(_buffer->get_sent_bytes());
@@ -1045,21 +1082,29 @@ ExchangeSinkOperatorFactory::ExchangeSinkOperatorFactory(
           _enable_exchange_perf(enable_exchange_perf),
           _fragment_ctx(fragment_ctx),
           _output_columns(std::move(output_columns)),
-          _bucket_properties(std::move(bucket_properties)) {}
+          _bucket_properties(std::move(bucket_properties)) {
+    if (_part_type == TPartitionType::CONNECTOR_SINK_SKEW_HASH_PARTITIONED && _destinations.size() > 1) {
+        _skew_rebalancer = std::make_shared<SharedSkewedPartitionRebalancer>(
+                static_cast<int32_t>(_destinations.size()),
+                std::max<int64_t>(1, config::connector_sink_skew_rebalance_min_partition_data_processed),
+                std::max<int64_t>(1, config::connector_sink_skew_rebalance_min_data_processed));
+    }
+}
 
 OperatorPtr ExchangeSinkOperatorFactory::create(int32_t degree_of_parallelism, int32_t driver_sequence) {
     _increment_num_sinkers_no_barrier();
     return std::make_shared<ExchangeSinkOperator>(
             this, _id, _plan_node_id, driver_sequence, _buffer, _part_type, _destinations, _is_pipeline_level_shuffle,
             _num_shuffles_per_channel, _sender_id, _dest_node_id, _partition_expr_ctxs, _enable_exchange_pass_through,
-            _enable_exchange_perf, _fragment_ctx, _output_columns, _bucket_properties, _num_sinkers);
+            _enable_exchange_perf, _fragment_ctx, _output_columns, _bucket_properties, _num_sinkers, _skew_rebalancer);
 }
 
 Status ExchangeSinkOperatorFactory::prepare(RuntimeState* state) {
     RETURN_IF_ERROR(OperatorFactory::prepare(state));
 
     if (_part_type == TPartitionType::HASH_PARTITIONED ||
-        _part_type == TPartitionType::BUCKET_SHUFFLE_HASH_PARTITIONED) {
+        _part_type == TPartitionType::BUCKET_SHUFFLE_HASH_PARTITIONED ||
+        _part_type == TPartitionType::CONNECTOR_SINK_SKEW_HASH_PARTITIONED) {
         RETURN_IF_ERROR(ExprExecutor::prepare(_partition_expr_ctxs, state));
         RETURN_IF_ERROR(ExprExecutor::open(_partition_expr_ctxs, state));
     }
@@ -1068,6 +1113,7 @@ Status ExchangeSinkOperatorFactory::prepare(RuntimeState* state) {
 
 void ExchangeSinkOperatorFactory::close(RuntimeState* state) {
     _buffer.reset();
+    _skew_rebalancer.reset();
     ExprExecutor::close(_partition_expr_ctxs, state);
     OperatorFactory::close(state);
 }
