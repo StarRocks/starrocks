@@ -194,21 +194,6 @@ public class ListPartitionPruner implements PartitionPruner {
             Boolean existNoEvalConjuncts = matchesPair.second;
             LOG.debug("prune by expr: {}, partitions: {}", operator.toString(), conjunctMatches);
             if (conjunctMatches != null) {
-<<<<<<< HEAD
-=======
-                boolean inexact = existNoEvalConjuncts;
-                boolean exact = !inexact && !operator.isFromPredicateRangeDerive();
-                if (!exact && !exactDiverged) {
-                    exactDiverged = true;
-                    exactMatches = matches == null ? null : Sets.newHashSet(matches);
-                } else if (exact && exactDiverged) {
-                    if (exactMatches == null) {
-                        exactMatches = Sets.newHashSet(conjunctMatches);
-                    } else {
-                        exactMatches.retainAll(conjunctMatches);
-                    }
-                }
->>>>>>> 2471e44 ([BugFix] Keep CAST(p) IS NOT NULL for execution after partition pruning, and three small pruning/stats fixes (#87801))
                 if (matches == null) {
                     matches = Sets.newHashSet(conjunctMatches);
                 } else {
@@ -513,18 +498,12 @@ public class ListPartitionPruner implements PartitionPruner {
         if (operator instanceof BinaryPredicateOperator) {
             matches = evalBinaryPredicate((BinaryPredicateOperator) operator);
         } else if (operator instanceof InPredicateOperator) {
-<<<<<<< HEAD
             matches = evalInPredicate((InPredicateOperator) operator);
-        } else if (operator instanceof IsNullPredicateOperator) {
-            matches = evalIsNullPredicate((IsNullPredicateOperator) operator);
-=======
-            matches = evalInPredicate((InPredicateOperator) operator, unconverted);
         } else if (operator instanceof IsNullPredicateOperator isNull) {
             matches = evalIsNullPredicate(isNull);
             // CAST(col AS t) IS NOT NULL prunes only the NULL partitions and keeps those whose value the cast turns
             // into NULL, as CAST('abc' AS INT), so their rows still need the predicate at execution
             existNoEval = isNull.isNotNull() && !isNull.getChild(0).isColumnRef();
->>>>>>> 2471e44 ([BugFix] Keep CAST(p) IS NOT NULL for execution after partition pruning, and three small pruning/stats fixes (#87801))
         } else if (operator instanceof CompoundPredicateOperator) {
             Pair<Set<Long>, Boolean> matchesPair = evalCompoundPredicate((CompoundPredicateOperator) operator);
             matches = matchesPair.first;
@@ -533,95 +512,6 @@ public class ListPartitionPruner implements PartitionPruner {
         return matches == null ? Pair.create(null, true) : Pair.create(matches, existNoEval);
     }
 
-<<<<<<< HEAD
-=======
-    /**
-     * The partitions among {@code candidates} that may satisfy {@code conjunct}, by folding it once per distinct tuple
-     * of the partition values it references; null if it cannot be evaluated this way. A partition is kept unless the
-     * conjunct definitely folds to false or NULL for it: a NULL value, a value that does not bind, or a partition with
-     * several values for a referenced column keeps it.
-     */
-    private Set<Long> evalPartitionExpression(ScalarOperator conjunct, Collection<Long> candidates) {
-        if (containsTruncatingCharCast(conjunct)
-                || !PartitionExpressionEvaluator.isEvaluable(conjunct, columnToPartitionValuesMap::containsKey)
-                || !PartitionExpressionEvaluator.isFoldSafe(conjunct)) {
-            return null;
-        }
-        Set<Long> candidateSet = candidates instanceof Set<Long> set ? set : new HashSet<>(candidates);
-        List<ColumnRefOperator> refs = conjunct.getColumnRefs().stream().distinct().collect(Collectors.toList());
-        Map<Long, ConstantOperator[]> partitionValues = new HashMap<>();
-        Set<Long> unbound = Sets.newHashSet();
-        for (int i = 0; i < refs.size(); i++) {
-            ColumnRefOperator ref = refs.get(i);
-            for (Map.Entry<LiteralExpr, Set<Long>> entry : columnToPartitionValuesMap.get(ref).entrySet()) {
-                ConstantOperator value = null;
-                boolean bound = false;
-                for (Long id : entry.getValue()) {
-                    if (!candidateSet.contains(id)) {
-                        continue;
-                    }
-                    if (!bound) {
-                        value = bindPartitionValue(entry.getKey(), ref.getType());
-                        bound = true;
-                    }
-                    ConstantOperator[] values = partitionValues.computeIfAbsent(id, k -> new ConstantOperator[refs.size()]);
-                    if (value == null || values[i] != null) {
-                        // not bindable, or a partition with several values (a multi-value list partition)
-                        unbound.add(id);
-                    }
-                    values[i] = value;
-                }
-            }
-        }
-
-        // partition value tuple -> partitions, so the conjunct is folded once per tuple
-        Map<List<ConstantOperator>, List<Long>> tupleToPartitions = new HashMap<>();
-        for (Map.Entry<Long, ConstantOperator[]> entry : partitionValues.entrySet()) {
-            ConstantOperator[] values = entry.getValue();
-            if (!unbound.contains(entry.getKey()) && Arrays.stream(values).allMatch(v -> v != null)) {
-                tupleToPartitions.computeIfAbsent(Arrays.asList(values), k -> new ArrayList<>()).add(entry.getKey());
-            }
-        }
-        // Partitions not in a tuple (NULL or unbound values) are kept.
-        Set<Long> matches = Sets.newHashSet(candidateSet);
-        int tupledPartitions = 0;
-        boolean definite = true;
-        Map<ColumnRefOperator, ConstantOperator> binding = new HashMap<>();
-        for (Map.Entry<List<ConstantOperator>, List<Long>> entry : tupleToPartitions.entrySet()) {
-            for (int i = 0; i < refs.size(); i++) {
-                binding.put(refs.get(i), entry.getKey().get(i));
-            }
-            tupledPartitions += entry.getValue().size();
-            Boolean result = PartitionExpressionEvaluator.evaluate(conjunct, binding);
-            if (result == null) {
-                definite = false;
-            } else if (!result) {
-                entry.getValue().forEach(matches::remove);
-            }
-        }
-        if (definite && tupledPartitions == candidateSet.size()) {
-            fullyAppliedExpressionConjuncts.add(conjunct);
-        }
-        LOG.debug("prune by partition expression: {}, {} of {} partitions, {} tuples folded", conjunct,
-                matches.size(), candidateSet.size(), tupleToPartitions.size());
-        return matches;
-    }
-
-    // The partition value as a constant of the column's type, or null when it does not convert.
-    private static ConstantOperator bindPartitionValue(LiteralExpr literal, Type type) {
-        if (ExprUtils.IS_NULL_LITERAL.apply(literal)) {
-            return null;
-        }
-        try {
-            return PartitionExpressionEvaluator.asType(
-                    ConstantOperator.createObject(literal.getRealObjectValue(), literal.getType()), type);
-        } catch (RuntimeException e) {
-            LOG.debug("partition value {} does not bind as {}", literal, type, e);
-            return null;
-        }
-    }
-
->>>>>>> 2471e44 ([BugFix] Keep CAST(p) IS NOT NULL for execution after partition pruning, and three small pruning/stats fixes (#87801))
     private static boolean containsTruncatingCharCast(ScalarOperator operator) {
         if (operator instanceof CastOperator && ((CastOperator) operator).isTruncatingCharCast()) {
             return true;
