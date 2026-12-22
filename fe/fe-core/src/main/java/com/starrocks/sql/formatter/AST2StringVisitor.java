@@ -25,6 +25,7 @@ import com.starrocks.catalog.TableName;
 import com.starrocks.common.util.ParseUtil;
 import com.starrocks.common.util.PrintableMap;
 import com.starrocks.common.util.SqlCredentialRedactor;
+import com.starrocks.common.util.SqlUtils;
 import com.starrocks.mysql.privilege.AuthPlugin;
 import com.starrocks.sql.ast.AlterStorageVolumeStmt;
 import com.starrocks.sql.ast.AlterUserStmt;
@@ -1041,6 +1042,15 @@ public class AST2StringVisitor implements AstVisitorExtendInterface<String, Void
                     .map(x -> '`' + x + '`')
                     .collect(Collectors.joining(","));
             sb.append("(").append(columns).append(") ");
+        }
+
+        if (options.isPrintInsertProperties() && !insert.getProperties().isEmpty()) {
+            // The SQL is parsed again, so escape backslashes as well as quotes
+            String properties = insert.getProperties().entrySet().stream()
+                    .map(e -> "'" + SqlUtils.escapeSqlString(e.getKey()) + "' = '"
+                            + SqlUtils.escapeSqlString(e.getValue()) + "'")
+                    .collect(Collectors.joining(", "));
+            sb.append("PROPERTIES (").append(properties).append(") ");
         }
 
         // source
