@@ -15,25 +15,14 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <cmath>
+
 #define private public
 
-<<<<<<< HEAD:be/test/column/timestamp_value_test.cpp
 #include "butil/time.h"
 #include "column/fixed_length_column.h"
 #include "runtime/time_types.h"
 #include "types/date_value.hpp"
-=======
-#include <cmath>
-#include <limits>
-#include <random>
-#include <string>
-#include <vector>
-
-#include "base/time/timezone_utils.h"
-#include "types/date_value.h"
-#include "types/datetime_value.h"
-#include "types/time_types.h"
->>>>>>> 1ac34d7 ([BugFix] Cast a negative TIME to a number as [-]HHMMSS (#87353)):be/test/types/timestamp_value_test.cpp
 #include "types/timestamp_value.h"
 
 namespace starrocks {
