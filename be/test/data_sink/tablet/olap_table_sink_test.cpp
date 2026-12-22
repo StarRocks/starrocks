@@ -64,6 +64,7 @@
 #include "runtime/runtime_state.h"
 #include "runtime/serde/protobuf_chunk_serde.h"
 #include "storage_primitive/tablet_info.h"
+#include "testutil/exprs_test_helper.h"
 #include "types/decimalv2_value.h"
 
 namespace starrocks {
