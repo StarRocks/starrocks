@@ -753,6 +753,10 @@ public class MvRewritePreprocessor {
             if (indexMetaId == olapTable.getBaseIndexMetaId()) {
                 continue;
             }
+            // A synchronous materialized view whose definition is not NORMAL answers no query.
+            if (!indexMeta.isSyncMvUsable()) {
+                continue;
+            }
             // Old sync mv may not contain the index define sql.
             if (Strings.isNullOrEmpty(indexMeta.getViewDefineSql())) {
                 continue;

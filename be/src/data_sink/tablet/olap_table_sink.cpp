@@ -35,6 +35,7 @@
 #include "data_sink/tablet/olap_table_sink.h"
 
 #include <boost/algorithm/string/predicate.hpp>
+#include <cstring>
 #include <memory>
 #include <numeric>
 #include <sstream>
@@ -937,7 +938,10 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
                 RETURN_IF_ERROR(_resolve_flexible_column_sets(chunk));
             }
             _validate_selection.assign(num_rows, VALID_SEL_OK);
-            _validate_data(state, chunk);
+            // Read once, so that the check and the cut of this chunk agree, and a resend keeps their decision.
+            const bool check_char_bytes_after_nul = config::enable_check_char_bytes_after_nul;
+            _validate_data(state, chunk, check_char_bytes_after_nul);
+            _cut_char_values_at_nul(chunk, check_char_bytes_after_nul);
         }
         DCHECK_EQ(_validate_selection.size(), num_rows);
         {
@@ -1496,7 +1500,7 @@ Status OlapTableSink::_validate_geo_data(const Chunk& chunk) const {
 }
 
 /// TODO: recursively validate columns for nested columns, including array, map, struct
-void OlapTableSink::_validate_data(RuntimeState* state, Chunk* chunk) {
+void OlapTableSink::_validate_data(RuntimeState* state, Chunk* chunk, bool check_char_bytes_after_nul) {
     size_t num_rows = chunk->num_rows();
     const size_t num_slots = _output_tuple_desc->slots().size();
     for (int i = 0; i < _output_tuple_desc->slots().size(); ++i) {
@@ -1648,22 +1652,49 @@ void OlapTableSink::_validate_data(RuntimeState* state, Chunk* chunk) {
         case TYPE_CHAR:
         case TYPE_VARCHAR:
         case TYPE_VARBINARY: {
-            if (!config::enable_check_string_lengths) {
-                continue;
+            if (config::enable_check_string_lengths) {
+                uint32_t len = desc->type().len;
+                Column* data_column = ColumnHelper::get_data_column(column);
+                auto* binary = down_cast<BinaryColumn*>(data_column);
+                Offsets& offset = binary->get_offset();
+                for (size_t j = 0; j < num_rows; ++j) {
+                    if (_validate_selection[j] == VALID_SEL_OK) {
+                        if (offset[j + 1] - offset[j] > len) {
+                            _validate_selection[j] = VALID_SEL_FAILED;
+                            _print_varchar_error_msg(state, binary->get_slice(j), desc, chunk, j);
+                            if (state->enable_log_rejected_record()) {
+                                std::string error_msg = strings::Substitute(
+                                        "String (length=$0) is too long. The max length of '$1' is $2",
+                                        binary->get_slice(j).size, desc->col_name(), desc->type().len);
+                                LoadPathStateHelper::append_rejected_record_to_file(
+                                        state, chunk->rebuild_csv_row(j, ","), error_msg, "");
+                            }
+                        }
+                    }
+                }
             }
-            uint32_t len = desc->type().len;
-            Column* data_column = ColumnHelper::get_data_column(column);
-            auto* binary = down_cast<BinaryColumn*>(data_column);
-            Offsets& offset = binary->get_offset();
-            for (size_t j = 0; j < num_rows; ++j) {
-                if (_validate_selection[j] == VALID_SEL_OK) {
-                    if (offset[j + 1] - offset[j] > len) {
+            // Every reader of a CHAR column returns its value cut at the first NUL. A value with other bytes after
+            // that NUL would lose them, so the row fails instead. Runs after the length check, which keeps its
+            // message for a value that fails both, and checks only rows still OK: never a NULL cell, nor the cell of
+            // a column that a flexible partial update row omits.
+            if (check_char_bytes_after_nul && desc->type().type == TYPE_CHAR) {
+                const auto* binary = down_cast<const BinaryColumn*>(ColumnHelper::get_data_column(column));
+                for (size_t j = 0; j < num_rows; ++j) {
+                    if (_validate_selection[j] == VALID_SEL_OK && has_bytes_after_nul(binary->get_slice(j))) {
                         _validate_selection[j] = VALID_SEL_FAILED;
-                        _print_varchar_error_msg(state, binary->get_slice(j), desc, chunk, j);
+                        std::string error_msg = strings::Substitute(
+                                "CHAR value has non-NUL bytes after a NUL byte. Column: '$0'. Set BE config "
+                                "enable_check_char_bytes_after_nul to false to keep the bytes before the first NUL "
+                                "instead.",
+                                desc->col_name());
+#if BE_TEST
+                        LOG(INFO) << error_msg;
+#else
+                        if (!state->has_reached_max_error_msg_num()) {
+                            LoadPathStateHelper::append_error_msg_to_file(state, chunk->debug_row(j), error_msg);
+                        }
+#endif
                         if (state->enable_log_rejected_record()) {
-                            std::string error_msg =
-                                    strings::Substitute("String (length=$0) is too long. The max length of '$1' is $2",
-                                                        binary->get_slice(j).size, desc->col_name(), desc->type().len);
                             LoadPathStateHelper::append_rejected_record_to_file(state, chunk->rebuild_csv_row(j, ","),
                                                                                 error_msg, "");
                         }
@@ -1749,6 +1780,65 @@ void pad_char_values(const Offsets& offset, const Bytes& bytes, uint32_t len, si
     });
 }
 } // namespace
+
+size_t first_nul_offset(const Slice& value) {
+    // The data pointer of an empty slice may be null.
+    if (value.size == 0) {
+        return 0;
+    }
+    const void* nul = memchr(value.data, '\0', value.size);
+    return nul == nullptr ? value.size : static_cast<const char*>(nul) - value.data;
+}
+
+bool has_bytes_after_nul(const Slice& value) {
+    const size_t nul = first_nul_offset(value);
+    return nul + 1 < value.size &&
+           SIMD::contains_nonzero_bit(reinterpret_cast<const uint8_t*>(value.data) + nul + 1, value.size - nul - 1);
+}
+
+ColumnPtr cut_char_values_at_nul(const ColumnPtr& column, bool check_bytes_after_nul) {
+    DCHECK(!column->is_constant());
+    const BinaryColumn* binary = ColumnHelper::get_binary_column(column.get());
+    const size_t num_rows = binary->size();
+    // The values sit back to back in [offsets[0], offsets[num_rows]), so one scan covers all of them.
+    const auto& offsets = binary->get_offset();
+    const size_t num_bytes = offsets[num_rows] - offsets[0];
+    if (num_bytes == 0 || memchr(binary->get_string_begin() + offsets[0], '\0', num_bytes) == nullptr) {
+        return column;
+    }
+
+    // Reserve the offsets only: the raw bytes can be far more than the cut ones, and include rejected rows.
+    auto cut = BinaryColumn::create();
+    cut->reserve(num_rows);
+    for (size_t row = 0; row < num_rows; ++row) {
+        Slice value = binary->get_slice(row);
+        // With the check, the values with bytes after their first NUL stay whole, so that the second sink of a double
+        // write finds those bytes too (see the declaration).
+        if (!check_bytes_after_nul || !has_bytes_after_nul(value)) {
+            value.size = first_nul_offset(value);
+        }
+        cut->append(value);
+    }
+    if (column->is_nullable()) {
+        return NullableColumn::create(std::move(cut), down_cast<const NullableColumn*>(column.get())->null_column());
+    }
+    return cut;
+}
+
+void OlapTableSink::_cut_char_values_at_nul(Chunk* chunk, bool check_char_bytes_after_nul) {
+    const bool all_slots = !_flexible_partial_update || _flexible_chunk_slots.empty();
+    const auto& slots = _output_tuple_desc->slots();
+    for (size_t slot_index = 0; slot_index < slots.size(); ++slot_index) {
+        SlotDescriptor* desc = slots[slot_index];
+        if (desc->type().type == TYPE_CHAR && (all_slots || _flexible_chunk_slots[slot_index])) {
+            const ColumnPtr& column = chunk->get_column_by_slot_id(desc->id());
+            ColumnPtr cut = cut_char_values_at_nul(column, check_char_bytes_after_nul);
+            if (cut.get() != column.get()) {
+                chunk->update_column(std::move(cut), desc->id());
+            }
+        }
+    }
+}
 
 void OlapTableSink::_padding_char_column(Chunk* chunk) {
     size_t num_rows = chunk->num_rows();

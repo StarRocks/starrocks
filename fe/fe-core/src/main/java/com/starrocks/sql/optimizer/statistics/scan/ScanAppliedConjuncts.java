@@ -25,6 +25,7 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalHiveScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalHudiScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
@@ -54,7 +55,8 @@ import java.util.function.Predicate;
  *       and count every partition when the partitions the scan keeps are not exactly those of what they accept;</li>
  *   <li>an OLAP list-partitioned table: the row count is the sum of the selected partitions, so every prunable
  *       partition conjunct;</li>
- *   <li>anything else (ANALYZE whole-table or default statistics, a source that does not report): none.</li>
+ *   <li>anything else (ANALYZE whole-table or default statistics, a source that does not report, a physical OLAP
+ *       scan): none.</li>
  * </ul>
  */
 public final class ScanAppliedConjuncts {
@@ -67,13 +69,15 @@ public final class ScanAppliedConjuncts {
      */
     public static List<ScalarOperator> resolve(Operator operator, ScalarOperator predicate, Statistics scanStatistics,
                                                SessionVariable sessionVariable) {
-        if (predicate == null || !(operator instanceof LogicalScanOperator scan)) {
+        if (predicate == null
+                || !(operator instanceof LogicalScanOperator || operator instanceof PhysicalScanOperator)) {
             return List.of();
         }
         List<ScalarOperator> conjuncts = Utils.extractConjuncts(predicate);
-        // A source that reports the conjuncts its row count includes is taken at its word. Per-partition ANALYZE rows
-        // report the conjuncts they were filtered with, on the partition columns whose rows they used; a conjunct on
-        // another partition column stays in the estimate.
+        // A source that reports the conjuncts its row count includes is taken at its word, for a logical and a
+        // physical scan alike: the report comes with the row count, whichever scan it was computed for. Per-partition
+        // ANALYZE rows report the conjuncts they were filtered with, on the partition columns whose rows they used; a
+        // conjunct on another partition column stays in the estimate.
         if (scanStatistics != null && scanStatistics.hasReportedAppliedConjuncts()) {
             List<ScalarOperator> applied = scanStatistics.getAppliedConjuncts();
             return conjuncts.stream().filter(applied::contains).toList();
@@ -83,9 +87,9 @@ public final class ScanAppliedConjuncts {
         }
         // A list partition holds one value per partition (a range partition does not), so only the partition
         // conjuncts of a list partitioned table are fully reflected in the selected partitions' row count.
-        if (scan instanceof LogicalOlapScanOperator olapScan
+        if (operator instanceof LogicalOlapScanOperator olapScan
                 && ((OlapTable) olapScan.getTable()).getPartitionInfo().isListPartition()) {
-            Set<String> partitionColumns = partitionColumnNames(scan);
+            Set<String> partitionColumns = partitionColumnNames(olapScan);
             return conjuncts.stream()
                     .filter(conjunct -> ListPartitionPruner.canPruneWithConjunct(conjunct)
                             && isPartitionColumn(conjunct.getChild(0), partitionColumns))

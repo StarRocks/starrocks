@@ -36,6 +36,7 @@ package com.starrocks.qe;
 
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.Column;
+import com.starrocks.common.FeConstants;
 import com.starrocks.thrift.TColumnDefinition;
 import com.starrocks.thrift.TColumnType;
 import com.starrocks.thrift.TShowResultSet;
@@ -50,7 +51,6 @@ import org.apache.logging.log4j.Logger;
 
 import java.util.List;
 import java.util.Objects;
-import java.util.stream.Collectors;
 
 // Result set of show statement.
 // Redefine ResultSet now, because JDBC is too complicated.
@@ -79,6 +79,20 @@ public class ShowResultSet {
         }
         this.metaData = new ShowResultSetMetaData(columns);
         this.resultRows = resultSet.getResultRows();
+        if (resultSet.isSetNullColumns()) {
+            List<List<Integer>> nullColumns = resultSet.getNullColumns();
+            this.resultRows = Lists.newArrayListWithCapacity(resultSet.getResultRowsSize());
+            for (int i = 0; i < resultSet.getResultRowsSize(); i++) {
+                List<String> row = resultSet.getResultRows().get(i);
+                if (!nullColumns.get(i).isEmpty()) {
+                    row = Lists.newArrayList(row);
+                    for (int column : nullColumns.get(i)) {
+                        row.set(column, null);
+                    }
+                }
+                this.resultRows.add(row);
+            }
+        }
         this.rowIdx = -1;
 
     }
@@ -138,10 +152,27 @@ public class ShowResultSet {
             );
         }
 
+        // Thrift strings cannot hold null: a null cell is sent as NULL_STRING, which an older follower's MySQL and
+        // Arrow Flight SQL senders send as NULL, and is listed in nullColumns so that a newer follower restores it.
         set.resultRows = Lists.newArrayList();
+        List<List<Integer>> nullColumns = Lists.newArrayList();
+        boolean hasNull = false;
         for (List<String> resultRow : resultRows) {
-            List<String> list = resultRow.stream().map(x -> Objects.toString(x, "")).collect(Collectors.toList());
+            List<String> list = Lists.newArrayListWithCapacity(resultRow.size());
+            List<Integer> rowNullColumns = Lists.newArrayList();
+            for (int i = 0; i < resultRow.size(); i++) {
+                Object cell = resultRow.get(i);
+                if (cell == null) {
+                    rowNullColumns.add(i);
+                }
+                list.add(Objects.toString(cell, FeConstants.NULL_STRING));
+            }
+            hasNull |= !rowNullColumns.isEmpty();
             set.resultRows.add(list);
+            nullColumns.add(rowNullColumns);
+        }
+        if (hasNull) {
+            set.setNullColumns(nullColumns);
         }
         return set;
     }

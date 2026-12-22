@@ -1079,7 +1079,6 @@ jobs:
       PR_NUMBER: ${{ github.event.number }}
       LINUX_DISTRO: ubuntu
       CLOUD: aws
-      CI_ARTIFACTS_BUCKET: qa-ci-878250098076
       BE_OUTPUT_TAR: ${{ needs.build.outputs.build_be_output_tar }}
       FE_OUTPUT_TAR: ${{ needs.build.outputs.build_fe_output_tar }}
     outputs:
@@ -1238,7 +1237,6 @@ jobs:
       BASE_REF: ${{ github.base_ref }}
       BRANCH: ${{ github.base_ref }}
       CLOUD: aws
-      CI_ARTIFACTS_BUCKET: qa-ci-878250098076
       LINUX_DISTRO: ubuntu
     outputs:
       MYSQL_ECI_IP: ${{ steps.run_case.outputs.MYSQL_ECI_IP }}
@@ -1293,7 +1291,6 @@ jobs:
       IS_SELF_BUILD: ${{ needs.deploy.outputs.is_self_build }}
       BASE_REF: ${{ github.base_ref }}
       CLOUD: aws
-      CI_ARTIFACTS_BUCKET: qa-ci-878250098076
       LINUX_DISTRO: ubuntu
     steps:
       - name: CLEAN
@@ -1321,7 +1318,6 @@ jobs:
       IS_SELF_BUILD: ${{ needs.deploy.outputs.is_self_build }}
       BASE_REF: ${{ github.base_ref }}
       CLOUD: aws
-      CI_ARTIFACTS_BUCKET: qa-ci-878250098076
       LINUX_DISTRO: ubuntu
     steps:
       - name: CLEAN
@@ -1349,7 +1345,6 @@ jobs:
       SHARED_DATA: ${{ needs.deploy.outputs.shared_data }}
       BASE_REF: ${{ github.base_ref }}
       CLOUD: aws
-      CI_ARTIFACTS_BUCKET: qa-ci-878250098076
       LINUX_DISTRO: ubuntu
     steps:
       - name: CLEAN
@@ -1381,7 +1376,6 @@ jobs:
       IS_SELF_BUILD: ${{ needs.deploy.outputs.is_self_build }}
       BASE_REF: ${{ github.base_ref }}
       CLOUD: aws
-      CI_ARTIFACTS_BUCKET: qa-ci-878250098076
       LINUX_DISTRO: ubuntu
     steps:
       - name: CLEAN
@@ -1409,7 +1403,6 @@ jobs:
       IS_SELF_BUILD: ${{ needs.deploy.outputs.is_self_build }}
       BASE_REF: ${{ github.base_ref }}
       CLOUD: aws
-      CI_ARTIFACTS_BUCKET: qa-ci-878250098076
       LINUX_DISTRO: ubuntu
     steps:
       - name: CLEAN
@@ -1433,7 +1426,6 @@ jobs:
       PR_NUMBER: ${{ github.event.number }}
       CONF_FILE: ${{ needs.deploy.outputs.deploy_conf_file }}
       CLOUD: aws
-      CI_ARTIFACTS_BUCKET: qa-ci-878250098076
     steps:
       - name: Delete the cluster
         id: delete

@@ -36,6 +36,7 @@
 
 #include <string_view>
 
+#include "column/column.h"
 #include "common/statusor.h"
 #include "data_sink/tablet/tablet_sink_sender.h"
 #include "exec_primitive/async_data_sink.h"
@@ -54,6 +55,22 @@ class TableMetrics;
 // halves of an index -- the slot names, which carry it, and TabletColumn::name(), which does not --
 // can be matched. A no-op for every other name. Defined in olap_table_sink.cpp, where the caller is.
 std::string_view strip_shadow_column_prefix(std::string_view name);
+
+// The offset of the first NUL byte of `value`, or `value.size` when it holds none: the length of the value every reader
+// of a CHAR column returns. Defined in olap_table_sink.cpp, where the callers are.
+size_t first_nul_offset(const Slice& value);
+
+// Whether `value` holds a byte other than NUL after its first NUL byte: bytes that no reader of a CHAR column returns.
+// NUL bytes alone after the first NUL do not count. Defined in olap_table_sink.cpp, where the callers are.
+bool has_bytes_after_nul(const Slice& value);
+
+// Returns a new column with every value of `column`, a CHAR column (nullable or not), cut at its first NUL: the value
+// every reader of a CHAR column returns. With `check_bytes_after_nul`, exactly the values for which
+// has_bytes_after_nul() holds are left whole instead, NULL rows included. The load rejects such a value only in a cell
+// that _validate_data checks: not a NULL cell, not a cell that a flexible partial update row omits, and not a row that
+// another check already failed. Returns `column` itself when no value holds a NUL. Never changes `column`. Defined in
+// olap_table_sink.cpp, where the caller is.
+ColumnPtr cut_char_values_at_nul(const ColumnPtr& column, bool check_bytes_after_nul = false);
 
 // Write data to Olap Table.
 // When OlapTableSink::open() called, there will be a consumer thread running in the background.
@@ -137,11 +154,19 @@ private:
     template <LogicalType LT>
     void _validate_decimal(RuntimeState* state, Chunk* chunk, Column* column, const SlotDescriptor* desc,
                            std::vector<uint8_t>* validate_selection);
-    // This method will change _validate_selection
-    void _validate_data(RuntimeState* state, Chunk* chunk);
+    // This method will change _validate_selection. With `check_char_bytes_after_nul`, it also fails a row whose CHAR
+    // value has a byte other than NUL after a NUL (BE config enable_check_char_bytes_after_nul, read once per chunk).
+    void _validate_data(RuntimeState* state, Chunk* chunk, bool check_char_bytes_after_nul);
     Status _validate_geo_data(const Chunk& chunk) const;
 
     Status _init_node_channels(RuntimeState* state, IndexIdToTabletBEMap& index_id_to_tablet_be_map);
+
+    // Every reader of a CHAR column returns its value cut at the first NUL. Cuts the CHAR values of `chunk` the same
+    // way before the rows are routed, so that the bucket hash, the partition, the memtable sort and the storage
+    // indexes see the value a query reads. Runs after _validate_data, which checks the length of each value as it was
+    // sent. `check_char_bytes_after_nul` must be the value _validate_data got for the chunk: with it, the values with
+    // bytes after their first NUL are left whole (see cut_char_values_at_nul).
+    void _cut_char_values_at_nul(Chunk* chunk, bool check_char_bytes_after_nul);
 
     // When compute buckect hash, we should use real string for char column.
     // So we need to pad char column after compute buckect hash.

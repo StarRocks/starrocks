@@ -3784,19 +3784,49 @@ public class Config extends ConfigBase {
     public static final long DEFAULT_ICEBERG_SCAN_STATS_BUDGET_MS = 500L;
 
     /**
-     * The planning time, in milliseconds, one Iceberg scan may spend reading table metadata for its file-level
-     * statistics (the manifest entries of a snapshot). The time is predicted before anything is read, from the
-     * manifests to open and the entries to decode: a scan predicted above it keeps the cheaper estimates (manifest
-     * list, ANALYZE, defaults), and a collection running past it by half again gives up. Only the manifest entries the
-     * scan planner keeps in memory are read, so a scan whose manifests are not in memory keeps the cheaper estimates
-     * until a query has cached them. 0 turns file-level statistics off; a negative value sets no limit and reads the
-     * manifests not in memory too (for tests that want stable file-level statistics).
+     * The planning time, in milliseconds, one Iceberg scan may spend counting its rows from table metadata
+     * ({@code enable_iceberg_metadata_count}). Over the partition summary a count predicted above it is not started
+     * and one running past it by half again gives up, the scan then counting over the manifest list; over the
+     * manifest list a count predicted above it leaves its partition conjuncts to the optimizer. 0 counts over the
+     * manifest list only; a negative value sets no limit.
      * <p>
      * It takes precedence over the legacy {@link #external_scan_stats_planning_budget_ms}, which still applies while
      * this one is left at its default.
      */
     @ConfField(mutable = true)
     public static long iceberg_scan_stats_planning_budget_ms = DEFAULT_ICEBERG_SCAN_STATS_BUDGET_MS;
+
+    /**
+     * Whether the partition summary of an Iceberg table is extended from the previous snapshot's when the new snapshot
+     * only appends data manifests (no delete manifest in either). Off: every summary is built from all manifests.
+     */
+    @ConfField(mutable = true)
+    public static boolean iceberg_partition_summary_incremental_build = false;
+
+    /**
+     * The most partitions the metadata summary of one external table may hold. A table with more is not summarized:
+     * its scans estimate without it.
+     */
+    @ConfField(mutable = true)
+    public static long connector_metadata_summary_max_partitions_per_table = 200_000L;
+
+    /**
+     * Share of the FE heap the metadata summaries of all external tables of this FE may take together, by their
+     * estimated size; the least recently used summaries are dropped past it.
+     */
+    @ConfField(mutable = true)
+    public static double connector_metadata_summary_memory_ratio = 0.05;
+
+    /**
+     * The threads building the metadata summaries of external tables in the background, apart from the pools that
+     * plan scans and from ANALYZE. Read when the pool is first used.
+     */
+    @ConfField
+    public static int connector_metadata_summary_build_threads = 2;
+
+    /** The metadata summary builds that may wait for a thread; a request past it is dropped. */
+    @ConfField
+    public static int connector_metadata_summary_build_queue_size = 256;
 
     /**
      * Deprecated: use {@link #iceberg_scan_stats_planning_budget_ms}. Kept for compatibility: a value set here still
@@ -4907,6 +4937,19 @@ public class Config extends ConfigBase {
      **/
     @ConfField
     public static boolean ssl_force_secure_transport = false;
+
+    /**
+     * Comma-separated key exchange groups that the FE MySQL and HTTPS listeners accept, such as
+     * secp384r1,secp521r1. Empty keeps the JDK defaults. The list takes the groups that the JVM enables, except
+     * the finite field (ffdhe) groups: a list also refuses DHE, because the JDK TLS cannot limit DHE to selected
+     * groups.
+     * Static: the FE checks the list against the server certificate when it builds the TLS context at startup;
+     * a runtime change would skip that check.
+     */
+    @ConfField(comment = "Comma-separated key exchange groups that the FE MySQL and HTTPS listeners accept, " +
+            "such as secp384r1,secp521r1. Empty keeps the JDK defaults. Groups that the JVM enables, " +
+            "except ffdhe groups; a list also refuses DHE.")
+    public static String ssl_named_groups = "";
 
     /**
      * ignore check db status when show proc '/catalog/catalog_name'

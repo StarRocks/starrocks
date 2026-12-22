@@ -85,6 +85,7 @@ import com.starrocks.transaction.TransactionState.TxnCoordinator;
 import com.starrocks.transaction.TransactionState.TxnSourceType;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Injectable;
+import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import mockit.Mocked;
@@ -104,11 +105,13 @@ import java.io.InputStreamReader;
 import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -2148,5 +2151,47 @@ public class GlobalTransactionMgrTest {
                 new TabletCommitInfo(GlobalStateMgrTestUtil.testTabletId1, GlobalStateMgrTestUtil.testBackendId1),
                 new TabletCommitInfo(GlobalStateMgrTestUtil.testTabletId1, GlobalStateMgrTestUtil.testBackendId2),
                 new TabletCommitInfo(GlobalStateMgrTestUtil.testTabletId1, GlobalStateMgrTestUtil.testBackendId3));
+    }
+
+    // The cleanup of one database fails. Every other database is still cleaned in the same round and the
+    // failure is counted. Each database fails in turn, so that the result does not depend on the order in
+    // which the databases are visited.
+    @Test
+    public void testRemoveExpiredTxnsGoesOnWhenOneDatabaseFails() {
+        List<Long> addedDbIds = List.of(987654321L, 987654322L);
+        addedDbIds.forEach(masterTransMgr::addDatabaseTransactionMgr);
+        try {
+            Set<Long> allDbIds = new HashSet<>(masterTransMgr.getAllDatabaseTransactionMgrs().keySet());
+            assertTrue(allDbIds.size() >= 2, "databases: " + allDbIds);
+
+            Set<Long> cleanedDbIds = new HashSet<>();
+            AtomicLong failingDbId = new AtomicLong();
+            new MockUp<DatabaseTransactionMgr>() {
+                @Mock
+                public void removeExpiredTxns(Invocation invocation, long currentMillis) {
+                    DatabaseTransactionMgr dbTransactionMgr = invocation.getInvokedInstance();
+                    if (dbTransactionMgr.getDbId() == failingDbId.get()) {
+                        throw new IllegalStateException("injected cleanup failure");
+                    }
+                    cleanedDbIds.add(dbTransactionMgr.getDbId());
+                    invocation.proceed(currentMillis);
+                }
+            };
+
+            for (long dbId : allDbIds) {
+                cleanedDbIds.clear();
+                failingDbId.set(dbId);
+                long failedBefore = MetricRepo.COUNTER_TXN_CLEANUP_FAILED.getValue();
+
+                masterTransMgr.removeExpiredTxns();
+
+                Set<Long> expectedDbIds = new HashSet<>(allDbIds);
+                expectedDbIds.remove(dbId);
+                assertEquals(expectedDbIds, cleanedDbIds);
+                assertEquals(failedBefore + 1, MetricRepo.COUNTER_TXN_CLEANUP_FAILED.getValue().longValue());
+            }
+        } finally {
+            addedDbIds.forEach(masterTransMgr::removeDatabaseTransactionMgr);
+        }
     }
 }

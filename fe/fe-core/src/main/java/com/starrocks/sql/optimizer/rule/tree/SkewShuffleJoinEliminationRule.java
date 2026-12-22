@@ -264,7 +264,8 @@ public class SkewShuffleJoinEliminationRule implements TreeRewriteRule {
             OptExpression newShuffleJoin = OptExpression.builder().setOp(newShuffleJoinOpt).setInputs(
                             newArrayList(leftSplit.splitConsumerOptForShuffleJoin, rightInputOfShuffleJoin))
                     .setLogicalProperty(opt.getLogicalProperty()).setStatistics(opt.getStatistics())
-                    .setRequiredProperties(opt.getRequiredProperties()).setCost(opt.getCost()).build();
+                    .setRequiredProperties(opt.getRequiredProperties()).setOutputProperty(opt.getOutputProperty())
+                    .setCost(opt.getCost()).build();
 
             PhysicalPropertySet rightBroadcastProperty = new PhysicalPropertySet(
                     DistributionProperty.createProperty(DistributionSpec.createReplicatedDistributionSpec()));
@@ -293,6 +294,8 @@ public class SkewShuffleJoinEliminationRule implements TreeRewriteRule {
                 rightChildOfConcatenate = OptExpression.builder().setOp(newExchangeForBroadcastJoin)
                         .setInputs(Collections.singletonList(skewBranch))
                         .setLogicalProperty(skewBranch.getLogicalProperty())
+                        .setOutputProperty(new PhysicalPropertySet(
+                                DistributionProperty.createProperty(outputExchangeTemplate.distributionSpec())))
                         .setStatistics(skewBranch.getStatistics()).setCost(skewBranch.getCost())
                         .build();
 
@@ -306,10 +309,11 @@ public class SkewShuffleJoinEliminationRule implements TreeRewriteRule {
                 }
             }
 
+            // the union and the CTE anchors above it stand where the shuffle join stood
             OptExpression concatenateOptExp = OptExpression.builder().setOp(concatenateOperator)
                     .setInputs(newArrayList(newShuffleJoin, rightChildOfConcatenate))
                     .setLogicalProperty(opt.getLogicalProperty()).setStatistics(opt.getStatistics())
-                    .setCost(opt.getCost()).build();
+                    .setOutputProperty(opt.getOutputProperty()).setCost(opt.getCost()).build();
 
             OptExpression cteAnchorOptExp1 = concatenateOptExp;
             if (!nullOnlyLeftOuterJoinFastPath) {
@@ -317,14 +321,14 @@ public class SkewShuffleJoinEliminationRule implements TreeRewriteRule {
                         OptExpression.builder().setOp(new PhysicalCTEAnchorOperator(uniqueSplitId.getAndIncrement()))
                                 .setInputs(newArrayList(rightSplit.splitProducer, concatenateOptExp))
                                 .setLogicalProperty(opt.getLogicalProperty()).setStatistics(opt.getStatistics())
-                                .setCost(opt.getCost()).build();
+                                .setOutputProperty(opt.getOutputProperty()).setCost(opt.getCost()).build();
             }
 
             // if hit once, we give up rewriting the following subtree
             return OptExpression.builder().setOp(new PhysicalCTEAnchorOperator(uniqueSplitId.getAndIncrement()))
                     .setInputs(newArrayList(leftSplit.splitProducer, cteAnchorOptExp1))
                     .setLogicalProperty(opt.getLogicalProperty()).setStatistics(opt.getStatistics())
-                    .setCost(opt.getCost()).build();
+                    .setOutputProperty(opt.getOutputProperty()).setCost(opt.getCost()).build();
         }
 
         private SplitProducerAndConsumer generateSplitProducerAndConsumer(OptExpression exchangeOptExp,
@@ -349,6 +353,8 @@ public class SkewShuffleJoinEliminationRule implements TreeRewriteRule {
                     .setOp(splitProduceOperator)
                     .setInputs(exchangeOptExp.getInputs())
                     .setLogicalProperty(exchangeOptExp.getLogicalProperty())
+                    // the producer takes over the input of the exchange
+                    .setOutputProperty(exchangeOptExp.inputAt(0).getOutputProperty())
                     .setStatistics(exchangeOptExp.getStatistics())
                     .setCost(exchangeOptExp.getCost())
                     .build();
@@ -377,12 +383,15 @@ public class SkewShuffleJoinEliminationRule implements TreeRewriteRule {
             OptExpression splitConsumerOptExpForShuffleJoin =
                     OptExpression.builder().setOp(splitConsumerOptForShuffleJoin).setInputs(Collections.emptyList())
                             .setLogicalProperty(splitProduceOptExp.getLogicalProperty())
+                            .setOutputProperty(exchangeOptExp.getOutputProperty())
                             .setStatistics(splitProduceOptExp.getStatistics()).setCost(splitProduceOptExp.getCost())
                             .build();
 
             OptExpression splitConsumerOptExpForBroadcastJoin =
                     OptExpression.builder().setOp(splitConsumerOptForBroadcastJoin).setInputs(Collections.emptyList())
                             .setLogicalProperty(splitProduceOptExp.getLogicalProperty())
+                            .setOutputProperty(new PhysicalPropertySet(
+                                    DistributionProperty.createProperty(distributionSpecForBroadCastJoin)))
                             .setStatistics(splitProduceOptExp.getStatistics()).setCost(splitProduceOptExp.getCost())
                             .build();
 
@@ -406,7 +415,9 @@ public class SkewShuffleJoinEliminationRule implements TreeRewriteRule {
 
             return OptExpression.builder().setOp(newBroadcastJoinOpt).setInputs(newArrayList(broadcastLeft, broadcastRight))
                     .setLogicalProperty(opt.getLogicalProperty()).setStatistics(opt.getStatistics())
-                    .setRequiredProperties(requiredPropertiesForBroadcastJoin).setCost(opt.getCost()).build();
+                    .setRequiredProperties(requiredPropertiesForBroadcastJoin)
+                    // a broadcast join keeps the distribution of its probe side
+                    .setOutputProperty(broadcastLeft.getOutputProperty()).setCost(opt.getCost()).build();
         }
 
         private OptExpression buildNullFastBranch(OptExpression joinOpt,
@@ -456,6 +467,7 @@ public class SkewShuffleJoinEliminationRule implements TreeRewriteRule {
             return OptExpression.builder().setOp(projectOperator)
                     .setInputs(Collections.singletonList(input))
                     .setLogicalProperty(joinOpt.getLogicalProperty())
+                    .setOutputProperty(leftNullRows.getOutputProperty())
                     .setStatistics(joinOpt.getStatistics()).setCost(joinOpt.getCost())
                     .build();
         }
