@@ -52,6 +52,43 @@ private:
     std::string test_exec_dir;
 };
 
+TEST_F(FileScannerTest, missing_broker_address) {
+    RuntimeState state(TUniqueId(), TQueryOptions(), TQueryGlobals(), nullptr);
+    for (auto format : {TFileFormatType::FORMAT_CSV_PLAIN, TFileFormatType::FORMAT_PARQUET}) {
+        auto scan_range = create_scan_range({"unused"});
+        auto& range = scan_range.ranges.front();
+        range.__set_file_type(TFileType::FILE_BROKER);
+        range.__set_format_type(format);
+        range.__set_num_of_columns_from_file(0);
+        scan_range.params.__set_schema_sample_file_count(1);
+
+        // Both legacy requests and explicit broker reads require an address.
+        for (bool explicit_broker : {false, true}) {
+            if (explicit_broker) {
+                scan_range.params.__set_use_broker(true);
+            }
+            std::vector<SlotDescriptor> schema;
+            auto st = FileScanner::sample_schema(&state, scan_range, &schema);
+            ASSERT_TRUE(st.is_invalid_argument()) << st;
+            EXPECT_NE(std::string::npos, st.to_string().find("broker address")) << st;
+        }
+    }
+}
+
+TEST_F(FileScannerTest, direct_read_without_broker_address) {
+    RuntimeState state(TUniqueId(), TQueryOptions(), TQueryGlobals(), nullptr);
+    auto scan_range = create_scan_range({test_exec_dir + "/test_data/parquet_data/schema1.parquet"});
+    scan_range.ranges.front().__set_file_type(TFileType::FILE_BROKER);
+    scan_range.params.__set_use_broker(false);
+    scan_range.params.__set_schema_sample_file_count(1);
+
+    std::vector<SlotDescriptor> schema;
+    ASSERT_OK(FileScanner::sample_schema(&state, scan_range, &schema));
+    ASSERT_EQ(1, schema.size());
+    EXPECT_EQ("col1", schema.front().col_name());
+    EXPECT_EQ(TYPE_BIGINT_DESC, schema.front().type());
+}
+
 TEST_F(FileScannerTest, sample_schema) {
     {
         // sample 1 file.

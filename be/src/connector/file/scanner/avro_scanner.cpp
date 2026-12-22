@@ -154,7 +154,7 @@ Status AvroScanner::open() {
         std::string jsonpaths = preprocess_jsonpaths(range_desc.jsonpaths);
         RETURN_IF_ERROR(JsonScanner::parse_json_paths(jsonpaths, &_json_paths));
     }
-    Status st = create_sequential_file(range_desc, _scan_range.broker_addresses[0], _scan_range.params, &_file);
+    Status st = create_sequential_file(range_desc, _scan_range, &_file);
     if (!st.ok()) {
         LOG(WARNING) << "Failed to create sequential files: " << st.to_string();
         return st;

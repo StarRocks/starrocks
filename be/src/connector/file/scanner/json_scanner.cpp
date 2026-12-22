@@ -304,7 +304,7 @@ Status JsonScanner::_open_next_reader() {
     }
     std::shared_ptr<SequentialFile> file;
     const TBrokerRangeDesc& range_desc = _scan_range.ranges[_next_range];
-    Status st = create_sequential_file(range_desc, _scan_range.broker_addresses[0], _scan_range.params, &file);
+    Status st = create_sequential_file(range_desc, _scan_range, &file);
     if (!st.ok()) {
         LOG(WARNING) << "Failed to create sequential files: " << st.to_string();
         return st;

@@ -334,8 +334,7 @@ Status ParquetScanner::open_next_reader() {
         }
         std::shared_ptr<RandomAccessFile> file;
         const TBrokerRangeDesc& range_desc = _scan_range.ranges[_next_file];
-        Status st = create_random_access_file(range_desc, _scan_range.broker_addresses[0], _scan_range.params,
-                                              CompressionTypePB::NO_COMPRESSION, &file);
+        Status st = create_random_access_file(range_desc, _scan_range, CompressionTypePB::NO_COMPRESSION, &file);
         if (!st.ok()) {
             LOG(WARNING) << "Failed to create random-access files. status: " << st.to_string()
                          << " file: " << range_desc.path;
@@ -388,8 +387,7 @@ Status ParquetScanner::get_schema(std::vector<SlotDescriptor>* schema) {
     std::shared_ptr<RandomAccessFile> file;
     // TODO(fw): Infer schema from more files.
     const TBrokerRangeDesc& range_desc = _scan_range.ranges[0];
-    Status st = create_random_access_file(range_desc, _scan_range.broker_addresses[0], _scan_range.params,
-                                          CompressionTypePB::NO_COMPRESSION, &file);
+    Status st = create_random_access_file(range_desc, _scan_range, CompressionTypePB::NO_COMPRESSION, &file);
     if (!st.ok()) {
         LOG(WARNING) << "Failed to create random-access files. status: " << st.to_string()
                      << " file: " << range_desc.path;

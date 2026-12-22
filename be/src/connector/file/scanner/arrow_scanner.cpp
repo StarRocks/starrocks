@@ -182,11 +182,7 @@ Status ArrowScanner::open_next_reader() {
     }
 
     std::shared_ptr<SequentialFile> file;
-    TNetworkAddress address;
-    if (!_scan_range.broker_addresses.empty()) {
-        address = _scan_range.broker_addresses[0];
-    }
-    RETURN_IF_ERROR(create_sequential_file(range_desc, address, _scan_range.params, &file));
+    RETURN_IF_ERROR(create_sequential_file(range_desc, _scan_range, &file));
 
     auto arrow_stream = std::make_shared<StarRocksArrowInputStream>(_state, std::move(file));
     auto reader_res = arrow::ipc::RecordBatchStreamReader::Open(arrow_stream);

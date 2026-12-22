@@ -214,8 +214,7 @@ Status ORCScanner::_open_next_orc_reader() {
         }
         std::shared_ptr<RandomAccessFile> file;
         const TBrokerRangeDesc& range_desc = _scan_range.ranges[_next_range];
-        RETURN_IF_ERROR(create_random_access_file(range_desc, _scan_range.broker_addresses[0], _scan_range.params,
-                                                  CompressionTypePB::NO_COMPRESSION, &file));
+        RETURN_IF_ERROR(create_random_access_file(range_desc, _scan_range, CompressionTypePB::NO_COMPRESSION, &file));
 
         const std::string file_name = file->filename();
         std::shared_ptr<io::SeekableInputStream> input_stream = file->stream();

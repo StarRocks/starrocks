@@ -246,7 +246,7 @@ Status CSVScanner::_init_reader() {
     if (_curr_reader == nullptr && ++_curr_file_index < _scan_range.ranges.size()) {
         std::shared_ptr<SequentialFile> file;
         const TBrokerRangeDesc& range_desc = _scan_range.ranges[_curr_file_index];
-        Status st = create_sequential_file(range_desc, _scan_range.broker_addresses[0], _scan_range.params, &file);
+        Status st = create_sequential_file(range_desc, _scan_range, &file);
         if (!st.ok()) {
             LOG(WARNING) << "Failed to create sequential files. status: " << st.to_string();
             return st;

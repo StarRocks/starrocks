@@ -269,8 +269,7 @@ StatusOr<ChunkPtr> FileScanner::materialize(const starrocks::ChunkPtr& src, star
     return dest_chunk;
 }
 
-Status FileScanner::create_sequential_file(const TBrokerRangeDesc& range_desc, const TNetworkAddress& address,
-                                           const TBrokerScanRangeParams& params,
+Status FileScanner::create_sequential_file(const TBrokerRangeDesc& range_desc, const TBrokerScanRange& scan_range,
                                            std::shared_ptr<SequentialFile>* file) {
     CompressionTypePB compression = CompressionTypePB::DEFAULT_COMPRESSION;
     // JSON stream load (FILE_STREAM) decompresses internally via CompressedStreamLoadPipeReader
@@ -342,15 +341,19 @@ Status FileScanner::create_sequential_file(const TBrokerRangeDesc& range_desc, c
         break;
     }
     case TFileType::FILE_BROKER: {
+        const auto& params = scan_range.params;
         if (params.__isset.use_broker && !params.use_broker) {
             ASSIGN_OR_RETURN(auto fs, FileSystemFactory::CreateUniqueFromString(range_desc.path, FSOptions(&params)));
             ASSIGN_OR_RETURN(auto file, fs->new_sequential_file(range_desc.path));
             src_file = std::shared_ptr<SequentialFile>(std::move(file));
             break;
         } else {
+            if (scan_range.broker_addresses.empty()) {
+                return Status::InvalidArgument("Missing broker address for file scan");
+            }
             int64_t timeout_ms = _state->query_options().query_timeout * 1000 / 4;
             timeout_ms = std::max(timeout_ms, static_cast<int64_t>(DEFAULT_TIMEOUT_MS));
-            BrokerFileSystem fs_broker(address, params.properties, timeout_ms);
+            BrokerFileSystem fs_broker(scan_range.broker_addresses.front(), params.properties, timeout_ms);
             ASSIGN_OR_RETURN(auto broker_file, fs_broker.new_sequential_file(range_desc.path));
             src_file = std::shared_ptr<SequentialFile>(std::move(broker_file));
             break;
@@ -369,9 +372,8 @@ Status FileScanner::create_sequential_file(const TBrokerRangeDesc& range_desc, c
     return Status::OK();
 }
 
-Status FileScanner::create_random_access_file(const TBrokerRangeDesc& range_desc, const TNetworkAddress& address,
-                                              const TBrokerScanRangeParams& params, CompressionTypePB compression,
-                                              std::shared_ptr<RandomAccessFile>* file) {
+Status FileScanner::create_random_access_file(const TBrokerRangeDesc& range_desc, const TBrokerScanRange& scan_range,
+                                              CompressionTypePB compression, std::shared_ptr<RandomAccessFile>* file) {
     std::shared_ptr<RandomAccessFile> src_file;
     switch (range_desc.file_type) {
     case TFileType::FILE_LOCAL: {
@@ -379,15 +381,19 @@ Status FileScanner::create_random_access_file(const TBrokerRangeDesc& range_desc
         break;
     }
     case TFileType::FILE_BROKER: {
+        const auto& params = scan_range.params;
         if (params.__isset.use_broker && !params.use_broker) {
             ASSIGN_OR_RETURN(auto fs, FileSystemFactory::CreateUniqueFromString(range_desc.path, FSOptions(&params)));
             ASSIGN_OR_RETURN(auto file, fs->new_random_access_file(RandomAccessFileOptions(), range_desc.path));
             src_file = std::shared_ptr<RandomAccessFile>(std::move(file));
             break;
         } else {
+            if (scan_range.broker_addresses.empty()) {
+                return Status::InvalidArgument("Missing broker address for file scan");
+            }
             int64_t timeout_ms = _state->query_options().query_timeout * 1000 / 4;
             timeout_ms = std::max(timeout_ms, static_cast<int64_t>(DEFAULT_TIMEOUT_MS));
-            BrokerFileSystem fs_broker(address, params.properties, timeout_ms);
+            BrokerFileSystem fs_broker(scan_range.broker_addresses.front(), params.properties, timeout_ms);
             ASSIGN_OR_RETURN(auto broker_file, fs_broker.new_random_access_file(range_desc.path));
             src_file = std::shared_ptr<RandomAccessFile>(std::move(broker_file));
             break;

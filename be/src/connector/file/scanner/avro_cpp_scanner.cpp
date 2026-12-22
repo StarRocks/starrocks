@@ -184,8 +184,7 @@ Status AvroCppScanner::open_next_reader() {
 
 StatusOr<AvroReaderUniquePtr> AvroCppScanner::open_avro_reader(const TBrokerRangeDesc& range_desc) {
     std::shared_ptr<RandomAccessFile> file;
-    Status st = create_random_access_file(range_desc, _scan_range.broker_addresses[0], _scan_range.params,
-                                          CompressionTypePB::NO_COMPRESSION, &file);
+    Status st = create_random_access_file(range_desc, _scan_range, CompressionTypePB::NO_COMPRESSION, &file);
     if (!st.ok()) {
         LOG(WARNING) << "Failed to create random access file. status: " << st.to_string()
                      << ", file: " << range_desc.path;

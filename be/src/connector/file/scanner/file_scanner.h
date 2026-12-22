@@ -66,12 +66,11 @@ public:
     static Status sample_schema(RuntimeState* state, const TBrokerScanRange& scan_range,
                                 std::vector<SlotDescriptor>* schema);
 
-    Status create_random_access_file(const TBrokerRangeDesc& range_desc, const TNetworkAddress& address,
-                                     const TBrokerScanRangeParams& params, CompressionTypePB compression,
-                                     std::shared_ptr<RandomAccessFile>* file);
+    Status create_random_access_file(const TBrokerRangeDesc& range_desc, const TBrokerScanRange& scan_range,
+                                     CompressionTypePB compression, std::shared_ptr<RandomAccessFile>* file);
 
-    Status create_sequential_file(const TBrokerRangeDesc& range_desc, const TNetworkAddress& address,
-                                  const TBrokerScanRangeParams& params, std::shared_ptr<SequentialFile>* file);
+    Status create_sequential_file(const TBrokerRangeDesc& range_desc, const TBrokerScanRange& scan_range,
+                                  std::shared_ptr<SequentialFile>* file);
 
     // only for test
     RuntimeState* TEST_runtime_state() { return _state; }
