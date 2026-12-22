@@ -184,17 +184,9 @@ let
       sha256 = "0fpyl547ad225f4xy3xl3p9ryl1advxj4jf4z4sjgia76gyrb0c3";
     };
 
-    nativeBuildInputs = [ pkgs.cmake ];
+    patches = [ ../thirdparty/patches/streamvbyte-3.2.1.patch ];
 
-    postPatch = ''
-      # v3.2.1 unconditionally includes cmake/CPM.cmake (which downloads CPM from GitHub)
-      # even when STREAMVBYTE_ENABLE_TESTS=OFF; truncate it for offline sandbox builds.
-      : > cmake/CPM.cmake
-      # Upstream CMakeLists.txt forces C99, which disables C11 <stdatomic.h> in
-      # streamvbyte_detect_supported_architectures() and causes a data race on x86_64.
-      substituteInPlace CMakeLists.txt \
-        --replace-fail 'set(CMAKE_C_STANDARD 99)' 'set(CMAKE_C_STANDARD 11)'
-    '';
+    nativeBuildInputs = [ pkgs.cmake ];
 
     cmakeFlags = [
       "-DCMAKE_BUILD_TYPE=Release"
