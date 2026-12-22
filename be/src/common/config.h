@@ -402,6 +402,11 @@ CONF_mInt32(max_scan_key_num, "1024");
 CONF_mInt32(max_pushdown_conditions_per_column, "1024");
 // (Advanced) Maximum size of per-query receive-side buffer.
 CONF_mInt32(exchg_node_buffer_size_bytes, "10485760");
+// Exchanges whose rows a LIMIT above them can use at once (ExchangeNode::exchanges_feeding_limit) hand received
+// chunks to the consumer without batching, and a gather exchange at a fragment's root with a LIMIT of at most one
+// chunk runs a single driver (ExchangeNode::single_driver_exchange). Read when a fragment is prepared; false restores
+// the previous behaviour for new queries.
+CONF_mBool(enable_exchange_eager_delivery_under_limit, "true");
 // The block_size every block allocate for sorter.
 CONF_Int32(sorter_block_size, "8388608");
 

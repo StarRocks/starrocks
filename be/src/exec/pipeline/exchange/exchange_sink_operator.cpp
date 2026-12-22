@@ -124,6 +124,8 @@ public:
 
 private:
     Status _close_internal(RuntimeState* state, FragmentContext* fragment_ctx);
+    // Hands the pending request (_chunk_request) to the sink buffer.
+    Status _transmit_request(bool eos);
 
     bool _check_use_pass_through();
     void _prepare_pass_through(RuntimeState* state);
@@ -395,18 +397,23 @@ Status ExchangeSinkOperator::Channel::send_one_chunk(RuntimeState* state, const 
     // Try to accumulate enough bytes before sending a RPC. When eos is true we should send
     // last packet
     if (_current_request_bytes > config::max_transmit_batched_bytes || eos) {
-        _chunk_request->set_eos(eos);
-        _chunk_request->set_use_pass_through(_use_pass_through);
-        butil::IOBuf attachment;
-        TRY_CATCH_BAD_ALLOC(_parent->construct_brpc_attachment(_chunk_request, attachment));
-        TransmitChunkInfo info = {this->_fragment_instance_id, _brpc_stub,     std::move(_chunk_request), attachment,
-                                  _current_request_bytes,      _brpc_dest_addr};
-        RETURN_IF_ERROR(_parent->_buffer->add_request(info));
-        _current_request_bytes = 0;
-        _chunk_request.reset();
+        RETURN_IF_ERROR(_transmit_request(eos));
         *is_real_sent = true;
     }
 
+    return Status::OK();
+}
+
+Status ExchangeSinkOperator::Channel::_transmit_request(bool eos) {
+    _chunk_request->set_eos(eos);
+    _chunk_request->set_use_pass_through(_use_pass_through);
+    butil::IOBuf attachment;
+    TRY_CATCH_BAD_ALLOC(_parent->construct_brpc_attachment(_chunk_request, attachment));
+    TransmitChunkInfo info = {this->_fragment_instance_id, _brpc_stub,     std::move(_chunk_request), attachment,
+                              _current_request_bytes,      _brpc_dest_addr};
+    RETURN_IF_ERROR(_parent->_buffer->add_request(info));
+    _current_request_bytes = 0;
+    _chunk_request.reset();
     return Status::OK();
 }
 
@@ -446,6 +453,12 @@ Status ExchangeSinkOperator::Channel::_close_internal(RuntimeState* state, Fragm
             if (_chunks[driver_sequence] != nullptr) {
                 RETURN_IF_ERROR(res = send_one_chunk(state, _chunks[driver_sequence].get(), driver_sequence, false));
             }
+        }
+        // Pass-through chunks reach the receiver only when it gets a request from this sender. While other drivers of
+        // this fragment instance are still running, the sink buffer drops the EOS below because it carries no chunks,
+        // so the rows this driver buffered would wait for the instance's last driver. Hand them over now.
+        if (_use_pass_through && _chunk_request != nullptr && _current_request_bytes > 0) {
+            RETURN_IF_ERROR(res = _transmit_request(false));
         }
         RETURN_IF_ERROR(res = send_one_chunk(state, nullptr, ExchangeSinkOperator::DEFAULT_DRIVER_SEQUENCE, true));
     }

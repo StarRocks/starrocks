@@ -34,6 +34,8 @@
 
 #pragma once
 
+#include <unordered_set>
+
 #include "common/statusor.h"
 #include "compute_env/data_stream/data_stream_recvr.h"
 #include "exec_primitive/exec_node.h"
@@ -74,6 +76,28 @@ public:
 
     StatusOr<pipeline::OpFactories> decompose_to_pipeline(pipeline::PipelineBuilderContext* context) override;
 
+    // Plan node ids of the exchanges in a fragment whose rows a LIMIT can use as soon as they arrive: the exchange has
+    // a LIMIT itself, or a node above it does and every node in between streams its input (project, union, decode,
+    // an aggregation with its own LIMIT and no aggregate functions or HAVING, the probe side of a join). Their
+    // receivers hand chunks over without batching (PipelineSenderQueue::has_output), so e.g. a DISTINCT ... LIMIT 1
+    // over a selective scan ends once one sender finds a row, not after every sender has read all of its input.
+    // Exchanges below a node that must read all of its input anyway (sort, aggregate functions, analytic, a filter
+    // that batches, a join's build side, ...) are left alone. `nodes` is the fragment's TPlan in prefix order.
+    static std::unordered_set<TPlanNodeId> exchanges_feeding_limit(const std::vector<TPlanNode>& nodes);
+
+    // Set for the exchanges returned by exchanges_feeding_limit (see FragmentExecutor).
+    void set_feeds_limit(bool feeds_limit) { _feeds_limit = feeds_limit; }
+
+    // Plan node id of the fragment's root node if it is a gather (UNPARTITIONED) exchange with a LIMIT of its own of
+    // at most `max_limit` rows, else -1. That exchange runs a single driver: its pipeline's drivers share the LIMIT,
+    // and a driver waiting for input is not woken when another driver uses the LIMIT up, so with several drivers the
+    // pipeline -- and the result or exchange sink after it -- cannot finish before every sender has finished, even
+    // once it has all the rows it needs. Only the fragment root qualifies, so no operator above it expects a DOP.
+    static TPlanNodeId single_driver_exchange(const std::vector<TPlanNode>& nodes, int64_t max_limit);
+
+    // Set for the exchange returned by single_driver_exchange (see FragmentExecutor).
+    void set_single_driver(bool single_driver) { _single_driver = single_driver; }
+
 protected:
     void debug_string(int indentation_level, std::stringstream* out) const override;
 
@@ -99,6 +123,8 @@ private:
     // underlying _stream_recvr, and _input_batch is not used/valid.
     bool _is_merging;
     bool _is_parallel_merge;
+    bool _feeds_limit = false;
+    bool _single_driver = false;
 
     // Sort expressions and parameters passed to the merging receiver..
     SortExecExprs _sort_exec_exprs;
