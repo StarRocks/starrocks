@@ -491,15 +491,11 @@ struct TPaimonGlobalIndexRequest {
     // Covers execution semantics and the binary result layout as well as the request.
     1: optional i32 version
     2: optional i64 result_bytes_limit
-    3: optional i64 snapshot_id
-    4: optional i64 schema_id
-    5: optional i64 schema_time_millis
-    6: optional string table_path
-    7: optional TPaimonGlobalIndexRequestKind kind
+    3: optional TPaimonGlobalIndexRequestKind kind
     // Compact ScalarOperator JSON produced by PaimonIndexPredicateSerializer.
-    8: optional string predicate_json
-    9: optional map<string, TPaimonGlobalIndexFieldBinding> indexes
-    10: optional TPaimonGlobalIndexVectorQuery vector
+    4: optional string predicate_json
+    5: optional map<string, TPaimonGlobalIndexFieldBinding> indexes
+    6: optional TPaimonGlobalIndexVectorQuery vector
 }
 
 // v6 sends only shard-local data. Older FEs send the v5 scalar request on each shard.
