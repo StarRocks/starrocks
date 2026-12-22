@@ -23,6 +23,8 @@ import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalFilterOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalMetaScanOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
 import com.starrocks.sql.optimizer.operator.pattern.Pattern;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
@@ -50,13 +52,18 @@ public class PushDownAggFunPredicateRule extends TransformationRule {
 
     public PushDownAggFunPredicateRule() {
         super(RuleType.TF_PUSH_DOWN_AGG_FUN_PREDICATE, Pattern.create(OperatorType.LOGICAL_AGGR)
-                .addChildren(Pattern.create(OperatorType.LOGICAL_PROJECT)));
+                .addChildren(Pattern.create(OperatorType.LOGICAL_PROJECT, OperatorType.PATTERN_LEAF)));
     }
 
     @Override
     public boolean check(OptExpression input, OptimizerContext context) {
         LogicalAggregationOperator logicalAggOperator = (LogicalAggregationOperator) input.getOp();
         if (logicalAggOperator.getAggregations().size() != 1 || logicalAggOperator.getPredicate() == null) {
+            return false;
+        }
+        // [_META_] aggregates are computed from meta values; a meta scan cannot filter rows, and the HAVING
+        // predicate stays on the aggregation anyway
+        if (readsMetaScan(input.inputAt(0))) {
             return false;
         }
 
@@ -86,6 +93,14 @@ public class PushDownAggFunPredicateRule extends TransformationRule {
         input.getInputs().clear();
         input.getInputs().add(pushDownFilter);
         return Lists.newArrayList(input);
+    }
+
+    private static boolean readsMetaScan(OptExpression project) {
+        OptExpression child = project.inputAt(0);
+        while (child.getOp() instanceof LogicalProjectOperator && child.arity() == 1) {
+            child = child.inputAt(0);
+        }
+        return child.getOp() instanceof LogicalMetaScanOperator;
     }
 
     private ScalarOperator buildScalarPrdFormAggFunPrd(LogicalAggregationOperator logicalAggOperator) {
