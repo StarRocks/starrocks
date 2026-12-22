@@ -1010,18 +1010,24 @@ public class ReplicationJob implements GsonPostProcessable {
         }
     }
 
-    protected void abortTransaction(String reason) {
+    protected boolean abortTransaction(String reason) {
         Pair<List<TabletCommitInfo>, List<TabletFailInfo>> tabletsCommitInfo = getTabletsCommitInfo();
 
         try {
             GlobalStateMgr.getServingState().getGlobalTransactionMgr().abortTransaction(databaseId, transactionId,
                     reason, tabletsCommitInfo.first, tabletsCommitInfo.second, null);
         } catch (Exception e) {
-            LOG.warn("Abort transaction failed, ignore, database id: {}, table id: {}, transaction id: {}, ",
+            LOG.warn("Abort transaction failed, database id: {}, table id: {}, transaction id: {}, ",
                     databaseId, tableId, transactionId, e);
+            TransactionState txnState = GlobalStateMgr.getServingState().getGlobalTransactionMgr()
+                    .getTransactionState(databaseId, transactionId);
+            if (txnState != null && txnState.getTransactionStatus() == TransactionStatus.PREPARE) {
+                return false;
+            }
         }
 
         removeRunningTasks();
+        return true;
     }
 
     private Pair<List<TabletCommitInfo>, List<TabletFailInfo>> getTabletsCommitInfo() {
@@ -1142,7 +1148,7 @@ public class ReplicationJob implements GsonPostProcessable {
 
     private void removeRunningTasks() {
         for (AgentTask task : runningTasks.values()) {
-            AgentTaskQueue.removeTask(task.getBackendId(), task.getTaskType(), task.getSignature());
+            AgentTaskQueue.removeTaskIfSame(task);
         }
         runningTasks.clear();
     }
