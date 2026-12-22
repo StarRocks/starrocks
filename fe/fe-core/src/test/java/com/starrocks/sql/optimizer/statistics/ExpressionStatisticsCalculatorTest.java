@@ -1695,7 +1695,11 @@ public class ExpressionStatisticsCalculatorTest {
 
     @Test
     public void testInPredicateDoesNotLeakOperandHistogram() {
+<<<<<<< HEAD
         final var col = new ColumnRefOperator(0, Type.INT, "flag", true);
+=======
+        final var col = new ColumnRefOperator(0, IntegerType.INT, "flag", true);
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
         final var hist = new Histogram(List.of(), Map.of("0", 300L, "1", 700L));
         final var stats = Statistics.builder()
                 .setOutputRowCount(1_000)
@@ -1705,7 +1709,11 @@ public class ExpressionStatisticsCalculatorTest {
                         .setHistogram(hist).build())
                 .build();
 
+<<<<<<< HEAD
         final var in = new InPredicateOperator(col, new ConstantOperator(5, Type.INT));
+=======
+        final var in = new InPredicateOperator(col, new ConstantOperator(5, IntegerType.INT));
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
         final var notIn = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.NOT, in);
 
         final var resultIn = ExpressionStatisticCalculator.calculate(in, stats);
@@ -2608,7 +2616,11 @@ public class ExpressionStatisticsCalculatorTest {
 
     @Test
     public void testBinaryPredicateExpressionStatisticIsBoolean() {
+<<<<<<< HEAD
         ColumnRefOperator col1 = new ColumnRefOperator(0, Type.VARCHAR, "col1", true);
+=======
+        ColumnRefOperator col1 = new ColumnRefOperator(0, VarcharType.VARCHAR, "col1", true);
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
         Statistics statistics = Statistics.builder()
                 .setOutputRowCount(1000)
                 .addColumnStatistic(col1, ColumnStatistic.builder()
@@ -2638,7 +2650,11 @@ public class ExpressionStatisticsCalculatorTest {
 
     @Test
     public void testBinaryPredicateExpressionStatisticForAbsentMcvDoesNotPreserveSourceMcv() {
+<<<<<<< HEAD
         ColumnRefOperator col1 = new ColumnRefOperator(0, Type.VARCHAR, "col1", true);
+=======
+        ColumnRefOperator col1 = new ColumnRefOperator(0, VarcharType.VARCHAR, "col1", true);
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
         Statistics statistics = Statistics.builder()
                 .setOutputRowCount(1000)
                 .addColumnStatistic(col1, ColumnStatistic.builder()
@@ -2678,11 +2694,19 @@ public class ExpressionStatisticsCalculatorTest {
                 0.0, Map.of("0", 1000L));
         assertConstantBinaryPredicateStatistic(statistics,
                 new BinaryPredicateOperator(BinaryType.EQ_FOR_NULL,
+<<<<<<< HEAD
                         ConstantOperator.createNull(Type.VARCHAR), ConstantOperator.createNull(Type.VARCHAR)),
                 1.0, Map.of("1", 1000L));
         assertConstantBinaryPredicateStatistic(statistics,
                 new BinaryPredicateOperator(BinaryType.EQ_FOR_NULL,
                         ConstantOperator.createNull(Type.VARCHAR), ConstantOperator.createVarchar("season")),
+=======
+                        ConstantOperator.createNull(VarcharType.VARCHAR), ConstantOperator.createNull(VarcharType.VARCHAR)),
+                1.0, Map.of("1", 1000L));
+        assertConstantBinaryPredicateStatistic(statistics,
+                new BinaryPredicateOperator(BinaryType.EQ_FOR_NULL,
+                        ConstantOperator.createNull(VarcharType.VARCHAR), ConstantOperator.createVarchar("season")),
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
                 0.0, Map.of("0", 1000L));
     }
 
@@ -2690,7 +2714,11 @@ public class ExpressionStatisticsCalculatorTest {
     public void testConstantBinaryPredicateExpressionStatisticWithRegularNull() {
         Statistics statistics = Statistics.builder().setOutputRowCount(1000).build();
         BinaryPredicateOperator predicate = new BinaryPredicateOperator(
+<<<<<<< HEAD
                 BinaryType.EQ, ConstantOperator.createNull(Type.VARCHAR), ConstantOperator.createVarchar("season"));
+=======
+                BinaryType.EQ, ConstantOperator.createNull(VarcharType.VARCHAR), ConstantOperator.createVarchar("season"));
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
 
         ColumnStatistic predicateStatistic = ExpressionStatisticCalculator.calculate(predicate, statistics);
 
@@ -2701,7 +2729,11 @@ public class ExpressionStatisticsCalculatorTest {
 
     @Test
     public void testNullSafeBinaryPredicateExpressionStatisticForNullConstant() {
+<<<<<<< HEAD
         ColumnRefOperator col1 = new ColumnRefOperator(0, Type.VARCHAR, "col1", true);
+=======
+        ColumnRefOperator col1 = new ColumnRefOperator(0, VarcharType.VARCHAR, "col1", true);
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
         Statistics statistics = Statistics.builder()
                 .setOutputRowCount(1000)
                 .addColumnStatistic(col1, ColumnStatistic.builder()
@@ -2715,7 +2747,11 @@ public class ExpressionStatisticsCalculatorTest {
                 .build();
 
         BinaryPredicateOperator predicate = new BinaryPredicateOperator(
+<<<<<<< HEAD
                 BinaryType.EQ_FOR_NULL, col1, ConstantOperator.createNull(Type.VARCHAR));
+=======
+                BinaryType.EQ_FOR_NULL, col1, ConstantOperator.createNull(VarcharType.VARCHAR));
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
 
         ColumnStatistic predicateStatistic = ExpressionStatisticCalculator.calculate(predicate, statistics);
 
@@ -2725,7 +2761,11 @@ public class ExpressionStatisticsCalculatorTest {
 
     @Test
     public void testRegularEqWithNullableColumnHasNullFraction() {
+<<<<<<< HEAD
         ColumnRefOperator col1 = new ColumnRefOperator(0, Type.VARCHAR, "col1", true);
+=======
+        ColumnRefOperator col1 = new ColumnRefOperator(0, VarcharType.VARCHAR, "col1", true);
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
         Statistics statistics = Statistics.builder()
                 .setOutputRowCount(1000)
                 .addColumnStatistic(col1, ColumnStatistic.builder()
@@ -2753,7 +2793,11 @@ public class ExpressionStatisticsCalculatorTest {
 
     @Test
     public void testLessThanWithNullableColumnHasNullFraction() {
+<<<<<<< HEAD
         ColumnRefOperator col = new ColumnRefOperator(0, Type.INT, "x", true);
+=======
+        ColumnRefOperator col = new ColumnRefOperator(0, IntegerType.INT, "x", true);
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
         Statistics statistics = Statistics.builder()
                 .setOutputRowCount(1000)
                 .addColumnStatistic(col, ColumnStatistic.builder()
@@ -2783,7 +2827,11 @@ public class ExpressionStatisticsCalculatorTest {
 
     @Test
     public void testEqForNullWithNullableColumnHasZeroNullFraction() {
+<<<<<<< HEAD
         ColumnRefOperator col = new ColumnRefOperator(0, Type.INT, "x", true);
+=======
+        ColumnRefOperator col = new ColumnRefOperator(0, IntegerType.INT, "x", true);
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
         Statistics statistics = Statistics.builder()
                 .setOutputRowCount(1000)
                 .addColumnStatistic(col, ColumnStatistic.builder()
@@ -2849,7 +2897,11 @@ public class ExpressionStatisticsCalculatorTest {
                 .setMinValue(0)
                 .setMaxValue(1)
                 .setNullsFraction((double) nullRows / totalRows)
+<<<<<<< HEAD
                 .setAverageRowSize(Type.BOOLEAN.getTypeSize())
+=======
+                .setAverageRowSize(BooleanType.BOOLEAN.getTypeSize())
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
                 .setDistinctValuesCount(2)
                 .setHistogram(new Histogram(Collections.emptyList(), Map.of("1", trueRows, "0", falseRows)))
                 .build();
@@ -2880,8 +2932,13 @@ public class ExpressionStatisticsCalculatorTest {
 
     @Test
     public void testCompoundPredicateAnd() {
+<<<<<<< HEAD
         ColumnRefOperator col1 = new ColumnRefOperator(0, Type.INT, "col1", true);
         ColumnRefOperator col2 = new ColumnRefOperator(1, Type.INT, "col2", true);
+=======
+        ColumnRefOperator col1 = new ColumnRefOperator(0, IntegerType.INT, "col1", true);
+        ColumnRefOperator col2 = new ColumnRefOperator(1, IntegerType.INT, "col2", true);
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
 
         Statistics statistics = Statistics.builder()
                 .setOutputRowCount(1000)
@@ -2914,7 +2971,11 @@ public class ExpressionStatisticsCalculatorTest {
 
     @Test
     public void testCompoundPredicateOr() {
+<<<<<<< HEAD
         ColumnRefOperator col1 = new ColumnRefOperator(0, Type.INT, "col1", true);
+=======
+        ColumnRefOperator col1 = new ColumnRefOperator(0, IntegerType.INT, "col1", true);
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
 
         Statistics statistics = Statistics.builder()
                 .setOutputRowCount(1000)
@@ -2943,7 +3004,11 @@ public class ExpressionStatisticsCalculatorTest {
 
     @Test
     public void testCompoundPredicateNot() {
+<<<<<<< HEAD
         ColumnRefOperator col1 = new ColumnRefOperator(0, Type.INT, "col1", true);
+=======
+        ColumnRefOperator col1 = new ColumnRefOperator(0, IntegerType.INT, "col1", true);
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
 
         Statistics statistics = Statistics.builder()
                 .setOutputRowCount(1000)
@@ -2971,8 +3036,13 @@ public class ExpressionStatisticsCalculatorTest {
 
     @Test
     public void testCompoundPredicateAndWithNulls() {
+<<<<<<< HEAD
         ColumnRefOperator col1 = new ColumnRefOperator(0, Type.BOOLEAN, "col1", true);
         ColumnRefOperator col2 = new ColumnRefOperator(1, Type.BOOLEAN, "col2", true);
+=======
+        ColumnRefOperator col1 = new ColumnRefOperator(0, BooleanType.BOOLEAN, "col1", true);
+        ColumnRefOperator col2 = new ColumnRefOperator(1, BooleanType.BOOLEAN, "col2", true);
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
 
         Statistics statistics = Statistics.builder()
                 .setOutputRowCount(1000)
@@ -2994,8 +3064,13 @@ public class ExpressionStatisticsCalculatorTest {
 
     @Test
     public void testCompoundPredicateOrWithNulls() {
+<<<<<<< HEAD
         ColumnRefOperator col1 = new ColumnRefOperator(0, Type.BOOLEAN, "col1", true);
         ColumnRefOperator col2 = new ColumnRefOperator(1, Type.BOOLEAN, "col2", true);
+=======
+        ColumnRefOperator col1 = new ColumnRefOperator(0, BooleanType.BOOLEAN, "col1", true);
+        ColumnRefOperator col2 = new ColumnRefOperator(1, BooleanType.BOOLEAN, "col2", true);
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
 
         Statistics statistics = Statistics.builder()
                 .setOutputRowCount(1000)
@@ -3017,7 +3092,11 @@ public class ExpressionStatisticsCalculatorTest {
 
     @Test
     public void testCompoundPredicateNotWithNulls() {
+<<<<<<< HEAD
         ColumnRefOperator col1 = new ColumnRefOperator(0, Type.BOOLEAN, "col1", true);
+=======
+        ColumnRefOperator col1 = new ColumnRefOperator(0, BooleanType.BOOLEAN, "col1", true);
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
 
         Statistics statistics = Statistics.builder()
                 .setOutputRowCount(1000)
@@ -3037,7 +3116,11 @@ public class ExpressionStatisticsCalculatorTest {
 
     @Test
     public void testCompoundPredicateWithNullStatistics() {
+<<<<<<< HEAD
         ColumnRefOperator col1 = new ColumnRefOperator(0, Type.INT, "col1", true);
+=======
+        ColumnRefOperator col1 = new ColumnRefOperator(0, IntegerType.INT, "col1", true);
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
 
         BinaryPredicateOperator inner = new BinaryPredicateOperator(
                 BinaryType.GT, col1, ConstantOperator.createInt(50));
@@ -3055,8 +3138,14 @@ public class ExpressionStatisticsCalculatorTest {
         // leak through because the visitor is not implemented for that predicate type), the compound predicate
         // calculator should NOT use those MCVs as boolean probabilities. It should fall back to using
         // PredicateStatisticsCalculator selectivity instead.
+<<<<<<< HEAD
         ColumnRefOperator col1 = new ColumnRefOperator(0, Type.INT, "col1", true);
         ColumnRefOperator col2 = new ColumnRefOperator(1, Type.INT, "col2", true);
+=======
+        ColumnRefOperator col1 = new ColumnRefOperator(0, IntegerType.INT, "col1", true);
+        ColumnRefOperator col2 = new ColumnRefOperator(1, IntegerType.INT, "col2", true);
+
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
 
         Map<String, Long> integerMcvs = Map.of("1", 200L, "20", 300L, "30", 500L);
         Histogram intHistogram = new Histogram(Collections.emptyList(), integerMcvs);
@@ -3101,8 +3190,13 @@ public class ExpressionStatisticsCalculatorTest {
 
     @Test
     public void testNestedCompoundPredicate() {
+<<<<<<< HEAD
         ColumnRefOperator col1 = new ColumnRefOperator(0, Type.INT, "col1", true);
         ColumnRefOperator col2 = new ColumnRefOperator(1, Type.INT, "col2", true);
+=======
+        ColumnRefOperator col1 = new ColumnRefOperator(0, IntegerType.INT, "col1", true);
+        ColumnRefOperator col2 = new ColumnRefOperator(1, IntegerType.INT, "col2", true);
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
 
         Statistics statistics = Statistics.builder()
                 .setOutputRowCount(1000)
@@ -3133,10 +3227,16 @@ public class ExpressionStatisticsCalculatorTest {
         Assertions.assertNotNull(stat.getHistogram());
         assertBooleanDistribution(stat, 750, 250, 0.0);
     }
+<<<<<<< HEAD
 
     @Test
     public void testNonBooleanZeroOneColumnDoesNotUseBooleanMcvFastPath() {
         final var col = new ColumnRefOperator(0, Type.INT, "flag", true);
+=======
+    @Test
+    public void testNonBooleanZeroOneColumnDoesNotUseBooleanMcvFastPath() {
+        final var col = new ColumnRefOperator(0, IntegerType.INT, "flag", true);
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
         final var hist = new Histogram(List.of(), Map.of("0", 300L, "1", 700L));
         final var stats = Statistics.builder()
                 .setOutputRowCount(1_000)
@@ -3156,7 +3256,11 @@ public class ExpressionStatisticsCalculatorTest {
 
     @Test
     public void testBooleanColumnStillUsesMcvPath() {
+<<<<<<< HEAD
         final var col = new ColumnRefOperator(0, Type.BOOLEAN, "b", true);
+=======
+        final var col = new ColumnRefOperator(0, BooleanType.BOOLEAN, "b", true);
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
         final var hist = new Histogram(List.of(), Map.of("0", 300L, "1", 700L));
         final var stats = Statistics.builder()
                 .setOutputRowCount(1_000)
@@ -3176,7 +3280,11 @@ public class ExpressionStatisticsCalculatorTest {
 
     @Test
     public void testBinaryPredicateWithUnknownOperandReturnsBasicStatsWithoutMcv() {
+<<<<<<< HEAD
         final var col = new ColumnRefOperator(0, Type.INT, "c", true);
+=======
+        final var col = new ColumnRefOperator(0, IntegerType.INT, "c", true);
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
         final var stats = Statistics.builder()
                 .setOutputRowCount(1_000)
                 .addColumnStatistic(col, ColumnStatistic.unknown())
@@ -3194,10 +3302,18 @@ public class ExpressionStatisticsCalculatorTest {
         Assertions.assertEquals(1, result.getMaxValue(), 0.0);
     }
 
+<<<<<<< HEAD
     @Test
     public void testCompoundPredicateOrIgnoresNonBooleanChildMcvs() {
         ColumnRefOperator col1 = new ColumnRefOperator(0, Type.INT, "flag1", true);
         ColumnRefOperator col2 = new ColumnRefOperator(1, Type.INT, "flag2", true);
+=======
+
+    @Test
+    public void testCompoundPredicateOrIgnoresNonBooleanChildMcvs() {
+        ColumnRefOperator col1 = new ColumnRefOperator(0, IntegerType.INT, "flag1", true);
+        ColumnRefOperator col2 = new ColumnRefOperator(1, IntegerType.INT, "flag2", true);
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
 
         Statistics statistics = Statistics.builder()
                 .setOutputRowCount(1600)
@@ -3218,8 +3334,13 @@ public class ExpressionStatisticsCalculatorTest {
 
     @Test
     public void testCompoundPredicateUsesBooleanChildMcvButIgnoresNonBooleanChildMcv() {
+<<<<<<< HEAD
         ColumnRefOperator boolCol = new ColumnRefOperator(0, Type.BOOLEAN, "b", true);
         ColumnRefOperator intCol = new ColumnRefOperator(1, Type.INT, "flag", true);
+=======
+        ColumnRefOperator boolCol = new ColumnRefOperator(0, BooleanType.BOOLEAN, "b", true);
+        ColumnRefOperator intCol = new ColumnRefOperator(1, IntegerType.INT, "flag", true);
+>>>>>>> e6615d7 ([Enhancement] Implement column statistics and MCV propagation for binary and compound predicates (#73452))
 
         Statistics statistics = Statistics.builder()
                 .setOutputRowCount(1000)
