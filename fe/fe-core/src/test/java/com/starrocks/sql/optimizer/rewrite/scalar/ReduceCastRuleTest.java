@@ -106,7 +106,6 @@ public class ReduceCastRuleTest {
     }
 
     @Test
-<<<<<<< HEAD
     public void testCastToBooleanIsNotReduced() {
         // x -> boolean maps every non-zero value to 1, so the middle cast must stay
         ScalarOperatorRewriteRule rule = new ReduceCastRule();
@@ -132,7 +131,9 @@ public class ReduceCastRuleTest {
                 new CastOperator(IntegerType.INT, new CastOperator(IntegerType.TINYINT, boolColumn)), null);
         assertTrue(result instanceof CastOperator);
         assertEquals(boolColumn, result.getChild(0));
-=======
+    }
+
+    @Test
     public void testFloatToIntegralCastIsNotReduced() {
         ScalarOperatorRewriteRule rule = new ReduceCastRule();
         ScalarOperator doubleColumn = new ColumnRefOperator(0, FloatType.DOUBLE, "id_double", false);
@@ -275,7 +276,6 @@ public class ReduceCastRuleTest {
             assertTrue(result.getChild(0) instanceof ColumnRefOperator);
             assertTrue(result.getChild(0).getType().isSmallint());
         }
->>>>>>> f9d4d76 ([BugFix] Keep the inner cast when reducing a lossy float to integral cast (#78238))
     }
 
     @Test
