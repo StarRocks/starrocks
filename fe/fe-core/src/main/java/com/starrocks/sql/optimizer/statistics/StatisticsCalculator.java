@@ -1124,7 +1124,6 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
 
     private Void computeJDBCScanNode(Operator node, ExpressionContext context, Table table,
                                       Map<ColumnRefOperator, Column> colRefToColumnMetaMap) {
-<<<<<<< HEAD
         long rowCount = Config.default_statistics_output_row_count;
         Statistics.StatsSource source = Statistics.StatsSource.NONE;
         try {
@@ -1134,37 +1133,6 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
             if (connectorStats != null) {
                 rowCount = (long) connectorStats.getOutputRowCount();
                 source = connectorStats.getStatsSource();
-=======
-        if (context.getStatistics() != null) {
-            return visitOperator(node, context);
-        }
-        Statistics tableStats = table.getPushDownStatistics();
-        if (tableStats == null) {
-            try {
-                tableStats = GlobalStateMgr.getCurrentState().getMetadataMgr().getTableStatistics(
-                        optimizerContext, table.getCatalogName(), table, colRefToColumnMetaMap, null, null);
-            } catch (Exception e) {
-                LOG.warn("Failed to get JDBC table statistics for {}: {}", table.getName(), e.getMessage());
-            }
-        }
-
-        Statistics.Builder builder = Statistics.builder();
-        builder.setOutputRowCount(tableStats == null
-                ? Config.default_statistics_output_row_count : (long) tableStats.getOutputRowCount());
-        builder.setStatsSource(tableStats == null
-                ? Statistics.StatsSource.NONE : tableStats.getStatsSource());
-        Map<ColumnRefOperator, ColumnStatistic> fromSource =
-                tableStats == null ? Map.of() : tableStats.getColumnStatistics();
-        for (ColumnRefOperator columnRef : colRefToColumnMetaMap.keySet()) {
-            // A column neither the connector nor the snapshot described stays unknown. Filling
-            // every requested column matters beyond tidiness: Statistics.getColumnStatistic throws
-            // on a missing one. A snapshot may also describe columns this scan does not output
-            // (a merged scan prunes its SELECT list); those are simply not asked for here.
-            ColumnStatistic columnStatistic = fromSource.getOrDefault(columnRef, ColumnStatistic.unknown());
-            builder.addColumnStatistic(columnRef, columnStatistic);
-            if (optimizerContext != null && optimizerContext.getDumpInfo() != null) {
-                optimizerContext.getDumpInfo().addTableStatistics(table, columnRef.getName(), columnStatistic);
->>>>>>> bea8a14256e... [Refactor][RB-1306] Replace table-type checks in statistics with table capabilities and per-connector collect traits (#74850)
             }
         } catch (Exception e) {
             LOG.warn("Failed to get JDBC table statistics for {}: {}", table.getName(), e.getMessage());

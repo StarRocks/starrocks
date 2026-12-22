@@ -62,7 +62,6 @@ import com.starrocks.persist.proto.TablePB;
 import com.starrocks.planner.DescriptorTable.ReferencedPartitionInfo;
 import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
-import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatisticsPreimages;
 import com.starrocks.thrift.TTableDescriptor;
 import org.apache.commons.lang.NotImplementedException;
@@ -685,11 +684,6 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
      */
     public OptionalDouble metadataRowCountForSampling() {
         return OptionalDouble.empty();
-    }
-
-    /** The statistics of a query pushed down into this table's scan, snapshotted before the push-down; or null. */
-    public Statistics getPushDownStatistics() {
-        return null;
     }
 
     public boolean isView() {

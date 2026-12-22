@@ -196,14 +196,8 @@ public class JDBCTable extends Table {
         this.commentFetched = commentFetched;
     }
 
-<<<<<<< HEAD
     public boolean isQueryTable() {
         return queryTable;
-=======
-    @Override
-    public Statistics getPushDownStatistics() {
-        return pushDownStatistics;
->>>>>>> bea8a14256e... [Refactor][RB-1306] Replace table-type checks in statistics with table capabilities and per-connector collect traits (#74850)
     }
 
     public void setPassThroughQuery(String query) {

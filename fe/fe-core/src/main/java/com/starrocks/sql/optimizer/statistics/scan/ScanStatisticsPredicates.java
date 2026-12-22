@@ -14,14 +14,6 @@
 
 package com.starrocks.sql.optimizer.statistics.scan;
 
-<<<<<<< HEAD
-import com.starrocks.catalog.DeltaLakeTable;
-import com.starrocks.catalog.HiveTable;
-import com.starrocks.catalog.HudiTable;
-import com.starrocks.catalog.IcebergTable;
-import com.starrocks.catalog.PaimonTable;
-=======
->>>>>>> bea8a14256e... [Refactor][RB-1306] Replace table-type checks in statistics with table capabilities and per-connector collect traits (#74850)
 import com.starrocks.catalog.Table;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
@@ -126,38 +118,6 @@ public final class ScanStatisticsPredicates {
         }
     }
 
-<<<<<<< HEAD
-    // Whether the statistics of a scan of `table` come from a source that reports the conjuncts it counted with.
-    private static boolean excludesDerivedRanges(Table table) {
-        return table instanceof IcebergTable || table instanceof DeltaLakeTable || table instanceof PaimonTable
-                || table instanceof HiveTable || table instanceof HudiTable;
-    }
-
-    // The preimages a connector prunes with: all those of some conjuncts split into conjuncts, and those that come from
-    // several conjuncts together with the conjuncts they come from.
-    private interface Preimages {
-        List<ScalarOperator> own(List<ScalarOperator> conjuncts);
-
-        List<ExternalScanPredicates.JointPreimage> joint(List<ScalarOperator> conjuncts);
-    }
-
-    private static Preimages preimages(Function<List<ScalarOperator>, List<ScalarOperator>> own,
-                                       Function<List<ScalarOperator>, List<ExternalScanPredicates.JointPreimage>> joint) {
-        return new Preimages() {
-            @Override
-            public List<ScalarOperator> own(List<ScalarOperator> conjuncts) {
-                return own.apply(conjuncts);
-            }
-
-            @Override
-            public List<ExternalScanPredicates.JointPreimage> joint(List<ScalarOperator> conjuncts) {
-                return joint.apply(conjuncts);
-            }
-        };
-    }
-
-=======
->>>>>>> bea8a14256e... [Refactor][RB-1306] Replace table-type checks in statistics with table capabilities and per-connector collect traits (#74850)
     // The preimages of the connector of `table`, as it prunes with them; null for a table whose statistics take the
     // predicate as it is.
     private static ScanStatisticsPreimages preimages(Table table) {
