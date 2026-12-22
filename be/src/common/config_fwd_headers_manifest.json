@@ -535,6 +535,7 @@
         "max_scan_key_num",
         "max_pushdown_conditions_per_column",
         "enable_check_string_lengths",
+        "enable_check_char_bytes_after_nul",
         "enable_simd_csv",
         "late_materialization_ratio",
         "metric_late_materialization_ratio",
