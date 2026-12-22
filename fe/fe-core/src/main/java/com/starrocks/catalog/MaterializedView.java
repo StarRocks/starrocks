@@ -32,6 +32,7 @@ import com.starrocks.backup.mv.MvBaseTableBackupInfo;
 import com.starrocks.backup.mv.MvRestoreContext;
 import com.starrocks.catalog.constraint.ForeignKeyConstraint;
 import com.starrocks.catalog.constraint.GlobalConstraintManager;
+import com.starrocks.catalog.mv.ExternalBaseSnapshot;
 import com.starrocks.catalog.mv.MVPlanValidationResult;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
@@ -856,6 +857,12 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
     @SerializedName(value = "baseTableInfos")
     private List<BaseTableInfo> baseTableInfos;
 
+    // The schema baselines of the external base tables, keyed by table identifier, that this mv was last built or
+    // activated against, see ExternalBaseTableChangeDetector. Copy on write: the map is replaced, never modified, so
+    // the query path reads it without taking this mv's monitor.
+    @SerializedName(value = "externalBaseTableFingerprints")
+    private volatile Map<String, ExternalBaseSnapshot> externalBaselines = Map.of();
+
     @SerializedName(value = "active")
     private boolean active;
 
@@ -1282,6 +1289,23 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
         this.baseTableInfos = baseTableInfos;
     }
 
+    public ExternalBaseSnapshot getExternalBaseline(String tableIdentifier) {
+        Map<String, ExternalBaseSnapshot> baselines = externalBaselines;
+        return baselines == null || tableIdentifier == null ? null : baselines.get(tableIdentifier);
+    }
+
+    /**
+     * A modifiable copy of the external base table baselines.
+     */
+    public Map<String, ExternalBaseSnapshot> getExternalBaselines() {
+        Map<String, ExternalBaseSnapshot> baselines = externalBaselines;
+        return baselines == null ? Maps.newHashMap() : Maps.newHashMap(baselines);
+    }
+
+    public void setExternalBaselines(Map<String, ExternalBaseSnapshot> baselines) {
+        this.externalBaselines = baselines == null ? Map.of() : Map.copyOf(baselines);
+    }
+
     /**
      * Get the base tables of the materialized view.
      */
@@ -1700,6 +1724,7 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
         if (this.baseTableInfos != null) {
             mv.baseTableInfos = Lists.newArrayList(this.baseTableInfos);
         }
+        mv.externalBaselines = this.externalBaselines;
         if (this.partitionRefTableExprs != null) {
             mv.partitionRefTableExprs = Lists.newArrayList(this.partitionRefTableExprs);
         }

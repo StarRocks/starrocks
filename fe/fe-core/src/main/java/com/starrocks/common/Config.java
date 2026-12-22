@@ -5131,6 +5131,16 @@ public class Config extends ConfigBase {
             "materialized view, always inactivates them")
     public static boolean enable_mv_automatic_inactive_by_base_table_changes = true;
 
+    @ConfField(mutable = true, comment = "Whether to inactivate a materialized view when an external Delta Lake base " +
+            "table it reads changes its column schema upstream or is recreated, and to skip query rewrite with such " +
+            "a materialized view meanwhile. Takes effect only when enable_mv_automatic_inactive_by_base_table_changes " +
+            "is true as well")
+    public static boolean enable_mv_inactive_by_external_base_table_change = true;
+
+    @ConfField(comment = "The maximum number of external base table schema fingerprints cached for the materialized " +
+            "view staleness check, see enable_mv_inactive_by_external_base_table_change")
+    public static long mv_external_base_table_fingerprint_cache_max_size = 10000;
+
     @ConfField(mutable = true, comment = "The max retry times for base table change when refreshing materialized view")
     public static int max_mv_check_base_table_change_retry_times = 10;
 
