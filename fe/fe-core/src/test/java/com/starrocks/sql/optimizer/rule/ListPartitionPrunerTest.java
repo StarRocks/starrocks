@@ -201,6 +201,41 @@ public class ListPartitionPrunerTest {
     }
 
     @Test
+    public void testCastIsNotNullStaysForExecution() throws AnalysisException {
+        // CAST(s AS INT) IS NOT NULL prunes only the NULL partition and keeps 'abc' whose cast is NULL, so the
+        // predicate must stay in noEvalConjuncts to be evaluated on the kept partitions, alone or inside AND / OR.
+        stringColumn = new ColumnRefOperator(3, Type.VARCHAR, "s", true);
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> values = new ConcurrentSkipListMap<>();
+        values.put(new StringLiteral("1"), Sets.newHashSet(1L));
+        values.put(new StringLiteral("2"), Sets.newHashSet(2L));
+        values.put(new StringLiteral("abc"), Sets.newHashSet(3L));
+        Map<ColumnRefOperator, Set<Long>> nullPartitions = Map.of(stringColumn, Set.of(4L));
+        ScalarOperator castIsNotNull = new IsNullPredicateOperator(true, new CastOperator(Type.INT, stringColumn));
+        ScalarOperator plain = new BinaryPredicateOperator(BinaryType.EQ, stringColumn,
+                ConstantOperator.createVarchar("2"));
+        ScalarOperator and = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND,
+                castIsNotNull, plain);
+        ScalarOperator or = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR,
+                castIsNotNull, plain);
+
+        for (ScalarOperator conjunct : List.of(castIsNotNull, and, or)) {
+            ListPartitionPruner pruner = new ListPartitionPruner(
+                    Map.of(stringColumn, values), nullPartitions, Lists.newArrayList(conjunct), null);
+            List<Long> pruned = pruner.prune();
+            Assertions.assertNotNull(pruned, conjunct.toString());
+            Assertions.assertFalse(pruned.contains(4L), conjunct.toString());
+            Assertions.assertEquals(List.of(conjunct), pruner.getNoEvalConjuncts(), conjunct.toString());
+        }
+
+        // the bare column IS NOT NULL prunes to the non-NULL partitions and needs no evaluation
+        ListPartitionPruner barePruner = new ListPartitionPruner(
+                Map.of(stringColumn, values), nullPartitions,
+                Lists.newArrayList(new IsNullPredicateOperator(true, stringColumn)), null);
+        Assertions.assertEquals(Set.of(1L, 2L, 3L), new HashSet<>(barePruner.prune()));
+        Assertions.assertTrue(barePruner.getNoEvalConjuncts().isEmpty());
+    }
+
+    @Test
     public void testEmptyConjunctsOrPartitionColumns() throws AnalysisException {
         conjuncts.clear();
         Assertions.assertEquals(null, pruner.prune());
