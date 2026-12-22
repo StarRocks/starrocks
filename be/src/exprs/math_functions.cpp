@@ -791,12 +791,12 @@ std::string MathFunctions::decimal_to_base(int64_t src_num, int8_t dest_base) {
     return {buf + max_digits - result_len, result_len};
 }
 
-template <DecimalRoundRule rule, bool keep_scale>
-void MathFunctions::decimal_round(const int128_t& lv, const int32_t& original_scale, const int32_t& rv, int128_t* res,
+template <DecimalRoundRule rule, bool keep_scale, typename CppType>
+void MathFunctions::decimal_round(const CppType& lv, const int32_t& original_scale, const int32_t& rv, CppType* res,
                                   bool* is_over_flow) {
     *is_over_flow = false;
     int32_t target_scale = rv;
-    int32_t max_precision = decimal_precision_limit<int128_t>;
+    int32_t max_precision = decimal_precision_limit<CppType>;
     if (target_scale > max_precision) {
         target_scale = max_precision;
     } else if (target_scale < -max_precision) {
@@ -813,24 +813,24 @@ void MathFunctions::decimal_round(const int128_t& lv, const int32_t& original_sc
             // E.g. 1.2345 --(scale up by 2)--> 1.234500 --(scale down by 2)--> 1.2345
             *res = lv;
         } else {
-            (*is_over_flow) |= DecimalV3Cast::round<int128_t, int128_t, int128_t, rule, true, true>(
-                    lv, get_scale_factor<int128_t>(scale_diff), res);
+            (*is_over_flow) |= DecimalV3Cast::round<CppType, CppType, CppType, rule, true, true>(
+                    lv, get_scale_factor<CppType>(scale_diff), res);
         }
     } else if (scale_diff < 0) {
         // Up scale and down scale cannot offset when keep scale is set
         // E.g. 1.2345 --(scale down by 2)--> 1.23 --(scale up by 2)--> 1.2300
-        (*is_over_flow) |= DecimalV3Cast::round<int128_t, int128_t, int128_t, rule, false, true>(
-                lv, get_scale_factor<int128_t>(-scale_diff), res);
+        (*is_over_flow) |= DecimalV3Cast::round<CppType, CppType, CppType, rule, false, true>(
+                lv, get_scale_factor<CppType>(-scale_diff), res);
         if (keep_scale) {
-            int128_t new_res;
-            (*is_over_flow) |= DecimalV3Cast::round<int128_t, int128_t, int128_t, rule, true, true>(
-                    *res, get_scale_factor<int128_t>(-scale_diff), &new_res);
+            CppType new_res;
+            (*is_over_flow) |= DecimalV3Cast::round<CppType, CppType, CppType, rule, true, true>(
+                    *res, get_scale_factor<CppType>(-scale_diff), &new_res);
             *res = new_res;
         } else if (target_scale < 0) {
             // E.g. round(13.14, -1), 13.14 --(scale down by 3)--> 1e1 --(scale up by 1)--> 10
-            int128_t new_res;
-            (*is_over_flow) |= DecimalV3Cast::round<int128_t, int128_t, int128_t, rule, true, true>(
-                    *res, get_scale_factor<int128_t>(-target_scale), &new_res);
+            CppType new_res;
+            (*is_over_flow) |= DecimalV3Cast::round<CppType, CppType, CppType, rule, true, true>(
+                    *res, get_scale_factor<CppType>(-target_scale), &new_res);
             *res = new_res;
         }
     } else {
@@ -838,8 +838,9 @@ void MathFunctions::decimal_round(const int128_t& lv, const int32_t& original_sc
     }
 }
 
-template <DecimalRoundRule rule>
+template <LogicalType Type, DecimalRoundRule rule>
 StatusOr<ColumnPtr> MathFunctions::decimal_round(FunctionContext* context, const Columns& columns) {
+    using CppType = RunTimeCppType<Type>;
     const auto& type = context->get_return_type();
 
     ColumnPtr c0 = columns[0];
@@ -871,18 +872,18 @@ StatusOr<ColumnPtr> MathFunctions::decimal_round(FunctionContext* context, const
     c0 = FunctionHelper::get_data_column_of_nullable(c0);
     c1 = FunctionHelper::get_data_column_of_nullable(c1);
 
-    MutableColumnPtr res = RunTimeColumnType<TYPE_DECIMAL128>::create(type.precision, type.scale);
+    MutableColumnPtr res = RunTimeColumnType<Type>::create(type.precision, type.scale);
     res->resize_uninitialized(size);
 
-    const int32_t original_scale = ColumnHelper::cast_to_raw<TYPE_DECIMAL128>(c0)->scale();
+    const int32_t original_scale = ColumnHelper::cast_to_raw<Type>(c0)->scale();
 
-    auto* res_col = ColumnHelper::cast_to_raw<TYPE_DECIMAL128>(res.get());
-    auto* c0_col = ColumnHelper::cast_to_raw<TYPE_DECIMAL128>(c0);
+    auto* res_col = ColumnHelper::cast_to_raw<Type>(res.get());
+    auto* c0_col = ColumnHelper::cast_to_raw<Type>(c0);
     auto* c1_col = ColumnHelper::cast_to_raw<TYPE_INT>(c1);
 
-    const int128_t* raw_c0 = c0_col->get_data().data();
+    const CppType* raw_c0 = c0_col->get_data().data();
     const int32_t* raw_c1 = c1_col->get_data().data();
-    int128_t* raw_res = res_col->get_data().data();
+    CppType* raw_res = res_col->get_data().data();
     auto& null_data = null_flags->get_data();
     uint8_t* raw_null_flags = null_data.data();
 
@@ -935,7 +936,7 @@ StatusOr<ColumnPtr> MathFunctions::decimal_round(FunctionContext* context, const
 }
 
 StatusOr<ColumnPtr> MathFunctions::truncate_decimal128(FunctionContext* context, const Columns& columns) {
-    return decimal_round<DecimalRoundRule::ROUND_TRUNCATE>(context, columns);
+    return decimal_round<TYPE_DECIMAL128, DecimalRoundRule::ROUND_TRUNCATE>(context, columns);
 }
 
 StatusOr<ColumnPtr> MathFunctions::round_decimal128(FunctionContext* context, const Columns& columns) {
@@ -943,11 +944,27 @@ StatusOr<ColumnPtr> MathFunctions::round_decimal128(FunctionContext* context, co
     Columns new_columns;
     new_columns.push_back(columns[0]);
     new_columns.push_back(ColumnHelper::create_const_column<LogicalType::TYPE_INT>(0, columns[0]->size()));
-    return decimal_round<DecimalRoundRule::ROUND_HALF_UP>(context, new_columns);
+    return decimal_round<TYPE_DECIMAL128, DecimalRoundRule::ROUND_HALF_UP>(context, new_columns);
 }
 
 StatusOr<ColumnPtr> MathFunctions::round_up_to_decimal128(FunctionContext* context, const Columns& columns) {
-    return decimal_round<DecimalRoundRule::ROUND_HALF_UP>(context, columns);
+    return decimal_round<TYPE_DECIMAL128, DecimalRoundRule::ROUND_HALF_UP>(context, columns);
+}
+
+StatusOr<ColumnPtr> MathFunctions::truncate_decimal256(FunctionContext* context, const Columns& columns) {
+    return decimal_round<TYPE_DECIMAL256, DecimalRoundRule::ROUND_TRUNCATE>(context, columns);
+}
+
+StatusOr<ColumnPtr> MathFunctions::round_decimal256(FunctionContext* context, const Columns& columns) {
+    DCHECK_EQ(columns.size(), 1);
+    Columns new_columns;
+    new_columns.push_back(columns[0]);
+    new_columns.push_back(ColumnHelper::create_const_column<LogicalType::TYPE_INT>(0, columns[0]->size()));
+    return decimal_round<TYPE_DECIMAL256, DecimalRoundRule::ROUND_HALF_UP>(context, new_columns);
+}
+
+StatusOr<ColumnPtr> MathFunctions::round_up_to_decimal256(FunctionContext* context, const Columns& columns) {
+    return decimal_round<TYPE_DECIMAL256, DecimalRoundRule::ROUND_HALF_UP>(context, columns);
 }
 
 StatusOr<ColumnPtr> MathFunctions::conv_int(FunctionContext* context, const Columns& columns) {
