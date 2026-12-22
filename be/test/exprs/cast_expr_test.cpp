@@ -2036,8 +2036,8 @@ TEST_F(VectorizedCastExprTest, negativeTimeToInt) {
         auto d = ColumnHelper::cast_to<TYPE_INT>(ptr);
         ASSERT_EQ(2, d->size());
 
-        ASSERT_EQ(-212102, d->immutable_data()[0]);
-        ASSERT_EQ(-212102, d->immutable_data()[1]);
+        ASSERT_EQ(-212102, d->get_data()[0]);
+        ASSERT_EQ(-212102, d->get_data()[1]);
     }
 }
 
