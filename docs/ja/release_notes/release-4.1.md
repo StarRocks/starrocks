@@ -4,7 +4,7 @@ description: "StarRocks 4.1 リリースノート：マルチテナントのレ�
 products: [oss]
 ---
 
-# StarRocks バージョン 4.1 \{#starrocks-version-41}
+# StarRocks バージョン 4.1
 
 :::danger
 **コンテナイメージの問題（v4.1.0）**
