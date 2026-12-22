@@ -27,17 +27,19 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Plans the row count of an Iceberg scan from the table version's own metadata, counted over the partitions of a
- * background summary or over the manifests of the manifest list ({@code enable_iceberg_metadata_count}), even when
- * the table has ANALYZE statistics, and takes from ANALYZE only what the count cannot measure: the value distribution
- * (NDV, histogram, average size).
+ * Plans the row count of an external table scan from the table version's own metadata when its connector counts it
+ * ({@link com.starrocks.connector.ConnectorMetadata#metadataCount}: Iceberg, Paimon and Delta Lake, over the partitions
+ * of a background summary or, for Iceberg, over the manifests of the manifest list and, for Paimon, the snapshot's
+ * record count), even when the table has ANALYZE statistics, and takes from ANALYZE only what the count cannot
+ * measure: the value distribution (NDV, histogram, average size). An Iceberg scan still honors the session variable
+ * {@code enable_iceberg_metadata_count}.
  * <p>
  * The count describes the version being read and owns each partition conjunct it reports applied; every other
  * conjunct is left whole to the optimizer, so none is applied twice. A count over whole manifests that leaves a
  * partition conjunct to the optimizer goes to the per-partition ANALYZE rows of {@link AnalyzeScanStatsPolicy}.
  * <p>
- * Everything else follows {@link AnalyzeScanStatsPolicy}: tables other than Iceberg, incremental reads, the
- * statistics blacklist, a scan with no count (the switch off, a limit, no snapshot, a failed count), and a
+ * Everything else follows {@link AnalyzeScanStatsPolicy}: incremental reads, the statistics blacklist, a scan with no
+ * count (a connector that does not count, the Iceberg switch off, a limit, no snapshot, a failed count), and a
  * single-table query with {@code disable_table_stats_from_metadata_for_single_table} when the count does not come
  * from the partition summary.
  */
@@ -47,8 +49,10 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
     @Override
     public ScanStatsResult estimate(ScanStatsRequest request, ScanStatsSources sources, boolean metadataBlocked) {
         ScanStatsSwitches switches = ScanStatsSwitches.read(request, metadataBlocked);
-        if (request.table().isIcebergTable() && !switches.incrementalRead() && !switches.metadataBlocked()
-                && ScanStatsSwitches.metadataCountEnabled(request)) {
+        // the connector decides whether it counts: one that does not answers null. The Iceberg-only session variable
+        // still turns the count off for Iceberg scans.
+        if (!switches.incrementalRead() && !switches.metadataBlocked()
+                && (!request.table().isIcebergTable() || ScanStatsSwitches.metadataCountEnabled(request))) {
             Statistics count = sources.metadataCount(request);
             // a single-table query that keeps the default statistics without metadata takes the count only from the
             // partition summary, which costs nothing to read once it is built

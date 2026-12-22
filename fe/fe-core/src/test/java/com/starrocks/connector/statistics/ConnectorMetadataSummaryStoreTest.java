@@ -71,6 +71,42 @@ public class ConnectorMetadataSummaryStoreTest {
     }
 
     @Test
+    public void testLookupStandsInByLineage() {
+        Summary summary = new Summary(3, 10);
+        store.buildNow("t1", "t1", previous -> summary);
+        int[] asked = new int[1];
+        SummaryLineage lineage = (kept, version) -> {
+            asked[0]++;
+            return version > kept && version <= kept + 2 ? (int) (version - kept) : -1;
+        };
+        ConnectorMetadataSummaryStore.Lookup exact = store.lookup("t1", 3, lineage);
+        assertSame(summary, exact.summary());
+        assertTrue(!exact.stale());
+        assertEquals(0, asked[0]);
+        ConnectorMetadataSummaryStore.Lookup stale = store.lookup("t1", 5, lineage);
+        assertSame(summary, stale.summary());
+        assertEquals(2, stale.commitsBehind());
+        assertNull(store.lookup("t1", 6, lineage));
+        assertNull(store.lookup("t1", 2, SummaryLineage.NONE));
+        // asked again by every lookup: a version number may be committed again after a rollback
+        store.lookup("t1", 5, lineage);
+        store.lookup("t1", 6, lineage);
+        assertEquals(4, asked[0]);
+        // the lineage of a table whose commits are not read: by the version numbers alone
+        SummaryLineage behind = SummaryLineage.versionsBehind();
+        assertEquals(2, store.lookup("t1", 5, behind).commitsBehind());
+        assertEquals(SummaryLineage.MAX_VERSIONS_BEHIND,
+                store.lookup("t1", 3 + SummaryLineage.MAX_VERSIONS_BEHIND, behind).commitsBehind());
+        assertNull(store.lookup("t1", 4 + SummaryLineage.MAX_VERSIONS_BEHIND, behind));
+        assertNull(store.lookup("t1", 2, behind));
+        // a lineage that fails stands nothing in
+        assertNull(store.lookup("t1", 7, (kept, version) -> {
+            throw new IllegalStateException("log unreadable");
+        }));
+        assertNull(store.lookup("t2", 3, lineage));
+    }
+
+    @Test
     public void testLeastRecentlyUsedDroppedPastTheMemoryBudget() throws InterruptedException {
         limitBytes(25);
         store.buildNow("old", "old", previous -> new Summary(1, 10));

@@ -267,7 +267,7 @@ public class IcebergMetadataCountTest {
         table.newFastAppend().appendFile(file(spec, "tenant=3", 4)).commit();
         Snapshot appended = table.currentSnapshot();
         // only appended to: the summary stands in, one snapshot behind
-        assertEquals(1, IcebergMetadataCount.snapshotsBehind(table, summary, appended));
+        assertEquals(1, IcebergMetadataCount.snapshotsBehind(table, summary.snapshotId, appended));
         IcebergTable icebergTable = icebergTable(table, "stale", Set.of("tenant"));
         // its tenant values miss tenant=3: no NDV is reported from it, unlike from the summary of the snapshot
         Statistics all = count(icebergTable, null);
@@ -291,16 +291,16 @@ public class IcebergMetadataCountTest {
         // a rewrite keeps the rows: still stands in
         DataFile rewritten = file(spec, "tenant=1", 7);
         table.newRewrite().rewriteFiles(Set.of(first), Set.of(rewritten)).commit();
-        assertEquals(2, IcebergMetadataCount.snapshotsBehind(table, summary, table.currentSnapshot()));
+        assertEquals(2, IcebergMetadataCount.snapshotsBehind(table, summary.snapshotId, table.currentSnapshot()));
         // a delete may remove rows the summary counts
         table.newDelete().deleteFile(rewritten).commit();
-        assertEquals(-1, IcebergMetadataCount.snapshotsBehind(table, summary, table.currentSnapshot()));
+        assertEquals(-1, IcebergMetadataCount.snapshotsBehind(table, summary.snapshotId, table.currentSnapshot()));
         // nor for a snapshot before the summary's
         table.manageSnapshots().rollbackTo(built).commit();
         table.newFastAppend().appendFile(file(spec, "tenant=4", 1)).commit();
         IcebergPartitionSummary later = buildNow("stale", table);
-        assertEquals(-1, IcebergMetadataCount.snapshotsBehind(table, later, appended));
-        assertEquals(-1, IcebergMetadataCount.snapshotsBehind(table, later, table.snapshot(built)));
+        assertEquals(-1, IcebergMetadataCount.snapshotsBehind(table, later.snapshotId, appended));
+        assertEquals(-1, IcebergMetadataCount.snapshotsBehind(table, later.snapshotId, table.snapshot(built)));
     }
 
     @Test

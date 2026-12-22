@@ -205,7 +205,8 @@ public final class PaimonPartitionPredicates {
         };
     }
 
-    private static ConstantOperator toConstant(DataType type, Object value) {
+    // The value of a partition field of `type` as a constant; null for a NULL value or a type that does not bind.
+    static ConstantOperator toConstant(DataType type, Object value) {
         if (value == null || !bindable(type)) {
             return null;
         }

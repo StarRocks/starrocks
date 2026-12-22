@@ -375,6 +375,21 @@ public class HybridScanStatsPolicyTest {
     }
 
     @Test
+    public void testAnyConnectorCountTaken() {
+        // not an Iceberg table: the count is taken whenever its connector answers one (Paimon, Delta Lake)
+        ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(3));
+        ScanStatsRequest request = request(false, eq);
+        FakeSources sources = new FakeSources(metadata(true));
+        sources.count = Statistics.buildFrom(metadata(true, List.of(eq))).setOutputRowCount(700).build();
+        ScanStatsResult result = estimate(request, sources);
+        assertEquals(700, result.scanStatistics().getOutputRowCount(), 0.001);
+        assertEquals(List.of(eq), result.scanStatistics().getAppliedConjuncts());
+        // no count (a Delta table without a summary): the analyze policy, as before
+        sources.count = null;
+        assertNotEquals(700, estimate(request, sources).scanStatistics().getOutputRowCount(), 0.001);
+    }
+
+    @Test
     public void testZeroBudgetDoesNotPrepareFileSource() {
         Config.external_scan_stats_planning_budget_ms = 0;
         ScanStatsSources sources = Mockito.mock(ScanStatsSources.class);
@@ -426,7 +441,8 @@ public class HybridScanStatsPolicyTest {
         sources.count = metadata(true);
         Histogram hybrid = estimate(request(true), sources).scanStatistics().getColumnStatistic(C1).getHistogram();
         assertEquals(4500L, hybrid.getMCV().get("3"));
-        // the ANALYZE row count of a table without file-level metadata
+        // the ANALYZE row count of a table whose connector does not count
+        sources.count = null;
         Histogram analyze = estimate(request(false), sources).scanStatistics().getColumnStatistic(C1).getHistogram();
         assertEquals(90L, analyze.getMCV().get("3"));
     }
