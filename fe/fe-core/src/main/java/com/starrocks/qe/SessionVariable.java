@@ -4539,6 +4539,20 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         resourceGroupId = caller.resourceGroupId;
     }
 
+    public void copyDataCachePolicyFrom(SessionVariable caller) {
+        enableScanDataCache = caller.enableScanDataCache;
+        enablePopulateDataCache = caller.enablePopulateDataCache;
+        dataCachePopulateMode = caller.dataCachePopulateMode;
+        enableDataCacheAsyncPopulateMode = caller.enableDataCacheAsyncPopulateMode;
+        enableDataCacheIOAdaptor = caller.enableDataCacheIOAdaptor;
+        datacacheEvictProbability = caller.datacacheEvictProbability;
+        datacachePriority = caller.datacachePriority;
+        datacacheTTLSeconds = caller.datacacheTTLSeconds;
+        enableDataCacheSharing = caller.enableDataCacheSharing;
+        datacacheSharingWorkPeriod = caller.datacacheSharingWorkPeriod;
+        hdfsBackendSelectorCacheReplicaNum = caller.hdfsBackendSelectorCacheReplicaNum;
+    }
+
     public int getQueryTimeoutS() {
         return queryTimeoutS;
     }
