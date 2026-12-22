@@ -571,6 +571,13 @@ CONF_mBool(chaos_test_enable_random_compaction_strategy, "false");
 
 CONF_Bool(enable_check_string_lengths, "true");
 
+// Whether a load rejects a row whose CHAR value holds a byte other than NUL after a NUL byte, such as 'b\0x'. A CHAR
+// value ends at its first NUL. When false, the load keeps the bytes before the first NUL and drops the others. NUL bytes
+// alone after the first NUL are accepted and dropped either way. Covers the loads that write through the table sink
+// (INSERT, Stream Load, Broker Load, Routine Load, FILES() and pipes), not Spark Load. The sink reads the value once per
+// chunk, so a change applies to the chunks validated after it, including chunks of loads that are running.
+CONF_mBool(enable_check_char_bytes_after_nul, "false");
+
 // Max row source mask memory bytes, default is 200M.
 // Should be smaller than compaction_mem_limit.
 // When the row source mask buffer exceeds this, it will be persisted to a temporary file on the disk.
