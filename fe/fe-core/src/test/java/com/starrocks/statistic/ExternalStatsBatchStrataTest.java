@@ -171,11 +171,11 @@ public class ExternalStatsBatchStrataTest extends PlanTestNoneDBBase {
     public void testNoBatchingAcrossPartitionSpecs() {
         // After partition evolution an older spec's partitions overlap the newer ones', which a CASE over their
         // predicates cannot split row by row: every partition keeps its own query.
-        Assertions.assertFalse(ExternalFullStatisticsCollectJob.partitionsSafeToBatch(
+        Assertions.assertFalse(IcebergStatsCollectTraits.partitionsSafeToBatch(
                 (IcebergTable) table("partitioned_transforms_db", "t0_date_month_identity_evolution")));
-        Assertions.assertTrue(ExternalFullStatisticsCollectJob.partitionsSafeToBatch(
+        Assertions.assertTrue(IcebergStatsCollectTraits.partitionsSafeToBatch(
                 (IcebergTable) table("partitioned_transforms_db", "t0_month")));
-        Assertions.assertTrue(ExternalFullStatisticsCollectJob.partitionsSafeToBatch(
+        Assertions.assertTrue(IcebergStatsCollectTraits.partitionsSafeToBatch(
                 (IcebergTable) table("partitioned_db", "t1")));
     }
 

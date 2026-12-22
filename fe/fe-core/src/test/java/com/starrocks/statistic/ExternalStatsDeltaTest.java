@@ -168,12 +168,12 @@ public class ExternalStatsDeltaTest extends PlanTestNoneDBBase {
                 new Database(1, "delta_db"), deltaTable(), List.of("t0"), List.of("id"), List.of(IntegerType.INT),
                 StatsConstants.AnalyzeType.FULL, StatsConstants.ScheduleType.ONCE, Maps.newHashMap()) {
             @Override
-            protected Long expectedDeltaSnapshotVersion() {
+            protected Long expectedSnapshotVersion() {
                 return 1L;
             }
 
             @Override
-            protected Long currentDeltaSnapshotVersion() {
+            protected Long currentSnapshotVersion() {
                 return 2L;
             }
         };
