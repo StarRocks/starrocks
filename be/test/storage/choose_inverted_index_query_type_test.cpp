@@ -32,7 +32,7 @@ TEST(ChooseInvertedIndexQueryTypeTest, all_branches) {
     EXPECT_FALSE(choose_inverted_index_query_type(true, false, IGN, "中_文").has_value());
     EXPECT_FALSE(choose_inverted_index_query_type(true, false, IGN, "a_b%c").has_value());
 
-    // LIKE's escape character: '\\%' is a literal '%', which the index would read as a wildcard
+    // LIKE's escape character: '\%' is a literal '%', which the index would read as a wildcard
     EXPECT_FALSE(choose_inverted_index_query_type(true, false, IGN, "%50\\%%").has_value());
     EXPECT_FALSE(choose_inverted_index_query_type(true, false, IGN, "back\\\\slash").has_value());
     EXPECT_FALSE(choose_inverted_index_query_type(true, false, IGN, "a\\b").has_value());
