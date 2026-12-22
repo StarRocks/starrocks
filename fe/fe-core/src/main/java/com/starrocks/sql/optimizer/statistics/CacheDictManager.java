@@ -629,31 +629,29 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
         }
         long tableId = table.getId();
         Long tableVersionTime = null;
-        List<ColumnIdentifier> toRemove = new ArrayList<>();
-        for (Map.Entry<ColumnIdentifier, CompletableFuture<Optional<ColumnDict>>> entry :
-                dictStatistics.asMap().entrySet()) {
-            if (entry.getKey().getTableId() != tableId) {
+        // Looked up by the table's own columns, so a publish costs O(columns) whatever else the cache holds. JSON
+        // subfield dicts are not looked up: every load drops them anyway (removeGlobalDictForJson).
+        for (Column column : table.getFullSchema()) {
+            ColumnIdentifier columnIdentifier = new ColumnIdentifier(tableId, column.getColumnId());
+            CompletableFuture<Optional<ColumnDict>> future = dictStatistics.getIfPresent(columnIdentifier);
+            if (future == null) {
                 continue;
             }
-            CompletableFuture<Optional<ColumnDict>> future = entry.getValue();
+            boolean collectedBeforeTheLoad;
             if (future.isDone()) {
                 Optional<ColumnDict> dict = future.isCompletedExceptionally() ? Optional.empty() : future.join();
-                if (dict.isPresent() && dict.get().getVersion() >= versionTime) {
-                    toRemove.add(entry.getKey());
-                }
+                collectedBeforeTheLoad = dict.isPresent() && dict.get().getVersion() >= versionTime;
             } else {
                 if (tableVersionTime == null) {
                     tableVersionTime = table.getGlobalDictVersionTime();
                 }
-                if (versionTime <= tableVersionTime) {
-                    toRemove.add(entry.getKey());
-                }
+                collectedBeforeTheLoad = versionTime <= tableVersionTime;
             }
-        }
-        for (ColumnIdentifier column : toRemove) {
-            LOG.info("remove dict for table:{} column:{} because a load committed at {} became visible after it " +
-                    "was collected", tableId, column.getColumnName(), versionTime);
-            dictStatistics.synchronous().invalidate(column);
+            if (collectedBeforeTheLoad) {
+                LOG.info("remove dict for table:{} column:{} because a load committed at {} became visible after " +
+                        "it was collected", tableId, column.getColumnId(), versionTime);
+                dictStatistics.synchronous().invalidate(columnIdentifier);
+            }
         }
     }
 

@@ -181,6 +181,34 @@ public class OlapTableTxnLogApplierGlobalDictTest {
     }
 
     @Test
+    public void testAFollowerReplayingAnOutOfOrderLoadDropsItsOwnDict() throws Exception {
+        // Every FE collects its own dicts; a follower or observer applies a load when it replays the VISIBLE record,
+        // in the leader's visibility order, through the same applier.
+        GlobalTransactionMgr transactionMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+        transactionMgr.addDatabaseTransactionMgr(DB_ID);
+        replayPublish(transactionMgr, P2, 2000L);
+        cacheDictCollectedAt(table.getGlobalDictVersionTime());
+
+        replayPublish(transactionMgr, P1, 1000L);
+        Assertions.assertEquals(PhysicalPartition.PARTITION_INIT_VERSION + 1, physicalPartition(P1).getVisibleVersion());
+        Assertions.assertFalse(cache().asMap().containsKey(column()));
+    }
+
+    private void replayPublish(GlobalTransactionMgr transactionMgr, long partitionId, long commitTime) {
+        PhysicalPartition partition = physicalPartition(partitionId);
+        long txnId = nextTxnId++;
+        TransactionState state = new TransactionState(DB_ID, Lists.newArrayList(TABLE_ID), txnId, "label-" + txnId,
+                null, TransactionState.LoadJobSourceType.BACKEND_STREAMING, null, 0, 60_000);
+        state.setTransactionStatus(TransactionStatus.VISIBLE);
+        state.setFinishTime(System.currentTimeMillis());
+        TableCommitInfo tableCommitInfo = new TableCommitInfo(TABLE_ID);
+        tableCommitInfo.addPartitionCommitInfo(
+                new PartitionCommitInfo(partition.getId(), partition.getVisibleVersion() + 1, commitTime));
+        state.putIdToTableCommitInfo(TABLE_ID, tableCommitInfo);
+        transactionMgr.replayUpsertTransactionState(state);
+    }
+
+    @Test
     public void testOtherTablesKeepTheirDicts() {
         publish(P2, 2000L);
         ColumnIdentifier otherTable = new ColumnIdentifier(TABLE_ID + 100, c1.getColumnId());
