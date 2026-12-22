@@ -55,7 +55,6 @@ using paimon_global_index::valid_btree_metadata;
 
 constexpr int32_t kProtocolVersion = 6;
 constexpr size_t kMaxRequestBytes = 64 * 1024;
-// Cumulative UTF-8 budget for column names and, in v5 only, the table path.
 constexpr size_t kMaxRequestNameBytes = 96 * 1024;
 constexpr size_t kMaxTaskPayloadBytes = 1024 * 1024;
 constexpr std::string_view kIndexResultColumn = "index_result";
@@ -374,7 +373,6 @@ void PaimonGlobalIndexScanner::do_close(RuntimeState*) noexcept {
     _memory_pool.reset();
     _operation.reset();
     _request = nullptr;
-    _legacy_request.reset();
 }
 
 void PaimonGlobalIndexScanner::do_update_counter(HdfsScannerProfile* profile) {
@@ -400,99 +398,23 @@ int64_t PaimonGlobalIndexScanner::estimated_mem_usage() const {
     return _memory_pool == nullptr ? 0 : static_cast<int64_t>(_memory_pool->MaxMemoryUsage());
 }
 
-// v5 FEs send a scalar request on each shard. Normalize only the envelope and bindings;
-// the predicate stays in the scanner's document and shares the v6 scalar evaluator.
-static Status decode_legacy_request(const TPaimonGlobalIndexScanRange& range, TPaimonGlobalIndexRequest* request,
-                                    rapidjson::Document* predicate) {
-    if (!range.__isset.deprecated_protocol_version || range.deprecated_protocol_version != 5 ||
-        !range.__isset.deprecated_query_json || range.deprecated_query_json.size() > kMaxRequestBytes ||
-        !range.__isset.deprecated_table_path || range.deprecated_table_path.empty() ||
-        range.deprecated_table_path.size() > kMaxRequestNameBytes || !range.__isset.deprecated_snapshot_id ||
-        range.deprecated_snapshot_id < 0) {
-        return Status::InvalidArgument("Missing or unsupported Paimon Global Index v5 request");
-    }
-
-    rapidjson::Document doc;
-    const auto& json = range.deprecated_query_json;
-    if (doc.Parse<rapidjson::kParseIterativeFlag>(json.data(), json.size()).HasParseError() || !doc.IsObject()) {
-        return Status::InvalidArgument("Invalid Paimon Global Index v5 JSON");
-    }
-    auto matches = [](const rapidjson::Value& value, std::string_view expected) {
-        return value.IsString() && std::string_view(value.GetString(), value.GetStringLength()) == expected;
-    };
-    if (!doc.HasMember("version") || !doc["version"].IsInt() || doc["version"].GetInt() != 5 ||
-        !doc.HasMember("snapshotId") || !doc["snapshotId"].IsInt64() ||
-        doc["snapshotId"].GetInt64() != range.deprecated_snapshot_id || !doc.HasMember("tablePath") ||
-        !matches(doc["tablePath"], range.deprecated_table_path) || !doc.HasMember("branch") ||
-        !matches(doc["branch"], "main") || !doc.HasMember("schemaId") || !doc["schemaId"].IsInt64() ||
-        doc["schemaId"].GetInt64() < 0 || !doc.HasMember("schemaTimeMillis") || !doc["schemaTimeMillis"].IsInt64() ||
-        doc["schemaTimeMillis"].GetInt64() < 0 || !doc.HasMember("resultBytesLimit") ||
-        !doc["resultBytesLimit"].IsInt64() || !doc.HasMember("predicate") || !doc["predicate"].IsObject() ||
-        !doc.HasMember("indexes") || !doc["indexes"].IsObject()) {
-        return Status::InvalidArgument("Inconsistent Paimon Global Index v5 request");
-    }
-
-    std::map<int32_t, std::string> types;
-    for (const auto& file : range.index_files) {
-        if (!file.__isset.field_id || !file.__isset.deprecated_field_type ||
-            arrow_key_format(file.deprecated_field_type) == nullptr) {
-            return Status::InvalidArgument("Invalid Paimon Global Index v5 key type");
-        }
-        auto [it, inserted] = types.emplace(file.field_id, file.deprecated_field_type);
-        if (!inserted && it->second != file.deprecated_field_type) {
-            return Status::InvalidArgument("Conflicting Paimon Global Index v5 key types");
-        }
-    }
-
-    std::map<std::string, TPaimonGlobalIndexFieldBinding> indexes;
-    for (const auto& member : doc["indexes"].GetObject()) {
-        const auto& value = member.value;
-        if (!value.IsObject() || !value.HasMember("provider") || !matches(value["provider"], "btree") ||
-            !value.HasMember("fieldId") || !value["fieldId"].IsInt()) {
-            return Status::InvalidArgument("Invalid Paimon Global Index v5 field binding");
-        }
-        int32_t id = value["fieldId"].GetInt();
-        auto type = types.find(id);
-        auto [it, inserted] = indexes.try_emplace(std::string(member.name.GetString(), member.name.GetStringLength()));
-        if (!inserted || type == types.end()) {
-            return Status::InvalidArgument("Duplicate or unbound Paimon Global Index v5 field");
-        }
-        it->second.__set_field_id(id);
-        it->second.__set_field_type(type->second);
-    }
-    request->__set_version(kProtocolVersion);
-    request->__set_kind(TPaimonGlobalIndexRequestKind::SCALAR);
-    request->__set_result_bytes_limit(doc["resultBytesLimit"].GetInt64());
-    request->__set_indexes(indexes);
-    // Move the predicate and its allocator together, without a JSON round trip.
-    rapidjson::Value root;
-    root.Swap(doc["predicate"]);
-    static_cast<rapidjson::Value&>(doc).Swap(root);
-    predicate->Swap(doc);
-    return Status::OK();
-}
-
 Status PaimonGlobalIndexScanner::_parse_request() {
     const auto& range = _scanner_ctx->scan_range->paimon_global_index_scan_range;
     const auto* node_request = _scanner_ctx->table_specific.paimon_global_index_request;
-    std::unique_ptr<TPaimonGlobalIndexRequest> legacy;
-    if (node_request == nullptr) {
-        legacy = std::make_unique<TPaimonGlobalIndexRequest>();
-    }
-    RETURN_IF_ERROR(
-            _parse_request(range, node_request, &_predicate, &_ann_is_diskann, &_decoded_query_vector, legacy.get()));
-    _legacy_request = std::move(legacy);
-    _request = node_request != nullptr ? node_request : _legacy_request.get();
+    RETURN_IF_ERROR(_parse_request(range, node_request, &_predicate, &_ann_is_diskann, &_decoded_query_vector));
+    _request = node_request;
     return Status::OK();
 }
 
 Status PaimonGlobalIndexScanner::_parse_request(const TPaimonGlobalIndexScanRange& scan_range,
                                                 const TPaimonGlobalIndexRequest* request_ptr,
                                                 rapidjson::Document* predicate, bool* ann_is_diskann,
-                                                std::vector<float>* decoded_query_vector,
-                                                TPaimonGlobalIndexRequest* legacy_request) {
+                                                std::vector<float>* decoded_query_vector) {
     if (ann_is_diskann != nullptr) *ann_is_diskann = false;
     if (decoded_query_vector != nullptr) decoded_query_vector->clear();
+    if (request_ptr == nullptr) {
+        return Status::InvalidArgument("Missing Paimon Global Index node request");
+    }
     if (!scan_range.__isset.shard_id || !scan_range.__isset.range_from || !scan_range.__isset.range_to ||
         !scan_range.__isset.index_files || scan_range.index_files.empty()) {
         return Status::InvalidArgument("Incomplete Paimon Global Index scan range");
@@ -505,13 +427,6 @@ Status PaimonGlobalIndexScanner::_parse_request(const TPaimonGlobalIndexScanRang
     }
     if (scan_range.index_files.size() > 65536) {
         return Status::InvalidArgument("Oversized Paimon Global Index task");
-    }
-    // Never try the legacy decoder for a malformed node-level request.
-    const bool legacy = request_ptr == nullptr;
-    if (legacy) {
-        if (legacy_request == nullptr) return Status::InvalidArgument("Missing Paimon Global Index node request");
-        RETURN_IF_ERROR(decode_legacy_request(scan_range, legacy_request, predicate));
-        request_ptr = legacy_request;
     }
     const auto& request = *request_ptr;
     if (!request.__isset.version || request.version != kProtocolVersion) {
@@ -526,7 +441,7 @@ Status PaimonGlobalIndexScanner::_parse_request(const TPaimonGlobalIndexScanRang
         return Status::InvalidArgument("Invalid Paimon Global Index result limit");
     }
 
-    size_t remaining_name_bytes = kMaxRequestNameBytes - (legacy ? scan_range.deprecated_table_path.size() : 0);
+    size_t remaining_name_bytes = kMaxRequestNameBytes;
     const bool ann = is_ann_request(request);
     if (!ann && (request.kind != TPaimonGlobalIndexRequestKind::SCALAR || request.__isset.vector)) {
         return Status::InvalidArgument("Invalid Paimon scalar Global Index request kind");
@@ -560,9 +475,9 @@ Status PaimonGlobalIndexScanner::_parse_request(const TPaimonGlobalIndexScanRang
     if (!request.__isset.indexes || request.indexes.empty() || request.indexes.size() > 4096) {
         return Status::InvalidArgument("Invalid Paimon scalar Global Index request");
     }
-    if (!legacy && (!request.__isset.predicate_json || request.predicate_json.size() > kMaxRequestBytes ||
-                    predicate->Parse(request.predicate_json.data(), request.predicate_json.size()).HasParseError() ||
-                    !predicate->IsObject())) {
+    if (!request.__isset.predicate_json || request.predicate_json.size() > kMaxRequestBytes ||
+        predicate->Parse(request.predicate_json.data(), request.predicate_json.size()).HasParseError() ||
+        !predicate->IsObject()) {
         return Status::InvalidArgument("Invalid Paimon Global Index predicate JSON");
     }
     std::set<int32_t> bound_fields;
@@ -577,7 +492,7 @@ Status PaimonGlobalIndexScanner::_parse_request(const TPaimonGlobalIndexScanRang
             return Status::InvalidArgument("ANN vector and scalar fields must be distinct");
         }
     }
-    size_t payload_bytes = 128 + (legacy ? scan_range.deprecated_query_json.size() : 0);
+    size_t payload_bytes = 128;
     std::set<int32_t> fields;
     const size_t scalar_start = ann ? 1 : 0;
     if (scalar_start != 0) {
@@ -595,7 +510,6 @@ Status PaimonGlobalIndexScanner::_parse_request(const TPaimonGlobalIndexScanRang
             return Status::InvalidArgument("Invalid Paimon Global Index file descriptor");
         }
         payload_bytes += file.path.size() + file.metadata.size() + 128;
-        if (legacy) payload_bytes += file.deprecated_field_type.size();
         if (payload_bytes > kMaxTaskPayloadBytes) {
             return Status::InvalidArgument("Oversized Paimon Global Index task");
         }

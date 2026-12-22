@@ -15,9 +15,6 @@
 #include "connector/hive/paimon/paimon_global_index_scanner.h"
 
 #include <paimon/global_index/bitmap_scored_global_index_result.h>
-#include <rapidjson/stringbuffer.h>
-#include <rapidjson/writer.h>
-#include <thrift/protocol/TBinaryProtocol.h>
 #include <thrift/protocol/TCompactProtocol.h>
 #include <thrift/transport/TBufferTransports.h>
 
@@ -58,10 +55,6 @@ public:
     static Status parse_raw(const TPaimonGlobalIndexScanRange& range, const TPaimonGlobalIndexRequest* request) {
         rapidjson::Document predicate;
         return PaimonGlobalIndexScanner::_parse_request(range, request, &predicate);
-    }
-    static Status decode_legacy(const TPaimonGlobalIndexScanRange& range, TPaimonGlobalIndexRequest* request) {
-        rapidjson::Document predicate;
-        return PaimonGlobalIndexScanner::_parse_request(range, nullptr, &predicate, nullptr, nullptr, request);
     }
     static Status reparse(PaimonGlobalIndexScanner* scanner) { return scanner->_parse_request(); }
     static bool has_reader(PaimonGlobalIndexScanner* scanner, int32_t id) { return scanner->_readers.contains(id); }
@@ -128,109 +121,6 @@ TestGlobalIndexTask valid_range() {
     range.__set_range_to(103);
     range.__set_index_files({file});
     return TestGlobalIndexTask{.range = std::move(range), .request = std::move(req)};
-}
-
-struct LegacyTableBinding {
-    std::string path = "/table";
-    int64_t snapshot_id = 7;
-    int64_t schema_id = 1;
-    int64_t schema_time_millis = 1000;
-};
-
-// The v5 JSON member names and field IDs match the 4.2.1 FE serializer.
-// Exercise the wire representation independently of the v6 node request.
-TPaimonGlobalIndexScanRange legacy_scalar_range(const TestGlobalIndexTask& task, const LegacyTableBinding& table = {}) {
-    auto range = task.range;
-    range.__set_deprecated_protocol_version(5);
-    range.__set_deprecated_table_path(table.path);
-    range.__set_deprecated_snapshot_id(table.snapshot_id);
-    rapidjson::Document json(rapidjson::kObjectType);
-    auto& allocator = json.GetAllocator();
-    json.AddMember("version", 5, allocator);
-    json.AddMember("snapshotId", table.snapshot_id, allocator);
-    json.AddMember("schemaId", table.schema_id, allocator);
-    json.AddMember("schemaTimeMillis", table.schema_time_millis, allocator);
-    json.AddMember("resultBytesLimit", task.request.result_bytes_limit, allocator);
-    json.AddMember("tablePath", rapidjson::Value(table.path.c_str(), allocator), allocator);
-    json.AddMember("branch", "main", allocator);
-    rapidjson::Document predicate;
-    predicate.Parse(task.request.predicate_json.c_str());
-    json.AddMember("predicate", rapidjson::Value(predicate, allocator), allocator);
-    rapidjson::Value indexes(rapidjson::kObjectType);
-    for (const auto& [name, binding] : task.request.indexes) {
-        rapidjson::Value value(rapidjson::kObjectType);
-        value.AddMember("fieldId", binding.field_id, allocator);
-        value.AddMember("provider", "btree", allocator);
-        indexes.AddMember(rapidjson::Value(name.c_str(), allocator), value, allocator);
-    }
-    json.AddMember("indexes", indexes, allocator);
-    rapidjson::StringBuffer buffer;
-    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
-    json.Accept(writer);
-    range.__set_deprecated_query_json(buffer.GetString());
-    for (auto& file : range.index_files) {
-        for (const auto& [name, binding] : task.request.indexes) {
-            if (binding.field_id == file.field_id) file.__set_deprecated_field_type(binding.field_type);
-        }
-    }
-    return range;
-}
-
-TEST(PaimonLegacyGlobalIndexRequestTest, ConvertsV5BinaryWireToScalarV6) {
-    auto range = legacy_scalar_range(valid_range());
-    auto buffer = std::make_shared<apache::thrift::transport::TMemoryBuffer>();
-    apache::thrift::protocol::TBinaryProtocol protocol(buffer);
-    range.write(&protocol);
-    TPaimonGlobalIndexScanRange received;
-    received.read(&protocol);
-    TPaimonGlobalIndexRequest request;
-    ASSERT_OK(PaimonGlobalIndexScannerTestAccessor::decode_legacy(received, &request));
-    EXPECT_EQ(TPaimonGlobalIndexRequestKind::SCALAR, request.kind);
-    EXPECT_EQ(6, request.version);
-    EXPECT_FALSE(request.__isset.vector);
-    EXPECT_EQ(17, request.indexes.at("k").field_id);
-    EXPECT_EQ("int", request.indexes.at("k").field_type);
-}
-
-TEST(PaimonLegacyGlobalIndexRequestTest, RejectsInvalidTableBindingEvenWhenRangeAndJsonAgree) {
-    for (const auto& table : {LegacyTableBinding{.path = ""}, LegacyTableBinding{.snapshot_id = -1},
-                              LegacyTableBinding{.schema_id = -1}, LegacyTableBinding{.schema_time_millis = -1}}) {
-        auto range = legacy_scalar_range(valid_range(), table);
-        TPaimonGlobalIndexRequest request;
-        EXPECT_TRUE(PaimonGlobalIndexScannerTestAccessor::decode_legacy(range, &request).is_invalid_argument());
-    }
-}
-
-TEST(PaimonLegacyGlobalIndexRequestTest, RejectsInvalidEnvelopeBindingsAndBudgets) {
-    std::vector<std::function<void(TPaimonGlobalIndexScanRange&)>> mutations = {
-            [](auto& r) { r.__isset.deprecated_protocol_version = false; },
-            [](auto& r) { r.__set_deprecated_protocol_version(4); },
-            [](auto& r) { r.__isset.deprecated_table_path = false; },
-            [](auto& r) { r.__set_deprecated_table_path("/other"); },
-            [](auto& r) { r.__isset.deprecated_snapshot_id = false; },
-            [](auto& r) { r.__set_deprecated_snapshot_id(99); },
-            [](auto& r) { r.__isset.deprecated_query_json = false; },
-            [](auto& r) { r.__set_deprecated_query_json("{}"); },
-            [](auto& r) { r.deprecated_query_json.append(64 * 1024, ' '); },
-            [](auto& r) { r.index_files[0].__isset.deprecated_field_type = false; },
-            [](auto& r) { r.index_files[0].__set_deprecated_field_type("float"); },
-            [](auto& r) {
-                auto extra = r.index_files[0];
-                extra.__set_deprecated_field_type("bigint");
-                r.index_files.push_back(extra);
-            },
-            [](auto& r) { r.index_files[0].path.assign(1024 * 1024, 'x'); },
-            [](auto& r) {
-                auto& json = r.deprecated_query_json;
-                json.replace(json.find("btree"), 5, "bitmap");
-            }};
-    for (size_t i = 0; i < mutations.size(); ++i) {
-        SCOPED_TRACE(i);
-        auto range = legacy_scalar_range(valid_range());
-        mutations[i](range);
-        TPaimonGlobalIndexRequest request;
-        EXPECT_TRUE(PaimonGlobalIndexScannerTestAccessor::decode_legacy(range, &request).is_invalid_argument());
-    }
 }
 
 TestGlobalIndexTask valid_ann_range() {
@@ -978,53 +868,26 @@ protected:
     PaimonGlobalIndexScanner _scanner;
 };
 
-TEST_F(PaimonGlobalIndexScannerTest, ReadsLegacyV5RequestWithoutNodeRequest) {
-    request() = legacy_scalar_range({request(), node_request()});
-    _context.table_specific.paimon_global_index_request = nullptr;
-    ASSERT_OK(_scanner.do_open(&_state));
-    ChunkPtr chunk = std::make_shared<Chunk>();
-    ASSERT_OK(next(&chunk));
-    expect_chunk_rows(chunk, {101, 102});
-    EXPECT_TRUE(next(&chunk).is_end_of_file());
-    _scanner.do_close(&_state);
-    EXPECT_FALSE(PaimonGlobalIndexScannerTestAccessor::has_resources(_scanner));
-}
-
-TEST_F(PaimonGlobalIndexScannerTest, ReadsLegacyMultipleSegmentsAndClipsToShard) {
-    ASSERT_NO_FATAL_FAILURE(add_segment(17, "k", 104, {10, 20, 10, 30}));
-    request().__set_range_from(102);
-    request().__set_range_to(105);
-    request() = legacy_scalar_range({request(), node_request()});
-    _context.table_specific.paimon_global_index_request = nullptr;
-    ASSERT_OK(_scanner.do_open(&_state));
-    ChunkPtr chunk = std::make_shared<Chunk>();
-    ASSERT_OK(next(&chunk));
-    expect_chunk_rows(chunk, {102, 104});
-}
-
-TEST_F(PaimonGlobalIndexScannerTest, EmitsLegacyEmptyBitmap) {
-    node_request().__set_predicate_json(
-            R"({"o":"b","b":"EQ","c":[{"o":"cr","t":"int","n":"k"},{"o":"co","t":"int","v":99}]})");
-    request() = legacy_scalar_range({request(), node_request()});
-    _context.table_specific.paimon_global_index_request = nullptr;
-    ASSERT_OK(_scanner.do_open(&_state));
-    ChunkPtr chunk = std::make_shared<Chunk>();
-    ASSERT_OK(next(&chunk));
-    expect_chunk_rows(chunk, {});
-}
-
-TEST_F(PaimonGlobalIndexScannerTest, RejectsInvalidNodeRequestWithoutTryingLegacy) {
-    request() = legacy_scalar_range({request(), node_request()});
+TEST_F(PaimonGlobalIndexScannerTest, RejectsInvalidNodeRequestBeforeOpeningFiles) {
     node_request().__set_version(4);
     EXPECT_TRUE(_scanner.do_open(&_state).is_invalid_argument());
     EXPECT_TRUE(_source.opened_paths.empty());
     EXPECT_FALSE(PaimonGlobalIndexScannerTestAccessor::has_resources(_scanner));
 }
 
-TEST_F(PaimonGlobalIndexScannerTest, RejectsMissingLegacyAndNodeRequests) {
+TEST_F(PaimonGlobalIndexScannerTest, RejectsV5ScanRangeWithoutNodeRequestBeforeOpeningFiles) {
+    request().__set_deprecated_protocol_version(5);
+    request().__set_deprecated_table_path("/table");
+    request().__set_deprecated_snapshot_id(7);
+    request().index_files.front().__set_deprecated_field_type("int");
+    request().__set_deprecated_query_json(
+            R"({"version":5,"snapshotId":7,"schemaId":1,"schemaTimeMillis":1000,"resultBytesLimit":1048576,)"
+            R"("tablePath":"/table","branch":"main","indexes":{"k":{"fieldId":17,"provider":"btree"}},)"
+            R"("predicate":{"o":"b","b":"EQ","c":[{"o":"cr","t":"int","n":"k"},{"o":"co","t":"int","v":10}]}})");
     _context.table_specific.paimon_global_index_request = nullptr;
     EXPECT_TRUE(_scanner.do_open(&_state).is_invalid_argument());
     EXPECT_TRUE(_source.opened_paths.empty());
+    EXPECT_FALSE(PaimonGlobalIndexScannerTestAccessor::has_resources(_scanner));
 }
 
 // Open the scalar scanner to establish its normal operation and memory lifetime,
