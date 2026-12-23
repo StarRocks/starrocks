@@ -90,15 +90,32 @@ public class NativeAccessController implements AccessController {
     @Override
     public void checkAIProviderAction(ConnectContext context, String providerName, PrivilegeType privilegeType)
             throws AccessDeniedException {
-        checkObjectTypeAction(context, privilegeType, ObjectType.AI_PROVIDER,
-                Collections.singletonList(providerName));
+        AIProvider provider = GlobalStateMgr.getCurrentState().getAIProviderMgr().getProvider(providerName);
+        if (provider == null) {
+            return;
+        }
+        checkAIProviderAction(context, provider, privilegeType);
     }
 
     @Override
     public void checkAnyActionOnAIProvider(ConnectContext context, String providerName)
             throws AccessDeniedException {
-        checkAnyActionOnObject(context, ObjectType.AI_PROVIDER,
-                Collections.singletonList(providerName));
+        AIProvider provider = GlobalStateMgr.getCurrentState().getAIProviderMgr().getProvider(providerName);
+        if (provider == null) {
+            return;
+        }
+        AuthorizationMgr manager = GlobalStateMgr.getCurrentState().getAuthorizationMgr();
+        try {
+            PrivilegeCollectionV2 collection = manager.mergePrivilegeCollection(
+                    context.getCurrentUserIdentity(), context.getGroups(), context.getCurrentRoleIds());
+            PEntryObject object = new AIProviderPEntryObject(provider.getId());
+            if (!manager.provider.searchAnyActionOnObject(ObjectType.AI_PROVIDER, object, collection)) {
+                throw new AccessDeniedException();
+            }
+        } catch (PrivilegeException e) {
+            LOG.warn("Failed to check any action on AI PROVIDER {}", provider.getName(), e);
+            throw new AccessDeniedException();
+        }
     }
 
     @Override

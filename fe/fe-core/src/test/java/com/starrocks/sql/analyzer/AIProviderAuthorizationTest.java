@@ -14,13 +14,17 @@
 
 package com.starrocks.sql.analyzer;
 
+import com.google.gson.Gson;
 import com.starrocks.authorization.AccessControlProvider;
 import com.starrocks.authorization.AccessController;
 import com.starrocks.authorization.PrivilegeBuiltinConstants;
+import com.starrocks.authorization.PrivilegeType;
+import com.starrocks.authorization.ranger.starrocks.RangerStarRocksAccessController;
 import com.starrocks.catalog.InternalCatalog;
 import com.starrocks.catalog.UserIdentity;
 import com.starrocks.common.ErrorReportException;
 import com.starrocks.common.util.CredentialMask;
+import com.starrocks.context.ai.AIProvider;
 import com.starrocks.context.ai.AIProviderType;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.DDLStmtExecutor;
@@ -33,15 +37,27 @@ import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.plan.PlanTestNoneDBBase;
 import com.starrocks.utframe.UtFrameUtils;
+import mockit.Mock;
+import mockit.MockUp;
+import org.apache.ranger.plugin.model.RangerServiceDef;
+import org.apache.ranger.plugin.policyengine.RangerAccessRequest;
+import org.apache.ranger.plugin.policyengine.RangerAccessRequestImpl;
+import org.apache.ranger.plugin.policyengine.RangerAccessResult;
+import org.apache.ranger.plugin.policyengine.RangerPolicyEngine;
+import org.apache.ranger.plugin.service.RangerBasePlugin;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
@@ -198,6 +214,151 @@ public class AIProviderAuthorizationTest extends PlanTestNoneDBBase {
             Assertions.assertTrue(descRows.stream().noneMatch(row -> row.toString().contains(SECRET_KEY)));
         }
         assertDenied("DESC AI PROVIDER " + pHidden, caller, "ANY", "AI PROVIDER " + pHidden);
+    }
+
+    @Test
+    public void testLegacyProviderNamesAndMissingProviders() throws Exception {
+        AIProviderMgr mgr = GlobalStateMgr.getCurrentState().getAIProviderMgr();
+        // Simulate persisted legacy 4.2.0 providers whose names do not match checkCommonName.
+        String legacyHyphen = "CHAT-PROD-" + NEXT_ID.incrementAndGet();
+        mgr.createProvider(legacyHyphen, AIProviderType.CHAT, Map.of(
+                "endpoint", "https://models.example.test/v1/chat/completions",
+                "model", "initial-model",
+                "api_key", SECRET_KEY), "");
+        createdProviders.add(legacyHyphen);
+        mgr.createProvider("*", AIProviderType.CHAT, Map.of(
+                "endpoint", "https://models.example.test/v1/chat/completions",
+                "model", "star-model",
+                "api_key", SECRET_KEY), "");
+        createdProviders.add("*");
+        String other = createTestProvider("other", AIProviderType.CHAT);
+
+        // User with USAGE only on an unrelated provider cannot see or manage legacy '*' or hyphenated providers.
+        executeAsRoot("GRANT USAGE ON AI PROVIDER " + other + " TO '" + user + "'");
+        Set<String> visible = showProviders("SHOW AI PROVIDERS", caller).stream()
+                .map(row -> row.get(0)).collect(Collectors.toSet());
+        Assertions.assertEquals(Set.of(other), visible);
+        assertDenied("DESC AI PROVIDER '*'", caller, "ANY", "AI PROVIDER *");
+        assertDenied("ALTER AI PROVIDER '*' SET ('model' = 'm2')", caller, "ALTER", "AI PROVIDER *");
+        assertDenied("DROP AI PROVIDER '*'", caller, "DROP", "AI PROVIDER *");
+
+        // Legacy hyphenated provider can still be granted, shown, described, altered, and dropped.
+        executeAsRoot("GRANT ALL ON AI PROVIDER '" + legacyHyphen + "' TO '" + user + "'");
+        Assertions.assertFalse(showProviders("SHOW AI PROVIDERS LIKE '" + legacyHyphen + "'", caller).isEmpty());
+        Assertions.assertFalse(showProviders("DESC AI PROVIDER '" + legacyHyphen + "'", caller).isEmpty());
+        executeAs("ALTER AI PROVIDER '" + legacyHyphen + "' SET ('model' = 'updated-legacy')", caller);
+        Assertions.assertEquals("updated-legacy", mgr.getProvider(legacyHyphen).getModel());
+        executeAs("DROP AI PROVIDER '" + legacyHyphen + "'", caller);
+        Assertions.assertNull(mgr.getProvider(legacyHyphen));
+
+        // Wildcard grant covers legacy '*' provider for management.
+        executeAsRoot("GRANT ALL ON ALL AI PROVIDERS TO '" + user + "'");
+        Assertions.assertFalse(showProviders("DESC AI PROVIDER '*'", caller).isEmpty());
+        executeAs("ALTER AI PROVIDER '*' SET ('model' = 'updated-star')", caller);
+        Assertions.assertEquals("updated-star", mgr.getProvider("*").getModel());
+        executeAs("DROP AI PROVIDER '*'", caller);
+        Assertions.assertNull(mgr.getProvider("*"));
+
+        // Missing provider names pass through authorization so execution handles IF EXISTS / not-found errors.
+        String missing = nextProviderName("missing");
+        executeAs("ALTER AI PROVIDER IF EXISTS " + missing + " SET ('model' = 'm2')", caller);
+        executeAs("DROP AI PROVIDER IF EXISTS " + missing, caller);
+        SemanticException error = Assertions.assertThrows(SemanticException.class,
+                () -> showProviders("DESC AI PROVIDER " + missing, caller));
+        Assertions.assertTrue(error.getMessage().contains("Unknown AI provider"), error.getMessage());
+    }
+
+    @Test
+    public void testRangerAccessControllerSupportsAIProviderLifecycle() throws Exception {
+        List<String> recorded = new ArrayList<>();
+        AtomicBoolean allowNonRoot = new AtomicBoolean(true);
+        new MockUp<RangerBasePlugin>() {
+            @Mock
+            void init() {
+            }
+
+            @Mock
+            RangerAccessResult isAccessAllowed(RangerAccessRequest request) {
+                recorded.add(request.getResource().getAsMap() + ":" + request.getAccessType());
+                RangerAccessResult result = new RangerAccessResult(1, "starrocks",
+                        new RangerServiceDef(), new RangerAccessRequestImpl());
+                result.setIsAllowed(allowNonRoot.get());
+                return result;
+            }
+        };
+
+        RangerStarRocksAccessController ranger = new RangerStarRocksAccessController();
+        AccessControlProvider acProvider = Authorizer.getInstance();
+        AccessController original = acProvider.catalogToAccessControl.put(
+                InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME, ranger);
+        try {
+            String providerName = nextProviderName("ranger");
+            String createSql = "CREATE AI PROVIDER " + providerName + " TYPE chat PROPERTIES ("
+                    + "'endpoint' = 'https://models.example.test/v1/chat/completions', "
+                    + "'model' = 'm1', 'api_key' = '" + SECRET_KEY + "')";
+
+            // Root bypasses Ranger and can run the full lifecycle.
+            createdProviders.add(providerName);
+            executeAs(createSql, connectContext);
+            AIProvider provider = GlobalStateMgr.getCurrentState().getAIProviderMgr().getProvider(providerName);
+            Assertions.assertNotNull(provider);
+            Assertions.assertEquals(1, showProviders("SHOW AI PROVIDERS LIKE '" + providerName + "'",
+                    connectContext).size());
+            Assertions.assertFalse(showProviders("DESC AI PROVIDER " + providerName, connectContext).isEmpty());
+            executeAs("ALTER AI PROVIDER " + providerName + " SET ('model' = 'm2')", connectContext);
+            Authorizer.checkAIProviderAction(connectContext, provider, PrivilegeType.USAGE);
+
+            // Non-root user dispatches expected Ranger resources and access types when allowed.
+            recorded.clear();
+            allowNonRoot.set(true);
+            authorize(createSql, caller);
+            Assertions.assertEquals(1, showProviders("SHOW AI PROVIDERS LIKE '" + providerName + "'", caller).size());
+            Assertions.assertFalse(showProviders("DESC AI PROVIDER " + providerName, caller).isEmpty());
+            authorize("ALTER AI PROVIDER " + providerName + " SET ('model' = 'm3')", caller);
+            authorize("DROP AI PROVIDER " + providerName, caller);
+            Authorizer.checkAIProviderAction(caller, provider, PrivilegeType.USAGE);
+            Assertions.assertEquals(List.of(
+                    "{system=*}:create ai provider",
+                    "{ai_provider=" + providerName + "}:" + RangerPolicyEngine.ANY_ACCESS,
+                    "{ai_provider=" + providerName + "}:" + RangerPolicyEngine.ANY_ACCESS,
+                    "{ai_provider=" + providerName + "}:alter",
+                    "{ai_provider=" + providerName + "}:drop",
+                    "{ai_provider=" + providerName + "}:usage"), recorded);
+
+            // When Ranger denies, all non-root operations are denied and SHOW filters out the row.
+            allowNonRoot.set(false);
+            assertDenied(createSql, caller, "CREATE AI PROVIDER", "SYSTEM");
+            Assertions.assertTrue(showProviders("SHOW AI PROVIDERS LIKE '" + providerName + "'", caller).isEmpty());
+            assertDenied("DESC AI PROVIDER " + providerName, caller, "ANY", "AI PROVIDER " + providerName);
+            assertDenied("ALTER AI PROVIDER " + providerName + " SET ('model' = 'm3')",
+                    caller, "ALTER", "AI PROVIDER " + providerName);
+            assertDenied("DROP AI PROVIDER " + providerName, caller, "DROP", "AI PROVIDER " + providerName);
+
+            // Root can drop the provider.
+            executeAs("DROP AI PROVIDER " + providerName, connectContext);
+            Assertions.assertNull(GlobalStateMgr.getCurrentState().getAIProviderMgr().getProvider(providerName));
+        } finally {
+            acProvider.catalogToAccessControl.put(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME, original);
+        }
+
+        // Verify the shipped Ranger service definition declares ai_provider and create ai provider.
+        Path serviceDefPath = List.of(
+                Paths.get("../../conf/ranger/ranger-servicedef-starrocks.json"),
+                Paths.get("../conf/ranger/ranger-servicedef-starrocks.json"),
+                Paths.get("conf/ranger/ranger-servicedef-starrocks.json"))
+                .stream()
+                .filter(Files::exists)
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("ranger-servicedef-starrocks.json not found"));
+        RangerServiceDef serviceDef = new Gson().fromJson(Files.readString(serviceDefPath), RangerServiceDef.class);
+        Assertions.assertTrue(serviceDef.getResources().stream()
+                .anyMatch(r -> "ai_provider".equals(r.getName())
+                        && r.getAccessTypeRestrictions().containsAll(List.of("usage", "alter", "drop"))));
+        Assertions.assertTrue(serviceDef.getResources().stream()
+                .anyMatch(r -> "system".equals(r.getName())
+                        && r.getAccessTypeRestrictions().contains("create ai provider")));
+        Assertions.assertTrue(serviceDef.getAccessTypes().stream()
+                .anyMatch(a -> "create ai provider".equals(a.getName())));
     }
 
     @Test

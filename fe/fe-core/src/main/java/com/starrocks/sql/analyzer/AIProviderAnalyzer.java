@@ -73,6 +73,7 @@ public class AIProviderAnalyzer {
         @Override
         public Void visitCreateAIProviderStatement(CreateAIProviderStmt statement, ConnectContext context) {
             requireName(statement.getName());
+            FeNameFormat.checkAIProviderName(statement.getName());
             AIProviderType type = parseType(statement.getType());
             Map<String, String> properties = statement.getProperties();
             validateKnownKeys(properties, type);
@@ -165,7 +166,6 @@ public class AIProviderAnalyzer {
             if (Strings.isNullOrEmpty(name)) {
                 throw new SemanticException("'ai provider name' can not be null or empty");
             }
-            FeNameFormat.checkAIProviderName(name);
         }
 
         private static void requireProperty(Map<String, String> properties, String key) {

@@ -334,26 +334,29 @@ public class AIProviderAnalysisTest {
     }
 
     @Test
-    public void testRejectsInvalidProviderName() {
+    public void testRejectsInvalidProviderNameOnCreateWhileAllowingLegacyManagement() {
         for (String valid : List.of("p1", "_p1", "a".repeat(64))) {
             Assertions.assertDoesNotThrow(() -> AIProviderAnalyzer.analyze(
                     new CreateAIProviderStmt(false, valid, "embedding", validEmbedding(), null, NodePosition.ZERO),
                     context()));
         }
-        for (String invalid : List.of("*", "1bad", "_", "bad-name", "a".repeat(65))) {
+        for (String invalid : List.of("*", "1bad", "_", "CHAT-PROD", "a".repeat(65))) {
             Assertions.assertThrows(SemanticException.class, () -> AIProviderAnalyzer.analyze(
                     new CreateAIProviderStmt(false, invalid, "embedding", validEmbedding(), null, NodePosition.ZERO),
                     context()));
-            Assertions.assertThrows(SemanticException.class, () -> AIProviderAnalyzer.analyze(
-                    new AlterAIProviderStmt(false, invalid, new LinkedHashMap<>(Map.of("model", "m2")),
+        }
+        // Management statements keep accepting persisted legacy names (e.g. from 4.2.0) so they can be inspected/dropped.
+        for (String legacy : List.of("CHAT-PROD", "*")) {
+            Assertions.assertDoesNotThrow(() -> AIProviderAnalyzer.analyze(
+                    new AlterAIProviderStmt(false, legacy, new LinkedHashMap<>(Map.of("model", "m2")),
                             NodePosition.ZERO),
                     context()));
-            Assertions.assertThrows(SemanticException.class, () -> AIProviderAnalyzer.analyze(
-                    new DropAIProviderStmt(false, invalid, NodePosition.ZERO), context()));
-            Assertions.assertThrows(SemanticException.class, () -> AIProviderAnalyzer.analyze(
-                    new SetDefaultAIProviderStmt(invalid, NodePosition.ZERO), context()));
-            Assertions.assertThrows(SemanticException.class, () -> AIProviderAnalyzer.analyze(
-                    new DescAIProviderStmt(invalid, NodePosition.ZERO), context()));
+            Assertions.assertDoesNotThrow(() -> AIProviderAnalyzer.analyze(
+                    new DropAIProviderStmt(false, legacy, NodePosition.ZERO), context()));
+            Assertions.assertDoesNotThrow(() -> AIProviderAnalyzer.analyze(
+                    new SetDefaultAIProviderStmt(legacy, NodePosition.ZERO), context()));
+            Assertions.assertDoesNotThrow(() -> AIProviderAnalyzer.analyze(
+                    new DescAIProviderStmt(legacy, NodePosition.ZERO), context()));
         }
     }
 }
