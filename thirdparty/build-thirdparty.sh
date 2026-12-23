@@ -1226,11 +1226,12 @@ build_bitshuffle() {
 }
 
 # croaring bitmap
-# CRoaring compiles AVX2 and AVX-512 (VBMI2/BITALG/VPOPCNTDQ) kernels using function-scoped
-# target pragmas (CROARING_TARGET_AVX2, CROARING_TARGET_AVX512) and dispatches at runtime via
-# cpuid + xgetbv (croaring_hardware_support()). Keep FORCE_AVX=OFF so FindOptions.cmake does not
-# inject global -mavx2 -mbmi2 into baseline code, while appending -msse4.2 -mpclmul on x86_64
-# so scalar roaring_hamming() (__builtin_popcountll) emits hardware popcnt instead of __popcountdi2.
+# CRoaring compiles AVX2 kernels using function-scoped target pragmas (CROARING_TARGET_AVX2)
+# and dispatches at runtime via cpuid + xgetbv (croaring_hardware_support()). Keep FORCE_AVX=OFF
+# so FindOptions.cmake does not inject global -mavx2 -mbmi2 into baseline code, while appending
+# -msse4.2 -mpclmul on x86_64 so scalar roaring_hamming() (__builtin_popcountll) emits hardware
+# popcnt instead of __popcountdi2. Keep AVX-512 disabled by default (overridable via
+# ROARING_DISABLE_AVX512=OFF) pending broader AVX-512 benchmark evaluation.
 build_croaringbitmap() {
     check_if_source_exist $CROARINGBITMAP_SOURCE
     cd $TP_SOURCE_DIR/$CROARINGBITMAP_SOURCE
@@ -1255,7 +1256,7 @@ build_croaringbitmap() {
     -DENABLE_ROARING_BENCHMARKS=OFF \
     -DROARING_DISABLE_NATIVE=ON \
     -DFORCE_AVX=${FORCE_AVX:-OFF} \
-    -DROARING_DISABLE_AVX512=${ROARING_DISABLE_AVX512:-OFF} \
+    -DROARING_DISABLE_AVX512=${ROARING_DISABLE_AVX512:-ON} \
     -DROARING_USE_CPM=OFF \
     -DCMAKE_INSTALL_LIBDIR=lib \
     -DCMAKE_LIBRARY_PATH="$TP_INSTALL_DIR/lib;$TP_INSTALL_DIR/lib64" ..

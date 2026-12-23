@@ -1323,7 +1323,7 @@ build_croaringbitmap() {
         -DENABLE_ROARING_BENCHMARKS=OFF \
         -DROARING_DISABLE_NATIVE=ON \
         -DFORCE_AVX=${FORCE_AVX:-OFF} \
-        -DROARING_DISABLE_AVX512=${ROARING_DISABLE_AVX512:-OFF} \
+        -DROARING_DISABLE_AVX512=${ROARING_DISABLE_AVX512:-ON} \
         -DROARING_USE_CPM=OFF \
         -DCMAKE_C_FLAGS="${croaring_c_flags}" \
         -DCMAKE_CXX_FLAGS="${croaring_cxx_flags}" \
