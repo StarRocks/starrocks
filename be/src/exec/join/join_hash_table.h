@@ -72,6 +72,8 @@ public:
     JoinHashTableItems* table_items() const { return _table_items.get(); }
 
     int64_t mem_usage() const;
+    int64_t estimate_build_memory_bytes() const;
+    int64_t estimate_append_memory_bytes(const ChunkPtr& chunk) const;
 
 private:
     void _init_probe_column(const HashTableParam& param);
