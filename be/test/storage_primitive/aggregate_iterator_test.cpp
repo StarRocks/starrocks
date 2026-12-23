@@ -14,11 +14,23 @@
 
 #include "storage_primitive/aggregate_iterator.h"
 
+#include <algorithm>
+#include <initializer_list>
+#include <iterator>
+#include <string>
+#include <string_view>
+#include <utility>
+
+#include "base/testutil/assert.h"
+#include "base/utility/defer_op.h"
 #include "column/chunk_factory.h"
+#include "column/geo_column.h"
+#include "column/nullable_column.h"
 #include "common/config_exec_fwd.h"
 #include "gtest/gtest.h"
 #include "storage_primitive/aggregate_type.h"
 #include "storage_primitive/vector_chunk_iterator.h"
+#include "types/geo_type_info.h"
 
 namespace starrocks {
 
@@ -379,6 +391,118 @@ TEST_F(AggregateIteratorTest, agg_replace) {
     ASSERT_EQ(TimestampValue::create(1991, 1, 1, 1, 1, 1), row(*chunk, 1)[7].get_timestamp()); // c7
     ASSERT_EQ("y", row(*chunk, 1)[8].get_slice());
     agg_iter->close();
+}
+
+TEST_F(AggregateIteratorTest, native_geo_replace_across_chunks) {
+    const GeoTypeDescriptor geography{GEO_LOGICAL_TYPE_GEOGRAPHY, GEO_EDGE_ALGORITHM_SPHERICAL, "OGC:CRS84", 4326};
+    const GeoTypeDescriptor geometry{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:3857", 3857};
+    const GeoTypeDescriptor padded_geometry{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:03857", 3857};
+    const GeoTypeDescriptor descriptors[] = {geography, geography, geometry, padded_geometry};
+    const StorageAggregateType methods[] = {STORAGE_AGGREGATE_REPLACE, STORAGE_AGGREGATE_REPLACE_IF_NOT_NULL,
+                                            STORAGE_AGGREGATE_REPLACE, STORAGE_AGGREGATE_REPLACE_IF_NOT_NULL};
+    auto key = std::make_shared<Field>(0, "id", TYPE_INT, false);
+    key->set_is_key(true);
+    Fields fields{key};
+    for (size_t i = 0; i < std::size(descriptors); ++i) {
+        const auto type = i < 2 ? TYPE_GEOGRAPHY : TYPE_GEOMETRY;
+        auto info = get_geo_type_info(TypeDescriptor::create_geo_type(type, descriptors[i]));
+        ASSERT_OK(info.status());
+        auto field = std::make_shared<Field>(i + 1, "geo" + std::to_string(i), info.value(), true);
+        field->set_aggregate_method(methods[i]);
+        fields.emplace_back(std::move(field));
+    }
+    const Schema schema(std::move(fields), AGG_KEYS, {0});
+
+    // POINT (1 2), LINESTRING (0 0, 1 1), and LINESTRING EMPTY.
+    using namespace std::literals;
+    constexpr auto a = "\x01\x01\0\0\0\0\0\0\0\0\0\xf0\x3f\0\0\0\0\0\0\0\x40"sv;
+    constexpr auto b =
+            "\0\0\0\0\x02\0\0\0\x02"
+            "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
+            "\x3f\xf0\0\0\0\0\0\0\x3f\xf0\0\0\0\0\0\0"sv;
+    constexpr auto empty = "\x01\x02\0\0\0\0\0\0\0"sv;
+    constexpr std::string_view null;
+
+    class ChunkSource final : public ChunkIterator {
+    public:
+        explicit ChunkSource(const Schema& schema) : ChunkIterator(schema, 3) {}
+
+        void close() override {}
+
+        std::vector<ChunkPtr> chunks;
+
+    protected:
+        Status do_get_next(Chunk* chunk) override {
+            if (_next == chunks.size()) {
+                return Status::EndOfFile("eof");
+            }
+            chunk->append(*chunks[_next++]);
+            return Status::OK();
+        }
+
+    private:
+        size_t _next = 0;
+    };
+
+    auto source = std::make_shared<ChunkSource>(schema);
+    auto add_chunk = [&](std::initializer_list<std::pair<int32_t, std::string_view>> rows) {
+        auto input = ChunkFactory::new_chunk(schema, rows.size());
+        for (const auto& [id, wkb] : rows) {
+            input->get_column_raw_ptr_by_index(0)->append_datum(Datum(id));
+            for (size_t i = 1; i < input->num_columns(); ++i) {
+                input->get_column_raw_ptr_by_index(i)->append_datum(wkb.empty() ? Datum() : Datum(Slice(wkb)));
+            }
+        }
+        source->chunks.emplace_back(std::move(input));
+    };
+    add_chunk({{1, a}, {1, b}, {1, null}});
+    add_chunk({{1, null}, {1, null}});
+    add_chunk({{2, a}, {2, b}, {3, a}});
+    add_chunk({{3, null}, {4, null}, {4, a}});
+    add_chunk({{5, a}, {5, b}, {5, null}});
+    add_chunk({{6, null}, {6, null}, {7, a}});
+    add_chunk({{7, empty}, {8, empty}, {8, null}});
+    add_chunk({{9, null}, {9, empty}, {10, b}});
+    add_chunk({{10, null}});
+    add_chunk({{10, null}});
+
+    const std::string_view expected[][2] = {{null, b},    {b, b},         {null, a},     {a, a},         {null, b},
+                                            {null, null}, {empty, empty}, {null, empty}, {empty, empty}, {null, b}};
+    auto iterator = new_aggregate_iterator(source);
+    ASSERT_OK(iterator->init_encoded_schema(EMPTY_GLOBAL_DICTMAPS));
+    DeferOp close([&] { iterator->close(); });
+    auto result = ChunkFactory::new_chunk(schema, iterator->chunk_size());
+    size_t checked = 0;
+    while (checked < std::size(expected)) {
+        ASSERT_OK(iterator->get_next(result.get()));
+        ASSERT_GT(result->num_rows(), 0);
+        ASSERT_LE(result->num_rows(), std::min<size_t>(3, std::size(expected) - checked));
+        ASSERT_EQ(std::size(descriptors) + 1, result->num_columns());
+        for (size_t i = 0; i < std::size(descriptors); ++i) {
+            SCOPED_TRACE(i);
+            const auto* column = dynamic_cast<const NullableColumn*>(result->get_column_raw_ptr_by_index(i + 1));
+            ASSERT_NE(nullptr, column);
+            const auto* geo = dynamic_cast<const GeoColumn*>(column->data_column_raw_ptr());
+            ASSERT_NE(nullptr, geo);
+            EXPECT_EQ(descriptors[i], geo->descriptor().type);
+            for (size_t row_id = 0; row_id < result->num_rows(); ++row_id) {
+                SCOPED_TRACE(checked + row_id + 1);
+                const auto wkb = expected[checked + row_id][methods[i] == STORAGE_AGGREGATE_REPLACE_IF_NOT_NULL];
+                EXPECT_EQ(wkb.empty(), column->is_null(row_id));
+                if (!wkb.empty()) {
+                    EXPECT_EQ(wkb, static_cast<std::string_view>(geo->get_wkb(row_id)));
+                }
+            }
+        }
+        for (size_t row_id = 0; row_id < result->num_rows(); ++row_id) {
+            EXPECT_EQ(static_cast<int32_t>(checked + row_id + 1),
+                      result->get_column_raw_ptr_by_index(0)->get(row_id).get_int32());
+        }
+        checked += result->num_rows();
+        result->reset();
+    }
+    EXPECT_TRUE(iterator->get_next(result.get()).is_end_of_file());
+    EXPECT_EQ(0, result->num_rows());
 }
 
 // NOLINTNEXTLINE
