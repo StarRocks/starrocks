@@ -146,8 +146,7 @@ ALWAYS_INLINE static inline uint32_t xxh3_hash_inlined(const void* data, int32_t
                                                               sizeof(XXH3_kSecret), seed));
         }
     }
-    return static_cast<uint32_t>(
-            XXH3_64bits_withSeed(data, UNLIKELY(bytes < 0) ? 0 : static_cast<size_t>(bytes), seed));
+    return static_cast<uint32_t>(XXH3_64bits_withSeed(data, static_cast<size_t>(bytes), seed));
 }
 
 struct alignas(16) BenchInt256 {
@@ -211,7 +210,7 @@ static void BM_ColumnHash_XXH3_String_Baseline(benchmark::State& state) {
             uint32_t row_len = offsets[i + 1] - offsets[i];
             if (row_len > 0) {
                 hashes[i] = static_cast<uint32_t>(
-                        XXH3_64bits_withSeed(buf.data() + offsets[i], static_cast<size_t>(row_len), hashes[i]));
+                        XXH3_64bits_withSeed(buf.data() + offsets[i], static_cast<int32_t>(row_len), hashes[i]));
             }
         }
         benchmark::DoNotOptimize(hashes.data());

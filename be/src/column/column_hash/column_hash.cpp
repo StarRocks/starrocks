@@ -87,8 +87,7 @@ struct XXHash3 {
                                                                   sizeof(XXH3_kSecret), seed));
             }
         }
-        return static_cast<uint32_t>(
-                XXH3_64bits_withSeed(data, UNLIKELY(bytes < 0) ? 0 : static_cast<size_t>(bytes), seed));
+        return static_cast<uint32_t>(XXH3_64bits_withSeed(data, static_cast<size_t>(bytes), seed));
     }
 };
 
