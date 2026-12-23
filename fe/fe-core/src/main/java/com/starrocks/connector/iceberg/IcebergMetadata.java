@@ -3641,8 +3641,6 @@ public class IcebergMetadata implements ConnectorMetadata {
         return e.getMessage();
     }
 
-<<<<<<< HEAD
-=======
     // Raised by Iceberg when it applies the BE's Parquet position deletes to a table that is now format version 3
     // or later (the statement was planned against format-version-2 metadata): while staging, or while replaying the
     // staged update on a refreshed table inside commitTransaction(), in both cases before the catalog is called.
@@ -3651,18 +3649,6 @@ public class IcebergMetadata implements ConnectorMetadata {
                 && e.getMessage().startsWith("Must use DVs for position deletes");
     }
 
-    // Publishing the staged updates. The caller has already run <op>.commit(), so the transaction
-    // carries the new snapshot and the catalog still points at the old metadata -- the window a
-    // competing commit has to land in to produce "Base metadata location is not same".
-    //
-    // This method exists so that window has a name a Byteman rule can target:
-    // iceberg_commit_before_metadata_swap arms AT ENTRY here. The rule used to sit on
-    // commitWithCleanup's entry, which is *before* commitAction.run() and therefore before
-    // anything is staged -- a different race than the one it documented. The alternatives are
-    // both un-compilable-against: a rule on iceberg's own Transaction/BaseTransaction goes
-    // silently dead when the library's signature drifts, and a rule on the synthetic
-    // lambda$...$N that holds these two statements goes silently dead on any edit to this file.
-    // Do not inline it back. See the header of conf/failpoint.btm.
     private void publishStagedTransaction(Transaction transaction) {
         try {
             transaction.commitTransaction();
@@ -3678,7 +3664,6 @@ public class IcebergMetadata implements ConnectorMetadata {
         }
     }
 
->>>>>>> ac2409c59cf... [BugFix][RB-2695] Keep Iceberg data files when a commit may have landed (#74804)
     private void invalidateCacheAfterCommit(String dbName, String tableName) {
         // Invalidate cache after commit
         tables.remove(TableIdentifier.of(dbName, tableName));
@@ -4042,7 +4027,7 @@ public class IcebergMetadata implements ConnectorMetadata {
                             referencedDataFileMap));
                 }
                 rowDelta.commit();
-                transaction.commitTransaction();
+                publishStagedTransaction(transaction);
             }, () -> invalidateCacheAfterCommit(dbName, tableName), dataFiles, dbName, tableName);
 
             // Record metrics after successful commit, from the head of the branch it committed to
@@ -4178,7 +4163,7 @@ public class IcebergMetadata implements ConnectorMetadata {
                     }
                 }
                 rowDelta.commit();
-                transaction.commitTransaction();
+                publishStagedTransaction(transaction);
             }, () -> invalidateCacheAfterCommit(dbName, tableName), dataFiles, dbName, tableName);
 
             if (isMerge) {
@@ -4290,7 +4275,7 @@ public class IcebergMetadata implements ConnectorMetadata {
                     try {
                         icebergDataFiles.forEach(batchWrite::addFile);
                         batchWrite.commit();
-                        txn.commitTransaction();
+                        publishStagedTransaction(txn);
                         return;
                     } catch (CommitFailedException e) {
                         // A rewrite's commit only fails here after Iceberg's own retries all lost the
