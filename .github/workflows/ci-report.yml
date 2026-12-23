@@ -33,8 +33,10 @@ env:
 jobs:
   INFO:
     runs-on: [self-hosted, quick]
+    # off: CI PIPELINE runs on AWS, whose report is ci-report-aws.yml (the other jobs of this file need INFO). This one reads the pr_num
+    # artifact and the reports of the Aliyun side, which the pipeline does not write any more.
     if: >
-      github.event.workflow_run.event == 'pull_request' &&
+      false && github.event.workflow_run.event == 'pull_request' &&
       (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure')
     outputs:
       PR_NUMBER: ${{ steps.pr_details.outputs.PR_NUMBER }}
