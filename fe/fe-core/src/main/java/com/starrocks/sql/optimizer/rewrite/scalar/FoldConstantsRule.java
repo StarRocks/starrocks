@@ -340,6 +340,13 @@ public class FoldConstantsRule extends BottomUpScalarOperatorRewriteRule {
             return mayBeConstant.get();
         }
 
+        // A strict UDF is NULL when any argument is. This also lets a predicate on it
+        // reject NULL, e.g. to turn an outer join into an inner join.
+        if (call.getFunction() != null && call.getFunction().isUdf()
+                && call.getFunction().isStrict() && hasNull(call.getChildren())) {
+            return ConstantOperator.createNull(call.getType());
+        }
+
         if (notAllConstant(call.getChildren())) {
             if (call.getFunction() != null && call.getFunction().isMetaFunction()) {
                 String errMsg = String.format("Meta function %s does not support non-constant arguments",

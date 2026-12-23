@@ -765,7 +765,7 @@ public class Utils {
             }
             if (!GlobalStateMgr.getCurrentState()
                     .isNotAlwaysNullResultWithNullParamFunction(fn.getFunctionName().getFunction())
-                    && !fn.isUdf()
+                    && (!fn.isUdf() || fn.isStrict())
                     && !FunctionSet.ASSERT_TRUE.equals(fn.getFunctionName().getFunction())) {
                 return false;
             }

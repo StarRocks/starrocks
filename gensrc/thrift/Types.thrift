@@ -439,6 +439,9 @@ struct TFunction {
   // For Python UDFs: user-provided Arrow Flight worker service URL. When set, the BE connects
   // to this external worker instead of spawning a local one (see CREATE FUNCTION "service_url").
   38: optional string service_url
+  // A UDF created with "strict" = "true" (RETURNS NULL ON NULL INPUT in the SQL standard): return NULL for a row with a
+  // NULL argument, without calling the function for that row. Unset or false: pass NULL arguments to the function.
+  39: optional bool strict
 }
 
 enum TLoadJobState {
