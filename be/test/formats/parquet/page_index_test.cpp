@@ -40,12 +40,26 @@ using starrocks::HdfsScannerContext;
 class PageIndexTest : public testing::Test {
 public:
     void SetUp() override {
-        _runtime_state = _pool.add(new RuntimeState(TQueryGlobals()));
         _fragment_dict_state = std::make_unique<FragmentDictState>();
+        _runtime_state_owner = std::make_unique<RuntimeState>(TQueryGlobals());
+        _runtime_state = _runtime_state_owner.get();
         _runtime_state->set_fragment_dict_state(_fragment_dict_state.get());
     }
 
-    void TearDown() override {}
+    void TearDown() override {
+        // Destroy scanner contexts (and their ColumnExprPredicates / ScanConjunctsManagers) first
+        // while _pool, _runtime_state->obj_pool(), and _runtime_state are all still alive.
+        _scanner_ctx.predicates.conjuncts_manager.reset();
+        _scanner_ctx.predicates.predicate_free_pool.clear();
+        _scan_ctx_pool.clear();
+        // Clear _runtime_state->obj_pool() before _pool so ScanConjunctsManager-allocated
+        // ExprContexts and derived Exprs close while referenced Expr nodes in _pool and
+        // _runtime_state itself are still alive.
+        if (_runtime_state != nullptr) {
+            _runtime_state->obj_pool()->clear();
+        }
+        _pool.clear();
+    }
 
 protected:
     std::unique_ptr<RandomAccessFile> _create_file(const std::string& file_path);
@@ -59,9 +73,11 @@ protected:
     HdfsScannerContext* _create_file_only_c0_context(const std::string& file_path);
     HdfsScannerContext* _create_file_c0_c1_c2_context(const std::string& file_path);
 
-    RuntimeState* _runtime_state = nullptr;
     std::unique_ptr<FragmentDictState> _fragment_dict_state;
+    std::unique_ptr<RuntimeState> _runtime_state_owner;
+    RuntimeState* _runtime_state = nullptr;
     ObjectPool _pool;
+    ObjectPool _scan_ctx_pool;
 
     HdfsScannerContext _scanner_ctx;
 };
@@ -71,7 +87,7 @@ std::unique_ptr<RandomAccessFile> PageIndexTest::_create_file(const std::string&
 }
 
 HdfsScannerContext* PageIndexTest::_create_scan_context() {
-    auto* ctx = _pool.add(new HdfsScannerContext());
+    auto* ctx = _scan_ctx_pool.add(new HdfsScannerContext());
     auto* lazy_column_coalesce_counter = _pool.add(new std::atomic<int32_t>(0));
     ctx->format_scan_context.lazy_column_coalesce_counter = lazy_column_coalesce_counter;
 

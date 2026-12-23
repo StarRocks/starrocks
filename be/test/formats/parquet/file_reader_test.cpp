@@ -93,12 +93,26 @@ static void expect_string_data_column(const ColumnPtr& column) {
 class FileReaderTest : public testing::Test {
 public:
     void SetUp() override {
-        _runtime_state = _pool.add(new RuntimeState(TQueryGlobals()));
         _fragment_dict_state = std::make_unique<FragmentDictState>();
+        _runtime_state_owner = std::make_unique<RuntimeState>(TQueryGlobals());
+        _runtime_state = _runtime_state_owner.get();
         _runtime_state->set_fragment_dict_state(_fragment_dict_state.get());
         _rf_probe_collector = _pool.add(new RuntimeFilterProbeCollector());
     }
-    void TearDown() override {}
+    void TearDown() override {
+        // Destroy scanner contexts (and their ColumnExprPredicates / ScanConjunctsManagers) first
+        // while _pool, _runtime_state->obj_pool(), and _runtime_state are all still alive.
+        _scanner_ctx.predicates.conjuncts_manager.reset();
+        _scanner_ctx.predicates.predicate_free_pool.clear();
+        _scan_ctx_pool.clear();
+        // Clear _runtime_state->obj_pool() before _pool so ScanConjunctsManager-allocated
+        // ExprContexts and derived Exprs close while referenced Expr nodes in _pool and
+        // _runtime_state itself are still alive.
+        if (_runtime_state != nullptr) {
+            _runtime_state->obj_pool()->clear();
+        }
+        _pool.clear();
+    }
 
 protected:
     using Int32RF = ComposedRuntimeBloomFilter<TYPE_INT>;
@@ -367,9 +381,11 @@ protected:
     std::string _filter_row_group_path_3 =
             "./be/test/formats/parquet/test_data/file_read_test_filter_row_group_update_rf.parquet";
 
-    RuntimeState* _runtime_state = nullptr;
     std::unique_ptr<FragmentDictState> _fragment_dict_state;
+    std::unique_ptr<RuntimeState> _runtime_state_owner;
+    RuntimeState* _runtime_state = nullptr;
     ObjectPool _pool;
+    ObjectPool _scan_ctx_pool;
 
     HdfsScannerContext _scanner_ctx;
     const size_t _chunk_size = 4096;
@@ -469,7 +485,7 @@ DataCacheOptions FileReaderTest::_mock_datacache_options() {
 }
 
 HdfsScannerContext* FileReaderTest::_create_scan_context() {
-    auto* ctx = _pool.add(new HdfsScannerContext());
+    auto* ctx = _scan_ctx_pool.add(new HdfsScannerContext());
     auto* lazy_column_coalesce_counter = _pool.add(new std::atomic<int32_t>(0));
     _scanner_ctx.format_scan_context.lazy_column_coalesce_counter = lazy_column_coalesce_counter;
     _scanner_ctx.runtime_filter_collector = _rf_probe_collector;
@@ -498,7 +514,7 @@ void FileReaderTest::_set_scan_range(HdfsScannerContext* ctx, const THdfsScanRan
 
 HdfsScannerContext* FileReaderTest::_create_scan_context(Utils::SlotDesc* slot_descs, const std::string& file_path,
                                                          int64_t scan_length) {
-    auto* ctx = _pool.add(new HdfsScannerContext());
+    auto* ctx = _scan_ctx_pool.add(new HdfsScannerContext());
     auto* lazy_column_coalesce_counter = _pool.add(new std::atomic<int32_t>(0));
     _scanner_ctx.format_scan_context.lazy_column_coalesce_counter = lazy_column_coalesce_counter;
     _scanner_ctx.runtime_filter_collector = _rf_probe_collector;
