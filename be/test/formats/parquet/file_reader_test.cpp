@@ -3095,11 +3095,15 @@ TEST_F(FileReaderTest, StructSubfieldStringBloomFilter) {
     Utils::SlotDesc slot_descs[] = {{"c0", TYPE_INT_DESC}, {"c_struct", type_struct}, {""}};
 
     auto scan = [&](const std::string& value, size_t* total_rows, int* bloom_filtered_row_groups) {
-        auto* ctx = _create_scan_context(slot_descs, file_path);
-        auto& conjunct_ctxs = ctx->conjunct_ctxs_by_slot[1];
-        _create_struct_subfield_predicate_conjunct_ctxs(TExprOpcode::EQ, 1, type_struct, {"c1"}, value, &conjunct_ctxs);
+        // ObjectPool destroys objects in reverse insertion order, so register the TupleDescriptor and expression
+        // tree in _pool before ctx to ensure they outlive ColumnExprPredicate teardown (including on early ASSERT_*
+        // exits and across both scan() calls).
         TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
-        ParquetUTBase::setup_conjuncts_manager(conjunct_ctxs, nullptr, tuple_desc, _runtime_state, ctx);
+        std::vector<ExprContext*> conjunct_ctxs;
+        _create_struct_subfield_predicate_conjunct_ctxs(TExprOpcode::EQ, 1, type_struct, {"c1"}, value, &conjunct_ctxs);
+        auto* ctx = _create_scan_context(slot_descs, file_path);
+        ctx->conjunct_ctxs_by_slot[1] = std::move(conjunct_ctxs);
+        ParquetUTBase::setup_conjuncts_manager(ctx->conjunct_ctxs_by_slot[1], nullptr, tuple_desc, _runtime_state, ctx);
         HdfsScanStats stats;
         ctx->stats = &stats;
 
