@@ -14,5 +14,5 @@ execute p_variable;
 select @m, @n;
 CLEANUP {
     deallocate prepare p_variable;
-    drop database if exists db_${uuid0} force;
+    drop database if exists default_catalog.db_${uuid0} force;
 } END CLEANUP
