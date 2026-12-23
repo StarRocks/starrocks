@@ -166,11 +166,19 @@ public class ConnectorColumnStatsCacheLoader implements
     // away; it lives and expires with the column's entry. The aggregate is the plan without it.
     private void attachPartitionSummaries(ConnectContext context, String tableUUID,
                                           Map<String, ConnectorTableColumnStats> stats) {
+        // the summary queries run on the cache's loader threads: a ceiling of their own, not the collection timeout
+        int queryTimeout = context.getSessionVariable().getQueryTimeoutS();
+        if (Config.connector_partition_summary_load_timeout_second > 0) {
+            context.getSessionVariable().setQueryTimeoutS((int) Math.min(queryTimeout,
+                    Config.connector_partition_summary_load_timeout_second));
+        }
         try {
             doAttachPartitionSummaries(context, tableUUID, stats);
         } catch (Exception e) {
             // never costs the column its statistics
             LOG.warn("Failed to attach the per-partition statistics of {}", tableUUID, e);
+        } finally {
+            context.getSessionVariable().setQueryTimeoutS(queryTimeout);
         }
     }
 

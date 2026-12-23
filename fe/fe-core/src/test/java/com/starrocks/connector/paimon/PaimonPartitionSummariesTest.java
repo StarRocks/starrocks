@@ -14,6 +14,8 @@
 package com.starrocks.connector.paimon;
 
 import com.starrocks.catalog.Column;
+import com.starrocks.common.Config;
+import com.starrocks.connector.statistics.ConnectorMetadataSummary;
 import com.starrocks.connector.statistics.IdentityPartitionCount;
 import com.starrocks.connector.statistics.IdentityPartitionSummary;
 import com.starrocks.sql.optimizer.Utils;
@@ -44,6 +46,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class PaimonPartitionSummariesTest {
@@ -131,5 +134,68 @@ public class PaimonPartitionSummariesTest {
         IdentityPartitionSummary summary = PaimonPartitionSummaries.build(first, 1);
         assertEquals(4, summary.partitionCount());
         assertEquals(5, summary.totalRows());
+    }
+
+    // A partition whose files are all removed is merged away, as the SDK's listPartitionEntries does
+    @Test
+    public void testDropsARemovedPartition(@TempDir java.nio.file.Path dir) throws Exception {
+        FileStoreTable table = table(dir);
+        var builder = table.newBatchWriteBuilder();
+        try (var commit = builder.newCommit()) {
+            commit.truncatePartitions(List.of(Map.of("y", "2024", "dt", "2026-09-03")));
+        }
+        IdentityPartitionSummary summary = PaimonPartitionSummaries.build(table,
+                table.snapshotManager().latestSnapshotId());
+        assertEquals(4, summary.partitionCount());
+        assertEquals(6, summary.totalRows());
+    }
+
+    // A build is not started over more file entries than its manifest list counts as allowed
+    @Test
+    public void testBuildOverTooManyFilesIsNotStarted(@TempDir java.nio.file.Path dir) throws Exception {
+        FileStoreTable table = table(dir);
+        long snapshotId = table.snapshotManager().latestSnapshotId();
+        long maxFiles = Config.connector_metadata_summary_max_data_files_per_build;
+        try {
+            Config.connector_metadata_summary_max_data_files_per_build = 2;
+            assertTrue(assertThrows(ConnectorMetadataSummary.TooLargeException.class,
+                    () -> PaimonPartitionSummaries.build(table, snapshotId)).overFileLimit());
+            Config.connector_metadata_summary_max_data_files_per_build = 0;
+            assertEquals(5, PaimonPartitionSummaries.build(table, snapshotId).partitionCount());
+        } finally {
+            Config.connector_metadata_summary_max_data_files_per_build = maxFiles;
+        }
+    }
+
+    // With scan.bucket set, only the manifests of that bucket count against the file limit, as only they are read
+    @Test
+    public void testFileLimitCountsTheScannedBucket(@TempDir java.nio.file.Path dir) throws Exception {
+        LocalFileIO io = LocalFileIO.create();
+        Path path = new Path(dir.toString(), "bucketed");
+        new SchemaManager(io, path).createTable(Schema.newBuilder()
+                .column("id", DataTypes.INT())
+                .column("y", DataTypes.STRING())
+                .column("dt", DataTypes.DATE())
+                .partitionKeys("y", "dt")
+                .options(Map.of("bucket", "2", "bucket-key", "id", "write-only", "true"))
+                .build());
+        FileStoreTable table = FileStoreTableFactory.create(io, path);
+        // one commit, and so one manifest of one bucket, per row (no compaction)
+        for (int id = 1; id <= 6; id++) {
+            write(table, row(id, "2026", 1));
+        }
+        long snapshotId = table.snapshotManager().latestSnapshotId();
+        FileStoreTable bucket0 = table.copy(Map.of("scan.bucket", "0"));
+        long rows0 = PaimonPartitionSummaries.build(bucket0, snapshotId).totalRows();
+        assertTrue(rows0 > 0 && rows0 < 6, "rows of bucket 0: " + rows0);
+        long maxFiles = Config.connector_metadata_summary_max_data_files_per_build;
+        try {
+            Config.connector_metadata_summary_max_data_files_per_build = 5;
+            assertThrows(ConnectorMetadataSummary.TooLargeException.class,
+                    () -> PaimonPartitionSummaries.build(table, snapshotId));
+            assertEquals(rows0, PaimonPartitionSummaries.build(bucket0, snapshotId).totalRows());
+        } finally {
+            Config.connector_metadata_summary_max_data_files_per_build = maxFiles;
+        }
     }
 }

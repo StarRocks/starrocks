@@ -147,6 +147,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 与 `connector_partition_summary_max_partitions` 含义相同，适用于能把某个分区列的逐分区统计信息按该列取值合并的表（Iceberg 表的 identity 分区列）。超过该值时，这类列按取值各保留一条记录，同一取值的所有分区（例如一个租户在多个日期上的分区）合并为一条，因此对该列的过滤条件仍按已分析的行数估算，上限也可以比其他表更低，节省 FE 内存和规划时间。合并在后台加载统计信息时进行。取值数超过该值的列，或其他分区列上的过滤条件，回退到整表统计信息。`0` 表示关闭这类表的逐分区统计信息。修改后对之后加载的统计信息生效。
 - 引入版本: v26.4
 
+### `connector_partition_summary_load_timeout_second`
+
+- 默认值: 60
+- 类型: Long
+- 单位: 秒
+- 是否可变: Yes
+- 描述: 把外部表一个列的逐分区统计信息（见 `connector_partition_summary_max_partitions`）读入统计信息缓存的查询的超时时间。这些查询运行在为所有表加载统计信息缓存的线程上，一条卡住的查询会推迟其他表的统计信息。读取超时的列保留整表统计信息。`<= 0` 表示使用 `statistic_collect_query_timeout`。
+- 引入版本: v26.4
+
 ### `connector_row_size_estimate_bytes`
 
 - 默认值: 256
@@ -806,6 +815,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 本 FE 上所有外表的元数据汇总按估算大小（每个分区几百字节）合计最多占用的 FE 堆内存比例。超过时淘汰最近最少使用的汇总。汇总只保存在内存中，FE 重启后重新构建。
+- 引入版本: -
+
+### `connector_metadata_summary_max_data_files_per_build`
+
+- 默认值: 10000000
+- 类型: Long
+- 单位: -
+- 是否可变: Yes
+- 描述: 单张外表的元数据汇总一次构建最多读取的文件条目数：Iceberg 和 Paimon 为 manifest 中的文件条目（数据文件和删除文件，包括 manifest 中记为已删除的文件），在读取任何 manifest 之前按 manifest list 统计；Delta Lake 为该版本的 add 文件，边读边统计。计数之前读取的内容不受该上限约束：Delta Lake 的日志会先回放；manifest list 不带文件数的 Iceberg 表（v1）只统计 manifest 中的存活条目。超过的表不构建汇总，并且一小时内不再尝试（调大此参数后立即重试）；其扫描在没有汇总的情况下估算。`<= 0` 表示不限制。
 - 引入版本: -
 
 ### `connector_metadata_summary_max_partitions_per_table`
