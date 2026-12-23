@@ -55,10 +55,11 @@ protected:
     const std::string kAadPrefix = std::string("iceberg-file-aad");
 
     void SetUp() override {
-        _runtime_state = _pool.add(new RuntimeState(TQueryGlobals()));
         // Predicate normalisation consults the fragment's global-dictionary state for string slots, so
         // the predicate case needs one, as FileReaderTest provides.
         _fragment_dict_state = std::make_unique<FragmentDictState>();
+        _runtime_state_owner = std::make_unique<RuntimeState>(TQueryGlobals());
+        _runtime_state = _runtime_state_owner.get();
         _runtime_state->set_fragment_dict_state(_fragment_dict_state.get());
     }
 
@@ -66,6 +67,16 @@ protected:
         if (_page_cache_engine != nullptr) {
             DataCache::GetInstance()->set_page_cache(nullptr);
         }
+        // Destroy scanner contexts (and their ColumnExprPredicates / ScanConjunctsManagers) first
+        // while _pool, _runtime_state->obj_pool(), and _runtime_state are all still alive.
+        _scan_ctx_pool.clear();
+        // Clear _runtime_state->obj_pool() before _pool so ScanConjunctsManager-allocated
+        // ExprContexts and derived Exprs close while referenced Expr nodes in _pool and
+        // _runtime_state itself are still alive.
+        if (_runtime_state != nullptr) {
+            _runtime_state->obj_pool()->clear();
+        }
+        _pool.clear();
     }
 
     // A fresh footer cache for this test, so a file of the same name and size from another test can't hit.
@@ -82,7 +93,7 @@ protected:
     Status init_footer_only_scan(const TParquetEncryptionInfo* enc_info) {
         std::vector<Utils::SlotDesc> slot_descs = {{""}};
         TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs.data());
-        auto* ctx = _pool.add(new HdfsScannerContext());
+        auto* ctx = _scan_ctx_pool.add(new HdfsScannerContext());
         ctx->format_scan_context.lazy_column_coalesce_counter = &_lazy_column_coalesce_counter;
         ctx->slot_descs = tuple_desc->slots();
         ASSIGN_OR_RETURN(auto file_size, _fs.get_file_size(_file_path));
@@ -186,7 +197,7 @@ protected:
                                                    {""}};
         TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs.data());
 
-        auto* ctx = _pool.add(new HdfsScannerContext());
+        auto* ctx = _scan_ctx_pool.add(new HdfsScannerContext());
         ctx->format_scan_context.lazy_column_coalesce_counter = &_lazy_column_coalesce_counter;
         Utils::make_column_info_vector(tuple_desc, &ctx->format_scan_context.materialized_columns);
         ctx->slot_descs = tuple_desc->slots();
@@ -268,10 +279,12 @@ protected:
     FormatScannerStats _stats;
     MemoryFileSystem _fs;
     std::string _file_path{"/encrypted.parquet"};
-    RuntimeState* _runtime_state = nullptr;
     std::unique_ptr<FragmentDictState> _fragment_dict_state;
+    std::unique_ptr<RuntimeState> _runtime_state_owner;
+    RuntimeState* _runtime_state = nullptr;
     ObjectPool _pool;
     std::atomic<int> _lazy_column_coalesce_counter = 0;
+    ObjectPool _scan_ctx_pool;
     std::shared_ptr<LRUCacheEngine> _page_cache_engine;
     bool _use_metacache = false;
 };
