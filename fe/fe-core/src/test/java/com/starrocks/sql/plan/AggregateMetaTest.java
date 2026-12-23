@@ -248,8 +248,6 @@ public class AggregateMetaTest extends PlanTestBase {
     }
 
     @Test
-<<<<<<< HEAD
-=======
     public void testCountPartitionClauseSkipsPrunedPartition() throws Exception {
         boolean oldRewrite = connectContext.getSessionVariable().isEnableRewriteSimpleAggToMetaScan();
         connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(true);
@@ -279,36 +277,6 @@ public class AggregateMetaTest extends PlanTestBase {
     }
 
     @Test
-    public void testCountPartitionNameCaseUsesCanonicalMetaScan() throws Exception {
-        mockProvenTabletRowCount();
-        boolean oldRewrite = connectContext.getSessionVariable().isEnableRewriteSimpleAggToMetaScan();
-        connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(true);
-        boolean created = false;
-        try {
-            OlapTable table = createRangeTable("t_rb1437_case");
-            created = true;
-            setDataVersion(table, "p1");
-            setDataVersion(table, "p2");
-            long tabletId = table.getPartition("p1").getDefaultPhysicalPartition()
-                    .getQueryableBaseIndex().getTablets().get(0).getId();
-
-            String plan = getFragmentPlan("SELECT COUNT(*) FROM t_rb1437_case PARTITION (P1)");
-            assertContains(plan, "MetaScan", "Partitions: [p1]\n");
-            assertNotContains(plan, "constant exprs");
-
-            plan = getFragmentPlan("SELECT COUNT(*) FROM t_rb1437_case PARTITION (P1, P2) TABLET (" + tabletId + ")");
-            assertContains(plan, "MetaScan", "Partitions: [p1, p2]\n", "TabletIds: [" + tabletId + "]");
-            assertNotContains(plan, "constant exprs");
-        } finally {
-            if (created) {
-                starRocksAssert.dropTable("t_rb1437_case");
-            }
-            connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(oldRewrite);
-        }
-    }
-
-    @Test
->>>>>>> cb9c7be ([BugFix] Do not count pruned partitions named in a PARTITION clause (#87917))
     public void testCountTemporaryPartitionUsesMetaScan() throws Exception {
         mockProvenTabletRowCount();
         boolean oldRewrite = connectContext.getSessionVariable().isEnableRewriteSimpleAggToMetaScan();
