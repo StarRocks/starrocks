@@ -43,6 +43,7 @@
 #include "exprs/decimal_cast_expr.h"
 #include "exprs/unary_function.h"
 #include "gutil/casts.h"
+#include "gutil/strings/fastmem.h"
 #include "gutil/strings/substitute.h"
 #include "runtime/datetime_value.h"
 #include "runtime/exception.h"
@@ -1287,30 +1288,67 @@ DEFINE_STRING_UNARY_FN_WITH_IMPL(DoubleCastToString, v) {
 // CastToString will copy string when returning value,
 // it will consume 400ms when casting 10^8 rows.
 // It's better to eliminate the CastToString overload.
+// Sizes the bytes for the longest possible value up front and writes each row straight into
+// them: appending row by row with bytes.insert() costs an out-of-line vector range insert per
+// row, plus regrowth whenever a value outgrows the reserve. When the values turn out much
+// shorter than the longest one, the bytes are shrunk to fit so that a column of small numbers
+// does not keep the whole reserve.
+template <LogicalType FromType>
+inline ColumnPtr int_cast_to_string_in_place(const ColumnPtr& v1) {
+    using FromCppType = RunTimeCppType<FromType>;
+    // digits10 + 1 digits, plus a sign; LARGEINT spells out its 39 digits.
+    constexpr size_t kMaxLen = FromType == TYPE_LARGEINT ? 40 : std::numeric_limits<FromCppType>::digits10 + 2;
+    const auto& r1 = ColumnHelper::cast_to_raw<FromType>(v1)->get_data();
+    auto result = RunTimeColumnType<TYPE_VARCHAR>::create();
+    const size_t size = v1->size();
+    auto& offset = result->get_offset();
+    offset.resize(size + 1);
+    auto& bytes = result->get_bytes();
+    bytes.resize(kMaxLen * size);
+    char* dst = reinterpret_cast<char*>(bytes.data());
+    size_t off = 0;
+    for (size_t i = 0; i < size; ++i) {
+        const FromCppType v = r1[i];
+        if constexpr (FromType == TYPE_LARGEINT) {
+            // fmt::format_int has no __int128 overload: values in the int64 range (the usual
+            // case) take it, only wider ones are formatted as __int128.
+            if (v >= std::numeric_limits<int64_t>::min() && v <= std::numeric_limits<int64_t>::max()) {
+                auto f = fmt::format_int(static_cast<int64_t>(v));
+                strings::memcpy_inlined(dst + off, f.data(), f.size());
+                off += f.size();
+            } else {
+                off = fmt::format_to(dst + off, "{}", v) - dst;
+            }
+        } else {
+            auto f = fmt::format_int(v);
+            strings::memcpy_inlined(dst + off, f.data(), f.size());
+            off += f.size();
+        }
+        DCHECK_LE(off, kMaxLen * (i + 1));
+        offset[i + 1] = off;
+    }
+    bytes.resize(off);
+    if (bytes.capacity() > off + off / 2) {
+        bytes.shrink_to_fit();
+    }
+    return result;
+}
+
+// clang-format off
 #define DEFINE_INT_CAST_TO_STRING(FROM_TYPE, TO_TYPE)                                                       \
     template <>                                                                                             \
     template <>                                                                                             \
     inline ColumnPtr StringUnaryFunction<CastToString>::evaluate<FROM_TYPE, TO_TYPE>(const ColumnPtr& v1) { \
-        auto& r1 = ColumnHelper::cast_to_raw<FROM_TYPE>(v1)->get_data();                                    \
-        auto result = RunTimeColumnType<TO_TYPE>::create();                                                 \
-        auto& offset = result->get_offset();                                                                \
-        offset.resize(v1->size() + 1);                                                                      \
-        auto& bytes = result->get_bytes();                                                                  \
-        bytes.reserve(sizeof(RunTimeColumnType<FROM_TYPE>) * v1->size());                                   \
-        int size = v1->size();                                                                              \
-        for (int i = 0; i < size; ++i) {                                                                    \
-            auto f = fmt::format_int(r1[i]);                                                                \
-            bytes.insert(bytes.end(), (uint8_t*)f.data(), (uint8_t*)f.data() + f.size());                   \
-            offset[i + 1] = bytes.size();                                                                   \
-        }                                                                                                   \
-        return result;                                                                                      \
+        return int_cast_to_string_in_place<FROM_TYPE>(v1);                                                  \
     }
+// clang-format on
 
 DEFINE_INT_CAST_TO_STRING(TYPE_BOOLEAN, TYPE_VARCHAR);
 DEFINE_INT_CAST_TO_STRING(TYPE_TINYINT, TYPE_VARCHAR);
 DEFINE_INT_CAST_TO_STRING(TYPE_SMALLINT, TYPE_VARCHAR);
 DEFINE_INT_CAST_TO_STRING(TYPE_INT, TYPE_VARCHAR);
 DEFINE_INT_CAST_TO_STRING(TYPE_BIGINT, TYPE_VARCHAR);
+DEFINE_INT_CAST_TO_STRING(TYPE_LARGEINT, TYPE_VARCHAR);
 
 // Cast SQL type to JSON
 CUSTOMIZE_FN_CAST(TYPE_NULL, TYPE_JSON, cast_to_json_fn);
