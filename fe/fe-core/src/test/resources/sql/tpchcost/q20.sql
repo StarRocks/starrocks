@@ -297,7 +297,7 @@ column statistics:
 * L_PARTKEY-->[1.0, 2.0E7, 0.0, 8.0, 2.0E7] ESTIMATE
 * L_SUPPKEY-->[1.0, 1000000.0, 0.0, 4.0, 1000000.0] ESTIMATE
 * L_QUANTITY-->[1.0, 50.0, 0.0, 8.0, 50.0] ESTIMATE
-* L_SHIPDATE-->[7.258176E8, 7.573536E8, 0.0, 4.0, 2526.0] ESTIMATE
+* L_SHIPDATE-->[7.258176E8, 7.573536E8, 0.0, 4.0, 365.14455445544553] ESTIMATE
 [dump]
 {
   "statement": "select s_name, s_address from supplier, nation where s_suppkey in ( select ps_suppkey from partsupp where ps_partkey in ( select p_partkey from part where p_name like \u0027sienna%\u0027 ) and ps_availqty \u003e ( select 0.5 * sum(l_quantity) from lineitem where l_partkey \u003d ps_partkey and l_suppkey \u003d ps_suppkey and l_shipdate \u003e\u003d date \u00271993-01-01\u0027 and l_shipdate \u003c date \u00271994-01-01\u0027 ) ) and s_nationkey \u003d n_nationkey and n_name \u003d \u0027ARGENTINA\u0027 order by s_name ; ",
