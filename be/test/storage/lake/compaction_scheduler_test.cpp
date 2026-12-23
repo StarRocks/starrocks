@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <limits>
+#include <memory>
 #include <new>
 #include <system_error>
 #include <thread>
@@ -404,6 +405,49 @@ TEST_F(LakeCompactionSchedulerTest, test_issue44136) {
     _compaction_scheduler.abort(txn_id);
 
     latch->wait();
+}
+
+TEST_F(LakeCompactionSchedulerTest, test_abort_multi_tablet_after_first_tablet_finished) {
+    const auto txn_id = next_id();
+    const auto tablet_id_1 = _tablet_metadata->id();
+    const auto tablet_id_2 = next_id();
+
+    CompactRequest request;
+    CompactResponse response;
+    request.add_tablet_ids(tablet_id_1);
+    request.add_tablet_ids(tablet_id_2);
+    request.set_timeout_ms(60 * 1000);
+    request.set_txn_id(txn_id);
+    request.set_version(1);
+
+    auto latch = std::make_shared<CountDownLatch>(1);
+    auto* done = ::google::protobuf::NewCallback(notify_for_callback, latch);
+    auto cb = std::make_shared<CompactionTaskCallback>(&_compaction_scheduler, &request, &response, done);
+    std::weak_ptr<CompactionTaskCallback> weak_cb = cb;
+
+    auto ctx1 = std::make_unique<CompactionTaskContext>(txn_id, tablet_id_1, 1, false, false, cb);
+    auto ctx2 = std::make_unique<CompactionTaskContext>(txn_id, tablet_id_2, 1, false, false, cb);
+    {
+        std::lock_guard l(_compaction_scheduler._contexts_lock);
+        _compaction_scheduler._contexts.Append(ctx1.get());
+        _compaction_scheduler._contexts.Append(ctx2.get());
+    }
+
+    // Tablet 1 finishes first: finish_task() detaches ctx1->callback while ctx1 remains linked in
+    // _compaction_scheduler._contexts ahead of ctx2.
+    cb->finish_task(std::move(ctx1));
+
+    // abort(txn_id) must skip ctx1 (callback already detached) and abort the shared callback via ctx2.
+    ASSERT_OK(_compaction_scheduler.abort(txn_id));
+    EXPECT_TRUE(cb->has_error().is_aborted());
+
+    // Finish tablet 2 so the RPC completes and remove_states() unlinks both contexts cleanly.
+    ctx2->status = Status::Aborted("aborted on demand");
+    cb->finish_task(std::move(ctx2));
+    latch->wait();
+
+    cb.reset();
+    EXPECT_TRUE(weak_cb.expired());
 }
 
 TEST_F(LakeCompactionSchedulerTest, test_abort_with_not_write_txnlog) {

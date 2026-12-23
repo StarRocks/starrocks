@@ -9003,6 +9003,14 @@ TEST_F(TabletParallelCompactionManagerTest, test_parked_token_is_returned_at_sea
 
     _manager->cleanup_tablet(tablet_id, txn_id);
     EXPECT_EQ(1, released);
+
+    // The accepted merged context must not hold a reference cycle back to |callback|: once the test
+    // drops its own handles, |callback| and its accepted context must be destroyed cleanly even
+    // though the sibling tablet never completed.
+    std::weak_ptr<CompactionTaskCallback> weak_callback = callback;
+    state.reset();
+    callback.reset();
+    EXPECT_TRUE(weak_callback.expired());
 }
 
 // finish_task() can fail before it accepts the merged context (its allocations come first). The sealer
