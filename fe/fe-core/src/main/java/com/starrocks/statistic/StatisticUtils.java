@@ -61,6 +61,7 @@ import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.statistics.StatisticsEstimateCoefficient;
 import com.starrocks.thrift.TResultSinkType;
+import com.starrocks.thrift.TStatisticData;
 import com.starrocks.transaction.InsertOverwriteJobStats;
 import com.starrocks.transaction.TransactionState;
 import com.starrocks.type.DateType;
@@ -84,12 +85,14 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -560,6 +563,68 @@ public class StatisticUtils {
             return partitionName;
         }
         return Hashing.murmur3_128().hashUnencodedChars(partitionName).toString();
+    }
+
+    // external_column_statistics: partition_name and column_name share 92 bytes (see
+    // EXTERNAL_PARTITION_NAME_PK_MAX_BYTES), and a stored partition_name takes at most 48 of them, so a column name up
+    // to 44 bytes fits whatever the partition name. A longer one is stored as a hash. Rows written before the hashing
+    // under a 45 to 92 byte name (beside a short enough partition name) are not looked up any more: the column is
+    // collected again under the hash, and DROP STATS on the table removes them.
+    static final int EXTERNAL_COLUMN_NAME_PK_MAX_BYTES = 44;
+
+    // Marks a hashed column_name of external_column_statistics: the prefix and the 32-char hash (36 bytes) fit beside
+    // the longest partition_name stored as it is (EXTERNAL_PARTITION_NAME_PK_MAX_BYTES). A real name is hashed as
+    // well only when it reads exactly like a hash, so a real column that merely starts with the prefix keeps its rows.
+    static final String EXTERNAL_HASHED_COLUMN_NAME_PREFIX = "__h_";
+    private static final Pattern EXTERNAL_HASHED_COLUMN_NAME =
+            Pattern.compile(EXTERNAL_HASHED_COLUMN_NAME_PREFIX + "[0-9a-f]{32}");
+
+    // The column_name stored in external_column_statistics. Every comparison of a column's name with the stored
+    // column_name has to go through this, and rows read back go through restoreExternalColumnNames.
+    public static String toStoredExternalColumnName(String columnName) {
+        // Shared-data stats tables are UNIQUE_KEYS, without the key size limit (see toStoredPartitionName).
+        if (RunMode.isSharedDataMode()) {
+            return columnName;
+        }
+        if (columnName.getBytes(StandardCharsets.UTF_8).length <= EXTERNAL_COLUMN_NAME_PK_MAX_BYTES
+                && !EXTERNAL_HASHED_COLUMN_NAME.matcher(columnName).matches()) {
+            return columnName;
+        }
+        return EXTERNAL_HASHED_COLUMN_NAME_PREFIX + Hashing.murmur3_128().hashUnencodedChars(columnName);
+    }
+
+    public static List<String> toStoredExternalColumnNames(Collection<String> columnNames) {
+        return columnNames.stream().map(StatisticUtils::toStoredExternalColumnName).distinct()
+                .collect(Collectors.toList());
+    }
+
+    // The stored external column_name of each requested column that differs from its real name, mapped to the real
+    // name; see restoreExternalColumnNames.
+    public static Map<String, String> externalStoredToRealColumnNames(Collection<String> requestedNames) {
+        Map<String, String> storedToReal = new HashMap<>();
+        for (String name : requestedNames) {
+            String stored = toStoredExternalColumnName(name);
+            if (!stored.equals(name)) {
+                storedToReal.put(stored, name);
+            }
+        }
+        return storedToReal;
+    }
+
+    // restoreExternalColumnNames: rows of external_column_statistics come back with the stored column_name, which is
+    // a hash for long names. The statistics caches match on the real name, and a hash cannot be reversed, so map the
+    // stored names of the requested columns back to the real ones.
+    public static void restoreExternalColumnNames(List<TStatisticData> rows, Collection<String> requestedNames) {
+        Map<String, String> storedToReal = externalStoredToRealColumnNames(requestedNames);
+        if (storedToReal.isEmpty()) {
+            return;
+        }
+        for (TStatisticData row : rows) {
+            String real = storedToReal.get(row.getColumnName());
+            if (real != null) {
+                row.setColumnName(real);
+            }
+        }
     }
 
     public static Optional<Double> convertStatisticsToDouble(Type type, String statistic) {

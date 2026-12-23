@@ -1869,12 +1869,14 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
 
             List<String> params = Lists.newArrayList();
             List<Expr> row = Lists.newArrayList();
-            // Only the key written is hashed: the job and its queries keep addressing the partition by its name.
+            // Only the keys written are hashed: the job and its queries keep addressing the partition and the
+            // column by their names.
             String keyPartitionName = StatisticUtils.toStoredPartitionName(data.getPartitionName());
+            String keyColumnName = StatisticUtils.toStoredExternalColumnName(data.getColumnName());
 
             params.add("'" + hashedTableUuid + "'");
             params.add("'" + StringEscapeUtils.escapeSql(keyPartitionName) + "'");
-            params.add("'" + StringEscapeUtils.escapeSql(data.getColumnName()) + "'");
+            params.add("'" + StringEscapeUtils.escapeSql(keyColumnName) + "'");
             params.add("'" + catalogName + "'");
             params.add("'" + db.getOriginName() + "'");
             params.add("'" + table.getName() + "'");
@@ -1888,7 +1890,7 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
             // int
             row.add(new StringLiteral(hashedTableUuid)); // table id, wait to byte
             row.add(new StringLiteral(keyPartitionName));
-            row.add(new StringLiteral(data.getColumnName())); // column name, 20 byte
+            row.add(new StringLiteral(keyColumnName)); // column name, 20 byte
             row.add(new StringLiteral(catalogName));
             row.add(new StringLiteral(db.getOriginName()));
             row.add(new StringLiteral(table.getName()));

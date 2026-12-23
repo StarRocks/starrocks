@@ -785,7 +785,7 @@ public class IcebergMetadata implements ConnectorMetadata {
                 while (taskIterator.hasNext()) {
                     FileScanTask task = taskIterator.next();
                     if (PartitionCastPredicatePruner.partitionDefinitelyMatches(residual.residual,
-                            icebergPartitionValues(task, icebergTable, false))) {
+                            icebergPartitionValues(task, icebergTable))) {
                         deleteFiles.deleteFile(task.file());
                         matchedFiles++;
                     }
@@ -1573,7 +1573,6 @@ public class IcebergMetadata implements ConnectorMetadata {
         // here against each file's partition values (consistent with the backend filter).
         ExternalScanPredicates.PartitionResidual residual = ExternalScanPredicates.splitStringPartitionCast(
                 scalarOperators, identityStringPartitionColumns(icebergTable));
-        boolean existPartitionTransformedEvolution = icebergTable.hasPartitionTransformedEvolution();
         Expression icebergPredicate = convertPredicate(icebergTable, residual.pushable);
         // Files whose bounds of a variant path exclude the comparison of a rewritten variant path are skipped.
         List<VariantBoundsPruner.PathPredicate> variantPredicates =
@@ -1587,7 +1586,7 @@ public class IcebergMetadata implements ConnectorMetadata {
             while (iterator.hasNext()) {
                 FileScanTask scanTask = iterator.next();
                 if (residual.hasResidual() && !PartitionCastPredicatePruner.partitionMayMatch(residual.residual,
-                        icebergPartitionValues(scanTask, icebergTable, existPartitionTransformedEvolution))) {
+                        icebergPartitionValues(scanTask, icebergTable))) {
                     continue;
                 }
                 if (!VariantBoundsPruner.mayMatch(scanTask.file(), variantPredicates)) {
@@ -1953,8 +1952,7 @@ public class IcebergMetadata implements ConnectorMetadata {
         Expression icebergPredicate = convertPredicate(icebergTable, residual.pushable);
         baseSource = buildRemoteInfoSource(icebergTable, icebergPredicate, predicateSearchKey);
         if (residual.hasResidual()) {
-            baseSource = filterByPartitionResidual(baseSource, residual.residual, icebergTable,
-                    icebergTable.hasPartitionTransformedEvolution());
+            baseSource = filterByPartitionResidual(baseSource, residual.residual, icebergTable);
         }
         List<VariantBoundsPruner.PathPredicate> variantPredicates =
                 VariantBoundsPruner.extract(scalarOperators, icebergTable.getReadSchema());
@@ -2069,8 +2067,7 @@ public class IcebergMetadata implements ConnectorMetadata {
     // (cast-on-string-partition-column predicates that Iceberg cannot prune soundly).
     private RemoteFileInfoSource filterByPartitionResidual(RemoteFileInfoSource base,
                                                            List<ScalarOperator> residual,
-                                                           IcebergTable table,
-                                                           boolean existPartitionTransformedEvolution) {
+                                                           IcebergTable table) {
         return new RemoteFileInfoSource() {
             private RemoteFileInfo next;
 
@@ -2080,7 +2077,7 @@ public class IcebergMetadata implements ConnectorMetadata {
                     if (candidate instanceof IcebergRemoteFileInfo) {
                         FileScanTask task = ((IcebergRemoteFileInfo) candidate).getFileScanTask();
                         if (!PartitionCastPredicatePruner.partitionMayMatch(
-                                residual, icebergPartitionValues(task, table, existPartitionTransformedEvolution))) {
+                                residual, icebergPartitionValues(task, table))) {
                             continue;
                         }
                     }
@@ -2127,15 +2124,11 @@ public class IcebergMetadata implements ConnectorMetadata {
         return names;
     }
 
-    // Raw string partition values for the file, keyed by (identity) partition column name. Returns an empty map
-    // under partition-transform evolution, where getIcebergPartitionValues drops non-identity fields and would
-    // misalign the value-to-column mapping (residual pruning then conservatively keeps every file).
+    // Raw string partition values for the file, keyed by identity partition column name. The file is decoded
+    // with its own spec, so this holds under partition evolution too: a column that is not an identity field of
+    // the file's spec is simply absent, and residual pruning then keeps the file.
     @VisibleForTesting
-    static Map<String, String> icebergPartitionValues(FileScanTask task, IcebergTable table,
-                                                      boolean existPartitionTransformedEvolution) {
-        if (existPartitionTransformedEvolution) {
-            return Collections.emptyMap();
-        }
+    static Map<String, String> icebergPartitionValues(FileScanTask task, IcebergTable table) {
         // A partition tuple lines up positionally with the spec its file was written under, not the current one.
         PartitionSpec spec = task.spec();
         org.apache.iceberg.PartitionData partitionData =
@@ -2154,8 +2147,9 @@ public class IcebergMetadata implements ConnectorMetadata {
             if (!field.transform().isIdentity()) {
                 continue;
             }
-            // An older spec can reference a since-dropped column; a null key would NPE in partitionMayMatch.
-            String name = table.getPartitionSourceName(table.getNativeTable().schema(), field);
+            // Names as the read sees them (a time-travel read keeps its snapshot's schema). An older spec can reference a
+            // since-dropped column; a null key would NPE in partitionMayMatch.
+            String name = table.getPartitionSourceName(table.getReadSchema(), field);
             if (name != null && value != null) {
                 result.put(name, value);
             }
