@@ -99,6 +99,68 @@ Status IndexedColumnReader::read_page(const IndexReadOptions& opts, const PagePo
     return PageIO::read_and_decompress_page(page_opts, handle, body, footer);
 }
 
+<<<<<<< HEAD
+=======
+bool IndexedColumnReader::data_page_at_or_after(const void* key, PagePointer* page) const {
+    if (!support_value_seek() || _num_values == 0) {
+        return false;
+    }
+    // The page IndexedColumnIterator::seek_at_or_after() reads first. When |key| is greater than every value of that
+    // page, the iterator goes on to the next page, which is not returned here.
+    if (!_has_index_page) {
+        *page = _sole_data_page;
+        return true;
+    }
+    if (_value_index_reader.get_keys().empty()) {
+        return false;
+    }
+    std::string encoded_key;
+    _validx_key_coder->full_encode_ascending(key, &encoded_key);
+    IndexPageIterator iter(&_value_index_reader);
+    if (!iter.seek_at_or_after(encoded_key).ok()) {
+        return false;
+    }
+    *page = iter.current_page_pointer();
+    return true;
+}
+
+bool IndexedColumnReader::data_pages_of_ordinals(ordinal_t from, ordinal_t to, size_t max_pages,
+                                                 std::vector<PagePointer>* pages) const {
+    if (!support_ordinal_seek()) {
+        return false;
+    }
+    to = std::min<ordinal_t>(to, static_cast<ordinal_t>(_num_values));
+    if (from >= to || max_pages == 0) {
+        return true;
+    }
+    // The same choice IndexedColumnIterator::seek_to_ordinal() makes.
+    if (!_has_index_page) {
+        pages->push_back(_sole_data_page);
+        return true;
+    }
+    // The key of an entry is the first ordinal of its page, encoded so that the keys sort like the ordinals.
+    std::string from_key;
+    std::string to_key;
+    KeyCoderTraits<TYPE_UNSIGNED_BIGINT>::full_encode_ascending(&from, &from_key);
+    KeyCoderTraits<TYPE_UNSIGNED_BIGINT>::full_encode_ascending(&to, &to_key);
+    const auto& keys = _ordinal_index_reader.get_keys();
+    if (keys.empty()) {
+        return false;
+    }
+    // The first page is the last one starting at or before |from|; the pages that follow it up to the first one
+    // starting at or after |to| hold the rest.
+    auto first = std::upper_bound(keys.begin(), keys.end(), Slice(from_key));
+    if (first != keys.begin()) {
+        --first;
+    }
+    const auto last = std::lower_bound(first, keys.end(), Slice(to_key));
+    for (auto it = first; it != last && max_pages > 0; ++it, --max_pages) {
+        pages->push_back(_ordinal_index_reader.get_value(static_cast<int>(it - keys.begin())));
+    }
+    return true;
+}
+
+>>>>>>> 4f5ad49 ([BugFix] Fix wrong results after a seek past the last value of an indexed column (#86774))
 Status IndexedColumnReader::new_iterator(const IndexReadOptions& opts, std::unique_ptr<IndexedColumnIterator>* iter) {
     iter->reset(new IndexedColumnIterator(this, opts));
     return Status::OK();
@@ -191,10 +253,19 @@ Status IndexedColumnIterator::seek_at_or_after(const void* key, bool* exact_matc
     // between pages, the lower bound is the first entry of the next page.
     auto st = _data_page->data_decoder()->seek_at_or_after_value(key, exact_match);
     if (st.is_not_found() && _reader->_has_index_page && _value_iter.move_next()) {
-        RETURN_IF_ERROR(_read_data_page(_value_iter.current_page_pointer()));
+        st = _read_data_page(_value_iter.current_page_pointer());
         *exact_match = false;
-    } else {
-        RETURN_IF_ERROR(st);
+    }
+    if (!st.ok()) {
+        // A failed seek leaves the decoder where the search stopped, not at the page's position. NotFound (|key| is
+        // past the last value) is a normal miss, after which an IN list goes on with its next value: put the decoder
+        // back at the page's position and keep the page, instead of reading it again for the next seek. The pages of
+        // an indexed column have no null map, so that position is the decoder's. Any other failure drops the page.
+        if (!st.is_not_found() || !_data_page->data_decoder()->seek_to_position_in_page(_data_page->offset()).ok()) {
+            _data_page.reset();
+        }
+        _seeked = false;
+        return st;
     }
     RETURN_IF_ERROR(_data_page->seek(_data_page->data_decoder()->current_index()));
     _current_ordinal = _data_page->first_ordinal() + _data_page->offset();
