@@ -1,0 +1,300 @@
+name: CI Report (AWS shadow)
+run-name: >-
+  CI Report (AWS shadow) —
+  ${{ github.event.workflow_run.pull_requests[0].number
+      && format('PR #{0} ({1})', github.event.workflow_run.pull_requests[0].number, github.event.workflow_run.head_branch)
+      || github.event.workflow_run.head_branch }}
+  (parent #${{ github.event.workflow_run.id }})
+
+# The report of a finished run of "CI PIPELINE (AWS shadow)" (ci-shadow-main.yml): the test results as check runs, read from the S3
+# directories the shadow wrote (reports/<repo>/pr/<pr>/<run>-<attempt>/), by the steps of cloud/aws/lib/report.sh of ci-tool, which is what
+# CelerData/celerdata-enterprise runs as ci-report-aws.yml. It is the dry run of the AWS report of this repository, next to ci-report.yml
+# (Aliyun), which it does not touch: the check runs are named "shadow / ...", and the incremental coverage (a comment on the pull request
+# and the statuses "Fe Cover Checker" / "Be Cover Checker", which are required checks of main) is NOT done until the repository variable
+# SR_REPORT_AWS_COVERAGE is "true": two reports must not write the same comment and the same required status.
+# The producers are looked for under the names of the shadow ("shadow / FE UT"); when the pipeline itself is the AWS one the prefix goes.
+on:
+  workflow_run:
+    workflows: ["CI PIPELINE (AWS shadow)"]
+    types:
+      - completed
+
+permissions:
+  checks: write
+  actions: read
+  contents: read
+  issues: write
+  pull-requests: write
+  statuses: write
+
+env:
+  HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+  REPO: ${{ github.repository }}
+  PARENT_RUN_ID: ${{ github.event.workflow_run.id }}
+  GH_TOKEN: ${{ github.token }}
+  CLOUD: aws
+  CI_ARTIFACTS_BUCKET: qa-ci-sr-878250098076
+  REPORT: /var/lib/ci-tool/cloud/aws/lib/report.sh
+
+jobs:
+  INFO:
+    runs-on: [self-hosted, aws-quick]
+    if: >
+      (github.event.workflow_run.event == 'pull_request' ||
+       github.event.workflow_run.event == 'pull_request_target') &&
+      (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure')
+    outputs:
+      PR_NUMBER: ${{ steps.pr_details.outputs.PR_NUMBER }}
+      BASE_REF: ${{ steps.pr_details.outputs.BASE_REF }}
+      PR_STATE: ${{ steps.pr_details.outputs.PR_STATE }}
+      # the incremental coverage is checked for PRs that target main and are not [UT] or [Doc], and only when SR_REPORT_AWS_COVERAGE is true
+      COV: ${{ steps.pr_details.outputs.COV }}
+    steps:
+      # a run of a fork has no pull_requests and its commit is not in this repository: the pipeline writes the number into an artifact
+      # the workspace of a runner is reused: a number left by the INFO job of another run must not be read as this one's
+      - name: Remove a PR number left by a previous run
+        run: rm -f pr_num.txt
+
+      - name: Download workflow artifact - PR
+        id: download_pr
+        continue-on-error: true
+        uses: dawidd6/action-download-artifact@v3
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          run_id: ${{ github.event.workflow_run.id }}
+          name: "pr_num"
+
+      - name: PR DETAILS
+        id: pr_details
+        env:
+          PR_FROM_RUN: ${{ github.event.workflow_run.pull_requests[0].number }}
+          PR_ARTIFACT: ${{ steps.download_pr.outcome }}
+          COVERAGE_ON: ${{ vars.SR_REPORT_AWS_COVERAGE }}
+        run: |
+          pr=${PR_FROM_RUN}
+          if [[ -z "${pr}" && "${PR_ARTIFACT}" == success && -f pr_num.txt ]]; then
+            pr=$(tr -dc '0-9' < pr_num.txt)
+          fi
+          if [[ -z "${pr}" ]]; then
+            pr=$(gh api "repos/${REPO}/commits/${HEAD_SHA}/pulls" --jq '.[0].number // empty' || true)
+          fi
+          if [[ -z "${pr}" ]]; then
+            echo "::notice::no pull request for ${HEAD_SHA}: nothing to report"
+            exit 0
+          fi
+          pr_info=$(gh pr view "${pr}" -R "${REPO}" --json baseRefName,state,title)
+          base_ref=$(jq -r .baseRefName <<<"${pr_info}")
+          title=$(jq -r .title <<<"${pr_info}")
+          cov=false
+          [[ "${COVERAGE_ON}" == true && "${base_ref}" == main ]] && cov=true
+          [[ "${title}" != *"[UT]"* && "${title}" != *"[Doc]"* ]] || cov=false
+          {
+            echo "PR_NUMBER=${pr}"
+            echo "BASE_REF=${base_ref}"
+            echo "PR_STATE=$(jq -r .state <<<"${pr_info}")"
+            echo "COV=${cov}"
+          } >> "${GITHUB_OUTPUT}"
+
+  FE-REPORT:
+    runs-on: [self-hosted, aws-quick]
+    needs: INFO
+    if: needs.INFO.outputs.PR_NUMBER != '' && needs.INFO.outputs.PR_STATE != 'MERGED'
+    env:
+      PR_NUMBER: ${{ needs.INFO.outputs.PR_NUMBER }}
+    steps:
+      - name: CLEAN
+        run: git -C "${GITHUB_WORKSPACE}" clean -ffdxq 2>/dev/null || { rm -rf "${GITHUB_WORKSPACE}"; mkdir -p "${GITHUB_WORKSPACE}"; }
+
+      # a report is only made for a job that ran in the parent run: the directory of another attempt may hold older files
+      - name: Producer ran?
+        id: gate
+        run: ${REPORT} gate "shadow / FE UT"
+
+      - name: Fetch the FE UT report
+        id: fetch
+        if: steps.gate.outputs.ran == 'true'
+        run: ${REPORT} fetch-fe "${{ steps.gate.outputs.attempt }}"
+
+      - name: Publish UT Report
+        id: publish_report
+        if: steps.gate.outputs.ran == 'true' && steps.fetch.outputs.size != '0'
+        uses: mikepenz/action-junit-report@v4
+        env:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          check_name: "shadow / FE UT Report"
+          detailed_summary: true
+          fail_on_failure: true
+          commit: ${{ github.event.workflow_run.head_sha }}
+          report_paths: ./fe-ut-report/fe-core/target/surefire-reports/*.xml
+
+      - name: Incremental coverage
+        if: steps.publish_report.outcome == 'success' && needs.INFO.outputs.COV == 'true'
+        run: ${REPORT} coverage-fe
+
+      - name: Clean ENV
+        if: always()
+        run: git -C "${GITHUB_WORKSPACE}" clean -ffdxq 2>/dev/null || rm -rf "${GITHUB_WORKSPACE:?}"/*
+
+  JAVA-EXTENSION-REPORT:
+    runs-on: [self-hosted, aws-quick]
+    needs: INFO
+    if: needs.INFO.outputs.PR_NUMBER != '' && needs.INFO.outputs.PR_STATE != 'MERGED'
+    env:
+      PR_NUMBER: ${{ needs.INFO.outputs.PR_NUMBER }}
+    steps:
+      - name: CLEAN
+        run: git -C "${GITHUB_WORKSPACE}" clean -ffdxq 2>/dev/null || { rm -rf "${GITHUB_WORKSPACE}"; mkdir -p "${GITHUB_WORKSPACE}"; }
+
+      # the Java extensions are tested by BE UT
+      - name: Producer ran?
+        id: gate
+        run: ${REPORT} gate "shadow / BE UT"
+
+      - name: Fetch the Java extension UT report
+        id: fetch
+        if: steps.gate.outputs.ran == 'true'
+        run: ${REPORT} fetch-java-ext "${{ steps.gate.outputs.attempt }}"
+
+      - name: Publish UT Report
+        id: publish_report
+        if: steps.gate.outputs.ran == 'true' && steps.fetch.outputs.size != '0'
+        uses: mikepenz/action-junit-report@v4
+        env:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          check_name: "shadow / Java Extensions UT Report"
+          detailed_summary: true
+          fail_on_failure: true
+          commit: ${{ github.event.workflow_run.head_sha }}
+          report_paths: ./java-extensions-ut-report/xml_dir/*.xml
+
+      - name: Incremental coverage
+        if: steps.publish_report.outcome == 'success' && needs.INFO.outputs.COV == 'true'
+        run: ${REPORT} coverage-java-ext
+
+      - name: Clean ENV
+        if: always()
+        run: git -C "${GITHUB_WORKSPACE}" clean -ffdxq 2>/dev/null || rm -rf "${GITHUB_WORKSPACE:?}"/*
+
+  SQL-Tester-REPORT:
+    runs-on: [self-hosted, aws-quick]
+    needs: INFO
+    if: needs.INFO.outputs.PR_NUMBER != '' && needs.INFO.outputs.PR_STATE != 'MERGED'
+    env:
+      PR_NUMBER: ${{ needs.INFO.outputs.PR_NUMBER }}
+    steps:
+      - name: CLEAN
+        run: git -C "${GITHUB_WORKSPACE}" clean -ffdxq 2>/dev/null || { rm -rf "${GITHUB_WORKSPACE}"; mkdir -p "${GITHUB_WORKSPACE}"; }
+
+      - name: Producer ran?
+        id: gate
+        run: ${REPORT} gate "shadow / SQL-Tester"
+
+      - name: Fetch the SQL-Tester XML
+        id: fetch
+        if: steps.gate.outputs.ran == 'true'
+        run: ${REPORT} fetch-xml sql-tester "${{ steps.gate.outputs.attempt }}"
+
+      - name: Prepare Tools
+        id: prepare-tools
+        if: steps.gate.outputs.ran == 'true' && steps.fetch.outputs.size != '0'
+        run: |
+          mkdir -p .actions/nose-report-action
+          cd .actions/nose-report-action
+          git clone https://github.com/StarRocks/action-junit-report.git .
+
+      - name: Publish SQL-Tester Report
+        if: steps.prepare-tools.outcome == 'success'
+        uses: ./.actions/nose-report-action
+        with:
+          check_name: "shadow / SQL-Tester Report"
+          fail_on_failure: true
+          detailed_summary: true
+          token: ${{ secrets.GITHUB_TOKEN }}
+          commit: ${{ env.HEAD_SHA }}
+          report_paths: "sql-tester-result/*.xml"
+
+      - name: Clean ENV
+        if: always()
+        run: git -C "${GITHUB_WORKSPACE}" clean -ffdxq 2>/dev/null || rm -rf "${GITHUB_WORKSPACE:?}"/*
+
+  Admit-REPORT:
+    runs-on: [self-hosted, aws-quick]
+    needs: INFO
+    if: needs.INFO.outputs.PR_NUMBER != '' && needs.INFO.outputs.PR_STATE != 'MERGED'
+    env:
+      PR_NUMBER: ${{ needs.INFO.outputs.PR_NUMBER }}
+    steps:
+      - name: CLEAN
+        run: git -C "${GITHUB_WORKSPACE}" clean -ffdxq 2>/dev/null || { rm -rf "${GITHUB_WORKSPACE}"; mkdir -p "${GITHUB_WORKSPACE}"; }
+
+      - name: Producer ran?
+        id: gate
+        run: ${REPORT} gate "shadow / ADMIT TEST"
+
+      - name: Fetch the Admit XML
+        id: fetch
+        if: steps.gate.outputs.ran == 'true'
+        run: ${REPORT} fetch-xml admit "${{ steps.gate.outputs.attempt }}"
+
+      - name: Prepare Tools
+        id: prepare-tools
+        if: steps.gate.outputs.ran == 'true' && steps.fetch.outputs.size != '0'
+        run: |
+          mkdir -p .actions/nose-report-action
+          cd .actions/nose-report-action
+          git clone https://github.com/StarRocks/action-junit-report.git .
+
+      - name: Publish Admit Report
+        if: steps.prepare-tools.outcome == 'success'
+        uses: ./.actions/nose-report-action
+        with:
+          check_name: "shadow / Admit Report"
+          fail_on_failure: true
+          detailed_summary: true
+          commit: ${{ env.HEAD_SHA }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          report_paths: "admit-result/*.xml"
+
+      - name: Clean ENV
+        if: always()
+        run: git -C "${GITHUB_WORKSPACE}" clean -ffdxq 2>/dev/null || rm -rf "${GITHUB_WORKSPACE:?}"/*
+
+  # the BE coverage: the BE UT's and the gcov data of the SQL-Tester and ADMIT nodes, merged in a Pod
+  BE-REPORT:
+    runs-on: [self-hosted, aws-quick]
+    needs: INFO
+    if: needs.INFO.outputs.PR_NUMBER != '' && needs.INFO.outputs.PR_STATE != 'MERGED' && needs.INFO.outputs.COV == 'true'
+    env:
+      PR_NUMBER: ${{ needs.INFO.outputs.PR_NUMBER }}
+      BASE_REF: ${{ needs.INFO.outputs.BASE_REF }}
+    steps:
+      - name: CLEAN
+        run: git -C "${GITHUB_WORKSPACE}" clean -ffdxq 2>/dev/null || { rm -rf "${GITHUB_WORKSPACE}"; mkdir -p "${GITHUB_WORKSPACE}"; }
+
+      - name: Producer ran?
+        id: gate
+        run: ${REPORT} gate "shadow / BE UT"
+
+      - name: Fetch the BE UT coverage
+        id: fetch
+        if: steps.gate.outputs.ran == 'true'
+        run: ${REPORT} fetch-be "${{ steps.gate.outputs.attempt }}"
+
+      - name: Merge the BE coverage
+        id: merge
+        if: steps.fetch.outputs.size == '1'
+        continue-on-error: true
+        run: ${REPORT} merge-be "${{ steps.gate.outputs.attempt }}"
+
+      # the BE UT's own coverage when the merge made nothing
+      - name: Incremental coverage
+        if: steps.fetch.outputs.size == '1'
+        run: ${REPORT} coverage-be
+
+      - name: Clean ENV
+        if: always()
+        run: git -C "${GITHUB_WORKSPACE}" clean -ffdxq 2>/dev/null || rm -rf "${GITHUB_WORKSPACE:?}"/*
