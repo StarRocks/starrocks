@@ -72,6 +72,12 @@ public class CachingPaimonCatalog extends CachingCatalog {
         return table;
     }
 
+    /** The SDK evicts a database only when it is dropped or altered through this catalog instance. */
+    public void invalidateDatabase(String databaseName) {
+        // A metastore may ignore the case of a name, and each spelling that was used has its own entry
+        databaseCache.asMap().keySet().removeIf(databaseName::equalsIgnoreCase);
+    }
+
     @Override
     public void invalidateTable(Identifier id) {
         super.invalidateTable(id);

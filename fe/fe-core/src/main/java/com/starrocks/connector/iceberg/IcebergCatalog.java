@@ -277,6 +277,9 @@ public interface IcebergCatalog extends MemoryTrackable {
     default void refreshTable(String dbName, String tableName, ConnectContext ctx, ExecutorService refreshExecutor) {
     }
 
+    default void invalidateDatabaseCache(String dbName) {
+    }
+
     default void invalidateTableCache(String dbName, String tableName) {
     }
 

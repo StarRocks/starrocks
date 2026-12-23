@@ -14,6 +14,7 @@
 
 package com.starrocks.connector.paimon;
 
+import com.google.common.util.concurrent.MoreExecutors;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.TableName;
@@ -370,6 +371,26 @@ public class PaimonDdlMetadataTest {
             // a new metadata instance, as the receiving FE uses: what it drops must be the catalog's
             newMetadata(otherFeCatalog).invalidateCachedTable(DB, TABLE);
             assertNull(newMetadata(otherFeCatalog).getTable(null, DB, TABLE));
+        }
+    }
+
+    @Test
+    public void testInvalidateCachedDatabaseDropsTheCatalogCachedDatabase() throws Exception {
+        Options options = new Options();
+        options.setString("warehouse", warehouse.toUri().toString());
+        Catalog unwrapped = CatalogFactory.createUnwrappedCatalog(CatalogContext.create(options),
+                CatalogFactory.class.getClassLoader());
+        // the layers PaimonConnector builds
+        try (Catalog otherFeCatalog = new CachingPaimonCatalog(CATALOG, new GuardedPaimonCatalog(CATALOG, unwrapped),
+                options, MoreExecutors.newDirectExecutorService(), 0)) {
+            assertNotNull(newMetadata(otherFeCatalog).getDb(null, DB));
+
+            metadata.dropDb(null, DB, false);
+            assertNotNull(newMetadata(otherFeCatalog).getDb(null, DB));
+
+            // a new metadata instance, as the receiving FE uses: what it drops must be the catalog's
+            newMetadata(otherFeCatalog).invalidateCachedDatabase(DB);
+            assertNull(newMetadata(otherFeCatalog).getDb(null, DB));
         }
     }
 

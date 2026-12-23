@@ -381,6 +381,12 @@ public class UnifiedMetadata implements ConnectorMetadata, DelegatingConnectorMe
         metadataMap.values().forEach(metadata -> metadata.invalidateCachedTable(dbName, tableName));
     }
 
+    // Every connector may have cached the database: each reads it for its own tables.
+    @Override
+    public void invalidateCachedDatabase(String dbName) {
+        metadataMap.values().forEach(metadata -> metadata.invalidateCachedDatabase(dbName));
+    }
+
     @Override
     public boolean dbExists(ConnectContext context, String dbName) {
         return hiveMetadata.dbExists(context, dbName);

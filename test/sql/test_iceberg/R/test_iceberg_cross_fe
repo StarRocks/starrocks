@@ -328,3 +328,54 @@ drop database iceberg_xfe_drop_${uuid0}.db_${uuid0};
 drop catalog iceberg_xfe_drop_${uuid0};
 -- result:
 -- !result
+
+-- name: test_iceberg_database_ddl_visible_on_other_fe @multi_fe
+function: create_catalog("iceberg_xfe_db_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
+-- result:
+None
+-- !result
+create database iceberg_xfe_db_${uuid0}.db_${uuid0} properties (
+    "location" = "${storage_root}/iceberg_xfe_db_${uuid0}/before"
+);
+-- result:
+-- !result
+set catalog iceberg_xfe_db_${uuid0};
+-- result:
+-- !result
+other_fe: sync;
+-- result:
+-- !result
+other_fe: show create database db_${uuid0};
+-- result:
+[REGEX]/before"
+-- !result
+drop database db_${uuid0};
+-- result:
+-- !result
+create database db_${uuid0} properties (
+    "location" = "${storage_root}/iceberg_xfe_db_${uuid0}/after"
+);
+-- result:
+-- !result
+other_fe: show create database db_${uuid0};
+-- result:
+[REGEX]/after"
+-- !result
+drop database db_${uuid0};
+-- result:
+-- !result
+other_fe: show create database db_${uuid0};
+-- result:
+[REGEX]^E: .*Unknown database
+-- !result
+set catalog default_catalog;
+-- result:
+-- !result
+drop catalog iceberg_xfe_db_${uuid0};
+-- result:
+-- !result
+shell: ${storage_cli} rm -rf ${storage_root}/iceberg_xfe_db_${uuid0}/ > /dev/null || echo "exit 0" >/dev/null
+-- result:
+0
+
+-- !result

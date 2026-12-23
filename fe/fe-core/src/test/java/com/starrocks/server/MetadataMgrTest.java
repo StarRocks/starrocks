@@ -48,7 +48,9 @@ import org.apache.thrift.TException;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -446,6 +448,74 @@ public class MetadataMgrTest {
             };
             metadataMgr.dropDb(AnalyzeTestUtil.getConnectContext(), "hive_catalog", "hive_db", false);
         });
+    }
+
+    @Test
+    public void testExternalDatabaseDdlInvalidatesTheDatabaseOnEveryFe() throws Exception {
+        ConnectContext ctx = AnalyzeTestUtil.getConnectContext();
+        List<String> events = new ArrayList<>();
+        ConnectorMetadata connector = new ConnectorMetadata() {
+            @Override
+            public com.starrocks.catalog.Database getDb(ConnectContext context, String name) {
+                return new com.starrocks.catalog.Database(1, name);
+            }
+
+            @Override
+            public void createDb(ConnectContext context, String dbName, Map<String, String> properties) {
+                events.add("create " + dbName);
+                if (properties.containsKey("fail")) {
+                    throw new StarRocksConnectorException("the response was lost");
+                }
+            }
+
+            @Override
+            public void dropDb(ConnectContext context, String dbName, boolean isForceDrop) {
+                events.add("drop " + dbName);
+                if (isForceDrop) {
+                    throw new StarRocksConnectorException("the response was lost");
+                }
+            }
+
+            @Override
+            public void invalidateCachedDatabase(String dbName) {
+                events.add("invalidate " + dbName);
+            }
+        };
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public void invalidateOthersFeDatabase(String catalogName, String dbName, int timeoutMs) {
+                events.add("tell others " + catalogName + "." + dbName + "@" + timeoutMs);
+            }
+        };
+        MetadataMgr metadataMgr = Mockito.spy(ctx.getGlobalStateMgr().getMetadataMgr());
+        Mockito.doReturn(Optional.of(connector)).when(metadataMgr).getOptionalMetadata(Mockito.anyString());
+        String tellOthers = "tell others hive_catalog.db@" + Config.external_table_commit_invalidate_other_fe_timeout_ms;
+
+        metadataMgr.createDb(ctx, "hive_catalog", "db", Map.of());
+        Assertions.assertEquals(List.of("create db", "invalidate db", tellOthers), events);
+
+        events.clear();
+        metadataMgr.dropDb(ctx, "hive_catalog", "db", false);
+        Assertions.assertEquals(List.of("drop db", "invalidate db", tellOthers), events);
+
+        // A statement that failed may have been applied: its error is kept, and no FE keeps the database
+        events.clear();
+        StarRocksConnectorException e = assertThrows(StarRocksConnectorException.class,
+                () -> metadataMgr.dropDb(ctx, "hive_catalog", "db", true));
+        Assertions.assertTrue(e.getMessage().contains("the response was lost"), e.getMessage());
+        Assertions.assertEquals(List.of("drop db", "invalidate db", tellOthers), events);
+
+        events.clear();
+        e = assertThrows(StarRocksConnectorException.class,
+                () -> metadataMgr.createDb(ctx, "hive_catalog", "db", Map.of("fail", "")));
+        Assertions.assertTrue(e.getMessage().contains("the response was lost"), e.getMessage());
+        Assertions.assertEquals(List.of("create db", "invalidate db", tellOthers), events);
+
+        // The internal catalog is journaled
+        events.clear();
+        metadataMgr.createDb(ctx, "default_catalog", "db", Map.of());
+        metadataMgr.dropDb(ctx, "default_catalog", "db", false);
+        Assertions.assertEquals(List.of("create db", "drop db"), events);
     }
 
     @Test

@@ -184,6 +184,7 @@ public class CatalogConnectorMetadataTest {
                 connectorMetadata.refreshTable("test_db", null, null, false);
                 connectorMetadata.invalidateTableForRead("test_db", null);
                 connectorMetadata.invalidateCachedTable("test_db", "test_tbl");
+                connectorMetadata.invalidateCachedDatabase("test_db");
                 connectorMetadata.alterMaterializedView(null);
                 connectorMetadata.addPartitions(ctx, null, null, null);
                 connectorMetadata.dropPartition(null, null, null);
@@ -223,6 +224,7 @@ public class CatalogConnectorMetadataTest {
         catalogConnectorMetadata.refreshTable("test_db", null, null, false);
         catalogConnectorMetadata.invalidateTableForRead("test_db", null);
         catalogConnectorMetadata.invalidateCachedTable("test_db", "test_tbl");
+        catalogConnectorMetadata.invalidateCachedDatabase("test_db");
         catalogConnectorMetadata.alterMaterializedView(null);
         catalogConnectorMetadata.addPartitions(com.starrocks.common.util.Util.getOrCreateInnerContext(), null, null, null);
         catalogConnectorMetadata.dropPartition(null, null, null);

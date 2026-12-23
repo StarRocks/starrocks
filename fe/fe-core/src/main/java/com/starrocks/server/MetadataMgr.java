@@ -254,7 +254,11 @@ public class MetadataMgr {
             throws DdlException, AlreadyExistsException {
         Optional<ConnectorMetadata> connectorMetadata = getOptionalMetadata(catalogName);
         if (connectorMetadata.isPresent()) {
-            connectorMetadata.get().createDb(context, dbName, properties);
+            try {
+                connectorMetadata.get().createDb(context, dbName, properties);
+            } finally {
+                invalidateCachedDatabaseOnAllFe(catalogName, dbName);
+            }
         }
     }
 
@@ -265,8 +269,24 @@ public class MetadataMgr {
             if (getDb(context, catalogName, dbName) == null) {
                 throw new MetaNotFoundException(String.format("Database %s.%s doesn't exists", catalogName, dbName));
             }
-            connectorMetadata.get().dropDb(context, dbName, isForce);
+            try {
+                connectorMetadata.get().dropDb(context, dbName, isForce);
+            } finally {
+                invalidateCachedDatabaseOnAllFe(catalogName, dbName);
+            }
         }
+    }
+
+    // CREATE and DROP DATABASE on an external catalog write no edit log for the other FEs to replay, so they are told
+    // instead. CREATE too: another engine may have dropped a database of this name that is still cached. And after a
+    // failure too: the statement may have been applied and only its response lost.
+    private void invalidateCachedDatabaseOnAllFe(String catalogName, String dbName) {
+        if (!CatalogMgr.isExternalCatalog(catalogName)) {
+            return;
+        }
+        invalidateCachedDatabase(catalogName, dbName);
+        GlobalStateMgr.getCurrentState().invalidateOthersFeDatabase(catalogName, dbName,
+                Config.external_table_commit_invalidate_other_fe_timeout_ms);
     }
 
     public Database getDb(ConnectContext context, String catalogName, String dbName) {
@@ -951,6 +971,14 @@ public class MetadataMgr {
     public void invalidateCachedTable(String catalogName, String dbName, String tableName) {
         Optional<ConnectorMetadata> connectorMetadata = getOptionalMetadata(catalogName);
         connectorMetadata.ifPresent(metadata -> metadata.invalidateCachedTable(dbName, tableName));
+    }
+
+    /**
+     * See {@link ConnectorMetadata#invalidateCachedDatabase}.
+     */
+    public void invalidateCachedDatabase(String catalogName, String dbName) {
+        Optional<ConnectorMetadata> connectorMetadata = getOptionalMetadata(catalogName);
+        connectorMetadata.ifPresent(metadata -> metadata.invalidateCachedDatabase(dbName));
     }
 
     /**

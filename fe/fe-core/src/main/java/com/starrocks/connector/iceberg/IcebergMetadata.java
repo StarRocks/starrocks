@@ -3329,6 +3329,12 @@ public class IcebergMetadata implements ConnectorMetadata {
         icebergCatalog.invalidateTableCache(dbName, tableName);
     }
 
+    @Override
+    public void invalidateCachedDatabase(String dbName) {
+        databases.remove(dbName);
+        icebergCatalog.invalidateDatabaseCache(dbName);
+    }
+
     private void refreshTableWithResource(Table table) {
         IcebergTable icebergTable = (IcebergTable) table;
         org.apache.iceberg.Table nativeTable = icebergTable.getNativeTable();

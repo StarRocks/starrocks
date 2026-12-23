@@ -1386,7 +1386,7 @@ struct TRefreshTableRequest {
   2: optional string table_name
   3: optional list<string> partitions
   4: optional string catalog_name
-  // Only drop the cached table on the receiving FE, without loading it again
+  // Only drop the cached table on the receiving FE, without loading it again; without table_name, the cached database
   5: optional bool invalidate_only
 }
 

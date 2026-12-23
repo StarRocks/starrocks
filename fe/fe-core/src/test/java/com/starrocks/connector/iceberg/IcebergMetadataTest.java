@@ -264,6 +264,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -2162,6 +2163,34 @@ public class IcebergMetadataTest extends TableTestBase {
         Mockito.verify(icebergCatalog).invalidateTableCache(dbName, tableName);
         metadata.getTable(connectContext, dbName, tableName);
         Assertions.assertEquals(2, catalogGetTableCalls.get());
+    }
+
+    @Test
+    public void testInvalidateCachedDatabaseDropsTheCatalogCachedDatabase() {
+        String dbName = "iceberg_db";
+        Database before = new Database(1, dbName, "hdfs://nn/before");
+        Database after = new Database(2, dbName, "hdfs://nn/after");
+        IcebergCatalog metastore = Mockito.mock(IcebergCatalog.class);
+        Mockito.when(metastore.getDB(Mockito.any(), Mockito.eq(dbName))).thenReturn(before);
+        CachingIcebergCatalog shared = new CachingIcebergCatalog(CATALOG_NAME, metastore, DEFAULT_CATALOG_PROPERTIES,
+                Executors.newSingleThreadExecutor());
+        Supplier<IcebergMetadata> newQuery = () -> new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, shared,
+                Executors.newSingleThreadExecutor(), DEFAULT_CATALOG_PROPERTIES);
+        IcebergMetadata metadata = newQuery.get();
+        Assertions.assertSame(before, metadata.getDb(connectContext, dbName));
+
+        // Another FE drops the database and creates it again at another location
+        Mockito.when(metastore.getDB(Mockito.any(), Mockito.eq(dbName))).thenReturn(after);
+        Assertions.assertSame(before, newQuery.get().getDb(connectContext, dbName));
+        metadata.invalidateCachedDatabase(dbName);
+        Assertions.assertSame(after, metadata.getDb(connectContext, dbName));
+        Assertions.assertSame(after, newQuery.get().getDb(connectContext, dbName));
+
+        // Another FE drops it
+        Mockito.when(metastore.getDB(Mockito.any(), Mockito.eq(dbName)))
+                .thenThrow(new NoSuchNamespaceException("dropped"));
+        newQuery.get().invalidateCachedDatabase(dbName);
+        Assertions.assertNull(newQuery.get().getDb(connectContext, dbName));
     }
 
     // What a statement asks the other FEs to drop, as catalog.db.table@timeoutMs; atCall runs inside the call

@@ -3558,19 +3558,40 @@ public class GlobalStateMgr {
      * and keeps its copy until the background refresh reaches it.
      */
     public void invalidateOthersFeTable(TableName tableName, int timeoutMs) {
+        TRefreshTableRequest request = new TRefreshTableRequest();
+        request.setCatalog_name(tableName.getCatalog());
+        request.setDb_name(tableName.getDb());
+        request.setTable_name(tableName.getTbl());
+        invalidateOnOthersFe(request, timeoutMs);
+    }
+
+    /**
+     * As {@link #invalidateOthersFeTable}, for a database of an external catalog that was created or dropped. The
+     * background refresh does not cover databases: a peer that misses this can keep its copy until the entry expires.
+     */
+    public void invalidateOthersFeDatabase(String catalogName, String dbName, int timeoutMs) {
+        TRefreshTableRequest request = new TRefreshTableRequest();
+        request.setCatalog_name(catalogName);
+        request.setDb_name(dbName);
+        invalidateOnOthersFe(request, timeoutMs);
+    }
+
+    private void invalidateOnOthersFe(TRefreshTableRequest request, int timeoutMs) {
         if (timeoutMs <= 0) {
             return;
         }
+        request.setInvalidate_only(true);
+        String target = request.getCatalog_name() + "." + request.getDb_name()
+                + (request.isSetTable_name() ? "." + request.getTable_name() : "");
         try {
-            invalidateOthersFeTableAndWait(tableName, timeoutMs);
+            invalidateOnOthersFeAndWait(request, target, timeoutMs);
         } catch (Exception e) {
             // The commit already succeeded: never fail the statement for this
-            LOG.warn("Invalidate {}.{}.{} on other fes failed, it is left to the background refresh",
-                    tableName.getCatalog(), tableName.getDb(), tableName.getTbl(), e);
+            LOG.warn("Invalidate {} on other fes failed, their copy stays until it is refreshed or expires", target, e);
         }
     }
 
-    private void invalidateOthersFeTableAndWait(TableName tableName, int timeoutMs) {
+    private void invalidateOnOthersFeAndWait(TRefreshTableRequest request, String target, int timeoutMs) {
         String selfHost = getNodeMgr().getSelfNode().first;
         Map<String, Future<TStatus>> resultMap = Maps.newHashMap();
         for (Frontend fe : getNodeMgr().getFrontends(null)) {
@@ -3580,10 +3601,9 @@ public class GlobalStateMgr {
             TNetworkAddress thriftAddress = new TNetworkAddress(fe.getHost(), fe.getRpcPort());
             try {
                 resultMap.put(fe.getHost(), invalidateOtherFeRpcExecutor.submit(
-                        () -> invalidateOtherFeTableRpc(thriftAddress, tableName, timeoutMs)));
+                        () -> invalidateOtherFeRpc(thriftAddress, request, timeoutMs)));
             } catch (RejectedExecutionException e) {
-                LOG.warn("Invalidate {}.{}.{} on fe {} rejected", tableName.getCatalog(), tableName.getDb(),
-                        tableName.getTbl(), fe.getHost());
+                LOG.warn("Invalidate {} on fe {} rejected", target, fe.getHost());
             }
         }
 
@@ -3600,8 +3620,7 @@ public class GlobalStateMgr {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 resultMap.values().forEach(f -> f.cancel(false));
-                LOG.warn("Interrupted invalidating {}.{}.{} on other fes", tableName.getCatalog(), tableName.getDb(),
-                        tableName.getTbl());
+                LOG.warn("Interrupted invalidating {} on other fes", target);
                 return;
             } catch (TimeoutException e) {
                 future.cancel(false);
@@ -3609,17 +3628,12 @@ public class GlobalStateMgr {
             } catch (Exception e) {
                 err = e.getMessage();
             }
-            LOG.warn("Invalidate {}.{}.{} on fe {} failed, it is left to the background refresh: {}",
-                    tableName.getCatalog(), tableName.getDb(), tableName.getTbl(), entry.getKey(), err);
+            LOG.warn("Invalidate {} on fe {} failed, its copy stays until it is refreshed or expires: {}",
+                    target, entry.getKey(), err);
         }
     }
 
-    private TStatus invalidateOtherFeTableRpc(TNetworkAddress thriftAddress, TableName tableName, int timeoutMs) {
-        TRefreshTableRequest request = new TRefreshTableRequest();
-        request.setCatalog_name(tableName.getCatalog());
-        request.setDb_name(tableName.getDb());
-        request.setTable_name(tableName.getTbl());
-        request.setInvalidate_only(true);
+    private TStatus invalidateOtherFeRpc(TNetworkAddress thriftAddress, TRefreshTableRequest request, int timeoutMs) {
         try {
             TRefreshTableResponse response = ThriftRPCRequestExecutor.call(
                     ThriftConnectionPool.frontendPool, thriftAddress, timeoutMs, 1,

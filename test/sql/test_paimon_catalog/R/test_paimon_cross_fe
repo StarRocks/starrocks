@@ -235,3 +235,40 @@ CLEANUP {
   drop database if exists paimon_xfe_upd_${paimon_ddl_warehouse_id}.db_${paimon_ddl_warehouse_id};
   drop catalog if exists paimon_xfe_upd_${paimon_ddl_warehouse_id};
 } END CLEANUP
+
+-- name: test_paimon_drop_database_visible_on_other_fe @multi_fe
+function: create_paimon_ddl_catalog("paimon_xfe_db_${uuid0}", "${uuid0}")
+-- result:
+None
+-- !result
+create database paimon_xfe_db_${uuid0}.db_${uuid0};
+-- result:
+-- !result
+set catalog paimon_xfe_db_${uuid0};
+-- result:
+-- !result
+other_fe: sync;
+-- result:
+-- !result
+other_fe: show create database db_${uuid0};
+-- result:
+[REGEX]CREATE DATABASE
+-- !result
+drop database db_${uuid0};
+-- result:
+-- !result
+other_fe: show create database db_${uuid0};
+-- result:
+[REGEX]^E: .*Unknown database
+-- !result
+set catalog default_catalog;
+-- result:
+-- !result
+drop catalog paimon_xfe_db_${uuid0};
+-- result:
+-- !result
+CLEANUP {
+  set catalog default_catalog;
+  drop database if exists paimon_xfe_db_${paimon_ddl_warehouse_id}.db_${paimon_ddl_warehouse_id};
+  drop catalog if exists paimon_xfe_db_${paimon_ddl_warehouse_id};
+} END CLEANUP

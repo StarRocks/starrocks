@@ -335,6 +335,11 @@ public class CatalogConnectorMetadata implements ConnectorMetadata, DelegatingCo
     }
 
     @Override
+    public void invalidateCachedDatabase(String dbName) {
+        normal.invalidateCachedDatabase(dbName);
+    }
+
+    @Override
     public boolean supportsRefreshTableByName() {
         return normal.supportsRefreshTableByName();
     }

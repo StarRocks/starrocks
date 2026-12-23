@@ -439,6 +439,15 @@ public class UnifiedMetadataTest {
     }
 
     @Test
+    public void testInvalidateCachedDatabaseReachesEveryConnector() {
+        HiveMetadata hive = Mockito.mock(HiveMetadata.class);
+        ConnectorMetadata iceberg = Mockito.mock(ConnectorMetadata.class);
+        new UnifiedMetadata(ImmutableMap.of(HIVE, hive, ICEBERG, iceberg)).invalidateCachedDatabase("test_db");
+        Mockito.verify(hive).invalidateCachedDatabase("test_db");
+        Mockito.verify(iceberg).invalidateCachedDatabase("test_db");
+    }
+
+    @Test
     public void testRouteToIcebergConnector(@Mocked HiveTable hiveTable) throws DdlException {
         Table icebergTable = new IcebergTable();
 
