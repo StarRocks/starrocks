@@ -14,6 +14,7 @@
 
 #include "storage/lake_meta_reader.h"
 
+#include <algorithm>
 #include <vector>
 
 #include "column/chunk.h"
@@ -27,9 +28,28 @@
 #include "storage/lake/table_schema_service.h"
 #include "storage/rowset/column_iterator.h"
 #include "storage/rowset/rowset.h"
+#include "storage/rowset/segment_iterator.h"
+#include "storage/rowset/segment_options.h"
 #include "storage/virtual_column_utils.h"
 
 namespace starrocks {
+
+// After a tablet split, a segment can be referenced by several tablets that each own only a key range of it.
+// Clips the segment the same way an ordinary scan does, so that both count the same rows. Returns nullopt when the
+// tablet owns the whole segment.
+static StatusOr<std::optional<uint32_t>> get_owned_num_rows(const lake::Rowset& rowset, size_t segment_pos,
+                                                            const std::optional<SeekRange>& range,
+                                                            const SegmentSharedPtr& segment) {
+    SegmentReadOptions read_options;
+    RETURN_IF_ERROR(rowset.set_segment_tablet_range(segment_pos, range, &read_options));
+    // An empty segment cannot be seeked.
+    if (!read_options.tablet_range.has_value() || segment->num_rows() == 0) {
+        return std::nullopt;
+    }
+    ASSIGN_OR_RETURN(auto rowids, segment_seek_range_to_rowid_range(segment, *read_options.tablet_range,
+                                                                    LakeIOOptions{.fill_data_cache = true}));
+    return std::optional<uint32_t>(rowids.has_value() ? rowids->span_size() : 0);
+}
 
 LakeMetaReader::LakeMetaReader() : MetaReader() {}
 
@@ -176,12 +196,43 @@ Status LakeMetaReader::_init_seg_meta_collecters(const lake::VersionedTablet& ta
 
 Status LakeMetaReader::_get_segments(const lake::VersionedTablet& tablet, std::vector<SegmentSharedPtr>* segments,
                                      std::vector<SegmentMetaCollectOptions>* options_list) {
+    const auto& fields = _collect_context.seg_collecter_params.fields;
+    const bool count_rows = std::find(fields.begin(), fields.end(), META_COUNT_ROWS) != fields.end();
     auto rowsets = tablet.get_rowsets();
     for (const auto& rowset : rowsets) {
         ASSIGN_OR_RETURN(auto rowset_segs, rowset->segments(true));
+        std::optional<SeekRange> range;
+        if (count_rows) {
+            ASSIGN_OR_RETURN(range, rowset->get_seek_range());
+        }
         for (int seg_id = 0; seg_id < rowset_segs.size(); ++seg_id) {
             SegmentMetaCollectOptions options;
             options.is_primary_keys = tablet.get_schema()->keys_type() == KeysType::PRIMARY_KEYS;
+<<<<<<< HEAD
+=======
+            // Segment identity has to be filled in for every key type, not only PRIMARY_KEYS. A metadata
+            // scan answers min/max of the virtual columns _tablet_id_ and _rss_id_ straight out of these
+            // fields, so leaving them at their default 0 on a DUPLICATE/UNIQUE/AGGREGATE tablet makes those
+            // aggregates silently return 0 instead of the real ids. Only the delta column group loader
+            // below is primary-key-only in shared-data for now; the identity fields are unrelated to it,
+            // and the shared-nothing OlapMetaReader already sets all four unconditionally.
+            options.tablet_id = tablet.metadata()->id();
+            options.version = tablet.version();
+            // seg_id is only the position in the segment vector. The persisted segment index,
+            // SegmentMetadataPB.segment_idx, stops being positional as soon as a rowset keeps a subset of
+            // its original segments -- tablet splitting drops the segments a new tablet does not own and
+            // leaves the survivors with their original indexes. Segment::id() is that persisted index, and
+            // an ordinary scan reports _rss_id_ as rowset id + Segment::id()
+            // (SegmentIterator::_init_virtual_column_iterator), so both fields have to be derived through
+            // it or a metadata scan would answer min/max(_rss_id_) with a value no ordinary scan of the
+            // same segment ever returns.
+            options.segment_id = lake::get_segment_idx(rowset->metadata(), seg_id);
+            options.rss_id = lake::get_rssid(rowset->metadata(), seg_id);
+            if (range.has_value() && rowset_segs[seg_id] != nullptr) {
+                ASSIGN_OR_RETURN(options.owned_num_rows,
+                                 get_owned_num_rows(*rowset, seg_id, range, rowset_segs[seg_id]));
+            }
+>>>>>>> f8305ad5a81... [Enhancement][RB-2775] Answer COUNT from segment metadata on range distribution tables (#74844)
             // In shared-data arch, only primary key table support delta column group for now.
             if (options.is_primary_keys) {
                 options.tablet_id = tablet.metadata()->id();

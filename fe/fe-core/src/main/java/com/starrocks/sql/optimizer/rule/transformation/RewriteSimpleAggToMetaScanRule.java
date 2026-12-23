@@ -130,7 +130,10 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
             } else {
                 usedColumn = scanOperator.getOutputColumns().get(0);
                 // for count, distinguish between count(*) and count(column)
-                if (aggCall.getUsedColumns().isEmpty()) {
+                // After a tablet split of a range distribution table, only "rows" is limited to the rows each tablet
+                // owns. It also answers count(column), which check() only allows on a NOT NULL column.
+                if (aggCall.getUsedColumns().isEmpty()
+                        || ((OlapTable) scanOperator.getTable()).isRangeDistribution()) {
                     // count(*) - should count all rows including NULLs, use "rows" as field name
                     aggFuncName = "rows";
                     metaColumnName = "rows_" + usedColumn.getName();
@@ -225,7 +228,6 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
         // 8. all agg columns have zonemap index and are not null
         // 9. no deletion happens
         // 10. no partition pruning happens
-        // 11. for range distribution table, disable COUNT(*) fast path because row count statistics may be inaccurate
         if (table.getKeysType() != KeysType.DUP_KEYS) {
             return false;
         }
@@ -241,6 +243,10 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
         if (scanOperator.getPredicate() != null) {
             return false;
         }
+        // no sample, segment metadata covers all the rows
+        if (scanOperator.getSample() != null) {
+            return false;
+        }
         List<ColumnRefOperator> groupingKeys = aggregationOperator.getGroupingKeys();
         if (groupingKeys != null && !groupingKeys.isEmpty()) {
             return false;
@@ -248,14 +254,9 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
         if (aggregationOperator.getPredicate() != null) {
             return false;
         }
-        if (table.isRangeDistribution()) {
-            // After a tablet split, several tablets can reference the same segment and own different key ranges of it.
-            // Segment metadata covers the whole segment, so it cannot answer COUNT, nor MIN/MAX of some of the tablets.
-            boolean hasCount = aggregationOperator.getAggregations().values().stream()
-                    .anyMatch(aggregator -> aggregator.getFnName().equals(FunctionSet.COUNT));
-            if (hasCount || CollectionUtils.isNotEmpty(scanOperator.getHintsTabletIds())) {
-                return false;
-            }
+        // After a tablet split, the min/max of a segment can come from a tablet that the TABLET clause leaves out.
+        if (table.isRangeDistribution() && CollectionUtils.isNotEmpty(scanOperator.getHintsTabletIds())) {
+            return false;
         }
         MaterializedIndexMeta currentIndexMeta = table.getIndexMetaByMetaId(table.getBaseIndexMetaId());
         boolean hasSchemaChange = currentIndexMeta.getSchemaVersion() > 0;
@@ -448,6 +449,8 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
                 Optional<ConstantOperator> re = mm.castTo(call.getType());
                 re.ifPresent(cc -> constantMap.put(entry.getKey(), cc));
             } else if (call.getFnName().equals(FunctionSet.COUNT) && !call.isDistinct()
+                    // A tablet split estimates the row counts of the new tablets.
+                    && !table.isRangeDistribution()
                     && call.getUsedColumns().size() <= 1 && provenRowCount.get().isPresent()) {
                 constantMap.put(entry.getKey(), ConstantOperator.createBigint(provenRowCount.get().get()));
             } else {
