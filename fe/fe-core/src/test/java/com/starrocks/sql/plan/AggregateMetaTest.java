@@ -342,6 +342,35 @@ public class AggregateMetaTest extends PlanTestBase {
     }
 
     @Test
+    public void testCountPartitionClauseSkipsPrunedPartition() throws Exception {
+        boolean oldRewrite = connectContext.getSessionVariable().isEnableRewriteSimpleAggToMetaScan();
+        connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(true);
+        // A predicate on the partition column is only removed when that column is not a distribution column.
+        starRocksAssert.withTable("CREATE TABLE t_count_pruned (k1 date NOT NULL, v int NOT NULL)\n" +
+                "DUPLICATE KEY(k1)\n" +
+                "PARTITION BY RANGE(k1) (\n" +
+                "  PARTITION p1 VALUES LESS THAN (\"2020-07-01\"),\n" +
+                "  PARTITION p2 VALUES LESS THAN (\"2020-08-01\"),\n" +
+                "  PARTITION p3 VALUES LESS THAN (\"2020-09-01\")\n" +
+                ")\n" +
+                "DISTRIBUTED BY HASH(v) BUCKETS 3\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+        try {
+            OlapTable table = (OlapTable) starRocksAssert.getTable("test", "t_count_pruned");
+            for (Partition partition : table.getPartitions()) {
+                UtFrameUtils.setPartitionVersion(partition, 2);
+            }
+            // The predicate prunes p1 and covers the whole of p2.
+            String plan = getFragmentPlan("SELECT COUNT(*) FROM t_count_pruned PARTITION (p1, p2) " +
+                    "WHERE k1 >= '2020-07-01' AND k1 < '2020-08-01'");
+            assertContains(plan, "MetaScan", "Partitions: [p2]\n");
+        } finally {
+            starRocksAssert.dropTable("t_count_pruned");
+            connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(oldRewrite);
+        }
+    }
+
+    @Test
     public void testCountPartitionNameCaseUsesCanonicalMetaScan() throws Exception {
         mockProvenTabletRowCount();
         boolean oldRewrite = connectContext.getSessionVariable().isEnableRewriteSimpleAggToMetaScan();
