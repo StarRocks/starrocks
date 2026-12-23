@@ -480,7 +480,7 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
     }
 
     private boolean isRangePartitionValues(LogicalAggregationOperator aggregationOperator,
-                                           LogicalScanOperator scanOperator,
+                                           LogicalOlapScanOperator scanOperator,
                                            OlapTable olapTable) {
         if (!checkPartitionPrune(aggregationOperator, scanOperator, olapTable)) {
             return false;
