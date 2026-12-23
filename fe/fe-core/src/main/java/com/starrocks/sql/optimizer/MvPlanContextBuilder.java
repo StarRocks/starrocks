@@ -15,9 +15,7 @@
 package com.starrocks.sql.optimizer;
 
 import com.google.common.collect.Lists;
-import com.google.common.collect.Sets;
-import com.starrocks.authorization.PrivilegeBuiltinConstants;
-import com.starrocks.authorization.PrivilegeException;
+import com.starrocks.authentication.AuthenticationMgr;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.MvPlanContext;
 import com.starrocks.catalog.UserIdentity;
@@ -25,6 +23,7 @@ import com.starrocks.common.Config;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.scheduler.Task;
 import com.starrocks.scheduler.TaskBuilder;
+import com.starrocks.scheduler.TaskRun;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.CreateSyncMVStmtAnalyzer;
 import org.apache.logging.log4j.LogManager;
@@ -39,11 +38,10 @@ public class MvPlanContextBuilder {
 
     /**
      * Get plan context for the given materialized view.
-     *
      * @param mv
      * @param isThrowException: whether to throw exception when failed to build plan context:
-     *                          - when in altering table, we want to throw exception to fail the alter table operation
-     *                          - when in generating mv plan, we want to ignore the exception and continue the query
+     *                        - when in altering table, we want to throw exception to fail the alter table operation
+     *                        - when in generating mv plan, we want to ignore the exception and continue the query
      */
     public static List<MvPlanContext> getPlanContext(MaterializedView mv,
                                                      boolean isThrowException) {
@@ -92,58 +90,25 @@ public class MvPlanContextBuilder {
     }
 
     /**
-     * When MV plan building runs on a background maintenance thread (the mv-plan-cache pool), its
-     * ConnectContext has no current user, so analyzing a UDF-referencing MV would fail its
-     * authorization check with an NPE. Give the context a valid identity, mirroring
-     * {@code TaskRun.switchUser} so plan-cache building authorizes the MV the same way MV refresh
-     * does, honoring {@link Config#mv_use_creator_based_authorization}.
+     * On a background thread (the mv-plan-cache pool) the context has no user, and analyzing a MV that calls a UDF
+     * checks the UDF's privilege against it. Build the plan as the identity the MV's refresh runs as (see
+     * {@link TaskRun#switchToRunAsUser}), so it is authorized the same way. A refresh task not registered yet
+     * (while the MV is created or the FE starts) leaves no creator to use, and the plan is built as ROOT.
      */
     private static void switchMvMaintenanceUser(ConnectContext connectContext, MaterializedView mv) {
-        UserIdentity user = resolveMvMaintenanceUser(mv);
-        connectContext.setQualifiedUser(user.getUser());
-        connectContext.setCurrentUserIdentity(user);
-        if (UserIdentity.ROOT.equals(user)) {
-            connectContext.setCurrentRoleIds(Sets.newHashSet(PrivilegeBuiltinConstants.ROOT_ROLE_ID));
-        } else {
-            try {
-                // Activate all the creator's roles (not just default roles), mirroring TaskRun.switchUser:
-                // unattended MV maintenance can't SET ROLE, so a privilege granted via a non-default role would
-                // otherwise be missing and the UDF authorization would fail (rewrite silently broken).
-                connectContext.setCurrentRoleIds(
-                        GlobalStateMgr.getCurrentState().getAuthorizationMgr().getRoleIdsByUser(user));
-            } catch (PrivilegeException e) {
-                LOG.warn("MV {} plan build: failed to resolve creator roles; using default roles",
-                        mv.getName(), e);
-                connectContext.setCurrentRoleIds(user);
+        String owner = "MV " + mv.getName() + " plan build";
+        Task task = GlobalStateMgr.getCurrentState().getTaskManager().getTask(TaskBuilder.getMvTaskName(mv.getId()));
+        UserIdentity creatorIdentity = task == null ? null : task.getUserIdentity();
+        String creator = task == null ? null
+                : task.getCreateUser() != null ? task.getCreateUser()
+                : creatorIdentity != null ? creatorIdentity.getUser() : null;
+        if (creator == null) {
+            if (Config.mv_use_creator_based_authorization) {
+                LOG.warn("{}: the creator of its refresh task is unknown, building the plan as root", owner);
             }
+            TaskRun.switchToRunAsUser(connectContext, AuthenticationMgr.ROOT_USER, UserIdentity.ROOT, owner);
+            return;
         }
-    }
-
-    private static UserIdentity resolveMvMaintenanceUser(MaterializedView mv) {
-        if (!Config.mv_use_creator_based_authorization) {
-            return UserIdentity.ROOT;
-        }
-        UserIdentity creator = creatorOfRefreshTask(mv);
-        if (creator != null) {
-            return creator;
-        }
-        LOG.warn("MV {} plan build: creator-based authorization is enabled but the refresh task/creator " +
-                "could not be resolved (task not registered yet?); falling back to ROOT", mv.getName());
-        return UserIdentity.ROOT;
-    }
-
-    private static UserIdentity creatorOfRefreshTask(MaterializedView mv) {
-        Task task = GlobalStateMgr.getCurrentState().getTaskManager()
-                .getTask(TaskBuilder.getMvTaskName(mv.getId()));
-        if (task == null) {
-            return null;
-        }
-        if (task.getUserIdentity() != null) {
-            return task.getUserIdentity();
-        }
-        if (task.getCreateUser() != null) {
-            return UserIdentity.createAnalyzedUserIdentWithIp(task.getCreateUser(), "%");
-        }
-        return null;
+        TaskRun.switchToRunAsUser(connectContext, creator, creatorIdentity, owner);
     }
 }
