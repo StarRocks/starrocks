@@ -21,8 +21,9 @@ function: execute_prepared_sql("select id, concat(v, 'x') from pk where id = ?",
 function: execute_prepared_sql_again(["2"])
 insert into pk values (2, "c");
 function: execute_prepared_sql_again(["2"])
-
-drop database db_${uuid0} force;
+CLEANUP {
+    drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
 
 -- name: test_prepare_point_query_dict_mapping @native
 create database db_${uuid0};
@@ -39,5 +40,6 @@ function: execute_with_prepared_connection("use db_${uuid0}")
 function: execute_prepared_sql("select dict_mapping('dict', v, 'n') from pk where id = ?", ["1"])
 insert into dict values ("a", 11);
 function: execute_prepared_sql_again(["1"])
-
-drop database db_${uuid0} force;
+CLEANUP {
+    drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP

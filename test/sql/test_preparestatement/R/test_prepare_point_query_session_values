@@ -62,9 +62,10 @@ function: execute_prepared_sql_again(["2"])
 -- result:
 2	cx
 -- !result
-drop database db_${uuid0} force;
--- result:
--- !result
+CLEANUP {
+    drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
+
 -- name: test_prepare_point_query_dict_mapping @native
 create database db_${uuid0};
 -- result:
@@ -101,6 +102,6 @@ function: execute_prepared_sql_again(["1"])
 -- result:
 11
 -- !result
-drop database db_${uuid0} force;
--- result:
--- !result
+CLEANUP {
+    drop database if exists default_catalog.db_${uuid0} force;
+} END CLEANUP
