@@ -234,6 +234,9 @@ public class AggregateMetaTest extends PlanTestBase {
                 assertNotContains(plan, "MetaScan");
                 assertNotContains(plan, "constant exprs");
 
+                // A TABLET clause needs a partition that has data.
+                table.getPartitions().forEach(partition -> UtFrameUtils.setPartitionVersion(partition, 2));
+
                 // Segment metadata covers the rows of every tablet that shares the segment after a split.
                 long tabletId = firstTabletId(table);
                 for (String query : List.of(
