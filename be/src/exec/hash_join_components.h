@@ -147,6 +147,7 @@ public:
     void create(const HashTableParam& param) override;
 
     JoinHashTable& hash_table() { return _ht; }
+    const JoinHashTable& hash_table() const { return _ht; }
 
     void close() override;
 
