@@ -7,7 +7,7 @@ show create table ss;
 ss	CREATE TABLE `ss` (
   `event_day` date NULL COMMENT "",
   `pv` bigint(20) NULL COMMENT ""
-) ENGINE=OLAP 
+) ENGINE=OLAP
 DUPLICATE KEY(`event_day`)
 PARTITION BY date_trunc('month', event_day)
 DISTRIBUTED BY HASH(`event_day`)
@@ -27,7 +27,7 @@ show create table ss;
 ss	CREATE TABLE `ss` (
   `event_day` date NULL COMMENT "",
   `pv` bigint(20) NULL COMMENT ""
-) ENGINE=OLAP 
+) ENGINE=OLAP
 DUPLICATE KEY(`event_day`)
 PARTITION BY date_trunc('month', event_day)
 DISTRIBUTED BY HASH(`event_day`)
@@ -39,7 +39,6 @@ PROPERTIES (
 "replication_num" = "3"
 );
 -- !result
-
 
 
 
@@ -60,7 +59,7 @@ show create table ss;
 ss	CREATE TABLE `ss` (
   `event_day` datetime NULL COMMENT "",
   `pv` bigint(20) NULL COMMENT ""
-) ENGINE=OLAP 
+) ENGINE=OLAP
 DUPLICATE KEY(`event_day`, `pv`)
 PARTITION BY (`pv`,date_trunc('day', event_day))
 DISTRIBUTED BY HASH(`event_day`)
@@ -80,7 +79,7 @@ show create table ss1;
 ss1	CREATE TABLE `ss1` (
   `event_day` datetime NULL COMMENT "",
   `pv` bigint(20) NULL COMMENT ""
-) ENGINE=OLAP 
+) ENGINE=OLAP
 DUPLICATE KEY(`event_day`, `pv`)
 PARTITION BY (`pv`,date_trunc('day', event_day))
 DISTRIBUTED BY HASH(`event_day`)
@@ -125,7 +124,7 @@ show create table ss1;
 ss1	CREATE TABLE `ss1` (
   `event_day` datetime NULL COMMENT "",
   `pv` bigint(20) NULL COMMENT ""
-) ENGINE=OLAP 
+) ENGINE=OLAP
 DUPLICATE KEY(`event_day`, `pv`)
 PARTITION BY (`pv`,date_trunc('day', event_day))
 DISTRIBUTED BY HASH(`event_day`)
@@ -163,7 +162,7 @@ show create table ss1;
 ss1	CREATE TABLE `ss1` (
   `event_day` datetime NULL COMMENT "",
   `pv` bigint(20) NULL COMMENT ""
-) ENGINE=OLAP 
+) ENGINE=OLAP
 DUPLICATE KEY(`event_day`, `pv`)
 PARTITION BY (`pv`,date_trunc('day', event_day))
 DISTRIBUTED BY HASH(`event_day`)
@@ -199,7 +198,7 @@ show create table ss;
 ss	CREATE TABLE `ss` (
   `event_day` varchar(65533) NULL COMMENT "",
   `pv` bigint(20) NULL COMMENT ""
-) ENGINE=OLAP 
+) ENGINE=OLAP
 DUPLICATE KEY(`event_day`)
 PARTITION BY (`pv`,date_trunc('day', str2date(event_day, '%Y-%m-%d')))
 DISTRIBUTED BY HASH(`event_day`)
@@ -240,7 +239,7 @@ show create table ss;
 ss	CREATE TABLE `ss` (
   `event_day` varchar(65533) NULL COMMENT "",
   `pv` bigint(20) NULL COMMENT ""
-) ENGINE=OLAP 
+) ENGINE=OLAP
 DUPLICATE KEY(`event_day`)
 PARTITION BY (`pv`,str2date(event_day, '%Y-%m-%d'))
 DISTRIBUTED BY HASH(`event_day`)
@@ -269,4 +268,101 @@ Success
 select count(*) from ss;
 -- result:
 2
+-- !result
+
+-- name: test_partition_retention_condition_deadlock_fix @native
+-- This test verifies the fix for issue #87686: ALTER TABLE deadlock when
+-- partition_retention_condition uses non-FE-evaluable functions on list-partitioned tables.
+-- The deadlock occurs because ALTER TABLE holds a WRITE lock while validating that
+-- queries information_schema.partitions_meta which requires a READ lock on the same table.
+-- The fix uses validatePartitionRetentionCondition() which performs validation WITHOUT
+-- executing backend queries, making it safe to call under EXISTING WRITE lock.
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+
+-- Create a list-partitioned table with an FE-evaluable initial partition_retention_condition.
+-- The condition dt != '99999999' is always true for our test partitions, ensuring no partitions
+-- are removed by the TTL scheduler during the test. This preserves all partitions.
+CREATE TABLE list_partition_ttl_test (
+    id BIGINT,
+    name VARCHAR(100),
+    dt VARCHAR(10)
+)
+DUPLICATE KEY(id)
+PARTITION BY LIST (dt) (
+    PARTITION p20240101 VALUES IN ("20240101"),
+    PARTITION p20240102 VALUES IN ("20240102"),
+    PARTITION p20240103 VALUES IN ("20240103")
+)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES (
+    "replication_num" = "1",
+    "partition_retention_condition" = "dt != '99999999'"
+);
+-- result:
+-- !result
+
+show create table list_partition_ttl_test;
+-- result:
+list_partition_ttl_test	CREATE TABLE `list_partition_ttl_test` (
+  `id` bigint(20) NULL COMMENT "",
+  `name` varchar(100) NULL COMMENT "",
+  `dt` varchar(10) NULL COMMENT ""
+) ENGINE=OLAP
+DUPLICATE KEY(`id`)
+PARTITION BY LIST (`dt`) (
+    PARTITION p20240101 VALUES IN ("20240101"),
+    PARTITION p20240102 VALUES IN ("20240102"),
+    PARTITION p20240103 VALUES IN ("20240103")
+)
+DISTRIBUTED BY HASH(`id`) BUCKETS 1
+PROPERTIES (
+"compression" = "LZ4",
+"fast_schema_evolution" = "true",
+"partition_retention_condition" = "dt != '99999999'",
+"replicated_storage" = "true",
+"replication_num" = "1"
+);
+-- !result
+
+-- Test altering partition_retention_condition to use a non-FE-evaluable function (length).
+-- validatePartitionRetentionCondition() validates without executing backend queries,
+-- making it safe to call under EXISTING WRITE lock. No deadlock occurs.
+ALTER TABLE list_partition_ttl_test SET ("partition_retention_condition" = "length(dt) >= 8");
+-- result:
+-- !result
+
+show create table list_partition_ttl_test;
+-- result:
+list_partition_ttl_test	CREATE TABLE `list_partition_ttl_test` (
+  `id` bigint(20) NULL COMMENT "",
+  `name` varchar(100) NULL COMMENT "",
+  `dt` varchar(10) NULL COMMENT ""
+) ENGINE=OLAP
+DUPLICATE KEY(`id`)
+PARTITION BY LIST (`dt`) (
+    PARTITION p20240101 VALUES IN ("20240101"),
+    PARTITION p20240102 VALUES IN ("20240102"),
+    PARTITION p20240103 VALUES IN ("20240103")
+)
+DISTRIBUTED BY HASH(`id`) BUCKETS 1
+PROPERTIES (
+"compression" = "LZ4",
+"fast_schema_evolution" = "true",
+"partition_retention_condition" = "length(dt) >= 8",
+"replicated_storage" = "true",
+"replication_num" = "1"
+);
+-- !result
+
+-- CLEANUP: Drop the test table and database
+DROP TABLE list_partition_ttl_test;
+-- result:
+-- !result
+DROP DATABASE db_${uuid0};
+-- result:
 -- !result

@@ -4545,6 +4545,12 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
             throw new DdlException("Table[" + table.getName() + "] is not partitioned. "
                     + "no need to set partition retention condition.");
         }
+        // Validate and parse the retention condition. Validation is performed
+        // under the WRITE lock using validatePartitionRetentionCondition which
+        // does NOT call getPartitionsByFEConstantEvaluation() or getPartitionsByQuerying()
+        // to avoid deadlock when querying information_schema.partitions_meta for
+        // list-partitioned tables with non-FE-evaluable functions.
+        // See StarRocks issue #87686.
         String ttlRetentionCondition = PropertyAnalyzer
                 .analyzePartitionRetentionCondition(db, table, properties, true, null);
         TableProperty tableProperty = table.getTableProperty();

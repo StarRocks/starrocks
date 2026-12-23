@@ -52,3 +52,46 @@ insert into ss values(current_date() - interval 4 day, 1);
 insert into ss values(current_date(), 2);
 shell: curl --location-trusted -u root: "${url}/api/trigger?type=dynamic_partition&db=db_${uuid0}&tbl=ss"
 select count(*) from ss;
+
+-- name: test_partition_retention_condition_deadlock_fix @native
+-- This test verifies the fix for issue #87686: ALTER TABLE deadlock when
+-- partition_retention_condition uses non-FE-evaluable functions on list-partitioned tables.
+-- The deadlock occurs because ALTER TABLE holds a WRITE lock while the validation
+-- queries information_schema.partitions_meta which requires a READ lock.
+-- The fix uses validatePartitionRetentionCondition() which validates WITHOUT executing
+-- backend queries, making it safe to call under EXISTING WRITE lock.
+create database db_${uuid0};
+use db_${uuid0};
+
+-- Create a list-partitioned table with an FE-evaluable initial partition_retention_condition.
+-- The condition dt != '99999999' is always true for our test partitions, ensuring no partitions
+-- are removed by the TTL scheduler during the test. This preserves all partitions.
+CREATE TABLE list_partition_ttl_test (
+    id BIGINT,
+    name VARCHAR(100),
+    dt VARCHAR(10)
+)
+DUPLICATE KEY(id)
+PARTITION BY LIST (dt) (
+    PARTITION p20240101 VALUES IN ("20240101"),
+    PARTITION p20240102 VALUES IN ("20240102"),
+    PARTITION p20240103 VALUES IN ("20240103")
+)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES (
+    "replication_num" = "1",
+    "partition_retention_condition" = "dt != '99999999'"
+);
+
+show create table list_partition_ttl_test;
+
+-- Test altering partition_retention_condition to use a non-FE-evaluable function (length).
+-- validatePartitionRetentionCondition() validates without executing backend queries,
+-- making it safe to call under EXISTING WRITE lock. No deadlock occurs.
+ALTER TABLE list_partition_ttl_test SET ("partition_retention_condition" = "length(dt) >= 8");
+
+show create table list_partition_ttl_test;
+
+-- CLEANUP: Drop the test table and database
+DROP TABLE list_partition_ttl_test;
+DROP DATABASE db_${uuid0};
