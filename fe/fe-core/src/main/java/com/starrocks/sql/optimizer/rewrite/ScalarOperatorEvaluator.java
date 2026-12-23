@@ -244,18 +244,16 @@ public enum ScalarOperatorEvaluator {
     }
 
     public boolean isFEConstantFunction(CallOperator call) {
-        FunctionSignature signature;
         if (call.getFunction() != null) {
-            Function fn = call.getFunction();
-            List<Type> argTypes = Arrays.asList(fn.getArgs());
-            signature = new FunctionSignature(fn.functionName().toUpperCase(), argTypes, fn.getReturnType());
-        } else {
-            List<Type> argTypes = call.getArguments().stream().map(ScalarOperator::getType).collect(Collectors.toList());
-            signature = new FunctionSignature(call.getFnName().toUpperCase(), argTypes, call.getType());
+            return isFEConstantFunction(call.getFunction());
         }
+        List<Type> argTypes = call.getArguments().stream().map(ScalarOperator::getType).collect(Collectors.toList());
+        return getFunctionInvoker(new FunctionSignature(call.getFnName().toUpperCase(), argTypes, call.getType())) != null;
+    }
 
-        FunctionInvoker invoker = getFunctionInvoker(signature);
-        return invoker != null;
+    public boolean isFEConstantFunction(Function fn) {
+        return getFunctionInvoker(new FunctionSignature(
+                fn.functionName().toUpperCase(), Arrays.asList(fn.getArgs()), fn.getReturnType())) != null;
     }
 
     private FunctionInvoker getFunctionInvoker(FunctionSignature signature) {

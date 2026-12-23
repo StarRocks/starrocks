@@ -1,0 +1,106 @@
+-- name: test_prepare_point_query_session_values
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table pk (id int not null, v varchar(20)) primary key(id) distributed by hash(id) buckets 1
+properties("replication_num" = "1");
+-- result:
+-- !result
+insert into pk values (1, "a"), (2, "b");
+-- result:
+-- !result
+function: execute_with_prepared_connection("use db_${uuid0}")
+-- result:
+None
+-- !result
+function: execute_with_prepared_connection("set @s = 100, query_timeout = 100, time_zone = 'Asia/Shanghai'")
+-- result:
+None
+-- !result
+function: execute_prepared_sql("select v, @s, @@query_timeout, unix_timestamp('2026-01-01 00:00:00') from pk where id = ?", ["1"])
+-- result:
+a	100	100	1767196800
+-- !result
+function: execute_with_prepared_connection("set @s = 200, query_timeout = 200, time_zone = 'UTC'")
+-- result:
+None
+-- !result
+function: execute_prepared_sql_again(["1"])
+-- result:
+a	200	200	1767225600
+-- !result
+function: execute_prepared_sql_again(["2"])
+-- result:
+b	200	200	1767225600
+-- !result
+set always_collect_low_card_dict = true;
+-- result:
+-- !result
+function: execute_with_prepared_connection("set always_collect_low_card_dict = true")
+-- result:
+None
+-- !result
+function: wait_global_dict_ready('v', 'pk')
+-- result:
+
+-- !result
+function: execute_prepared_sql("select id, concat(v, 'x') from pk where id = ?", ["1"])
+-- result:
+1	ax
+-- !result
+function: execute_prepared_sql_again(["2"])
+-- result:
+2	bx
+-- !result
+insert into pk values (2, "c");
+-- result:
+-- !result
+function: execute_prepared_sql_again(["2"])
+-- result:
+2	cx
+-- !result
+drop database db_${uuid0} force;
+-- result:
+-- !result
+-- name: test_prepare_point_query_dict_mapping @native
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table pk (id int not null, v varchar(20)) primary key(id) distributed by hash(id) buckets 1
+properties("replication_num" = "1");
+-- result:
+-- !result
+insert into pk values (1, "a"), (2, "b");
+-- result:
+-- !result
+create table dict (k varchar(20) not null, n bigint not null) primary key(k) distributed by hash(k) buckets 1
+properties("replication_num" = "1");
+-- result:
+-- !result
+insert into dict values ("a", 10), ("b", 20);
+-- result:
+-- !result
+function: execute_with_prepared_connection("use db_${uuid0}")
+-- result:
+None
+-- !result
+function: execute_prepared_sql("select dict_mapping('dict', v, 'n') from pk where id = ?", ["1"])
+-- result:
+10
+-- !result
+insert into dict values ("a", 11);
+-- result:
+-- !result
+function: execute_prepared_sql_again(["1"])
+-- result:
+11
+-- !result
+drop database db_${uuid0} force;
+-- result:
+-- !result
