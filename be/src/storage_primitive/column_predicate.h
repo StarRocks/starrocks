@@ -137,13 +137,17 @@ public:
     // returns false without calling it. A reader uses the values to fetch the dictionary pages ahead of the lookups.
     virtual bool visit_bitmap_seek_values(const std::function<void(const void*)>& visit) const { return false; }
 
-    virtual Status seek_inverted_index(const std::string& column_name, InvertedIndexIterator* iterator,
-                                       roaring::Roaring* row_bitmap) const {
-        return Status::Cancelled("not implemented");
+    // Narrows row_bitmap by the index of `iterator` and returns how the rows left relate to the rows the predicate is
+    // TRUE on: exactly those rows, or candidates the predicate must still be evaluated on. The rows and their answer
+    // come together, so a caller cannot use the rows without it.
+    [[nodiscard]] StatusOr<InvertedIndexAnswer> narrow_by_inverted_index(const std::string& column_name,
+                                                                         InvertedIndexIterator* iterator,
+                                                                         roaring::Roaring* row_bitmap) const {
+        RETURN_IF_ERROR(seek_inverted_index(column_name, iterator, row_bitmap));
+        return inverted_index_answer(iterator);
     }
 
-    // How seek_inverted_index() with `iterator` answers this predicate. Whoever drops the predicate once the index
-    // has narrowed the rows, or takes the rows the index leaves as the rows it is TRUE on, must check this first.
+    // How seek_inverted_index() with `iterator` answers this predicate.
     virtual InvertedIndexAnswer inverted_index_answer(const InvertedIndexIterator* iterator) const {
         return InvertedIndexAnswer::kExact;
     }
@@ -191,6 +195,12 @@ public:
     TypeInfoPtr type_info_ptr() const { return _type_info; }
 
 protected:
+    // Narrows row_bitmap by the index of `iterator` (see narrow_by_inverted_index(), through which callers reach it).
+    virtual Status seek_inverted_index(const std::string& column_name, InvertedIndexIterator* iterator,
+                                       roaring::Roaring* row_bitmap) const {
+        return Status::Cancelled("not implemented");
+    }
+
     constexpr static const char* kMsgTooManyItems = "too many bitmap filter items";
     constexpr static const char* kMsgLowCardinality = "low bitmap index cardinality";
 
