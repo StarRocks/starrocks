@@ -63,8 +63,11 @@ struct TestParams {
     int64_t max_number = 0;
     int64_t max_n = 0;
     size_t run_second = 0;
+    bool timed = false;
     bool is_fixed_key_sz = false;
     bool print_debug_info = false;
+    int64_t large_batch = 0;
+    bool grow_existing = false;
 };
 
 // Suffix with PID so concurrent processes (e.g. gtest-parallel) never share this dir.
@@ -73,7 +76,21 @@ static const std::string kTestDirectory = "./test_persistent_index_consistency_"
 template <typename T>
 class PersistentIndexWrapper {
 public:
-    PersistentIndexWrapper() {}
+    explicit PersistentIndexWrapper(bool wide = false) : _wide(wide) {}
+
+    void generate_keys(DeterRandomGenerator<T, PICT_OP>* rand, int64_t n, vector<T>* keys, vector<Slice>* slices,
+                       vector<IndexValue>* values) const {
+        rand->random_keys_values(n, keys, slices, values);
+        if constexpr (std::is_same_v<T, std::string>) {
+            if (_wide) {
+                // Fewer entries fit on each page. Refresh slices after resizing the backing strings.
+                for (size_t i = 0; i < keys->size(); ++i) {
+                    (*keys)[i].resize(64, 'x');
+                    (*slices)[i] = (*keys)[i];
+                }
+            }
+        }
+    }
 
     ~PersistentIndexWrapper() { (void)fs::remove_all(kTestDirectory); }
 
@@ -119,6 +136,7 @@ public:
     }
 
     PersistentIndexMetaPB _index_meta;
+    const bool _wide;
     std::string _index_dir;
     std::string _db_dir;
     int64_t _cur_version = 0;
@@ -179,6 +197,18 @@ public:
             }
         }
         LOG(INFO) << "Replayer [Get] sequence: " << _seq_no++;
+    }
+
+    void check_present_keys(PersistentIndex* index) const {
+        // Random points in a sparse million-key domain can all miss.
+        ASSERT_GE(_replayer_index.size(), 32);
+        auto it = _replayer_index.begin();
+        for (int i = 0; i < 32; ++i, ++it) {
+            Slice key(it->first);
+            IndexValue actual(NullIndexValue);
+            ASSERT_OK(index->get(1, &key, &actual));
+            ASSERT_EQ(it->second.get_value(), actual.get_value());
+        }
     }
 
     void try_replace(int64_t N, const vector<T>& keys, const vector<IndexValue>& values,
@@ -252,16 +282,18 @@ PictOpBase<T>::~PictOpBase() = default;
 template <typename T>
 class PictOpUpsert : public PictOpBase<T> {
 public:
+    explicit PictOpUpsert(int64_t batch = 0) : _batch(batch) {}
+
     Status run(DeterRandomGenerator<T, PICT_OP>* rand, PersistentIndexWrapper<T>* index, Replayer<T>* replayer,
                Checker* checker) override {
         index->_cur_version++;
         IOStat stat;
-        int64_t N = rand->random_n();
+        int64_t N = _batch ? _batch : rand->random_n();
 
         vector<T> keys;
         vector<Slice> key_slices;
         vector<IndexValue> values;
-        rand->random_keys_values(N, &keys, &key_slices, &values);
+        index->generate_keys(rand, N, &keys, &key_slices, &values);
         std::vector<IndexValue> old_values(N, IndexValue(NullIndexValue));
         CHECK_OK(index->_index->prepare(EditVersion(index->_cur_version, 0), N));
         CHECK_OK(index->_index->upsert(N, key_slices.data(), values.data(), old_values.data(), &stat));
@@ -272,6 +304,9 @@ public:
         checker->check(old_values, expected_old_values);
         return Status::OK();
     }
+
+private:
+    const int64_t _batch;
 };
 
 template <typename T>
@@ -285,7 +320,7 @@ public:
 
         vector<T> keys;
         vector<Slice> key_slices;
-        rand->random_keys_values(N, &keys, &key_slices, nullptr);
+        index->generate_keys(rand, N, &keys, &key_slices, nullptr);
         std::vector<IndexValue> old_values(N, IndexValue(NullIndexValue));
         CHECK_OK(index->_index->prepare(EditVersion(index->_cur_version, 0), N));
         CHECK_OK(index->_index->erase(N, key_slices.data(), old_values.data()));
@@ -301,13 +336,17 @@ public:
 template <typename T>
 class PictOpGet : public PictOpBase<T> {
 public:
+    explicit PictOpGet(int64_t key_count) : _key_count(key_count) {}
+
     Status run(DeterRandomGenerator<T, PICT_OP>* rand, PersistentIndexWrapper<T>* index, Replayer<T>* replayer,
                Checker* checker) override {
-        int64_t N = rand->random_n();
+        // random_keys_values samples without replacement. Requesting the whole domain checks
+        // every live key and every missing key against the replayer, including after reload.
+        int64_t N = _key_count ? _key_count : rand->random_n();
 
         vector<T> keys;
         vector<Slice> key_slices;
-        rand->random_keys_values(N, &keys, &key_slices, nullptr);
+        index->generate_keys(rand, N, &keys, &key_slices, nullptr);
         std::vector<IndexValue> old_values(N, IndexValue(NullIndexValue));
         CHECK_OK(index->_index->get(N, key_slices.data(), old_values.data()));
         std::vector<IndexValue> expected_old_values(N, IndexValue(NullIndexValue));
@@ -315,6 +354,9 @@ public:
         checker->check(old_values, expected_old_values);
         return Status::OK();
     }
+
+private:
+    int64_t _key_count;
 };
 
 template <typename T>
@@ -338,7 +380,7 @@ public:
         vector<T> keys;
         vector<Slice> key_slices;
         vector<IndexValue> values;
-        rand->random_keys_values(N, &keys, &key_slices, &values);
+        index->generate_keys(rand, N, &keys, &key_slices, &values);
         std::vector<uint32_t> failed;
         CHECK_OK(index->_index->prepare(EditVersion(index->_cur_version, 0), N));
         CHECK_OK(index->_index->try_replace(N, key_slices.data(), values.data(), UINT32_MAX, &failed));
@@ -363,18 +405,23 @@ public:
 template <typename T>
 class PersistentIndexConsistencyTest {
 public:
-    PersistentIndexConsistencyTest() {
-        // 5% of whole data
-        _old_l0_size = config::l0_max_mem_usage;
-        config::l0_max_mem_usage = _params.max_number * 16 * 5 / 100;
+    ~PersistentIndexConsistencyTest() {
+        config::l0_max_mem_usage = _old_l0_size;
+        config::enable_pindex_minor_compaction = _old_minor;
+        config::max_allow_pindex_l2_num = _old_l2_limit;
     }
-
-    ~PersistentIndexConsistencyTest() { config::l0_max_mem_usage = _old_l0_size; }
 
     void init(const TestParams& params, int seed) {
         _params = params;
+        // The old constructor computed 5% before init(), when max_number was still zero.
+        // Keep that effective limit in both modes. Only the daily sequence pins the L2 settings.
+        config::l0_max_mem_usage = 0;
+        if (!params.timed) {
+            config::enable_pindex_minor_compaction = true;
+            config::max_allow_pindex_l2_num = 5;
+        }
         _rand = std::make_unique<DeterRandomGenerator<T, PICT_OP>>(params.max_number, params.max_n, seed, 0, INT64_MAX);
-        _index_wrapper = std::make_unique<PersistentIndexWrapper<T>>();
+        _index_wrapper = std::make_unique<PersistentIndexWrapper<T>>(params.grow_existing);
         CHECK_OK(_index_wrapper->init());
         _replayer = std::make_unique<Replayer<T>>(params.print_debug_info);
         _checker = std::make_unique<Checker>(seed);
@@ -389,21 +436,98 @@ public:
     }
 
     void run() {
-        size_t start_second = time(nullptr);
-        do {
-            std::unique_ptr<PictOpBase<T>> op = generate_op();
+        auto apply = [&](PICT_OP kind) {
+            auto op = generate_op(kind);
             CHECK_OK(op->run(_rand.get(), _index_wrapper.get(), _replayer.get(), _checker.get()));
-        } while (start_second + _params.run_second >= time(nullptr));
+        };
+        if (_params.timed) {
+            size_t start_second = time(nullptr);
+            do {
+                apply(_op_selector->select());
+            } while (start_second + _params.run_second >= time(nullptr));
+            return;
+        }
+
+        if (_params.large_batch) {
+            const auto limit = config::max_allow_pindex_l2_num;
+            if (_params.grow_existing) {
+                // Replace cannot create missing keys. Reload this empty version before writing.
+                apply(REPLACE);
+                apply(RELOAD);
+                apply(GET);
+                apply(UPSERT);
+                apply(UPSERT);
+                // Grow a small L1 across shard boundaries with the current set of L2 files held fixed.
+                config::max_allow_pindex_l2_num = _index_wrapper->_index_meta.l2_versions_size();
+            }
+            PictOpUpsert<T> grow(_params.large_batch);
+            CHECK_OK(grow.run(_rand.get(), _index_wrapper.get(), _replayer.get(), _checker.get()));
+            config::max_allow_pindex_l2_num = limit;
+            auto check_points = [&]() {
+                if constexpr (std::is_same_v<T, std::string>) {
+                    _replayer->check_present_keys(_index_wrapper->_index.get());
+                }
+                PictOpGet<T> point(1);
+                for (int i = 0; i < 32; ++i) {
+                    CHECK_OK(point.run(_rand.get(), _index_wrapper.get(), _replayer.get(), _checker.get()));
+                }
+            };
+            apply(RELOAD);
+            check_points();
+            for (auto kind : {GET, ERASE, UPSERT, GET, RELOAD}) {
+                apply(kind);
+            }
+            check_points();
+            ASSERT_GT(_index_wrapper->_index_meta.l2_versions_size(), 1);
+            apply(MAJOR_COMPACT);
+            ASSERT_EQ(1, _index_wrapper->_index_meta.l2_versions_size());
+            apply(RELOAD);
+            check_points();
+            apply(GET);
+            return;
+        }
+
+        apply(MAJOR_COMPACT);
+        ASSERT_EQ(0, _index_wrapper->_index_meta.l2_versions_size());
+        // Put tombstones in the oldest merge input, before any live keys exist.
+        apply(ERASE);
+        apply(RELOAD);
+        apply(GET);
+        // The next write moves both delete-only files into L2. Their merge leaves an empty shard.
+        apply(ERASE);
+        apply(UPSERT);
+        ASSERT_EQ(2, _index_wrapper->_index_meta.l2_versions_size());
+        apply(GET);
+        apply(MAJOR_COMPACT);
+        ASSERT_EQ(1, _index_wrapper->_index_meta.l2_versions_size());
+        apply(RELOAD);
+        apply(GET);
+
+        // Fill the L2 set before merging new writes into L1, including overwrites and tombstones.
+        for (int round = 0; round < 2; ++round) {
+            for (auto kind : {UPSERT, ERASE, REPLACE, UPSERT, UPSERT, UPSERT}) {
+                apply(kind);
+            }
+            ASSERT_EQ(config::max_allow_pindex_l2_num, _index_wrapper->_index_meta.l2_versions_size());
+            for (auto kind : {UPSERT, REPLACE, ERASE, RELOAD, GET}) {
+                apply(kind);
+            }
+            // TEST_major_compaction returns OK without merging if there are fewer than two inputs.
+            ASSERT_GT(_index_wrapper->_index_meta.l2_versions_size(), 1);
+            apply(MAJOR_COMPACT);
+            ASSERT_EQ(1, _index_wrapper->_index_meta.l2_versions_size());
+            apply(RELOAD);
+            apply(GET);
+        }
     }
 
-    std::unique_ptr<PictOpBase<T>> generate_op() {
-        PICT_OP op = _op_selector->select();
+    std::unique_ptr<PictOpBase<T>> generate_op(PICT_OP op) {
         if (op == UPSERT) {
             return std::make_unique<PictOpUpsert<T>>();
         } else if (op == ERASE) {
             return std::make_unique<PictOpErase<T>>();
         } else if (op == GET) {
-            return std::make_unique<PictOpGet<T>>();
+            return std::make_unique<PictOpGet<T>>((_params.timed || _params.large_batch) ? 0 : _params.max_number);
         } else if (op == MAJOR_COMPACT) {
             return std::make_unique<PictOpMajorCompact<T>>();
         } else if (op == REPLACE) {
@@ -421,7 +545,9 @@ private:
     std::unique_ptr<Replayer<T>> _replayer;
     std::unique_ptr<Checker> _checker;
     std::unique_ptr<WeightedRandomOpSelector<T, PICT_OP>> _op_selector;
-    int64_t _old_l0_size = 0;
+    const int64_t _old_l0_size = config::l0_max_mem_usage;
+    const bool _old_minor = config::enable_pindex_minor_compaction;
+    const int64_t _old_l2_limit = config::max_allow_pindex_l2_num;
 };
 
 class PersistentIndexConsistencyTestTest : public testing::Test {
@@ -432,11 +558,13 @@ public:
     static void TearDownTestCase() {}
 };
 
-static void test_func(int64_t max_number, int64_t max_n, size_t run_second, int seed, bool is_fixed_size) {
+static void test_func(int64_t max_number, int64_t max_n, size_t run_second, int seed, bool is_fixed_size,
+                      bool timed = false) {
     TestParams params;
     params.max_number = max_number;
     params.max_n = max_n;
     params.run_second = run_second;
+    params.timed = timed;
     params.print_debug_info = FLAGS_debug;
     if (is_fixed_size) {
         // fixed size
@@ -451,11 +579,37 @@ static void test_func(int64_t max_number, int64_t max_n, size_t run_second, int 
 }
 
 TEST_F(PersistentIndexConsistencyTestTest, test_local_persistent_index) {
+    // Set STARROCKS_PINDEX_STRESS=1 to run the original weighted, time-based stress workload.
+    const char* stress = std::getenv("STARROCKS_PINDEX_STRESS");
+    if (stress == nullptr || std::string(stress) != "1") {
+        // Dense batches exercise overwrites, replacement misses and tombstones for both encodings.
+        constexpr int seed = 1719499276;
+        const auto old_l0 = config::l0_max_mem_usage;
+        const auto old_minor = config::enable_pindex_minor_compaction;
+        const auto old_limit = config::max_allow_pindex_l2_num;
+        test_func(4096, 1024, 0, seed, true);
+        test_func(4096, 1024, 0, seed, false);
+
+        for (bool existing : {false, true}) {
+            TestParams sharded;
+            sharded.max_number = 1000000;
+            sharded.max_n = 8192;
+            sharded.large_batch = existing ? 24576 : 131072;
+            sharded.grow_existing = existing;
+            PersistentIndexConsistencyTest<std::string> pict;
+            pict.init(sharded, seed);
+            pict.run();
+        }
+        EXPECT_EQ(old_l0, config::l0_max_mem_usage);
+        EXPECT_EQ(old_minor, config::enable_pindex_minor_compaction);
+        EXPECT_EQ(old_limit, config::max_allow_pindex_l2_num);
+        return;
+    }
     int seed = time(nullptr);
-    test_func(FLAGS_max_number, FLAGS_max_n, FLAGS_second, seed, true);
+    test_func(FLAGS_max_number, FLAGS_max_n, FLAGS_second, seed, true, /*timed=*/true);
     // regenerate seed
     seed = time(nullptr);
-    test_func(FLAGS_max_number, FLAGS_max_n, FLAGS_second, seed, false);
+    test_func(FLAGS_max_number, FLAGS_max_n, FLAGS_second, seed, false, /*timed=*/true);
 }
 
 } // namespace starrocks
