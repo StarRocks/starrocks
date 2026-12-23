@@ -50,9 +50,8 @@ namespace starrocks {
 //      branches without standing up a full SegmentIterator.
 //
 // The visitor's lifetime is bounded by a single
-// SegmentIterator::_wrap_or_match_predicates_for_fallback() call; references
-// it holds (iterators, pool, rowid_buffer, has_fallback_predicates) must
-// outlive that call.
+// InvertedIndexEvaluator::evaluate() call; references it holds (iterators,
+// pool, rowid_buffer, has_fallback_predicates) must outlive that call.
 struct OrMatchFallbackVisitor {
     const std::vector<InvertedIndexIterator*>& iterators;
     ObjectPool& pool;
