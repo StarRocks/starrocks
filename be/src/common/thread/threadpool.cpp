@@ -61,16 +61,6 @@ namespace starrocks {
 namespace {
 bvar::Adder<int64_t> g_threadpool_task_exception_total("threadpool_task_exception_total");
 
-<<<<<<< HEAD
-// What a finished wait reports when a shutdown discarded 'num_dropped_tasks' queued tasks. Built after the pool lock
-// is released, since a non-OK status allocates.
-Status dropped_tasks_status(int64_t num_dropped_tasks) {
-    if (num_dropped_tasks > 0) {
-        return Status::Aborted(strings::Substitute(
-                "$0 queued tasks were dropped by a thread pool shutdown without running", num_dropped_tasks));
-    }
-    return Status::OK();
-=======
 // Logs a thread that failed to start after do_submit() accepted the task it was for, so it must not throw. The usual
 // line needs memory (the Status as text, a stack trace), and memory may be what ran out: then a line made only of
 // what is already in memory goes out instead, and only if that fails too is the failure left unlogged. 'status' is
@@ -112,7 +102,16 @@ void log_task_exception(const std::string& pool_name, const char* kind, const ch
         }
     } catch (...) {
     }
->>>>>>> b2601ac ([BugFix] Fix ThreadPool failure paths around thread creation and shutdown (#85036))
+}
+
+// What a finished wait reports when a shutdown discarded 'num_dropped_tasks' queued tasks. Built after the pool lock
+// is released, since a non-OK status allocates.
+Status dropped_tasks_status(int64_t num_dropped_tasks) {
+    if (num_dropped_tasks > 0) {
+        return Status::Aborted(strings::Substitute(
+                "$0 queued tasks were dropped by a thread pool shutdown without running", num_dropped_tasks));
+    }
+    return Status::OK();
 }
 } // namespace
 
@@ -211,11 +210,6 @@ void ThreadPoolToken::shutdown() {
     std::unique_lock l(_pool->_lock);
     _pool->check_not_pool_thread_unlocked();
 
-<<<<<<< HEAD
-    to_release = std::move(_entries);
-    _pool->_total_queued_tasks -= to_release.size();
-    _num_dropped_tasks += to_release.size();
-=======
     if (!_entries.empty()) {
         // Built empty first, which allocates and may throw while nothing has changed yet, and then filled by move
         // assignment, which allocates nothing: the tasks move over whole or not at all. Moving them in by
@@ -224,8 +218,8 @@ void ThreadPoolToken::shutdown() {
         to_release.emplace();
         *to_release = std::move(_entries);
         _pool->_total_queued_tasks -= to_release->size();
+        _num_dropped_tasks += to_release->size();
     }
->>>>>>> b2601ac ([BugFix] Fix ThreadPool failure paths around thread creation and shutdown (#85036))
 
     switch (state()) {
     case State::IDLE:
@@ -453,12 +447,8 @@ void ThreadPool::shutdown() {
     size_t queues_released = 0;
     for (auto* t : _tokens) {
         if (!t->_entries.empty()) {
-<<<<<<< HEAD
             t->_num_dropped_tasks += t->_entries.size();
-            to_release.emplace_back(std::move(t->_entries));
-=======
             to_release[queues_released++] = std::move(t->_entries);
->>>>>>> b2601ac ([BugFix] Fix ThreadPool failure paths around thread creation and shutdown (#85036))
         }
         switch (t->state()) {
         case ThreadPoolToken::State::IDLE:
