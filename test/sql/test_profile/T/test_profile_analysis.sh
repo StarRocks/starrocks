@@ -8,6 +8,13 @@ function test_explain_analyze() {
         echo "Analyze profile failed"
         exit 1
     fi
+    # The Summary prints "?" for a counter the execution profile does not have. QueryPeakMemoryUsage
+    # was read under a name the FE merge never writes, so it was always "?" (#68695).
+    # On stderr: the SQL-tester shows a failed shell statement's stderr, not its stdout.
+    if ! grep -q -E "QueryPeakMemoryUsage: [0-9]" <<< "${analyze_output}"; then
+        echo "QueryPeakMemoryUsage has no value: $(grep -o -E 'QueryPeakMemoryUsage: [^,]*' <<< "${analyze_output}" | head -1)" >&2
+        exit 1
+    fi
 }
 
 sql=$(cat << EOF
