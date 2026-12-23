@@ -80,7 +80,8 @@ struct OrMatchFallbackVisitor {
         roaring::Roaring bitmap;
         bitmap.addRange(0, num_rows);
         std::string col_name(expr_pred->slot_desc()->col_name());
-        ASSIGN_OR_RETURN(const InvertedIndexAnswer answer, expr_pred->narrow_by_inverted_index(col_name, iter, &bitmap));
+        ASSIGN_OR_RETURN(const InvertedIndexAnswer answer,
+                         expr_pred->narrow_by_inverted_index(col_name, iter, &bitmap));
         if (answer != InvertedIndexAnswer::kExact) {
             return Status::OK();
         }
