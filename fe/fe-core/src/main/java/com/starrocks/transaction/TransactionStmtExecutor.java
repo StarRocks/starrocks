@@ -20,8 +20,6 @@ import com.google.common.primitives.Ints;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
-import com.starrocks.catalog.TabletInvertedIndex;
-import com.starrocks.catalog.TabletMeta;
 import com.starrocks.common.Config;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReportException;
@@ -80,11 +78,8 @@ import com.starrocks.warehouse.cngroup.ComputeResource;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import static com.starrocks.common.ErrorCode.ERR_TXN_NOT_EXIST;
@@ -237,46 +232,17 @@ public class TransactionStmtExecutor {
         }
     }
 
-    // A column counts as checked against a dict only if every statement that wrote to the table reported it valid.
-    // The commit merges all the statements' tablet reports, and the txn state listener takes the valid columns from
-    // the first tablet that reports any, so one statement checked against the dict would vouch for another that
-    // reported nothing for the column, such as a primary key partial update that leaves it out and gives its new
-    // rows the column's default. A table written by more than one statement (shared-data tables allow it) reports no
-    // valid columns, and its dicts are collected again after the commit. Its invalid reports are kept. A column left
-    // unreported does not count toward the dict thrash guard.
+    // The commit merges all the statements' tablet reports, so one statement checked against a dict would vouch for
+    // another that reported nothing for the column. See TabletCommitInfo.ignoreValidDictReportsOfTablesWrittenMoreThanOnce.
     @VisibleForTesting
     static void ignoreValidDictReportsOfTablesWrittenMoreThanOnce(List<ExplicitTxnState.ExplicitTxnStateItem> items) {
-        if (items.size() < 2) {
-            return;
-        }
-        TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
-        Map<Long, Long> tableIdOfTablet = new HashMap<>();
-        Map<Long, Integer> statementsPerTable = new HashMap<>();
+        List<List<TabletCommitInfo>> reportsPerStatement = Lists.newArrayList();
         for (ExplicitTxnState.ExplicitTxnStateItem item : items) {
-            if (item.getTabletCommitInfos() == null) {
-                continue;
-            }
-            Set<Long> tableIds = new HashSet<>();
-            for (TabletCommitInfo info : item.getTabletCommitInfos()) {
-                TabletMeta tabletMeta = invertedIndex.getTabletMeta(info.getTabletId());
-                if (tabletMeta != null) {
-                    tableIdOfTablet.put(info.getTabletId(), tabletMeta.getTableId());
-                    tableIds.add(tabletMeta.getTableId());
-                }
-            }
-            tableIds.forEach(tableId -> statementsPerTable.merge(tableId, 1, Integer::sum));
-        }
-        for (ExplicitTxnState.ExplicitTxnStateItem item : items) {
-            if (item.getTabletCommitInfos() == null) {
-                continue;
-            }
-            for (TabletCommitInfo info : item.getTabletCommitInfos()) {
-                Long tableId = tableIdOfTablet.get(info.getTabletId());
-                if (tableId != null && statementsPerTable.get(tableId) > 1) {
-                    info.clearValidDictCacheColumns();
-                }
+            if (item.getTabletCommitInfos() != null) {
+                reportsPerStatement.add(item.getTabletCommitInfos());
             }
         }
+        TabletCommitInfo.ignoreValidDictReportsOfTablesWrittenMoreThanOnce(reportsPerStatement);
     }
 
     public static void loadData(long dbId, long tableId, ExplicitTxnState.ExplicitTxnStateItem item,

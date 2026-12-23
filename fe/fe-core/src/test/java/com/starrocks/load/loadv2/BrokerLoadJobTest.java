@@ -38,10 +38,13 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.starrocks.alter.reshard.presplit.PreSplitProfile;
+import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.FakeEditLog;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.TabletInvertedIndex;
+import com.starrocks.catalog.TabletMeta;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.LabelAlreadyUsedException;
@@ -73,6 +76,7 @@ import com.starrocks.task.LeaderTask;
 import com.starrocks.task.LeaderTaskExecutor;
 import com.starrocks.task.PriorityLeaderTask;
 import com.starrocks.task.PriorityLeaderTaskExecutor;
+import com.starrocks.thrift.TStorageMedium;
 import com.starrocks.thrift.TUniqueId;
 import com.starrocks.transaction.CommitRateExceededException;
 import com.starrocks.transaction.GlobalTransactionMgr;
@@ -1525,6 +1529,84 @@ public class BrokerLoadJobTest {
         Assertions.assertEquals("0", loadingStatus.getCounters().get(BrokerLoadJob.DPP_ABNORMAL_ALL));
         int progress = Deencapsulation.getField(brokerLoadJob, "progress");
         Assertions.assertEquals(99, progress);
+    }
+
+    // Two file groups of one table that load different partitions become two loading tasks, and the job commits
+    // their tablet reports together. A partial update group that leaves c1 out reports nothing for it, so the other
+    // group's valid report must not vouch for it.
+    @Test
+    public void testATableLoadedByTwoTasksReportsNoValidDictColumns(@Injectable LoadTask loadTask1,
+                                                                    @Injectable LoadTask loadTask2,
+                                                                    @Injectable LoadTask loadTask3,
+                                                                    @Mocked GlobalStateMgr globalStateMgr,
+                                                                    @Injectable Database database,
+                                                                    @Mocked GlobalTransactionMgr transactionMgr)
+            throws StarRocksException {
+        long tableA = 40302L;
+        long tableB = 40303L;
+        TabletInvertedIndex invertedIndex = new TabletInvertedIndex();
+        invertedIndex.addTablet(40311L, new TabletMeta(40301L, tableA, 40401L, 0, TStorageMedium.HDD, true));
+        invertedIndex.addTablet(40312L, new TabletMeta(40301L, tableA, 40402L, 0, TStorageMedium.HDD, true));
+        invertedIndex.addTablet(40313L, new TabletMeta(40301L, tableB, 40403L, 0, TStorageMedium.HDD, true));
+        ColumnId c1 = ColumnId.create("c1");
+        ColumnId c2 = ColumnId.create("c2");
+        // Group 1 writes (k, v) into p1. Group 2 writes (k, v, c1, c2) into p2, checked against c1's dict, and finds
+        // a value missing from c2's. Table B is loaded by one task.
+        TabletCommitInfo group1 = new TabletCommitInfo(40311L, 1L, Lists.newArrayList(), Lists.newArrayList(),
+                Lists.newArrayList());
+        TabletCommitInfo group2 = new TabletCommitInfo(40312L, 1L, Lists.newArrayList(c2), Lists.newArrayList(c1),
+                Lists.newArrayList(1000L));
+        TabletCommitInfo otherTable = new TabletCommitInfo(40313L, 1L, Lists.newArrayList(), Lists.newArrayList(c1),
+                Lists.newArrayList(1000L));
+
+        BrokerLoadJob brokerLoadJob = new BrokerLoadJob();
+        Deencapsulation.setField(brokerLoadJob, "state", JobState.LOADING);
+        Map<Long, LoadTask> idToTasks = Maps.newHashMap();
+        idToTasks.put(1L, loadTask1);
+        idToTasks.put(2L, loadTask2);
+        idToTasks.put(3L, loadTask3);
+        Deencapsulation.setField(brokerLoadJob, "idToTasks", idToTasks);
+        new Expectations() {
+            {
+                globalStateMgr.getTabletInvertedIndex();
+                minTimes = 0;
+                result = invertedIndex;
+                globalStateMgr.getLocalMetastore().getDb(anyLong);
+                minTimes = 0;
+                result = database;
+                globalStateMgr.getCurrentState().getGlobalTransactionMgr();
+                minTimes = 0;
+                result = transactionMgr;
+            }
+        };
+
+        brokerLoadJob.onTaskFinished(loadingTaskResult(1L, group1));
+        brokerLoadJob.onTaskFinished(loadingTaskResult(2L, group2));
+        brokerLoadJob.onTaskFinished(loadingTaskResult(3L, otherTable));
+
+        new Verifications() {
+            {
+                List<TabletCommitInfo> committed;
+                transactionMgr.commitTransaction(anyLong, anyLong, committed = withCapture(),
+                        (List<TabletFailInfo>) any, (TxnCommitAttachment) any);
+                times = 1;
+                Assertions.assertEquals(List.of(group1, group2, otherTable), committed);
+            }
+        };
+        Assertions.assertTrue(group2.getValidDictCacheColumns().isEmpty());
+        Assertions.assertTrue(group2.getValidDictCollectedVersions().isEmpty());
+        Assertions.assertEquals(List.of(c2), group2.getInvalidDictCacheColumns());
+        Assertions.assertEquals(List.of(c1), otherTable.getValidDictCacheColumns());
+        Assertions.assertEquals(List.of(1000L), otherTable.getValidDictCollectedVersions());
+    }
+
+    private static BrokerLoadingTaskAttachment loadingTaskResult(long taskId, TabletCommitInfo... commitInfos) {
+        Map<String, String> counters = Maps.newHashMap();
+        counters.put(BrokerLoadJob.DPP_NORMAL_ALL, "10");
+        counters.put(BrokerLoadJob.DPP_ABNORMAL_ALL, "0");
+        counters.put(BrokerLoadJob.UNSELECTED_ROWS, "0");
+        return new BrokerLoadingTaskAttachment(taskId, counters, null, Lists.newArrayList(commitInfos),
+                Lists.newArrayList(), Lists.newArrayList(), 0L);
     }
 
     @Test

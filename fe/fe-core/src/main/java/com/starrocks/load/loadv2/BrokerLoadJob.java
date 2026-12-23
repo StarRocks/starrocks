@@ -121,6 +121,8 @@ public class BrokerLoadJob extends BulkLoadJob {
     private List<LoadLoadingTask> newLoadingTasks = Lists.newArrayList();
     private long writeDurationMs = 0;
     private LoadStmt stmt;
+    // The tablet reports of each finished loading task, the same objects as in commitInfos.
+    private List<List<TabletCommitInfo>> commitInfosPerTask = Lists.newArrayList();
 
     // only for log replay
     public BrokerLoadJob() {
@@ -821,6 +823,7 @@ public class BrokerLoadJob extends BulkLoadJob {
     @Override
     protected void reset() {
         super.reset();
+        commitInfosPerTask.clear();
         preSplitProfile = new PreSplitProfile();
         if (context != null) {
             context.setStartTime();
@@ -966,6 +969,10 @@ public class BrokerLoadJob extends BulkLoadJob {
                 return;
             }
             attemptTxnId = transactionId;
+            // Each loading task is its own plan, and the file groups of a table become several tasks when they
+            // load different partitions. A task that left a column out, as a partial update can, reports nothing
+            // for it, and another task's valid report must not vouch for it.
+            TabletCommitInfo.ignoreValidDictReportsOfTablesWrittenMoreThanOnce(commitInfosPerTask);
             attemptCommitInfos = Lists.newArrayList(commitInfos);
             attemptFailInfos = Lists.newArrayList(failInfos);
             // A retry resets the loading counters, so read them under the lock as well.
@@ -1107,6 +1114,7 @@ public class BrokerLoadJob extends BulkLoadJob {
         }
         writeDurationMs += attachment.getWriteDurationMs();
         commitInfos.addAll(attachment.getCommitInfoList());
+        commitInfosPerTask.add(attachment.getCommitInfoList());
         failInfos.addAll(attachment.getFailInfoList());
         progress = (int) ((double) finishedTaskIds.size() / idToTasks.size() * 100);
         if (progress == 100) {
