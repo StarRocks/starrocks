@@ -20,7 +20,10 @@
 #include <fmt/format.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <fstream>
+#include <thread>
+#include <vector>
 
 #include "base/testutil/assert.h"
 #include "base/testutil/scoped_updater.h"
@@ -720,6 +723,60 @@ TEST_F(S3FileSystemTest, test_s3_client_factory_cache_size_runtime_mutable) {
     ASSERT_TRUE(S3ClientFactory::instance().find_client_cache_keys_by_config_TEST(c3));
 
     config::object_storage_client_cache_size = old_cache_size;
+    close_s3_clients();
+}
+
+// Scan threads that miss on the same new credential at once must share one client. A duplicate per thread
+// would evict live clients for other credentials (Rokt native patch 0010).
+// Builds clients from static keys only, so it needs no bucket or network, unlike S3FileSystemTest.
+class ClientFactoryConcurrencyTest : public testing::Test {
+protected:
+    static void SetUpTestCase() { Aws::InitAPI(_s_options); }
+    static void TearDownTestCase() {
+        close_s3_clients();
+        Aws::ShutdownAPI(_s_options);
+    }
+    static inline Aws::SDKOptions _s_options;
+};
+
+TEST_F(ClientFactoryConcurrencyTest, concurrent_misses_on_one_credential_build_one_client) {
+    close_s3_clients();
+    SCOPED_UPDATE(int64_t, config::object_storage_client_cache_size, 2);
+
+    auto make_config = [](const std::string& token) {
+        std::map<std::string, std::string> properties;
+        properties[AWS_S3_ACCESS_KEY] = "AKIDTEST";
+        properties[AWS_S3_SECRET_KEY] = "secret";
+        properties[AWS_S3_SESSION_TOKEN] = token;
+        properties[AWS_S3_REGION] = "us-west-2";
+        TCloudConfiguration t;
+        t.__set_cloud_type(TCloudType::AWS);
+        t.__set_cloud_properties(properties);
+        return t;
+    };
+    auto other = make_config("token-other");
+    auto other_client = S3ClientFactory::instance().new_client(other);
+
+    auto shared = make_config("token-shared");
+    constexpr int kThreads = 16;
+    std::vector<S3ClientFactory::S3ClientPtr> clients(kThreads);
+    std::atomic<int> ready{0};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < kThreads; i++) {
+        threads.emplace_back([&, i] {
+            ready.fetch_add(1);
+            while (ready.load() < kThreads) {
+            }
+            clients[i] = S3ClientFactory::instance().new_client(shared);
+        });
+    }
+    for (auto& t : threads) t.join();
+
+    for (int i = 1; i < kThreads; i++) {
+        ASSERT_EQ(clients[0], clients[i]);
+    }
+    // Capacity 2 holds both credentials only if the shared one was inserted once.
+    ASSERT_EQ(other_client, S3ClientFactory::instance().new_client(other));
     close_s3_clients();
 }
 
