@@ -344,7 +344,7 @@ TEST_F(AdaptivePartitionHashJoinBuilderTest, spillable_hash_join_build_operator_
     joiner->unref(_runtime_state.get());
 }
 
-TEST_F(AdaptivePartitionHashJoinBuilderTest, estimate_single_partition_and_merge_to_single_partition) {
+TEST_F(AdaptivePartitionHashJoinBuilderTest, estimate_single_partition_delegates_to_builder) {
     auto make_chunk = [&](int32_t start, size_t rows) {
         std::vector<int32_t> vals(rows);
         std::iota(vals.begin(), vals.end(), start);
@@ -355,73 +355,89 @@ TEST_F(AdaptivePartitionHashJoinBuilderTest, estimate_single_partition_and_merge
         return chunk;
     };
 
-    // 1. Single-partition state (_partition_num == 1 while _stage stays BUFFERING):
+    // Single-partition state (_partition_num == 1 while _stage stays BUFFERING):
     // append and build estimates must delegate to _builders[0] instead of reading _mem_tracker (0).
-    {
-        prepare_builder();
-        auto seed = make_chunk(0, kNumRows);
-        ASSERT_OK(builder()->append_chunk(_runtime_state.get(), seed));
-        ASSERT_OK(builder()->build(_runtime_state.get()));
-        ASSERT_EQ(1, partition_nums());
-        // Post-build estimate on single partition must delegate to _builders[0] and return 0.
-        ASSERT_EQ(0, builder()->estimate_build_memory_bytes());
+    prepare_builder();
+    ASSERT_OK(builder()->append_chunk(_runtime_state.get(), make_chunk(0, kNumRows)));
+    ASSERT_OK(builder()->build(_runtime_state.get()));
+    ASSERT_EQ(1, partition_nums());
+    ASSERT_EQ(0, builder()->estimate_build_memory_bytes());
 
-        // Fill _builders[0] up to its current column capacity, then verify a tiny 2-row chunk predicts
-        // the full column-capacity doubling (>> tiny_chunk->memory_usage()).
-        size_t col_size = 0;
-        size_t col_cap = 0;
-        builder()->visitHt([&](JoinHashTable* ht) {
-            const auto& col = ht->get_build_chunk()->columns()[0];
-            col_size = col->size();
-            col_cap = col->capacity();
-        });
-        ASSERT_GT(col_cap, size_t{0});
-        if (col_cap > col_size) {
-            ASSERT_OK(builder()->append_chunk(_runtime_state.get(),
-                                              make_chunk(static_cast<int32_t>(kNumRows), col_cap - col_size)));
-        }
-        auto tiny_chunk = make_chunk(static_cast<int32_t>(kNumRows + col_cap), 2);
-        const int64_t doubling_est = builder()->estimate_append_memory_bytes(tiny_chunk);
-        ASSERT_GT(doubling_est, static_cast<int64_t>(tiny_chunk->memory_usage()));
+    // Fill _builders[0] up to its current column capacity, then verify a tiny 2-row chunk predicts
+    // the full column-capacity doubling (>> tiny_chunk->memory_usage()).
+    size_t col_size = 0;
+    size_t col_cap = 0;
+    builder()->visitHt([&](JoinHashTable* ht) {
+        const auto& col = ht->get_build_chunk()->columns()[0];
+        col_size = col->size();
+        col_cap = col->capacity();
+    });
+    ASSERT_GT(col_cap, size_t{0});
+    if (col_cap > col_size) {
+        ASSERT_OK(builder()->append_chunk(_runtime_state.get(),
+                                          make_chunk(static_cast<int32_t>(kNumRows), col_cap - col_size)));
     }
+    auto tiny_chunk = make_chunk(static_cast<int32_t>(kNumRows + col_cap), 2);
+    const int64_t doubling_est = builder()->estimate_append_memory_bytes(tiny_chunk);
+    ASSERT_GT(doubling_est, static_cast<int64_t>(tiny_chunk->memory_usage()));
+}
 
-    // 2. APPENDING stage where build() collapses back to single partition via _convert_to_single_partition():
+TEST_F(AdaptivePartitionHashJoinBuilderTest, estimate_appending_merge_to_single_partition) {
+    auto make_chunk = [&](int32_t start, size_t rows) {
+        std::vector<int32_t> vals(rows);
+        std::iota(vals.begin(), vals.end(), start);
+        auto chunk = std::make_shared<Chunk>();
+        for (int i = 0; i < kNumBuildColumns; ++i) {
+            chunk->append_column(ColumnTestHelper::build_column<int32_t>(vals), kBuildKeySlot + i);
+        }
+        return chunk;
+    };
+
+    // APPENDING stage where build() collapses back to single partition via _convert_to_single_partition():
     // estimate_build_memory_bytes() must reserve merge payload memory (>= ht_mem_usage()) plus single-table HT delta,
     // and estimate_append_memory_bytes() must reserve the merge when !_need_partition_join_for_append().
-    {
-        set_always_use_partition_join(true);
-        prepare_builder();
-        for (int i = 0; i < 4; ++i) {
-            ASSERT_OK(builder()->append_chunk(_runtime_state.get(),
-                                              make_chunk(i * static_cast<int32_t>(kNumRows), kNumRows)));
+    set_always_use_partition_join(true);
+    prepare_builder();
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_OK(builder()->append_chunk(_runtime_state.get(),
+                                          make_chunk(i * static_cast<int32_t>(kNumRows), kNumRows)));
+    }
+    ASSERT_OK(builder()->prepare_for_spill_start(_runtime_state.get()));
+    ASSERT_EQ(kNumPartitions, partition_nums());
+    // Disable failpoint so _need_partition_join_for_build/append(4 * kNumRows) becomes false (triggers merge).
+    set_always_use_partition_join(false);
+
+    const int64_t resident_mem = builder()->ht_mem_usage();
+    ASSERT_GT(resident_mem, 0);
+    auto extra_chunk = make_chunk(static_cast<int32_t>(4 * kNumRows), kNumRows);
+    ASSERT_GE(builder()->estimate_append_memory_bytes(extra_chunk),
+              resident_mem + static_cast<int64_t>(extra_chunk->memory_usage()));
+    const int64_t merge_build_est = builder()->estimate_build_memory_bytes();
+    ASSERT_GT(merge_build_est, resident_mem);
+
+    ASSERT_OK(builder()->build(_runtime_state.get()));
+    ASSERT_EQ(1, partition_nums());
+    ASSERT_EQ(0, builder()->estimate_build_memory_bytes());
+}
+
+TEST_F(AdaptivePartitionHashJoinBuilderTest, estimate_buffering_partitioned_build) {
+    auto make_chunk = [&](int32_t start, size_t rows) {
+        std::vector<int32_t> vals(rows);
+        std::iota(vals.begin(), vals.end(), start);
+        auto chunk = std::make_shared<Chunk>();
+        for (int i = 0; i < kNumBuildColumns; ++i) {
+            chunk->append_column(ColumnTestHelper::build_column<int32_t>(vals), kBuildKeySlot + i);
         }
-        ASSERT_OK(builder()->prepare_for_spill_start(_runtime_state.get()));
-        ASSERT_EQ(kNumPartitions, partition_nums());
-        // Disable failpoint so _need_partition_join_for_build/append(4 * kNumRows) becomes false (triggers merge).
-        set_always_use_partition_join(false);
+        return chunk;
+    };
 
-        const int64_t resident_mem = builder()->ht_mem_usage();
-        ASSERT_GT(resident_mem, 0);
-        auto extra_chunk = make_chunk(static_cast<int32_t>(4 * kNumRows), kNumRows);
-        ASSERT_GE(builder()->estimate_append_memory_bytes(extra_chunk),
-                  resident_mem + static_cast<int64_t>(extra_chunk->memory_usage()));
-        const int64_t merge_build_est = builder()->estimate_build_memory_bytes();
-        ASSERT_GT(merge_build_est, resident_mem);
-
-        ASSERT_OK(builder()->build(_runtime_state.get()));
-        ASSERT_EQ(1, partition_nums());
-        ASSERT_EQ(0, builder()->estimate_build_memory_bytes());
-    }
-
-    // 3. BUFFERING stage when _need_partition_join_for_build() is true (failpoint enabled after buffering a chunk):
+    // BUFFERING stage when _need_partition_join_for_build() is true (failpoint enabled after buffering a chunk):
     // estimate_build_memory_bytes() accounts for _flush_buffer_chunks() + per-partition build memory.
-    {
-        prepare_builder();
-        ASSERT_OK(builder()->append_chunk(_runtime_state.get(), make_chunk(0, kNumRows)));
-        set_always_use_partition_join(true);
-        ASSERT_GT(builder()->estimate_build_memory_bytes(), 0);
-        set_always_use_partition_join(false);
-    }
+    prepare_builder();
+    ASSERT_OK(builder()->append_chunk(_runtime_state.get(), make_chunk(0, kNumRows)));
+    set_always_use_partition_join(true);
+    ASSERT_GT(builder()->estimate_build_memory_bytes(), 0);
+    set_always_use_partition_join(false);
 }
 
 } // namespace starrocks
