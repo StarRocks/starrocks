@@ -258,9 +258,9 @@ Status DeltaLakeChunkSink::add(const ChunkPtr& chunk) {
         columns.push_back(std::move(column));
     }
     const std::vector<int8_t> no_null_flags(columns.size(), 0);
-    ASSIGN_OR_RETURN(auto first_dir, resolve_partition(columns, 0));
     if (same_partition_as_first_row(columns, chunk->num_rows())) {
-        return write_partition_chunk(first_dir, no_null_flags, chunk);
+        ASSIGN_OR_RETURN(auto dir, resolve_partition(columns, 0));
+        return write_partition_chunk(dir, no_null_flags, chunk);
     }
 
     // The exchange in front of the sink keys rows by a text form that does not tell NULL from the

@@ -206,12 +206,13 @@ TEST_F(DeltaLakeChunkSinkTest, AddSendsRowsToThePartitionWriter) {
         ASSERT_EQ(1, paths.size());
         EXPECT_NE(std::string::npos, paths[0].find("/k=x/"));
     }
-    // NULL and 'null' in one chunk are split into their own partitions, in directory order.
+    // NULL and 'null' in one chunk are split into their own partitions, in directory order: the NULL
+    // directory sorts first, while an unsplit chunk would go to the first row's directory, k=null.
     {
         auto sink = make_sink({"k"}, {TYPE_VARCHAR_DESC}, {});
         std::vector<std::string> paths;
         fail_create(&paths);
-        EXPECT_FALSE(sink->add(chunk_of({std::nullopt, std::string("null")})).ok());
+        EXPECT_FALSE(sink->add(chunk_of({std::string("null"), std::nullopt})).ok());
         ASSERT_FALSE(paths.empty());
         EXPECT_NE(std::string::npos, paths[0].find("/k=__HIVE_DEFAULT_PARTITION__/"));
     }

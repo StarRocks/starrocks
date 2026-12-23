@@ -173,7 +173,7 @@ TEST_F(DeltaLakeTableSinkTest, DecomposePartitionedSplitsDataAndPartitionExpress
     EXPECT_EQ("p1", sink_ctx->partition_column_names[0]);
 }
 
-TEST_F(DeltaLakeTableSinkTest, DecomposeRejectsBadSinkFieldsBeforeAddingAPipeline) {
+TEST_F(DeltaLakeTableSinkTest, DecomposeRejectsBadSinkFields) {
     std::vector<TExpr> exprs{int_literal_expr(1)};
     TDeltaLakeTableSink no_location;
     no_location.__set_data_column_names({"c1"});

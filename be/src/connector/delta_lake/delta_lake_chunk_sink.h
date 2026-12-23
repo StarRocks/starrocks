@@ -82,7 +82,7 @@ public:
     static bool same_partition_as_first_row(const Columns& columns, size_t num_rows);
 
 private:
-    // The partition directory of a row. Fills `values` with its partition values unless it is null.
+    // The partition directory of a row. Also fills `values` with its partition values when `values` is not null.
     StatusOr<std::string> partition_dir_of(const Columns& columns, size_t row,
                                            std::vector<TDeltaLakePartitionValue>* values) const;
 
