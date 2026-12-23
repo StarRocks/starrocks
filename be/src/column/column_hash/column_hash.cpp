@@ -66,28 +66,30 @@ struct MurmurHash3Hash {
 
 struct XXHash3 {
     ALWAYS_INLINE static uint32_t hash(const void* data, int32_t bytes, uint32_t seed) {
-        // Fixed-width keys: `bytes` is a compile-time constant here, so calling the force-inlined
-        // XXH3 helpers directly ensures GCC inlines the fixed-width path (XXH3_64bits_withSeed is
-        // only `inline`, not `always_inline`) and lets both GCC and Clang auto-vectorize on x86_64
-        // AVX2 without regressing variable-length keys (> 16 bytes) or int256.
-        if (__builtin_constant_p(bytes) && bytes >= 0) {
-            if (bytes <= 16) {
-                uint64_t h = XXH3_len_0to16_64b(static_cast<const xxh_u8*>(data), static_cast<size_t>(bytes),
-                                                XXH3_kSecret, seed);
-#if defined(__aarch64__)
-                // ARMv8 NEON lacks native 64-bit integer multiply, so prevent scalar-to-NEON lane
-                // extraction on fixed-width loops.
-                XXH_COMPILER_GUARD(h);
-#endif
-                return static_cast<uint32_t>(h);
-            }
-            if (bytes <= 128) {
-                return static_cast<uint32_t>(XXH3_len_17to128_64b(static_cast<const xxh_u8*>(data),
-                                                                  static_cast<size_t>(bytes), XXH3_kSecret,
-                                                                  sizeof(XXH3_kSecret), seed));
-            }
-        }
         return static_cast<uint32_t>(XXH3_64bits_withSeed(data, static_cast<size_t>(bytes), seed));
+    }
+
+    // Compile-time width dispatch for fixed-length columns: calling the XXH_FORCE_INLINE helpers
+    // directly ensures GCC inlines the fixed-width path (XXH3_64bits_withSeed is only `inline`,
+    // not `always_inline`) and lets both GCC and Clang auto-vectorize on x86_64 AVX2 while keeping
+    // variable-length keys on header-local XXH3_64bits_withSeed.
+    template <int32_t Bytes>
+    ALWAYS_INLINE static uint32_t hash_fixed(const void* data, uint32_t seed) {
+        if constexpr (Bytes <= 16) {
+            uint64_t h = XXH3_len_0to16_64b(static_cast<const xxh_u8*>(data), static_cast<size_t>(Bytes), XXH3_kSecret,
+                                            seed);
+#if defined(__aarch64__)
+            // ARMv8 NEON lacks native 64-bit integer multiply, so prevent scalar-to-NEON lane
+            // extraction on fixed-width loops.
+            XXH_COMPILER_GUARD(h);
+#endif
+            return static_cast<uint32_t>(h);
+        } else {
+            static_assert(Bytes <= 128);
+            return static_cast<uint32_t>(XXH3_len_17to128_64b(static_cast<const xxh_u8*>(data),
+                                                              static_cast<size_t>(Bytes), XXH3_kSecret,
+                                                              sizeof(XXH3_kSecret), seed));
+        }
     }
 };
 
@@ -217,6 +219,8 @@ public:
                     DCHECK(false) << "Unsupported type for MurmurHash3: " << std::type_index(typeid(T)).name();
                 }
                 *hash = hash_value;
+            } else if constexpr (std::is_same_v<HashFunction, XXHash3>) {
+                *hash = XXHash3::hash_fixed<sizeof(T)>(&value, *hash);
             } else {
                 *hash = HashFunction::hash(&value, sizeof(T), *hash);
             }

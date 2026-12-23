@@ -130,22 +130,23 @@ static void BM_HashUtil_ZlibCrcHash(benchmark::State& state) {
     state.SetBytesProcessed(int64_t(state.iterations()) * int64_t(len));
 }
 
-ALWAYS_INLINE static inline uint32_t xxh3_hash_inlined(const void* data, int32_t bytes, uint32_t seed) {
-    if (__builtin_constant_p(bytes) && bytes >= 0) {
-        if (bytes <= 16) {
-            uint64_t h = XXH3_len_0to16_64b(static_cast<const xxh_u8*>(data), static_cast<size_t>(bytes), XXH3_kSecret,
-                                            seed);
+template <int32_t Bytes>
+ALWAYS_INLINE static inline uint32_t xxh3_hash_fixed(const void* data, uint32_t seed) {
+    if constexpr (Bytes <= 16) {
+        uint64_t h =
+                XXH3_len_0to16_64b(static_cast<const xxh_u8*>(data), static_cast<size_t>(Bytes), XXH3_kSecret, seed);
 #if defined(__aarch64__)
-            XXH_COMPILER_GUARD(h);
+        XXH_COMPILER_GUARD(h);
 #endif
-            return static_cast<uint32_t>(h);
-        }
-        if (bytes <= 128) {
-            return static_cast<uint32_t>(XXH3_len_17to128_64b(static_cast<const xxh_u8*>(data),
-                                                              static_cast<size_t>(bytes), XXH3_kSecret,
-                                                              sizeof(XXH3_kSecret), seed));
-        }
+        return static_cast<uint32_t>(h);
+    } else {
+        static_assert(Bytes <= 128);
+        return static_cast<uint32_t>(XXH3_len_17to128_64b(static_cast<const xxh_u8*>(data), static_cast<size_t>(Bytes),
+                                                          XXH3_kSecret, sizeof(XXH3_kSecret), seed));
     }
+}
+
+ALWAYS_INLINE static inline uint32_t xxh3_hash_inlined(const void* data, int32_t bytes, uint32_t seed) {
     return static_cast<uint32_t>(XXH3_64bits_withSeed(data, static_cast<size_t>(bytes), seed));
 }
 
@@ -187,7 +188,7 @@ static void BM_ColumnHash_XXH3_Inlined(benchmark::State& state) {
     std::vector<uint32_t> hashes(kChunkSize, HashUtil::XXH3_SEED_32);
     for (auto _ : state) {
         for (size_t i = 0; i < kChunkSize; ++i) {
-            hashes[i] = xxh3_hash_inlined(&data[i], sizeof(T), hashes[i]);
+            hashes[i] = xxh3_hash_fixed<sizeof(T)>(&data[i], hashes[i]);
         }
         benchmark::DoNotOptimize(hashes.data());
         benchmark::ClobberMemory();
