@@ -85,6 +85,21 @@ static inline Slice truncate_utf8(const Slice& str, const size_t max_size) {
     return {str.data, actual_size};
 }
 
+// Returns the byte length of the longest prefix of `str` that is at most `max_bytes` long and ends where a UTF-8
+// character starts, so a multi-byte character is never cut. group_concat truncates its result to
+// group_concat_max_len this way.
+static inline size_t utf8_prefix_size_within(const Slice& str, size_t max_bytes) {
+    if (str.size <= max_bytes) {
+        return str.size;
+    }
+    size_t end = 0;
+    for (size_t i = 0; i < str.size && i <= max_bytes;) {
+        end = i;
+        i += UTF8_BYTE_LENGTH_TABLE[static_cast<unsigned char>(str.data[i])];
+    }
+    return end;
+}
+
 // table-driven is faster than computing as follow:
 /*
  *      uint8_t b = ~static_cast<uint8_t>(*p);
