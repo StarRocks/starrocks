@@ -237,9 +237,15 @@ bool SkewedPartitionRebalancer::_rebalance_partitions(int64_t data_processed, co
             }
 
             // Pick the currently least-loaded eligible task whose skewness vs max_task exceeds threshold.
+            // Start scanning from `(partition + 1) % _task_count` so ties (e.g., idle tasks with 0 bytes)
+            // break deterministically per logical partition: independent senders still agree on the same
+            // target for the same hot partition, while distinct hot partitions on different senders
+            // spread evenly around the ring instead of piling onto task 0.
             int32_t best_min_task = -1;
             int64_t best_min_bytes = std::numeric_limits<int64_t>::max();
-            for (int32_t candidate = 0; candidate < _task_count; ++candidate) {
+            const int32_t start = (partition + 1) % _task_count;
+            for (int32_t offset = 0; offset < _task_count; ++offset) {
+                const int32_t candidate = (start + offset) % _task_count;
                 if (candidate == max_task) {
                     continue;
                 }

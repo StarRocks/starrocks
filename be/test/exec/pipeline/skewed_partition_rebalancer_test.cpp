@@ -229,4 +229,48 @@ TEST(SkewedPartitionRebalancerTest, SkewnessBoundaryAndProgressivePerPartitionGa
     EXPECT_EQ(gated.partition_assignments()[0].size(), 3);
 }
 
+TEST(SkewedPartitionRebalancerTest, CyclicTieBreakSpreadsDistinctPartitionsAcrossIndependentSenders) {
+    constexpr int32_t kTasks = 8;
+
+    // 1) Simulate 8 independent upstream senders, each scanning a distinct hot partition p = s
+    // (initial task = s). All other tasks have 0 bytes, so tie-breaking decides the 2nd task.
+    // Cyclic tie-breaking from `(p + 1) % kTasks` must spread the 8 expansions across all 8 tasks
+    // rather than piling onto task 0.
+    std::set<int32_t> chosen_second_tasks;
+    for (int32_t s = 0; s < kTasks; ++s) {
+        SkewedPartitionRebalancer sender(kTasks, 120 * kMB, 200 * kMB);
+        sender.add_partition_row_count(static_cast<uint32_t>(s), 100000);
+        sender.add_data_processed(200 * kMB);
+        ASSERT_TRUE(sender.rebalance());
+        const auto& assigned = sender.partition_assignments()[s];
+        ASSERT_EQ(assigned.size(), 2);
+        EXPECT_EQ(assigned[0], s);
+        EXPECT_EQ(assigned[1], (s + 1) % kTasks);
+        chosen_second_tasks.insert(assigned[1]);
+    }
+    EXPECT_EQ(chosen_second_tasks.size(), static_cast<size_t>(kTasks));
+
+    // 2) Two independent senders observing the same hot partition still converge to the exact same target.
+    constexpr uint32_t kSharedHot = 135; // 135 % 8 == 7 -> next ring task is 0
+    SkewedPartitionRebalancer sender_a(kTasks, 120 * kMB, 200 * kMB);
+    SkewedPartitionRebalancer sender_b(kTasks, 120 * kMB, 200 * kMB);
+    sender_a.add_partition_row_count(kSharedHot, 100000);
+    sender_a.add_data_processed(200 * kMB);
+    sender_b.add_partition_row_count(kSharedHot, 100000);
+    sender_b.add_data_processed(200 * kMB);
+    ASSERT_TRUE(sender_a.rebalance());
+    ASSERT_TRUE(sender_b.rebalance());
+    EXPECT_EQ(sender_a.partition_assignments()[kSharedHot], (std::vector<int32_t>{7, 0}));
+    EXPECT_EQ(sender_b.partition_assignments()[kSharedHot], (std::vector<int32_t>{7, 0}));
+
+    // 3) When loads are NOT tied, strictly least-loaded task still wins over `(p + 1) % task_count`.
+    SkewedPartitionRebalancer non_tied(4, 120 * kMB, 200 * kMB);
+    non_tied.add_partition_row_count(0, 80000); // task 0: ~200 MB
+    non_tied.add_partition_row_count(1, 20000); // task 1 (= (0+1)%4): ~50 MB
+    // tasks 2 and 3 have 0 bytes; cyclic scan from 1 skips 1 (50 MB) and picks 2 (0 MB).
+    non_tied.add_data_processed(250 * kMB);
+    ASSERT_TRUE(non_tied.rebalance());
+    EXPECT_EQ(non_tied.partition_assignments()[0], (std::vector<int32_t>{0, 2}));
+}
+
 } // namespace starrocks::pipeline
