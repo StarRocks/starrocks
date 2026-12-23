@@ -867,11 +867,9 @@ public class AstBuilder extends AstVisitor<ParseNode, ParseTreeContext> {
         } else {
             callExpr = new FunctionCallExpr(functionName, arguments);
         }
-        if (node.getWindow().isPresent()) {
-            return visitWindow((FunctionCallExpr) callExpr, node.getWindow().get(), context);
-        }
-        return callExpr;
-
+        Expr result = node.getWindow().isPresent() ?
+                (Expr) visitWindow((FunctionCallExpr) callExpr, node.getWindow().get(), context) : callExpr;
+        return node.getName().toString().equals(FunctionSet.AVG) ? withTrinoDecimalScale(result) : result;
     }
 
     private static AnalyticWindow.Type getFrameType(WindowFrame.Type type) {
@@ -1238,7 +1236,19 @@ public class AstBuilder extends AstVisitor<ParseNode, ParseTreeContext> {
                     false));
         }
 
-        return new ArithmeticExpr(operator, left, right);
+        ArithmeticExpr arithmetic = new ArithmeticExpr(operator, left, right);
+        return operator == ArithmeticExpr.Operator.DIVIDE ? withTrinoDecimalScale(arithmetic) : arithmetic;
+    }
+
+    // Under sql_mode TRINO_DECIMAL_SCALE, a quotient or avg is cast to a type the analyzer decides once the value's
+    // type is known: Trino's scale for a DECIMAL result, and the value's own type otherwise.
+    private Expr withTrinoDecimalScale(Expr value) {
+        if (!SqlModeHelper.check(sqlMode, SqlModeHelper.MODE_TRINO_DECIMAL_SCALE)) {
+            return value;
+        }
+        CastExpr cast = new CastExpr(new TypeDef(FloatType.DOUBLE), value);
+        cast.setTrinoDecimalScale(true);
+        return cast;
     }
 
     @Override
