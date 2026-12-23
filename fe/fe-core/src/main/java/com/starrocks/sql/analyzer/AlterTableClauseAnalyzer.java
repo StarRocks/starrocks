@@ -1114,14 +1114,7 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
             throw new SemanticException(PARSER_ERROR_MSG.invalidColumnDef(e.getMessage()), columnDef.getPos());
         }
 
-        if (table.isOlapOrCloudNativeTable()) {
-            Column original = ((OlapTable) table).getBaseColumn(columnDef.getName());
-            if (original != null && (original.getType().isGeoType() || columnDef.getType().isGeoType())
-                    && !SchemaChangeTypeCompatibility.isSchemaChangeAllowed(original.getType(), columnDef.getType())) {
-                throw new SemanticException(String.format("Cannot change native GEO column '%s' from %s to %s",
-                        columnDef.getName(), original.getType().toSql(), columnDef.getType().toSql()), columnDef.getPos());
-            }
-        }
+        validateNativeGeoColumnModification(columnDef);
 
         if (columnDef.getType().isTime()) {
             throw new SemanticException("Unsupported data type: TIME");
@@ -1196,6 +1189,18 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
 
         clause.setRollupName(Strings.emptyToNull(clause.getRollupName()));
         return null;
+    }
+
+    private void validateNativeGeoColumnModification(ColumnDef columnDef) {
+        if (!table.isOlapOrCloudNativeTable()) {
+            return;
+        }
+        Column original = ((OlapTable) table).getBaseColumn(columnDef.getName());
+        if (original != null && (original.getType().isGeoType() || columnDef.getType().isGeoType())
+                && !SchemaChangeTypeCompatibility.isSchemaChangeAllowed(original.getType(), columnDef.getType())) {
+            throw new SemanticException(String.format("Cannot change native GEO column '%s' from %s to %s",
+                    columnDef.getName(), original.getType().toSql(), columnDef.getType().toSql()), columnDef.getPos());
+        }
     }
 
     @Override
