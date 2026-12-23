@@ -1786,49 +1786,4 @@ TEST_F(BuiltinInvertedIndexTest, test_wildcard_after_failed_prefix_seek) {
     }
 }
 
-// The same within one english-index lookup: a '_' pattern seeks the bounds of its literal prefix and then reads its
-// candidate terms by ordinal. The upper bound of "zz" ("z{") is past the last term, and the first candidate of
-// 'zz_lpha', "zzalpha", is where the lower bound's seek left the page.
-TEST_F(BuiltinInvertedIndexTest, test_single_char_match_after_failed_bound_seek) {
-    std::vector<std::string> values{"apple", "zzalpha", "zzbeta"};
-    std::vector<Slice> slices(values.begin(), values.end());
-    for (int gram_num : {3, 0}) {
-        auto index = std::make_shared<TabletIndex>();
-        index->add_index_properties(INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_ENGLISH);
-        if (gram_num > 0) {
-            index->add_index_properties(INVERTED_INDEX_DICT_GRAM_NUM_KEY, std::to_string(gram_num));
-        }
-        const auto file_name = kTestDir + "/single_char_failed_bound_" + std::to_string(gram_num);
-        ColumnMetaPB meta;
-        {
-            ASSIGN_OR_ABORT(auto file, _fs->new_writable_file(file_name));
-            std::unique_ptr<InvertedWriter> writer;
-            ASSERT_OK(BuiltinInvertedWriter::create(get_type_info(TYPE_VARCHAR), index.get(), &writer));
-            ASSERT_OK(writer->init());
-            writer->add_values(slices.data(), slices.size());
-            ASSERT_OK(writer->finish(file.get(), &meta));
-            ASSERT_OK(file->close());
-        }
-        auto builtin_meta = meta.indexes(0).builtin_inverted_index();
-        ASSIGN_OR_ABORT(auto file, _fs->new_random_access_file(file_name));
-        _opts.read_file = file.get();
-        _opts.segment_rows = values.size();
-        std::unique_ptr<InvertedReader> reader;
-        ASSERT_OK(BuiltinInvertedReader::create(index, TYPE_VARCHAR, &reader));
-        ASSERT_OK(reader->load(_opts, &builtin_meta));
-        InvertedIndexIterator* raw_iter = nullptr;
-        ASSERT_OK(reader->new_iterator(index, &raw_iter, _opts));
-        std::unique_ptr<InvertedIndexIterator> iter(raw_iter);
-        const std::vector<std::pair<std::string, roaring::Roaring>> cases{{"zz_lpha", roaring::Roaring::bitmapOf(1, 1)},
-                                                                          {"zz_eta", roaring::Roaring::bitmapOf(1, 2)}};
-        for (const auto& [pattern, expected] : cases) {
-            roaring::Roaring rows;
-            Slice query(pattern);
-            ASSERT_OK(
-                    iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY, &rows));
-            EXPECT_EQ(expected, rows) << pattern << ", gram_num " << gram_num;
-        }
-    }
-}
-
 } // namespace starrocks

@@ -34,6 +34,7 @@
 
 #include <gtest/gtest.h>
 
+#include <numeric>
 #include <string>
 #include <thread>
 
@@ -43,6 +44,7 @@
 #include "runtime/mem_pool.h"
 #include "runtime/mem_tracker.h"
 #include "storage/chunk_helper.h"
+#include "storage/column_predicate.h"
 #include "storage/key_coder.h"
 #include "storage/olap_common.h"
 #include "storage/rowset/bitmap_index_reader.h"
@@ -500,11 +502,11 @@ TEST_F(BitmapIndexTest, test_seek_dictionary_between_pages) {
             ASSERT_NO_FATAL_FAILURE(write_index_file<TYPE_VARCHAR>(file_name, slices.data(), slices.size(), 0, &meta));
         }
         BitmapIndexReader* reader = nullptr;
-        SegmentBitmapIndexIterator* iter = nullptr;
+        BitmapIndexIterator* iter = nullptr;
         ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(file_name));
         ASSERT_NO_FATAL_FAILURE(get_bitmap_reader_iter(rfile.get(), meta, &reader, &iter, gram_num));
         std::unique_ptr<BitmapIndexReader> reader_guard(reader);
-        std::unique_ptr<SegmentBitmapIndexIterator> iter_guard(iter);
+        std::unique_ptr<BitmapIndexIterator> iter_guard(iter);
 
         for (int i = 0; i < 600; ++i) {
             // values[i] followed by '\0' sorts after values[i] and before values[i + 1], wherever the pages end
@@ -563,11 +565,11 @@ TEST_F(BitmapIndexTest, test_in_list_misses_keep_the_dictionary_page) {
     for (bool use_page_cache : {false, true}) {
         _opts.use_page_cache = use_page_cache;
         BitmapIndexReader* reader = nullptr;
-        SegmentBitmapIndexIterator* iter = nullptr;
+        BitmapIndexIterator* iter = nullptr;
         ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(file_name));
         ASSERT_NO_FATAL_FAILURE(get_bitmap_reader_iter(rfile.get(), meta, &reader, &iter));
         std::unique_ptr<BitmapIndexReader> reader_guard(reader);
-        std::unique_ptr<SegmentBitmapIndexIterator> iter_guard(iter);
+        std::unique_ptr<BitmapIndexIterator> iter_guard(iter);
         const int64_t pages_before = _stats.total_pages_num;
         SparseRange<> range;
         ASSERT_OK(in->seek_bitmap_dictionary(iter, &range));
