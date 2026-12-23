@@ -246,8 +246,8 @@ public class StatisticsCollectJobFactory {
                                                                          StatsConstants.AnalyzeType analyzeType,
                                                                          StatsConstants.ScheduleType scheduleType,
                                                                          Map<String, String> properties) {
-        List<Type> columnTypes =
-                columnNames.stream().map(col -> table.getColumn(col).getType()).collect(Collectors.toList());
+        List<Type> columnTypes = columnNames.stream()
+                .map(col -> StatisticUtils.resolveQueryStatisticsColumnType(table, col)).collect(Collectors.toList());
         return buildExternalStatisticsCollectJob(catalogName, db, table, partitionNames, columnNames, columnTypes,
                 analyzeType, scheduleType, properties);
     }
@@ -290,9 +290,11 @@ public class StatisticsCollectJobFactory {
             columnTypes = columnNames.stream().map(col -> currentTable.getColumn(col).getType())
                     .collect(Collectors.toList());
         }
-        // for compatibility, if columnTypes is null, we will get column types from table
+        // for compatibility, if columnTypes is null, we will get column types from table; a name can be a STRUCT
+        // subfield path (s.a) taken from the predicate columns
         if (columnTypes == null || columnTypes.isEmpty()) {
-            columnTypes = columnNames.stream().map(col -> currentTable.getColumn(col).getType())
+            columnTypes = columnNames.stream()
+                    .map(col -> StatisticUtils.resolveQueryStatisticsColumnType(currentTable, col))
                     .collect(Collectors.toList());
         }
 
@@ -506,8 +508,9 @@ public class StatisticsCollectJobFactory {
             return;
         }
 
-        List<Type> needCollectStatsColumnTypes = needCollectStatsColumns.stream().map(col ->
-                table.getColumn(col).getType()).collect(Collectors.toList());
+        // a scheduled job's columns can name a STRUCT subfield or VARIANT path (meta.n), not only table columns
+        List<Type> needCollectStatsColumnTypes = needCollectStatsColumns.stream()
+                .map(col -> StatisticUtils.resolveQueryStatisticsColumnType(table, col)).collect(Collectors.toList());
 
         // compute the earliest last collect time of columns
         LocalDateTime collectColumnStatsTimeMin;
