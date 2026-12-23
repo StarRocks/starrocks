@@ -227,6 +227,10 @@ void SinkBuffer::update_profile(RuntimeProfile* profile) {
 
     COUNTER_SET(rpc_count, _rpc_count.load());
     COUNTER_SET(rpc_avg_timer, _rpc_cumulative_time / std::max(_rpc_count.load(), static_cast<int64_t>(1)));
+    RuntimeProfile::Counter* rpc_avg_receiver_queue_timer =
+            ADD_CHILD_TIMER(profile, "RpcAvgReceiverQueueTime", "RpcAvgTime");
+    COUNTER_SET(rpc_avg_receiver_queue_timer,
+                _rpc_receiver_queue_time / std::max(_rpc_count.load(), static_cast<int64_t>(1)));
 
     COUNTER_SET(network_timer, _network_time());
     COUNTER_SET(overall_timer, _last_receive_time - _first_send_time);
@@ -335,14 +339,15 @@ void SinkBuffer::cancel_one_sinker(RuntimeState* const state) {
 }
 
 void SinkBuffer::_update_network_time(const TUniqueId& instance_id, const int64_t send_timestamp,
-                                      const int64_t receiver_post_process_time) {
+                                      const PTransmitChunkResult& result) {
     auto& context = sink_ctx(instance_id.lo);
     const int64_t get_response_timestamp = MonotonicNanos();
     _last_receive_time = get_response_timestamp;
     int32_t concurrency = context.num_in_flight_rpcs;
-    int64_t time_usage = get_response_timestamp - send_timestamp - receiver_post_process_time;
+    int64_t time_usage = get_response_timestamp - send_timestamp - result.receiver_post_process_time();
     context.network_time.update(time_usage, concurrency);
     _rpc_cumulative_time += time_usage;
+    _rpc_receiver_queue_time += result.receiver_queue_time();
     _rpc_count++;
 }
 
@@ -531,7 +536,7 @@ Status SinkBuffer::_try_to_send_rpc(const TUniqueId& instance_id, const std::fun
                                             status.message());
             } else {
                 static_cast<void>(_try_to_send_rpc(ctx.instance_id, [&]() {
-                    _update_network_time(ctx.instance_id, ctx.send_timestamp, result.receiver_post_process_time());
+                    _update_network_time(ctx.instance_id, ctx.send_timestamp, result);
                     _process_send_window(ctx.instance_id, ctx.sequence);
                 }));
             }

@@ -113,7 +113,7 @@ private:
     using Mutex = bthread::Mutex;
 
     void _update_network_time(const TUniqueId& instance_id, const int64_t send_timestamp,
-                              const int64_t receiver_post_process_time);
+                              const PTransmitChunkResult& result);
     // Update the discontinuous acked window, here are the invariants:
     // all acks received with sequence from [0, _max_continuous_acked_seqs[x]]
     // not all the acks received with sequence from [_max_continuous_acked_seqs[x]+1, _request_seqs[x]]
@@ -245,6 +245,7 @@ private:
 
     std::atomic<int64_t> _rpc_count = 0;
     std::atomic<int64_t> _rpc_cumulative_time = 0;
+    std::atomic<int64_t> _rpc_receiver_queue_time = 0;
     // The most RPCs and payload bytes already in flight on the stub when this sink sent an RPC.
     std::atomic<int64_t> _peak_connection_in_flight_rpc = 0;
     std::atomic<int64_t> _peak_connection_in_flight_bytes = 0;
