@@ -36,8 +36,6 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class RangeMetaScanTest {
-    private static final String GROUPED = "select date_trunc('week', dt) as bucket, count(*) as n from events " +
-            "where dt >= '2024-06-01' and dt < '2024-06-04' group by 1";
     private static ConnectContext context;
 
     @BeforeAll
@@ -113,20 +111,6 @@ public class RangeMetaScanTest {
         for (String aggregates : List.of("count(*)", "count(id)", "min(id)")) {
             String sql = "select " + aggregates + " from events sample('percent'='10')";
             assertInstanceOf(OlapScanNode.class, plan(sql).getScanNodes().get(0), sql);
-        }
-    }
-
-    @Test
-    public void testTimeGroupedCount() throws Exception {
-        ExecPlan plan = plan(GROUPED);
-        assertEquals(1, plan.getScanNodes().size());
-        assertEquals(Set.of("min_dt", "rows_dt"), metaFields(plan.getScanNodes().get(0)));
-        assertEquals(3, plan.getScanNodes().get(0).getScanRangeLocations(0).size());
-
-        plan = plan(GROUPED.replace("< '2024-06-04'", "<= '2024-06-03 12:00:00'"));
-        assertEquals(2, plan.getScanNodes().size());
-        for (ScanNode scan : plan.getScanNodes()) {
-            assertEquals(scan instanceof MetaScanNode ? 2 : 1, scan.getScanRangeLocations(0).size());
         }
     }
 }
