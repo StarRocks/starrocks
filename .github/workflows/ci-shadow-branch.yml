@@ -1,0 +1,53 @@
+name: CI PIPELINE - BRANCH (AWS shadow)
+
+# The pipeline of ci-pipeline-branch.yml (the workflow it is named after) on the AWS runners, for a sample of the pull requests, next to the real one: the checks are named
+# "shadow / ..." and are not required, nothing it does is read by the real pipeline. ci-pipeline-branch-aws-shadow has the same jobs and the same steps as that workflow:
+# it is generated from it (scripts/gen-aws-shadow-workflow.py of CelerData/ci-tool --literal-labels), only the runners are those of AWS. This file decides
+# who runs it: ci-tool (cloud/aws/lib/shadow-gate.sh sr-branch, switch and percentage in cloud/aws/conf/shadow.conf, read on the runner, off by default):
+# a pull request that changes thirdparty/ or the dev-env Dockerfile always runs (its image is what the merge pipeline promotes); else the label no-ci-aws
+# never, the label ci-aws always, else the pull requests whose number hashes below the percentage. The same pull request is in or out on every push.
+# The gate is looked at again when the label ci-aws or no-ci-aws is added or removed, not for any other label.
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - labeled
+      - unlabeled
+
+    branches:
+      - "branch*"
+
+# what the pipeline of this repository asks for; a called workflow cannot have more than its caller
+permissions:
+  issues: write
+  checks: write
+  contents: read
+  pull-requests: read
+
+jobs:
+  gate:
+    # the job runs no code of the pull request and reads no variable of the repository (a pull request from a fork cannot read them)
+    if: >-
+      github.repository == 'StarRocks/starrocks' &&
+      ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
+      contains(fromJSON('["ci-aws","no-ci-aws"]'), github.event.label.name))
+    runs-on: [self-hosted, aws-light]
+    name: Shadow gate
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - name: Decide
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.number }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ' ') }}
+        run: /var/lib/ci-tool/cloud/aws/lib/job.sh shadow-gate sr-branch
+
+  shadow:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    uses: ./.github/workflows/ci-pipeline-branch-aws-shadow.yml
+    secrets: inherit
