@@ -98,7 +98,8 @@ public class OlapTableTxnLogApplierGlobalDictTest {
     }
 
     // One load into the partition, committed at commitTime. A load checked against the dict collected at
-    // dictCollectedVersion reports the column valid; null means it was not checked (no dict cached when planned).
+    // dictCollectedVersion reports the column valid; null means it reported nothing for it, as a partial update
+    // that leaves the column out does.
     private TableCommitInfo load(long partitionId, long commitTime, Long dictCollectedVersion) {
         PhysicalPartition partition = physicalPartition(partitionId);
         PartitionCommitInfo partitionCommitInfo = dictCollectedVersion == null
@@ -149,7 +150,7 @@ public class OlapTableTxnLogApplierGlobalDictTest {
         publish(P1, 1000L);
         cacheDictCollectedAt(1000L);
 
-        // L1 was planned while no dict was cached, so it reports nothing; L2 was checked against the dict and
+        // L1 is a partial update that leaves the column out, so it reports nothing; L2 was checked against it and
         // reports it valid. L2 must not give the dict a version that covers L1, whose values it lacks.
         publish(P2, 2000L);
         publish(P1, 3000L, 1000L);

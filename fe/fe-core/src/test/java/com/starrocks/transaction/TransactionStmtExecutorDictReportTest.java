@@ -72,8 +72,8 @@ public class TransactionStmtExecutorDictReportTest {
 
     @Test
     public void testATableWrittenByTwoStatementsReportsNoValidColumns() {
-        // INSERT 1 was planned while no dict was cached; INSERT 2 was planned with the dict of c1 and found c2's
-        // dict missing one of its values.
+        // INSERT 1 is a partial update that leaves c1 and c2 out, so it reports nothing for them; INSERT 2 was
+        // planned with the dict of c1 and found c2's dict missing one of its values.
         TabletCommitInfo insert1 = report(TABLETS[0], List.of(), List.of());
         TabletCommitInfo insert2 = report(TABLETS[1], List.of(C2), List.of(C1));
         // Another table, written by one statement only.
