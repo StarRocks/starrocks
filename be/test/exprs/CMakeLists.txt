@@ -92,6 +92,7 @@ set(EXPR_TEST_FILES
     string_fn_concat_test.cpp
     string_fn_field.cpp
     string_fn_format_bytes_test.cpp
+    string_fn_group_concat_truncate_test.cpp
     string_fn_locate_test.cpp
     string_fn_money_format_decimal_test.cpp
     string_fn_ngram_test.cpp

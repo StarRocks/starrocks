@@ -809,6 +809,46 @@ StatusOr<ColumnPtr> StringFunctions::left(FunctionContext* context, const Column
     return substring(context, values);
 }
 
+// __group_concat_truncate(max_len, s1, ..., sn)
+// Used when the optimizer replaces group_concat over a single row by its output expressions: like the aggregate,
+// it appends s1..sn and stops once group_concat_max_len bytes (at least 4) are written, never cutting a UTF-8
+// character, so the result never grows past max_len. A row with a NULL string is NULL, as group_concat skips it.
+StatusOr<ColumnPtr> StringFunctions::group_concat_truncate(FunctionContext* context, const Columns& columns) {
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
+    DCHECK_GE(columns.size(), 2);
+    const size_t num_rows = columns[0]->size();
+    ColumnViewer<TYPE_BIGINT> len_viewer(columns[0]);
+    std::vector<ColumnViewer<TYPE_VARCHAR>> str_viewers;
+    str_viewers.reserve(columns.size() - 1);
+    for (size_t i = 1; i < columns.size(); ++i) {
+        str_viewers.emplace_back(columns[i]);
+    }
+    ColumnBuilder<TYPE_VARCHAR> builder(num_rows);
+    std::string buffer;
+    for (size_t row = 0; row < num_rows; ++row) {
+        bool has_null = len_viewer.is_null(row);
+        for (size_t i = 0; i < str_viewers.size() && !has_null; ++i) {
+            has_null = str_viewers[i].is_null(row);
+        }
+        if (has_null) {
+            builder.append_null();
+            continue;
+        }
+        auto limit = static_cast<size_t>(FunctionContext::normalize_group_concat_max_len(len_viewer.value(row)));
+        buffer.clear();
+        for (auto& viewer : str_viewers) {
+            Slice str = viewer.value(row);
+            size_t size = utf8_prefix_size_within(str, limit - buffer.size());
+            buffer.append(str.data, size);
+            if (size < str.size || buffer.size() == limit) {
+                break;
+            }
+        }
+        builder.append(Slice(buffer));
+    }
+    return builder.build(ColumnHelper::is_all_const(columns));
+}
+
 // right
 // right(s, n) equals to substr(s, -n, n) except the case len(s) < n under which
 // right(s, n) return the entire s.
