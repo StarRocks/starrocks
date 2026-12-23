@@ -98,7 +98,6 @@ int64_t mem_usage_growth(const PercentileValue& value) {
 struct FunctionCase {
     bool array_quantiles;
     bool nullable_input;
-    // A nullable input without NULL rows is passed to the nested batch update; one with NULL rows is not.
     bool has_null;
 };
 
@@ -300,6 +299,70 @@ INSTANTIATE_TEST_SUITE_P(
                                          FunctionCase{true, true, false}, FunctionCase{true, true, true}),
                          testing::Values(Distribution::kUniform, Distribution::kTicks, Distribution::kDescending,
                                          Distribution::kWithNaN)));
+
+// percentile_approx_weighted shares PercentileApproxState but has no batch update of its own.
+TEST(PercentileApproxWeightedTest, chunks_with_nulls_match_row_by_row) {
+    constexpr size_t kWeightedRows = 20000;
+    const std::vector<double> values = make_values(Distribution::kUniform, kWeightedRows, 7);
+    std::mt19937_64 rng(13);
+    std::vector<int64_t> weights(kWeightedRows);
+    std::vector<uint8_t> value_is_null(kWeightedRows);
+    std::vector<uint8_t> weight_is_null(kWeightedRows);
+    for (size_t row = 0; row < kWeightedRows; ++row) {
+        weights[row] = rng() % 5;
+        value_is_null[row] = rng() % 7 == 0;
+        weight_is_null[row] = rng() % 11 == 0;
+    }
+
+    const ColumnPtr quantile = ColumnHelper::create_const_column<TYPE_DOUBLE>(0.95, 1);
+    const ColumnPtr compression = ColumnHelper::create_const_column<TYPE_DOUBLE>(kCompression, 1);
+    const AggregateFunction* func =
+            get_aggregate_function("percentile_approx_weighted", TYPE_DOUBLE, TYPE_DOUBLE, true);
+    ASSERT_NE(nullptr, func);
+    for (bool constant_weight : {false, true}) {
+        const ColumnPtr weight_constant =
+                constant_weight ? ColumnPtr(ColumnHelper::create_const_column<TYPE_BIGINT>(3, 1)) : nullptr;
+        FunctionUtils utils(nullptr, TYPE_DOUBLE_DESC,
+                            {TYPE_DOUBLE_DESC, TYPE_BIGINT_DESC, TYPE_DOUBLE_DESC, TYPE_DOUBLE_DESC});
+        FunctionContext* ctx = utils.get_fn_ctx();
+        ctx->set_constant_columns({nullptr, weight_constant, quantile, compression});
+        for (size_t chunk_size : {1, 63, 64, 4096}) {
+            auto state = ManagedAggrState::create(ctx, func);
+            PercentileValue expected(kCompression);
+            for (size_t begin = 0; begin < kWeightedRows; begin += chunk_size) {
+                const size_t end = std::min(kWeightedRows, begin + chunk_size);
+                auto value_data = DoubleColumn::create();
+                auto value_nulls = NullColumn::create();
+                auto weight_data = Int64Column::create();
+                auto weight_nulls = NullColumn::create();
+                for (size_t row = begin; row < end; ++row) {
+                    value_data->append(values[row]);
+                    value_nulls->append(value_is_null[row]);
+                    weight_data->append(weights[row]);
+                    weight_nulls->append(weight_is_null[row]);
+                    const int64_t weight = constant_weight ? 3 : weights[row];
+                    if (!value_is_null[row] && (constant_weight || !weight_is_null[row]) && weight != 0) {
+                        expected.add(static_cast<float>(values[row]), weight);
+                    }
+                }
+                const ColumnPtr value_column = NullableColumn::create(std::move(value_data), std::move(value_nulls));
+                const ColumnPtr weight_column =
+                        constant_weight
+                                ? weight_constant
+                                : ColumnPtr(NullableColumn::create(std::move(weight_data), std::move(weight_nulls)));
+                const Column* columns[] = {value_column.get(), weight_column.get(), quantile.get(), compression.get()};
+                func->update_batch_single_state(ctx, end - begin, columns, state->state());
+            }
+            auto serialized = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+            func->serialize_to_column(ctx, state->state(), serialized.get());
+            const Slice slice =
+                    down_cast<const BinaryColumn*>(ColumnHelper::get_data_column(serialized.get()))->get_slice(0);
+            const std::string digest(slice.data + sizeof(double), slice.size - sizeof(double) - kUnwrittenTailSize);
+            ASSERT_EQ(serialize_digest(expected), digest)
+                    << "constant_weight " << constant_weight << ", chunk_size " << chunk_size;
+        }
+    }
+}
 
 TEST(TDigestAddBatchTest, matches_add_per_value) {
     for (auto distribution :
