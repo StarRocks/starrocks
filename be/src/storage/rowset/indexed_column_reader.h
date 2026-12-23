@@ -120,3 +120,42 @@ public:
     Status new_iterator(const IndexReadOptions& opts, std::unique_ptr<IndexedColumnIterator>* iter);
 
     int64_t num_values() const { return _num_values; }
+    const EncodingInfo* encoding_info() const { return _encoding_info; }
+    const TypeInfoPtr& type_info() const { return _type_info; }
+    bool support_ordinal_seek() const { return _meta.has_ordinal_index_meta(); }
+    bool support_value_seek() const { return _meta.has_value_index_meta(); }
+
+    size_t mem_usage() const {
+        size_t size = sizeof(IndexedColumnReader) - sizeof(IndexedColumnMetaPB);
+        size += _meta.SpaceUsedLong() + _ordinal_index_reader.mem_usage() + _value_index_reader.mem_usage();
+        return size;
+    }
+
+private:
+    Status load_index_page(const IndexReadOptions& opts, const PagePointerPB& pp, PageHandle* handle,
+                           IndexPageReader* reader);
+
+    // read a page specified by `pp' from `file' into `handle'
+    Status read_page(const IndexReadOptions& opts, const PagePointer& pp, PageHandle* handle, Slice* body,
+                     PageFooterPB* footer) const;
+
+    IndexedColumnMetaPB _meta;
+
+    int64_t _num_values = 0;
+    // whether this column contains any index page.
+    // could be false when the column contains only one data page.
+    bool _has_index_page = false;
+    // valid only when the column contains only one data page
+    PagePointer _sole_data_page;
+    IndexPageReader _ordinal_index_reader;
+    IndexPageReader _value_index_reader;
+    PageHandle _ordinal_index_page_handle;
+    PageHandle _value_index_page_handle;
+
+    TypeInfoPtr _type_info = nullptr;
+    const EncodingInfo* _encoding_info = nullptr;
+    const BlockCompressionCodec* _compress_codec = nullptr;
+    const KeyCoder* _validx_key_coder = nullptr;
+};
+
+} // namespace starrocks
