@@ -1270,7 +1270,7 @@ public class PartitionBasedMvRefreshProcessorOlapTest extends MVTestBase {
         Task task = TaskBuilder.buildMvTask(mv, db.getFullName());
         TaskRun taskRun = TaskRunBuilder.newBuilder(task).properties(runProperties).build();
         initAndExecuteTaskRun(taskRun);
-        MVPCTRefreshProcessor processor = getPartitionBasedRefreshProcessor(taskRun);
+        PartitionBasedMvRefreshProcessor processor = (PartitionBasedMvRefreshProcessor) taskRun.getProcessor();
         return processor.getMvContext().getExecPlan().getConnectContext().getSessionVariable();
     }
 
