@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <optional>
 #include <vector>
 
@@ -24,6 +25,7 @@
 #include "runtime/runtime_filter.h"
 #include "runtime/runtime_filter_builder.h"
 #include "runtime/runtime_filter_factory.h"
+#include "runtime/runtime_filter_layout.h"
 #include "runtime/runtime_state.h"
 #include "testutil/exprs_test_helper.h"
 
@@ -100,7 +102,13 @@ protected:
 
     // The params of one builder of a multi-partitioned filter: its own bloom filter over `num_rows` keys.
     OpTRuntimeBloomFilterBuildParams partitioned_params(size_t num_rows, bool is_empty = false) {
-        Columns columns{make_key_column(num_rows, 1)};
+        return partitioned_params(make_key_column(num_rows, 1), is_empty);
+    }
+
+    // The params of one builder of a multi-partitioned filter over a hash table key column (dummy row first).
+    OpTRuntimeBloomFilterBuildParams partitioned_params(ColumnPtr key_column, bool is_empty = false) {
+        const size_t num_rows = key_column->size() - kHashJoinKeyColumnOffset;
+        Columns columns{std::move(key_column)};
         MutableRuntimeFilterPtr filter(
                 RuntimeFilterFactory::create_bloom_filter(nullptr, TYPE_INT, TRuntimeFilterBuildJoinMode::PARTITIONED));
         filter->get_membership_filter()->init(num_rows);
@@ -249,6 +257,89 @@ TEST_F(PartialRuntimeFilterMergerTest, PartitionedFilterWithEmptyParamsPassesAll
     ASSERT_NE(nullptr, rf);
     ASSERT_EQ(0u, rf->num_hash_partitions());
     ASSERT_TRUE(rf->is_pass_all());
+}
+
+// The probe side of a multi-partitioned filter of 3 drivers: a row is looked up in the partition at the position of
+// its driver. A filter that is missing the partition of driver 0 (what the merge built before) shifts the others,
+// so it drops keys of driver 1 that the build side has. The merge now gives a filter that passes them.
+TEST_F(PartialRuntimeFilterMergerTest, PartitionedFilterMissingAPartitionDropsBuildKeys) {
+    constexpr int kNumDrivers = 3;
+    TRuntimeFilterLayout t_layout;
+    t_layout.__set_filter_id(1);
+    t_layout.__set_local_layout(TRuntimeFilterLayoutMode::PIPELINE_SHUFFLE);
+    t_layout.__set_global_layout(TRuntimeFilterLayoutMode::GLOBAL_SHUFFLE_2L);
+    t_layout.__set_pipeline_level_multi_partitioned(true);
+    t_layout.__set_num_instances(1);
+    t_layout.__set_num_drivers_per_instance(kNumDrivers);
+    RuntimeFilterLayout layout;
+    layout.init(t_layout);
+
+    // Keys looked up in the filter, and the number of rows of it that pass.
+    auto count_passed = [&layout](const RuntimeFilter* rf, const ColumnPtr& keys) {
+        RuntimeFilter::RunningContext ctx;
+        if (rf->num_hash_partitions() > 0) {
+            rf->compute_partition_index(layout, {keys.get()}, &ctx);
+        }
+        rf->evaluate(keys.get(), &ctx);
+        return std::count_if(ctx.selection.begin(), ctx.selection.end(), [](uint8_t v) { return v != 0; });
+    };
+
+    // Route keys 1..300 to drivers as the probe side does, and give each driver the keys routed to it.
+    auto all_keys = Int32Column::create();
+    for (int32_t k = 1; k <= 300; ++k) {
+        all_keys->append(k);
+    }
+    auto* router =
+            RuntimeFilterFactory::create_bloom_filter(&_pool, TYPE_INT, TRuntimeFilterBuildJoinMode::PARTITIONED);
+    RuntimeFilter::RunningContext route_ctx;
+    router->compute_partition_index(layout, {all_keys.get()}, &route_ctx);
+    std::vector<std::vector<int32_t>> driver_keys(kNumDrivers);
+    for (size_t i = 0; i < all_keys->size(); ++i) {
+        ASSERT_LT(route_ctx.hash_values[i], static_cast<uint32_t>(kNumDrivers));
+        driver_keys[route_ctx.hash_values[i]].push_back(all_keys->immutable_data()[i]);
+    }
+    for (const auto& keys : driver_keys) {
+        ASSERT_FALSE(keys.empty());
+    }
+    auto hash_table_keys = [&driver_keys](int driver) {
+        auto column = Int32Column::create();
+        column->append(0);
+        for (int32_t k : driver_keys[driver]) {
+            column->append(k);
+        }
+        return ColumnPtr(std::move(column));
+    };
+    auto driver_filter = [&](int driver) { return partitioned_params(hash_table_keys(driver))[0]->runtime_filter; };
+    auto concat_drivers = [&](const std::vector<int>& drivers) {
+        auto* rf =
+                RuntimeFilterFactory::create_bloom_filter(&_pool, TYPE_INT, TRuntimeFilterBuildJoinMode::PARTITIONED);
+        rf->get_membership_filter()->init(all_keys->size());
+        for (int driver : drivers) {
+            rf->concat(driver_filter(driver).get());
+        }
+        return rf;
+    };
+
+    auto probe_keys = Int32Column::create();
+    for (int32_t k : driver_keys[1]) {
+        probe_keys->append(k);
+    }
+    const ColumnPtr probe = std::move(probe_keys);
+    const auto num_probe_keys = static_cast<std::ptrdiff_t>(probe->size());
+
+    // all 3 partitions: every key of driver 1 passes
+    ASSERT_EQ(num_probe_keys, count_passed(concat_drivers({0, 1, 2}), probe));
+    // partition of driver 0 missing: keys of driver 1 are looked up in the partition of driver 2
+    ASSERT_LT(count_passed(concat_drivers({1, 2}), probe), num_probe_keys);
+
+    // the merge with builder 0 missing
+    std::vector<std::optional<OpTRuntimeBloomFilterBuildParams>> builders;
+    builders.emplace_back(std::nullopt);
+    builders.emplace_back(partitioned_params(hash_table_keys(1)));
+    builders.emplace_back(partitioned_params(hash_table_keys(2)));
+    auto* merged = merge_partitioned(std::move(builders));
+    ASSERT_NE(nullptr, merged);
+    ASSERT_EQ(num_probe_keys, count_passed(merged, probe));
 }
 
 } // namespace starrocks::pipeline
