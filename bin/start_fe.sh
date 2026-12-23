@@ -154,7 +154,9 @@ mkdir -p ${meta_dir:-"$STARROCKS_HOME/meta"}
 for f in $STARROCKS_HOME/lib/*.jar; do
   CLASSPATH=$f:${CLASSPATH};
 done
-export CLASSPATH=${STARROCKS_HOME}/lib/starrocks-hadoop-ext.jar:${CLASSPATH}:${STARROCKS_HOME}/lib:${STARROCKS_HOME}/conf
+# Explicitly put starrocks-fe.jar ahead of all third-party jars, because it contains customized copies of some of
+# their classes (e.g., HiveMetaStoreClient and several classes of iceberg), which have to be loaded first.
+export CLASSPATH=${STARROCKS_HOME}/lib/starrocks-hadoop-ext.jar:${STARROCKS_HOME}/lib/starrocks-fe.jar:${CLASSPATH}:${STARROCKS_HOME}/lib:${STARROCKS_HOME}/conf
 
 pidfile=$PID_DIR/fe.pid
 
