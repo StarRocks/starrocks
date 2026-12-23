@@ -65,6 +65,14 @@ enum class PredicateType {
 };
 
 // ColumnPredicate represents a predicate that can only be applied to a column.
+// How the rows ColumnPredicate::seek_inverted_index() leaves relate to the rows the predicate is TRUE on.
+enum class InvertedIndexAnswer {
+    // Exactly those rows: the predicate needs no further evaluation on the rows left.
+    kExact,
+    // A superset of them: the predicate must still be evaluated on the rows left.
+    kCandidates,
+};
+
 class ColumnPredicate {
 public:
     explicit ColumnPredicate(TypeInfoPtr type_info, ColumnId column_id)
@@ -132,6 +140,12 @@ public:
     virtual Status seek_inverted_index(const std::string& column_name, InvertedIndexIterator* iterator,
                                        roaring::Roaring* row_bitmap) const {
         return Status::Cancelled("not implemented");
+    }
+
+    // How seek_inverted_index() with `iterator` answers this predicate. Whoever drops the predicate once the index
+    // has narrowed the rows, or takes the rows the index leaves as the rows it is TRUE on, must check this first.
+    virtual InvertedIndexAnswer inverted_index_answer(const InvertedIndexIterator* iterator) const {
+        return InvertedIndexAnswer::kExact;
     }
 
     // Indicate whether or not the evaluate can be vectorized.
