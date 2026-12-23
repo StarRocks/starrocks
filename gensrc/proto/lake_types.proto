@@ -334,6 +334,10 @@ enum CompactionStrategyPB {
 // renaming or removing it breaks whatever fills it in. New TabletMetadataPB
 // fields belong on TabletMetadataPB itself, whose remaining numbers are free.
 message TabletMetadataExtPB {
+    // Unused, never set. Prevents jprotobuf error
+    // "no field use annotation @com.baidu.bjf.remoting.protobuf.annotation.Protobuf ..."
+    // when decoding a TabletMetadataPB whose ext contains unknown fields.
+    optional int32 jprotobuf_pad = 32000;
 }
 
 message TabletMetadataPB {
@@ -403,6 +407,10 @@ message TabletMetadataPB {
 // MetadataUpdateInfoPB fields belong on MetadataUpdateInfoPB itself, whose
 // remaining numbers are free.
 message MetadataUpdateInfoExtPB {
+    // Unused, never set. Prevents jprotobuf error
+    // "no field use annotation @com.baidu.bjf.remoting.protobuf.annotation.Protobuf ..."
+    // when decoding a MetadataUpdateInfoPB whose ext contains unknown fields.
+    optional int32 jprotobuf_pad = 32000;
 }
 
 message MetadataUpdateInfoPB {

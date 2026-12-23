@@ -427,6 +427,10 @@ message RestoreSnapshotsResponse {
 // TabletDataSnapshotPB fields belong on TabletDataSnapshotPB itself, whose
 // remaining numbers are free.
 message TabletDataSnapshotExtPB {
+    // Unused, never set. Prevents jprotobuf error
+    // "no field use annotation @com.baidu.bjf.remoting.protobuf.annotation.Protobuf ..."
+    // when decoding a TabletDataSnapshotPB whose ext contains unknown fields.
+    optional int32 jprotobuf_pad = 32000;
 }
 
 // Placeholder for external cluster snapshot feature.
