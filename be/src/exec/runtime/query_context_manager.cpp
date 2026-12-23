@@ -280,8 +280,13 @@ void QueryContextManager::clear() {
             query_ctx->set_query_lifecycle(nullptr);
         }
     }
-    _second_chance_maps.clear();
-    _context_maps.clear();
+    // The cleaner and the metrics hook can still visit every slot until destruction.
+    for (auto& sc_map : _second_chance_maps) {
+        sc_map.clear();
+    }
+    for (auto& context_map : _context_maps) {
+        context_map.clear();
+    }
 }
 
 void QueryContextManager::collect_query_statistics(const PCollectQueryStatisticsRequest* request,
