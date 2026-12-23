@@ -432,14 +432,10 @@ public class IcebergTable extends Table {
         for (Pair<Integer, Integer> bucket : bucketSourceIdWithBucketNums) {
             // a bucket on a field nested in a struct column has no StarRocks column to shuffle by
             Column column = getColumn(schema.findColumnName(bucket.first));
-<<<<<<< HEAD
             // Iceberg buckets a uuid by its 16 bytes, but StarRocks reads it as a 36-char string and the BE
             // would hash the string when it shuffles the other side, sending rows to the wrong bucket.
-            if (!bucketPropertySupported(column.getType())
+            if (column == null || !bucketPropertySupported(column.getType())
                     || schema.findField(bucket.first).type() instanceof Types.UUIDType) {
-=======
-            if (column == null || !bucketPropertySupported(column.getType())) {
->>>>>>> 8213fd2 ([BugFix] Fix reading Iceberg tables partitioned by a nested field (#87108))
                 continue;
             }
             bucketProperties.add(new BucketProperty(TBucketFunction.MURMUR3_X86_32, bucket.second, column));

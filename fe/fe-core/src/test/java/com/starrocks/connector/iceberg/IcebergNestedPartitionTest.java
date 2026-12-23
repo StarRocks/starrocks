@@ -25,10 +25,7 @@ import com.starrocks.planner.SlotDescriptor;
 import com.starrocks.planner.SlotId;
 import com.starrocks.planner.TupleDescriptor;
 import com.starrocks.planner.TupleId;
-import com.starrocks.sql.analyzer.SemanticException;
-import com.starrocks.sql.analyzer.mv.IcebergTablePartitionHandler;
-import com.starrocks.sql.analyzer.mv.MVPartitionCheckContext;
-import com.starrocks.sql.ast.expression.SlotRef;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.thrift.TIcebergTable;
 import com.starrocks.thrift.TScanRangeLocations;
 import org.apache.iceberg.DataFile;
@@ -111,11 +108,21 @@ public class IcebergNestedPartitionTest extends TableTestBase {
                 RemoteFileInfoDefaultSource.EMPTY, IcebergMORParams.EMPTY, desc, Optional.empty(),
                 PartitionIdGenerator.of(), false, false);
         FileScanTask task = Lists.newArrayList(table.getNativeTable().newScan().planFiles()).get(0);
-        List<TScanRangeLocations> ranges = source.toScanRanges(task);
-        Assertions.assertEquals(1, ranges.size());
-        // only the top-level identity column takes its value from the partition
-        Assertions.assertEquals(List.of(desc.getColumnSlot("id").getId().asInt()),
-                ranges.get(0).getScan_range().getHdfs_scan_range().getIdentity_partition_slot_ids());
+        ConnectContext prevCtx = ConnectContext.get();
+        new ConnectContext().setThreadLocalInfo();
+        try {
+            List<TScanRangeLocations> ranges = source.toScanRanges(task);
+            Assertions.assertEquals(1, ranges.size());
+            // only the top-level identity column takes its value from the partition
+            Assertions.assertEquals(List.of(desc.getColumnSlot("id").getId().asInt()),
+                    ranges.get(0).getScan_range().getHdfs_scan_range().getIdentity_partition_slot_ids());
+        } finally {
+            if (prevCtx == null) {
+                ConnectContext.remove();
+            } else {
+                prevCtx.setThreadLocalInfo();
+            }
+        }
     }
 
     @Test
@@ -134,18 +141,12 @@ public class IcebergNestedPartitionTest extends TableTestBase {
 
     // The nested field comes first: a partition name holds its value at index 0, where the partition columns hold id.
     @Test
-    public void testNestedFieldFirstAndMaterializedViewRejected() {
+    public void testNestedFieldFirstSkipsNestedSource() {
         PartitionSpec nestedFirst = PartitionSpec.builderFor(NESTED_SCHEMA).identity("s.a").identity("id").build();
         TestTables.TestTable nativeTable = create(NESTED_SCHEMA, nestedFirst, "nested_first", 2);
         List<Column> schema = IcebergApiConverter.toFullSchemas(nativeTable.schema(), nativeTable);
         IcebergTable table = new IcebergTable(1, "iceberg_table", "iceberg_catalog", "resource", "db", "table", "",
                 schema, nativeTable, Maps.newHashMap());
         Assertions.assertEquals(List.of("id"), table.getPartitionColumnNames());
-
-        MVPartitionCheckContext context = new MVPartitionCheckContext(null,
-                new SlotRef(null, "id"), new SlotRef(null, "id"), table);
-        SemanticException e = Assertions.assertThrows(SemanticException.class,
-                () -> new IcebergTablePartitionHandler().checkPartitionColumn(context));
-        Assertions.assertTrue(e.getMessage().contains("nested field"), e.getMessage());
     }
 }
