@@ -26,10 +26,10 @@ namespace starrocks::pipeline {
 // task_count downstream targets (e.g., BE channels in ExchangeSinkOperator or
 // local writers in KeyPartitionExchanger). Initially each logical partition is
 // pinned to a single task (`partition_id % task_count`), keeping small
-// partitions consolidated on one writer. As data flows, rebalance passes check
+// partitions consolidated on one target. As data flows, rebalance passes check
 // for load skew across tasks and progressively assign additional idle tasks to
 // hot partitions whose estimated volume exceeds
-// `min_partition_data_processed * current_assigned_task_count`.
+// `min_partition_rebalance_bytes * current_assigned_task_count`.
 //
 // This class is NOT thread-safe; callers that share an instance across drivers
 // must serialize mutations externally (see SharedSkewedPartitionRebalancer).
@@ -42,7 +42,7 @@ public:
 
     // Optional predicate invoked before scaling partitions off a busy task.
     // Callers with local backpressure visibility (e.g., KeyPartitionExchanger)
-    // can gate rebalancing on real writer queue pressure; callers without it
+    // can gate rebalancing on real local queue pressure; callers without it
     // (e.g., cross-BE ExchangeSinkOperator) pass nullptr to always allow.
     using CanScaleTaskFn = std::function<bool(int32_t task_id)>;
 
@@ -54,15 +54,15 @@ public:
         int32_t spread_partition_count = 0;
     };
 
-    SkewedPartitionRebalancer(int32_t task_count, int64_t min_partition_data_processed_rebalance_threshold,
-                              int64_t min_data_processed_rebalance_threshold);
+    SkewedPartitionRebalancer(int32_t task_count, int64_t min_partition_rebalance_bytes,
+                              int64_t min_global_rebalance_bytes);
 
     int32_t partition_count() const { return kPartitionCount; }
     int32_t task_count() const { return _task_count; }
 
-    int32_t get_task_id(uint32_t partition_id, int64_t index) const;
+    int32_t get_task_id(uint32_t partition_id, int64_t round_robin_index) const;
 
-    void add_data_processed(int64_t data_size);
+    void add_data_processed(int64_t data_bytes);
     void add_partition_row_count(uint32_t partition_id, int64_t row_count);
 
     // Executes a rebalance pass when accumulated bytes since the last pass
@@ -74,33 +74,33 @@ public:
 
     int64_t rebalance_pass_count() const { return _rebalance_pass_count; }
     int64_t spread_events_count() const { return _spread_events_count; }
-    int64_t total_data_processed() const { return _data_processed; }
+    int64_t total_data_processed() const { return _total_bytes_processed; }
     int32_t max_assigned_tasks() const;
     int32_t spread_partition_count() const;
     Metrics metrics() const;
 
 private:
-    bool _should_rebalance(int64_t data_processed) const;
-    bool _rebalance_partitions(int64_t data_processed, const CanScaleTaskFn& can_scale_task_fn);
-    void _calculate_partition_data_size(int64_t data_processed);
+    bool _should_rebalance(int64_t total_bytes) const;
+    bool _rebalance_partitions(int64_t total_bytes, const CanScaleTaskFn& can_scale_task_fn);
+    void _estimate_partition_bytes(int64_t total_bytes);
 
     const int32_t _task_count;
-    const int64_t _min_partition_data_processed_rebalance_threshold;
-    const int64_t _min_data_processed_rebalance_threshold;
+    const int64_t _min_partition_rebalance_bytes;
+    const int64_t _min_global_rebalance_bytes;
 
-    int64_t _data_processed = 0;
-    int64_t _data_processed_at_last_rebalance = 0;
+    int64_t _total_bytes_processed = 0;
+    int64_t _bytes_at_last_rebalance = 0;
 
     int64_t _rebalance_pass_count = 0;
     int64_t _spread_events_count = 0;
 
-    std::vector<int64_t> _partition_row_count;
-    std::vector<int64_t> _partition_data_size;
-    std::vector<int64_t> _partition_data_size_at_last_rebalance;
-    std::vector<int64_t> _partition_data_size_since_last_rebalance_per_task;
-    std::vector<int64_t> _estimated_task_data_size_since_last_rebalance;
+    std::vector<int64_t> _partition_row_counts;
+    std::vector<int64_t> _partition_bytes;
+    std::vector<int64_t> _partition_bytes_at_last_rebalance;
+    std::vector<int64_t> _partition_delta_bytes_per_task;
+    std::vector<int64_t> _task_delta_bytes;
 
-    // partition_id -> ordered list of task_ids assigned to this partition.
+    // partition_id -> ordered list of task_ids assigned to this logical partition.
     std::vector<std::vector<int32_t>> _partition_assignments;
 };
 

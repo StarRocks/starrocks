@@ -24,9 +24,9 @@
 #include "common/runtime_profile.h"
 #include "common/status.h"
 #include "exec/pipeline/exchange/exchange_compression_strategy.h"
-#include "exec/pipeline/exchange/scale_writer_shuffler.h"
 #include "exec/pipeline/exchange/shuffler.h"
 #include "exec/pipeline/exchange/sink_buffer.h"
+#include "exec/pipeline/exchange/skewed_partition_shuffler.h"
 #include "exec/pipeline/fragment_context.h"
 #include "exec_primitive/data_sink.h"
 #include "exec_primitive/pipeline/operator_factory.h"
@@ -262,7 +262,7 @@ private:
     std::vector<uint32_t> _bucket_ids;
 
     std::unique_ptr<Shuffler> _shuffler;
-    std::unique_ptr<ScaleWriterShuffler> _scale_writer_shuffler;
+    std::unique_ptr<SkewedPartitionShuffler> _skew_shuffler;
 
     std::atomic<int32_t>& _num_sinkers;
 };

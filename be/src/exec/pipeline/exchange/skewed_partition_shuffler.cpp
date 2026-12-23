@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "exec/pipeline/exchange/scale_writer_shuffler.h"
+#include "exec/pipeline/exchange/skewed_partition_shuffler.h"
 
 #include <glog/logging.h>
 
@@ -24,12 +24,11 @@
 
 namespace starrocks::pipeline {
 
-SharedSkewedPartitionRebalancer::SharedSkewedPartitionRebalancer(
-        int32_t task_count, int64_t min_partition_data_processed_rebalance_threshold,
-        int64_t min_data_processed_rebalance_threshold)
+SharedSkewedPartitionRebalancer::SharedSkewedPartitionRebalancer(int32_t task_count,
+                                                                 int64_t min_partition_rebalance_bytes,
+                                                                 int64_t min_global_rebalance_bytes)
         : _task_count(std::max<int32_t>(1, task_count)),
-          _rebalancer(_task_count, min_partition_data_processed_rebalance_threshold,
-                      min_data_processed_rebalance_threshold),
+          _rebalancer(_task_count, min_partition_rebalance_bytes, min_global_rebalance_bytes),
           _snapshot(_build_snapshot_locked()) {}
 
 std::shared_ptr<SharedSkewedPartitionRebalancer> SharedSkewedPartitionRebalancer::create_from_config(
@@ -43,8 +42,8 @@ std::shared_ptr<const SharedSkewedPartitionRebalancer::AssignmentSnapshot>
 SharedSkewedPartitionRebalancer::_build_snapshot_locked() const {
     auto snap = std::make_shared<AssignmentSnapshot>();
     const auto& assignments = _rebalancer.partition_assignments();
-    for (int32_t p = 0; p < SkewedPartitionRebalancer::kPartitionCount; ++p) {
-        snap->assignments[p] = assignments[p];
+    for (int32_t partition_id = 0; partition_id < SkewedPartitionRebalancer::kPartitionCount; ++partition_id) {
+        snap->assignments[partition_id] = assignments[partition_id];
     }
     return snap;
 }
@@ -103,14 +102,14 @@ void SharedSkewedPartitionRebalancer::update_profile(RuntimeProfile* profile) co
     COUNTER_SET(data_processed, m.total_data_processed);
 }
 
-ScaleWriterShuffler::ScaleWriterShuffler(std::shared_ptr<SharedSkewedPartitionRebalancer> shared_rebalancer,
-                                         int32_t num_shuffles_per_channel, bool is_two_level_shuffle,
-                                         int32_t driver_sequence)
+SkewedPartitionShuffler::SkewedPartitionShuffler(std::shared_ptr<SharedSkewedPartitionRebalancer> shared_rebalancer,
+                                                 int32_t num_shuffles_per_channel, bool is_two_level_shuffle,
+                                                 int32_t driver_sequence)
         : _shared_rebalancer(std::move(shared_rebalancer)),
           _num_shuffles_per_channel(std::max<int32_t>(1, num_shuffles_per_channel)),
           _is_two_level_shuffle(is_two_level_shuffle && _num_shuffles_per_channel > 1),
-          _partition_writer_indexes(SkewedPartitionRebalancer::kPartitionCount, std::max<int32_t>(0, driver_sequence)),
-          _partition_writer_cache(SkewedPartitionRebalancer::kPartitionCount, -1),
+          _partition_rr_cursors(SkewedPartitionRebalancer::kPartitionCount, std::max<int32_t>(0, driver_sequence)),
+          _partition_channel_cache(SkewedPartitionRebalancer::kPartitionCount, -1),
           _partition_row_counts(SkewedPartitionRebalancer::kPartitionCount, 0) {
     DCHECK(_shared_rebalancer != nullptr);
     auto [ver, snap] = _shared_rebalancer->snapshot();
@@ -118,18 +117,16 @@ ScaleWriterShuffler::ScaleWriterShuffler(std::shared_ptr<SharedSkewedPartitionRe
     _cached_snapshot = std::move(snap);
 }
 
-ScaleWriterShuffler::ScaleWriterShuffler(int32_t num_channels, int64_t min_partition_data_processed_rebalance_threshold,
-                                         int64_t min_data_processed_rebalance_threshold,
-                                         int32_t num_shuffles_per_channel, bool is_two_level_shuffle,
-                                         int32_t driver_sequence)
-        : ScaleWriterShuffler(std::make_shared<SharedSkewedPartitionRebalancer>(
-                                      num_channels, min_partition_data_processed_rebalance_threshold,
-                                      min_data_processed_rebalance_threshold),
-                              num_shuffles_per_channel, is_two_level_shuffle, driver_sequence) {}
+SkewedPartitionShuffler::SkewedPartitionShuffler(int32_t num_channels, int64_t min_partition_rebalance_bytes,
+                                                 int64_t min_global_rebalance_bytes, int32_t num_shuffles_per_channel,
+                                                 bool is_two_level_shuffle, int32_t driver_sequence)
+        : SkewedPartitionShuffler(std::make_shared<SharedSkewedPartitionRebalancer>(
+                                          num_channels, min_partition_rebalance_bytes, min_global_rebalance_bytes),
+                                  num_shuffles_per_channel, is_two_level_shuffle, driver_sequence) {}
 
-void ScaleWriterShuffler::exchange_shuffle(std::vector<uint32_t>& shuffle_channel_ids,
-                                           const std::vector<uint32_t>& hash_values, size_t num_rows,
-                                           int64_t chunk_bytes) {
+void SkewedPartitionShuffler::exchange_shuffle(std::vector<uint32_t>& shuffle_channel_ids,
+                                               const std::vector<uint32_t>& hash_values, size_t num_rows,
+                                               int64_t chunk_bytes) {
     if (num_rows == 0) {
         return;
     }
@@ -147,44 +144,44 @@ void ScaleWriterShuffler::exchange_shuffle(std::vector<uint32_t>& shuffle_channe
     if (!_is_two_level_shuffle) {
         for (size_t i = 0; i < num_rows; ++i) {
             const uint32_t partition_id = hash_values[i] & kPartitionMask;
-            int32_t writer = _partition_writer_cache[partition_id];
-            if (writer == -1) {
-                const auto& tasks = assignments[partition_id];
-                const int64_t idx = _partition_writer_indexes[partition_id]++;
-                writer = tasks[static_cast<uint64_t>(idx) % tasks.size()];
-                _partition_writer_cache[partition_id] = writer;
+            int32_t channel_id = _partition_channel_cache[partition_id];
+            if (channel_id == -1) {
+                const auto& assigned_channels = assignments[partition_id];
+                const int64_t rr_cursor = _partition_rr_cursors[partition_id]++;
+                channel_id = assigned_channels[static_cast<uint64_t>(rr_cursor) % assigned_channels.size()];
+                _partition_channel_cache[partition_id] = channel_id;
                 _touched_partitions.push_back(partition_id);
             }
             ++_partition_row_counts[partition_id];
-            shuffle_channel_ids[i] = static_cast<uint32_t>(writer);
+            shuffle_channel_ids[i] = static_cast<uint32_t>(channel_id);
         }
     } else {
         const uint32_t shuffles_per_channel = static_cast<uint32_t>(_num_shuffles_per_channel);
         for (size_t i = 0; i < num_rows; ++i) {
             const uint32_t partition_id = hash_values[i] & kPartitionMask;
-            int32_t writer = _partition_writer_cache[partition_id];
-            if (writer == -1) {
-                const auto& tasks = assignments[partition_id];
-                const int64_t idx = _partition_writer_indexes[partition_id]++;
-                writer = tasks[static_cast<uint64_t>(idx) % tasks.size()];
-                _partition_writer_cache[partition_id] = writer;
+            int32_t channel_id = _partition_channel_cache[partition_id];
+            if (channel_id == -1) {
+                const auto& assigned_channels = assignments[partition_id];
+                const int64_t rr_cursor = _partition_rr_cursors[partition_id]++;
+                channel_id = assigned_channels[static_cast<uint64_t>(rr_cursor) % assigned_channels.size()];
+                _partition_channel_cache[partition_id] = channel_id;
                 _touched_partitions.push_back(partition_id);
             }
             ++_partition_row_counts[partition_id];
             const uint32_t driver_sequence = HashUtil::xorshift32(hash_values[i]) % shuffles_per_channel;
-            shuffle_channel_ids[i] = static_cast<uint32_t>(writer) * shuffles_per_channel + driver_sequence;
+            shuffle_channel_ids[i] = static_cast<uint32_t>(channel_id) * shuffles_per_channel + driver_sequence;
         }
     }
 
-    _batch_counts.clear();
-    _batch_counts.reserve(_touched_partitions.size());
+    _chunk_partition_row_counts.clear();
+    _chunk_partition_row_counts.reserve(_touched_partitions.size());
     for (uint32_t partition_id : _touched_partitions) {
-        _batch_counts.emplace_back(partition_id, _partition_row_counts[partition_id]);
+        _chunk_partition_row_counts.emplace_back(partition_id, _partition_row_counts[partition_id]);
         _partition_row_counts[partition_id] = 0;
-        _partition_writer_cache[partition_id] = -1;
+        _partition_channel_cache[partition_id] = -1;
     }
 
-    _shared_rebalancer->record_chunk(_batch_counts, chunk_bytes);
+    _shared_rebalancer->record_chunk(_chunk_partition_row_counts, chunk_bytes);
 }
 
 } // namespace starrocks::pipeline

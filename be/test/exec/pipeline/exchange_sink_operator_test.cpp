@@ -1168,11 +1168,10 @@ TEST_F(ExchangeSinkOperatorTest, connector_sink_skew_hash_rebalance_shared_acros
 
     auto* sink0 = down_cast<ExchangeSinkOperator*>(op0.get());
     auto* sink1 = down_cast<ExchangeSinkOperator*>(op1.get());
-    ASSERT_NE(sink0->_scale_writer_shuffler, nullptr);
-    ASSERT_NE(sink1->_scale_writer_shuffler, nullptr);
+    ASSERT_NE(sink0->_skew_shuffler, nullptr);
+    ASSERT_NE(sink1->_skew_shuffler, nullptr);
     // Both drivers on the same BE must share the exact same rebalancer instance.
-    EXPECT_EQ(sink0->_scale_writer_shuffler->shared_rebalancer().get(),
-              sink1->_scale_writer_shuffler->shared_rebalancer().get());
+    EXPECT_EQ(sink0->_skew_shuffler->shared_rebalancer().get(), sink1->_skew_shuffler->shared_rebalancer().get());
     auto hash_fn = sink0->unique_metrics()->get_info_string("HashFunction");
     ASSERT_TRUE(hash_fn.has_value());
     EXPECT_EQ(*hash_fn, "crc32");
@@ -1276,7 +1275,7 @@ TEST_F(ExchangeSinkOperatorTest, connector_sink_skew_hash_single_destination_ski
     ASSERT_OK(op->prepare_local_state(_runtime_state.get()));
 
     auto* sink = down_cast<ExchangeSinkOperator*>(op.get());
-    EXPECT_EQ(sink->_scale_writer_shuffler, nullptr);
+    EXPECT_EQ(sink->_skew_shuffler, nullptr);
 
     auto chunk = std::make_shared<Chunk>();
     chunk->append_column(ColumnTestHelper::build_column<int32_t>({1, 2, 3, 4}), 0);

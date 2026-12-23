@@ -523,18 +523,18 @@ ExchangeSinkOperator::ExchangeSinkOperator(
 
     _is_pipeline_level_shuffle = is_pipeline_level_shuffle && (_num_shuffles > 1);
 
-    _shuffler = std::make_unique<Shuffler>(get_factory()->runtime_state()->func_version() <= 3,
-                                           !_is_channel_bound_driver_sequence, _part_type, _channels.size(),
-                                           _num_shuffles_per_channel, !bucket_properties.empty());
-
     if (_part_type == TPartitionType::CONNECTOR_SINK_SKEW_HASH_PARTITIONED && _channels.size() > 1) {
         if (shared_skew_rebalancer == nullptr) {
             shared_skew_rebalancer =
                     SharedSkewedPartitionRebalancer::create_from_config(static_cast<int32_t>(_channels.size()));
         }
-        _scale_writer_shuffler =
-                std::make_unique<ScaleWriterShuffler>(std::move(shared_skew_rebalancer), _num_shuffles_per_channel,
-                                                      !_is_channel_bound_driver_sequence, driver_sequence);
+        _skew_shuffler =
+                std::make_unique<SkewedPartitionShuffler>(std::move(shared_skew_rebalancer), _num_shuffles_per_channel,
+                                                          !_is_channel_bound_driver_sequence, driver_sequence);
+    } else {
+        _shuffler = std::make_unique<Shuffler>(get_factory()->runtime_state()->func_version() <= 3,
+                                               !_is_channel_bound_driver_sequence, _part_type, _channels.size(),
+                                               _num_shuffles_per_channel, !bucket_properties.empty());
     }
 }
 
@@ -794,9 +794,9 @@ Status ExchangeSinkOperator::push_chunk(RuntimeState* state, const ChunkPtr& chu
 
             // Compute row indexes for each channel's each shuffle
             _channel_row_idx_start_points.assign(_num_shuffles + 1, 0);
-            if (_scale_writer_shuffler != nullptr) {
-                _scale_writer_shuffler->exchange_shuffle(_shuffle_channel_ids, _hash_values, num_rows,
-                                                         static_cast<int64_t>(send_chunk->bytes_usage()));
+            if (_skew_shuffler != nullptr) {
+                _skew_shuffler->exchange_shuffle(_shuffle_channel_ids, _hash_values, num_rows,
+                                                 static_cast<int64_t>(send_chunk->bytes_usage()));
             } else {
                 _shuffler->exchange_shuffle(_shuffle_channel_ids, _hash_values, _bucket_ids, num_rows);
             }
@@ -902,8 +902,8 @@ void ExchangeSinkOperator::_compute_hash_values_and_bucket_ids() {
 void ExchangeSinkOperator::update_metrics(RuntimeState* state) {
     if (_driver_sequence == 0) {
         _buffer->update_profile(_unique_metrics.get());
-        if (_scale_writer_shuffler != nullptr) {
-            _scale_writer_shuffler->shared_rebalancer()->update_profile(_unique_metrics.get());
+        if (_skew_shuffler != nullptr) {
+            _skew_shuffler->shared_rebalancer()->update_profile(_unique_metrics.get());
         }
     }
 }
@@ -936,8 +936,8 @@ Status ExchangeSinkOperator::set_finishing(RuntimeState* state) {
 void ExchangeSinkOperator::close(RuntimeState* state) {
     if (_driver_sequence == 0) {
         _buffer->update_profile(_unique_metrics.get());
-        if (_scale_writer_shuffler != nullptr) {
-            _scale_writer_shuffler->shared_rebalancer()->update_profile(_unique_metrics.get());
+        if (_skew_shuffler != nullptr) {
+            _skew_shuffler->shared_rebalancer()->update_profile(_unique_metrics.get());
         }
     }
     if (_num_sinkers.fetch_sub(1, std::memory_order_acq_rel) == 1) {

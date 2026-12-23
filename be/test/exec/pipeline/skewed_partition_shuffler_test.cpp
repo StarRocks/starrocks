@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "exec/pipeline/exchange/scale_writer_shuffler.h"
+#include "exec/pipeline/exchange/skewed_partition_shuffler.h"
 
 #include <gtest/gtest.h>
 
@@ -28,8 +28,8 @@ namespace {
 constexpr int64_t kMB = 1024L * 1024L;
 }
 
-TEST(ScaleWriterShufflerTest, PerChunkCacheAndCrossChunkRotation) {
-    ScaleWriterShuffler shuffler(4, 120 * kMB, 200 * kMB);
+TEST(SkewedPartitionShufflerTest, PerChunkCacheAndCrossChunkRotation) {
+    SkewedPartitionShuffler shuffler(4, 120 * kMB, 200 * kMB);
     constexpr size_t kRows = 1024;
     std::vector<uint32_t> hashes(kRows, 0); // all map to logical partition 0 -> initially channel 0
     std::vector<uint32_t> channel_ids(kRows, 0);
@@ -54,11 +54,11 @@ TEST(ScaleWriterShufflerTest, PerChunkCacheAndCrossChunkRotation) {
     EXPECT_EQ(chunk_targets.size(), 2);
 }
 
-TEST(ScaleWriterShufflerTest, TwoLevelShuffleProducesValidShuffleIds) {
+TEST(SkewedPartitionShufflerTest, TwoLevelShuffleProducesValidShuffleIds) {
     // 4 channels * 4 shuffles per channel = 16 shuffle IDs in [0, 16).
     constexpr int32_t kChannels = 4;
     constexpr int32_t kShufflesPerChannel = 4;
-    ScaleWriterShuffler shuffler(kChannels, 120 * kMB, 200 * kMB, kShufflesPerChannel, true);
+    SkewedPartitionShuffler shuffler(kChannels, 120 * kMB, 200 * kMB, kShufflesPerChannel, true);
 
     constexpr size_t kRows = 512;
     std::vector<uint32_t> hashes(kRows);
@@ -93,11 +93,11 @@ TEST(ScaleWriterShufflerTest, TwoLevelShuffleProducesValidShuffleIds) {
     EXPECT_EQ(channels_seen.size(), 2);
 }
 
-TEST(ScaleWriterShufflerTest, SharedRebalancerAggregatesAcrossDrivers) {
+TEST(SkewedPartitionShufflerTest, SharedRebalancerAggregatesAcrossDrivers) {
     // 4 drivers sharing one rebalancer: each sends only 50 MB (below 200 MB alone),
     // but combined 200 MB triggers rebalance for all drivers.
     auto shared = std::make_shared<SharedSkewedPartitionRebalancer>(4, 120 * kMB, 200 * kMB);
-    std::vector<ScaleWriterShuffler> shufflers;
+    std::vector<SkewedPartitionShuffler> shufflers;
     for (int d = 0; d < 4; ++d) {
         shufflers.emplace_back(shared, 1, false, d);
     }
@@ -125,7 +125,7 @@ TEST(ScaleWriterShufflerTest, SharedRebalancerAggregatesAcrossDrivers) {
     EXPECT_EQ(next_chunk_channels.size(), 2);
 }
 
-TEST(ScaleWriterShufflerTest, ConcurrentMultiThreadedDriversSafe) {
+TEST(SkewedPartitionShufflerTest, ConcurrentMultiThreadedDriversSafe) {
     constexpr int kDrivers = 4;
     constexpr int kChunksPerDriver = 25;
     constexpr int64_t kChunkBytes = 10 * kMB; // total 1000 MB across all drivers
@@ -136,7 +136,7 @@ TEST(ScaleWriterShufflerTest, ConcurrentMultiThreadedDriversSafe) {
 
     for (int d = 0; d < kDrivers; ++d) {
         threads.emplace_back([&, d]() {
-            ScaleWriterShuffler shuffler(shared, 1, false, d);
+            SkewedPartitionShuffler shuffler(shared, 1, false, d);
             constexpr size_t kRows = 128;
             std::vector<uint32_t> hashes(kRows, 8); // hot partition 8 -> starts on channel 0
             std::vector<uint32_t> channel_ids(kRows, 0);
@@ -161,9 +161,9 @@ TEST(ScaleWriterShufflerTest, ConcurrentMultiThreadedDriversSafe) {
     EXPECT_EQ(m.spread_partition_count, 1);
 }
 
-TEST(ScaleWriterShufflerTest, UpdateProfileAndEmptyChunk) {
+TEST(SkewedPartitionShufflerTest, UpdateProfileAndEmptyChunk) {
     auto shared = std::make_shared<SharedSkewedPartitionRebalancer>(4, 120 * kMB, 200 * kMB);
-    ScaleWriterShuffler shuffler(shared, 1, false, 0);
+    SkewedPartitionShuffler shuffler(shared, 1, false, 0);
 
     std::vector<uint32_t> empty_ids;
     std::vector<uint32_t> empty_hashes;
@@ -196,10 +196,10 @@ TEST(ScaleWriterShufflerTest, UpdateProfileAndEmptyChunk) {
     EXPECT_EQ(bytes_counter->value(), 200 * kMB);
 }
 
-TEST(ScaleWriterShufflerTest, MultiPartitionChunkSparseScratchReset) {
+TEST(SkewedPartitionShufflerTest, MultiPartitionChunkSparseScratchReset) {
     // Mix a hot partition (p=0 -> task 0) and two cold partitions (p=1 -> task 1, p=2 -> task 2)
     // in every chunk to verify _touched_partitions sparse scratch reset across consecutive chunks.
-    ScaleWriterShuffler shuffler(4, 120 * kMB, 200 * kMB);
+    SkewedPartitionShuffler shuffler(4, 120 * kMB, 200 * kMB);
     constexpr size_t kHotRows = 950;
     constexpr size_t kColdRows = 25;
     constexpr size_t kTotalRows = kHotRows + 2 * kColdRows;

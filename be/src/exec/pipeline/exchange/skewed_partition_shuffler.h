@@ -41,11 +41,12 @@ namespace starrocks::pipeline {
 class SharedSkewedPartitionRebalancer {
 public:
     struct AssignmentSnapshot {
+        // logical partition_id -> ordered list of downstream channel IDs assigned to it.
         std::array<std::vector<int32_t>, SkewedPartitionRebalancer::kPartitionCount> assignments;
     };
 
-    SharedSkewedPartitionRebalancer(int32_t task_count, int64_t min_partition_data_processed_rebalance_threshold,
-                                    int64_t min_data_processed_rebalance_threshold);
+    SharedSkewedPartitionRebalancer(int32_t task_count, int64_t min_partition_rebalance_bytes,
+                                    int64_t min_global_rebalance_bytes);
 
     // Builds a shared rebalancer from the current mutable BE configs, clamping
     // non-positive values to at least 1 byte.
@@ -82,7 +83,7 @@ private:
 // Hot-path properties:
 // - Lock-free assignment lookup whenever no spread occurred (single acquire
 //   load on `version()`).
-// - Per-chunk writer cache keeps all rows of the same logical partition within
+// - Per-chunk channel cache keeps all rows of the same logical partition within
 //   a single chunk routed to the same target channel; rotation across assigned
 //   channels happens at chunk granularity.
 // - Scratch state resets only partitions touched in the current chunk
@@ -91,16 +92,16 @@ private:
 //   (`num_shuffles_per_channel > 1`) shuffle IDs.
 //
 // NOT thread-safe: owned by a single ExchangeSinkOperator driver.
-class ScaleWriterShuffler {
+class SkewedPartitionShuffler {
 public:
-    ScaleWriterShuffler(std::shared_ptr<SharedSkewedPartitionRebalancer> shared_rebalancer,
-                        int32_t num_shuffles_per_channel = 1, bool is_two_level_shuffle = false,
-                        int32_t driver_sequence = 0);
+    SkewedPartitionShuffler(std::shared_ptr<SharedSkewedPartitionRebalancer> shared_rebalancer,
+                            int32_t num_shuffles_per_channel = 1, bool is_two_level_shuffle = false,
+                            int32_t driver_sequence = 0);
 
     // Convenience constructor for standalone / single-driver usage and tests.
-    ScaleWriterShuffler(int32_t num_channels, int64_t min_partition_data_processed_rebalance_threshold,
-                        int64_t min_data_processed_rebalance_threshold, int32_t num_shuffles_per_channel = 1,
-                        bool is_two_level_shuffle = false, int32_t driver_sequence = 0);
+    SkewedPartitionShuffler(int32_t num_channels, int64_t min_partition_rebalance_bytes,
+                            int64_t min_global_rebalance_bytes, int32_t num_shuffles_per_channel = 1,
+                            bool is_two_level_shuffle = false, int32_t driver_sequence = 0);
 
     void exchange_shuffle(std::vector<uint32_t>& shuffle_channel_ids, const std::vector<uint32_t>& hash_values,
                           size_t num_rows, int64_t chunk_bytes);
@@ -116,15 +117,15 @@ private:
     std::shared_ptr<const SharedSkewedPartitionRebalancer::AssignmentSnapshot> _cached_snapshot;
 
     // Per-partition round-robin cursor seeded with driver_sequence so multiple
-    // drivers immediately spread across newly assigned tasks without herding.
-    std::vector<int64_t> _partition_writer_indexes;
+    // drivers immediately spread across newly assigned channels without herding.
+    std::vector<int64_t> _partition_rr_cursors;
 
     // Per-chunk scratch; only entries listed in _touched_partitions are mutated
     // and cleared each chunk.
-    std::vector<int32_t> _partition_writer_cache;
+    std::vector<int32_t> _partition_channel_cache;
     std::vector<int64_t> _partition_row_counts;
     std::vector<uint32_t> _touched_partitions;
-    std::vector<std::pair<uint32_t, int64_t>> _batch_counts;
+    std::vector<std::pair<uint32_t, int64_t>> _chunk_partition_row_counts;
 };
 
 } // namespace starrocks::pipeline
