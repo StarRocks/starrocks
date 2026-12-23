@@ -147,6 +147,15 @@ This topic introduces the following types of FE configurations:
 - Description: The same limit as `connector_partition_summary_max_partitions`, for a table that can merge the per-partition statistics of a partition column per value of the column (an identity partition column of an Iceberg table). Over the limit, such a column keeps one entry per value, all the partitions of one value (for example one tenant across many dates) merged into it, so a filter on that column is still estimated from the analyzed rows and the limit can be lower than for other tables, which saves FE memory and planning time. The merge runs in the background when the statistics are loaded. A column with more values than the limit, or a filter on another partition column, falls back to the table-wide statistics. `0` disables the per-partition statistics of these tables. A change applies to the statistics loaded after it.
 - Introduced in: v26.4
 
+### `connector_partition_summary_load_timeout_second`
+
+- Default: 60
+- Type: Long
+- Unit: Seconds
+- Is mutable: Yes
+- Description: The timeout of the queries that read the per-partition statistics of an external table column (see `connector_partition_summary_max_partitions`) into the statistics cache. They run on the threads that load the statistics cache for all tables, so a stuck one delays the statistics of other tables. A column whose read times out keeps its table-wide statistics. A value `<= 0` uses `statistic_collect_query_timeout`.
+- Introduced in: v26.4
+
 ### `connector_row_size_estimate_bytes`
 
 - Default: 256
@@ -807,6 +816,15 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Unit: -
 - Is mutable: Yes
 - Description: The share of the FE heap that the metadata summaries of all external tables of this FE may take together, by their estimated size (a few hundred bytes per partition). The least recently used summaries are dropped past it. Summaries are kept in memory only and are built again after the FE restarts.
+- Introduced in: -
+
+### `connector_metadata_summary_max_data_files_per_build`
+
+- Default: 10000000
+- Type: Long
+- Unit: -
+- Is mutable: Yes
+- Description: The most file entries one build of the metadata summary of an external table may read: the file entries of Iceberg and Paimon manifests (data and delete files, including those the manifests list as removed), counted from the manifest list before any manifest is read, or the add files of a Delta Lake version, counted as they are read. The limit does not cover what is read before the files are counted: the Delta Lake log is replayed first, and in an Iceberg manifest list without file counts (v1), only the live entries of a manifest are counted. A table with more is not summarized and is not tried again for an hour, unless this limit is raised; its scans are estimated without a summary. A value `<= 0` sets no limit.
 - Introduced in: -
 
 ### `connector_metadata_summary_max_partitions_per_table`

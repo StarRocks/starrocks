@@ -30,6 +30,7 @@ import org.junit.jupiter.api.Test;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -457,6 +458,54 @@ public class PartitionAnalyzedRowsTest {
         Map<String, ConnectorTableColumnStats> stats = byColumn("name", stats(summary, 150));
         ScalarOperator acme = new BinaryPredicateOperator(BinaryType.EQ, NAME, ConstantOperator.createVarchar("acme"));
         assertEquals(100, est(List.of(acme), stats, Map.of()), 0.5);
+    }
+
+    // A long IN list over many merged string entries looks each point up once: it is estimated where comparing each
+    // point with each entry would run past the planning budget, and gives the count the comparisons would.
+    @Test
+    public void testLongStringInOverMergedEntries() {
+        int n = 20_000;
+        long[] rows = new long[n];
+        String[] values = new String[n];
+        for (int i = 0; i < n; i++) {
+            rows[i] = 10;
+            values[i] = String.format("tenant-%05d", i);
+        }
+        // merged entries: the min and max of each are one string (ConnectorPartitionSummaryLoader#buildColumn)
+        double[] ndv = new double[n];
+        Arrays.fill(ndv, 1);
+        ConnectorPartitionSummary merged = new ConnectorPartitionSummary(rows, new long[n], ndv, null, null, values,
+                values.clone(), 3);
+        List<ScalarOperator> points = new ArrayList<>();
+        points.add(NAME);
+        for (int i = 0; i < 1500; i++) {
+            points.add(ConstantOperator.createVarchar(values[i * 10]));
+        }
+        ScalarOperator in = new InPredicateOperator(false, points);
+        // an equality is compared with each entry as before: no index is built for it
+        ScalarOperator one = new BinaryPredicateOperator(BinaryType.EQ, NAME, ConstantOperator.createVarchar(values[7]));
+        assertEquals(10, est(List.of(one), byColumn("name", stats(merged, 10L * n)), Map.of()), 0.5);
+        assertFalse(merged.pointIndexBuilt());
+        assertEquals(1500 * 10, est(List.of(in), byColumn("name", stats(merged, 10L * n)), Map.of()), 0.5);
+        assertTrue(merged.pointIndexBuilt());
+        // the same bounds as two strings each: every point is compared with every entry, over the budget
+        String[] maxs = new String[n];
+        for (int i = 0; i < n; i++) {
+            maxs[i] = new String(values[i]);
+        }
+        ConnectorPartitionSummary compared = new ConnectorPartitionSummary(rows, new long[n], ndv, null, null, values,
+                maxs, 3);
+        double estimate = PartitionAnalyzedRows.estimate(List.of(in), PARTITION_COLUMNS,
+                byColumn("name", stats(compared, 10L * n)), Map.of(), Map.of("event_ts", DAY), Double.NaN);
+        assertTrue(Double.isNaN(estimate));
+        // a point entry and an entry with a range answer together
+        ConnectorPartitionSummary mixed = new ConnectorPartitionSummary(new long[] {10, 20, 30}, new long[3],
+                new double[] {1, 2, 1}, null, null, new String[] {"a", "c", "x"},
+                new String[] {"a", "e", "x"}, 3);
+        ScalarOperator someIn = new InPredicateOperator(false, NAME, ConstantOperator.createVarchar("a"),
+                ConstantOperator.createVarchar("d"));
+        // "a": the whole first entry; "d": one of the two values of [c, e]; nothing of "x"
+        assertEquals(10 + 10, est(List.of(someIn), byColumn("name", stats(mixed, 60)), Map.of()), 0.5);
     }
 
     @Test

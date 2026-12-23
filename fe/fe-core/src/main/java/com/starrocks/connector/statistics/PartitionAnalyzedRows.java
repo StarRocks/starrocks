@@ -78,6 +78,12 @@ public final class PartitionAnalyzedRows {
         // points (= and IN)
         double[] points;
         String[] stringPoints;
+        // String points looked up among the point entries of the column's summary instead of compared with each entry,
+        // when comparing would run past the planning budget
+        boolean indexed;
+        // For indexed string points, how many fall in each point entry (see pointHits); null when not computed, the
+        // points then compared with each entry
+        int[] pointHits;
 
         Constraint(String column, boolean isString) {
             this.column = column;
@@ -329,7 +335,26 @@ public final class PartitionAnalyzedRows {
             work += perPartition * summaries.get(constraint.column).size();
         }
         if (work > MAX_POINT_PARTITION_COMPARISONS) {
-            return Double.NaN;
+            // over the budget compared one by one: the string points are looked up among the entries of one value
+            // (merged entries) instead, the index of those entries built on first use
+            work = 0;
+            for (Constraint constraint : constraints) {
+                ConnectorPartitionSummary summary = summaries.get(constraint.column);
+                if (constraint.isString) {
+                    long points = constraint.stringPoints == null ? 0 : constraint.stringPoints.length;
+                    if (points > 0) {
+                        constraint.indexed = true;
+                        work += points + points * (summary.size() - pointEntryCount(summary));
+                    }
+                } else {
+                    long perPartition = constraint.points == null ? 0
+                            : 2 * (64 - Long.numberOfLeadingZeros(constraint.points.length));
+                    work += perPartition * summary.size();
+                }
+            }
+            if (work > MAX_POINT_PARTITION_COMPARISONS) {
+                return Double.NaN;
+            }
         }
         boolean unchanged = changes.isUnchanged();
         long addedRows = changes.appendedRows();
@@ -354,6 +379,12 @@ public final class PartitionAnalyzedRows {
             }
         }
 
+        // the point entries each indexed constraint's points fall in, once the estimate is not declined
+        for (Constraint constraint : constraints) {
+            if (constraint.indexed) {
+                constraint.pointHits = pointHits(constraint.stringPoints, summaries.get(constraint.column));
+            }
+        }
         double total = 0;
         for (int i = 0; i < reference.size(); i++) {
             double rows = reference.rowCount(i);
@@ -498,6 +529,9 @@ public final class PartitionAnalyzedRows {
     private static double share(Constraint constraint, ConnectorPartitionSummary summary, int i) {
         double distinct = Math.max(1, summary.distinctCount(i));
         if (constraint.isString) {
+            if (constraint.pointHits != null && summary.isPointEntry(i)) {
+                return Math.min(1.0, constraint.pointHits[i] / distinct);
+            }
             String min = summary.stringMin(i);
             String max = summary.stringMax(i);
             int inside = 0;
@@ -565,12 +599,47 @@ public final class PartitionAnalyzedRows {
         return lo;
     }
 
+    private static final int[] NO_ENTRIES = new int[0];
+
+    private static int pointEntryCount(ConnectorPartitionSummary summary) {
+        int count = 0;
+        for (int[] entries : summary.pointEntries().values()) {
+            count += entries.length;
+        }
+        return count;
+    }
+
+    // How many of the points fall in each point entry of the summary (0 for the other entries): a point lies in a point
+    // entry exactly when it equals the entry's value, so each point is looked up once instead of compared with each
+    // entry. Not a binary search over the sorted entries: they are sorted in SQL byte order, not String#compareTo's.
+    private static int[] pointHits(String[] points, ConnectorPartitionSummary summary) {
+        Map<String, int[]> pointEntries = summary.pointEntries();
+        if (pointEntries.isEmpty()) {
+            return null;
+        }
+        int[] hits = new int[summary.size()];
+        for (String point : points) {
+            for (int i : pointEntries.getOrDefault(point, NO_ENTRIES)) {
+                hits[i]++;
+            }
+        }
+        return hits;
+    }
+
     // Each string point lies in some analyzed partition's [min, max]: a point in none may live in a partition
     // ingested after ANALYZE, so the summaries cannot answer for it.
     private static boolean stringPointsCovered(Constraint constraint, ConnectorPartitionSummary summary) {
+        Map<String, int[]> pointEntries = constraint.indexed ? summary.pointEntries() : Map.of();
         for (String point : constraint.stringPoints) {
             boolean covered = false;
+            for (int i : pointEntries.getOrDefault(point, NO_ENTRIES)) {
+                covered |= summary.rowCount(i) > summary.nullCount(i);
+            }
             for (int i = 0; i < summary.size() && !covered; i++) {
+                // an indexed point entry not equal to the point does not hold it
+                if (constraint.indexed && summary.isPointEntry(i)) {
+                    continue;
+                }
                 String min = summary.stringMin(i);
                 String max = summary.stringMax(i);
                 covered = summary.rowCount(i) > summary.nullCount(i) && min != null && max != null
