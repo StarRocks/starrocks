@@ -20,11 +20,8 @@ import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.DeltaLakeTable;
-<<<<<<< HEAD
-import com.starrocks.common.Pair;
-=======
 import com.starrocks.common.Config;
->>>>>>> fe80512d0f5... [Enhancement][RB-1306] Bound external statistics summary builds and loads (#74978)
+import com.starrocks.common.Pair;
 import com.starrocks.connector.hive.IHiveMetastore;
 import com.starrocks.connector.metastore.MetastoreTable;
 import com.starrocks.connector.statistics.ConnectorMetadataSummary;
