@@ -35,6 +35,7 @@
 package com.starrocks.catalog;
 
 import com.google.common.base.Preconditions;
+import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.common.StarRocksException;
@@ -46,6 +47,7 @@ import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.analyzer.AstToSQLBuilder;
 import com.starrocks.sql.ast.ParseNode;
 import com.starrocks.sql.ast.QueryStatement;
+import com.starrocks.sql.ast.TableRelation;
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import org.apache.logging.log4j.LogManager;
@@ -153,7 +155,18 @@ public class View extends Table {
                     "is not a query statement", name), ErrorType.INTERNAL_ERROR);
         }
 
-        return (QueryStatement) node;
+        QueryStatement query = (QueryStatement) node;
+        if (!isConnectorView()) {
+            // The definition leaves out no catalog but the internal one, see TableName#toSql. Without it the name would
+            // be looked up in the current catalog of the session that reads the view.
+            for (TableRelation relation : AnalyzerUtils.collectTableRelations(query)) {
+                TableName name = relation.getName();
+                if (Strings.isNullOrEmpty(name.getCatalog()) && !Strings.isNullOrEmpty(name.getDb())) {
+                    name.setCatalog(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME);
+                }
+            }
+        }
+        return query;
     }
 
     public void setInlineViewDefWithSqlMode(String inlineViewDef, long sqlMode) {

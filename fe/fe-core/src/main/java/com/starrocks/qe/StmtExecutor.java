@@ -897,7 +897,8 @@ public class StmtExecutor {
                                 executeStmt.getStmtName());
                     }
                     PrepareStmt prepareStmt = prepareStmtContext.getStmt();
-                    parsedStmt = prepareStmt.assignValues(executeStmt.getParamsExpr());
+                    parsedStmt = prepareStmtContext.getStmtToExecute(context)
+                            .assignValues(executeStmt.getParamsExpr());
                     parsedStmt.setOrigStmt(originStmt);
 
                     if (prepareStmt.getInnerStmt().isExistQueryScopeHint()) {

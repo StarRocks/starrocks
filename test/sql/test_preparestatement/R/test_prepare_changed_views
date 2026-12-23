@@ -1,0 +1,177 @@
+-- name: test_prepare_changed_views
+create database test_prepare_changed_views_${uuid0};
+-- result:
+-- !result
+use test_prepare_changed_views_${uuid0};
+-- result:
+-- !result
+create table a (id int not null, v int) primary key (id) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+create table b (id int not null, v varchar(20)) primary key (id) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into a values (1, 10), (2, 20);
+-- result:
+-- !result
+insert into b values (1, 'b one'), (2, 'b two');
+-- result:
+-- !result
+create view vw as select id, v from a;
+-- result:
+-- !result
+prepare by_id from select * from vw where id = ?;
+-- result:
+-- !result
+prepare in_join from select a.id, vw.v from a join vw on a.id = vw.id where a.id >= ? order by a.id;
+-- result:
+-- !result
+prepare in_subquery from select id from a where id in (select id from vw) and id >= ? order by id;
+-- result:
+-- !result
+prepare by_position from select * from vw where id >= ? order by 2;
+-- result:
+-- !result
+prepare by_alias from select v as x, x as y from vw where id = ?;
+-- result:
+-- !result
+prepare in_cte from with w as (select * from vw) select x.* from w x join w y on x.id = y.id where x.id = ?;
+-- result:
+-- !result
+set @one = 1;
+-- result:
+-- !result
+execute by_id using @one;
+-- result:
+1	10
+-- !result
+execute in_join using @one;
+-- result:
+1	10
+2	20
+-- !result
+execute in_subquery using @one;
+-- result:
+1
+2
+-- !result
+execute in_cte using @one;
+-- result:
+1	10
+-- !result
+alter view vw as select id, v from b;
+-- result:
+-- !result
+execute by_id using @one;
+-- result:
+1	b one
+-- !result
+execute in_join using @one;
+-- result:
+1	b one
+2	b two
+-- !result
+execute in_cte using @one;
+-- result:
+1	b one
+-- !result
+alter view vw as select id, v from b where id > 1;
+-- result:
+-- !result
+execute in_subquery using @one;
+-- result:
+2
+-- !result
+alter view vw as select id, v as name, id + 100 as n from b;
+-- result:
+-- !result
+execute by_id using @one;
+-- result:
+1	b one	101
+-- !result
+execute in_cte using @one;
+-- result:
+1	b one	101
+-- !result
+execute by_position using @one;
+-- result:
+1	b one	101
+2	b two	102
+-- !result
+alter view vw as select 30 - v as v, id from a;
+-- result:
+-- !result
+execute by_id using @one;
+-- result:
+20	1
+-- !result
+execute by_position using @one;
+-- result:
+20	1
+10	2
+-- !result
+execute by_alias using @one;
+-- result:
+20	20
+-- !result
+alter view vw as select id, v, 'a column' as x from a;
+-- result:
+-- !result
+execute by_alias using @one;
+-- result:
+10	a column
+-- !result
+alter view vw as select id, v as name, id + 100 as n from b;
+-- result:
+-- !result
+drop view vw;
+-- result:
+-- !result
+execute by_id using @one;
+-- result:
+[REGEX].*Unknown table 'test_prepare_changed_views_.*\.vw'.*
+-- !result
+create table vw (id int not null, v varchar(20)) primary key (id) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into vw values (1, 'a table');
+-- result:
+-- !result
+execute by_id using @one;
+-- result:
+1	a table
+-- !result
+execute by_id using @one;
+-- result:
+1	a table
+-- !result
+execute in_join using @one;
+-- result:
+1	a table
+-- !result
+execute in_cte using @one;
+-- result:
+1	a table
+-- !result
+drop table vw force;
+-- result:
+-- !result
+create view vw as select id, v from a;
+-- result:
+-- !result
+execute by_id using @one;
+-- result:
+1	10
+-- !result
+execute in_join using @one;
+-- result:
+1	10
+2	20
+-- !result
+execute in_cte using @one;
+-- result:
+1	10
+-- !result
+drop database test_prepare_changed_views_${uuid0} force;
+-- result:
+-- !result

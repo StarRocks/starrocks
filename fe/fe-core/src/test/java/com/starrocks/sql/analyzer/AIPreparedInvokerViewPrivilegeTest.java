@@ -71,7 +71,7 @@ public class AIPreparedInvokerViewPrivilegeTest extends PlanTestNoneDBBase {
     }
 
     @Test
-    public void testPreparedInvokerChecksCurrentViewAndExecutedSnapshot() throws Exception {
+    public void testPreparedInvokerChecksTheCurrentViewItExecutes() throws Exception {
         executeAsRoot("CREATE USER " + USER);
         executeAsRoot("GRANT USAGE ON AI PROVIDER test_default_chat TO " + USER);
         ConnectContext caller = UtFrameUtils.initCtxForNewPrivilege(new UserIdentity(USER, "%"));
@@ -92,23 +92,21 @@ public class AIPreparedInvokerViewPrivilegeTest extends PlanTestNoneDBBase {
             Assertions.assertEquals(Set.of("ai_complete"), families(executePrepared(caller, prepared)));
 
             executeAsRoot("ALTER VIEW answers AS SELECT id, ai_sentiment(prompt) AS answer FROM prompts");
-            // INVOKER keeps main's live authorization of the current view definition.
+            // EXECUTE reads the current definition of the view, and is authorized for that one.
             assertPreparedDenied(caller, prepared, "ai_sentiment");
             executeAsRoot("GRANT USAGE ON AI FUNCTION ai_sentiment TO " + USER);
             Assertions.assertEquals(Set.of("ai_sentiment"), families(planCurrentView(caller)));
-            Assertions.assertEquals(Set.of("ai_complete"), families(executePrepared(caller, prepared)));
+            Assertions.assertEquals(Set.of("ai_sentiment"), families(executePrepared(caller, prepared)));
 
-            // Permission to use the current view cannot authorize the old AI family still executed by PREPARE.
+            // The AI family of the old definition is no longer executed, nor asked for.
             executeAsRoot("REVOKE USAGE ON AI FUNCTION ai_complete FROM " + USER);
             Assertions.assertEquals(Set.of("ai_sentiment"), families(planCurrentView(caller)));
-            assertPreparedDenied(caller, prepared, "ai_complete");
-            executeAsRoot("GRANT USAGE ON AI FUNCTION ai_complete TO " + USER);
-            Assertions.assertEquals(Set.of("ai_complete"), families(executePrepared(caller, prepared)));
+            Assertions.assertEquals(Set.of("ai_sentiment"), families(executePrepared(caller, prepared)));
 
             executeAsRoot("REVOKE USAGE ON AI FUNCTION ai_sentiment FROM " + USER);
             assertPreparedDenied(caller, prepared, "ai_sentiment");
             executeAsRoot("GRANT USAGE ON AI FUNCTION ai_sentiment TO " + USER);
-            Assertions.assertEquals(Set.of("ai_complete"), families(executePrepared(caller, prepared)));
+            Assertions.assertEquals(Set.of("ai_sentiment"), families(executePrepared(caller, prepared)));
         } finally {
             caller.removePreparedStmt("invoker_snapshot");
             executeAsRoot("DROP USER " + USER);
@@ -128,7 +126,8 @@ public class AIPreparedInvokerViewPrivilegeTest extends PlanTestNoneDBBase {
             caller.setExecutionId(UUIDUtil.toTUniqueId(caller.getQueryId()));
             ExecuteStmt execute = new ExecuteStmt(prepared.getName(), List.of(new IntLiteral(1, IntegerType.BIGINT)));
             Analyzer.analyze(execute, caller);
-            return PrepareStmtPlanner.plan(execute, prepared.assignValues(execute.getParamsExpr()), caller);
+            PrepareStmt toExecute = caller.getPreparedStmt(prepared.getName()).getStmtToExecute(caller);
+            return PrepareStmtPlanner.plan(execute, toExecute.assignValues(execute.getParamsExpr()), caller);
         }
     }
 

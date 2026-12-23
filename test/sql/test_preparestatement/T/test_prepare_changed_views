@@ -1,0 +1,61 @@
+-- name: test_prepare_changed_views
+create database test_prepare_changed_views_${uuid0};
+use test_prepare_changed_views_${uuid0};
+create table a (id int not null, v int) primary key (id) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+create table b (id int not null, v varchar(20)) primary key (id) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+insert into a values (1, 10), (2, 20);
+insert into b values (1, 'b one'), (2, 'b two');
+create view vw as select id, v from a;
+
+prepare by_id from select * from vw where id = ?;
+prepare in_join from select a.id, vw.v from a join vw on a.id = vw.id where a.id >= ? order by a.id;
+prepare in_subquery from select id from a where id in (select id from vw) and id >= ? order by id;
+prepare by_position from select * from vw where id >= ? order by 2;
+prepare by_alias from select v as x, x as y from vw where id = ?;
+prepare in_cte from with w as (select * from vw) select x.* from w x join w y on x.id = y.id where x.id = ?;
+set @one = 1;
+execute by_id using @one;
+execute in_join using @one;
+execute in_subquery using @one;
+execute in_cte using @one;
+
+-- the body reads another table, and a column has another type
+alter view vw as select id, v from b;
+execute by_id using @one;
+execute in_join using @one;
+execute in_cte using @one;
+alter view vw as select id, v from b where id > 1;
+execute in_subquery using @one;
+
+-- one more column, and other names
+alter view vw as select id, v as name, id + 100 as n from b;
+execute by_id using @one;
+execute in_cte using @one;
+
+-- the same columns in another order, then one that has the name of an alias
+execute by_position using @one;
+alter view vw as select 30 - v as v, id from a;
+execute by_id using @one;
+execute by_position using @one;
+execute by_alias using @one;
+alter view vw as select id, v, 'a column' as x from a;
+execute by_alias using @one;
+alter view vw as select id, v as name, id + 100 as n from b;
+
+-- a table takes the place of the view
+drop view vw;
+execute by_id using @one;
+create table vw (id int not null, v varchar(20)) primary key (id) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+insert into vw values (1, 'a table');
+execute by_id using @one;
+execute by_id using @one;
+execute in_join using @one;
+execute in_cte using @one;
+
+-- and the view the place of the table
+drop table vw force;
+create view vw as select id, v from a;
+execute by_id using @one;
+execute in_join using @one;
+execute in_cte using @one;
+drop database test_prepare_changed_views_${uuid0} force;

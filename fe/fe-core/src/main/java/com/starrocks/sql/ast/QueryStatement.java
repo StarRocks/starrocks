@@ -19,6 +19,7 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Pair;
+import com.starrocks.sql.analyzer.PreparedQuery;
 import com.starrocks.sql.ast.expression.BinaryPredicate;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.ast.expression.CompoundPredicate;
@@ -39,6 +40,9 @@ public class QueryStatement extends StatementBase {
     protected OutFileClause outFileClause;
 
     private int queryStartIndex = -1;
+
+    // only for the query of a prepared statement
+    private PreparedQuery preparedQuery;
 
     public QueryStatement(QueryRelation queryRelation, OriginStatement originStatement) {
         super(queryRelation.getPos());
@@ -79,6 +83,14 @@ public class QueryStatement extends StatementBase {
         this.queryStartIndex = idx;
     }
 
+    public PreparedQuery getPreparedQuery() {
+        return preparedQuery;
+    }
+
+    public void setPreparedQuery(PreparedQuery preparedQuery) {
+        this.preparedQuery = preparedQuery;
+    }
+
     // only for prepare execute query
     public boolean isPointQuery() {
         if (queryRelation == null || !(queryRelation instanceof SelectRelation)) {
@@ -96,7 +108,9 @@ public class QueryStatement extends StatementBase {
             return false;
         }
 
-        if (((TableRelation) selectRelation.getRelation()).getTable().getType() != Table.TableType.OLAP) {
+        // null when no analysis has looked the name up yet, see PreparedQuery
+        Table table = ((TableRelation) selectRelation.getRelation()).getTable();
+        if (table == null || table.getType() != Table.TableType.OLAP) {
             return false;
         }
 
