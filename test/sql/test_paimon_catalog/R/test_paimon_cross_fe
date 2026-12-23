@@ -261,12 +261,6 @@ other_fe: show create database db_${uuid0};
 -- result:
 [REGEX]^E: .*Unknown database
 -- !result
-set catalog default_catalog;
--- result:
--- !result
-drop catalog paimon_xfe_db_${uuid0};
--- result:
--- !result
 CLEANUP {
   set catalog default_catalog;
   drop database if exists paimon_xfe_db_${paimon_ddl_warehouse_id}.db_${paimon_ddl_warehouse_id};

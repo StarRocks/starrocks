@@ -301,14 +301,9 @@ other_fe: show create database db_${uuid0};
 -- result:
 [REGEX]^E: .*Unknown database
 -- !result
-set catalog default_catalog;
--- result:
--- !result
-drop catalog hive_xfe_db_${uuid0};
--- result:
--- !result
-shell: ${storage_cli} rm -rf ${storage_root}/hive_xfe_db_${uuid0}/ > /dev/null || echo "exit 0" >/dev/null
--- result:
-0
-
--- !result
+CLEANUP {
+  set catalog default_catalog;
+  drop database if exists hive_xfe_db_${uuid0}.db_${uuid0} force;
+  drop catalog if exists hive_xfe_db_${uuid0};
+  shell: ${storage_cli} rm -rf ${storage_root}/hive_xfe_db_${uuid0}/ > /dev/null
+} END CLEANUP
