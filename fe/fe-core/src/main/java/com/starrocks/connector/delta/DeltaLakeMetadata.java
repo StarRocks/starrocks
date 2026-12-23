@@ -304,6 +304,8 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         }
         IdentityPartitionSummary.Builder builder =
                 new IdentityPartitionSummary.Builder(version, partitionColumns, () -> Thread.interrupted());
+        // the add files read: the log does not count them before it is replayed, so they are bounded as they come
+        long filesRead = 0;
         try (CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> files =
                 ((DeltaLakeEngine) table.getDeltaEngine()).withFileSystemAccess(
                         scanFiles(table, null, false, ScanStatsDeadline.NONE))) {
@@ -311,6 +313,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
                 if (Thread.currentThread().isInterrupted()) {
                     throw new IllegalStateException("cancelled");
                 }
+                ConnectorMetadataSummaryStore.checkFilesToRead(++filesRead);
                 FileScanTask task = files.next().first;
                 ConstantOperator[] values = new ConstantOperator[types.length];
                 for (int i = 0; i < types.length; i++) {

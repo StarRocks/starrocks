@@ -3439,6 +3439,15 @@ public class Config extends ConfigBase {
             "partition column above it (Iceberg identity partition columns).")
     public static long connector_partition_summary_mergeable_max_partitions = 20000;
 
+    // The per-partition statistics are read from the statistics table by queries of their own, on the threads that load
+    // the column statistics cache for every table. Without a ceiling of their own they inherit
+    // statistic_collect_query_timeout (an hour by default), so a stuck one would hold a loader thread, and the loads of
+    // other tables waiting on it, that long. They return in well under a second; a column whose read times out keeps
+    // its other statistics, as one over the partition limit does.
+    @ConfField(mutable = true, comment = "Timeout in seconds of the queries that read the per-partition statistics of " +
+            "an external table column into the statistics cache; <= 0 uses statistic_collect_query_timeout.")
+    public static long connector_partition_summary_load_timeout_second = 60;
+
     // "cte": one scan shared by one aggregation per column; "agg": one aggregation for all columns, unpivoted.
     @ConfField(mutable = true, comment = "SQL shape of external-table analyze collection queries: cte or agg.")
     public static String connector_table_analyze_collect_sql_shape = "agg";
@@ -3819,6 +3828,17 @@ public class Config extends ConfigBase {
      */
     @ConfField(mutable = true)
     public static long connector_metadata_summary_max_partitions_per_table = 200_000L;
+
+    /**
+     * The most file entries one build of the metadata summary of an external table may read: from Iceberg and Paimon
+     * manifests (data and delete files, and those the manifests list as removed), counted from the manifest list before
+     * any manifest is read, and as the entries are read when it does not count them (Iceberg v1); the add files of a
+     * Delta Lake version, counted as they are read. A table with more is not
+     * summarized for an hour, or until this limit is raised: a build reads every entry, and one over millions of files
+     * would hold a build thread for minutes. 0 or less sets no limit.
+     */
+    @ConfField(mutable = true)
+    public static long connector_metadata_summary_max_data_files_per_build = 10_000_000L;
 
     /**
      * Share of the FE heap the metadata summaries of all external tables of this FE may take together, by their
