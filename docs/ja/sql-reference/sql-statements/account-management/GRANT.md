@@ -36,7 +36,7 @@ GRANT 操作を実行する前に、関連するユーザーまたはロール�
 
 ```SQL
 GRANT
-    { CREATE RESOURCE GROUP | CREATE RESOURCE | CREATE EXTERNAL CATALOG | REPOSITORY | BLACKLIST | FILE | OPERATE | CREATE STORAGE VOLUME | SECURITY } 
+    { CREATE RESOURCE GROUP | CREATE RESOURCE | CREATE EXTERNAL CATALOG | REPOSITORY | BLACKLIST | FILE | OPERATE | CREATE STORAGE VOLUME | CREATE AI PROVIDER | SECURITY } 
     ON SYSTEM
     TO { ROLE | USER | EXTERNAL GROUP } { <role_name> | <user_identity> | <external_group_name> } [ WITH GRANT OPTION ]
 ```
@@ -44,13 +44,16 @@ GRANT
 #### AI 関数と Provider
 
 ```sql
-GRANT USAGE ON ALL AI FUNCTIONS TO {ROLE <role_name> | USER <user_identity>} [WITH GRANT OPTION];
-GRANT USAGE ON AI FUNCTION <function_name> TO {ROLE <role_name> | USER <user_identity>} [WITH GRANT OPTION];
-GRANT USAGE ON AI PROVIDER <provider_name> TO {ROLE <role_name> | USER <user_identity>} [WITH GRANT OPTION];
-GRANT USAGE ON ALL AI PROVIDERS TO {ROLE <role_name> | USER <user_identity>} [WITH GRANT OPTION];
+GRANT USAGE
+    ON { AI FUNCTION <function_name> [, <function_name>, ...] | ALL AI FUNCTIONS }
+    TO { ROLE <role_name> | USER <user_identity> } [ WITH GRANT OPTION ];
+
+GRANT { USAGE | ALTER | DROP | ALL [PRIVILEGES] }
+    ON { AI PROVIDER <provider_name> [, <provider_name>, ...] | ALL AI PROVIDERS }
+    TO { ROLE <role_name> | USER <user_identity> } [ WITH GRANT OPTION ];
 ```
 
-AI FUNCTION には、データベース修飾や引数シグネチャのない公開組み込み関数ファミリー名を指定します。`USAGE ON ALL AI FUNCTIONS` は現在および将来のファミリーを対象とし、`WITH GRANT OPTION` を付けると個別またはすべてのファミリーの使用権限を再付与できます。Provider 使用権限は含みません。Provider 名は完全一致します。詳細は [AI の権限項目](../../../administration/user_privs/authorization/privilege_item.md#ai-function-privileges)を参照してください。
+AI FUNCTION には、データベース修飾や引数シグネチャのない公開組み込み関数ファミリー名を指定します。`USAGE ON ALL AI FUNCTIONS` は現在および将来のファミリーを対象とし、`WITH GRANT OPTION` を付けると個別またはすべてのファミリーの使用権限を再付与できます。Provider 使用権限は含みません。Provider 名は完全一致します。詳細は [AI の権限項目](../../../administration/user_privs/authorization/privilege_item.md#ai-function)を参照してください。
 
 
 #### リソースグループ
