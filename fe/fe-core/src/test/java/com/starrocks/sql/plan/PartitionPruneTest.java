@@ -1470,6 +1470,55 @@ public class PartitionPruneTest extends PlanTestBase {
     }
 
     @Test
+    public void testMinMaxConstantWithIntegerRangePartition() throws Exception {
+        UtFrameUtils.mockDML();
+        starRocksAssert.withTable("create table t_int_range (k int not null, v int) duplicate key(k) " +
+                "partition by range(k) (partition p1 values [('20261220'), ('20261221')), " +
+                "partition p2 values [('20261221'), ('20261222')), " +
+                "partition p3 values [('20261222'), ('20261223'))) " +
+                "distributed by hash(v) buckets 1 properties('replication_num'='1')");
+        boolean runningUnitTest = FeConstants.runningUnitTest;
+        try {
+            starRocksAssert.getCtx().executeSql("insert into t_int_range partition(p1, p2) " +
+                    "values (20261220, 1), (20261221, 2)");
+            // Let the empty last partition be excluded as it would be outside the test harness.
+            FeConstants.runningUnitTest = false;
+            assertContains(getFragmentPlan("select min(k) from t_int_range"), "constant exprs: \n         20261220\n");
+            String maxPlan = getFragmentPlan("select max(k) from t_int_range");
+            assertContains(maxPlan, "constant exprs: \n         20261221\n");
+            assertNotContains(maxPlan, "OlapScanNode");
+            assertContains(getFragmentPlan("select min(k), max(k) from t_int_range"),
+                    "constant exprs: \n         20261220 | 20261221\n");
+            assertNotContains(getFragmentPlan("select max(k) from t_int_range where v > 1"), "constant exprs");
+            assertNotContains(getFragmentPlan("select /*+ SET_VAR(enable_rewrite_partition_column_minmax=false) */ " +
+                    "max(k) from t_int_range"), "constant exprs");
+        } finally {
+            FeConstants.runningUnitTest = runningUnitTest;
+            starRocksAssert.dropTable("t_int_range");
+        }
+    }
+
+    @Test
+    public void testMinMaxIntegerRangeFallback() throws Exception {
+        // Even a single wide range disqualifies the table. A nullable key and MAXVALUE also require a scan.
+        checkIntegerRangeFallback("bigint not null", "partition p1 values [('1'), ('3')), " +
+                "partition p2 values [('3'), ('4'))");
+        checkIntegerRangeFallback("int null", "partition p1 values [('1'), ('2'))");
+        checkIntegerRangeFallback("bigint not null", "partition p1 values [('9223372036854775807'), (MAXVALUE))");
+    }
+
+    private void checkIntegerRangeFallback(String type, String partitions) throws Exception {
+        starRocksAssert.withTable("create table t_range_fallback (k " + type + ", v int) duplicate key(k) " +
+                "partition by range(k) (" + partitions + ") " +
+                "distributed by hash(v) buckets 1 properties('replication_num'='1')");
+        try {
+            starRocksAssert.query("select max(k) from t_range_fallback").explainWithout("constant exprs");
+        } finally {
+            starRocksAssert.dropTable("t_range_fallback");
+        }
+    }
+
+    @Test
     public void testMinMaxConstantWithRangePartition() throws Exception {
         UtFrameUtils.mockDML();
         starRocksAssert.withTable("CREATE TABLE `t4_range_minmax2` (\n" +

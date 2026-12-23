@@ -35,6 +35,7 @@ import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.expression.DateLiteral;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
+import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
@@ -71,7 +72,7 @@ import java.util.stream.Collectors;
 /**
  * Optimization rule for MIN/MAX PARTITION_COLUMN:
  * 1. Partition Prune: only choose the largest partition for MAX(col)
- * 2. Partition Values: evaluate the MAX(col) in optimizer for LIST-PARTITION
+ * 2. Partition Values: evaluate MIN/MAX for LIST and single-value RANGE partitions
  * 3. TopN: transform the MAX(col) into TopN query
  */
 public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
@@ -171,7 +172,7 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
             // form is tried instead.
             if (checkRewritePartitionValues(aggregationOperator, scanOperator, table)) {
                 result = optimizeWithListPartitionValues(aggregationOperator, table);
-            } else if (checkRewriteDayRangePartition(aggregationOperator, scanOperator, table)) {
+            } else if (checkRewriteSingleValueRangePartition(aggregationOperator, scanOperator, table)) {
                 result = optimizeWithPartitionValues(aggregationOperator, table,
                         Pair.create(this::getRangePartitionValue, this::getRangePartitionValue));
             }
@@ -479,29 +480,30 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
             return false;
         }
         RangePartitionInfo partitionInfo = (RangePartitionInfo) olapTable.getPartitionInfo();
-        if (partitionInfo.getPartitionColumnsSize() > 1) {
+        if (partitionInfo.getPartitionColumnsSize() != 1) {
             return false;
         }
-        return partitionInfo.isPartitionedBy(olapTable, PrimitiveType.DATE);
+        Column column = olapTable.getPartitionColumns().get(0);
+        if (column == null) {
+            return false;
+        }
+        if (column.getType().getPrimitiveType() == PrimitiveType.DATE) {
+            return true;
+        }
+        return partitionInfo.getType() == PartitionType.RANGE && column.getType().isIntegerType()
+                && !column.isAllowNull() && scanOperator.getSample() == null && scanOperator.getGtid() == 0;
     }
 
-    /**
-     * Apply this optimization if:
-     * 1. DUPLICATED TABLE, no delete and no filter
-     * 2. RANGE-EXPRESSION-PARTITIONED table and Partition by date_trunc('day', column) and column is date type
-     * 3. Or RANGE-PARTITIONED table and Partition by date column and the min/max partition range size is 86400s
-     */
-    public boolean checkRewriteDayRangePartition(LogicalAggregationOperator aggregationOperator,
-                                                 LogicalScanOperator scanOperator,
-                                                 OlapTable olapTable) {
+    // A one-day DATE range or a unit-width integer range admits only its lower bound.
+    private boolean checkRewriteSingleValueRangePartition(LogicalAggregationOperator aggregationOperator,
+                                                          LogicalOlapScanOperator scanOperator,
+                                                          OlapTable olapTable) {
         if (!isRangePartitionValues(aggregationOperator, scanOperator, olapTable)) {
             return false;
         }
         RangePartitionInfo partitionInfo = (RangePartitionInfo) olapTable.getPartitionInfo();
-        if (partitionInfo.getType() != PartitionType.EXPR_RANGE &&
-                partitionInfo.getType() != PartitionType.EXPR_RANGE_V2) {
-            // check if day range partition
-            return partitionInfo.getIdToRange(false).values().stream().allMatch(this::isDayRange);
+        if (partitionInfo.getType() == PartitionType.RANGE) {
+            return partitionInfo.getIdToRange(false).values().stream().allMatch(this::isSingleValueRange);
         }
 
         List<Expr> partitionExprs;
@@ -535,7 +537,7 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
                                 return false;
                             }
                             return partitionInfo.getIdToRange(false).values().stream()
-                                    .allMatch(this::isDayRange);
+                                    .allMatch(this::isSingleValueRange);
                         }
                     }
                 }
@@ -545,7 +547,7 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
         return false;
     }
 
-    private boolean isDayRange(Range<PartitionKey> range) {
+    private boolean isSingleValueRange(Range<PartitionKey> range) {
         if (range.lowerBoundType() != BoundType.CLOSED
                 || range.upperBoundType() != BoundType.OPEN) {
             return false;
@@ -559,6 +561,10 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
         }
         LiteralExpr lowerBound = lowerEndpoint.getKeys().get(0);
         LiteralExpr upperBound = upperEndpoint.getKeys().get(0);
+        if (lowerBound instanceof IntLiteral lower && upperBound instanceof IntLiteral upper) {
+            long value = lower.getLongValue();
+            return !lower.isMinValue() && value < Long.MAX_VALUE && value + 1 == upper.getLongValue();
+        }
         if (!(lowerBound instanceof DateLiteral lowerDate) || !(upperBound instanceof DateLiteral upperDate)) {
             return false;
         }
