@@ -19,6 +19,7 @@ import com.starrocks.common.util.PrintableMap;
 import com.starrocks.connector.iceberg.IcebergCatalogProperties;
 import com.starrocks.connector.iceberg.rest.OAuth2SecurityConfig;
 import com.starrocks.connector.share.credential.CloudConfigurationConstants;
+import com.starrocks.connector.uc.UnityCatalogMetastore;
 import com.starrocks.credential.azure.AzureStoragePath;
 import org.apache.iceberg.aws.AwsProperties;
 import org.junit.jupiter.api.Assertions;
@@ -155,6 +156,21 @@ public class CredentialUtilTest {
         Assertions.assertEquals("12******78", properties.get(
                 IcebergCatalogProperties.ICEBERG_CUSTOM_PROPERTIES_PREFIX +
                         IcebergCatalogProperties.ICEBERG_JDBC_PASSWORD));
+    }
+
+    @Test
+    public void testMaskUnityCatalogToken() {
+        Map<String, String> properties = new HashMap<>();
+        properties.put(UnityCatalogMetastore.UC_HOST, "https://unity.example.com");
+        properties.put(UnityCatalogMetastore.UC_TOKEN, "fake-unity-token");
+        properties.put(UnityCatalogMetastore.UC_CATALOG_NAME, "main");
+
+        Map<String, String> masked = CredentialUtil.maskedCopy(properties);
+
+        Assertions.assertEquals("fa******en", masked.get(UnityCatalogMetastore.UC_TOKEN));
+        Assertions.assertEquals("https://unity.example.com", masked.get(UnityCatalogMetastore.UC_HOST));
+        Assertions.assertEquals("main", masked.get(UnityCatalogMetastore.UC_CATALOG_NAME));
+        Assertions.assertTrue(PrintableMap.isSensitiveKey(UnityCatalogMetastore.UC_TOKEN));
     }
 
     @Test

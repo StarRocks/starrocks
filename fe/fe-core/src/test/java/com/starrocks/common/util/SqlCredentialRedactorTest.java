@@ -30,6 +30,17 @@ public class SqlCredentialRedactorTest {
     }
 
     @Test
+    public void testRedactUnityCatalogToken() {
+        String properties = "(\"uc.host\" = \"https://unity.example.com\", \"uc.token\" = \"fake-unity-token\")";
+        for (String sql : new String[] {
+                "CREATE EXTERNAL CATALOG c PROPERTIES " + properties,
+                "ALTER CATALOG c SET " + properties}) {
+            Assertions.assertTrue(SqlCredentialRedactor.mayNeedCredentialRedaction(sql));
+            Assertions.assertEquals(sql.replace("\"fake-unity-token\"", "***"), SqlCredentialRedactor.redact(sql));
+        }
+    }
+
+    @Test
     public void testRedactNamedArgumentCredentials() {
         // http_request(password => '...'): a bare identifier followed by "=>"
         String sql = "SELECT http_request(url => 'https://api.example.com/v1', method => 'POST', "

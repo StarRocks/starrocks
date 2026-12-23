@@ -16,10 +16,10 @@ Delta Lake catalog 是一种 external catalog，允许您在不导入的情况�
 
 - 分布式文件系统 (HDFS) 或对象存储，如 AWS S3、Microsoft Azure Storage、Google GCS 或其他兼容 S3 的存储系统（例如 MinIO）
 
-- 元存储如 Hive metastore 或 AWS Glue
+- 元存储如 Hive metastore、AWS Glue 或 [Unity Catalog](#unity-catalog)
 
 :::note
-如果选择 AWS S3 作为存储，可以使用 HMS 或 AWS Glue 作为元存储。如果选择其他存储系统，则只能使用 HMS 作为元存储。
+如果选择 AWS S3 作为存储，可以使用 HMS、AWS Glue 或 Unity Catalog 作为元存储。如果选择其他存储系统，则可以使用 HMS 或 Unity Catalog 作为元存储。
 :::
 
 ## 使用说明
@@ -165,6 +165,30 @@ Delta Lake catalog 的描述。此参数是可选的。
 | aws.glue.secret_key           | 否   | 您的 AWS IAM 用户的密钥。如果使用基于 IAM 用户的身份验证方法访问 AWS Glue，必须指定此参数。 |
 
 有关如何选择访问 AWS Glue 的身份验证方法以及如何在 AWS IAM 控制台中配置访问控制策略的信息，请参见 [访问 AWS Glue 的身份验证参数](../../integrations/csp_auth/authenticate_to_aws_resources.md#authentication-parameters-for-accessing-aws-glue)。
+
+##### Unity Catalog
+
+如果选择 Unity Catalog 作为数据源的元存储，请按以下方式配置 `MetastoreParams`：
+
+```SQL
+"hive.metastore.type" = "unitycatalog",
+"uc.host" = "<unity_catalog_url>",
+"uc.token" = "<unity_catalog_access_token>",
+"uc.catalog.name" = "<unity_catalog_name>"
+```
+
+以下表格描述了需要在 `MetastoreParams` 中配置的参数。
+
+| 参数                  | 必需 | 描述                                                  |
+| ------------------- | ---- | ----------------------------------------------------- |
+| hive.metastore.type | 是   | 您用于 Delta Lake 集群的元存储类型。将值设置为 `unitycatalog`。 |
+| uc.host             | 是   | 您的 Databricks 工作区或 Unity Catalog 服务器的 URL，需包含协议。例如：`https://<unity_catalog_host>`。 |
+| uc.token            | 是   | 用于 Unity Catalog 身份验证的访问令牌。StarRocks 会在 `SHOW CREATE CATALOG` 的输出中对该值进行脱敏。 |
+| uc.catalog.name     | 是   | Unity Catalog 中的 catalog 名称，该 catalog 包含您要查询的 schema 和表。 |
+
+:::note
+`uc.token` 仅用于从 Unity Catalog 读取元数据。StarRocks 不会从 Unity Catalog 获取存储凭证，因此您还必须为表所在的存储系统配置 [StorageCredentialParams](#storagecredentialparams)。
+:::
 
 <DatabricksParams />
 
@@ -792,6 +816,26 @@ PROPERTIES
         "gcp.gcs.impersonation_service_account" = "<data_google_service_account_email>"    
     );
     ```
+
+#### 元存储：Unity Catalog
+
+如果使用 Unity Catalog 作为元存储，则必须同时配置 Unity Catalog 参数和存储系统的凭证。以下示例使用 AWS S3 作为存储，并采用基于 IAM 用户的凭证：
+
+```SQL
+CREATE EXTERNAL CATALOG deltalake_catalog_unitycatalog
+PROPERTIES
+(
+    "type" = "deltalake",
+    "hive.metastore.type" = "unitycatalog",
+    "uc.host" = "https://<unity_catalog_host>",
+    "uc.token" = "<unity_catalog_access_token>",
+    "uc.catalog.name" = "<unity_catalog_name>",
+    "aws.s3.use_instance_profile" = "false",
+    "aws.s3.access_key" = "<iam_user_access_key>",
+    "aws.s3.secret_key" = "<iam_user_secret_key>",
+    "aws.s3.region" = "<aws_s3_region>"
+);
+```
 
 ## 查看 Delta Lake catalogs
 
