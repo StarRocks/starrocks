@@ -20,9 +20,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <ctime>
 #include <optional>
 #include <set>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "base/path/path_util.h"
@@ -2379,12 +2382,19 @@ TEST_P(LakeVacuumTest, test_delete_tablets_bundle_state_memory_is_linear) {
     if (!allocated_bytes().has_value()) {
         GTEST_SKIP() << "this build exposes no allocator statistics";
     }
-    put_empty_bundles({700, 701}, 2, 76);
+    constexpr int64_t kFullMissing = 20000;
+    constexpr int64_t kVersions = 75;
+    constexpr int64_t kFullLimit = 8L << 20;
+    const char* stress = std::getenv("STARROCKS_VACUUM_STRESS");
+    const int64_t missing = stress != nullptr && std::string_view(stress) == "1" ? kFullMissing : 8192;
+    // Count tablet 701 too. Keep the original budget per tablet over all 75 versions.
+    const int64_t limit = kFullLimit * (missing + 1) / (kFullMissing + 1);
+    put_empty_bundles({700, 701}, 2, 1 + kVersions);
 
     DeleteTabletRequest request;
     request.add_tablet_ids(701);
     // Tablets found in no metadata file, like replaced tablets whose history vacuum has reclaimed.
-    for (int64_t i = 0; i < 20000; i++) {
+    for (int64_t i = 0; i < missing; i++) {
         request.add_tablet_ids(800000 + i);
     }
 
@@ -2405,8 +2415,8 @@ TEST_P(LakeVacuumTest, test_delete_tablets_bundle_state_memory_is_linear) {
     delete_tablets(_tablet_mgr.get(), request, &response);
     ASSERT_EQ(0, response.status().status_code()) << response.status().error_msgs(0);
     ASSERT_GT(samples, 0);
-    // One map node per (tablet, bundle version) would hold 20001 * 75 * 48 bytes, about 72 MB, here.
-    EXPECT_LT(max_growth, 8L << 20);
+    RecordProperty("max_growth_bytes", std::to_string(max_growth));
+    EXPECT_LT(max_growth, limit);
 }
 
 // A tablet a reshard replaced is not in the newest bundle, so reading it there can only return NotFound.
