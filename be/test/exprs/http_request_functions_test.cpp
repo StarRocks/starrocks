@@ -1315,6 +1315,8 @@ TEST_F(HttpRequestFunctionsTest, validateHttpHeadersValidTest) {
     EXPECT_OK(validate_http_headers({}));
     EXPECT_OK(validate_http_headers({{"Content-Type", "application/json"}, {"X-Empty", ""}}));
     EXPECT_OK(validate_http_headers({{"Authorization", "Bearer a.b-c_d=="}}));
+    // Every token character is allowed in a name
+    EXPECT_OK(validate_http_headers({{"X-Aa0!#$%&'*+-.^_`|~", "1"}}));
 }
 
 TEST_F(HttpRequestFunctionsTest, validateHttpHeadersRejectsInjectionTest) {
@@ -1327,6 +1329,13 @@ TEST_F(HttpRequestFunctionsTest, validateHttpHeadersRejectsInjectionTest) {
     EXPECT_FALSE(validate_http_headers({{"X-A\r\nX-Injected", "1"}}).ok());
     EXPECT_FALSE(validate_http_headers({{"X-A: 1\r\nX-Injected", "yes"}}).ok());
     EXPECT_FALSE(validate_http_headers({{"", "1"}}).ok());
+    // A name that is not a token: a line that starts with a space continues the previous header, and the
+    // backslashes of an undecoded JSON escape would be sent as part of the name
+    EXPECT_FALSE(validate_http_headers({{" X-B", "2"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"X A", "1"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"X-A\t", "1"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"X-A\\r\\nX-B", "1"}}).ok());
+    EXPECT_FALSE(validate_http_headers({{"X-\xC3\xA9", "1"}}).ok());
 }
 
 // The header value must not be echoed in the error message (it may be a credential)
@@ -1626,6 +1635,19 @@ TEST_F(HttpRequestIntegrationTest, HeaderInjectionRejected) {
     EXPECT_TRUE(response.find("\"status\": -1") != std::string::npos) << response;
     EXPECT_TRUE(response.find("X-Custom") != std::string::npos) << response;
     EXPECT_TRUE(response.find("injected") == std::string::npos) << response;
+}
+
+// A header name with a JSON escape is rejected: parse_headers_json() does not decode escapes in names, so
+// the name would be sent with the backslashes
+TEST_F(HttpRequestIntegrationTest, HeaderNameWithEscapeRejected) {
+    auto columns = make_columns(s_integ_base_url + "/headers", "GET", "", R"({"X-A\r\nX-B": "1"})");
+    auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
+    ASSERT_TRUE(result.ok());
+    ASSERT_FALSE(result.value()->is_null(0));
+
+    std::string response = get_response(result.value());
+    EXPECT_TRUE(response.find("\"status\": -1") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("Invalid header name") != std::string::npos) << response;
 }
 
 // Custom headers - covers parse_headers_json success path, set_header loop
