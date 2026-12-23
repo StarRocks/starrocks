@@ -40,6 +40,6 @@ SELECT count(*), min(id), max(id) FROM t_bitmap_page_gap WHERE c >= 789624500 AN
 -- result:
 49	789625	789673
 -- !result
-DROP DATABASE test_bitmap_index_range_page_gap_${uuid0};
--- result:
--- !result
+CLEANUP {
+  DROP DATABASE IF EXISTS test_bitmap_index_range_page_gap_${uuid0} FORCE;
+} END CLEANUP
