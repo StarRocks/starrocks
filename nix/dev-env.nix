@@ -177,14 +177,14 @@ let
   ];
   streamvbyte = pkgs.stdenv.mkDerivation {
     pname = "streamvbyte";
-    version = "3.2.1";
+    version = "3.3.2";
 
     src = pkgs.fetchurl {
-      url = "https://github.com/lemire/streamvbyte/archive/refs/tags/v3.2.1.tar.gz";
-      sha256 = "0fpyl547ad225f4xy3xl3p9ryl1advxj4jf4z4sjgia76gyrb0c3";
+      url = "https://github.com/lemire/streamvbyte/archive/refs/tags/v3.3.2.tar.gz";
+      sha256 = "0pacrhy9cflh0cghmgkw2nh1fx7fdprpgifrdfpvwizjhq2zawn0";
     };
 
-    patches = [ ../thirdparty/patches/streamvbyte-3.2.1.patch ];
+    patches = [ ../thirdparty/patches/streamvbyte-3.3.2.patch ];
 
     nativeBuildInputs = [ pkgs.cmake ];
 

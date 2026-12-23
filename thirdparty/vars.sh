@@ -371,11 +371,11 @@ FAST_FLOAT_SOURCE="fast-float-8.2.10"
 FAST_FLOAT_MD5SUM="ddcf64ffe15f1e1ed964a355db7a04f3"
 
 # streamvbyte
-STREAMVBYTE_VERSION=3.2.1
+STREAMVBYTE_VERSION=3.3.2
 STREAMVBYTE_DOWNLOAD="https://github.com/lemire/streamvbyte/archive/refs/tags/v${STREAMVBYTE_VERSION}.tar.gz"
 STREAMVBYTE_NAME=streamvbyte-${STREAMVBYTE_VERSION}.tar.gz
 STREAMVBYTE_SOURCE=streamvbyte-${STREAMVBYTE_VERSION}
-STREAMVBYTE_MD5SUM="a3fdf67a593aecd7797e51cbb55ebd0f"
+STREAMVBYTE_MD5SUM="ee872ff05014144921d4c0832cc584c5"
 
 # jansson
 JANSSON_DOWNLOAD="https://github.com/akheron/jansson/releases/download/v2.14/jansson-2.14.tar.gz"
