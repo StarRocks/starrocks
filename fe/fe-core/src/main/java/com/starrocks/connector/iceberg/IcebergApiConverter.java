@@ -607,7 +607,55 @@ public class IcebergApiConverter {
     }
 
     public static String toPartitionField(PartitionSpec spec, PartitionField field, Boolean withTransfomPrefix) {
+<<<<<<< HEAD
         String name = spec.schema().findColumnName(field.sourceId());
+=======
+        return toPartitionField(spec.schema(), field, withTransfomPrefix);
+    }
+
+    // True when toPartitionField can express this field's transform. Per the Iceberg spec, a reader
+    // ignores a partition field whose transform it does not know (no pruning on it, no error).
+    public static boolean isKnownPartitionTransform(PartitionField field) {
+        String transform = field.transform().toString();
+        switch (transform) {
+            case "identity":
+            case "year":
+            case "month":
+            case "day":
+            case "hour":
+            case "void":
+                return true;
+        }
+        return ICEBERG_BUCKET_PATTERN.matcher(transform).matches() ||
+                ICEBERG_TRUNCATE_PATTERN.matcher(transform).matches();
+    }
+
+    // True when the field's source is a top-level column of the schema. A source nested in a struct (identity(s.a))
+    // is no column of its own in StarRocks, so a read ignores the field (no pruning on it, the scan reads the value
+    // from the data file) and a write rejects the spec (checkPartitionTransformsWritable). The scan does not fill a
+    // nested identity source from partition metadata, as it does a top-level one: only an imported file (Hive
+    // migrate, add_files) leaves an identity source out, and those take their partition columns from the top level.
+    public static boolean hasTopLevelPartitionSource(Schema schema, PartitionField field) {
+        return schema.asStruct().field(field.sourceId()) != null;
+    }
+
+    // A writer cannot compute the partition tuple of a field whose transform it does not know, nor of a field whose
+    // source is nested in a struct column.
+    public static void checkPartitionTransformsWritable(PartitionSpec spec) {
+        for (PartitionField field : spec.fields()) {
+            if (!isKnownPartitionTransform(field)) {
+                throw new StarRocksConnectorException("Unsupported partition transform: " + field);
+            }
+            // a void field (V1 keeps a dropped field as void, its source column may be gone) writes null
+            if (!field.transform().isVoid() && !hasTopLevelPartitionSource(spec.schema(), field)) {
+                throw new StarRocksConnectorException("Unsupported partition field on a nested column: " + field);
+            }
+        }
+    }
+
+    public static String toPartitionField(Schema schema, PartitionField field, Boolean withTransfomPrefix) {
+        String name = schema.findColumnName(field.sourceId());
+>>>>>>> 8213fd2 ([BugFix] Fix reading Iceberg tables partitioned by a nested field (#87108))
         String escapedName =  "`" + name + "`";
         String transform = field.transform().toString();
         String prefix = withTransfomPrefix ? FeConstants.ICEBERG_TRANSFORM_EXPRESSION_PREFIX : "";
