@@ -19,6 +19,7 @@
 #include <thread>
 #include <vector>
 
+#include "base/concurrency/await.h"
 #include "base/testutil/assert.h"
 #include "compute_env/workgroup/work_group.h"
 #include "exec/runtime/query_context.h"
@@ -242,7 +243,9 @@ TEST(QueryContextManagerTest, testSingleThreadOperations) {
         query_ctx->query_runtime_state().set_delivery_expire_seconds(1);
         query_ctx->query_runtime_state().extend_delivery_lifetime();
         query_ctx->query_runtime_state().extend_query_lifetime();
-        sleep(2);
+        // Wait out the real delivery lifetime. Only the background cleaner can remove this idle query.
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        Awaitility().timeout(1000 * 1000).until([&] { return query_ctx_mgr->get(query_id) == nullptr; });
         ASSERT_TRUE(query_ctx_mgr->get(query_id) == nullptr);
     }
 
