@@ -28,6 +28,7 @@ message ComputeResourcePB {
   enum Kind {
     UNSPECIFIED = 0;
     WAREHOUSE = 1;
+    reserved 2;
   }
   Kind kind = 1;
 

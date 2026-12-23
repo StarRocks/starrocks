@@ -81,6 +81,7 @@ message TablePB {
     CLOUD_NATIVE = 11;
     FILE = 12;
     CLOUD_NATIVE_MATERIALIZED_VIEW = 13;
+    reserved 14;
   }
   Kind kind = 1;
   TableCorePB core = 2;

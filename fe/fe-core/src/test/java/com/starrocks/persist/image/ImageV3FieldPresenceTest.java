@@ -60,6 +60,7 @@ import com.starrocks.persist.proto.StringMapPB;
 import com.starrocks.persist.proto.StructFieldPB;
 import com.starrocks.persist.proto.StructTypePB;
 import com.starrocks.persist.proto.TableFunctionPB;
+import com.starrocks.persist.proto.TablePB;
 import com.starrocks.persist.proto.TypePB;
 import com.starrocks.server.NodeMgr;
 import com.starrocks.system.Backend;
@@ -335,6 +336,12 @@ class ImageV3FieldPresenceTest {
         DiskInfo disk = DiskInfo.fromProto(DiskInfoPB.getDefaultInstance());
         assertFalse(disk.toProto().hasState());
         assertFalse(Frontend.fromProto(FrontendPB.getDefaultInstance()).toProto().hasRole());
+    }
+
+    @Test
+    void extensionKindNumbersAreReserved() {
+        assertTrue(TablePB.Kind.getDescriptor().isReservedNumber(14), "TablePB.Kind must reserve 14");
+        assertTrue(ComputeResourcePB.Kind.getDescriptor().isReservedNumber(2), "ComputeResourcePB.Kind must reserve 2");
     }
 
     @Test
