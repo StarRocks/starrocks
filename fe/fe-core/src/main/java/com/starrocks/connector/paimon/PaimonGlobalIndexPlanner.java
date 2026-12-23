@@ -18,9 +18,6 @@ import com.google.gson.JsonParser;
 import com.starrocks.catalog.PaimonTable;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
-import com.starrocks.connector.RemoteMetaSplit;
-import com.starrocks.connector.SerializedMetaSpec;
-import com.starrocks.connector.paimon.PaimonGlobalIndexRequest.PartitionBucket;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
@@ -78,14 +75,33 @@ public final class PaimonGlobalIndexPlanner {
     private record Candidate(ScalarOperator predicate, Map<Integer, DataField> fields) {
     }
 
-    private record DiscoveryContext(String tableLocation, long snapshotId, long schemaId, long schemaTimeMillis,
-                                    Snapshot snapshot, TableSchema snapshotSchema, boolean scannedAllIndexTypes,
-                                    List<IndexManifestEntry> indexEntries) {
+    record PartitionBucket(BinaryRow partition, int bucket) {
+        PartitionBucket {
+            partition = partition.copy();
+        }
     }
 
-    public static PaimonGlobalIndexRequest planRequest(FileStoreTable table, long snapshotId,
-                                                       PaimonVectorSearchQuery vectorQuery, ScalarOperator predicate,
-                                                       Map<Integer, String> columnNames) {
+    // Local to plan(). No snapshot, manifest or visibility data escapes into the child query.
+    record Selection(PaimonGlobalIndexRequest request, Snapshot snapshot, TableSchema snapshotSchema,
+                     List<IndexManifestEntry> entries, Map<PartitionBucket, List<Range>> visible) {
+    }
+
+    public static Metadata plan(FileStoreTable table, long snapshotId, PaimonVectorSearchQuery vectorQuery,
+                                ScalarOperator predicate, Map<Integer, String> columnNames, Runnable beforeCoverage) {
+        Selection selection = discover(table, snapshotId, vectorQuery, predicate, columnNames);
+        if (selection == null) {
+            return null;
+        }
+        var binding = new TableBinding(table.location().toString(), snapshotId, table.schema().id(),
+                table.schema().timeMillis());
+        selection.request().validateBinding(binding);
+        // Only eligible requests need caller policy checks and a child timeout covering shard planning.
+        beforeCoverage.run();
+        return buildPlan(table, binding, selection);
+    }
+
+    static Selection discover(FileStoreTable table, long snapshotId, PaimonVectorSearchQuery vectorQuery,
+                              ScalarOperator predicate, Map<Integer, String> columnNames) {
         // Fallback scans can read multiple branches and do not apply an external row-ID bitmap.
         if (table instanceof FallbackReadFileStoreTable || snapshotId < 0 || !eligible(table.schema())
                 || !"main".equals(CoreOptions.branch(table.options()))) {
@@ -154,7 +170,7 @@ public final class PaimonGlobalIndexPlanner {
                 : partition -> activePartitionFilters.stream().allMatch(filter -> filter.test(partition));
         boolean hasLumina = false;
         boolean scannedAllIndexTypes = !scalarCandidates.isEmpty();
-        List<IndexManifestEntry> discoveredEntries;
+        List<IndexManifestEntry> entries;
         Set<Integer> annBtreeIndexed = new HashSet<>();
         Set<Integer> tableBtreeIndexed = new HashSet<>();
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "PaimonGlobalIndex.DiscoverIndexes")) {
@@ -162,13 +178,12 @@ public final class PaimonGlobalIndexPlanner {
                 snapshot = table.snapshotManager().snapshot(snapshotId);
             }
             var handler = table.store().newIndexFileHandler();
-            List<IndexManifestEntry> entries = scannedAllIndexTypes
+            entries = scannedAllIndexTypes
                     ? handler.scan(snapshot, unused -> true)
                     : handler.scan(snapshot, "lumina");
-            discoveredEntries = List.copyOf(entries);
             Set<Integer> annUnsupportedScalar = new HashSet<>();
             Set<Integer> tableUnsupportedScalar = new HashSet<>();
-            for (IndexManifestEntry entry : discoveredEntries) {
+            for (IndexManifestEntry entry : entries) {
                 GlobalIndexMeta index = entry.indexFile().globalIndexMeta();
                 if (index == null) {
                     continue;
@@ -196,32 +211,23 @@ public final class PaimonGlobalIndexPlanner {
             annBtreeIndexed.removeAll(annUnsupportedScalar);
         }
 
-        String tableLocation = table.location().toString();
         if (canTryAnn && hasLumina
                 && annScalarBindings.values().stream().allMatch(field -> annBtreeIndexed.contains(field.id()))) {
-            PaimonGlobalIndexRequest.Builder builder = PaimonGlobalIndexRequest.builder(
-                    tableLocation, snapshotId, schema.id(), schema.timeMillis())
+            var builder = PaimonGlobalIndexRequest.builder()
                     .withVector(vectorField.id(), vectorField.name(), vectorQuery.metricType(),
                             vectorQuery.queryVector(), vectorQuery.k());
             if (!annScalarPredicates.isEmpty()) {
                 builder.withScalarPredicate(Utils.compoundAnd(annScalarPredicates), annScalarBindings);
             }
-            boolean partitionSelected = true;
-            if (activePartitionFilters != null) {
-                var visible = visibleAnnRanges(table, builder.build(), snapshot, snapshotSchema, activePartitionFilters);
-                partitionSelected = !visible.isEmpty();
-                if (partitionSelected) {
-                    // Adjacent data files in one bucket can be covered by a single ANN shard.
-                    visible.replaceAll((partition, ranges) -> mergeRanges(ranges));
-                    builder.withPartitionVisibleRanges(visible);
-                }
+            var request = builder.build();
+            if (activePartitionFilters == null) {
+                return new Selection(request, snapshot, snapshotSchema, entries, null);
             }
-            if (partitionSelected) {
-                PaimonGlobalIndexRequest planned = builder.build();
-                planned.attachDiscoveryContext(new DiscoveryContext(
-                        tableLocation, snapshotId, schema.id(), schema.timeMillis(), snapshot, snapshotSchema,
-                        scannedAllIndexTypes, discoveredEntries));
-                return planned;
+            var visible = visibleAnnRanges(table, request, snapshot, snapshotSchema, activePartitionFilters);
+            if (!visible.isEmpty()) {
+                // Adjacent data files in one bucket can be covered by a single ANN shard.
+                visible.replaceAll((partition, ranges) -> mergeRanges(ranges));
+                return new Selection(request, snapshot, snapshotSchema, entries, visible);
             }
         }
 
@@ -239,14 +245,8 @@ public final class PaimonGlobalIndexPlanner {
         if (supported.isEmpty()) {
             return null;
         }
-        PaimonGlobalIndexRequest planned = PaimonGlobalIndexRequest.builder(
-                tableLocation, snapshotId, schema.id(), schema.timeMillis())
-                .withScalarPredicate(Utils.compoundAnd(supported), bindings)
-                .build();
-        planned.attachDiscoveryContext(new DiscoveryContext(
-                tableLocation, snapshotId, schema.id(), schema.timeMillis(), snapshot, snapshotSchema,
-                scannedAllIndexTypes, discoveredEntries));
-        return planned;
+        var request = PaimonGlobalIndexRequest.builder().withScalarPredicate(Utils.compoundAnd(supported), bindings).build();
+        return new Selection(request, snapshot, snapshotSchema, entries, null);
     }
 
     private static boolean classifyAnnConjunct(
@@ -342,39 +342,16 @@ public final class PaimonGlobalIndexPlanner {
         return supportedKey(type) && type.getTypeRoot() != DataTypeRoot.CHAR;
     }
 
-    private static DiscoveryContext consumeDiscovery(FileStoreTable table, PaimonGlobalIndexRequest request,
-                                                     boolean requireAllIndexTypes) {
-        Object raw = request.discoveryContext();
-        request.attachDiscoveryContext(null);
-        if (raw instanceof DiscoveryContext discovery
-                && discovery.tableLocation().equals(table.location().toString())
-                && discovery.snapshotId() == request.getSnapshotId()
-                && request.matchesSchema(discovery.schemaId(), discovery.schemaTimeMillis())
-                && (!requireAllIndexTypes || discovery.scannedAllIndexTypes())) {
-            return discovery;
-        }
-        return null;
-    }
-
-    public static Metadata metadata(PaimonTable origin, PaimonGlobalIndexRequest request) {
-        if (!(origin.getNativeTable() instanceof FileStoreTable table)
-                || !request.getTablePath().equals(table.location().toString())
-                || !"main".equals(org.apache.paimon.CoreOptions.branch(table.options()))
-                || !request.matchesSchema(table.schema().id(), table.schema().timeMillis())) {
-            throw new IllegalArgumentException("Paimon Global Index table, branch or schema changed");
-        }
+    static Metadata buildPlan(FileStoreTable table, TableBinding binding, Selection selection) {
+        var request = selection.request();
         if (request.isAnn()) {
-            return annMetadata(table, request);
+            return annMetadata(table, binding, selection);
         }
         request.validatePredicate(table.schema());
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "PaimonGlobalIndex.ValidateCoverage")) {
-            DiscoveryContext discovery = consumeDiscovery(table, request, true);
-            Snapshot snapshot = discovery != null
-                    ? discovery.snapshot()
-                    : table.snapshotManager().snapshot(request.getSnapshotId());
-            TableSchema schema = discovery != null && discovery.snapshotSchema() != null
-                    ? discovery.snapshotSchema()
-                    : table.schemaManager().schema(snapshot.schemaId());
+            Snapshot snapshot = selection.snapshot();
+            TableSchema schema = selection.snapshotSchema() != null
+                    ? selection.snapshotSchema() : table.schemaManager().schema(snapshot.schemaId());
             Set<Integer> fields = request.getRequiredFieldIds();
             if (!eligible(schema) || !eligible(table.schema()) || !schema.idToFieldMap().keySet().containsAll(fields)
                     || !loadStableScalarFields(table, table.schema()).containsAll(fields)
@@ -385,10 +362,7 @@ public final class PaimonGlobalIndexPlanner {
             List<TPaimonGlobalIndexFile> files = new ArrayList<>();
             long fileMetadataBytes = 0;
             var handler = table.store().newIndexFileHandler();
-            List<IndexManifestEntry> entries = discovery != null
-                    ? discovery.indexEntries()
-                    : handler.scan(snapshot, unused -> true);
-            for (IndexManifestEntry entry : entries) {
+            for (IndexManifestEntry entry : selection.entries()) {
                 GlobalIndexMeta index = entry.indexFile().globalIndexMeta();
                 if (index == null || !fields.contains(index.indexFieldId())) {
                     continue;
@@ -445,9 +419,9 @@ public final class PaimonGlobalIndexPlanner {
             if (shards == null || shards.isEmpty() || shards.size() > MAX_SHARDS) {
                 throw new IllegalArgumentException("Unsupported Paimon Global Index shard count");
             }
-            long payloadBytes = request.estimatedPlanningBytes();
+            long payloadBytes = request.estimatedPlanningBytes(binding);
             long payloadBudget = PaimonGlobalIndexRequest.resultBudget() / 4;
-            List<RemoteMetaSplit> splits = new ArrayList<>();
+            List<Shard> shardsForScan = new ArrayList<>();
             for (int id = 0; id < shards.size(); id++) {
                 Range range = shards.get(id);
                 if (range.from < 0 || range.to == Long.MAX_VALUE) {
@@ -469,24 +443,20 @@ public final class PaimonGlobalIndexPlanner {
                 if (taskBytes > 1024 * 1024 || payloadBytes > payloadBudget) {
                     throw new IllegalArgumentException("Paimon Global Index task payload exceeds the planning budget");
                 }
-                splits.add(new Shard(id, range.from, range.to, bytes, request, List.copyOf(selected)));
+                shardsForScan.add(new Shard(id, range.from, range.to, bytes, selected));
             }
-            return new Metadata(request, List.copyOf(splits));
+            return new Metadata(binding, request, shardsForScan);
         }
     }
 
     private record AnnIndexFile(PartitionBucket partition, Range range, TPaimonGlobalIndexFile file) {
     }
 
-    private static Metadata annMetadata(FileStoreTable table, PaimonGlobalIndexRequest request) {
+    private static Metadata annMetadata(FileStoreTable table, TableBinding binding, Selection selection) {
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "PaimonGlobalIndex.AnnCoverage")) {
-            DiscoveryContext discovery = consumeDiscovery(table, request, request.hasScalarPredicate());
-            Snapshot snapshot = discovery != null
-                    ? discovery.snapshot()
-                    : table.snapshotManager().snapshot(request.getSnapshotId());
-            TableSchema snapshotSchema = discovery != null && discovery.snapshotSchema() != null
-                    ? discovery.snapshotSchema()
-                    : table.schemaManager().schema(snapshot.schemaId());
+            var request = selection.request();
+            TableSchema snapshotSchema = selection.snapshotSchema() != null
+                    ? selection.snapshotSchema() : table.schemaManager().schema(selection.snapshot().schemaId());
             if (table instanceof FallbackReadFileStoreTable || !annEligible(table.schema()) || !annEligible(snapshotSchema)) {
                 throw new IllegalArgumentException("Paimon ANN requires a row-tracked append-only Data Evolution snapshot");
             }
@@ -502,7 +472,7 @@ public final class PaimonGlobalIndexPlanner {
                     throw new IllegalArgumentException("Paimon filtered ANN has incompatible scalar schema");
                 }
             }
-            return annShards(table, request, snapshot, snapshotSchema, discovery);
+            return annShards(table, binding, selection, snapshotSchema);
         }
     }
 
@@ -556,11 +526,27 @@ public final class PaimonGlobalIndexPlanner {
         return visible;
     }
 
-    private static Metadata annShards(FileStoreTable table, PaimonGlobalIndexRequest request, Snapshot snapshot,
-                                      TableSchema snapshotSchema, DiscoveryContext discovery) {
+    static long partitionPlanningBytes(Map<PartitionBucket, List<Range>> visible) {
+        long bytes = 0;
+        int count = 0;
+        for (var entry : visible.entrySet()) {
+            List<Range> ranges = entry.getValue();
+            if (ranges.isEmpty() || ranges.size() > MAX_SHARDS - count) {
+                throw new IllegalArgumentException("Invalid Paimon ANN partition range count");
+            }
+            count += ranges.size();
+            bytes += 128L + entry.getKey().partition().getSizeInBytes() + 32L * ranges.size();
+        }
+        return bytes;
+    }
+
+    private static Metadata annShards(FileStoreTable table, TableBinding binding, Selection selection,
+                                      TableSchema snapshotSchema) {
+        var request = selection.request();
         var vector = request.getVector();
         var handler = table.store().newIndexFileHandler();
-        Map<PartitionBucket, List<Range>> visible = request.getPartitionVisibleRanges();
+        Map<PartitionBucket, List<Range>> visible = selection.visible();
+        long partitionBytes = visible == null ? 0 : partitionPlanningBytes(visible);
         List<Range> partitionRanges = visible == null ? null
                 : mergeRanges(visible.values().stream().flatMap(List::stream).toList());
         Map<PartitionBucket, List<Range>> rangesByPartition = new HashMap<>();
@@ -570,12 +556,7 @@ public final class PaimonGlobalIndexPlanner {
         Set<String> paths = new HashSet<>();
         long vectorDescriptorBytes = 0;
         long transportBudget = PaimonGlobalIndexRequest.resultBudget() / 4;
-        List<IndexManifestEntry> scannedEntries = discovery != null
-                ? discovery.indexEntries()
-                : (request.hasScalarPredicate()
-                        ? handler.scan(snapshot, unused -> true)
-                        : handler.scan(snapshot, "lumina"));
-        for (IndexManifestEntry entry : scannedEntries) {
+        for (IndexManifestEntry entry : selection.entries()) {
             GlobalIndexMeta index = entry.indexFile().globalIndexMeta();
             if (index == null) {
                 continue;
@@ -640,7 +621,7 @@ public final class PaimonGlobalIndexPlanner {
             throw new IllegalArgumentException("Paimon partition filter does not match complete ANN shards");
         }
         if (visible == null) {
-            visible = visibleAnnRanges(table, request, snapshot, snapshotSchema, null);
+            visible = visibleAnnRanges(table, request, selection.snapshot(), snapshotSchema, null);
         }
         if (visible.isEmpty() || !visible.keySet().equals(rangesByPartition.keySet())
                 || visible.entrySet().stream().anyMatch(entry ->
@@ -654,9 +635,9 @@ public final class PaimonGlobalIndexPlanner {
                         rangesByPartition.keySet())
                 : Map.of();
         files.sort(Comparator.comparingLong(file -> file.range().from));
-        long totalTaskBytes = request.estimatedPlanningBytes();
+        long totalTaskBytes = request.estimatedPlanningBytes(binding) + partitionBytes;
         long totalResultBytes = 0;
-        List<RemoteMetaSplit> splits = new ArrayList<>(files.size());
+        List<Shard> shardsForScan = new ArrayList<>(files.size());
         for (AnnIndexFile vectorFile : files) {
             Range range = vectorFile.range();
             List<TPaimonGlobalIndexFile> selected = new ArrayList<>();
@@ -676,9 +657,9 @@ public final class PaimonGlobalIndexPlanner {
             if (taskBytes > 1024 * 1024 || totalTaskBytes > transportBudget || totalResultBytes > transportBudget) {
                 throw new IllegalArgumentException("Paimon ANN shard payload exceeds the planning budget");
             }
-            splits.add(new Shard(splits.size(), range.from, range.to, bytes, request, List.copyOf(selected)));
+            shardsForScan.add(new Shard(shardsForScan.size(), range.from, range.to, bytes, selected));
         }
-        return new Metadata(request, List.copyOf(splits));
+        return new Metadata(binding, request, shardsForScan);
     }
 
     private static Map<PartitionBucket, List<TPaimonGlobalIndexFile>> annScalarFiles(
@@ -787,37 +768,52 @@ public final class PaimonGlobalIndexPlanner {
         }
     }
 
-    public record Metadata(PaimonGlobalIndexRequest request, List<RemoteMetaSplit> splits) implements SerializedMetaSpec {
-        @Override
-        public String getTable() {
-            return request.getTablePath();
+    public record TableBinding(String tablePath, long snapshotId, long schemaId, long schemaTimeMillis) {
+        public TableBinding {
+            if (tablePath == null || tablePath.isBlank() || snapshotId < 0 || schemaId < 0 || schemaTimeMillis < 0) {
+                throw new IllegalArgumentException("Invalid Paimon Global Index table binding");
+            }
         }
 
-        @Override
-        public List<RemoteMetaSplit> getSplits() {
-            return splits;
+        public void validate(PaimonTable origin) {
+            // A concurrent commit may advance the latest snapshot. Always execute the pinned one.
+            if (!(origin.getNativeTable() instanceof FileStoreTable table)
+                    || !tablePath.equals(table.location().toString())
+                    || !"main".equals(CoreOptions.branch(table.options()))
+                    || schemaId != table.schema().id() || schemaTimeMillis != table.schema().timeMillis()) {
+                throw new IllegalArgumentException("Paimon Global Index table, branch or schema changed");
+            }
         }
     }
 
-    public record Shard(int id, long from, long to, long bytes, PaimonGlobalIndexRequest request,
-                        List<TPaimonGlobalIndexFile> files) implements RemoteMetaSplit {
-        @Override
-        public String getSerializeSplit() {
-            throw new UnsupportedOperationException("Paimon Global Index shards use typed scan ranges");
-        }
-
-        @Override
-        public long length() {
-            return bytes;
-        }
-
-        @Override
-        public String path() {
-            if (request.isAnn() && files != null && !files.isEmpty()
-                    && files.get(0).isSetPath() && !files.get(0).getPath().isEmpty()) {
-                return files.get(0).getPath();
+    public record Metadata(TableBinding binding, PaimonGlobalIndexRequest request, List<Shard> shards) {
+        public Metadata {
+            Objects.requireNonNull(binding, "binding");
+            Objects.requireNonNull(request, "request");
+            shards = List.copyOf(shards);
+            if (shards.isEmpty() || shards.size() > MAX_SHARDS) {
+                throw new IllegalArgumentException("Invalid Paimon Global Index shard count");
             }
-            return request.getTablePath() + "/#global-index-range/" + from + "-" + to;
+            for (int i = 0; i < shards.size(); i++) {
+                if (shards.get(i).id() != i) {
+                    throw new IllegalArgumentException("Unexpected Paimon Global Index shard ID");
+                }
+            }
+        }
+    }
+
+    public record Shard(int id, long from, long to, long bytes, List<TPaimonGlobalIndexFile> files) {
+        public Shard {
+            if (from < 0 || to < from || to == Long.MAX_VALUE) {
+                throw new IllegalArgumentException("Invalid Paimon Global Index row ID range");
+            }
+            files = files.stream().map(TPaimonGlobalIndexFile::deepCopy).toList();
+        }
+
+        // The scheduler owns its mutable Thrift descriptors, never the planned instances.
+        @Override
+        public List<TPaimonGlobalIndexFile> files() {
+            return files.stream().map(TPaimonGlobalIndexFile::deepCopy).toList();
         }
     }
 
