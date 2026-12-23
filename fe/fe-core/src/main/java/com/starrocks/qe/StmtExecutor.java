@@ -1216,11 +1216,11 @@ public class StmtExecutor {
                         ExecuteExceptionHandler.handle(e, retryContext);
                         // sync lastExecPlan in case rebuildExecPlan produced a new plan
                         lastExecPlan = retryContext.getExecPlan();
-                        // Two things make a retry unsafe. Results already on the wire (isSend), and a
+                        // Two things make a retry unsafe. Results already on the wire (hasSentRows), and a
                         // cancellation that has reached this statement: KILL QUERY or a closed client
                         // sets `cancelled`, and without this check a retryable failure recorded before
                         // the KILL would still start a whole new execution of a query someone stopped.
-                        if (!context.getMysqlChannel().isSend() && !isCancelled()) {
+                        if (!hasSentRows() && !isCancelled()) {
                             String originStmt;
                             if (parsedStmt.getOrigStmt() != null) {
                                 originStmt = parsedStmt.getOrigStmt().originStmt;
@@ -1528,6 +1528,10 @@ public class StmtExecutor {
                     .addAICompletionTokens(ai.completionTokens, ai.completionUsageCount)
                     .addAITotalTokens(ai.totalTokens, ai.totalUsageCount);
         }
+    }
+
+    private boolean hasSentRows() {
+        return httpResultSender != null ? httpResultSender.hasSentRows() : context.getMysqlChannel().isSend();
     }
 
     private void clearQueryScopeHintContext() {
@@ -2200,6 +2204,10 @@ public class StmtExecutor {
         RowBatch batch = null;
         if (context instanceof HttpConnectContext) {
             batch = httpResultSender.sendQueryResult(coord, execPlan, parsedStmt.getOrigStmt().getOrigStmt());
+            if (batch.getStatus() != null && batch.getInternalErrorCode() != null) {
+                processQueryStatisticsFromResult(batch, execPlan, isOutfileQuery);
+                throw new StarRocksException(batch.getInternalErrorCode(), batch.getStatus().getErrorMsg());
+            }
         } else {
             final boolean isArrowFlight = context.isArrowFlightSql() && deploymentFinished != null;
             if (isArrowFlight && !isExplainAnalyze && !isOutfileQuery) {
