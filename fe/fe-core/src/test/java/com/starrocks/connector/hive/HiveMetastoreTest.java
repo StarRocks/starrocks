@@ -661,10 +661,6 @@ public class HiveMetastoreTest {
             return res;
         }
 
-        public List<Partition> getPartitionsByFilter(String dbName, String tableName, String filter) {
-            return getPartitionsByFilter(dbName, tableName, filter, (short) -1);
-        }
-
         public List<Partition> getPartitionsByFilter(
                 String dbName, String tableName, String filter, short maxParts) {
             List<Partition> all = getPartitionsByNames(dbName, tableName, Lists.newArrayList("col1=1", "col1=2"));

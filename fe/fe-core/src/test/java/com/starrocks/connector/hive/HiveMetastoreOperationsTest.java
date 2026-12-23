@@ -140,26 +140,26 @@ public class HiveMetastoreOperationsTest {
     public void testGetPartitionKeysByFilterOnlyForHms() {
         // Default config is false (opt-in)
         Assertions.assertFalse(com.starrocks.common.Config.enable_hms_partition_filter_pushdown);
-        Assertions.assertTrue(hmsOps.getPartitionKeysByFilter("db1", "table1", "col1 = \"1\"").isEmpty());
 
-        boolean prevEnabled = com.starrocks.common.Config.enable_hms_partition_filter_pushdown;
-        try {
-            com.starrocks.common.Config.enable_hms_partition_filter_pushdown = true;
-            Optional<List<String>> partitionNames =
-                    hmsOps.getPartitionKeysByFilter("db1", "table1", "col1 = \"1\"");
+        Optional<List<String>> partitionNames =
+                hmsOps.getPartitionKeysByFilter("db1", "table1", "col1 = \"1\"", 100);
 
-            Assertions.assertTrue(partitionNames.isPresent());
-            Assertions.assertEquals(2, partitionNames.get().size());
-            Assertions.assertTrue(partitionNames.get().contains("col1=1"));
-            Assertions.assertTrue(partitionNames.get().contains("col1=2"));
+        Assertions.assertTrue(partitionNames.isPresent());
+        Assertions.assertEquals(2, partitionNames.get().size());
+        Assertions.assertTrue(partitionNames.get().contains("col1=1"));
+        Assertions.assertTrue(partitionNames.get().contains("col1=2"));
 
-            HiveMetastoreOperations glueOps = new HiveMetastoreOperations(
-                    cachingHiveMetastore, true, new Configuration(), MetastoreType.GLUE, "hive_catalog");
-            Assertions.assertTrue(glueOps.getPartitionKeysByFilter(
-                    "db1", "table1", "col1 = \"1\"").isEmpty());
-        } finally {
-            com.starrocks.common.Config.enable_hms_partition_filter_pushdown = prevEnabled;
-        }
+        HiveMetastoreOperations glueOps = new HiveMetastoreOperations(
+                cachingHiveMetastore, true, new Configuration(), MetastoreType.GLUE, "hive_catalog");
+        Assertions.assertTrue(glueOps.getPartitionKeysByFilter(
+                "db1", "table1", "col1 = \"1\"", 100).isEmpty());
+
+        String shortFilter = "col1 = \"1\"";
+        Assertions.assertEquals(shortFilter, HiveMetastoreOperations.abbreviateFilter(shortFilter));
+        String longFilter = "a".repeat(300);
+        String abbreviated = HiveMetastoreOperations.abbreviateFilter(longFilter);
+        Assertions.assertTrue(abbreviated.startsWith("a".repeat(256)));
+        Assertions.assertTrue(abbreviated.contains("len=300"));
     }
 
     @Test

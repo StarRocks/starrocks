@@ -378,6 +378,7 @@ public class OptExternalPartitionPruner {
                             .listPartitionNames(table.getCatalogName(), table.getCatalogDBName(),
                                     table.getCatalogTableName(), ConnectorMetadataRequestContext.DEFAULT);
                 }
+                operator.getScanOperatorPredicates().setPartitionNamesPreFiltered(partitionNamesFiltered);
 
                 // For the query dump, capture the FULL (unfiltered) partition name list so replay can
                 // reproduce the true denominator in partitions=X/Y. The list used for pruning above may

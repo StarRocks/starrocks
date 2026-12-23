@@ -14,6 +14,7 @@
 
 package com.starrocks.sql.optimizer.rewrite;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableSet;
 import com.starrocks.catalog.Column;
 import com.starrocks.sql.ast.expression.BinaryType;
@@ -25,7 +26,10 @@ import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.type.ScalarType;
 import com.starrocks.type.Type;
+import com.starrocks.type.TypeFactory;
+import org.apache.hadoop.hive.common.FileUtils;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -94,11 +98,6 @@ public final class HivePartitionFilterConverter {
     private HivePartitionFilterConverter() {
     }
 
-    public static Optional<String> convert(LogicalScanOperator operator, List<Column> partitionColumns,
-                                           ScalarOperator predicate) {
-        return convertWithConjuncts(operator, partitionColumns, predicate).map(ConversionResult::getExpression);
-    }
-
     static Optional<ConversionResult> convertWithConjuncts(LogicalScanOperator operator, List<Column> partitionColumns,
                                                            ScalarOperator predicate) {
         if (predicate == null || partitionColumns.isEmpty()) {
@@ -117,6 +116,7 @@ public final class HivePartitionFilterConverter {
         return convertTopLevel(predicate, partitionColumnMap);
     }
 
+    @VisibleForTesting
     static Optional<String> convert(ScalarOperator predicate, Map<ColumnRefOperator, Column> partitionColumnMap) {
         return convertTopLevel(predicate, partitionColumnMap).map(ConversionResult::getExpression);
     }
@@ -278,7 +278,7 @@ public final class HivePartitionFilterConverter {
     }
 
     private static boolean isSupportedPartitionColumn(Column column) {
-        if (column == null || !column.getType().isStringType()) {
+        if (column == null || !isHiveStringType(column.getType())) {
             return false;
         }
         String name = column.getName();
@@ -286,8 +286,18 @@ public final class HivePartitionFilterConverter {
                 && !HIVE_FILTER_RESERVED_KEYWORDS.contains(name.toLowerCase(Locale.ROOT));
     }
 
+    // HMS get_partitions_by_filter (both DirectSQL and JDO) strictly accepts Hive STRING partition columns,
+    // rejecting CHAR(n) and bounded VARCHAR(n) with MetaException. In ColumnTypeConverter#fromHiveType,
+    // Hive STRING maps to VarcharType(CATALOG_MAX_VARCHAR_LENGTH), while Hive VARCHAR(n) (n <= 65535) maps to
+    // VarcharType(min(n * 4, CATALOG_MAX_VARCHAR_LENGTH)) (<= 262140) and CHAR(n) maps to CharType(n).
+    private static boolean isHiveStringType(Type type) {
+        return type != null && type.isVarchar()
+                && (type.isWildcardVarchar()
+                || ((ScalarType) type).getLength() >= TypeFactory.CATALOG_MAX_VARCHAR_LENGTH);
+    }
+
     private static Optional<String> formatStringLiteral(Type partitionType, ConstantOperator constant) {
-        if (!partitionType.isStringType()
+        if (!isHiveStringType(partitionType)
                 || !constant.getType().isStringType()
                 || !(constant.getValue() instanceof String)) {
             return Optional.empty();
@@ -296,21 +306,13 @@ public final class HivePartitionFilterConverter {
     }
 
     private static Optional<String> quoteStringLiteral(String value) {
-        // HMS filter literals treat backslashes as escape characters (with inconsistent unescaping
-        // across DirectSQL and JDO) and cannot safely embed raw newlines or NUL bytes. Declining
-        // pushdown falls back to FE ListPartitionPruner without risking silently dropped partitions.
-        for (int i = 0; i < value.length(); i++) {
-            char ch = value.charAt(i);
-            if (ch == '\\' || ch == '\r' || ch == '\n' || ch == '\0') {
-                return Optional.empty();
-            }
+        // Decline empty strings and any literal containing characters escaped by Hive's FileUtils#escapePathName
+        // (control chars, quotes, backslashes, and partition-path delimiters such as '/', ':', '=', '%', '#').
+        // This guarantees identical matching across HMS DirectSQL (raw PART_KEY_VAL) and JDO (escaped PART_NAME)
+        // paths without risking silently dropped partitions.
+        if (value.isEmpty() || !value.equals(FileUtils.escapePathName(value))) {
+            return Optional.empty();
         }
-        if (value.indexOf('"') < 0) {
-            return Optional.of("\"" + value + "\"");
-        }
-        if (value.indexOf('\'') < 0) {
-            return Optional.of("'" + value + "'");
-        }
-        return Optional.empty();
+        return Optional.of("\"" + value + "\"");
     }
 }

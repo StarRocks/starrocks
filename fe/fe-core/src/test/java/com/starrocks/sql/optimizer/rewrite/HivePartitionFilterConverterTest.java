@@ -25,6 +25,8 @@ import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.Type;
+import com.starrocks.type.TypeFactory;
 import com.starrocks.type.VarcharType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -46,6 +48,16 @@ public class HivePartitionFilterConverterTest {
     private final ColumnRefOperator keywordAndRef = new ColumnRefOperator(8, VarcharType.VARCHAR, "and", true);
     private final ColumnRefOperator keywordUpperOrRef = new ColumnRefOperator(9, VarcharType.VARCHAR, "OR", true);
     private final ColumnRefOperator keywordStructRef = new ColumnRefOperator(10, VarcharType.VARCHAR, "Struct", true);
+    private final Type hiveStringType = TypeFactory.createDefaultCatalogString();
+    private final Type charPartType = TypeFactory.createCharType(10);
+    private final Type boundedVarcharPartType = TypeFactory.createVarcharType(64);
+    private final Type maxHiveVarcharPartType = TypeFactory.createVarcharType(65535 * 4);
+    private final ColumnRefOperator catalogStringRef = new ColumnRefOperator(11, hiveStringType, "p_str", true);
+    private final ColumnRefOperator charPartRef = new ColumnRefOperator(12, charPartType, "p_char", true);
+    private final ColumnRefOperator boundedVarcharRef =
+            new ColumnRefOperator(13, boundedVarcharPartType, "p_varchar", true);
+    private final ColumnRefOperator maxHiveVarcharRef =
+            new ColumnRefOperator(14, maxHiveVarcharPartType, "p_varchar_max", true);
 
     private final Map<ColumnRefOperator, Column> partitionColumns = ImmutableMap.<ColumnRefOperator, Column>builder()
             .put(dateStrRef, new Column("s_date", VarcharType.VARCHAR))
@@ -57,6 +69,10 @@ public class HivePartitionFilterConverterTest {
             .put(keywordAndRef, new Column("and", VarcharType.VARCHAR))
             .put(keywordUpperOrRef, new Column("OR", VarcharType.VARCHAR))
             .put(keywordStructRef, new Column("Struct", VarcharType.VARCHAR))
+            .put(catalogStringRef, new Column("p_str", hiveStringType))
+            .put(charPartRef, new Column("p_char", charPartType))
+            .put(boundedVarcharRef, new Column("p_varchar", boundedVarcharPartType))
+            .put(maxHiveVarcharRef, new Column("p_varchar_max", maxHiveVarcharPartType))
             .build();
 
     @Test
@@ -100,6 +116,28 @@ public class HivePartitionFilterConverterTest {
                 partitionColumns).isEmpty());
         Assertions.assertTrue(HivePartitionFilterConverter.convert(
                 BinaryPredicateOperator.lt(dateStrRef, ConstantOperator.createVarchar("2026-05-26")),
+                partitionColumns).isEmpty());
+
+        // Hive STRING (VarcharType(CATALOG_MAX_VARCHAR_LENGTH)) is accepted
+        Assertions.assertEquals(
+                Optional.of("p_str = \"2026-05-25\""),
+                HivePartitionFilterConverter.convert(
+                        BinaryPredicateOperator.eq(catalogStringRef, ConstantOperator.createVarchar("2026-05-25")),
+                        partitionColumns));
+
+        // Hive CHAR(n) and bounded VARCHAR(n) partition columns are rejected (HMS only accepts STRING)
+        Assertions.assertTrue(HivePartitionFilterConverter.convert(
+                BinaryPredicateOperator.eq(charPartRef, ConstantOperator.createVarchar("abc")),
+                partitionColumns).isEmpty());
+        Assertions.assertTrue(HivePartitionFilterConverter.convert(
+                new InPredicateOperator(false, charPartRef,
+                        ConstantOperator.createVarchar("a"), ConstantOperator.createVarchar("b")),
+                partitionColumns).isEmpty());
+        Assertions.assertTrue(HivePartitionFilterConverter.convert(
+                BinaryPredicateOperator.eq(boundedVarcharRef, ConstantOperator.createVarchar("abc")),
+                partitionColumns).isEmpty());
+        Assertions.assertTrue(HivePartitionFilterConverter.convert(
+                BinaryPredicateOperator.eq(maxHiveVarcharRef, ConstantOperator.createVarchar("abc")),
                 partitionColumns).isEmpty());
 
         // INT and DATE partition columns are excluded
@@ -252,31 +290,33 @@ public class HivePartitionFilterConverterTest {
 
     @Test
     public void testStringLiteralQuotingAndEscapeRejection() {
-        // Double quote inside literal falls back to single-quoted HMS literal
+        // Safe non-ASCII and space literals convert cleanly
         Assertions.assertEquals(
-                Optional.of("b_event = 'say \"hi\"'"),
+                Optional.of("b_event = \"us-east-1 prod\""),
                 HivePartitionFilterConverter.convert(
-                        BinaryPredicateOperator.eq(eventStrRef, ConstantOperator.createVarchar("say \"hi\"")),
+                        BinaryPredicateOperator.eq(eventStrRef, ConstantOperator.createVarchar("us-east-1 prod")),
+                        partitionColumns));
+        Assertions.assertEquals(
+                Optional.of("b_event = \"中文\""),
+                HivePartitionFilterConverter.convert(
+                        BinaryPredicateOperator.eq(eventStrRef, ConstantOperator.createVarchar("中文")),
                         partitionColumns));
 
-        // Literal containing both single and double quotes is declined
-        Assertions.assertTrue(HivePartitionFilterConverter.convert(
-                BinaryPredicateOperator.eq(eventStrRef, ConstantOperator.createVarchar("a\"b'c")),
-                partitionColumns).isEmpty());
+        // Empty strings, quotes, backslashes, control chars, and Hive partition-path escape characters
+        // (escaped differently on DirectSQL vs JDO paths) are declined
+        for (String unsafe : List.of("", "say \"hi\"", "it's", "a\"b'c", "2026-05-25\\", "line1\nline2",
+                "a/b", "a:b", "a=b", "a%b", "a#b", "a*b", "a?b", "a[0]", "a{1}")) {
+            Assertions.assertTrue(HivePartitionFilterConverter.convert(
+                    BinaryPredicateOperator.eq(eventStrRef, ConstantOperator.createVarchar(unsafe)),
+                    partitionColumns).isEmpty(), "Expected unsafe literal to be declined: " + unsafe);
+        }
 
-        // Backslash and control-char literals are declined (and reject an entire IN or OR, but allow partial AND)
         ScalarOperator backslashEq = BinaryPredicateOperator.eq(
                 dateStrRef, ConstantOperator.createVarchar("2026-05-25\\"));
-        Assertions.assertTrue(HivePartitionFilterConverter.convert(backslashEq, partitionColumns).isEmpty());
-
-        Assertions.assertTrue(HivePartitionFilterConverter.convert(
-                BinaryPredicateOperator.eq(dateStrRef, ConstantOperator.createVarchar("line1\nline2")),
-                partitionColumns).isEmpty());
-
         Assertions.assertTrue(HivePartitionFilterConverter.convert(
                 new InPredicateOperator(false, dateStrRef,
                         ConstantOperator.createVarchar("2026-05-25"),
-                        ConstantOperator.createVarchar("2026-05-26\\")),
+                        ConstantOperator.createVarchar("2026-05-26/01")),
                 partitionColumns).isEmpty());
 
         ScalarOperator safeEq = BinaryPredicateOperator.eq(

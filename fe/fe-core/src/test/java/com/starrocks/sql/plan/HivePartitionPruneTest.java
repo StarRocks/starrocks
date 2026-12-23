@@ -19,14 +19,25 @@ import com.starrocks.catalog.PartitionKey;
 import com.starrocks.common.DdlException;
 import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.MockedMetadataMgr;
+import com.starrocks.connector.PartitionUtil;
 import com.starrocks.connector.hive.MockedHiveMetadata;
+import com.starrocks.datacache.DataCachePopulateMode;
 import com.starrocks.planner.HdfsScanNode;
 import com.starrocks.planner.ScanNode;
+import com.starrocks.qe.SessionVariable;
+import com.starrocks.qe.StmtExecutor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
+import com.starrocks.sql.ast.QueryRelation;
+import com.starrocks.sql.ast.QueryStatement;
+import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.InPredicate;
+import com.starrocks.sql.ast.expression.SlotRef;
+import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.operator.ScanOperatorPredicates;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHiveScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
@@ -238,6 +249,9 @@ public class HivePartitionPruneTest extends ConnectorPlanTestBase {
                     throw new RuntimeException("HMS filter RPC not supported");
                 }
                 if ("lineitem_mul_par3".equals(tableName)) {
+                    if (filter.contains("1999-01-01")) {
+                        return Optional.of(List.of());
+                    }
                     if (filter.contains("__HIVE_DEFAULT_PARTITION__")) {
                         return Optional.of(List.of("l_shipdate=__HIVE_DEFAULT_PARTITION__/l_orderkey=1"));
                     }
@@ -334,7 +348,67 @@ public class HivePartitionPruneTest extends ConnectorPlanTestBase {
                     nullPartScan.getScanOperatorPredicates().getInexactPruningPartitionConjuncts().isEmpty());
             Assertions.assertTrue(sawNullStatsPartitionKeys[0]);
 
-            // 7. Exception during connector listPartitionNamesByFilter is caught by MetadataMgr and falls back cleanly
+            // 7. DataCache auto populate stays enabled for selective pushed-down scans matching >= 2 partitions
+            SessionVariable sv = connectContext.getSessionVariable();
+            boolean prevScanCache = sv.isEnableScanDataCache();
+            boolean prevPopulateCache = sv.isEnablePopulateDataCache();
+            DataCachePopulateMode prevPopulateMode = sv.getDataCachePopulateMode();
+            boolean prevStatsJob = connectContext.isStatisticsJob();
+            StmtExecutor prevExecutor = connectContext.getExecutor();
+            try {
+                connectContext.setStatisticsContext(false);
+                sv.setEnableScanDataCache(true);
+                sv.setEnablePopulateDataCache(true);
+                sv.setDataCachePopulateMode(DataCachePopulateMode.AUTO.modeName());
+                connectContext.setExecutor(new StmtExecutor(connectContext, new QueryStatement(new QueryRelation() {
+                    @Override
+                    public List<Expr> getOutputExpression() {
+                        return List.of();
+                    }
+                })));
+                pushedFilter.set(null);
+                ExecPlan selectiveCachePlan = getExecPlan(
+                        "select l_partkey from lineitem_mul_par3 where l_shipdate in ('1998-01-01', '1998-01-02')");
+                PhysicalHiveScanOperator selectiveScan = hiveScan(selectiveCachePlan.getPhysicalPlan(), new double[1]);
+                Assertions.assertNotNull(selectiveScan);
+                ScanOperatorPredicates preds = selectiveScan.getScanOperatorPredicates();
+                Assertions.assertTrue(preds.isPartitionNamesPreFiltered());
+                ScanOperatorPredicates clonedPreds = preds.clone();
+                Assertions.assertEquals(preds, clonedPreds);
+                Assertions.assertEquals(preds.hashCode(), clonedPreds.hashCode());
+                clonedPreds.clear();
+                Assertions.assertFalse(clonedPreds.isPartitionNamesPreFiltered());
+                Assertions.assertNotEquals(preds, clonedPreds);
+                assertVerbosePlanContains(
+                        "select l_partkey from lineitem_mul_par3 where l_shipdate in ('1998-01-01', '1998-01-02')",
+                        "dataCacheOptions={populate: true}");
+                assertVerbosePlanContains(
+                        "select l_partkey from lineitem_mul_par3",
+                        "dataCacheOptions={populate: false}");
+            } finally {
+                connectContext.setStatisticsContext(prevStatsJob);
+                sv.setEnableScanDataCache(prevScanCache);
+                sv.setEnablePopulateDataCache(prevPopulateCache);
+                sv.setDataCachePopulateMode(prevPopulateMode.modeName());
+                connectContext.setExecutor(prevExecutor);
+            }
+
+            // 8. PartitionUtil#getFilteredPartitionKeys returns an empty list (instead of failing on
+            // noEvalPartitionConjuncts) when HMS filter pushdown matches 0 partitions
+            pushedFilter.set(null);
+            com.starrocks.catalog.Table hiveTable = metadataMgr.getTable(
+                    connectContext, MockedHiveMetadata.MOCKED_HIVE_CATALOG_NAME, "partitioned_db", "lineitem_mul_par3");
+            Expr emptyInFilter = new InPredicate(
+                    new SlotRef((com.starrocks.catalog.TableName) null, "l_shipdate"),
+                    List.of(new StringLiteral("1999-01-01"), new StringLiteral("1999-01-02")),
+                    false);
+            List<PartitionKey> emptyFilteredKeys =
+                    PartitionUtil.getFilteredPartitionKeys(connectContext, hiveTable, emptyInFilter);
+            Assertions.assertTrue(emptyFilteredKeys.isEmpty());
+            Assertions.assertEquals("(l_shipdate = \"1999-01-01\" or l_shipdate = \"1999-01-02\")",
+                    pushedFilter.get());
+
+            // 9. Exception during connector listPartitionNamesByFilter is caught by MetadataMgr and falls back cleanly
             pushedFilter.set(null);
             throwOnFilter[0] = true;
             String fallbackPlan = getFragmentPlan(

@@ -172,8 +172,11 @@ public class HiveMetastore implements IHiveMetastore {
         List<org.apache.hadoop.hive.metastore.api.Partition> hivePartitions =
                 client.getPartitionsByFilter(dbName, tableName, filter, requestMaxParts);
         if (effectiveLimit > 0 && hivePartitions.size() > effectiveLimit) {
-            LOG.info("HMS partition filter [{}] on [{}.{}] matched more than {} partitions, " +
-                    "falling back to listPartitionNames", filter, dbName, tableName, effectiveLimit);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("HMS partition filter [{}] on [{}.{}] matched more than {} partitions, " +
+                                "falling back to listPartitionNames",
+                        HiveMetastoreOperations.abbreviateFilter(filter), dbName, tableName, effectiveLimit);
+            }
             return Optional.empty();
         }
         Map<String, Partition> result = Maps.newLinkedHashMapWithExpectedSize(hivePartitions.size());

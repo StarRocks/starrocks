@@ -183,6 +183,12 @@ public class DataCachePopulateRewriteRule implements TreeRewriteRule {
                 // For the above cases, there is no need to check here.
                 return false;
             }
+            if (scanOperatorPredicates.isPartitionNamesPreFiltered()) {
+                // idToPartitionKey only holds a metastore pre-filtered subset of partitions
+                // (from listPartitionNamesByValue or listPartitionNamesByFilter), so selecting all
+                // of them does not imply a full-partition scan of the table.
+                return false;
+            }
             if (scanOperatorPredicates.getIdToPartitionKey().size() <= 1) {
                 // for none-partition table, it has one partition id
                 return false;

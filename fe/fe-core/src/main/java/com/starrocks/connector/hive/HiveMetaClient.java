@@ -278,10 +278,6 @@ public class HiveMetaClient {
         }
     }
 
-    public List<Partition> getPartitionsByFilter(String dbName, String tableName, String filter) {
-        return getPartitionsByFilter(dbName, tableName, filter, (short) -1);
-    }
-
     public List<Partition> getPartitionsByFilter(String dbName, String tableName, String filter, short maxParts) {
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "HMS.listPartitionsByFilter")) {
             return callRPC("listPartitionsByFilter",

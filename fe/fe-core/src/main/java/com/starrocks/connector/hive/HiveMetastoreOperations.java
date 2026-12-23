@@ -21,7 +21,6 @@ import com.starrocks.catalog.Database;
 import com.starrocks.catalog.HiveTable;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.Table;
-import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.MetaNotFoundException;
 import com.starrocks.common.util.concurrent.lock.BlockingCallValidator;
@@ -296,14 +295,6 @@ public class HiveMetastoreOperations {
         return metastore.getPartitionKeysByValue(dbName, tableName, partitionValues);
     }
 
-    public Optional<List<String>> getPartitionKeysByFilter(String dbName, String tableName, String filter) {
-        if (!Config.enable_hms_partition_filter_pushdown) {
-            return Optional.empty();
-        }
-        return getPartitionKeysByFilter(
-                dbName, tableName, filter, Config.hms_partition_filter_pushdown_max_partitions);
-    }
-
     public Optional<List<String>> getPartitionKeysByFilter(String dbName, String tableName, String filter,
                                                            int maxPartitions) {
         if (metastoreType != MetastoreType.HMS || maxPartitions == 0) {
@@ -322,9 +313,17 @@ public class HiveMetastoreOperations {
                     .map(partitions -> new ArrayList<>(partitions.keySet()));
         } catch (Exception e) {
             LOG.warn("Failed to get partitions by filter [{}] on [{}.{}.{}], falling back to listPartitionNames",
-                    filter, catalogName, dbName, tableName, e);
+                    abbreviateFilter(filter), catalogName, dbName, tableName, e);
             return Optional.empty();
         }
+    }
+
+    static String abbreviateFilter(String filter) {
+        final int maxLen = 256;
+        if (filter == null || filter.length() <= maxLen) {
+            return filter;
+        }
+        return filter.substring(0, maxLen) + "...(truncated, len=" + filter.length() + ")";
     }
 
     public Partition getPartition(String dbName, String tableName, List<String> partitionValues) {

@@ -1310,7 +1310,7 @@ replication 移行では、`lake_compaction_max_tasks = 0` を維持したまま
 - タイプ：Boolean
 - 単位：-
 - 変更可能：Yes
-- 説明：サポートされている Hive `STRING` パーティション述語（`=`、`IN`、`AND`、および全体が変換可能な `OR` からなる非派生のトップレベル `AND` 連言項）を `get_partitions_by_filter` 経由でネイティブ Hive Metastore（HMS）にプッシュダウンするかどうか。全パーティション名がまだキャッシュされていないネイティブ HMS バックエンドの Hive カタログにのみ有効です。Hive カタログの `PROPERTIES` で `"enable_hms_partition_filter_pushdown"` が設定されている場合は、カタログ側の設定が優先されます。HMS がエラーを返した場合や一致したパーティション数が `hms_partition_filter_pushdown_max_partitions` を超えた場合、FE は `listPartitionNames` にフォールバックします。
+- 説明：サポートされている Hive `STRING` パーティション述語（`CHAR(n)` / 長さ指定 `VARCHAR(n)` 列および Hive パーティションパスエスケープ文字を含むリテラルを除き、`=`、`IN`、`AND`、および全体が変換可能な `OR` からなる非派生のトップレベル `AND` 連言項に限定）を `get_partitions_by_filter` 経由でネイティブ Hive Metastore（HMS）にプッシュダウンするかどうか。全パーティション名がまだキャッシュされていないネイティブ HMS バックエンドの Hive カタログにのみ有効です。フィルタプッシュダウン経路では全パーティション名キャッシュ（`enable_cache_list_names`）は充填されないため、主に `enable_cache_list_names = false` の場合やパーティション名が頻繁に更新される環境で効果を発揮します。Hive カタログの `PROPERTIES` で `"enable_hms_partition_filter_pushdown"` が設定されている場合は、カタログ側の設定が優先されます。HMS がエラーを返した場合や一致したパーティション数が `hms_partition_filter_pushdown_max_partitions` を超えた場合、FE は `listPartitionNames` にフォールバックします。
 - 導入時期：-
 
 ### `enable_materialized_view_concurrent_prepare`
