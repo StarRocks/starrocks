@@ -66,31 +66,29 @@ struct MurmurHash3Hash {
 
 struct XXHash3 {
     ALWAYS_INLINE static uint32_t hash(const void* data, int32_t bytes, uint32_t seed) {
-        if (bytes >= 4 && bytes <= 8) {
-            uint64_t h =
-                    XXH3_len_4to8_64b(static_cast<const xxh_u8*>(data), static_cast<size_t>(bytes), XXH3_kSecret, seed);
-#if !defined(__AVX512DQ__)
-            XXH_COMPILER_GUARD(h);
+        // Fixed-width keys: `bytes` is a compile-time constant here, so calling the force-inlined
+        // XXH3 helpers directly ensures GCC inlines the fixed-width path (XXH3_64bits_withSeed is
+        // only `inline`, not `always_inline`) and lets both GCC and Clang auto-vectorize on x86_64
+        // AVX2 without regressing variable-length keys (> 16 bytes) or int256.
+        if (__builtin_constant_p(bytes) && bytes >= 0) {
+            if (bytes <= 16) {
+                uint64_t h = XXH3_len_0to16_64b(static_cast<const xxh_u8*>(data), static_cast<size_t>(bytes),
+                                                XXH3_kSecret, seed);
+#if defined(__aarch64__)
+                // ARMv8 NEON lacks native 64-bit integer multiply, so prevent scalar-to-NEON lane
+                // extraction on fixed-width loops.
+                XXH_COMPILER_GUARD(h);
 #endif
-            return static_cast<uint32_t>(h);
+                return static_cast<uint32_t>(h);
+            }
+            if (bytes <= 128) {
+                return static_cast<uint32_t>(XXH3_len_17to128_64b(static_cast<const xxh_u8*>(data),
+                                                                  static_cast<size_t>(bytes), XXH3_kSecret,
+                                                                  sizeof(XXH3_kSecret), seed));
+            }
         }
-        if (bytes >= 9 && bytes <= 16) {
-            uint64_t h = XXH3_len_9to16_64b(static_cast<const xxh_u8*>(data), static_cast<size_t>(bytes), XXH3_kSecret,
-                                            seed);
-#if !defined(__AVX512DQ__)
-            XXH_COMPILER_GUARD(h);
-#endif
-            return static_cast<uint32_t>(h);
-        }
-        if (bytes >= 1 && bytes <= 3) {
-            uint64_t h =
-                    XXH3_len_1to3_64b(static_cast<const xxh_u8*>(data), static_cast<size_t>(bytes), XXH3_kSecret, seed);
-#if !defined(__AVX512DQ__)
-            XXH_COMPILER_GUARD(h);
-#endif
-            return static_cast<uint32_t>(h);
-        }
-        return static_cast<uint32_t>(HashUtil::xx_hash3_64(data, UNLIKELY(bytes <= 0) ? 0 : bytes, seed));
+        return static_cast<uint32_t>(
+                XXH3_64bits_withSeed(data, UNLIKELY(bytes < 0) ? 0 : static_cast<size_t>(bytes), seed));
     }
 };
 
