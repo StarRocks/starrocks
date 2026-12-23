@@ -495,9 +495,9 @@ public class PartitionAnalyzedRowsTest {
         }
         ConnectorPartitionSummary compared = new ConnectorPartitionSummary(rows, new long[n], ndv, null, null, values,
                 maxs, 3);
-        PartitionRowsEstimate estimate = PartitionAnalyzedRows.estimate(List.of(in), PARTITION_COLUMNS,
+        double estimate = PartitionAnalyzedRows.estimate(List.of(in), PARTITION_COLUMNS,
                 byColumn("name", stats(compared, 10L * n)), Map.of(), Map.of("event_ts", DAY), Double.NaN);
-        assertEquals(DeclineReason.OVER_BUDGET, estimate.declinedReason());
+        assertTrue(Double.isNaN(estimate));
         // a point entry and an entry with a range answer together
         ConnectorPartitionSummary mixed = new ConnectorPartitionSummary(new long[] {10, 20, 30}, new long[3],
                 new double[] {1, 2, 1}, null, null, new String[] {"a", "c", "x"},

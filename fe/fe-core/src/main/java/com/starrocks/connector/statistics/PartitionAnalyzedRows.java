@@ -335,9 +335,6 @@ public final class PartitionAnalyzedRows {
             work += perPartition * summaries.get(constraint.column).size();
         }
         if (work > MAX_POINT_PARTITION_COMPARISONS) {
-<<<<<<< HEAD
-            return Double.NaN;
-=======
             // over the budget compared one by one: the string points are looked up among the entries of one value
             // (merged entries) instead, the index of those entries built on first use
             work = 0;
@@ -356,9 +353,8 @@ public final class PartitionAnalyzedRows {
                 }
             }
             if (work > MAX_POINT_PARTITION_COMPARISONS) {
-                return PartitionRowsEstimate.declined(DeclineReason.OVER_BUDGET);
+                return Double.NaN;
             }
->>>>>>> b5bcc83 ([Enhancement] Bound external statistics summary builds and loads (#88017))
         }
         boolean unchanged = changes.isUnchanged();
         long addedRows = changes.appendedRows();
