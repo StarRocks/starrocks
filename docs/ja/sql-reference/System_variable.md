@@ -190,7 +190,7 @@ ALTER USER 'jack' SET PROPERTIES ('session.query_timeout' = '600');
 * **スコープ**: Session、Global
 * **導入バージョン**: v4.2.0
 
-`SET`、`SET GLOBAL`、ステートメント単位の `SET_VAR` ヒントで設定でき、再起動は不要です。戦略の説明と例については、[AI 入力行数の削減](sql-functions/ai-functions/ai_functions.mdx#reducing-ai-input-rows) を参照してください。
+`SET`、`SET GLOBAL`、ステートメント単位の `SET_VAR` ヒントで設定でき、再起動は不要です。戦略の説明と例については、[AI 入力行数の削減](sql-functions/ai-functions/ai_functions.mdx#ai-入力行数の削減) を参照してください。
 
 ### ann_params
 
@@ -751,6 +751,13 @@ StarRocks は 2 種類の RF を提供します：ローカル RF とグロー�
 * **説明**: Iceberg テーブルの列に関数を適用した述語を、データファイルのスキップに使用するかどうか。StarRocks はこのような述語を列自体の条件に変換します。たとえば `year(dt) = 2024` は `dt >= '2024-01-01' AND dt < '2025-01-01'` に変換され、列の任意のパーティション変換（`year`、`month`、`day`、`hour`、`truncate`）およびファイルの列統計情報によってファイルをスキップできます。対象は `year()`、`to_date()`、`date()`、`date_trunc()`、`'%Y-%m'` などのゼロ埋め形式の `date_format()`、`datediff()`、`weeks_add()`/`hours_add()`/`minutes_add()`/`seconds_add()` とそれぞれの `_sub` 形式、`year() = ... AND month()/quarter() = ...`、等値比較の `left()`/`substr(s, 1, n)`、および `starts_with()` です。Iceberg のファイルプルーニングでは、セッションのタイムゾーンが UTC や `+05:30` などの固定オフセットである場合、INT または BIGINT 列に対する `CAST(from_unixtime(column) AS DATETIME)` と DATETIME 定数の `=`、`<`、`<=`、`>`、`>=` による比較も対象です。過去にオフセットが変化する名前付きタイムゾーン、入力の型変換、書式やタイムゾーンを指定するオーバーロードは、引き続き行フィルターとして評価されます。元の述語は引き続き各行に対して評価されます。`false` に設定すると、このようなクエリを従来どおりにプランします。たとえば結果を比較する場合に使用します。
 * **デフォルト**: true
 * **導入バージョン**: v4.2.1
+
+### enable_iceberg_metadata_count
+
+* **説明**: 非推奨であり、効果はありません。既存の `SET` 文が引き続き成功するように、この変数は残されています。Iceberg スキャンは常に、クエリのプランニング中にスナップショットの manifest エントリを読み取らずに、テーブルレベルのメタデータだけから行数を数えます。FE がバックグラウンドで最新スナップショットに対して構築するパーティションサマリー（FE パラメータ `connector_metadata_summary_*` を参照）を使用し、準備ができるまではスナップショットの manifest リストを使用します。各パーティション述語は、すべてのパーティション（または manifest）で全体が保持されるか全体が除外される場合、あるいはパーティションソース列の範囲述語で一部が保持され範囲から推定できる場合はカウントに適用され、それ以外の場合はカウントでは一切使用されず、オプティマイザが推定します。パーティションサマリー上では存続するデータファイルの deletion vector が差し引かれますが、position delete と equality delete ファイルは差し引かれません。列の値分布は ANALYZE 統計から取得し、ない場合はテーブルバージョンが記録する NDV（identity パーティション値、Puffin NDV）のみを使用します。増分読み取りと LIMIT 付きのスキャンではこのカウントは使用されません。これらのスキャンとカウントで答えられないスキャンは、ANALYZE 統計、なければ manifest リストの行数でプランニングされます。
+* **スコープ**: セッション
+* **デフォルト**: `true`
+* **データ型**: boolean
 
 ### enable_iceberg_parallel_scan_planning
 

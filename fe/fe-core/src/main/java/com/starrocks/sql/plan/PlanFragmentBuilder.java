@@ -239,6 +239,7 @@ import com.starrocks.sql.optimizer.rewrite.ReplaceColumnRefRewriter;
 import com.starrocks.sql.optimizer.rule.tree.prunesubfield.SubfieldAccessPathNormalizer;
 import com.starrocks.sql.optimizer.rule.tree.prunesubfield.SubfieldExpressionCollector;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.sql.optimizer.transformer.MatchGinProperties;
 import com.starrocks.thrift.TBrokerFileStatus;
 import com.starrocks.thrift.TExpr;
 import com.starrocks.thrift.TFileScanType;
@@ -1198,6 +1199,7 @@ public class PlanFragmentBuilder {
 
             partitionCols = Sets.newHashSet();
             for (ScalarOperator predicate : predicates) {
+                predicate = MatchGinProperties.bindToScan(predicate, referenceTable, node.getColRefToColumnMetaMap());
                 Expr p = ScalarOperatorToExpr.buildExecExpression(predicate, formatterContext);
                 scanNode.getConjuncts().add(p);
 
@@ -1897,6 +1899,7 @@ public class PlanFragmentBuilder {
             paimonScanNode.setScanOptimizeOption(node.getScanOptimizeOption());
             paimonScanNode.computeStatistics(optExpression.getStatistics());
             paimonScanNode.setTvrVersionRange(node.getTvrVersionRange());
+            paimonScanNode.setVectorSearchQuery(node.getVectorSearchQuery());
             currentExecGroup.add(paimonScanNode, true);
             try {
                 // set predicate
@@ -2338,6 +2341,7 @@ public class PlanFragmentBuilder {
             }
 
             metadataScanNode.setLimit(node.getLimit());
+            metadataScanNode.setDataCacheOptions(node.getDataCacheOptions());
 
             tupleDescriptor.computeMemLayout();
             registerScanNode(node, metadataScanNode, context);
@@ -3993,11 +3997,11 @@ public class PlanFragmentBuilder {
                     call.setMergeAggFn();
                 }
 
-                // Only boolean/numeric/string type can be optimized via array_agg_distinct
-                if (call.isDistinct() && call.getFunctionName().equals(FunctionSet.ARRAY_AGG) &&
-                        call.getFnParams().exprs().size() == 1 && (
+                boolean distinctArrayAgg = call.isDistinct() && call.getFunctionName().equals(FunctionSet.ARRAY_AGG);
+                // Only boolean/numeric/string/date type can be optimized via array_agg_distinct
+                if (distinctArrayAgg && call.getFnParams().exprs().size() == 1 && (
                         call.getFn().getArgs()[0].isNumericType() || call.getFn().getArgs()[0].isStringType() ||
-                                call.getFn().getArgs()[0].isBoolean())) {
+                                call.getFn().getArgs()[0].isBoolean() || call.getFn().getArgs()[0].isDateType())) {
                     FunctionCallExpr newCall = new FunctionCallExpr(FunctionSet.ARRAY_AGG_DISTINCT, call.getParams());
                     AggregateFunction fn =
                             (AggregateFunction) ExprUtils.getBuiltinFunction(FunctionSet.ARRAY_AGG_DISTINCT,
@@ -4008,6 +4012,12 @@ public class PlanFragmentBuilder {
                     newCall.getParams().setIsDistinct(false);
                     newCall.setType(call.getType());
                     analyticFunction = newCall;
+                } else if (distinctArrayAgg) {
+                    // The generic array_agg window function removes duplicates only when the function is marked
+                    // distinct, which the analyzer does only with an ORDER BY
+                    AggregateFunction fn = (AggregateFunction) call.getFn().copy();
+                    fn.setIsDistinct(true);
+                    call.setFn(fn);
                 }
 
                 analyticFnCalls.add(analyticFunction);

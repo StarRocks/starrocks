@@ -13,7 +13,7 @@ import Experimental from '../../../_assets/commonMarkdown/_experimental.mdx'
 
 AI 関数を使うと、SQL からモデルサービスを呼び出せます。`ai_complete` はプロンプトからテキストを生成し、画像や動画についての質問にも答えます。`ai_embed` はテキスト、画像、動画の埋め込みベクトルを生成します。
 
-## 関数一覧 {/* #function-index */}
+## 関数一覧
 
 | 関数 | 用途 | 戻り値の型 |
 | --- | --- | --- |
@@ -35,22 +35,22 @@ AI Provider は、クラスター内で一元管理されるモデルサービ�
 
 - [ai_embed](ai_embed.md) は `embedding` タイプの Provider を使用します。
 - [ai_complete](ai_complete.md) とその他のテキスト補助関数は `chat` タイプの Provider を使用します。
-- SQL の AI 関数は `openai` 互換プロトコルと `dashscope` ネイティブプロトコルに対応しています。画像や動画を扱う場合は、その入力に対応するエンドポイントとモデルを選んでください。[FILE 入力の対応表](#file-input)を参照してください。
+- SQL の AI 関数は `openai` 互換プロトコルと `dashscope` ネイティブプロトコルに対応しています。画像や動画を扱う場合は、その入力に対応するエンドポイントとモデルを選んでください。[FILE 入力の対応表](#file-入力の対応範囲)を参照してください。
 
 Provider のエンドポイントは HTTP と HTTPS に対応しています。各実行プランは選択した Provider の設定のスナップショットを保持します。設定の変更やデフォルト Provider の切り替えは、クエリが再計画されると反映されます。
 
 Provider の作成、設定プロパティ、管理構文については [CREATE AI PROVIDER](../../sql-statements/cluster-management/ai_provider/CREATE_AI_PROVIDER.md) を、デフォルトの設定については [SET DEFAULT AI PROVIDER](../../sql-statements/cluster-management/ai_provider/SET_DEFAULT_AI_PROVIDER.md) を参照してください。
 
-## AI 関数の権限 {/* #ai-function-privileges */}
+## AI 関数の権限
 
 AI 関数を呼び出すには、次の両方の使用権限が必要です。
 
 - **関数の権限**: 対応する AI 関数の使用を許可します。
 - **Provider の権限**: 呼び出しで選択された Provider へのアクセスを許可します。デフォルト Provider を使用する場合も確認されます。
 
-一方の権限で他方を代替することはできません。Provider の管理には SYSTEM OPERATE 権限が必要です。Provider の管理権限があっても、一般ユーザーに関数と Provider の使用権限が付与されているとは限りません。クエリで使用するテーブル、列、ビューの権限も引き続き適用されます。
+一方の権限で他方を代替することはできません。Provider の作成には `SYSTEM` の `CREATE AI PROVIDER` 権限、変更・削除には対象の `AI PROVIDER` に対する `ALTER`・`DROP` 権限、デフォルト Provider の設定には `SYSTEM` の `OPERATE` 権限が必要です。Provider の管理権限があっても、一般ユーザーに関数と Provider の使用権限が付与されているとは限りません。クエリで使用するテーブル、列、ビューの権限も引き続き適用されます。
 
-詳細は [AI の権限項目](../../../administration/user_privs/authorization/privilege_item.md#ai-function-privileges)を参照してください。権限の付与、取り消し、確認の構文については、それぞれ [GRANT](../../sql-statements/account-management/GRANT.md#ai-関数と-provider)、[REVOKE](../../sql-statements/account-management/REVOKE.md#ai-関数と-provider)、[SHOW GRANTS](../../sql-statements/account-management/SHOW_GRANTS.md) を参照してください。
+詳細は [AI の権限項目](../../../administration/user_privs/authorization/privilege_item.md#ai-function)を参照してください。権限の付与、取り消し、確認の構文については、それぞれ [GRANT](../../sql-statements/account-management/GRANT.md#ai-関数と-provider)、[REVOKE](../../sql-statements/account-management/REVOKE.md#ai-関数と-provider)、[SHOW GRANTS](../../sql-statements/account-management/SHOW_GRANTS.md) を参照してください。
 
 ## はじめに
 
@@ -111,7 +111,7 @@ SET bailian_embedding AS DEFAULT AI PROVIDER;
 SELECT ai_embed('列指向ストレージは分析クエリに適しています。');
 ```
 
-### 視覚モデルで画像を説明する {/* #vision-chat */}
+### 視覚モデルで画像を説明する
 
 `vision_chat` は Model Studio の OpenAI 互換 Chat エンドポイントと視覚モデルを使用します。画像の URL を FILE に格納し、`file` 引数でプロンプトとともに渡します。
 
@@ -133,7 +133,7 @@ SELECT ai_complete(
 );
 ```
 
-### オブジェクトストレージ上の動画をベクトル化する {/* #video-embedding */}
+### オブジェクトストレージ上の動画をベクトル化する
 
 この機能は v4.2.1 以降でサポートされています。
 
@@ -187,7 +187,7 @@ SELECT ai_complete(prompt => '列指向ストレージについて説明して�
 | `provider` | 対応するタイプのクラスターデフォルト Provider を使用 | 指定された名前の Provider を使用。クラスターデフォルトの設定は不要 |
 | `model` | 選択した Provider のデフォルトモデルを使用 | 選択したサービスが提供する指定モデルを使用 |
 
-### JSON options {/* #json-options */}
+### JSON options
 
 `options` を指定できるのは `ai_complete` と `ai_embed` だけです。JSON 型の定数式で、値は JSON オブジェクトまたは SQL NULL である必要があります。省略時の値は空のオブジェクトです。`json_object()` または SQL NULL を明示的に指定した場合も、モデルサービスに追加のパラメータは送信されません。
 
@@ -200,7 +200,7 @@ SELECT ai_complete(
 
 options は、モデルサービスがサポートする追加のリクエストパラメータを渡すために使用します。
 
-## FILE 入力の対応範囲 {/* #file-input */}
+## FILE 入力の対応範囲
 
 1 回の呼び出しで渡せる [FILE](../../data-types/other-data-types/FILE.md) は 1 つまでです。以下の表は StarRocks が送信できる入力を示します。実際に渡す形式にモデルが対応していることも確認してください。
 
@@ -247,7 +247,7 @@ options は、モデルサービスがサポートする追加のリクエスト
   そのブロックの列のみを参照していても拒否されます。結合条件内の AI 式は、`INNER JOIN` と `CROSS JOIN` でのみサポートされます。
 - NULL 以外の入力行ごとに、リモートリクエストが発生する可能性があります。大量の行を処理する場合は、想定リクエスト数から費用を見積もり、サービスのクォータとネットワーク遅延を踏まえてクエリが期限内に完了できるか確認してください。
 
-## AI 入力行数の削減 {/* #reducing-ai-input-rows */}
+## AI 入力行数の削減
 
 `LIMIT` が正で `OFFSET` を含まない `ORDER BY ... LIMIT` クエリでは、ソート列が AI 投影とその間の通常の Project を変更されずに通過する場合、StarRocks は AI 投影の評価前に候補行を選択できます。
 

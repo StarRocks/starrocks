@@ -93,6 +93,11 @@ vectorized_functions = [
     [10127, "round", True, False, "DECIMAL128", ["DECIMAL128"], "MathFunctions::round_decimal128"],
     [10128, "round", True, False, "DECIMAL128", ["DECIMAL128", "INT"], "MathFunctions::round_up_to_decimal128"],
     [10129, "truncate", True, False, "DECIMAL128", ["DECIMAL128", "INT"], "MathFunctions::truncate_decimal128"],
+    [101253, "dround", True, False, "DECIMAL256", ["DECIMAL256"], "MathFunctions::round_decimal256"],
+    [101263, "dround", True, False, "DECIMAL256", ["DECIMAL256", "INT"], "MathFunctions::round_up_to_decimal256"],
+    [101273, "round", True, False, "DECIMAL256", ["DECIMAL256"], "MathFunctions::round_decimal256"],
+    [101283, "round", True, False, "DECIMAL256", ["DECIMAL256", "INT"], "MathFunctions::round_up_to_decimal256"],
+    [101293, "truncate", True, False, "DECIMAL256", ["DECIMAL256", "INT"], "MathFunctions::truncate_decimal256"],
     [10130, "round", True, False, "BIGINT", ["DOUBLE"], "MathFunctions::round"],
     [10131, "dround", True, False, "BIGINT", ["DOUBLE"], "MathFunctions::round"],
     [10132, "round", True, False, "DOUBLE", ["DOUBLE", "INT"], "MathFunctions::round_up_to"],
@@ -376,6 +381,8 @@ vectorized_functions = [
 
     [30250, 'concat', True, True, 'VARCHAR', ['VARCHAR', '...'], 'StringFunctions::concat',
      'StringFunctions::concat_prepare', 'StringFunctions::concat_close'],
+    [30251, '__group_concat_truncate', True, False, 'VARCHAR', ['BIGINT', 'VARCHAR', '...'],
+     'StringFunctions::group_concat_truncate'],
 
     [30260, 'concat_ws', True, True, 'VARCHAR', ['VARCHAR', 'VARCHAR', '...'], 'StringFunctions::concat_ws'],
     [30261, 'concat_ws', True, True, 'VARCHAR', ['VARCHAR', 'ARRAY_VARCHAR'], 'ArrayFunctions::array_concat_ws'],

@@ -78,7 +78,7 @@ public class MinMaxMonotonicRewriteTest extends PlanTestBase {
                     "select max(to_datetime(t1d)) from test_all_type " +
                             "| to_datetime(13: max) ",
                     "select min(to_datetime(t1d, 6)) from test_all_type " +
-                            "| to_datetime(13: min) ",
+                            "| to_datetime(13: min, 6) ",
 
                     "select max(from_unixtime(t1d)) from test_all_type " +
                             "| from_unixtime(13: max) ",
@@ -95,7 +95,7 @@ public class MinMaxMonotonicRewriteTest extends PlanTestBase {
                     "select date_diff('millisecond',    " +
                             "   min(to_datetime(get_json_int(v_json, 'ts'), 6)), " +
                             "   max(to_datetime(get_json_int(v_json, 'ts'), 6))) from tjson" +
-                            "|  to_datetime(8: min)",
+                            "|  to_datetime(8: min, 6)",
             })
     public void testRewriteMinMaxMonotonic(String sql, String expectedAggregation)
             throws Exception {
@@ -136,6 +136,95 @@ public class MinMaxMonotonicRewriteTest extends PlanTestBase {
             };
             String plan = getFragmentPlan(sql);
             assertNotContains(plan, expectedAggregation);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource(
+            delimiter = '|',
+            value = {
+                    "select max(to_datetime(t1d, 3)) from test_all_type | to_datetime(13: max, 3)",
+                    "select min(to_datetime(t1d, 3)) from test_all_type | to_datetime(13: min, 3)",
+                    "select max(to_datetime(t1d, 6)) from test_all_type | to_datetime(13: max, 6)",
+                    "select max(from_unixtime(t1d, '%Y-%m-%d')) from test_all_type " +
+                            "| from_unixtime(13: max, '%Y-%m-%d')",
+                    "select max(from_unixtime(t1d, '%Y-%m-%d %H:%i:%s', 'UTC')) from test_all_type " +
+                            "| from_unixtime(13: max, '%Y-%m-%d %H:%i:%s', 'UTC')",
+            })
+    public void testRewriteMinMaxMonotonicKeepsAllArguments(String sql, String expected) throws Exception {
+        new MockUp<ColumnMinMaxMgr>() {
+            @Mock
+            public Optional<IMinMaxStatsMgr.ColumnMinMax> getStats(ColumnIdentifier identifier,
+                                                                   StatsVersion version) {
+                return Optional.of(new IMinMaxStatsMgr.ColumnMinMax("1", "100"));
+            }
+        };
+        String plan = getFragmentPlan(sql);
+        assertContains(plan, expected);
+    }
+
+    // '%H:%i' wraps at midnight and '%d' at month ends, so neither keeps the epoch order.
+    @ParameterizedTest
+    @CsvSource(
+            delimiter = '|',
+            value = {
+                    "select max(from_unixtime(t1d, '%H:%i')) from test_all_type " +
+                            "| output: max(from_unixtime(4: t1d, '%H:%i'))",
+                    "select min(from_unixtime(t1d, '%d')) from test_all_type " +
+                            "| output: min(from_unixtime(4: t1d, '%d'))",
+            })
+    public void testNoRewriteForOrderBreakingFormat(String sql, String expectedAggregation) throws Exception {
+        new MockUp<ColumnMinMaxMgr>() {
+            @Mock
+            public Optional<IMinMaxStatsMgr.ColumnMinMax> getStats(ColumnIdentifier identifier,
+                                                                   StatsVersion version) {
+                return Optional.of(new IMinMaxStatsMgr.ColumnMinMax("1", "100000"));
+            }
+        };
+        String plan = getFragmentPlan(sql);
+        assertContains(plan, expectedAggregation);
+    }
+
+    // America/New_York falls back an hour at 1636264800 (2021-11-07 06:00 UTC): 1636264800 + 600 renders as 01:10
+    // while 1636264800 - 1800 renders as 01:30, so a range that straddles the rollback is not rewritten for either
+    // MIN or MAX. A range on one side of it, or straddling only the spring-forward of 2021-03-14, still is.
+    // Asia/Shanghai fell back on 1990-09-16 too.
+    @ParameterizedTest
+    @CsvSource(
+            delimiter = '|',
+            value = {
+                    "America/New_York | max | 0 | 1636263000 | 1636265400 | false",
+                    "America/New_York | min | 0 | 1636263000 | 1636265400 | false",
+                    "America/New_York | max | 3 | 1636263000000 | 1636265400000 | false",
+                    "America/New_York | min | 6 | 1636263000000000 | 1636265400000000 | false",
+                    "America/New_York | max | 0 | 1636264800 | 1636265400 | true",
+                    "America/New_York | min | 0 | 1636263000 | 1636264799 | true",
+                    "America/New_York | max | 3 | 1609459200000 | 1636264799999 | true",
+                    "America/New_York | max | 3 | 1609459200000 | 1636264800000 | false",
+                    "Asia/Shanghai    | max | 0 | 631152000 | 1700000000 | false",
+                    "Asia/Shanghai    | max | 0 | 700000000 | 1700000000 | true",
+                    "UTC              | max | 0 | 0 | 1700000000 | true",
+            })
+    public void testRewriteMinMaxMonotonicAcrossClockRollback(String timeZone, String agg, int scale, String min,
+                                                              String max, boolean rewritten) throws Exception {
+        new MockUp<ColumnMinMaxMgr>() {
+            @Mock
+            public Optional<IMinMaxStatsMgr.ColumnMinMax> getStats(ColumnIdentifier identifier,
+                                                                   StatsVersion version) {
+                return Optional.of(new IMinMaxStatsMgr.ColumnMinMax(min, max));
+            }
+        };
+        String sessionTimeZone = connectContext.getSessionVariable().getTimeZone();
+        connectContext.getSessionVariable().setTimeZone(timeZone);
+        try {
+            String plan = getFragmentPlan(String.format("select %s(to_datetime(t1d, %d)) from test_all_type", agg, scale));
+            if (rewritten) {
+                assertContains(plan, String.format("output: %s(4: t1d)", agg));
+            } else {
+                assertContains(plan, String.format("output: %s(to_datetime(4: t1d, %d))", agg, scale));
+            }
+        } finally {
+            connectContext.getSessionVariable().setTimeZone(sessionTimeZone);
         }
     }
 

@@ -38,13 +38,18 @@ import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.connector.ScanBudgetSampler;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.statistics.ConnectorMetadataSummaryStore;
+import com.starrocks.connector.statistics.IdentityPartitionCount;
+import com.starrocks.connector.statistics.IdentityPartitionSummary;
 import com.starrocks.connector.statistics.StatisticsUtils;
+import com.starrocks.connector.statistics.SummaryLineage;
 import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
@@ -55,6 +60,7 @@ import com.starrocks.sql.optimizer.statistics.scan.ScanStatsReportKey;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsWork;
 import com.starrocks.type.Type;
+import io.delta.kernel.Snapshot;
 import io.delta.kernel.data.FilteredColumnarBatch;
 import io.delta.kernel.data.Row;
 import io.delta.kernel.expressions.Predicate;
@@ -168,8 +174,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
 
     @Override
     public ScanStatsPlan planFileStatistics(ScanStatsRequest request) {
-        if (!properties.enableGetTableStatsFromExternalMetadata()
-                || !(request.table() instanceof DeltaLakeTable table)) {
+        if (!(request.table() instanceof DeltaLakeTable table)) {
             return null;
         }
         SnapshotImpl snapshot = (SnapshotImpl) table.getDeltaSnapshot();
@@ -215,6 +220,130 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
                 (deadline, interpolate) -> collectFileStatistics(table, schema, columns, partitionAccepted,
                         interpolate ? dataAccepted : List.of(), columnStatistics, deadline),
                 requestView);
+    }
+
+    /**
+     * The row count of a scan reading a whole version, over the partitions of the version's
+     * {@link IdentityPartitionSummary} (the partition conjuncts every partition decides applied, the others left to
+     * the optimizer). Without a published summary it asks for one to be built and counts meanwhile over the kept
+     * summary of an earlier version at most {@link SummaryLineage#MAX_VERSIONS_BEHIND} behind (missing the rows
+     * appended since, counting those removed since); without one either it returns null: the file-level source
+     * (planFileStatistics) estimates the scan. Null too with
+     * {@code enable_delta_lake_column_statistics}, whose column statistics the file-level source aggregates, for a
+     * limit, and for a failure.
+     */
+    @Override
+    public Statistics metadataCount(ScanStatsRequest request) {
+        if (!(request.table() instanceof DeltaLakeTable table)
+                || request.isIncrementalRead() || request.limit() >= 0
+                || Config.delta_lake_scan_stats_planning_budget_ms == 0
+                || (request.session() != null
+                && request.session().getSessionVariable().enableDeltaLakeColumnStatistics())) {
+            return null;
+        }
+        String trace = "DELTA_LAKE.metadataCount." + table.getName();
+        try (Timer ignored = Tracers.watchScope(EXTERNAL, "DELTA_LAKE.metadataCount")) {
+            Snapshot snapshot = table.getDeltaSnapshot();
+            if (snapshot == null) {
+                return null;
+            }
+            long version = snapshot.getVersion();
+            String tableKey = partitionSummaryKey(table);
+            if (tableKey == null) {
+                return null;
+            }
+            ConnectorMetadataSummaryStore store = ConnectorMetadataSummaryStore.get();
+            // the summary of the version, else the kept one of an earlier version not too far behind (the commits
+            // between are not read on the planning thread)
+            ConnectorMetadataSummaryStore.Lookup found = IdentityPartitionCount.lookup(request, store, tableKey,
+                    version, SummaryLineage.versionsBehind());
+            if (found == null || found.stale()) {
+                String notQueued = store.request(tableKey, version,
+                        "Delta Lake table " + table.getCatalogDBName() + "." + table.getCatalogTableName()
+                                + " version " + version,
+                        previous -> previous != null && previous.version() > version ? null
+                                : buildPartitionSummary(table, version));
+                Tracers.record(EXTERNAL, trace + ".summary", notQueued == null ? "requested"
+                        : "not requested: " + notQueued);
+            }
+            return found == null ? null
+                    : IdentityPartitionCount.count(request, found, Config.delta_lake_scan_stats_planning_budget_ms,
+                            trace);
+        } catch (RuntimeException e) {
+            LOG.warn("Failed to count Delta Lake rows from table metadata; using the other statistics sources", e);
+            return null;
+        }
+    }
+
+    @Override
+    public long fileStatisticsBudgetMs(Table table) {
+        return Config.delta_lake_scan_stats_planning_budget_ms;
+    }
+
+    // The key of a table's partition summary in the store: its identity, location and the id in its Delta log, so a
+    // table created again at the same location does not take the summary of the one before; null without that id.
+    static String partitionSummaryKey(DeltaLakeTable table) {
+        String deltaId = table.getDeltaMetadata() == null ? null : table.getDeltaMetadata().getId();
+        return deltaId == null ? null : "delta:" + table.getUUID() + "|" + table.getTableLocation() + "|" + deltaId;
+    }
+
+    /**
+     * The partitions of a version from its add files (the log replayed from its checkpoint), each partition's record
+     * count summed from its add files' numRecords, less the rows its deletion vectors delete. An add file without
+     * numRecords or a deletion vector without its cardinality fails the build (the store backs off), so the scan keeps
+     * its other statistics. A
+     * partition value is bound as PartitionCastPredicatePruner binds it for the scan.
+     */
+    @VisibleForTesting
+    static IdentityPartitionSummary buildPartitionSummary(DeltaLakeTable table, long version) {
+        List<String> partitionColumns = table.getPartitionColumnNames();
+        Type[] types = new Type[partitionColumns.size()];
+        for (int i = 0; i < types.length; i++) {
+            Column column = table.getColumn(partitionColumns.get(i));
+            types[i] = column == null ? null : column.getType();
+        }
+        IdentityPartitionSummary.Builder builder =
+                new IdentityPartitionSummary.Builder(version, partitionColumns, () -> Thread.interrupted());
+        // the add files read: the log does not count them before it is replayed, so they are bounded as they come
+        long filesRead = 0;
+        try (CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> files =
+                ((DeltaLakeEngine) table.getDeltaEngine()).withFileSystemAccess(
+                        scanFiles(table, null, false, ScanStatsDeadline.NONE))) {
+            while (files.hasNext()) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new IllegalStateException("cancelled");
+                }
+                ConnectorMetadataSummaryStore.checkFilesToRead(++filesRead);
+                FileScanTask task = files.next().first;
+                ConstantOperator[] values = new ConstantOperator[types.length];
+                for (int i = 0; i < types.length; i++) {
+                    String raw = task.getPartitionValues().get(partitionColumns.get(i));
+                    if (PartitionCastPredicatePruner.isNullPartitionValue(raw)) {
+                        continue;
+                    }
+                    ConstantOperator value = types[i] == null ? null
+                            : PartitionCastPredicatePruner.bindValue(types[i], raw);
+                    values[i] = value == null ? IdentityPartitionSummary.UNBOUND : value;
+                }
+                // the rows a file records: a count estimated from its size would stand in for ANALYZE's rows
+                if (task.isRecordsEstimated()) {
+                    throw new IllegalStateException("an add file without its record count");
+                }
+                // the live rows: a deletion vector's rows subtracted, as partitionRowCounts does
+                long rows = task.getRecords();
+                if (task.getDv() != null) {
+                    long cardinality = task.getDv().getCardinality();
+                    if (cardinality < 0) {
+                        throw new IllegalStateException("a deletion vector without its cardinality");
+                    }
+                    rows = Math.max(0, rows - cardinality);
+                }
+                builder.add(values, rows, 1);
+            }
+        } catch (IOException e) {
+            throw new StarRocksConnectorException("Failed to build the Delta Lake partition summary", e);
+        }
+        return builder.build();
     }
 
     /**

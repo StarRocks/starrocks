@@ -151,13 +151,15 @@ public class TPCDSAggregateWithUKFKTest extends TPCDS1TTestBase {
                 "  |  <slot 73> : 's'\n" +
                 "  |  \n" +
                 "  10:HASH JOIN\n" +
-                "  |  join op: INNER JOIN (BROADCAST)\n" +
+                "  |  join op: INNER JOIN (BUCKET_SHUFFLE)\n" +
                 "  |  colocate: false, reason: \n" +
-                "  |  equal join conjunct: 23: ss_customer_sk = 1: c_customer_sk\n" +
+                "  |  equal join conjunct: 1: c_customer_sk = 23: ss_customer_sk\n" +
                 "  |  \n" +
                 "  |----9:EXCHANGE\n" +
                 "  |    \n" +
-                "  7:AGGREGATE (merge finalize)\n" +
+                "  0:OlapScanNode\n" +
+                "     TABLE: customer");
+        assertContains(plan, "  8:AGGREGATE (merge finalize)\n" +
                 "  |  output: sum(71: sum)\n" +
                 "  |  group by: 23: ss_customer_sk, 48: d_year");
 
@@ -210,17 +212,10 @@ public class TPCDSAggregateWithUKFKTest extends TPCDS1TTestBase {
                 "  |  <slot 71> : 71: sum\n" +
                 "  |  \n" +
                 "  11:HASH JOIN\n" +
-                "  |  join op: INNER JOIN (BROADCAST)\n" +
+                "  |  join op: INNER JOIN (BUCKET_SHUFFLE)\n" +
                 "  |  colocate: false, reason: \n" +
-                "  |  equal join conjunct: 23: ss_customer_sk = 1: c_customer_sk\n" +
-                "  |  \n" +
-                "  |----10:EXCHANGE\n" +
-                "  |    \n" +
-                "  8:Project\n" +
-                "  |  <slot 23> : 23: ss_customer_sk\n" +
-                "  |  <slot 71> : 71: sum\n" +
-                "  |  \n" +
-                "  7:AGGREGATE (merge finalize)\n" +
+                "  |  equal join conjunct: 1: c_customer_sk = 23: ss_customer_sk");
+        assertContains(plan, "AGGREGATE (merge finalize)\n" +
                 "  |  output: sum(71: sum)\n" +
                 "  |  group by: 23: ss_customer_sk, 48: d_year");
     }

@@ -1047,6 +1047,9 @@ Status HiveDataSource::_init_scanner(RuntimeState* state) {
     } else if (scan_range.__isset.paimon_global_index_scan_range) {
         // The virtual index table uses the Paimon descriptor for cloud credentials and
         // table metadata, but has its own result-producing scanner.
+        if (hdfs_scan_node.__isset.paimon_global_index_request) {
+            _scanner_ctx.table_specific.paimon_global_index_request = &hdfs_scan_node.paimon_global_index_request;
+        }
         ASSIGN_OR_RETURN(scanner, create_paimon_global_index_scanner());
     } else if (use_paimon_native_reader) {
         // Loads the paimon-cpp shim on first use; fails the query with an

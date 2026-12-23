@@ -45,7 +45,6 @@ import org.apache.iceberg.Schema;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -296,8 +295,8 @@ public class ExternalSampleStatisticsCollectJob extends ExternalFullStatisticsCo
         } else {
             valueExpr = "cast('" + SqlUtils.escapeSqlString(value) + "' as " + castType + ")";
         }
-        // An Iceberg partition name is stored as it is (see partitionNameLiteral).
-        return "('" + SqlUtils.escapeSqlString(partition) + "', "
+        // An Iceberg partition name is stored as it is (see partitionNameLiteral), hashed when it is long.
+        return "('" + SqlUtils.escapeSqlString(StatisticUtils.toStoredPartitionName(partition)) + "', "
                 + valueExpr + ", " + rowCount + ")";
     }
 
@@ -314,7 +313,8 @@ public class ExternalSampleStatisticsCollectJob extends ExternalFullStatisticsCo
         return "INSERT INTO " + StatsConstants.STATISTICS_DB_NAME + "."
                 + StatsConstants.EXTERNAL_FULL_STATISTICS_TABLE_NAME + "(" + String.join(", ", targetColumns) + ") "
                 + "SELECT '" + StatisticUtils.hashTableUuidForPkStorage(table.getUUID()) + "', p, '"
-                + SqlUtils.escapeSqlString(column) + "', '" + SqlUtils.escapeSqlString(getCatalogName())
+                + SqlUtils.escapeSqlString(StatisticUtils.toStoredExternalColumnName(column)) + "', '"
+                + SqlUtils.escapeSqlString(getCatalogName())
                 + "', '" + SqlUtils.escapeSqlString(db.getOriginName()) + "', '"
                 + SqlUtils.escapeSqlString(table.getName()) + "', rc, " + dataSize + ", "
                 + "IFNULL(hll_raw(v), hll_empty()), if(COUNT(v) = 0, rc, 0), "
@@ -456,21 +456,21 @@ public class ExternalSampleStatisticsCollectJob extends ExternalFullStatisticsCo
         calculateAndSetRemainingTimeout(context, analyzeStatus);
         try {
             List<JsonArray> rows = executeRepoDQL(context, buildStrataSQL(statable));
+            Map<String, String> storedToReal = StatisticUtils.externalStoredToRealColumnNames(statable);
             Map<String, double[]> rowEstimates = new HashMap<>();
             Map<String, Double> ndvEstimates = new HashMap<>(sampleNdvEstimates);
             for (JsonArray row : rows) {
+                String column = storedToReal.getOrDefault(row.get(0).getAsString(), row.get(0).getAsString());
                 // The strata need what was planned for them: every outlier (they are subtracted from the
                 // metadata totals) and, when sized by bytes, every sampled partition (their bytes scale the
                 // rows read). A tolerated failure that lost one leaves the column on the old extrapolation.
-                Set<String> collected = collectedPartitionsByColumn.getOrDefault(row.get(0).getAsString(),
-                        Collections.emptySet());
+                Set<String> collected = collectedPartitionsByColumn.getOrDefault(column, Collections.emptySet());
                 if (!collected.containsAll(partitionSizes.rows() ? outlierPartitions : partitionNames)) {
                     continue;
                 }
                 double[] estimate = estimateFromStrataRow(row, partitionSizes, partitionNames, outlierPartitions,
                         allPartitionNames.size());
                 if (estimate != null) {
-                    String column = row.get(0).getAsString();
                     rowEstimates.put(column, new double[] {estimate[0], estimate[1]});
                     ndvEstimates.put(column, estimate[2]);
                 }
@@ -493,12 +493,17 @@ public class ExternalSampleStatisticsCollectJob extends ExternalFullStatisticsCo
     // over the whole sample. Only this run's partitions, latest row of each.
     @VisibleForTesting
     String buildStrataSQL(List<String> columns) {
-        String partitionsIn = partitionNames.stream().map(p -> "'" + SqlUtils.escapeSqlString(p) + "'")
+        // The rows of this run's partitions, which it has just written under their keys (a NULL partition value
+        // spelled out, a long name hashed). Unhashed rows from before the hashing are left out: this run has
+        // written each of these partitions again.
+        String partitionsIn = partitionNames.stream()
+                .map(p -> "'" + SqlUtils.escapeSqlString(partitionNameKey(table, p)) + "'")
                 .collect(Collectors.joining(", "));
         String outlier = outlierPartitions.isEmpty() ? "false" : "partition_name IN (" + outlierPartitions.stream()
-                .map(p -> "'" + SqlUtils.escapeSqlString(p) + "'").collect(Collectors.joining(", ")) + ")";
-        String columnsIn = columns.stream().map(c -> "'" + SqlUtils.escapeSqlString(c) + "'")
-                .collect(Collectors.joining(", "));
+                .map(p -> "'" + SqlUtils.escapeSqlString(partitionNameKey(table, p)) + "'")
+                .collect(Collectors.joining(", ")) + ")";
+        String columnsIn = StatisticUtils.toStoredExternalColumnNames(columns).stream()
+                .map(c -> "'" + SqlUtils.escapeSqlString(c) + "'").collect(Collectors.joining(", "));
         // The sketch fields are returned as cardinalities: estimateFromStrataRow parses them as numbers.
         return "SELECT column_name, sum(if(o, 0, row_count)), sum(if(o, 0, null_count)), sum(if(o, 0, 1)),"
                 + " hll_cardinality(hll_union_agg(if(o, NULL, ndv))), sum(if(o, 0, hll_cardinality(ndv))),"
@@ -569,7 +574,7 @@ public class ExternalSampleStatisticsCollectJob extends ExternalFullStatisticsCo
     private void commitDirectValueColumnsFully(List<String> directValueColumnNames) {
         try {
             new StatisticExecutor().commitExternalColumnStatsMeta(db, table, getCatalogName(), columnNames,
-                    directValueColumnNames, StatsConstants.AnalyzeType.SAMPLE, LocalDateTime.now(), properties,
+                    directValueColumnNames, StatsConstants.AnalyzeType.SAMPLE, getCreateTime(), properties,
                     Collections.emptySet(), getAllPartitionsHashValue(), getAllPartitionSize(), true);
         } catch (Exception e) {
             LOG.warn("Failed to eagerly commit ColumnStatsMeta for direct-value partition columns {} on table {}",

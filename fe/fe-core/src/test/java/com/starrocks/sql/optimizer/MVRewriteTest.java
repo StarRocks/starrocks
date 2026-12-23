@@ -35,13 +35,25 @@
 package com.starrocks.sql.optimizer;
 
 import com.starrocks.catalog.FunctionSet;
+import com.starrocks.catalog.MaterializedView;
+import com.starrocks.catalog.MvPlanContext;
+import com.starrocks.catalog.OlapTable;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
+import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.SessionVariable;
+import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.CreateSyncMVStmt;
+import com.starrocks.sql.optimizer.base.ColumnRefFactory;
+import com.starrocks.sql.optimizer.base.ColumnRefSet;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.EmptyStatisticStorage;
 import com.starrocks.sql.plan.PlanTestBase;
+import com.starrocks.type.PrimitiveType;
+import com.starrocks.type.TypeFactory;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.StarRocksTestBase;
 import com.starrocks.utframe.UtFrameUtils;
@@ -51,6 +63,10 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
 
 public class MVRewriteTest extends StarRocksTestBase {
     private static final String EMPS_TABLE_NAME = "emps";
@@ -2140,5 +2156,92 @@ public class MVRewriteTest extends StarRocksTestBase {
         }
         starRocksAssert.dropMaterializedView("test_mv1");
         starRocksAssert.dropTable("t1");
+    }
+
+    @Test
+    public void testSyncMvRewritePlanIgnoresSessionVariables() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE sync_plan_session (k INT, d DECIMAL(18,4)) DUPLICATE KEY(k) "
+                + "DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW sync_plan_session_mv AS "
+                + "SELECT k, d * d * d * d AS x FROM sync_plan_session");
+        SessionVariable variables = connectContext.getSessionVariable();
+        boolean decimalOverflowToDouble = variables.isDecimalOverflowToDouble();
+        try {
+            for (boolean overflowToDouble : List.of(true, false)) {
+                variables.setDecimalOverflowToDouble(overflowToDouble);
+                CachingMvPlanContextBuilder.getInstance().rebuildCache();
+                MvPlanContext plan = syncMvPlanContext("sync_plan_session", "sync_plan_session_mv");
+                Assertions.assertEquals(TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL128, 38, 16),
+                        plan.getOutputColumns().get(1).getType(), "decimal_overflow_to_double=" + overflowToDouble);
+            }
+        } finally {
+            variables.setDecimalOverflowToDouble(decimalOverflowToDouble);
+            starRocksAssert.dropTable("sync_plan_session");
+        }
+    }
+
+    @Test
+    public void testSyncMvRewritePlanUsesRecordedMode() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE sync_plan_mode (k INT, d DECIMAL(18,4)) DUPLICATE KEY(k) "
+                + "DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        SessionVariable variables = connectContext.getSessionVariable();
+        long sqlMode = variables.getSqlMode();
+        try {
+            variables.setSqlMode(sqlMode | SqlModeHelper.MODE_DOUBLE_LITERAL);
+            starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW sync_plan_double AS "
+                    + "SELECT k, d * 2 AS x FROM sync_plan_mode WHERE d > 0.29");
+            variables.setSqlMode(sqlMode);
+            starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW sync_plan_decimal AS "
+                    + "SELECT k, d * 3 AS y FROM sync_plan_mode WHERE d > 0.29");
+
+            List<ConstantOperator> doubleMode =
+                    predicateConstants(syncMvPlanContext("sync_plan_mode", "sync_plan_double").getLogicalPlan());
+            Assertions.assertTrue(doubleMode.stream().anyMatch(constant -> constant.getType().isDouble()),
+                    doubleMode.toString());
+            List<ConstantOperator> defaultMode =
+                    predicateConstants(syncMvPlanContext("sync_plan_mode", "sync_plan_decimal").getLogicalPlan());
+            Assertions.assertFalse(defaultMode.isEmpty());
+            Assertions.assertTrue(defaultMode.stream().allMatch(constant -> constant.getType().isDecimalV3()),
+                    defaultMode.toString());
+        } finally {
+            variables.setSqlMode(sqlMode);
+            starRocksAssert.dropTable("sync_plan_mode");
+        }
+    }
+
+    // The rewrite plan of a synchronous MV, built in the session's thread from the MV that query rewrite builds.
+    private static MvPlanContext syncMvPlanContext(String tableName, String mvName) {
+        OlapTable table = (OlapTable) starRocksAssert.getTable(HR_DB_NAME, tableName);
+        ColumnRefFactory columnRefFactory = new ColumnRefFactory();
+        MvRewritePreprocessor preprocessor = new MvRewritePreprocessor(connectContext, columnRefFactory,
+                OptimizerFactory.mockContext(connectContext, columnRefFactory), new ColumnRefSet());
+        Set<MaterializedView> mvs = Deencapsulation.invoke(preprocessor, "getTableRelatedSyncMVs", table);
+        MaterializedView mv = mvs.stream().filter(candidate -> candidate.getName().equals(mvName)).findFirst()
+                .orElseThrow();
+        try (var guard = connectContext.bindScope()) {
+            List<MvPlanContext> plans = MvPlanContextBuilder.getPlanContext(mv, true);
+            Assertions.assertTrue(plans.get(0).isValidMvPlan(), plans.get(0).getInvalidReason());
+            return plans.get(0);
+        }
+    }
+
+    private static List<ConstantOperator> predicateConstants(OptExpression expression) {
+        List<ConstantOperator> constants = new ArrayList<>();
+        if (expression.getOp().getPredicate() != null) {
+            collectConstants(expression.getOp().getPredicate(), constants);
+        }
+        for (OptExpression input : expression.getInputs()) {
+            constants.addAll(predicateConstants(input));
+        }
+        return constants;
+    }
+
+    private static void collectConstants(ScalarOperator operator, List<ConstantOperator> constants) {
+        if (operator instanceof ConstantOperator constant) {
+            constants.add(constant);
+        }
+        for (ScalarOperator child : operator.getChildren()) {
+            collectConstants(child, constants);
+        }
     }
 }

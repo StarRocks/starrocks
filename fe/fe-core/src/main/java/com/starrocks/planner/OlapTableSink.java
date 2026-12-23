@@ -85,6 +85,7 @@ import com.starrocks.qe.scheduler.WorkerProvider;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
+import com.starrocks.sql.analyzer.CreateSyncMVStmtAnalyzer;
 import com.starrocks.sql.analyzer.Field;
 import com.starrocks.sql.analyzer.RelationFields;
 import com.starrocks.sql.analyzer.RelationId;
@@ -773,6 +774,7 @@ public class OlapTableSink extends DataSink {
             }
             tSink.setNum_replicas(numReplicas);
             tSink.setNeed_gen_rollup(dstTable.shouldLoadToNewRollup());
+            dstTable.checkSyncMvsWritable();
             tSink.setSchema(createSchema(tSink.getDb_id(), dstTable, tupleDescriptor, targetWriteIndexId, true,
                     flexiblePartialUpdate));
             if (flexiblePartialUpdate) {
@@ -982,10 +984,7 @@ public class OlapTableSink extends DataSink {
                     descMap.put(slot.getColumn().getName(), slot);
                 }
 
-                Expr whereClause = indexMeta.getWhereClause().clone();
-                if (indexMeta.getSyncMvDefinition() != null) {
-                    whereClause = ExprUtils.rewriteStructFieldSlotRefs(whereClause);
-                }
+                Expr whereClause = ExprUtils.rewriteStructFieldSlotRefs(indexMeta.getWhereClause().clone());
                 List<SlotRef> slots = Lists.newArrayList();
                 whereClause.collect(SlotRef.class, slots);
 
@@ -1010,7 +1009,8 @@ public class OlapTableSink extends DataSink {
                     slotRef.setColumnName(col.getName());
                     outputExprs.add(slotRef);
                 }
-                ConnectContext connectContext = new ConnectContext();
+                // Analyzed and folded in the fixed context of the view, as the writing user.
+                ConnectContext connectContext = CreateSyncMVStmtAnalyzer.buildDefinitionContext(indexMeta, ConnectContext.get());
                 Scope sourceScope = new Scope(RelationId.anonymous(),
                         new RelationFields(table.getBaseSchema().stream().map(col ->
                                         new Field(col.getName(), col.getType(), null, null))
@@ -1023,8 +1023,10 @@ public class OlapTableSink extends DataSink {
                         new SelectAnalyzer.RewriteAliasVisitor(sourceScope, outputScope,
                                 outputExprs, connectContext);
 
-                whereClause = whereClause.accept(visitor, null);
-                whereClause = ExprUtils.analyzeAndCastFold(whereClause);
+                try (var guard = connectContext.bindScope()) {
+                    whereClause = whereClause.accept(visitor, null);
+                    whereClause = ExprUtils.analyzeAndCastFold(whereClause);
+                }
 
                 indexSchema.setWhere_clause(ExprToThrift.treeToThrift(whereClause));
                 if (LOG.isDebugEnabled()) {

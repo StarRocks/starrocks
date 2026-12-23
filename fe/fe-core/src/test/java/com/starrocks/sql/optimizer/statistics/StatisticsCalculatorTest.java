@@ -1395,7 +1395,8 @@ public class StatisticsCalculatorTest {
                 columnStatistic.getMinValue(), 0.001);
         Assertions.assertEquals(Utils.getLongFromDateTime(LocalDateTime.of(2014, 12, 1, 0, 0, 0)),
                 columnStatistic.getMaxValue(), 0.001);
-        Assertions.assertEquals(20, columnStatistic.getDistinctValuesCount(), 0.001);
+        // the range keeps its share of the distinct values
+        Assertions.assertEquals(12.8144, columnStatistic.getDistinctValuesCount(), 0.001);
         FeConstants.runningUnitTest = false;
     }
 

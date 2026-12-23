@@ -13,15 +13,21 @@
 // limitations under the License.
 package com.starrocks.server;
 
+import com.starrocks.catalog.Column;
 import com.starrocks.connector.CatalogConnectorMetadata;
 import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.informationschema.InformationSchemaMetadata;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsWork;
+import com.starrocks.type.IntegerType;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDateTime;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -42,6 +48,16 @@ public class MetadataScanStatsSourcesTest {
         assertNull(MetadataScanStatsSources.parseUpdateTime(""));
         assertNull(MetadataScanStatsSources.parseUpdateTime("not a time"));
     }
+    @Test
+    public void testAnalyzedColumnsSkipCountPlaceholder() {
+        ColumnRefOperator c1 = new ColumnRefOperator(1, IntegerType.INT, "c1", true);
+        ColumnRefOperator count = new ColumnRefOperator(2, IntegerType.BIGINT, "___count___", true);
+        Map<ColumnRefOperator, Column> columns = new LinkedHashMap<>();
+        columns.put(c1, new Column("c1", IntegerType.INT));
+        columns.put(count, new Column("___count___", IntegerType.BIGINT));
+        assertEquals(List.of(c1), MetadataScanStatsSources.analyzedColumnRefs(columns));
+    }
+
     @Test
     public void testPartitionSourceThroughCatalogMetadata() {
         ConnectorMetadata connector = mock(ConnectorMetadata.class);

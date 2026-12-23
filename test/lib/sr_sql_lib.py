@@ -4028,6 +4028,35 @@ out.append("${{dictMgr.NO_DICT_STRING_COLUMNS.contains(cid)}}")
         else:
             tools.assert_true(False, "wait compaction timeout")
 
+    def wait_no_running_compaction(self, table_name: str, timeout: int = 60):
+        """Wait until the FE no longer tracks a compaction job of table_name as running.
+
+        A compaction becomes visible before CompactionScheduler drops its job on the next 1s loop, and
+        until then every loop resets the partition's priority. An ALTER TABLE ... COMPACT sent in that
+        window is wiped and never runs, so call this before compacting a table again. A running job has
+        no FinishTime in SHOW PROC '/compactions'.
+        """
+        res = self.execute_sql("SELECT DATABASE()", True)
+        tools.assert_true(res["status"], f'Fail to read current database, error=[{res["msg"]}]')
+        tools.assert_true(res["result"] and res["result"][0][0], "No current database selected")
+        partition_prefix = f"{res['result'][0][0]}.{table_name}."
+        empty_values = (None, "", "NULL", "None")
+        deadline = time.monotonic() + timeout
+        while True:
+            res = self.execute_sql("SHOW PROC '/compactions'", True)
+            tools.assert_true(res["status"], f'Fail to read compactions, error=[{res["msg"]}]')
+            columns = [col[0] for col in res["desc"]]
+            rows = [dict(zip(columns, values)) for values in res["result"]]
+            running = [
+                row for row in rows if row["Partition"].startswith(partition_prefix) and row["FinishTime"] in empty_values
+            ]
+            if not running:
+                return
+            tools.assert_true(
+                time.monotonic() < deadline, f"Compaction of {table_name} still running after {timeout}s: {running}"
+            )
+            time.sleep(0.5)
+
     def wait_compaction_committed(self, table_name: str, version_before, timeout: int = 60):
         """Block until a compaction of `table_name` commits, i.e. until the tablet's visible
         version moves past `version_before`.

@@ -268,6 +268,31 @@ public interface ConnectorMetadata {
     }
 
     /**
+     * The row count of a scan reading a whole table version, from the format's table-level metadata only (no file
+     * entry read on the planning thread), with the partition conjuncts it applies. Null when the format has none or it
+     * cannot answer this scan.
+     */
+    default Statistics metadataCount(ScanStatsRequest request) {
+        return null;
+    }
+
+    /**
+     * The planning budget in milliseconds of the file-level metadata statistics of a scan of {@code table}
+     * ({@link #planFileStatistics}): 0 when the format has no such source, a negative value for no limit.
+     */
+    default long fileStatisticsBudgetMs(Table table) {
+        return 0;
+    }
+
+    /**
+     * Whether the ANALYZE statistics of {@code table}, those of its latest data, describe the rows a scan of
+     * {@code version} reads, so their per-partition rows may estimate it.
+     */
+    default boolean analyzedStatisticsDescribe(Table table, TvrVersionRange version) {
+        return true;
+    }
+
+    /**
      * Get statistics for the table.
      *
      * @param session           optimizer context
@@ -428,6 +453,12 @@ public interface ConnectorMetadata {
     default void abortSink(String dbName, String table, List<TSinkCommitInfo> commitInfos,
                            Object extra, ConnectContext context) {
         abortSink(dbName, table, commitInfos);
+    }
+
+    // Aborts a write to the table the statement wrote, without resolving the name again: the lookup can fail or
+    // find another table by then.
+    default void abortSink(Table table, String dbName, String tableName, List<TSinkCommitInfo> commitInfos) {
+        abortSink(dbName, tableName, commitInfos);
     }
 
     default ShowResultSet alterTable(ConnectContext context, AlterTableStmt stmt) throws StarRocksException {

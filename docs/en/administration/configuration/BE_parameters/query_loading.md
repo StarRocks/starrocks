@@ -1283,6 +1283,15 @@ This topic introduces the following types of BE configurations:
 - Description: Controls whether to allow object-storage LIST fallback when lake metadata cache misses during random bucketing size checks. `true` means fallback to LIST metadata files to compute base size (historical behavior, more accurate size estimation). `false` means skip LIST and use `base_size = 0`, which reduces LIST object requests but may delay immutable marking due to less accurate size estimation.
 - Introduced in: 4.1.0, 4.0.7, 3.5.15
 
+### enable_check_char_bytes_after_nul
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether a load rejects a row whose CHAR value has a byte other than NUL (0x00) after its first NUL byte, for example `'b\0x'`. A CHAR value ends at its first NUL byte. When this item is `false`, a load keeps the bytes before the first NUL and drops the rest. When it is `true`, such a row is filtered out as a row with invalid data, and `max_filter_ratio` (for INSERT, `enable_insert_strict` and `insert_max_filter_ratio`) decides whether the load fails. A value whose bytes after the first NUL are all NUL is accepted whether this item is `true` or `false`, as long as it fits the column length, and those NUL bytes are dropped. This item applies to INSERT, Stream Load, Broker Load, Routine Load, `FILES()`, and Pipe. It does not apply to Spark Load. Each BE or CN uses its own value. A change takes effect for the data validated after it, so a load that runs during the change can check part of its data with the old value and the rest with the new one.
+- Introduced in: -
+
 ### enable_simd_csv
 
 - Default: true

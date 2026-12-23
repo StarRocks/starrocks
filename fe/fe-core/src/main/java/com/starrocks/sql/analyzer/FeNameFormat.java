@@ -207,6 +207,10 @@ public class FeNameFormat {
         checkCommonName("storage volume", svName);
     }
 
+    public static void checkAIProviderName(String providerName) {
+        checkCommonName("ai provider", providerName);
+    }
+
     public static void checkCommonName(String type, String name) {
         checkName(name, MAX_COMMON_NAME_LENGTH, COMMON_NAME_REGEX, ErrorCode.ERR_WRONG_NAME_FORMAT, type, name);
     }

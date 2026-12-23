@@ -41,6 +41,7 @@
 
 #include "base/bit/bit_stream_utils.h"
 #include "base/bit/bit_stream_utils.inline.h"
+#include "base/container/raw_container.h"
 #include "base/string/faststring.h"
 #include "base/types/int128.h"
 #include "base/types/uint24.h"
@@ -201,6 +202,7 @@ private:
 
     uint32_t _current_index = 0;
     uint32_t _current_decoded_frame = -1;
-    std::vector<T> _out_buffer; // store values of decoded frame
+    // Each decoded frame overwrites its values before they are read.
+    raw::RawVector<T> _out_buffer;
 };
 } // namespace starrocks

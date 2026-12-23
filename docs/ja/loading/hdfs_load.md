@@ -13,8 +13,6 @@ import LoadMethodIntro from '../_assets/commonMarkdown/loadMethodIntro.mdx'
 
 import InsertPrivNote from '../_assets/commonMarkdown/insertPrivNote.mdx'
 
-import PipeAdvantages from '../_assets/commonMarkdown/pipeAdvantages.mdx'
-
 StarRocks は、HDFS からデータをロードするために次のオプションを提供します。
 
 <LoadMethodIntro />
@@ -444,8 +442,6 @@ v3.2 以降、StarRocks は Pipe ロード方法を提供しており、現在�
 
 ### Pipe の利点
 
-<PipeAdvantages menu=" HDFS uses LastModifiedTime "/>
-
 Pipe は、継続的なデータロードと大規模なデータロードに最適です:
 
 - **マイクロバッチでの大規模なデータロードは、データエラーによるリトライのコストを削減するのに役立ちます。**
@@ -463,6 +459,15 @@ Pipe は、継続的なデータロードと大規模なデータロードに最
 ### データフロー
 
 ![Pipe data flow](../_assets/pipe_data_flow.png)
+
+この図は、Pipe ジョブが HDFS から StarRocks にデータファイルをロードする流れを示しています。
+
+1. ソースパスと宛先テーブルを指定して Pipe ジョブを作成します。
+2. Pipe はソースパス内のデータファイルをジョブのファイルキューに追加します。すでに処理したファイル名とダイジェストを持つファイルはスキップします。
+3. Pipe はキューからファイルをバッチ単位で取り出します。各バッチのファイル数とデータ量は、`BATCH_FILES` プロパティと `BATCH_SIZE` プロパティで制限されます。
+4. Pipe はバッチを順番にロードし、データを 1 つ以上のトランザクションでコミットします。そのため、ジョブの実行中でも、コミット済みのデータをクエリできます。
+5. Pipe は各ファイルのロードステータスを `information_schema.pipe_files` ビューに記録します。
+6. `AUTO_INGEST` を `TRUE` に設定すると、Pipe は `POLL_INTERVAL` で設定された間隔でソースパスをポーリングし、新しいファイルや更新されたファイルをロードします。`AUTO_INGEST` を `FALSE` に設定すると、ジョブは作成時に存在するファイルのみをロードします。
 
 ### Pipe と INSERT+FILES() の違い
 

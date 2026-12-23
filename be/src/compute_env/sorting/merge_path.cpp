@@ -14,6 +14,7 @@
 
 #include "compute_env/sorting/merge_path.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <limits>
@@ -22,6 +23,7 @@
 #include "base/utility/defer_op.h"
 #include "column/column_helper.h"
 #include "column/fixed_length_column.h"
+#include "column/sorting/sort_permute.h"
 #include "column/vectorized_fwd.h"
 #include "exprs/column_ref.h"
 #include "exprs/expr_context.h"
@@ -84,6 +86,12 @@ void detail::_eval_diagonal_intersection(const SortDescs& descs, const InputSegm
                                          const size_t degree_of_parallelism, size_t* l_start, size_t* r_start) {
     const size_t diag = parallel_idx * d_size / degree_of_parallelism;
     DCHECK(diag < d_size);
+    _find_diagonal_intersection(descs, left, right, diag, l_start, r_start);
+}
+
+void detail::_find_diagonal_intersection(const SortDescs& descs, const InputSegment& left, const InputSegment& right,
+                                         const size_t diag, size_t* l_start, size_t* r_start) {
+    DCHECK_LE(diag, left.len + right.len);
 
     size_t high = diag;
     size_t low = 0;
@@ -183,167 +191,85 @@ void detail::_is_intersection(const SortDescs& descs, const InputSegment& left, 
 void detail::_do_merge_along_merge_path(const SortDescs& descs, const InputSegment& left, size_t& li,
                                         const InputSegment& right, size_t& ri, OutputSegment& dest,
                                         const size_t start_di, const size_t length) {
-    struct MergeIterator {
-        // Input
-        const InputSegment& input;
+    // This parallelism's part of the path ends where the next one's starts.
+    size_t l_end;
+    size_t r_end;
+    _find_diagonal_intersection(descs, left, right, start_di + length, &l_end, &r_end);
+    DCHECK_EQ(l_end - li + r_end - ri, length);
 
-        // Index of input.runs
-        size_t run_idx = std::numeric_limits<size_t>::max();
-        // The SortedRun which run_idx is pointing at
-        const SortedRun* run = nullptr;
-        // Offset of chunk in run
-        size_t offset = std::numeric_limits<size_t>::max();
-
-        // Auxiliary data structure for Chunk::append
-        std::pair<size_t, size_t> range;
-
-        MergeIterator(const InputSegment& input) : input(input) {}
+    // The rows of the part, as [begin, begin + count) of a run: the left side's first, then the right side's.
+    struct Slice {
+        const SortedRun* run;
+        size_t begin;
+        size_t count;
     };
+    std::vector<Slice> slices;
+    auto add_slices = [&slices](const InputSegment& input, size_t from, size_t to) {
+        size_t run_first = 0;
+        for (const auto& run : input.runs.chunks) {
+            const size_t run_last = run_first + run.num_rows();
+            if (std::max(from, run_first) < std::min(to, run_last)) {
+                const size_t first = std::max(from, run_first);
+                slices.push_back({&run, run.start_index() + first - run_first, std::min(to, run_last) - first});
+            }
+            run_first = run_last;
+        }
+    };
+    add_slices(left, li, l_end);
+    const size_t num_left_slices = slices.size();
+    add_slices(right, ri, r_end);
 
-    MergeIterator l_it(left);
-    auto l_run_opt = left.runs.get_run_idx(li);
-    if (l_run_opt.has_value()) {
-        l_it.run_idx = l_run_opt.value().first;
-        l_it.offset = l_run_opt.value().second;
-        l_it.run = &left.runs.get_run(l_it.run_idx);
-        DCHECK_GE(l_it.offset, l_it.run->start_index());
-        DCHECK_LT(l_it.offset, l_it.run->end_index());
+    // Merge the order-by columns of the two sides as the merge of two sorted chunks does. On ties it puts the left
+    // row first, as the merge path does, so the merged rows are exactly this part of the path.
+    auto gather_orderby = [&](size_t first_slice, size_t last_slice, size_t num_rows) {
+        SortedRun run;
+        run.chunk = dest.run.chunk;
+        for (size_t col = 0; col < dest.run.orderby.size(); col++) {
+            auto column = dest.run.orderby[col]->clone_empty();
+            column->reserve(num_rows);
+            for (size_t i = first_slice; i < last_slice; i++) {
+                column->append(*slices[i].run->orderby[col], slices[i].begin, slices[i].count);
+            }
+            run.orderby.emplace_back(std::move(column));
+        }
+        run.range = {0, num_rows};
+        return run;
+    };
+    const SortedRun l_run = gather_orderby(0, num_left_slices, l_end - li);
+    const SortedRun r_run = gather_orderby(num_left_slices, slices.size(), r_end - ri);
+    Permutation perm;
+    Status st = merge_sorted_chunks_two_way(descs, l_run, r_run, &perm);
+    DCHECK(st.ok()) << st;
+    DCHECK_EQ(perm.size(), length);
+
+    for (size_t col = 0; col < dest.run.orderby.size(); col++) {
+        materialize_column_by_permutation(dest.run.orderby[col]->as_mutable_raw_ptr(),
+                                          {l_run.orderby[col].get(), r_run.orderby[col].get()}, perm);
     }
 
-    MergeIterator r_it(right);
-    auto r_run_opt = right.runs.get_run_idx(ri);
-    if (r_run_opt.has_value()) {
-        r_it.run_idx = r_run_opt.value().first;
-        r_it.offset = r_run_opt.value().second;
-        r_it.run = &right.runs.get_run(r_it.run_idx);
-        DCHECK_GE(r_it.offset, r_it.run->start_index());
-        DCHECK_LT(r_it.offset, r_it.run->end_index());
+    // Point the permutation at the slices: the rows of each side come out in order, so they walk its slices.
+    size_t slice_idx[2] = {0, num_left_slices};
+    size_t slice_first_row[2] = {0, 0};
+    for (auto& item : perm) {
+        const uint32_t side = item.chunk_index;
+        while (item.index_in_chunk >= slice_first_row[side] + slices[slice_idx[side]].count) {
+            slice_first_row[side] += slices[slice_idx[side]++].count;
+        }
+        const Slice& slice = slices[slice_idx[side]];
+        item.chunk_index = static_cast<uint32_t>(slice_idx[side]);
+        item.index_in_chunk = static_cast<uint32_t>(slice.begin + item.index_in_chunk - slice_first_row[side]);
     }
 
-    std::vector<bool> skip_col_ids;
-    skip_col_ids.resize(dest.run.chunk->num_columns());
-    skip_col_ids.assign(dest.run.chunk->num_columns(), false);
+    std::vector<const Column*> src_columns(slices.size());
     for (size_t col = 0; col < dest.run.chunk->num_columns(); col++) {
-        auto it = std::find(dest.orderby_indexes.begin(), dest.orderby_indexes.end(), col);
-        if (it != dest.orderby_indexes.end()) {
-            skip_col_ids[col] = true;
+        // An order-by column that is a column of the chunk is merged above.
+        if (std::find(dest.orderby_indexes.begin(), dest.orderby_indexes.end(), col) != dest.orderby_indexes.end()) {
+            continue;
         }
-    }
-
-    auto append = [&skip_col_ids](const MergeIterator& src_it, OutputSegment& dest) {
-        auto column_append = [](auto& src_column, Column* dest_column, const MergeIterator& it) {
-            dest_column->append(*src_column, it.range.first, it.range.second);
-        };
-        for (size_t col = 0; col < src_it.run->orderby.size(); col++) {
-            auto& src_column = src_it.run->orderby[col];
-            auto* dest_column = dest.run.orderby[col]->as_mutable_raw_ptr();
-            column_append(src_column, dest_column, src_it);
+        for (size_t i = 0; i < slices.size(); i++) {
+            src_columns[i] = slices[i].run->chunk->get_column_by_index(col).get();
         }
-        for (size_t col = 0; col < src_it.run->chunk->num_columns(); col++) {
-            if (skip_col_ids[col]) {
-                continue;
-            }
-            auto& src_column = src_it.run->chunk->get_column_by_index(col);
-            auto* dest_column = dest.run.chunk->get_column_raw_ptr_by_index(col);
-            column_append(src_column, dest_column, src_it);
-        }
-    };
-
-    auto forward_iterator = [](MergeIterator& it) {
-        DCHECK(it.run != nullptr);
-        if (it.offset >= it.run->end_index()) {
-            it.run = nullptr;
-            do {
-                it.run_idx++;
-                if (it.run_idx >= it.input.runs.num_chunks()) {
-                    break;
-                }
-                it.run = &it.input.runs.get_run(it.run_idx);
-                it.offset = it.run->start_index();
-            } while (it.run->num_rows() == 0);
-        }
-    };
-
-    size_t di = start_di;
-    while (di - start_di < length) {
-        const size_t max_step = length - (di - start_di);
-        if (li >= left.start + left.len) {
-            // Left input has already been exhausted
-            DCHECK_GT(r_it.run->end_index(), r_it.offset);
-            const size_t remain = std::min(r_it.run->end_index() - r_it.offset, max_step);
-            di += remain;
-            ri += remain;
-            r_it.range = std::make_pair(r_it.offset, remain);
-            append(r_it, dest);
-            r_it.offset += remain;
-            forward_iterator(r_it);
-        } else if (ri >= right.start + right.len) {
-            // Right input has already been exhausted
-            DCHECK_GT(l_it.run->end_index(), l_it.offset);
-            const size_t remain = std::min(l_it.run->end_index() - l_it.offset, max_step);
-            di += remain;
-            li += remain;
-            l_it.range = std::make_pair(l_it.offset, remain);
-            append(l_it, dest);
-            l_it.offset += remain;
-            forward_iterator(l_it);
-        } else {
-            auto range_first_process = [&dest, &append, &forward_iterator, max_step](
-                                               MergeIterator& it, const std::function<bool()>& satisfy, size_t& di,
-                                               size_t& index) {
-                // Try to find the rightmost offset that satisifed comparison
-                const size_t original_offset = it.offset;
-                size_t previous_offset;
-                uint64_t step = 1;
-
-                while (true) {
-                    previous_offset = it.offset;
-                    it.offset += step;
-                    if (it.offset - original_offset >= max_step) {
-                        break;
-                    }
-                    if (it.offset >= it.run->end_index()) {
-                        break;
-                    }
-                    if (!satisfy()) {
-                        if (step == 1) {
-                            break;
-                        }
-                        // Forward too much, try to forward half of the former size
-                        it.offset = previous_offset;
-                        step >>= 1;
-                        continue;
-                    }
-                    // Try to double forward step
-                    step <<= 1;
-                    const size_t remain = std::min(it.run->end_index() - it.offset, max_step);
-                    if (step > remain) {
-                        step = remain;
-                    }
-                }
-
-                DCHECK_GE(previous_offset, original_offset);
-                it.offset = original_offset;
-                const size_t len = previous_offset + 1 - original_offset;
-                it.range = std::make_pair(original_offset, len);
-                di += len;
-                index += len;
-                append(it, dest);
-                it.offset += len;
-                forward_iterator(it);
-            };
-
-            auto compare = [&descs, &l_it, &r_it]() {
-                return l_it.run->compare_row(descs, *r_it.run, l_it.offset, r_it.offset);
-            };
-            if (compare() <= 0) {
-                auto satisfy = [&compare]() { return compare() <= 0; };
-                range_first_process(l_it, satisfy, di, li);
-            } else {
-                auto satisfy = [&compare]() { return compare() > 0; };
-                range_first_process(r_it, satisfy, di, ri);
-            }
-        }
+        materialize_column_by_permutation(dest.run.chunk->get_column_raw_ptr_by_index(col), src_columns, perm);
     }
 
     // append order by columns
@@ -354,7 +280,8 @@ void detail::_do_merge_along_merge_path(const SortDescs& descs, const InputSegme
         }
     }
 
-    DCHECK_EQ(di - start_di, length);
+    li = l_end;
+    ri = r_end;
     DCHECK_EQ(dest.run.chunk->num_rows(), length);
 }
 
