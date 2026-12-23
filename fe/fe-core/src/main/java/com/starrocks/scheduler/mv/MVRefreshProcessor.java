@@ -30,6 +30,7 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.catalog.ResourceGroup;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.TableProperty;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
 import com.starrocks.common.MaterializedViewExceptions;
@@ -433,22 +434,6 @@ public abstract class MVRefreshProcessor {
                 !mvProperty.getProperties().containsKey(MV_SESSION_ENABLE_SPILL)) {
             mvSessionVariable.setEnableSpill(true);
         }
-<<<<<<< HEAD
-=======
-    }
-
-    /**
-     * Change default connect context when for mv refresh this is because:
-     * - MV Refresh may take much resource to load base tables' data into the final materialized view.
-     * - Those changes are set by default and also able to be changed by users for their needs.
-     *
-     * @param mvConnectCtx the connect context for the materialized view refresh
-     */
-    protected void changeDefaultConnectContextIfNeeded(ConnectContext mvConnectCtx,
-                                                       Set<Table> baseTables) {
-        applyMvExecutionPolicy(mvConnectCtx);
-        final SessionVariable mvSessionVariable = mvConnectCtx.getSessionVariable();
->>>>>>> 0969142629f... [BugFix][RB-2881] Apply query_timeout as the MV refresh INSERT timeout on the refresh session only (#74635)
 
         // Session only: persisting it as session.insert_timeout would pin it past later query_timeout changes.
         if (isMVPropertyContains(SessionVariable.QUERY_TIMEOUT) && !isInsertTimeoutSetForRun()) {
