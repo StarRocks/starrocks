@@ -2025,7 +2025,7 @@
  "external_scan_statistics": {
   "zz_iceberg_shape.shape_tenant_day_ts": [
    {
-    "predicate": "AND(AND(6:tenant = 'whale', 2:ts >= 2026-11-02 00:00:00), upper(6:tenant) = 'WHALE')",
+    "predicate": "AND(AND(6:tenant = 5:'whale', 2:ts >= 2026-11-02 00:00:00), upper(6:tenant) = 5:'WHALE')",
     "columns": [
      "id",
      "tenant",
@@ -2081,7 +2081,7 @@
      "granularity": "PARTITION",
      "may_inaccurate": false,
      "applied": [
-      "6:tenant = 'whale'",
+      "6:tenant = 5:'whale'",
       "2:ts >= 2026-11-02 00:00:00"
      ],
      "columns": {
@@ -2139,7 +2139,7 @@
     }
    },
    {
-    "predicate": "AND(AND(6:tenant = 'whale', 2:ts >= 2026-11-02 00:00:00), upper(6:tenant) = 'WHALE')",
+    "predicate": "AND(AND(6:tenant = 5:'whale', 2:ts >= 2026-11-02 00:00:00), upper(6:tenant) = 5:'WHALE')",
     "columns": [
      "___count___",
      "tenant",
@@ -2194,7 +2194,7 @@
      "granularity": "PARTITION",
      "may_inaccurate": false,
      "applied": [
-      "6:tenant = 'whale'",
+      "6:tenant = 5:'whale'",
       "2:ts >= 2026-11-02 00:00:00"
      ],
      "columns": {

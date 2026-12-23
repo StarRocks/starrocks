@@ -23,6 +23,7 @@ import com.starrocks.server.RunMode;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.plan.PlanTestBase;
 import com.starrocks.system.SystemInfoService;
+import com.starrocks.thrift.TStatisticData;
 import com.starrocks.type.BooleanType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.StructField;
@@ -447,6 +448,40 @@ class StatisticUtilsTest extends PlanTestBase {
         Assertions.assertTrue(StatisticUtils.toStoredPartitionName(multiByte).matches("[0-9a-f]{32}"));
     }
 
+    @Test
+    void testToStoredExternalColumnName() {
+        int max = StatisticUtils.EXTERNAL_COLUMN_NAME_PK_MAX_BYTES;
+        Assertions.assertEquals("c1", StatisticUtils.toStoredExternalColumnName("c1"));
+
+        // a name that fits beside the longest partition name stored as it is
+        String atLimit = "c".repeat(max);
+        Assertions.assertEquals(atLimit, StatisticUtils.toStoredExternalColumnName(atLimit));
+
+        String overLimit = "c".repeat(max + 1);
+        String hashed = StatisticUtils.toStoredExternalColumnName(overLimit);
+        Assertions.assertTrue(hashed.startsWith(StatisticUtils.EXTERNAL_HASHED_COLUMN_NAME_PREFIX), hashed);
+        // the hash fits beside the longest partition name stored as it is
+        Assertions.assertTrue(hashed.length() <= max, hashed);
+        Assertions.assertEquals(92, StatisticUtils.EXTERNAL_PARTITION_NAME_PK_MAX_BYTES + max);
+
+        // a short name that looks like a hash does not share the long name's row
+        Assertions.assertNotEquals(hashed, StatisticUtils.toStoredExternalColumnName(hashed));
+        Assertions.assertEquals(StatisticUtils.EXTERNAL_HASHED_COLUMN_NAME_PREFIX.length() + 32, hashed.length());
+        // a real name that only starts with the prefix is stored as it is
+        String prefixed = StatisticUtils.EXTERNAL_HASHED_COLUMN_NAME_PREFIX + "c1";
+        Assertions.assertEquals(prefixed, StatisticUtils.toStoredExternalColumnName(prefixed));
+
+        TStatisticData row = new TStatisticData();
+        row.setColumnName(hashed);
+        TStatisticData other = new TStatisticData();
+        other.setColumnName("c1");
+        StatisticUtils.restoreExternalColumnNames(List.of(row, other), List.of(overLimit, "c1"));
+        Assertions.assertEquals(overLimit, row.getColumnName());
+        Assertions.assertEquals("c1", other.getColumnName());
+        Assertions.assertEquals(List.of("c1", hashed),
+                StatisticUtils.toStoredExternalColumnNames(List.of("c1", overLimit, overLimit)));
+    }
+
     // A short name that looks like a stored hash must not share a row with the long name it was hashed from.
     @Test
     void testShortNameWithHashPrefixIsHashed() {
@@ -475,5 +510,6 @@ class StatisticUtilsTest extends PlanTestBase {
         Assertions.assertEquals(prefixed, StatisticUtils.toStoredColumnName(prefixed));
         String longPartition = "p=" + "x".repeat(StatisticUtils.EXTERNAL_PARTITION_NAME_PK_MAX_BYTES);
         Assertions.assertEquals(longPartition, StatisticUtils.toStoredPartitionName(longPartition));
+        Assertions.assertEquals(longName, StatisticUtils.toStoredExternalColumnName(longName));
     }
 }
