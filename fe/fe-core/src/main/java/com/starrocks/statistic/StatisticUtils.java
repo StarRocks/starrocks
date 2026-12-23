@@ -908,8 +908,6 @@ public class StatisticUtils {
     }
 
     public static Type getQueryStatisticsColumnType(Table table, String column) {
-<<<<<<< HEAD
-=======
         Type type = resolveQueryStatisticsColumnType(table, column);
         if (type == null) {
             ErrorReport.reportSemanticException(ErrorCode.ERR_BAD_FIELD_ERROR, column, table.getName());
@@ -942,7 +940,6 @@ public class StatisticUtils {
 
     /** The type {@link #getQueryStatisticsColumnType} resolves {@code column} to, or null when it resolves to none. */
     public static Type resolveQueryStatisticsColumnType(Table table, String column) {
->>>>>>> f1821898983... [Enhancement][RB-1306] Use statistics of external STRUCT subfield and VARIANT paths in scan estimation (#74994)
         // Try the full column name first so that columns with dots in their
         // names (e.g. "customer.is_verified_email") resolve correctly.
         Column directMatch = table.getColumn(column);
@@ -973,7 +970,6 @@ public class StatisticUtils {
             }
         }
 
-        ErrorReport.reportSemanticException(ErrorCode.ERR_BAD_FIELD_ERROR, column, table.getName());
         return null;
     }
 
