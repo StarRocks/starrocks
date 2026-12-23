@@ -109,6 +109,8 @@ protected:
     int _alive = 0;
 };
 
+// ColumnPredicate::seek_inverted_index() of a comparison is a no-op on macOS, so nothing would be filtered.
+#ifndef __APPLE__
 TEST_F(InvertedIndexEvaluatorTest, drops_answered_predicates_and_keeps_the_rest) {
     const auto* c0 = eq(0);
     const auto* c1 = eq(1);
@@ -131,6 +133,7 @@ TEST_F(InvertedIndexEvaluatorTest, drops_answered_predicates_and_keeps_the_rest)
     EXPECT_EQ((std::unordered_set<ColumnId>{0}), evaluator.prunable_columns());
     EXPECT_EQ(nullptr, evaluator.fallback_rowids());
 }
+#endif
 
 TEST_F(InvertedIndexEvaluatorTest, drops_an_or_the_index_answers_exactly) {
     PredicateAndNode root;
