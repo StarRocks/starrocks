@@ -1681,6 +1681,22 @@ TEST_F(HttpRequestIntegrationTest, PostWithBodyKeepsMethod) {
     EXPECT_TRUE(response.find("\"body\":\"postdata\"") != std::string::npos) << response;
 }
 
+// POST without a body carries an empty body as well, sent as Content-Length: 0 rather than as a chunked
+// upload read from stdin
+TEST_F(HttpRequestIntegrationTest, PostWithoutBody) {
+    auto columns = make_columns(s_integ_base_url + "/method_echo", "POST");
+    auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
+    ASSERT_TRUE(result.ok());
+    ASSERT_FALSE(result.value()->is_null(0));
+
+    std::string response = get_response(result.value());
+    EXPECT_TRUE(response.find("\"status\": 200") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("\"method\":\"POST\"") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("\"body\":\"\"") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("\"content_length\":\"0\"") != std::string::npos) << response;
+    EXPECT_TRUE(response.find("\"transfer_encoding\":\"\"") != std::string::npos) << response;
+}
+
 // A header value with CR/LF is rejected and no request is sent
 TEST_F(HttpRequestIntegrationTest, HeaderInjectionRejected) {
     // "\r\n" below is a JSON escape that decodes to CR LF

@@ -101,10 +101,6 @@ public:
     // When set to false, the response body will be returned even for HTTP errors
     void set_fail_on_error(bool fail) { curl_easy_setopt(_curl, CURLOPT_FAILONERROR, fail ? 1L : 0L); }
 
-    // Override the HTTP method string without changing curl's transfer
-    // semantics, for methods that set_method() does not cover.
-    void set_custom_method(const char* method) { curl_easy_setopt(_curl, CURLOPT_CUSTOMREQUEST, method); }
-
     // Control whether to follow HTTP redirects (3xx responses)
     // Default is true (follow redirects). Set to false to disable redirect following,
     // which is important for SSRF protection in http_request() function.
