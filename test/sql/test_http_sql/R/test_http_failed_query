@@ -37,5 +37,5 @@ shell: curl -s -X POST '${url}/api/v1/catalogs/default_catalog/databases/db_${uu
 broken
 -- !result
 CLEANUP {
-    drop database if exists db_${uuid0} force;
+    drop database if exists default_catalog.db_${uuid0} force;
 } END CLEANUP
