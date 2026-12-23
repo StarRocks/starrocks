@@ -57,6 +57,7 @@ import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.Type;
 import com.starrocks.type.VarcharType;
+import org.apache.commons.collections4.CollectionUtils;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -248,12 +249,11 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
             return false;
         }
         if (table.isRangeDistribution()) {
-            boolean hasCountStar = aggregationOperator.getAggregations().values().stream().anyMatch(aggregator -> {
-                AggregateFunction aggregateFunction = (AggregateFunction) aggregator.getFunction();
-                return aggregateFunction.functionName().equals(FunctionSet.COUNT) && aggregator.getUsedColumns().isEmpty();
-            });
-            // range distribution table may not have accurate row count statistics, which can lead to incorrect COUNT(*)
-            if (hasCountStar) {
+            // After a tablet split, several tablets can reference the same segment and own different key ranges of it.
+            // Segment metadata covers the whole segment, so it cannot answer COUNT, nor MIN/MAX of some of the tablets.
+            boolean hasCount = aggregationOperator.getAggregations().values().stream()
+                    .anyMatch(aggregator -> aggregator.getFnName().equals(FunctionSet.COUNT));
+            if (hasCount || CollectionUtils.isNotEmpty(scanOperator.getHintsTabletIds())) {
                 return false;
             }
         }
