@@ -628,13 +628,13 @@ For more information on how to build a monitoring service for your StarRocks clu
 
 - Unit: Count
 - Type: Counter
-- Description: Total number of low-cardinality global dictionary collections on this FE, labeled by `result`: `collected` (a dictionary was built), `no_dict` (the column cannot have one: it is not a low-cardinality string column, or it has too many values or bytes), `empty` (the BE returned no statistics row), or `failed` (the collection raised an error). Each collection scans the table's tablet metadata, so a rising rate on a table with many tablets is a likely cause of query stalls. Compare it with `low_cardinality_dict_invalidate_total` to see what triggers the collections.
+- Description: Total number of low-cardinality global dictionary collections on this FE, labeled by `result`: `collected` (a dictionary was built), `no_dict` (the column cannot have one: it is not a low-cardinality string column, or it has too many values or bytes), `empty` (the BE returned no statistics row or no values, for example for an empty table), or `failed` (the collection raised an error). Each collection scans the table's tablet metadata, so a rising rate on a table with many tablets is a likely cause of query stalls. Compare it with `low_cardinality_dict_invalidate_total` to see what triggers the collections.
 
 ## `low_cardinality_dict_invalidate_total`
 
 - Unit: Count
 - Type: Counter
-- Description: Total number of cached low-cardinality global dictionaries dropped on this FE, labeled by `reason`: `out_of_date` (a query planned on the table found the dictionary older than the table's data, for example after a load), `removed` (the dictionary was removed explicitly: by a load that added new values or used an older dictionary, a schema change, or a partition replacement such as INSERT OVERWRITE), or `json_subfield` (a load into the table dropped the dictionary of a JSON column's subfield). A dropped dictionary is collected again the next time a query needs it. Only `removed` counts toward the dictionary thrash guard (`dict_thrash_guard_threshold`).
+- Description: Total number of cached low-cardinality global dictionaries dropped on this FE, labeled by `reason`: `out_of_date` (a query planned on the table found the dictionary older than the table's data, for example after a load), `removed` (the dictionary was removed explicitly: by a load that added new values or used an older dictionary, a schema change, or a partition replacement such as INSERT OVERWRITE), or `json_subfield` (a load into the table dropped the dictionary of a JSON column's subfield). A dropped dictionary is collected again the next time a query needs it. A collection that ended as `empty` or `failed` is also retried the next time a query needs the column, without a count here. Only `removed` counts toward the dictionary thrash guard (`dict_thrash_guard_threshold`).
 
 ## `max_disk_io_util_percent`
 

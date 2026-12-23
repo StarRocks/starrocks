@@ -628,13 +628,13 @@ products: [oss, enterprise, cloud, anywhere]
 
 - 单位：个
 - 类型：Counter
-- 描述：当前 FE 上低基数全局字典采集的总次数，按 `result` 打标签：`collected`（成功构建了字典）、`no_dict`（该列不能使用字典：不是低基数字符串列，或取值数、字节数过多）、`empty`（BE 未返回统计行）、`failed`（采集出错）。每次采集都会扫描表的 tablet 元数据，因此在 tablet 数很多的表上采集频率上升，很可能是查询卡顿的原因。可与 `low_cardinality_dict_invalidate_total` 对照，查看是什么触发了采集。
+- 描述：当前 FE 上低基数全局字典采集的总次数，按 `result` 打标签：`collected`（成功构建了字典）、`no_dict`（该列不能使用字典：不是低基数字符串列，或取值数、字节数过多）、`empty`（BE 未返回统计行或没有返回任何值，例如表为空）、`failed`（采集出错）。每次采集都会扫描表的 tablet 元数据，因此在 tablet 数很多的表上采集频率上升，很可能是查询卡顿的原因。可与 `low_cardinality_dict_invalidate_total` 对照，查看是什么触发了采集。
 
 ## `low_cardinality_dict_invalidate_total`
 
 - 单位：个
 - 类型：Counter
-- 描述：当前 FE 上被丢弃的低基数全局字典缓存的总数，按 `reason` 打标签：`out_of_date`（查询规划时发现字典比表的数据旧，例如导入之后）、`removed`（字典被显式删除：导入写入了新的值或使用了旧字典、Schema Change、INSERT OVERWRITE 等分区替换）、`json_subfield`（向表导入时丢弃了 JSON 列子字段的字典）。被丢弃的字典会在下一次查询需要时重新采集。只有 `removed` 计入字典抖动保护（`dict_thrash_guard_threshold`）。
+- 描述：当前 FE 上被丢弃的低基数全局字典缓存的总数，按 `reason` 打标签：`out_of_date`（查询规划时发现字典比表的数据旧，例如导入之后）、`removed`（字典被显式删除：导入写入了新的值或使用了旧字典、Schema Change、INSERT OVERWRITE 等分区替换）、`json_subfield`（向表导入时丢弃了 JSON 列子字段的字典）。被丢弃的字典会在下一次查询需要时重新采集。结果为 `empty` 或 `failed` 的采集也会在下一次查询需要该列时重试，但不计入本指标。只有 `removed` 计入字典抖动保护（`dict_thrash_guard_threshold`）。
 
 ## `max_disk_io_util_percent`
 

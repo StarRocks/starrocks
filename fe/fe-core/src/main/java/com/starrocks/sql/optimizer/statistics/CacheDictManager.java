@@ -173,7 +173,11 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
                                 if (!result.first.isEmpty()) {
                                     Optional<ColumnDict> dict = deserializeColumnDict(tableId, columnName,
                                             result.first.get(0));
-                                    collectResult = dict.isPresent() ? COLLECT_COLLECTED : COLLECT_NO_DICT;
+                                    // deserializeColumnDict marks a column that cannot have a dict; a dict with
+                                    // no values (for example, an empty table) is not marked and is tried again.
+                                    collectResult = dict.isPresent() ? COLLECT_COLLECTED
+                                            : NO_DICT_STRING_COLUMNS.contains(columnIdentifier) ? COLLECT_NO_DICT
+                                            : COLLECT_EMPTY;
                                     return dict;
                                 } else {
                                     collectResult = COLLECT_EMPTY;
@@ -218,7 +222,8 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
             .buildAsync(dictLoader);
 
     // Label values of low_cardinality_dict_collect_total: a usable dict; a column that cannot have one (not a
-    // low-cardinality string column, too many values or too many bytes); no statistics row from the BE; an error.
+    // low-cardinality string column, too many values or too many bytes); no statistics row or no values from the
+    // BE; an error.
     @VisibleForTesting
     static final String COLLECT_COLLECTED = "collected";
     @VisibleForTesting
@@ -345,10 +350,13 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
             } else if (realResult.get().getVersion() < versionTime) {
                 // INFO, like "remove dict" below: this is the other way a dict is dropped, and the thrash guard
                 // does not see it.
-                LOG.info("invalidate dict for table:{} column:{} because it is out of date: dict version {} < {}",
-                        tableId, columnName, realResult.get().getVersion(), versionTime);
-                dictStatistics.synchronous().invalidate(columnIdentifier);
-                recordInvalidate(INVALIDATE_OUT_OF_DATE);
+                // Conditional on the entry seen here, so that planners racing on the same stale dict count and
+                // log it once, and an entry another thread replaced meanwhile is kept.
+                if (dictStatistics.asMap().remove(columnIdentifier, result)) {
+                    LOG.info("invalidate dict for table:{} column:{} because it is out of date: dict version {} < {}",
+                            tableId, columnName, realResult.get().getVersion(), versionTime);
+                    recordInvalidate(INVALIDATE_OUT_OF_DATE);
+                }
             } else {
                 return true;
             }
@@ -691,8 +699,10 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
             }
         }
         for (ColumnIdentifier column : toRemove) {
-            dictStatistics.synchronous().invalidate(column);
-            recordInvalidate(INVALIDATE_JSON_SUBFIELD);
+            // Counted only if this call dropped it: a concurrent load may have dropped it first.
+            if (dictStatistics.asMap().remove(column) != null) {
+                recordInvalidate(INVALIDATE_JSON_SUBFIELD);
+            }
         }
     }
 
