@@ -118,6 +118,15 @@ This topic introduces the following types of FE configurations:
 - Description: The separator placed between the catalog name and the database name when `ranger_hive_catalog_prefix_enabled` (or the catalog property `ranger.plugin.hive.catalog_prefix.enabled`) is `true`. Every catalog that shares one Ranger Hive Service must use the same separator, so this item is global only.
 - Introduced in: v4.2
 
+### `ranger_plugin_cluster_name_enabled`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: No
+- Description: Whether access requests to Apache Ranger carry the cluster name configured with `ranger.plugin.<service type>.access.cluster.name` in the plugin configuration file, for both StarRocks and Hive Services. When `false`, or when the property is not set, requests carry `starrocks`. Ranger audit shows this name and policy conditions such as `accessed-from-cluster` match it, so update the policies that match `starrocks` before you enable this item on a cluster that already has the property set.
+- Introduced in: v4.3
+
 ## Query engine
 
 ### `brpc_send_plan_fragment_timeout_ms`

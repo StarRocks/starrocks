@@ -5239,6 +5239,15 @@ public class Config extends ConfigBase {
             "resource when the catalog prefix is enabled")
     public static String ranger_hive_catalog_prefix_separator = "_";
 
+    /**
+     * Whether access requests to Apache Ranger carry the cluster name configured for the plugin with
+     * `ranger.plugin.<service type>.access.cluster.name`. When false they carry `starrocks`, so that existing
+     * policies with cluster conditions keep matching on a cluster that already has the property set.
+     */
+    @ConfField(comment = "Send ranger.plugin.<service type>.access.cluster.name as the cluster name of Ranger " +
+            "access requests instead of starrocks")
+    public static boolean ranger_plugin_cluster_name_enabled = false;
+
     @ConfField(mutable = true)
     public static int catalog_metadata_cache_size = 500;
 

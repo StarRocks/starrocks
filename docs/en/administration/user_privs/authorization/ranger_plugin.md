@@ -177,7 +177,7 @@ This step configures the StarRocks Service on Ranger so that users can perform a
 
    If you need to modify other configurations, refer to official documentation of Apache Ranger. For example, you can modify `ranger.plugin.starrocks.policy.pollIntervalMs` to change the interval for pulling policy changes.
 
-   To tell apart StarRocks clusters that share one StarRocks Service, set `ranger.plugin.starrocks.access.cluster.name` to a name for this cluster. Access requests carry this name, so the Ranger audit shows it and policy conditions such as `accessed-from-cluster` can match it. If it is not set, requests carry `starrocks`. For an External Catalog that reuses a Hive Service, the same property in `ranger-hive-security.xml` is `ranger.plugin.hive.access.cluster.name`.
+   To tell apart StarRocks clusters that share one StarRocks Service, set `ranger.plugin.starrocks.access.cluster.name` to a name for this cluster, and set the FE configuration item `ranger_plugin_cluster_name_enabled` to `true`. Access requests then carry this name, so the Ranger audit shows it and policy conditions such as `accessed-from-cluster` can match it. If either is not set, requests carry `starrocks`. For an External Catalog that reuses a Hive Service, the same property in `ranger-hive-security.xml` is `ranger.plugin.hive.access.cluster.name`. Before you enable the item on a cluster that already has the property set, update the policies whose conditions match `starrocks`, because they stop matching once requests carry the configured name. Set the item to the same value on all FEs.
 
    ```SQL
    vim ranger-starrocks-security.xml

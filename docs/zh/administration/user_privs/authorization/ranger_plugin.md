@@ -172,7 +172,7 @@ StarRocks 集成 Apache Ranger 后可以实现以下权限控制方式：
 
    如需修改其他配置也可根据 Ranger 官方文档进行对应修改。比如可以修改 `ranger.plugin.starrocks.policy.pollIntervalMs` 来更改拉取权限变更的时间。
 
-   如需区分共用同一个 StarRocks Service 的多个 StarRocks 集群，可将 `ranger.plugin.starrocks.access.cluster.name` 设置为当前集群的名称。访问请求会携带该名称，因此 Ranger 审计日志会显示它，`accessed-from-cluster` 等策略条件也可以匹配它。未设置时，请求携带 `starrocks`。对于复用 Hive Service 的 External Catalog，需要在 `ranger-hive-security.xml` 中设置同名属性 `ranger.plugin.hive.access.cluster.name`。
+   如需区分共用同一个 StarRocks Service 的多个 StarRocks 集群，可将 `ranger.plugin.starrocks.access.cluster.name` 设置为当前集群的名称，并将 FE 配置项 `ranger_plugin_cluster_name_enabled` 设置为 `true`。此后访问请求会携带该名称，因此 Ranger 审计日志会显示它，`accessed-from-cluster` 等策略条件也可以匹配它。任意一项未设置时，请求携带 `starrocks`。对于复用 Hive Service 的 External Catalog，需要在 `ranger-hive-security.xml` 中设置同名属性 `ranger.plugin.hive.access.cluster.name`。如果集群此前已经设置了该属性，请在启用该配置项前先更新条件匹配 `starrocks` 的策略，因为请求携带配置的名称后这些策略将不再匹配。所有 FE 上该配置项应保持一致。
 
    ```SQL
    vim ranger-starrocks-security.xml
