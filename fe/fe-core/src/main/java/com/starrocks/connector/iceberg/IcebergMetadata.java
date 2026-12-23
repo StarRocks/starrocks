@@ -1571,15 +1571,8 @@ public class IcebergMetadata implements ConnectorMetadata {
         // Cast-on-string-partition-column conjuncts (e.g. CAST(c AS DATETIME) = <ts>) are pruned unsoundly
         // by Iceberg's native string comparison, so keep them out of the pushed predicate and evaluate them
         // here against each file's partition values (consistent with the backend filter).
-<<<<<<< HEAD
         ExternalScanPredicates.PartitionResidual residual = ExternalScanPredicates.splitStringPartitionCast(
                 scalarOperators, identityStringPartitionColumns(icebergTable));
-        boolean existPartitionTransformedEvolution = icebergTable.hasPartitionTransformedEvolution();
-=======
-        // So are the conjuncts on identity partition columns the Iceberg expression cannot express (see
-        // splitScanPartitionResidual).
-        ExternalScanPredicates.PartitionResidual residual = splitScanPartitionResidual(icebergTable, scalarOperators);
->>>>>>> ef9fa3c ([BugFix] Fix external statistics edge cases: long column names, Delta null counts, report keys, evolved Iceberg pruning (#87860))
         Expression icebergPredicate = convertPredicate(icebergTable, residual.pushable);
         // Files whose bounds of a variant path exclude the comparison of a rewritten variant path are skipped.
         List<VariantBoundsPruner.PathPredicate> variantPredicates =
@@ -2131,28 +2124,9 @@ public class IcebergMetadata implements ConnectorMetadata {
         return names;
     }
 
-<<<<<<< HEAD
-    // Raw string partition values for the file, keyed by (identity) partition column name. Returns an empty map
-    // under partition-transform evolution, where getIcebergPartitionValues drops non-identity fields and would
-    // misalign the value-to-column mapping (residual pruning then conservatively keeps every file).
-=======
-    // The partition residual of a scan: the string-to-temporal casts of splitStringPartitionCast, and with function
-    // predicate pruning on, the conjuncts on identity partition columns the Iceberg expression converter rejects
-    // (e.g. CAST(concat(year, month, day) AS INT) = 20260901), which would otherwise prune no file.
-    private static ExternalScanPredicates.PartitionResidual splitScanPartitionResidual(IcebergTable table,
-                                                                                      List<ScalarOperator> conjuncts) {
-        ScalarOperatorToIcebergExpr converter = new ScalarOperatorToIcebergExpr();
-        ScalarOperatorToIcebergExpr.IcebergContext context =
-                new ScalarOperatorToIcebergExpr.IcebergContext(table.getReadSchema().asStruct());
-        return ExternalScanPredicates.splitPartitionResidual(ExternalScanPredicates.Connector.ICEBERG, conjuncts,
-                identityStringPartitionColumns(table), identityPartitionColumns(table),
-                conjunct -> converter.convertStrict(List.of(conjunct), context) != null);
-    }
-
     // Raw string partition values for the file, keyed by identity partition column name. The file is decoded
     // with its own spec, so this holds under partition evolution too: a column that is not an identity field of
     // the file's spec is simply absent, and residual pruning then keeps the file.
->>>>>>> ef9fa3c ([BugFix] Fix external statistics edge cases: long column names, Delta null counts, report keys, evolved Iceberg pruning (#87860))
     @VisibleForTesting
     static Map<String, String> icebergPartitionValues(FileScanTask task, IcebergTable table) {
         // A partition tuple lines up positionally with the spec its file was written under, not the current one.
