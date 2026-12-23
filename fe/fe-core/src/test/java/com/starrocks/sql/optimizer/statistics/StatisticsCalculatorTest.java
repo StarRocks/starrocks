@@ -1632,7 +1632,6 @@ public class StatisticsCalculatorTest {
         return group;
     }
 
-<<<<<<< HEAD
     // A semi join is never estimated above its preserved side, also when a column statistic is unknown (here the
     // preserved key, like a REPLACE column of an aggregate table), and it outputs the preserved side's columns only.
     @Test
@@ -1674,7 +1673,8 @@ public class StatisticsCalculatorTest {
         Assertions.assertEquals(Set.of(preservedKey, preservedValue), leftSemi.getColumnStatistics().keySet());
         Assertions.assertTrue(leftSemi.getColumnStatistic(preservedValue).getDistinctValuesCount() <= rowCount,
                 leftSemi.toString());
-=======
+    }
+
     @ParameterizedTest
     @EnumSource(value = OuterJoin.class)
     public void testOuterJoinEqForNullDoesNotTreatNullKeysAsUnmatched(OuterJoin outerJoin) {
@@ -2010,7 +2010,6 @@ public class StatisticsCalculatorTest {
         // THEN — right side is nullable from left's perspective, and left key has 80% nulls
         // With unknown stats fallback, the right-side null fraction should reflect the left key's null fraction
         Assertions.assertTrue(rightValStat.getNullsFraction() >= leftKeyNullFraction - 0.05);
->>>>>>> 2d6f9ee ([Enhancement] Consider outer side join key null fractions (unmatched keys) in addition to selectivity (backport #73489) (#86317))
     }
 
     private static File newFolder(File root, String... subDirs) throws IOException {
