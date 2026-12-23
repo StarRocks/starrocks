@@ -28,8 +28,10 @@ import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.PartitionType;
+import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.RangePartitionInfo;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.Tablet;
 import com.starrocks.common.Pair;
 import com.starrocks.sql.ast.KeysType;
 import com.starrocks.sql.ast.expression.DateLiteral;
@@ -66,7 +68,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.BiFunction;
 import java.util.stream.Collectors;
 
 /**
@@ -173,8 +174,12 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
             if (checkRewritePartitionValues(aggregationOperator, scanOperator, table)) {
                 result = optimizeWithListPartitionValues(aggregationOperator, table);
             } else if (checkRewriteSingleValueRangePartition(aggregationOperator, scanOperator, table)) {
-                result = optimizeWithPartitionValues(aggregationOperator, table,
-                        Pair.create(this::getRangePartitionValue, this::getRangePartitionValue));
+                boolean integerRange = table.getPartitionColumns().get(0).getType().isIntegerType();
+                result = optimizeWithPartitionValues(aggregationOperator, table, integerRange);
+                if (integerRange && result == null) {
+                    // Pruning to the same unproven extreme could scan only an empty partition.
+                    return Lists.newArrayList();
+                }
             }
             if (result == null && checkPartitionPrune(aggregationOperator, scanOperator, table)) {
                 result = optimizeWithPartitionPrune(input, aggregationOperator, scanOperator, table, minMax);
@@ -315,38 +320,42 @@ public class PartitionColumnMinMaxRewriteRule extends TransformationRule {
         return true;
     }
 
-    /**
-     * For List Partition, we can evaluate the MAX(pt) based on the partition values
-     */
+    // An empty write can advance both versions. One positive base tablet at the query version
+    // proves existence, even if other tablets have not reported their stats yet.
+    private boolean hasProvenRow(OlapTable table, Partition partition) {
+        for (PhysicalPartition physical : partition.getSubPartitions()) {
+            if (table.isPlanningVisibleVersionMoved(physical)) {
+                return false;
+            }
+            long version = table.getVisibleVersionForQuery(physical);
+            for (Tablet tablet : physical.getQueryableBaseIndex().getTablets()) {
+                if (tablet.getRowCountAtVersion(version) > 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private OptExpression optimizeWithPartitionValues(LogicalAggregationOperator aggregationOperator,
-                                                      OlapTable table,
-                                                      Pair<BiFunction<Long, PartitionInfo, ScalarOperator>,
-                                                              BiFunction<Long, PartitionInfo, ScalarOperator>>
-                                                              minMaxFunction) {
+                                                      OlapTable table, boolean integerRange) {
         PartitionInfo partitionInfo = table.getPartitionInfo();
-        List<Partition> nonEmpty = table.getNonEmptyPartitions();
-        Set<Long> nonEmptyPartitionIds = nonEmpty.stream().map(Partition::getId).collect(Collectors.toSet());
+        Set<Long> candidates = table.getNonEmptyPartitions().stream().map(Partition::getId).collect(Collectors.toSet());
 
         List<ScalarOperator> valueRow = Lists.newArrayList();
         List<ColumnRefOperator> columns = Lists.newArrayList();
         for (var entry : aggregationOperator.getAggregations().entrySet()) {
-            if (isMin(entry.getValue())) {
-                List<Long> sorted = partitionInfo.getSortedPartitions(true);
-                sorted.retainAll(nonEmptyPartitionIds);
-                if (CollectionUtils.isEmpty(sorted)) {
-                    return null;
-                }
-                valueRow.add(minMaxFunction.first.apply(sorted.get(0), partitionInfo));
-                columns.add(entry.getKey());
-            } else if (isMax(entry.getValue())) {
-                List<Long> sorted = partitionInfo.getSortedPartitions(false);
-                sorted.retainAll(nonEmptyPartitionIds);
-                if (CollectionUtils.isEmpty(sorted)) {
-                    return null;
-                }
-                valueRow.add(minMaxFunction.second.apply(sorted.get(0), partitionInfo));
-                columns.add(entry.getKey());
+            List<Long> sorted = partitionInfo.getSortedPartitions(isMin(entry.getValue()));
+            sorted.retainAll(candidates);
+            if (sorted.isEmpty()) {
+                return null;
             }
+            long extreme = sorted.get(0);
+            if (integerRange && !hasProvenRow(table, table.getPartition(extreme))) {
+                return null;
+            }
+            valueRow.add(getRangePartitionValue(extreme, partitionInfo));
+            columns.add(entry.getKey());
         }
         LogicalValuesOperator values = new LogicalValuesOperator.Builder()
                 .setRows(List.of(valueRow))

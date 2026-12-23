@@ -16,8 +16,10 @@
 package com.starrocks.sql.plan;
 
 import com.starrocks.catalog.ExpressionRangePartitionInfo;
+import com.starrocks.catalog.LocalTablet;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PartitionInfo;
+import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
@@ -1471,7 +1473,6 @@ public class PartitionPruneTest extends PlanTestBase {
 
     @Test
     public void testMinMaxConstantWithIntegerRangePartition() throws Exception {
-        UtFrameUtils.mockDML();
         starRocksAssert.withTable("create table t_int_range (k int not null, v int) duplicate key(k) " +
                 "partition by range(k) (partition p1 values [('20261220'), ('20261221')), " +
                 "partition p2 values [('20261221'), ('20261222')), " +
@@ -1479,10 +1480,11 @@ public class PartitionPruneTest extends PlanTestBase {
                 "distributed by hash(v) buckets 1 properties('replication_num'='1')");
         boolean runningUnitTest = FeConstants.runningUnitTest;
         try {
-            starRocksAssert.getCtx().executeSql("insert into t_int_range partition(p1, p2) " +
-                    "values (20261220, 1), (20261221, 2)");
-            // Let the empty last partition be excluded as it would be outside the test harness.
             FeConstants.runningUnitTest = false;
+            OlapTable table = (OlapTable) starRocksAssert.getTable("test", "t_int_range");
+            setIntegerRangeStats(table, "p1", 2, 1);
+            setIntegerRangeStats(table, "p2", 2, 1);
+            // p3 is untouched and still at the initial version.
             assertContains(getFragmentPlan("select min(k) from t_int_range"), "constant exprs: \n         20261220\n");
             String maxPlan = getFragmentPlan("select max(k) from t_int_range");
             assertContains(maxPlan, "constant exprs: \n         20261221\n");
@@ -1495,6 +1497,47 @@ public class PartitionPruneTest extends PlanTestBase {
         } finally {
             FeConstants.runningUnitTest = runningUnitTest;
             starRocksAssert.dropTable("t_int_range");
+        }
+    }
+
+    private void setIntegerRangeStats(OlapTable table, String name, long statsVersion, long rows) {
+        PhysicalPartition physical = table.getPartition(name).getDefaultPhysicalPartition();
+        physical.updateVisibleVersion(2);
+        physical.setDataVersion(2);
+        LocalTablet tablet = (LocalTablet) physical.getQueryableBaseIndex().getTablets().get(0);
+        tablet.getImmutableReplicas().get(0).updateStat(0, rows, 1, statsVersion);
+    }
+
+    @Test
+    public void testIntegerRangeRequiresRowsAtQueryVersion() throws Exception {
+        starRocksAssert.withTable("create table t_range_stats (k bigint not null, v int) duplicate key(k) " +
+                "partition by range(k) (partition p1 values [('-1'), ('0')), " +
+                "partition p2 values [('0'), ('1'))) " +
+                "distributed by hash(v) buckets 1 properties('replication_num'='1')");
+        boolean runningUnitTest = FeConstants.runningUnitTest;
+        try {
+            FeConstants.runningUnitTest = false;
+            OlapTable table = (OlapTable) starRocksAssert.getTable("test", "t_range_stats");
+            setIntegerRangeStats(table, "p1", 2, 1);
+            // Both versions advanced on p2, but it is empty. Unknown and mismatched stats
+            // must also keep p1 in the scan, even when the reported row count is positive.
+            for (long version : new long[] {2, 0, 1, 3}) {
+                setIntegerRangeStats(table, "p2", version, version == 2 ? 0 : 1);
+                String plan = getFragmentPlan("select max(k) from t_range_stats");
+                assertNotContains(plan, "constant exprs");
+                assertContains(plan, "partitions=2/2");
+                assertNotContains(getFragmentPlan("select min(k), max(k) from t_range_stats"), "constant exprs");
+            }
+            setIntegerRangeStats(table, "p2", 2, 1);
+            assertContains(getFragmentPlan("select min(k), max(k) from t_range_stats"),
+                    "constant exprs: \n         -1 | 0\n");
+            setIntegerRangeStats(table, "p1", 2, 0);
+            assertContains(getFragmentPlan("select min(k) from t_range_stats"), "partitions=2/2");
+            setIntegerRangeStats(table, "p2", 2, 0);
+            assertNotContains(getFragmentPlan("select min(k), max(k) from t_range_stats"), "constant exprs");
+        } finally {
+            FeConstants.runningUnitTest = runningUnitTest;
+            starRocksAssert.dropTable("t_range_stats");
         }
     }
 
