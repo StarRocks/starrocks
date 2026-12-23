@@ -91,7 +91,7 @@ StarRocks caches per-table row counts from JDBC sources to avoid blocking query 
 The following example creates five different JDBC catalogs.
 
 ```SQL
--- PostgresSQL
+-- PostgreSQL
 CREATE EXTERNAL CATALOG jdbc0
 PROPERTIES
 (
