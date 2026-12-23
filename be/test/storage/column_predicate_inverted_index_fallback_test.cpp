@@ -255,7 +255,7 @@ TEST_F(InvertedIndexFallbackPredicateTest, evaluate_treats_bitmap_as_true_set) {
 // significantly heavier than the surface it would cover. End-to-end coverage of
 // that path -- including that a negated MATCH inside an OR excludes NULL rows --
 // plus the SegmentIterator::do_get_next() branches that flip on
-// _inverted_index_ctx->has_fallback_predicates, comes from the SQL-tester
+// InvertedIndexEvaluator::fallback_rowids(), comes from the SQL-tester
 // integration suite under test/sql/test_inverted_index.
 
 class OrMatchFallbackVisitorTest : public ::testing::Test {
