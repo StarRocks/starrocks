@@ -292,6 +292,14 @@ private:
         // valid even when iterator ordering changes.
         std::unordered_set<ColumnId> _prune_cols;
         bool _prune_column_after_index_filter = false;
+
+        // Seek, read and prefetch must agree on which columns to skip. Defer the id lookup on the common
+        // seek path where no column was pruned.
+        template <typename GetColumnId>
+        bool is_pruned(GetColumnId get_id) const {
+            return _prune_column_after_index_filter && _prune_cols.contains(get_id());
+        }
+
         bool _enable_predicate_col_late_materialize = false;
         bool _only_output_one_predicate_col_with_filter_push_down = false;
         bool _support_push_down_predicate = false;
@@ -766,8 +774,13 @@ Status SegmentIterator::ScanContext::read_columns(Chunk* chunk, const SparseRang
 }
 
 Status SegmentIterator::ScanContext::NormalScanStrategy::seek_columns(ordinal_t pos) {
-    for (auto* iter : _ctx->_column_iterators) {
-        RETURN_IF_ERROR(iter->seek_to_ordinal(pos));
+    for (size_t i = 0; i < _ctx->_column_iterators.size(); i++) {
+        // read_columns() does not read a pruned column, and a seek would read the page at |pos|: for a count over the
+        // rows an inverted index matched, that is a page of the indexed column per row range.
+        if (_ctx->is_pruned([&] { return _ctx->_read_schema.field(i)->id(); })) {
+            continue;
+        }
+        RETURN_IF_ERROR(_ctx->_column_iterators[i]->seek_to_ordinal(pos));
     }
     return Status::OK();
 }
@@ -786,7 +799,7 @@ Status SegmentIterator::ScanContext::NormalScanStrategy::read_columns(Chunk* chu
     size_t pruned_col_size = 0;
     for (size_t i = 0; i < _ctx->_column_iterators.size(); i++) {
         ColumnId column_id = _ctx->_read_schema.field(i)->id();
-        if (_ctx->_prune_column_after_index_filter && _ctx->_prune_cols.count(column_id)) {
+        if (_ctx->is_pruned([&] { return column_id; })) {
             pruned_cols.push_back(column_id);
             continue;
         }
@@ -820,8 +833,13 @@ Status SegmentIterator::ScanContext::NormalScanStrategy::read_columns(Chunk* chu
 }
 
 Status SegmentIterator::ScanContext::PredicateLateMaterializationScanStrategy::seek_columns(ordinal_t pos) {
-    for (auto* iter : _ctx->_column_iterators_for_predicate_late_materialize) {
-        RETURN_IF_ERROR(iter->seek_to_ordinal(pos));
+    const auto& iterators = _ctx->_column_iterators_for_predicate_late_materialize;
+    for (size_t i = 0; i < iterators.size(); i++) {
+        // As NormalScanStrategy::seek_columns(): a pruned column is not read.
+        if (_ctx->is_pruned([&] { return _ctx->_column_id_for_predicate_late_materialize[i]; })) {
+            continue;
+        }
+        RETURN_IF_ERROR(iterators[i]->seek_to_ordinal(pos));
     }
     return Status::OK();
 }
@@ -850,7 +868,7 @@ Status SegmentIterator::ScanContext::PredicateLateMaterializationScanStrategy::r
     size_t pruned_col_size = 0;
     for (size_t i = 0; i < column_iterators.size(); i++) {
         ColumnId column_id = _ctx->_column_id_for_predicate_late_materialize[i];
-        if (_ctx->_prune_column_after_index_filter && _ctx->_prune_cols.count(column_id)) {
+        if (_ctx->is_pruned([&] { return column_id; })) {
             pruned_cols.push_back(column_id);
             continue;
         }
@@ -1380,7 +1398,7 @@ void SegmentIterator::_init_prefetch_window(rowid_t start_row) {
         const FieldPtr& f = _schema.field(i);
         SegmentPrefetchWindow::Column c;
         // A column the inverted index already answered is not read at all (see read_columns()).
-        const bool pruned = _context->_prune_column_after_index_filter && _context->_prune_cols.count(f->id()) > 0;
+        const bool pruned = _context->is_pruned([&] { return f->id(); });
         if (f->is_virtual() || pruned || (i < early && staged_predicate(f->id())) || !column_of(f->id(), &c)) {
             continue;
         }
@@ -4080,9 +4098,7 @@ Status SegmentIterator::_switch_context(ScanContext* to) {
     const bool rebuild_prefetch_window = _context != nullptr && _prefetch_window != nullptr;
     if (_context != nullptr) {
         const ordinal_t ordinal = _cur_rowid;
-        for (ColumnIterator* iter : to->_column_iterators) {
-            RETURN_IF_ERROR(iter->seek_to_ordinal(ordinal));
-        }
+        RETURN_IF_ERROR(to->seek_columns(ordinal, false));
         _context->close();
     }
 
@@ -4357,8 +4373,6 @@ Status SegmentIterator::_build_context(ScanContext* ctx) {
     ctx->_column_iterators.reserve(ctx_fields);
     ctx->_skip_dict_decode_indexes.reserve(ctx_fields);
 
-    ctx->_prune_column_after_index_filter = _opts.prune_column_after_index_filter;
-
     // init skip dict_decode_code column indexes
     std::set<ColumnId> delete_pred_columns;
     _opts.delete_predicates.get_column_ids(&delete_pred_columns);
@@ -4449,6 +4463,9 @@ Status SegmentIterator::_build_context(ScanContext* ctx) {
         ctx->_column_ids_to_column_iterators.emplace(cid, ctx->_column_iterators.back());
         ctx->_column_ids_to_index.emplace(cid, i);
     }
+
+    // Avoid looking up a column id on every seek and read when the index pruned no columns.
+    ctx->_prune_column_after_index_filter = _opts.prune_column_after_index_filter && !ctx->_prune_cols.empty();
 
     size_t build_read_index_size = ctx->_read_schema.num_fields();
     if (late_materialization && (predicate_count < _schema.num_fields() || !ctx->_subfield_columns.empty())) {
@@ -5112,16 +5129,17 @@ Status SegmentIterator::_init_inverted_index_iterators() {
         }
         cid_2_ucid[field->id()] = field->uid();
     }
-    for (const auto& pair : _opts.pred_tree.get_all_column_predicate_map()) {
-        if (cid_2_ucid.find(pair.first) == cid_2_ucid.end()) {
+    const bool prefetch = _should_prefetch_bitmap_index_pages();
+    for (const auto& [cid, predicates] : _opts.pred_tree.get_all_column_predicate_map()) {
+        const auto it = cid_2_ucid.find(cid);
+        if (it == cid_2_ucid.end()) {
             continue;
         }
 
-        ColumnId cid = pair.first;
         // Same as _apply_bitmap_index: deliberately the column's OWN unique id. An extended column
         // (JSON subfield) owns no inverted index, so this resolves to no index rather than to the root
         // JSON column's one. Only the value-read path uses storage_column_uid().
-        ColumnUID ucid = cid_2_ucid[cid];
+        const ColumnUID ucid = it->second;
 
         IndexReadOptions index_opts;
         index_opts.use_page_cache =
@@ -5130,6 +5148,7 @@ Status SegmentIterator::_init_inverted_index_iterators() {
         index_opts.read_file = _column_files[cid].get();
         index_opts.stats = _opts.stats;
         index_opts.segment_rows = num_rows();
+        index_opts.prefetch_bitmap_index_pages = prefetch;
 
         if (_inverted_index_ctx->inverted_index_iterators[cid] == nullptr) {
             // Column-mode partial update rewrites a column into a delta column group
@@ -5150,8 +5169,9 @@ Status SegmentIterator::_init_inverted_index_iterators() {
                         // Standalone (CLucene) inverted indexes are not produced by the DCG
                         // writer, and the base segment's copy is stale for this column, so no
                         // index is served. Ordinary predicates (e.g. equality) then evaluate
-                        // on the fresh column data. MATCH predicates cannot be evaluated
-                        // without an index and fail with an explicit error -- preferable to
+                        // on the fresh column data, and so does a MATCH that carries the GIN
+                        // index properties (evaluated row by row with the index's tokenizer);
+                        // one without them fails with an explicit error -- preferable to
                         // silently filtering on pre-update values. Compaction rewrites the
                         // base segment and restores index acceleration.
                         continue;
@@ -5159,7 +5179,7 @@ Status SegmentIterator::_init_inverted_index_iterators() {
                 }
             }
             RETURN_IF_ERROR(segment_ptr->new_inverted_index_iterator(
-                    ucid, &_inverted_index_ctx->inverted_index_iterators[cid], _opts, index_opts));
+                    ucid, &_inverted_index_ctx->inverted_index_iterators[cid], _opts, index_opts, predicates));
             _inverted_index_ctx->has_inverted_index |= (_inverted_index_ctx->inverted_index_iterators[cid] != nullptr);
         }
     }
@@ -5244,7 +5264,10 @@ Status SegmentIterator::_apply_inverted_index() {
                 pred->type() == PredicateType::kExpr) {
                 Status res = pred->seek_inverted_index(column_name, _inverted_index_ctx->inverted_index_iterators[cid],
                                                        &row_bitmap);
-                if (res.ok()) {
+                if (res.ok() && pred->type() == PredicateType::kExpr &&
+                    !down_cast<const ColumnExprPredicate*>(pred)->is_answered_exactly_by_inverted_index()) {
+                    // The index only narrowed the rows to candidates; the predicate checks them row by row.
+                } else if (res.ok()) {
                     erased_preds.emplace(pred);
                     erased_pred_col_ids.emplace(cid);
                 } else {

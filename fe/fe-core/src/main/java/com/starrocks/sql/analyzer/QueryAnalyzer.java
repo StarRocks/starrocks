@@ -105,6 +105,7 @@ import com.starrocks.sql.ast.expression.BoolLiteral;
 import com.starrocks.sql.ast.expression.CaseExpr;
 import com.starrocks.sql.ast.expression.CaseWhenClause;
 import com.starrocks.sql.ast.expression.CompoundPredicate;
+import com.starrocks.sql.ast.expression.DefaultValueExpr;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprToSql;
 import com.starrocks.sql.ast.expression.ExprUtils;
@@ -112,9 +113,11 @@ import com.starrocks.sql.ast.expression.FieldReference;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.FunctionParams;
 import com.starrocks.sql.ast.expression.IntLiteral;
+import com.starrocks.sql.ast.expression.LimitElement;
 import com.starrocks.sql.ast.expression.LiteralExprFactory;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
+import com.starrocks.sql.ast.expression.UserVariableExpr;
 import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.sql.common.TypeManager;
 import com.starrocks.sql.optimizer.dump.HiveMetaStoreTableDumpInfo;
@@ -205,6 +208,16 @@ public class QueryAnalyzer {
 
     public void preResolvePaimonInsertTarget(InsertStmt statement) {
         new ExternalTablesOnlyVisitor(false).preResolveInsertTarget(statement, true);
+    }
+
+    public void preResolvePaimonWriteTarget(StatementBase statement) {
+        if (statement instanceof InsertStmt insertStmt) {
+            preResolvePaimonInsertTarget(insertStmt);
+        } else if (statement instanceof UpdateStmt updateStmt) {
+            new ExternalTablesOnlyVisitor(false).preResolveExternalWriteTarget(updateStmt.getTableRef(), true, true);
+        } else if (statement instanceof DeleteStmt deleteStmt) {
+            new ExternalTablesOnlyVisitor(false).preResolveExternalWriteTarget(deleteStmt.getTableRef(), true, true);
+        }
     }
 
     public void analyze(StatementBase node, Scope parent) {
@@ -1300,7 +1313,9 @@ public class QueryAnalyzer {
                             throw new SemanticException(Type.NOT_SUPPORT_JOIN_ERROR_MSG);
                         }
                         
-                        Type compatibleType = TypeManager.getCompatibleTypeForBinary(true, leftType, rightType);
+                        // USING is an equi-join, so ask for the equality compatible type, as the merged output
+                        // column does below; the range one has no common type for MAP or STRUCT.
+                        Type compatibleType = TypeManager.getCompatibleTypeForBinary(false, leftType, rightType);
                         if (!canCastTo(leftType, compatibleType) || !canCastTo(rightType, compatibleType)) {
                             throw new SemanticException(
                                     "USING column '%s' has incompatible types: %s and %s",
@@ -1647,6 +1662,12 @@ public class QueryAnalyzer {
             }
 
             Scope queryOutputScope = process(subquery.getQueryStatement(), context);
+            // An ORDER BY without LIMIT does not change what a derived table returns, so it is dropped -- after the
+            // query has been analyzed with it, so that an ORDER BY on an unknown column is still an error
+            QueryRelation subqueryRelation = subquery.getQueryStatement().getQueryRelation();
+            if (!subqueryRelation.hasLimit() && subqueryRelation.hasOrderByClause()) {
+                subqueryRelation.setOrderBy(new ArrayList<>());
+            }
 
             ImmutableList.Builder<Field> outputFields = ImmutableList.builder();
 
@@ -1675,6 +1696,7 @@ public class QueryAnalyzer {
             Scope scope = new Scope(RelationId.of(subquery), new RelationFields(outputFields.build()));
 
             analyzeOrderByClause(subquery, scope);
+            analyzeLimitClause(subquery);
             subquery.setScope(scope);
 
             GeneratedColumnExprMappingCollector collector = new GeneratedColumnExprMappingCollector();
@@ -1688,9 +1710,26 @@ public class QueryAnalyzer {
                 return;
             }
             List<Expr> outputExpressions = query.getOutputExpression();
-            for (OrderByElement orderByElement : query.getOrderBy()) {
+            List<OrderByElement> orderByElements = query.getOrderBy();
+            if (orderByElements.stream().anyMatch(OrderByElement::isOrderByAll)) {
+                // ORDER BY ALL is ORDER BY 1, ..., n over the output columns, as SelectAnalyzer expands it for a SELECT
+                if (orderByElements.size() > 1) {
+                    throw new SemanticException("ORDER BY ALL cannot be used with other ORDER BY elements",
+                            orderByElements.get(0).getPos());
+                }
+                OrderByElement all = orderByElements.get(0);
+                orderByElements = new ArrayList<>();
+                for (int i = 1; i <= outputExpressions.size(); i++) {
+                    orderByElements.add(new OrderByElement(new IntLiteral(i, all.getPos()), all.getIsAsc(),
+                            all.getNullsFirstParam(), all.getPos()));
+                }
+                query.setOrderBy(orderByElements);
+            }
+            for (OrderByElement orderByElement : orderByElements) {
                 Expr expression = orderByElement.getExpr();
                 AnalyzerUtils.verifyNoGroupingFunctions(expression, "ORDER BY");
+                // like the ORDER BY of a SELECT: this ORDER BY is translated without a plan to attach a subquery to
+                AnalyzerUtils.verifyNoSubQuery(expression, "ORDER BY");
 
                 if (expression instanceof IntLiteral) {
                     long ordinal = ((IntLiteral) expression).getLongValue();
@@ -1702,11 +1741,43 @@ public class QueryAnalyzer {
 
                 analyzeExpression(expression, new AnalyzeState(), scope);
 
+                // This ORDER BY sorts the rows the set operation / parenthesized query already produced; nothing
+                // aggregates them or computes a window over them here, so neither can be evaluated.
+                AnalyzerUtils.verifyNoWindowFunctions(expression, "ORDER BY");
+                List<Expr> aggregations = Lists.newArrayList();
+                expression.collectAll(e -> ExprUtils.isAggregate(e), aggregations);
+                if (!aggregations.isEmpty()) {
+                    throw new SemanticException("ORDER BY clause cannot contain aggregations", expression.getPos());
+                }
+
                 if (!expression.getType().canOrderBy()) {
                     throw new SemanticException(Type.NOT_SUPPORT_ORDER_ERROR_MSG);
                 }
 
                 orderByElement.setExpr(expression);
+            }
+        }
+
+        // The LIMIT / OFFSET of a set operation or a parenthesized query belongs to that relation, and SelectAnalyzer
+        // only analyzes the LIMIT of a SELECT. A user variable there (LIMIT @v) has to be analyzed here, which fills
+        // in the value LimitElement.getLimit() / getOffset() read, and checked to be an integer, as
+        // SelectAnalyzer.analyzeLimit does.
+        private void analyzeLimitClause(QueryRelation query) {
+            LimitElement limitElement = query.getLimit();
+            if (limitElement == null) {
+                return;
+            }
+            analyzeLimitUserVariable(limitElement.getLimitExpr(), "LIMIT");
+            analyzeLimitUserVariable(limitElement.getOffsetExpr(), "OFFSET");
+        }
+
+        private void analyzeLimitUserVariable(Expr expr, String clause) {
+            if (!(expr instanceof UserVariableExpr)) {
+                return;
+            }
+            ExpressionAnalyzer.analyzeExpressionIgnoreSlot(expr, session);
+            if (!(((UserVariableExpr) expr).getValue() instanceof IntLiteral)) {
+                throw new SemanticException("%s clause %s must be number", clause, ExprToSql.toMySql(expr));
             }
         }
 
@@ -1875,6 +1946,7 @@ public class QueryAnalyzer {
             Scope setOpOutputScope = new Scope(RelationId.of(node), new RelationFields(fields));
 
             analyzeOrderByClause(node, setOpOutputScope);
+            analyzeLimitClause(node);
             node.setScope(setOpOutputScope);
             return setOpOutputScope;
         }
@@ -1896,7 +1968,13 @@ public class QueryAnalyzer {
 
                 List<Expr> firstRow = node.getRow(0);
                 firstRow.forEach(e -> analyzeExpression(e, analyzeState, scope));
-                outputTypes = firstRow.stream().map(Expr::getType).toArray(Type[]::new);
+                outputTypes = new Type[firstRow.size()];
+                for (int fieldIdx = 0; fieldIdx < firstRow.size(); ++fieldIdx) {
+                    Expr value = firstRow.get(fieldIdx);
+                    if (!(value instanceof DefaultValueExpr)) {
+                        outputTypes[fieldIdx] = value.getType();
+                    }
+                }
                 nullableColumns = new boolean[outputTypes.length];
                 for (List<Expr> row : rows) {
                     if (row.size() != firstRow.size()) {
@@ -1905,21 +1983,36 @@ public class QueryAnalyzer {
                     for (int fieldIdx = 0; fieldIdx < row.size(); ++fieldIdx) {
                         Expr value = row.get(fieldIdx);
                         analyzeExpression(value, analyzeState, scope);
-                        Type commonType = TypeManager.getCommonSuperType(outputTypes[fieldIdx], value.getType());
+                        nullableColumns[fieldIdx] |= value.isNullable();
+                        if (value instanceof DefaultValueExpr) {
+                            continue;
+                        }
+                        Type valueType = value.getType();
+                        Type previousType = outputTypes[fieldIdx];
+                        Type commonType = previousType == null ? valueType
+                                : TypeManager.getCommonSuperType(previousType, valueType);
                         if (!commonType.isValid()) {
                             throw new SemanticException(String.format("Incompatible return types '%s' and '%s'",
                                     outputTypes[fieldIdx], value.getType()));
                         }
                         outputTypes[fieldIdx] = commonType;
-                        nullableColumns[fieldIdx] |= value.isNullable();
                     }
                 }
             }
 
+            List<String> columnNames = node.getColumnOutputNames();
+            if (columnNames.size() != outputTypes.length) {
+                throw new SemanticException("In definition of view, derived table or common table expression, " +
+                        "VALUES list and column names list have different column counts", node.getPos());
+            }
+
             List<Field> fields = new ArrayList<>();
             for (int fieldIdx = 0; fieldIdx < outputTypes.length; ++fieldIdx) {
-                fields.add(new Field(node.getColumnOutputNames().get(fieldIdx), outputTypes[fieldIdx],
-                        node.getResolveTableName(), rows.isEmpty() ? null : rows.get(0).get(fieldIdx),
+                Expr firstValue = rows.isEmpty() ? null : rows.get(0).get(fieldIdx);
+                // A column containing only DEFAULT keeps the placeholder's analyzed type until INSERT planning.
+                Type outputType = outputTypes[fieldIdx] == null ? firstValue.getType() : outputTypes[fieldIdx];
+                fields.add(new Field(columnNames.get(fieldIdx), outputType,
+                        node.getResolveTableName(), firstValue,
                         true, nullableColumns[fieldIdx]));
             }
 
@@ -2089,6 +2182,15 @@ public class QueryAnalyzer {
 
             String[] namesArray = null;
             if (names != null && !names.isEmpty()) {
+                // A repeated name (start => 1, start => 2) matches no signature, so report it as the scalar
+                // function path does instead of as an unknown table function
+                Set<String> seenNames = new HashSet<>();
+                for (String name : names) {
+                    if (!seenNames.add(name)) {
+                        throw new SemanticException(String.format("%s() duplicate parameter '%s'",
+                                node.getFunctionName().getFunction(), name));
+                    }
+                }
                 namesArray = names.toArray(String[]::new);
             }
             Function fn = ExprUtils.getBuiltinFunction(node.getFunctionName().getFunction(), argTypes, namesArray,
@@ -2393,7 +2495,7 @@ public class QueryAnalyzer {
          */
         @Override
         public Void visitUpdateStatement(UpdateStmt node, Void context) {
-            preResolveExternalWriteTarget(node.getTableRef());
+            preResolveExternalWriteTarget(node.getTableRef(), true, false);
             if (node.getQueryStatement() != null) {
                 return super.visitUpdateStatement(node, context);
             }
@@ -2409,7 +2511,7 @@ public class QueryAnalyzer {
 
         @Override
         public Void visitDeleteStatement(DeleteStmt node, Void context) {
-            preResolveExternalWriteTarget(node.getTableRef());
+            preResolveExternalWriteTarget(node.getTableRef(), true, false);
             if (node.getQueryStatement() != null) {
                 return super.visitDeleteStatement(node, context);
             }
@@ -2507,7 +2609,7 @@ public class QueryAnalyzer {
             }
         }
 
-        private void preResolveExternalWriteTarget(TableRef tableRef, boolean insertTarget, boolean paimonOnly) {
+        private void preResolveExternalWriteTarget(TableRef tableRef, boolean paimonWriteTarget, boolean paimonOnly) {
             if (tableRef == null) {
                 return;
             }
@@ -2537,12 +2639,14 @@ public class QueryAnalyzer {
                     // Leave lookup errors to the analyzer so it can report them in the usual way.
                     return;
                 }
-                if (insertTarget && table instanceof PaimonTable paimonTable && paimonTable.supportInsert()) {
+                if (paimonWriteTarget && table instanceof PaimonTable paimonTable && paimonTable.supportInsert()) {
                     // Capture the schema and identity from one native table before entering the metadata lock.
                     table = paimonTable.copyForWrite();
                 }
                 if (table != null) {
                     session.getPreResolvedState().put(PreResolvedState.WRITE_TARGET, tableName, table);
+                    Authorizer.preResolvePolicyTarget(session,
+                            new TableName(tableName.getCatalog(), tableName.getDb(), tableName.getTbl()), table);
                 }
             }
         }
@@ -2891,6 +2995,11 @@ public class QueryAnalyzer {
                     Pair<Table, MaterializedIndexMeta> materializedIndex =
                             materializedIndexes.isEmpty() ? null : materializedIndexes.get(0);
                     if (materializedIndex != null) {
+                        if (!materializedIndex.second.isSyncMvUsable()) {
+                            // No reason here: analysis runs before authorization. SHOW MATERIALIZED VIEWS has it.
+                            throw new SemanticException("Synchronous materialized view %s is not available; "
+                                    + "see SHOW MATERIALIZED VIEWS", indexName);
+                        }
                         Table mvTable = materializedIndex.first;
                         Preconditions.checkState(mvTable != null);
                         Preconditions.checkState(mvTable instanceof OlapTable);
@@ -3008,7 +3117,7 @@ public class QueryAnalyzer {
     // eg: select trim(c1) as a, trim(c2) as b, concat(a,',', b) from t1
     // Note: alias in where clause is not handled now
     // eg: select trim(c1) as a, trim(c2) as b, concat(a,',', b) from t1 where a != 'x'
-    private static class RewriteAliasVisitor implements AstVisitorExtendInterface<Expr, Void> {
+    static class RewriteAliasVisitor implements AstVisitorExtendInterface<Expr, Void> {
         private final Map<String, Expr> aliases = new HashMap<>();
         private final Set<String> aliasesMaybeAmbiguous = new HashSet<>();
         private final Map<String, Expr> resolvedAliases = new HashMap<>();

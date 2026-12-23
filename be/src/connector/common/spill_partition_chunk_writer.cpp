@@ -39,7 +39,8 @@ namespace starrocks::connector {
 namespace {
 
 FieldPtr build_field_from_type_desc(const TypeDescriptor& type_desc, std::string_view name, int32_t id, bool nullable) {
-    TypeInfoPtr type_info = get_type_info(type_desc);
+    // TIME has no storage type: build it as DOUBLE, its runtime column type; nested TIME comes through the sub-fields.
+    TypeInfoPtr type_info = type_desc.type == TYPE_TIME ? get_type_info(TYPE_DOUBLE) : get_type_info(type_desc);
     DCHECK(type_info != nullptr);
 
     if (type_desc.children.empty()) {
@@ -84,11 +85,36 @@ FieldPtr build_field_from_type_desc(const TypeDescriptor& type_desc, std::string
     return field;
 }
 
+// Whether the merge chunk can hold the type; TIME is built as DOUBLE (see build_field_from_type_desc).
+bool has_storage_type(const TypeDescriptor& type_desc) {
+    if (type_desc.is_array_type() || type_desc.is_map_type() || type_desc.is_struct_type()) {
+        return std::all_of(type_desc.children.begin(), type_desc.children.end(), has_storage_type);
+    }
+    if (type_desc.type == TYPE_TIME) {
+        return true;
+    }
+    TypeInfoPtr type_info = get_type_info(type_desc);
+    return type_info != nullptr && type_info->type() != TYPE_NONE;
+}
+
 FieldPtr build_field_from_slot_desc(const SlotDescriptor& slot) {
     return build_field_from_type_desc(slot.type(), slot.col_name(), slot.id(), slot.is_nullable());
 }
 
 } // namespace
+
+Status SpillPartitionChunkWriterFactory::init() {
+    // Once per sink: find a column the merge chunk cannot hold, so the writers neither sort nor spill it.
+    if (_ctx->tuple_desc != nullptr) {
+        for (const auto* slot : _ctx->tuple_desc->slots()) {
+            if (!has_storage_type(slot->type())) {
+                _ctx->unmergeable_slot = slot;
+                break;
+            }
+        }
+    }
+    return _ctx->file_writer_factory->init();
+}
 
 SpillPartitionChunkWriter::SpillPartitionChunkWriter(std::string partition,
                                                      std::vector<int8_t> partition_field_null_list,
@@ -110,6 +136,7 @@ SpillPartitionChunkWriter::SpillPartitionChunkWriter(std::string partition,
     CHECK(executor != nullptr) << "LoadSpillBlockMergeExecutor init failed";
     _block_merge_token = executor->create_token();
     _tuple_desc = ctx->tuple_desc;
+    _unmergeable_slot = ctx->unmergeable_slot;
     _writer_id = generate_uuid();
     _spill_mode = _sort_ordering != nullptr;
 }
@@ -127,6 +154,15 @@ SpillPartitionChunkWriter::~SpillPartitionChunkWriter() {
 }
 
 Status SpillPartitionChunkWriter::init() {
+    // A sorted write needs the merge chunk. Fail here, not in the factory: a writer is created only when its
+    // partition gets rows, so a statement that writes none (e.g. a MERGE that only deletes) still succeeds.
+    if (_sort_ordering != nullptr && _unmergeable_slot != nullptr) {
+        return Status::NotSupported(fmt::format(
+                "writing a sorted table does not support column {} of type {} yet; set connector_sink_sort_scope "
+                "to 'host' to sort the rows before the sink (by identity sort fields only), or to 'none' to write "
+                "them unsorted",
+                _unmergeable_slot->col_name(), _unmergeable_slot->type().debug_string()));
+    }
     std::string root_location = _location_provider->root_location();
     auto* services = _state->query_execution_services();
     DCHECK(services != nullptr);
@@ -169,7 +205,8 @@ Status SpillPartitionChunkWriter::flush() {
     RETURN_IF(!_file_writer, Status::OK());
     // Change to spill mode if memory is insufficent.
     if (!_spill_mode) {
-        _spill_mode = true;
+        // Spilling needs the merge chunk: without it, keep committing files to release memory.
+        _spill_mode = _unmergeable_slot == nullptr;
         return commit_file();
     }
     return _spill();

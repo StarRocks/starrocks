@@ -15,6 +15,7 @@
 package com.starrocks.sql.analyzer;
 
 import com.google.common.collect.Lists;
+import com.starrocks.catalog.Column;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
@@ -53,6 +54,9 @@ public class CreateTableLikeAnalyzer {
             throw new SemanticException("Table %s is not found", existedTableName.getTbl());
         }
         MetaUtils.checkNotSupportCatalog(table, TableOperation.CREATE_TABLE_LIKE, existedTableName.getCatalog());
+        if (table.getBaseSchema().stream().map(Column::getType).anyMatch(type -> type.isGeoType() || type.hasNestedGeoType())) {
+            throw new SemanticException("CREATE TABLE LIKE does not support native GEO columns");
+        }
 
         List<String> createTableStmt = Lists.newArrayList();
 

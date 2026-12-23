@@ -35,12 +35,9 @@
 package com.starrocks.catalog;
 
 import com.google.common.collect.Lists;
-import com.google.common.collect.Maps;
 import com.google.gson.JsonObject;
 import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.sql.ast.KeysType;
-import com.starrocks.sql.ast.expression.Expr;
-import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.thrift.TStorageType;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.IntegerType;
@@ -50,7 +47,6 @@ import org.junit.jupiter.api.Test;
 
 import java.io.File;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -65,21 +61,7 @@ public class MaterializedIndexMetaTest {
     }
 
     @Test
-    public void testSetDefineExprCaseInsensitive() {
-        List<Column> schema = Lists.newArrayList();
-        Column column = new Column("UPPER", ArrayType.ARRAY_VARCHAR);
-        schema.add(column);
-        MaterializedIndexMeta meta = new MaterializedIndexMeta(0, schema, 0, 0,
-                (short) 0, TStorageType.COLUMN, KeysType.DUP_KEYS, null);
-
-        Map<String, Expr> columnNameToDefineExpr = Maps.newHashMap();
-        columnNameToDefineExpr.put("upper", new StringLiteral());
-        meta.setColumnsDefineExpr(columnNameToDefineExpr);
-        Assertions.assertNotNull(column.getDefineExpr());
-    }
-
-    @Test
-    public void testRestoreAuthoritativeDefinitionAfterGson() {
+    public void testGsonDoesNotRestoreDefinition() {
         List<Column> schema = Lists.newArrayList(new Column("k", IntegerType.INT),
                 new Column("mv_count_v", IntegerType.BIGINT));
         MaterializedIndexMeta meta = new MaterializedIndexMeta(12, schema, 0, 0,
@@ -93,13 +75,15 @@ public class MaterializedIndexMetaTest {
         definition.addProperty("whereClauseSql", "k > 10");
         json.add("syncMvDefinition", definition);
 
+        // The definition is derived from the CREATE statement once the table is registered, not here.
         MaterializedIndexMeta restored = GsonUtils.GSON.fromJson(json, MaterializedIndexMeta.class);
-        Assertions.assertNotNull(restored.getSchema().get(1).getDefineExpr());
-        Assertions.assertNotNull(restored.getWhereClause());
+        Assertions.assertNull(restored.getSchema().get(1).getDefineExpr());
+        Assertions.assertNull(restored.getWhereClause());
+        Assertions.assertNull(restored.getSyncMvStatus());
     }
 
     @Test
-    public void testRejectIncompleteAndAmbiguousDefinitions() {
+    public void testGsonAcceptsAnyStoredDefinition() {
         String[] invalidDefinitions = {
                 "{\"columnExprSql\":{},\"sourceColumnNames\":[\"k\"]}",
                 "{\"columnExprSql\":{\"v\":\"k+1\",\"extra\":\"k\"},\"sourceColumnNames\":[\"k\"]}",
@@ -117,8 +101,7 @@ public class MaterializedIndexMetaTest {
         for (String invalid : invalidDefinitions) {
             JsonObject json = GsonUtils.GSON.toJsonTree(meta).getAsJsonObject();
             json.add("syncMvDefinition", GsonUtils.GSON.fromJson(invalid, JsonObject.class));
-            Assertions.assertThrows(com.starrocks.sql.analyzer.SemanticException.class,
-                    () -> GsonUtils.GSON.fromJson(json, MaterializedIndexMeta.class), invalid);
+            Assertions.assertDoesNotThrow(() -> GsonUtils.GSON.fromJson(json, MaterializedIndexMeta.class), invalid);
         }
     }
 
@@ -128,10 +111,10 @@ public class MaterializedIndexMetaTest {
                 Lists.newArrayList(new Column("k", IntegerType.INT)), 0, 0,
                 (short) 1, TStorageType.COLUMN, KeysType.DUP_KEYS, null);
         JsonObject json = GsonUtils.GSON.toJsonTree(meta).getAsJsonObject();
-        json.remove("syncMvDefinition");
+        json.remove("syncMvRecord");
         json.remove("syncMvRequiredTxnId");
         MaterializedIndexMeta legacy = GsonUtils.GSON.fromJson(json, MaterializedIndexMeta.class);
-        Assertions.assertNull(legacy.getSyncMvDefinition());
+        Assertions.assertNull(legacy.getSyncMvRecord());
         Assertions.assertEquals(0, legacy.getSyncMvRequiredTxnId());
         Assertions.assertNull(legacy.getSchema().get(0).getDefineExpr());
         Assertions.assertThrows(com.starrocks.sql.analyzer.SemanticException.class, () -> meta.setSyncMvRequiredTxnId(-1));

@@ -49,7 +49,6 @@ import com.starrocks.connector.RemoteFileOperations;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.hive.PartitionUpdate.UpdateMode;
 import com.starrocks.connector.statistics.ConnectorPartitionSummary;
-import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.metric.ConnectorMetricsMgr;
@@ -76,6 +75,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.statistic.ExternalFullStatisticsCollectJob;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.thrift.THiveFileInfo;
 import com.starrocks.thrift.TSinkCommitInfo;
@@ -531,8 +531,11 @@ public class HiveMetadata implements ConnectorMetadata {
                                          ScalarOperator predicate,
                                          long limit,
                                          TvrVersionRange version) {
-        if (!properties.enableGetTableStatsFromExternalMetadata()) {
-            return StatisticsUtils.buildDefaultStatistics(columns.keySet());
+        if (partitionKeys == null && !table.isUnPartitioned()) {
+            // No partition keys for a partitioned table: the scan's kept partitions are not those of the conjuncts
+            // the statistics would report, and counting every partition could list the whole table while planning
+            // (StatisticsCalculator#computeHMSTableScanNode). No statistics: the caller falls back to the default.
+            return null;
         }
 
         Statistics statistics = null;
@@ -605,13 +608,10 @@ public class HiveMetadata implements ConnectorMetadata {
             Set<Long> present = new HashSet<>();
             List<String> added = new ArrayList<>();
             for (String name : hmsOps.getPartitionKeys(table.getCatalogDBName(), table.getCatalogTableName())) {
-                // ANALYZE names a NULL partition value NULL (ExternalFullStatisticsCollectJob.partitionNameLiteral);
-                // the metastore is still read by its own name
-                String analyzedName = name.contains(HiveMetaClient.PARTITION_NULL_VALUE)
-                        ? PartitionUtil.normalizePartitionName(name, table.getPartitionColumnNames(),
-                                List.of(HiveMetaClient.PARTITION_NULL_VALUE))
-                        : name;
-                long hash = ConnectorPartitionSummary.hashPartitionName(analyzedName);
+                // ANALYZE names a NULL partition value NULL and hashes a long name
+                // (ExternalFullStatisticsCollectJob.partitionNameKey); the metastore is still read by its own name
+                long hash = ConnectorPartitionSummary.hashPartitionName(
+                        ExternalFullStatisticsCollectJob.partitionNameKey(table, name));
                 present.add(hash);
                 if (!analyzed.contains(hash)) {
                     added.add(name);
@@ -722,6 +722,14 @@ public class HiveMetadata implements ConnectorMetadata {
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "HIVE.SINK.commit")) {
             try {
                 committer.commit(partitionUpdates);
+            } catch (RuntimeException e) {
+                if (!committer.isCommitted()) {
+                    throw e;
+                }
+                // The change is published: failing the statement now would make the caller abort the sink and
+                // delete files the table already references.
+                LOG.warn("Hive sink on {}.{} committed, but the cleanup after the commit failed",
+                        dbName, tableName, e);
             } finally {
                 // Also when the cleanup after the commit fails: the change is published by then
                 if (committer.isCommitted()) {

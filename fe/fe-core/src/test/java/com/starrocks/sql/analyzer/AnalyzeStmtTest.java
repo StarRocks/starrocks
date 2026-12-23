@@ -399,6 +399,14 @@ public class AnalyzeStmtTest {
     }
 
     @Test
+    public void testHistogramWeightedSampleProperty() {
+        analyzeSuccess("analyze table hive0.tpch.customer update histogram on c_name " +
+                "properties('histogram_weighted_sample' = 'false')");
+        analyzeFail("analyze table db.tbl update histogram on kk1 properties('histogram_weighted_sample' = 'false')",
+                "Property 'histogram_weighted_sample' is only supported for external tables");
+    }
+
+    @Test
     public void testExternalScanCapProperties() {
         // Accepted on external tables.
         analyzeSuccess("analyze table hive0.tpch.customer properties('scan_bytes_cap' = '1073741824')");
@@ -885,6 +893,30 @@ public class AnalyzeStmtTest {
     }
 
     @Test
+    public void testIcebergHistogram() throws Exception {
+        // mocking a catalog replaces the metadata manager the other tests' hive0 lives in: restore it afterwards
+        MetadataMgr metadataMgr = GlobalStateMgr.getCurrentState().getMetadataMgr();
+        ConnectorPlanTestBase.mockCatalog(getConnectContext(), "iceberg0");
+        try {
+            AnalyzeStmt analyzeStmt = (AnalyzeStmt) analyzeSuccess(
+                    "analyze table iceberg0.unpartitioned_db.t0 update histogram on id with 64 buckets " +
+                            "properties('scan_rows_cap' = '1000')");
+            Assertions.assertTrue(analyzeStmt.getAnalyzeTypeDesc() instanceof AnalyzeHistogramDesc);
+            Assertions.assertEquals(64, ((AnalyzeHistogramDesc) analyzeStmt.getAnalyzeTypeDesc()).getBuckets());
+            Assertions.assertEquals("1000",
+                    analyzeStmt.getProperties().get(StatsConstants.EXTERNAL_ANALYZE_SCAN_ROWS_CAP));
+            // a partitioned table: the sample ratio comes from the snapshot's record count, no partition listing
+            analyzeSuccess("analyze table iceberg0.partitioned_db.t1 update histogram on id with 64 buckets");
+            // a scheduled job would run as a SAMPLE column statistics job
+            analyzeFail("create analyze table iceberg0.unpartitioned_db.t0 update histogram on id with 64 buckets",
+                    "Can't create a scheduled histogram job on table type is ICEBERG");
+        } finally {
+            ConnectorPlanTestBase.dropCatalog("iceberg0");
+            GlobalStateMgr.getCurrentState().setMetadataMgr(metadataMgr);
+        }
+    }
+
+    @Test
     public void testHistogramUnsupportedColumnType() {
         String msg = "Can't create histogram statistics on column type is";
         // complex types
@@ -1206,7 +1238,8 @@ public class AnalyzeStmtTest {
         new MockUp<StmtExecutor>() {
             @Mock
             private void executeAnalyze(AnalyzeStmt analyzeStmt, AnalyzeStatus analyzeStatus,
-                                        Database db, Table table) throws InterruptedException {
+                                        Database db, Table table, long warehouseId, String warehouseName,
+                                        int statisticCollectParallelism) throws InterruptedException {
                 Thread.sleep(100000);
             }
         };

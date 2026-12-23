@@ -789,6 +789,12 @@ Used for MySQL client compatibility. No practical usage.
 * **Data Type**: boolean
 * **Introduced in**: v3.2.0
 
+### enable_fluss_function_predicate_pruning
+
+* **Description**: Whether predicates on the partition columns of a Fluss table that are not plain comparisons can prune partitions. A predicate on a function of a date or datetime partition column is converted into a condition on the column itself, for example `year(dt) = 2024` into `dt >= '2024-01-01' AND dt < '2025-01-01'`. Any other deterministic predicate that references only partition columns, for example `substr(category, 1, 1) = 'p'` or `concat(y, m, d) = '20260901'`, is evaluated against each partition's values, and a partition is skipped only when the predicate is definitely false for it. The original predicate is still evaluated on the rows. Set it to `false` to plan such queries as before, for example to compare results.
+* **Default**: true
+* **Introduced in**: v26.3
+
 ### enable_force_rule_based_mv_rewrite
 
 * **Description**: Whether to enable query rewrite for queries against multiple tables in the optimizer's rule-based optimization phase. Enabling this feature will improve the robustness of the query rewrite. However, it will also increase the time consumption if the query misses the materialized view.
@@ -849,7 +855,7 @@ Default value: `true`, which means global RF is enabled. If this feature is disa
 
 ### enable_hive_function_predicate_pruning
 
-* **Description**: Whether a predicate on a function of a date or datetime column of a Hive table can prune partitions. StarRocks converts such a predicate into a condition on the column itself, for example `year(dt) = 2024` into `dt >= '2024-01-01' AND dt < '2025-01-01'`, so that partitions are pruned on a partition column and row groups are skipped through their column statistics. It applies to the date and time functions listed for `enable_iceberg_function_predicate_pruning`. The original predicate is still evaluated on the rows. Set it to `false` to plan such queries as before, for example to compare results.
+* **Description**: Whether a predicate on a function of a date or datetime column of a Hive or Hudi table can prune partitions. StarRocks converts such a predicate into a condition on the column itself, for example `year(dt) = 2024` into `dt >= '2024-01-01' AND dt < '2025-01-01'`, so that partitions are pruned on a partition column and row groups are skipped through their column statistics. It applies to the date and time functions listed for `enable_iceberg_function_predicate_pruning`. Any other deterministic predicate that references only partition columns, for example `concat(y, m, d) = '20260901'` or `p % 2 = 0`, is evaluated against each partition's values, and a partition is skipped only when the predicate is definitely false for it. The original predicate is still evaluated on the rows. Set it to `false` to plan such queries as before, for example to compare results.
 * **Default**: true
 * **Introduced in**: v4.2.1
 
@@ -864,6 +870,14 @@ Default value: `true`, which means global RF is enabled. If this feature is disa
 * **Description**: Whether a predicate on a function of an Iceberg column can skip data files. StarRocks converts such a predicate into a condition on the column itself, for example `year(dt) = 2024` into `dt >= '2024-01-01' AND dt < '2025-01-01'`, so that files are skipped through any partition transform of the column (`year`, `month`, `day`, `hour`, `truncate`) and through file column statistics. It applies to `year()`, `to_date()`, `date()`, `date_trunc()`, `date_format()` with a zero-padded format such as `'%Y-%m'`, `datediff()`, `weeks_add()`/`hours_add()`/`minutes_add()`/`seconds_add()` and their `_sub` forms, `year() = ... AND month()/quarter() = ...`, `left()`/`substr(s, 1, n)` compared for equality, and `starts_with()`. For Iceberg file pruning, it also supports `CAST(from_unixtime(column) AS DATETIME)` on an INT or BIGINT column compared with a DATETIME constant using `=`, `<`, `<=`, `>`, or `>=`, when the session time zone has a fixed offset, such as UTC or `+05:30`. Named time zones with historical offset changes, input casts, and format/time-zone overloads remain row filters. The original predicate is still evaluated on the rows. Set it to `false` to plan such queries as before, for example to compare results.
 * **Default**: true
 * **Introduced in**: v4.2.1
+
+### enable_iceberg_metadata_count
+
+* **Scope**: Session
+* **Description**: Deprecated and has no effect. The variable is kept so that existing `SET` statements still succeed. An Iceberg scan always counts its rows from table-level metadata only, without reading the manifest entries of the snapshot while the query is planned. The count uses a partition summary of the latest snapshot that the FE builds in the background (see the FE parameters `connector_metadata_summary_*`); until it is ready, the count uses the manifest list of the snapshot. Each partition predicate is either applied by the count, when every partition (or manifest) is kept whole, dropped, or, for a range on a partition source column, kept in part and estimated over its range, or not used by the count at all and estimated by the optimizer. The deletion vectors of live data files are subtracted over the partition summary; position and equality delete files are not. The value distribution of the columns comes from ANALYZE statistics; without them, only the NDVs the table version records (identity partition values, Puffin NDVs) are used. Incremental reads and scans with LIMIT do not use the count; they, and a scan the count cannot answer, are planned from ANALYZE statistics, else from the row count of the manifest list.
+* **Default**: `true`
+* **Data Type**: boolean
+* **Introduced in**: -
 
 ### enable_iceberg_parallel_scan_planning
 
@@ -1050,6 +1064,12 @@ If a Join (other than Broadcast Join and Replicated Join) has multiple equi-join
 * **Default**: `false`
 * **Data Type**: boolean
 * **Introduced in**: -
+
+### enable_paimon_function_predicate_pruning
+
+* **Description**: Whether predicates on functions of Paimon columns can prune data. A predicate on a function of a date or datetime column, or a string prefix function of a string column, is converted into a condition on the column itself, for example `year(dt) = 2024` into `dt >= '2024-01-01' AND dt < '2025-01-01'`, so that Paimon skips partitions and files with it. It applies to the string and date/datetime-column functions listed for `enable_iceberg_function_predicate_pruning`. Any other deterministic predicate that references only string, integer, or date partition columns, for example `concat(y, m, d) = '20260901'`, is evaluated against each partition's values, and the splits of a partition are skipped only when the predicate is definitely false for it. The original predicate is still evaluated on the rows. Set it to `false` to plan such queries as before, for example to compare results.
+* **Default**: true
+* **Introduced in**: v26.3
 
 ### enable_parallel_merge
 
@@ -1239,6 +1259,13 @@ If a Join (other than Broadcast Join and Replicated Join) has multiple equi-join
 * **Description**: Whether to enable short circuiting for queries. Default: `false`. If it is set to `true`, when the query meets the criteria (to evaluate whether the query is a point query): the conditional columns in the WHERE clause include all primary key columns, and the operators in the WHERE clause are `=` or `IN`, the query takes the short circuit.
 * **Default**: false
 * **Introduced in**: v3.2.3
+
+### enable_sleep_function
+
+* **Scope**: Session, Global
+* **Description**: Whether `sleep()` actually sleeps. When set to `false`, `sleep(n)` returns its usual result (`true`, or `NULL` for a `NULL` argument) at once without sleeping. A `sleep()` in a `WHERE` clause runs once per row and holds a scan thread for the whole query. To stop SQL injected through an application from stalling the scan threads of every BE, an administrator can run `SET GLOBAL enable_sleep_function = false`. Like other global variables, the new value applies only to the current session and new sessions. Run [REFRESH CONNECTIONS](sql-statements/cluster-management/config_vars/REFRESH_CONNECTIONS.md) to apply it to existing connections, such as those in an application's connection pool. Statements that are already running are not affected.
+* **Default**: `true`
+* **Data Type**: boolean
 
 ### enable_sort_aggregate
 
@@ -1586,7 +1613,7 @@ Specifies the maximum number of unqualified data rows that can be logged. Valid 
 ### low_cardinality_optimize_v2
 
 * **Scope**: Session
-* **Description**: Session-level boolean that selects which low-cardinality optimization rewrite strategy the optimizer applies. When `true` the optimizer will attempt the V2 rewrite strategy implemented by `LowCardinalityRewriteRule` (uses `DecodeCollector` / `DecodeRewriter` to encode/decode low-cardinality VARCHAR columns). When `false` the optimizer falls back to the legacy rewrite strategy implemented by `AddDecodeNodeForDictStringRule`. Execution of either rewrite also requires `enableLowCardinalityOptimize` to be enabled; if `enableLowCardinalityOptimize` is disabled, no low-cardinality rewrite is performed. The variable is checked in optimizer tree-rewrite paths to choose the appropriate transformation.
+* **Description**: Deprecated and has no effect. The legacy low-cardinality rewrite (`AddDecodeNodeForDictStringRule`) was removed, and the optimizer always uses `LowCardinalityRewriteRule` when `cbo_enable_low_cardinality_optimize` is enabled. The variable is kept so that existing `SET` statements still succeed.
 * **Default**: `true`
 * **Data Type**: boolean
 * **Introduced in**: v3.3.0, v3.4.0, v3.5.0
@@ -1712,7 +1739,7 @@ Used for MySQL client compatibility. No practical usage.
 
 ### one_tablet_opt_max_tablet_rows
 
-* **Description**: Controls the single-tablet optimization by tablet size. When a query is pruned to a single tablet, StarRocks can run the aggregation in a single phase and gather the result on a single node, skipping the shuffle. This is efficient for a small tablet, but will serialize the whole query on one node when the tablet is large. If the row count of the selected single tablet exceeds this threshold, the optimization is disabled and a normal distributed (shuffled) plan is used instead. Set it to `-1` to disable this gate and always apply the single-tablet optimization regardless of tablet size.
+* **Description**: When a query scans one tablet, StarRocks can run a single aggregation phase and return results without a shuffle. If the tablet exceeds this row limit, StarRocks normally uses a distributed plan. For a range-distributed table, the optimization can still apply when the first range key column is also the first sort key column. The histogram on that column must indicate that the estimated row count for the selected range is at most 1,048,576 and does not exceed this limit. Without a usable histogram, StarRocks uses the tablet row count. Set this variable to `-1` to disable the size check.
 * **Default**: 10000000
 * **Data type**: Long
 * **Introduced in**: v4.2
@@ -1846,7 +1873,7 @@ Used for compatibility with MySQL JDBC versions 8.0.16 and above. No practical u
 
 #### enable_iceberg_column_statistics
 
-* **Description**: Whether to obtain column statistics, such as `min`, `max`, `null count`, `row size`, and `ndv` (if a puffin file exists). When this item is set to `false`, only the row count information will be collected.
+* **Description**: Deprecated and has no effect. The statistics of an Iceberg scan no longer depend on it: the column value distribution comes from ANALYZE statistics and the NDVs the table version records (see [`enable_iceberg_metadata_count`](#enable_iceberg_metadata_count)). The variable is kept so that existing `SET` statements still succeed.
 * **Default**: false
 * **Introduced in**: v3.4
 

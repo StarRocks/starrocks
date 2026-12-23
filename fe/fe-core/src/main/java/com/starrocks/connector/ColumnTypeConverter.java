@@ -19,6 +19,7 @@ import com.google.common.collect.ImmutableList;
 import com.starrocks.catalog.Column;
 import com.starrocks.connector.delta.DeltaDataType;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.kudu.KuduColumnTypeConverter;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.FileType;
 import com.starrocks.type.GeoType;
@@ -45,7 +46,6 @@ import org.apache.hadoop.hive.serde2.typeinfo.DecimalTypeInfo;
 import org.apache.hadoop.hive.serde2.typeinfo.TypeInfo;
 import org.apache.iceberg.types.Types;
 import org.apache.kudu.ColumnSchema;
-import org.apache.kudu.ColumnTypeAttributes;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.BinaryType;
 import org.apache.paimon.types.BooleanType;
@@ -813,56 +813,7 @@ public class ColumnTypeConverter {
     }
 
     public static Type fromKuduType(ColumnSchema columnSchema) {
-        org.apache.kudu.Type kuduType = columnSchema.getType();
-        if (kuduType == null) {
-            return NullType.NULL;
-        }
-
-        PrimitiveType primitiveType;
-
-        switch (kuduType) {
-            case BOOL:
-                primitiveType = PrimitiveType.BOOLEAN;
-                break;
-            case INT8:
-                primitiveType = PrimitiveType.TINYINT;
-                break;
-            case INT16:
-                primitiveType = PrimitiveType.SMALLINT;
-                break;
-            case INT32:
-                primitiveType = PrimitiveType.INT;
-                break;
-            case INT64:
-                primitiveType = PrimitiveType.BIGINT;
-                break;
-            case FLOAT:
-                primitiveType = PrimitiveType.FLOAT;
-                break;
-            case DOUBLE:
-                primitiveType = PrimitiveType.DOUBLE;
-                break;
-            case DATE:
-                primitiveType = PrimitiveType.DATE;
-                break;
-            case UNIXTIME_MICROS:
-                primitiveType = PrimitiveType.DATETIME;
-                break;
-            case STRING:
-                return TypeFactory.createDefaultCatalogString();
-            case VARCHAR:
-                return TypeFactory.createVarcharType(columnSchema.getTypeAttributes().getLength());
-            case DECIMAL:
-                ColumnTypeAttributes typeAttributes = columnSchema.getTypeAttributes();
-                int precision = typeAttributes.getPrecision();
-                int scale = typeAttributes.getScale();
-                return TypeFactory.createUnifiedDecimalType(precision, scale);
-            case BINARY:
-                return VarbinaryType.VARBINARY;
-            default:
-                primitiveType = PrimitiveType.UNKNOWN_TYPE;
-        }
-        return TypeFactory.createType(primitiveType);
+        return KuduColumnTypeConverter.fromKuduType(columnSchema);
     }
 
     public static Type fromIcebergType(org.apache.iceberg.types.Type icebergType) {
@@ -947,9 +898,11 @@ public class ColumnTypeConverter {
                 return NullType.NULL;
             case GEOGRAPHY:
                 Types.GeographyType geography = (Types.GeographyType) icebergType;
-                if ((geography.crs() == null || geography.crs().equals("OGC:CRS84"))
+                GeoTypeDescriptor geographyDescriptor = GeoTypeDescriptor.geography(
+                        geography.crs() == null ? "OGC:CRS84" : geography.crs());
+                if (geographyDescriptor.crs().equals("OGC:CRS84")
                         && (geography.algorithm() == null || geography.algorithm().name().equals("SPHERICAL"))) {
-                    return GeoType.createGeographyType("OGC:CRS84");
+                    return GeoType.createGeographyType(geographyDescriptor);
                 }
                 return UnknownType.UNKNOWN_TYPE;
             case GEOMETRY:

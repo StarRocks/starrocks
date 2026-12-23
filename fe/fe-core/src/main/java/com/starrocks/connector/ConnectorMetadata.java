@@ -268,6 +268,31 @@ public interface ConnectorMetadata {
     }
 
     /**
+     * The row count of a scan reading a whole table version, from the format's table-level metadata only (no file
+     * entry read on the planning thread), with the partition conjuncts it applies. Null when the format has none or it
+     * cannot answer this scan.
+     */
+    default Statistics metadataCount(ScanStatsRequest request) {
+        return null;
+    }
+
+    /**
+     * The planning budget in milliseconds of the file-level metadata statistics of a scan of {@code table}
+     * ({@link #planFileStatistics}): 0 when the format has no such source, a negative value for no limit.
+     */
+    default long fileStatisticsBudgetMs(Table table) {
+        return 0;
+    }
+
+    /**
+     * Whether the ANALYZE statistics of {@code table}, those of its latest data, describe the rows a scan of
+     * {@code version} reads, so their per-partition rows may estimate it.
+     */
+    default boolean analyzedStatisticsDescribe(Table table, TvrVersionRange version) {
+        return true;
+    }
+
+    /**
      * Get statistics for the table.
      *
      * @param session           optimizer context
@@ -354,6 +379,23 @@ public interface ConnectorMetadata {
     default void invalidateCachedTable(String dbName, String tableName) {
     }
 
+    /**
+     * Whether {@link #refreshTableByName} can refresh a table this FE can no longer resolve, so REFRESH EXTERNAL
+     * TABLE does not require the table to exist when the statement is analyzed.
+     */
+    default boolean supportsRefreshTableByName() {
+        return false;
+    }
+
+    /**
+     * Refreshes a table by name without resolving it first, for a table that may have been deleted from the data
+     * source. Returns true if the table is gone and what this FE cached about it was dropped: the refresh is then
+     * complete. Returns false if the table still exists, and the caller resolves and refreshes it as usual.
+     */
+    default boolean refreshTableByName(String dbName, String tableName) {
+        return false;
+    }
+
     default boolean dbExists(ConnectContext context, String dbName) {
         return listDbNames(context).contains(dbName.toLowerCase(Locale.ROOT));
     }
@@ -411,6 +453,12 @@ public interface ConnectorMetadata {
     default void abortSink(String dbName, String table, List<TSinkCommitInfo> commitInfos,
                            Object extra, ConnectContext context) {
         abortSink(dbName, table, commitInfos);
+    }
+
+    // Aborts a write to the table the statement wrote, without resolving the name again: the lookup can fail or
+    // find another table by then.
+    default void abortSink(Table table, String dbName, String tableName, List<TSinkCommitInfo> commitInfos) {
+        abortSink(dbName, tableName, commitInfos);
     }
 
     default ShowResultSet alterTable(ConnectContext context, AlterTableStmt stmt) throws StarRocksException {

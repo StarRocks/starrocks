@@ -15,7 +15,6 @@
 package com.starrocks.sql.optimizer.rule.transformation;
 
 import com.google.common.base.Preconditions;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.AggregateFunction;
@@ -23,10 +22,10 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.common.util.TimeUtils;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
-import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.base.ColumnIdentifier;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
@@ -42,13 +41,18 @@ import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.OperatorFunctionChecker;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ReplaceColumnRefRewriter;
-import com.starrocks.sql.optimizer.rewrite.ScalarOperatorFunctions;
 import com.starrocks.sql.optimizer.rule.RuleType;
 import com.starrocks.sql.optimizer.statistics.IMinMaxStatsMgr;
 import com.starrocks.sql.optimizer.statistics.StatsVersion;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.type.Type;
 
+import java.time.DateTimeException;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.zone.ZoneOffsetTransition;
+import java.time.zone.ZoneRules;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -64,16 +68,14 @@ import java.util.Set;
  * 3. NULLs are handled consistently: both forms ignore NULL values.
  * 4. Domain must be valid: inputs must not produce overflow/invalid casts.
  *
- * Initial scope: only supports
- *  - to_datetime(BIGINT)
- *  - from_unixtime(BIGINT)
+ * Supported functions, listed in epochRendering():
+ *  - to_datetime(BIGINT[, scale])
+ *  - from_unixtime(BIGINT[, format[, time zone]])
  */
 public class RewriteMinMaxByMonotonicFunctionRule extends TransformationRule {
 
-    private static final ImmutableSet<String> SUPPORTED_FUNCTION_SET = ImmutableSet.of(
-            FunctionSet.TO_DATETIME,
-            FunctionSet.FROM_UNIXTIME
-    );
+    // DST zones switch twice a year, so this caps the walk at ~250 years of range.
+    private static final int MAX_CHECKED_TRANSITIONS = 500;
 
     public RewriteMinMaxByMonotonicFunctionRule() {
         super(RuleType.TF_REWRITE_MINMAX_BY_MONOTONIC_FUNCTION,
@@ -94,46 +96,8 @@ public class RewriteMinMaxByMonotonicFunctionRule extends TransformationRule {
         if (agg.getAggregations().isEmpty() || agg.getPredicate() != null || scanOperator.getProjection() == null) {
             return false;
         }
-        // Fast check: at least one MIN/MAX over a projected monotonic function of a single column
-        for (Map.Entry<ColumnRefOperator, CallOperator> entry : agg.getAggregations().entrySet()) {
-            CallOperator call = entry.getValue();
-            // 1. Min/Max aggregation
-            if (!isMinOrMax(call)) {
-                continue;
-            }
-            if (call.getArguments().size() != 1 || !call.getArguments().get(0).isColumnRef()) {
-                continue;
-            }
-            ColumnRefOperator argRef = (ColumnRefOperator) call.getArguments().get(0);
-            ScalarOperator projected = scanOperator.getProjection().getColumnRefMap().get(argRef);
-            if (projected == null) {
-                continue;
-            }
-            // 2. Monotonic function
-            if (!isAllowedMonotonicFunction(projected)) {
-                continue;
-            }
-
-            // 3. The MinMaxStats exists
-            List<ColumnRefOperator> columnRefList = Utils.extractColumnRef(projected);
-            if (columnRefList.size() != 1) {
-                continue;
-            }
-            ColumnRefOperator ref = columnRefList.get(0);
-            OlapTable table = (OlapTable) scanOperator.getTable();
-            Column column = scanOperator.getColRefToColumnMetaMap().get(ref);
-            if (column == null) {
-                continue;
-            }
-            final Long lastUpdateTime = StatisticUtils.getTableLastUpdateTimestamp(table);
-            Optional<IMinMaxStatsMgr.ColumnMinMax> minMax = IMinMaxStatsMgr.internalInstance()
-                    .getStats(new ColumnIdentifier(table.getId(), column.getColumnId()),
-                            new StatsVersion(-1, lastUpdateTime));
-            if (minMax.isPresent()) {
-                return validateArgumentDomain(projected, minMax.get());
-            }
-        }
-        return false;
+        return agg.getAggregations().values().stream()
+                .anyMatch(call -> rewritableFunction(call, scanOperator).isPresent());
     }
 
     @Override
@@ -157,32 +121,14 @@ public class RewriteMinMaxByMonotonicFunctionRule extends TransformationRule {
             ColumnRefOperator outAggRef = entry.getKey();
             CallOperator outerAgg = entry.getValue();
 
-            if (!isMinOrMax(outerAgg) || outerAgg.getArguments().size() != 1 || !outerAgg.getArguments().get(0).isColumnRef()) {
-                // Preserve as-is
+            Optional<CallOperator> function = rewritableFunction(outerAgg, scan);
+            if (function.isEmpty()) {
                 newAggs.put(outAggRef, outerAgg);
                 continue;
             }
-
             ColumnRefOperator projectedRef = (ColumnRefOperator) outerAgg.getArguments().get(0);
-            ScalarOperator projectedExpr = oldPreProj.get(projectedRef);
-            if (projectedExpr == null || !isAllowedMonotonicFunction(projectedExpr)) {
-                // Not eligible, keep as-is
-                newAggs.put(outAggRef, outerAgg);
-                continue;
-            }
-
-            ScalarOperator innerArg;
-            FunctionWithChild fnWithChild = extractFunctionAndChild(projectedExpr);
-            if (fnWithChild == null) {
-                newAggs.put(outAggRef, outerAgg);
-                continue;
-            }
-            innerArg = fnWithChild.child;
-            if (!(innerArg instanceof ColumnRefOperator)) {
-                newAggs.put(outAggRef, outerAgg);
-                continue;
-            }
-            ColumnRefOperator innerColRef = (ColumnRefOperator) innerArg;
+            CallOperator origCall = function.get();
+            ColumnRefOperator innerColRef = (ColumnRefOperator) origCall.getChild(0);
 
             // Ensure inner column is projected pre-agg
             if (!newPreProj.containsKey(innerColRef)) {
@@ -201,18 +147,11 @@ public class RewriteMinMaxByMonotonicFunctionRule extends TransformationRule {
             ColumnRefOperator newInnerAggRef = columnRefFactory.create(newInnerAggCall, newInnerAggCall.getType(), true);
             newAggs.put(newInnerAggRef, newInnerAggCall);
 
-            // Post-agg: outAggRef := f(newInnerAggRef)
-            ScalarOperator reapplied;
-            if (fnWithChild.call != null) {
-                CallOperator origCall = fnWithChild.call;
-                Function fn = origCall.getFunction();
-                // rebuild with new child
-                reapplied = new CallOperator(origCall.getFnName(), origCall.getType(), List.of(newInnerAggRef), fn);
-            } else {
-                // should not happen
-                newAggs.put(outAggRef, outerAgg);
-                continue;
-            }
+            // Post-agg: outAggRef := f(newInnerAggRef, <the other arguments of f>)
+            List<ScalarOperator> reappliedArgs = new ArrayList<>(origCall.getArguments());
+            reappliedArgs.set(0, newInnerAggRef);
+            ScalarOperator reapplied =
+                    new CallOperator(origCall.getFnName(), origCall.getType(), reappliedArgs, origCall.getFunction());
             rewrittenPostProj.put(outAggRef, reapplied);
             rewrittenProjectedRefs.add(projectedRef);
             rewroteAny = true;
@@ -270,54 +209,118 @@ public class RewriteMinMaxByMonotonicFunctionRule extends TransformationRule {
         return Objects.equals(name, FunctionSet.MIN) || Objects.equals(name, FunctionSet.MAX);
     }
 
-    private static boolean isAllowedMonotonicFunction(ScalarOperator op) {
-        if (op instanceof CallOperator call) {
-            if (!OperatorFunctionChecker.onlyContainIncreasingFunctions(call).first) {
-                return false;
-            }
-            if (!SUPPORTED_FUNCTION_SET.contains(call.getFnName().toLowerCase())) {
-                return false;
-            }
-            // require one child which is column
-            return !call.getChildren().isEmpty() && call.getChild(0).isColumnRef();
+    /**
+     * The monotonic f of MIN/MAX(f(col)) when that call can be answered by f(MIN/MAX(col)), or empty.
+     */
+    private static Optional<CallOperator> rewritableFunction(CallOperator aggCall, LogicalScanOperator scan) {
+        if (!isMinOrMax(aggCall) || aggCall.getArguments().size() != 1 || !aggCall.getArguments().get(0).isColumnRef()) {
+            return Optional.empty();
         }
-        return false;
+        ScalarOperator projected = scan.getProjection().getColumnRefMap().get((ColumnRefOperator) aggCall.getChild(0));
+        if (!(projected instanceof CallOperator function)) {
+            return Optional.empty();
+        }
+        Optional<EpochRendering> rendering = epochRendering(function);
+        if (rendering.isEmpty() || !isAllowedMonotonicFunction(function)) {
+            return Optional.empty();
+        }
+        Column column = scan.getColRefToColumnMetaMap().get((ColumnRefOperator) function.getChild(0));
+        if (column == null) {
+            return Optional.empty();
+        }
+        OlapTable table = (OlapTable) scan.getTable();
+        Optional<IMinMaxStatsMgr.ColumnMinMax> minMax = IMinMaxStatsMgr.internalInstance()
+                .getStats(new ColumnIdentifier(table.getId(), column.getColumnId()),
+                        new StatsVersion(-1, StatisticUtils.getTableLastUpdateTimestamp(table)));
+        if (minMax.isEmpty() || !preservesOrderOverRange(rendering.get(), minMax.get())) {
+            return Optional.empty();
+        }
+        return Optional.of(function);
     }
 
-    private static boolean validateArgumentDomain(ScalarOperator projected, IMinMaxStatsMgr.ColumnMinMax minMax) {
-        FunctionWithChild fnWithChild = extractFunctionAndChild(projected);
-        String functionName = fnWithChild.call.getFunction().functionName();
-        if (functionName.equalsIgnoreCase(FunctionSet.FROM_UNIXTIME) ||
-                functionName.equalsIgnoreCase(FunctionSet.TO_DATETIME)) {
-            long minValue = Long.parseLong(minMax.minValue());
-            long maxValue = Long.parseLong(minMax.maxValue());
-            ConstantOperator scale = ConstantOperator.createInt(0);
-            if (fnWithChild.call.getArguments().size() > 1) {
-                ScalarOperator arg0 = fnWithChild.call.getArguments().get(1);
-                if (!(arg0 instanceof ConstantOperator)) {
+    private static boolean isAllowedMonotonicFunction(CallOperator call) {
+        if (!OperatorFunctionChecker.onlyContainIncreasingFunctions(call).first) {
+            return false;
+        }
+        // f(col, <constants>): the other arguments are re-applied after the aggregation, so they cannot read columns
+        return !call.getChildren().isEmpty() && call.getChild(0).isColumnRef()
+                && call.getChildren().stream().skip(1).allMatch(ScalarOperator::isConstantRef);
+    }
+
+    /**
+     * The epoch unit f reads and the zone f renders in. Empty for any other function, or when f's other arguments
+     * leave either unknown: a function is supported only once it has a case here.
+     */
+    private static Optional<EpochRendering> epochRendering(CallOperator function) {
+        List<ScalarOperator> args = function.getArguments();
+        ZoneId sessionZone = TimeUtils.getTimeZone().toZoneId();
+        switch (function.getFnName().toLowerCase()) {
+            case FunctionSet.TO_DATETIME: {
+                if (args.size() == 1) {
+                    return Optional.of(new EpochRendering(1, sessionZone));
+                }
+                if (!(args.get(1) instanceof ConstantOperator scale) || scale.isNull()) {
+                    return Optional.empty();
+                }
+                return switch (scale.getInt()) {
+                    case 0 -> Optional.of(new EpochRendering(1, sessionZone));
+                    case 3 -> Optional.of(new EpochRendering(1_000, sessionZone));
+                    case 6 -> Optional.of(new EpochRendering(1_000_000, sessionZone));
+                    default -> Optional.empty();
+                };
+            }
+            case FunctionSet.FROM_UNIXTIME: {
+                if (args.size() < 3) {
+                    return Optional.of(new EpochRendering(1, sessionZone));
+                }
+                if (!(args.get(2) instanceof ConstantOperator zoneName) || zoneName.isNull()) {
+                    return Optional.empty();
+                }
+                try {
+                    return Optional.of(new EpochRendering(1,
+                            TimeUtils.getOrSystemTimeZone(zoneName.getVarchar()).toZoneId()));
+                } catch (Exception e) {
+                    return Optional.empty();
+                }
+            }
+            default:
+                return Optional.empty();
+        }
+    }
+
+    /**
+     * Whether every value in [min, max] renders to a valid local datetime and f never decreases over the range.
+     */
+    private static boolean preservesOrderOverRange(EpochRendering rendering, IMinMaxStatsMgr.ColumnMinMax minMax) {
+        long minSeconds;
+        long maxSeconds;
+        try {
+            minSeconds = Math.floorDiv(Long.parseLong(minMax.minValue()), rendering.unitsPerSecond());
+            maxSeconds = Math.floorDiv(Long.parseLong(minMax.maxValue()), rendering.unitsPerSecond());
+        } catch (NumberFormatException e) {
+            return false;
+        }
+        if (minSeconds < 0 || maxSeconds > TimeUtils.MAX_UNIX_TIMESTAMP) {
+            return false;
+        }
+
+        // Across a clock rollback a later epoch renders an EARLIER local datetime, and a filter may leave any
+        // subset of the range to aggregate, so the whole range must stay clear of rollbacks.
+        ZoneRules rules = rendering.zone().getRules();
+        try {
+            ZoneOffsetTransition transition = rules.nextTransition(Instant.ofEpochSecond(minSeconds));
+            for (int checked = 0; transition != null && transition.toEpochSecond() <= maxSeconds; checked++) {
+                if (transition.isOverlap() || checked >= MAX_CHECKED_TRANSITIONS) {
                     return false;
                 }
-                scale = (ConstantOperator) arg0;
+                transition = rules.nextTransition(transition.getInstant());
             }
-            if (ScalarOperatorFunctions.toDatetime(ConstantOperator.createBigint(minValue), scale).isNull()) {
-                return false;
-            }
-            if (ScalarOperatorFunctions.toDatetime(ConstantOperator.createBigint(maxValue), scale).isNull()) {
-                return false;
-            }
-
-            return true;
+        } catch (DateTimeException | ArithmeticException e) {
+            return false;
         }
-        return false;
+        return true;
     }
 
-    private static FunctionWithChild extractFunctionAndChild(ScalarOperator op) {
-        if (op instanceof CallOperator call && !call.getChildren().isEmpty()) {
-            return new FunctionWithChild(call, call.getChild(0));
-        }
-        return null;
-    }
-
-    private record FunctionWithChild(CallOperator call, ScalarOperator child) {
+    private record EpochRendering(long unitsPerSecond, ZoneId zone) {
     }
 }

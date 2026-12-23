@@ -45,6 +45,7 @@ import com.starrocks.thrift.TIcebergGeoMetadata;
 import com.starrocks.thrift.TIcebergSchema;
 import com.starrocks.thrift.TIcebergSchemaField;
 import com.starrocks.type.ArrayType;
+import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.MapType;
 import com.starrocks.type.PrimitiveType;
@@ -398,6 +399,10 @@ public class IcebergApiConverter {
         fullSchema.add(column);
 
         column = new Column(IcebergTable.ROW_POSITION, IntegerType.BIGINT, true);
+        column.setIsHidden(true);
+        fullSchema.add(column);
+
+        column = new Column(IcebergTable.SAMPLE_WEIGHT, FloatType.DOUBLE, true);
         column.setIsHidden(true);
         fullSchema.add(column);
     }
@@ -860,14 +865,22 @@ public class IcebergApiConverter {
             }
         }
 
-        for (Types.NestedField field : nativeTable.schema().columns()) {
+        if (dataFile.getFormat().equalsIgnoreCase("PARQUET")) {
             // https://apache.googlesource.com/parquet-format/+/HEAD/LogicalTypes.md
             // the decimal128/uuid data sinked with physical type fixed_len_byte_array will be stored as big endian
             // decimal64/32 are sinked with physical type int as little endian
             // iceberg data file's upper/lower bound treat decimal/uuid's byte buffer as big endian.
-            if (dataFile.getFormat().equalsIgnoreCase("PARQUET") && field.type() instanceof Types.DecimalType) {
-                int fieldId = field.fieldId();
-                if (((Types.DecimalType) field.type()).precision() <= 18) {
+            // BE reports bounds for every Parquet leaf column it wrote, including fields nested in structs, so each
+            // bound's field is looked up by id; walking only the top-level columns left nested decimal32/64 bounds
+            // little-endian, which readers decode as wrong values and may use to skip files that do match.
+            Schema schema = nativeTable.schema();
+            Set<Integer> boundFieldIds = new HashSet<>(lowerBounds.keySet());
+            boundFieldIds.addAll(upperBounds.keySet());
+            for (int fieldId : boundFieldIds) {
+                if (!(schema.findType(fieldId) instanceof Types.DecimalType decimalType)) {
+                    continue;
+                }
+                if (decimalType.precision() <= 18) {
                     //change to BigEndian
                     reverseBuffer(lowerBounds.get(fieldId));
                     reverseBuffer(upperBounds.get(fieldId));
@@ -1214,11 +1227,25 @@ public class IcebergApiConverter {
                 ICEBERG_TRUNCATE_PATTERN.matcher(transform).matches();
     }
 
-    // A writer cannot compute the partition tuple of a field whose transform it does not know.
+    // True when the field's source is a top-level column of the schema. A source nested in a struct (identity(s.a))
+    // is no column of its own in StarRocks, so a read ignores the field (no pruning on it, the scan reads the value
+    // from the data file) and a write rejects the spec (checkPartitionTransformsWritable). The scan does not fill a
+    // nested identity source from partition metadata, as it does a top-level one: only an imported file (Hive
+    // migrate, add_files) leaves an identity source out, and those take their partition columns from the top level.
+    public static boolean hasTopLevelPartitionSource(Schema schema, PartitionField field) {
+        return schema.asStruct().field(field.sourceId()) != null;
+    }
+
+    // A writer cannot compute the partition tuple of a field whose transform it does not know, nor of a field whose
+    // source is nested in a struct column.
     public static void checkPartitionTransformsWritable(PartitionSpec spec) {
         for (PartitionField field : spec.fields()) {
             if (!isKnownPartitionTransform(field)) {
                 throw new StarRocksConnectorException("Unsupported partition transform: " + field);
+            }
+            // a void field (V1 keeps a dropped field as void, its source column may be gone) writes null
+            if (!field.transform().isVoid() && !hasTopLevelPartitionSource(spec.schema(), field)) {
+                throw new StarRocksConnectorException("Unsupported partition field on a nested column: " + field);
             }
         }
     }

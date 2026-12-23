@@ -202,6 +202,12 @@ message PTabletWriterOpenRequest {
         // the physical shape of JSON columns the delta writer produces, replacing the lookup in the
         // tablet metadata cache (empty before a tablet's first publish under light_weight_tablet_creation).
         optional FlatJsonConfigPB flat_json_config = 6;
+
+        // Enterprise-only fields start at 300, reserve some fields for upstream StarRocks so a sync
+        // never collides on ordinals.
+        // The destination table's enable_tablet_write_log property: its delta writers record their
+        // writes in be_tablet_write_log even when the CN's enable_tablet_write_log config is off.
+        optional bool enable_tablet_write_log = 300;
     };
 
     required PUniqueId id = 1;
@@ -327,6 +333,14 @@ message PTabletWriterAddChunkRequest {
     // Flexible partial update: the entries of the per-load column-set dictionary that the sender has not
     // sent to this node yet. Set only on the requests of a flexible load whose rows use new set-ids.
     optional PColumnSetDictPB column_set_dict = 300;
+    // Flexible partial update: the chunk holds only some of the load's columns, and its ChunkPB names them in
+    // its own slot_id_map and is_nulls, which the receiver reads for this chunk instead of the meta of the first
+    // chunk of the channel. The chunk always holds the key columns, "__op" and "__cset__", and of the other
+    // columns those that some row of the chunk declares; a row's cell in a column its set leaves out is a
+    // placeholder that no writer applies. So a tablet writer, in row or column mode, takes a column the chunk
+    // lacks for one that none of the chunk's rows declares, and the columns of a chunk bound the columns its
+    // rows update. Set only by the sink of a flexible load, on every request with a chunk.
+    optional bool flexible_column_subset = 301;
 };
 
 message PTabletWriterAddChunksRequest {

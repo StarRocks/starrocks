@@ -45,6 +45,7 @@ import com.starrocks.http.ActionController;
 import com.starrocks.http.BaseRequest;
 import com.starrocks.http.BaseResponse;
 import com.starrocks.http.IllegalArgException;
+import com.starrocks.memory.ProcessMemoryStats;
 import com.starrocks.monitor.jvm.JvmStats;
 import com.starrocks.server.GlobalStateMgr;
 import io.netty.handler.codec.http.HttpMethod;
@@ -102,6 +103,7 @@ public class BootstrapFinishAction extends RestBaseAction {
                     result.setFeStartTime(feStartTime);
                     result.setFeVersion(Version.STARROCKS_VERSION + "-" + Version.STARROCKS_COMMIT_HASH);
                     result.setHeapUsedPercent(JvmStats.getJvmHeapUsedPercent());
+                    result.setHeapMemoryRatio(ProcessMemoryStats.getInstance().getHeapMemoryUsedPercent());
                     result.setCpuCores(MachineInfo.getInstance().getCpuCores());
                     result.setMacAddress(MachineInfo.getInstance().getMacAddress());
                     result.setRebuildsLakeIndexPayload(true);
@@ -130,6 +132,10 @@ public class BootstrapFinishAction extends RestBaseAction {
         private String feVersion;
         @SerializedName("heapUsedPercent")
         private float heapUsedPercent;
+        // The heap_memory_ratio metric of this FE. An FE that predates it does not send the key, which reads back as
+        // unknown.
+        @SerializedName("heapMemoryRatio")
+        private double heapMemoryRatio = ProcessMemoryStats.UNKNOWN;
         @SerializedName("cpuCores")
         private int cpuCores;
         @SerializedName("macAddress")
@@ -193,6 +199,14 @@ public class BootstrapFinishAction extends RestBaseAction {
 
         public void setHeapUsedPercent(float heapUsedPercent) {
             this.heapUsedPercent = heapUsedPercent;
+        }
+
+        public double getHeapMemoryRatio() {
+            return heapMemoryRatio;
+        }
+
+        public void setHeapMemoryRatio(double heapMemoryRatio) {
+            this.heapMemoryRatio = heapMemoryRatio;
         }
 
         public int getCpuCores() {

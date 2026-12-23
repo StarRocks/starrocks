@@ -1,0 +1,31 @@
+-- name: test_iceberg_metadata_agg_multi_partition_predicate
+-- count(*) and min/max are answered from file metadata when the filter is on identity partition columns only.
+-- A filter over two partition columns (p1 + p2 = 3) cannot be applied per file, so the rows must be read.
+
+function: create_catalog("iceberg_meta_agg_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hadoop", "iceberg.catalog.warehouse": "${storage_root}/test_iceberg_metadata_agg_multi_partition_predicate/${uuid0}/warehouse/"})
+
+shell: ${storage_cli} mkdir ${storage_root}/test_iceberg_metadata_agg_multi_partition_predicate/${uuid0}/warehouse/meta_agg_db > /dev/null
+
+create table iceberg_meta_agg_${uuid0}.meta_agg_db.t1_${uuid0}(
+    c1 int,
+    p1 int,
+    p2 int
+) partition by(p1, p2);
+
+insert into iceberg_meta_agg_${uuid0}.meta_agg_db.t1_${uuid0} values (1, 1, 1), (2, 1, 1), (3, 1, 2), (4, 1, 2), (5, 2, 3);
+
+select count(*) from iceberg_meta_agg_${uuid0}.meta_agg_db.t1_${uuid0} where p1 + p2 = 3;
+select count(*) from iceberg_meta_agg_${uuid0}.meta_agg_db.t1_${uuid0} where p1 = 1 and p1 + p2 = 3;
+select p1, p2, count(*) from iceberg_meta_agg_${uuid0}.meta_agg_db.t1_${uuid0} where p1 + p2 = 3 group by p1, p2;
+select min(c1), max(c1) from iceberg_meta_agg_${uuid0}.meta_agg_db.t1_${uuid0} where p1 + p2 = 3;
+select min(c1), max(c1) from iceberg_meta_agg_${uuid0}.meta_agg_db.t1_${uuid0} where p1 = 1 and p1 + p2 = 3;
+select max(p2) from iceberg_meta_agg_${uuid0}.meta_agg_db.t1_${uuid0} where p1 + p2 = 3;
+-- a filter on one partition column still uses the file metadata
+select count(*) from iceberg_meta_agg_${uuid0}.meta_agg_db.t1_${uuid0} where p1 = 1;
+select min(c1), max(c1) from iceberg_meta_agg_${uuid0}.meta_agg_db.t1_${uuid0} where p2 = 2;
+
+CLEANUP {
+drop table if exists iceberg_meta_agg_${uuid0}.meta_agg_db.t1_${uuid0} force;
+drop catalog if exists iceberg_meta_agg_${uuid0};
+shell: ${storage_cli} rm -rf ${storage_root}/test_iceberg_metadata_agg_multi_partition_predicate/${uuid0}/ > /dev/null
+} END CLEANUP

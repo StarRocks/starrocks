@@ -1,0 +1,164 @@
+-- name: test_char_nul_predicates
+-- A CHAR value reads back cut at its first NUL: 'b', 0x00, 'x' in a CHAR(4) reads as 'b'. A load stores it cut the
+-- same way, so predicates the storage layer evaluates on stored bytes agree with what a query reads.
+create database db_${uuid0};
+use db_${uuid0};
+create table t (id int, c char(4)) duplicate key(id) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+insert into t select generate_series, concat('b', unhex('00'), 'x') from table(generate_series(1, 4096));
+select hex(c), length(c), count(*) from t group by hex(c), length(c);
+select count(*) from t where c = 'b';
+select count(*) from t where c in ('b', 'zz');
+select count(*) from t where c != 'b';
+
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_nul_bloom_filter
+-- A bloom filter is built from the stored bytes and probed with the predicate value padded to the column length.
+create database db_${uuid0};
+use db_${uuid0};
+create table t (id int, c char(4)) duplicate key(id) distributed by hash(id) buckets 1 properties ("replication_num" = "1", "bloom_filter_columns" = "c");
+insert into t select generate_series, if(generate_series % 2 = 0, concat('b', unhex('00'), 'x'), concat('q', generate_series % 1000)) from table(generate_series(1, 4096));
+select count(*) from t where c = 'b';
+select count(*) from t where hex(c) = '62';
+
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_nul_sort_key
+-- Rows are sorted by their stored bytes, and a key lookup goes through the short key index built from them.
+create database db_${uuid0};
+use db_${uuid0};
+create table t (k1 char(4), k2 int) duplicate key(k1, k2) distributed by hash(k2) buckets 1 properties ("replication_num" = "1");
+insert into t select 'b', generate_series from table(generate_series(0, 4999)) union all select concat('b', unhex('00'), 'x'), generate_series from table(generate_series(0, 4999));
+select count(*) from t where k1 = 'b';
+select count(*) from t where k1 = 'b' and k2 = 7;
+select count(*) from t where k1 = 'b' and k2 < 100;
+select count(*) from t where k1 >= 'b' and k1 <= 'b';
+
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_nul_bucket_pruning
+-- FE prunes k1 = 'b' to the bucket of 'b'. A load puts every row that reads as 'b' in that bucket.
+create database db_${uuid0};
+use db_${uuid0};
+create table t (k1 char(4), id int) duplicate key(k1) distributed by hash(k1) buckets 8 properties ("replication_num" = "1");
+insert into t select 'b', generate_series from table(generate_series(1, 100));
+insert into t select concat('b', unhex('00'), substr('abcdefghijklmnopqrstuvwxyz', 1 + generate_series % 26, 1)), generate_series from table(generate_series(1, 260));
+function: assert_explain_contains("select count(*) from t where k1 = 'b'", "tabletRatio=1/8")
+select count(*) from t where k1 = 'b';
+
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_nul_list_partition
+-- A row goes to the LIST partition of the value it reads as.
+create database db_${uuid0};
+use db_${uuid0};
+set enable_insert_strict = true;
+set insert_max_filter_ratio = 0;
+create table t (c char(4), id int) duplicate key(c) partition by list(c) (partition p_b values in ('b'), partition p_q values in ('q')) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+insert into t values (concat('b', unhex('00'), 'x'), 1), ('b', 2);
+select count(*) from t partition (p_b);
+select count(*) from t where c = 'b';
+
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_nul_automatic_list_partition
+-- Automatic partitioning creates the partition of the value a row reads as.
+create database db_${uuid0};
+use db_${uuid0};
+create table t (c char(4), id int) duplicate key(c) partition by (c) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+insert into t values (concat('b', unhex('00'), 'x'), 1), ('b', 2);
+select partition_name from information_schema.partitions_meta where db_name = 'db_${uuid0}' and table_name = 't' and partition_name not like '%shadow%' order by partition_name;
+select count(*) from t partition (pb);
+
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_nul_unique_key
+-- Rows whose keys read the same are one key, and a load merges them: the row listed later replaces the earlier one.
+create database db_${uuid0};
+use db_${uuid0};
+create table t (k1 char(4), k2 int, v varchar(8)) unique key(k1, k2) distributed by hash(k2) buckets 1 properties ("replication_num" = "1");
+insert into t values ('b', 1, 'v1'), ('b', 2, 'v2'), (concat('b', unhex('00'), 'x'), 1, 'v3');
+select hex(k1), k2, v from t order by k2, v;
+
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_nul_agg_key
+-- Rows whose keys read the same are one key, and a load sums their values.
+create database db_${uuid0};
+use db_${uuid0};
+create table t (k1 char(4), k2 int, v int sum) aggregate key(k1, k2) distributed by hash(k2) buckets 1 properties ("replication_num" = "1");
+insert into t values ('b', 1, 10), ('b', 2, 20), (concat('b', unhex('00'), 'x'), 1, 5);
+select hex(k1), k2, v from t order by k2, v;
+
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_nul_length_check
+-- The length check counts every byte sent, including the NUL and the bytes after it.
+create database db_${uuid0};
+use db_${uuid0};
+set enable_insert_strict = true;
+set insert_max_filter_ratio = 0;
+create table t (id int, c char(4)) duplicate key(id) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+insert into t values (1, concat('b', unhex('00'), 'xxxx'));
+select count(*) from t;
+
+CLEANUP {
+drop database if exists db_${uuid0} force;
+} END CLEANUP
+
+-- name: test_char_nul_check_bytes_after_nul @sequential
+-- With the BE config enable_check_char_bytes_after_nul on, a load rejects a row whose CHAR value has a byte other than
+-- NUL after its first NUL, and still accepts and cuts a value whose bytes after the first NUL are all NUL. The case
+-- changes BE configs, so it runs alone. It changes them only after every BE and CN reports both configs with their
+-- default value, false. Only then does it create a marker, and it changes them only when the marker exists, so that
+-- CLEANUP restores them only when this run changed them.
+create database db_${uuid0};
+use db_${uuid0};
+create table t (id int, c char(4)) duplicate key(id) distributed by hash(id) buckets 1 properties ("replication_num" = "1");
+select (select count(*) from information_schema.be_configs where name = 'enable_check_char_bytes_after_nul') = (select count(*) from information_schema.be_configs where name = 'enable_check_string_lengths'), (select group_concat(distinct value) from information_schema.be_configs where name = 'enable_check_char_bytes_after_nul'), (select count(*) from information_schema.be_configs where name = 'enable_rejected_record_sync') = (select count(*) from information_schema.be_configs where name = 'enable_check_string_lengths'), (select group_concat(distinct value) from information_schema.be_configs where name = 'enable_rejected_record_sync');
+shell: if [ "$(${mysql_cmd} -Ne "select (select count(*) from information_schema.be_configs where name in ('enable_check_char_bytes_after_nul', 'enable_rejected_record_sync') and value = 'false') = 2 * (select count(*) from information_schema.be_configs where name = 'enable_check_string_lengths')")" = "1" ]; then touch /tmp/test_char_nul_check_bytes_after_nul_${uuid0} && echo 0; else echo 1; fi
+shell: if [ -f /tmp/test_char_nul_check_bytes_after_nul_${uuid0} ]; then ${mysql_cmd} -e "update information_schema.be_configs set value = 'true' where name = 'enable_check_char_bytes_after_nul'; update information_schema.be_configs set value = 'true' where name = 'enable_rejected_record_sync'" && echo 0; else echo 1; fi
+select (select count(*) from information_schema.be_configs where name = 'enable_check_char_bytes_after_nul') = (select count(*) from information_schema.be_configs where name = 'enable_check_string_lengths'), (select group_concat(distinct value) from information_schema.be_configs where name = 'enable_check_char_bytes_after_nul'), (select count(*) from information_schema.be_configs where name = 'enable_rejected_record_sync') = (select count(*) from information_schema.be_configs where name = 'enable_check_string_lengths'), (select group_concat(distinct value) from information_schema.be_configs where name = 'enable_rejected_record_sync');
+
+-- 'b', 0x00, 'x' is rejected; 'b', 0x00, 0x00 is loaded as 'b'.
+shell: curl -s --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "label:sl_${uuid0}" -H "format:json" -H "strip_outer_array:true" -H "max_filter_ratio:0.5" -H "log_rejected_record_num:-1" -d '[{"id": 1, "c": "b\u0000x"}, {"id": 2, "c": "b\u0000\u0000"}]' ${url}/api/db_${uuid0}/t/_stream_load | jq -r '.Status, .NumberLoadedRows, .NumberFilteredRows'
+select id, hex(c), length(c) from t order by id;
+-- The rejected record holds the reason and the row as the load sent it: 1,'b', 0x00, 'x'. The sync daemon checks
+-- for records every 30 s, and waits twice as long after a failed sync. The wait ends when the record appears.
+LOOP {
+  PROPERTY: {"timeout": 110, "interval": 2, "desc": "wait for the rejected record to be synced"}
+  result=select count(*) from _statistics_.rejected_records where target_database = 'db_${uuid0}';
+  CHECK: int(${result}[0][0]) >= 1
+} END LOOP
+select error_message, hex(get_json_string(raw_record, '$._raw')) from _statistics_.rejected_records where target_database = 'db_${uuid0}' and target_table = 't';
+
+-- A strict INSERT fails, and its tracking log gives the reason.
+set enable_insert_strict = true;
+set insert_max_filter_ratio = 0;
+insert into t with label ins_${uuid0} values (3, concat('b', unhex('00'), 'x'));
+select tracking_log like "%CHAR value has non-NUL bytes after a NUL byte. Column: 'c'%" from information_schema.load_tracking_logs where label = 'ins_${uuid0}';
+select count(*) from t;
+
+shell: if [ -f /tmp/test_char_nul_check_bytes_after_nul_${uuid0} ]; then ${mysql_cmd} -e "update information_schema.be_configs set value = 'false' where name = 'enable_check_char_bytes_after_nul'; update information_schema.be_configs set value = 'false' where name = 'enable_rejected_record_sync'" && echo 0; else echo 1; fi
+select distinct value from information_schema.be_configs where name = 'enable_check_char_bytes_after_nul';
+
+CLEANUP {
+shell: if [ -f /tmp/test_char_nul_check_bytes_after_nul_${uuid0} ]; then ${mysql_cmd} -e "update information_schema.be_configs set value = 'false' where name = 'enable_check_char_bytes_after_nul'; update information_schema.be_configs set value = 'false' where name = 'enable_rejected_record_sync'" && rm -f /tmp/test_char_nul_check_bytes_after_nul_${uuid0}; fi
+drop database if exists db_${uuid0} force;
+} END CLEANUP

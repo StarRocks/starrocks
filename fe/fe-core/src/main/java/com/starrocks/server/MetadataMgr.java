@@ -82,6 +82,7 @@ import com.starrocks.sql.ast.DropTemporaryTableStmt;
 import com.starrocks.sql.ast.TableRef;
 import com.starrocks.sql.ast.TruncateTableStmt;
 import com.starrocks.sql.optimizer.OptimizerContext;
+import com.starrocks.sql.optimizer.dump.RecordingScanStatsSources;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
@@ -91,6 +92,7 @@ import com.starrocks.sql.optimizer.statistics.scan.HybridScanStatsPolicy;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPolicy;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsResult;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSources;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.thrift.TSinkCommitInfo;
 import org.apache.iceberg.DeleteFile;
@@ -760,6 +762,8 @@ public class MetadataMgr {
                 }
             }
         }
+        // Histograms keep the counts of the rows the collection read: the scan statistics policy scales them once, to
+        // the row count it chooses for the scan.
         return statistics.setStatsSource(Statistics.StatsSource.ANALYZE).build();
     }
 
@@ -774,8 +778,15 @@ public class MetadataMgr {
         long estimateId = estimateId();
         ScanStatsRequest request = new ScanStatsRequest(session, catalogName, table, columns, partitionKeys,
                 predicate, limit, versionRange).withEstimateId(estimateId);
-        ScanStatsResult result = scanStatsPolicy.estimate(request, new MetadataScanStatsSources(this),
+        ScanStatsSources sources = scanStatsSources();
+        // A query dump records what each source answered for this scan, so a replay plans it from the same answers.
+        RecordingScanStatsSources recording = session != null && session.getDumpInfo() != null
+                && !CatalogMgr.isInternalCatalog(catalogName) ? new RecordingScanStatsSources(sources, request) : null;
+        ScanStatsResult result = scanStatsPolicy.estimate(request, recording != null ? recording : sources,
                 StatisticUtils.statisticTableBlackListCheck(table.getId()));
+        if (recording != null) {
+            session.getDumpInfo().addExternalScanStatistics(table, recording.record());
+        }
         if (!result.decisions().isEmpty()) {
             recordDecisions(estimateId, catalogName, table, result.decisions());
         }
@@ -789,6 +800,12 @@ public class MetadataMgr {
         // partition conjuncts would have them applied again by a replay (that plans with the table's row count).
         scanStatsDump.captureTableStatistics(session, catalogName, table, result.tableStatistics());
         return result.scanStatistics();
+    }
+
+    // The statistics sources of external table scans: the statistics storage and the catalogs' connectors. A query
+    // dump replay answers them from the dump instead.
+    protected ScanStatsSources scanStatsSources() {
+        return new MetadataScanStatsSources(this);
     }
 
     // A statement-wide number for one estimate, shared by its decisions and its file-source trace. The retries of a
@@ -936,6 +953,21 @@ public class MetadataMgr {
         connectorMetadata.ifPresent(metadata -> metadata.invalidateCachedTable(dbName, tableName));
     }
 
+    /**
+     * See {@link ConnectorMetadata#supportsRefreshTableByName}.
+     */
+    public boolean supportsRefreshTableByName(String catalogName) {
+        return getOptionalMetadata(catalogName).map(ConnectorMetadata::supportsRefreshTableByName).orElse(false);
+    }
+
+    /**
+     * See {@link ConnectorMetadata#refreshTableByName}.
+     */
+    public boolean refreshTableByName(String catalogName, String dbName, String tableName) {
+        return getOptionalMetadata(catalogName)
+                .map(metadata -> metadata.refreshTableByName(dbName, tableName)).orElse(false);
+    }
+
     public void finishSink(String catalogName, String dbName, String tableName,
                            List<TSinkCommitInfo> sinkCommitInfos, String branch) {
         Optional<ConnectorMetadata> connectorMetadata = getOptionalMetadata(catalogName);
@@ -978,6 +1010,12 @@ public class MetadataMgr {
                 throw new StarRocksConnectorException(e.getMessage());
             }
         });
+    }
+
+    public void abortSink(String catalogName, Table table, String dbName, String tableName,
+                          List<TSinkCommitInfo> sinkCommitInfos) {
+        getOptionalMetadata(catalogName).ifPresent(metadata -> metadata.abortSink(table, dbName, tableName,
+                sinkCommitInfos));
     }
 
     public void abortSink(String catalogName, String dbName, String tableName, List<TSinkCommitInfo> sinkCommitInfos,

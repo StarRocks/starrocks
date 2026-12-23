@@ -79,6 +79,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongFunction;
 import javax.annotation.Nullable;
 import javax.validation.constraints.NotNull;
 
@@ -143,9 +144,38 @@ public class GlobalTransactionMgr implements MemoryTrackable {
         }
     }
 
+    // Registers a state whose id the caller has drawn. BEGIN uses beginExplicitTransaction, which draws the id under
+    // the lock; see there for why.
     public void addTransactionState(long txnId, ExplicitTxnState explicitTxnState) {
         synchronized (explicitTxnStateLock) {
             explicitTxnStateMap.put(txnId, explicitTxnState);
+        }
+    }
+
+    /**
+     * Begin an explicit transaction: draw its id and register its state in one critical section, after checking that
+     * its label is not in use when {@code checkLabel} is set.
+     *
+     * <p>Drawing the id under {@code explicitTxnStateLock} is what makes {@link #getOldestExplicitTransactionBefore}
+     * exact: a watermark drawn after this id is checked only once the transaction is in {@code explicitTxnStateMap},
+     * and a transaction that is not there yet when the check runs draws an id above the watermark.
+     *
+     * @param stateFactory builds the transaction's state from its id. It runs under the lock, so it must not block.
+     * @throws LabelAlreadyUsedException if {@code checkLabel} is set and the label is already used by another
+     *                                   non-aborted transaction. In that case nothing is registered.
+     */
+    public ExplicitTxnState beginExplicitTransaction(LongFunction<TransactionState> stateFactory, boolean checkLabel)
+            throws LabelAlreadyUsedException {
+        synchronized (explicitTxnStateLock) {
+            long txnId = getTransactionIDGenerator().getNextTransactionId();
+            TransactionState transactionState = stateFactory.apply(txnId);
+            if (checkLabel) {
+                checkLabelUsedInAnyDatabase(transactionState.getLabel());
+            }
+            ExplicitTxnState explicitTxnState = new ExplicitTxnState();
+            explicitTxnState.setTransactionState(transactionState);
+            explicitTxnStateMap.put(txnId, explicitTxnState);
+            return explicitTxnState;
         }
     }
 
@@ -171,7 +201,8 @@ public class GlobalTransactionMgr implements MemoryTrackable {
      * <p>
      * NOTE: the result is only meaningful while `explicitTxnStateLock` is held, otherwise another session may
      * register a transaction with the same label right after the check returns. Callers that register a
-     * transaction afterwards must go through {@link #addTransactionStateWithLabelCheck}.
+     * transaction afterwards must go through {@link #beginExplicitTransaction} or
+     * {@link #addTransactionStateWithLabelCheck}.
      *
      * @param label the label to check
      * @throws LabelAlreadyUsedException if the label is already used by another non-aborted transaction
@@ -210,21 +241,59 @@ public class GlobalTransactionMgr implements MemoryTrackable {
      * either would reintroduce the race it exists to close. Transactions already carrying a dbId are covered
      * by the DatabaseTransactionMgr scan, so only {@code dbId == 0} — never assigned — and this database
      * are considered.
+     *
+     * <p>Counts the same transactions as {@link #getOldestExplicitTransactionBefore}, under the same lock, and
+     * returns at the first one it finds.
      */
     public boolean hasRunningExplicitTransactionBefore(long endTransactionId, long dbId) {
-        for (ExplicitTxnState explicitTxnState : explicitTxnStateMap.values()) {
-            TransactionState txnState = explicitTxnState.getTransactionState();
-            if (txnState == null || !txnState.isRunning()) {
-                continue;
+        synchronized (explicitTxnStateLock) {
+            for (ExplicitTxnState explicitTxnState : explicitTxnStateMap.values()) {
+                if (isRunningExplicitTransactionBefore(explicitTxnState.getTransactionState(), endTransactionId,
+                        dbId)) {
+                    return true;
+                }
             }
-            if (txnState.getTransactionId() > endTransactionId) {
-                continue;
-            }
-            if (txnState.getDbId() == 0 || txnState.getDbId() == dbId) {
-                return true;
-            }
+            return false;
         }
-        return false;
+    }
+
+    /**
+     * The oldest explicit transaction with an id at or below {@code endTransactionId} that is still running and has
+     * not been bound to a database other than {@code dbId}, or null when there is none.
+     *
+     * <p>An explicit transaction draws its id at BEGIN but adds a table to its table list only when one of its
+     * statements writes that table, so a transaction reported here may still write any table of the database. A
+     * caller that waits for the transactions below a watermark on some tables, and must not miss one that writes
+     * them later, waits for these as well. The answer is exact for a watermark drawn before the call: the scan runs
+     * under {@code explicitTxnStateLock}, under which {@link #beginExplicitTransaction} draws the id and registers the
+     * transaction.
+     *
+     * <p>A transaction is judged by the state held here, not by the database's record. The database records state
+     * changes such as an abort on a copy, so after an abort elsewhere (a stream load cancel, for example) this state
+     * still reads PREPARE, and the transaction keeps counting until its session ends it or it times out. That is on
+     * purpose: once the database evicts the finished record, the session's next statement registers the transaction
+     * again, and a job that had stopped waiting for it would miss its writes.
+     */
+    @Nullable
+    public TransactionState getOldestExplicitTransactionBefore(long endTransactionId, long dbId) {
+        synchronized (explicitTxnStateLock) {
+            TransactionState oldest = null;
+            for (ExplicitTxnState explicitTxnState : explicitTxnStateMap.values()) {
+                TransactionState txnState = explicitTxnState.getTransactionState();
+                if (isRunningExplicitTransactionBefore(txnState, endTransactionId, dbId)
+                        && (oldest == null || txnState.getTransactionId() < oldest.getTransactionId())) {
+                    oldest = txnState;
+                }
+            }
+            return oldest;
+        }
+    }
+
+    // The explicit transactions that hasRunningExplicitTransactionBefore and getOldestExplicitTransactionBefore count.
+    private static boolean isRunningExplicitTransactionBefore(@Nullable TransactionState txnState,
+                                                              long endTransactionId, long dbId) {
+        return txnState != null && txnState.isRunning() && txnState.getTransactionId() <= endTransactionId
+                && (txnState.getDbId() == 0 || txnState.getDbId() == dbId);
     }
 
     public ExplicitTxnState getExplicitTxnState(long txnId) {
@@ -1152,8 +1221,30 @@ public class GlobalTransactionMgr implements MemoryTrackable {
     public void removeExpiredTxns() {
         long currentMillis = System.currentTimeMillis();
         for (DatabaseTransactionMgr dbTransactionMgr : dbIdToDatabaseTransactionMgrs.values()) {
-            dbTransactionMgr.removeExpiredTxns(currentMillis);
+            try {
+                dbTransactionMgr.removeExpiredTxns(currentMillis);
+            } catch (Exception e) {
+                // Each database is cleaned on its own: one that fails must not leave the databases after it
+                // uncleaned, in this round and in every later one that fails at the same database.
+                LOG.warn("failed to remove expired transactions of db {}", dbTransactionMgr.getDbId(), e);
+                // The checkpoint worker runs this on a throwaway copy of the state, which is not reported.
+                if (!GlobalStateMgr.isCheckpointThread() && MetricRepo.hasInit) {
+                    MetricRepo.COUNTER_TXN_CLEANUP_FAILED.increase(1L);
+                }
+            }
         }
+    }
+
+    /**
+     * @return the number of final status transactions all databases still retain, which is what
+     * {@link #removeExpiredTxns()} has left to clean. Does not take any transaction lock.
+     */
+    public long getFinalStatusTxnNum() {
+        long num = 0;
+        for (DatabaseTransactionMgr dbTransactionMgr : dbIdToDatabaseTransactionMgrs.values()) {
+            num += dbTransactionMgr.getFinalStatusTxnNum();
+        }
+        return num;
     }
 
     /**

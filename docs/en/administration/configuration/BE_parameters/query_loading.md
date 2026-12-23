@@ -219,6 +219,15 @@ This topic introduces the following types of BE configurations:
   - The default value of this item has been changed from `true` to `false` since StarRocks v2.4.
 - Introduced in: -
 
+### enable_distinct_agg_output_new_keys
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether the final phase of a DISTINCT aggregation outputs each key as soon as it is first inserted into the hash set, instead of outputting the whole hash set after all input has arrived. It applies only when the aggregation has no LIMIT or HAVING predicate and does not use spill, query cache, or per-bucket processing. A running query keeps the value it read when it started. When it takes effect, the query profile of the aggregation shows `OutputNewKeys: true`.
+- Introduced in: -
+
 ### enable_bitmap_index_memory_page_cache
 
 - Default: true 
@@ -1273,6 +1282,24 @@ This topic introduces the following types of BE configurations:
 - Is mutable: Yes
 - Description: Controls whether to allow object-storage LIST fallback when lake metadata cache misses during random bucketing size checks. `true` means fallback to LIST metadata files to compute base size (historical behavior, more accurate size estimation). `false` means skip LIST and use `base_size = 0`, which reduces LIST object requests but may delay immutable marking due to less accurate size estimation.
 - Introduced in: 4.1.0, 4.0.7, 3.5.15
+
+### enable_check_char_bytes_after_nul
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether a load rejects a row whose CHAR value has a byte other than NUL (0x00) after its first NUL byte, for example `'b\0x'`. A CHAR value ends at its first NUL byte. When this item is `false`, a load keeps the bytes before the first NUL and drops the rest. When it is `true`, such a row is filtered out as a row with invalid data, and `max_filter_ratio` (for INSERT, `enable_insert_strict` and `insert_max_filter_ratio`) decides whether the load fails. A value whose bytes after the first NUL are all NUL is accepted whether this item is `true` or `false`, as long as it fits the column length, and those NUL bytes are dropped. This item applies to INSERT, Stream Load, Broker Load, Routine Load, `FILES()`, and Pipe. It does not apply to Spark Load. Each BE or CN uses its own value. A change takes effect for the data validated after it, so a load that runs during the change can check part of its data with the old value and the rest with the new one. Do not change this item while you load data into a table that an online optimization job (FE configuration item `enable_online_optimize_table`) is rewriting. During such a job, a load writes each row both to the table and to the temporary partitions of the job, and the two can disagree: a change made while the load runs can reject a row for one and write it to the other, and when `enable_check_string_lengths` is `false`, a rejected row whose CHAR value is longer than the column can still be written to the temporary partitions.
+- Introduced in: -
+
+### enable_simd_csv
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether the CSV reader uses SIMD instructions when it splits rows of CSV data into fields. This item affects only the parsing speed of CSV data; the parsed rows are the same with either value. A change takes effect for data files and Stream Load jobs that are opened after the change.
+- Introduced in: -
 
 ### enable_stream_load_verbose_log
 

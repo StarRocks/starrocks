@@ -19,13 +19,17 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <new>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -33,11 +37,14 @@
 #include "base/string/slice.h"
 #include "base/testutil/assert.h"
 #include "base/testutil/sync_point.h"
+#include "base/uid_util.h"
 #include "base/utility/defer_op.h"
 #include "column/binary_column.h"
 #include "column/chunk.h"
 #include "column/column.h"
 #include "column/column_helper.h"
+#include "column/const_column.h"
+#include "column/geo_column.h"
 #include "column/nullable_column.h"
 #include "column/vectorized_fwd.h"
 #include "common/config_diagnostic_fwd.h"
@@ -47,7 +54,10 @@
 #include "common/tracer.h"
 #include "compute_env/global_dict/fragment_dict_state.h"
 #include "compute_env/load_path/base_load_path_mgr.h"
+#include "compute_env/load_path/rejected_record_writer.h"
 #include "data_sink/tablet/leader_rpc_retry.h"
+#include "data_sink/tablet/tablet_sink_index_channel.h"
+#include "data_sink/tablet/tablet_sink_sender.h"
 #include "exec/exec_env.h"
 #include "exprs/expr_executor.h"
 #include "gen_cpp/internal_service.pb.h"
@@ -55,9 +65,11 @@
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
+#include "runtime/serde/protobuf_chunk_serde.h"
 #include "storage_primitive/tablet_info.h"
 #include "testutil/exprs_test_helper.h"
 #include "types/decimalv2_value.h"
+#include "types/geo_wkb.h"
 
 namespace starrocks {
 
@@ -512,7 +524,10 @@ protected:
     //   row 2: {"pk":3,"__op":1}                     a delete
     //   row 3: {"pk":4,"c1":null}                    an explicit NULL into NOT NULL c1
     //   row 4: {"c1":5}                              the key omitted
-    ChunkPtr _build_flexible_chunk(const std::vector<SlotDescriptor*>& slots, const std::vector<int16_t>& set_ids) {
+    // With c2_row1_placeholder false, row 1's c2 holds the string "toolong" rather than the NULL placeholder, as a column
+    // a columns mapping computes does in a row that leaves it out of its set.
+    ChunkPtr _build_flexible_chunk(const std::vector<SlotDescriptor*>& slots, const std::vector<int16_t>& set_ids,
+                                   bool c2_row1_placeholder = true) {
         auto chunk = std::make_shared<Chunk>();
         auto pk = ColumnHelper::create_column(slots[kPk]->type(), true);
         for (int64_t v : {1, 2, 3, 4}) {
@@ -534,7 +549,7 @@ protected:
             c2_data->append(Slice(v));
         }
         auto c2_nulls = NullColumn::create();
-        for (uint8_t v : {0, 1, 1, 1, 1}) {
+        for (uint8_t v : {0, c2_row1_placeholder ? 1 : 0, 1, 1, 1}) {
             c2_nulls->append(v);
         }
         chunk->append_column(NullableColumn::create(std::move(c2_data), std::move(c2_nulls)), slots[kC2]->id());
@@ -589,6 +604,51 @@ TEST_F(OlapTableSinkFlexibleTest, omitted_not_null_columns_pass_validation) {
     EXPECT_TRUE(chunk->get_column_by_slot_id(slots[kC3]->id())->is_nullable());
 }
 
+// A key a columns mapping computes is in a row's set only when the row carries every key the mapping reads. A row whose
+// set leaves out a key fails even when the key holds a value: computed from the placeholders of the missing keys, it
+// would route the row to some other key. Row 1 keeps pk=2 here, but its set {c3} leaves the key out.
+TEST_F(OlapTableSinkFlexibleTest, row_without_its_key_fails) {
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto sink = _setup_sink(runtime_state, desc_tbl);
+    auto dict = FlexiblePartialUpdateRegistry::instance()->get(_txn_id);
+    ASSERT_NE(nullptr, dict);
+    _intern_column_sets(dict.get());
+    ASSERT_EQ(5, dict->intern({"c3"}));
+
+    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
+    ChunkPtr chunk = _build_flexible_chunk(slots, {0, 5, 2, 3, 4});
+    (void)sink->send_chunk(runtime_state.get(), chunk.get());
+
+    EXPECT_EQ(3, runtime_state->num_rows_load_filtered());
+    EXPECT_EQ(2, runtime_state->num_rows_load_sink());
+    EXPECT_EQ((std::vector<uint16_t>{0, 2}), sink->_validate_select_idx);
+}
+
+// A column a columns mapping computes holds a value even in a row that leaves it out of its set: the one computed from
+// the placeholders of the keys the row omits. The tablet writers never apply it, so no check fails the row on it: row 1
+// leaves c2 out of its set while c2 holds a string too long for VARCHAR(3).
+TEST_F(OlapTableSinkFlexibleTest, undeclared_values_skip_the_checks) {
+    bool old_enable_check_string_lengths = config::enable_check_string_lengths;
+    config::enable_check_string_lengths = true;
+    DeferOp defer([&]() { config::enable_check_string_lengths = old_enable_check_string_lengths; });
+
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto sink = _setup_sink(runtime_state, desc_tbl);
+    auto dict = FlexiblePartialUpdateRegistry::instance()->get(_txn_id);
+    ASSERT_NE(nullptr, dict);
+    _intern_column_sets(dict.get());
+
+    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
+    ChunkPtr chunk = _build_flexible_chunk(slots, {0, 1, 2, 3, 4}, false);
+    (void)sink->send_chunk(runtime_state.get(), chunk.get());
+
+    EXPECT_EQ(2, runtime_state->num_rows_load_filtered());
+    EXPECT_EQ(3, runtime_state->num_rows_load_sink());
+    EXPECT_EQ((std::vector<uint16_t>{0, 1, 2}), sink->_validate_select_idx);
+}
+
 // The same chunk in a load that is not flexible: every NULL in a NOT NULL column fails its row, as before.
 TEST_F(OlapTableSinkFlexibleTest, non_flexible_load_rejects_every_null) {
     _data_sink = _build_flexible_data_sink(false);
@@ -604,6 +664,199 @@ TEST_F(OlapTableSinkFlexibleTest, non_flexible_load_rejects_every_null) {
     EXPECT_EQ(4, runtime_state->num_rows_load_filtered());
     EXPECT_EQ(1, runtime_state->num_rows_load_sink());
     EXPECT_EQ((std::vector<uint16_t>{0}), sink->_validate_select_idx);
+}
+
+// The slots a chunk holds: the key, "__cset__" and "__op", and the columns some row of the chunk declares. Only these
+// are validated, padded when CHAR and sent: a column no row declares holds only placeholders.
+TEST_F(OlapTableSinkFlexibleTest, declared_slots_of_a_chunk) {
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto sink = _setup_sink(runtime_state, desc_tbl);
+    auto dict = FlexiblePartialUpdateRegistry::instance()->get(_txn_id);
+    ASSERT_NE(nullptr, dict);
+    _intern_column_sets(dict.get());
+
+    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
+    // The sets {pk, c3} and {pk}: no row declares c1 or c2.
+    ChunkPtr chunk = _build_flexible_chunk(slots, {1, 2, 2, 1, 2});
+    ASSERT_OK(sink->_resolve_flexible_column_sets(chunk.get()));
+    EXPECT_EQ((std::vector<uint8_t>{1, 0, 0, 1, 1, 1}), sink->_flexible_chunk_slots);
+
+    // One row declares every column.
+    chunk = _build_flexible_chunk(slots, {3, 1, 0, 1, 2});
+    ASSERT_OK(sink->_resolve_flexible_column_sets(chunk.get()));
+    EXPECT_EQ((std::vector<uint8_t>{1, 1, 1, 1, 1, 1}), sink->_flexible_chunk_slots);
+
+    // The slots of some rows only: positions 1 and 2 of the indexes, rows 1 and 0, declare {pk, c3} and {pk, c1},
+    // each with a column the other lacks. Row 2, at position 0, declares every column and is left out.
+    std::vector<uint8_t> rows_slots;
+    const std::vector<uint32_t> indexes = {2, 1, 0};
+    sink->_flexible_slots_of_rows(indexes.data(), 1, 2, &rows_slots);
+    EXPECT_EQ((std::vector<uint8_t>{1, 1, 0, 1, 1, 1}), rows_slots);
+}
+
+// A column no row of the chunk declares is not checked at all, nor unwrapped from its NULL flags: no node channel sends
+// it. Here no row declares c1 or c2, and c2 hides a string too long for VARCHAR(3) in row 1. Only row 4, whose key is
+// NULL, fails.
+TEST_F(OlapTableSinkFlexibleTest, undeclared_slots_are_not_validated) {
+    bool old_enable_check_string_lengths = config::enable_check_string_lengths;
+    config::enable_check_string_lengths = true;
+    DeferOp defer([&]() { config::enable_check_string_lengths = old_enable_check_string_lengths; });
+
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto sink = _setup_sink(runtime_state, desc_tbl);
+    auto dict = FlexiblePartialUpdateRegistry::instance()->get(_txn_id);
+    ASSERT_NE(nullptr, dict);
+    _intern_column_sets(dict.get());
+
+    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
+    ChunkPtr chunk = _build_flexible_chunk(slots, {1, 2, 2, 1, 2}, false);
+    (void)sink->send_chunk(runtime_state.get(), chunk.get());
+
+    EXPECT_EQ(1, runtime_state->num_rows_load_filtered());
+    EXPECT_EQ(4, runtime_state->num_rows_load_sink());
+    EXPECT_EQ((std::vector<uint16_t>{0, 1, 2, 3}), sink->_validate_select_idx);
+    EXPECT_FALSE(chunk->get_column_by_slot_id(slots[kPk]->id())->is_nullable());
+    EXPECT_TRUE(chunk->get_column_by_slot_id(slots[kC1]->id())->is_nullable());
+    EXPECT_TRUE(chunk->get_column_by_slot_id(slots[kC2]->id())->is_nullable());
+}
+
+// A node channel's chunk holds only the slots that its rows need, and gains a slot when a row needs one; the rows
+// before take a placeholder in it. The chunk goes out with its own meta, from which a receiver reads it.
+TEST_F(OlapTableSinkFlexibleTest, node_channel_chunk_holds_the_slots_its_rows_need) {
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto sink = _setup_sink(runtime_state, desc_tbl);
+    auto dict = FlexiblePartialUpdateRegistry::instance()->get(_txn_id);
+    ASSERT_NE(nullptr, dict);
+    _intern_column_sets(dict.get());
+
+    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
+    // Rows declare {pk, c1}, {pk, c3}, {pk}, {pk, c3}, {pk}; no row declares c2. Row 0 carries c1 = 10, row 1 c3 = 33.
+    ChunkPtr chunk = _build_flexible_chunk(slots, {3, 1, 2, 1, 2});
+    ASSERT_OK(sink->_resolve_flexible_column_sets(chunk.get()));
+    // VALID_SEL_OK, which olap_table_sink.cpp keeps to itself.
+    sink->_validate_selection.assign(chunk->num_rows(), 0x1);
+    sink->_validate_data(runtime_state.get(), chunk.get(), false);
+
+    NodeChannel channel(sink.get(), 0, false);
+    channel._tuple_desc = sink->_output_tuple_desc;
+    channel._reset_cur_chunk(chunk.get());
+    const std::vector<uint32_t> indexes = {2, 4, 1, 0};
+    // Two rows of {pk}: only the slots every chunk holds.
+    channel._append_data_to_cur_chunk(*chunk, indexes.data(), 0, 2);
+    EXPECT_EQ(3, channel._cur_chunk->num_columns());
+    // The row of {pk, c3}, then the row of {pk, c1}.
+    channel._append_data_to_cur_chunk(*chunk, indexes.data(), 2, 1);
+    channel._append_data_to_cur_chunk(*chunk, indexes.data(), 3, 1);
+
+    Chunk& sent = *channel._cur_chunk;
+    ASSERT_EQ(4, sent.num_rows());
+    ASSERT_EQ(5, sent.num_columns());
+    EXPECT_FALSE(sent.is_slot_exist(slots[kC2]->id()));
+    // In the order of the output tuple, "__op" last.
+    size_t column = 0;
+    for (const int slot : {kPk, kC1, kC3, kCset, kOp}) {
+        EXPECT_EQ(column++, sent.get_index_by_slot_id(slots[slot]->id())) << slots[slot]->col_name();
+    }
+    // c3 is NULL in the rows before the {pk, c3} row and after it.
+    const ColumnPtr& c3 = sent.get_column_by_slot_id(slots[kC3]->id());
+    EXPECT_TRUE(c3->is_null(0));
+    EXPECT_TRUE(c3->is_null(1));
+    EXPECT_EQ(33, c3->get(2).get_int32());
+    EXPECT_TRUE(c3->is_null(3));
+    // NOT NULL c1 joins last, unwrapped as the sink validated it, and holds the value of the row that declares it.
+    const ColumnPtr& c1 = sent.get_column_by_slot_id(slots[kC1]->id());
+    EXPECT_FALSE(c1->is_nullable());
+    EXPECT_EQ(10, c1->get(3).get_int32());
+
+    ChunkPB chunk_pb;
+    ASSERT_OK(channel._serialize_chunk(&sent, &chunk_pb));
+    std::unordered_map<SlotId, TypeDescriptor> slot_types;
+    for (const SlotDescriptor* slot : slots) {
+        slot_types.emplace(slot->id(), slot->type());
+    }
+    ASSIGN_OR_ABORT(auto meta, serde::build_protobuf_chunk_meta(slot_types, chunk_pb));
+    serde::ProtobufChunkDeserializer deserializer(meta, &chunk_pb);
+    ASSIGN_OR_ABORT(auto received, deserializer.deserialize(chunk_pb.data()));
+    ASSERT_EQ(4, received.num_rows());
+    ASSERT_EQ(5, received.num_columns());
+    EXPECT_EQ(3, received.get_column_by_slot_id(slots[kPk]->id())->get(0).get_int64());
+    EXPECT_EQ(2, received.get_column_by_slot_id(slots[kPk]->id())->get(2).get_int64());
+    EXPECT_EQ(1, received.get_column_by_slot_id(slots[kPk]->id())->get(3).get_int64());
+    EXPECT_EQ(33, received.get_column_by_slot_id(slots[kC3]->id())->get(2).get_int32());
+    EXPECT_TRUE(received.get_column_by_slot_id(slots[kC3]->id())->is_null(3));
+    EXPECT_FALSE(received.get_column_by_slot_id(slots[kC1]->id())->is_nullable());
+    EXPECT_EQ(10, received.get_column_by_slot_id(slots[kC1]->id())->get(3).get_int32());
+}
+
+using FlexibleRpcOpenPair = std::pair<PTabletWriterOpenRequest*, RefCountClosure<PTabletWriterOpenResult>*>;
+using FlexibleRpcAddChunkTuple =
+        std::tuple<int64_t, PTabletWriterAddChunksRequest*, ReusableClosure<PTabletWriterAddBatchResult>*>;
+
+// Every request with a chunk is flagged, so that the receiver reads the chunk with its own meta, and the chunk holds
+// the slots of the rows sent: row 1, the only one to declare c1, fails validation, so c1 is not sent either.
+TEST_F(OlapTableSinkFlexibleTest, requests_carry_only_the_slots_of_their_rows) {
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto sink = _setup_sink(runtime_state, desc_tbl);
+    auto dict = FlexiblePartialUpdateRegistry::instance()->get(_txn_id);
+    ASSERT_NE(nullptr, dict);
+    _intern_column_sets(dict.get());
+
+    int chunks_sent = 0;
+    std::vector<int32_t> slot_id_map;
+    bool column_subset = true;
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer_sync_point([]() {
+        SyncPoint::GetInstance()->ClearCallBack("NodeChannel::rpc::open_send");
+        SyncPoint::GetInstance()->ClearCallBack("NodeChannel::rpc::open_join");
+        SyncPoint::GetInstance()->ClearCallBack("NodeChannel::rpc::add_chunk_send");
+        SyncPoint::GetInstance()->ClearCallBack("NodeChannel::rpc::add_chunk_join");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    SyncPoint::GetInstance()->SetCallBack("NodeChannel::rpc::open_send", [&](void* arg) {
+        auto* closure = ((FlexibleRpcOpenPair*)arg)->second;
+        closure->result.mutable_status()->set_status_code(TStatusCode::OK);
+        closure->Run();
+    });
+    SyncPoint::GetInstance()->SetCallBack("NodeChannel::rpc::open_join", [](void* arg) {});
+    SyncPoint::GetInstance()->SetCallBack("NodeChannel::rpc::add_chunk_send", [&](void* arg) {
+        auto* rpc_tuple = (FlexibleRpcAddChunkTuple*)arg;
+        auto* request = std::get<1>(*rpc_tuple);
+        for (int i = 0; i < request->requests_size(); i++) {
+            const auto& sub = request->requests(i);
+            if (!sub.has_chunk() || sub.chunk().data().empty()) {
+                continue;
+            }
+            ++chunks_sent;
+            column_subset &= sub.flexible_column_subset();
+            slot_id_map.assign(sub.chunk().slot_id_map().begin(), sub.chunk().slot_id_map().end());
+        }
+        auto* closure = std::get<2>(*rpc_tuple);
+        closure->result.mutable_status()->set_status_code(TStatusCode::OK);
+        closure->Run();
+    });
+    SyncPoint::GetInstance()->SetCallBack("NodeChannel::rpc::add_chunk_join", [](void* arg) {
+        auto* rpc_pair = (std::pair<ReusableClosure<PTabletWriterAddBatchResult>*, bool*>*)arg;
+        *rpc_pair->second = true;
+    });
+
+    ASSERT_OK(sink->open(runtime_state.get()));
+    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
+    ChunkPtr chunk = _build_flexible_chunk(slots, {1, 3, 2, 1, 2});
+    ASSERT_OK(sink->send_chunk(runtime_state.get(), chunk.get()));
+    // close() flushes the buffered chunk, which is what serializes it.
+    (void)sink->close(runtime_state.get(), Status::OK());
+
+    ASSERT_EQ(1, chunks_sent);
+    EXPECT_TRUE(column_subset);
+    std::set<SlotId> sent_slots;
+    for (size_t i = 0; i < slot_id_map.size(); i += 2) {
+        sent_slots.insert(slot_id_map[i]);
+    }
+    EXPECT_EQ((std::set<SlotId>{slots[kPk]->id(), slots[kC3]->id(), slots[kCset]->id(), slots[kOp]->id()}), sent_slots);
 }
 
 // A set-id the dictionary does not hold cannot tell an omitted column from a named one: fail the chunk rather
@@ -1481,6 +1734,909 @@ TEST_F(OlapTableSinkTest, double_write_sink_updates_on_the_sending_thread) {
     EXPECT_FALSE(sink->_is_immutable_partition_update_running);
 }
 
+namespace {
+using namespace std::string_literals;
+
+// A CHAR column holding `values`, NUL bytes included.
+ColumnPtr char_column(const std::vector<std::string>& values) {
+    auto column = BinaryColumn::create();
+    for (const auto& value : values) {
+        column->append(Slice(value));
+    }
+    return column;
+}
+
+ColumnPtr nullable_char_column(const std::vector<std::string>& values, const std::vector<uint8_t>& is_null) {
+    auto nulls = NullColumn::create();
+    for (uint8_t flag : is_null) {
+        nulls->append(flag);
+    }
+    return NullableColumn::create(char_column(values), std::move(nulls));
+}
+} // namespace
+
+// Every reader of a CHAR column returns its value cut at the first NUL. A load stores the value cut the same way.
+TEST(CutCharValuesAtNulTest, cuts_each_value_at_its_first_nul) {
+    ColumnPtr column = char_column({"b\0x"s, "ab"s, ""s, "\0z"s, "abcd"s, "b\0\0\0"s, "中\0x"s});
+    ColumnPtr cut = cut_char_values_at_nul(column);
+    ASSERT_NE(column.get(), cut.get());
+    ASSERT_FALSE(cut->is_nullable());
+    const auto* binary = down_cast<const BinaryColumn*>(cut.get());
+    ASSERT_EQ(7, binary->size());
+    EXPECT_EQ("b", binary->get_slice(0).to_string());
+    EXPECT_EQ("ab", binary->get_slice(1).to_string());
+    EXPECT_EQ("", binary->get_slice(2).to_string());
+    EXPECT_EQ("", binary->get_slice(3).to_string());
+    EXPECT_EQ("abcd", binary->get_slice(4).to_string());
+    EXPECT_EQ("b", binary->get_slice(5).to_string());
+    EXPECT_EQ("中", binary->get_slice(6).to_string());
+    // The column passed in is left as it was: whoever else holds it keeps its bytes.
+    EXPECT_EQ("b\0x"s, down_cast<const BinaryColumn*>(column.get())->get_slice(0).to_string());
+}
+
+// The common case costs no copy: a column with no NUL comes back as it is.
+TEST(CutCharValuesAtNulTest, returns_a_column_without_nul_itself) {
+    ColumnPtr column = char_column({"a", "bc", "", "abcd"});
+    EXPECT_EQ(column.get(), cut_char_values_at_nul(column).get());
+    ColumnPtr empty_values = char_column({"", ""});
+    EXPECT_EQ(empty_values.get(), cut_char_values_at_nul(empty_values).get());
+    ColumnPtr no_rows = char_column({});
+    EXPECT_EQ(no_rows.get(), cut_char_values_at_nul(no_rows).get());
+}
+
+// NULL rows stay NULL, even when the bytes under one hold a NUL.
+TEST(CutCharValuesAtNulTest, keeps_null_rows_null) {
+    ColumnPtr column = nullable_char_column({"b\0x"s, "y\0z"s, "c"s}, {0, 1, 0});
+    ColumnPtr cut = cut_char_values_at_nul(column);
+    ASSERT_NE(column.get(), cut.get());
+    ASSERT_TRUE(cut->is_nullable());
+    EXPECT_FALSE(cut->is_null(0));
+    EXPECT_TRUE(cut->is_null(1));
+    EXPECT_FALSE(cut->is_null(2));
+    EXPECT_EQ("b", cut->get(0).get_slice().to_string());
+    EXPECT_EQ("c", cut->get(2).get_slice().to_string());
+    // The NULL flags are not copied: the cut column shares the input's null column.
+    EXPECT_EQ(down_cast<const NullableColumn*>(column.get())->null_column().get(),
+              down_cast<const NullableColumn*>(cut.get())->null_column().get());
+
+    ColumnPtr clean = nullable_char_column({"b", ""}, {0, 1});
+    EXPECT_EQ(clean.get(), cut_char_values_at_nul(clean).get());
+}
+
+// A CHAR value ends at its first NUL. The bytes after it count as data only when one of them is not a NUL.
+TEST(CutCharValuesAtNulTest, finds_the_first_nul_and_the_bytes_after_it) {
+    // An empty value whose data pointer is null.
+    const Slice empty(static_cast<const char*>(nullptr), 0);
+    EXPECT_EQ(0, first_nul_offset(empty));
+    EXPECT_FALSE(has_bytes_after_nul(empty));
+    const std::string no_nul = "abc";
+    EXPECT_EQ(3, first_nul_offset(no_nul));
+    EXPECT_FALSE(has_bytes_after_nul(no_nul));
+    const std::string only_nul = "\0"s;
+    EXPECT_EQ(0, first_nul_offset(only_nul));
+    EXPECT_FALSE(has_bytes_after_nul(only_nul));
+    const std::string leading_nul = "\0x"s;
+    EXPECT_EQ(0, first_nul_offset(leading_nul));
+    EXPECT_TRUE(has_bytes_after_nul(leading_nul));
+    const std::string trailing_nuls = "b\0\0"s;
+    EXPECT_EQ(1, first_nul_offset(trailing_nuls));
+    EXPECT_FALSE(has_bytes_after_nul(trailing_nuls));
+    const std::string last_byte_after_nuls = "b\0\0x"s;
+    EXPECT_EQ(1, first_nul_offset(last_byte_after_nuls));
+    EXPECT_TRUE(has_bytes_after_nul(last_byte_after_nuls));
+}
+
+// The bytes after the NUL are scanned 16 or 32 at a time, then one by one. Each suffix length lands on either side of
+// those widths, the value starts at aligned and unaligned offsets of a larger buffer, and the bytes just before and
+// after the value are not NUL: they are not part of it and must not count.
+TEST(CutCharValuesAtNulTest, scans_the_bytes_after_the_nul_in_any_layout) {
+    for (size_t suffix : {15, 16, 17, 31, 32, 33, 40, 64}) {
+        for (size_t offset : {0, 1, 3, 7}) {
+            std::string buffer(offset + 2 + suffix + 8, 'z');
+            char* data = buffer.data() + offset;
+            data[0] = 'b';
+            std::fill_n(data + 1, 1 + suffix, '\0');
+            const Slice value(data, 2 + suffix);
+            EXPECT_EQ(1, first_nul_offset(value)) << "suffix " << suffix << ", offset " << offset;
+            EXPECT_FALSE(has_bytes_after_nul(value)) << "suffix " << suffix << ", offset " << offset;
+            // A single byte other than NUL anywhere after the NUL, up to the last byte of the value, high bit or not.
+            for (size_t pos = 2; pos < value.size; ++pos) {
+                for (int byte : {int{'x'}, 0x80, 0xff}) {
+                    data[pos] = static_cast<char>(byte);
+                    EXPECT_TRUE(has_bytes_after_nul(value)) << "suffix " << suffix << ", offset " << offset
+                                                            << ", position " << pos << ", byte " << byte;
+                    data[pos] = '\0';
+                }
+            }
+        }
+    }
+    // A value without NUL, followed by a NUL that is not part of it.
+    const std::string abc_nul = "abc\0"s;
+    const Slice abc(abc_nul.data(), 3);
+    EXPECT_EQ(3, first_nul_offset(abc));
+    EXPECT_FALSE(has_bytes_after_nul(abc));
+}
+
+// With the check of the bytes after a NUL, the values it rejects stay whole and every other value is cut as before.
+TEST(CutCharValuesAtNulTest, leaves_the_values_the_check_rejects_whole) {
+    ColumnPtr column = nullable_char_column({"b\0x"s, "b\0\0"s, "b"s, "\0x"s, "y\0z"s}, {0, 0, 0, 0, 1});
+    ColumnPtr cut = cut_char_values_at_nul(column, true);
+    ASSERT_NE(column.get(), cut.get());
+    EXPECT_EQ("b\0x"s, cut->get(0).get_slice().to_string());
+    EXPECT_EQ("b", cut->get(1).get_slice().to_string());
+    EXPECT_EQ("b", cut->get(2).get_slice().to_string());
+    EXPECT_EQ("\0x"s, cut->get(3).get_slice().to_string());
+    // The bytes under a NULL are left as they are too: no reader sees them.
+    EXPECT_TRUE(cut->is_null(4));
+    const auto* data = down_cast<const BinaryColumn*>(ColumnHelper::get_data_column(cut.get()));
+    EXPECT_EQ("y\0z"s, data->get_slice(4).to_string());
+    // Without the check every value is cut.
+    EXPECT_EQ("b", cut_char_values_at_nul(column)->get(0).get_slice().to_string());
+}
+
+namespace {
+// The bytes of the CHAR value of `slot` in `row`, padding included.
+std::string stored_bytes(const Chunk& chunk, SlotId slot, size_t row) {
+    const auto* binary =
+            down_cast<const BinaryColumn*>(ColumnHelper::get_data_column(chunk.get_column_by_slot_id(slot)));
+    return binary->get_slice(row).to_string();
+}
+
+// A partition key of a CHAR(4) column as FE sends it: a STRING_LITERAL TExprNode of type VARCHAR (len 4) holding
+// `value`, NUL bytes included.
+TExprNode varchar_literal(const std::string& value) {
+    TExprNode key;
+    key.node_type = TExprNodeType::STRING_LITERAL;
+    TypeDescriptor key_type(TYPE_VARCHAR);
+    key_type.len = 4;
+    key.type = key_type.to_thrift();
+    key.num_children = 0;
+    key.__set_string_literal(TStringLiteral());
+    key.string_literal.value = value;
+    return key;
+}
+} // namespace
+
+// A table with a nullable CHAR(4) column `c` and an INT column `k`. The sink has no output expressions, as for a
+// stream load, so it works on the chunk the test holds, which then shows the bytes it routed and padded.
+class OlapTableSinkCharNulTest : public OlapTableSinkTest {
+public:
+    void SetUp() override {
+        OlapTableSinkTest::SetUp();
+        TDescriptorTableBuilder dtb;
+        TTupleDescriptorBuilder tuple_builder;
+        tuple_builder.add_slot(TSlotDescriptorBuilder()
+                                       .type(TYPE_CHAR)
+                                       .length(4)
+                                       .nullable(true)
+                                       .column_name("c")
+                                       .column_pos(1)
+                                       .build());
+        tuple_builder.add_slot(
+                TSlotDescriptorBuilder().type(TYPE_INT).nullable(false).column_name("k").column_pos(2).build());
+        tuple_builder.build(&dtb);
+        _desc_tbl = dtb.desc_tbl();
+        _data_sink = _build_data_sink();
+        _data_sink.olap_table_sink.schema.indexes[0].columns = {"c", "k"};
+    }
+
+protected:
+    // A chunk whose `c` holds `values` (nullopt for NULL) and whose `k` holds the row number, with its slot map set.
+    ChunkPtr _new_chunk(DescriptorTbl* desc_tbl, const std::vector<std::optional<std::string>>& values) {
+        const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
+        auto chunk = std::make_shared<Chunk>();
+        auto c = ColumnHelper::create_column(slots[0]->type(), true);
+        auto k = ColumnHelper::create_column(slots[1]->type(), true);
+        for (size_t row = 0; row < values.size(); ++row) {
+            if (values[row].has_value()) {
+                c->append_datum(Datum(Slice(*values[row])));
+            } else {
+                c->append_nulls(1);
+            }
+            k->append_datum(Datum(static_cast<int32_t>(row)));
+        }
+        chunk->append_column(std::move(c), slots[0]->id());
+        chunk->append_column(std::move(k), slots[1]->id());
+        _setup_chunk_slot_map(chunk, slots);
+        return chunk;
+    }
+
+    // Sends _new_chunk(values) and returns it. No node channel is open, so the send fails after the rows are
+    // validated, routed and padded.
+    ChunkPtr _send(OlapTableSink* sink, RuntimeState* state, DescriptorTbl* desc_tbl,
+                   const std::vector<std::optional<std::string>>& values) {
+        ChunkPtr chunk = _new_chunk(desc_tbl, values);
+        (void)sink->send_chunk(state, chunk.get());
+        return chunk;
+    }
+
+    // Partitions the table by LIST on `c`, with one partition (id 0) keyed by varchar_literal(key).
+    void _set_list_partition(const std::string& key) {
+        auto& partition = _data_sink.olap_table_sink.partition;
+        partition.__set_partition_columns({"c"});
+        partition.partitions[0].__set_in_keys({{varchar_literal(key)}});
+    }
+
+    // The second sink of a double write, built on `state` as MultiOlapTableSink builds it, from a copy of _data_sink
+    // with ignore_out_of_partition set, as FE plans the second sink. Initialized and prepared.
+    std::unique_ptr<OlapTableSink> _second_sink(RuntimeState* state) {
+        TDataSink data_sink = _data_sink;
+        data_sink.olap_table_sink.__set_ignore_out_of_partition(true);
+        Status status;
+        auto sink = std::make_unique<OlapTableSink>(_object_pool.get(), std::vector<TExpr>(), &status, state);
+        CHECK_OK(status);
+        CHECK_OK(sink->init(data_sink, state));
+        sink->set_update_immutable_partitions_inline();
+        CHECK_OK(sink->prepare(state));
+        return sink;
+    }
+};
+
+TEST_F(OlapTableSinkCharNulTest, value_with_nul_hashes_and_is_stored_as_its_cut_value) {
+    _data_sink.olap_table_sink.partition.__set_distributed_columns({"c"});
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto sink = _setup_sink(runtime_state, desc_tbl);
+    const SlotId c = desc_tbl->get_tuple_descriptor(0)->slots()[0]->id();
+    ChunkPtr chunk = _send(sink.get(), runtime_state.get(), desc_tbl, {"b"s, "b\0x"s, "b\0yz"s});
+    ASSERT_EQ(3, sink->_record_hashes.size());
+    EXPECT_EQ(sink->_record_hashes[0], sink->_record_hashes[1]);
+    EXPECT_EQ(sink->_record_hashes[0], sink->_record_hashes[2]);
+    for (size_t row = 0; row < 3; ++row) {
+        EXPECT_EQ("b\0\0\0"s, stored_bytes(*chunk, c, row)) << row;
+    }
+}
+
+TEST_F(OlapTableSinkCharNulTest, value_with_nul_goes_to_the_list_partition_of_its_cut_value) {
+    _set_list_partition("b");
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto sink = _setup_sink(runtime_state, desc_tbl);
+    _send(sink.get(), runtime_state.get(), desc_tbl, {"b"s, "b\0x"s});
+    EXPECT_EQ(0, runtime_state->num_rows_load_filtered());
+    ASSERT_EQ(2, sink->_partitions.size());
+    for (OlapTablePartition* routed : sink->_partitions) {
+        ASSERT_NE(nullptr, routed);
+        EXPECT_EQ(0, routed->id);
+    }
+}
+
+// A LIST partition keyed by a value with a NUL in it no longer takes that value: the row is cut, matches no key, and
+// is filtered as out of partition.
+TEST_F(OlapTableSinkCharNulTest, value_with_nul_misses_a_list_partition_keyed_by_its_raw_bytes) {
+    _set_list_partition("b\0x"s);
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto sink = _setup_sink(runtime_state, desc_tbl);
+    _send(sink.get(), runtime_state.get(), desc_tbl, {"b\0x"s});
+    EXPECT_EQ(1, runtime_state->num_rows_load_filtered());
+    EXPECT_EQ(0, runtime_state->num_rows_load_sink());
+    EXPECT_TRUE(sink->_validate_select_idx.empty());
+    ASSERT_EQ(1, sink->_partitions.size());
+    EXPECT_EQ(nullptr, sink->_partitions[0]);
+}
+
+// The length check counts every byte sent. A value too long for the column fails even if it reads as a short one.
+// With enable_check_char_bytes_after_nul, the 3-byte value fails too.
+TEST_F(OlapTableSinkCharNulTest, length_check_counts_every_byte_sent) {
+    bool old_enable_check_string_lengths = config::enable_check_string_lengths;
+    config::enable_check_string_lengths = true;
+    DeferOp defer([&]() { config::enable_check_string_lengths = old_enable_check_string_lengths; });
+    bool old_enable_check_char_bytes_after_nul = config::enable_check_char_bytes_after_nul;
+    DeferOp defer_check([&]() { config::enable_check_char_bytes_after_nul = old_enable_check_char_bytes_after_nul; });
+    for (bool check_bytes_after_nul : {false, true}) {
+        config::enable_check_char_bytes_after_nul = check_bytes_after_nul;
+        std::unique_ptr<RuntimeState> runtime_state;
+        DescriptorTbl* desc_tbl = nullptr;
+        auto sink = _setup_sink(runtime_state, desc_tbl);
+        // 6 bytes and 3 bytes into CHAR(4).
+        _send(sink.get(), runtime_state.get(), desc_tbl, {"b\0xxxx"s, "b\0x"s});
+        EXPECT_EQ(check_bytes_after_nul ? 2 : 1, runtime_state->num_rows_load_filtered()) << check_bytes_after_nul;
+        EXPECT_EQ(check_bytes_after_nul ? 0 : 1, runtime_state->num_rows_load_sink()) << check_bytes_after_nul;
+    }
+}
+
+TEST_F(OlapTableSinkCharNulTest, null_row_stays_null) {
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto sink = _setup_sink(runtime_state, desc_tbl);
+    const SlotId c = desc_tbl->get_tuple_descriptor(0)->slots()[0]->id();
+    ChunkPtr chunk = _send(sink.get(), runtime_state.get(), desc_tbl, {std::nullopt, "b\0x"s});
+    const ColumnPtr& column = chunk->get_column_by_slot_id(c);
+    ASSERT_TRUE(column->is_nullable());
+    EXPECT_TRUE(column->is_null(0));
+    EXPECT_FALSE(column->is_null(1));
+    EXPECT_EQ("b\0\0\0"s, stored_bytes(*chunk, c, 1));
+}
+
+// A column that is already cut holds no NUL in a value, so cutting it again keeps it as it is.
+TEST_F(OlapTableSinkCharNulTest, second_cut_keeps_the_column) {
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto sink = _setup_sink(runtime_state, desc_tbl);
+    const SlotId c = desc_tbl->get_tuple_descriptor(0)->slots()[0]->id();
+    ChunkPtr chunk = _new_chunk(desc_tbl, {"b\0x"s, std::nullopt});
+    sink->_cut_char_values_at_nul(chunk.get(), false);
+    const Column* cut = chunk->get_column_by_slot_id(c).get();
+    EXPECT_EQ("b", stored_bytes(*chunk, c, 0));
+    sink->_cut_char_values_at_nul(chunk.get(), false);
+    EXPECT_EQ(cut, chunk->get_column_by_slot_id(c).get());
+}
+
+// A double write without output expressions hands one chunk to two sinks in turn, and the first sink changes it before
+// the second sees it: it pads each CHAR value to the column length. So the second sink gets "b\0\0\0" and must cut the
+// padding before it routes the row.
+TEST_F(OlapTableSinkCharNulTest, both_sinks_of_a_double_write_route_the_cut_value) {
+    _data_sink.olap_table_sink.partition.__set_distributed_columns({"c"});
+    bool old_enable_check_string_lengths = config::enable_check_string_lengths;
+    config::enable_check_string_lengths = true;
+    DeferOp defer([&]() { config::enable_check_string_lengths = old_enable_check_string_lengths; });
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto first = _setup_sink(runtime_state, desc_tbl);
+    auto second = _second_sink(runtime_state.get());
+    const SlotId c = desc_tbl->get_tuple_descriptor(0)->slots()[0]->id();
+    // Row 2: six bytes without a NUL into CHAR(4).
+    ChunkPtr chunk = _new_chunk(desc_tbl, {"b"s, "b\0x"s, "bxxxxx"s});
+    // No node channel is open, so each send fails after routing and padding, and MultiOlapTableSink would not go on to
+    // the second sink then. Call each sink directly.
+    (void)first->send_chunk(runtime_state.get(), chunk.get());
+    (void)second->send_chunk(runtime_state.get(), chunk.get());
+    EXPECT_EQ(first->_record_hashes[0], first->_record_hashes[1]);
+    EXPECT_EQ(first->_record_hashes[0], second->_record_hashes[0]);
+    EXPECT_EQ(first->_record_hashes[1], second->_record_hashes[1]);
+    for (size_t row = 0; row < 2; ++row) {
+        EXPECT_EQ("b\0\0\0"s, stored_bytes(*chunk, c, row)) << row;
+    }
+    // A known gap in how the second sink of a double write validates a chunk the first sink changed: the first sink
+    // rejects row 2, its padding leaves the four bytes "bxxx", and the second sink admits them. The cut leaves a value
+    // without NUL alone, so this does not depend on it.
+    EXPECT_EQ((std::vector<uint16_t>{0, 1}), first->_validate_select_idx);
+    EXPECT_EQ((std::vector<uint16_t>{0, 1, 2}), second->_validate_select_idx);
+    EXPECT_EQ("bxxx", stored_bytes(*chunk, c, 2));
+}
+
+// The same on a table LIST-partitioned by the CHAR column. Row 2, six bytes into CHAR(4), is rejected by the first
+// sink, which still cuts and pads it to "b\0\0\0" with the other rows; the second sink admits it and routes it by "b".
+TEST_F(OlapTableSinkCharNulTest, both_sinks_of_a_double_write_route_the_cut_value_to_a_list_partition) {
+    _set_list_partition("b");
+    _data_sink.olap_table_sink.partition.__set_distributed_columns({"c"});
+    bool old_enable_check_string_lengths = config::enable_check_string_lengths;
+    config::enable_check_string_lengths = true;
+    DeferOp defer([&]() { config::enable_check_string_lengths = old_enable_check_string_lengths; });
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto first = _setup_sink(runtime_state, desc_tbl);
+    auto second = _second_sink(runtime_state.get());
+    ChunkPtr chunk = _new_chunk(desc_tbl, {"b"s, "b\0x"s, "b\0xxxx"s});
+    (void)first->send_chunk(runtime_state.get(), chunk.get());
+    (void)second->send_chunk(runtime_state.get(), chunk.get());
+    EXPECT_EQ((std::vector<uint16_t>{0, 1}), first->_validate_select_idx);
+    for (size_t row = 0; row < 2; ++row) {
+        ASSERT_NE(nullptr, first->_partitions[row]) << row;
+        EXPECT_EQ(0, first->_partitions[row]->id) << row;
+        ASSERT_NE(nullptr, second->_partitions[row]) << row;
+        EXPECT_EQ(0, second->_partitions[row]->id) << row;
+        EXPECT_EQ(first->_record_hashes[row], second->_record_hashes[row]) << row;
+    }
+    // The first sink rejects row 2 but still cuts and pads it with the other rows.
+    const SlotId c = desc_tbl->get_tuple_descriptor(0)->slots()[0]->id();
+    EXPECT_EQ("b\0\0\0"s, stored_bytes(*chunk, c, 2));
+    // A known gap in how the second sink of a double write validates a chunk the first sink changed: the second sink
+    // admits row 2, which the first sink rejected. Closing the gap must change this.
+    EXPECT_EQ((std::vector<uint16_t>{0, 1, 2}), second->_validate_select_idx);
+    // What the cut adds: the admitted row routes to the 'b' partition.
+    ASSERT_NE(nullptr, second->_partitions[2]);
+    EXPECT_EQ(0, second->_partitions[2]->id);
+}
+
+// With enable_check_char_bytes_after_nul, the first sink of a double write rejects "b\0x" and leaves it whole, so its
+// padding only appends a NUL and the second sink still finds the 'x' after the NUL and rejects the row too. Both accept
+// NUL padding.
+TEST_F(OlapTableSinkCharNulTest, both_sinks_of_a_double_write_reject_a_value_with_bytes_after_a_nul) {
+    _data_sink.olap_table_sink.partition.__set_distributed_columns({"c"});
+    bool old_enable_check_string_lengths = config::enable_check_string_lengths;
+    config::enable_check_string_lengths = true;
+    DeferOp defer([&]() { config::enable_check_string_lengths = old_enable_check_string_lengths; });
+    bool old_enable_check_char_bytes_after_nul = config::enable_check_char_bytes_after_nul;
+    config::enable_check_char_bytes_after_nul = true;
+    DeferOp defer_check([&]() { config::enable_check_char_bytes_after_nul = old_enable_check_char_bytes_after_nul; });
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto first = _setup_sink(runtime_state, desc_tbl);
+    auto second = _second_sink(runtime_state.get());
+    const SlotId c = desc_tbl->get_tuple_descriptor(0)->slots()[0]->id();
+    ChunkPtr chunk = _new_chunk(desc_tbl, {"b"s, "b\0x"s, "b\0"s});
+    (void)first->send_chunk(runtime_state.get(), chunk.get());
+    EXPECT_EQ("b\0x\0"s, stored_bytes(*chunk, c, 1));
+    (void)second->send_chunk(runtime_state.get(), chunk.get());
+    EXPECT_EQ((std::vector<uint16_t>{0, 2}), first->_validate_select_idx);
+    EXPECT_EQ((std::vector<uint16_t>{0, 2}), second->_validate_select_idx);
+    EXPECT_EQ(first->_record_hashes[0], first->_record_hashes[2]);
+    EXPECT_EQ(first->_record_hashes[0], second->_record_hashes[0]);
+    EXPECT_EQ(first->_record_hashes[2], second->_record_hashes[2]);
+    EXPECT_EQ("b\0\0\0"s, stored_bytes(*chunk, c, 2));
+    // The second sink ignores out-of-partition rows and adds nothing to the filtered rows, so the row counts once.
+    EXPECT_EQ(1, runtime_state->num_rows_load_filtered());
+    // Each sink counts the rows it loads.
+    EXPECT_EQ(4, runtime_state->num_rows_load_sink());
+}
+
+// A known gap in how the second sink of a double write validates a chunk the first sink changed. Without the length
+// check, "b\0\0\0x" (5 bytes) reaches CHAR(4): the first sink rejects it for the 'x' after a NUL, and its padding keeps
+// the first 4 bytes, "b\0\0\0", which the second sink admits as 'b'. Closing the gap must change this.
+TEST_F(OlapTableSinkCharNulTest, double_write_admits_a_value_whose_bytes_after_a_nul_the_padding_drops) {
+    _data_sink.olap_table_sink.partition.__set_distributed_columns({"c"});
+    bool old_enable_check_string_lengths = config::enable_check_string_lengths;
+    config::enable_check_string_lengths = false;
+    DeferOp defer([&]() { config::enable_check_string_lengths = old_enable_check_string_lengths; });
+    bool old_enable_check_char_bytes_after_nul = config::enable_check_char_bytes_after_nul;
+    config::enable_check_char_bytes_after_nul = true;
+    DeferOp defer_check([&]() { config::enable_check_char_bytes_after_nul = old_enable_check_char_bytes_after_nul; });
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto first = _setup_sink(runtime_state, desc_tbl);
+    auto second = _second_sink(runtime_state.get());
+    const SlotId c = desc_tbl->get_tuple_descriptor(0)->slots()[0]->id();
+    ChunkPtr chunk = _new_chunk(desc_tbl, {"b"s, "b\0\0\0x"s});
+    (void)first->send_chunk(runtime_state.get(), chunk.get());
+    (void)second->send_chunk(runtime_state.get(), chunk.get());
+    EXPECT_EQ((std::vector<uint16_t>{0}), first->_validate_select_idx);
+    EXPECT_EQ((std::vector<uint16_t>{0, 1}), second->_validate_select_idx);
+    EXPECT_EQ(second->_record_hashes[0], second->_record_hashes[1]);
+    EXPECT_EQ("b\0\0\0"s, stored_bytes(*chunk, c, 1));
+    EXPECT_EQ(1, runtime_state->num_rows_load_filtered());
+}
+
+namespace {
+// The rejected records `state` wrote, one JSON line each. Removes the file: the next test that resolves the same path
+// must not read these lines.
+std::vector<std::string> take_rejected_records(RuntimeState* state) {
+    std::vector<std::string> lines;
+    const RejectedRecordWriter* writer = state->rejected_record_writer_or_null();
+    if (writer == nullptr || writer->file_path().empty()) {
+        return lines;
+    }
+    {
+        std::ifstream file(writer->file_path());
+        for (std::string line; std::getline(file, line);) {
+            lines.push_back(std::move(line));
+        }
+    }
+    std::filesystem::remove(writer->file_path());
+    return lines;
+}
+
+constexpr std::string_view kBytesAfterNulMessage =
+        "CHAR value has non-NUL bytes after a NUL byte. Column: 'c1'. Set BE config enable_check_char_bytes_after_nul "
+        "to false to keep the bytes before the first NUL instead.";
+} // namespace
+
+// A table with the CHAR(4) columns c1 and c2, a VARCHAR(4) column v and a VARBINARY(4) column vb, all nullable, and an
+// INT column k, bucketed by c1. No output expressions, as for a stream load. Each test starts with
+// enable_check_char_bytes_after_nul and enable_check_string_lengths on, and both are restored when it ends.
+class OlapTableSinkCharBytesAfterNulTest : public OlapTableSinkTest {
+public:
+    void SetUp() override {
+        OlapTableSinkTest::SetUp();
+        config::enable_check_char_bytes_after_nul = true;
+        config::enable_check_string_lengths = true;
+        TDescriptorTableBuilder dtb;
+        TTupleDescriptorBuilder tuple_builder;
+        tuple_builder.add_slot(TSlotDescriptorBuilder()
+                                       .type(TYPE_CHAR)
+                                       .length(4)
+                                       .nullable(true)
+                                       .column_name("c1")
+                                       .column_pos(1)
+                                       .build());
+        tuple_builder.add_slot(TSlotDescriptorBuilder()
+                                       .type(TYPE_CHAR)
+                                       .length(4)
+                                       .nullable(true)
+                                       .column_name("c2")
+                                       .column_pos(2)
+                                       .build());
+        tuple_builder.add_slot(TSlotDescriptorBuilder()
+                                       .type(TYPE_VARCHAR)
+                                       .length(4)
+                                       .nullable(true)
+                                       .column_name("v")
+                                       .column_pos(3)
+                                       .build());
+        tuple_builder.add_slot(TSlotDescriptorBuilder()
+                                       .type(TYPE_VARBINARY)
+                                       .length(4)
+                                       .nullable(true)
+                                       .column_name("vb")
+                                       .column_pos(4)
+                                       .build());
+        tuple_builder.add_slot(
+                TSlotDescriptorBuilder().type(TYPE_INT).nullable(false).column_name("k").column_pos(5).build());
+        tuple_builder.build(&dtb);
+        _desc_tbl = dtb.desc_tbl();
+        _data_sink = _build_data_sink();
+        _data_sink.olap_table_sink.schema.indexes[0].columns = {"c1", "c2", "v", "vb", "k"};
+        _data_sink.olap_table_sink.partition.__set_distributed_columns({"c1"});
+    }
+
+protected:
+    // One row: the bytes of each string column, and whether c1 is NULL over its bytes.
+    struct Row {
+        std::string c1;
+        std::string c2;
+        std::string v;
+        std::string vb;
+        bool c1_is_null = false;
+    };
+
+    // Builds a sink and a runtime state that logs every rejected record, sends a chunk of `rows` (k holds the row
+    // number) and returns it. No node channel is open, so the send fails after the rows are validated, routed and
+    // padded.
+    ChunkPtr _send(std::unique_ptr<RuntimeState>& runtime_state, std::unique_ptr<OlapTableSink>& sink,
+                   const std::vector<Row>& rows) {
+        DescriptorTbl* desc_tbl = nullptr;
+        sink = _setup_sink(runtime_state, desc_tbl);
+        runtime_state->_query_options.log_rejected_record_num = -1;
+        // The rejected records go to a file named after the label.
+        runtime_state->set_load_label(generate_uuid_string());
+        const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
+        std::vector<std::vector<std::string>> values(4);
+        std::vector<uint8_t> c1_is_null;
+        for (const Row& row : rows) {
+            values[0].push_back(row.c1);
+            values[1].push_back(row.c2);
+            values[2].push_back(row.v);
+            values[3].push_back(row.vb);
+            c1_is_null.push_back(row.c1_is_null);
+        }
+        auto chunk = std::make_shared<Chunk>();
+        chunk->append_column(nullable_char_column(values[0], c1_is_null), slots[0]->id());
+        const std::vector<uint8_t> not_null(rows.size(), 0);
+        for (size_t i = 1; i < 4; ++i) {
+            chunk->append_column(nullable_char_column(values[i], not_null), slots[i]->id());
+        }
+        auto k = ColumnHelper::create_column(slots[4]->type(), true);
+        for (size_t row = 0; row < rows.size(); ++row) {
+            k->append_datum(Datum(static_cast<int32_t>(row)));
+        }
+        chunk->append_column(std::move(k), slots[4]->id());
+        _setup_chunk_slot_map(chunk, slots);
+        (void)sink->send_chunk(runtime_state.get(), chunk.get());
+        return chunk;
+    }
+
+    SlotId _slot(OlapTableSink* sink, size_t index) const { return sink->_output_tuple_desc->slots()[index]->id(); }
+
+private:
+    bool _old_enable_check_char_bytes_after_nul = config::enable_check_char_bytes_after_nul;
+    bool _old_enable_check_string_lengths = config::enable_check_string_lengths;
+    DeferOp<std::function<void()>> _restore_config{[this]() {
+        config::enable_check_char_bytes_after_nul = _old_enable_check_char_bytes_after_nul;
+        config::enable_check_string_lengths = _old_enable_check_string_lengths;
+    }};
+};
+
+TEST_F(OlapTableSinkCharBytesAfterNulTest, rejects_a_char_value_with_bytes_after_a_nul) {
+    std::unique_ptr<RuntimeState> runtime_state;
+    std::unique_ptr<OlapTableSink> sink;
+    ChunkPtr chunk = _send(runtime_state, sink,
+                           {
+                                   {.c1 = "b\0x"s},
+                                   {.c1 = "\0x"s},
+                                   {.c1 = "b\0\0"s},
+                                   {.c1 = "b"},
+                                   // NULL over bytes the check would reject, and NULL over none.
+                                   {.c1 = "b\0x"s, .c1_is_null = true},
+                                   {.c1 = "", .c1_is_null = true},
+                                   // Two bad CHAR values in one row.
+                                   {.c1 = "b\0y"s, .c2 = "b\0z"s},
+                                   // VARCHAR and VARBINARY values may hold any bytes.
+                                   {.c1 = "b", .v = "b\0x"s, .vb = "b\0x"s},
+                           });
+    EXPECT_EQ((std::vector<uint16_t>{2, 3, 4, 5, 7}), sink->_validate_select_idx);
+    EXPECT_EQ(3, runtime_state->num_rows_load_filtered());
+    EXPECT_EQ(5, runtime_state->num_rows_load_sink());
+
+    // "b\0\0" is cut: it hashes as 'b'. The NULL rows hash alike, whatever bytes lie under them.
+    EXPECT_EQ(sink->_record_hashes[3], sink->_record_hashes[2]);
+    EXPECT_EQ(sink->_record_hashes[5], sink->_record_hashes[4]);
+    const SlotId c1 = _slot(sink.get(), 0);
+    const SlotId c2 = _slot(sink.get(), 1);
+    EXPECT_EQ("b\0\0\0"s, stored_bytes(*chunk, c1, 2));
+    EXPECT_EQ("b\0\0\0"s, stored_bytes(*chunk, c1, 3));
+    EXPECT_TRUE(chunk->get_column_by_slot_id(c1)->is_null(4));
+    // The rejected values are not cut, only padded.
+    EXPECT_EQ("b\0x\0"s, stored_bytes(*chunk, c1, 0));
+    EXPECT_EQ("\0x\0\0"s, stored_bytes(*chunk, c1, 1));
+    EXPECT_EQ("b\0y\0"s, stored_bytes(*chunk, c1, 6));
+    EXPECT_EQ("b\0z\0"s, stored_bytes(*chunk, c2, 6));
+    EXPECT_EQ("b\0x"s, stored_bytes(*chunk, _slot(sink.get(), 2), 7));
+    EXPECT_EQ("b\0x"s, stored_bytes(*chunk, _slot(sink.get(), 3), 7));
+
+    // One record a rejected row, with the bytes it was sent: the row with two bad values fails on c1 only.
+    std::vector<std::string> records = take_rejected_records(runtime_state.get());
+    ASSERT_EQ(3, records.size());
+    for (const std::string& record : records) {
+        EXPECT_NE(std::string::npos, record.find(kBytesAfterNulMessage)) << record;
+    }
+    EXPECT_NE(std::string::npos, records[0].find("'b\\u0000x'")) << records[0];
+    EXPECT_NE(std::string::npos, records[1].find("'\\u0000x'")) << records[1];
+    EXPECT_NE(std::string::npos, records[2].find("'b\\u0000y','b\\u0000z'")) << records[2];
+}
+
+// The check does not depend on the length check.
+TEST_F(OlapTableSinkCharBytesAfterNulTest, rejects_a_value_with_bytes_after_a_nul_without_the_length_check) {
+    config::enable_check_string_lengths = false;
+    std::unique_ptr<RuntimeState> runtime_state;
+    std::unique_ptr<OlapTableSink> sink;
+    // A value too long for CHAR(4) without NUL, which only the length check would reject.
+    _send(runtime_state, sink, {{.c1 = "b\0x"s}, {.c1 = "bxxxxx"}});
+    EXPECT_EQ((std::vector<uint16_t>{1}), sink->_validate_select_idx);
+    EXPECT_EQ(1, runtime_state->num_rows_load_filtered());
+    std::vector<std::string> records = take_rejected_records(runtime_state.get());
+    ASSERT_EQ(1, records.size());
+    EXPECT_NE(std::string::npos, records[0].find(kBytesAfterNulMessage)) << records[0];
+}
+
+// The length check runs first and keeps its message: a value too long for the column fails on its length, whether the
+// bytes after its first NUL are all NUL or not.
+TEST_F(OlapTableSinkCharBytesAfterNulTest, length_check_runs_first) {
+    std::unique_ptr<RuntimeState> runtime_state;
+    std::unique_ptr<OlapTableSink> sink;
+    _send(runtime_state, sink, {{.c1 = "b\0\0\0\0\0"s}, {.c1 = "b\0xxxx"s}, {.c1 = "b"}});
+    EXPECT_EQ((std::vector<uint16_t>{2}), sink->_validate_select_idx);
+    EXPECT_EQ(2, runtime_state->num_rows_load_filtered());
+    std::vector<std::string> records = take_rejected_records(runtime_state.get());
+    ASSERT_EQ(2, records.size());
+    for (const std::string& record : records) {
+        EXPECT_NE(std::string::npos, record.find("String (length=6) is too long. The max length of 'c1' is 4"))
+                << record;
+        EXPECT_EQ(std::string::npos, record.find(kBytesAfterNulMessage)) << record;
+    }
+}
+
+// The flexible partial update table of OlapTableSinkFlexibleTest, with c2 a CHAR(4) column, and
+// enable_check_char_bytes_after_nul on for each test.
+class OlapTableSinkFlexibleCharTest : public OlapTableSinkFlexibleTest {
+public:
+    void SetUp() override {
+        OlapTableSinkFlexibleTest::SetUp();
+        _desc_tbl.slotDescriptors[kC2].slotType = TypeDescriptor::create_char_type(4).to_thrift();
+        _data_sink = _build_flexible_data_sink(true);
+        _data_sink.olap_table_sink.schema.indexes[0].column_param.columns[kC2].__set_type_desc(
+                ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::CHAR, 4));
+        config::enable_check_char_bytes_after_nul = true;
+    }
+
+private:
+    bool _old_enable_check_char_bytes_after_nul = config::enable_check_char_bytes_after_nul;
+    DeferOp<std::function<void()>> _restore_config{
+            [this]() { config::enable_check_char_bytes_after_nul = _old_enable_check_char_bytes_after_nul; }};
+};
+
+// A row that leaves c2 out of its set keeps the column's current value, so the check skips its cell, as the other
+// checks do: the value a columns mapping computed (row 1) and the NULL placeholder (row 2) hold bytes after a NUL, and
+// neither row fails. Row 0 names c2 in its set, so its value with a byte after a NUL fails the row. c2 is a value
+// column, so no row is routed by those bytes.
+TEST_F(OlapTableSinkFlexibleCharTest, omitted_char_cells_skip_the_check) {
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto sink = _setup_sink(runtime_state, desc_tbl);
+    auto dict = FlexiblePartialUpdateRegistry::instance()->get(_txn_id);
+    ASSERT_NE(nullptr, dict);
+    _intern_column_sets(dict.get());
+
+    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
+    ChunkPtr chunk = _build_flexible_chunk(slots, {0, 1, 2, 3, 4}, false);
+    chunk->update_column(nullable_char_column({"b\0z"s, "b\0x"s, "b\0y"s, "b\0y"s, "b\0y"s}, {0, 0, 1, 1, 1}),
+                         slots[kC2]->id());
+    (void)sink->send_chunk(runtime_state.get(), chunk.get());
+
+    // Row 0 fails on c2. As in undeclared_values_skip_the_checks, the explicit NULL in c1 (row 3) and the row without
+    // a key (row 4) fail too.
+    EXPECT_EQ(3, runtime_state->num_rows_load_filtered());
+    EXPECT_EQ(2, runtime_state->num_rows_load_sink());
+    EXPECT_EQ((std::vector<uint16_t>{1, 2}), sink->_validate_select_idx);
+}
+
+// Automatic LIST partitioning on a CHAR(4) column. The table has only the shadow partition, which FE marks as LIST
+// by setting empty in_keys on it.
+class OlapTableSinkCharNulAutomaticPartitionTest : public OlapTableSinkAutomaticPartitionTest {
+public:
+    void SetUp() override {
+        OlapTableSinkTest::SetUp();
+        TDescriptorTableBuilder dtb;
+        TTupleDescriptorBuilder tuple_builder;
+        tuple_builder.add_slot(
+                TSlotDescriptorBuilder().type(TYPE_BIGINT).column_name("k").column_pos(0).nullable(false).build());
+        tuple_builder.add_slot(TSlotDescriptorBuilder()
+                                       .type(TYPE_CHAR)
+                                       .length(4)
+                                       .column_name("c")
+                                       .column_pos(1)
+                                       .nullable(true)
+                                       .build());
+        tuple_builder.build(&dtb);
+        _desc_tbl = dtb.desc_tbl();
+        _data_sink = _build_data_sink();
+        TOlapTableSink& table_sink = _data_sink.olap_table_sink;
+        table_sink.keys_type = TKeysType::DUP_KEYS;
+        table_sink.schema.indexes[0].columns = {"k", "c"};
+        TOlapTablePartitionParam& partition = table_sink.partition;
+        partition.__set_partition_columns({"c"});
+        partition.__set_enable_automatic_partition(true);
+        partition.partitions[0].__set_is_shadow_partition(true);
+        partition.partitions[0].__set_in_keys(std::vector<std::vector<TExprNode>>{});
+    }
+
+protected:
+    // A partition FE creates: in_keys {{varchar_literal(key)}}, in the shadow partition's tablet.
+    TOlapTablePartition _created_char_partition(int64_t id, const std::string& key) const {
+        TOlapTablePartition partition;
+        partition.id = id;
+        partition.indexes = _data_sink.olap_table_sink.partition.partitions[0].indexes;
+        partition.__set_in_keys({{varchar_literal(key)}});
+        return partition;
+    }
+
+    // The chunk a load's scanner gives the sink, every column nullable:
+    //   row 0: (1, "b\0x")
+    //   row 1: (2, "c\0xxxx")  six bytes, too long for CHAR(4)
+    //   row 2: (3, "b")
+    static ChunkPtr _build_char_chunk(const std::vector<SlotDescriptor*>& slots) {
+        auto chunk = std::make_shared<Chunk>();
+        auto k = ColumnHelper::create_column(slots[0]->type(), true);
+        for (int64_t v : {1, 2, 3}) {
+            k->append_datum(Datum(v));
+        }
+        chunk->append_column(std::move(k), slots[0]->id());
+        auto c = ColumnHelper::create_column(slots[1]->type(), true);
+        for (const std::string& value : {"b\0x"s, "c\0xxxx"s, "b"s}) {
+            c->append_datum(Datum(Slice(value)));
+        }
+        chunk->append_column(std::move(c), slots[1]->id());
+        return chunk;
+    }
+
+    void _test_char_resend(bool with_output_exprs) {
+        bool old_enable_check_string_lengths = config::enable_check_string_lengths;
+        config::enable_check_string_lengths = true;
+        DeferOp defer([&]() { config::enable_check_string_lengths = old_enable_check_string_lengths; });
+
+        auto runtime_state = _build_runtime_state();
+        DescriptorTbl* desc_tbl = nullptr;
+        ASSERT_OK(DescriptorTbl::create(runtime_state.get(), _object_pool.get(), _desc_tbl, &desc_tbl,
+                                        config::vector_chunk_size));
+        runtime_state->set_desc_tbl(desc_tbl);
+        Status status;
+        auto sink = std::make_unique<OlapTableSink>(_object_pool.get(),
+                                                    with_output_exprs ? _slot_ref_output_exprs() : std::vector<TExpr>(),
+                                                    &status, runtime_state.get());
+        ASSERT_OK(status);
+        ASSERT_OK(sink->init(_data_sink, runtime_state.get()));
+        ASSERT_OK(sink->prepare(runtime_state.get()));
+        ASSERT_OK(ExprExecutor::open(sink->_output_expr_ctxs, runtime_state.get()));
+        const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
+        const SlotId c = slots[1]->id();
+        ChunkPtr chunk = _build_char_chunk(slots);
+
+        ASSERT_TRUE(sink->send_chunk_nonblocking(runtime_state.get(), chunk.get()).is_eagain());
+        // The request names the cut value once: "b\0x" and "b" read the same, and the rejected row asks for nothing.
+        EXPECT_EQ((std::vector<std::vector<std::string>>{{"b"}}), sink->_partition_not_exist_row_values);
+        // EAgain comes before padding: the chunk the resend goes on with holds the cut value, one byte long.
+        Chunk* sent = with_output_exprs ? sink->_output_chunk.get() : chunk.get();
+        EXPECT_EQ("b", stored_bytes(*sent, c, 0));
+        if (with_output_exprs) {
+            // The output expressions copied the columns: the caller's chunk keeps the bytes it was given.
+            EXPECT_EQ("b\0x"s, stored_bytes(*chunk, c, 0));
+        }
+
+        // Without a FE the request fails at once. Give the sink the partition FE would have created instead, and one
+        // for 'c', the cut value of the rejected row, which the request did not ask for: a resend that validated the
+        // chunk again would admit that row, as it passes the length check once cut.
+        sink->_automatic_partition_token->wait();
+        sink->_automatic_partition_status = Status::OK();
+        ASSERT_OK(sink->_vectorized_partition->add_partitions(
+                {_created_char_partition(1, "b"), _created_char_partition(2, "c")}));
+
+        // No node channel is open, so sending fails; the rows are counted and routed before that.
+        (void)sink->send_chunk_nonblocking(runtime_state.get(), chunk.get());
+        EXPECT_FALSE(sink->_has_automatic_partition);
+        // The first validation holds: the six-byte row stays rejected and is routed nowhere.
+        EXPECT_EQ(1, runtime_state->num_rows_load_filtered());
+        EXPECT_EQ(2, runtime_state->num_rows_load_sink());
+        EXPECT_EQ((std::vector<uint16_t>{0, 2}), sink->_validate_select_idx);
+        ASSERT_NE(nullptr, sink->_partitions[0]);
+        EXPECT_EQ(1, sink->_partitions[0]->id);
+        EXPECT_EQ(nullptr, sink->_partitions[1]);
+        ASSERT_NE(nullptr, sink->_partitions[2]);
+        EXPECT_EQ(1, sink->_partitions[2]->id);
+        EXPECT_EQ("b\0\0\0"s, stored_bytes(*sent, c, 0));
+
+        ExprExecutor::close(sink->_output_expr_ctxs, runtime_state.get());
+    }
+};
+
+// A load plan has no output exprs: the request, the routing and the padding all use the chunk the load gave.
+TEST_F(OlapTableSinkCharNulAutomaticPartitionTest, resend_routes_the_cut_value) {
+    _test_char_resend(false);
+}
+
+// An INSERT plan has output exprs: the resend goes on with the chunk the first send built and cut.
+TEST_F(OlapTableSinkCharNulAutomaticPartitionTest, resend_with_output_exprs_routes_the_cut_value) {
+    _test_char_resend(true);
+}
+
+// enable_check_char_bytes_after_nul changes between a send that returns EAgain and its resend.
+class OlapTableSinkCharCheckAutomaticPartitionTest : public OlapTableSinkCharNulAutomaticPartitionTest {
+protected:
+    // The first send runs with the check on and rejects "b\0x"; the check is off for the resend, which keeps the first
+    // decision.
+    void _test_resend_after_the_config_changes(bool with_output_exprs) {
+        bool old_enable_check_string_lengths = config::enable_check_string_lengths;
+        config::enable_check_string_lengths = true;
+        DeferOp defer([&]() { config::enable_check_string_lengths = old_enable_check_string_lengths; });
+        bool old_enable_check_char_bytes_after_nul = config::enable_check_char_bytes_after_nul;
+        config::enable_check_char_bytes_after_nul = true;
+        DeferOp defer_check(
+                [&]() { config::enable_check_char_bytes_after_nul = old_enable_check_char_bytes_after_nul; });
+
+        auto runtime_state = _build_runtime_state();
+        DescriptorTbl* desc_tbl = nullptr;
+        ASSERT_OK(DescriptorTbl::create(runtime_state.get(), _object_pool.get(), _desc_tbl, &desc_tbl,
+                                        config::vector_chunk_size));
+        runtime_state->set_desc_tbl(desc_tbl);
+        Status status;
+        auto sink = std::make_unique<OlapTableSink>(_object_pool.get(),
+                                                    with_output_exprs ? _slot_ref_output_exprs() : std::vector<TExpr>(),
+                                                    &status, runtime_state.get());
+        ASSERT_OK(status);
+        ASSERT_OK(sink->init(_data_sink, runtime_state.get()));
+        ASSERT_OK(sink->prepare(runtime_state.get()));
+        ASSERT_OK(ExprExecutor::open(sink->_output_expr_ctxs, runtime_state.get()));
+        const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
+        const SlotId c = slots[1]->id();
+        ChunkPtr chunk = _build_char_chunk(slots);
+
+        ASSERT_TRUE(sink->send_chunk_nonblocking(runtime_state.get(), chunk.get()).is_eagain());
+        // Rows 0 and 1 are rejected and ask for nothing; row 0 is left whole.
+        EXPECT_EQ((std::vector<std::vector<std::string>>{{"b"}}), sink->_partition_not_exist_row_values);
+        Chunk* sent = with_output_exprs ? sink->_output_chunk.get() : chunk.get();
+        EXPECT_EQ("b\0x"s, stored_bytes(*sent, c, 0));
+
+        config::enable_check_char_bytes_after_nul = false;
+        sink->_automatic_partition_token->wait();
+        sink->_automatic_partition_status = Status::OK();
+        // A partition for 'b', and one keyed by the raw bytes of row 0: a resend that validated row 0 again with the
+        // check off would route it to one of them, whether it cut the row or not.
+        ASSERT_OK(sink->_vectorized_partition->add_partitions(
+                {_created_char_partition(1, "b"), _created_char_partition(2, "b\0x"s)}));
+
+        // No node channel is open, so sending fails; the rows are counted and routed before that.
+        (void)sink->send_chunk_nonblocking(runtime_state.get(), chunk.get());
+        EXPECT_FALSE(sink->_has_automatic_partition);
+        EXPECT_EQ(2, runtime_state->num_rows_load_filtered());
+        EXPECT_EQ(1, runtime_state->num_rows_load_sink());
+        EXPECT_EQ((std::vector<uint16_t>{2}), sink->_validate_select_idx);
+        EXPECT_EQ(nullptr, sink->_partitions[0]);
+        EXPECT_EQ(nullptr, sink->_partitions[1]);
+        ASSERT_NE(nullptr, sink->_partitions[2]);
+        EXPECT_EQ(1, sink->_partitions[2]->id);
+        EXPECT_EQ("b\0x\0"s, stored_bytes(*sent, c, 0));
+
+        ExprExecutor::close(sink->_output_expr_ctxs, runtime_state.get());
+    }
+};
+
+TEST_F(OlapTableSinkCharCheckAutomaticPartitionTest, resend_keeps_the_check_of_the_first_send) {
+    _test_resend_after_the_config_changes(false);
+}
+
+TEST_F(OlapTableSinkCharCheckAutomaticPartitionTest, resend_with_output_exprs_keeps_the_check_of_the_first_send) {
+    _test_resend_after_the_config_changes(true);
+}
+
 // A schema change renames the columns it rewrites to `__starrocks_shadow_<name>` (FE's
 // SchemaChangeHandler.SHADOW_NAME_PREFIX) by setting the NAME only, leaving the ColumnId alone. FE
 // then emits the slot list under the shadow name and TColumn.column_name under the plain ColumnId,
@@ -1907,6 +3063,296 @@ TEST(LeaderRpcRetryTest, backs_off_on_the_default_clock_within_the_budget) {
     EXPECT_GE(attempts, 3);
     EXPECT_GE(MonotonicMillis() - start_ms, 200);
     EXPECT_EQ(TStatusCode::SERVICE_UNAVAILABLE, result.status.status_code);
+}
+
+namespace {
+
+void put_geo_u32(std::string& bytes, uint32_t value, bool little) {
+    for (size_t i = 0; i < sizeof(value); ++i) {
+        const size_t index = little ? i : sizeof(value) - 1 - i;
+        bytes.push_back(static_cast<char>(value >> (index * 8)));
+    }
+}
+
+std::string geo_input(uint32_t type, bool little, uint32_t line_points = 2) {
+    std::string bytes(1, static_cast<char>(little));
+    put_geo_u32(bytes, type, little);
+    constexpr size_t kXyBytes = 2 * sizeof(double);
+    switch (type) {
+    case 1:
+        bytes.append(kXyBytes, '\0');
+        break;
+    case 2:
+        put_geo_u32(bytes, line_points, little);
+        bytes.append(kXyBytes * line_points, '\0');
+        break;
+    case 3:
+        put_geo_u32(bytes, 1, little);
+        put_geo_u32(bytes, 4, little);
+        bytes.append(kXyBytes * 4, '\0');
+        break;
+    default:
+        put_geo_u32(bytes, 1, little);
+        bytes += geo_input(type == 7 ? 1 : type - 3, !little);
+        break;
+    }
+    return bytes;
+}
+
+class CountingGeoSender final : public TabletSinkSender {
+public:
+    CountingGeoSender() : TabletSinkSender({}, 0, {}, nullptr, {}, {}, {}, false, TWriteQuorumType::MAJORITY, 1) {}
+
+    Status send_chunk(const OlapTableSchemaParam*, const std::vector<OlapTablePartition*>&,
+                      const std::vector<uint32_t>&, const std::vector<uint16_t>& selected,
+                      std::unordered_map<int64_t, std::set<int64_t>>&, Chunk*) override {
+        rows_sent += selected.size();
+        ++sends;
+        return Status::OK();
+    }
+
+    size_t rows_sent = 0;
+    size_t sends = 0;
+};
+
+} // namespace
+
+class OlapTableSinkGeoIngestTest : public OlapTableSinkAutomaticPartitionTest {
+protected:
+    void open_geo_sink(const std::vector<LogicalType>& types, bool projections, bool automatic = false) {
+        close_geo_sink();
+        TDescriptorTableBuilder dtb;
+        TTupleDescriptorBuilder tuple;
+        tuple.add_slot(
+                TSlotDescriptorBuilder().type(TYPE_BIGINT).column_name("k").column_pos(0).nullable(false).build());
+        tuple.add_slot(TSlotDescriptorBuilder().type(TYPE_INT).column_name("p").column_pos(1).nullable(false).build());
+        for (size_t i = 0; i < types.size(); ++i) {
+            const auto kind = types[i];
+            const bool geography = kind == TYPE_GEOGRAPHY;
+            const auto type = TypeDescriptor::create_geo_type(
+                    kind, GeoTypeDescriptor{geography ? GEO_LOGICAL_TYPE_GEOGRAPHY : GEO_LOGICAL_TYPE_GEOMETRY,
+                                            geography ? GEO_EDGE_ALGORITHM_SPHERICAL : GEO_EDGE_ALGORITHM_PLANAR,
+                                            geography ? "OGC:CRS84" : "EPSG:3857", geography ? 4326 : 3857});
+            tuple.add_slot(TSlotDescriptorBuilder()
+                                   .type(type)
+                                   .column_name("geo" + std::to_string(i))
+                                   .column_pos(i + 2)
+                                   .nullable(true)
+                                   .build());
+        }
+        tuple.build(&dtb);
+        _desc_tbl = dtb.desc_tbl();
+        _data_sink = _build_automatic_partition_data_sink();
+        auto& sink = _data_sink.olap_table_sink;
+        sink.keys_type = TKeysType::DUP_KEYS;
+        auto& columns = sink.schema.indexes[0].columns;
+        columns = {"k", "p"};
+        for (size_t i = 0; i < types.size(); ++i) {
+            columns.push_back("geo" + std::to_string(i));
+        }
+        if (!automatic) {
+            sink.partition.__set_enable_automatic_partition(false);
+            sink.partition.partitions = {_created_partition()};
+        }
+
+        _geo_state = _build_runtime_state();
+        DescriptorTbl* tbl = nullptr;
+        ASSERT_OK(DescriptorTbl::create(_geo_state.get(), _object_pool.get(), _desc_tbl, &tbl,
+                                        config::vector_chunk_size));
+        _geo_state->set_desc_tbl(tbl);
+        _geo_slots = &tbl->get_tuple_descriptor(0)->slots();
+        Status status;
+        _geo_sink = std::make_unique<OlapTableSink>(_object_pool.get(),
+                                                    projections ? _slot_ref_output_exprs() : std::vector<TExpr>(),
+                                                    &status, _geo_state.get());
+        ASSERT_OK(status);
+        ASSERT_OK(_geo_sink->init(_data_sink, _geo_state.get()));
+        ASSERT_OK(_geo_sink->prepare(_geo_state.get()));
+        ASSERT_OK(ExprExecutor::open(_geo_sink->_output_expr_ctxs, _geo_state.get()));
+        _geo_exprs_open = true;
+        auto sender = std::make_unique<CountingGeoSender>();
+        _geo_sender = sender.get();
+        _geo_sink->_tablet_sink_sender = std::move(sender);
+    }
+
+    void close_geo_sink() {
+        if (_geo_exprs_open) {
+            ExprExecutor::close(_geo_sink->_output_expr_ctxs, _geo_state.get());
+            _geo_exprs_open = false;
+        }
+        _geo_sink.reset();
+        _geo_state.reset();
+    }
+
+    void TearDown() override { close_geo_sink(); }
+
+    ChunkPtr geo_chunk(const std::vector<std::optional<std::string>>& values, bool nullable = true,
+                       bool constant = false, int32_t partition = 1) const {
+        auto chunk = std::make_shared<Chunk>();
+        auto ids = Int64Column::create();
+        auto partitions = Int32Column::create();
+        for (size_t row = 0; row < values.size(); ++row) {
+            ids->append(static_cast<int64_t>(row));
+            partitions->append(partition);
+        }
+        const auto& slots = *_geo_slots;
+        chunk->append_column(std::move(ids), slots[0]->id());
+        chunk->append_column(std::move(partitions), slots[1]->id());
+        for (size_t i = 2; i < slots.size(); ++i) {
+            auto data = ColumnHelper::create_column(slots[i]->type(), nullable);
+            data->reserve(constant ? 1 : values.size());
+            for (size_t row = 0; row < (constant ? 1 : values.size()); ++row) {
+                if (values[row]) {
+                    data->append_datum(Datum(Slice(*values[row])));
+                } else {
+                    data->append_nulls(1);
+                }
+            }
+            ColumnPtr value = std::move(data);
+            if (constant) {
+                value = ConstColumn::create(std::move(value), values.size());
+            }
+            chunk->append_column(std::move(value), slots[i]->id());
+        }
+        return chunk;
+    }
+
+    const Column* sent_geo(const Chunk& input, bool projections) const {
+        const auto& chunk = projections ? *_geo_sink->_output_chunk : input;
+        return chunk.get_column_raw_ptr_by_slot_id((*_geo_slots)[2]->id());
+    }
+
+    std::unique_ptr<RuntimeState> _geo_state;
+    std::unique_ptr<OlapTableSink> _geo_sink;
+    const std::vector<SlotDescriptor*>* _geo_slots = nullptr;
+    CountingGeoSender* _geo_sender = nullptr;
+    bool _geo_exprs_open = false;
+};
+
+TEST_F(OlapTableSinkGeoIngestTest, PreservesWkbAndDescriptor) {
+    std::vector<std::optional<std::string>> values;
+    for (auto little : {false, true}) {
+        for (uint32_t type = 1; type <= 7; ++type) {
+            values.emplace_back(geo_input(type, little));
+        }
+        values.emplace_back(geo_input(2, little, 0)); // LINESTRING EMPTY
+    }
+    values.emplace_back(std::nullopt);
+    for (auto type : {TYPE_GEOGRAPHY, TYPE_GEOMETRY}) {
+        for (auto projections : {false, true}) {
+            ASSERT_NO_FATAL_FAILURE(open_geo_sink({type}, projections));
+            auto chunk = geo_chunk(values);
+            ASSERT_OK(_geo_sink->send_chunk(_geo_state.get(), chunk.get()));
+            const auto* output = sent_geo(*chunk, projections);
+            const auto* geo = down_cast<const GeoColumn*>(ColumnHelper::get_data_column(output));
+            ASSERT_EQ((*_geo_slots)[2]->type().geo_type.value(), geo->descriptor().type);
+            for (size_t row = 0; row < values.size(); ++row) {
+                ASSERT_EQ(!values[row], output->is_null(row));
+                if (values[row]) {
+                    EXPECT_EQ(*values[row], geo->get_wkb(row).to_string());
+                }
+            }
+            for (auto test_values : {std::vector<std::optional<std::string>>(8, values[0]),
+                                     std::vector<std::optional<std::string>>(8, std::nullopt)}) {
+                // The normal project expands const columns. The no-expr production contract supplies materialized slots.
+                auto repeated = geo_chunk(test_values, !test_values[0], projections);
+                ASSERT_OK(_geo_sink->send_chunk(_geo_state.get(), repeated.get()));
+                EXPECT_EQ(!test_values[0], sent_geo(*repeated, projections)->is_null(7));
+            }
+        }
+    }
+}
+
+TEST_F(OlapTableSinkGeoIngestTest, MatchesStructuralInspectorForSelectedRows) {
+    std::string little_point = geo_input(1, true);
+    std::string bad_order = little_point;
+    bad_order[0] = 2;
+    std::string bad_type = little_point;
+    bad_type[1] = 0;
+    std::string over_depth = little_point;
+    std::string collection = geo_input(7, true);
+    collection.resize(sizeof(uint8_t) + sizeof(uint32_t) * 2);
+    for (size_t i = 0; i < GeoWkbLimits{}.max_depth; ++i) {
+        over_depth.insert(0, collection);
+    }
+    std::string over_count = geo_input(2, false, 0);
+    over_count.resize(sizeof(uint8_t) + sizeof(uint32_t));
+    put_geo_u32(over_count, GeoWkbLimits{}.max_coordinates + 1, false);
+    for (auto type : {TYPE_GEOGRAPHY, TYPE_GEOMETRY}) {
+        for (auto projections : {false, true}) {
+            ASSERT_NO_FATAL_FAILURE(open_geo_sink({type}, projections));
+            for (const auto& wkb : {little_point, geo_input(1, false), geo_input(7, true), std::string{},
+                                    std::string(1, '\0'), little_point.substr(0, little_point.size() - 1), bad_order,
+                                    bad_type, little_point + "x", over_depth, over_count}) {
+                const bool valid = inspect_geo_wkb(Slice(wkb)).ok();
+                auto chunk = geo_chunk({little_point, wkb});
+                auto sent_before = _geo_sender->sends;
+                const auto status = _geo_sink->send_chunk(_geo_state.get(), chunk.get());
+                EXPECT_EQ(valid, status.ok()) << status << ", size=" << wkb.size();
+                EXPECT_EQ(sent_before + valid, _geo_sender->sends);
+                if (!valid && !status.ok()) {
+                    EXPECT_NE(std::string_view::npos, status.message().find("WKB"));
+                }
+            }
+            _geo_sink->_ignore_out_of_partition = true;
+            auto unrouted = geo_chunk({std::string(1, '\0')}, false, false, 123);
+            ASSERT_OK(_geo_sink->send_chunk(_geo_state.get(), unrouted.get()));
+            EXPECT_TRUE(_geo_sink->_validate_select_idx.empty());
+        }
+    }
+}
+
+TEST_F(OlapTableSinkGeoIngestTest, ValidatesSelectedRowsAfterConstantChunk) {
+    const auto point = geo_input(1, true);
+    const std::string truncated(1, '\0');
+    const std::vector<uint16_t> selected{1, 2};
+    for (auto type : {TYPE_GEOGRAPHY, TYPE_GEOMETRY}) {
+        for (auto projections : {false, true}) {
+            SCOPED_TRACE(testing::Message() << "type=" << type << ", projections=" << projections);
+            ASSERT_NO_FATAL_FAILURE(open_geo_sink({type}, projections));
+            _geo_sink->_ignore_out_of_partition = true;
+            const auto send_partial_chunk = [&](const std::string& last) {
+                auto chunk = geo_chunk({truncated, std::nullopt, last});
+                auto* partitions =
+                        down_cast<Int32Column*>(chunk->get_column_raw_ptr_by_slot_id((*_geo_slots)[1]->id()));
+                partitions->get_data()[0] = 123; // The other two rows use partition value 1 in [0, 100).
+                return _geo_sink->send_chunk(_geo_state.get(), chunk.get());
+            };
+
+            ASSERT_OK(send_partial_chunk(point));
+            EXPECT_EQ(selected, _geo_sink->_validate_select_idx);
+            EXPECT_EQ(1, _geo_sender->sends);
+            EXPECT_EQ(2, _geo_sender->rows_sent);
+
+            auto constant = geo_chunk({point, point, point}, false, projections);
+            ASSERT_OK(_geo_sink->send_chunk(_geo_state.get(), constant.get()));
+            EXPECT_EQ(2, _geo_sender->sends);
+            EXPECT_EQ(5, _geo_sender->rows_sent);
+
+            const auto status = send_partial_chunk(truncated);
+            EXPECT_TRUE(status.is_invalid_argument()) << status;
+            EXPECT_NE(std::string_view::npos, status.message().find("Invalid WKB in GEO column 'geo0'"));
+            EXPECT_EQ(selected, _geo_sink->_validate_select_idx);
+            EXPECT_EQ(2, _geo_sender->sends);
+            EXPECT_EQ(5, _geo_sender->rows_sent);
+        }
+    }
+}
+
+TEST_F(OlapTableSinkGeoIngestTest, ValidatesOnceAfterAutomaticPartitionRetry) {
+    for (auto projections : {false, true}) {
+        ASSERT_NO_FATAL_FAILURE(open_geo_sink({TYPE_GEOGRAPHY}, projections, true));
+        auto chunk = geo_chunk({std::string(1, '\0'), std::string(1, '\0')}, false, projections);
+        ASSERT_TRUE(_geo_sink->send_chunk_nonblocking(_geo_state.get(), chunk.get()).is_eagain());
+        EXPECT_EQ(0, _geo_sender->sends);
+        ASSERT_OK(_geo_sink->_automatic_partition_token->wait());
+        _geo_sink->_automatic_partition_status = Status::OK();
+        ASSERT_OK(_geo_sink->_vectorized_partition->add_partitions({_created_partition()}));
+        const auto status = _geo_sink->send_chunk_nonblocking(_geo_state.get(), chunk.get());
+        EXPECT_FALSE(status.ok());
+        EXPECT_NE(std::string_view::npos, status.message().find("WKB"));
+        EXPECT_EQ(0, _geo_sender->sends);
+    }
 }
 
 } // namespace starrocks

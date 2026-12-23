@@ -90,6 +90,7 @@ jobs:
       WITH_FEATURE_COV: ${{ steps.param.outputs.WITH_FEATURE_COV }}
       INCLUDE_ADMIT: ${{ steps.param.outputs.INCLUDE_ADMIT }}
       IS_ARM: ${{ steps.param.outputs.IS_ARM }}
+      MULTI_FE: ${{ steps.multi_fe.outputs.MULTI_FE }}
     steps:
       - name: CRON PARAM
         id: param
@@ -147,6 +148,29 @@ jobs:
           fi
           
           echo "BE_UT_LINUX=${BE_UT_LINUX}" >> $GITHUB_OUTPUT
+
+      - name: MULTI-FE
+        id: multi_fe
+        run: |
+          # The Release/Ubuntu runs add a second FE, an OBSERVER, where the SQL-tester's @multi_fe cases
+          # run their other_fe: statements. A commit whose SQL-tester has no other_fe: (a branch cut before
+          # it) keeps one FE, and so does a failed lookup: @multi_fe cases then run on one FE, as in a PR
+          # without the multi-fe label. connect_other_fe opens the other_fe: connection; follow a rename.
+          commit="${{ steps.param.outputs.PR_NUMBER }}"
+          multi_fe=false
+          if [[ -z "${commit}" ]]; then
+            why="no commit"
+          elif ! src=$(gh api -H "Accept: application/vnd.github.raw" \
+              "/repos/${REPO}/contents/test/lib/sr_sql_lib.py?ref=${commit}"); then
+            why="cannot read test/lib/sr_sql_lib.py"
+          elif grep -q "def connect_other_fe" <<<"${src}"; then
+            multi_fe=true
+            why="the SQL-tester has other_fe:"
+          else
+            why="the SQL-tester has no other_fe:"
+          fi
+          echo "::notice::multi-fe: ${multi_fe} (${commit}: ${why})"
+          echo "MULTI_FE=${multi_fe}" >> "$GITHUB_OUTPUT"
 
   be-ut:
     runs-on: [self-hosted, normal]
@@ -571,6 +595,31 @@ jobs:
       INCLUDE_ADMIT: ${{ needs.info.outputs.INCLUDE_ADMIT }}
       WITH_FEATURE_COV: ${{ needs.info.outputs.WITH_FEATURE_COV }}
       IS_ARM: ${{ needs.info.outputs.IS_ARM }}
+      MULTI_FE: ${{ needs.info.outputs.MULTI_FE }}
+
+  system-test-release-ubuntu-random:
+    # Once a day on main (the 08:00 inspection): SQL-tester with random result-invariant session
+    # variables, run.py --random-settings with the seed of the day from a 30-day cycle. Kept out of
+    # Teardown, so its failures never reach save_unstable_cases; the same commit's
+    # system-test-release-ubuntu run is its default-settings baseline.
+    name: 'Release/Ubuntu Native (random settings)'
+    uses: ./.github/workflows/inspection-reusable-pipeline.yml
+    needs:
+      - info
+      - test_filter
+    secrets: inherit
+    if: "!cancelled() && github.event_name == 'schedule' && github.event.schedule == '0 0 * * 1-5' && needs.test_filter.outputs.UBUNTU_RELEASE_BE_TAR_PATH != '' && needs.test_filter.outputs.UBUNTU_RELEASE_FE_TAR_PATH != ''"
+    with:
+      BRANCH: ${{ needs.info.outputs.BRANCH }}
+      COMMIT_ID: ${{ needs.info.outputs.PR_NUMBER }}
+      BE_OUTPUT_TAR: ${{ needs.test_filter.outputs.UBUNTU_RELEASE_BE_TAR_PATH }}
+      FE_OUTPUT_TAR: ${{ needs.test_filter.outputs.UBUNTU_RELEASE_FE_TAR_PATH }}
+      BUILD_TYPE: Release
+      LINUX_DISTRO: ubuntu
+      SYSTEM_TEST_MODE: native
+      IS_SELF_BUILD: ${{ needs.test_filter.outputs.IS_SELF_BUILD }}
+      INCLUDE_ADMIT: ${{ 'false' }}
+      RANDOM_SETTINGS: ${{ 'true' }}
 
   system-test-release-ubuntu-cloud:
     name: 'Release/Ubuntu Cloud'
@@ -591,6 +640,7 @@ jobs:
       IS_SELF_BUILD: ${{ needs.test_filter.outputs.IS_SELF_BUILD }}
       INCLUDE_ADMIT: ${{ needs.info.outputs.INCLUDE_ADMIT }}
       IS_ARM: ${{ needs.info.outputs.IS_ARM }}
+      MULTI_FE: ${{ needs.info.outputs.MULTI_FE }}
 
   system-test-asan-ubuntu:
     name: 'ASAN/Ubuntu Native'

@@ -14,11 +14,13 @@
 
 package com.starrocks.connector;
 
-import org.apache.iceberg.util.PropertyUtil;
-
 import java.util.Map;
 
 public class ConnectorProperties {
+    /**
+     * Deprecated: the scans of every catalog take their statistics from the external table metadata. The property is
+     * still accepted, so existing catalog definitions keep working, but its value is ignored.
+     */
     public static final String ENABLE_GET_STATS_FROM_EXTERNAL_METADATA = "enable_get_stats_from_external_metadata";
 
     private final ConnectorType connectorType;
@@ -32,9 +34,5 @@ public class ConnectorProperties {
     public ConnectorProperties(ConnectorType connectorType, Map<String, String> properties) {
         this.connectorType = connectorType;
         this.properties = properties;
-    }
-
-    public boolean enableGetTableStatsFromExternalMetadata() {
-        return PropertyUtil.propertyAsBoolean(properties, ConnectorProperties.ENABLE_GET_STATS_FROM_EXTERNAL_METADATA, true);
     }
 }

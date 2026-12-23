@@ -358,8 +358,23 @@ TEST(ChooseInvertedIndexQueryTypeTest, all_branches) {
     EXPECT_FALSE(choose_inverted_index_query_type(true, false, IGN, "中_文").has_value());
     EXPECT_FALSE(choose_inverted_index_query_type(true, false, IGN, "a_b%c").has_value());
 
+    // LIKE's escape character: '\%' is a literal '%', which the index would read as a wildcard
+    EXPECT_FALSE(choose_inverted_index_query_type(true, false, IGN, "%50\\%%").has_value());
+    EXPECT_FALSE(choose_inverted_index_query_type(true, false, IGN, "back\\\\slash").has_value());
+    EXPECT_FALSE(choose_inverted_index_query_type(true, false, IGN, "a\\b").has_value());
+    // MATCH has no escape character: a backslash is literal there
+    EXPECT_EQ(QT::MATCH_WILDCARD_QUERY,
+              choose_inverted_index_query_type(false, true, TExprOpcode::MATCH, "%50\\%%").value());
+
     EXPECT_EQ(QT::MATCH_WILDCARD_QUERY, choose_inverted_index_query_type(true, false, IGN, "foo%bar").value());
     EXPECT_EQ(QT::EQUAL_QUERY, choose_inverted_index_query_type(true, false, IGN, "foobar").value());
+
+    // A MATCH pattern with '_' goes to the wildcard lookup; MATCH_ANY / MATCH_ALL keep their own.
+    EXPECT_EQ(QT::MATCH_WILDCARD_QUERY,
+              choose_inverted_index_query_type(false, true, TExprOpcode::MATCH, "c_che").value());
+    EXPECT_EQ(QT::EQUAL_QUERY, choose_inverted_index_query_type(false, true, TExprOpcode::MATCH, "cache").value());
+    EXPECT_EQ(QT::MATCH_ANY_QUERY,
+              choose_inverted_index_query_type(false, true, TExprOpcode::MATCH_ANY, "c_che").value());
 }
 
 namespace {

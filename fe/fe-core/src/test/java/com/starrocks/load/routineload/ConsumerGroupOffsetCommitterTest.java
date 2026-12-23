@@ -20,6 +20,7 @@ import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.KafkaUtil;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.warehouse.cngroup.ComputeResource;
+import com.starrocks.warehouse.cngroup.WarehouseComputeResource;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
@@ -40,11 +41,15 @@ public class ConsumerGroupOffsetCommitterTest {
             "127.0.0.1:9092", "topic1", ImmutableMap.of("group.id", "group1"));
     private static final ComputeResource RESOURCE = WarehouseManager.DEFAULT_RESOURCE;
 
-    // the commits that reached Kafka: the brokers, the group, the client and the offsets of each
+    // the commits that reached Kafka: the brokers, the group, the client, the password and the offsets of each, and the
+    // node and the compute resource it went through
     private final List<String> brokers = new CopyOnWriteArrayList<>();
     private final List<String> groups = new CopyOnWriteArrayList<>();
     private final List<String> clients = new CopyOnWriteArrayList<>();
+    private final List<String> passwords = new CopyOnWriteArrayList<>();
     private final List<Map<Integer, Long>> commits = new CopyOnWriteArrayList<>();
+    private final List<Long> nodes = new CopyOnWriteArrayList<>();
+    private final List<ComputeResource> resources = new CopyOnWriteArrayList<>();
     private final AtomicInteger running = new AtomicInteger();
     private final AtomicInteger mostRunning = new AtomicInteger();
     // the next commit waits for it, when set
@@ -96,7 +101,10 @@ public class ConsumerGroupOffsetCommitterTest {
                     brokers.add(brokerList);
                     groups.add(properties.get("group.id"));
                     clients.add(String.valueOf(properties.get("client.id")));
+                    passwords.add(String.valueOf(properties.get("sasl.password")));
                     commits.add(new HashMap<>(offsets));
+                    nodes.add(nodeId);
+                    resources.add(computeResource);
                 } finally {
                     running.decrementAndGet();
                 }
@@ -177,6 +185,129 @@ public class ConsumerGroupOffsetCommitterTest {
         Assertions.assertEquals(List.of(Map.of(0, 20L), Map.of(1, 5L)), commits);
         Assertions.assertEquals(List.of("group1", "group1"), groups);
         Assertions.assertEquals(List.of("b", "b"), clients);
+    }
+
+    // The BE of a round that ran in the classic way commits the round's offsets itself: the offsets of the rounds before
+    // it do not move the group back past them, whether they wait to be committed or reach the committer only later,
+    // while those of the partitions it did not commit, and of a round after it, still go to the group. A commit of the
+    // rounds before it that was on its way may land after the BE's, so the BE's offsets of that commit's partitions
+    // are committed again once it returns.
+    @Test
+    public void testOlderRoundsDoNotMoveTheGroupBackPastARoundItsNodeCommitted() throws Exception {
+        commitOnThreads = true;
+        CountDownLatch hold = new CountDownLatch(1);
+        holdNextCommit = hold;
+        ConsumerGroupOffsetCommitter committer = new ConsumerGroupOffsetCommitter();
+        committer.offer("job", SOURCE, 1, Map.of(0, 10L), 1, RESOURCE);
+        await(() -> running.get() == 1);
+        // round 2 waits behind the commit of round 1
+        committer.offer("job", SOURCE, 2, Map.of(0, 20L, 1, 8L), 1, RESOURCE);
+        // round 4 ran in the classic way, and its BE committed partitions 0 and 1 while the commit of round 1 was on
+        // its way
+        committer.onOffsetsCommittedByNode(SOURCE, 4, Map.of(0, 40L, 1, 41L));
+        // round 3 reaches the committer only now
+        committer.offer("job", SOURCE, 3, Map.of(0, 30L, 2, 6L), 1, RESOURCE);
+        hold.countDown();
+        await(() -> !committer.isCommitting());
+        // round 4's offset of partition 0 again, after the commit of round 1; the BE's own commit of partition 1 stays
+        Assertions.assertEquals(List.of(Map.of(0, 10L), Map.of(0, 40L, 2, 6L)), commits);
+
+        committer.offer("job", SOURCE, 5, Map.of(0, 50L), 1, RESOURCE);
+        await(() -> commits.size() == 3 && !committer.isCommitting());
+        Assertions.assertEquals(Map.of(0, 50L), commits.get(2));
+    }
+
+    // The BE's commit of a classic round while no commit of the group is on its way is not repeated, and the offsets of
+    // an older round that come later do not move the group back past it.
+    @Test
+    public void testANodeCommitWithNoCommitOnItsWayIsNotRepeated() {
+        ConsumerGroupOffsetCommitter committer = new ConsumerGroupOffsetCommitter();
+        committer.offer("job", SOURCE, 1, Map.of(0, 10L), 1, RESOURCE);
+        committer.onOffsetsCommittedByNode(SOURCE, 3, Map.of(0, 30L));
+        committer.offer("job", SOURCE, 2, Map.of(0, 20L, 1, 5L), 1, RESOURCE);
+
+        Assertions.assertEquals(List.of(Map.of(0, 10L), Map.of(1, 5L)), commits);
+        Assertions.assertFalse(committer.isCommitting());
+    }
+
+    // An ALTER of the paused job may replace the credentials of a source: the BE's offsets committed again after a
+    // commit of the rounds before it connect with the source of the classic round. They go through the node and the
+    // compute resource of the coordinated round, whose node takes the commit request, as a classic task's may not.
+    @Test
+    public void testANodeCommitIsRepeatedWithTheSourceOfItsRound() throws Exception {
+        ConsumerGroupOffsetCommitter.Source before = new ConsumerGroupOffsetCommitter.Source(
+                "127.0.0.1:9092", "topic1", ImmutableMap.of("group.id", "group1", "sasl.password", "old"));
+        ConsumerGroupOffsetCommitter.Source after = new ConsumerGroupOffsetCommitter.Source(
+                "127.0.0.1:9092", "topic1", ImmutableMap.of("group.id", "group1", "sasl.password", "new"));
+        ComputeResource roundResource = WarehouseComputeResource.of(2);
+        commitOnThreads = true;
+        CountDownLatch hold = new CountDownLatch(1);
+        holdNextCommit = hold;
+        ConsumerGroupOffsetCommitter committer = new ConsumerGroupOffsetCommitter();
+        committer.offer("job", before, 1, Map.of(0, 10L), 3, roundResource);
+        await(() -> running.get() == 1);
+        // round 2 ran in the classic way, after the ALTER, and its BE committed partition 0 while the commit of round 1
+        // was on its way
+        committer.onOffsetsCommittedByNode(after, 2, Map.of(0, 20L));
+        hold.countDown();
+        await(() -> commits.size() == 2 && !committer.isCommitting());
+
+        Assertions.assertEquals(List.of(Map.of(0, 10L), Map.of(0, 20L)), commits);
+        Assertions.assertEquals(List.of("old", "new"), passwords);
+        Assertions.assertEquals(List.of(3L, 3L), nodes);
+        Assertions.assertEquals(List.of(roundResource, roundResource), resources);
+    }
+
+    // The offsets of an older round that reach the committer after the BE's commit of a classic round, for a partition
+    // that the BE did not commit, connect with the source of the classic round too, the newest of the group, through
+    // the node and the compute resource of the round that offered them.
+    @Test
+    public void testAnOlderRoundCommitsWithTheSourceOfANewerClassicRound() {
+        ConsumerGroupOffsetCommitter.Source before = new ConsumerGroupOffsetCommitter.Source(
+                "127.0.0.1:9092", "topic1", ImmutableMap.of("group.id", "group1", "sasl.password", "old"));
+        ConsumerGroupOffsetCommitter.Source after = new ConsumerGroupOffsetCommitter.Source(
+                "127.0.0.1:9092", "topic1", ImmutableMap.of("group.id", "group1", "sasl.password", "new"));
+        ComputeResource roundResource = WarehouseComputeResource.of(2);
+        ConsumerGroupOffsetCommitter committer = new ConsumerGroupOffsetCommitter();
+        committer.onOffsetsCommittedByNode(after, 3, Map.of(0, 30L));
+        committer.offer("job", before, 2, Map.of(0, 20L, 1, 5L), 3, roundResource);
+
+        Assertions.assertEquals(List.of(Map.of(1, 5L)), commits);
+        Assertions.assertEquals(List.of("new"), passwords);
+        Assertions.assertEquals(List.of(3L), nodes);
+        Assertions.assertEquals(List.of(roundResource), resources);
+    }
+
+    // The brokers of a source in another order, or with spaces, name the same group: a round from before an ALTER that
+    // only reordered them does not move the group back, and the commits connect with the source of the newer round.
+    @Test
+    public void testTheBrokersOfAGroupMayComeInAnyOrder() {
+        ConsumerGroupOffsetCommitter.Source before = new ConsumerGroupOffsetCommitter.Source(
+                "127.0.0.1:9092,127.0.0.2:9092", "topic1", ImmutableMap.of("group.id", "group1"));
+        ConsumerGroupOffsetCommitter.Source after = new ConsumerGroupOffsetCommitter.Source(
+                "127.0.0.2:9092, 127.0.0.1:9092", "topic1", ImmutableMap.of("group.id", "group1"));
+        ConsumerGroupOffsetCommitter committer = new ConsumerGroupOffsetCommitter();
+        committer.offer("job", after, 2, Map.of(0, 20L), 1, RESOURCE);
+        // partition 1 only the older round moved
+        committer.offer("job", before, 1, Map.of(0, 10L, 1, 5L), 1, RESOURCE);
+
+        Assertions.assertEquals(List.of(Map.of(0, 20L), Map.of(1, 5L)), commits);
+        Assertions.assertEquals(List.of("127.0.0.2:9092, 127.0.0.1:9092", "127.0.0.2:9092, 127.0.0.1:9092"), brokers);
+    }
+
+    // The BE connects to the brokers that a bootstrap.servers property names in place of the broker list: a source with
+    // the same broker list and another bootstrap.servers commits to another group, so the offsets of the two neither
+    // mix nor order each other.
+    @Test
+    public void testABootstrapServersPropertyNamesTheBrokersOfTheGroup() {
+        ConsumerGroupOffsetCommitter.Source altered = new ConsumerGroupOffsetCommitter.Source("127.0.0.1:9092",
+                "topic1", ImmutableMap.of("group.id", "group1", "bootstrap.servers", "127.0.0.3:9092"));
+        ConsumerGroupOffsetCommitter committer = new ConsumerGroupOffsetCommitter();
+        committer.offer("job", altered, 2, Map.of(0, 20L), 1, RESOURCE);
+        committer.offer("job", SOURCE, 1, Map.of(0, 10L), 1, RESOURCE);
+
+        Assertions.assertEquals(List.of(Map.of(0, 20L), Map.of(0, 10L)), commits);
+        Assertions.assertEquals(List.of("group1", "group1"), groups);
     }
 
     // While the scheduler is stopped, as after a demotion, the offsets wait, and go with the next offer.

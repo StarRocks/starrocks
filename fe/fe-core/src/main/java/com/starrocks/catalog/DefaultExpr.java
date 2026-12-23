@@ -112,12 +112,20 @@ public class DefaultExpr implements GsonPreProcessable, GsonPostProcessable {
         // Backfill hasArguments for columns persisted before the @SerializedName annotation existed:
         // the field deserialized to the primitive default false. The argument list is observable from
         // the expr string itself - a valid time-function default with a non-empty paren means args.
-        if (!hasArguments && expr != null) {
-            String trimmed = expr.trim();
-            if (isValidDefaultTimeFunction(trimmed) && !trimmed.endsWith("()")) {
-                hasArguments = true;
-            }
+        if (!hasArguments && isTimeFunctionWithArguments(expr)) {
+            hasArguments = true;
         }
+    }
+
+    // Whether expr is a valid time function default with an argument, such as now(6). The parser marks the arguments
+    // only of the CURRENT_TIMESTAMP(n) syntax, so a default written as an expression, such as now(6) or
+    // (current_timestamp(6)), has them in its text only until gsonPostProcess reads them back.
+    public static boolean isTimeFunctionWithArguments(String expr) {
+        if (expr == null) {
+            return false;
+        }
+        String trimmed = expr.trim();
+        return isValidDefaultTimeFunction(trimmed) && !trimmed.endsWith("()");
     }
 
     /** Re-parses the persisted SQL into the expression object. Shared by the GSON hook and {@link #fromProto}. */

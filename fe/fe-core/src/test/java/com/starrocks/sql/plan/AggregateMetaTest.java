@@ -243,7 +243,7 @@ public class AggregateMetaTest extends PlanTestBase {
         connectContext.getSessionVariable().setEnableRangeDistribution(true);
         try {
             String createTableSql = "CREATE TABLE `t_range_dist_dup` (\n" +
-                    "  `k1` int NULL COMMENT \"\",\n" +
+                    "  `k1` int NOT NULL COMMENT \"\",\n" +
                     "  `v1` int NULL\n" +
                     ") ENGINE=OLAP\n" +
                     "DUPLICATE KEY(`k1`)\n" +
@@ -264,6 +264,19 @@ public class AggregateMetaTest extends PlanTestBase {
                 assertContains(plan, "OlapScanNode", "TABLE: " + tbl);
                 assertNotContains(plan, "MetaScan");
                 assertNotContains(plan, "constant exprs");
+
+                // Segment metadata covers the rows of every tablet that shares the segment after a split.
+                long tabletId = firstTabletId(table);
+                for (String query : List.of(
+                        "SELECT COUNT(k1) FROM " + tbl,
+                        "SELECT COUNT(k1), MIN(k1) FROM " + tbl,
+                        "SELECT MIN(k1) FROM " + tbl + " TABLET (" + tabletId + ")")) {
+                    plan = getFragmentPlan(query);
+                    assertContains(plan, "OlapScanNode", "TABLE: " + tbl);
+                    assertNotContains(plan, "MetaScan");
+                    assertNotContains(plan, "constant exprs");
+                }
+                assertContains(getFragmentPlan("SELECT MIN(k1) FROM " + tbl), "MetaScan");
             });
         } finally {
             connectContext.getSessionVariable().setEnableRangeDistribution(oldEnableRangeDistribution);

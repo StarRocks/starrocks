@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "base/testutil/assert.h"
+#include "column/binary_column.h"
 #include "column/column_helper.h"
 #include "column/fixed_length_column.h"
 #include "column/nullable_column.h"
@@ -102,6 +103,29 @@ void assert_echoed(const ColumnPtr& result, int64_t start, size_t num_rows) {
 }
 
 } // namespace
+
+// A result value the return type cannot hold, such as a string longer than the longest VARCHAR, is NULL, as the
+// same value from a builtin function is; it was the type's default value (an empty string).
+TEST(ArrowFuncCallStubTest, ValueTooLongForTheReturnTypeIsNull) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context(
+            {TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH)},
+            TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH)));
+    std::atomic<int> unused[3];
+    EchoArrowFuncCallStub stub(ctx.get(), &unused[0], &unused[1], &unused[2]);
+
+    auto input = BinaryColumn::create();
+    input->append(Slice("short"));
+    std::string too_long(TypeDescriptor::MAX_VARCHAR_LENGTH + 1, 'x');
+    input->append(Slice(too_long));
+    input->append(Slice(""));
+    ASSIGN_OR_ABORT(auto result, stub.evaluate({input}, 3));
+
+    ASSERT_EQ(3, result->size());
+    ASSERT_EQ("'short'", result->debug_item(0));
+    ASSERT_TRUE(result->is_null(1));
+    ASSERT_FALSE(result->is_null(2));
+    ASSERT_EQ("''", result->debug_item(2));
+}
 
 // The stub is pooled across ExprContext clones, so it must not depend on the FunctionContext it was
 // built from: a scan data source frees its cloned conjunct contexts while the stub stays pooled.

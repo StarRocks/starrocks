@@ -46,6 +46,18 @@ public class SPMPlan2SQLTest extends PlanTestBase {
         assertContains(logicalPlan, "+ 1) * 2", "- 1)");
     }
 
+    // A comparison of comparisons must keep its grouping too: v1 = 1 = v2 > 2 parses as ((v1 = 1) = v2) > 2.
+    @Test
+    public void testPredicateGroupingSurvivesReparse() throws Exception {
+        ExecPlan plan = getExecPlan("select (v1 = 1) = (v2 > 2) from t0");
+        String savedSql = new SPMPlan2SQLBuilder().toSQL(List.of(), plan.getPhysicalPlan(), plan.getOutputColumns());
+        assertContains(savedSql, ") = (");
+
+        ExecPlan reparsed = getExecPlan(savedSql);
+        String logicalPlan = Explain.toString(reparsed.getPhysicalPlan(), reparsed.getOutputColumns());
+        assertContains(logicalPlan, ") = (");
+    }
+
     @Test
     public void testPrintQuantifiedSubquery() throws Exception {
         String sql = "select * from t0 " +

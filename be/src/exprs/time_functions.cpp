@@ -40,6 +40,7 @@ typedef unsigned long ulong;
 #include "runtime/runtime_state.h"
 #include "types/date_value.h"
 #include "types/datetime_value.h"
+#include "types/value_generator.h"
 
 namespace starrocks {
 // index as day of week(1: Sunday, 2: Monday....), value as distance of this day and first day(Monday) of this week.
@@ -2152,6 +2153,78 @@ inline std::pair<int64_t, int64_t> convert_timestamp_scale_6(int64_t timestamp_v
 UnixTimeConversionContext::ConversionFuncPtr UnixTimeConversionContext::scale_conversion_funcs[3] = {
         convert_timestamp_scale_0, convert_timestamp_scale_3, convert_timestamp_scale_6};
 
+template <int ScaleIndex>
+inline std::pair<int64_t, int64_t> convert_timestamp_scale(int64_t timestamp_value) {
+    if constexpr (ScaleIndex == 0) {
+        return convert_timestamp_scale_0(timestamp_value);
+    } else if constexpr (ScaleIndex == 1) {
+        return convert_timestamp_scale_3(timestamp_value);
+    } else {
+        return convert_timestamp_scale_6(timestamp_value);
+    }
+}
+
+// Must give the rows of the ColumnBuilder loop in _unixtime_to_datetime, NULL rows holding what append_null() writes.
+template <int ScaleIndex, bool TimezoneAware, bool HasInputNulls>
+ColumnPtr unixtime_to_datetime_with_const_scale(const int64_t* timestamps, const uint8_t* input_nulls, size_t size,
+                                                TzOffsetCache* offset_cache) {
+    const TimestampValue null_value = DefaultValueGenerator<TimestampValue>::next_value();
+    auto data_column = TimestampColumn::create();
+    data_column->resize_uninitialized(size);
+    TimestampValue* values = data_column->get_data().data();
+    auto null_column = NullColumn::create();
+    null_column->resize_uninitialized(size);
+    uint8_t* nulls = null_column->get_data().data();
+
+    uint8_t has_null = 0;
+    for (size_t row = 0; row < size; ++row) {
+        if constexpr (HasInputNulls) {
+            if (input_nulls[row]) {
+                values[row] = null_value;
+                nulls[row] = 1;
+                has_null = 1;
+                continue;
+            }
+        }
+        auto [seconds, microseconds] = convert_timestamp_scale<ScaleIndex>(timestamps[row]);
+        TimestampValue value;
+        if constexpr (TimezoneAware) {
+            value.from_unixtime_with_offset(seconds, microseconds, offset_cache->offset_in_bound_zone(seconds));
+        } else {
+            value.from_unix_second(seconds, microseconds);
+        }
+        const uint8_t invalid = !value.is_valid();
+        values[row] = invalid ? null_value : value;
+        nulls[row] = invalid;
+        has_null |= invalid;
+    }
+
+    if (has_null) {
+        return NullableColumn::create(std::move(data_column), std::move(null_column));
+    }
+    return data_column;
+}
+
+template <int ScaleIndex>
+ColumnPtr unixtime_to_datetime_with_const_scale(const Column* input, bool timezone_aware, TzOffsetCache* offset_cache) {
+    const size_t size = input->size();
+    const int64_t* timestamps =
+            down_cast<const Int64Column*>(ColumnHelper::get_data_column(input))->immutable_data().data();
+    const uint8_t* input_nulls =
+            input->has_null() ? down_cast<const NullableColumn*>(input)->null_column()->immutable_data().data()
+                              : nullptr;
+    if (timezone_aware) {
+        return input_nulls != nullptr ? unixtime_to_datetime_with_const_scale<ScaleIndex, true, true>(
+                                                timestamps, input_nulls, size, offset_cache)
+                                      : unixtime_to_datetime_with_const_scale<ScaleIndex, true, false>(
+                                                timestamps, nullptr, size, offset_cache);
+    }
+    return input_nulls != nullptr ? unixtime_to_datetime_with_const_scale<ScaleIndex, false, true>(
+                                            timestamps, input_nulls, size, nullptr)
+                                  : unixtime_to_datetime_with_const_scale<ScaleIndex, false, false>(timestamps, nullptr,
+                                                                                                    size, nullptr);
+}
+
 Status TimeFunctions::_unixtime_to_datetime_prepare(FunctionContext* context, FunctionContext::FunctionStateScope scope,
                                                     bool timezone_aware) {
     if (scope != FunctionContext::FRAGMENT_LOCAL) {
@@ -2247,10 +2320,26 @@ StatusOr<ColumnPtr> TimeFunctions::_unixtime_to_datetime(FunctionContext* contex
         return ColumnHelper::create_const_null_column(size);
     }
 
-    ColumnViewer<TIMESTAMP_TYPE> timestamp_viewer(columns[0]);
-    ColumnBuilder<TYPE_DATETIME> result(size);
     TzOffsetCache* offset_cache =
             conv_ctx->timezone_aware ? &_thread_offset_cache(context, conv_ctx->session_timezone) : nullptr;
+
+    if constexpr (TIMESTAMP_TYPE == TYPE_BIGINT) {
+        if (conv_ctx->scale_is_const && !columns[0]->is_constant()) {
+            const Column* input = columns[0].get();
+            const bool timezone_aware = conv_ctx->timezone_aware;
+            switch (conv_ctx->scale_index) {
+            case 0:
+                return unixtime_to_datetime_with_const_scale<0>(input, timezone_aware, offset_cache);
+            case 1:
+                return unixtime_to_datetime_with_const_scale<1>(input, timezone_aware, offset_cache);
+            default:
+                return unixtime_to_datetime_with_const_scale<2>(input, timezone_aware, offset_cache);
+            }
+        }
+    }
+
+    ColumnViewer<TIMESTAMP_TYPE> timestamp_viewer(columns[0]);
+    ColumnBuilder<TYPE_DATETIME> result(size);
 
     if (conv_ctx->scale_is_const) {
         auto conversion_func = conv_ctx->active_conversion_func;

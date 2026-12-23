@@ -34,7 +34,8 @@ struct HistogramHllNdvState {
 
 template <LogicalType LT, typename T = RunTimeCppType<LT>>
 class HistogramHllNdvAggregateFunction final
-        : public AggregateFunctionBatchHelper<HistogramHllNdvState<LT>, HistogramHllNdvAggregateFunction<LT, T>> {
+        : public UnaryAggregateFunctionBatchHelper<LT, HistogramHllNdvState<LT>,
+                                                   HistogramHllNdvAggregateFunction<LT, T>> {
 public:
     using ColumnType = RunTimeColumnType<LT>;
 
@@ -72,8 +73,7 @@ public:
         state_impl.hlls.clear();
     }
 
-    void update(FunctionContext* ctx, const Column** columns, AggDataPtr __restrict state,
-                size_t row_num) const override {
+    void update_value(FunctionContext* ctx, const Column** columns, AggDataPtr __restrict state, const auto& v) const {
         auto& state_impl = this->data(state);
         if (!state_impl.initialized) {
             create_impl(ctx, state_impl);
@@ -82,7 +82,6 @@ public:
         auto& buckets = this->data(state).buckets;
         auto bucket_it{buckets.end()};
 
-        const auto v = GetContainer<LT>::get_data(columns[0], row_num);
         bucket_it = std::upper_bound(buckets.begin(), buckets.end(), v, [](auto& value, Bucket<LT>& bucket) {
             return bucket.is_less_equal_to_upper(value);
         });

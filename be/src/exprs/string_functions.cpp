@@ -39,11 +39,13 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 
 #include "base/container/raw_container.h"
 #include "base/crypto/blake3_hash.h"
 #include "base/crypto/sm3.h"
+#include "base/string/string_search.hpp"
 #include "base/string/utf8.h"
 #include "base/string/utf8_encoding.h"
 #include "base/types/int128.h"
@@ -118,12 +120,14 @@ template <bool off_is_negative, bool allow_out_of_left_bound, typename EmptyOp, 
 static inline void ascii_substr_per_slice(Slice* s, int off, int len, EmptyOp empty_op, NonEmptyOp non_empty_op,
                                           Args&&... args) {
     const char* begin = s->data;
-    auto from_pos = off;
+    // Positions are 64-bit: a string may be 2 GiB or longer, past what int off and len can reach.
+    const auto size = static_cast<int64_t>(s->size);
+    int64_t from_pos = off;
     if constexpr (off_is_negative) {
         // negative offset, count bytes from right side;
-        from_pos = from_pos + s->size;
+        from_pos = from_pos + size;
         if constexpr (allow_out_of_left_bound) {
-            from_pos = std::max(0, from_pos);
+            from_pos = std::max<int64_t>(0, from_pos);
         }
         if (UNLIKELY(from_pos < 0)) {
             empty_op(std::forward<Args>(args)...);
@@ -131,15 +135,15 @@ static inline void ascii_substr_per_slice(Slice* s, int off, int len, EmptyOp em
         }
     } else {
         from_pos -= 1;
-        if (UNLIKELY(from_pos >= s->size)) {
+        if (UNLIKELY(from_pos >= size)) {
             empty_op(std::forward<Args>(args)...);
             return;
         }
     }
     // set end to s.size when end exceeds the string tail.
-    auto to_pos = from_pos + len;
-    if (to_pos < 0 || to_pos > s->size) {
-        to_pos = s->size;
+    int64_t to_pos = from_pos + len;
+    if (to_pos < 0 || to_pos > size) {
+        to_pos = size;
     }
     // In GCC 7.3, inserting uint8_t* iterator into std::vector<uint8_t> is +65% faster than
     // other iterators, such as char*, int8_t* and default(no type casting);
@@ -273,19 +277,47 @@ static inline void binary_column_non_empty_op_fast(uint8_t* begin, uint8_t* end,
     offsets[i + 1] = static_cast<OffsetValue>(bytes->size());
 }
 
+// max_bytes bounds the size of the result. When it is within the initial reservation limit, the bytes are sized for it
+// once and each result is copied in through a pointer: appending it with bytes->insert() costs a call that is not
+// inlined, for every row.
 template <bool off_is_negative, bool allow_out_of_left_bound>
-static inline void ascii_substr(const BinaryColumn* src, Bytes* bytes, Offsets* offsets, int off, int len) {
+static inline void ascii_substr(const BinaryColumn* src, Bytes* bytes, Offsets* offsets, int off, int len,
+                                size_t max_bytes) {
     const auto size = src->size();
+    if (UNLIKELY(max_bytes > STRING_FUNCTION_INITIAL_RESERVE_LIMIT)) {
+        offsets->visit_storage([&](auto& dst_offsets) {
+            using DstOffset = typename std::decay_t<decltype(dst_offsets)>::value_type;
+            auto* __restrict dst_offset_data = dst_offsets.data();
+            for (size_t i = 0; i < size; ++i) {
+                auto s = src->get_slice(i);
+                ascii_substr_per_slice<off_is_negative, allow_out_of_left_bound>(
+                        &s, off, len, binary_column_empty_op_fast<DstOffset>,
+                        binary_column_non_empty_op_fast<DstOffset>, bytes, dst_offset_data, i);
+            }
+        });
+        return;
+    }
+    const size_t start = bytes->size();
+    bytes->resize(start + max_bytes);
+    uint8_t* const data = bytes->data();
+    uint8_t* out = data + start;
     offsets->visit_storage([&](auto& dst_offsets) {
         using DstOffset = typename std::decay_t<decltype(dst_offsets)>::value_type;
         auto* __restrict dst_offset_data = dst_offsets.data();
         for (size_t i = 0; i < size; ++i) {
             auto s = src->get_slice(i);
             ascii_substr_per_slice<off_is_negative, allow_out_of_left_bound>(
-                    &s, off, len, binary_column_empty_op_fast<DstOffset>, binary_column_non_empty_op_fast<DstOffset>,
-                    bytes, dst_offset_data, i);
+                    &s, off, len, [&]() { dst_offset_data[i + 1] = static_cast<DstOffset>(out - data); },
+                    [&](uint8_t* begin, uint8_t* end) {
+                        const size_t n = end - begin;
+                        strings::memcpy_inlined(out, begin, n);
+                        out += n;
+                        dst_offset_data[i + 1] = static_cast<DstOffset>(out - data);
+                    });
         }
     });
+    DCHECK_LE(static_cast<size_t>(out - data), start + max_bytes);
+    bytes->resize(out - data);
 }
 
 static inline void utf8_substr_from_left(const BinaryColumn* src, Bytes* bytes, Offsets* offsets, int off, int len) {
@@ -361,8 +393,9 @@ Status StringFunctions::left_or_right_prepare(FunctionContext* context, Function
     if (scope != FunctionContext::FRAGMENT_LOCAL) {
         return Status::OK();
     }
-    // const null case is handled by non_const implementation.
-    if (!context->is_notnull_constant_column(0) || !context->is_notnull_constant_column(1)) {
+    // Only the length has to be constant: the string may be any column. A constant NULL length is handled by the
+    // non_const implementation.
+    if (!context->is_notnull_constant_column(1)) {
         return Status::OK();
     }
 
@@ -488,11 +521,11 @@ ColumnPtr substr_const_not_null(const Columns& columns, const BinaryColumn* src,
         if (off > 0) {
             // off_is_negative=false
             // allow_out_of_left_bound=false
-            ascii_substr<false, false>(src, &bytes, &offsets, off, len);
+            ascii_substr<false, false>(src, &bytes, &offsets, off, len, reserved);
         } else {
             // off_is_negative=true
             // allow_out_of_left_bound=false
-            ascii_substr<true, false>(src, &bytes, &offsets, off, len);
+            ascii_substr<true, false>(src, &bytes, &offsets, off, len, reserved);
         }
     } else {
         if (off > 0) {
@@ -533,7 +566,7 @@ ColumnPtr right_const_not_null(const Columns& columns, const BinaryColumn* src, 
     if (is_ascii) {
         // off_is_negative=true, off=-len
         // allow_out_of_left_bound=true
-        ascii_substr<true, true>(src, &bytes, &offsets, -len, len);
+        ascii_substr<true, true>(src, &bytes, &offsets, -len, len, reserved);
     } else {
         // allow_out_of_left_bound=true
         utf8_substr_from_right<true>(src, &bytes, &offsets, len, len);
@@ -3104,12 +3137,13 @@ static inline ColumnPtr concat_const_not_null(Columns const& columns, const Bina
     auto& tail = state->tail;
     const auto tail_begin = (uint8_t*)tail.data();
     const auto tail_size = tail.size();
+    const size_t max_length = get_olap_string_max_length();
     size_t dst_off = 0;
     // first pass: compute offsets and nulls
     for (int i = 0; i < num_rows; ++i) {
         auto s = src->get_slice(i);
         const auto dst_slice_size = s.size + tail_size;
-        if (LIKELY(dst_slice_size <= get_olap_string_max_length())) {
+        if (LIKELY(dst_slice_size <= max_length)) {
             dst_off += dst_slice_size;
             dst_offsets.set(i + 1, dst_off);
         } else {
@@ -3127,7 +3161,7 @@ static inline ColumnPtr concat_const_not_null(Columns const& columns, const Bina
     for (int i = 0; i < num_rows; ++i) {
         auto s = src->get_slice(i);
         const auto dst_slice_size = s.size + tail_size;
-        if (LIKELY(dst_slice_size <= get_olap_string_max_length())) {
+        if (LIKELY(dst_slice_size <= max_length)) {
             strings::memcpy_inlined(dst_begin + dst_off, s.data, s.size);
             dst_off += s.size;
             strings::memcpy_inlined(dst_begin + dst_off, tail_begin, tail_size);
@@ -4888,39 +4922,56 @@ Status StringFunctions::replace_close(FunctionContext* context, FunctionContext:
     return Status::OK();
 }
 
-static void replace_all(std::string& str, const std::string& ptn, const std::string& rpl) {
-    if (ptn.empty()) {
-        return;
+// Appends `str` to `dst`, replacing every occurrence of `ptn` with `rpl`. `first` is the
+// offset of the first occurrence, which the caller has already located.
+//
+// The scan runs left to right over the source and never looks back into what it has
+// emitted, which matches the semantics of an in-place replace loop that skips over each
+// text it just inserted. Building the result instead of editing it in place keeps the
+// cost linear in the input length: an in-place std::string::replace has to shift the
+// whole unmatched tail on every match whenever `rpl` and `ptn` differ in length, so a
+// string with many matches used to cost O(length * matches).
+static void append_replaced(std::string* dst, std::string_view str, size_t first, std::string_view ptn,
+                            std::string_view rpl) {
+    size_t pos = 0;
+    for (size_t found = first; found != std::string_view::npos; found = str.find(ptn, pos)) {
+        dst->append(str, pos, found - pos);
+        dst->append(rpl);
+        pos = found + ptn.size();
     }
-
-    for (auto found = str.find(ptn); found != std::string::npos; found = str.find(ptn, found + rpl.length())) {
-        str.replace(found, ptn.length(), rpl);
-    }
+    dst->append(str, pos, str.size() - pos);
 }
 
 StatusOr<ColumnPtr> StringFunctions::replace(FunctionContext* context, const Columns& columns) {
+    // The early returns below hand back a copy of arg0, never arg0 itself: arg0 may be a column of the input chunk,
+    // and callers wrap the result in a NullableColumn or filter it in place, which would change that column too.
     const ColumnPtr& arg0 = columns[0];
     if (arg0->only_null()) {
-        return arg0;
+        return arg0->clone();
     }
 
     const auto state =
             reinterpret_cast<const ReplaceState*>(context->get_function_state(FunctionContext::FRAGMENT_LOCAL));
-    if (state->const_pattern && state->pattern.empty()) {
-        return arg0;
-    }
-
     // NOTE: ColumnView's size is not equal to input column's size, use input column instead.
     const auto num_rows = arg0->size();
-    const auto str_viewer = ColumnViewer<TYPE_VARCHAR>(arg0);
     if (state->only_null) {
         return ColumnHelper::create_const_null_column(num_rows);
     }
+
+    // An empty constant pattern matches nothing, so the input is the result as long as no replacement is NULL:
+    // a NULL replacement makes its row NULL, which the loop below handles.
+    if (state->const_pattern && state->pattern.empty() && !columns[2]->has_null()) {
+        return arg0->clone();
+    }
+
+    const auto str_viewer = ColumnViewer<TYPE_VARCHAR>(arg0);
 
     const auto ptn_viewer = ColumnViewer<TYPE_VARCHAR>(columns[1]);
     const auto rpl_viewer = ColumnViewer<TYPE_VARCHAR>(columns[2]);
 
     ColumnBuilder<TYPE_VARCHAR> result(num_rows);
+    // Reused across rows so that rows containing a match do not each allocate a buffer.
+    std::string buffer;
     for (int row = 0; row < num_rows; ++row) {
         if (str_viewer.is_null(row) || (!state->const_pattern && ptn_viewer.is_null(row)) ||
             (!state->const_repl && rpl_viewer.is_null(row))) {
@@ -4929,15 +4980,21 @@ StatusOr<ColumnPtr> StringFunctions::replace(FunctionContext* context, const Col
         }
 
         const auto str_slice = str_viewer.value(row);
-        if (str_slice.empty()) {
+        const auto ptn_slice = state->const_pattern ? Slice(state->pattern) : ptn_viewer.value(row);
+        const std::string_view str(str_slice.data, str_slice.size);
+        const std::string_view ptn(ptn_slice.data, ptn_slice.size);
+
+        // An empty pattern matches nothing, mirroring the constant-pattern short circuit above.
+        const size_t first = ptn.empty() ? std::string_view::npos : str.find(ptn);
+        if (first == std::string_view::npos) {
             result.append(str_slice);
             continue;
         }
 
-        std::string str = str_slice.to_string();
-        replace_all(str, state->const_pattern ? state->pattern : ptn_viewer.value(row).to_string(),
-                    state->const_repl ? state->repl : rpl_viewer.value(row).to_string());
-        result.append(Slice(str.data(), str.size()));
+        const auto rpl_slice = state->const_repl ? Slice(state->repl) : rpl_viewer.value(row);
+        buffer.clear();
+        append_replaced(&buffer, str, first, ptn, std::string_view(rpl_slice.data, rpl_slice.size));
+        result.append(Slice(buffer.data(), buffer.size()));
     }
 
     return result.build(ColumnHelper::is_all_const(columns));

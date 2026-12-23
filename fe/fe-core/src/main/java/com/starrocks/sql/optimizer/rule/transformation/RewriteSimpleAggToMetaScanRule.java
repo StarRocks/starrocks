@@ -57,6 +57,7 @@ import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.Type;
 import com.starrocks.type.VarcharType;
+import org.apache.commons.collections4.CollectionUtils;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -248,12 +249,11 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
             return false;
         }
         if (table.isRangeDistribution()) {
-            boolean hasCountStar = aggregationOperator.getAggregations().values().stream().anyMatch(aggregator -> {
-                AggregateFunction aggregateFunction = (AggregateFunction) aggregator.getFunction();
-                return aggregateFunction.functionName().equals(FunctionSet.COUNT) && aggregator.getUsedColumns().isEmpty();
-            });
-            // range distribution table may not have accurate row count statistics, which can lead to incorrect COUNT(*)
-            if (hasCountStar) {
+            // After a tablet split, several tablets can reference the same segment and own different key ranges of it.
+            // Segment metadata covers the whole segment, so it cannot answer COUNT, nor MIN/MAX of some of the tablets.
+            boolean hasCount = aggregationOperator.getAggregations().values().stream()
+                    .anyMatch(aggregator -> aggregator.getFnName().equals(FunctionSet.COUNT));
+            if (hasCount || CollectionUtils.isNotEmpty(scanOperator.getHintsTabletIds())) {
                 return false;
             }
         }
@@ -460,7 +460,6 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
         }
 
         aggregationOperator.getGroupingKeys().forEach(c -> constantMap.put(c, c));
-        LogicalProjectOperator project = new LogicalProjectOperator(constantMap);
 
         if (constantMap.size() == aggregationOperator.getAggregations().size()) {
             // all aggregations can be replaced
@@ -468,10 +467,13 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
             ColumnRefOperator dummy = factory.create("dummy", IntegerType.BIGINT, true);
             LogicalValuesOperator row = new LogicalValuesOperator(List.of(dummy),
                     List.of(List.of(ConstantOperator.createExampleValueByType(IntegerType.BIGINT))));
-            return Optional.of(OptExpression.create(project, OptExpression.create(row)));
+            return Optional.of(OptExpression.create(new LogicalProjectOperator(constantMap), OptExpression.create(row)));
         }
 
-        // some aggregations can be replaced, but not all
+        // some aggregations can be replaced, but not all: the project above the remaining aggregation must still
+        // output the aggregations it keeps, a sort or window above may read them
+        newAggCalls.keySet().forEach(c -> constantMap.put(c, c));
+        LogicalProjectOperator project = new LogicalProjectOperator(constantMap);
         LogicalAggregationOperator newAgg = LogicalAggregationOperator.builder()
                 .withOperator(aggregationOperator)
                 .setAggregations(newAggCalls)

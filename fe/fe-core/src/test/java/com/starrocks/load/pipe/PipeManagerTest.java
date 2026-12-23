@@ -56,9 +56,11 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.service.ExecuteEnv;
 import com.starrocks.service.FrontendServiceImpl;
+import com.starrocks.sql.analyzer.AstToSQLBuilder;
 import com.starrocks.sql.analyzer.Authorizer;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.BrokerDesc;
+import com.starrocks.sql.ast.InsertStmt;
 import com.starrocks.sql.ast.pipe.AlterPipeClauseRetry;
 import com.starrocks.sql.ast.pipe.AlterPipeStmt;
 import com.starrocks.sql.ast.pipe.CreatePipeStmt;
@@ -1370,6 +1372,13 @@ public class PipeManagerTest {
                         "{\"loadedFiles\":0,\"loadedBytes\":0,\"loadingFiles\":0}", null),
                 resultShowByNameEqual.getResultRows().get(0).subList(2, resultShowByNameEqual.numColumns() - 1));
 
+        // order by a column that is NULL for both pipes
+        for (String order : List.of("", " desc")) {
+            ShowPipeStmt orderByNull = (ShowPipeStmt) UtFrameUtils.parseStmtWithNewParser(
+                    "show pipes where name like 'show%' order by last_error" + order, ctx);
+            Assertions.assertEquals(2, ShowExecutor.execute(orderByNull, ctx).getResultRows().size());
+        }
+
         // desc
         sql = "desc pipe show_1";
         DescPipeStmt descPipeStmt = (DescPipeStmt) UtFrameUtils.parseStmtWithNewParser(sql, ctx);
@@ -1540,6 +1549,30 @@ public class PipeManagerTest {
                 " as insert into tbl1 select * from files('path'='fake://pipe', 'format'='parquet')");
         pipe = getPipe(pipeName);
         Assertions.assertEquals(ImmutableMap.of(), pipe.getTaskProperties());
+    }
+
+    @Test
+    public void testInsertSqlKeepsInsertProperties() throws Exception {
+        mockRepoExecutor();
+        starRocksAssert.withTable("create table tbl_pk (col_int int, col_string string) primary key(col_int) " +
+                "distributed by hash(col_int) properties('replication_num'='1')");
+        String pipeName = "p_insert_properties";
+        createPipe("create pipe p_insert_properties as insert into tbl_pk " +
+                "properties('merge_condition'='col_string', 'max_filter_ratio'='0.1') " +
+                "select * from files('path'='fake://pipe', 'format'='parquet')");
+        Pipe pipe = getPipe(pipeName);
+        FilePipePiece piece = new FilePipePiece();
+        piece.addFile(new PipeFileRecord(pipe.getId(), "a.parquet", "v1", 1));
+
+        // every task runs with the INSERT PROPERTIES of the pipe, otherwise merge_condition is silently ignored
+        String sql = FilePipeSource.buildInsertSql(pipe, piece, "insert_label");
+        InsertStmt insert = (InsertStmt) SqlParser.parse(sql, new SessionVariable()).get(0);
+        Assertions.assertEquals("col_string", insert.getMergingCondition(), sql);
+        Assertions.assertEquals("0.1", insert.getProperties().get("max_filter_ratio"), sql);
+
+        // SQL rebuilt for logs and profiles still leaves them out
+        Assertions.assertFalse(AstToSQLBuilder.toSQL(insert).contains("PROPERTIES"));
+        dropPipe(pipeName);
     }
 
     @Test

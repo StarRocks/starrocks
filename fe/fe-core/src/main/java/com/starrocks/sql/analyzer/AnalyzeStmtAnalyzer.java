@@ -48,6 +48,7 @@ import com.starrocks.sql.optimizer.OptimizerFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.parser.NodePosition;
+import com.starrocks.statistic.ExternalFullStatisticsCollectJob;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.statistic.StatsConstants;
 import com.starrocks.statistic.columns.ColumnUsage;
@@ -97,6 +98,7 @@ public class AnalyzeStmtAnalyzer {
             StatsConstants.EXTERNAL_ANALYZE_SCAN_BYTES_CAP,
             StatsConstants.EXTERNAL_ANALYZE_SCAN_FILES_CAP,
             StatsConstants.EXTERNAL_ANALYZE_SCAN_ROWS_CAP,
+            StatsConstants.EXTERNAL_HISTOGRAM_WEIGHTED_SAMPLE,
 
             //Deprecated , just not throw exception
             StatsConstants.PRO_SAMPLE_RATIO,
@@ -123,10 +125,74 @@ public class AnalyzeStmtAnalyzer {
     private static final List<String> EXTERNAL_ONLY_PROPERTIES = Lists.newArrayList(
             StatsConstants.EXTERNAL_ANALYZE_SCAN_BYTES_CAP,
             StatsConstants.EXTERNAL_ANALYZE_SCAN_FILES_CAP,
-            StatsConstants.EXTERNAL_ANALYZE_SCAN_ROWS_CAP);
+            StatsConstants.EXTERNAL_ANALYZE_SCAN_ROWS_CAP,
+            StatsConstants.EXTERNAL_HISTOGRAM_WEIGHTED_SAMPLE);
+
+    /**
+     * Fills {@link StatsConstants#HISTOGRAM_SAMPLE_RATIO} for a histogram collection on {@code table}: the configured
+     * (or user-supplied) ratio, raised so the sample holds at least {@link Config#statistic_sample_collect_rows} rows
+     * and lowered so it holds at most {@link Config#histogram_max_sample_row_count}. Shared by ANALYZE ... UPDATE
+     * HISTOGRAM and the query-triggered external histogram collection, so both sample the same way.
+     */
+    public static void resolveHistogramSampleRatio(ConnectContext session, TableName tableName, Table analyzeTable,
+                                                   Map<String, String> properties) {
+        double totalRows = 0;
+        if (analyzeTable.isNativeTableOrMaterializedView()) {
+            OlapTable analyzedOlapTable = (OlapTable) analyzeTable;
+            totalRows = analyzedOlapTable.getRowCount();
+        } else if (analyzeTable.metadataRowCountForSampling().isPresent()) {
+            // The row count the table's metadata gives (0 when it cannot tell, which keeps the configured or
+            // user-supplied ratio), no more than the rows cap lets the collection read.
+            totalRows = cappedByScanRowsCap(analyzeTable.metadataRowCountForSampling().getAsDouble(), properties);
+        } else {
+            List<String> partitionNames = GlobalStateMgr.getCurrentState().getMetadataMgr()
+                    .listPartitionNames(tableName.getCatalog(), tableName.getDb(),
+                            tableName.getTbl(), ConnectorMetadataRequestContext.DEFAULT);
+            List<PartitionKey> keys = new ArrayList<>();
+            try {
+                for (String partName : partitionNames) {
+                    List<String> values = toPartitionValues(partName);
+                    PartitionKey partitionKey = createPartitionKey(values, analyzeTable.getPartitionColumns(),
+                            analyzeTable);
+                    keys.add(partitionKey);
+                }
+            } catch (AnalysisException e) {
+                throw new SemanticException("can not get partition keys for table : %s.%s.%s, %s",
+                        tableName.getCatalog(), tableName.getDb(), tableName.getTbl(), e.getMessage());
+            }
+
+            Statistics tableStats = session.getGlobalStateMgr().getMetadataMgr().
+                    getTableStatistics(OptimizerFactory.initContext(session, new ColumnRefFactory()),
+                            tableName.getCatalog(), analyzeTable, Maps.newHashMap(), keys, null);
+            totalRows = tableStats.getOutputRowCount();
+        }
+        double sampleRows = totalRows *
+                Double.parseDouble(properties.get(StatsConstants.HISTOGRAM_SAMPLE_RATIO));
+        if (sampleRows < Config.statistic_sample_collect_rows && totalRows != 0) {
+            if (Config.statistic_sample_collect_rows > totalRows) {
+                properties.put(StatsConstants.HISTOGRAM_SAMPLE_RATIO, "1");
+            } else {
+                properties.put(StatsConstants.HISTOGRAM_SAMPLE_RATIO, String.valueOf(
+                        BigDecimal.valueOf(
+                                        (double) Config.statistic_sample_collect_rows / totalRows)
+                                .setScale(8, RoundingMode.HALF_UP).doubleValue()));
+            }
+        } else if (sampleRows > Config.histogram_max_sample_row_count) {
+            properties.put(StatsConstants.HISTOGRAM_SAMPLE_RATIO, String.valueOf(
+                    BigDecimal.valueOf((double) Config.histogram_max_sample_row_count /
+                                    (totalRows == 0L ? 1L : totalRows))
+                            .setScale(8, RoundingMode.HALF_UP).doubleValue()));
+        }
+    }
+
+    private static double cappedByScanRowsCap(double rows, Map<String, String> properties) {
+        long rowsCap = ExternalFullStatisticsCollectJob.resolveScanCap(properties,
+                StatsConstants.EXTERNAL_ANALYZE_SCAN_ROWS_CAP, Config.connector_table_analyze_scan_rows_cap, -1);
+        return rowsCap > 0 ? Math.min(rows, rowsCap) : rows;
+    }
 
     public static boolean isSupportedHistogramAnalyzeTableType(Table table) {
-        return table.isNativeTableOrMaterializedView() || table.isHiveTable();
+        return table.isNativeTableOrMaterializedView() || table.supportsHistogramStatistics();
     }
 
     static class AnalyzeStatementAnalyzerVisitor implements AstVisitorExtendInterface<Void, ConnectContext> {
@@ -459,6 +525,10 @@ public class AnalyzeStmtAnalyzer {
                     throw new SemanticException("Can't create histogram statistics on table type is %s",
                             analyzeTable.getType().name());
                 }
+                if (statement instanceof CreateAnalyzeJobStmt && !analyzeTable.supportsScheduledHistogramJob()) {
+                    throw new SemanticException("Can't create a scheduled histogram job on table type is %s, " +
+                            "use ANALYZE TABLE ... UPDATE HISTOGRAM", analyzeTable.getType().name());
+                }
                 // Explicitly-listed columns: reject unsupported types outright.
                 for (Expr column : columns) {
                     if (StatisticUtils.isUnsupportedHistogramColumnType(column.getType())) {
@@ -495,49 +565,7 @@ public class AnalyzeStmtAnalyzer {
                 properties.computeIfAbsent(StatsConstants.HISTOGRAM_COLLECT_BUCKET_NDV_MODE,
                         p -> String.valueOf(Config.histogram_collect_bucket_ndv_mode));
 
-                double totalRows = 0;
-                if (analyzeTable.isNativeTableOrMaterializedView()) {
-                    OlapTable analyzedOlapTable = (OlapTable) analyzeTable;
-                    totalRows = analyzedOlapTable.getRowCount();
-                } else {
-                    List<String> partitionNames = GlobalStateMgr.getCurrentState().getMetadataMgr()
-                            .listPartitionNames(tableName.getCatalog(), tableName.getDb(),
-                                    tableName.getTbl(), ConnectorMetadataRequestContext.DEFAULT);
-                    List<PartitionKey> keys = new ArrayList<>();
-                    try {
-                        for (String partName : partitionNames) {
-                            List<String> values = toPartitionValues(partName);
-                            PartitionKey partitionKey = createPartitionKey(values, analyzeTable.getPartitionColumns(),
-                                    analyzeTable);
-                            keys.add(partitionKey);
-                        }
-                    } catch (AnalysisException e) {
-                        throw new SemanticException("can not get partition keys for table : %s.%s.%s, %s",
-                                tableName.getCatalog(), tableName.getDb(), tableName.getTbl(), e.getMessage());
-                    }
-
-                    Statistics tableStats = session.getGlobalStateMgr().getMetadataMgr().
-                            getTableStatistics(OptimizerFactory.initContext(session, new ColumnRefFactory()),
-                                    tableName.getCatalog(), analyzeTable, Maps.newHashMap(), keys, null);
-                    totalRows = tableStats.getOutputRowCount();
-                }
-                double sampleRows = totalRows *
-                        Double.parseDouble(properties.get(StatsConstants.HISTOGRAM_SAMPLE_RATIO));
-                if (sampleRows < Config.statistic_sample_collect_rows && totalRows != 0) {
-                    if (Config.statistic_sample_collect_rows > totalRows) {
-                        properties.put(StatsConstants.HISTOGRAM_SAMPLE_RATIO, "1");
-                    } else {
-                        properties.put(StatsConstants.HISTOGRAM_SAMPLE_RATIO, String.valueOf(
-                                BigDecimal.valueOf(
-                                                (double) Config.statistic_sample_collect_rows / totalRows)
-                                        .setScale(8, RoundingMode.HALF_UP).doubleValue()));
-                    }
-                } else if (sampleRows > Config.histogram_max_sample_row_count) {
-                    properties.put(StatsConstants.HISTOGRAM_SAMPLE_RATIO, String.valueOf(
-                            BigDecimal.valueOf((double) Config.histogram_max_sample_row_count /
-                                            (totalRows == 0L ? 1L : totalRows))
-                                    .setScale(8, RoundingMode.HALF_UP).doubleValue()));
-                }
+                resolveHistogramSampleRatio(session, tableName, analyzeTable, properties);
             }
         }
 

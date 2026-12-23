@@ -97,31 +97,34 @@ download_func() {
     fi
 
 
+    if [ -r "$DESC_DIR/$FILENAME" ]; then
+        if md5sum_func "$FILENAME" "$DESC_DIR" "$MD5SUM"; then
+            echo "Archive $FILENAME already exist."
+            return 1
+        fi
+        echo "Archive $FILENAME will be removed and download again."
+        rm -f "$DESC_DIR/$FILENAME"
+    fi
+
+    local part_file="$DESC_DIR/$FILENAME.part"
+    rm -f "$part_file"
+
     SUCCESS=0
     for attemp in 1 2; do
-        if [ -r "$DESC_DIR/$FILENAME" ]; then
-            if md5sum_func $FILENAME $DESC_DIR $MD5SUM; then
-                echo "Archive $FILENAME already exist."
+        echo "Downloading $FILENAME from $DOWNLOAD_URL to $DESC_DIR"
+        wget --progress=dot:mega --tries=5 --waitretry=5 --connect-timeout=30 --read-timeout=60 "$DOWNLOAD_URL" -O "$part_file"
+        if [ "$?"x == "0"x ]; then
+            if md5sum_func "$FILENAME.part" "$DESC_DIR" "$MD5SUM"; then
+                mv -f "$part_file" "$DESC_DIR/$FILENAME"
                 SUCCESS=1
+                echo "Success to download $FILENAME"
                 break;
             fi
             echo "Archive $FILENAME will be removed and download again."
-            rm -f "$DESC_DIR/$FILENAME"
         else
-            echo "Downloading $FILENAME from $DOWNLOAD_URL to $DESC_DIR"
-            wget --progress=dot:mega --tries=3 $DOWNLOAD_URL -O $DESC_DIR/$FILENAME
-            if [ "$?"x == "0"x ]; then
-                if md5sum_func $FILENAME $DESC_DIR $MD5SUM; then
-                    SUCCESS=1
-                    echo "Success to download $FILENAME"
-                    break;
-                fi
-                echo "Archive $FILENAME will be removed and download again."
-                rm -f "$DESC_DIR/$FILENAME"
-            else
-                echo "Failed to download $FILENAME. attemp: $attemp"
-            fi
+            echo "Failed to download $FILENAME. attemp: $attemp"
         fi
+        rm -f "$part_file"
     done
 
     if [ $SUCCESS -ne 1 ]; then
@@ -454,20 +457,6 @@ apply_patch() {
 # glog patch
 if [[ -d $TP_SOURCE_DIR/$GLOG_SOURCE ]] ; then
     cd $TP_SOURCE_DIR/$GLOG_SOURCE
-    if [ ! -f $PATCHED_MARK ] && [ $GLOG_SOURCE == "glog-0.3.3" ]; then
-        apply_patch -p1 $TP_PATCH_DIR/glog-0.3.3-vlog-double-lock-bug.patch
-        apply_patch -p1 $TP_PATCH_DIR/glog-0.3.3-for-starrocks2.patch
-        apply_patch -p1 $TP_PATCH_DIR/glog-0.3.3-remove-unwind-dependency.patch
-        # patch Makefile.am to make autoreconf work
-        apply_patch -p0 $TP_PATCH_DIR/glog-0.3.3-makefile.patch
-        touch $PATCHED_MARK
-    fi
-    if [ ! -f $PATCHED_MARK ] && [ $GLOG_SOURCE == "glog-0.4.0" ]; then
-        apply_patch -p1 $TP_PATCH_DIR/glog-0.4.0-for-starrocks2.patch
-        apply_patch -p1 $TP_PATCH_DIR/glog-0.4.0-remove-unwind-dependency.patch
-        apply_patch -p1 $TP_PATCH_DIR/glog-0.4.0-add-handler-after-output-log.patch
-        touch $PATCHED_MARK
-    fi
     if [ ! -f $PATCHED_MARK ] && [ $GLOG_SOURCE == "glog-0.7.1" ]; then
         apply_patch -p1 $TP_PATCH_DIR/glog-0.7.1.patch
         apply_patch -p1 $TP_PATCH_DIR/glog-0.7.1-add-handler-after-output-log.patch
@@ -523,15 +512,6 @@ if [[ -d $TP_SOURCE_DIR/$LIBEVENT_SOURCE ]] ; then
     echo "Finished patching $LIBEVENT_SOURCE"
 fi
 
-# thrift patch
-# cd $TP_SOURCE_DIR/$THRIFT_SOURCE
-# if [ ! -f $PATCHED_MARK ]; then
-#     patch -p0 < $TP_PATCH_DIR/thrift-0.9.3-aclocal.patch
-#     touch $PATCHED_MARK
-# fi
-# cd -
-# echo "Finished patching $THRIFT_SOURCE"
-
 if [[ -d $TP_SOURCE_DIR/$ROCKSDB_SOURCE ]] ; then
     cd $TP_SOURCE_DIR/$ROCKSDB_SOURCE
     if [ ! -f $PATCHED_MARK ] && [ $ROCKSDB_SOURCE == "rocksdb-6.22.1" ]; then
@@ -544,25 +524,13 @@ if [[ -d $TP_SOURCE_DIR/$ROCKSDB_SOURCE ]] ; then
     echo "Finished patching $ROCKSDB_SOURCE"
 fi
 
-# brpc patch to disable shared library
+# brpc patch
 if [[ -d $TP_SOURCE_DIR/$BRPC_SOURCE ]] ; then
     cd $TP_SOURCE_DIR/$BRPC_SOURCE
-    if [ ! -f $PATCHED_MARK ] && [ $BRPC_SOURCE == "brpc-0.9.5" ]; then
-        apply_patch -p1 $TP_PATCH_DIR/brpc-0.9.5.patch
-        touch $PATCHED_MARK
-    fi
-    if [ ! -f $PATCHED_MARK ] && [ $BRPC_SOURCE == "brpc-0.9.7" ]; then
-        apply_patch -p1 $TP_PATCH_DIR/brpc-0.9.7.patch
-        touch $PATCHED_MARK
-    fi
-    if [ ! -f $PATCHED_MARK ] && [ $BRPC_SOURCE == "brpc-1.3.0" ]; then
-        apply_patch -p1 $TP_PATCH_DIR/brpc-1.3.0.patch
-        apply_patch -p1 $TP_PATCH_DIR/brpc-1.3.0-CVE-2023-31039.patch
-        apply_patch -p1 $TP_PATCH_DIR/brpc-1.3.0-2479.patch
-        touch $PATCHED_MARK
-    fi
-    if [ ! -f $PATCHED_MARK ] && [ $BRPC_SOURCE == "brpc-1.9.0" ]; then
-        apply_patch $TP_PATCH_DIR/brpc-1.9.0.patch
+    if [ ! -f $PATCHED_MARK ] && [ $BRPC_SOURCE == "brpc-1.18.0" ]; then
+        # ServerSSLOptions::ecdhe_curve_name takes a TLS group list, for the hybrid post-quantum groups, and
+        # ServerSSLOptions::ciphersuites sets the TLS 1.3 cipher suites
+        apply_patch -p1 $TP_PATCH_DIR/brpc-1.18.0-ssl-groups-and-ciphersuites.patch
         touch $PATCHED_MARK
     fi
     cd -
@@ -595,17 +563,6 @@ if [[ -d $TP_SOURCE_DIR/$RYU_SOURCE ]] ; then
     echo "Finished patching $RYU_SOURCE"
 fi
 
-# patch protobuf-3.5.1
-if [[ -d $TP_SOURCE_DIR/$PROTOBUF_SOURCE ]] ; then
-    cd $TP_SOURCE_DIR/$PROTOBUF_SOURCE
-    if [ ! -f $PATCHED_MARK ] && [ $PROTOBUF_SOURCE == "protobuf-3.5.1" ]; then
-        apply_patch -p1 $TP_PATCH_DIR/protobuf-3.5.1.patch
-        touch $PATCHED_MARK
-    fi
-    cd -
-    echo "Finished patching $PROTOBUF_SOURCE"
-fi
-
 # patch tcmalloc_hook
 if [[ -d $TP_SOURCE_DIR/$GPERFTOOLS_SOURCE ]] ; then
     cd $TP_SOURCE_DIR/$GPERFTOOLS_SOURCE
@@ -629,17 +586,6 @@ if [[ -d $TP_SOURCE_DIR/$LIBRDKAFKA_SOURCE ]] ; then
     echo "Finished patching $LIBRDKAFKA_SOURCE"
 fi
 
-# patch roaring-bitmap
-if [[ -d $TP_SOURCE_DIR/$CROARINGBITMAP_SOURCE ]] ; then
-    cd $TP_SOURCE_DIR/$CROARINGBITMAP_SOURCE
-    if [ ! -f $PATCHED_MARK ] && [ $CROARINGBITMAP_SOURCE = "CRoaring-0.2.60" ]; then
-        apply_patch -p1 $TP_PATCH_DIR/roaring-bitmap-patch-v0.2.60.patch
-        touch $PATCHED_MARK
-    fi
-    cd -
-    echo "Finished patching $CROARINGBITMAP_SOURCE"
-fi
-
 # patch pulsar
 if [[ -d $TP_SOURCE_DIR/$PULSAR_SOURCE ]] ; then
     cd $TP_SOURCE_DIR/$PULSAR_SOURCE
@@ -651,14 +597,9 @@ if [[ -d $TP_SOURCE_DIR/$PULSAR_SOURCE ]] ; then
     echo "Finished patching $PULSAR_SOURCE"
 fi
 
-# patch mariadb-connector-c-3.2.5
+# patch mariadb-connector-c
 if [[ -d $TP_SOURCE_DIR/$MARIADB_SOURCE ]] ; then
     cd $TP_SOURCE_DIR/$MARIADB_SOURCE
-    if [ ! -f $PATCHED_MARK ] && [ $MARIADB_SOURCE = "mariadb-connector-c-3.2.5" ]; then
-        apply_patch -p0 $TP_PATCH_DIR/mariadb-connector-c-3.2.5-for-starrocks-static-link.patch
-        touch $PATCHED_MARK
-        echo "Finished patching $MARIADB_SOURCE"
-    fi
     if [ ! -f $PATCHED_MARK ] && [ $MARIADB_SOURCE = "mariadb-connector-c-3.1.14" ]; then
         apply_patch -p1 $TP_PATCH_DIR/mariadb-connector-c-3.1.14-gcc14.patch
         touch $PATCHED_MARK
@@ -683,6 +624,7 @@ if [[ -d $TP_SOURCE_DIR/$AWS_SDK_CPP_SOURCE ]] ; then
         fi
         if [ ! -f $PATCHED_MARK ]; then
             apply_patch -p1 $TP_PATCH_DIR/aws-cpp-sdk-1.11.267-disable-chunked-upload.patch
+            apply_patch -p1 $TP_PATCH_DIR/aws-cpp-sdk-1.11.267-sts-web-identity-fips.patch
             touch $PATCHED_MARK
         fi
     fi
@@ -714,6 +656,16 @@ if [[ -d $TP_SOURCE_DIR/$JEMALLOC_SOURCE ]] ; then
     fi
     cd -
     echo "Finished patching $JEMALLOC_SOURCE"
+fi
+
+# patch CRoaring
+if [[ $CROARINGBITMAP_SOURCE == "CRoaring-4.2.1" && -d "$TP_SOURCE_DIR/$CROARINGBITMAP_SOURCE" ]]; then
+    cd "$TP_SOURCE_DIR/$CROARINGBITMAP_SOURCE"
+    if [[ ! -f $PATCHED_MARK.run_decode ]]; then
+        apply_patch -p1 "$TP_PATCH_DIR/roaring-bitmap-patch-v4.2.1.patch"
+        touch "$PATCHED_MARK.run_decode"
+    fi
+    cd -
 fi
 
 # patch streamvbyte
@@ -903,10 +855,6 @@ fi
 
 if [[ -d $TP_SOURCE_DIR/$BREAK_PAD_SOURCE ]] ; then
     cd $TP_SOURCE_DIR/$BREAK_PAD_SOURCE
-    if [ ! -f "$PATCHED_MARK" ] && [[ $BREAK_PAD_SOURCE == "breakpad-2022.07.12" ]] ; then
-        apply_patch -p1 "$TP_PATCH_DIR/breakpad-2022.07.12.patch"
-        touch "$PATCHED_MARK"
-    fi
     if [ ! -f "$PATCHED_MARK" ] && [[ $BREAK_PAD_SOURCE == "breakpad-2024.02.16" ]] ; then
         apply_patch -p1 "$TP_PATCH_DIR/breakpad-2024.02.16.patch"
         touch "$PATCHED_MARK"

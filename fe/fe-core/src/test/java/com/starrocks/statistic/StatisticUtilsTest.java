@@ -19,9 +19,11 @@ import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
+import com.starrocks.server.RunMode;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.plan.PlanTestBase;
 import com.starrocks.system.SystemInfoService;
+import com.starrocks.thrift.TStatisticData;
 import com.starrocks.type.BooleanType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.StructField;
@@ -29,6 +31,7 @@ import com.starrocks.type.StructType;
 import com.starrocks.type.Type;
 import com.starrocks.type.VarbinaryType;
 import com.starrocks.type.VarcharType;
+import com.starrocks.type.VariantType;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Mock;
 import mockit.MockUp;
@@ -37,7 +40,9 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 class StatisticUtilsTest extends PlanTestBase {
 
@@ -55,6 +60,30 @@ class StatisticUtilsTest extends PlanTestBase {
         }
         UtFrameUtils.addMockBackend(123);
         UtFrameUtils.addMockBackend(124);
+    }
+
+    @Test
+    public void testSummarizeNamesForLogIsBounded() {
+        Assertions.assertEquals("null", StatisticUtils.summarizeNamesForLog(null));
+        Assertions.assertEquals("0 []", StatisticUtils.summarizeNamesForLog(List.of()));
+        Assertions.assertEquals("2 [p0, p1]", StatisticUtils.summarizeNamesForLog(List.of("p0", "p1")));
+
+        List<String> many = new ArrayList<>();
+        for (int i = 0; i < 55_000; i++) {
+            many.add("par_col=" + i);
+        }
+        String summary = StatisticUtils.summarizeNamesForLog(many);
+        Assertions.assertTrue(summary.startsWith("55000 [par_col=0, par_col=1, "), summary);
+        Assertions.assertTrue(summary.endsWith("par_col=9, ...]"), summary);
+        Assertions.assertFalse(summary.contains("par_col=10"), summary);
+        Assertions.assertTrue(summary.length() < 200, summary);
+    }
+
+    @Test
+    public void testHistogramNeedsAGroupableColumn() {
+        // the most common values are grouped by the column
+        Assertions.assertTrue(StatisticUtils.isUnsupportedHistogramColumnType(VariantType.VARIANT));
+        Assertions.assertFalse(StatisticUtils.isUnsupportedHistogramColumnType(IntegerType.BIGINT));
     }
 
     @Test
@@ -128,6 +157,22 @@ class StatisticUtilsTest extends PlanTestBase {
         } finally {
             globalDefault.setEnableProfile(savedEnableProfile);
             globalDefault.setBigQueryProfileThreshold(savedBigQueryThresholdMs + "ms");
+        }
+    }
+
+    @Test
+    void buildConnectContextPreservesGlobalCollectParallelism() throws Exception {
+        SessionVariable globalDefault = com.starrocks.server.GlobalStateMgr.getCurrentState()
+                .getVariableMgr().getDefaultSessionVariable();
+        int savedParallelism = globalDefault.getStatisticCollectParallelism();
+        try {
+            globalDefault.setStatisticCollectParallelism(8);
+
+            ConnectContext ctx = StatisticUtils.buildConnectContext();
+            Assertions.assertEquals(8, ctx.getSessionVariable().getStatisticCollectParallelism(),
+                    "background statistics contexts must keep the effective configured parallelism");
+        } finally {
+            globalDefault.setStatisticCollectParallelism(savedParallelism);
         }
     }
 
@@ -328,6 +373,14 @@ class StatisticUtilsTest extends PlanTestBase {
     }
 
     @Test
+    void testBooleanStatisticCastToVarchar() {
+        // the most common values of a histogram are cast to VARCHAR: "1" / "0"
+        Assertions.assertEquals(1D, StatisticUtils.convertStatisticsToDouble(BooleanType.BOOLEAN, "1").get());
+        Assertions.assertEquals(0D, StatisticUtils.convertStatisticsToDouble(BooleanType.BOOLEAN, "0").get());
+        Assertions.assertEquals(1D, StatisticUtils.convertStatisticsToDouble(BooleanType.BOOLEAN, "true").get());
+    }
+
+    @Test
     void testFilterOnColumnWithoutStatisticType() throws Exception {
         Assertions.assertTrue(StatisticUtils.convertStatisticsToDouble(VarbinaryType.VARBINARY, "abc").isEmpty());
 
@@ -340,5 +393,123 @@ class StatisticUtilsTest extends PlanTestBase {
         } finally {
             starRocksAssert.dropTable("test.varbinary_filter");
         }
+    }
+
+    @Test
+    void testToStoredColumnName() {
+        int max = StatisticUtils.COLUMN_NAME_PK_MAX_BYTES;
+        Assertions.assertEquals("c1", StatisticUtils.toStoredColumnName("c1"));
+        Assertions.assertEquals("", StatisticUtils.toStoredColumnName(""));
+
+        String atLimit = "c".repeat(max);
+        Assertions.assertEquals(atLimit, StatisticUtils.toStoredColumnName(atLimit));
+
+        String overLimit = "c".repeat(max + 1);
+        String hashed = StatisticUtils.toStoredColumnName(overLimit);
+        Assertions.assertNotEquals(overLimit, hashed);
+        Assertions.assertTrue(hashed.startsWith(StatisticUtils.HASHED_COLUMN_NAME_PREFIX), hashed);
+        Assertions.assertEquals(StatisticUtils.HASHED_COLUMN_NAME_PREFIX.length() + 32, hashed.length());
+    }
+
+    @Test
+    void testToStoredHistogramColumnName() {
+        int max = StatisticUtils.HISTOGRAM_COLUMN_NAME_PK_MAX_BYTES;
+        Assertions.assertEquals("c1", StatisticUtils.toStoredHistogramColumnName("c1"));
+        Assertions.assertEquals("", StatisticUtils.toStoredHistogramColumnName(""));
+
+        String atLimit = "c".repeat(max);
+        Assertions.assertEquals(atLimit, StatisticUtils.toStoredHistogramColumnName(atLimit));
+
+        String overLimit = "c".repeat(max + 1);
+        String hashed = StatisticUtils.toStoredHistogramColumnName(overLimit);
+        Assertions.assertNotEquals(overLimit, hashed);
+        Assertions.assertTrue(hashed.startsWith(StatisticUtils.HASHED_COLUMN_NAME_PREFIX), hashed);
+        Assertions.assertEquals(StatisticUtils.HASHED_COLUMN_NAME_PREFIX.length() + 32, hashed.length());
+    }
+
+    @Test
+    void testToStoredPartitionName() {
+        int max = StatisticUtils.EXTERNAL_PARTITION_NAME_PK_MAX_BYTES;
+        Assertions.assertEquals("p=1", StatisticUtils.toStoredPartitionName("p=1"));
+
+        String atLimit = "p=" + "x".repeat(max - 2);
+        Assertions.assertEquals(atLimit, StatisticUtils.toStoredPartitionName(atLimit));
+
+        // a longer name is stored as its hash: 32 hex chars, no prefix
+        String overLimit = atLimit + "x";
+        String hashed = StatisticUtils.toStoredPartitionName(overLimit);
+        Assertions.assertTrue(hashed.matches("[0-9a-f]{32}"), hashed);
+        Assertions.assertEquals(hashed, StatisticUtils.toStoredPartitionName(overLimit));
+        Assertions.assertNotEquals(hashed, StatisticUtils.toStoredPartitionName(atLimit + "y"));
+
+        // counted in UTF-8 bytes, like the BE does
+        String multiByte = "p=" + "é".repeat(24);
+        Assertions.assertTrue(multiByte.length() <= max);
+        Assertions.assertTrue(StatisticUtils.toStoredPartitionName(multiByte).matches("[0-9a-f]{32}"));
+    }
+
+    @Test
+    void testToStoredExternalColumnName() {
+        int max = StatisticUtils.EXTERNAL_COLUMN_NAME_PK_MAX_BYTES;
+        Assertions.assertEquals("c1", StatisticUtils.toStoredExternalColumnName("c1"));
+
+        // a name that fits beside the longest partition name stored as it is
+        String atLimit = "c".repeat(max);
+        Assertions.assertEquals(atLimit, StatisticUtils.toStoredExternalColumnName(atLimit));
+
+        String overLimit = "c".repeat(max + 1);
+        String hashed = StatisticUtils.toStoredExternalColumnName(overLimit);
+        Assertions.assertTrue(hashed.startsWith(StatisticUtils.EXTERNAL_HASHED_COLUMN_NAME_PREFIX), hashed);
+        // the hash fits beside the longest partition name stored as it is
+        Assertions.assertTrue(hashed.length() <= max, hashed);
+        Assertions.assertEquals(92, StatisticUtils.EXTERNAL_PARTITION_NAME_PK_MAX_BYTES + max);
+
+        // a short name that looks like a hash does not share the long name's row
+        Assertions.assertNotEquals(hashed, StatisticUtils.toStoredExternalColumnName(hashed));
+        Assertions.assertEquals(StatisticUtils.EXTERNAL_HASHED_COLUMN_NAME_PREFIX.length() + 32, hashed.length());
+        // a real name that only starts with the prefix is stored as it is
+        String prefixed = StatisticUtils.EXTERNAL_HASHED_COLUMN_NAME_PREFIX + "c1";
+        Assertions.assertEquals(prefixed, StatisticUtils.toStoredExternalColumnName(prefixed));
+
+        TStatisticData row = new TStatisticData();
+        row.setColumnName(hashed);
+        TStatisticData other = new TStatisticData();
+        other.setColumnName("c1");
+        StatisticUtils.restoreExternalColumnNames(List.of(row, other), List.of(overLimit, "c1"));
+        Assertions.assertEquals(overLimit, row.getColumnName());
+        Assertions.assertEquals("c1", other.getColumnName());
+        Assertions.assertEquals(List.of("c1", hashed),
+                StatisticUtils.toStoredExternalColumnNames(List.of("c1", overLimit, overLimit)));
+    }
+
+    // A short name that looks like a stored hash must not share a row with the long name it was hashed from.
+    @Test
+    void testShortNameWithHashPrefixIsHashed() {
+        String longName = "c".repeat(StatisticUtils.COLUMN_NAME_PK_MAX_BYTES + 1);
+        String hashOfLong = StatisticUtils.toStoredColumnName(longName);
+
+        String hashOfLookalike = StatisticUtils.toStoredColumnName(hashOfLong);
+        Assertions.assertNotEquals(hashOfLong, hashOfLookalike);
+        Assertions.assertTrue(hashOfLookalike.startsWith(StatisticUtils.HASHED_COLUMN_NAME_PREFIX), hashOfLookalike);
+    }
+
+    // Shared-data stats tables are UNIQUE_KEYS without a key size limit, and old rows hold raw long names.
+    @Test
+    void testSharedDataStoresRawNames() {
+        // Reverted by JMockit when the test ends.
+        new MockUp<RunMode>() {
+            @Mock
+            public RunMode getCurrentRunMode() {
+                return RunMode.SHARED_DATA;
+            }
+        };
+        String longName = "c".repeat(StatisticUtils.HISTOGRAM_COLUMN_NAME_PK_MAX_BYTES + 1);
+        String prefixed = StatisticUtils.HASHED_COLUMN_NAME_PREFIX + "c1";
+        Assertions.assertEquals(longName, StatisticUtils.toStoredColumnName(longName));
+        Assertions.assertEquals(longName, StatisticUtils.toStoredHistogramColumnName(longName));
+        Assertions.assertEquals(prefixed, StatisticUtils.toStoredColumnName(prefixed));
+        String longPartition = "p=" + "x".repeat(StatisticUtils.EXTERNAL_PARTITION_NAME_PK_MAX_BYTES);
+        Assertions.assertEquals(longPartition, StatisticUtils.toStoredPartitionName(longPartition));
+        Assertions.assertEquals(longName, StatisticUtils.toStoredExternalColumnName(longName));
     }
 }

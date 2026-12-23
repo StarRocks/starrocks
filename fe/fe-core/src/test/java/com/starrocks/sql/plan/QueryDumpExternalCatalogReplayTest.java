@@ -18,6 +18,8 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.starrocks.common.Pair;
 import com.starrocks.persist.gson.GsonUtils;
+import com.starrocks.sql.optimizer.dump.DumpInfo;
+import com.starrocks.sql.optimizer.dump.ExternalScanStatsRecord;
 import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import org.junit.jupiter.api.Assertions;
@@ -405,5 +407,51 @@ public class QueryDumpExternalCatalogReplayTest extends ReplayFromDumpTestBase {
         QueryDumpInfo replayed = getDumpInfoFromJson(json);
         Assertions.assertEquals(dumpInfo.getExternalColumnRowCountMap(), replayed.getExternalColumnRowCountMap());
         Assertions.assertEquals(dumpInfo.getExternalTableFormatVersionMap(), replayed.getExternalTableFormatVersionMap());
+    }
+
+    // A dump records what the statistics sources answered for each scan (external_scan_statistics), and a replay
+    // plans the scan from those answers: here the replay itself is dumped to obtain the record of its scan, the
+    // record is turned into a partition count that applies the whole predicate, and the scan of the replay of that
+    // dump takes the count's rows, unreduced by the predicate it applied.
+    @Test
+    public void testReplayScanStatisticsFromDump() throws Exception {
+        String dumpString = getDumpInfoFromFile("query_dump/iceberg_catalog_partition");
+        DumpInfo previous = connectContext.getDumpInfo();
+        QueryDumpInfo capture = new QueryDumpInfo(connectContext);
+        connectContext.setDumpInfo(capture);
+        try {
+            getCostPlanFragment(dumpString);
+        } finally {
+            connectContext.setDumpInfo(previous);
+        }
+        Map<String, List<ExternalScanStatsRecord>> records = capture.getExternalScanStatisticsMap();
+        Assertions.assertEquals(1, records.size(), "one recorded table: " + records.keySet());
+        List<ExternalScanStatsRecord> scans = records.values().iterator().next();
+        Assertions.assertEquals(1, scans.size());
+        ExternalScanStatsRecord scan = scans.get(0);
+        Assertions.assertTrue(scan.predicate.contains("lo_orderdate"), scan.predicate);
+        // the replay's own connector answered the table metadata; no metadata count without a connector count
+        Assertions.assertNotNull(scan.connectorMetadata);
+        Assertions.assertNull(scan.metadataCount);
+
+        ExternalScanStatsRecord.StatisticsDump count = new ExternalScanStatsRecord.StatisticsDump();
+        count.rowCount = "4242.0";
+        count.granularity = "PARTITION";
+        count.statsSource = "TABLE_METADATA";
+        count.applied = List.of(scan.predicate);
+        // a connector count leaves the column statistics unknown, as the table metadata answered them here
+        count.columns = scan.connectorMetadata.columns;
+        scan.metadataCount = count;
+        JsonObject dump = JsonParser.parseString(dumpString).getAsJsonObject();
+        JsonObject section = new JsonObject();
+        records.forEach((table, list) -> section.add(table, GsonUtils.GSON.toJsonTree(list)));
+        dump.add("external_scan_statistics", section);
+
+        String plan = getCostPlanFragment(dump.toString()).second;
+        Assertions.assertTrue(plan.contains("partitions=579/2406"), plan);
+        Assertions.assertTrue(plan.contains("cardinality=4242"),
+                "expected the scan planned from the recorded metadata count, plan:\n" + plan);
+        // a later replay of a dump without the section is not served the previous dump's answers
+        Assertions.assertFalse(replay("query_dump/iceberg_catalog_partition").contains("cardinality=4242"));
     }
 }

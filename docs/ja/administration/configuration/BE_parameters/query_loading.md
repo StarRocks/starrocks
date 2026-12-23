@@ -220,6 +220,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
   - この項目のデフォルト値は、StarRocks v2.4以降、`true`から`false`に変更されました。
 - 導入バージョン: -
 
+### enable_distinct_agg_output_new_keys
+
+- デフォルト: true
+- タイプ: ブール
+- 単位: -
+- 変更可能: はい
+- 説明: DISTINCT 集計の最終フェーズで、すべての入力が届いた後にハッシュセット全体を出力する代わりに、キーがハッシュセットに初めて挿入された時点でそのキーを出力するかどうか。集計に LIMIT や HAVING 述語がなく、Spill、Query Cache、バケット単位の処理を使用しない場合にのみ適用されます。実行中のクエリは開始時に読み取った値を使用します。有効な場合、その集計のクエリプロファイルに `OutputNewKeys: true` が表示されます。
+- 導入バージョン: -
+
 ### enable_bitmap_index_memory_page_cache
 
 - デフォルト: true
@@ -1248,6 +1257,24 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 変更可能: はい
 - 説明: スピルするソートオペレーターを、ポーリングスピンの代わりにパイプラインイベントスケジューラーで駆動します。
 - 導入バージョン: v4.2.0
+
+### enable_check_char_bytes_after_nul
+
+- デフォルト: false
+- 型: Boolean
+- 単位: -
+- 変更可能: はい
+- 説明: CHAR 値の最初の NUL バイト (0x00) の後に NUL 以外のバイトがある行 (例: `'b\0x'`) を、ロード時に拒否するかどうかを指定します。CHAR 値は最初の NUL バイトで終わります。`false` の場合、ロードは最初の NUL より前のバイトを保持し、残りを破棄します。`true` の場合、そのような行は不正なデータとしてフィルタリングされ、ロードが失敗するかどうかは `max_filter_ratio` (INSERT の場合は `enable_insert_strict` と `insert_max_filter_ratio`) によって決まります。最初の NUL の後がすべて NUL バイトである値は、列の長さに収まる限り、この項目が `true` か `false` かにかかわらず受け付けられ、それらの NUL バイトは破棄されます。この項目は INSERT、Stream Load、Broker Load、Routine Load、`FILES()`、Pipe に適用され、Spark Load には適用されません。各 BE と CN はそれぞれ自身の値を使用します。変更は、変更後に検証されるデータに適用されます。そのため、変更時に実行中のロードでは、データの一部が変更前の値で、残りが変更後の値で検証される場合があります。オンライン最適化ジョブ (FE 設定項目 `enable_online_optimize_table`) が書き換えているテーブルにデータをロードしている間は、この項目を変更しないでください。このジョブの実行中、ロードは各行をテーブルとジョブの一時パーティションの両方に書き込むため、両者の結果が一致しない場合があります。ロードの実行中にこの項目を変更すると、ある行が一方では拒否され、もう一方には書き込まれることがあります。また、`enable_check_string_lengths` が `false` の場合、CHAR 値が列の長さを超える拒否された行が、一時パーティションに書き込まれることがあります。
+- 導入バージョン: -
+
+### enable_simd_csv
+
+- デフォルト: true
+- 型: Boolean
+- 単位: -
+- 変更可能: はい
+- 説明: CSV リーダーが CSV データの行をフィールドに分割する際に SIMD 命令を使用するかどうかを指定します。この項目は CSV データの解析速度にのみ影響し、どちらの値でも解析結果の行は同じです。変更は、変更後に開かれるデータファイルと Stream Load ジョブに適用されます。
+- 導入バージョン: -
 
 ### enable_stream_load_verbose_log
 

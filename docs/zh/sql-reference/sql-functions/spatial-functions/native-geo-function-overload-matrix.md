@@ -15,6 +15,7 @@ products: [oss, enterprise, cloud, anywhere]
 - 原生计算函数要求 XY 值和有效描述符。不支持的类型、维度或描述符会返回受控错误，除非下表明确规定该行的 `EMPTY` 返回 `NULL`。
 - `GEOGRAPHY` 与 `GEOMETRY` 是不同的逻辑类型。混合类型调用没有对应重载，因此会被拒绝。
 - `GEOGRAPHY` 使用 `OGC:CRS84`、球面边、经度/纬度坐标顺序和 SRID 4326。`GEOMETRY` 使用平面语义和描述符中显式指定的 CRS。本矩阵中的函数都不执行坐标重投影。
+- StarRocks 在创建原生 GEO 类型时，将标准和自定义 CRS 标识符中的 ASCII 字母转换为大写。元数据和 SQL 类型输出使用此规范形式。`EPSG:3857` 与 `epsg:3857` 兼容。`EPSG:03857` 是不同的 CRS 标识符，派生 SRID 同样为 3857。兼容性由标识符决定，比较时不展开别名或转换坐标。
 
 ## 构造函数
 

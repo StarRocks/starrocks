@@ -14,6 +14,7 @@
 
 package com.starrocks.alter;
 
+import com.google.gson.JsonObject;
 import com.starrocks.alter.LakeOnlineRewriteJobBase.PendingPartitionPlan;
 import com.starrocks.alter.reshard.presplit.Estimates;
 import com.starrocks.alter.reshard.presplit.InternalPartitionScanContext;
@@ -26,7 +27,6 @@ import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.MaterializedIndexMeta;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PhysicalPartition;
-import com.starrocks.catalog.SyncMaterializedViewDefinition;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.catalog.TabletInvertedIndex;
 import com.starrocks.catalog.TabletMeta;
@@ -41,16 +41,19 @@ import com.starrocks.common.util.ParseUtil;
 import com.starrocks.common.util.concurrent.MarkedCountDownLatch;
 import com.starrocks.lake.LakeTablet;
 import com.starrocks.persist.EditLog;
+import com.starrocks.persist.OriginStatementInfo;
 import com.starrocks.persist.WALApplier;
 import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.ast.CreateSyncMVStmt;
 import com.starrocks.sql.ast.CreateTableStmt;
 import com.starrocks.sql.ast.KeysType;
-import com.starrocks.sql.ast.OriginStatement;
+import com.starrocks.sql.ast.expression.ExprToSql;
+import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.system.ComputeNode;
 import com.starrocks.task.AgentBatchTask;
 import com.starrocks.task.AgentTask;
@@ -58,8 +61,11 @@ import com.starrocks.task.CreateReplicaTask;
 import com.starrocks.thrift.TCreateTabletReq;
 import com.starrocks.thrift.TStorageType;
 import com.starrocks.transaction.GlobalTransactionMgr;
+import com.starrocks.transaction.InsertTxnCommitAttachment;
 import com.starrocks.transaction.TransactionState;
+import com.starrocks.transaction.TransactionStatus;
 import com.starrocks.type.IntegerType;
+import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import com.starrocks.warehouse.cngroup.ComputeResource;
 import mockit.Invocation;
@@ -69,9 +75,13 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -125,10 +135,14 @@ public class LakeRangeRollupJobTest {
     }
 
     private LakeRangeRollupJob createSyncJob(String query) throws Exception {
+        return createSyncJob(table, query);
+    }
+
+    private LakeRangeRollupJob createSyncJob(OlapTable baseTable, String query) throws Exception {
         MaterializedViewHandler handler = GlobalStateMgr.getCurrentState().getRollupHandler();
         CreateSyncMVStmt stmt = (CreateSyncMVStmt) UtFrameUtils.parseStmtWithNewParser(
                 "create materialized view mv_range as " + query, connectContext);
-        handler.processCreateMaterializedView(stmt, db, table);
+        handler.processCreateMaterializedView(stmt, db, baseTable);
         LakeRangeRollupJob job = assertInstanceOf(LakeRangeRollupJob.class,
                 handler.getAlterJobsV2().values().iterator().next());
         handler.clearJobs();
@@ -165,6 +179,61 @@ public class LakeRangeRollupJobTest {
         ConcurrentLoad.assertSinkIndexesMatch(db, table);
     }
 
+    /**
+     * date_trunc accepts only a string literal unit and time_slice only an integer literal interval. truncate
+     * returns a DECIMAL only for an integer literal scale, and DOUBLE otherwise. The leader analyzes the stored
+     * definition again before it builds the shadow index, and cancels the job or builds the index with another
+     * type unless those literals stayed bare.
+     */
+    @ParameterizedTest
+    @CsvSource(value = {
+            "date_trunc('day', dt); date_trunc('day'",
+            "time_slice(dt, interval 5 minute); INTERVAL 5 minute",
+            "truncate(dec, 2); truncate(`dec`, 2)"
+    }, delimiter = ';')
+    public void testSyncLiteralOnlyArgumentSurvivesShadowBuild(String projection, String expectedProjection)
+            throws Exception {
+        new MockUp<WarehouseManager>(GlobalStateMgr.getCurrentState().getWarehouseMgr().getClass()) {
+            @Mock
+            public ComputeNode getComputeNodeAssignedToTablet(ComputeResource computeResource, long tabletId) {
+                ComputeNode cn = new ComputeNode(1000L, "127.0.0.1", 9050);
+                cn.setAlive(true);
+                return cn;
+            }
+        };
+        new MockUp<LakeRollupJob>() {
+            @Mock
+            public static void sendAgentTaskAndWait(AgentBatchTask batchTask,
+                    MarkedCountDownLatch<Long, Long> countDownLatch, long timeoutSeconds) {
+            }
+        };
+        CreateTableStmt createTableStmt = (CreateTableStmt) UtFrameUtils.parseStmtWithNewParser(
+                "create table t_literal (k1 int, dt datetime, dec decimal(18,4)) order by(k1) "
+                        + "properties('replication_num' = '1')",
+                connectContext);
+        GlobalStateMgr.getCurrentState().getLocalMetastore().createTable(createTableStmt);
+        OlapTable literalTable = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(db.getFullName(), "t_literal");
+        LakeRangeRollupJob job = createSyncJob(literalTable, "select k1, " + projection + " as v "
+                + "from t_literal where date_trunc('month', dt) = '2022-02-01'");
+        job.setSampler(stubSamplerReturning(List.of()));
+
+        job.runPendingJob();
+
+        assertEquals(AlterJobV2.JobState.WAITING_TXN, job.getJobState());
+        MaterializedIndexMeta meta = literalTable.getIndexMetaByMetaId(job.getShadowIndexMetaId());
+        Column value = meta.getSchema().get(1);
+        assertEquals(value.getType(), value.getDefineExpr().getType());
+        String restored = ExprToSql.toSqlWithoutTbl(value.getDefineExpr());
+        assertTrue(restored.contains(expectedProjection), restored);
+        MaterializedIndexMeta image = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(meta), MaterializedIndexMeta.class);
+        literalTable.getIndexMetaIdToMeta().put(image.getIndexMetaId(), image);
+        image = literalTable.resolveSyncMvDefinition(image.getIndexMetaId());
+        assertEquals(MaterializedIndexMeta.SyncMvState.NORMAL, image.getSyncMvStatus().state());
+        assertEquals(restored, ExprToSql.toSqlWithoutTbl(image.getSchema().get(1).getDefineExpr()));
+        assertEquals(ExprToSql.toSqlWithoutTbl(meta.getWhereClause()), ExprToSql.toSqlWithoutTbl(image.getWhereClause()));
+    }
+
     @Test
     public void testSyncDefinitionsAndBaseRewriteInputSurviveJournal() throws Exception {
         LakeRangeRollupJob job = createSyncJob("select k2 + 1 as derived, count(v1), bitmap_agg(v1), "
@@ -187,20 +256,23 @@ public class LakeRangeRollupJobTest {
                 Column column = restored.getShadowSchema().get(i);
                 assertEquals(original.get(i).getType(), column.getType());
                 assertEquals(original.get(i).getUniqueId(), column.getUniqueId());
-                assertEquals(original.get(i).getDefineExpr().getType(), column.getDefineExpr().getType());
             }
             assertEquals(List.of("`k1`", "`k2`", "`v1`"), restored.rewriteSelectColumnNames(table));
             assertEquals(List.of("k1", "k2", "v1"), restored.rewriteTargetColumnNames(table));
             restored.registerShadowIndexMeta(table);
             MaterializedIndexMeta meta = table.getIndexMetaByMetaId(restored.getShadowIndexMetaId());
-            assertNotNull(meta.getSyncMvDefinition());
+            assertEquals(MaterializedIndexMeta.SyncMvState.NORMAL, syncMvState(meta));
+            for (int i = 0; i < original.size(); i++) {
+                assertEquals(original.get(i).getDefineExpr().getType(), meta.getSchema().get(i).getDefineExpr().getType());
+            }
             assertNotNull(meta.getWhereClause());
             assertEquals(dbId, meta.getDbId());
             assertTrue(meta.getViewDefineSql().contains("avg_union"));
             assertTrue(meta.getOriginStmt().contains("create materialized view"));
             assertEquals(restored.getShadowSortKeyUniqueIds(), meta.getSortKeyUniqueIds());
             MaterializedIndexMeta image = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(meta), MaterializedIndexMeta.class);
-            table.analyzeRollupIndexMeta(image);
+            table.getIndexMetaIdToMeta().put(image.getIndexMetaId(), image);
+            image = table.resolveSyncMvDefinition(image.getIndexMetaId());
             assertEquals(meta.getWhereClause().getType(), image.getWhereClause().getType());
             table.deleteIndexInfo("mv_range");
         }
@@ -252,40 +324,6 @@ public class LakeRangeRollupJobTest {
                     table.getPhysicalPartitions().iterator().next().getId(), 1024L, 3);
             assertTrue(boundaries.isEmpty());
         }
-    }
-
-    @Test
-    public void testSyncInvalidDefinitionCannotRegister() throws Exception {
-        LakeRangeRollupJob job = createSyncJob("select k2, count(v1) from t_rollup group by k2");
-        List<Column> invalidSchema = job.getShadowSchema().stream().map(Column::new)
-                .collect(java.util.stream.Collectors.toList());
-        invalidSchema.get(0).setDefineExpr(com.starrocks.sql.parser.SqlParser.parseSqlToExpr("unknown_source + 1", 0));
-        job.setSyncMaterializedView(new OriginStatement("create materialized view mv_range", 0), "select k2",
-                SyncMaterializedViewDefinition.capture(invalidSchema, null));
-        assertThrows(RuntimeException.class, () -> job.registerShadowIndexMeta(table));
-        assertNull(table.getIndexMetaByMetaId(job.getShadowIndexMetaId()));
-        LakeRangeRollupJob replayed = roundTrip(job);
-        replayed.setJobState(AlterJobV2.JobState.WAITING_TXN);
-        assertThrows(RuntimeException.class, () -> replayed.replay(replayed));
-        assertNull(table.getIndexMetaByMetaId(job.getShadowIndexMetaId()));
-        job.run();
-        assertEquals(AlterJobV2.JobState.CANCELLED, job.getJobState());
-        assertEquals(OlapTable.OlapTableState.NORMAL, table.getState());
-    }
-
-    @Test
-    public void testSyncMalformedAndIncompleteJournalDefinitionsFailRecovery() throws Exception {
-        LakeRangeRollupJob job = createSyncJob("select k2, count(v1) from t_rollup group by k2");
-        com.google.gson.JsonObject record = com.google.gson.JsonParser.parseString(
-                GsonUtils.GSON.toJson(job.copyForPersist())).getAsJsonObject();
-        com.google.gson.JsonObject expressions = record.getAsJsonObject("syncMvDefinition")
-                .getAsJsonObject("columnExprSql");
-        String countColumn = expressions.keySet().iterator().next();
-        expressions.addProperty(countColumn, "k2 +");
-        assertThrows(Exception.class, () -> GsonUtils.GSON.fromJson(record.toString(), AlterJobV2.class));
-        expressions.remove(countColumn);
-        assertThrows(Exception.class, () -> GsonUtils.GSON.fromJson(record.toString(), AlterJobV2.class));
-        assertNull(table.getIndexMetaByMetaId(job.getShadowIndexMetaId()));
     }
 
     @Test
@@ -376,6 +414,249 @@ public class LakeRangeRollupJobTest {
         new com.starrocks.utframe.StarRocksAssert(connectContext).dropMaterializedView("mv_range");
         assertNull(table.getIndexMetaByMetaId(job.getShadowIndexMetaId()));
         assertSame(sibling, table.getIndexMetaByMetaId(siblingId));
+    }
+
+    @Test
+    public void testPlainRollupUnaffected() throws Exception {
+        holdRollupHandler();
+        mockShadowTabletCreation();
+        new StarRocksAssert(connectContext).alterTable("alter table t_rollup add rollup r_plain (k2, k1) order by (k2)");
+        MaterializedViewHandler handler = GlobalStateMgr.getCurrentState().getRollupHandler();
+        LakeRangeRollupJob job = assertInstanceOf(LakeRangeRollupJob.class,
+                handler.getUnfinishedAlterJobV2ByTableId(tableId).get(0));
+        handler.clearJobs();
+        assertFalse(job.isSyncMaterializedView());
+
+        runToFinished(job);
+
+        MaterializedIndexMeta meta = table.getIndexMetaByMetaId(job.getShadowIndexMetaId());
+        assertFalse(meta.isSyncMaterializedView());
+        assertNull(meta.getSyncMvStatus());
+        assertTrue(meta.isSyncMvUsable());
+        assertDoesNotThrow(table::checkSyncMvsWritable);
+    }
+
+    @Test
+    public void testLegacyJobJson() throws Exception {
+        LakeRangeRollupJob job = createSyncJob("select k2, k1 + 1 as x from t_rollup where k1 > 0");
+        // A job journaled before the definition record existed carries the old definition object instead.
+        JsonObject json = GsonUtils.GSON.toJsonTree(job.copyForPersist(), AlterJobV2.class).getAsJsonObject();
+        json.remove("syncMvRecord");
+        json.add("syncMvDefinition", GsonUtils.GSON.fromJson("{\"columnExprSql\":{\"mv_x\":\"`k1` + 1\"},"
+                + "\"sourceColumnNames\":[\"k2\"],\"whereClauseSql\":\"`k1` > 0\"}", JsonObject.class));
+        LakeRangeRollupJob legacy = (LakeRangeRollupJob) GsonUtils.GSON.fromJson(json, AlterJobV2.class);
+        assertTrue(legacy.isSyncMaterializedView());
+        assertNull(legacy.getSyncMvRecord());
+
+        legacy.beforeShadowBuild();
+        legacy.registerShadowIndexMeta(table);
+
+        MaterializedIndexMeta meta = table.getIndexMetaByMetaId(legacy.getShadowIndexMetaId());
+        assertEquals(MaterializedIndexMeta.SyncMvState.NORMAL, syncMvState(meta));
+        assertNull(meta.getSyncMvRecord());
+        assertNotNull(meta.getSchema().get(1).getDefineExpr());
+        assertNotNull(meta.getWhereClause());
+    }
+
+    @Test
+    public void testLiteralOnlyArgumentsResolve() throws Exception {
+        OlapTable literalTable = createTable("create table t_literal_args (k1 int, dt datetime, d decimal(18,4), "
+                + "s varchar(80)) order by(k1) properties('replication_num' = '1')", "t_literal_args");
+        LakeRangeRollupJob job = createSyncJob(literalTable, "select k1, date_trunc('day', dt) as d1, round(d, 2) as r, "
+                + "truncate(d, 2) as tr, ST_AsText(ST_GeomFromText(s, 'EPSG:4326')) as g from t_literal_args");
+        LakeRangeRollupJob restored = roundTrip(job);
+
+        restored.beforeShadowBuild();
+        restored.registerShadowIndexMeta(literalTable);
+
+        MaterializedIndexMeta meta = literalTable.getIndexMetaByMetaId(restored.getShadowIndexMetaId());
+        assertEquals(MaterializedIndexMeta.SyncMvState.NORMAL, syncMvState(meta));
+        Column truncated = meta.getSchema().stream().filter(column -> column.getName().equals("mv_tr"))
+                .findFirst().orElseThrow();
+        assertFalse(truncated.getType().isDouble(), truncated.getType().toString());
+        assertEquals(truncated.getType(), truncated.getDefineExpr().getType());
+    }
+
+    @Test
+    public void testUnresolvableJobCancelled() throws Exception {
+        LakeRangeRollupJob job = createSyncJob("select k2, k1 + 1 as x from t_rollup");
+        // The stored statement no longer gives the derived column the job builds.
+        Deencapsulation.setField(job, "syncMvOriginStatement",
+                new OriginStatementInfo("create materialized view mv_range as select k2, k1 from t_rollup", 0));
+
+        AlterCancelException failure = assertThrows(AlterCancelException.class, job::beforeShadowBuild);
+        assertTrue(failure.getMessage().contains("mv_range"), failure.getMessage());
+        assertTrue(failure.getMessage().contains("mv_x"), failure.getMessage());
+        assertNull(table.getIndexMetaByMetaId(job.getShadowIndexMetaId()));
+
+        job.run();
+        assertEquals(AlterJobV2.JobState.CANCELLED, job.getJobState());
+        assertEquals(OlapTable.OlapTableState.NORMAL, table.getState());
+        assertNull(table.getIndexMetaByMetaId(job.getShadowIndexMetaId()));
+    }
+
+    @Test
+    public void testReplayRegistersUnresolvableWithoutThrowing() throws Exception {
+        LakeRangeRollupJob job = createSyncJob("select k2, k1 + 1 as x from t_rollup");
+        planShadow(job);
+        Deencapsulation.setField(job, "syncMvOriginStatement", new OriginStatementInfo(
+                "create materialized view mv_range as select k2, missing + 1 as x from t_rollup", 0));
+        Deencapsulation.setField(job, "viewDefineSql", null);
+        job.setSyncMvRecord(null);
+        job.setJobState(AlterJobV2.JobState.WAITING_TXN);
+        LakeRangeRollupJob replayed = roundTrip(job);
+
+        assertDoesNotThrow(() -> replayed.replay(replayed));
+
+        MaterializedIndexMeta meta = table.getIndexMetaByMetaId(job.getShadowIndexMetaId());
+        assertNotNull(meta);
+        assertEquals(MaterializedIndexMeta.SyncMvState.UNRESOLVABLE, syncMvState(meta));
+        assertFalse(meta.isSyncMvUsable());
+        assertNull(meta.getWhereClause());
+    }
+
+    @Test
+    public void testSamplerGetsDerivedProjectionBeforeRegistration() throws Exception {
+        OlapTable dayTable = createTable("create table t_day (k1 int, dt datetime) order by(k1) "
+                + "properties('replication_num' = '1')", "t_day");
+        LakeRangeRollupJob pending = roundTrip(createSyncJob(dayTable,
+                "select date_trunc('day', dt) as day, k1 from t_day"));
+        assertEquals(AlterJobV2.JobState.PENDING, pending.getJobState());
+        List<String> projections = new ArrayList<>();
+        pending.setSampler(request -> {
+            assertNull(dayTable.getIndexMetaByMetaId(pending.getShadowIndexMetaId()));
+            projections.addAll(((InternalPartitionScanContext) request.getScanContext()).sortKeySourceColumnNames());
+            return SampleSet.EMPTY;
+        });
+
+        Deencapsulation.invoke(pending, "planBoundaries", DB_NAME, "t_day", "t_day",
+                dayTable.getPhysicalPartitions().iterator().next().getId(), 1024L, 3);
+
+        assertFalse(projections.isEmpty());
+        String projection = projections.get(0);
+        assertTrue(projection.contains("date_trunc"), projection);
+        assertFalse(projection.contains("t_day"), projection);
+        assertFalse(projection.contains(DB_NAME), projection);
+        assertDoesNotThrow(() -> SqlParser.parseSqlToExpr(projection, SqlModeHelper.MODE_DEFAULT));
+        assertNull(dayTable.getIndexMetaByMetaId(pending.getShadowIndexMetaId()));
+    }
+
+    @Test
+    public void testResumedBackfillUnresolvableCancels() throws Exception {
+        LakeRangeRollupJob job = createSyncJob("select k2, k1 + 1 as x from t_rollup where k1 > 0");
+        planShadow(job);
+        job.setJobState(AlterJobV2.JobState.RUNNING);
+        LakeRangeRollupJob resumed = roundTrip(job);
+        resumed.replay(resumed);
+        long mvId = job.getShadowIndexMetaId();
+        assertEquals(MaterializedIndexMeta.SyncMvState.NORMAL, syncMvState(table.getIndexMetaByMetaId(mvId)));
+        // The registered definition stops resolving, as after a restart on an FE that analyzes it differently.
+        MaterializedIndexMeta meta = table.getIndexMetaByMetaId(mvId);
+        meta.setSyncMvRecord(null);
+        meta.setViewDefineSql(null);
+        meta.setDefineStmt(new OriginStatementInfo(
+                "create materialized view mv_range as select k2, missing + 1 as x from t_rollup where k1 > 0", 0));
+        table.resolveSyncMvDefinition(mvId);
+        resumed.setRewriteExecutor((context, insert) -> {
+            throw new AssertionError("an unresolvable synchronous MV must not be backfilled");
+        });
+
+        AlterCancelException failure = assertThrows(AlterCancelException.class, resumed::runRunningJob);
+
+        assertTrue(failure.getMessage().contains("mv_range"), failure.getMessage());
+        assertFalse(failure.getMessage().contains("missing"), failure.getMessage());
+        assertEquals(AlterJobV2.JobState.RUNNING, resumed.getJobState());
+    }
+
+    private static MaterializedIndexMeta.SyncMvState syncMvState(MaterializedIndexMeta meta) {
+        return meta.getSyncMvStatus() == null ? null : meta.getSyncMvStatus().state();
+    }
+
+    private OlapTable createTable(String sql, String name) throws Exception {
+        GlobalStateMgr.getCurrentState().getLocalMetastore().createTable(
+                (CreateTableStmt) UtFrameUtils.parseStmtWithNewParser(sql, connectContext));
+        return (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getFullName(), name);
+    }
+
+    // Plans the shadow index of the first partition as runPendingJob does, without registering it.
+    private void planShadow(LakeRangeRollupJob job) throws Exception {
+        PhysicalPartition partition = table.getPhysicalPartitions().iterator().next();
+        PendingPartitionPlan layout = newPendingPlan(partition);
+        job.beforeShadowBuild();
+        job.setSampler(stubSamplerReturning(List.of()));
+        job.planPartitionShadow(layout, table, DB_NAME);
+        job.stateOf(partition.getId()).shadowIndex = layout.shadowIndex;
+        job.stateOf(partition.getId()).tabletCount = layout.shadowTabletCount;
+        job.stateOf(partition.getId()).boundaries = layout.boundaries;
+        job.stateOf(partition.getId()).watershedVersion = partition.getVisibleVersion();
+        Deencapsulation.setField(job, "watershedTxnId", 100L);
+    }
+
+    private static void holdRollupHandler() {
+        new MockUp<MaterializedViewHandler>() {
+            @Mock
+            protected void runAfterLeaseValid() {
+            }
+        };
+    }
+
+    private static void mockShadowTabletCreation() {
+        new MockUp<WarehouseManager>(GlobalStateMgr.getCurrentState().getWarehouseMgr().getClass()) {
+            @Mock
+            public ComputeNode getComputeNodeAssignedToTablet(ComputeResource computeResource, long tabletId) {
+                ComputeNode cn = new ComputeNode(1000L, "127.0.0.1", 9050);
+                cn.setAlive(true);
+                return cn;
+            }
+        };
+        new MockUp<LakeRollupJob>() {
+            @Mock
+            public static void sendAgentTaskAndWait(AgentBatchTask batchTask,
+                    MarkedCountDownLatch<Long, Long> countDownLatch, long timeoutSeconds) {
+            }
+        };
+    }
+
+    // Runs a PENDING job to FINISHED: the loads before the watershed are reported finished, the rewrite of each
+    // partition published, and the publish of the flip to the compute nodes skipped.
+    private static void runToFinished(LakeRangeRollupJob job) throws Exception {
+        job.setSampler(stubSamplerReturning(List.of()));
+        job.runPendingJob();
+        assertEquals(AlterJobV2.JobState.WAITING_TXN, job.getJobState());
+        new MockUp<LakeRangeRollupJob>() {
+            @Mock
+            public boolean isPreviousLoadFinished(long dbId, long tableId, long txnId) {
+                return true;
+            }
+        };
+        job.runWaitingTxnJob();
+        assertEquals(AlterJobV2.JobState.RUNNING, job.getJobState());
+        long watershedTxnId = job.getTransactionId().orElseThrow();
+        Map<Long, TransactionState> rewriteTxns = new HashMap<>();
+        for (long physicalPartitionId : job.getPartitionIdsForTest()) {
+            long rewriteTxnId = GlobalStateMgr.getCurrentState().getNextId();
+            job.setRewriteTxnIdForTest(physicalPartitionId, rewriteTxnId);
+            TransactionState rewriteTxn = new TransactionState(0L, new ArrayList<>(), rewriteTxnId, "rewrite", null,
+                    TransactionState.LoadJobSourceType.SHADOW_REWRITE,
+                    new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, "127.0.0.1"), 0L, 60_000L);
+            rewriteTxn.setTransactionStatus(TransactionStatus.VISIBLE);
+            InsertTxnCommitAttachment attachment = new InsertTxnCommitAttachment(0L);
+            attachment.setShadowRewriteWatershedTxnId(watershedTxnId);
+            attachment.setShadowRewriteAlterVersion(job.getWatershedVersion(physicalPartitionId));
+            rewriteTxn.setTxnCommitAttachment(attachment);
+            rewriteTxns.put(rewriteTxnId, rewriteTxn);
+        }
+        new MockUp<GlobalTransactionMgr>() {
+            @Mock
+            public TransactionState getTransactionState(long dbId, long transactionId) {
+                return rewriteTxns.get(transactionId);
+            }
+        };
+        job.runRunningJob();
+        assertEquals(AlterJobV2.JobState.FINISHED_REWRITING, job.getJobState());
+        job.setPublishExecutor(publishingJob -> true);
+        job.runFinishedRewritingJob();
+        assertEquals(AlterJobV2.JobState.FINISHED, job.getJobState());
     }
 
     private static LakeRangeRollupJob roundTrip(LakeRangeRollupJob job) {

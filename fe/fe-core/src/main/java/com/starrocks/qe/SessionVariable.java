@@ -712,6 +712,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_EXCHANGE_PERF = "enable_exchange_perf";
     public static final String ENABLE_EXCHANGE_SINK_BUFFER_FLUSH =
             "enable_exchange_sink_buffer_flush";
+    public static final String ENABLE_SLEEP_FUNCTION = "enable_sleep_function";
 
     public static final String SINGLE_NODE_EXEC_PLAN = "single_node_exec_plan";
 
@@ -726,6 +727,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_READ_ICEBERG_PUFFIN_NDV = "enable_read_iceberg_puffin_ndv";
 
     public static final String ENABLE_ICEBERG_COLUMN_STATISTICS = "enable_iceberg_column_statistics";
+    public static final String ENABLE_ICEBERG_METADATA_COUNT = "enable_iceberg_metadata_count";
     public static final String ENABLE_READ_ICEBERG_EQUALITY_DELETE_WITH_PARTITION_EVOLUTION =
             "enable_read_iceberg_equality_delete_with_partition_evolution";
     public static final String ENABLE_ICEBERG_EQ_DELETE_RUNTIME_FILTER_PRUNING =
@@ -736,6 +738,8 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_DELTA_LAKE_FUNCTION_PREDICATE_PRUNING =
             "enable_delta_lake_function_predicate_pruning";
     public static final String ENABLE_HIVE_FUNCTION_PREDICATE_PRUNING = "enable_hive_function_predicate_pruning";
+    public static final String ENABLE_FLUSS_FUNCTION_PREDICATE_PRUNING = "enable_fluss_function_predicate_pruning";
+    public static final String ENABLE_PAIMON_FUNCTION_PREDICATE_PRUNING = "enable_paimon_function_predicate_pruning";
 
     public static final String DISABLE_TABLE_STATS_FROM_METADATA_FOR_SINGLE_TABLE =
             "disable_table_stats_from_metadata_for_single_table";
@@ -816,6 +820,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String EXTERNAL_STATS_SCAN_BYTES_CAP = "external_stats_scan_bytes_cap";
     public static final String EXTERNAL_STATS_SCAN_FILES_CAP = "external_stats_scan_files_cap";
     public static final String EXTERNAL_STATS_SCAN_ROWS_CAP = "external_stats_scan_rows_cap";
+    public static final String EXTERNAL_STATS_SCAN_WEIGHTED = "external_stats_scan_weighted";
 
     public static final String ENABLE_ANALYZE_PHASE_PRUNE_COLUMNS = "enable_analyze_phase_prune_columns";
 
@@ -2116,7 +2121,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = ENABLE_LOW_CARDINALITY_OPTIMIZE_FOR_UNION_ALL)
     private boolean enableLowCardinalityOptimizeForUnionAll = true;
 
-    @VariableMgr.VarAttr(name = LOW_CARDINALITY_OPTIMIZE_V2)
+    // Deprecated: the v1 global dict rewrite was removed and v2 is always used.
+    // Kept as a no-op so existing SET statements and query dumps still work.
+    @VariableMgr.VarAttr(name = LOW_CARDINALITY_OPTIMIZE_V2, flag = VariableMgr.INVISIBLE)
     private boolean useLowCardinalityOptimizeV2 = true;
 
     // Deprecated: global dict on lake was removed. Kept as a no-op so existing SET statements still work.
@@ -2265,6 +2272,11 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = ENABLE_EXCHANGE_SINK_BUFFER_FLUSH)
     private boolean enableExchangeSinkBufferFlush = true;
 
+    // When false, sleep() returns at once without sleeping. Lets an admin (SET GLOBAL) take away a function that a
+    // per-row predicate can use to hold every scan thread of a BE.
+    @VariableMgr.VarAttr(name = ENABLE_SLEEP_FUNCTION)
+    private boolean enableSleepFunction = true;
+
     @VariableMgr.VarAttr(name = ENABLE_EXCHANGE_PERF, flag = VariableMgr.INVISIBLE)
     private boolean enableExchangePerf = false;
 
@@ -2335,6 +2347,11 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VarAttr(name = EXTERNAL_STATS_SCAN_ROWS_CAP, flag = VariableMgr.INVISIBLE)
     private long externalStatsScanRowsCap = -1;
+
+    // Under a scan cap, pick a size-aware weighted sample (the external histogram job; see
+    // IcebergMetadata#pickWeightedSampleTasks). Honored only on a statistics connection.
+    @VarAttr(name = EXTERNAL_STATS_SCAN_WEIGHTED, flag = VariableMgr.INVISIBLE)
+    private boolean externalStatsScanWeighted = false;
 
     @VarAttr(name = STATISTIC_META_COLLECT_PARALLEL, flag = VariableMgr.INVISIBLE)
     private int statisticMetaCollectParallelism = 10;
@@ -3430,11 +3447,10 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = SCAN_OR_TO_UNION_THRESHOLD, flag = VariableMgr.INVISIBLE)
     private long scanOrToUnionThreshold = 50000000;
 
-    // Disable the one-tablet optimization (one-phase aggregation / single-tablet gather output) when the
-    // single selected tablet's fuzzy row count exceeds this value; such a large tablet would otherwise be
-    // scanned and aggregated serially on one node. Default 10000000 (10M rows) enables the gate for
-    // genuinely large tablets while sparing small/medium ones; set to -1 to disable the gate entirely and
-    // keep the pre-existing one-tablet behavior regardless of tablet size.
+    // Gate one-phase aggregation and direct output by the selected tablet's fuzzy row count.
+    // On an oversized range tablet, a histogram on the leading key can still establish that
+    // the selected range is small (StatisticsCalcUtils.isSmallSingleTabletRange).
+    // Set to -1 to disable the gate entirely.
     @VarAttr(name = ONE_TABLET_OPT_MAX_TABLET_ROWS)
     private long oneTabletOptMaxTabletRows = 10000000;
 
@@ -3622,8 +3638,15 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = ENABLE_READ_ICEBERG_PUFFIN_NDV)
     private boolean enableReadIcebergPuffinNdv = true;
 
-    @VarAttr(name = ENABLE_ICEBERG_COLUMN_STATISTICS)
+    // Deprecated: the statistics of an Iceberg scan no longer depend on it. Kept, and ignored, so that `SET` of it
+    // still succeeds.
+    @VarAttr(name = ENABLE_ICEBERG_COLUMN_STATISTICS, flag = VariableMgr.INVISIBLE)
     private boolean enableIcebergColumnStatistics = false;
+
+    // Deprecated: an Iceberg scan always counts its rows from table-level metadata first. Kept, and ignored, so that
+    // `SET` of it still succeeds.
+    @VarAttr(name = ENABLE_ICEBERG_METADATA_COUNT, flag = VariableMgr.INVISIBLE)
+    private boolean enableIcebergMetadataCount = true;
 
     @VarAttr(name = ENABLE_READ_ICEBERG_EQUALITY_DELETE_WITH_PARTITION_EVOLUTION)
     private boolean enableReadIcebergEqDeleteWithPartitionEvolution = true;
@@ -3640,9 +3663,20 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = ENABLE_DELTA_LAKE_FUNCTION_PREDICATE_PRUNING)
     private boolean enableDeltaLakeFunctionPredicatePruning = true;
 
-    // Prune Hive partitions and row groups on the column preimage of predicates on functions of it (year(), ...).
+    // Prune Hive and Hudi partitions and row groups on the column preimage of predicates on functions of it
+    // (year(), ...), and prune their partitions by any expression over partition columns.
     @VarAttr(name = ENABLE_HIVE_FUNCTION_PREDICATE_PRUNING)
     private boolean enableHiveFunctionPredicatePruning = true;
+
+    // Prune Fluss partitions on the column preimage of predicates on functions of it (year(), ...) and by any
+    // expression over partition columns.
+    @VarAttr(name = ENABLE_FLUSS_FUNCTION_PREDICATE_PRUNING)
+    private boolean enableFlussFunctionPredicatePruning = true;
+
+    // Prune Paimon files on the column preimage of predicates on functions of it (year(), ...), and Paimon splits
+    // by any expression over partition columns.
+    @VarAttr(name = ENABLE_PAIMON_FUNCTION_PREDICATE_PRUNING)
+    private boolean enablePaimonFunctionPredicatePruning = true;
 
     @VarAttr(name = ENABLE_DELTA_LAKE_COLUMN_STATISTICS)
     private boolean enableDeltaLakeColumnStatistics = false;
@@ -3806,10 +3840,6 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.disableTableStatsFromMetadataForSingleTable = value;
     }
 
-    public boolean enableIcebergColumnStatistics() {
-        return enableIcebergColumnStatistics;
-    }
-
     public boolean enableReadIcebergEqDeleteWithPartitionEvolution() {
         return enableReadIcebergEqDeleteWithPartitionEvolution;
     }
@@ -3850,16 +3880,28 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.enableHiveFunctionPredicatePruning = enableHiveFunctionPredicatePruning;
     }
 
+    public boolean isEnableFlussFunctionPredicatePruning() {
+        return enableFlussFunctionPredicatePruning;
+    }
+
+    public void setEnableFlussFunctionPredicatePruning(boolean enableFlussFunctionPredicatePruning) {
+        this.enableFlussFunctionPredicatePruning = enableFlussFunctionPredicatePruning;
+    }
+
+    public boolean isEnablePaimonFunctionPredicatePruning() {
+        return enablePaimonFunctionPredicatePruning;
+    }
+
+    public void setEnablePaimonFunctionPredicatePruning(boolean enablePaimonFunctionPredicatePruning) {
+        this.enablePaimonFunctionPredicatePruning = enablePaimonFunctionPredicatePruning;
+    }
+
     public boolean enablePaimonColumnStatistics() {
         return enablePaimonColumnStatistics;
     }
 
     public void setEnableDeltaLakeColumnStatistics(boolean enableDeltaLakeColumnStatistics) {
         this.enableDeltaLakeColumnStatistics = enableDeltaLakeColumnStatistics;
-    }
-
-    public void setEnableIcebergColumnStatistics(boolean enableIcebergColumnStatistics) {
-        this.enableIcebergColumnStatistics = enableIcebergColumnStatistics;
     }
 
     public boolean isEnableQueryTriggerAnalyze() {
@@ -4341,6 +4383,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.externalStatsScanRowsCap = externalStatsScanRowsCap;
     }
 
+    public boolean isExternalStatsScanWeighted() {
+        return externalStatsScanWeighted;
+    }
+
+    public void setExternalStatsScanWeighted(boolean externalStatsScanWeighted) {
+        this.externalStatsScanWeighted = externalStatsScanWeighted;
+    }
+
     public int getStatisticMetaCollectParallelism() {
         return statisticMetaCollectParallelism;
     }
@@ -4489,6 +4539,20 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         maxExecMemByte = caller.maxExecMemByte;
         resourceGroup = caller.resourceGroup;
         resourceGroupId = caller.resourceGroupId;
+    }
+
+    public void copyDataCachePolicyFrom(SessionVariable caller) {
+        enableScanDataCache = caller.enableScanDataCache;
+        enablePopulateDataCache = caller.enablePopulateDataCache;
+        dataCachePopulateMode = caller.dataCachePopulateMode;
+        enableDataCacheAsyncPopulateMode = caller.enableDataCacheAsyncPopulateMode;
+        enableDataCacheIOAdaptor = caller.enableDataCacheIOAdaptor;
+        datacacheEvictProbability = caller.datacacheEvictProbability;
+        datacachePriority = caller.datacachePriority;
+        datacacheTTLSeconds = caller.datacacheTTLSeconds;
+        enableDataCacheSharing = caller.enableDataCacheSharing;
+        datacacheSharingWorkPeriod = caller.datacacheSharingWorkPeriod;
+        hdfsBackendSelectorCacheReplicaNum = caller.hdfsBackendSelectorCacheReplicaNum;
     }
 
     public int getQueryTimeoutS() {
@@ -5595,14 +5659,6 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.enableLowCardinalityOptimizeForUnionAll = enableLowCardinalityOptimizeForUnionAll;
     }
 
-    public boolean isUseLowCardinalityOptimizeV2() {
-        return useLowCardinalityOptimizeV2;
-    }
-
-    public void setUseLowCardinalityOptimizeV2(boolean useLowCardinalityOptimizeV2) {
-        this.useLowCardinalityOptimizeV2 = useLowCardinalityOptimizeV2;
-    }
-
     public boolean isEnableRewriteGroupingsetsToUnionAll() {
         return enableRewriteGroupingSetsToUnionAll;
     }
@@ -5687,6 +5743,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableExchangeSinkBufferFlush(boolean enable) {
         this.enableExchangeSinkBufferFlush = enable;
+    }
+
+    public boolean isEnableSleepFunction() {
+        return enableSleepFunction;
+    }
+
+    public void setEnableSleepFunction(boolean enable) {
+        this.enableSleepFunction = enable;
     }
 
     public boolean isEnableExchangePerf() {
@@ -7349,6 +7413,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         tResult.setEnable_collect_table_level_scan_stats(enableCollectTableLevelScanStats);
         tResult.setEnable_pipeline_level_shuffle(enablePipelineLevelShuffle);
         tResult.setEnable_exchange_sink_buffer_flush(enableExchangeSinkBufferFlush);
+        tResult.setEnable_sleep_function(enableSleepFunction);
         tResult.setExchange_hash_function_version(exchangeHashFunctionVersion);
         tResult.setEnable_hyperscan_vec(enableHyperscanVec);
         tResult.setJit_level(jitLevel);

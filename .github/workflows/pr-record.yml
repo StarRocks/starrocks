@@ -96,6 +96,46 @@ jobs:
           PRS: ${{ inputs.prs }}
         run: python3 /var/lib/ci-tool/lib/pr_record.py --repo "${GITHUB_REPOSITORY}" --prs "${PRS}"
 
+  # The same recording again into the CI Metrics of the AWS CI (ci-metrics-qa.celerbase.com), next to the old one,
+  # while both run, so the AWS data can be compared before the cutover. A job of its own: the old record never waits
+  # for it and never fails with it. It runs on the AWS pool and is off until the repository variable PR_RECORD_AWS is
+  # 'true'. The reconcile is not repeated here: a PR missed for a while is recorded by the next event on it.
+  record-aws:
+    concurrency:
+      group: pr-record-aws-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.head_sha || github.run_id }}${{ github.event.action == 'opened' && '-opened' || '' }}
+      cancel-in-progress: true
+    if: >-
+      vars.PR_RECORD_AWS == 'true' && (
+      github.event_name == 'pull_request_target' ||
+      (github.event_name == 'workflow_dispatch' && inputs.prs != '') ||
+      github.event_name == 'workflow_run' ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+        github.event.comment.user.type == 'User' &&
+        !contains(fromJSON('["CelerData-Reviewer","wanpengfei-git","CLAassistant","starrocks-robot","robot-sync"]'),
+                  github.event.comment.user.login) &&
+        (contains(github.event.comment.body, 'ignore backport check') ||
+         contains(github.event.comment.body, 'ignore merge') ||
+         contains(github.event.comment.body, 'ignore sync') ||
+         contains(github.event.changes.body.from, 'ignore backport check') ||
+         contains(github.event.changes.body.from, 'ignore merge') ||
+         contains(github.event.changes.body.from, 'ignore sync'))))
+    runs-on: [self-hosted, aws-pr-record]
+    continue-on-error: true
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CI_METRICS_URL: https://ci-metrics-qa.celerbase.com
+      CI_METRICS_TOKEN: ${{ secrets.CI_METRICS_TOKEN_AWS }}
+    steps:
+      - name: record the PR
+        if: github.event_name != 'workflow_dispatch'
+        run: python3 /var/lib/ci-tool/lib/pr_record.py --event "${GITHUB_EVENT_NAME}"
+      - name: record the dispatched PRs
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          PRS: ${{ inputs.prs }}
+        run: python3 /var/lib/ci-tool/lib/pr_record.py --repo "${GITHUB_REPOSITORY}" --prs "${PRS}"
+
   reconcile:
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.prs == '')
     concurrency:

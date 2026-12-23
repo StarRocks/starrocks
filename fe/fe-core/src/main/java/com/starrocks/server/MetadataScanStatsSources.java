@@ -15,19 +15,18 @@
 package com.starrocks.server;
 
 import com.starrocks.catalog.Column;
-import com.starrocks.catalog.DeltaLakeTable;
-import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.Table;
-import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
-import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.connector.statistics.ConnectorPartitionSummary;
+import com.starrocks.connector.statistics.ConnectorPartitionSummaryLoader;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
 import com.starrocks.connector.statistics.PartitionAnalyzedRows;
 import com.starrocks.connector.statistics.TableChangesSince;
+import com.starrocks.sql.analyzer.FeNameFormat;
 import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.scan.DeclineReason;
@@ -35,7 +34,6 @@ import com.starrocks.sql.optimizer.statistics.scan.PartitionRowsEstimate;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSources;
-import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSwitches;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -72,6 +70,41 @@ class MetadataScanStatsSources implements ScanStatsSources {
     }
 
     @Override
+    public Map<ColumnRefOperator, Long> analyzedAtMillis(ScanStatsRequest request) {
+        if (FeConstants.runningUnitTest) {
+            return Map.of();
+        }
+        try {
+            List<ColumnRefOperator> refs = analyzedColumnRefs(request.columns());
+            List<String> names = refs.stream().map(ref -> request.columns().get(ref).getName()).toList();
+            List<ConnectorTableColumnStats> stats = GlobalStateMgr.getCurrentState().getStatisticStorage()
+                    .getConnectorTableStatistics(request.table(), names, request.isQueryTriggerAnalyzeEnabled());
+            ZoneId zone = statisticsTimeZone();
+            Map<ColumnRefOperator, Long> times = new HashMap<>();
+            for (int i = 0; i < refs.size() && i < stats.size(); i++) {
+                ConnectorTableColumnStats column = stats.get(i);
+                LocalDateTime written = column == null || column.isUnknown() ? null
+                        : parseUpdateTime(column.getUpdateTime());
+                if (written != null) {
+                    times.put(refs.get(i), written.atZone(zone).toInstant().toEpochMilli());
+                }
+            }
+            return times;
+        } catch (Exception e) {
+            LOG.warn("Failed to read the ANALYZE times of {}.{}", request.catalogName(), request.table().getName(), e);
+            return Map.of();
+        }
+    }
+
+    // The columns that can have ANALYZE statistics: a placeholder column such as the one count(*) scans with is not
+    // a table column, and asking the statistics cache for it fails a load query on every plan.
+    static List<ColumnRefOperator> analyzedColumnRefs(Map<ColumnRefOperator, Column> columns) {
+        return columns.keySet().stream()
+                .filter(ref -> !FeNameFormat.FORBIDDEN_COLUMN_NAMES.contains(ref.getName()))
+                .toList();
+    }
+
+    @Override
     public Statistics connectorMetadata(ScanStatsRequest request) {
         return metadataMgr.getOptionalMetadata(request.catalogName())
                 .map(metadata -> metadata.getTableStatistics(request.session(), request.table(), request.columns(),
@@ -86,15 +119,16 @@ class MetadataScanStatsSources implements ScanStatsSources {
     }
 
     @Override
+    public Statistics metadataCount(ScanStatsRequest request) {
+        return metadataMgr.getOptionalMetadata(request.catalogName())
+                .map(metadata -> metadata.metadataCount(request)).orElse(null);
+    }
+
+    @Override
     public long fileSourceBudgetMs(ScanStatsRequest request) {
-        if (request.table() instanceof DeltaLakeTable) {
-            // Delta keeps its own budget (default -1, no limit).
-            return Config.delta_lake_scan_stats_planning_budget_ms;
-        }
-        if (request.table() instanceof IcebergTable) {
-            return ScanStatsSwitches.configuredIcebergFileSourceBudgetMs();
-        }
-        return ScanStatsSwitches.configuredFileSourceBudgetMs();
+        // each format keeps its own budget; 0 for one without a file-level source
+        return metadataMgr.getOptionalMetadata(request.catalogName())
+                .map(metadata -> metadata.fileStatisticsBudgetMs(request.table())).orElse(0L);
     }
 
     @Override
@@ -110,9 +144,10 @@ class MetadataScanStatsSources implements ScanStatsSources {
             ScanStatsRequest request, Statistics analyzed,
             Supplier<Map<String, Pair<Double, Double>>> partitionSourceColumnRanges) {
         Table table = request.table();
-        // ANALYZE statistics are those of the main branch's latest data: a Paimon read of another snapshot or branch
-        // (any range other than the latest snapshot) may hold other rows in the same partitions
-        if (table.isPaimonTable() && !(request.versionRange() instanceof TvrTableSnapshot)) {
+        // ANALYZE statistics are those of the table's latest data: a read of another version may hold other rows in
+        // the same partitions
+        if (!metadataMgr.getOptionalMetadata(request.catalogName())
+                .map(metadata -> metadata.analyzedStatisticsDescribe(table, request.versionRange())).orElse(true)) {
             return PartitionRowsEstimate.declined(DeclineReason.NOT_APPLICABLE);
         }
         try {
@@ -133,8 +168,11 @@ class MetadataScanStatsSources implements ScanStatsSources {
             // the scanned partition columns with a summary; the estimate uses those that agree, and a conjunct on
             // another one is left to the optimizer
             Map<String, ConnectorTableColumnStats> statsByColumn = new HashMap<>();
+            long maxPartitions = ConnectorPartitionSummaryLoader.maxPartitions(table);
             for (int i = 0; i < columnNames.size() && i < columnStats.size(); i++) {
-                if (!columnStats.get(i).isUnknown() && columnStats.get(i).getPartitionSummary() != null) {
+                // a summary loaded under a higher limit is not walked past the current one
+                if (!columnStats.get(i).isUnknown() && columnStats.get(i).getPartitionSummary() != null
+                        && columnStats.get(i).getPartitionSummary().size() <= maxPartitions) {
                     statsByColumn.put(columnNames.get(i).toLowerCase(Locale.ROOT), columnStats.get(i));
                 }
             }

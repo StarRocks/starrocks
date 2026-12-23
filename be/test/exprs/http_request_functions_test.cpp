@@ -17,7 +17,10 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
 #include <memory>
+#include <thread>
 
 #include "base/testutil/assert.h"
 #include "base/testutil/parallel_test.h"
@@ -1273,6 +1276,37 @@ TEST_F(HttpRequestFunctionsTest, isValidJson_InvalidCases) {
     EXPECT_FALSE(is_valid_json("\"string\""));
 }
 
+// A body that merely starts like JSON must not be treated as JSON
+TEST_F(HttpRequestFunctionsTest, isValidJsonMalformedTest) {
+    EXPECT_FALSE(is_valid_json("{\"a\": }"));
+    EXPECT_FALSE(is_valid_json("{\"a\": 1"));
+    EXPECT_FALSE(is_valid_json("[1,,2]"));
+    EXPECT_FALSE(is_valid_json("{\"a\": 1} trailing garbage"));
+    EXPECT_FALSE(is_valid_json("{} {}"));
+    EXPECT_FALSE(is_valid_json("{\"x\": 1}, \"status\": 999"));
+}
+
+// Integers beyond 64 bits are valid JSON and are accepted by the JSON type, so such a body stays JSON
+TEST_F(HttpRequestFunctionsTest, isValidJsonBigIntegerTest) {
+    EXPECT_TRUE(is_valid_json("{\"id\": 18446744073709551616, \"ok\": true}"));
+    EXPECT_TRUE(is_valid_json("[-9223372036854775809, 123456789012345678901234567890]"));
+    EXPECT_EQ(R"({"status": 200, "body": {"id": 18446744073709551616, "ok": true}})",
+              build_json_response(200, "{\"id\": 18446744073709551616, \"ok\": true}"));
+}
+
+// A malformed JSON body is returned as an escaped string, so the result stays valid JSON
+TEST_F(HttpRequestFunctionsTest, buildJsonResponseMalformedJsonBodyTest) {
+    EXPECT_EQ(R"({"status": 200, "body": "{\"a\": }"})", build_json_response(200, "{\"a\": }"));
+    EXPECT_EQ(R"({"status": 200, "body": "{\"a\": 1} trailing garbage"})",
+              build_json_response(200, "{\"a\": 1} trailing garbage"));
+}
+
+// The response body cannot add sibling keys next to "status" and "body"
+TEST_F(HttpRequestFunctionsTest, buildJsonResponseCannotInjectKeysTest) {
+    std::string result = build_json_response(200, "{\"x\": 1}, \"status\": 999, \"injected\": true");
+    EXPECT_EQ(R"({"status": 200, "body": "{\"x\": 1}, \"status\": 999, \"injected\": true"})", result);
+}
+
 //=============================================================================
 // validate_http_headers() Tests
 //=============================================================================
@@ -1409,7 +1443,25 @@ static HttpRequestTestJsonHandler s_integ_json_handler;
 static HttpRequestTestTextHandler s_integ_text_handler;
 static HttpRequestTestEchoHandler s_integ_echo_handler;
 static HttpRequestTestHeaderEchoHandler s_integ_header_echo_handler;
+// Answers after s_slow_handler_ms, or as soon as s_slow_handler_release is set. The test server has a
+// single worker, so a test that aborts its request releases the handler to keep it from delaying
+// the tests that follow.
+static std::atomic<int> s_slow_handler_ms{5000};
+static std::atomic<bool> s_slow_handler_release{false};
+
+class HttpRequestTestSlowHandler : public HttpHandler {
+public:
+    void handle(HttpRequest* req) override {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(s_slow_handler_ms.load());
+        while (!s_slow_handler_release.load() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        HttpChannel::send_reply(req, "{\"slow\": true}");
+    }
+};
+
 static HttpRequestTestErrorHandler s_integ_error_handler;
+static HttpRequestTestSlowHandler s_integ_slow_handler;
 static EvHttpServer* s_integ_server = nullptr;
 static int s_integ_port = 0;
 static std::string s_integ_base_url;
@@ -1423,6 +1475,7 @@ protected:
         s_integ_server->register_handler(POST, "/echo", &s_integ_echo_handler);
         s_integ_server->register_handler(GET, "/headers", &s_integ_header_echo_handler);
         s_integ_server->register_handler(GET, "/error500", &s_integ_error_handler);
+        s_integ_server->register_handler(GET, "/slow", &s_integ_slow_handler);
         ASSERT_OK(s_integ_server->start());
         s_integ_port = s_integ_server->get_real_port();
         ASSERT_NE(0, s_integ_port);
@@ -1585,6 +1638,46 @@ TEST_F(HttpRequestIntegrationTest, CustomHeaders) {
     std::string response = get_response(result.value());
     EXPECT_TRUE(response.find("\"status\": 200") != std::string::npos);
     EXPECT_TRUE(response.find("test-value") != std::string::npos);
+}
+
+// A request that is already in flight is aborted when the query is cancelled
+TEST_F(HttpRequestIntegrationTest, CancelAbortsInFlightRequest) {
+    s_slow_handler_ms = 5000;
+    s_slow_handler_release = false;
+    std::thread canceller([this] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        _runtime_state->set_is_cancelled(true);
+    });
+
+    auto columns = make_columns(s_integ_base_url + "/slow", "GET", "", "{}", 30000);
+    auto start = std::chrono::steady_clock::now();
+    auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
+    auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+    canceller.join();
+    s_slow_handler_release = true;
+    _runtime_state->set_is_cancelled(false);
+
+    ASSERT_FALSE(result.ok());
+    EXPECT_TRUE(result.status().is_cancelled()) << result.status();
+    // The handler answers after 5 seconds; the request must end well before that
+    EXPECT_LT(elapsed_ms, 4000);
+}
+
+// No request is sent once the query has been cancelled
+TEST_F(HttpRequestIntegrationTest, CancelledQuerySendsNoRequest) {
+    _runtime_state->set_is_cancelled(true);
+
+    auto columns = make_columns(s_integ_base_url + "/json");
+    auto result = HttpRequestFunctions::http_request(_ctx.get(), columns);
+    ASSERT_FALSE(result.ok());
+    EXPECT_TRUE(result.status().is_cancelled()) << result.status();
+
+    // The same call succeeds when the query is not cancelled
+    _runtime_state->set_is_cancelled(false);
+    result = HttpRequestFunctions::http_request(_ctx.get(), columns);
+    ASSERT_TRUE(result.ok());
+    EXPECT_TRUE(get_response(result.value()).find("\"status\": 200") != std::string::npos);
 }
 
 // HTTP 500 response - covers build_json_response with non-200 status

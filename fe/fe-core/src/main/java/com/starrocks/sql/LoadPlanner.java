@@ -332,6 +332,7 @@ public class LoadPlanner {
     public void plan() throws StarRocksException {
         // 1. Generate tuple descriptor
         OlapTable olapDestTable = (OlapTable) destTable;
+        olapDestTable.checkSyncMvsWritable();
         List<Column> destColumns = Lists.newArrayList();
         if (isPrimaryKey && partialUpdate) {
             if (((OlapTable) destTable).hasRowStorageType() && partialUpdate &&
@@ -357,12 +358,14 @@ public class LoadPlanner {
         // Flexible partial update: planned as asked or the load fails, never silently planned as a plain partial
         // update. StreamLoadScanNode reads the same StreamLoadInfo flag.
         flexiblePartialUpdate = Load.resolveFlexiblePartialUpdate(destTable, flexiblePartialUpdate, mergeConditionStr,
-                columnDescs);
+                columnDescs, streamLoadInfo == null ? null : streamLoadInfo.getWhereExpr());
         List<Boolean> isMissAutoIncrementColumn = Lists.newArrayList();
         if (partialUpdate) {
             if (this.etlJobType == EtlJobType.BROKER) {
                 destColumns = Load.getPartialUpateColumns(destTable, fileGroups.get(0).getColumnExprList(),
                         isMissAutoIncrementColumn);
+            } else if (flexiblePartialUpdate) {
+                destColumns = Load.getFlexiblePartialUpdateColumns(destTable, columnDescs);
             } else {
                 destColumns = Load.getPartialUpateColumns(destTable, columnDescs, isMissAutoIncrementColumn);
             }

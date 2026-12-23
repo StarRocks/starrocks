@@ -869,6 +869,51 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: Arrow Flight SQL 服务端接受的请求头总大小上限（字节），按一个 gRPC 请求的所有请求头合计。Arrow Flight SQL 会话的第一个请求在请求头里携带客户端凭据，而列出用户所属组的 JWT 会随组数变大：Microsoft Entra ID 在一个 token 里最多放 200 个组 ID，约 10 KB。gRPC 默认的 8 KB 会在认证开始之前就拒绝这样的请求，因此默认值与 `http_max_header_size` 保持一致。客户端发送的 token 更大时请调大该值。修改后需要重启 FE。
 - 引入版本: v4.2
 
+### `arrow_flight_ssl_enable`
+
+- 默认值: false
+- 类型: Boolean
+- 单位: -
+- 是否可变: No
+- 描述: FE 的 Arrow Flight SQL 服务是否通过 TLS（`grpc+tls://`）提供服务。FE 将 Arrow Flight SQL 请求转发给其他 FE 时也使用 TLS。需要同时设置 `arrow_flight_ssl_cert_file` 和 `arrow_flight_ssl_key_file`：如果它们缺失或无法读取、私钥与证书不匹配，或者证书已过期或尚未生效，FE 将无法启动。FE 到 BE 的 Arrow Flight 服务的连接不在覆盖范围内，保持明文。集群中所有 FE 必须使用相同的设置。修改后需要重启 FE。
+- 引入版本: -
+
+### `arrow_flight_ssl_cert_file`
+
+- 默认值: 空字符串
+- 类型: String
+- 单位: -
+- 是否可变: No
+- 描述: Arrow Flight SQL 服务端证书（链）的 PEM 文件。其他 FE 以及获取查询结果的客户端都通过 FE 对外公布的主机（通常是其 IP 地址）连接该 FE，因此证书必须对该主机有效。修改后需要重启 FE。
+- 引入版本: -
+
+### `arrow_flight_ssl_key_file`
+
+- 默认值: 空字符串
+- 类型: String
+- 单位: -
+- 是否可变: No
+- 描述: `arrow_flight_ssl_cert_file` 对应私钥的 PEM 文件，必须未加密，格式为 PKCS#8（`-----BEGIN PRIVATE KEY-----`）或 PKCS#1（`-----BEGIN RSA PRIVATE KEY-----`）。修改后需要重启 FE。
+- 引入版本: -
+
+### `arrow_flight_ssl_ca_cert_file`
+
+- 默认值: 空字符串
+- 类型: String
+- 单位: -
+- 是否可变: No
+- 描述: 受信任的 CA 证书的 PEM 文件。FE 使用这些证书验证其连接的其他 FE；当 `arrow_flight_ssl_require_client_auth` 为 `true` 时，服务端使用它们验证客户端证书。如果为空，则使用 JVM 默认的信任库验证其他 FE。如果该文件不包含任何 PEM 证书，FE 将无法启动。修改后需要重启 FE。
+- 引入版本: -
+
+### `arrow_flight_ssl_require_client_auth`
+
+- 默认值: false
+- 类型: Boolean
+- 单位: -
+- 是否可变: No
+- 描述: 是否要求客户端提供由 `arrow_flight_ssl_ca_cert_file` 中某个 CA 签发的证书（双向 TLS）。FE 连接其他 FE 时会出示 `arrow_flight_ssl_cert_file` 作为自己的客户端证书，因此该证书必须同时可用于客户端认证。修改后需要重启 FE。
+- 引入版本: -
+
 ### `brpc_idle_wait_max_time`
 
 - 默认值: 10000
@@ -1321,6 +1366,18 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 以逗号分隔的列表，支持正则表达式，用于通过 IANA 名称将 SSL 密码套件列入白名单。如果同时设置了白名单和黑名单，则黑名单优先。
 - 引入版本: v4.0
 
+:::product oss enterprise anywhere
+### `ssl_named_groups`
+
+- 默认值: 空字符串
+- 类型: String
+- 单位: -
+- 是否可变: No
+- 描述: FE 在 MySQL 协议连接和 HTTPS 连接上接受的密钥交换组，多个组之间用逗号分隔，例如 `secp384r1,secp521r1`。为空时沿用默认的密钥交换组。可以填写 FE 所在 JVM 启用的组，有限域（ffdhe）组除外；设置该参数后，FE 会拒绝 DHE 密钥交换。如果列表中有不符合上述要求的组，或者服务端证书的 EC 密钥所在曲线不在列表中，FE 无法启动。详见 [FE 节点 TLS 安全加固](../../user_privs/tls_hardening.md)。
+- 引入版本: -
+
+:::
+
 ### `task_runs_concurrency`
 
 - 默认值: 4
@@ -1714,6 +1771,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 是否可变: Yes
 - 描述: 当此项设置为 `false`（默认）时，StarRocks 会强制批量创建的范围分区与标准时间单位边界对齐。它将拒绝非对齐的范围以避免创建空洞。将此项设置为 `true` 会禁用该对齐检查，并允许批量创建部分（非标准）分区，这可能会产生间隙或错位的分区范围。仅当您有意需要部分批量分区并接受相关风险时才应将其设置为 `true`。
 - 引入版本: v3.2.0
+
+### `enable_graceful_leader_transfer`
+
+- 默认值: true
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 控制存算一体集群的 Leader FE 能否原地降级。设为 `false` 后，FE 会拒绝 `ALTER SYSTEM TRANSFER LEADER`，包括带 `FORCE` 的请求。如果 Leader FE 随后失去 Leader 角色，其进程会退出。修改此配置立即生效，无需重启 FE。
+- 引入版本: -
 
 ### `enable_internal_sql`
 

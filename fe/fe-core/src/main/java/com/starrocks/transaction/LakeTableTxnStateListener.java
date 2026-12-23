@@ -282,8 +282,7 @@ public class LakeTableTxnStateListener implements TransactionStateListener {
             }
             for (MaterializedIndex index : partition.getLatestMaterializedIndices(MaterializedIndex.IndexExtState.VISIBLE)) {
                 MaterializedIndexMeta meta = table.getIndexMetaByMetaId(index.getMetaId());
-                if (index.getState() != MaterializedIndex.IndexState.NORMAL || meta == null
-                        || meta.getSyncMvDefinition() == null) {
+                if (index.getState() != MaterializedIndex.IndexState.NORMAL || meta == null) {
                     continue;
                 }
                 long requiredSinceTxnId = meta.getSyncMvRequiredTxnId();

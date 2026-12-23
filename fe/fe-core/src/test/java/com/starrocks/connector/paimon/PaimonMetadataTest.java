@@ -92,6 +92,9 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rule.transformation.ExternalScanPartitionPruneRule;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MvUtils;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsDeadline;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.system.Frontend;
 import com.starrocks.thrift.TTableDescriptor;
@@ -152,6 +155,7 @@ import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.StreamTableCommit;
 import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.table.sink.StreamWriteBuilder;
+import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.InnerTableScan;
 import org.apache.paimon.table.source.ReadBuilder;
@@ -1102,7 +1106,8 @@ public class PaimonMetadataTest {
         result = metadata.getRemoteFiles(metadata.getTable(connectContext, "test_db", "test_table"), params);
         assertEquals(1, result.size());
         assertEquals(1, result.get(0).getFiles().size());
-        assertEquals(6, ((PaimonRemoteFileDesc) result.get(0).getFiles().get(0))
+        // not converted, so no limit pruning; folded per partition value it keeps the 2 splits of one partition
+        assertEquals(2, ((PaimonRemoteFileDesc) result.get(0).getFiles().get(0))
                 .getPaimonSplitsInfo().getPaimonSplits().size());
 
         // partition LIKE that cannot be pushed down ('_' is a wildcard), limit 1: no limit pruning, otherwise
@@ -1121,6 +1126,132 @@ public class PaimonMetadataTest {
         catalog.dropTable(identifier, true);
         catalog.dropDatabase("test_db", true, true);
         Files.delete(tmpDir);
+    }
+
+    @Test
+    public void testMetadataCountOverPartitionSummary() throws Exception {
+        java.nio.file.Path tmpDir = Files.createTempDirectory("paimon_metadata_count_");
+        Identifier identifier = Identifier.create("test_db", "partitioned");
+        ConnectContext context = UtFrameUtils.createDefaultCtx();
+        context.setThreadLocalInfo();
+        com.starrocks.connector.statistics.ConnectorMetadataSummaryStore store =
+                com.starrocks.connector.statistics.ConnectorMetadataSummaryStore.get();
+        store.clear();
+        try (Catalog catalog = CatalogFactory.createCatalog(CatalogContext.create(new Path(tmpDir.toString())))) {
+            catalog.createDatabase(identifier.getDatabaseName(), true);
+            catalog.createTable(identifier, Schema.newBuilder()
+                    .column("id", DataTypes.INT())
+                    .column("p", DataTypes.STRING())
+                    .partitionKeys("p")
+                    .option(CoreOptions.BUCKET.key(), "-1")
+                    .build(), false);
+            writeRows((FileStoreTable) catalog.getTable(identifier),
+                    GenericRow.of(1, BinaryString.fromString("a")), GenericRow.of(2, BinaryString.fromString("a")),
+                    GenericRow.of(3, BinaryString.fromString("b")));
+            long snapshotId = catalog.getTable(identifier).latestSnapshot().orElseThrow().id();
+            PaimonMetadata metadata = new PaimonMetadata("paimon", new HdfsEnvironment(), catalog,
+                    new ConnectorProperties(ConnectorType.PAIMON));
+            PaimonTable table = (PaimonTable) metadata.getTable(context, "test_db", "partitioned");
+            ColumnRefOperator id = new ColumnRefOperator(1, IntegerType.INT, "id", true);
+            ColumnRefOperator p = new ColumnRefOperator(2, VarcharType.VARCHAR, "p", true);
+            ScalarOperator onP = new BinaryPredicateOperator(BinaryType.EQ, p, ConstantOperator.createVarchar("a"));
+            OptimizerContext session = OptimizerFactory.mockContext(new ColumnRefFactory());
+            session.getSessionVariable().setDisableTableStatsFromMetadataForSingleTable(false);
+            ScanStatsRequest request = new ScanStatsRequest(session, "paimon", table,
+                    Map.of(id, new Column("id", IntegerType.INT), p, new Column("p", VarcharType.VARCHAR)),
+                    List.of(), onP, -1, TvrTableSnapshot.of(Optional.of(snapshotId)));
+
+            // no summary yet: the snapshot's record count, applying nothing; the summary is asked for
+            com.starrocks.sql.optimizer.statistics.Statistics count = metadata.metadataCount(request);
+            assertEquals(3, count.getOutputRowCount(), 0.1);
+            assertEquals(com.starrocks.sql.optimizer.statistics.Statistics.RowCountGranularity.TABLE,
+                    count.getRowCountGranularity());
+            assertTrue(count.getAppliedConjuncts().isEmpty());
+            store.awaitBuilds(30_000);
+
+            // a later query: over the partitions of the summary
+            session = OptimizerFactory.mockContext(new ColumnRefFactory());
+            session.getSessionVariable().setDisableTableStatsFromMetadataForSingleTable(false);
+            request = new ScanStatsRequest(session, "paimon", table, request.columns(), List.of(), onP, -1,
+                    request.versionRange());
+            count = metadata.metadataCount(request);
+            assertEquals(2, count.getOutputRowCount(), 0.1);
+            assertEquals(com.starrocks.sql.optimizer.statistics.Statistics.RowCountGranularity.PARTITION,
+                    count.getRowCountGranularity());
+            assertEquals(List.of(onP), count.getAppliedConjuncts());
+            assertTrue(count.getVersionDistinctValues().containsKey(p));
+
+            // an append since: counted over the summary of the earlier snapshot, missing the appended row, without
+            // the partition NDVs; the summary of the new snapshot is asked for
+            writeRows((FileStoreTable) catalog.getTable(identifier), GenericRow.of(4, BinaryString.fromString("a")));
+            long appended = catalog.getTable(identifier).latestSnapshot().orElseThrow().id();
+            session = OptimizerFactory.mockContext(new ColumnRefFactory());
+            session.getSessionVariable().setDisableTableStatsFromMetadataForSingleTable(false);
+            ScanStatsRequest later = new ScanStatsRequest(session, "paimon", table, request.columns(), List.of(), onP,
+                    -1, TvrTableSnapshot.of(Optional.of(appended)));
+            count = metadata.metadataCount(later);
+            assertEquals(2, count.getOutputRowCount(), 0.1);
+            assertEquals(com.starrocks.sql.optimizer.statistics.Statistics.RowCountGranularity.PARTITION,
+                    count.getRowCountGranularity());
+            assertTrue(count.getVersionDistinctValues().isEmpty());
+            store.awaitBuilds(30_000);
+            session = OptimizerFactory.mockContext(new ColumnRefFactory());
+            session.getSessionVariable().setDisableTableStatsFromMetadataForSingleTable(false);
+            later = new ScanStatsRequest(session, "paimon", table, request.columns(), List.of(), onP, -1,
+                    later.versionRange());
+            assertEquals(3, metadata.metadataCount(later).getOutputRowCount(), 0.1);
+
+            // ANALYZE statistics describe a read of the latest snapshot only; Paimon keeps its own budget
+            assertTrue(metadata.analyzedStatisticsDescribe(table, request.versionRange()));
+            assertFalse(metadata.analyzedStatisticsDescribe(table, TvrTableDelta.of(1, snapshotId)));
+            assertEquals(Config.paimon_scan_stats_planning_budget_ms, metadata.fileStatisticsBudgetMs(table));
+
+            // a scan without a pinned snapshot (an empty table when planned): no count
+            assertNull(metadata.metadataCount(new ScanStatsRequest(session, "paimon", table, request.columns(),
+                    List.of(), onP, -1, TvrTableSnapshot.of(Optional.of(-1L)))));
+
+            // a limit, or an incremental read: no count
+            assertNull(metadata.metadataCount(new ScanStatsRequest(session, "paimon", table, request.columns(),
+                    List.of(), onP, 10, request.versionRange())));
+        } finally {
+            store.clear();
+            ConnectContext.remove();
+        }
+    }
+
+    @Test
+    public void testMetadataCountSkipsPrimaryKeyTable() throws Exception {
+        java.nio.file.Path tmpDir = Files.createTempDirectory("paimon_metadata_count_pk_");
+        Identifier identifier = Identifier.create("test_db", "pk_table");
+        ConnectContext context = UtFrameUtils.createDefaultCtx();
+        context.setThreadLocalInfo();
+        try (Catalog catalog = CatalogFactory.createCatalog(CatalogContext.create(new Path(tmpDir.toString())))) {
+            catalog.createDatabase(identifier.getDatabaseName(), true);
+            catalog.createTable(identifier, Schema.newBuilder()
+                    .column("id", DataTypes.INT().notNull())
+                    .column("p", DataTypes.STRING())
+                    .primaryKey("id")
+                    .option(CoreOptions.BUCKET.key(), "1")
+                    .build(), false);
+            writeRows((FileStoreTable) catalog.getTable(identifier),
+                    GenericRow.of(1, BinaryString.fromString("a")), GenericRow.of(1, BinaryString.fromString("b")));
+            long snapshotId = catalog.getTable(identifier).latestSnapshot().orElseThrow().id();
+            PaimonMetadata metadata = new PaimonMetadata("paimon", new HdfsEnvironment(), catalog,
+                    new ConnectorProperties(ConnectorType.PAIMON));
+            PaimonTable table = (PaimonTable) metadata.getTable(context, "test_db", "pk_table");
+            ColumnRefOperator id = new ColumnRefOperator(1, IntegerType.INT, "id", true);
+            ColumnRefOperator p = new ColumnRefOperator(2, VarcharType.VARCHAR, "p", true);
+            OptimizerContext session = OptimizerFactory.mockContext(new ColumnRefFactory());
+            session.getSessionVariable().setDisableTableStatsFromMetadataForSingleTable(false);
+            ScanStatsRequest request = new ScanStatsRequest(session, "paimon", table,
+                    Map.of(id, new Column("id", IntegerType.INT), p, new Column("p", VarcharType.VARCHAR)),
+                    List.of(), null, -1, TvrTableSnapshot.of(Optional.of(snapshotId)));
+            // a primary-key table counts records before they are merged: the metadata count declines, so the table's
+            // native statistics (its merged record count) answer the scan instead
+            assertNull(metadata.metadataCount(request));
+        } finally {
+            ConnectContext.remove();
+        }
     }
 
     @Test
@@ -1261,14 +1392,22 @@ public class PaimonMetadataTest {
         Map<DataEvolutionBatchScan, GlobalIndexResult> attached = new IdentityHashMap<>();
         new MockUp<PaimonGlobalIndexPlanner>() {
             @Mock
-            public PaimonGlobalIndexRequest request(Invocation invocation, FileStoreTable table, long snapshotId,
-                                                   ScalarOperator predicate, Map<Integer, String> columnNames) {
-                return failure.equals("unsupported") ? null : invocation.proceed(table, snapshotId, predicate, columnNames);
+            public PaimonGlobalIndexPlanner.Selection discover(Invocation invocation, FileStoreTable table,
+                    long snapshotId, PaimonVectorSearchQuery vectorQuery, ScalarOperator predicate,
+                    Map<Integer, String> columnNames) {
+                return failure.equals("unsupported")
+                        ? null
+                        : invocation.proceed(table, snapshotId, vectorQuery, predicate, columnNames);
             }
         };
         new MockUp<PaimonGlobalIndexCollectJob>() {
             @Mock
-            public CollectedIndex collect(ConnectContext caller) {
+            public void prepare(ConnectContext caller) {
+                assertSame(context, caller);
+            }
+
+            @Mock
+            public CollectedIndex collect(PaimonGlobalIndexPlanner.Metadata metadata) {
                 collections.incrementAndGet();
                 if (failure.equals("collection")) {
                     throw indexFailure;
@@ -1433,7 +1572,7 @@ public class PaimonMetadataTest {
         GlobalIndexResult result = empty ? GlobalIndexResult.create(new RoaringNavigableMap64())
                 : GlobalIndexResult.fromRange(new org.apache.paimon.utils.Range(0, 0));
         var details = new PaimonGlobalIndexPlanInfo.Details("btree", List.of("id"), 2, 1, empty ? 0 : 1);
-        return new CollectedIndex(result, details);
+        return new CollectedIndex(result, details, false);
     }
 
     @Test
@@ -1447,7 +1586,8 @@ public class PaimonMetadataTest {
         AtomicInteger discoveries = new AtomicInteger();
         new MockUp<PaimonGlobalIndexPlanner>() {
             @Mock
-            public PaimonGlobalIndexRequest request(FileStoreTable table, long snapshotId, ScalarOperator predicate,
+            public PaimonGlobalIndexPlanner.Selection discover(FileStoreTable table, long snapshotId,
+                    PaimonVectorSearchQuery vectorQuery, ScalarOperator predicate,
                     Map<Integer, String> columnNames) {
                 context.setStartTime(Instant.now().minusSeconds(31));
                 if (discoveries.incrementAndGet() == 1) {
@@ -1458,7 +1598,7 @@ public class PaimonMetadataTest {
         };
         new MockUp<PaimonGlobalIndexCollectJob>() {
             @Mock
-            public CollectedIndex collect(ConnectContext caller) {
+            public CollectedIndex collect(PaimonGlobalIndexPlanner.Metadata metadata) {
                 throw new AssertionError("Expired discovery must not start an internal query");
             }
         };
@@ -1523,8 +1663,13 @@ public class PaimonMetadataTest {
             AtomicInteger evaluations = new AtomicInteger();
             new MockUp<PaimonGlobalIndexCollectJob>() {
                 @Mock
-                public CollectedIndex collect(ConnectContext caller) {
+                public void prepare(ConnectContext caller) {
                     assertSame(context, caller);
+                }
+
+                @Mock
+                public CollectedIndex collect(PaimonGlobalIndexPlanner.Metadata metadata) {
+                    assertSame(context, ConnectContext.get());
                     if (evaluations.incrementAndGet() == 1) {
                         throw new IllegalStateException("index temporarily unavailable");
                     }
@@ -1583,7 +1728,12 @@ public class PaimonMetadataTest {
         AtomicInteger collections = new AtomicInteger();
         new MockUp<PaimonGlobalIndexCollectJob>() {
             @Mock
-            public CollectedIndex collect(ConnectContext caller) {
+            public void prepare(ConnectContext caller) {
+                assertSame(context, caller);
+            }
+
+            @Mock
+            public CollectedIndex collect(PaimonGlobalIndexPlanner.Metadata metadata) {
                 collections.incrementAndGet();
                 return mockCollectedIndex(false);
             }
@@ -1710,8 +1860,8 @@ public class PaimonMetadataTest {
                     context.getSessionVariable().setPaimonGlobalIndexMode(mode);
                     for (TvrVersionRange version : List.of(devVersion, mainVersion, devVersion)) {
                         long expected = version.equals(devVersion) ? 3 : 1;
-                        assertEquals(expected, branchMetadata.getTableStatistics(optimizer, branchedTable,
-                                Map.of(id, new Column("id", IntegerType.INT)), null, null, -1, version).getOutputRowCount());
+                        assertEquals(expected, splitStatistics(branchMetadata, optimizer, branchedTable,
+                                Map.of(id, new Column("id", IntegerType.INT)), null, version).getOutputRowCount());
                         GetRemoteFilesParams finalParams = new PaimonScanRangeParams(GetRemoteFilesParams.newBuilder()
                                 .setFieldNames(List.of("id")).setLimit(-1).setTableVersionRange(version));
                         assertEquals(expected, plannedRowCount(branchMetadata.getRemoteFiles(branchedTable, finalParams)));
@@ -1788,6 +1938,146 @@ public class PaimonMetadataTest {
             assertEquals("main", CoreOptions.branch(sharedTable.getNativeTable().options()));
         } finally {
             context.getSessionVariable().setPaimonReaderMode(readerMode);
+        }
+    }
+
+    // The Paimon file-level statistics as the runner collects them: the splits the accepted conjuncts keep.
+    private static com.starrocks.sql.optimizer.statistics.Statistics splitStatistics(
+            PaimonMetadata metadata, OptimizerContext optimizer, PaimonTable table,
+            Map<ColumnRefOperator, Column> columns, ScalarOperator predicate, TvrVersionRange version) {
+        ScanStatsPlan plan = metadata.planFileStatistics(new ScanStatsRequest(optimizer, table.getCatalogName(), table,
+                columns, null, predicate, -1, version));
+        return plan.requestView().apply(plan.collector().collect(ScanStatsDeadline.NONE, true));
+    }
+
+    // The native statistics are the ones of the snapshot read, not the latest snapshot's; an older snapshot without them
+    // is counted by its splits, and an incremental read does not take the whole table's statistics.
+    @Test
+    public void testNativeStatisticsOfTheSnapshotRead() throws Exception {
+        java.nio.file.Path tmpDir = Files.createTempDirectory("paimon_native_stats_");
+        ConnectContext context = UtFrameUtils.createDefaultCtx();
+        context.setQueryId(java.util.UUID.randomUUID());
+        context.setThreadLocalInfo();
+        try (Catalog catalog = CatalogFactory.createCatalog(CatalogContext.create(new Path(tmpDir.toString())))) {
+            catalog.createDatabase("test_db", true);
+            Identifier identifier = Identifier.create("test_db", "analyzed");
+            catalog.createTable(identifier, Schema.newBuilder()
+                    .column("id", DataTypes.INT())
+                    .option(CoreOptions.BUCKET.key(), "-1")
+                    .build(), false);
+            FileStoreTable nativeTable = (FileStoreTable) catalog.getTable(identifier);
+            writeRows(nativeTable, GenericRow.of(1));
+            long unanalyzed = nativeTable.latestSnapshot().orElseThrow().id();
+            long first = analyze(nativeTable, 1);
+            writeRows(nativeTable, GenericRow.of(2), GenericRow.of(3));
+            long second = analyze(nativeTable, 3);
+
+            PaimonMetadata metadata = new PaimonMetadata("paimon", new HdfsEnvironment(), catalog,
+                    new ConnectorProperties(ConnectorType.PAIMON));
+            PaimonTable table = (PaimonTable) metadata.getTable(context, "test_db", "analyzed");
+            context.getSessionVariable().setEnablePaimonColumnStatistics(true);
+            OptimizerContext optimizer = OptimizerFactory.mockContext(context, new ColumnRefFactory());
+            ColumnRefOperator id = new ColumnRefOperator(1, INT, "id", true);
+            Map<ColumnRefOperator, Column> columns = Map.of(id, new Column("id", INT));
+
+            for (long[] snapshotAndRows : List.of(new long[] {first, 1}, new long[] {second, 3})) {
+                TvrVersionRange version = TvrTableSnapshot.of(snapshotAndRows[0]);
+                com.starrocks.sql.optimizer.statistics.Statistics statistics = metadata.getTableStatistics(
+                        optimizer, table, columns, List.of(), null, -1, version);
+                assertEquals(snapshotAndRows[1], statistics.getOutputRowCount());
+                assertEquals(com.starrocks.sql.optimizer.statistics.Statistics.StatsSource.TABLE_METADATA,
+                        statistics.getStatsSource());
+                // the native statistics answer: no split count
+                assertNull(metadata.planFileStatistics(new ScanStatsRequest(optimizer, table.getCatalogName(), table,
+                        columns, null, null, -1, version)));
+            }
+            // the snapshot before any analysis has no native statistics, though the latest one does
+            TvrVersionRange old = TvrTableSnapshot.of(unanalyzed);
+            assertNotEquals(com.starrocks.sql.optimizer.statistics.Statistics.StatsSource.TABLE_METADATA,
+                    metadata.getTableStatistics(optimizer, table, columns, List.of(), null, -1, old).getStatsSource());
+            assertEquals(1, splitStatistics(metadata, optimizer, table, columns, null, old).getOutputRowCount());
+            // an incremental read: not the whole table's native statistics
+            com.starrocks.sql.optimizer.statistics.Statistics incremental = metadata.getTableStatistics(optimizer,
+                    table, columns, List.of(), null, -1, TvrTableDelta.of(Optional.of(first), Optional.of(second)));
+            assertNotEquals(com.starrocks.sql.optimizer.statistics.Statistics.StatsSource.TABLE_METADATA,
+                    incremental.getStatsSource());
+        } finally {
+            ConnectContext.remove();
+            FileUtils.deleteDirectory(tmpDir.toFile());
+        }
+    }
+
+    // Commits native statistics of the given record count onto the latest snapshot; returns the snapshot they are in.
+    private static long analyze(FileStoreTable table, long rowCount) throws Exception {
+        long snapshot = table.latestSnapshot().orElseThrow().id();
+        try (TableCommitImpl commit = (TableCommitImpl) table.newBatchWriteBuilder().newCommit()) {
+            commit.updateStatistics(new Statistics(snapshot, table.schema().id(), rowCount, rowCount * 8));
+        }
+        return table.latestSnapshot().orElseThrow().id();
+    }
+
+    // The split count uses only the partition conjuncts it accepts, reports them, and is reused by another scan of
+    // the version that accepts the same ones, its report on that scan's conjuncts.
+    @Test
+    public void testSplitStatisticsCountWithAcceptedConjunctsOnly() throws Exception {
+        java.nio.file.Path tmpDir = Files.createTempDirectory("paimon_split_stats_");
+        ConnectContext context = UtFrameUtils.createDefaultCtx();
+        context.setQueryId(java.util.UUID.randomUUID());
+        context.setThreadLocalInfo();
+        try (Catalog catalog = CatalogFactory.createCatalog(CatalogContext.create(new Path(tmpDir.toString())))) {
+            catalog.createDatabase("test_db", true);
+            Identifier identifier = Identifier.create("test_db", "parted");
+            catalog.createTable(identifier, Schema.newBuilder()
+                    .column("id", DataTypes.INT())
+                    .column("part", DataTypes.INT())
+                    .partitionKeys("part")
+                    .option(CoreOptions.BUCKET.key(), "-1")
+                    .build(), false);
+            FileStoreTable nativeTable = (FileStoreTable) catalog.getTable(identifier);
+            writeRows(nativeTable, GenericRow.of(1, 1), GenericRow.of(2, 1), GenericRow.of(3, 2));
+            PaimonMetadata metadata = new PaimonMetadata("paimon", new HdfsEnvironment(), catalog,
+                    new ConnectorProperties(ConnectorType.PAIMON));
+            PaimonTable table = (PaimonTable) metadata.getTable(context, "test_db", "parted");
+            TvrVersionRange version = TvrTableSnapshot.of(nativeTable.latestSnapshot().orElseThrow().id());
+            OptimizerContext optimizer = OptimizerFactory.mockContext(context, new ColumnRefFactory());
+
+            ColumnRefOperator id = new ColumnRefOperator(1, INT, "id", true);
+            ColumnRefOperator part = new ColumnRefOperator(2, INT, "part", true);
+            Map<ColumnRefOperator, Column> columns = Map.of(id, new Column("id", INT), part, new Column("part", INT));
+            ScalarOperator partEq = new BinaryPredicateOperator(BinaryType.EQ, part, ConstantOperator.createInt(1));
+            // no row has id 100: a count skipping files by it would keep nothing
+            ScalarOperator idEq = new BinaryPredicateOperator(BinaryType.EQ, id, ConstantOperator.createInt(100));
+            com.starrocks.sql.optimizer.statistics.Statistics counted = splitStatistics(metadata, optimizer, table,
+                    columns, Utils.compoundAnd(partEq, idEq), version);
+            assertEquals(2, counted.getOutputRowCount());
+            assertEquals(List.of(partEq), counted.getAppliedConjuncts());
+
+            // another scan of the version, on its own references
+            ColumnRefOperator otherId = new ColumnRefOperator(11, INT, "id", true);
+            ColumnRefOperator otherPart = new ColumnRefOperator(12, INT, "part", true);
+            ScalarOperator otherPartEq = new BinaryPredicateOperator(BinaryType.EQ, otherPart,
+                    ConstantOperator.createInt(1));
+            ScanStatsPlan first = metadata.planFileStatistics(new ScanStatsRequest(optimizer, table.getCatalogName(),
+                    table, columns, null, partEq, -1, version));
+            ScanStatsPlan second = metadata.planFileStatistics(new ScanStatsRequest(optimizer,
+                    table.getCatalogName(), table,
+                    Map.of(otherId, new Column("id", INT), otherPart, new Column("part", INT)), null, otherPartEq, -1,
+                    version));
+            assertEquals(first.cacheKey(), second.cacheKey());
+            // an incremental read is not counted from the pinned end snapshot
+            long latest = nativeTable.latestSnapshot().orElseThrow().id();
+            assertNull(metadata.planFileStatistics(new ScanStatsRequest(optimizer, table.getCatalogName(), table,
+                    columns, null, partEq, -1, TvrTableDelta.of(Optional.of(latest - 1), Optional.of(latest)))));
+            com.starrocks.sql.optimizer.statistics.Statistics reused =
+                    second.requestView().apply(first.collector().collect(ScanStatsDeadline.NONE, true));
+            assertEquals(2, reused.getOutputRowCount());
+            assertEquals(List.of(otherPartEq), reused.getAppliedConjuncts());
+            // a report holding a conjunct the scan does not have is not reused
+            assertNull(second.requestView().apply(com.starrocks.sql.optimizer.statistics.Statistics.buildFrom(counted)
+                    .setAppliedConjuncts(List.of(idEq)).build()));
+        } finally {
+            ConnectContext.remove();
+            FileUtils.deleteDirectory(tmpDir.toFile());
         }
     }
 

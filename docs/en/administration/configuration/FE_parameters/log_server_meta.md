@@ -870,6 +870,51 @@ This topic introduces the following types of FE configurations:
 - Description: Maximum size in bytes of the request header block the Arrow Flight SQL server accepts, counting all headers of one gRPC request together. The first request of an Arrow Flight SQL session carries the client's credential in a header, and a JWT that lists the user's groups grows with them: 200 group IDs, the most Microsoft Entra ID puts into a token, come to about 10 KB. The gRPC default of 8 KB would refuse such a request before authentication starts, so the default matches `http_max_header_size`. Raise it when clients send larger tokens. Changes require FE restart.
 - Introduced in: v4.2
 
+### `arrow_flight_ssl_enable`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: No
+- Description: Whether the Arrow Flight SQL server of the FE serves TLS (`grpc+tls://`). The FE also uses TLS when it forwards Arrow Flight SQL requests to other FEs. Requires `arrow_flight_ssl_cert_file` and `arrow_flight_ssl_key_file`: the FE does not start if they are missing or unreadable, if the key doesn't belong to the certificate, or if the certificate has expired or is not valid yet. The connection to the Arrow Flight server of a BE is not covered and stays plaintext. All FEs of a cluster must use the same setting. Changes require FE restart.
+- Introduced in: -
+
+### `arrow_flight_ssl_cert_file`
+
+- Default: Empty string
+- Type: String
+- Unit: -
+- Is mutable: No
+- Description: PEM file with the certificate (chain) of the Arrow Flight SQL server. Other FEs, and clients when they fetch query results, connect to the FE by the host it advertises (usually its IP address), so the certificate has to be valid for it. Changes require FE restart.
+- Introduced in: -
+
+### `arrow_flight_ssl_key_file`
+
+- Default: Empty string
+- Type: String
+- Unit: -
+- Is mutable: No
+- Description: PEM file with the private key of `arrow_flight_ssl_cert_file`, unencrypted, in PKCS#8 (`-----BEGIN PRIVATE KEY-----`) or PKCS#1 (`-----BEGIN RSA PRIVATE KEY-----`) format. Changes require FE restart.
+- Introduced in: -
+
+### `arrow_flight_ssl_ca_cert_file`
+
+- Default: Empty string
+- Type: String
+- Unit: -
+- Is mutable: No
+- Description: PEM file with the CA certificates to trust. An FE uses them to verify the FEs it connects to, and the server uses them to verify client certificates when `arrow_flight_ssl_require_client_auth` is `true`. If empty, the default trust store of the JVM is used to verify other FEs. The FE does not start if the file holds no PEM certificate. Changes require FE restart.
+- Introduced in: -
+
+### `arrow_flight_ssl_require_client_auth`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: No
+- Description: Whether to require clients to present a certificate signed by one of the CAs in `arrow_flight_ssl_ca_cert_file` (mutual TLS). FEs present `arrow_flight_ssl_cert_file` as their own client certificate when they connect to other FEs, so it has to be valid for client authentication too. Changes require FE restart.
+- Introduced in: -
+
 ### `brpc_idle_wait_max_time`
 
 - Default: 10000
@@ -1322,6 +1367,18 @@ This topic introduces the following types of FE configurations:
 - Description: Comma separated list, with regex support to whitelist ssl cipher suites by IANA names. If both whitelist and blacklist are set, blacklist takes precedence.
 - Introduced in: v4.0
 
+:::product oss enterprise anywhere
+### `ssl_named_groups`
+
+- Default: Empty string
+- Type: String
+- Unit: -
+- Is mutable: No
+- Description: Comma-separated list of the key exchange groups that the FE accepts on MySQL protocol connections and HTTPS connections, for example `secp384r1,secp521r1`. An empty value keeps the default groups. The list can contain the groups that the JVM of the FE enables, except the finite field (ffdhe) groups, and once the list is set, the FE refuses DHE key exchange. The FE does not start if the list contains any other group, or if the server certificate has an EC key on a curve that the list does not include. For details, see [Harden TLS on FE Nodes](../../user_privs/tls_hardening.md).
+- Introduced in: -
+
+:::
+
 ### `task_runs_concurrency`
 
 - Default: 4
@@ -1715,6 +1772,15 @@ This topic introduces the following types of FE configurations:
 - Is mutable: Yes
 - Description: When this item is set to `false` (default), StarRocks enforces that batch-created range partitions align to the standard time unit boundaries. It will reject non‑aligned ranges to avoid creating holes. Setting this item to `true` disables that alignment check and allows creating partial (non‑standard) partitions in batch, which can produce gaps or misaligned partition ranges. You should only set it to `true` when you intentionally need partial batch partitions and accept the associated risks.
 - Introduced in: v3.2.0
+
+### `enable_graceful_leader_transfer`
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Allows a Leader FE in a shared-nothing cluster to step down in place. When set to `false`, the FE rejects `ALTER SYSTEM TRANSFER LEADER`, including `FORCE`. If the Leader FE subsequently loses leadership, its process exits. Changes take effect without an FE restart.
+- Introduced in: -
 
 ### `enable_internal_sql`
 

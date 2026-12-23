@@ -86,6 +86,8 @@ target_link_libraries(ConnectorHive PUBLIC
         StarRocksGen
 )
 
+target_compile_definitions(ConnectorHive PUBLIC WITH_CONNECTOR_KUDU=$<BOOL:${WITH_CONNECTOR_KUDU}>)
+
 target_link_libraries(ConnectorHive PRIVATE Formats)
 
 # Keep native Paimon UT objects under src/: CI removes the test build directory
@@ -382,4 +384,8 @@ if (WITH_CONNECTOR_JDBC)
             FileSystem
             libxml2
     )
+endif()
+
+if (WITH_CONNECTOR_LANCE)
+    add_subdirectory(lance)
 endif()
