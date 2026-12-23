@@ -17,6 +17,7 @@ package com.starrocks.sql.analyzer;
 import com.google.gson.Gson;
 import com.starrocks.authorization.AccessControlProvider;
 import com.starrocks.authorization.AccessController;
+import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.authorization.PrivilegeBuiltinConstants;
 import com.starrocks.authorization.PrivilegeType;
 import com.starrocks.authorization.ranger.starrocks.RangerStarRocksAccessController;
@@ -39,17 +40,20 @@ import com.starrocks.sql.plan.PlanTestNoneDBBase;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Mock;
 import mockit.MockUp;
+import org.apache.ranger.plugin.model.RangerPolicy;
 import org.apache.ranger.plugin.model.RangerServiceDef;
 import org.apache.ranger.plugin.policyengine.RangerAccessRequest;
 import org.apache.ranger.plugin.policyengine.RangerAccessRequestImpl;
 import org.apache.ranger.plugin.policyengine.RangerAccessResult;
 import org.apache.ranger.plugin.policyengine.RangerPolicyEngine;
+import org.apache.ranger.plugin.resourcematcher.RangerDefaultResourceMatcher;
 import org.apache.ranger.plugin.service.RangerBasePlugin;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -342,6 +346,98 @@ public class AIProviderAuthorizationTest extends PlanTestNoneDBBase {
         }
 
         // Verify the shipped Ranger service definition declares ai_provider and create ai provider.
+        RangerServiceDef serviceDef = loadShippedRangerServiceDef();
+        Assertions.assertTrue(serviceDef.getResources().stream()
+                .anyMatch(r -> "ai_provider".equals(r.getName())
+                        && "false".equals(r.getMatcherOptions().get("ignoreCase"))
+                        && r.getAccessTypeRestrictions().containsAll(List.of("usage", "alter", "drop"))));
+        Assertions.assertTrue(serviceDef.getResources().stream()
+                .anyMatch(r -> "system".equals(r.getName())
+                        && r.getAccessTypeRestrictions().contains("create ai provider")));
+        Assertions.assertTrue(serviceDef.getAccessTypes().stream()
+                .anyMatch(a -> "create ai provider".equals(a.getName())));
+    }
+
+    @Test
+    public void testRangerResourceMatcherIsCaseSensitiveForAIProviders() throws Exception {
+        String suffix = String.valueOf(NEXT_ID.incrementAndGet());
+        String upperName = "ChatProd_" + suffix;
+        String lowerName = "chatprod_" + suffix;
+
+        AIProviderMgr mgr = GlobalStateMgr.getCurrentState().getAIProviderMgr();
+        mgr.createProvider(upperName, AIProviderType.CHAT, Map.of(
+                "endpoint", "https://models.example.test/v1/chat/completions",
+                "model", "m1",
+                "api_key", SECRET_KEY), "");
+        createdProviders.add(upperName);
+        mgr.createProvider(lowerName, AIProviderType.CHAT, Map.of(
+                "endpoint", "https://models.example.test/v1/chat/completions",
+                "model", "m1",
+                "api_key", SECRET_KEY), "");
+        createdProviders.add(lowerName);
+
+        AIProvider upperProvider = mgr.getProvider(upperName);
+        AIProvider lowerProvider = mgr.getProvider(lowerName);
+        Assertions.assertNotNull(upperProvider);
+        Assertions.assertNotNull(lowerProvider);
+        Assertions.assertNotEquals(upperProvider.getId(), lowerProvider.getId());
+
+        RangerServiceDef serviceDef = loadShippedRangerServiceDef();
+        RangerServiceDef.RangerResourceDef aiProviderDef = serviceDef.getResources().stream()
+                .filter(r -> "ai_provider".equals(r.getName()))
+                .findFirst()
+                .orElseThrow();
+
+        RangerDefaultResourceMatcher matcher = new RangerDefaultResourceMatcher();
+        matcher.setResourceDef(aiProviderDef);
+        matcher.setPolicyResource(new RangerPolicy.RangerPolicyResource(upperName));
+        matcher.init();
+
+        new MockUp<RangerBasePlugin>() {
+            @Mock
+            void init() {
+            }
+
+            @Mock
+            RangerAccessResult isAccessAllowed(RangerAccessRequest request) {
+                Object resourceVal = request.getResource().getValue("ai_provider");
+                boolean matched = resourceVal != null && matcher.isMatch(
+                        resourceVal, RangerAccessRequest.ResourceElementMatchingScope.SELF, Map.of());
+                RangerAccessResult result = new RangerAccessResult(1, "starrocks",
+                        serviceDef, new RangerAccessRequestImpl());
+                result.setIsAllowed(matched);
+                return result;
+            }
+        };
+
+        RangerStarRocksAccessController ranger = new RangerStarRocksAccessController();
+        AccessControlProvider acProvider = Authorizer.getInstance();
+        AccessController original = acProvider.catalogToAccessControl.put(
+                InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME, ranger);
+        try {
+            Set<String> visible = showProviders("SHOW AI PROVIDERS", caller).stream()
+                    .map(row -> row.get(0))
+                    .collect(Collectors.toSet());
+            Assertions.assertTrue(visible.contains(upperName), visible.toString());
+            Assertions.assertFalse(visible.contains(lowerName), visible.toString());
+
+            Assertions.assertFalse(showProviders("DESC AI PROVIDER " + upperName, caller).isEmpty());
+            authorize("ALTER AI PROVIDER " + upperName + " SET ('model' = 'm2')", caller);
+            Authorizer.checkAIProviderAction(caller, upperProvider, PrivilegeType.USAGE);
+            authorize("DROP AI PROVIDER " + upperName, caller);
+
+            assertDenied("DESC AI PROVIDER " + lowerName, caller, "ANY", "AI PROVIDER " + lowerName);
+            assertDenied("ALTER AI PROVIDER " + lowerName + " SET ('model' = 'm2')",
+                    caller, "ALTER", "AI PROVIDER " + lowerName);
+            assertDenied("DROP AI PROVIDER " + lowerName, caller, "DROP", "AI PROVIDER " + lowerName);
+            Assertions.assertThrows(AccessDeniedException.class,
+                    () -> Authorizer.checkAIProviderAction(caller, lowerProvider, PrivilegeType.USAGE));
+        } finally {
+            acProvider.catalogToAccessControl.put(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME, original);
+        }
+    }
+
+    private static RangerServiceDef loadShippedRangerServiceDef() throws IOException {
         Path serviceDefPath = List.of(
                 Paths.get("../../conf/ranger/ranger-servicedef-starrocks.json"),
                 Paths.get("../conf/ranger/ranger-servicedef-starrocks.json"),
@@ -350,15 +446,7 @@ public class AIProviderAuthorizationTest extends PlanTestNoneDBBase {
                 .filter(Files::exists)
                 .findFirst()
                 .orElseThrow(() -> new AssertionError("ranger-servicedef-starrocks.json not found"));
-        RangerServiceDef serviceDef = new Gson().fromJson(Files.readString(serviceDefPath), RangerServiceDef.class);
-        Assertions.assertTrue(serviceDef.getResources().stream()
-                .anyMatch(r -> "ai_provider".equals(r.getName())
-                        && r.getAccessTypeRestrictions().containsAll(List.of("usage", "alter", "drop"))));
-        Assertions.assertTrue(serviceDef.getResources().stream()
-                .anyMatch(r -> "system".equals(r.getName())
-                        && r.getAccessTypeRestrictions().contains("create ai provider")));
-        Assertions.assertTrue(serviceDef.getAccessTypes().stream()
-                .anyMatch(a -> "create ai provider".equals(a.getName())));
+        return new Gson().fromJson(Files.readString(serviceDefPath), RangerServiceDef.class);
     }
 
     @Test

@@ -369,7 +369,7 @@
       "matcher": "org.apache.ranger.plugin.resourcematcher.RangerDefaultResourceMatcher",
       "matcherOptions": {
         "wildCard": true,
-        "ignoreCase": true
+        "ignoreCase": false
       },
       "validationRegEx": "",
       "validationMessage": "",
