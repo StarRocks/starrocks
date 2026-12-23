@@ -205,6 +205,11 @@ public final class ConnectorPartitionSummaryLoader {
 
     private static List<Row> executeRows(String sql, ConnectContext context) {
         List<Row> rows = new ArrayList<>();
+        // a statement of its own: the time an earlier statement on this context waited in the query queue
+        // (pendingTimeSecond) is not added to this one's timeout
+        if (context != null) {
+            context.setStartTime();
+        }
         List<TResultBatch> batches = SimpleExecutor.getRepoExecutor().executeDQL(sql, context);
         for (TResultBatch batch : ListUtils.emptyIfNull(batches)) {
             for (ByteBuffer buffer : batch.getRows()) {

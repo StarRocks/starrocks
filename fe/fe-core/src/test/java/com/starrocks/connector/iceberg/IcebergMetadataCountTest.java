@@ -758,6 +758,52 @@ public class IcebergMetadataCountTest {
                 1L << 20, () -> false).partitionCount);
     }
 
+    // A build is not started over more file entries than the manifest list counts as allowed; an append extending the
+    // published summary counts only the manifests it reads
+    @Test
+    public void testBuildOverTooManyFilesIsNotStarted() {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("tenant").build();
+        org.apache.iceberg.Table table = create("files", spec);
+        table.newFastAppend().appendFile(file(spec, "tenant=1", 7)).appendFile(file(spec, "tenant=2", 9)).commit();
+        IcebergPartitionSummary previous = IcebergPartitionSummary.build(table, table.currentSnapshot(), null, false,
+                Long.MAX_VALUE, Long.MAX_VALUE, () -> false);
+        table.newFastAppend().appendFile(file(spec, "tenant=3", 5)).commit();
+        long maxFiles = Config.connector_metadata_summary_max_data_files_per_build;
+        try {
+            Config.connector_metadata_summary_max_data_files_per_build = 2;
+            assertThrows(ConnectorMetadataSummary.TooLargeException.class, () -> IcebergPartitionSummary.build(table,
+                    table.currentSnapshot(), null, false, Long.MAX_VALUE, Long.MAX_VALUE, () -> false));
+            assertEquals(3, IcebergPartitionSummary.build(table, table.currentSnapshot(), previous, true,
+                    Long.MAX_VALUE, Long.MAX_VALUE, () -> false).partitionCount);
+        } finally {
+            Config.connector_metadata_summary_max_data_files_per_build = maxFiles;
+        }
+    }
+
+    // Over the file limit on a v1 table the build stops as a file-limit failure (an old v1 manifest list may not count
+    // the files, the build is then bounded as it reads them), and the limit counts exactly the entries read
+    @Test
+    public void testV1TableBoundedByFiles() {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("tenant").build();
+        org.apache.iceberg.Table table = new HadoopTables(new Configuration()).create(SCHEMA, spec,
+                Map.of("format-version", "1"), tempDir.resolve("v1files").toString());
+        table.newFastAppend().appendFile(file(spec, "tenant=1", 7)).appendFile(file(spec, "tenant=2", 9))
+                .appendFile(file(spec, "tenant=3", 5)).commit();
+        long maxFiles = Config.connector_metadata_summary_max_data_files_per_build;
+        try {
+            Config.connector_metadata_summary_max_data_files_per_build = 2;
+            ConnectorMetadataSummary.TooLargeException e = assertThrows(
+                    ConnectorMetadataSummary.TooLargeException.class, () -> IcebergPartitionSummary.build(table,
+                            table.currentSnapshot(), null, false, Long.MAX_VALUE, Long.MAX_VALUE, () -> false));
+            assertTrue(e.overFileLimit());
+            Config.connector_metadata_summary_max_data_files_per_build = 3;
+            assertEquals(3, IcebergPartitionSummary.build(table, table.currentSnapshot(), null, false,
+                    Long.MAX_VALUE, Long.MAX_VALUE, () -> false).partitionCount);
+        } finally {
+            Config.connector_metadata_summary_max_data_files_per_build = maxFiles;
+        }
+    }
+
     @Test
     public void testBuildChargesPartitionsLikeTheSummaryItBuilds() {
         PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("tenant").day("ts").build();

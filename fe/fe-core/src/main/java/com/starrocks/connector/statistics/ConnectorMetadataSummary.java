@@ -28,12 +28,29 @@ public interface ConnectorMetadataSummary {
     long estimatedBytes();
 
     /**
-     * The table holds more partitions than a summary may: the build stops. The store does not try the table again
-     * for an hour.
+     * The table holds more partitions than a summary may, or a build would read more files than allowed: the build
+     * stops. The store does not try the table again for an hour, unless the limit it ran past is raised.
      */
     final class TooLargeException extends RuntimeException {
+        // the connector_metadata_summary_max_data_files_per_build the build was refused under; -1 when it ran past a
+        // partition or heap limit instead
+        private final long fileLimit;
+
         public TooLargeException(String message) {
+            this(message, -1);
+        }
+
+        public TooLargeException(String message, long fileLimit) {
             super(message);
+            this.fileLimit = fileLimit;
+        }
+
+        public boolean overFileLimit() {
+            return fileLimit >= 0;
+        }
+
+        public long fileLimit() {
+            return fileLimit;
         }
     }
 }
