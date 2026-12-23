@@ -24,11 +24,7 @@ import com.starrocks.catalog.Function;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.Type;
 import com.starrocks.common.Pair;
-<<<<<<< HEAD
-=======
 import com.starrocks.sql.analyzer.SemanticException;
-import com.starrocks.sql.ast.expression.ExprUtils;
->>>>>>> 4e14578 ([BugFix] Keep HAVING when pushing a [_META_] aggregation down to the meta scan (#87462))
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
