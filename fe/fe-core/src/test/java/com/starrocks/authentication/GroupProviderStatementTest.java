@@ -508,7 +508,7 @@ public class GroupProviderStatementTest {
         // Make the EditLog write fail at the alter step. The pseudo journal is shared by the whole test
         // class, so the spy has to be removed again in the finally block below.
         EditLog originalEditLog = GlobalStateMgr.getCurrentState().getEditLog();
-        EditLog spyEditLog = spy(originalEditLog);
+        EditLog spyEditLog = spy(new EditLog(null));
         doThrow(new RuntimeException("EditLog write failed"))
                 .when(spyEditLog).logAlterGroupProvider(any(GroupProviderLog.class), any());
         GlobalStateMgr.getCurrentState().setEditLog(spyEditLog);
