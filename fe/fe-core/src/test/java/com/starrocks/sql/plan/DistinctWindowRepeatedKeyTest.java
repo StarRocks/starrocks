@@ -43,8 +43,8 @@ public class DistinctWindowRepeatedKeyTest extends PlanTestBase {
     @ParameterizedTest
     @ValueSource(strings = {
             // the same expression in PARTITION BY and ORDER BY
-            "select count(distinct k_varchar) over (partition by k_varchar :: boolean " +
-                    "order by k_varchar :: boolean) from t_dwrk",
+            "select count(distinct k_varchar) over (partition by cast(k_varchar as boolean) " +
+                    "order by cast(k_varchar as boolean)) from t_dwrk",
             // the DISTINCT argument is the PARTITION BY key
             "select sum(distinct (cast(k_varchar as boolean) = k_varchar)) over (" +
                     "partition by cast(k_varchar as boolean) = k_varchar order by k_varchar is null) from t_dwrk",
