@@ -21,12 +21,10 @@
 #include "column/schema.h"
 #include "common/overloaded.h"
 #include "glog/logging.h"
-#include "gutil/casts.h"
 #include "gutil/strings/substitute.h"
 #include "storage/column_predicate_inverted_index_fallback.h"
 #include "storage/index/inverted/inverted_index_iterator.h"
 #include "storage/rowset/or_match_fallback_visitor.h"
-#include "storage_primitive/column_expr_predicate.h"
 #include "storage_primitive/column_predicate.h"
 #include "storage_primitive/predicate_tree/predicate_tree.hpp"
 #include "storage_primitive/roaring2range.h"
@@ -133,8 +131,7 @@ Status InvertedIndexEvaluator::_apply_to_or_predicates(PredicateTree& pred_tree,
     return Status::OK();
 }
 
-// Narrows `row_bitmap` by each predicate directly under the root its index can answer, and drops the predicates the
-// index answers exactly.
+// Narrows `row_bitmap` by each predicate directly under the root its index can answer, and drops those predicates.
 Status InvertedIndexEvaluator::_apply_to_immediate_predicates(PredicateTree& pred_tree, roaring::Roaring* row_bitmap) {
     std::unordered_map<ColumnId, ColumnId> cid_2_fid;
     for (int i = 0; i < _schema.num_fields(); i++) {
@@ -155,10 +152,7 @@ Status InvertedIndexEvaluator::_apply_to_immediate_predicates(PredicateTree& pre
         for (const ColumnPredicate* pred : pred_list) {
             if (iter->is_untokenized() || pred->type() == PredicateType::kExpr) {
                 Status res = pred->seek_inverted_index(column_name, iter, row_bitmap);
-                if (res.ok() && pred->type() == PredicateType::kExpr &&
-                    !down_cast<const ColumnExprPredicate*>(pred)->is_answered_exactly_by_inverted_index()) {
-                    // The index only narrowed the rows to candidates; the predicate checks them row by row.
-                } else if (res.ok()) {
+                if (res.ok()) {
                     erased_preds.emplace(pred);
                     erased_cids.emplace(cid);
                 } else {
