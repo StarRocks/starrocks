@@ -308,6 +308,32 @@ public class TrinoQueryTest extends TrinoTestBase {
         assertPlanContains(sql, "window: ROWS BETWEEN 10 PRECEDING AND CURRENT ROW");
     }
 
+    private static boolean parseWindowIgnoreNulls(String sql) {
+        QueryStatement statement = (QueryStatement) SqlParser.parse(sql, connectContext.getSessionVariable()).get(0);
+        com.starrocks.sql.ast.SelectRelation select = (com.starrocks.sql.ast.SelectRelation) statement.getQueryRelation();
+        Expr expr = select.getSelectList().getItems().get(0).getExpr();
+        return ((com.starrocks.sql.ast.expression.AnalyticExpr) expr).getFnCall().getIgnoreNulls();
+    }
+
+    @Test
+    public void testWindowIgnoreNulls() throws Exception {
+        String[] functions = {"first_value(v1)", "last_value(v1)", "lag(v1)", "lead(v1, 1)"};
+        for (String function : functions) {
+            String over = " over(partition by v2 order by v3) from t0";
+            Assertions.assertTrue(parseWindowIgnoreNulls("select " + function + " ignore nulls" + over), function);
+            Assertions.assertFalse(parseWindowIgnoreNulls("select " + function + " respect nulls" + over), function);
+            Assertions.assertFalse(parseWindowIgnoreNulls("select " + function + over), function);
+        }
+
+        String sql = "select last_value(v1) ignore nulls over(partition by v2 order by v3 " +
+                "rows between unbounded preceding and current row) from t0";
+        assertPlanContains(sql, "functions: [, last_value(1: v1), ]");
+
+        // IGNORE NULLS on a function that StarRocks doesn't apply it to is rejected instead of dropped.
+        analyzeFail("select nth_value(v1, 2) ignore nulls over(partition by v2 order by v3) from t0",
+                "does not support IGNORE NULLS for nth_value");
+    }
+
     @Test
     public void testSelectArray() throws Exception {
         String sql = "select c1[1] from test_array";
