@@ -156,6 +156,25 @@ public class CacheDictManagerMetricsTest {
     }
 
     @Test
+    public void testADictWithNoValuesIsCountedAsEmpty() throws ReflectiveOperationException {
+        // The BE returns a dict without values, for example for an empty table. The column can still get a dict
+        // later, so it is not marked as having none.
+        answerDictQueries(List.of(), false);
+        CacheDictManager manager = new CacheDictManager();
+        ColumnIdentifier column = new ColumnIdentifier(30161L, ColumnId.create("c1"));
+        long empty = count(MetricRepo.COUNTER_LOW_CARDINALITY_DICT_COLLECT, CacheDictManager.COLLECT_EMPTY);
+        long noDict = count(MetricRepo.COUNTER_LOW_CARDINALITY_DICT_COLLECT, CacheDictManager.COLLECT_NO_DICT);
+
+        Assertions.assertFalse(cacheOf(manager).get(column).join().isPresent());
+
+        Assertions.assertEquals(empty + 1,
+                count(MetricRepo.COUNTER_LOW_CARDINALITY_DICT_COLLECT, CacheDictManager.COLLECT_EMPTY));
+        Assertions.assertEquals(noDict,
+                count(MetricRepo.COUNTER_LOW_CARDINALITY_DICT_COLLECT, CacheDictManager.COLLECT_NO_DICT));
+        Assertions.assertFalse(noDictColumns().contains(column));
+    }
+
+    @Test
     public void testATimedOutDictQueryIsCountedAsFailed() {
         // A timed-out dict query returns no rows with a non-OK status instead of throwing.
         new MockUp<StatisticExecutor>() {
