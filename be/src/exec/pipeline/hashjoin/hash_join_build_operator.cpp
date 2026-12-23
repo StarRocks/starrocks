@@ -96,6 +96,18 @@ Status HashJoinBuildOperator::set_finishing(RuntimeState* state) {
     }
     RETURN_IF_ERROR(_join_builder->build_ht(state));
 
+    if (_join_builder->is_finished()) {
+        // Every prober finished before this operator's input did, for example because a join above this one
+        // short-circuited on an empty build side. The driver then finishes this operator early, so the hash table
+        // holds only part of the build rows. Runtime filters built from it would drop matching rows wherever they
+        // are applied (a broadcast join's global filter is taken from any one instance), so publish filters that
+        // pass every row instead.
+        _unique_metrics->add_info_string("PassAllRuntimeFilters", "BuildFinishedEarly");
+        RETURN_IF_ERROR(publish_pass_all_runtime_filters(state));
+        _join_builder->enter_probe_phase();
+        return Status::OK();
+    }
+
     size_t merger_index = _driver_sequence;
     // Broadcast Join only has one build operator.
     DCHECK(_distribution_mode != TJoinDistributionMode::BROADCAST || _driver_sequence == 0);
@@ -222,6 +234,33 @@ Status HashJoinBuildOperator::set_finishing(RuntimeState* state) {
 
     _join_builder->enter_probe_phase();
 
+    return Status::OK();
+}
+
+Status HashJoinBuildOperator::publish_pass_all_runtime_filters(RuntimeState* state) {
+    bool is_colocate_runtime_filter = get_factory()->runtime_filter_hub()->is_colocate_runtime_filters(_plan_node_id);
+    if (is_colocate_runtime_filter) {
+        // init local colocate in/bloom filters
+        RuntimeInFilterList in_filter_lists;
+        RuntimeMembershipFilterList bloom_filters;
+        get_factory()->runtime_filter_hub()->set_collector(_plan_node_id, _driver_sequence,
+                                                           std::make_unique<RuntimeFilterCollector>(in_filter_lists));
+        state->runtime_filter_port()->publish_local_colocate_filters(bloom_filters);
+    } else {
+        ASSIGN_OR_RETURN(auto merged, _partial_rf_merger->set_always_true(
+                                              RuntimeMembershipFilters(_join_builder->get_runtime_bloom_filters())));
+        if (merged) {
+            RuntimeInFilterList in_filters;
+            RuntimeMembershipFilterList bloom_filters;
+            // publish the bloom-filter descriptors without runtime filters, so that the global ones are sent as
+            // filters that pass every row, instead of leaving their merge nodes waiting.
+            state->runtime_filter_port()->publish_runtime_filters(_partial_rf_merger->get_total_bloom_filters());
+            // move runtime filters into RuntimeFilterHub.
+            get_factory()->runtime_filter_hub()->set_collector(
+                    _plan_node_id,
+                    std::make_unique<RuntimeFilterCollector>(std::move(in_filters), std::move(bloom_filters)));
+        }
+    }
     return Status::OK();
 }
 

@@ -155,7 +155,9 @@ Status SpillableHashJoinBuildOperator::set_finishing(RuntimeState* state) {
                 state, TRACKER_WITH_SPILLER_GUARD(state, spiller));
     };
 
-    WARN_IF_ERROR(publish_runtime_filters(state),
+    // Building RuntimeMembershipFilter needs the hash table size and every join key, which would mean re-reading the
+    // spilled data once the build phase is finished, so publish filters that pass every row instead.
+    WARN_IF_ERROR(publish_pass_all_runtime_filters(state),
                   fmt::format("spillable hash join operator of query {} publish runtime filter failed, ignore it...",
                               print_id(state->query_id())));
     SpillProcessTasksBuilder task_builder(state);
@@ -163,43 +165,6 @@ Status SpillableHashJoinBuildOperator::set_finishing(RuntimeState* state) {
 
     RETURN_IF_ERROR(_join_builder->spill_channel()->execute(task_builder));
 
-    return Status::OK();
-}
-
-Status SpillableHashJoinBuildOperator::publish_runtime_filters(RuntimeState* state) {
-    // publish empty runtime filters
-    // Building RuntimeMembershipFilter need to know the initial hash table size and all join keys datas.
-    // It usually involves re-reading all the data that has been spilled
-    // which cannot be streamed process in the spill scenario when build phase is finished
-    // (unless FE can give an estimate of the hash table size), so we currently empty all the hash tables first
-    // we could build global runtime filter for this case later.
-
-    bool is_colocate_runtime_filter = get_factory()->runtime_filter_hub()->is_colocate_runtime_filters(_plan_node_id);
-    if (is_colocate_runtime_filter) {
-        // init local colocate in/bloom filters
-        RuntimeInFilterList in_filter_lists;
-        RuntimeMembershipFilterList bloom_filters;
-        get_factory()->runtime_filter_hub()->set_collector(_plan_node_id, _driver_sequence,
-                                                           std::make_unique<RuntimeFilterCollector>(in_filter_lists));
-        state->runtime_filter_port()->publish_local_colocate_filters(bloom_filters);
-    } else {
-        auto merged = _partial_rf_merger->set_always_true(
-                RuntimeMembershipFilters(_join_builder->get_runtime_bloom_filters()));
-        // for spillable operator, this interface never returns error status because we skip building rf here
-        DCHECK(merged.ok());
-
-        if (merged.value()) {
-            RuntimeInFilterList in_filters;
-            RuntimeMembershipFilterList bloom_filters;
-            // publish the bloom-filter descriptors without runtime filters, so that the global ones are sent as
-            // filters that pass every row, instead of leaving their merge nodes waiting.
-            state->runtime_filter_port()->publish_runtime_filters(_partial_rf_merger->get_total_bloom_filters());
-            // move runtime filters into RuntimeFilterHub.
-            get_factory()->runtime_filter_hub()->set_collector(
-                    _plan_node_id,
-                    std::make_unique<RuntimeFilterCollector>(std::move(in_filters), std::move(bloom_filters)));
-        }
-    }
     return Status::OK();
 }
 
