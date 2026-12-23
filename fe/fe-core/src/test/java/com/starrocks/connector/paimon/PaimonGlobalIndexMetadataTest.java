@@ -16,8 +16,9 @@ package com.starrocks.connector.paimon;
 
 import com.starrocks.catalog.PaimonTable;
 import com.starrocks.common.VectorIndexParams;
-import com.starrocks.connector.metadata.MetadataTableType;
-import com.starrocks.connector.paimon.PaimonGlobalIndexRequest.PartitionBucket;
+import com.starrocks.connector.paimon.PaimonGlobalIndexPlanner.PartitionBucket;
+import com.starrocks.connector.paimon.PaimonGlobalIndexPlanner.Selection;
+import com.starrocks.connector.paimon.PaimonGlobalIndexPlanner.TableBinding;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.Utils;
@@ -76,10 +77,8 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.clearInvocations;
-import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -91,6 +90,35 @@ class PaimonGlobalIndexMetadataTest {
     private IndexFileHandler handler;
     private TableSchema schema;
     private PaimonGlobalIndexRequest request;
+
+    private static ConnectContext newMetadataContext() {
+        ConnectContext context = new ConnectContext();
+        context.setMetadataContext(true);
+        return context;
+    }
+
+    private TableBinding binding() {
+        return new TableBinding("file:/warehouse/orders", 42, schema.id(), schema.timeMillis());
+    }
+
+    private PaimonGlobalIndexPlanner.Metadata plan(PaimonVectorSearchQuery query, ScalarOperator predicate,
+                                                   Map<Integer, String> names) {
+        return PaimonGlobalIndexPlanner.plan(table, 42, query, predicate, names, () -> {});
+    }
+
+    private PaimonGlobalIndexPlanner.Metadata metadata(PaimonGlobalIndexRequest value) {
+        return metadata(value, null);
+    }
+
+    private PaimonGlobalIndexPlanner.Metadata metadata(PaimonGlobalIndexRequest value,
+                                                       Map<PartitionBucket, List<Range>> visible) {
+        binding().validate(origin);
+        List<IndexManifestEntry> entries = value.isAnn() && !value.hasScalarPredicate()
+                ? handler.scan(snapshot, "lumina")
+                : handler.scan(snapshot, unused -> true);
+        var selection = new Selection(value, snapshot, table.schemaManager().schema(snapshot.schemaId()), entries, visible);
+        return PaimonGlobalIndexPlanner.buildPlan(table, binding(), selection);
+    }
 
     private static TableSchema schema(long id, List<DataField> fields) {
         return new TableSchema(id, fields, 20, List.of(), List.of(),
@@ -132,8 +160,7 @@ class PaimonGlobalIndexMetadataTest {
             predicate = Utils.compoundAnd(predicate, new IsNullPredicateOperator(false,
                     new ColumnRefOperator(2, VarcharType.VARCHAR, "s", true)));
         }
-        return PaimonGlobalIndexRequest.builder(table.location().toString(), 42,
-                schema.id(), schema.timeMillis())
+        return PaimonGlobalIndexRequest.builder()
                 .withScalarPredicate(predicate, Map.of(1, schema.idToFieldMap().get(7), 2, schema.idToFieldMap().get(9)))
                 .build();
     }
@@ -192,17 +219,8 @@ class PaimonGlobalIndexMetadataTest {
         when(table.options()).thenReturn(schema.options());
         when(table.schemaManager().schema(1)).thenReturn(schema);
         when(table.schemaManager().schema(0)).thenReturn(schema(0, schema.fields()));
-        request = PaimonGlobalIndexRequest.builder(table.location().toString(), 42, schema.id(),
-                schema.timeMillis())
+        request = PaimonGlobalIndexRequest.builder()
                 .withVector(7, "vec", VectorIndexParams.MetricsType.L2_DISTANCE, List.of(1F, 2F), 3)
-                .build();
-    }
-
-    private PaimonGlobalIndexRequest annRequestWithPartitions(List<Range> partitionRanges) {
-        return PaimonGlobalIndexRequest.builder(table.location().toString(), 42, schema.id(),
-                schema.timeMillis())
-                .withVector(7, "vec", VectorIndexParams.MetricsType.L2_DISTANCE, List.of(1F, 2F), 3)
-                .withPartitionVisibleRanges(Map.of(new PartitionBucket(BinaryRow.singleColumn(1), 0), partitionRanges))
                 .build();
     }
 
@@ -226,10 +244,10 @@ class PaimonGlobalIndexMetadataTest {
         annRequest();
         var query = new PaimonVectorSearchQuery("vec", VectorIndexParams.MetricsType.L2_DISTANCE, List.of(1F, 2F), 3);
         when(handler.scan(snapshot, "lumina")).thenReturn(List.of());
-        assertNull(PaimonGlobalIndexPlanner.planRequest(table, 42, query, null, Map.of()));
+        assertNull(plan(query, null, Map.of()));
         when(handler.scan(snapshot, "lumina")).thenReturn(List.of(annIndex(0, 19, "l2")));
         assertEquals(request.toBeThrift(),
-                PaimonGlobalIndexPlanner.planRequest(table, 42, query, null, Map.of()).toBeThrift());
+                plan(query, null, Map.of()).request().toBeThrift());
     }
 
     @Test
@@ -239,8 +257,7 @@ class PaimonGlobalIndexMetadataTest {
         when(handler.scan(snapshot, "lumina")).thenReturn(manifests);
         setData(List.of(new Range(0, 127), new Range(128, 383), new Range(384, 511)));
 
-        var shards = PaimonGlobalIndexPlanner.metadata(origin, request).getSplits().stream()
-                .map(split -> (PaimonGlobalIndexPlanner.Shard) split).toList();
+        var shards = metadata(request).shards();
         assertEquals(2, shards.size());
         assertEquals(List.of(new Range(0, 255), new Range(256, 511)),
                 shards.stream().map(shard -> new Range(shard.from(), shard.to())).toList());
@@ -251,20 +268,35 @@ class PaimonGlobalIndexMetadataTest {
     }
 
     @Test
+    void testPartitionRangesCountOnceInPlanningBudget() {
+        var bucket = new PartitionBucket(BinaryRow.singleColumn(1), 0);
+        List<Range> ranges = new ArrayList<>();
+        for (int i = 0; i < PaimonGlobalIndexPlanner.MAX_SHARDS; i++) {
+            long id = (1L << 42) + 2L * i;
+            ranges.add(new Range(id, id));
+        }
+        assertEquals(128L + bucket.partition().getSizeInBytes() + 32L * ranges.size(),
+                PaimonGlobalIndexPlanner.partitionPlanningBytes(Map.of(bucket, ranges)));
+        var other = new PartitionBucket(bucket.partition(), 1);
+        assertThrows(IllegalArgumentException.class, () -> PaimonGlobalIndexPlanner.partitionPlanningBytes(
+                Map.of(bucket, ranges, other, List.of(new Range(0, 0)))));
+    }
+
+    @Test
     void testAnnBudgetCountsRequestOnceAcrossShards() {
         annRequest();
         when(handler.scan(snapshot, "lumina")).thenReturn(List.of(annIndex(0, 9, "l2"), annIndex(10, 19, "l2")));
-        var splits = PaimonGlobalIndexPlanner.metadata(origin, request).getSplits();
-        long bytes = request.estimatedPlanningBytes();
+        var splits = metadata(request).shards();
+        long bytes = request.estimatedPlanningBytes(binding());
         for (var split : splits) {
-            var file = ((PaimonGlobalIndexPlanner.Shard) split).files().get(0);
+            var file = (split).files().get(0);
             bytes += 128L + 128L + file.getMetadata().length + file.getPath().getBytes(StandardCharsets.UTF_8).length;
         }
         // The planner gets a quarter of the result budget, which is one eighth of the query memory limit.
         ConnectContext context = new ConnectContext();
         context.setThreadLocalInfo();
         context.getSessionVariable().setMaxExecMemByte(bytes * 32);
-        assertEquals(2, PaimonGlobalIndexPlanner.metadata(origin, request).getSplits().size());
+        assertEquals(2, metadata(request).shards().size());
         context.getSessionVariable().setMaxExecMemByte((bytes - 1) * 32);
         rejects("shard payload exceeds");
     }
@@ -280,19 +312,14 @@ class PaimonGlobalIndexMetadataTest {
         indexes(Stream.concat(vectorIndexes.stream(), btreeIndexes.stream()).toList());
         var predicate = keyPredicate();
         clearInvocations(handler);
-        request = PaimonGlobalIndexPlanner.planRequest(table, 42, query, predicate, Map.of(11, "key"));
+        var completed = plan(query, predicate, Map.of(11, "key"));
+        request = completed.request();
         assertNotNull(request);
         assertTrue(request.isAnn() && request.hasScalarPredicate());
         assertEquals(1, predicate.getColumnRefs().size());
         verify(handler, times(1)).scan(eq(snapshot), org.mockito.ArgumentMatchers.<Filter<IndexManifestEntry>>any());
-        clearInvocations(handler);
-        var shards = PaimonGlobalIndexPlanner.metadata(origin, request).getSplits().stream()
-                .map(split -> (PaimonGlobalIndexPlanner.Shard) split).toList();
-        // Single-pass discovery reuse: metadata() consumes the entries scanned during planRequest().
-        verify(handler, never()).scan(eq(snapshot), org.mockito.ArgumentMatchers.<Filter<IndexManifestEntry>>any());
+        var shards = completed.shards();
         assertEquals(2, shards.size());
-        assertEquals("file:/warehouse/orders/index/index-7-0", shards.get(0).path());
-        assertEquals("file:/warehouse/orders/index/index-7-256", shards.get(1).path());
         assertEquals(List.of(0L, 256L), shards.stream().map(PaimonGlobalIndexPlanner.Shard::from).toList());
         assertEquals(List.of(0L, 0L, 128L), shards.get(0).files().stream()
                 .map(file -> file.getRow_range_from()).toList());
@@ -323,33 +350,30 @@ class PaimonGlobalIndexMetadataTest {
         var part = new ColumnRefOperator(12, IntegerType.INT, "alias", true);
         var partitionFilter = new BinaryPredicateOperator(BinaryType.EQ, part, ConstantOperator.createInt(2));
         var names = Map.of(11, "key", 12, "part");
-        var partitionOnly = PaimonGlobalIndexPlanner.planRequest(table, 42, query, partitionFilter, names);
+        var partitionOnly = plan(query, partitionFilter, names);
         assertNotNull(partitionOnly);
-        assertEquals(Map.of(new PartitionBucket(second, 0), List.of(new Range(256, 511))),
-                partitionOnly.getPartitionVisibleRanges());
-        assertFalse(partitionOnly.hasScalarPredicate());
+        assertFalse(partitionOnly.request().hasScalarPredicate());
         assertEquals("alias", part.getName());
-        assertEquals(1, ((PaimonGlobalIndexPlanner.Shard) PaimonGlobalIndexPlanner.metadata(origin, partitionOnly)
-                .getSplits().get(0)).files().size());
+        assertEquals(1, partitionOnly.shards().size());
+        assertEquals(256L, partitionOnly.shards().get(0).from());
+        assertEquals(1, partitionOnly.shards().get(0).files().size());
 
-        request = PaimonGlobalIndexPlanner.planRequest(table, 42, query,
-                Utils.compoundAnd(partitionFilter, keyPredicate()), names);
-        assertNotNull(request);
-        var shards = PaimonGlobalIndexPlanner.metadata(origin, request).getSplits();
+        var shards = plan(query, Utils.compoundAnd(partitionFilter, keyPredicate()), names).shards();
         assertEquals(1, shards.size());
-        var shard = (PaimonGlobalIndexPlanner.Shard) shards.get(0);
+        var shard = shards.get(0);
         assertEquals(256L, shard.from());
         assertEquals(2, shard.files().size());
 
-        assertNotNull(PaimonGlobalIndexPlanner.planRequest(table, 42, query, null, Map.of()));
-        request = annRequestWithPartitions(List.of(new Range(1, 511)));
-        rejects("does not match complete ANN shards");
+        assertNotNull(plan(query, null, Map.of()));
+        var partial = Map.of(new PartitionBucket(first, 0), List.of(new Range(1, 511)));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> metadata(request, partial))
+                .getMessage().contains("does not match complete ANN shards"));
         var noPartition = new BinaryPredicateOperator(BinaryType.EQ, part, ConstantOperator.createInt(3));
-        assertNull(PaimonGlobalIndexPlanner.planRequest(table, 42, query, noPartition, names));
+        assertNull(plan(query, noPartition, names));
     }
 
     @Test
-    void testPartitionFilteredAnnIgnoresUnindexedUnqueriedPartition() {
+    void testPartitionFilteredAnnIgnoresUnindexedUnqueriedPartition() throws Exception {
         annRequest(List.of("part"));
         var part1 = BinaryRow.singleColumn(1);
         var part2 = BinaryRow.singleColumn(2);
@@ -366,45 +390,49 @@ class PaimonGlobalIndexMetadataTest {
         var filterPart2 = new BinaryPredicateOperator(BinaryType.EQ, part, ConstantOperator.createInt(2));
         var filterPart1 = new BinaryPredicateOperator(BinaryType.EQ, part, ConstantOperator.createInt(1));
 
-        // The selection must outlive the one-shot discovery cache.
+        // The completed plan can be resolved repeatedly without further discovery.
         SnapshotReader reader = table.newSnapshotReader().withSnapshot(snapshot).withMode(ScanMode.ALL);
         clearInvocations(reader);
-        var reqPart2 = PaimonGlobalIndexPlanner.planRequest(table, 42, query, filterPart2, names);
-        assertNotNull(reqPart2);
-        assertEquals(Map.of(new PartitionBucket(part2, 0), List.of(new Range(256, 511))),
-                reqPart2.getPartitionVisibleRanges());
-        var shardsPart2 = PaimonGlobalIndexPlanner.metadata(origin, reqPart2).getSplits();
+        var completedPart2 = plan(query, filterPart2, names);
+        var shardsPart2 = completedPart2.shards();
+        assertThrows(UnsupportedOperationException.class, () -> shardsPart2.clear());
+        String originalPath = shardsPart2.get(0).files().get(0).getPath();
+        shardsPart2.get(0).files().get(0).setPath("mutated");
+        assertEquals(originalPath, completedPart2.shards().get(0).files().get(0).getPath());
         assertEquals(1, shardsPart2.size());
-        assertEquals(256L, ((PaimonGlobalIndexPlanner.Shard) shardsPart2.get(0)).from());
-        assertEquals(511L, ((PaimonGlobalIndexPlanner.Shard) shardsPart2.get(0)).to());
+        assertEquals(256L, shardsPart2.get(0).from());
+        assertEquals(511L, shardsPart2.get(0).to());
 
-        assertNull(reqPart2.discoveryContext());
-        assertEquals(shardsPart2, PaimonGlobalIndexPlanner.metadata(origin, reqPart2).getSplits());
-        verify(reader, times(1)).read();
+        try (var scope = newMetadataContext().bindScope()) {
+            ConnectContext child = ConnectContext.get();
+            try (var ignored = child.bindMetadataRequest("plan", completedPart2)) {
+                clearInvocations(handler, reader);
+                assertSame(completedPart2, child.requireMetadataRequest("plan", PaimonGlobalIndexPlanner.Metadata.class));
+                assertEquals(shardsPart2, child.requireMetadataRequest("plan",
+                        PaimonGlobalIndexPlanner.Metadata.class).shards());
+                verify(handler, never()).scan(eq(snapshot), org.mockito.ArgumentMatchers.<Filter<IndexManifestEntry>>any());
+                verify(handler, never()).scan(snapshot, "lumina");
+                verify(reader, never()).read();
+            }
+        }
 
         // WHERE part = 2 AND key IS NOT NULL succeeds with Lumina + BTree on Partition 2 only.
         clearInvocations(reader);
-        var combinedPart2 = PaimonGlobalIndexPlanner.planRequest(
-                table, 42, query, Utils.compoundAnd(filterPart2, keyPredicate()), names);
-        assertNotNull(combinedPart2);
-        var combinedShards = PaimonGlobalIndexPlanner.metadata(origin, combinedPart2).getSplits();
+        var combinedShards = plan(query, Utils.compoundAnd(filterPart2, keyPredicate()), names).shards();
         assertEquals(1, combinedShards.size());
-        assertEquals(2, ((PaimonGlobalIndexPlanner.Shard) combinedShards.get(0)).files().size());
+        assertEquals(2, combinedShards.get(0).files().size());
 
-        assertNull(combinedPart2.discoveryContext());
-        assertEquals(combinedShards, PaimonGlobalIndexPlanner.metadata(origin, combinedPart2).getSplits());
         verify(reader, times(1)).read();
 
         // WHERE part = 1 is not eligible (no Lumina index in Partition 1), and direct metadata call fails.
-        assertNull(PaimonGlobalIndexPlanner.planRequest(table, 42, query, filterPart1, names));
-        var unfiltered = PaimonGlobalIndexPlanner.planRequest(table, 42, query, null, Map.of());
-        assertNotNull(unfiltered);
-        request = annRequestWithPartitions(List.of(new Range(0, 255)));
-        rejects("no Lumina index");
+        assertNull(plan(query, filterPart1, names));
+        var selected = Map.of(new PartitionBucket(part1, 0), List.of(new Range(0, 255)));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> metadata(request, selected))
+                .getMessage().contains("no Lumina index"));
 
-        // Unfiltered query across whole table is still rejected because Partition 1 lacks Lumina coverage.
-        request = unfiltered;
-        rejects("do not exactly cover");
+        // An unfiltered query still needs full coverage of Partition 1.
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> plan(query, null, Map.of()))
+                .getMessage().contains("do not exactly cover"));
     }
 
     @Test
@@ -426,13 +454,13 @@ class PaimonGlobalIndexMetadataTest {
         var vector2 = inPartition(annIndex(256, 511, "l2"), part2);
         when(handler.scan(snapshot, "lumina")).thenReturn(List.of(vector1, vector2));
 
-        var reqPart2 = PaimonGlobalIndexPlanner.planRequest(table, 42, query, filterPart2, names);
+        var reqPart2 = plan(query, filterPart2, names);
         assertNotNull(reqPart2);
-        var shards = PaimonGlobalIndexPlanner.metadata(origin, reqPart2).getSplits();
+        var shards = reqPart2.shards();
         assertEquals(1, shards.size());
-        assertEquals(256L, ((PaimonGlobalIndexPlanner.Shard) shards.get(0)).from());
+        assertEquals(256L, shards.get(0).from());
         assertThrows(IllegalArgumentException.class,
-                () -> PaimonGlobalIndexPlanner.planRequest(table, 42, query, filterPart1, names));
+                () -> plan(query, filterPart1, names));
 
         // Subcase 2: Partition 1 has unindexed appended rows [128, 255] beyond its Lumina shard [0, 127].
         splits(List.of(dataSplit(part1, List.of(new Range(0, 127), new Range(128, 255))),
@@ -440,14 +468,12 @@ class PaimonGlobalIndexMetadataTest {
         when(handler.scan(snapshot, "lumina")).thenReturn(
                 List.of(inPartition(annIndex(0, 127, "l2"), part1), vector2));
 
-        var reqPart2Appended = PaimonGlobalIndexPlanner.planRequest(table, 42, query, filterPart2, names);
+        var reqPart2Appended = plan(query, filterPart2, names);
         assertNotNull(reqPart2Appended);
-        assertEquals(1, PaimonGlobalIndexPlanner.metadata(origin, reqPart2Appended).getSplits().size());
+        assertEquals(1, reqPart2Appended.shards().size());
 
-        var reqPart1Appended = PaimonGlobalIndexPlanner.planRequest(table, 42, query, filterPart1, names);
-        assertNotNull(reqPart1Appended);
-        request = reqPart1Appended;
-        rejects("does not match complete ANN shards");
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> plan(query, filterPart1, names))
+                .getMessage().contains("does not match complete ANN shards"));
     }
 
     @Test
@@ -462,8 +488,8 @@ class PaimonGlobalIndexMetadataTest {
         var notIn = new InPredicateOperator(true,
                 List.of(key, ConstantOperator.createInt(1), ConstantOperator.createInt(2)));
         clearInvocations(handler);
-        var degraded = PaimonGlobalIndexPlanner.planRequest(table, 42, query,
-                Utils.compoundAnd(keyPredicate(), notIn), Map.of(11, "key"));
+        var degraded = plan(query,
+                Utils.compoundAnd(keyPredicate(), notIn), Map.of(11, "key")).request();
         assertNotNull(degraded);
         assertFalse(degraded.isAnn());
         assertEquals(TPaimonGlobalIndexRequestKind.SCALAR, degraded.getKind());
@@ -474,8 +500,7 @@ class PaimonGlobalIndexMetadataTest {
         // Missing Lumina index on a vector query with a BTree filter degrades to scalar BTree in a single scan.
         indexes(List.of(btreeIndex));
         clearInvocations(handler);
-        var missingLuminaDegraded = PaimonGlobalIndexPlanner.planRequest(
-                table, 42, query, keyPredicate(), Map.of(11, "key"));
+        var missingLuminaDegraded = plan(query, keyPredicate(), Map.of(11, "key")).request();
         assertNotNull(missingLuminaDegraded);
         assertFalse(missingLuminaDegraded.isAnn());
         assertEquals(TPaimonGlobalIndexRequestKind.SCALAR, missingLuminaDegraded.getKind());
@@ -484,7 +509,7 @@ class PaimonGlobalIndexMetadataTest {
 
         // When no BTree index exists for the filter column, neither filtered ANN nor scalar BTree is planned.
         indexes(List.of(vectorIndex));
-        assertNull(PaimonGlobalIndexPlanner.planRequest(table, 42, query, keyPredicate(), Map.of(11, "key")));
+        assertNull(plan(query, keyPredicate(), Map.of(11, "key")));
     }
 
     @Test
@@ -503,34 +528,8 @@ class PaimonGlobalIndexMetadataTest {
 
     private void rejects(String reason) {
         Exception error = assertThrows(IllegalArgumentException.class,
-                () -> PaimonGlobalIndexPlanner.metadata(origin, request));
+                () -> metadata(request));
         assertTrue(error.getMessage().contains(reason), error.getMessage());
-    }
-
-    @Test
-    void testMetadataEntryRequiresInternalContextAndMatchingSnapshot() throws Exception {
-        var metadata = spy(new PaimonMetadata("paimon", null, null, null));
-        var type = MetadataTableType.PAIMON_GLOBAL_INDEX;
-        String token = "index-job";
-        assertThrows(IllegalArgumentException.class,
-                () -> metadata.getSerializedMetaSpec("db", "orders", 42, token, type));
-        ConnectContext child = new ConnectContext();
-        assertThrows(IllegalStateException.class, () -> child.bindMetadataRequest(token, request));
-        child.setMetadataContext(true);
-        try (var scope = child.bindScope(); var ignored = child.bindMetadataRequest(token, request)) {
-            assertThrows(IllegalArgumentException.class,
-                    () -> metadata.getSerializedMetaSpec("db", "orders", 42, "other", type));
-            assertThrows(IllegalArgumentException.class,
-                    () -> metadata.getSerializedMetaSpec("db", "orders", 43, token, type));
-            assertThrows(IllegalArgumentException.class, () -> child.requireMetadataRequest(token, String.class));
-            verify(metadata, never()).getTable(any(), any(), any());
-            doReturn(origin).when(metadata).getTable(child, "db", "orders");
-            PaimonGlobalIndexPlanner.Metadata result = metadata.getSerializedMetaSpec(
-                    "db", "orders", 42, token, type).cast();
-            assertSame(request, result.request());
-            assertEquals(1, result.getSplits().size());
-        }
-        assertThrows(IllegalArgumentException.class, () -> child.requireMetadataRequest(token, PaimonGlobalIndexRequest.class));
     }
 
     @Test
@@ -559,21 +558,18 @@ class PaimonGlobalIndexMetadataTest {
         request = request(true);
         indexes(List.of(index(7, 0, 4, 100), index(7, 5, 14, 200), index(7, 15, 19, 300),
                 index(9, 0, 9, 400), index(9, 10, 19, 500), index(11, 0, 19, 999)));
-        var metadata = PaimonGlobalIndexPlanner.metadata(origin, request);
-        assertEquals(request.getTablePath(), metadata.getTable());
-        var shards = metadata.getSplits().stream().map(split -> (PaimonGlobalIndexPlanner.Shard) split).toList();
+        var metadata = metadata(request);
+        assertEquals(binding(), metadata.binding());
+        var shards = metadata.shards();
         assertEquals(List.of(new Range(0, 4), new Range(5, 9), new Range(10, 14), new Range(15, 19)),
                 shards.stream().map(shard -> new Range(shard.from(), shard.to())).toList());
         var bindings = metadata.request().toBeThrift().getIndexes();
         assertEquals("int", bindings.get("k").getField_type());
         assertEquals("string", bindings.get("s").getField_type());
-        assertEquals(List.of(500L, 600L, 700L, 800L), shards.stream().map(PaimonGlobalIndexPlanner.Shard::length).toList());
+        assertEquals(List.of(500L, 600L, 700L, 800L), shards.stream().map(PaimonGlobalIndexPlanner.Shard::bytes).toList());
         for (int i = 0; i < shards.size(); i++) {
             var shard = shards.get(i);
             assertEquals(i, shard.id());
-            assertEquals(request.getTablePath() + "/#global-index-range/" + shard.from() + "-" + shard.to(),
-                    shard.path());
-            assertThrows(UnsupportedOperationException.class, shard::getSerializeSplit);
             assertEquals(2, shard.files().size());
             assertEquals(List.of(7, 9), shard.files().stream().map(file -> file.getField_id()).toList());
             assertTrue(shard.files().stream().allMatch(file -> file.getMetadata().length == 9
@@ -637,7 +633,7 @@ class PaimonGlobalIndexMetadataTest {
     void testSnapshotAndReadSchemaMustRemainCompatible() {
         when(table.location()).thenReturn(new Path("file:/other"));
         rejects("table, branch or schema changed");
-        when(table.location()).thenReturn(new Path(request.getTablePath()));
+        when(table.location()).thenReturn(new Path(binding().tablePath()));
         when(table.options()).thenReturn(Map.of("branch", "dev"));
         rejects("table, branch or schema changed");
         when(table.options()).thenReturn(schema.options());
@@ -651,11 +647,11 @@ class PaimonGlobalIndexMetadataTest {
     @Test
     void testSchemaHistoryAllowsRenameButRejectsEncodingChanges() {
         when(table.schemaManager().schema(0)).thenReturn(schema(0, List.of(DataTypes.FIELD(7, "old_name", DataTypes.INT()))));
-        assertEquals(1, PaimonGlobalIndexPlanner.metadata(origin, request).getSplits().size());
+        assertEquals(1, metadata(request).shards().size());
         when(table.schemaManager().schema(0)).thenReturn(schema(0, List.of(DataTypes.FIELD(7, "k", DataTypes.BIGINT()))));
         rejects("incompatible key schema");
         when(table.schemaManager().schema(0)).thenReturn(null);
-        assertThrows(IllegalStateException.class, () -> PaimonGlobalIndexPlanner.metadata(origin, request));
+        assertThrows(IllegalStateException.class, () -> metadata(request));
     }
 
     @Test
@@ -672,7 +668,7 @@ class PaimonGlobalIndexMetadataTest {
         }
         indexes(entries);
         context.getSessionVariable().setMaxExecMemByte(64 * 1024);
-        assertEquals(4, PaimonGlobalIndexPlanner.metadata(origin, request).getSplits().size());
+        assertEquals(4, metadata(request).shards().size());
         context.getSessionVariable().setMaxExecMemByte(32 * 1024);
         rejects("task payload exceeds");
     }
