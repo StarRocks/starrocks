@@ -54,6 +54,7 @@ import com.starrocks.sql.optimizer.rule.RuleType;
 import com.starrocks.sql.optimizer.statistics.IMinMaxStatsMgr;
 import com.starrocks.sql.optimizer.statistics.StatsVersion;
 import com.starrocks.statistic.StatisticUtils;
+import org.apache.commons.collections4.CollectionUtils;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -78,7 +79,8 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
         // Partition lookup ignores case. One partition must be named once, or MetaScan reads it twice.
         Set<String> partitionNames = new HashSet<>();
         Table table = scanOperator.getTable();
-        if (scanOperator.getPartitionNames() != null) {
+        // The selected partitions already honor the PARTITION clause, and a predicate may have pruned some it names.
+        if (scanOperator.getPartitionNames() != null && CollectionUtils.isEmpty(scanOperator.getSelectedPartitionId())) {
             boolean temporary = scanOperator.getPartitionNames().isTemp();
             for (String requested : scanOperator.getPartitionNames().getPartitionNames()) {
                 Partition partition = table.getPartition(requested, temporary);
