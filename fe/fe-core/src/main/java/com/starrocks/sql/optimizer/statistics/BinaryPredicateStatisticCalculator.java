@@ -149,16 +149,20 @@ public class BinaryPredicateStatisticCalculator {
                 }
                 // The input histogram describes other values only. Keep the constant as the one value left, as
                 // the branch above does, so a later `col = other` on this output finds no rows.
-                String key = constantOperator.getType() == BooleanType.BOOLEAN
-                        ? (constantOperator.getBoolean() ? "1" : "0") : constantOperator.toString();
-                estimatedColumnStatisticBuilder.setHistogram(new Histogram(new ArrayList<>(),
-                        Map.of(key, Math.max(1L, Math.round(rows)))));
+                estimatedColumnStatisticBuilder.setHistogram(singleValueHistogram(constantOperator, rows));
             }
 
             return columnRefOperator.map(operator -> Statistics.buildFrom(statistics).setOutputRowCount(rows)
                             .addColumnStatistic(operator, estimatedColumnStatisticBuilder.build()).build())
                     .orElseGet(() -> statistics.withOutputRowCount(rows));
         }
+    }
+
+    // the histogram of a column that holds only the constant, in about `rows` rows
+    public static Histogram singleValueHistogram(ConstantOperator constant, double rows) {
+        String key = constant.getType() == BooleanType.BOOLEAN
+                ? (constant.getBoolean() ? "1" : "0") : constant.toString();
+        return new Histogram(new ArrayList<>(), Map.of(key, Math.max(1L, Math.round(rows))));
     }
 
     public static Optional<Histogram> updateHistWithEqual(ColumnStatistic columnStatistic,
@@ -681,13 +685,28 @@ public class BinaryPredicateStatisticCalculator {
             predicateFactor = 1.0;
         }
         double rowCount = statistics.getOutputRowCount() * (1 - columnStatistic.getNullsFraction()) * predicateFactor;
+        // The kept values are as many as the kept fraction of the distinct ones, and one for a point predicate.
+        // The factor is a kept fraction only for a real overlap of a numeric range; a string column (placeholder
+        // min = max) or an infinite range gets a fallback coefficient, which says nothing about the kept values.
+        double distinctValues = columnStatistic.getDistinctValuesCount();
+        boolean factorIsKeptFraction = Double.isFinite(columnRange.getLow()) && Double.isFinite(columnRange.getHigh())
+                && columnRange.getLow() < columnRange.getHigh()
+                && intersectRange.getHigh() > intersectRange.getLow();
+        if (Double.isFinite(distinctValues) && distinctValues > 0) {
+            if (factorIsKeptFraction) {
+                distinctValues = Math.max(1, Math.min(distinctValues, distinctValues * predicateFactor));
+            }
+            if (predicateRange.getDistinctValues() == 1) {
+                distinctValues = 1;
+            }
+        }
 
         ColumnStatistic newEstimateColumnStatistics = ColumnStatistic.builder().
                 setAverageRowSize(columnStatistic.getAverageRowSize()).
                 setMaxValue(intersectRange.getHigh()).
                 setMinValue(intersectRange.getLow()).
                 setNullsFraction(0).
-                setDistinctValuesCount(columnStatistic.getDistinctValuesCount()).
+                setDistinctValuesCount(distinctValues).
                 setType(columnStatistic.getType()).
                 build();
         return columnRefOperator.map(operator -> Statistics.buildFrom(statistics).setOutputRowCount(rowCount).
