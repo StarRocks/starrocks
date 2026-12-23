@@ -17,6 +17,7 @@ package com.starrocks.sql.analyzer;
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.google.re2j.Pattern;
@@ -55,8 +56,10 @@ import com.starrocks.sql.ast.expression.ArraySliceExpr;
 import com.starrocks.sql.ast.expression.ArrowExpr;
 import com.starrocks.sql.ast.expression.BetweenPredicate;
 import com.starrocks.sql.ast.expression.BinaryPredicate;
+import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.ast.expression.BoolLiteral;
 import com.starrocks.sql.ast.expression.CaseExpr;
+import com.starrocks.sql.ast.expression.CaseWhenClause;
 import com.starrocks.sql.ast.expression.CastExpr;
 import com.starrocks.sql.ast.expression.CloneExpr;
 import com.starrocks.sql.ast.expression.CollectionElementExpr;
@@ -71,6 +74,7 @@ import com.starrocks.sql.ast.expression.ExprId;
 import com.starrocks.sql.ast.expression.ExprToSql;
 import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.ast.expression.FieldReference;
+import com.starrocks.sql.ast.expression.FloatLiteral;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.GroupingFunctionCallExpr;
 import com.starrocks.sql.ast.expression.InPredicate;
@@ -1156,7 +1160,7 @@ public class ExpressionAnalyzer {
 
                 return visitFunctionCall(node, scope);
             }
- 
+
             // Handle backward compatibility parameter conversion
             handleBackwardCompatibleParameterConversion(fnName, node);
 
@@ -1235,6 +1239,9 @@ public class ExpressionAnalyzer {
                     AIFunctionAnalyzer.checkUsage(session, node);
                     return null;
                 }
+                if (rewriteStructSortKeyOfMaxMinBy(fnName, node, scope)) {
+                    return visitFunctionCall(node, scope);
+                }
                 // Try to provide a more user-friendly error message for positional calls
                 FunctionAnalyzer.throwFriendlyPositionalArgError(fnName, argumentTypes);
                 // Fallback to generic error if no specific error was thrown
@@ -1251,6 +1258,81 @@ public class ExpressionAnalyzer {
             checkGetQueryProfileAccess(node);
             AIFunctionAnalyzer.checkUsage(session, node);
             return null;
+        }
+
+        // Field types encode_sort_key encodes in an order-preserving way.
+        private static final ImmutableSet<PrimitiveType> SORT_KEY_ENCODABLE_TYPES = ImmutableSet.of(
+                PrimitiveType.BOOLEAN, PrimitiveType.TINYINT, PrimitiveType.SMALLINT, PrimitiveType.INT,
+                PrimitiveType.BIGINT, PrimitiveType.FLOAT, PrimitiveType.DOUBLE, PrimitiveType.DATE,
+                PrimitiveType.DATETIME, PrimitiveType.CHAR, PrimitiveType.VARCHAR, PrimitiveType.VARBINARY);
+
+        /**
+         * max_by and min_by have no STRUCT sort key overload. A STRUCT key, such as ROW(created, id) used to break
+         * ties, is ordered field by field, which is the byte order of encode_sort_key over its fields. So the key is
+         * replaced with
+         *   CASE WHEN key IS NOT NULL THEN from_binary(encode_sort_key(key.f1, ..., key.fn), 'utf8') END
+         * from_binary(..., 'utf8') only relabels the VARBINARY bytes as VARCHAR, without copying or validating them:
+         * max_by and min_by take a VARCHAR sort key, compared bytewise, but no VARBINARY one. A NULL STRUCT stays a
+         * NULL key and is skipped, as a NULL key of any other type is. A FLOAT or DOUBLE field is passed as
+         * CASE WHEN f = 0 THEN 0 ELSE f END, because encode_sort_key encodes -0.0 below +0.0 although they compare
+         * equal; the encoding itself stays as is, since materialized views store it as a row id.
+         * The key is evaluated once per field and once for the NULL check, so a key with a nondeterministic function
+         * or a subquery is left unchanged, as is a key with a field encode_sort_key cannot encode.
+         * This runs only after no builtin or UDF matched the call, so a UDF that takes a STRUCT still resolves as
+         * before. Like an implicit cast, the replacement is set on the call's argument, and the call is analyzed again.
+         *
+         * @return whether the key was replaced
+         */
+        private boolean rewriteStructSortKeyOfMaxMinBy(String fnName, FunctionCallExpr node, Scope scope) {
+            if (!(fnName.equalsIgnoreCase(FunctionSet.MAX_BY) || fnName.equalsIgnoreCase(FunctionSet.MIN_BY))
+                    || node.getChildren().size() != 2 || !node.getChild(1).getType().isStructType()) {
+                return false;
+            }
+            Expr key = node.getChild(1);
+            if (key.contains((Expr e) -> e instanceof Subquery
+                    || (e instanceof FunctionCallExpr && ((FunctionCallExpr) e).isNondeterministicBuiltinFnName()))) {
+                return false;
+            }
+            List<StructField> fields = ((StructType) key.getType()).getFields();
+            for (StructField field : fields) {
+                Type fieldType = field.getType();
+                if (!fieldType.isScalarType()
+                        || !SORT_KEY_ENCODABLE_TYPES.contains(((ScalarType) fieldType).getPrimitiveType())) {
+                    return false;
+                }
+            }
+
+            List<Expr> encodedFields = new ArrayList<>(fields.size());
+            for (StructField field : fields) {
+                Expr subfield = new SubfieldExpr(key.clone(), List.of(field.getName()), key.getPos());
+                visit(subfield, scope);
+                if (field.getType().isFloatingPointType()) {
+                    // Map -0.0 to +0.0; a NULL or NaN field takes the ELSE branch.
+                    Expr isZero = new BinaryPredicate(BinaryType.EQ, subfield,
+                            new FloatLiteral(0.0, field.getType()), key.getPos());
+                    visit(isZero, scope);
+                    subfield = new CaseExpr(null,
+                            List.of(new CaseWhenClause(isZero, new FloatLiteral(0.0, field.getType()))),
+                            subfield.clone(), key.getPos());
+                    visit(subfield, scope);
+                }
+                encodedFields.add(subfield);
+            }
+            FunctionCallExpr sortKey = new FunctionCallExpr(FunctionSet.ENCODE_SORT_KEY, encodedFields, key.getPos());
+            visit(sortKey, scope);
+            StringLiteral rawBytes = new StringLiteral("utf8");
+            visit(rawBytes, scope);
+            FunctionCallExpr encoded = new FunctionCallExpr(FunctionSet.FROM_BINARY, List.of(sortKey, rawBytes),
+                    key.getPos());
+            visit(encoded, scope);
+
+            IsNullPredicate keyIsNotNull = new IsNullPredicate(key.clone(), true, key.getPos());
+            visit(keyIsNotNull, scope);
+            CaseExpr nullableEncoded = new CaseExpr(null, List.of(new CaseWhenClause(keyIsNotNull, encoded)), null,
+                    key.getPos());
+            visit(nullableEncoded, scope);
+            node.setChild(1, nullableEncoded);
+            return true;
         }
 
         // get_query_profile() serves the same payload as ANALYZE PROFILE through a BE-side RPC that carries no

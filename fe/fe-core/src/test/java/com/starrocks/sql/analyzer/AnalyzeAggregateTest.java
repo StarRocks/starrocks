@@ -14,6 +14,10 @@
 
 package com.starrocks.sql.analyzer;
 
+import com.starrocks.catalog.Function;
+import com.starrocks.catalog.FunctionName;
+import com.starrocks.catalog.ScalarFunction;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.QueryRelation;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
@@ -27,6 +31,9 @@ import com.starrocks.type.StructType;
 import com.starrocks.type.Type;
 import com.starrocks.type.VarcharType;
 import com.starrocks.utframe.UtFrameUtils;
+import mockit.Invocation;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -91,6 +98,38 @@ public class AnalyzeAggregateTest {
                 "No matching function with signature: min_by(bigint(20), bigint(20), bigint(20)).");
         analyzeFail("select min_by(v1,1) from t0", "min_by function args must be column");
         analyzeFail("select min_by(1,v1) from t0", "min_by function args must be column");
+
+        // A STRUCT sort key is ordered field by field.
+        analyzeSuccess("select max_by(v1, row(v2, v3)) from t0");
+        analyzeSuccess("select min_by(v1, named_struct('a', v2, 'b', cast(v3 as varchar))) from t0");
+        analyzeSuccess("select min_by(v1, s) from (select v1, row(v2, v3) s from t0) t");
+        // A field encode_sort_key cannot encode keeps the key unsupported.
+        analyzeFail("select max_by(v1, row(v2, cast(v3 as decimal(10, 2)))) from t0",
+                "No matching function with signature: max_by(bigint(20), struct<");
+        // A nondeterministic key would be evaluated once per field, so it is not rewritten.
+        analyzeFail("select max_by(v1, row(v2, rand())) from t0",
+                "No matching function with signature: max_by(bigint(20), struct<");
+    }
+
+    @Test
+    public void testMaxMinByStructSortKeyKeepsUdf() {
+        // A UDF that takes the STRUCT is resolved as before; the key is not rewritten.
+        new MockUp<AnalyzerUtils>() {
+            @Mock
+            public Function getUdfFunction(Invocation invocation, ConnectContext context, FunctionName fnName,
+                                           Type[] argTypes) {
+                if (fnName.getFunction().equalsIgnoreCase("min_by") && argTypes.length == 2
+                        && argTypes[1].isStructType()) {
+                    return new ScalarFunction(fnName, argTypes, argTypes[0], false);
+                }
+                return invocation.proceed(context, fnName, argTypes);
+            }
+        };
+        QueryRelation query = ((QueryStatement) analyzeSuccess("select min_by(v1, row(v2, v3)) from t0"))
+                .getQueryRelation();
+        FunctionCallExpr call = (FunctionCallExpr) query.getOutputExpression().get(0);
+        Assertions.assertInstanceOf(ScalarFunction.class, call.getFn());
+        Assertions.assertTrue(call.getChild(1).getType().isStructType());
     }
 
     @Test

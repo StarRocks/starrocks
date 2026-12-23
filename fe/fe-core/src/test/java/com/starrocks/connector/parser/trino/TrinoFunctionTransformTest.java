@@ -89,6 +89,13 @@ public class TrinoFunctionTransformTest extends TrinoTestBase {
     }
 
     @Test
+    public void testMaxMinByRowSortKey() throws Exception {
+        assertPlanContains("select min_by(v1, ROW(v2, v3)), max_by(v1, ROW(v2, v3)) from t0", "encode_sort_key");
+        assertPlanContains("select min_by(v1, f) from (select v1, ROW(v2, CAST(v3 AS varchar)) f from t0) t",
+                "encode_sort_key");
+    }
+
+    @Test
     public void testAggFnTransform() throws Exception {
         String sql = "select approx_distinct(v1) from t0; ";
         assertPlanContains(sql, "output: approx_count_distinct(1: v1)");
