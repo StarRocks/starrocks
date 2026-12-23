@@ -290,8 +290,8 @@ public class SimplifiedDateColumnPredicateRuleTest {
     @Test
     public void testKeepPredicateAtMaxDate() {
         for (String[] dateAndPattern : new String[][] { {"99991231", "%Y%m%d"}, {"9999-12-31", "%Y-%m-%d"} }) {
-            ScalarOperator call = new CallOperator("date_format", VarcharType.VARCHAR, ImmutableList.of(
-                    new ColumnRefOperator(1, DateType.DATETIME, "dt", true),
+            ScalarOperator call = new CallOperator("date_format", Type.VARCHAR, ImmutableList.of(
+                    new ColumnRefOperator(1, Type.DATETIME, "dt", true),
                     ConstantOperator.createVarchar(dateAndPattern[1])));
             ConstantOperator max = ConstantOperator.createVarchar(dateAndPattern[0]);
             verifyNotDateTime(new BinaryPredicateOperator(BinaryType.LE, call, max));
