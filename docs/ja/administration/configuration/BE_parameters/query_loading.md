@@ -774,7 +774,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 型: Boolean
 - 単位: -
 - 変更可能: はい
-- 説明: CHAR 値の最初の NUL バイト (0x00) の後に NUL 以外のバイトがある行 (例: `'b\0x'`) を、ロード時に拒否するかどうかを指定します。CHAR 値は最初の NUL バイトで終わります。`false` の場合、ロードは最初の NUL より前のバイトを保持し、残りを破棄します。`true` の場合、そのような行は不正なデータとしてフィルタリングされ、ロードが失敗するかどうかは `max_filter_ratio` (INSERT の場合は `enable_insert_strict` と `insert_max_filter_ratio`) によって決まります。最初の NUL の後がすべて NUL バイトである値は、列の長さに収まる限り、この項目が `true` か `false` かにかかわらず受け付けられ、それらの NUL バイトは破棄されます。この項目は INSERT、Stream Load、Broker Load、Routine Load、`FILES()`、Pipe に適用され、Spark Load には適用されません。各 BE と CN はそれぞれ自身の値を使用します。変更は、変更後に検証されるデータに適用されます。そのため、変更時に実行中のロードでは、データの一部が変更前の値で、残りが変更後の値で検証される場合があります。オンライン最適化ジョブ (FE 設定項目 `enable_online_optimize_table`) が書き換えているテーブルにデータをロードしている間は、この項目を変更しないでください。このジョブの実行中、ロードは各行をテーブルとジョブの一時パーティションの両方に書き込むため、両者の結果が一致しない場合があります。ロードの実行中にこの項目を変更すると、ある行が一方では拒否され、もう一方には書き込まれることがあります。また、`enable_check_string_lengths` が `false` の場合、CHAR 値が列の長さを超える拒否された行が、一時パーティションに書き込まれることがあります。
+- 説明: CHAR 値の最初の NUL バイト (0x00) の後に NUL 以外のバイトがある行 (例: `'b\0x'`) を、ロード時に拒否するかどうかを指定します。CHAR 値は最初の NUL バイトで終わります。`false` の場合、ロードは最初の NUL より前のバイトを保持し、残りを破棄します。`true` の場合、そのような行は不正なデータとしてフィルタリングされ、ロードが失敗するかどうかは `max_filter_ratio` (INSERT の場合は `enable_insert_strict` と `insert_max_filter_ratio`) によって決まります。最初の NUL の後がすべて NUL バイトである値は、列の長さに収まる限り、この項目が `true` か `false` かにかかわらず受け付けられ、それらの NUL バイトは破棄されます。この項目は INSERT、Stream Load、Broker Load、Routine Load、`FILES()`、Pipe に適用され、Spark Load には適用されません。各 BE と CN はそれぞれ自身の値を使用します。変更は、変更後に検証されるデータに適用されます。そのため、変更時に実行中のロードでは、データの一部が変更前の値で、残りが変更後の値で検証される場合があります。
 - 導入バージョン: -
 
 ### enable_stream_load_verbose_log

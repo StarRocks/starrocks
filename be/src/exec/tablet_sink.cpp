@@ -34,6 +34,11 @@
 
 #include "exec/tablet_sink.h"
 
+<<<<<<< HEAD:be/src/exec/tablet_sink.cpp
+=======
+#include <algorithm>
+#include <boost/algorithm/string/predicate.hpp>
+>>>>>>> 7a39778 ([BugFix] Send the rows the first sink validated to every sink of a double write (#87999)):be/src/data_sink/tablet/olap_table_sink.cpp
 #include <cstring>
 #include <memory>
 #include <numeric>
@@ -661,6 +666,12 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
                 if (!_output_expr_ctxs.empty()) {
                     chunk = _output_chunk.get();
                 }
+            } else if (_first_sink != nullptr) {
+                // The first sink converted the chunk: into its output chunk when the plan has output exprs, else in
+                // place, with the same tuple.
+                if (!_output_expr_ctxs.empty()) {
+                    chunk = _first_sink->_output_chunk.get();
+                }
             } else if (!_output_expr_ctxs.empty()) {
                 _output_chunk = std::make_unique<Chunk>();
                 for (size_t i = 0; i < _output_expr_ctxs.size(); ++i) {
@@ -688,16 +699,49 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
         }
 
         if (!resend) {
-            {
-                SCOPED_TIMER(_ts_profile->alloc_auto_increment_timer);
-                RETURN_IF_ERROR(_fill_auto_increment_id(chunk));
+            if (_first_sink != nullptr) {
+                // The first sink validated this chunk and changed it: it unwrapped the NOT NULL slots, filled the
+                // auto-increment ids, and cut and padded the CHAR values. Checking it again would admit rows the first
+                // sink rejected. Take the rows the first sink loads instead: the partition this sink writes replaces
+                // one of the first sink's, and must not take a row that one does not.
+                if (_flexible_partial_update) {
+                    // Not a check, and the chunk stays as it is: the node channels and the padding of this sink read
+                    // the column sets of the rows (see _flexible_slots_of_rows()). No double write runs a flexible
+                    // partial update today.
+                    RETURN_IF_ERROR(_resolve_flexible_column_sets(chunk));
+                }
+                _validate_selection = _first_sink->_validate_selection;
+                // Find partitions by the CHAR values the first sink routed by. Its padding has since replaced them in
+                // the chunk, and cut each value longer than its column, which passes when the length check is off.
+                for (const auto& [slot_id, column] : _first_sink->_routed_char_columns) {
+                    DCHECK_EQ(column->size(), num_rows);
+                    // By value: the chunk still registers the column's address, maybe at the index of a freed column
+                    // that had the same address, which the lvalue overload DCHECKs. The chunk takes its own copy, and
+                    // the first sink's column stays as the first sink kept it.
+                    chunk->update_column(ColumnPtr(column), slot_id);
+                }
+            } else {
+                {
+                    SCOPED_TIMER(_ts_profile->alloc_auto_increment_timer);
+                    RETURN_IF_ERROR(_fill_auto_increment_id(chunk));
+                }
+                SCOPED_RAW_TIMER(&_validate_data_ns);
+                if (_flexible_partial_update) {
+                    RETURN_IF_ERROR(_resolve_flexible_column_sets(chunk));
+                }
+                _validate_selection.assign(num_rows, VALID_SEL_OK);
+                _validate_data(state, chunk, config::enable_check_char_bytes_after_nul);
+                _cut_char_values_at_nul(chunk);
             }
+<<<<<<< HEAD:be/src/exec/tablet_sink.cpp
             SCOPED_RAW_TIMER(&_validate_data_ns);
             _validate_selection.assign(num_rows, VALID_SEL_OK);
             // Read once, so that the check and the cut of this chunk agree, and a resend keeps their decision.
             const bool check_char_bytes_after_nul = config::enable_check_char_bytes_after_nul;
             _validate_data(state, chunk, check_char_bytes_after_nul);
             _cut_char_values_at_nul(chunk, check_char_bytes_after_nul);
+=======
+>>>>>>> 7a39778 ([BugFix] Send the rows the first sink validated to every sink of a double write (#87999)):be/src/data_sink/tablet/olap_table_sink.cpp
         }
         DCHECK_EQ(_validate_selection.size(), num_rows);
         {
@@ -753,6 +797,10 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
             }
             // Note: must padding char column after find_tablets.
             _padding_char_column(chunk);
+            if (_first_sink != nullptr) {
+                // Bucket the rows by the stored values (see the declaration).
+                _hash_stored_char_values(chunk);
+            }
 
             // Arrange selection_idx by merging _validate_selection
             // If chunk num_rows is 6
@@ -790,15 +838,27 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
                 }
             }
             _number_output_rows += _validate_select_idx.size();
-            state->update_num_rows_load_sink(_validate_select_idx.size());
+            // The later sinks of a double write load the rows of the first again: only the first counts them.
+            if (_first_sink == nullptr) {
+                state->update_num_rows_load_sink(_validate_select_idx.size());
+            }
         }
     }
     // update incrementally so that FE can get the progress.
     // the real 'num_rows_load_total' will be set when sink being closed.
     _number_input_rows += num_rows;
+<<<<<<< HEAD:be/src/exec/tablet_sink.cpp
     state->update_num_bytes_load_sink(serialize_size);
     StarRocksMetrics::instance()->load_rows_total.increment(num_rows);
     StarRocksMetrics::instance()->load_bytes_total.increment(serialize_size);
+=======
+    if (_first_sink == nullptr) {
+        state->update_num_bytes_load_sink(serialize_size);
+        auto* metrics = StreamLoadMetrics::instance();
+        metrics->load_rows_total.increment(num_rows);
+        metrics->load_bytes_total.increment(serialize_size);
+    }
+>>>>>>> 7a39778 ([BugFix] Send the rows the first sink validated to every sink of a double write (#87999)):be/src/data_sink/tablet/olap_table_sink.cpp
 
     SCOPED_TIMER(_ts_profile->send_data_timer);
     return _tablet_sink_sender->send_chunk(_schema.get(), _partitions, _record_hashes, _validate_select_idx,
@@ -933,7 +993,9 @@ Status OlapTableSink::close_wait(RuntimeState* state, Status close_status) {
     _span->SetAttribute("input_rows", _number_input_rows);
     _span->SetAttribute("output_rows", _number_output_rows);
 
-    if (_ts_profile != nullptr) {
+    // The sinks of a double write share a profile. Keep the row counts and times of the first: the later ones neither
+    // convert nor validate a chunk, and count no filtered row.
+    if (_ts_profile != nullptr && _first_sink == nullptr) {
         COUNTER_SET(_ts_profile->input_rows_counter, _number_input_rows);
         COUNTER_SET(_ts_profile->output_rows_counter, _number_output_rows);
         COUNTER_SET(_ts_profile->filtered_rows_counter, _number_filtered_rows);
@@ -1235,7 +1297,7 @@ bool has_bytes_after_nul(const Slice& value) {
            SIMD::contains_nonzero_bit(reinterpret_cast<const uint8_t*>(value.data) + nul + 1, value.size - nul - 1);
 }
 
-ColumnPtr cut_char_values_at_nul(const ColumnPtr& column, bool check_bytes_after_nul) {
+ColumnPtr cut_char_values_at_nul(const ColumnPtr& column) {
     DCHECK(!column->is_constant());
     const BinaryColumn* binary = ColumnHelper::get_binary_column(column.get());
     const size_t num_rows = binary->size();
@@ -1251,11 +1313,7 @@ ColumnPtr cut_char_values_at_nul(const ColumnPtr& column, bool check_bytes_after
     cut->reserve(num_rows);
     for (size_t row = 0; row < num_rows; ++row) {
         Slice value = binary->get_slice(row);
-        // With the check, the values with bytes after their first NUL stay whole, so that the second sink of a double
-        // write finds those bytes too (see the declaration).
-        if (!check_bytes_after_nul || !has_bytes_after_nul(value)) {
-            value.size = first_nul_offset(value);
-        }
+        value.size = first_nul_offset(value);
         cut->append(value);
     }
     if (column->is_nullable()) {
@@ -1264,11 +1322,20 @@ ColumnPtr cut_char_values_at_nul(const ColumnPtr& column, bool check_bytes_after
     return cut;
 }
 
+<<<<<<< HEAD:be/src/exec/tablet_sink.cpp
 void OlapTableSink::_cut_char_values_at_nul(Chunk* chunk, bool check_char_bytes_after_nul) {
     for (SlotDescriptor* desc : _output_tuple_desc->slots()) {
         if (desc->type().type == TYPE_CHAR) {
+=======
+void OlapTableSink::_cut_char_values_at_nul(Chunk* chunk) {
+    const bool all_slots = !_flexible_partial_update || _flexible_chunk_slots.empty();
+    const auto& slots = _output_tuple_desc->slots();
+    for (size_t slot_index = 0; slot_index < slots.size(); ++slot_index) {
+        SlotDescriptor* desc = slots[slot_index];
+        if (desc->type().type == TYPE_CHAR && (all_slots || _flexible_chunk_slots[slot_index])) {
+>>>>>>> 7a39778 ([BugFix] Send the rows the first sink validated to every sink of a double write (#87999)):be/src/data_sink/tablet/olap_table_sink.cpp
             const ColumnPtr& column = chunk->get_column_by_slot_id(desc->id());
-            ColumnPtr cut = cut_char_values_at_nul(column, check_char_bytes_after_nul);
+            ColumnPtr cut = cut_char_values_at_nul(column);
             if (cut.get() != column.get()) {
                 chunk->update_column(std::move(cut), desc->id());
             }
@@ -1276,10 +1343,49 @@ void OlapTableSink::_cut_char_values_at_nul(Chunk* chunk, bool check_char_bytes_
     }
 }
 
+void OlapTableSink::_hash_stored_char_values(const Chunk* chunk) {
+    // With the length check (fixed at startup), each accepted value fits, so the rows hash as they were routed.
+    if (config::enable_check_string_lengths) {
+        return;
+    }
+    if (!_vectorized_partition->is_hash_distribution()) {
+        return;
+    }
+    const auto& slots = _vectorized_partition->distribution_slot_descs();
+    if (std::none_of(slots.begin(), slots.end(),
+                     [](const SlotDescriptor* slot) { return slot->type().type == TYPE_CHAR; })) {
+        return;
+    }
+    const size_t num_rows = chunk->num_rows();
+    _record_hashes.assign(num_rows, 0);
+    // In the order of the distribution columns, as OlapTablePartitionParam::_compute_hashes chains them.
+    for (const SlotDescriptor* slot : slots) {
+        ColumnPtr column = chunk->get_column_by_slot_id(slot->id());
+        if (slot->type().type == TYPE_CHAR) {
+            column = cut_char_values_at_nul(column);
+        }
+        column->crc32_hash(_record_hashes.data(), 0, num_rows);
+    }
+}
+
 void OlapTableSink::_padding_char_column(Chunk* chunk) {
     size_t num_rows = chunk->num_rows();
+<<<<<<< HEAD:be/src/exec/tablet_sink.cpp
     for (auto desc : _output_tuple_desc->slots()) {
         if (desc->type().type == TYPE_CHAR) {
+=======
+    // Flexible partial update: a CHAR column that no row of the chunk declares holds only the placeholders of
+    // the rows that omit it, which no node channel sends (see _flexible_chunk_slots), so it needs no padding.
+    // Padding allocates num_rows * len bytes for every such column of a wide table.
+    const bool all_slots = !_flexible_partial_update || _flexible_chunk_slots.empty();
+    if (_keeps_routed_char_columns) {
+        _routed_char_columns.clear();
+    }
+    const auto& slots = _output_tuple_desc->slots();
+    for (size_t slot_index = 0; slot_index < slots.size(); ++slot_index) {
+        SlotDescriptor* desc = slots[slot_index];
+        if (desc->type().type == TYPE_CHAR && (all_slots || _flexible_chunk_slots[slot_index])) {
+>>>>>>> 7a39778 ([BugFix] Send the rows the first sink validated to every sink of a double write (#87999)):be/src/data_sink/tablet/olap_table_sink.cpp
             Column* column = chunk->get_column_raw_ptr_by_slot_id(desc->id());
             Column* data_column = ColumnHelper::get_data_column(column);
             auto* binary = down_cast<BinaryColumn*>(data_column);
@@ -1307,6 +1413,9 @@ void OlapTableSink::_padding_char_column(Chunk* chunk) {
                 new_offset[j] = len * j;
             }
 
+            if (_keeps_routed_char_columns) {
+                _routed_char_columns.emplace_back(desc->id(), chunk->get_column_by_slot_id(desc->id()));
+            }
             if (desc->is_nullable()) {
                 auto* nullable_column = down_cast<NullableColumn*>(column);
                 auto new_column = NullableColumn::create(std::move(new_binary), nullable_column->null_column());
