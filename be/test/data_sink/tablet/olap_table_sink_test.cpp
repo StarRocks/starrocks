@@ -426,524 +426,6 @@ TEST_F(OlapTableSinkTest, test_decimalv3_error_log) {
             "Decimal", "out of range");
 }
 
-<<<<<<< HEAD
-=======
-// Flexible partial update: a row updates only the columns it carries. The json scanner fills the others with a
-// NULL placeholder, which the tablet writers never apply, and records the row's column set in "__cset__". In a
-// NOT NULL value column the placeholder must not fail the row -- an update that leaves the column alone, a delete
-// that carries only the key -- while a NULL the row names, and a key the row omits, still must.
-class OlapTableSinkFlexibleTest : public OlapTableSinkTest {
-public:
-    void SetUp() override {
-        OlapTableSinkTest::SetUp();
-        // Its own entry in the process-wide column-set registry.
-        _txn_id = 6511901;
-        _desc_tbl = _build_flexible_descriptor_table();
-        _data_sink = _build_flexible_data_sink(true);
-    }
-
-    void TearDown() override { FlexiblePartialUpdateRegistry::instance()->erase(_txn_id); }
-
-protected:
-    // Output slot index of each column.
-    enum { kPk = 0, kC1, kC2, kC3, kCset, kOp };
-
-    // pk BIGINT NOT NULL (key), c1 INT NOT NULL, c2 VARCHAR(3) NOT NULL, c3 INT NULL, then the hidden slots.
-    TDescriptorTable _build_flexible_descriptor_table() {
-        TDescriptorTableBuilder dtb;
-        TTupleDescriptorBuilder tuple_builder;
-        tuple_builder.add_slot(
-                TSlotDescriptorBuilder().type(TYPE_BIGINT).column_name("pk").column_pos(0).nullable(false).build());
-        tuple_builder.add_slot(
-                TSlotDescriptorBuilder().type(TYPE_INT).column_name("c1").column_pos(1).nullable(false).build());
-        tuple_builder.add_slot(TSlotDescriptorBuilder()
-                                       .type(TYPE_VARCHAR)
-                                       .length(3)
-                                       .column_name("c2")
-                                       .column_pos(2)
-                                       .nullable(false)
-                                       .build());
-        tuple_builder.add_slot(
-                TSlotDescriptorBuilder().type(TYPE_INT).column_name("c3").column_pos(3).nullable(true).build());
-        tuple_builder.add_slot(TSlotDescriptorBuilder()
-                                       .type(TYPE_SMALLINT)
-                                       .column_name("__cset__")
-                                       .column_pos(4)
-                                       .nullable(false)
-                                       .build());
-        tuple_builder.add_slot(
-                TSlotDescriptorBuilder().type(TYPE_TINYINT).column_name("__op").column_pos(5).nullable(false).build());
-        tuple_builder.build(&dtb);
-        return dtb.desc_tbl();
-    }
-
-    static TColumn _tcolumn(const std::string& name, TPrimitiveType::type type, bool is_key, bool allow_null,
-                            int32_t unique_id) {
-        TColumn column;
-        column.column_name = name;
-        column.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(type, type == TPrimitiveType::VARCHAR ? 3 : 0));
-        column.__set_index_len(0);
-        column.__set_is_key(is_key);
-        column.__set_is_allow_null(allow_null);
-        if (!is_key) {
-            column.__set_aggregation_type(TAggregationType::REPLACE);
-        }
-        column.__set_col_unique_id(unique_id);
-        return column;
-    }
-
-    TDataSink _build_flexible_data_sink(bool flexible) {
-        TDataSink data_sink = _build_data_sink();
-        TOlapTableSink& table_sink = data_sink.olap_table_sink;
-        table_sink.keys_type = TKeysType::PRIMARY_KEYS;
-        if (flexible) {
-            table_sink.__set_flexible_partial_update(true);
-        }
-        TOlapTableSchemaParam& schema = table_sink.schema;
-        schema.indexes[0].columns = {"pk", "c1", "c2", "c3", "__cset__", "__op"};
-        TOlapTableColumnParam column_param;
-        column_param.columns.push_back(_tcolumn("pk", TPrimitiveType::BIGINT, true, false, 0));
-        column_param.columns.push_back(_tcolumn("c1", TPrimitiveType::INT, false, false, 1));
-        column_param.columns.push_back(_tcolumn("c2", TPrimitiveType::VARCHAR, false, false, 2));
-        column_param.columns.push_back(_tcolumn("c3", TPrimitiveType::INT, false, true, 3));
-        column_param.sort_key_uid.push_back(0);
-        column_param.short_key_column_count = 1;
-        schema.indexes[0].__set_column_param(column_param);
-        table_sink.partition.distributed_columns = {"pk"};
-        return data_sink;
-    }
-
-    // The column sets of the rows _build_flexible_chunk makes, interned in this order: set-id == row.
-    static void _intern_column_sets(ColumnSetDict* dict) {
-        ASSERT_EQ(0, dict->intern({"pk", "c1", "c2", "c3"}));
-        ASSERT_EQ(1, dict->intern({"pk", "c3"}));
-        ASSERT_EQ(2, dict->intern({"pk"}));
-        ASSERT_EQ(3, dict->intern({"pk", "c1"}));
-        ASSERT_EQ(4, dict->intern({"c1"}));
-    }
-
-    // What the json scanner hands the sink, every column nullable (FileScanner::materialize):
-    //   row 0: {"pk":1,"c1":10,"c2":"abc","c3":30}  every column
-    //   row 1: {"pk":2,"c3":33}                      c1 and c2 omitted
-    //   row 2: {"pk":3,"__op":1}                     a delete
-    //   row 3: {"pk":4,"c1":null}                    an explicit NULL into NOT NULL c1
-    //   row 4: {"c1":5}                              the key omitted
-    // With c2_row1_placeholder false, row 1's c2 holds the string "toolong" rather than the NULL placeholder, as a column
-    // a columns mapping computes does in a row that leaves it out of its set.
-    ChunkPtr _build_flexible_chunk(const std::vector<SlotDescriptor*>& slots, const std::vector<int16_t>& set_ids,
-                                   bool c2_row1_placeholder = true) {
-        auto chunk = std::make_shared<Chunk>();
-        auto pk = ColumnHelper::create_column(slots[kPk]->type(), true);
-        for (int64_t v : {1, 2, 3, 4}) {
-            pk->append_datum(Datum(v));
-        }
-        pk->append_nulls(1);
-        chunk->append_column(std::move(pk), slots[kPk]->id());
-
-        auto c1 = ColumnHelper::create_column(slots[kC1]->type(), true);
-        c1->append_datum(Datum(int32_t(10)));
-        c1->append_nulls(3);
-        c1->append_datum(Datum(int32_t(5)));
-        chunk->append_column(std::move(c1), slots[kC1]->id());
-
-        // Whatever lies under the placeholder is not a value: row 1 hides a string too long for VARCHAR(3),
-        // which must not fail the row either.
-        auto c2_data = BinaryColumn::create();
-        for (const char* v : {"abc", "toolong", "", "", ""}) {
-            c2_data->append(Slice(v));
-        }
-        auto c2_nulls = NullColumn::create();
-        for (uint8_t v : {0, c2_row1_placeholder ? 1 : 0, 1, 1, 1}) {
-            c2_nulls->append(v);
-        }
-        chunk->append_column(NullableColumn::create(std::move(c2_data), std::move(c2_nulls)), slots[kC2]->id());
-
-        auto c3 = ColumnHelper::create_column(slots[kC3]->type(), true);
-        c3->append_datum(Datum(int32_t(30)));
-        c3->append_datum(Datum(int32_t(33)));
-        c3->append_nulls(3);
-        chunk->append_column(std::move(c3), slots[kC3]->id());
-
-        auto cset = ColumnHelper::create_column(slots[kCset]->type(), true);
-        for (int16_t v : set_ids) {
-            cset->append_datum(Datum(v));
-        }
-        chunk->append_column(std::move(cset), slots[kCset]->id());
-
-        auto op = ColumnHelper::create_column(slots[kOp]->type(), true);
-        for (int8_t v : {0, 0, 1, 0, 0}) {
-            op->append_datum(Datum(v));
-        }
-        chunk->append_column(std::move(op), slots[kOp]->id());
-        return chunk;
-    }
-};
-
-TEST_F(OlapTableSinkFlexibleTest, omitted_not_null_columns_pass_validation) {
-    bool old_enable_check_string_lengths = config::enable_check_string_lengths;
-    config::enable_check_string_lengths = true;
-    DeferOp defer([&]() { config::enable_check_string_lengths = old_enable_check_string_lengths; });
-
-    std::unique_ptr<RuntimeState> runtime_state;
-    DescriptorTbl* desc_tbl = nullptr;
-    auto sink = _setup_sink(runtime_state, desc_tbl);
-    // prepare() retained the load's dictionary, which the json scanners intern into.
-    auto dict = FlexiblePartialUpdateRegistry::instance()->get(_txn_id);
-    ASSERT_NE(nullptr, dict);
-    _intern_column_sets(dict.get());
-
-    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
-    ChunkPtr chunk = _build_flexible_chunk(slots, {0, 1, 2, 3, 4});
-    (void)sink->send_chunk(runtime_state.get(), chunk.get());
-
-    // The full row, the row that omits c1 and c2, and the delete go on; the explicit NULL in c1 and the row
-    // without a key are filtered, as in any other load.
-    EXPECT_EQ(2, runtime_state->num_rows_load_filtered());
-    EXPECT_EQ(3, runtime_state->num_rows_load_sink());
-    EXPECT_EQ((std::vector<uint16_t>{0, 1, 2}), sink->_validate_select_idx);
-    // The NOT NULL columns still reach the writers unwrapped, as the tablet schema has them.
-    EXPECT_FALSE(chunk->get_column_by_slot_id(slots[kPk]->id())->is_nullable());
-    EXPECT_FALSE(chunk->get_column_by_slot_id(slots[kC1]->id())->is_nullable());
-    EXPECT_FALSE(chunk->get_column_by_slot_id(slots[kC2]->id())->is_nullable());
-    EXPECT_TRUE(chunk->get_column_by_slot_id(slots[kC3]->id())->is_nullable());
-}
-
-// A key a columns mapping computes is in a row's set only when the row carries every key the mapping reads. A row whose
-// set leaves out a key fails even when the key holds a value: computed from the placeholders of the missing keys, it
-// would route the row to some other key. Row 1 keeps pk=2 here, but its set {c3} leaves the key out.
-TEST_F(OlapTableSinkFlexibleTest, row_without_its_key_fails) {
-    std::unique_ptr<RuntimeState> runtime_state;
-    DescriptorTbl* desc_tbl = nullptr;
-    auto sink = _setup_sink(runtime_state, desc_tbl);
-    auto dict = FlexiblePartialUpdateRegistry::instance()->get(_txn_id);
-    ASSERT_NE(nullptr, dict);
-    _intern_column_sets(dict.get());
-    ASSERT_EQ(5, dict->intern({"c3"}));
-
-    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
-    ChunkPtr chunk = _build_flexible_chunk(slots, {0, 5, 2, 3, 4});
-    (void)sink->send_chunk(runtime_state.get(), chunk.get());
-
-    EXPECT_EQ(3, runtime_state->num_rows_load_filtered());
-    EXPECT_EQ(2, runtime_state->num_rows_load_sink());
-    EXPECT_EQ((std::vector<uint16_t>{0, 2}), sink->_validate_select_idx);
-}
-
-// A column a columns mapping computes holds a value even in a row that leaves it out of its set: the one computed from
-// the placeholders of the keys the row omits. The tablet writers never apply it, so no check fails the row on it: row 1
-// leaves c2 out of its set while c2 holds a string too long for VARCHAR(3).
-TEST_F(OlapTableSinkFlexibleTest, undeclared_values_skip_the_checks) {
-    bool old_enable_check_string_lengths = config::enable_check_string_lengths;
-    config::enable_check_string_lengths = true;
-    DeferOp defer([&]() { config::enable_check_string_lengths = old_enable_check_string_lengths; });
-
-    std::unique_ptr<RuntimeState> runtime_state;
-    DescriptorTbl* desc_tbl = nullptr;
-    auto sink = _setup_sink(runtime_state, desc_tbl);
-    auto dict = FlexiblePartialUpdateRegistry::instance()->get(_txn_id);
-    ASSERT_NE(nullptr, dict);
-    _intern_column_sets(dict.get());
-
-    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
-    ChunkPtr chunk = _build_flexible_chunk(slots, {0, 1, 2, 3, 4}, false);
-    (void)sink->send_chunk(runtime_state.get(), chunk.get());
-
-    EXPECT_EQ(2, runtime_state->num_rows_load_filtered());
-    EXPECT_EQ(3, runtime_state->num_rows_load_sink());
-    EXPECT_EQ((std::vector<uint16_t>{0, 1, 2}), sink->_validate_select_idx);
-}
-
-// The same chunk in a load that is not flexible: every NULL in a NOT NULL column fails its row, as before.
-TEST_F(OlapTableSinkFlexibleTest, non_flexible_load_rejects_every_null) {
-    _data_sink = _build_flexible_data_sink(false);
-    std::unique_ptr<RuntimeState> runtime_state;
-    DescriptorTbl* desc_tbl = nullptr;
-    auto sink = _setup_sink(runtime_state, desc_tbl);
-    ASSERT_EQ(nullptr, FlexiblePartialUpdateRegistry::instance()->get(_txn_id));
-
-    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
-    ChunkPtr chunk = _build_flexible_chunk(slots, {0, 1, 2, 3, 4});
-    (void)sink->send_chunk(runtime_state.get(), chunk.get());
-
-    EXPECT_EQ(4, runtime_state->num_rows_load_filtered());
-    EXPECT_EQ(1, runtime_state->num_rows_load_sink());
-    EXPECT_EQ((std::vector<uint16_t>{0}), sink->_validate_select_idx);
-}
-
-// The slots a chunk holds: the key, "__cset__" and "__op", and the columns some row of the chunk declares. Only these
-// are validated, padded when CHAR and sent: a column no row declares holds only placeholders.
-TEST_F(OlapTableSinkFlexibleTest, declared_slots_of_a_chunk) {
-    std::unique_ptr<RuntimeState> runtime_state;
-    DescriptorTbl* desc_tbl = nullptr;
-    auto sink = _setup_sink(runtime_state, desc_tbl);
-    auto dict = FlexiblePartialUpdateRegistry::instance()->get(_txn_id);
-    ASSERT_NE(nullptr, dict);
-    _intern_column_sets(dict.get());
-
-    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
-    // The sets {pk, c3} and {pk}: no row declares c1 or c2.
-    ChunkPtr chunk = _build_flexible_chunk(slots, {1, 2, 2, 1, 2});
-    ASSERT_OK(sink->_resolve_flexible_column_sets(chunk.get()));
-    EXPECT_EQ((std::vector<uint8_t>{1, 0, 0, 1, 1, 1}), sink->_flexible_chunk_slots);
-
-    // One row declares every column.
-    chunk = _build_flexible_chunk(slots, {3, 1, 0, 1, 2});
-    ASSERT_OK(sink->_resolve_flexible_column_sets(chunk.get()));
-    EXPECT_EQ((std::vector<uint8_t>{1, 1, 1, 1, 1, 1}), sink->_flexible_chunk_slots);
-
-    // The slots of some rows only: positions 1 and 2 of the indexes, rows 1 and 0, declare {pk, c3} and {pk, c1},
-    // each with a column the other lacks. Row 2, at position 0, declares every column and is left out.
-    std::vector<uint8_t> rows_slots;
-    const std::vector<uint32_t> indexes = {2, 1, 0};
-    sink->_flexible_slots_of_rows(indexes.data(), 1, 2, &rows_slots);
-    EXPECT_EQ((std::vector<uint8_t>{1, 1, 0, 1, 1, 1}), rows_slots);
-}
-
-// A column no row of the chunk declares is not checked at all, nor unwrapped from its NULL flags: no node channel sends
-// it. Here no row declares c1 or c2, and c2 hides a string too long for VARCHAR(3) in row 1. Only row 4, whose key is
-// NULL, fails.
-TEST_F(OlapTableSinkFlexibleTest, undeclared_slots_are_not_validated) {
-    bool old_enable_check_string_lengths = config::enable_check_string_lengths;
-    config::enable_check_string_lengths = true;
-    DeferOp defer([&]() { config::enable_check_string_lengths = old_enable_check_string_lengths; });
-
-    std::unique_ptr<RuntimeState> runtime_state;
-    DescriptorTbl* desc_tbl = nullptr;
-    auto sink = _setup_sink(runtime_state, desc_tbl);
-    auto dict = FlexiblePartialUpdateRegistry::instance()->get(_txn_id);
-    ASSERT_NE(nullptr, dict);
-    _intern_column_sets(dict.get());
-
-    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
-    ChunkPtr chunk = _build_flexible_chunk(slots, {1, 2, 2, 1, 2}, false);
-    (void)sink->send_chunk(runtime_state.get(), chunk.get());
-
-    EXPECT_EQ(1, runtime_state->num_rows_load_filtered());
-    EXPECT_EQ(4, runtime_state->num_rows_load_sink());
-    EXPECT_EQ((std::vector<uint16_t>{0, 1, 2, 3}), sink->_validate_select_idx);
-    EXPECT_FALSE(chunk->get_column_by_slot_id(slots[kPk]->id())->is_nullable());
-    EXPECT_TRUE(chunk->get_column_by_slot_id(slots[kC1]->id())->is_nullable());
-    EXPECT_TRUE(chunk->get_column_by_slot_id(slots[kC2]->id())->is_nullable());
-}
-
-// A node channel's chunk holds only the slots that its rows need, and gains a slot when a row needs one; the rows
-// before take a placeholder in it. The chunk goes out with its own meta, from which a receiver reads it.
-TEST_F(OlapTableSinkFlexibleTest, node_channel_chunk_holds_the_slots_its_rows_need) {
-    std::unique_ptr<RuntimeState> runtime_state;
-    DescriptorTbl* desc_tbl = nullptr;
-    auto sink = _setup_sink(runtime_state, desc_tbl);
-    auto dict = FlexiblePartialUpdateRegistry::instance()->get(_txn_id);
-    ASSERT_NE(nullptr, dict);
-    _intern_column_sets(dict.get());
-
-    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
-    // Rows declare {pk, c1}, {pk, c3}, {pk}, {pk, c3}, {pk}; no row declares c2. Row 0 carries c1 = 10, row 1 c3 = 33.
-    ChunkPtr chunk = _build_flexible_chunk(slots, {3, 1, 2, 1, 2});
-    ASSERT_OK(sink->_resolve_flexible_column_sets(chunk.get()));
-    // VALID_SEL_OK, which olap_table_sink.cpp keeps to itself.
-    sink->_validate_selection.assign(chunk->num_rows(), 0x1);
-    sink->_validate_data(runtime_state.get(), chunk.get(), false);
-
-    NodeChannel channel(sink.get(), 0, false);
-    channel._tuple_desc = sink->_output_tuple_desc;
-    channel._reset_cur_chunk(chunk.get());
-    const std::vector<uint32_t> indexes = {2, 4, 1, 0};
-    // Two rows of {pk}: only the slots every chunk holds.
-    channel._append_data_to_cur_chunk(*chunk, indexes.data(), 0, 2);
-    EXPECT_EQ(3, channel._cur_chunk->num_columns());
-    // The row of {pk, c3}, then the row of {pk, c1}.
-    channel._append_data_to_cur_chunk(*chunk, indexes.data(), 2, 1);
-    channel._append_data_to_cur_chunk(*chunk, indexes.data(), 3, 1);
-
-    Chunk& sent = *channel._cur_chunk;
-    ASSERT_EQ(4, sent.num_rows());
-    ASSERT_EQ(5, sent.num_columns());
-    EXPECT_FALSE(sent.is_slot_exist(slots[kC2]->id()));
-    // In the order of the output tuple, "__op" last.
-    size_t column = 0;
-    for (const int slot : {kPk, kC1, kC3, kCset, kOp}) {
-        EXPECT_EQ(column++, sent.get_index_by_slot_id(slots[slot]->id())) << slots[slot]->col_name();
-    }
-    // c3 is NULL in the rows before the {pk, c3} row and after it.
-    const ColumnPtr& c3 = sent.get_column_by_slot_id(slots[kC3]->id());
-    EXPECT_TRUE(c3->is_null(0));
-    EXPECT_TRUE(c3->is_null(1));
-    EXPECT_EQ(33, c3->get(2).get_int32());
-    EXPECT_TRUE(c3->is_null(3));
-    // NOT NULL c1 joins last, unwrapped as the sink validated it, and holds the value of the row that declares it.
-    const ColumnPtr& c1 = sent.get_column_by_slot_id(slots[kC1]->id());
-    EXPECT_FALSE(c1->is_nullable());
-    EXPECT_EQ(10, c1->get(3).get_int32());
-
-    ChunkPB chunk_pb;
-    ASSERT_OK(channel._serialize_chunk(&sent, &chunk_pb));
-    std::unordered_map<SlotId, TypeDescriptor> slot_types;
-    for (const SlotDescriptor* slot : slots) {
-        slot_types.emplace(slot->id(), slot->type());
-    }
-    ASSIGN_OR_ABORT(auto meta, serde::build_protobuf_chunk_meta(slot_types, chunk_pb));
-    serde::ProtobufChunkDeserializer deserializer(meta, &chunk_pb);
-    ASSIGN_OR_ABORT(auto received, deserializer.deserialize(chunk_pb.data()));
-    ASSERT_EQ(4, received.num_rows());
-    ASSERT_EQ(5, received.num_columns());
-    EXPECT_EQ(3, received.get_column_by_slot_id(slots[kPk]->id())->get(0).get_int64());
-    EXPECT_EQ(2, received.get_column_by_slot_id(slots[kPk]->id())->get(2).get_int64());
-    EXPECT_EQ(1, received.get_column_by_slot_id(slots[kPk]->id())->get(3).get_int64());
-    EXPECT_EQ(33, received.get_column_by_slot_id(slots[kC3]->id())->get(2).get_int32());
-    EXPECT_TRUE(received.get_column_by_slot_id(slots[kC3]->id())->is_null(3));
-    EXPECT_FALSE(received.get_column_by_slot_id(slots[kC1]->id())->is_nullable());
-    EXPECT_EQ(10, received.get_column_by_slot_id(slots[kC1]->id())->get(3).get_int32());
-}
-
-using FlexibleRpcOpenPair = std::pair<PTabletWriterOpenRequest*, RefCountClosure<PTabletWriterOpenResult>*>;
-using FlexibleRpcAddChunkTuple =
-        std::tuple<int64_t, PTabletWriterAddChunksRequest*, ReusableClosure<PTabletWriterAddBatchResult>*>;
-
-// Every request with a chunk is flagged, so that the receiver reads the chunk with its own meta, and the chunk holds
-// the slots of the rows sent: row 1, the only one to declare c1, fails validation, so c1 is not sent either.
-TEST_F(OlapTableSinkFlexibleTest, requests_carry_only_the_slots_of_their_rows) {
-    std::unique_ptr<RuntimeState> runtime_state;
-    DescriptorTbl* desc_tbl = nullptr;
-    auto sink = _setup_sink(runtime_state, desc_tbl);
-    auto dict = FlexiblePartialUpdateRegistry::instance()->get(_txn_id);
-    ASSERT_NE(nullptr, dict);
-    _intern_column_sets(dict.get());
-
-    int chunks_sent = 0;
-    std::vector<int32_t> slot_id_map;
-    bool column_subset = true;
-    SyncPoint::GetInstance()->EnableProcessing();
-    DeferOp defer_sync_point([]() {
-        SyncPoint::GetInstance()->ClearCallBack("NodeChannel::rpc::open_send");
-        SyncPoint::GetInstance()->ClearCallBack("NodeChannel::rpc::open_join");
-        SyncPoint::GetInstance()->ClearCallBack("NodeChannel::rpc::add_chunk_send");
-        SyncPoint::GetInstance()->ClearCallBack("NodeChannel::rpc::add_chunk_join");
-        SyncPoint::GetInstance()->DisableProcessing();
-    });
-    SyncPoint::GetInstance()->SetCallBack("NodeChannel::rpc::open_send", [&](void* arg) {
-        auto* closure = ((FlexibleRpcOpenPair*)arg)->second;
-        closure->result.mutable_status()->set_status_code(TStatusCode::OK);
-        closure->Run();
-    });
-    SyncPoint::GetInstance()->SetCallBack("NodeChannel::rpc::open_join", [](void* arg) {});
-    SyncPoint::GetInstance()->SetCallBack("NodeChannel::rpc::add_chunk_send", [&](void* arg) {
-        auto* rpc_tuple = (FlexibleRpcAddChunkTuple*)arg;
-        auto* request = std::get<1>(*rpc_tuple);
-        for (int i = 0; i < request->requests_size(); i++) {
-            const auto& sub = request->requests(i);
-            if (!sub.has_chunk() || sub.chunk().data().empty()) {
-                continue;
-            }
-            ++chunks_sent;
-            column_subset &= sub.flexible_column_subset();
-            slot_id_map.assign(sub.chunk().slot_id_map().begin(), sub.chunk().slot_id_map().end());
-        }
-        auto* closure = std::get<2>(*rpc_tuple);
-        closure->result.mutable_status()->set_status_code(TStatusCode::OK);
-        closure->Run();
-    });
-    SyncPoint::GetInstance()->SetCallBack("NodeChannel::rpc::add_chunk_join", [](void* arg) {
-        auto* rpc_pair = (std::pair<ReusableClosure<PTabletWriterAddBatchResult>*, bool*>*)arg;
-        *rpc_pair->second = true;
-    });
-
-    ASSERT_OK(sink->open(runtime_state.get()));
-    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
-    ChunkPtr chunk = _build_flexible_chunk(slots, {1, 3, 2, 1, 2});
-    ASSERT_OK(sink->send_chunk(runtime_state.get(), chunk.get()));
-    // close() flushes the buffered chunk, which is what serializes it.
-    (void)sink->close(runtime_state.get(), Status::OK());
-
-    ASSERT_EQ(1, chunks_sent);
-    EXPECT_TRUE(column_subset);
-    std::set<SlotId> sent_slots;
-    for (size_t i = 0; i < slot_id_map.size(); i += 2) {
-        sent_slots.insert(slot_id_map[i]);
-    }
-    EXPECT_EQ((std::set<SlotId>{slots[kPk]->id(), slots[kC3]->id(), slots[kCset]->id(), slots[kOp]->id()}), sent_slots);
-}
-
-// A later sink of a double write resolves the column sets of the chunk itself, though it does not validate the chunk:
-// its own node channels read them to pick the slots each row needs. No double write runs a flexible partial update
-// today.
-TEST_F(OlapTableSinkFlexibleTest, later_sink_of_a_double_write_resolves_the_column_sets) {
-    std::unique_ptr<RuntimeState> runtime_state;
-    DescriptorTbl* desc_tbl = nullptr;
-    auto first = _setup_sink(runtime_state, desc_tbl);
-    // The second sink as MultiOlapTableSink builds it. It belongs to the same load, so prepare() retains the same
-    // column-set dictionary.
-    TDataSink data_sink = _data_sink;
-    data_sink.olap_table_sink.__set_ignore_out_of_partition(true);
-    Status status;
-    auto second =
-            std::make_unique<OlapTableSink>(_object_pool.get(), std::vector<TExpr>(), &status, runtime_state.get());
-    ASSERT_OK(status);
-    ASSERT_OK(second->init(data_sink, runtime_state.get()));
-    second->set_update_immutable_partitions_inline();
-    second->set_first_sink(first.get());
-    ASSERT_OK(second->prepare(runtime_state.get()));
-    auto dict = FlexiblePartialUpdateRegistry::instance()->get(_txn_id);
-    ASSERT_NE(nullptr, dict);
-    _intern_column_sets(dict.get());
-
-    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
-    // The sets {pk, c3} and {pk}: no row declares c1 or c2. Row 4, whose key is NULL, fails.
-    ChunkPtr chunk = _build_flexible_chunk(slots, {1, 2, 2, 1, 2});
-    // No node channel is open, and none needs to be: a node channel sends no request for rows fewer than a batch.
-    ASSERT_OK(first->send_chunk(runtime_state.get(), chunk.get()));
-    ASSERT_OK(second->send_chunk(runtime_state.get(), chunk.get()));
-    EXPECT_EQ((std::vector<uint8_t>{1, 0, 0, 1, 1, 1}), first->_flexible_chunk_slots);
-    EXPECT_EQ(first->_row_column_sets, second->_row_column_sets);
-    EXPECT_EQ(first->_flexible_chunk_slots, second->_flexible_chunk_slots);
-    EXPECT_EQ((std::vector<uint16_t>{0, 1, 2, 3}), second->_validate_select_idx);
-}
-
-// A set-id the dictionary does not hold cannot tell an omitted column from a named one: fail the chunk rather
-// than guess.
-TEST_F(OlapTableSinkFlexibleTest, unknown_set_id_fails_the_chunk) {
-    std::unique_ptr<RuntimeState> runtime_state;
-    DescriptorTbl* desc_tbl = nullptr;
-    auto sink = _setup_sink(runtime_state, desc_tbl);
-    auto dict = FlexiblePartialUpdateRegistry::instance()->get(_txn_id);
-    ASSERT_NE(nullptr, dict);
-    _intern_column_sets(dict.get());
-
-    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
-    ChunkPtr chunk = _build_flexible_chunk(slots, {0, 1, 2, 3, 5});
-    Status st = sink->send_chunk(runtime_state.get(), chunk.get());
-    ASSERT_FALSE(st.ok());
-    EXPECT_NE(std::string::npos, st.message().find("not in the column-set dictionary")) << st;
-
-    chunk = _build_flexible_chunk(slots, {0, 1, -1, 3, 4});
-    st = sink->send_chunk(runtime_state.get(), chunk.get());
-    ASSERT_FALSE(st.ok());
-    EXPECT_NE(std::string::npos, st.message().find("invalid set-id")) << st;
-
-    EXPECT_EQ(0, runtime_state->num_rows_load_filtered());
-    EXPECT_EQ(0, runtime_state->num_rows_load_sink());
-}
-
-// Without the column params the sink cannot tell the keys, whose NULL must always fail the row: refuse the load
-// rather than let an omitted key through.
-TEST_F(OlapTableSinkFlexibleTest, prepare_fails_without_column_params) {
-    _data_sink.olap_table_sink.schema.indexes[0].__isset.column_param = false;
-    std::unique_ptr<RuntimeState> runtime_state = _build_runtime_state();
-    DescriptorTbl* desc_tbl = nullptr;
-    ASSERT_OK(DescriptorTbl::create(runtime_state.get(), _object_pool.get(), _desc_tbl, &desc_tbl,
-                                    config::vector_chunk_size));
-    runtime_state->set_desc_tbl(desc_tbl);
-
-    auto sink = std::make_unique<OlapTableSink>(_object_pool.get(), std::vector<TExpr>(), nullptr, runtime_state.get());
-    ASSERT_OK(sink->init(_data_sink, runtime_state.get()));
-    Status st = sink->prepare(runtime_state.get());
-    ASSERT_FALSE(st.ok());
-    EXPECT_NE(std::string::npos, st.message().find("flexible partial update")) << st;
-    EXPECT_STATUS(st, sink->close_wait(runtime_state.get(), st));
-    // close_wait gave back the dictionary prepare() took.
-    EXPECT_EQ(nullptr, FlexiblePartialUpdateRegistry::instance()->get(_txn_id));
-}
-
->>>>>>> 7a39778 ([BugFix] Send the rows the first sink validated to every sink of a double write (#87999))
 // Automatic partition: a chunk with rows whose partition the table lacks makes the nonblocking send request the
 // partition and return EAgain, and OlapTableSinkOperator sends the same chunk again once the partition exists. The
 // first send already validated the chunk, and in doing so replaced the nullable column of each NOT NULL slot with
@@ -1774,7 +1256,6 @@ TEST_F(OlapTableSinkTest, double_write_sink_updates_on_the_sending_thread) {
     EXPECT_FALSE(sink->_is_immutable_partition_update_running);
 }
 
-<<<<<<< HEAD
 // Flexible partial update: a row updates only the columns it carries. The json scanner fills the others with a
 // NULL placeholder, which the tablet writers never apply, and records the row's column set in "__cset__". In a
 // NOT NULL value column the placeholder must not fail the row -- an update that leaves the column alone, a delete
@@ -2219,6 +1700,41 @@ TEST_F(OlapTableSinkFlexibleTest, requests_carry_only_the_slots_of_their_rows) {
     EXPECT_EQ((std::set<SlotId>{slots[kPk]->id(), slots[kC3]->id(), slots[kCset]->id(), slots[kOp]->id()}), sent_slots);
 }
 
+// A later sink of a double write resolves the column sets of the chunk itself, though it does not validate the chunk:
+// its own node channels read them to pick the slots each row needs. No double write runs a flexible partial update
+// today.
+TEST_F(OlapTableSinkFlexibleTest, later_sink_of_a_double_write_resolves_the_column_sets) {
+    std::unique_ptr<RuntimeState> runtime_state;
+    DescriptorTbl* desc_tbl = nullptr;
+    auto first = _setup_sink(runtime_state, desc_tbl);
+    // The second sink as MultiOlapTableSink builds it. It belongs to the same load, so prepare() retains the same
+    // column-set dictionary.
+    TDataSink data_sink = _data_sink;
+    data_sink.olap_table_sink.__set_ignore_out_of_partition(true);
+    Status status;
+    auto second =
+            std::make_unique<OlapTableSink>(_object_pool.get(), std::vector<TExpr>(), &status, runtime_state.get());
+    ASSERT_OK(status);
+    ASSERT_OK(second->init(data_sink, runtime_state.get()));
+    second->set_update_immutable_partitions_inline();
+    second->set_first_sink(first.get());
+    ASSERT_OK(second->prepare(runtime_state.get()));
+    auto dict = FlexiblePartialUpdateRegistry::instance()->get(_txn_id);
+    ASSERT_NE(nullptr, dict);
+    _intern_column_sets(dict.get());
+
+    const auto& slots = desc_tbl->get_tuple_descriptor(0)->slots();
+    // The sets {pk, c3} and {pk}: no row declares c1 or c2. Row 4, whose key is NULL, fails.
+    ChunkPtr chunk = _build_flexible_chunk(slots, {1, 2, 2, 1, 2});
+    // No node channel is open, and none needs to be: a node channel sends no request for rows fewer than a batch.
+    ASSERT_OK(first->send_chunk(runtime_state.get(), chunk.get()));
+    ASSERT_OK(second->send_chunk(runtime_state.get(), chunk.get()));
+    EXPECT_EQ((std::vector<uint8_t>{1, 0, 0, 1, 1, 1}), first->_flexible_chunk_slots);
+    EXPECT_EQ(first->_row_column_sets, second->_row_column_sets);
+    EXPECT_EQ(first->_flexible_chunk_slots, second->_flexible_chunk_slots);
+    EXPECT_EQ((std::vector<uint16_t>{0, 1, 2, 3}), second->_validate_select_idx);
+}
+
 // A set-id the dictionary does not hold cannot tell an omitted column from a named one: fail the chunk rather
 // than guess.
 TEST_F(OlapTableSinkFlexibleTest, unknown_set_id_fails_the_chunk) {
@@ -2262,7 +1778,8 @@ TEST_F(OlapTableSinkFlexibleTest, prepare_fails_without_column_params) {
     EXPECT_STATUS(st, sink->close_wait(runtime_state.get(), st));
     // close_wait gave back the dictionary prepare() took.
     EXPECT_EQ(nullptr, FlexiblePartialUpdateRegistry::instance()->get(_txn_id));
-=======
+}
+
 // The two sinks of a double write, built as MultiOlapTableSink builds them, on a table with the NOT NULL columns
 // id BIGINT and k INT, bucketed by id. Derives from OlapTableSinkAutomaticPartitionTest for _slot_ref_output_exprs().
 class OlapTableSinkDoubleWriteTest : public OlapTableSinkAutomaticPartitionTest {
@@ -2510,7 +2027,6 @@ TEST_F(OlapTableSinkDoubleWriteTest, later_sink_keeps_the_counts_and_times_of_th
     EXPECT_EQ(3, counters->input_rows_counter->value());
     EXPECT_EQ(2, counters->output_rows_counter->value());
     EXPECT_EQ(1, counters->filtered_rows_counter->value());
->>>>>>> 7a39778 ([BugFix] Send the rows the first sink validated to every sink of a double write (#87999))
 }
 
 namespace {
