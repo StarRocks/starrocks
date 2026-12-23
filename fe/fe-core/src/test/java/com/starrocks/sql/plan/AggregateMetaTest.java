@@ -219,7 +219,7 @@ public class AggregateMetaTest extends PlanTestBase {
     }
 
     @Test
-    public void testDisableCountMetaFastPathForRangeDistributionTable() throws Exception {
+    public void testCountOnRangeDistributionTableUsesMetaScan() throws Exception {
         new MockUp<MaterializedIndex>() {
             @Mock
             public long getRowCount() {
@@ -254,28 +254,17 @@ public class AggregateMetaTest extends PlanTestBase {
                 OlapTable table = getOlapTable((String) tbl);
                 Assertions.assertTrue(table.isRangeDistribution(), "Expect range distribution table: " + tbl);
 
-                String plan = getFragmentPlan("SELECT COUNT(*) FROM " + tbl);
-                assertContains(plan, "OlapScanNode", "TABLE: " + tbl);
-                assertNotContains(plan, "MetaScan");
-                assertNotContains(plan, "constant exprs");
-
-                // COUNT(1) has the same semantics as COUNT(*) and may share the same fast path
-                plan = getFragmentPlan("SELECT COUNT(1) FROM " + tbl);
-                assertContains(plan, "OlapScanNode", "TABLE: " + tbl);
-                assertNotContains(plan, "MetaScan");
-                assertNotContains(plan, "constant exprs");
-
-                // Segment metadata covers the rows of every tablet that shares the segment after a split.
-                long tabletId = firstTabletId(table);
-                for (String query : List.of(
-                        "SELECT COUNT(k1) FROM " + tbl,
-                        "SELECT COUNT(k1), MIN(k1) FROM " + tbl,
-                        "SELECT MIN(k1) FROM " + tbl + " TABLET (" + tabletId + ")")) {
-                    plan = getFragmentPlan(query);
-                    assertContains(plan, "OlapScanNode", "TABLE: " + tbl);
-                    assertNotContains(plan, "MetaScan");
-                    assertNotContains(plan, "constant exprs");
+                // The tablet row counts are estimates after a split, so the count is never folded from them.
+                for (String count : List.of("COUNT(*)", "COUNT(1)", "COUNT(k1)")) {
+                    String plan = getFragmentPlan("SELECT " + count + " FROM " + tbl);
+                    assertContains(plan, "MetaScan", "rows_k1");
+                    assertNotContains(plan, "OlapScanNode", "constant exprs");
                 }
+
+                // The min and max of a shared segment can come from another tablet.
+                String plan = getFragmentPlan("SELECT MIN(k1) FROM " + tbl + " TABLET (" + firstTabletId(table) + ")");
+                assertContains(plan, "OlapScanNode", "TABLE: " + tbl);
+                assertNotContains(plan, "MetaScan");
                 assertContains(getFragmentPlan("SELECT MIN(k1) FROM " + tbl), "MetaScan");
             });
         } finally {
