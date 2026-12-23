@@ -32,5 +32,5 @@ SELECT column_name, column_type, is_nullable
 FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'geo' ORDER BY ordinal_position;
 
 CLEANUP {
-    DROP DATABASE IF EXISTS geo_alter_${uuid0} FORCE;
+    DROP DATABASE IF EXISTS default_catalog.geo_alter_${uuid0} FORCE;
 } END CLEANUP

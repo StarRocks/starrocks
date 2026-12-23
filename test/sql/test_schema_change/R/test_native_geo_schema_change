@@ -92,5 +92,5 @@ l	GEOMETRY('LOCAL:CITY')	YES
 p	GEOMETRY('EPSG:03857')	YES
 -- !result
 CLEANUP {
-    DROP DATABASE IF EXISTS geo_alter_${uuid0} FORCE;
+    DROP DATABASE IF EXISTS default_catalog.geo_alter_${uuid0} FORCE;
 } END CLEANUP
