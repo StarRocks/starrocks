@@ -19,7 +19,6 @@ import com.starrocks.common.Pair;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
-import com.starrocks.sql.optimizer.statistics.scan.PartitionRowsEstimate;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSources;
@@ -142,8 +141,8 @@ public final class ReplayScanStatsSources implements ScanStatsSources {
     }
 
     @Override
-    public PartitionRowsEstimate analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
-                                                       Supplier<Map<String, Pair<Double, Double>>> ranges) {
+    public double analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
+                                        Supplier<Map<String, Pair<Double, Double>>> ranges) {
         Replayed replayed = find(request);
         return replayed == null ? delegate.analyzedPartitionRows(request, analyzed, ranges) : replayed.partitionRows;
     }
@@ -157,7 +156,7 @@ public final class ReplayScanStatsSources implements ScanStatsSources {
         private final Statistics metadataCount;
         private final Statistics fileMetadata;
         private final List<ScalarOperator> filePlanApplied;
-        private final PartitionRowsEstimate partitionRows;
+        private final double partitionRows;
 
         private Replayed(ExternalScanStatsRecord record, ScanStatsRequest request) {
             ExternalScanStatsRecord.RequestView view = new ExternalScanStatsRecord.RequestView(request);
@@ -178,7 +177,7 @@ public final class ReplayScanStatsSources implements ScanStatsSources {
             this.metadataCount = record.metadataCount == null ? null : record.metadataCount.toStatistics(view);
             this.fileMetadata = record.fileMetadata == null ? null : record.fileMetadata.toStatistics(view);
             this.filePlanApplied = view.conjuncts(record.filePlanApplied);
-            this.partitionRows = record.partitionRows == null ? null : record.partitionRows.toEstimate(view);
+            this.partitionRows = record.partitionRows == null ? Double.NaN : record.partitionRows.toRows();
         }
     }
 }

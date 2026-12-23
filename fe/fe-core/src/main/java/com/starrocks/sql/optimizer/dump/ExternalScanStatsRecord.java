@@ -16,14 +16,11 @@ package com.starrocks.sql.optimizer.dump;
 
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.common.Pair;
-import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatisticDump;
 import com.starrocks.sql.optimizer.statistics.Statistics;
-import com.starrocks.sql.optimizer.statistics.scan.DeclineReason;
-import com.starrocks.sql.optimizer.statistics.scan.PartitionRowsEstimate;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsReportKey;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 
@@ -251,66 +248,22 @@ public final class ExternalScanStatsRecord {
         }
     }
 
-    /** The serialization form of a {@link PartitionRowsEstimate}, before {@code CollectedFreshnessRule} applies. */
+    /** The serialization form of the row count the per-partition ANALYZE rows answered; null when they declined. */
     public static final class PartitionRowsDump {
         @SerializedName("rows")
         public String rows;
-        @SerializedName("applied")
-        public List<String> applied;
-        @SerializedName("covered")
-        public List<String> coveredPartitionColumns;
-        @SerializedName("rows_estimated")
-        public boolean rowsEstimated;
-        // TableChangesSince#toString: UNKNOWN, UNCHANGED or APPENDED(n)
-        @SerializedName("changes")
-        public String changes;
-        @SerializedName("reaches_unanalyzed")
-        public boolean reachesUnanalyzed;
-        @SerializedName("several_partition_columns")
-        public boolean severalPartitionColumns;
-        @SerializedName("declined")
-        public String declinedReason;
 
-        static PartitionRowsDump from(PartitionRowsEstimate estimate) {
-            if (estimate == null) {
+        static PartitionRowsDump from(double rows) {
+            if (Double.isNaN(rows)) {
                 return null;
             }
             PartitionRowsDump dump = new PartitionRowsDump();
-            dump.rows = Double.toString(estimate.rows());
-            dump.applied = render(estimate.appliedConjuncts());
-            dump.coveredPartitionColumns = new ArrayList<>(new TreeSet<>(estimate.coveredPartitionColumns()));
-            dump.rowsEstimated = estimate.rowsEstimated();
-            if (estimate.freshness() != null) {
-                dump.changes = estimate.freshness().changes() == null ? null
-                        : estimate.freshness().changes().toString();
-                dump.reachesUnanalyzed = estimate.freshness().reachesUnanalyzed();
-                dump.severalPartitionColumns = estimate.freshness().severalPartitionColumns();
-            }
-            dump.declinedReason = estimate.declinedReason() == null ? null : estimate.declinedReason().name();
+            dump.rows = Double.toString(rows);
             return dump;
         }
 
-        PartitionRowsEstimate toEstimate(RequestView view) {
-            if (declinedReason != null) {
-                return PartitionRowsEstimate.declined(DeclineReason.valueOf(declinedReason));
-            }
-            PartitionRowsEstimate.AnalyzedPartitionFreshness freshness =
-                    new PartitionRowsEstimate.AnalyzedPartitionFreshness(parseChanges(changes), reachesUnanalyzed,
-                            severalPartitionColumns);
-            return new PartitionRowsEstimate(Double.parseDouble(rows),
-                    applied == null ? List.of() : view.conjuncts(applied),
-                    coveredPartitionColumns == null ? Set.of() : Set.copyOf(coveredPartitionColumns),
-                    rowsEstimated, freshness);
-        }
-
-        private static TableChangesSince parseChanges(String changes) {
-            if (changes == null || changes.equals("UNCHANGED")) {
-                return TableChangesSince.UNCHANGED;
-            }
-            if (changes.startsWith("APPENDED(") && changes.endsWith(")")) {
-                return TableChangesSince.appended(Long.parseLong(changes.substring(9, changes.length() - 1)));
-            }
-            return TableChangesSince.UNKNOWN;
+        double toRows() {
+            return rows == null ? Double.NaN : Double.parseDouble(rows);
         }
     }
 }

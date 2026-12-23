@@ -32,7 +32,6 @@ import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.scan.AnalyzeScanStatsPolicy;
 import com.starrocks.sql.optimizer.statistics.scan.HybridScanStatsPolicy;
-import com.starrocks.sql.optimizer.statistics.scan.PartitionRowsEstimate;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPolicy;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
@@ -102,7 +101,7 @@ public class ExternalScanStatsRecordTest {
         ScanStatsPlan plan;
         long budgetMs = 1000;
         Map<String, Pair<Double, Double>> ranges = Map.of("ts", Pair.create(0.0, 10.0));
-        PartitionRowsEstimate partitionRows;
+        double partitionRows = Double.NaN;
         Map<ColumnRefOperator, Long> analyzedAt = Map.of();
 
         @Override
@@ -141,8 +140,8 @@ public class ExternalScanStatsRecordTest {
         }
 
         @Override
-        public PartitionRowsEstimate analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
-                                                           Supplier<Map<String, Pair<Double, Double>>> ranges) {
+        public double analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
+                                            Supplier<Map<String, Pair<Double, Double>>> ranges) {
             return partitionRows;
         }
     }
@@ -260,14 +259,22 @@ public class ExternalScanStatsRecordTest {
         Scan scan = new Scan(1);
         FakeSources sources = new FakeSources();
         sources.analyzed = analyzed(scan);
-        sources.partitionRows = new PartitionRowsEstimate(1_234, List.of(scan.eq), Set.of("ts"));
+        sources.partitionRows = 1_234;
         ScanStatsResult[] live = new ScanStatsResult[1];
         ExternalScanStatsRecord record = record(new AnalyzeScanStatsPolicy(), scan, sources, live);
         assertEquals(Statistics.StatsSource.ANALYZE_PARTITIONS, live[0].scanStatistics().getStatsSource());
 
         Scan replayScan = new Scan(11);
         ScanStatsResult replayed = new AnalyzeScanStatsPolicy().estimate(replayScan.request, replay(record), false);
-        assertSameEstimate(live[0], scan, replayed, replayScan, List.of(replayScan.eq));
+        Statistics liveStats = live[0].scanStatistics();
+        Statistics replayedStats = replayed.scanStatistics();
+        assertEquals(1_234, liveStats.getOutputRowCount(), 1e-6);
+        assertEquals(liveStats.getOutputRowCount(), replayedStats.getOutputRowCount(), 1e-6);
+        assertEquals(Statistics.StatsSource.ANALYZE_PARTITIONS, replayedStats.getStatsSource());
+        assertEquals(liveStats.getRowCountGranularity(), replayedStats.getRowCountGranularity());
+        assertEquals(live[0].decisions(), replayed.decisions());
+        assertEquals(liveStats.getColumnStatistic(scan.c1).getDistinctValuesCount(),
+                replayedStats.getColumnStatistic(replayScan.c1).getDistinctValuesCount(), 1e-6);
     }
 
     @Test

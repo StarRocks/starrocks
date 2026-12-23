@@ -17,7 +17,6 @@ package com.starrocks.sql.optimizer.dump;
 import com.starrocks.common.Pair;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
-import com.starrocks.sql.optimizer.statistics.scan.PartitionRowsEstimate;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSources;
@@ -116,10 +115,10 @@ public final class RecordingScanStatsSources implements ScanStatsSources {
     }
 
     @Override
-    public PartitionRowsEstimate analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
-                                                       Supplier<Map<String, Pair<Double, Double>>> ranges) {
-        PartitionRowsEstimate estimate = delegate.analyzedPartitionRows(request, analyzed, ranges);
-        record.partitionRows = ExternalScanStatsRecord.PartitionRowsDump.from(estimate);
-        return estimate;
+    public double analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
+                                        Supplier<Map<String, Pair<Double, Double>>> ranges) {
+        double rows = delegate.analyzedPartitionRows(request, analyzed, ranges);
+        record.partitionRows = ExternalScanStatsRecord.PartitionRowsDump.from(rows);
+        return rows;
     }
 }
