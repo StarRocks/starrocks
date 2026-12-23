@@ -59,12 +59,14 @@
 #include "storage/column_predicate_rewriter.h"
 #include "storage/del_vector.h"
 #include "storage/extends_column_utils.h"
+<<<<<<< HEAD
 #include "storage/index/index_descriptor.h"
+=======
+#include "storage/index/inverted/builtin/bm25_scorer.h"
+#include "storage/index/inverted/builtin/bm25_wand_scorer.h"
+#include "storage/index/inverted/builtin/builtin_inverted_reader.h"
+>>>>>>> fbeca16184c... [Refactor] Move vector index search from SegmentIterator into VectorIndexEvaluator (#67887)
 #include "storage/index/inverted/inverted_index_option.h"
-#include "storage/index/vector/tenann/del_id_filter.h"
-#include "storage/index/vector/vector_index_reader.h"
-#include "storage/index/vector/vector_index_reader_factory.h"
-#include "storage/lake/filenames.h"
 #include "storage/lake/primary_key_manager.h"
 #include "storage/non_closing_chunk_iterator.h"
 #include "storage/rowset/bitmap_index_evaluator.h"
@@ -81,8 +83,8 @@
 #include "storage/rowset/segment.h"
 #include "storage/rowset/segment_prefetch_window.h"
 #include "storage/rowset/short_key_range_option.h"
+#include "storage/rowset/vector_index_evaluator.h"
 #include "storage/runtime_filter_predicate.h"
-#include "storage/storage_env.h"
 #include "storage/storage_metrics.h"
 #include "storage/types.h"
 #include "storage/update_manager.h"
@@ -103,12 +105,6 @@
 namespace starrocks {
 
 constexpr static const LogicalType kDictCodeType = TYPE_INT;
-
-enum class VectorMetricType {
-    kL2Distance,
-    kCosineSimilarity,
-    kInnerProduct,
-};
 
 // compare |tuple| with the first row of |chunk|.
 // NULL will be treated as a minimal value.
@@ -332,6 +328,7 @@ private:
         PredicateLateMaterializationScanStrategy _predicate_late_materialization_scan_strategy;
     };
 
+<<<<<<< HEAD
     // Vector index related context, only created when needed
     struct VectorIndexContext {
         VectorIndexContext() = default;
@@ -396,6 +393,18 @@ private:
             has_fallback_predicates = false;
             has_inverted_index = false;
         }
+=======
+    // BM25 relevance-scoring context, only created when a BM25 search option is present. Phase-2:
+    // after the MATCH filter fixes the survivor rowids, the selected scorer fills id2score_map, then
+    // the __bm25_score column is emitted per output chunk.
+    struct BM25Context {
+        std::unordered_map<rowid_t, double> id2score_map;
+        BM25Stats stats;               // tablet-local Phase-1 result (N/avgdl/idf/terms), injected via read opts
+        SlotId score_slot_id = -1;     // output slot the synthesized score column fills
+        int index_column_id = -1;      // column uid whose builtin GIN index carries the freqs
+        std::string score_column_name; // "__bm25_score"
+        int64_t topk = 0;              // LIMIT+OFFSET pushed from the FE; 0 = keep/emit all scored rows
+>>>>>>> fbeca16184c... [Refactor] Move vector index search from SegmentIterator into VectorIndexEvaluator (#67887)
     };
 
     Status _init();
@@ -418,11 +427,14 @@ private:
     // the predicate tree at vector-index time) into a row bitmap by reading their columns and evaluating
     // them. Returns the subset of `candidate` matching all such predicates, enabling a true pre-filter of
     // the ANN search. Mirrors _apply_inverted_index() but reads + evaluates instead of using an index.
+<<<<<<< HEAD
     StatusOr<roaring::Roaring> _evaluate_residual_to_bitmap(const roaring::Roaring& candidate);
     StatusOr<roaring::Roaring> _narrow_scan_range_by_residual();
+=======
+    StatusOr<roaring::Roaring> _evaluate_residual_to_bitmap(const roaring::Roaring& candidate, int64_t* expr_read_rows);
+>>>>>>> fbeca16184c... [Refactor] Move vector index search from SegmentIterator into VectorIndexEvaluator (#67887)
     Status _get_row_ranges_by_bloom_filter();
     Status _get_row_ranges_by_rowid_range();
-    Status _get_row_ranges_by_row_ids(std::vector<int64_t>* result_ids, SparseRange<>* r);
     StatusOr<SparseRange<>> _get_prepared_pruned_row_ranges();
 
     Status _apply_tablet_range();
@@ -487,7 +499,12 @@ private:
 
     Status _encode_to_global_id(ScanContext* ctx);
 
+<<<<<<< HEAD
     FieldPtr _make_field(size_t i);
+=======
+    // BM25 Phase-2: after the MATCH filter fixes survivors, score them into _bm25_ctx->id2score_map.
+    Status _apply_bm25_scoring();
+>>>>>>> fbeca16184c... [Refactor] Move vector index search from SegmentIterator into VectorIndexEvaluator (#67887)
 
     Status _switch_context(ScanContext* to);
     // The chunks `ctx` reads into, built for `_reserve_chunk_size` rows.
@@ -590,19 +607,9 @@ private:
     bool need_early_materialize_subfield(const FieldPtr& field);
 
     Status _init_ann_reader();
-    Status _setup_brute_force_fallback(const TabletIndex& index);
-    void _compute_brute_force_distances(const Column* vector_column, Chunk* chunk);
-    // Pure distance computation shared by the brute-force fallback and the selectivity-gate rescan:
-    // maps an ARRAY<FLOAT> vector column to a per-row distance column (sentinel for null/dim-mismatch).
-    FloatColumn::MutablePtr _brute_force_distance_column(const Column* vector_column);
-    // Exact distance rescan over a candidate bitmap, used when the HNSW filtered search under-returns
-    // (selective + scattered residual). Fills _vector_index_ctx->id2distance_map and sets _scan_range.
-    Status _exact_search_over_candidates(const roaring::Roaring& candidates);
 
     IndexReadOptions _index_read_options(ColumnId cid) const;
 
-    Status _init_reader_from_file(FileInfo* vi_file, const std::shared_ptr<TabletIndex>& tablet_index_meta,
-                                  const std::map<std::string, std::string>& query_params);
     StatusOr<size_t> _predicate_evaluate(vector<rowid_t>* rowid);
 
     StatusOr<size_t> _predicate_evaluate_without_late_materialize(vector<rowid_t>* rowid);
@@ -711,7 +718,12 @@ private:
     std::unordered_map<ColumnId, ColumnAccessPath*> _predicate_column_access_paths;
 
     // Vector index context - only created when needed
+<<<<<<< HEAD
     std::unique_ptr<VectorIndexContext> _vector_index_ctx;
+=======
+    std::unique_ptr<VectorIndexEvaluator> _vector_index_evaluator;
+    std::unique_ptr<BM25Context> _bm25_ctx;
+>>>>>>> fbeca16184c... [Refactor] Move vector index search from SegmentIterator into VectorIndexEvaluator (#67887)
 
     // Inverted index context - only created when needed
     std::unique_ptr<InvertedIndexContext> _inverted_index_ctx;
@@ -994,6 +1006,7 @@ SegmentIterator::SegmentIterator(std::shared_ptr<Segment> segment, Schema schema
           _bitmap_index_evaluator(_schema, _opts.pred_tree),
           _predicate_columns(_opts.pred_tree.num_columns()),
           _enable_predicate_col_late_materialize(_opts.enable_predicate_col_late_materialize) {
+<<<<<<< HEAD
     // A file is attributed when it is opened, and the column files are opened lazily, on whatever thread reads first
     // -- a publish's partial update thread pool, say. Without a context of its own, the iterator takes the work that
     // builds it.
@@ -1033,6 +1046,18 @@ SegmentIterator::SegmentIterator(std::shared_ptr<Segment> segment, Schema schema
                 .size = static_cast<uint32_t>(_opts.vector_search_option->query_vector.size()),
                 .elem_type = tenann::PrimitiveType::kFloatType};
 #endif
+=======
+    // A vector (ANN) query and a BM25 top-k pushdown both truncate candidates by rank, so both must fold
+    // deletes into _scan_range before the search (else a deleted row holds a top-k slot and the LIMIT under-
+    // returns). Running before _rewrite_predicates keeps the predicates original-typed, so _apply_del_predicate
+    // matches decoded column values -- no global-dict mismatch. The lake split-child inherits it from the seed.
+    _del_predicate_preapplied =
+            !_opts.delete_predicates.empty() &&
+            (_opts.use_vector_index || (_opts.bm25_search_option != nullptr && _opts.bm25_search_option->enable &&
+                                        _opts.bm25_search_option->topk > 0));
+    if (_opts.use_vector_index) {
+        _vector_index_evaluator = std::make_unique<VectorIndexEvaluator>(*_opts.vector_search_option, _opts.stats);
+>>>>>>> fbeca16184c... [Refactor] Move vector index search from SegmentIterator into VectorIndexEvaluator (#67887)
     }
     // For small segment file (the number of rows is less than chunk_size),
     // the segment iterator will reserve a large amount of memory,
@@ -1438,8 +1463,8 @@ Status SegmentIterator::_init_reused_scan() {
     _context = nullptr;
     _context_switch_count = 0;
     _cur_rowid = 0;
-    if (_vector_index_ctx) {
-        _vector_index_ctx->id2distance_map.clear();
+    if (_vector_index_evaluator) {
+        _vector_index_evaluator->reset_for_reuse();
     }
     if (_inverted_index_ctx) {
         _inverted_index_ctx->cleanup();
@@ -1515,6 +1540,7 @@ StatusOr<SparseRange<>> SegmentIterator::_get_prepared_pruned_row_ranges() {
     return _scan_range;
 }
 
+<<<<<<< HEAD
 inline Status SegmentIterator::_init_reader_from_file(FileInfo* vi_file,
                                                       const std::shared_ptr<TabletIndex>& tablet_index_meta,
                                                       const std::map<std::string, std::string>& query_params) {
@@ -1612,11 +1638,26 @@ Status SegmentIterator::_setup_brute_force_fallback(const TabletIndex& index) {
 // Opens the .vi and inits the ANN reader. If the index is unusable (footer marks no .vi, or the .vi
 // is missing at runtime), turns it off and -- only for the trust path -- sets up the brute-force
 // fallback (refine recomputes above the scan). Runs before _init_column_iterators so any column the
+=======
+// A row this iterator emits can still be dropped above it: by a predicate the scan could not push into
+// pred_tree (the chunk source / scanner evaluates those per chunk), by a filtering operator placed above
+// the scan, or by a join runtime filter. Any rank truncation inside the iterator -- ANN top-k, BM25 top-k
+// -- then returns fewer rows than the limit asked for.
+static bool post_iterator_filtering_possible(const SegmentReadOptions& opts) {
+    const bool has_runtime_filter =
+            opts.enable_join_runtime_filter_pushdown &&
+            (!opts.runtime_filter_preds.empty() || opts.runtime_range_pruner.has_runtime_filters());
+    return opts.has_predicate_above_iterator || has_runtime_filter;
+}
+
+// Opens the vector index, or sets up the brute-force fallback, before _init_column_iterators so a column the
+>>>>>>> fbeca16184c... [Refactor] Move vector index search from SegmentIterator into VectorIndexEvaluator (#67887)
 // fallback adds to _schema is read in the same pass.
 Status SegmentIterator::_init_ann_reader() {
-    if (!_vector_index_ctx || !_vector_index_ctx->use_vector_index) {
+    if (_vector_index_evaluator == nullptr) {
         return Status::OK();
     }
+<<<<<<< HEAD
 
     // Locate the vector index (needed to open the .vi or to build a brute-force fallback).
     std::shared_ptr<TabletIndex> tablet_index_meta;
@@ -1702,21 +1743,23 @@ Status SegmentIterator::_init_ann_reader() {
         }
     }
 
+=======
+    ASSIGN_OR_RETURN(
+            FieldPtr vector_data_field,
+            _vector_index_evaluator->init(*_segment, _opts, _dcgs, _schema, post_iterator_filtering_possible(_opts)));
+    if (vector_data_field != nullptr) {
+        // Pruned by the FE, but brute force needs the embedding column.
+        _schema.append(std::move(vector_data_field));
+    }
+>>>>>>> fbeca16184c... [Refactor] Move vector index search from SegmentIterator into VectorIndexEvaluator (#67887)
     return Status::OK();
 }
 
 Status SegmentIterator::_get_row_ranges_by_vector_index() {
-    // Brute pre-narrowing: resolve the residual into an exact bitmap first, so the read loop only
-    // touches surviving rows (the embedding column is wide). Outside the TenANN guard: the brute
-    // fallback exists in non-TenANN builds too.
-    if (_vector_index_ctx != nullptr && _vector_index_ctx->use_brute_force && !_opts.pred_tree.empty()) {
-        SCOPED_RAW_TIMER(&_opts.stats->get_row_ranges_by_vector_index_timer);
-        return _narrow_scan_range_by_residual().status();
-    }
-#ifdef WITH_TENANN
-    if (!_vector_index_ctx || !_vector_index_ctx->use_vector_index) {
+    if (_vector_index_evaluator == nullptr) {
         return Status::OK();
     }
+<<<<<<< HEAD
     RETURN_IF(_scan_range.empty(), Status::OK());
 
     SCOPED_RAW_TIMER(&_opts.stats->get_row_ranges_by_vector_index_timer);
@@ -1823,6 +1866,22 @@ Status SegmentIterator::_get_row_ranges_by_vector_index() {
 #else
     return Status::OK();
 #endif
+=======
+    return _vector_index_evaluator->evaluate(
+            *_segment, _scan_range, _opts.pred_tree,
+            [this](const roaring::Roaring& candidate) {
+                return _evaluate_residual_to_bitmap(candidate, &_opts.stats->residual_expr_read_rows);
+            },
+            [this](ColumnId cid, ColumnUID ucid) -> StatusOr<ColumnIterator*> {
+                if (cid >= _column_iterators.size()) {
+                    _column_iterators.resize(cid + 1);
+                }
+                if (_column_iterators[cid] == nullptr) {
+                    RETURN_IF_ERROR(_init_column_iterator_by_cid(cid, ucid, false));
+                }
+                return _column_iterators[cid].get();
+            });
+>>>>>>> fbeca16184c... [Refactor] Move vector index search from SegmentIterator into VectorIndexEvaluator (#67887)
 }
 
 // If this predicate is generated by join runtime filter,
@@ -2083,6 +2142,7 @@ StatusOr<roaring::Roaring> SegmentIterator::_evaluate_residual_to_bitmap(const r
                                         &_predicate_need_rewrite);
 }
 
+<<<<<<< HEAD
 // Narrows _scan_range to the residual survivors and drops the fully evaluated tree, so the read
 // loop neither reads nor re-evaluates rows the residual already rejected. Returns the survivor
 // bitmap for the PRE gates.
@@ -2094,6 +2154,43 @@ StatusOr<roaring::Roaring> SegmentIterator::_narrow_scan_range_by_residual() {
     // Every surviving row already passed the whole tree. (Predicates are owned at the reader level.)
     _opts.pred_tree = PredicateTree();
     return matched;
+=======
+// Fold the scalar conjuncts sitting beside a BM25 full-text predicate into the scan range before scoring,
+// the same shape the ANN PRE path uses: evaluate the residual into an exact bitmap, intersect it into
+// _scan_range and drop the tree, so every surviving row satisfies the whole predicate and the per-segment
+// top-k truncation cannot leave a hole. Not folding is always safe -- the gate in _apply_bm25_scoring then
+// refuses to truncate and the query scores every matched row, as it does today.
+Status SegmentIterator::_prefold_scalar_residual() {
+    if (_bm25_ctx == nullptr || _bm25_ctx->topk <= 0 || _scan_range.empty() || _opts.pred_tree.empty()) {
+        return Status::OK();
+    }
+    // evaluate_pred_tree_to_bitmap drops index-only predicates only where they sit under the root AND. One
+    // buried in an OR is evaluated instead, against a column the rewriter may read as dict codes while the
+    // predicate stayed original-typed. Leave that shape to the read loop. Deliberately conservative: an OR
+    // whose every leaf is index-only would be dropped whole and would be safe to fold around, but telling
+    // the two apart needs another visitor for a shape that barely occurs.
+    for (const auto& [cid, preds] : _opts.pred_tree.get_non_immediate_column_predicate_map()) {
+        for (const ColumnPredicate* pred : preds) {
+            if (pred->is_index_filter_only()) {
+                return Status::OK();
+            }
+        }
+    }
+    SCOPED_RAW_TIMER(&_opts.stats->bm25_prefold_ns);
+    auto matched_or = _evaluate_residual_to_bitmap(range2roaring(_scan_range), /*expr_read_rows=*/nullptr);
+    if (!matched_or.ok()) {
+        // Nothing has been mutated yet. Reached above all by a MATCH the index did not consume: evaluating
+        // one always fails (MatchExpr::evaluate_checked), which is exactly the case that must not truncate.
+        LOG(WARNING) << "BM25 scalar residual pre-fold skipped, falling back to score-all: " << matched_or.status();
+        return Status::OK();
+    }
+    const size_t prev_span = _scan_range.span_size();
+    _scan_range = roaring2range(matched_or.value());
+    _opts.stats->rows_bm25_prefold_filtered += static_cast<int64_t>(prev_span - _scan_range.span_size());
+    // Every survivor passed the whole tree; index-only predicates the read loop discards go with it.
+    _opts.pred_tree = PredicateTree();
+    return Status::OK();
+>>>>>>> fbeca16184c... [Refactor] Move vector index search from SegmentIterator into VectorIndexEvaluator (#67887)
 }
 
 Status SegmentIterator::_apply_del_predicate() {
@@ -2154,38 +2251,6 @@ Status SegmentIterator::_apply_del_predicate() {
     }
     _opts.stats->rows_del_filtered += static_cast<int64_t>(deleted);
     _scan_range = roaring2range(survivors);
-    return Status::OK();
-}
-
-Status SegmentIterator::_get_row_ranges_by_row_ids(std::vector<int64_t>* result_ids, SparseRange<>* r) {
-    if (result_ids->empty()) {
-        return Status::OK();
-    }
-
-    std::sort(result_ids->begin(), result_ids->end());
-
-    // filter -1 above
-    auto first_valid_id_iter = std::upper_bound(result_ids->begin(), result_ids->end(), -1);
-    if (first_valid_id_iter == result_ids->end()) {
-        // All elements are less than 0
-        return Status::OK();
-    }
-
-    int64_t range_start = *first_valid_id_iter;
-    int64_t range_end = range_start + 1;
-
-    for (auto it = first_valid_id_iter + 1; it != result_ids->end(); ++it) {
-        if (*it == range_end) {
-            ++range_end;
-        } else {
-            r->add(Range<>(range_start, range_end));
-            range_start = *it;
-            range_end = range_start + 1;
-        }
-    }
-
-    r->add(Range<>(range_start, range_end));
-
     return Status::OK();
 }
 
@@ -3342,10 +3407,17 @@ Status SegmentIterator::do_get_next(Chunk* chunk) {
     // The OR-MATCH fallback path requires capturing into the buffer that the
     // InvertedIndexFallbackPredicate already holds a pointer to. The vector
     // index path just needs rowids; a per-call local is fine.
+<<<<<<< HEAD
     if (_inverted_index_ctx && _inverted_index_ctx->has_fallback_predicates) {
         _inverted_index_ctx->rowid_buffer.clear();
         p_rowids = &_inverted_index_ctx->rowid_buffer;
     } else if (_vector_index_ctx && _vector_index_ctx->always_build_rowid()) {
+=======
+    if (auto* fallback_rowids = _inverted_index_evaluator.fallback_rowids(); fallback_rowids != nullptr) {
+        fallback_rowids->clear();
+        p_rowids = fallback_rowids;
+    } else if (_vector_index_evaluator && _vector_index_evaluator->need_rowids()) {
+>>>>>>> fbeca16184c... [Refactor] Move vector index search from SegmentIterator into VectorIndexEvaluator (#67887)
         p_rowids = &local_rowids;
     }
     do {
@@ -3403,26 +3475,6 @@ Status SegmentIterator::do_get_next(Chunk* chunk, vector<uint64_t>* rssid_rowids
         }
     }
     return st;
-}
-
-StatusOr<ColumnPtr> resolve_brute_force_vector_column(const Chunk* chunk, const Chunk* dict_chunk,
-                                                      ColumnId vec_col_id) {
-    if (chunk != nullptr && chunk->is_cid_exist(vec_col_id)) {
-        return chunk->get_column_by_id(vec_col_id);
-    }
-    if (dict_chunk != nullptr && dict_chunk->is_cid_exist(vec_col_id)) {
-        return dict_chunk->get_column_by_id(vec_col_id);
-    }
-    // Chunk::get_column_by_id with a missing cid default-inserts into the internal index map
-    // and returns _columns[0]. Downcasting that arbitrary column to ArrayColumn in
-    // _compute_brute_force_distances would corrupt memory and crash in a release build. Fail
-    // loudly instead — this indicates that the planner's late-materialization pruning let
-    // through a query without keeping the embedding column eager, despite VectorIndexReadiness
-    // reporting the index as ready.
-    return Status::InternalError(
-            strings::Substitute("brute-force vector fallback: vector column $0 missing in both output chunk "
-                                "and _dict_chunk; late-materialization pruned a column that the BE still needs",
-                                vec_col_id));
 }
 
 Status SegmentIterator::_do_get_next(Chunk* result, vector<rowid_t>* rowid) {
@@ -3556,8 +3608,10 @@ Status SegmentIterator::_do_get_next(Chunk* result, vector<rowid_t>* rowid) {
         // held as Cow ImmutPtr — same as Chunk::filter_range, use
         // as_mutable_raw_ptr to mutate in place.)
         Column* brute_force_vec_col = nullptr;
-        if (_vector_index_ctx != nullptr && _vector_index_ctx->use_brute_force) {
-            auto vec_cid = _vector_index_ctx->vector_data_column_id;
+        const std::optional<ColumnId> brute_force_cid =
+                _vector_index_evaluator != nullptr ? _vector_index_evaluator->brute_force_column() : std::nullopt;
+        if (brute_force_cid.has_value()) {
+            auto vec_cid = *brute_force_cid;
             if (!chunk->is_cid_exist(vec_cid)) {
                 const auto& col = _context->_dict_chunk->get_column_by_id(vec_cid);
                 if (col != nullptr && col->size() == old_sz) {
@@ -3598,6 +3652,7 @@ Status SegmentIterator::_do_get_next(Chunk* result, vector<rowid_t>* rowid) {
         chunk = _context->_adapt_global_dict_chunk.get();
     }
 
+<<<<<<< HEAD
     if (_vector_index_ctx && _vector_index_ctx->use_vector_index && !_vector_index_ctx->refine_distance) {
         DCHECK(rowid != nullptr);
         FloatColumn::MutablePtr distance_column = FloatColumn::create();
@@ -3666,6 +3721,41 @@ Status SegmentIterator::_do_get_next(Chunk* result, vector<rowid_t>* rowid) {
             auto idx = chunk->get_column_id_to_index_map().at(vec_col_id);
             chunk->remove_column_by_index(idx);
         }
+=======
+    if (_bm25_ctx != nullptr) {
+        DCHECK(rowid != nullptr);
+        SCOPED_RAW_TIMER(&_opts.stats->bm25_score_column_ns);
+        DoubleColumn::MutablePtr score_column = DoubleColumn::create();
+        score_column->reserve(rowid->size());
+        for (const auto& rid : *rowid) {
+            auto it = _bm25_ctx->id2score_map.find(rid);
+            // A survivor with none of the query terms scores 0 (it passed a non-MATCH predicate).
+            score_column->append(it != _bm25_ctx->id2score_map.end() ? it->second : 0.0);
+        }
+        // append_or_update_column check_or_die's every column, but a pruned/internal column (an index-served
+        // predicate column whose read was skipped, or one not carried into the global-dict chunk) can be
+        // shorter than the chunk -- pad it to the row count first or check_or_die aborts the BE.
+        const size_t bm25_nrows = chunk->num_rows();
+        for (const auto& col : chunk->columns()) {
+            if (col->size() < bm25_nrows) {
+                col->as_mutable_raw_ptr()->resize(bm25_nrows);
+            }
+        }
+        // The synthesized score column has no storage column id; pick a small free cid for this chunk
+        // (append_or_update_column keys placement on the slot id, but needs a unique field id, and a huge
+        // sentinel would blow up max_column_id-based vector sizing).
+        ColumnId score_cid = static_cast<ColumnId>(std::max(0, _bm25_ctx->index_column_id));
+        while (chunk->is_cid_exist(score_cid)) {
+            ++score_cid;
+        }
+        auto field =
+                std::make_shared<Field>(score_cid, _bm25_ctx->score_column_name, get_type_info(TYPE_DOUBLE), false);
+        chunk->append_or_update_column(std::move(score_column), field, _bm25_ctx->score_slot_id);
+    }
+
+    if (_vector_index_evaluator != nullptr) {
+        RETURN_IF_ERROR(_vector_index_evaluator->append_distance_column(chunk, _context->_dict_chunk.get(), rowid));
+>>>>>>> fbeca16184c... [Refactor] Move vector index search from SegmentIterator into VectorIndexEvaluator (#67887)
     }
 
     result->swap_chunk(*chunk);
@@ -3861,6 +3951,7 @@ StatusOr<size_t> SegmentIterator::_predicate_evaluate_without_late_materialize(v
     return chunk_size;
 }
 
+<<<<<<< HEAD
 FieldPtr SegmentIterator::_make_field(size_t i) {
     DCHECK(_vector_index_ctx != nullptr);
     return std::make_shared<Field>(i, _vector_index_ctx->vector_distance_column_name, get_type_info(TYPE_FLOAT), false);
@@ -4091,6 +4182,127 @@ Status SegmentIterator::_exact_search_over_candidates(const roaring::Roaring& ca
         }
     }
     _scan_range = roaring2range(survivors);
+=======
+Status SegmentIterator::_apply_bm25_scoring() {
+    if (_bm25_ctx == nullptr || _scan_range.empty()) {
+        return Status::OK();
+    }
+    // The ctor leaves index_column_id at -1 when the BM25 column_id is absent from this segment's schema.
+    // Guard before get_inverted_reader(uint32_t) silently turns -1 into UINT32_MAX and reports a lookup
+    // for the wrong key. (MATCH resolves the same column_id, so a non-empty scan range here means the
+    // column exists; a negative id is an inconsistent state worth surfacing.)
+    if (_bm25_ctx->index_column_id < 0) {
+        return Status::InternalError(fmt::format("BM25 scoring: column_id {} not present in segment {} schema",
+                                                 _opts.bm25_search_option->column_id, _segment->file_name()));
+    }
+    SCOPED_RAW_TIMER(&_opts.stats->bm25_scoring_ns);
+    // Open (once, cached) this segment's builtin GIN reader for the index column via its own file
+    // handle. The reader load is shared with the MATCH path through the ColumnReader OnceFlag.
+    ASSIGN_OR_RETURN(auto rfile, _segment->new_segment_read_file(_opts.lake_io_opts));
+    IndexReadOptions index_opts;
+    index_opts.use_page_cache = !_opts.temporary_data && _opts.use_page_cache && !config::disable_storage_page_cache;
+    index_opts.lake_io_opts = _opts.lake_io_opts;
+    index_opts.read_file = rfile.get();
+    index_opts.stats = _opts.stats;
+    index_opts.segment_rows = _segment->num_rows();
+
+    std::unique_ptr<FreqsIterator> freqs;
+    std::vector<int64_t> ordinals;
+    {
+        // Index-open cost: the GIN reader load (shared with MATCH, so usually already warm), the freqs
+        // handle, and the per-segment dictionary lookup of every query term.
+        SCOPED_RAW_TIMER(&_opts.stats->bm25_index_open_ns);
+        InvertedReader* raw = nullptr;
+        RETURN_IF_ERROR(_segment->get_inverted_reader(_bm25_ctx->index_column_id, _opts, index_opts, &raw));
+        if (raw == nullptr) {
+            return Status::InternalError(
+                    fmt::format("BM25 scoring: column uid {} has no builtin GIN index in segment {}",
+                                _bm25_ctx->index_column_id, _segment->file_name()));
+        }
+        auto* reader = down_cast<BuiltinInvertedReader*>(raw);
+        if (!reader->has_freqs()) {
+            return Status::InternalError(
+                    "BM25 scoring requires index_options=DOCS_AND_FREQS but the segment was built with DOCS only");
+        }
+        ASSIGN_OR_RETURN(freqs, reader->new_freqs_iterator(index_opts));
+
+        // Resolve the (already tokenized in Phase-1) query terms to this segment's dict ordinals.
+        std::vector<Slice> term_slices(_bm25_ctx->stats.terms.begin(), _bm25_ctx->stats.terms.end());
+        RETURN_IF_ERROR(reader->lookup_term_ordinals(index_opts, term_slices, &ordinals));
+    }
+
+    // Narrowing by rank is only sound when nothing can drop a chosen row afterwards, so every source of
+    // later filtering has to be accounted for here. enable_gin_filter says _scan_range is the match set
+    // (with it off the index is skipped and MATCH stays residual, so a partially matching row could take a
+    // slot and then be dropped); an empty tree says the pre-fold folded every residual into _scan_range,
+    // deletes included (_apply_del_predicate ran before _rewrite_predicates); the last clause covers what
+    // this iterator never sees -- predicates evaluated above it, and join runtime filters.
+    const bool topk_pushdown = _bm25_ctx->topk > 0 && _opts.enable_gin_filter && _opts.pred_tree.empty() &&
+                               !post_iterator_filtering_possible(_opts);
+    if (_bm25_ctx->topk > 0 && !topk_pushdown) {
+        // The limit was pushed but this segment cannot honour it. Steady state is zero; a non-zero count is
+        // how a query shape that silently lost its pruning becomes visible.
+        ++_opts.stats->bm25_segments_topk_not_pushed;
+    }
+
+    // Pushdown on: block-max WAND skips rows that cannot enter this segment's top-k. Otherwise (score-all --
+    // projected score() without LIMIT, or the gin-off fallback): plain TAAT scorer over every matched row.
+    // Both are BM25Scorer::run() and return identical scores.
+    std::unique_ptr<BM25Scorer> scorer;
+    roaring::Roaring candidates;
+    if (topk_pushdown) {
+        // shared_threshold lets each segment seed its WAND pruning bound from earlier segments' k-th best
+        // (one atomic per tablet, created in Phase-1); null falls back to per-segment pruning.
+        scorer = std::make_unique<WandScorer>(_bm25_ctx->stats, freqs.get(), index_opts, std::move(ordinals),
+                                              BM25CandidateView(&_scan_range), _bm25_ctx->topk,
+                                              _bm25_ctx->stats.shared_threshold.get());
+    } else {
+        candidates = range2roaring(_scan_range);
+        // topk=0: ScoreAllScorer trims id2score to _topk when _topk>0, which would re-drop real MATCH_ALL rows
+        // in the gin-off fallback -- pass 0 so every matched row is scored and the coordinator TopN takes the limit.
+        scorer = std::make_unique<ScoreAllScorer>(_bm25_ctx->stats, freqs.get(), index_opts, std::move(ordinals),
+                                                  &candidates, /*topk=*/0);
+        ++_opts.stats->bm25_segments_no_pruning;
+    }
+    ++_opts.stats->bm25_segments_scored;
+    Status run_st;
+    {
+        SCOPED_RAW_TIMER(&_opts.stats->bm25_posting_scan_ns);
+        run_st = scorer->run(&_bm25_ctx->id2score_map);
+    }
+    // Record the row counts even when the run failed: BM25SegmentsScored and BM25PostingScan are already
+    // stamped, so a zero beside them would read as "scored no rows" rather than "failed part way".
+    // Against bm25_candidate_rows this is the pruning ratio: WAND leaves the non-competitive candidates
+    // unscored, while the score-all path scores every one of them.
+    const int64_t scored_rows = scorer->docs_scored();
+    _opts.stats->bm25_scored_rows += scored_rows;
+    // _scan_range is the MATCH survivor set only when the GIN filter served the MATCH predicate. With the
+    // filter off _apply_inverted_index skipped the index, so the range still holds rows carrying none of the
+    // query terms -- they were never scoring candidates, and counting them would show a pruning ratio on the
+    // one path that prunes nothing. Gin-off always takes score-all, whose docs_scored is that exact set.
+    // The WAND path reads the candidates straight off _scan_range instead of materializing the bitmap, so
+    // take the count from the range itself -- span_size() sums the range sizes, i.e. the cardinality the
+    // bitmap would have had, and the top-k narrowing below has not run yet.
+    _opts.stats->bm25_candidate_rows +=
+            _opts.enable_gin_filter
+                    ? static_cast<int64_t>(topk_pushdown ? _scan_range.span_size() : candidates.cardinality())
+                    : scored_rows;
+    RETURN_IF_ERROR(run_st);
+
+    // Top-k pushdown: the scorer kept only this segment's top-k rows by score, so narrow _scan_range to
+    // those rows -- the scan reads/emits only the top-k, not every matched row (the coordinator TopN still
+    // merges across segments). The candidate view came from the delete-narrowed _scan_range, so all are live.
+    if (topk_pushdown) {
+        roaring::Roaring topk_ids;
+        for (const auto& kv : _bm25_ctx->id2score_map) {
+            topk_ids.add(kv.first);
+        }
+        // Assign, don't intersect: every scored row came from _scan_range (both the WAND candidate view and
+        // the score-all bitmap are derived from it), so intersecting is an identity that still costs
+        // O(scan_ranges * topk_ranges) -- up to 8.4e4 x 96 per segment on a 1M-doc corpus.
+        _scan_range = roaring2range(topk_ids);
+    }
+>>>>>>> fbeca16184c... [Refactor] Move vector index search from SegmentIterator into VectorIndexEvaluator (#67887)
     return Status::OK();
 }
 
@@ -4557,9 +4769,7 @@ Status SegmentIterator::_init_context() {
     // post-read distance column; brute's internally added embedding column), so force the eager
     // context. Refine has no such columns (distance is computed above the scan) and keeps late
     // materialization.
-    const bool vector_read_active = _vector_index_ctx != nullptr &&
-                                    ((_vector_index_ctx->use_vector_index && !_vector_index_ctx->refine_distance) ||
-                                     _vector_index_ctx->use_brute_force);
+    const bool vector_read_active = _vector_index_evaluator != nullptr && _vector_index_evaluator->forces_eager_read();
     if (_predicate_columns == 0 || _opts.pred_tree.empty() || vector_read_active ||
         (_predicate_columns >= _schema.num_fields() && _predicate_column_access_paths.empty() &&
          !_enable_predicate_col_late_materialize)) {
