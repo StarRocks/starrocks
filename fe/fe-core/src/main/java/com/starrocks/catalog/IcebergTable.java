@@ -161,8 +161,11 @@ public class IcebergTable extends Table {
         if (partitionColumns == null) {
             List<PartitionField> partitionFields = this.getNativeTable().spec().fields();
             Schema schema = this.getNativeTable().schema();
-            partitionColumns = partitionFields.stream().map(partitionField ->
-                    getColumn(getPartitionSourceName(schema, partitionField))).collect(Collectors.toList());
+            // a field on a dropped column or on a field nested in a struct column has no StarRocks column
+            partitionColumns = partitionFields.stream()
+                    .filter(partitionField -> IcebergApiConverter.hasTopLevelPartitionSource(schema, partitionField))
+                    .map(partitionField -> getColumn(getPartitionSourceName(schema, partitionField)))
+                    .collect(Collectors.toList());
         }
         return partitionColumns;
     }
@@ -173,11 +176,15 @@ public class IcebergTable extends Table {
 
     public List<Column> getPartitionColumnsIncludeTransformed() {
         List<Column> allPartitionColumns = new ArrayList<>();
+        Schema schema = getNativeTable().schema();
         for (PartitionField field : getNativeTable().spec().fields()) {
             if (!field.transform().isIdentity() && hasPartitionTransformedEvolution()) {
                 continue;
             }
-            String baseColumnName = nativeTable.schema().findColumnName(field.sourceId());
+            if (!IcebergApiConverter.hasTopLevelPartitionSource(schema, field)) {
+                continue;
+            }
+            String baseColumnName = schema.findColumnName(field.sourceId());
             Column partitionCol = getColumn(baseColumnName);
             allPartitionColumns.add(partitionCol);
         }
@@ -418,10 +425,11 @@ public class IcebergTable extends Table {
         List<Pair<Integer, Integer>> bucketSourceIdWithBucketNums = getBucketSourceIdWithBucketNum(getNativeTable().spec());
 
         for (Pair<Integer, Integer> bucket : bucketSourceIdWithBucketNums) {
+            // a bucket on a field nested in a struct column has no StarRocks column to shuffle by
             Column column = getColumn(nativeTable.schema().findColumnName(bucket.first));
             // Iceberg buckets a uuid by its 16 bytes, but StarRocks reads it as a 36-char string and the BE
             // would hash the string when it shuffles the other side, sending rows to the wrong bucket.
-            if (!bucketPropertySupported(column.getType())
+            if (column == null || !bucketPropertySupported(column.getType())
                     || nativeTable.schema().findField(bucket.first).type() instanceof Types.UUIDType) {
                 continue;
             }
@@ -486,7 +494,14 @@ public class IcebergTable extends Table {
         tIcebergTable.setIceberg_schema(IcebergApiConverter.getTIcebergSchema(nativeTable.schema()));
         tIcebergTable.setPartition_column_names(getPartitionColumnNames());
         if (comment == null || !comment.equals(EQUALITY_DELETE_TABLE_COMMENT)) {
-            List<String> exprStr = IcebergApiConverter.toPartitionFields(nativeTable.spec(), true);
+            // a partition field on a dropped column or on a field nested in a struct column has no StarRocks
+            // column, so it is left out of the thrift partition info (no pruning on it)
+            List<PartitionField> partitionFields = nativeTable.spec().fields().stream()
+                    .filter(field -> IcebergApiConverter.hasTopLevelPartitionSource(nativeTable.schema(), field))
+                    .collect(Collectors.toList());
+            List<String> exprStr = partitionFields.stream()
+                    .map(field -> IcebergApiConverter.toPartitionField(nativeTable.spec(), field, true))
+                    .collect(Collectors.toList());
             List<Expr> partitionExprs = exprStr.stream()
                     .map(expr -> {
                         if (expr.startsWith(FeConstants.ICEBERG_TRANSFORM_EXPRESSION_PREFIX + "void")) {
@@ -540,11 +555,11 @@ public class IcebergTable extends Table {
             }
             List<TIcebergPartitionInfo> partitionInfos = Lists.newArrayList();
             for (int i = 0; i < partitionExprs.size(); i++) {
+                PartitionField field = partitionFields.get(i);
                 TIcebergPartitionInfo partInfo = new TIcebergPartitionInfo();
-                partInfo.setSource_column_name(nativeTable.schema()
-                        .findColumnName(nativeTable.spec().fields().get(i).sourceId()));
-                partInfo.setPartition_column_name(nativeTable.spec().fields().get(i).name());
-                partInfo.setTransform_expr(nativeTable.spec().fields().get(i).transform().toString());
+                partInfo.setSource_column_name(nativeTable.schema().findColumnName(field.sourceId()));
+                partInfo.setPartition_column_name(field.name());
+                partInfo.setTransform_expr(field.transform().toString());
                 partInfo.setPartition_expr(partitionExprs.get(i).treeToThrift());
                 partitionInfos.add(partInfo);
             }
