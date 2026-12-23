@@ -1,0 +1,96 @@
+-- name: test_native_geo_schema_change
+CREATE DATABASE geo_alter_${uuid0};
+-- result:
+-- !result
+USE geo_alter_${uuid0};
+-- result:
+-- !result
+CREATE TABLE geo (id INT NOT NULL, v INT NULL)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+-- result:
+-- !result
+INSERT INTO geo VALUES (1, 10);
+-- result:
+-- !result
+function: alter_and_wait("ALTER TABLE geo ADD COLUMN g GEOGRAPHY NULL AFTER id")
+-- result:
+None
+-- !result
+function: alter_and_wait("ALTER TABLE geo ADD COLUMN (p GEOMETRY('EPSG:3857') NULL DEFAULT NULL, l GEOMETRY('LOCAL:CITY') NULL)")
+-- result:
+None
+-- !result
+SELECT id, v, g IS NULL, p IS NULL, l IS NULL FROM geo ORDER BY id;
+-- result:
+1	10	1	1	1
+-- !result
+INSERT INTO geo (id, v, g, p, l) VALUES
+    (2, 20, ST_GeogFromText('POINT (1 2)'), ST_GeomFromText('POINT (3 4)', 'EPSG:3857'),
+     ST_GeomFromText('POINT EMPTY', 'LOCAL:CITY'));
+-- result:
+-- !result
+function: alter_and_wait("ALTER TABLE geo MODIFY COLUMN p GEOMETRY('epsg:3857') NULL AFTER g")
+-- result:
+None
+-- !result
+ALTER TABLE geo MODIFY COLUMN p GEOMETRY('EPSG:3857') NULL COMMENT 'unchanged geometry';
+-- result:
+-- !result
+SELECT column_comment FROM information_schema.columns
+WHERE table_schema = DATABASE() AND table_name = 'geo' AND column_name = 'p';
+-- result:
+unchanged geometry
+-- !result
+ALTER TABLE geo RENAME COLUMN g TO geog;
+-- result:
+-- !result
+function: assert_query_error_contains("ALTER TABLE geo MODIFY COLUMN p GEOMETRY('EPSG:03857') NULL", "Cannot change native GEO column")
+-- result:
+None
+-- !result
+function: assert_query_error_contains("ALTER TABLE geo MODIFY COLUMN geog VARCHAR(128)", "Cannot change native GEO column")
+-- result:
+None
+-- !result
+function: assert_query_error_contains("ALTER TABLE geo MODIFY COLUMN v GEOGRAPHY", "Cannot change native GEO column")
+-- result:
+None
+-- !result
+function: assert_query_error_contains("ALTER TABLE geo DROP COLUMN p, ADD COLUMN p GEOMETRY('EPSG:3857')", "already exists")
+-- result:
+None
+-- !result
+SELECT id, v, HEX(ST_AsBinary(geog)), HEX(ST_AsBinary(p)), HEX(ST_AsBinary(l)) FROM geo ORDER BY id;
+-- result:
+1	10	None	None	None
+2	20	0101000000000000000000F03F0000000000000040	010100000000000000000008400000000000001040	0101000000000000000000F87F000000000000F87F
+-- !result
+function: alter_and_wait("ALTER TABLE geo DROP COLUMN p")
+-- result:
+None
+-- !result
+function: alter_and_wait("ALTER TABLE geo ADD COLUMN p GEOMETRY('EPSG:03857') NULL DEFAULT NULL")
+-- result:
+None
+-- !result
+INSERT INTO geo (id, v, p) VALUES (3, 30, ST_GeomFromText('POINT (5 6)', 'EPSG:03857'));
+-- result:
+-- !result
+SELECT id, v, HEX(ST_AsBinary(geog)), HEX(ST_AsBinary(p)), HEX(ST_AsBinary(l)), ST_SRID(p) FROM geo ORDER BY id;
+-- result:
+1	10	None	None	None	None
+2	20	0101000000000000000000F03F0000000000000040	None	0101000000000000000000F87F000000000000F87F	None
+3	30	None	010100000000000000000014400000000000001840	None	3857
+-- !result
+SELECT column_name, column_type, is_nullable
+FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'geo' ORDER BY ordinal_position;
+-- result:
+id	int(11)	NO
+geog	GEOGRAPHY	YES
+v	int(11)	YES
+l	GEOMETRY('LOCAL:CITY')	YES
+p	GEOMETRY('EPSG:03857')	YES
+-- !result
+CLEANUP {
+    DROP DATABASE IF EXISTS geo_alter_${uuid0} FORCE;
+} END CLEANUP

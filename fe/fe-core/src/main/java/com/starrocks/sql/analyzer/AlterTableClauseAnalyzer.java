@@ -37,10 +37,12 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.catalog.RangePartitionInfo;
+import com.starrocks.catalog.SchemaChangeTypeCompatibility;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.catalog.TableProperty;
 import com.starrocks.common.AnalysisException;
+import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
@@ -133,6 +135,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rule.transformation.partition.PartitionSelector;
 import com.starrocks.sql.optimizer.transformer.ExpressionMapping;
 import com.starrocks.sql.optimizer.transformer.SqlToScalarOperatorTranslator;
+import com.starrocks.type.GeoType;
 import org.apache.commons.collections4.CollectionUtils;
 
 import java.time.format.DateTimeParseException;
@@ -782,6 +785,20 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
         }
     }
 
+    private void analyzeAlterColumnDef(ColumnDef column, String rollupName) throws AnalysisException {
+        boolean isOlap = table.isOlapOrCloudNativeTable();
+        boolean allowNativeGeo = Config.enable_experimental_geo_table && column.isExplicitSqlType()
+                && column.getType() instanceof GeoType;
+        if (allowNativeGeo) {
+            KeysType keysType = isOlap ? ((OlapTable) table).getKeysType() : null;
+            ColumnDefAnalyzer.validateNativeGeoColumn(column, isOlap && !table.isTemporaryTable(), keysType);
+            if (!Strings.isNullOrEmpty(rollupName)) {
+                throw new SemanticException("Native GEO columns are not supported in rollups", column.getPos());
+            }
+        }
+        ColumnDefAnalyzer.analyze(column, isOlap, allowNativeGeo);
+    }
+
     @Override
     public Void visitAddColumnClause(AddColumnClause clause, ConnectContext context) {
         checkAddColumnIfNotExistsSupported(clause.isIfNotExists(), clause);
@@ -793,7 +810,7 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
             if (table.isOlapOrCloudNativeTable() && ((OlapTable) table).getKeysType() == KeysType.PRIMARY_KEYS) {
                 columnDef.setAggregateType(AggregateType.REPLACE);
             }
-            ColumnDefAnalyzer.analyze(columnDef, table.isOlapOrCloudNativeTable());
+            analyzeAlterColumnDef(columnDef, clause.getRollupName());
         } catch (AnalysisException e) {
             throw new SemanticException(PARSER_ERROR_MSG.invalidColumnDef(e.getMessage()), columnDef.getPos());
         }
@@ -901,7 +918,7 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
                 if (table.isOlapOrCloudNativeTable() && ((OlapTable) table).getKeysType() == KeysType.PRIMARY_KEYS) {
                     colDef.setAggregateType(AggregateType.REPLACE);
                 }
-                ColumnDefAnalyzer.analyze(colDef, table.isOlapOrCloudNativeTable());
+                analyzeAlterColumnDef(colDef, clause.getRollupName());
             } catch (AnalysisException e) {
                 throw new SemanticException(PARSER_ERROR_MSG.invalidColumnDef(e.getMessage()), colDef.getPos());
             }
@@ -1092,9 +1109,18 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
                     }
                 }
             }
-            ColumnDefAnalyzer.analyze(columnDef, table.isOlapOrCloudNativeTable());
+            analyzeAlterColumnDef(columnDef, clause.getRollupName());
         } catch (AnalysisException e) {
             throw new SemanticException(PARSER_ERROR_MSG.invalidColumnDef(e.getMessage()), columnDef.getPos());
+        }
+
+        if (table.isOlapOrCloudNativeTable()) {
+            Column original = ((OlapTable) table).getBaseColumn(columnDef.getName());
+            if (original != null && (original.getType().isGeoType() || columnDef.getType().isGeoType())
+                    && !SchemaChangeTypeCompatibility.isSchemaChangeAllowed(original.getType(), columnDef.getType())) {
+                throw new SemanticException(String.format("Cannot change native GEO column '%s' from %s to %s",
+                        columnDef.getName(), original.getType().toSql(), columnDef.getType().toSql()), columnDef.getPos());
+            }
         }
 
         if (columnDef.getType().isTime()) {

@@ -207,7 +207,9 @@ col_name col_type [agg_type] [NULL | NOT NULL] [DEFAULT "default_value"] [AUTO_I
 
 分離された shared-nothing または shared-data の OLAP テストクラスターで、FE の起動前に `fe.conf` の [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) を `true` に設定します。互換性のある FE と BE または CN のビルドを使用してください。`INSERT VALUES` と `INSERT SELECT` でネイティブ GEO 値を書き込む例については、[INSERT](../loading_unloading/INSERT.md) を参照してください。ストレージのライフサイクルと、異なるバージョンが混在する環境での互換性は、引き続きこの実験機能の対象外です。
 
-DUPLICATE KEY テーブルの NULL 許容スカラー値列をサポートします。`DEFAULT NULL` を指定するか、デフォルト値を省略してください。`GEOGRAPHY` は球面の辺と `OGC:CRS84` を使用し、`GEOMETRY('<CRS>')` は平面の辺を使用し、明示した CRS 識別子を ASCII の大文字で保存します。GEO 列をキー列、ソート列、パーティション列、分散列、インデックス列（ブルームフィルターを含む）、生成列には使用できません。CTAS、CREATE TABLE LIKE、ALTER ADD/MODIFY COLUMN、およびネストされた GEO 列は対象外です。
+`DUPLICATE KEY` テーブルの NULL 許容スカラー値列をサポートします。`DEFAULT NULL` を指定するか、デフォルト値を省略してください。`GEOGRAPHY` は球面の辺と `OGC:CRS84` を使用し、`GEOMETRY('<CRS>')` は平面の辺を使用し、明示した CRS 識別子を ASCII の大文字で保存します。GEO 列をキー列、ソート列、パーティション列、分散列、インデックス列（ブルームフィルターを含む）、生成列には使用できません。`CREATE TABLE LIKE` とネストされた GEO 列はサポートされません。
+
+ネイティブ GEO 列でサポートされる操作と制限については、[CREATE TABLE AS SELECT](./CREATE_TABLE_AS_SELECT.md#実験的なネイティブ-geo-カラム) と [ALTER TABLE](./ALTER_TABLE.md#ネイティブ-geo-列実験的) を参照してください。
 
 ```SQL
 CREATE TABLE locations (

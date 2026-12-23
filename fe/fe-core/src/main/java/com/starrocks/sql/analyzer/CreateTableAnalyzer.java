@@ -305,7 +305,10 @@ public class CreateTableAnalyzer {
                 boolean allowNativeGeo = Config.enable_experimental_geo_table
                         && (columnDef.isExplicitSqlType() || (fromCtas && columnDef.getType() instanceof GeoType));
                 if (allowNativeGeo && columnDef.getType() instanceof GeoType) {
-                    validateNativeGeoColumn(statement, catalogName, columnDef);
+                    ColumnDefAnalyzer.validateNativeGeoColumn(columnDef, statement.isOlapEngine()
+                            && !statement.isExternal() && CatalogMgr.isInternalCatalog(catalogName)
+                            && !(statement instanceof CreateTemporaryTableStmt),
+                            keysDesc == null ? null : keysDesc.getKeysType());
                 }
                 ColumnDefAnalyzer.analyze(columnDef, statement.isOlapEngine(), allowNativeGeo);
             } catch (AnalysisException e) {
@@ -355,26 +358,6 @@ public class CreateTableAnalyzer {
         }
 
         statement.setColumns(columns);
-    }
-
-    private static void validateNativeGeoColumn(CreateTableStmt stmt, String catalogName, ColumnDef column) {
-        if (!stmt.isOlapEngine() || stmt.isExternal() || !CatalogMgr.isInternalCatalog(catalogName)
-                || stmt instanceof CreateTemporaryTableStmt) {
-            throw new SemanticException("Native GEO columns require a permanent internal OLAP table", column.getPos());
-        }
-        if (stmt.getKeysDesc().getKeysType() != KeysType.DUP_KEYS) {
-            throw new SemanticException("Native GEO columns require a DUPLICATE KEY table", column.getPos());
-        }
-        if (column.isGeneratedColumn()) {
-            throw new SemanticException("Generated columns cannot have a native GEO type", column.getPos());
-        }
-        if (!column.isAllowNull() && !column.isKey()) {
-            throw new SemanticException("Native GEO value columns must be nullable", column.getPos());
-        }
-        ColumnDef.DefaultValueDef defaultValue = column.getDefaultValueDef();
-        if (defaultValue.isSet && defaultValue != ColumnDef.DefaultValueDef.NULL_DEFAULT_VALUE) {
-            throw new SemanticException("Native GEO columns only support DEFAULT NULL", column.getPos());
-        }
     }
 
     private static void analyzeKeysDesc(CreateTableStmt stmt) {

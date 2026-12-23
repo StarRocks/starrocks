@@ -208,7 +208,9 @@ col_name col_type [agg_type] [NULL | NOT NULL] [DEFAULT "default_value"] [AUTO_I
 
 在隔离的存算一体或存算分离 OLAP 测试集群中，于 FE 启动前在 `fe.conf` 中将 [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) 设为 `true`。请使用兼容的 FE 和 BE 或 CN 构建。有关使用 `INSERT VALUES` 和 `INSERT SELECT` 写入原生 GEO 值的示例，请参见 [INSERT](../loading_unloading/INSERT.md)。存储生命周期和混合版本兼容性仍不在此实验功能的支持范围内。
 
-仅支持 DUPLICATE KEY 表中允许 NULL 的标量值列。可指定 `DEFAULT NULL` 或省略默认值。`GEOGRAPHY` 使用球面边和 `OGC:CRS84`。`GEOMETRY('<CRS>')` 使用平面边，并将显式指定的 CRS 标识以 ASCII 大写形式存储。GEO 列不能用作键列、排序列、分区列、分桶列、索引列（包括布隆过滤器）或生成列。暂不支持通过 CTAS、CREATE TABLE LIKE、ALTER ADD/MODIFY COLUMN 创建或修改 GEO 列，也不支持嵌套 GEO 列。
+仅支持 `DUPLICATE KEY` 表中允许 NULL 的标量值列。可指定 `DEFAULT NULL` 或省略默认值。`GEOGRAPHY` 使用球面边和 `OGC:CRS84`。`GEOMETRY('<CRS>')` 使用平面边，并将显式指定的 CRS 标识以 ASCII 大写形式存储。GEO 列不能用作键列、排序列、分区列、分桶列、索引列（包括布隆过滤器）或生成列。不支持 `CREATE TABLE LIKE` 和嵌套 GEO 列。
+
+有关原生 GEO 列支持的操作及其限制，请参见 [CREATE TABLE AS SELECT](./CREATE_TABLE_AS_SELECT.md#实验性原生-geo-列) 和 [ALTER TABLE](./ALTER_TABLE.md#原生-geo-列实验性)。
 
 ```SQL
 CREATE TABLE locations (

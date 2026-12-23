@@ -516,6 +516,18 @@ For detailed examples, see [Split or merge tablets](#split-or-merge-tablets).
 
 ### Modify columns (add/delete columns, change column order, modify column comment)
 
+#### Native GEO columns (experimental)
+
+With [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table)
+enabled on the FE, `ADD COLUMN` supports nullable `GEOGRAPHY` and `GEOMETRY('CRS')` value columns
+in permanent internal OLAP `DUPLICATE KEY` tables. You can use `AFTER` and either omit the default
+or specify `DEFAULT NULL`. Existing rows read as SQL `NULL` for the added columns.
+
+Use `DROP COLUMN`, `RENAME COLUMN`, and column reordering with the usual `DUPLICATE KEY` table rules.
+To change a GEO column's position or comment with a full `MODIFY COLUMN` definition, keep its
+type, CRS, and other GEO descriptor fields identical. Type conversions and descriptor changes
+are rejected. CRS identifiers are case-insensitive. `EPSG:3857` and `EPSG:03857` are distinct.
+
 #### Add a column to the specified location of the specified index
 
 Syntax:

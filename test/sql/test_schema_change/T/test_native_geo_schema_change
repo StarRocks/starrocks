@@ -1,0 +1,36 @@
+-- name: test_native_geo_schema_change
+CREATE DATABASE geo_alter_${uuid0};
+USE geo_alter_${uuid0};
+
+CREATE TABLE geo (id INT NOT NULL, v INT NULL)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+INSERT INTO geo VALUES (1, 10);
+
+function: alter_and_wait("ALTER TABLE geo ADD COLUMN g GEOGRAPHY NULL AFTER id")
+function: alter_and_wait("ALTER TABLE geo ADD COLUMN (p GEOMETRY('EPSG:3857') NULL DEFAULT NULL, l GEOMETRY('LOCAL:CITY') NULL)")
+SELECT id, v, g IS NULL, p IS NULL, l IS NULL FROM geo ORDER BY id;
+INSERT INTO geo (id, v, g, p, l) VALUES
+    (2, 20, ST_GeogFromText('POINT (1 2)'), ST_GeomFromText('POINT (3 4)', 'EPSG:3857'),
+     ST_GeomFromText('POINT EMPTY', 'LOCAL:CITY'));
+
+function: alter_and_wait("ALTER TABLE geo MODIFY COLUMN p GEOMETRY('epsg:3857') NULL AFTER g")
+ALTER TABLE geo MODIFY COLUMN p GEOMETRY('EPSG:3857') NULL COMMENT 'unchanged geometry';
+SELECT column_comment FROM information_schema.columns
+WHERE table_schema = DATABASE() AND table_name = 'geo' AND column_name = 'p';
+ALTER TABLE geo RENAME COLUMN g TO geog;
+function: assert_query_error_contains("ALTER TABLE geo MODIFY COLUMN p GEOMETRY('EPSG:03857') NULL", "Cannot change native GEO column")
+function: assert_query_error_contains("ALTER TABLE geo MODIFY COLUMN geog VARCHAR(128)", "Cannot change native GEO column")
+function: assert_query_error_contains("ALTER TABLE geo MODIFY COLUMN v GEOGRAPHY", "Cannot change native GEO column")
+function: assert_query_error_contains("ALTER TABLE geo DROP COLUMN p, ADD COLUMN p GEOMETRY('EPSG:3857')", "already exists")
+SELECT id, v, HEX(ST_AsBinary(geog)), HEX(ST_AsBinary(p)), HEX(ST_AsBinary(l)) FROM geo ORDER BY id;
+
+function: alter_and_wait("ALTER TABLE geo DROP COLUMN p")
+function: alter_and_wait("ALTER TABLE geo ADD COLUMN p GEOMETRY('EPSG:03857') NULL DEFAULT NULL")
+INSERT INTO geo (id, v, p) VALUES (3, 30, ST_GeomFromText('POINT (5 6)', 'EPSG:03857'));
+SELECT id, v, HEX(ST_AsBinary(geog)), HEX(ST_AsBinary(p)), HEX(ST_AsBinary(l)), ST_SRID(p) FROM geo ORDER BY id;
+SELECT column_name, column_type, is_nullable
+FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'geo' ORDER BY ordinal_position;
+
+CLEANUP {
+    DROP DATABASE IF EXISTS geo_alter_${uuid0} FORCE;
+} END CLEANUP

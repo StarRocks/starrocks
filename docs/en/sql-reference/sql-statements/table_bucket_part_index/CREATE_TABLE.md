@@ -196,7 +196,9 @@ Specific column information, such as types and ranges:
 
 On an isolated shared-nothing or shared-data OLAP test cluster, set [`enable_experimental_geo_table`](../../../administration/configuration/FE_parameters/stats_storage.md#enable_experimental_geo_table) to `true` in `fe.conf` before starting the FE. Use compatible FE and BE or CN builds. For examples of writing native GEO values with `INSERT VALUES` and `INSERT SELECT`, see [INSERT](../loading_unloading/INSERT.md). Storage lifecycle and mixed-version compatibility remain outside the scope of this experimental feature.
 
-Only nullable scalar value columns in DUPLICATE KEY tables are supported. Use `DEFAULT NULL` or omit the default. `GEOGRAPHY` uses spherical edges and `OGC:CRS84`. `GEOMETRY('<CRS>')` uses planar edges and stores the explicit CRS identifier in ASCII uppercase. GEO columns cannot be keys, sort, partition or distribution columns, indexed columns (including bloom filters), or generated columns. CTAS, CREATE TABLE LIKE, ALTER ADD/MODIFY COLUMN, and nested GEO columns are outside this scope.
+Only nullable scalar value columns in `DUPLICATE KEY` tables are supported. Use `DEFAULT NULL` or omit the default. `GEOGRAPHY` uses spherical edges and `OGC:CRS84`. `GEOMETRY('<CRS>')` uses planar edges and stores the explicit CRS identifier in ASCII uppercase. GEO columns cannot be keys, sort, partition or distribution columns, indexed columns (including bloom filters), or generated columns. `CREATE TABLE LIKE` and nested GEO columns are unsupported.
+
+For supported operations and restrictions on native GEO columns, see [CREATE TABLE AS SELECT](./CREATE_TABLE_AS_SELECT.md#experimental-native-geo-columns) and [ALTER TABLE](./ALTER_TABLE.md#native-geo-columns-experimental).
 
 ```SQL
 CREATE TABLE locations (
