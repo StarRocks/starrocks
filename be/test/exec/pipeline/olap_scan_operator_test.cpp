@@ -14,6 +14,8 @@
 
 #include "exec/pipeline/scan/olap_scan_operator.h"
 
+#include <atomic>
+#include <thread>
 #include <unordered_set>
 
 #include "base/testutil/assert.h"
@@ -381,23 +383,16 @@ TEST_F(OlapScanOperatorTest, heavy_runtime_in_filter_is_applied_after_materializ
     scan_node.close(&_runtime_state);
 }
 
-<<<<<<< HEAD
 // The ANN distance slot is filled in after the storage read, so it cannot carry rows. An FE that marks every real
 // column unused when a scan outputs only the distance must still leave one real column in the storage schema; a
 // scan that already outputs a real column keeps its unused set.
 TEST_F(OlapScanOperatorTest, distance_only_output_keeps_a_row_carrier) {
-=======
-// A chunk source whose input became readable wakes its operator through the callback, from the thread that made the
-// input readable.
-TEST_F(OlapScanOperatorTest, input_ready_callback_wakes_the_operator) {
->>>>>>> df5770b6fba... [Refactor] Wake a scan waiting for its input through the query's lifetime instead of a lock (#74374)
     OlapScanNode scan_node(&_object_pool, _tnode, *_tbl);
     auto scan_ctx_factory =
             std::make_shared<OlapScanContextFactory>(&scan_node, 1, false, false, std::move(_chunk_buffer_limiter));
     OlapScanOperatorFactory scan_operator_factory(1, &scan_node, scan_ctx_factory);
     auto scan_operator = std::make_shared<OlapScanOperator>(&scan_operator_factory, 1, 0, 1, &scan_node,
                                                             scan_ctx_factory->get_or_create(0));
-<<<<<<< HEAD
 
     // Over (k1 int, k2 int, v1 int): the distance slot comes first and v1 before k2, so the carrier is picked by
     // column id rather than by slot order.
@@ -432,7 +427,18 @@ TEST_F(OlapScanOperatorTest, input_ready_callback_wakes_the_operator) {
     EXPECT_EQ(std::unordered_set<uint32_t>({v1}), init_scanner_columns({k2, v1}));
     EXPECT_EQ(std::unordered_set<uint32_t>({k2}), init_scanner_columns({k2}));
 
-=======
+    scan_node.close(&_runtime_state);
+}
+
+// A chunk source whose input became readable wakes its operator through the callback, from the thread that made the
+// input readable.
+TEST_F(OlapScanOperatorTest, input_ready_callback_wakes_the_operator) {
+    OlapScanNode scan_node(&_object_pool, _tnode, *_tbl);
+    auto scan_ctx_factory =
+            std::make_shared<OlapScanContextFactory>(&scan_node, 1, false, false, std::move(_chunk_buffer_limiter));
+    OlapScanOperatorFactory scan_operator_factory(1, &scan_node, scan_ctx_factory);
+    auto scan_operator = std::make_shared<OlapScanOperator>(&scan_operator_factory, 1, 0, 1, &scan_node,
+                                                            scan_ctx_factory->get_or_create(0));
     auto query_ctx = std::make_shared<QueryContext>();
     scan_operator->set_query_ctx(query_ctx);
     _runtime_state.set_enable_event_scheduler(true);
@@ -471,7 +477,6 @@ TEST_F(OlapScanOperatorTest, input_ready_callback_after_the_query_released_only_
 
     EXPECT_FALSE(waiting->load());
     EXPECT_EQ(observer.source_triggers, 0);
->>>>>>> df5770b6fba... [Refactor] Wake a scan waiting for its input through the query's lifetime instead of a lock (#74374)
     scan_node.close(&_runtime_state);
 }
 
