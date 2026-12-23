@@ -29,6 +29,7 @@
 #include "common/statusor.h"
 #include "gutil/casts.h"
 #include "gutil/strings/substitute.h"
+#include "types/json_parser.h"
 #include "types/json_value.h"
 
 namespace starrocks {
@@ -188,9 +189,10 @@ static Status convert_multi_arrow_primitive(const Array* array, JsonColumn* outp
     case Type::STRING: {
         auto real_array = down_cast<const StringArray*>(array);
         auto array_end_idx = std::min(array_start_idx + num_elements, static_cast<size_t>(array->length()));
+        JsonParser parser;
         for (size_t i = array_start_idx; i < array_end_idx; i++) {
             auto view = real_array->GetView(i);
-            ASSIGN_OR_RETURN(auto json, JsonValue::parse_json_or_string({view.data(), view.length()}));
+            ASSIGN_OR_RETURN(auto json, parser.parse_json_or_string({view.data(), view.length()}));
             output->append(std::move(json));
         }
         break;

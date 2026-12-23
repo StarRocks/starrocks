@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
@@ -62,6 +63,7 @@
 #include "runtime/runtime_state.h"
 #include "types/datetime_value.h"
 #include "types/hll.h"
+#include "types/json_parser.h"
 #include "types/json_value.h"
 #include "types/logical_type.h"
 #include "types/type_descriptor.h"
@@ -200,6 +202,11 @@ template <LogicalType FromType, LogicalType ToType, bool AllowThrowException>
 static ColumnPtr cast_to_json_fn(ColumnPtr& column, const cctz::time_zone& zone) {
     ColumnViewer<FromType> viewer(column);
     ColumnBuilder<TYPE_JSON> builder(viewer.size());
+    // Strings are parsed by one parser for the whole column.
+    std::optional<JsonParser> parser;
+    if constexpr (lt_is_string<FromType>) {
+        parser.emplace();
+    }
 
     for (int row = 0; row < viewer.size(); ++row) {
         if (viewer.is_null(row)) {
@@ -234,9 +241,9 @@ static ColumnPtr cast_to_json_fn(ColumnPtr& column, const cctz::time_zone& zone)
         } else if constexpr (lt_is_boolean<FromType>) {
             value = JsonValue::from_bool(viewer.value(row));
         } else if constexpr (lt_is_string<FromType>) {
-            auto maybe = JsonValue::parse_json_or_string(viewer.value(row));
+            auto maybe = parser->parse_json_or_string(viewer.value(row));
             if (maybe.ok()) {
-                value = maybe.value();
+                value = std::move(maybe).value();
             } else {
                 overflow = true;
             }

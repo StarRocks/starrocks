@@ -43,6 +43,7 @@
 #include "glog/logging.h"
 #include "gutil/casts.h"
 #include "gutil/strings/substitute.h"
+#include "types/json_parser.h"
 #include "types/json_value.h"
 #include "types/logical_type.h"
 #include "types/type_descriptor.h"
@@ -103,6 +104,7 @@ StatusOr<ColumnPtr> JsonFunctions::parse_json(FunctionContext* context, const Co
     int num_rows = columns[0]->size();
     ColumnViewer<TYPE_VARCHAR> viewer(columns[0]);
     ColumnBuilder<TYPE_JSON> result(num_rows);
+    JsonParser parser;
 
     for (int row = 0; row < columns[0]->size(); row++) {
         if (viewer.is_null(row)) {
@@ -111,7 +113,7 @@ StatusOr<ColumnPtr> JsonFunctions::parse_json(FunctionContext* context, const Co
         }
         auto slice = viewer.value(row);
 
-        auto json = JsonValue::parse(slice);
+        auto json = parser.parse_json_or_string(slice);
         if (!json.ok()) {
             if (context != nullptr && context->allow_throw_exception()) {
                 return json.status();
@@ -175,21 +177,20 @@ StatusOr<ColumnPtr> JsonFunctions::json_pretty(FunctionContext* context, const C
 StatusOr<ColumnPtr> _string_json(FunctionContext* context, const Columns& columns) {
     ColumnViewer<TYPE_VARCHAR> viewer(columns[0]);
     ColumnBuilder<TYPE_JSON> result(columns[0]->size());
+    JsonParser parser;
 
     for (int row = 0; row < columns[0]->size(); row++) {
         if (viewer.is_null(row)) {
             result.append_null();
         } else {
-            auto raw = viewer.value(row);
-            JsonValue json_value;
-            auto st = JsonValue::parse(raw, &json_value);
-            if (!st.ok()) {
+            auto json_value = parser.parse_json_or_string(viewer.value(row));
+            if (!json_value.ok()) {
                 if (context != nullptr && context->allow_throw_exception()) {
-                    return st;
+                    return json_value.status();
                 }
                 result.append_null();
             } else {
-                result.append(std::move(json_value));
+                result.append(std::move(json_value).value());
             }
         }
     }

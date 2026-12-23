@@ -18,13 +18,18 @@
 #include <gtest/gtest.h>
 #include <gutil/strings/substitute.h>
 
+#include <algorithm>
 #include <cstring>
+#include <cwctype>
 #include <memory>
+#include <random>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
 #include "base/utility/defer_op.h"
 #include "common/config_json_flat_fwd.h"
+#include "types/json_parser.h"
 #include "velocypack/vpack.h"
 
 namespace starrocks {
@@ -133,6 +138,347 @@ TEST(JsonValueTest, ParseInvalidJsonReportsVelocypackError) {
         ASSERT_FALSE(JsonValue::parse(doc.substr(0, len)).ok()) << doc.substr(0, len);
     }
     ASSERT_TRUE(JsonValue::parse(doc).ok());
+}
+
+// What parse_json_or_string gives when each value gets a parser of its own.
+static StatusOr<JsonValue> parse_with_fresh_parser(const std::string& src) {
+    if (src.empty()) {
+        return JsonValue(vpack::Slice::emptyStringSlice());
+    }
+    auto start = std::find_if_not(src.begin(), src.end(), [](char c) { return std::iswspace(c); });
+    if (start == src.end() || (*start != '{' && *start != '[' && *start != '"')) {
+        return JsonValue::from_string(Slice(src));
+    }
+    vpack::Exception error(vpack::Exception::InternalError);
+    vpack::Options options = JsonValue::parse_options_from_config();
+    auto b = vpack::Parser::tryFromJson(src.data(), src.size(), &error, &options);
+    if (b == nullptr) {
+        return Status::JsonFormatError(Slice(error.what()));
+    }
+    JsonValue res;
+    res.assign(*b);
+    return res;
+}
+
+static std::string_view binary_of(const JsonValue& value) {
+    Slice slice = value.get_slice();
+    return {slice.get_data(), slice.get_size()};
+}
+
+// The reused parser gives the same bytes, or the same error, as a fresh velocypack parser and as the one-shot
+// JsonValue::parse_json_or_string.
+static void expect_same_as_fresh_parser(JsonParser* parser, const std::string& input) {
+    auto expected = parse_with_fresh_parser(input);
+    auto actual = parser->parse_json_or_string(Slice(input));
+    ASSERT_EQ(expected.ok(), actual.ok()) << input;
+    if (expected.ok()) {
+        ASSERT_EQ(binary_of(expected.value()), binary_of(actual.value())) << input;
+    } else {
+        ASSERT_EQ(expected.status().code(), actual.status().code()) << input;
+        ASSERT_EQ(expected.status().message(), actual.status().message()) << input;
+    }
+    auto single = JsonValue::parse_json_or_string(Slice(input));
+    ASSERT_EQ(actual.ok(), single.ok()) << input;
+    if (single.ok()) {
+        ASSERT_EQ(binary_of(actual.value()), binary_of(single.value())) << input;
+    }
+}
+
+TEST(JsonParserTest, ReusedParserMatchesFreshParser) {
+    std::vector<std::string> inputs = {
+            "",
+            " ",
+            "abc",
+            "  12",
+            "true",
+            "null",
+            std::string(300, 'x'),
+            "中文",
+            R"({"id": 1, "name": "a", "tags": ["x", "yy"], "ok": true, "p": 1.5})",
+            R"([1, -2, 3.25, 1e300, 18446744073709551615, -9223372036854775808])",
+            R"(  {"b": 1, "a": {"c": [null, false, "\u00e9\n"]}})",
+            R"("just a string")",
+            R"({})",
+            R"([])",
+            R"({"a":1)",
+            R"([1,2)",
+            R"({"a" 1})",
+            R"({"a":1} x)",
+            R"([1e999])",
+            std::string("[\"ctrl\x01char\"]"),
+            std::string(JsonValue::max_nesting_depth() + 1, '['),
+            std::string(JsonValue::max_nesting_depth(), '[') + std::string(JsonValue::max_nesting_depth(), ']'),
+            "[" + std::string(5000, '7') + "]",
+    };
+    // Every prefix of a document: most are invalid, and each one follows a failed or a successful parse.
+    std::string doc = R"({"id":42,"name":"x\"y","tags":["a","b"],"nums":[1,2.5,-3e2],"obj":{"t":true,"n":null}})";
+    for (size_t len = 1; len <= doc.size(); ++len) {
+        inputs.push_back(doc.substr(0, len));
+    }
+
+    JsonParser parser;
+    for (int round = 0; round < 2; ++round) {
+        for (const auto& input : inputs) {
+            expect_same_as_fresh_parser(&parser, input);
+        }
+    }
+}
+
+namespace {
+
+// Writes random JSON text: nested objects and arrays of many sizes, repeated keys, short and long strings with
+// escapes, and numbers in every form the grammar allows, including ones near the limits of int64, uint64 and double.
+class RandomJson {
+public:
+    explicit RandomJson(uint32_t seed) : _rng(seed) {}
+
+    std::string document() {
+        std::string out;
+        if (pick(4) == 0) {
+            array(&out, 0);
+        } else {
+            object(&out, 0);
+        }
+        return out;
+    }
+
+    // Changes a few bytes of a document, which makes most documents invalid in some way.
+    std::string mutate(std::string doc) {
+        static const char kBytes[] = "{}[]\",:.-+eE0123456789 \\u\t\n\x01\x7f\xc3\xa9\xff";
+        int n = 1 + pick(3);
+        for (int i = 0; i < n && !doc.empty(); ++i) {
+            size_t pos = pick(doc.size());
+            char c = kBytes[pick(sizeof(kBytes) - 1)];
+            switch (pick(3)) {
+            case 0:
+                doc[pos] = c;
+                break;
+            case 1:
+                doc.insert(doc.begin() + pos, c);
+                break;
+            default:
+                doc.erase(pos, 1);
+                break;
+            }
+        }
+        return doc;
+    }
+
+private:
+    size_t pick(size_t n) { return std::uniform_int_distribution<size_t>(0, n - 1)(_rng); }
+
+    void space(std::string* out) {
+        static const char* kSpaces[] = {"", "", "", " ", "\n", "\t ", "\r\n  "};
+        out->append(kSpaces[pick(7)]);
+    }
+
+    void value(std::string* out, int depth) {
+        size_t kind = pick(depth >= 4 ? 6 : 8);
+        switch (kind) {
+        case 0:
+            out->append("null");
+            break;
+        case 1:
+            out->append(pick(2) ? "true" : "false");
+            break;
+        case 2:
+        case 3:
+            number(out);
+            break;
+        case 4:
+        case 5:
+            string(out);
+            break;
+        case 6:
+            array(out, depth + 1);
+            break;
+        default:
+            object(out, depth + 1);
+            break;
+        }
+    }
+
+    void array(std::string* out, int depth) {
+        out->push_back('[');
+        size_t n = size(depth);
+        bool same = pick(3) == 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (i > 0) out->push_back(',');
+            space(out);
+            if (same) {
+                // elements of one size, which velocypack stores without an index table
+                out->append(std::to_string(100 + pick(100)));
+            } else {
+                value(out, depth);
+            }
+            space(out);
+        }
+        out->push_back(']');
+    }
+
+    void object(std::string* out, int depth) {
+        out->push_back('{');
+        size_t n = size(depth);
+        for (size_t i = 0; i < n; ++i) {
+            if (i > 0) out->push_back(',');
+            space(out);
+            if (pick(4) == 0) {
+                out->append("\"k" + std::to_string(pick(3)) + "\"");
+            } else {
+                string(out);
+            }
+            space(out);
+            out->push_back(':');
+            space(out);
+            value(out, depth);
+        }
+        out->push_back('}');
+    }
+
+    // Only the outermost container gets long, so a document stays small.
+    size_t size(int depth) {
+        switch (pick(10)) {
+        case 0:
+            return 0;
+        case 1:
+            return 1;
+        case 2:
+            return depth == 0 ? 40 + pick(300) : 2;
+        default:
+            return 2 + pick(depth == 0 ? 8 : 4);
+        }
+    }
+
+    void string(std::string* out) {
+        static const char* kPieces[] = {"a",       "b",        "Zz",           "key",     "\\\"",    "\\\\",
+                                        "\\/",     "\\n",      "\\t",          "\\u00e9", "\\u4e2d", "\\ud83d\\ude00",
+                                        "\\u0000", "\xc3\xa9", "\xe4\xb8\xad", " "};
+        out->push_back('"');
+        size_t n = pick(5) == 0 ? 60 + pick(100) : pick(6);
+        for (size_t i = 0; i < n; ++i) {
+            out->append(kPieces[pick(16)]);
+        }
+        out->push_back('"');
+    }
+
+    void number(std::string* out) {
+        static const char* kSpecial[] = {"0",
+                                         "-0",
+                                         "9",
+                                         "10",
+                                         "-6",
+                                         "-7",
+                                         "127",
+                                         "128",
+                                         "-128",
+                                         "-129",
+                                         "255",
+                                         "256",
+                                         "65535",
+                                         "65536",
+                                         "-32769",
+                                         "2147483648",
+                                         "-2147483649",
+                                         "9223372036854775807",
+                                         "9223372036854775808",
+                                         "-9223372036854775808",
+                                         "-9223372036854775809",
+                                         "18446744073709551615",
+                                         "18446744073709551616",
+                                         "123456789012345678901234567890",
+                                         "0.0",
+                                         "-0.0",
+                                         "0.3",
+                                         "1.5",
+                                         "-2.25",
+                                         "1e2",
+                                         "1E+2",
+                                         "1e-2",
+                                         "-1.5e-300",
+                                         "4.9e-324",
+                                         "2.2250738585072014e-308",
+                                         "1.7976931348623157e308",
+                                         "1.7976931348623159e308",
+                                         "1e308",
+                                         "9e307",
+                                         "1e309",
+                                         "0.1234567890123456789012345",
+                                         "123456789.123456789"};
+        if (pick(3) == 0) {
+            out->append(kSpecial[pick(sizeof(kSpecial) / sizeof(kSpecial[0]))]);
+            return;
+        }
+        if (pick(2)) out->push_back('-');
+        out->append(std::to_string(pick(2) ? pick(10) : pick(1000000000)));
+        if (pick(2)) {
+            out->push_back('.');
+            out->append(std::to_string(pick(1000000)));
+        }
+        if (pick(4) == 0) {
+            out->push_back(pick(2) ? 'e' : 'E');
+            if (pick(2)) out->push_back(pick(2) ? '-' : '+');
+            out->append(std::to_string(pick(40)));
+        }
+    }
+
+    std::mt19937 _rng;
+};
+
+} // namespace
+
+// Random documents, valid and mutated, give the bytes or the error of the velocypack parser.
+TEST(JsonParserTest, RandomDocumentsMatchFreshParser) {
+    RandomJson gen(20261229);
+    JsonParser parser;
+    for (int i = 0; i < 20000; ++i) {
+        std::string doc = gen.document();
+        ASSERT_NO_FATAL_FAILURE(expect_same_as_fresh_parser(&parser, doc));
+        ASSERT_NO_FATAL_FAILURE(expect_same_as_fresh_parser(&parser, gen.mutate(doc)));
+    }
+}
+
+// Containers whose offsets need 2, 4 or more bytes, and strings past the short string length.
+TEST(JsonParserTest, LargeDocumentsMatchFreshParser) {
+    JsonParser parser;
+    for (size_t n : {100, 300, 5000, 70000}) {
+        std::string arr = "[";
+        std::string obj = "{";
+        std::string mixed = "[";
+        for (size_t i = 0; i < n; ++i) {
+            if (i > 0) {
+                arr += ",";
+                obj += ",";
+                mixed += ",";
+            }
+            arr += std::to_string(i);
+            obj += "\"key" + std::to_string(n - i) + "\":" + std::to_string(i * 7);
+            mixed += (i % 3 == 0) ? "\"" + std::string(i % 200, 'x') + "\"" : std::to_string(i * 1.5);
+        }
+        arr += "]";
+        obj += "}";
+        mixed += "]";
+        ASSERT_NO_FATAL_FAILURE(expect_same_as_fresh_parser(&parser, arr));
+        ASSERT_NO_FATAL_FAILURE(expect_same_as_fresh_parser(&parser, obj));
+        ASSERT_NO_FATAL_FAILURE(expect_same_as_fresh_parser(&parser, mixed));
+    }
+}
+
+// Nesting at and past the configured limit is accepted or rejected as the velocypack parser does.
+TEST(JsonParserTest, NestingLimitMatchesFreshParser) {
+    int32_t old_depth = config::json_max_parse_nesting_depth;
+    DeferOp restore([&] { config::json_max_parse_nesting_depth = old_depth; });
+    for (int32_t limit : {3, 1024, 2000}) {
+        config::json_max_parse_nesting_depth = limit;
+        JsonParser parser;
+        for (int depth : {limit - 1, limit, limit + 1}) {
+            ASSERT_NO_FATAL_FAILURE(
+                    expect_same_as_fresh_parser(&parser, std::string(depth, '[') + std::string(depth, ']')));
+            std::string obj;
+            for (int i = 0; i < depth; ++i) obj += "{\"a\":";
+            obj += "1" + std::string(depth, '}');
+            ASSERT_NO_FATAL_FAILURE(expect_same_as_fresh_parser(&parser, obj));
+        }
+    }
 }
 
 TEST(JsonValueTest, ToString) {
