@@ -1227,11 +1227,25 @@ public class IcebergApiConverter {
                 ICEBERG_TRUNCATE_PATTERN.matcher(transform).matches();
     }
 
-    // A writer cannot compute the partition tuple of a field whose transform it does not know.
+    // True when the field's source is a top-level column of the schema. A source nested in a struct (identity(s.a))
+    // is no column of its own in StarRocks, so a read ignores the field (no pruning on it, the scan reads the value
+    // from the data file) and a write rejects the spec (checkPartitionTransformsWritable). The scan does not fill a
+    // nested identity source from partition metadata, as it does a top-level one: only an imported file (Hive
+    // migrate, add_files) leaves an identity source out, and those take their partition columns from the top level.
+    public static boolean hasTopLevelPartitionSource(Schema schema, PartitionField field) {
+        return schema.asStruct().field(field.sourceId()) != null;
+    }
+
+    // A writer cannot compute the partition tuple of a field whose transform it does not know, nor of a field whose
+    // source is nested in a struct column.
     public static void checkPartitionTransformsWritable(PartitionSpec spec) {
         for (PartitionField field : spec.fields()) {
             if (!isKnownPartitionTransform(field)) {
                 throw new StarRocksConnectorException("Unsupported partition transform: " + field);
+            }
+            // a void field (V1 keeps a dropped field as void, its source column may be gone) writes null
+            if (!field.transform().isVoid() && !hasTopLevelPartitionSource(spec.schema(), field)) {
+                throw new StarRocksConnectorException("Unsupported partition field on a nested column: " + field);
             }
         }
     }

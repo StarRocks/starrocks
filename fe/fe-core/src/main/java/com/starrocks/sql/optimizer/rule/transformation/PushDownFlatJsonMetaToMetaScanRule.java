@@ -79,6 +79,11 @@ public class PushDownFlatJsonMetaToMetaScanRule extends TransformationRule {
         if (!metaScan.getAggColumnIdToColumns().isEmpty()) {
             throw new SemanticException("flat_json_meta don't support complex meta");
         }
+        // A meta scan reads per-tablet meta values, not rows, so it cannot evaluate a predicate on the table
+        // columns. Fail instead of pushing down aggregates whose meta values would ignore the predicate.
+        if (metaScan.getPredicate() != null) {
+            throw new SemanticException("[_META_] scan does not support filter predicates");
+        }
 
         // The call's argument type is not the column's type. A non-JSON column reaches the JSON overload
         // through an implicit cast, so the call reports JSON while transform() below hands the underlying
@@ -138,8 +143,17 @@ public class PushDownFlatJsonMetaToMetaScanRule extends TransformationRule {
                 .setAggColumnIdToColumns(aggColumnIdToColumns)
                 .build();
 
-        LogicalAggregationOperator newAggOperator = new LogicalAggregationOperator(
-                agg.getType(), newAggGroupBys, newAggCalls);
+        // keep the HAVING predicate, limit and projection of the aggregation, they still refer to its outputs
+        LogicalAggregationOperator newAggOperator = LogicalAggregationOperator.builder()
+                .setType(agg.getType())
+                .setSplit(!agg.getType().isGlobal())
+                .setGroupingKeys(newAggGroupBys)
+                .setPartitionByColumns(newAggGroupBys)
+                .setAggregations(newAggCalls)
+                .setPredicate(agg.getPredicate())
+                .setLimit(agg.getLimit())
+                .setProjection(agg.getProjection())
+                .build();
 
         // all used columns from aggCalls are from newMetaScan, we can remove the old project directly.
         return Lists.newArrayList(OptExpression.create(newAggOperator, OptExpression.create(newMetaScan)));

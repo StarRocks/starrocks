@@ -765,6 +765,14 @@ FROM test;
 * 默认值：true
 * 引入版本：v4.2.1
 
+### enable_iceberg_metadata_count
+
+* **范围**: Session
+* **描述**: 已废弃，设置后不生效。保留该变量仅为了让已有的 `SET` 语句仍能执行成功。Iceberg 扫描总是只从表级元数据计算行数，在规划查询时不读取 snapshot 的 manifest entry。计数使用 FE 在后台为最新 snapshot 构建的分区汇总（见 FE 参数 `connector_metadata_summary_*`）；汇总就绪前使用 snapshot 的 manifest list。每个分区谓词要么由计数应用（每个分区或 manifest 都被整体保留、整体排除，或者对分区源列上的范围谓词部分保留并按范围估算），要么计数完全不使用它，交给优化器估算。在分区汇总上计数时扣除存活数据文件的 deletion vector；position delete 和 equality delete 文件不扣除。列的值分布来自 ANALYZE 统计信息；没有 ANALYZE 时只使用表版本记录的 NDV（identity 分区值、Puffin NDV）。增量读和带 LIMIT 的扫描不使用该计数；它们以及计数无法回答的扫描使用 ANALYZE 统计信息，没有则使用 manifest list 的行数。
+* **默认值**: `true`
+* **数据类型**: boolean
+* **引入版本**: -
+
 ### enable_iceberg_parallel_scan_planning
 
 * **范围**: Session
@@ -1630,7 +1638,7 @@ FROM test;
 
 #### enable_iceberg_column_statistics
 
-* 描述：是否获取列统计信息，例如 `min`、`max`、`null count`、`row size` 和 `ndv`（如果存在 puffin 文件）。当此项设置为 `false` 时，仅收集行数信息。
+* 描述：已废弃，设置后不生效。Iceberg 扫描的统计信息不再依赖该变量：列的值分布来自 ANALYZE 统计信息和表版本记录的 NDV（见 [`enable_iceberg_metadata_count`](#enable_iceberg_metadata_count)）。保留该变量仅为了让已有的 `SET` 语句仍能执行成功。
 * 默认值：false
 * 引入版本：v3.4
 

@@ -15,9 +15,9 @@ The following fields are provided in `materialized_views`:
 | MATERIALIZED_VIEW_ID                 | ID of the materialized view.                                 |
 | TABLE_SCHEMA                         | Database in which the materialized view resides.             |
 | TABLE_NAME                           | Name of the materialized view.                               |
-| REFRESH_TYPE                         | Refresh type of the materialized view. Valid values: `SYNC` (synchronous materialized view) and `ASYNC` (asynchronous materialized view, regardless of how the refresh is triggered). When the value is `SYNC`, all fields related to activation status and refresh are empty. See `REFRESH_TRIGGER` and `REFRESH_POLICY` for how an asynchronous materialized view is refreshed.  |
-| IS_ACTIVE                            | Indicates whether the materialized view is active. Inactive materialized views cannot be refreshed or queried. |
-| INACTIVE_REASON                      | The reason that the materialized view is inactive.           |
+| REFRESH_TYPE                         | Refresh type of the materialized view. Valid values: `SYNC` (synchronous materialized view) and `ASYNC` (asynchronous materialized view, regardless of how the refresh is triggered). When the value is `SYNC`, all fields related to refresh are empty. See `REFRESH_TRIGGER` and `REFRESH_POLICY` for how an asynchronous materialized view is refreshed.  |
+| IS_ACTIVE                            | Indicates whether the materialized view is active. Inactive materialized views cannot be refreshed or queried. A synchronous materialized view is inactive when its definition has changed or can no longer be analyzed against the base table; see [CREATE MATERIALIZED VIEW](../sql-statements/materialized_view/CREATE_MATERIALIZED_VIEW.md#schema-changes-and-availability). |
+| INACTIVE_REASON                      | The reason that the materialized view is inactive. Example for a synchronous materialized view: `the type of column mv_x changed from INT to BIGINT; rebuild the materialized view`. |
 | PARTITION_TYPE                       | Type of partitioning strategy for the materialized view.     |
 | TASK_ID                              | ID of the task responsible for refreshing the materialized view. |
 | TASK_NAME                            | Name of the task responsible for refreshing the materialized view. |

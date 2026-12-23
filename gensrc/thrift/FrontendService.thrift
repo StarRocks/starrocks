@@ -1031,6 +1031,8 @@ struct TShowResultSetMetaData {
 struct TShowResultSet {
     1: required TShowResultSetMetaData metaData;
     2: required list<list<string>> resultRows;
+    // For each row, the indexes of its NULL cells, which resultRows carries as \N; unset when no cell is NULL
+    3: optional list<list<i32>> nullColumns;
 }
 
 struct TMasterOpResult {
@@ -2604,6 +2606,9 @@ struct TRefreshScanCredentialsResponse {
 struct TTriggerExternalAnalyzeTable {
     1: optional string table_uuid;
     2: optional list<string> columns;
+    // Columns due for a query-triggered histogram (enable_connector_query_trigger_histogram), queued apart from
+    // the column statistics in `columns`.
+    3: optional list<string> histogram_columns;
 }
 
 // Sent by a follower to the leader: query-triggered external table analyze runs only on the leader, because

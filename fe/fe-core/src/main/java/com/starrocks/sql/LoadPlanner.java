@@ -332,6 +332,7 @@ public class LoadPlanner {
     public void plan() throws StarRocksException {
         // 1. Generate tuple descriptor
         OlapTable olapDestTable = (OlapTable) destTable;
+        olapDestTable.checkSyncMvsWritable();
         List<Column> destColumns = Lists.newArrayList();
         if (isPrimaryKey && partialUpdate) {
             if (((OlapTable) destTable).hasRowStorageType() && partialUpdate &&

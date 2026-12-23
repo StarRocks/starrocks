@@ -103,6 +103,9 @@ Usage: $0 [options...] [packages...]
 
     # Install the optional, prebuilt Lance shared library
     $0 -j2 lance
+
+    # Install the optional, prebuilt wasmtime static library (WebAssembly UDFs)
+    $0 wasmtime
   "
     exit 1
 }
@@ -1245,29 +1248,6 @@ build_croaringbitmap() {
     ${BUILD_SYSTEM} -j$PARALLEL
     ${BUILD_SYSTEM} install
 }
-#orc
-build_orc() {
-    check_if_source_exist $ORC_SOURCE
-    cd $TP_SOURCE_DIR/$ORC_SOURCE
-    mkdir -p $BUILD_DIR
-    cd $BUILD_DIR
-    rm -rf CMakeCache.txt CMakeFiles/
-    $CMAKE_CMD ../ -DBUILD_JAVA=OFF \
-    -G "${CMAKE_GENERATOR}" \
-    -DPROTOBUF_HOME=$TP_INSTALL_DIR \
-    -DSNAPPY_HOME=$TP_INSTALL_DIR \
-    -DGTEST_HOME=$TP_INSTALL_DIR \
-    -DLZ4_HOME=$TP_INSTALL_DIR \
-    -DLZ4_INCLUDE_DIR=$TP_INSTALL_DIR/include/lz4 \
-    -DZLIB_HOME=$TP_INSTALL_DIR\
-    -DBUILD_LIBHDFSPP=OFF \
-    -DBUILD_CPP_TESTS=OFF \
-    -DCMAKE_INSTALL_PREFIX=$TP_INSTALL_DIR
-
-    ${BUILD_SYSTEM} -j$PARALLEL
-    ${BUILD_SYSTEM} install
-}
-
 #cctz
 build_cctz() {
     check_if_source_exist $CCTZ_SOURCE
@@ -2059,15 +2039,32 @@ build_lance() {
     cp -a "${TP_SOURCE_DIR}/${LANCE_SOURCE}" "${TP_INSTALL_DIR}/lance"
 }
 
+# wasmtime: the official prebuilt C API release. No Rust toolchain is needed here.
+build_wasmtime() {
+    if [[ "${WASMTIME_SUPPORTED:-0}" != "1" ]]; then
+        echo "Prebuilt wasmtime requires Linux with glibc >= 2.17; build the wasmtime C API from source for other platforms."
+        return 1
+    fi
+    check_if_source_exist "${WASMTIME_SOURCE}"
+    echo "${WASMTIME_SHA256}  ${TP_SOURCE_DIR}/${WASMTIME_NAME}" | sha256sum --check --status
+    rm -rf "${TP_INSTALL_DIR}/wasmtime"
+    mkdir -p "${TP_INSTALL_DIR}/wasmtime/lib"
+    cp -a "${TP_SOURCE_DIR}/${WASMTIME_SOURCE}/include" "${TP_INSTALL_DIR}/wasmtime/"
+    # Link statically: the BE should not need another shared library at runtime.
+    cp -a "${TP_SOURCE_DIR}/${WASMTIME_SOURCE}/lib/libwasmtime.a" "${TP_INSTALL_DIR}/wasmtime/lib/"
+}
+
 # paimon-cpp
 # Third-party deps are BUNDLED: paimon-cpp's cmake downloads them at build
 # time from the URLs pinned in its third_party/versions.txt (network required).
-# Protobuf is the one exception and reuses the thirdparty-built one: protoc is
-# a build-time executable, and the protoc built by the bundled protobuf may
-# require a newer runtime libstdc++ than the host provides (e.g. rocky9),
-# while the thirdparty protoc is linked with -static-libstdc++ and runs
-# anywhere. Same pattern as build_arrow. paimon's bundled ORC inherits the
-# resolved protobuf automatically.
+# Exceptions:
+# - Lumina is pre-downloaded by download-thirdparty.sh and passed via
+#   PAIMON_LUMINA_URL (same pattern as ARROW_*_URL in build_arrow).
+# - Protobuf reuses the thirdparty-built one: protoc is a build-time executable,
+#   and the protoc built by the bundled protobuf may require a newer runtime
+#   libstdc++ than the host provides (e.g. rocky9), while the thirdparty protoc
+#   is linked with -static-libstdc++ and runs anywhere. paimon's bundled ORC
+#   inherits the resolved protobuf automatically.
 build_paimon_cpp() {
     check_if_source_exist $PAIMON_CPP_SOURCE
 
@@ -2084,6 +2081,10 @@ build_paimon_cpp() {
     mkdir -p $BUILD_DIR
     cd $BUILD_DIR
     rm -rf CMakeCache.txt CMakeFiles/
+
+    if [[ -z "${PAIMON_LUMINA_URL+x}" && -f "${TP_SOURCE_DIR}/${PAIMON_LUMINA_NAME}" ]]; then
+        local -x PAIMON_LUMINA_URL="${TP_SOURCE_DIR}/${PAIMON_LUMINA_NAME}"
+    fi
 
     # protobuf required for rocky9
     ${CMAKE_CMD} .. -G "${CMAKE_GENERATOR}" \

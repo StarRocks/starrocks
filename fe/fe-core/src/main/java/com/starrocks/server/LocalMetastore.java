@@ -629,8 +629,12 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                 idToDb.put(db.getId(), db);
                 Locker locker = new Locker();
                 locker.lockDatabase(db.getId(), LockType.WRITE);
-                db.setExist(true);
-                locker.unLockDatabase(db.getId(), LockType.WRITE);
+                try {
+                    db.setExist(true);
+                    resolveRecoveredSyncMvDefinitions(db);
+                } finally {
+                    locker.unLockDatabase(db.getId(), LockType.WRITE);
+                }
 
                 try {
                     recoverMvTasks(db);
@@ -736,8 +740,25 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
 
         // add db to globalStateMgr
         replayCreateDb(db);
+        Locker locker = new Locker();
+        locker.lockDatabase(db.getId(), LockType.WRITE);
+        try {
+            resolveRecoveredSyncMvDefinitions(db);
+        } finally {
+            locker.unLockDatabase(db.getId(), LockType.WRITE);
+        }
 
         LOG.info("replay recover db[{}], name: {}", dbId, db.getOriginName());
+    }
+
+    // The synchronous MVs of a recovered database resolve once the database is registered again, as they find
+    // their database by id.
+    private static void resolveRecoveredSyncMvDefinitions(Database db) {
+        for (Table table : db.getTables()) {
+            if (table instanceof OlapTable olapTable) {
+                olapTable.resolveSyncMvDefinitions();
+            }
+        }
     }
 
     public void alterDatabaseQuota(AlterDatabaseQuotaStmt stmt) throws DdlException {

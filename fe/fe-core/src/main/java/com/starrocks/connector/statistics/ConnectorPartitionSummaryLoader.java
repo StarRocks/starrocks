@@ -112,32 +112,42 @@ public final class ConnectorPartitionSummaryLoader {
      *
      * <p>Each column is read by its own query, so one column with too many partitions costs only its own summary
      * instead of every column of the load. The rows one load reads in total stay within {@link #maxRowsPerLoad(Table)}:
-     * a column that would take more than what is left is left out.
+     * a column that would take more than what is left is left out, and added to {@code overBudget}: it may be within
+     * the partition limit, so it is left out for the budget alone, not for its own partitions.
      */
     public static Map<String, ConnectorPartitionSummary> load(ConnectContext context, Table table, String tableUUID,
-                                                              List<String> columns) {
-        return load(context, table, tableUUID, columns, maxRowsPerLoad(table));
+                                                              List<String> columns, List<String> overBudget) {
+        return load(context, table, tableUUID, columns, maxRowsPerLoad(table), overBudget);
     }
 
     @VisibleForTesting
     static Map<String, ConnectorPartitionSummary> load(ConnectContext context, Table table, String tableUUID,
-                                                       List<String> columns, long maxRowsPerLoad) {
+                                                       List<String> columns, long maxRowsPerLoad,
+                                                       List<String> overBudget) {
         if (columns.isEmpty()) {
             return Map.of();
         }
         Map<String, ConnectorPartitionSummary> result = new HashMap<>();
+        long maxPartitions = maxPartitions(table);
         long remainingRows = maxRowsPerLoad;
         for (String column : columns) {
-            long columnLimit = Math.min(maxPartitions(table), remainingRows);
+            long columnLimit = Math.min(maxPartitions, remainingRows);
             if (columnLimit <= 0) {
-                break;
+                overBudget.add(column);
+                continue;
             }
             try {
                 // one row past the limit tells a column that is over it from one that is exactly at it
                 String sql = StatisticSQLBuilder.buildQueryExternalPartitionSummarySQL(tableUUID, List.of(column),
                         columnLimit + 1);
-                List<Row> rows = executeRows(sql, context);
+                // a long column name comes back as its stored hash
+                List<Row> rows = executeRows(sql, context).stream().map(row -> new Row(row.partitionName(), column,
+                        row.rowCount(), row.nullCount(), row.distinctCount(), row.min(), row.max())).toList();
                 remainingRows -= rows.size();
+                if (rows.size() > columnLimit && columnLimit < maxPartitions) {
+                    // cut short by the budget, not by the partition limit
+                    overBudget.add(column);
+                }
                 result.putAll(build(table, rows, columnLimit));
             } catch (Exception e) {
                 LOG.warn("Failed to load the per-partition statistics of {}.{}", table.getName(), column, e);

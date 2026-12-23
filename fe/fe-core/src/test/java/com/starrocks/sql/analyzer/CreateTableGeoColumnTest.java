@@ -23,8 +23,10 @@ import com.starrocks.common.DdlException;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ShowExecutor;
 import com.starrocks.server.RunMode;
+import com.starrocks.sql.ast.ColumnDef;
 import com.starrocks.sql.ast.CreateTableStmt;
 import com.starrocks.sql.ast.ShowStmt;
+import com.starrocks.sql.ast.expression.TypeDef;
 import com.starrocks.type.GeoType;
 import com.starrocks.type.GeoTypeDescriptor;
 import com.starrocks.type.Type;
@@ -239,11 +241,23 @@ class CreateTableGeoColumnTest {
     }
 
     @Test
+    void ordinaryCreateTableRejectsInferredGeoColumn() throws Exception {
+        CreateTableStmt stmt = (CreateTableStmt) UtFrameUtils.parseStmtWithNewParserNotIncludeAnalyzer(
+                "CREATE TABLE rejected (id BIGINT NOT NULL)" + DUPLICATE + REPLICATION, context);
+        ColumnDef inferred = new ColumnDef("shape", new TypeDef(GeoType.createGeometryType("EPSG:3857")),
+                false, null, null, true, ColumnDef.DefaultValueDef.NOT_SET, "");
+        assertFalse(inferred.isExplicitSqlType());
+        stmt.addColumnDef(inferred);
+
+        SemanticException error = assertThrows(SemanticException.class, () -> Analyzer.analyze(stmt, context));
+        assertEquals("Unsupported data type: GEOMETRY('EPSG:3857')", error.getDetailMsg());
+        assertNull(table("rejected"));
+    }
+
+    @Test
     void otherDdlCannotUseTheCreateTableGate() throws Exception {
         sql.withTable(CREATE.formatted("geo_source"));
         rejectAnalysis("CREATE TABLE rejected LIKE geo_source", "CREATE TABLE LIKE does not support native GEO columns");
-        rejectCreate(AnalysisException.class, "CREATE TABLE rejected AS SELECT CAST(NULL AS GEOGRAPHY) AS g",
-                "Unsupported data type: GEOGRAPHY");
         rejectAnalysis("ALTER TABLE geo_source ADD COLUMN g GEOGRAPHY", "Unsupported data type: GEOGRAPHY");
         rejectAnalysis("ALTER TABLE geo_source MODIFY COLUMN location GEOGRAPHY", "Unsupported data type: GEOGRAPHY");
         assertNull(table("rejected"));

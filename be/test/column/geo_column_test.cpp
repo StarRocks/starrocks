@@ -16,7 +16,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "column/array_column.h"
@@ -56,7 +59,7 @@ TEST(GeoColumnTest, RawBytesAndDistinctSemantics) {
         EXPECT_FALSE(column->is_binary());
         auto info = column->inspect_wkb(0);
         ASSERT_TRUE(info.ok());
-        EXPECT_EQ(1, info->geometry_type);
+        EXPECT_EQ(WkbGeometryType::POINT, info->geometry_type);
         EXPECT_FALSE(info->empty);
     }
 }
@@ -147,7 +150,7 @@ TEST(GeoColumnTest, InspectionCloneAndBufferLifetime) {
     column->reset_column();
     EXPECT_EQ(point(), copy->get(0).get_slice().to_string());
     copy.reset();
-    EXPECT_EQ(1, info->geometry_type); // no borrowed WKB pointers
+    EXPECT_EQ(WkbGeometryType::POINT, info->geometry_type); // no borrowed WKB pointers
 }
 
 TEST(GeoColumnTest, InspectionAndDescriptorAfterMutations) {
@@ -348,6 +351,49 @@ TEST(GeoColumnTest, InspectionChecksRowBytes) {
     EXPECT_FALSE(column->inspect_wkb(0).ok());
     EXPECT_FALSE(column->inspect_wkb(1).ok());
     EXPECT_EQ("invalid", column->get_wkb(0).to_string());
+}
+
+TEST(GeoColumnTest, ValidationMatchesInspection) {
+    const auto bytes = [](std::initializer_list<unsigned char> values) {
+        return std::string(values.begin(), values.end());
+    };
+    const std::string big_endian_point =
+            bytes({0, 0, 0, 0, 1, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0});
+    std::string empty_point = point();
+    std::fill(empty_point.begin() + 5, empty_point.end(), char(0xff)); // Quiet NaN in both coordinates.
+    std::string point_z = point() + std::string(8, '\0');
+    point_z[1] = char(0xe9); // 1001 = POINT Z.
+    point_z[2] = char(0x03);
+    std::string bad_order = point();
+    bad_order[0] = 2;
+    std::string linestring_header = point();
+    linestring_header[1] = 2; // A POINT-sized LINESTRING EMPTY followed by trailing bytes.
+    const std::vector<std::pair<std::string, bool>> cases = {
+            {point(), true},
+            {big_endian_point, true},
+            {empty_point, true},
+            {point_z, true},
+            {empty_collection(), true},
+            {point().substr(0, 20), false},
+            {point() + std::string(1, '\0'), false},
+            {bad_order, false},
+            {linestring_header, false},
+            {"", false},
+    };
+    auto column = GeoColumn::create(descriptor());
+    for (const auto& [wkb, valid] : cases) {
+        column->append_wkb(Slice(wkb));
+    }
+    for (size_t row = 0; row < cases.size(); ++row) {
+        SCOPED_TRACE(row);
+        const Status validated = column->validate_wkb(row);
+        const auto inspected = column->inspect_wkb(row);
+        EXPECT_EQ(cases[row].second, validated.ok());
+        EXPECT_EQ(inspected.ok(), validated.ok());
+        if (!validated.ok()) {
+            EXPECT_EQ(inspected.status().message(), validated.message());
+        }
+    }
 }
 
 TEST(GeoColumnTest, UnsupportedPathsDoNotFallBackToBinary) {

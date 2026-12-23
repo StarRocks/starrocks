@@ -727,6 +727,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String ENABLE_READ_ICEBERG_PUFFIN_NDV = "enable_read_iceberg_puffin_ndv";
 
     public static final String ENABLE_ICEBERG_COLUMN_STATISTICS = "enable_iceberg_column_statistics";
+    public static final String ENABLE_ICEBERG_METADATA_COUNT = "enable_iceberg_metadata_count";
     public static final String ENABLE_READ_ICEBERG_EQUALITY_DELETE_WITH_PARTITION_EVOLUTION =
             "enable_read_iceberg_equality_delete_with_partition_evolution";
     public static final String ENABLE_ICEBERG_EQ_DELETE_RUNTIME_FILTER_PRUNING =
@@ -3637,8 +3638,15 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = ENABLE_READ_ICEBERG_PUFFIN_NDV)
     private boolean enableReadIcebergPuffinNdv = true;
 
-    @VarAttr(name = ENABLE_ICEBERG_COLUMN_STATISTICS)
+    // Deprecated: the statistics of an Iceberg scan no longer depend on it. Kept, and ignored, so that `SET` of it
+    // still succeeds.
+    @VarAttr(name = ENABLE_ICEBERG_COLUMN_STATISTICS, flag = VariableMgr.INVISIBLE)
     private boolean enableIcebergColumnStatistics = false;
+
+    // Deprecated: an Iceberg scan always counts its rows from table-level metadata first. Kept, and ignored, so that
+    // `SET` of it still succeeds.
+    @VarAttr(name = ENABLE_ICEBERG_METADATA_COUNT, flag = VariableMgr.INVISIBLE)
+    private boolean enableIcebergMetadataCount = true;
 
     @VarAttr(name = ENABLE_READ_ICEBERG_EQUALITY_DELETE_WITH_PARTITION_EVOLUTION)
     private boolean enableReadIcebergEqDeleteWithPartitionEvolution = true;
@@ -3832,10 +3840,6 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.disableTableStatsFromMetadataForSingleTable = value;
     }
 
-    public boolean enableIcebergColumnStatistics() {
-        return enableIcebergColumnStatistics;
-    }
-
     public boolean enableReadIcebergEqDeleteWithPartitionEvolution() {
         return enableReadIcebergEqDeleteWithPartitionEvolution;
     }
@@ -3898,10 +3902,6 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableDeltaLakeColumnStatistics(boolean enableDeltaLakeColumnStatistics) {
         this.enableDeltaLakeColumnStatistics = enableDeltaLakeColumnStatistics;
-    }
-
-    public void setEnableIcebergColumnStatistics(boolean enableIcebergColumnStatistics) {
-        this.enableIcebergColumnStatistics = enableIcebergColumnStatistics;
     }
 
     public boolean isEnableQueryTriggerAnalyze() {
@@ -4056,6 +4056,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public long getMaxArrayLength() {
         return maxArrayLength;
+    }
+
+    public long getGroupConcatMaxLen() {
+        return groupConcatMaxLen;
+    }
+
+    public void setGroupConcatMaxLen(long groupConcatMaxLen) {
+        this.groupConcatMaxLen = groupConcatMaxLen;
     }
 
     public void setMaxArrayLength(long maxArrayLength) {
@@ -4539,6 +4547,20 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         maxExecMemByte = caller.maxExecMemByte;
         resourceGroup = caller.resourceGroup;
         resourceGroupId = caller.resourceGroupId;
+    }
+
+    public void copyDataCachePolicyFrom(SessionVariable caller) {
+        enableScanDataCache = caller.enableScanDataCache;
+        enablePopulateDataCache = caller.enablePopulateDataCache;
+        dataCachePopulateMode = caller.dataCachePopulateMode;
+        enableDataCacheAsyncPopulateMode = caller.enableDataCacheAsyncPopulateMode;
+        enableDataCacheIOAdaptor = caller.enableDataCacheIOAdaptor;
+        datacacheEvictProbability = caller.datacacheEvictProbability;
+        datacachePriority = caller.datacachePriority;
+        datacacheTTLSeconds = caller.datacacheTTLSeconds;
+        enableDataCacheSharing = caller.enableDataCacheSharing;
+        datacacheSharingWorkPeriod = caller.datacacheSharingWorkPeriod;
+        hdfsBackendSelectorCacheReplicaNum = caller.hdfsBackendSelectorCacheReplicaNum;
     }
 
     public int getQueryTimeoutS() {

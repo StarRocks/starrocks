@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "base/random/random.h"
 #include "base/testutil/parallel_test.h"
 #include "column/vectorized_fwd.h"
 #include "gtest/gtest.h"
@@ -128,11 +129,34 @@ void run_simd_multi_select_case(int row_size, SelectorPattern pattern, ConstMode
     using SelectorContainer = typename BooleanColumn::Container;
     using RuntimeCppType = typename SIMD_muti_selector<TYPE>::CppType;
 
+#if defined(__aarch64__)
+    // Keep random exploration across runs and report the seed if a combination fails.
+    const auto seed = ThreadLocalRandomUniform(std::numeric_limits<int32_t>::max());
+    SCOPED_TRACE(seed);
+    Random32 rng(seed);
+    uint32_t word = 0;
+    auto sample = [&](int row) {
+        if ((row & 3) == 0) word = rng.Next();
+        return static_cast<int32_t>((word >> (8 * (row & 3))) & 127);
+    };
+    auto selector = [&](int row) { return sample(row) & 1; };
+    auto datum = [&](int row) -> RuntimeCppType {
+        const int32_t n = sample(row);
+        if constexpr (TYPE == TYPE_DATE) {
+            return DateValue{DateValue::MIN_DATE_VALUE._julian + n};
+        } else if constexpr (TYPE == TYPE_DATETIME) {
+            return TimestampValue{TimestampValue::MIN_TIMESTAMP_VALUE._timestamp + n};
+        } else {
+            return n;
+        }
+    };
+#else
+    auto selector = [](int) { return RandomGenerator<uint8_t, 2>::next_value(); };
+    auto datum = [](int) { return RandomGenerator<RuntimeCppType, 128>::next_value(); };
+#endif
     SelectorContainer selectors[CASE_SIZE];
     Container data_valus[CASE_SIZE + 1];
-    Container dst;
-    Container dst2;
-
+    Container dst, dst2;
     SelectVec select_vecs[CASE_SIZE];
     const Container* select_lists[CASE_SIZE + 1];
 
@@ -158,25 +182,19 @@ void run_simd_multi_select_case(int row_size, SelectorPattern pattern, ConstMode
             uint8_t val = 0;
             switch (pattern) {
             case SelectorPattern::kRandom01:
-                val = RandomGenerator<uint8_t, 2>::next_value();
+                val = selector(r);
                 break;
             case SelectorPattern::kAllFalse:
                 val = 0;
                 break;
             case SelectorPattern::kFirstWhenAllTrue:
-                val = (b == 0) ? 1 : RandomGenerator<uint8_t, 2>::next_value();
+                val = (b == 0) ? 1 : selector(r);
                 break;
             case SelectorPattern::kSingleLaterWhenAllTrue:
                 val = (b == CASE_SIZE - 1) ? 1 : 0;
                 break;
             case SelectorPattern::kTwoWhenFullPartitionNoElse:
-                if (b == 0) {
-                    val = static_cast<uint8_t>((r & 1) == 0 ? 1 : 0);
-                } else if (b == 1) {
-                    val = static_cast<uint8_t>((r & 1) == 1 ? 1 : 0);
-                } else {
-                    val = 0;
-                }
+                val = static_cast<uint8_t>(b == (r & 1));
                 break;
             case SelectorPattern::kMultiBatchTransitions: {
                 int chunk_idx = (r / 16) % 4;
@@ -207,17 +225,12 @@ void run_simd_multi_select_case(int row_size, SelectorPattern pattern, ConstMode
         select_vecs[b] = selectors[b].data();
     }
 
-    // Initialise THEN/ELSE data containers with a single resize from empty.
     // Whenever is_const[i] == true, size the container to 1 from empty so ASAN places a redzone right after index 0.
     for (int i = 0; i < CASE_SIZE + 1; ++i) {
-        if (is_const[i]) {
-            data_valus[i].resize(1);
-            data_valus[i][0] = RandomGenerator<RuntimeCppType, 128>::next_value();
-        } else {
-            data_valus[i].resize(row_size);
-            for (int r = 0; r < row_size; ++r) {
-                data_valus[i][r] = RandomGenerator<RuntimeCppType, 128>::next_value();
-            }
+        const int size = is_const[i] ? 1 : row_size;
+        data_valus[i].resize(size);
+        for (int r = 0; r < size; ++r) {
+            data_valus[i][r] = datum(r);
         }
         inject_special_values<TYPE>(data_valus[i], i);
         select_lists[i] = &data_valus[i];
@@ -249,19 +262,6 @@ void run_simd_multi_select_case(int row_size, SelectorPattern pattern, ConstMode
     if (row_size > 0) {
         ASSERT_EQ(0, std::memcmp(dst.data(), dst2.data(), row_size * sizeof(RuntimeCppType))) << ctx;
     }
-}
-
-template <LogicalType TYPE, int CASE_SIZE, int TEST_SIZE, bool IS_CONST>
-void test_simd_multi_select_if() {
-    run_simd_multi_select_case<TYPE, CASE_SIZE>(TEST_SIZE, SelectorPattern::kRandom01,
-                                                IS_CONST ? ConstMode::kAllConst : ConstMode::kAllVar);
-}
-
-template <LogicalType TYPE, int CASE_SIZE, int TEST_SIZE>
-bool test_function_wrapper() {
-    test_simd_multi_select_if<TYPE, CASE_SIZE, TEST_SIZE, false>();
-    test_simd_multi_select_if<TYPE, CASE_SIZE, TEST_SIZE, true>();
-    return true;
 }
 
 template <LogicalType TYPE, int CASE_SIZE>

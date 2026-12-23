@@ -32,6 +32,7 @@ import com.starrocks.sql.analyzer.ExpressionAnalyzer;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprUtils;
+import com.starrocks.sql.ast.expression.FloatLiteral;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.LiteralExprFactory;
 import com.starrocks.sql.ast.expression.SlotRef;
@@ -244,7 +245,7 @@ public class ListPartitionPruner implements PartitionPruner {
             Boolean existNoEvalConjuncts = matchesPair.second;
             LOG.debug("prune by expr: {}, partitions: {}", operator.toString(), conjunctMatches);
             if (conjunctMatches != null) {
-                boolean inexact = existNoEvalConjuncts || containsCastIsNotNull(operator);
+                boolean inexact = existNoEvalConjuncts;
                 boolean exact = !inexact && !operator.isFromPredicateRangeDerive();
                 if (!exact && !exactDiverged) {
                     exactDiverged = true;
@@ -618,8 +619,11 @@ public class ListPartitionPruner implements PartitionPruner {
             matches = evalBinaryPredicate((BinaryPredicateOperator) operator, unconverted);
         } else if (operator instanceof InPredicateOperator) {
             matches = evalInPredicate((InPredicateOperator) operator, unconverted);
-        } else if (operator instanceof IsNullPredicateOperator) {
-            matches = evalIsNullPredicate((IsNullPredicateOperator) operator);
+        } else if (operator instanceof IsNullPredicateOperator isNull) {
+            matches = evalIsNullPredicate(isNull);
+            // CAST(col AS t) IS NOT NULL prunes only the NULL partitions and keeps those whose value the cast turns
+            // into NULL, as CAST('abc' AS INT), so their rows still need the predicate at execution
+            existNoEval = isNull.isNotNull() && !isNull.getChild(0).isColumnRef();
         } else if (operator instanceof CompoundPredicateOperator) {
             Pair<Set<Long>, Boolean> matchesPair = evalCompoundPredicate((CompoundPredicateOperator) operator);
             matches = matchesPair.first;
@@ -719,16 +723,6 @@ public class ListPartitionPruner implements PartitionPruner {
         }
     }
 
-    // CAST(col AS t) IS NOT NULL prunes only the NULL partitions (see evalIsNullPredicate), keeping those whose value
-    // the cast turns into NULL.
-    private static boolean containsCastIsNotNull(ScalarOperator operator) {
-        if (operator instanceof IsNullPredicateOperator isNull && isNull.isNotNull()
-                && !isNull.getChild(0).isColumnRef()) {
-            return true;
-        }
-        return operator.getChildren().stream().anyMatch(ListPartitionPruner::containsCastIsNotNull);
-    }
-
     private static boolean containsTruncatingCharCast(ScalarOperator operator) {
         if (operator instanceof CastOperator && ((CastOperator) operator).isTruncatingCharCast()) {
             return true;
@@ -808,7 +802,8 @@ public class ListPartitionPruner implements PartitionPruner {
     private ConcurrentNavigableMap<LiteralExpr, Set<Long>> getCastPartitionValueMap(CastOperator castOperator,
                                             ConcurrentNavigableMap<LiteralExpr, Set<Long>> partitionValueMap,
                                             Set<Long> unconverted) {
-        ConcurrentNavigableMap<LiteralExpr, Set<Long>> newPartitionValueMap = new ConcurrentSkipListMap<>();
+        ConcurrentNavigableMap<LiteralExpr, Set<Long>> newPartitionValueMap = castOperator.getType().isFloatingPointType()
+                ? new ConcurrentSkipListMap<>(ListPartitionPruner::compareFloatingKeys) : new ConcurrentSkipListMap<>();
 
         for (Map.Entry<LiteralExpr, Set<Long>> entry : partitionValueMap.entrySet()) {
             LiteralExpr key = entry.getKey();
@@ -823,6 +818,15 @@ public class ListPartitionPruner implements PartitionPruner {
             partitions.addAll(entry.getValue());
         }
         return newPartitionValueMap;
+    }
+
+    private static int compareFloatingKeys(LiteralExpr left, LiteralExpr right) {
+        // SQL equality groups both signs of zero, unlike Double.compare in FloatLiteral.
+        if (left instanceof FloatLiteral && right instanceof FloatLiteral &&
+                left.getDoubleValue() == right.getDoubleValue()) {
+            return 0;
+        }
+        return left.compareLiteral(right);
     }
 
     private static ConstantOperator evaluateConstant(ScalarOperator operator) {
@@ -926,49 +930,12 @@ public class ListPartitionPruner implements PartitionPruner {
             case LT:
             case GE:
             case GT:
-                NavigableMap<LiteralExpr, Set<Long>> rangeValueMap = null;
-                LiteralExpr firstKey = partitionValueMap.firstKey();
-                LiteralExpr lastKey = partitionValueMap.lastKey();
-                boolean upperInclusive = false;
-                boolean lowerInclusive = false;
-                LiteralExpr upperBoundKey = null;
-                LiteralExpr lowerBoundKey = null;
-
+                NavigableMap<LiteralExpr, Set<Long>> rangeValueMap;
                 if (type == BinaryType.LE || type == BinaryType.LT) {
-                    // SlotRef <[=] Literal
-                    if (literal.compareLiteral(firstKey) < 0) {
-                        return Sets.newHashSet();
-                    }
-                    if (type == BinaryType.LE) {
-                        upperInclusive = true;
-                    }
-                    if (literal.compareLiteral(lastKey) <= 0) {
-                        upperBoundKey = literal;
-                    } else {
-                        upperBoundKey = lastKey;
-                        upperInclusive = true;
-                    }
-                    lowerBoundKey = firstKey;
-                    lowerInclusive = true;
+                    rangeValueMap = partitionValueMap.headMap(literal, type == BinaryType.LE);
                 } else {
-                    // SlotRef >[=] Literal
-                    if (literal.compareLiteral(lastKey) > 0) {
-                        return Sets.newHashSet();
-                    }
-                    if (type == BinaryType.GE) {
-                        lowerInclusive = true;
-                    }
-                    if (literal.compareLiteral(firstKey) >= 0) {
-                        lowerBoundKey = literal;
-                    } else {
-                        lowerBoundKey = firstKey;
-                        lowerInclusive = true;
-                    }
-                    upperBoundKey = lastKey;
-                    upperInclusive = true;
+                    rangeValueMap = partitionValueMap.tailMap(literal, type == BinaryType.GE);
                 }
-
-                rangeValueMap = partitionValueMap.subMap(lowerBoundKey, lowerInclusive, upperBoundKey, upperInclusive);
                 for (Set<Long> partitions : rangeValueMap.values()) {
                     if (partitions != null) {
                         matches.addAll(partitions);

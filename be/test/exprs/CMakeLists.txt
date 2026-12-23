@@ -26,6 +26,7 @@ set(EXPR_TEST_FILES
     ai/ai_provider_options_builder_test.cpp
     arithmetic_expr_test.cpp
     arithmetic_operation_test.cpp
+    int_div_by_const_test.cpp
     array_functions_test.cpp
     array_expr_test.cpp
     case_expr_test.cpp
@@ -41,7 +42,7 @@ set(EXPR_TEST_FILES
     binary_functions_test.cpp
     binary_predicate_test.cpp
     bitmap_functions_test.cpp
-    geography_functions_test.cpp
+    geo_functions_test.cpp
     geo_input_test.cpp
     geo_overlay_test.cpp
     geo_buffer_function_test.cpp
@@ -92,6 +93,7 @@ set(EXPR_TEST_FILES
     string_fn_concat_test.cpp
     string_fn_field.cpp
     string_fn_format_bytes_test.cpp
+    string_fn_group_concat_truncate_test.cpp
     string_fn_locate_test.cpp
     string_fn_money_format_decimal_test.cpp
     string_fn_ngram_test.cpp

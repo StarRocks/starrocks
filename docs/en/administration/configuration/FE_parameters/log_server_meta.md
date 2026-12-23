@@ -1367,6 +1367,18 @@ This topic introduces the following types of FE configurations:
 - Description: Comma separated list, with regex support to whitelist ssl cipher suites by IANA names. If both whitelist and blacklist are set, blacklist takes precedence.
 - Introduced in: v4.0
 
+:::product oss enterprise anywhere
+### `ssl_named_groups`
+
+- Default: Empty string
+- Type: String
+- Unit: -
+- Is mutable: No
+- Description: Comma-separated list of the key exchange groups that the FE accepts on MySQL protocol connections and HTTPS connections, for example `secp384r1,secp521r1`. An empty value keeps the default groups. The list can contain the groups that the JVM of the FE enables, except the finite field (ffdhe) groups, and once the list is set, the FE refuses DHE key exchange. The FE does not start if the list contains any other group, or if the server certificate has an EC key on a curve that the list does not include. For details, see [Harden TLS on FE Nodes](../../user_privs/tls_hardening.md).
+- Introduced in: -
+
+:::
+
 ### `task_runs_concurrency`
 
 - Default: 4

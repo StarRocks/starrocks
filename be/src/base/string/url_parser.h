@@ -34,9 +34,11 @@
 
 #pragma once
 
-#include "base/string/string_search.hpp"
+#include "base/string/slice.h"
 
 namespace starrocks {
+
+class StringSearch;
 
 // TODO: For now, our parse_url may not behave exactly like Hive
 // when given malformed URLs.

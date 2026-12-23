@@ -46,7 +46,7 @@ jobs:
   # which never runs for a three-digit base: PRs merged to branch-4.0.18 got no version label
   # (28 of them in 4.0.16..4.1.7, labelled by hand on 2026-11-17). Same steps as there.
   version_label:
-    runs-on: [self-hosted, quick]
+    runs-on: ${{ fromJSON(vars.RUNNER_QUICK || '["self-hosted","quick"]') }}
     if: github.event.pull_request.merged == true
     steps:
       - name: prepare version label
@@ -71,7 +71,7 @@ jobs:
   # and is labelled X.Y.(Z+1); this patch-branch copy means users get it in X.Y.Z, so the
   # branch-X.Y PR's label is lowered (ci-tool scripts/reconcile-version-label.py).
   reconcile-version-label:
-    runs-on: [self-hosted, quick]
+    runs-on: ${{ fromJSON(vars.RUNNER_QUICK || '["self-hosted","quick"]') }}
     if: github.event.pull_request.merged == true
     # Label accuracy is not worth a red pipeline on a PR that is already merged.
     continue-on-error: true

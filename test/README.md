@@ -190,6 +190,10 @@ The format of the value is a regular expression, and only test cases whose names
 **`--skip_reruns` [Optional]**
 By default, all cases will run 3 times and passed 3 times, if this parameter provided, all case will be run exactly only once, default False.
 
+**`--random-settings=SEED|auto` [Optional. Validate mode only]**
+Runs every case with random, result-invariant session variables -- `pipeline_dop`, `chunk_size`, spilling, query cache, runtime filters, aggregation stages, join reorder and other optimizer switches -- so the same cases also cover the execution paths behind them. The variables, their defaults and the values to try are in `lib/random_settings.json` (see [KEEP THE DEFAULT SESSION VARIABLES](#13-keep-the-default-session-variables)). Each variable of a case takes its value from the seed, the case name and the variable name: the run prints the seed, each case prints its settings and a replay command, and `--random-settings=SEED --case_filter='^case_name$'` gives the case the same settings again. Because every variable draws on its own, adding or changing one variable in the JSON leaves the others as they were, so runs with the same seed stay comparable across commits. `auto` picks a new seed.
+A case keeps the default settings when its output shows them: EXPLAIN, TRACE, profiles, `@@` variables, and the `function:` checks that read a plan, such as `print_hit_materialized_view` and `assert_explain_contains`. Tag any other case whose result depends on the settings with `@no_random_settings` (see [KEEP THE DEFAULT SESSION VARIABLES](#13-keep-the-default-session-variables)).
+
 # Grammar
 This describes the grammar of SQL-tester framework, and how to add your cases.
 
@@ -658,3 +662,21 @@ other_fe: [ORDER]select k, v from hive_cat_${uuid0}.db_${uuid0}.t order by k;
 * With no other FE to reach, `other_fe:` statements run on the case's own FE, over a connection of their own: a cluster with one FE, or one whose other FEs share the case FE's IP (`SHOW FRONTENDS` gives them its address). The case and its R file are still checked, nothing across FEs is, and the log says so (`[OTHER_FE] none: ...`). A statement that acts on the FE it runs on, e.g. `ADMIN SET FRONTEND CONFIG`, then acts on the case's own FE. A cluster that lists more than one FE but has no other alive fails the case, and so does one whose `SHOW FRONTENDS` does not list the FE the case's connection is on: the "other" FE could be the case's own.
 * Tag such cases `@multi_fe` (`-a multi_fe` runs only them). Reading a file fails if a case runs `other_fe:` without the tag, or carries the tag without an `other_fe:` statement.
 * Put several write-then-read pairs in a case: a stale window can be shorter than the gap between two statements. Do not wrap the reads in `LOOP`, which retries until the stale read goes away. `other_fe:` is not supported inside `CONCURRENCY`.
+
+### 13. KEEP THE DEFAULT SESSION VARIABLES
+
+`run.py --random-settings` gives each case random, result-invariant session variables. A case whose result depends on them anyway -- it expects a memory-limit error that spilling avoids, or reads row order that `pipeline_dop` changes -- opts out with the `@no_random_settings` tag and runs with the defaults:
+
+```sql
+-- name: test_agg_mem_limit_error @no_random_settings
+...
+```
+
+Cases with EXPLAIN, TRACE, profiles, `@@` variables or plan-reading `function:` checks keep the defaults without the tag.
+
+The variables come from `lib/random_settings.json`. Each entry names a `variable`, its `default` and the other `values` to try as SQL literals; the default and each value are equally likely, and the default is never listed in `values`. `also_set` adds variables SET together with any of the values, `requires` keeps the variable at its default unless another variable ends up at a given value (it has no effect otherwise), and `keep_default_if_calls` keeps it at its default in a case that calls one of the listed `function:` checks. `excluded` records variables left out on purpose and why. A `random_settings.*.json` file next to it adds the variables of another edition. `python3 lib/test_random_settings.py` checks the file.
+
+```json
+{"variable": "cbo_max_reorder_node_use_dp", "default": "10", "values": ["0", "4"],
+ "requires": {"cbo_enable_dp_join_reorder": "true"}}
+```

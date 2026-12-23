@@ -1326,6 +1326,62 @@ public class PartitionBasedMvRefreshProcessorOlapTest extends MVTestBase {
     }
 
     @Test
+    public void testRefreshInsertTimeoutFollowsQueryTimeout() throws Exception {
+        starRocksAssert.useDatabase("test").withMaterializedView("create materialized view test.mv_query_timeout\n" +
+                "partition by date_trunc('month',k1) \n" +
+                "distributed by hash(k2) buckets 10\n" +
+                "refresh deferred manual\n" +
+                "properties(" +
+                "'replication_num' = '1',\n" +
+                "'session.query_timeout' = '100'" +
+                ")\n" +
+                "as select k1, k2 from tbl1;");
+        Database testDb = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+        MaterializedView mv = ((MaterializedView) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(testDb.getFullName(), "mv_query_timeout"));
+        Map<String, String> mvProperties = mv.getTableProperty().getProperties();
+        String insertSql = "insert into tbl1 partition(p3) values('2022-03-01', 3, 10);";
+
+        executeInsertSql(connectContext, insertSql);
+        SessionVariable refreshSession = refreshAndGetSessionVariable(mv, testDb);
+        Assertions.assertEquals(100, refreshSession.getQueryTimeoutS());
+        Assertions.assertEquals(100, refreshSession.getInsertTimeoutS());
+        Assertions.assertFalse(mvProperties.containsKey("session.insert_timeout"));
+
+        starRocksAssert.alterMvProperties(
+                "alter materialized view test.mv_query_timeout set ('session.query_timeout' = '200')");
+        executeInsertSql(connectContext, insertSql);
+        refreshSession = refreshAndGetSessionVariable(mv, testDb);
+        Assertions.assertEquals(200, refreshSession.getInsertTimeoutS());
+        Assertions.assertFalse(mvProperties.containsKey("session.insert_timeout"));
+
+        executeInsertSql(connectContext, insertSql);
+        refreshSession = refreshAndGetSessionVariable(mv, testDb, Map.of("session.insert_timeout", "400"));
+        Assertions.assertEquals(400, refreshSession.getInsertTimeoutS());
+
+        starRocksAssert.alterMvProperties(
+                "alter materialized view test.mv_query_timeout set ('session.insert_timeout' = '300')");
+        executeInsertSql(connectContext, insertSql);
+        refreshSession = refreshAndGetSessionVariable(mv, testDb);
+        Assertions.assertEquals(200, refreshSession.getQueryTimeoutS());
+        Assertions.assertEquals(300, refreshSession.getInsertTimeoutS());
+        starRocksAssert.dropMaterializedView("mv_query_timeout");
+    }
+
+    private SessionVariable refreshAndGetSessionVariable(MaterializedView mv, Database db) throws Exception {
+        return refreshAndGetSessionVariable(mv, db, Map.of());
+    }
+
+    private SessionVariable refreshAndGetSessionVariable(MaterializedView mv, Database db,
+                                                         Map<String, String> runProperties) throws Exception {
+        Task task = TaskBuilder.buildMvTask(mv, db.getFullName());
+        TaskRun taskRun = TaskRunBuilder.newBuilder(task).properties(runProperties).build();
+        initAndExecuteTaskRun(taskRun);
+        MVPCTRefreshProcessor processor = getPartitionBasedRefreshProcessor(taskRun);
+        return processor.getMvContext().getExecPlan().getConnectContext().getSessionVariable();
+    }
+
+    @Test
     public void testSyncPartitionWithSsdStorage() throws Exception {
         starRocksAssert.useDatabase("test").withMaterializedView("create materialized view test.mv_with_ssd\n" +
                 "partition by date_trunc('month',k1) \n" +
