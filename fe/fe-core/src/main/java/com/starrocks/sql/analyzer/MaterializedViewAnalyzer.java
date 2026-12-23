@@ -59,6 +59,7 @@ import com.starrocks.common.Pair;
 import com.starrocks.common.util.DateUtils;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.TimeUtils;
+import com.starrocks.connector.iceberg.IcebergApiConverter;
 import com.starrocks.connector.iceberg.IcebergPartitionTransform;
 import com.starrocks.mv.analyzer.MVPartitionSlotRefResolver;
 import com.starrocks.planner.SlotDescriptor;
@@ -1885,6 +1886,14 @@ public class MaterializedViewAnalyzer {
                 if (icebergTable.specs().size() > 1) {
                     throw new SemanticException("Do not support create materialized view when " +
                             "base iceberg table has partition evolution");
+                }
+                // A partition name holds a value for every spec field, but the partition columns leave out a field nested in
+                // a struct column, so the two would not line up when the MV maps base partitions to its own.
+                for (PartitionField partitionField : partitionSpec.fields()) {
+                    if (!IcebergApiConverter.hasTopLevelPartitionSource(icebergTable.schema(), partitionField)) {
+                        throw new SemanticException("Do not support create materialized view when " +
+                                "base iceberg table is partitioned by a nested field: " + partitionField.name());
+                    }
                 }
                 boolean found = false;
                 for (PartitionField partitionField : partitionSpec.fields()) {
