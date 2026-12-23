@@ -33,6 +33,9 @@ Status MultiOlapTableSink::init(const TDataSink& sink, RuntimeState* state) {
 
 Status MultiOlapTableSink::prepare(RuntimeState* state) {
     for (auto& sink : _sinks) {
+        if (sink != _sinks.front()) {
+            sink->set_first_sink(_sinks.front().get());
+        }
         RETURN_IF_ERROR(sink->prepare(state));
     }
     return Status::OK();
