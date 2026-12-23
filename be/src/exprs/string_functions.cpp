@@ -4931,23 +4931,28 @@ static void replace_all(std::string& str, const std::string& ptn, const std::str
 }
 
 StatusOr<ColumnPtr> StringFunctions::replace(FunctionContext* context, const Columns& columns) {
+    // The early returns below hand back a copy of arg0, never arg0 itself: arg0 may be a column of the input chunk,
+    // and callers wrap the result in a NullableColumn or filter it in place, which would change that column too.
     const ColumnPtr& arg0 = columns[0];
     if (arg0->only_null()) {
-        return arg0;
+        return arg0->clone();
     }
 
     const auto state =
             reinterpret_cast<const ReplaceState*>(context->get_function_state(FunctionContext::FRAGMENT_LOCAL));
-    if (state->const_pattern && state->pattern.empty()) {
-        return arg0;
-    }
-
     // NOTE: ColumnView's size is not equal to input column's size, use input column instead.
     const auto num_rows = arg0->size();
-    const auto str_viewer = ColumnViewer<TYPE_VARCHAR>(arg0);
     if (state->only_null) {
         return ColumnHelper::create_const_null_column(num_rows);
     }
+
+    // An empty constant pattern matches nothing, so the input is the result as long as no replacement is NULL:
+    // a NULL replacement makes its row NULL, which the loop below handles.
+    if (state->const_pattern && state->pattern.empty() && !columns[2]->has_null()) {
+        return arg0->clone();
+    }
+
+    const auto str_viewer = ColumnViewer<TYPE_VARCHAR>(arg0);
 
     const auto ptn_viewer = ColumnViewer<TYPE_VARCHAR>(columns[1]);
     const auto rpl_viewer = ColumnViewer<TYPE_VARCHAR>(columns[2]);
