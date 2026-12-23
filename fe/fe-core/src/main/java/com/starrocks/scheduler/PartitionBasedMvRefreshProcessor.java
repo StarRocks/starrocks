@@ -97,6 +97,7 @@ import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.thrift.TUniqueId;
 import org.apache.commons.collections.CollectionUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
@@ -125,12 +126,6 @@ public class PartitionBasedMvRefreshProcessor extends BaseTaskRunProcessor {
     // session.enable_spill
     private static final String MV_SESSION_ENABLE_SPILL =
             PropertyAnalyzer.PROPERTIES_MATERIALIZED_VIEW_SESSION_PREFIX + SessionVariable.ENABLE_SPILL;
-    // session.query_timeout. Deprecated, only for compatibility with old version
-    private static final String MV_SESSION_QUERY_TIMEOUT =
-            PropertyAnalyzer.PROPERTIES_MATERIALIZED_VIEW_SESSION_PREFIX + SessionVariable.QUERY_TIMEOUT;
-    // session.insert_timeout
-    private static final String MV_SESSION_INSERT_TIMEOUT =
-            PropertyAnalyzer.PROPERTIES_MATERIALIZED_VIEW_SESSION_PREFIX + SessionVariable.INSERT_TIMEOUT;
 
     // Set of table types that support adaptive materialized view (MV) refresh.
     //
@@ -720,10 +715,9 @@ public class PartitionBasedMvRefreshProcessor extends BaseTaskRunProcessor {
             mvSessionVariable.setEnableSpill(true);
         }
 
-        if (!mvProperty.getProperties().containsKey(MV_SESSION_INSERT_TIMEOUT)
-                && mvProperty.getProperties().containsKey(MV_SESSION_QUERY_TIMEOUT)) {
-            // for compatibility
-            mvProperty.getProperties().put(MV_SESSION_INSERT_TIMEOUT, mvProperty.getProperties().get(MV_SESSION_QUERY_TIMEOUT));
+        // Session only: persisting it as session.insert_timeout would pin it past later query_timeout changes.
+        if (isMVPropertyContains(SessionVariable.QUERY_TIMEOUT) && !isInsertTimeoutSetForRun()) {
+            mvSessionVariable.setInsertTimeoutS(mvSessionVariable.getQueryTimeoutS());
         }
 
         // set insert_max_filter_ratio by default
@@ -755,6 +749,19 @@ public class PartitionBasedMvRefreshProcessor extends BaseTaskRunProcessor {
         // always exclude the current mv name from rewrite
         mvSessionVariable.setQueryExcludingMVNames(mv.getName());
         mvConnectCtx.setUseConnectorMetadataCache(Optional.of(true));
+    }
+
+    private boolean isInsertTimeoutSetForRun() {
+        if (isMVPropertyContains(SessionVariable.INSERT_TIMEOUT)) {
+            return true;
+        }
+        TaskRun taskRun = mvContext.getTaskRun();
+        if (taskRun == null || taskRun.getProperties() == null) {
+            return false;
+        }
+        return taskRun.getProperties().keySet().stream()
+                .map(key -> StringUtils.removeStart(key, PropertyAnalyzer.PROPERTIES_MATERIALIZED_VIEW_SESSION_PREFIX))
+                .anyMatch(key -> key.equalsIgnoreCase(SessionVariable.INSERT_TIMEOUT));
     }
 
     private boolean isMVPropertyContains(String key) {
