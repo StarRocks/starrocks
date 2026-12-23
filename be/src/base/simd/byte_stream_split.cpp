@@ -540,6 +540,7 @@ template void ByteStreamSplitEncodeAvx2<8>(const uint8_t*, int, int64_t, uint8_t
 #endif // __AVX2__
 
 #if defined(STARROCKS_HAVE_SIMD_SPLIT)
+namespace {
 template <int kNumStreams>
 void ByteStreamSplitDecodeSimd(const uint8_t* data, int width, int64_t num_values, int64_t stride, uint8_t* out) {
 #if defined(__AVX2__)
@@ -562,14 +563,7 @@ void ByteStreamSplitEncodeSimd(const uint8_t* raw_values, int width, const int64
 #error "ByteStreamSplitEncodeSimd not implemented"
 #endif
 }
-
-template void ByteStreamSplitDecodeSimd<2>(const uint8_t*, int, int64_t, int64_t, uint8_t*);
-template void ByteStreamSplitDecodeSimd<4>(const uint8_t*, int, int64_t, int64_t, uint8_t*);
-template void ByteStreamSplitDecodeSimd<8>(const uint8_t*, int, int64_t, int64_t, uint8_t*);
-
-template void ByteStreamSplitEncodeSimd<2>(const uint8_t*, int, int64_t, uint8_t*);
-template void ByteStreamSplitEncodeSimd<4>(const uint8_t*, int, int64_t, uint8_t*);
-template void ByteStreamSplitEncodeSimd<8>(const uint8_t*, int, int64_t, uint8_t*);
+} // namespace
 #endif
 
 void ByteStreamSplitEncode(const uint8_t* raw_values, int width, const int64_t num_values, uint8_t* out) {

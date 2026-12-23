@@ -63,14 +63,6 @@ template <int kNumStreams>
 void ByteStreamSplitEncodeAvx2(const uint8_t* raw_values, int width, int64_t num_values, uint8_t* output_buffer_raw);
 #endif
 
-#if defined(__ARM_NEON) || defined(__SSE4_2__)
-template <int kNumStreams>
-void ByteStreamSplitDecodeSimd(const uint8_t* data, int width, int64_t num_values, int64_t stride, uint8_t* out);
-
-template <int kNumStreams>
-void ByteStreamSplitEncodeSimd(const uint8_t* raw_values, int width, int64_t num_values, uint8_t* output_buffer_raw);
-#endif
-
 //
 // Scalar implementations
 //
