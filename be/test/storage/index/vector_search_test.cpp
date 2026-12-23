@@ -57,6 +57,7 @@
 #include "runtime/runtime_state.h"
 #include "storage/chunk_helper.h"
 #include "storage/column_predicate_rewriter.h"
+#include "storage/del_vector.h"
 #include "storage/index/index_descriptor.h"
 #include "storage/index/vector/tenann/del_id_filter.h"
 #include "storage/index/vector/vector_index_cache.h"
@@ -227,8 +228,8 @@ TEST_F(VectorIndexSearchTest, test_search_vector_index) {
         // vectors must be sized to at least k before the call so .data() is non-null.
         std::vector<int64_t> result_ids(kTopK);
         std::vector<float> result_distances(kTopK);
-        SparseRange<> scan_range;
-        DelIdFilter del_id_filter(scan_range);
+        Roaring no_rows;
+        DelIdFilter del_id_filter(&no_rows);
         std::vector<float> query_vector = {1.0f, 2.0f, 3.0f};
         tenann::PrimitiveSeqView query_view =
                 tenann::PrimitiveSeqView{.data = reinterpret_cast<uint8_t*>(query_vector.data()),
@@ -278,8 +279,8 @@ TEST_F(VectorIndexSearchTest, test_search_hnsw_quantizer_sq8) {
         constexpr int kTopK = 1;
         std::vector<int64_t> result_ids(kTopK);
         std::vector<float> result_distances(kTopK);
-        SparseRange<> scan_range;
-        DelIdFilter del_id_filter(scan_range);
+        Roaring no_rows;
+        DelIdFilter del_id_filter(&no_rows);
         std::vector<float> query_vector = {1.0f, 2.0f, 3.0f};
         tenann::PrimitiveSeqView query_view =
                 tenann::PrimitiveSeqView{.data = reinterpret_cast<uint8_t*>(query_vector.data()),
@@ -403,6 +404,89 @@ TEST_F(VectorIndexSearchTest, vector_index_file_reader_read_past_eof_returns_min
     EXPECT_EQ(m, -1);
 }
 
+<<<<<<< HEAD
+=======
+// The whole chain in one process: read the arrays through the range readers, hand faiss
+// the mappings, then search the result. Every other test here is unit-level; this is the
+// only one that proves the pieces fit together. It compares against the streamed read
+// rather than just checking that a search succeeds, because a read that landed on the
+// wrong offset still deserialises into an index that answers queries.
+TEST_F(VectorIndexSearchTest, parallel_load_returns_what_the_streamed_load_returns) {
+    auto tablet_index = prepare_tablet_index();
+    tablet_index->add_common_properties("index_type", "hnsw");
+    tablet_index->add_common_properties("dim", "3");
+    tablet_index->add_common_properties("is_vector_normed", "false");
+    tablet_index->add_common_properties("metric_type", "l2_distance");
+    tablet_index->add_common_properties("index_build_threshold", "0");
+    tablet_index->add_index_properties("efconstruction", "40");
+    tablet_index->add_index_properties("m", "16");
+    tablet_index->add_search_properties("efsearch", "40");
+
+    const auto index_path = test_vector_index_dir + "/parallel_load_chain.vi";
+    write_vector_index(index_path, tablet_index);
+
+    const auto saved_threads = config::vector_index_load_parallel_threads;
+    const auto saved_min_bytes = config::vector_index_load_parallel_min_bytes;
+    DeferOp restore([&] {
+        config::vector_index_load_parallel_threads = saved_threads;
+        config::vector_index_load_parallel_min_bytes = saved_min_bytes;
+    });
+    // The test index is a few KB, so the production size gate would send every arm down
+    // the streamed path and the comparison would be between two identical runs.
+    config::vector_index_load_parallel_min_bytes = 1;
+
+    constexpr int kTopK = 3;
+    std::vector<float> query_vector = {1.0f, 2.0f, 3.0f};
+
+    auto run_arm = [&](int32_t threads, OlapReaderStatistics* stats) {
+        config::vector_index_load_parallel_threads = threads;
+        // A cache per arm on purpose: a shared one would hand the second arm the index the
+        // first arm loaded, and the comparison would pass no matter what the code did.
+        MemTracker tracker(-1, "parallel_load_chain");
+        VectorIndexCache cache(/*capacity=*/64 * 1024 * 1024, &tracker);
+        VectorIndexReaderFactory factory(cache);
+        FileInfo vi_file{.path = index_path, .fs = _fs};
+        auto init_result = factory.create_and_init(vi_file, tablet_index, {}, {.stats = *stats});
+        CHECK(init_result.ok()) << init_result.status();
+        EXPECT_EQ(VectorIndexReaderInitResult::kReady, init_result->state);
+
+        std::vector<int64_t> ids(kTopK);
+        std::vector<float> distances(kTopK);
+        Roaring no_rows;
+        DelIdFilter del_id_filter(&no_rows);
+        tenann::PrimitiveSeqView query_view{.data = reinterpret_cast<uint8_t*>(query_vector.data()),
+                                            .size = 3,
+                                            .elem_type = tenann::PrimitiveType::kFloatType};
+        CHECK_OK(init_result->reader->search(query_view, kTopK, ids.data(),
+                                             reinterpret_cast<uint8_t*>(distances.data()), &del_id_filter));
+        return ids;
+    };
+
+    try {
+        OlapReaderStatistics streamed_stats;
+        auto streamed = run_arm(/*threads=*/1, &streamed_stats);
+        OlapReaderStatistics parallel_stats;
+        auto parallel = run_arm(/*threads=*/4, &parallel_stats);
+
+        // The profile has to say which way each load went, or the comparison below could be
+        // between two runs that both took the same path.
+        EXPECT_EQ(1, streamed_stats.vector_index_streamed_load_count);
+        EXPECT_EQ(0, streamed_stats.vector_index_parallel_load_count);
+        EXPECT_EQ(1, parallel_stats.vector_index_parallel_load_count);
+        EXPECT_EQ(0, parallel_stats.vector_index_streamed_load_count);
+
+        EXPECT_EQ(streamed, parallel);
+
+        // The byte attribution is deliberately not asserted here: this runs over a posix
+        // filesystem, whose streams do not report IoStatsSnapshot. The cachefs layers do,
+        // and the reader's folding of those counters is covered in
+        // VectorIndexFileReaderTest.ParallelRangesAreCountedInTheIoBreakdown.
+    } catch (tenann::Error& e) {
+        FAIL() << e.what();
+    }
+}
+
+>>>>>>> 8c1ee3ec19a... [Enhancement][RB-2244] Fold the delete vector into the ANN search filter instead of the scan range (#72063)
 // create_and_init must read from the local filesystem when vi_file.fs is null.
 // Build a real HNSW index on local disk, pass a FileInfo without a FileSystem,
 // and confirm the call reaches the local success path (returns OK, NOT NotSupported).
@@ -2125,6 +2209,9 @@ protected:
         // Storage delete predicates (DELETE ... WHERE on a DUP table). When set, they must be pre-applied
         // before the ANN top-k narrowing, so the search ranks live rows only. Empty -> no delete.
         DisjunctivePredicates delete_predicates;
+        // Primary-key delete vector: when set, the segment is read as a primary-key segment whose delete vector
+        // holds these rowids. Empty -> no delete vector.
+        std::vector<uint32_t> deleted_rowids;
     };
 
     struct ResidualCaseResult {
@@ -2134,8 +2221,31 @@ protected:
         int64_t vector_stage_ns = -1;
         int64_t search_ns = -1;
         int64_t raw_rows_read = -1;
+<<<<<<< HEAD
         int64_t del_pruned = -1;   // rows the delete-predicate zone-map prune skipped from row-level eval
         int64_t del_filtered = -1; // rows the delete pre-apply actually removed (rows_del_filtered)
+=======
+        int64_t del_pruned = -1;       // rows the delete-predicate zone-map prune skipped from row-level eval
+        int64_t del_filtered = -1;     // rows the delete pre-apply actually removed (rows_del_filtered)
+        int64_t gin_filtered = -1;     // rows the inverted index removed from the scan range (rows_gin_filtered)
+        int64_t bitmap_filtered = -1;  // rows the bitmap index removed from the scan range (rows_bitmap_index_filtered)
+        int64_t del_vec_filtered = -1; // rows the delete vector removed (rows_del_vec_filtered)
+    };
+
+    // Hands every segment the same delete vector.
+    class FixedDelvecLoader final : public DelvecLoader {
+    public:
+        explicit FixedDelvecLoader(std::vector<uint32_t> rowids) : _rowids(std::move(rowids)) {}
+        Status load(const TabletSegmentId&, int64_t version, DelVectorPtr* pdelvec) override {
+            auto dv = std::make_shared<DelVector>();
+            dv->init(version, _rowids.data(), _rowids.size());
+            *pdelvec = dv;
+            return Status::OK();
+        }
+
+    private:
+        std::vector<uint32_t> _rowids;
+>>>>>>> 8c1ee3ec19a... [Enhancement][RB-2244] Fold the delete vector into the ANN search filter instead of the scan range (#72063)
     };
 
     // L2 and cosine disagree on this data: row 6 is cosine-best (1.0) but l2-worst; row 7 ~0.707.
@@ -2260,6 +2370,16 @@ protected:
         seg_opts.enable_predicate_col_late_materialize = pred_col_late_mat;
         seg_opts.pred_tree = std::move(pred_tree);
         seg_opts.delete_predicates = cfg.delete_predicates;
+<<<<<<< HEAD
+=======
+        if (!cfg.deleted_rowids.empty()) {
+            seg_opts.is_primary_keys = true;
+            seg_opts.version = 1;
+            seg_opts.delvec_loader = std::make_shared<FixedDelvecLoader>(cfg.deleted_rowids);
+        }
+        seg_opts.enable_gin_filter = cfg.tag_gin_index;
+        seg_opts.rowid_range_option = cfg.rowid_range;
+>>>>>>> 8c1ee3ec19a... [Enhancement][RB-2244] Fold the delete vector into the ANN search filter instead of the scan range (#72063)
 
         // Activate a global dictionary on the tag column (cid 3) when requested, so _rewrite_predicates
         // rewrites a delete predicate on tag into a global-dict-code (INT) predicate. The maps must outlive
@@ -2362,6 +2482,12 @@ protected:
         result->raw_rows_read = static_cast<int64_t>(stats.raw_rows_read);
         result->del_pruned = stats.rows_del_predicate_zone_map_pruned;
         result->del_filtered = stats.rows_del_filtered;
+<<<<<<< HEAD
+=======
+        result->gin_filtered = stats.rows_gin_filtered;
+        result->bitmap_filtered = stats.rows_bitmap_index_filtered;
+        result->del_vec_filtered = stats.rows_del_vec_filtered;
+>>>>>>> 8c1ee3ec19a... [Enhancement][RB-2244] Fold the delete vector into the ANN search filter instead of the scan range (#72063)
     }
 };
 
@@ -2432,6 +2558,78 @@ TEST_F(VectorResidualPrefilterTest, delete_preapplied_short_circuit_bounds_topk)
     run_residual_case(PredicateTree{}, /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
     EXPECT_EQ(res.ids, (std::vector<int64_t>{4, 5, 6})) << "rescan must bound to the k nearest live rows";
     EXPECT_EQ(res.search_ns, 0) << "sparse-ratio gate should have short-circuited the search";
+}
+
+// Primary-key delete vector on a segment answered by its own index search: the delete vector goes into the
+// search filter instead of the scan range. vecs[i] = {i,0,0,0}, query [0,0,0,0] -> dist = i^2, k = 3.
+TEST_F(VectorResidualPrefilterTest, delete_vector_excluded_from_ann_topk) {
+    // The two nearest rows are deleted: the top-3 is the three nearest live rows, not {0,1,2} minus deletes.
+    ResidualCaseConfig cfg;
+    cfg.min_filter_col = 0;
+    cfg.deleted_rowids = {0, 1};
+    ResidualCaseResult res;
+    run_residual_case(PredicateTree{}, /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{2, 3, 4}));
+    EXPECT_EQ(res.distances, (std::vector<float>{4.f, 9.f, 16.f}));
+    EXPECT_EQ(res.del_vec_filtered, 2);
+}
+
+TEST_F(VectorResidualPrefilterTest, delete_vector_with_residual_predicate) {
+    // filter_col >= 4 matches {4..7}; row 4 is deleted, so the residual runs over live rows only and the
+    // top-3 is {5,6,7}.
+    std::unique_ptr<ColumnPredicate> pred;
+    ResidualCaseConfig cfg;
+    cfg.deleted_rowids = {4};
+    ResidualCaseResult res;
+    run_residual_case(make_ge4_tree(pred), /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{5, 6, 7}));
+    EXPECT_EQ(res.del_vec_filtered, 1);
+}
+
+TEST_F(VectorResidualPrefilterTest, delete_vector_removes_every_residual_match) {
+    // Every row matching filter_col >= 4 is deleted: nothing to search, nothing returned.
+    std::unique_ptr<ColumnPredicate> pred;
+    ResidualCaseConfig cfg;
+    cfg.deleted_rowids = {4, 5, 6, 7};
+    ResidualCaseResult res;
+    run_residual_case(make_ge4_tree(pred), /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_TRUE(res.ids.empty());
+}
+
+TEST_F(VectorResidualPrefilterTest, delete_vector_short_circuit_rescans_live_rows) {
+    // Only rows {5,6,7} survive: no more than k, so the vector stage scores them exactly instead of searching.
+    ResidualCaseConfig cfg;
+    cfg.min_filter_col = 0;
+    cfg.deleted_rowids = {0, 1, 2, 3, 4};
+    ResidualCaseResult res;
+    run_residual_case(PredicateTree{}, /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{5, 6, 7}));
+    EXPECT_EQ(res.search_ns, 0) << "three live rows must be scored exactly, not searched";
+}
+
+TEST_F(VectorResidualPrefilterTest, delete_vector_range_search) {
+    // dist = i^2 <= 9 keeps {0,1,2,3}; row 1 is deleted.
+    ResidualCaseConfig cfg;
+    cfg.min_filter_col = 0;
+    cfg.vector_range = 9.0;
+    cfg.deleted_rowids = {1};
+    ResidualCaseResult res;
+    run_residual_case(PredicateTree{}, /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{0, 2, 3}));
+    EXPECT_EQ(res.distances, (std::vector<float>{0.f, 4.f, 9.f}));
+}
+
+TEST_F(VectorResidualPrefilterTest, delete_vector_brute_force_fallback) {
+    // No .vi: brute force reads every row of the scan range, so the delete vector is applied to it first. It
+    // returns every live row with its distance (the TopN above the scan cuts k), and never a deleted one.
+    ResidualCaseConfig cfg;
+    cfg.min_filter_col = 0;
+    cfg.build_vi = false;
+    cfg.deleted_rowids = {0, 1};
+    ResidualCaseResult res;
+    run_residual_case(PredicateTree{}, /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{2, 3, 4, 5, 6, 7}));
+    EXPECT_EQ(res.del_vec_filtered, 2);
 }
 
 TEST_F(VectorResidualPrefilterTest, delete_on_global_dict_column_preapplied) {

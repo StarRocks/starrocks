@@ -43,6 +43,7 @@ ADD_BE_LIB(StoragePrimitive
     projection_iterator.cpp
     olap_scan_keys.cpp
     range.cpp
+    roaring2range.cpp
     predicate_parser.cpp
     primary_key_encoder.cpp
     runtime_filter_predicate.cpp
