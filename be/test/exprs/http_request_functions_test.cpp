@@ -1273,6 +1273,37 @@ TEST_F(HttpRequestFunctionsTest, isValidJson_InvalidCases) {
     EXPECT_FALSE(is_valid_json("\"string\""));
 }
 
+// A body that merely starts like JSON must not be treated as JSON
+TEST_F(HttpRequestFunctionsTest, isValidJsonMalformedTest) {
+    EXPECT_FALSE(is_valid_json("{\"a\": }"));
+    EXPECT_FALSE(is_valid_json("{\"a\": 1"));
+    EXPECT_FALSE(is_valid_json("[1,,2]"));
+    EXPECT_FALSE(is_valid_json("{\"a\": 1} trailing garbage"));
+    EXPECT_FALSE(is_valid_json("{} {}"));
+    EXPECT_FALSE(is_valid_json("{\"x\": 1}, \"status\": 999"));
+}
+
+// Integers beyond 64 bits are valid JSON and are accepted by the JSON type, so such a body stays JSON
+TEST_F(HttpRequestFunctionsTest, isValidJsonBigIntegerTest) {
+    EXPECT_TRUE(is_valid_json("{\"id\": 18446744073709551616, \"ok\": true}"));
+    EXPECT_TRUE(is_valid_json("[-9223372036854775809, 123456789012345678901234567890]"));
+    EXPECT_EQ(R"({"status": 200, "body": {"id": 18446744073709551616, "ok": true}})",
+              build_json_response(200, "{\"id\": 18446744073709551616, \"ok\": true}"));
+}
+
+// A malformed JSON body is returned as an escaped string, so the result stays valid JSON
+TEST_F(HttpRequestFunctionsTest, buildJsonResponseMalformedJsonBodyTest) {
+    EXPECT_EQ(R"({"status": 200, "body": "{\"a\": }"})", build_json_response(200, "{\"a\": }"));
+    EXPECT_EQ(R"({"status": 200, "body": "{\"a\": 1} trailing garbage"})",
+              build_json_response(200, "{\"a\": 1} trailing garbage"));
+}
+
+// The response body cannot add sibling keys next to "status" and "body"
+TEST_F(HttpRequestFunctionsTest, buildJsonResponseCannotInjectKeysTest) {
+    std::string result = build_json_response(200, "{\"x\": 1}, \"status\": 999, \"injected\": true");
+    EXPECT_EQ(R"({"status": 200, "body": "{\"x\": 1}, \"status\": 999, \"injected\": true"})", result);
+}
+
 //=============================================================================
 // build_json_response() Tests
 //=============================================================================
