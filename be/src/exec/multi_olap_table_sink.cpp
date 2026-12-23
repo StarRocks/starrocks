@@ -33,13 +33,9 @@ Status MultiOlapTableSink::init(const TDataSink& sink, RuntimeState* state) {
 
 Status MultiOlapTableSink::prepare(RuntimeState* state) {
     for (auto& sink : _sinks) {
-<<<<<<< HEAD:be/src/exec/multi_olap_table_sink.cpp
-=======
         if (sink != _sinks.front()) {
             sink->set_first_sink(_sinks.front().get());
         }
-        sink->set_update_immutable_partitions_inline();
->>>>>>> 7a39778 ([BugFix] Send the rows the first sink validated to every sink of a double write (#87999)):be/src/data_sink/tablet/multi_olap_table_sink.cpp
         RETURN_IF_ERROR(sink->prepare(state));
     }
     return Status::OK();

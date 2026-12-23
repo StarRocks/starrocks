@@ -54,17 +54,9 @@ size_t first_nul_offset(const Slice& value);
 bool has_bytes_after_nul(const Slice& value);
 
 // Returns a new column with every value of `column`, a CHAR column (nullable or not), cut at its first NUL: the value
-<<<<<<< HEAD:be/src/exec/tablet_sink.h
-// every reader of a CHAR column returns. With `check_bytes_after_nul`, exactly the values for which
-// has_bytes_after_nul() holds are left whole instead, NULL rows included. The load rejects such a value only in a cell
-// that _validate_data checks: not a NULL cell, and not a row that another check already failed. Returns `column`
-// itself when no value holds a NUL. Never changes `column`. Defined in tablet_sink.cpp, where the caller is.
-ColumnPtr cut_char_values_at_nul(const ColumnPtr& column, bool check_bytes_after_nul = false);
-=======
 // every reader of a CHAR column returns. Returns `column` itself when no value holds a NUL. Never changes `column`.
-// Defined in olap_table_sink.cpp, where the callers are.
+// Defined in tablet_sink.cpp, where the callers are.
 ColumnPtr cut_char_values_at_nul(const ColumnPtr& column);
->>>>>>> 7a39778 ([BugFix] Send the rows the first sink validated to every sink of a double write (#87999)):be/src/data_sink/tablet/olap_table_sink.h
 
 // Write data to Olap Table.
 // When OlapTableSink::open() called, there will be a consumer thread running in the background.
@@ -127,14 +119,6 @@ public:
 
     const PLoadChannelProfileConfig& load_channel_profile_config() const { return _load_channel_profile_config; }
 
-<<<<<<< HEAD:be/src/exec/tablet_sink.h
-=======
-    // A double write sends a chunk to each of its sinks in turn, and after an EAgain sends it to all of them again,
-    // from the pipeline poller when it is the last chunk. A sink that saw no part of the chunk yet would then ask FE
-    // on the poller. So the sinks of a double write ask FE for the partitions reported full on the sending thread, and
-    // only once, as every sink did before, and return EAgain only to create a partition.
-    void set_update_immutable_partitions_inline() { _update_immutable_partitions_inline = true; }
-
     // A double write sends a chunk to each of its sinks in turn. The sinks after the first send the rows of the first:
     // they take the chunk it converted and validated, and the rows it loads, instead of checking the chunk again. They
     // find partitions by the CHAR values it routed by, which it keeps for them when its padding replaces them, and
@@ -144,11 +128,6 @@ public:
         first->_keeps_routed_char_columns = true;
     }
 
-    // close() came with a failure while a partition request ran, and the channels are not cancelled yet: a later
-    // try_close() cancels them once the request is done.
-    bool is_close_deferred() const { return !_close_status_after_request.ok() && !_close_wait_done; }
-
->>>>>>> 7a39778 ([BugFix] Send the rows the first sink validated to every sink of a double write (#87999)):be/src/data_sink/tablet/olap_table_sink.h
 private:
     void _prepare_profile(RuntimeState* state);
 
@@ -326,21 +305,12 @@ private:
     // bucket size for automatic bucket
     int64_t _automatic_bucket_size = 0;
     std::set<int64_t> _immutable_partition_ids;
-<<<<<<< HEAD:be/src/exec/tablet_sink.h
-=======
-    // The partitions whose update the pool had no room for: the next fresh send asks FE for them again.
-    std::set<int64_t> _immutable_partition_ids_to_update;
-    // The update of the partitions writers reported full.
-    std::atomic<bool> _is_immutable_partition_update_running = false;
-    Status _immutable_partition_update_status;
-    bool _update_immutable_partitions_inline = false;
     // Set on the sinks after the first of a double write: see set_first_sink().
     const OlapTableSink* _first_sink = nullptr;
     // Set on the first sink of a double write: the CHAR columns of the last chunk as it routed them, which its padding
     // replaced (see set_first_sink()).
     bool _keeps_routed_char_columns = false;
     std::vector<std::pair<SlotId, ColumnPtr>> _routed_char_columns;
->>>>>>> 7a39778 ([BugFix] Send the rows the first sink validated to every sink of a double write (#87999)):be/src/data_sink/tablet/olap_table_sink.h
     RuntimeState* _state = nullptr;
 
     PLoadChannelProfileConfig _load_channel_profile_config;

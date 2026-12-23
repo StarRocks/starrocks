@@ -23,11 +23,7 @@ using ::testing::Return;
 using ::testing::AtLeast;
 using ::testing::DoAll;
 using ::testing::SetArgPointee;
-<<<<<<< HEAD:be/test/exec/multi_olap_table_sink_test.cpp
-=======
 using ::testing::InSequence;
-using ::testing::Invoke;
->>>>>>> 7a39778 ([BugFix] Send the rows the first sink validated to every sink of a double write (#87999)):be/test/data_sink/tablet/multi_olap_table_sink_test.cpp
 
 namespace starrocks {
 
@@ -87,23 +83,6 @@ TEST_F(MultiOlapTableSinkTest, PreparationSuccess) {
     EXPECT_TRUE(multi_sink->prepare(&state).ok());
 }
 
-<<<<<<< HEAD:be/test/exec/multi_olap_table_sink_test.cpp
-=======
-// The operator sends a deferred chunk again to every sink, from the pipeline poller when it is the last chunk, so no
-// sink defers a chunk to update immutable partitions.
-TEST_F(MultiOlapTableSinkTest, EverySinkUpdatesImmutablePartitionsInline) {
-    addMockSinks(3);
-    for (int i = 0; i < 3; ++i) {
-        EXPECT_CALL(*(static_cast<MockOlapTableSink*>(multi_sink->get_olap_table_sink(i).get())), prepare(_))
-                .WillOnce(Return(Status::OK()));
-    }
-
-    ASSERT_TRUE(multi_sink->prepare(&state).ok());
-    EXPECT_TRUE(multi_sink->get_olap_table_sink(0)->_update_immutable_partitions_inline);
-    EXPECT_TRUE(multi_sink->get_olap_table_sink(1)->_update_immutable_partitions_inline);
-    EXPECT_TRUE(multi_sink->get_olap_table_sink(2)->_update_immutable_partitions_inline);
-}
-
 // The sinks after the first send the rows of the first sink, which validates them once.
 TEST_F(MultiOlapTableSinkTest, LaterSinksTakeTheRowsOfTheFirst) {
     addMockSinks(3);
@@ -139,7 +118,6 @@ TEST_F(MultiOlapTableSinkTest, LaterSinksSeeAChunkOnlyAfterTheFirstTookIt) {
     EXPECT_TRUE(multi_sink->send_chunk_nonblocking(&state, &chunk).ok());
 }
 
->>>>>>> 7a39778 ([BugFix] Send the rows the first sink validated to every sink of a double write (#87999)):be/test/data_sink/tablet/multi_olap_table_sink_test.cpp
 TEST_F(MultiOlapTableSinkTest, OpenSuccess) {
     addMockSinks(1);
     EXPECT_CALL(*(static_cast<MockOlapTableSink*>(multi_sink->get_olap_table_sink(0).get())), open(_))
