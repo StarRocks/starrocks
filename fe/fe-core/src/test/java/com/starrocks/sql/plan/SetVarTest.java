@@ -16,6 +16,9 @@ package com.starrocks.sql.plan;
 
 import com.google.common.collect.Maps;
 import com.starrocks.common.Config;
+import com.starrocks.common.Pair;
+import com.starrocks.common.Status;
+import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.DDLStmtExecutor;
 import com.starrocks.qe.SessionVariable;
@@ -24,10 +27,15 @@ import com.starrocks.qe.StmtExecutor;
 import com.starrocks.qe.VariableMgr;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
+import com.starrocks.sql.PrepareStmtPlanner;
+import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.DmlStmt;
+import com.starrocks.sql.ast.ExecuteStmt;
 import com.starrocks.sql.ast.HintNode;
 import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.parser.SqlParser;
+import com.starrocks.thrift.TResultBatch;
 import com.starrocks.warehouse.DefaultWarehouse;
 import mockit.Mock;
 import mockit.MockUp;
@@ -40,8 +48,14 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.lang.reflect.Field;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -49,6 +63,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class SetVarTest extends PlanTestBase {
+    // The values of @total and @next that each EXECUTE is planned with.
+    private static final List<String> PLANNED_VARIABLES = new ArrayList<>();
 
     @BeforeAll
     public static void beforeAll() throws Exception {
@@ -176,6 +192,55 @@ public class SetVarTest extends PlanTestBase {
         executor.processQueryScopeHint();
         assertTrue(starRocksAssert.getCtx().getUserVariables().containsKey("aHint"));
         assertTrue(starRocksAssert.getCtx().getUserVariables().containsKey("bHint"));
+    }
+
+    @Test
+    public void testEachExecuteComputesUserVariableHints() throws Exception {
+        ConnectContext ctx = starRocksAssert.getCtx();
+        PLANNED_VARIABLES.clear();
+        AtomicInteger subqueryResult = new AtomicInteger();
+        new MockUp<StmtExecutor>() {
+            @Mock
+            public Pair<List<TResultBatch>, Status> executeStmtWithExecPlan(ConnectContext context, ExecPlan plan) {
+                String value = String.valueOf(subqueryResult.get());
+                byte[] row = ((char) value.length() + value).getBytes(StandardCharsets.UTF_8);
+                return Pair.create(List.of(new TResultBatch(List.of(ByteBuffer.wrap(row)), false, 0)), new Status());
+            }
+        };
+        new MockUp<PrepareStmtPlanner>() {
+            @Mock
+            public static ExecPlan plan(ExecuteStmt executeStmt, StatementBase stmt, ConnectContext session) {
+                PLANNED_VARIABLES.add(userVariable(session, "total") + " " + userVariable(session, "next"));
+                // Nothing after planning is under test.
+                throw new SemanticException("planned");
+            }
+        };
+
+        execute(ctx, "PREPARE stmt_variable FROM 'select /*+ SET_USER_VARIABLE(@total = (select count(*) from t0), " +
+                "@next = @total + 1) */ @total, @next'");
+        assertFalse(ctx.getState().isError(), ctx.getState().getErrorMessage());
+        Set<String> hints = new HashSet<>();
+        for (int count : new int[] {1, 9, 20}) {
+            subqueryResult.set(count);
+            execute(ctx, "EXECUTE stmt_variable");
+            assertFalse(ctx.getUserVariables().containsKey("total"));
+            hints.add(ctx.getPreparedStmt("stmt_variable").getStmt().getInnerStmt().getAllQueryScopeHints()
+                    .get(0).getValue().toString());
+        }
+        ctx.removePreparedStmt("stmt_variable");
+        assertEquals(List.of("1 2", "9 10", "20 21"), PLANNED_VARIABLES);
+        assertEquals(1, hints.size(), "An EXECUTE must leave no trace in the prepared statement: " + hints);
+    }
+
+    private static String userVariable(ConnectContext ctx, String name) {
+        return ((LiteralExpr) ctx.getUserVariables().get(name).getEvaluatedExpression()).getStringValue();
+    }
+
+    private static void execute(ConnectContext ctx, String sql) throws Exception {
+        ctx.getState().reset();
+        ctx.setQueryId(UUIDUtil.genUUID());
+        ctx.setExecutionId(UUIDUtil.toTUniqueId(ctx.getQueryId()));
+        new StmtExecutor(ctx, SqlParser.parse(sql, ctx.getSessionVariable()).get(0)).execute();
     }
 
     @Test
