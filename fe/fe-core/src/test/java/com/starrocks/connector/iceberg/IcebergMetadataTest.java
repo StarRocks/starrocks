@@ -182,6 +182,7 @@ import mockit.Mocked;
 import mockit.Verifications;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.BaseTransaction;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.DataOperations;
@@ -2136,6 +2137,101 @@ public class IcebergMetadataTest extends TableTestBase {
                         Lists.newArrayList(appendCommitInfo(mockedNativeTableJ, "ts_month=2022-01")), null));
 
         Assertions.assertEquals(notificationsOf("iceberg_db", "iceberg_table"), told);
+    }
+
+    @Test
+    public void testFinishSinkKeepsTheFilesOfACommitThatLandedButLostItsResponse() throws IOException {
+        // The catalog applied the commit, then the connection reset while the response was read: Iceberg reports a
+        // plain RESTException, not CommitStateUnknownException, and the new snapshot references the BE's file
+        TestTables.TestTable table = TestTables.tableWithCommitSucceedButThrowing(tableDir, "tj",
+                new RESTException("Failed to convert HTTP response body to string"));
+        TSinkCommitInfo commitInfo = appendCommitInfo(table, "ts_month=2022-01");
+        File written = writtenFile(commitInfo);
+        List<String> told = recordOtherFeNotifications();
+
+        StarRocksConnectorException exception = finishSinkFails(table, commitInfo);
+
+        table.refresh();
+        Assertions.assertAll(
+                () -> Assertions.assertNotNull(table.currentSnapshot(), "the commit landed"),
+                () -> Assertions.assertTrue(written.exists(), "a file of the committed snapshot was deleted"),
+                () -> Assertions.assertTrue(exception.getCause() instanceof CommitStateUnknownException,
+                        String.valueOf(exception.getCause())),
+                () -> Assertions.assertEquals(notificationsOf("iceberg_db", "iceberg_table"), told));
+    }
+
+    @Test
+    public void testFinishSinkDeletesTheFilesWhenTheCatalogRefusesTheCommit() throws IOException {
+        // Every attempt is refused with CommitFailedException: nothing landed, so the BE's file is not needed
+        TestTables.TestTable table = TestTables.load(tableDir, "tj");
+        ((TestTables.TestTableOperations) table.operations()).failCommits(Integer.MAX_VALUE);
+        TSinkCommitInfo commitInfo = appendCommitInfo(table, "ts_month=2022-01");
+        File written = writtenFile(commitInfo);
+
+        StarRocksConnectorException exception = finishSinkFails(table, commitInfo);
+
+        table.refresh();
+        Assertions.assertAll(
+                () -> Assertions.assertNull(table.currentSnapshot(), "nothing was committed"),
+                () -> Assertions.assertFalse(written.exists(), "the refused commit left its file behind"),
+                () -> Assertions.assertTrue(exception.getMessage().contains("Injected failure"), exception.getMessage()));
+    }
+
+    @Test
+    public void testFinishSinkDeletesTheFilesWhenAnUpgradeToV3DuringThePublishRefusesThem() throws Exception {
+        // Staged against format-version-2 metadata; another engine upgrades the table to v3 just before the publish.
+        // Replaying the staged RowDelta on the refreshed table, Iceberg refuses the Parquet position delete before
+        // anything reaches the catalog: a definite failure, so the file goes and the upgrade is explained.
+        String name = "ta_v2_upgraded_during_publish";
+        TestTables.TestTable table = create(SCHEMA_A, SPEC_A, name, 2);
+        table.newFastAppend().appendFile(FILE_A).commit();
+        long snapshotId = table.currentSnapshot().snapshotId();
+        File written = new File(table.location() + "/data/data_bucket=0/delete.parquet");
+        written.getParentFile().mkdirs();
+        Assertions.assertTrue(written.createNewFile());
+        new MockUp<BaseTransaction>() {
+            @Mock
+            public void commitTransaction(Invocation invocation) {
+                TestTables.load(tableDir, name).updateProperties().set(TableProperties.FORMAT_VERSION, "3").commit();
+                invocation.proceed();
+            }
+        };
+
+        StarRocksConnectorException exception = Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> commitPositionDeleteOfFileA(table, table.spec().specId(), "data_bucket=0/", "0"));
+
+        table.refresh();
+        Assertions.assertAll(
+                () -> Assertions.assertTrue(exception.getMessage().contains("was upgraded to a newer format version"),
+                        exception.getMessage()),
+                () -> Assertions.assertFalse(written.exists(), "the refused position delete file was left behind"),
+                () -> Assertions.assertEquals(snapshotId, table.currentSnapshot().snapshotId()));
+    }
+
+    // The file the BE wrote, on local disk at the path the commit info names
+    private static File writtenFile(TSinkCommitInfo commitInfo) throws IOException {
+        File file = new File(commitInfo.getIceberg_data_file().getPath());
+        file.getParentFile().mkdirs();
+        Assertions.assertTrue(file.createNewFile());
+        return file;
+    }
+
+    // finishSink on the table, without a commit queue; it must fail
+    private StarRocksConnectorException finishSinkFails(org.apache.iceberg.Table nativeTable, TSinkCommitInfo commitInfo) {
+        IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
+        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
+                Executors.newSingleThreadExecutor(), null);
+        IcebergTable icebergTable = new IcebergTable(1, "srTableName", CATALOG_NAME, "resource_name", "iceberg_db",
+                "iceberg_table", "", Lists.newArrayList(), nativeTable, Maps.newHashMap());
+        new Expectations(metadata) {
+            {
+                metadata.getTable((ConnectContext) any, anyString, anyString);
+                result = icebergTable;
+                minTimes = 0;
+            }
+        };
+        return Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> metadata.finishSink("iceberg_db", "iceberg_table", Lists.newArrayList(commitInfo), null));
     }
 
     @Test

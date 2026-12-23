@@ -167,6 +167,7 @@ import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.encryption.StarRocksKeyMetadata;
+import org.apache.iceberg.exceptions.CleanableFailure;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NoSuchNamespaceException;
@@ -3632,10 +3633,7 @@ public class IcebergMetadata implements ConnectorMetadata {
             return String.format("Iceberg table %s was changed by another commit after this statement read it, " +
                     "and the change conflicts with this statement: %s. %s", table, e.getMessage(), remedy);
         }
-        // Raised by Iceberg when the commit applies the BE's Parquet position deletes to a table that is now
-        // format version 3 or later: the statement was planned against older, format-version-2 metadata.
-        if (e instanceof IllegalArgumentException && e.getMessage() != null
-                && e.getMessage().startsWith("Must use DVs for position deletes")) {
+        if (isPositionDeletesOnV3Refusal(e)) {
             return String.format("Iceberg table %s was upgraded to a newer format version after this statement " +
                     "was planned against its format-version-2 metadata, so the position delete files it wrote " +
                     "are no longer accepted (%s). %s", table, e.getMessage(), remedy);
@@ -3643,6 +3641,44 @@ public class IcebergMetadata implements ConnectorMetadata {
         return e.getMessage();
     }
 
+<<<<<<< HEAD
+=======
+    // Raised by Iceberg when it applies the BE's Parquet position deletes to a table that is now format version 3
+    // or later (the statement was planned against format-version-2 metadata): while staging, or while replaying the
+    // staged update on a refreshed table inside commitTransaction(), in both cases before the catalog is called.
+    private static boolean isPositionDeletesOnV3Refusal(Exception e) {
+        return e instanceof IllegalArgumentException && e.getMessage() != null
+                && e.getMessage().startsWith("Must use DVs for position deletes");
+    }
+
+    // Publishing the staged updates. The caller has already run <op>.commit(), so the transaction
+    // carries the new snapshot and the catalog still points at the old metadata -- the window a
+    // competing commit has to land in to produce "Base metadata location is not same".
+    //
+    // This method exists so that window has a name a Byteman rule can target:
+    // iceberg_commit_before_metadata_swap arms AT ENTRY here. The rule used to sit on
+    // commitWithCleanup's entry, which is *before* commitAction.run() and therefore before
+    // anything is staged -- a different race than the one it documented. The alternatives are
+    // both un-compilable-against: a rule on iceberg's own Transaction/BaseTransaction goes
+    // silently dead when the library's signature drifts, and a rule on the synthetic
+    // lambda$...$N that holds these two statements goes silently dead on any edit to this file.
+    // Do not inline it back. See the header of conf/failpoint.btm.
+    private void publishStagedTransaction(Transaction transaction) {
+        try {
+            transaction.commitTransaction();
+        } catch (CommitStateUnknownException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            // Only a refusal proves nothing landed. Anything else, e.g. a lost REST response or a failed post-commit
+            // cleanup, can follow a commit the catalog applied, and commitWithCleanup must then keep the files.
+            if (e instanceof CleanableFailure || isPositionDeletesOnV3Refusal(e)) {
+                throw e;
+            }
+            throw new CommitStateUnknownException(e);
+        }
+    }
+
+>>>>>>> ac2409c59cf... [BugFix][RB-2695] Keep Iceberg data files when a commit may have landed (#74804)
     private void invalidateCacheAfterCommit(String dbName, String tableName) {
         // Invalidate cache after commit
         tables.remove(TableIdentifier.of(dbName, tableName));
