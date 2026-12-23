@@ -276,6 +276,7 @@ Status PartialRuntimeFilterMerger::merge_multi_partitioned_local_bloom_filters()
     }
 
     const auto& num_bloom_filters = _bloom_filter_descriptors.size();
+    const size_t num_builders = _partial_bloom_filter_build_params.size();
 
     // remove empty params that generated in two cases:
     // 1. the corresponding HashJoinProbeOperator is finished in short-circuit style because HashJoinBuildOperator
@@ -310,15 +311,25 @@ Status PartialRuntimeFilterMerger::merge_multi_partitioned_local_bloom_filters()
             desc->set_runtime_filter(nullptr);
             continue;
         }
+        // The merged filter holds one partition per builder, and a probe finds the partition of a row by its
+        // position, from the layout's number of drivers (and instances, for a global filter). A builder that left
+        // no params, or empty ones, would shift every later partition, so the filter would drop rows of the keys in
+        // them. Such a filter passes every row instead. It is null for a type that has no filter passing every
+        // row: a local filter is then not used, and a global one is not sent, as when a builder left no params.
+        const bool has_all_partitions = _partial_bloom_filter_build_params.size() == num_builders &&
+                                        std::ranges::none_of(_partial_bloom_filter_build_params, [i](auto& opt_params) {
+                                            return opt_params[i].value().is_empty;
+                                        });
+        if (!has_all_partitions) {
+            desc->set_runtime_filter(
+                    RuntimeFilterFactory::create_pass_all_filter(_pool, desc->build_expr_type(), desc->join_mode()));
+            continue;
+        }
         auto* rf = desc->runtime_filter();
         for (auto& opt_params : _partial_bloom_filter_build_params) {
             auto& opt_param = opt_params[i];
             DCHECK(opt_param.has_value());
-            auto& param = opt_param.value();
-            if (param.is_empty) {
-                continue;
-            }
-            rf->concat(param.runtime_filter.get());
+            rf->concat(opt_param.value().runtime_filter.get());
         }
     }
     return Status::OK();

@@ -14,10 +14,16 @@
 
 #include <gtest/gtest.h>
 
+#include <optional>
+#include <vector>
+
 #include "base/testutil/assert.h"
 #include "column/fixed_length_column.h"
+#include "exec/pipeline/hashjoin/hash_joiner_fwd.h"
 #include "exec/pipeline/runtime_filter_types.h"
 #include "runtime/runtime_filter.h"
+#include "runtime/runtime_filter_builder.h"
+#include "runtime/runtime_filter_factory.h"
 #include "runtime/runtime_state.h"
 #include "testutil/exprs_test_helper.h"
 
@@ -90,6 +96,37 @@ protected:
         EXPECT_OK(
                 desc->init(&_pool, make_build_desc(has_remote_targets, join_mode, multi_partitioned), &_runtime_state));
         return desc;
+    }
+
+    // The params of one builder of a multi-partitioned filter: its own bloom filter over `num_rows` keys.
+    OpTRuntimeBloomFilterBuildParams partitioned_params(size_t num_rows, bool is_empty = false) {
+        Columns columns{make_key_column(num_rows, 1)};
+        MutableRuntimeFilterPtr filter(
+                RuntimeFilterFactory::create_bloom_filter(nullptr, TYPE_INT, TRuntimeFilterBuildJoinMode::PARTITIONED));
+        filter->get_membership_filter()->init(num_rows);
+        EXPECT_OK(RuntimeFilterBuilder::fill(filter.get(), TYPE_INT, columns, kHashJoinKeyColumnOffset, false));
+        OpTRuntimeBloomFilterBuildParams params;
+        params.emplace_back(RuntimeMembershipFilterBuildParam(true, false, is_empty, std::move(columns),
+                                                              std::move(filter), TYPE_INT_DESC));
+        return params;
+    }
+
+    // Merges a multi-partitioned shuffle-join filter of `builders.size()` builders, where a builder without a value
+    // leaves no params, and returns the merged filter.
+    RuntimeFilter* merge_partitioned(std::vector<std::optional<OpTRuntimeBloomFilterBuildParams>> builders) {
+        auto* desc = make_desc(TRuntimeFilterBuildJoinMode::PARTITIONED, true, true);
+        PartialRuntimeFilterMerger merger(&_pool, kLocalRfLimit, kGlobalRfLimit, kFuncVersion, true);
+        for (size_t i = 0; i < builders.size(); ++i) {
+            merger.incr_builder();
+        }
+        for (size_t i = 0; i < builders.size(); ++i) {
+            auto params = builders[i].has_value() ? std::move(builders[i].value()) : OpTRuntimeBloomFilterBuildParams{};
+            auto merged =
+                    merger.add_partial_filters(i, builders[i].has_value() ? 10 : 0, {}, std::move(params), {desc});
+            EXPECT_TRUE(merged.ok());
+            EXPECT_EQ(i + 1 == builders.size(), merged.value());
+        }
+        return desc->runtime_filter();
     }
 
     ObjectPool _pool;
@@ -177,6 +214,41 @@ TEST_F(PartialRuntimeFilterMergerTest, SkipsLocalFilterOverLimit) {
                                                                           kLocalRfLimit, kGlobalRfLimit));
     ASSERT_TRUE(PartialRuntimeFilterMerger::skips_local_filter_over_limit(false, kFuncVersion, false, local, narrow,
                                                                           1000, kLocalRfLimit, kGlobalRfLimit));
+}
+
+// A multi-partitioned filter has one partition per builder, in builder order.
+TEST_F(PartialRuntimeFilterMergerTest, PartitionedFilterHasOnePartitionPerBuilder) {
+    std::vector<std::optional<OpTRuntimeBloomFilterBuildParams>> builders;
+    for (int i = 0; i < 3; ++i) {
+        builders.emplace_back(partitioned_params(10));
+    }
+    auto* rf = merge_partitioned(std::move(builders));
+    ASSERT_NE(nullptr, rf);
+    ASSERT_EQ(3u, rf->num_hash_partitions());
+    ASSERT_FALSE(rf->is_pass_all());
+}
+
+// A builder that left no params (finished before it built its hash table) would shift the partitions of the
+// builders after it, so the probes would look up rows in the wrong partition and drop them (#87963).
+TEST_F(PartialRuntimeFilterMergerTest, PartitionedFilterWithBuilderWithoutParamsPassesAll) {
+    std::vector<std::optional<OpTRuntimeBloomFilterBuildParams>> builders;
+    builders.emplace_back(partitioned_params(10));
+    builders.emplace_back(std::nullopt);
+    builders.emplace_back(partitioned_params(10));
+    auto* rf = merge_partitioned(std::move(builders));
+    ASSERT_NE(nullptr, rf);
+    ASSERT_EQ(0u, rf->num_hash_partitions());
+    ASSERT_TRUE(rf->is_pass_all());
+}
+
+TEST_F(PartialRuntimeFilterMergerTest, PartitionedFilterWithEmptyParamsPassesAll) {
+    std::vector<std::optional<OpTRuntimeBloomFilterBuildParams>> builders;
+    builders.emplace_back(partitioned_params(10));
+    builders.emplace_back(partitioned_params(10, true));
+    auto* rf = merge_partitioned(std::move(builders));
+    ASSERT_NE(nullptr, rf);
+    ASSERT_EQ(0u, rf->num_hash_partitions());
+    ASSERT_TRUE(rf->is_pass_all());
 }
 
 } // namespace starrocks::pipeline
