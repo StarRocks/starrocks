@@ -229,4 +229,94 @@ TEST_F(StoragePageCacheTest, metrics) {
     }
 }
 
+TEST_F(StoragePageCacheTest, metrics_lifetime_after_destroy) {
+    MetricRegistry registry("test_page_cache");
+
+    // Cycle 1: install metrics, collect, destroy cache + engine, and collect again without UAF.
+    {
+        auto engine = std::make_unique<LRUCacheEngine>();
+        MemCacheOptions opts{.mem_space_size = kNumShards * 1024};
+        ASSERT_OK(engine->init(opts));
+        auto cache = std::make_unique<StoragePageCache>(engine.get());
+        cache->init_metrics(&registry);
+
+        {
+            std::string key("metrics_lifetime_key");
+            auto data = std::make_unique<std::vector<uint8_t>>(128);
+            PageCacheHandle handle;
+            MemCacheWriteOptions write_opts;
+            ASSERT_OK(cache->insert(key, data.get(), write_opts, &handle));
+            data.release();
+            ASSERT_TRUE(cache->lookup(key, &handle));
+        }
+
+        registry.trigger_hook();
+
+        auto* capacity_metric = registry.get_metric("page_cache_capacity");
+        auto* lookup_metric = registry.get_metric("page_cache_lookup_count");
+        auto* hit_metric = registry.get_metric("page_cache_hit_count");
+        auto* insert_metric = registry.get_metric("page_cache_insert_count");
+        auto* insert_evict_metric = registry.get_metric("page_cache_insert_evict_count");
+        auto* release_evict_metric = registry.get_metric("page_cache_release_evict_count");
+        auto* pinned_metric = registry.get_metric("page_cache_pinned_count");
+        ASSERT_NE(capacity_metric, nullptr);
+        ASSERT_NE(lookup_metric, nullptr);
+        ASSERT_NE(hit_metric, nullptr);
+        ASSERT_NE(insert_metric, nullptr);
+        ASSERT_NE(insert_evict_metric, nullptr);
+        ASSERT_NE(release_evict_metric, nullptr);
+        ASSERT_NE(pinned_metric, nullptr);
+
+        ASSERT_EQ(capacity_metric->to_string(), std::to_string(cache->get_capacity()));
+        ASSERT_EQ(lookup_metric->to_string(), "1");
+        ASSERT_EQ(hit_metric->to_string(), "1");
+        ASSERT_EQ(insert_metric->to_string(), "1");
+
+        cache.reset();
+        engine.reset();
+
+        registry.trigger_hook();
+        ASSERT_EQ(capacity_metric->to_string(), "0");
+        ASSERT_EQ(lookup_metric->to_string(), "0");
+        ASSERT_EQ(hit_metric->to_string(), "0");
+        ASSERT_EQ(insert_metric->to_string(), "0");
+        ASSERT_EQ(insert_evict_metric->to_string(), "0");
+        ASSERT_EQ(release_evict_metric->to_string(), "0");
+        ASSERT_EQ(pinned_metric->to_string(), "0");
+    }
+
+    // Cycle 2: overlapping lifetimes - destroying an older cache must not detach the newer active cache.
+    {
+        auto engine1 = std::make_unique<LRUCacheEngine>();
+        MemCacheOptions opts1{.mem_space_size = kNumShards * 1024};
+        ASSERT_OK(engine1->init(opts1));
+        auto cache1 = std::make_unique<StoragePageCache>(engine1.get());
+        cache1->init_metrics(&registry);
+
+        auto engine2 = std::make_unique<LRUCacheEngine>();
+        MemCacheOptions opts2{.mem_space_size = kNumShards * 2048};
+        ASSERT_OK(engine2->init(opts2));
+        auto cache2 = std::make_unique<StoragePageCache>(engine2.get());
+        cache2->init_metrics(&registry);
+
+        const size_t expected_capacity2 = cache2->get_capacity();
+        ASSERT_NE(expected_capacity2, cache1->get_capacity());
+
+        cache1.reset();
+        engine1.reset();
+
+        auto* capacity_metric = registry.get_metric("page_cache_capacity");
+        ASSERT_NE(capacity_metric, nullptr);
+
+        registry.trigger_hook();
+        ASSERT_EQ(capacity_metric->to_string(), std::to_string(expected_capacity2));
+
+        cache2.reset();
+        engine2.reset();
+
+        registry.trigger_hook();
+        ASSERT_EQ(capacity_metric->to_string(), "0");
+    }
+}
+
 } // namespace starrocks

@@ -34,6 +34,7 @@
 
 #pragma once
 
+#include <mutex>
 #include <string>
 #include <utility>
 
@@ -60,6 +61,7 @@ public:
     static PageCacheMetrics* instance();
 
     void install(MetricRegistry* registry, StoragePageCache* cache);
+    void detach(const StoragePageCache* cache);
 
     METRIC_DEFINE_UINT_GAUGE(page_cache_lookup_count, MetricUnit::OPERATIONS);
     METRIC_DEFINE_UINT_GAUGE(page_cache_hit_count, MetricUnit::OPERATIONS);
@@ -81,6 +83,8 @@ private:
     void _update_capacity();
     void _update_pinned_count();
 
+    std::mutex _install_mutex;
+    mutable std::mutex _cache_mutex;
     MetricRegistry* _registry = nullptr;
     StoragePageCache* _cache = nullptr;
 };
@@ -90,7 +94,7 @@ private:
 class StoragePageCache {
 public:
     StoragePageCache() = default;
-    virtual ~StoragePageCache() = default;
+    virtual ~StoragePageCache();
 
     void init_metrics(MetricRegistry* metrics = nullptr);
 
@@ -155,6 +159,7 @@ public:
 private:
     LocalMemCacheEngine* _cache = nullptr;
     std::atomic<bool> _initialized = false;
+    bool _metrics_registered = false;
 };
 
 // A handle for StoragePageCache entry. This class make it easy to handle
