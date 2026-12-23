@@ -720,8 +720,9 @@ struct TDeltaLakePartitionValue {
 struct TDeltaLakeColumnStats {
     1: optional string name
     2: optional i64 null_count
-    // Bounds as text: integers and decimals in plain notation, dates as yyyy-MM-dd, and strings
-    // truncated to at most 32 characters (a max bound that needs truncation is left out).
+    // Bounds as text: integers in plain notation, decimals as java.math.BigDecimal parses them (very
+    // small values use an exponent), dates as yyyy-MM-dd, and strings truncated to at most 32
+    // characters (a max bound that needs truncation is left out).
     3: optional string min_value
     4: optional string max_value
 }

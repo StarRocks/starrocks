@@ -14,6 +14,8 @@
 
 #include "exec/data_sinks/delta_lake_table_sink_pipeline_builder.h"
 
+#include <algorithm>
+
 #include "connector/delta_lake/delta_lake_chunk_sink.h"
 #include "data_sink/external/delta_lake_table_sink.h"
 #include "exec/pipeline/fragment_context.h"
@@ -42,6 +44,16 @@ Status decompose_delta_lake_table_sink_to_pipeline(const DeltaLakeTableSink& sin
     const auto num_data_columns = t_sink.data_column_names.size();
     if (output_exprs.size() != num_data_columns + t_sink.partition_column_names.size()) {
         return Status::InvalidArgument("Delta Lake sink output expressions do not match its columns");
+    }
+    // Checked here so that a bad plan fails the fragment; the operator factory cannot return an error.
+    if (t_sink.location.empty()) {
+        return Status::InvalidArgument("Delta Lake sink has no table location");
+    }
+    for (const auto& name : t_sink.stats_column_names) {
+        if (std::find(t_sink.data_column_names.begin(), t_sink.data_column_names.end(), name) ==
+            t_sink.data_column_names.end()) {
+            return Status::InvalidArgument("Delta Lake statistics column " + name + " is not a data column");
+        }
     }
     std::vector<TExpr> data_exprs(output_exprs.begin(), output_exprs.begin() + num_data_columns);
     std::vector<TExpr> partition_exprs(output_exprs.begin() + num_data_columns, output_exprs.end());

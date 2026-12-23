@@ -17,7 +17,6 @@
 
 #include "base/testutil/assert.h"
 #include "connector/delta_lake/delta_lake_chunk_sink.h"
-#include "data_sink/external/iceberg_table_sink.h"
 #include "exec/data_sinks/delta_lake_table_sink_pipeline_builder.h"
 #include "exec/exec_env.h"
 #include "exec/pipeline/empty_set_operator.h"
@@ -172,6 +171,36 @@ TEST_F(DeltaLakeTableSinkTest, DecomposePartitionedSplitsDataAndPartitionExpress
     EXPECT_EQ(1, sink_ctx->partition_column_evaluators.size());
     ASSERT_EQ(1, sink_ctx->partition_column_names.size());
     EXPECT_EQ("p1", sink_ctx->partition_column_names[0]);
+}
+
+TEST_F(DeltaLakeTableSinkTest, DecomposeRejectsBadSinkFieldsBeforeAddingAPipeline) {
+    std::vector<TExpr> exprs{int_literal_expr(1)};
+    TDeltaLakeTableSink no_location;
+    no_location.__set_data_column_names({"c1"});
+    auto st = decompose(no_location, exprs);
+    EXPECT_TRUE(st.is_invalid_argument()) << st.to_string();
+
+    TDeltaLakeTableSink unknown_stats_column;
+    unknown_stats_column.__set_location("s3://bucket/table");
+    unknown_stats_column.__set_data_column_names({"c1"});
+    unknown_stats_column.__set_stats_column_names({"c1", "c2"});
+    st = decompose(unknown_stats_column, exprs);
+    EXPECT_TRUE(st.is_invalid_argument()) << st.to_string();
+}
+
+TEST_F(DeltaLakeTableSinkTest, TheSinkContextCanCreateASink) {
+    TDeltaLakeTableSink t_sink;
+    t_sink.__set_location("/tmp/delta_lake_table_sink_test");
+    t_sink.__set_data_column_names({"c1"});
+    t_sink.__set_stats_column_names({"c1"});
+    t_sink.__set_compression_type(TCompressionType::NO_COMPRESSION);
+    std::vector<TExpr> exprs{int_literal_expr(1)};
+    ASSERT_OK(decompose(t_sink, exprs));
+
+    auto* sink_ctx = delta_lake_sink_context(const_cast<pipeline::Pipeline*>(_context->last_pipeline()));
+    ASSERT_NE(sink_ctx, nullptr);
+    std::shared_ptr<connector::DeltaLakeChunkSinkContext> ctx(sink_ctx, [](auto*) {});
+    ASSERT_OK(connector::DeltaLakeChunkSinkProvider(ctx).create_sink(0).status());
 }
 
 TEST_F(DeltaLakeTableSinkTest, SinkLifecycle) {

@@ -24,9 +24,11 @@
 #include "column/column_helper.h"
 #include "connector/common/partition_chunk_writer.h"
 #include "connector/common/utils.h"
+#include "formats/column_evaluator.h"
 #include "formats/file_writer.h"
 #include "formats/io/async_flush_output_stream.h"
 #include "formats/utils.h"
+#include "gen_cpp/Exprs_types.h"
 #include "runtime/runtime_state.h"
 #include "types/date_value.h"
 #include "types/timestamp_value.h"
@@ -179,7 +181,15 @@ TEST_F(DeltaLakeChunkSinkTest, AddSendsRowsToThePartitionWriter) {
         EXPECT_FALSE(sink->add(chunk_of({std::string("a")})).ok());
         EXPECT_EQ(1, paths.size());
     }
-    // An empty chunk of a partitioned table writes nothing.
+    // An empty chunk writes nothing, so no empty file is committed.
+    {
+        auto sink = make_sink({}, {}, {});
+        std::vector<std::string> paths;
+        fail_create(&paths);
+        EXPECT_OK(sink->add(chunk_of({})));
+        EXPECT_TRUE(paths.empty());
+    }
+    // An empty chunk of a partitioned table writes nothing either.
     {
         auto sink = make_sink({"k"}, {TYPE_VARCHAR_DESC}, {});
         std::vector<std::string> paths;
@@ -397,6 +407,61 @@ TEST_F(DeltaLakeChunkSinkTest, ProviderRejectsUnknownStatsColumn) {
 
     ctx->stats_column_names = {"id", "part"};
     EXPECT_FALSE(DeltaLakeChunkSinkProvider(ctx).create_sink(0).ok());
+}
+
+TExpr int_literal_expr(int64_t value) {
+    TTypeNode type_node;
+    type_node.__set_type(TTypeNodeType::SCALAR);
+    TScalarType scalar_type;
+    scalar_type.__set_type(TPrimitiveType::BIGINT);
+    type_node.__set_scalar_type(scalar_type);
+    TTypeDesc type_desc;
+    type_desc.__set_types({type_node});
+
+    TIntLiteral literal;
+    literal.__set_value(value);
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::INT_LITERAL);
+    node.__set_type(type_desc);
+    node.__set_num_children(0);
+    node.__set_int_literal(literal);
+    node.__set_is_nullable(false);
+
+    TExpr expr;
+    expr.__set_nodes({node});
+    return expr;
+}
+
+// The pipeline builder hands over expression evaluators that nothing has initialized yet.
+TEST_F(DeltaLakeChunkSinkTest, ProviderTakesStatsTypesFromUninitializedExpressions) {
+    auto ctx = std::make_shared<DeltaLakeChunkSinkContext>();
+    ctx->path = std::string(kRoot) + "/";
+    ctx->data_column_names = {"id"};
+    ctx->data_column_evaluators = ColumnExprEvaluator::from_exprs({int_literal_expr(1)}, &_runtime_state);
+    ctx->stats_column_names = {"id"};
+    ctx->compression_type = TCompressionType::NO_COMPRESSION;
+    ctx->runtime_state = &_runtime_state;
+
+    ASSIGN_OR_ABORT(auto sink, DeltaLakeChunkSinkProvider(ctx).create_sink(0));
+    auto* delta_sink = static_cast<DeltaLakeChunkSink*>(sink.get());
+    ASSERT_EQ(1, delta_sink->_stats_column_types.size());
+    EXPECT_EQ(TYPE_BIGINT, delta_sink->_stats_column_types.at("id").type);
+}
+
+TEST_F(DeltaLakeChunkSinkTest, PartitionValueRejectsInvalidUtf8) {
+    const std::string invalid(
+            "\xFF"
+            "A",
+            2);
+    EXPECT_FALSE(DeltaLakeSinkUtils::partition_value(TYPE_VARCHAR_DESC,
+                                                     single_value_column(TYPE_VARCHAR_DESC, Datum(Slice(invalid))), 0)
+                         .ok());
+
+    auto sink = make_sink({"k"}, {TYPE_VARCHAR_DESC}, {});
+    auto column = single_value_column(TYPE_VARCHAR_DESC, Datum(Slice(invalid)));
+    auto st = sink->resolve_partition(Columns{column}, 0).status();
+    EXPECT_TRUE(st.is_invalid_argument()) << st.to_string();
+    EXPECT_NE(std::string::npos, st.to_string().find("partition column k")) << st.to_string();
 }
 
 } // namespace

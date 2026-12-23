@@ -82,6 +82,10 @@ public:
     static bool same_partition_as_first_row(const Columns& columns, size_t num_rows);
 
 private:
+    // The partition directory of a row. Fills `values` with its partition values unless it is null.
+    StatusOr<std::string> partition_dir_of(const Columns& columns, size_t row,
+                                           std::vector<TDeltaLakePartitionValue>* values) const;
+
     const std::string _root_path;
     // Columns whose statistics are reported, with the types they were written with.
     const std::map<std::string, TypeDescriptor> _stats_column_types;

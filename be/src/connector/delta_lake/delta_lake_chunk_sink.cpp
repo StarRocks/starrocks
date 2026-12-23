@@ -138,9 +138,15 @@ StatusOr<std::optional<std::string>> DeltaLakeSinkUtils::partition_value(const T
         text = datum.get_timestamp().to_string();
         break;
     case TYPE_CHAR:
-    case TYPE_VARCHAR:
-        text = datum.get_slice().to_string();
+    case TYPE_VARCHAR: {
+        const Slice& slice = datum.get_slice();
+        // The value reaches the Delta log as a JSON string; other bytes would be replaced on the way.
+        if (!validate_utf8(slice.data, slice.size)) {
+            return Status::InvalidArgument("value is not valid UTF-8");
+        }
+        text = slice.to_string();
         break;
+    }
     case TYPE_DECIMAL32:
         text = decimal_text(arrow::Decimal128(datum.get_int32()), type.scale);
         break;
@@ -239,11 +245,11 @@ DeltaLakeChunkSink::DeltaLakeChunkSink(std::vector<std::string> partition_column
           _stats_column_types(std::move(stats_column_types)) {}
 
 Status DeltaLakeChunkSink::add(const ChunkPtr& chunk) {
-    if (_partition_column_names.empty()) {
-        return write_partition_chunk(DEFAULT_PARTITION, {}, chunk);
-    }
     if (chunk->num_rows() == 0) {
         return Status::OK();
+    }
+    if (_partition_column_names.empty()) {
+        return write_partition_chunk(DEFAULT_PARTITION, {}, chunk);
     }
     Columns columns;
     columns.reserve(_partition_column_evaluators.size());
@@ -261,10 +267,12 @@ Status DeltaLakeChunkSink::add(const ChunkPtr& chunk) {
     // string 'null', so one chunk can hold rows of several partitions. Split it by partition.
     std::map<std::string, std::vector<uint32_t>> rows_by_dir;
     for (size_t row = 0; row < chunk->num_rows(); row++) {
-        ASSIGN_OR_RETURN(auto dir, resolve_partition(columns, row));
+        ASSIGN_OR_RETURN(auto dir, partition_dir_of(columns, row, nullptr));
         rows_by_dir[dir].push_back(static_cast<uint32_t>(row));
     }
     for (const auto& [dir, rows] : rows_by_dir) {
+        // Record the partition values once per directory, not once per row.
+        RETURN_IF_ERROR(resolve_partition(columns, rows.front()).status());
         ChunkPtr part = chunk->clone_empty(rows.size());
         part->append_selective(*chunk, rows.data(), 0, static_cast<uint32_t>(rows.size()));
         RETURN_IF_ERROR(write_partition_chunk(dir, no_null_flags, part));
@@ -285,27 +293,39 @@ bool DeltaLakeChunkSink::same_partition_as_first_row(const Columns& columns, siz
 }
 
 StatusOr<std::string> DeltaLakeChunkSink::resolve_partition(const Columns& columns, size_t row) {
+    std::vector<TDeltaLakePartitionValue> values;
+    ASSIGN_OR_RETURN(auto partition_dir, partition_dir_of(columns, row, &values));
+    std::lock_guard<std::mutex> lock(_partition_values_mutex);
+    _partition_values.try_emplace(partition_dir, std::move(values));
+    return partition_dir;
+}
+
+StatusOr<std::string> DeltaLakeChunkSink::partition_dir_of(const Columns& columns, size_t row,
+                                                           std::vector<TDeltaLakePartitionValue>* values) const {
     DCHECK_EQ(columns.size(), _partition_column_names.size());
     std::string partition_dir;
-    std::vector<TDeltaLakePartitionValue> values;
-    values.reserve(columns.size());
     for (size_t i = 0; i < columns.size(); i++) {
-        ASSIGN_OR_RETURN(auto text, DeltaLakeSinkUtils::partition_value(_partition_column_evaluators[i]->type(),
-                                                                        columns[i], static_cast<int>(row)));
-        TDeltaLakePartitionValue value;
-        value.__set_name(_partition_column_names[i]);
-        value.__set_is_null(!text.has_value());
-        if (text.has_value()) {
-            value.__set_value(*text);
+        auto result = DeltaLakeSinkUtils::partition_value(_partition_column_evaluators[i]->type(), columns[i],
+                                                          static_cast<int>(row));
+        if (!result.ok()) {
+            return Status::InvalidArgument(fmt::format("Delta Lake partition column {}: {}", _partition_column_names[i],
+                                                       result.status().message()));
+        }
+        const std::optional<std::string>& text = result.value();
+        if (values != nullptr) {
+            TDeltaLakePartitionValue value;
+            value.__set_name(_partition_column_names[i]);
+            value.__set_is_null(!text.has_value());
+            if (text.has_value()) {
+                value.__set_value(*text);
+            }
+            values->push_back(std::move(value));
         }
         partition_dir += DeltaLakeSinkUtils::escape_path_name(_partition_column_names[i]);
         partition_dir += "=";
         partition_dir += DeltaLakeSinkUtils::partition_dir_value(text);
         partition_dir += "/";
-        values.push_back(std::move(value));
     }
-    std::lock_guard<std::mutex> lock(_partition_values_mutex);
-    _partition_values.try_emplace(partition_dir, std::move(values));
     return partition_dir;
 }
 
@@ -395,6 +415,8 @@ StatusOr<std::unique_ptr<ConnectorSink>> DeltaLakeChunkSinkProvider::create_sink
     ASSIGN_OR_RETURN(std::shared_ptr<FileSystem> fs,
                      FileSystemFactory::CreateUniqueFromString(ctx->path, FSOptions(&ctx->cloud_conf)));
     auto data_column_evaluators = ColumnEvaluator::clone(ctx->data_column_evaluators);
+    // type() needs an initialized evaluator. The writer factory initializes them again, which does nothing.
+    RETURN_IF_ERROR(ColumnEvaluator::init(data_column_evaluators));
 
     std::map<std::string, TypeDescriptor> stats_column_types;
     for (const auto& name : ctx->stats_column_names) {
@@ -402,7 +424,7 @@ StatusOr<std::unique_ptr<ConnectorSink>> DeltaLakeChunkSinkProvider::create_sink
         if (it == ctx->data_column_names.end()) {
             return Status::InvalidArgument(fmt::format("Delta Lake statistics column {} is not a data column", name));
         }
-        stats_column_types.emplace(name, ctx->data_column_evaluators[it - ctx->data_column_names.begin()]->type());
+        stats_column_types.emplace(name, data_column_evaluators[it - ctx->data_column_names.begin()]->type());
     }
 
     auto options = ctx->options;

@@ -369,6 +369,7 @@ struct TDeltaLakeTableSink {
     // Explicit Parquet writer sizes. Unset keeps the BE defaults.
     8: optional i32 parquet_page_size_bytes
     9: optional i32 parquet_dict_size_bytes
+    // Set by the FE and not read by the BE yet; reserved for spilling in the connector sink.
     10: optional i32 tuple_id
 }
 
