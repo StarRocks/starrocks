@@ -15,7 +15,6 @@
 package com.starrocks.scheduler.mv.ivm;
 
 import com.starrocks.catalog.MaterializedView;
-import com.starrocks.catalog.OlapTable;
 import com.starrocks.scheduler.Constants;
 import com.starrocks.scheduler.Task;
 import com.starrocks.scheduler.TaskBuilder;
@@ -23,46 +22,40 @@ import com.starrocks.scheduler.TaskRun;
 import com.starrocks.scheduler.TaskRunBuilder;
 import com.starrocks.server.GlobalStateMgr;
 import org.junit.jupiter.api.Assertions;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Map;
 
-public class IvmRefreshInsertTimeoutTest extends IvmCloudNativeRefreshTestBase {
-    private static final String DB = "db_ivm_refresh_insert_timeout";
-
-    @BeforeAll
-    public static void beforeClass() throws Exception {
-        setUpSharedDataCluster(DB);
-    }
-
+public class IvmRefreshInsertTimeoutTest extends IvmIcebergRefreshJobTestBase {
     @Test
     public void testIncrementalRefreshInsertTimeoutFollowsQueryTimeout() throws Exception {
-        OlapTable fact = createFact("fact_insert_timeout");
-        loadEveryPartition(fact);
-        MaterializedView mv = createMv("mv_insert_timeout", fact, "incremental");
+        loadFact();
+        MaterializedView mv = createFactMv("mv_insert_timeout", "incremental");
         String alterMv = "ALTER MATERIALIZED VIEW " + mv.getName() + " SET ";
         starRocksAssert.alterMvProperties(alterMv + "('session.query_timeout' = '100')");
-        List<Integer> insertTimeouts = new ArrayList<>();
-        mockLakeDml((insertStmt, execPlan) ->
-                insertTimeouts.add(execPlan.getConnectContext().getSessionVariable().getInsertTimeoutS()));
-        runJob(mv, fact);
+        runJob(mv);
 
-        loadPartition(fact, "p1");
+        loadFact();
         TaskRun run = newRun(mv);
         Assertions.assertEquals(Constants.TaskRunState.SUCCESS, executeBatch(run));
         Assertions.assertEquals("INCREMENTAL", executedRefreshMode(run));
-        Assertions.assertEquals(100, insertTimeouts.get(insertTimeouts.size() - 1));
+        Assertions.assertEquals(100, refreshInsertTimeout(run));
         Assertions.assertFalse(mv.getTableProperty().getProperties().containsKey("session.insert_timeout"));
+        runRemainingBatches(run);
 
         starRocksAssert.alterMvProperties(alterMv + "('session.query_timeout' = '200')");
-        loadPartition(fact, "p1");
+        loadFact();
         run = newRun(mv);
         Assertions.assertEquals(Constants.TaskRunState.SUCCESS, executeBatch(run));
         Assertions.assertEquals("INCREMENTAL", executedRefreshMode(run));
-        Assertions.assertEquals(200, insertTimeouts.get(insertTimeouts.size() - 1));
+        Assertions.assertEquals(200, refreshInsertTimeout(run));
+        Assertions.assertFalse(mv.getTableProperty().getProperties().containsKey("session.insert_timeout"));
+        runRemainingBatches(run);
+    }
+
+    private static int refreshInsertTimeout(TaskRun run) {
+        return getMVTaskRunProcessor(run).getMVRefreshProcessor().getMvContext().getExecPlan()
+                .getConnectContext().getSessionVariable().getInsertTimeoutS();
     }
 
     private static TaskRun newRun(MaterializedView mv) {
