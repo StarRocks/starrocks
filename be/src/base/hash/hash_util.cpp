@@ -127,9 +127,7 @@ uint64_t HashUtil::hash64_fallback(const void* data, int32_t bytes, uint64_t see
 
 #ifdef __SSE4_2__
 static uint32_t crc_hash_sse42(const void* data, int32_t bytes, uint32_t hash) {
-    if (UNLIKELY(bytes <= 0)) {
-        return (hash << 16) | (hash >> 16);
-    }
+    bytes = UNLIKELY(bytes < 0) ? 0 : bytes;
 
     uint32_t words = bytes / sizeof(uint32_t);
     bytes = bytes % sizeof(uint32_t);
@@ -153,13 +151,7 @@ static uint32_t crc_hash_sse42(const void* data, int32_t bytes, uint32_t hash) {
 }
 
 static uint64_t crc_hash64_sse42(const void* data, int32_t bytes, uint64_t hash) {
-    if (UNLIKELY(bytes <= 0)) {
-        uint32_t h1 = hash >> 32;
-        uint32_t h2 = (hash << 32) >> 32;
-        h1 = (h1 << 16) | (h1 >> 16);
-        h2 = (h2 << 16) | (h2 >> 16);
-        return (static_cast<uint64_t>(h2) << 32) | h1;
-    }
+    bytes = UNLIKELY(bytes < 0) ? 0 : bytes;
 
     uint32_t words = bytes / sizeof(uint32_t);
     bytes = bytes % sizeof(uint32_t);
@@ -188,9 +180,7 @@ static uint64_t crc_hash64_sse42(const void* data, int32_t bytes, uint64_t hash)
 
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
 static uint32_t crc_hash_arm64(const void* data, int32_t bytes, uint32_t hash) {
-    if (UNLIKELY(bytes <= 0)) {
-        return (hash << 16) | (hash >> 16);
-    }
+    bytes = UNLIKELY(bytes < 0) ? 0 : bytes;
 
     const uint8_t* p = reinterpret_cast<const uint8_t*>(data);
 
@@ -218,13 +208,7 @@ static uint32_t crc_hash_arm64(const void* data, int32_t bytes, uint32_t hash) {
 }
 
 static uint64_t crc_hash64_arm64(const void* data, int32_t bytes, uint64_t hash) {
-    if (UNLIKELY(bytes <= 0)) {
-        uint32_t h1 = hash >> 32;
-        uint32_t h2 = (hash << 32) >> 32;
-        h1 = (h1 << 16) | (h1 >> 16);
-        h2 = (h2 << 16) | (h2 >> 16);
-        return (static_cast<uint64_t>(h2) << 32) | h1;
-    }
+    bytes = UNLIKELY(bytes < 0) ? 0 : bytes;
 
     uint32_t words = bytes / sizeof(uint32_t);
     bytes = bytes % sizeof(uint32_t);
