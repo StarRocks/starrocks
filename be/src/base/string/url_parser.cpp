@@ -83,17 +83,24 @@ UrlParser::ParseStatus UrlParser::parse_url(const Slice& url, UrlPart part, Slic
         protocol_end = std::string_view(trimmed_url).substr(protocol_pos + _s_protocol.size);
     }
 
-    // Split off the fragment first and then the query, so that a delimiter is never matched inside a component
-    // it does not belong to. The fragment starts at the first '#' and may contain '?', '/', '@' and ':'. The query
-    // starts at the first '?' before the fragment and may contain '/', '@' and ':'.
-    int32_t hash_pos = _s_hash_search.search(protocol_end);
-    auto without_ref = protocol_end.substr(0, hash_pos);
-    int32_t question_pos = _s_question_search.search(without_ref);
-    // [authority][path]
-    auto authority_and_path = without_ref.substr(0, question_pos);
-    int32_t path_pos = is_relative ? 0 : _s_slash_search.search(authority_and_path);
-    // Meaningless if is_relative is true.
-    auto authority = authority_and_path.substr(0, path_pos);
+    // The authority ends at the first '/', '?' or '#'. A relative URL has no authority.
+    size_t authority_size = 0;
+    if (!is_relative) {
+        while (authority_size < protocol_end.size() && protocol_end[authority_size] != '/' &&
+               protocol_end[authority_size] != '?' && protocol_end[authority_size] != '#') {
+            ++authority_size;
+        }
+    }
+    auto authority = protocol_end.substr(0, authority_size);
+    // [path][?query][#fragment]
+    auto path_start = protocol_end.substr(authority_size);
+
+    // Returns the prefix of str before the first match, or the whole str if there is no match.
+    auto prefix_before = [](std::string_view str, const StringSearch& delimiter) {
+        return str.substr(0, delimiter.search(str));
+    };
+    // The path ends at the first '?' or '#'. Search for '#' only in the prefix before '?' to avoid scanning the query.
+    auto get_path = [&]() { return prefix_before(prefix_before(path_start, _s_question_search), _s_hash_search); };
 
     switch (part) {
     case AUTHORITY: {
@@ -104,13 +111,13 @@ UrlParser::ParseStatus UrlParser::parse_url(const Slice& url, UrlPart part, Slic
 
     case FILE: {
         // The path followed by the query. The path is empty in URLs like http://example.com?dir=/etc.
-        *result = without_ref.substr(path_pos < 0 ? authority_and_path.size() : path_pos);
+        *result = prefix_before(path_start, _s_hash_search);
         return ParseStatus::OK;
     }
 
     case PATH: {
         // Return empty string if there is no path. This is what Hive does.
-        *result = path_pos < 0 ? Slice() : Slice(authority_and_path.substr(path_pos));
+        *result = get_path();
         return ParseStatus::OK;
     }
 
@@ -126,11 +133,8 @@ UrlParser::ParseStatus UrlParser::parse_url(const Slice& url, UrlPart part, Slic
             // Skip '@'.
             start_pos += _s_at.size;
         }
-        auto host_start = authority.substr(start_pos);
         // Find ':' to strip out port.
-        int32_t end_pos = _s_colon_search.search(host_start);
-
-        *result = host_start.substr(0, end_pos);
+        *result = prefix_before(authority.substr(start_pos), _s_colon_search);
         return ParseStatus::OK;
     }
 
@@ -141,22 +145,26 @@ UrlParser::ParseStatus UrlParser::parse_url(const Slice& url, UrlPart part, Slic
     }
 
     case QUERY: {
-        if (question_pos < 0) {
+        auto query_start = path_start.substr(get_path().size());
+        if (query_start.empty() || query_start.front() != '?') {
             // Indicate no query was found.
             return ParseStatus::NOT_FOUND;
         }
 
-        *result = without_ref.substr(question_pos + _s_question.size);
+        *result = prefix_before(query_start.substr(_s_question.size), _s_hash_search);
         return ParseStatus::OK;
     }
 
     case REF: {
-        if (hash_pos < 0) {
+        // Find '#'.
+        int32_t start_pos = _s_hash_search.search(path_start);
+
+        if (start_pos < 0) {
             // Indicate no ref was given.
             return ParseStatus::NOT_FOUND;
         }
 
-        *result = protocol_end.substr(hash_pos + _s_hash.size);
+        *result = path_start.substr(start_pos + _s_hash.size);
         return ParseStatus::OK;
     }
 
