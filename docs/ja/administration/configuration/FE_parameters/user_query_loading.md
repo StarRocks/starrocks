@@ -125,7 +125,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - Unit: -
 - 変更可能：No
 - 説明：Apache Ranger へのアクセスリクエストに、プラグイン設定ファイルの `ranger.plugin.<service type>.access.cluster.name` で設定したクラスタ名を含めるかどうか。StarRocks Service と Hive Service の両方に適用されます。`false` の場合、またはプロパティが未設定の場合、リクエストには `starrocks` が含まれます。Ranger の監査ログにはこの名前が表示され、`accessed-from-cluster` などのポリシー条件もこの名前で照合されるため、プロパティがすでに設定されているクラスタで有効にする前に、`starrocks` を条件にしているポリシーを更新してください。
-- 導入時期：v4.3
+- 導入時期：v4.2.2
 
 ## クエリエンジン
 

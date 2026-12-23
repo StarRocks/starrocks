@@ -125,7 +125,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: No
 - 描述: 发送给 Apache Ranger 的访问请求是否携带插件配置文件中 `ranger.plugin.<service type>.access.cluster.name` 配置的集群名称，对 StarRocks Service 和 Hive Service 均生效。当值为 `false` 或未设置该属性时，请求携带 `starrocks`。Ranger 审计日志会显示该名称，`accessed-from-cluster` 等策略条件也按该名称匹配，因此如果集群此前已经设置了该属性，请在启用前先更新匹配 `starrocks` 的策略。
-- 引入版本: v4.3
+- 引入版本: v4.2.2
 
 ## 查询引擎
 

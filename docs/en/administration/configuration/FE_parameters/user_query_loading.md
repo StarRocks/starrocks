@@ -125,7 +125,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: No
 - Description: Whether access requests to Apache Ranger carry the cluster name configured with `ranger.plugin.<service type>.access.cluster.name` in the plugin configuration file, for both StarRocks and Hive Services. When `false`, or when the property is not set, requests carry `starrocks`. Ranger audit shows this name and policy conditions such as `accessed-from-cluster` match it, so update the policies that match `starrocks` before you enable this item on a cluster that already has the property set.
-- Introduced in: v4.3
+- Introduced in: v4.2.2
 
 ## Query engine
 
