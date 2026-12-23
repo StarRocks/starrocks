@@ -622,12 +622,15 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
     // Called once a load's partitions are visible: after the dicts it reported invalid are removed, before the ones
     // it reported valid take its version. A dict is safe only while every load that became visible since it was
     // collected was checked against it, which a load reports through ValidDictCacheColumns. So every dict of the
-    // table the load did not report valid is dropped. When loads become visible in version order the planner's
-    // version check would refuse these dicts at its next lookup anyway. Dropping them here also covers what that
-    // check misses: a load that becomes visible out of commit order (shared-nothing, where the version time is the
-    // commit time) and leaves the table's version time where it was, and an unchecked load followed by a checked
-    // one whose version updateGlobalDict would then give the dict. Not counted toward the thrash guard: a load that
-    // was not checked against a dict says nothing about the column.
+    // table the load did not report valid is dropped. A string column the load wrote without a dict is reported
+    // invalid and already dropped, so the ones left are the columns the load reported nothing for: a primary key
+    // partial update that leaves the column out (its new rows take the column's default), and ARRAY<VARCHAR>
+    // columns, which loads never report. When loads become visible in version order the planner's version check
+    // would refuse these dicts at its next lookup anyway. Dropping them here also covers what that check misses: a
+    // load that becomes visible out of commit order (shared-nothing, where the version time is the commit time) and
+    // leaves the table's version time where it was, and a load that reported nothing followed by a checked one
+    // whose version updateGlobalDict would then give the dict. Not counted toward the thrash guard: a load that was
+    // not checked against a dict says nothing about the column.
     //
     // A collection still running may or may not have read the load. It is left to finish, so that a column has one
     // collection at a time as before, but its result is not used: the entry completes empty, hasGlobalDict drops it

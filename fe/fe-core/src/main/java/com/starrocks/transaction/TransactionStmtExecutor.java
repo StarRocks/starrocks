@@ -238,8 +238,9 @@ public class TransactionStmtExecutor {
 
     // A column counts as checked against a dict only if every statement that wrote to the table reported it valid.
     // The commit merges all the statements' tablet reports, and the txn state listener takes the valid columns from
-    // the first tablet that reports any, so one statement planned with the dict would vouch for another planned
-    // without it. A table written by more than one statement (shared-data tables allow it) therefore reports no
+    // the first tablet that reports any, so one statement checked against the dict would vouch for another that
+    // reported nothing for the column, such as a primary key partial update that leaves it out and gives its new
+    // rows the column's default. A table written by more than one statement (shared-data tables allow it) reports no
     // valid columns, and its dicts are collected again after the commit. Its invalid reports are kept. A column left
     // unreported does not count toward the dict thrash guard.
     @VisibleForTesting
