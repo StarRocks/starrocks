@@ -16,6 +16,13 @@
 
 #include <chrono>
 #include <cmath>
+<<<<<<< HEAD
+=======
+#include <deque>
+#include <functional>
+#include <future>
+#include <random>
+>>>>>>> 559dd70a0c9... [Enhancement][RB-2290] Read the vector index only when the filtered candidates need the ANN search (#72201)
 #include <thread>
 
 #ifdef WITH_TENANN
@@ -57,7 +64,6 @@
 #include "runtime/runtime_state.h"
 #include "storage/chunk_helper.h"
 #include "storage/column_predicate_rewriter.h"
-#include "storage/del_vector.h"
 #include "storage/index/index_descriptor.h"
 #include "storage/index/vector/tenann/del_id_filter.h"
 #include "storage/index/vector/vector_index_cache.h"
@@ -74,7 +80,11 @@
 #include "storage/rowset/segment_iterator.h"
 #include "storage/rowset/segment_options.h"
 #include "storage/rowset/segment_writer.h"
+<<<<<<< HEAD
+=======
 #include "storage/rowset/vector_index_evaluator.h"
+#include "storage/storage_env.h"
+>>>>>>> 559dd70a0c9... [Enhancement][RB-2290] Read the vector index only when the filtered candidates need the ANN search (#72201)
 #include "storage/tablet_schema.h"
 #include "storage/tablet_schema_helper.h"
 #include "storage_primitive/column_expr_predicate.h"
@@ -552,6 +562,68 @@ TEST_F(VectorIndexSearchTest, factory_loads_vi_with_or_without_footer_and_skips_
         EXPECT_EQ(VectorIndexReaderInitResult::kFallback, result.state) << path;
         EXPECT_EQ(nullptr, result.reader) << path;
         EXPECT_EQ(0, stats.vector_index_cache_miss_count) << "loaded an incomplete .vi: " << path;
+    }
+}
+
+// probe() opens a .vi it does not find in the cache only for its size; the footer, at the end of the file, is read by
+// load(), so a query that does not search the index never reads it. An incomplete .vi passes probe() and falls back in
+// load() without being loaded.
+TEST_F(VectorIndexSearchTest, probe_leaves_the_footer_check_to_load) {
+    auto tablet_index = prepare_tablet_index();
+    tablet_index->add_common_properties("index_type", "hnsw");
+    tablet_index->add_common_properties("dim", "3");
+    tablet_index->add_common_properties("is_vector_normed", "false");
+    tablet_index->add_common_properties("metric_type", "l2_distance");
+    tablet_index->add_common_properties("index_build_threshold", "0");
+    tablet_index->add_index_properties("efconstruction", "40");
+    tablet_index->add_index_properties("m", "16");
+
+    const auto complete = test_vector_index_dir + "/probe_complete.vi";
+    write_vector_index(complete, tablet_index);
+    ASSIGN_OR_ABORT(auto full_file, _fs->new_random_access_file(complete));
+    ASSIGN_OR_ABORT(auto full_bytes, full_file->read_all());
+    ASSERT_GT(full_bytes.size(), VectorIndexFileFooter::kSize);
+    const size_t content_length = full_bytes.size() - VectorIndexFileFooter::kSize;
+    // One content byte short, footer kept: the footer no longer matches the size.
+    const auto incomplete = test_vector_index_dir + "/probe_incomplete.vi";
+    {
+        ASSIGN_OR_ABORT(auto wf, _fs->new_writable_file(incomplete));
+        ASSERT_OK(wf->append(full_bytes.substr(0, content_length - 1) + full_bytes.substr(content_length)));
+        ASSERT_OK(wf->close());
+    }
+
+    const bool saved_async_load = config::enable_vector_index_cache_async_load_on_miss;
+    config::enable_vector_index_cache_async_load_on_miss = false;
+    DeferOp restore_config([&] { config::enable_vector_index_cache_async_load_on_miss = saved_async_load; });
+    int footer_checks = 0;
+    SyncPoint::GetInstance()->SetCallBack("VectorIndexReaderFactory::check_vector_index_file",
+                                          [&](void*) { ++footer_checks; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp clear_sync_point([] {
+        SyncPoint::GetInstance()->ClearCallBack("VectorIndexReaderFactory::check_vector_index_file");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    VectorIndexReaderFactory factory(*_reader_cache);
+
+    for (const auto& [path, usable] : {std::pair{complete, true}, std::pair{incomplete, false}}) {
+        footer_checks = 0;
+        OlapReaderStatistics stats;
+        ASSIGN_OR_ABORT(auto probed,
+                        factory.probe(FileInfo{.path = path, .fs = _fs}, tablet_index, {}, {.stats = stats}));
+        ASSERT_TRUE(probed.pending.has_value()) << path;
+        EXPECT_EQ(0, footer_checks) << "probe() read the footer: " << path;
+
+        ASSIGN_OR_ABORT(auto loaded, factory.load(std::move(*probed.pending), stats));
+        EXPECT_EQ(1, footer_checks) << path;
+        if (usable) {
+            EXPECT_EQ(VectorIndexReaderInitResult::kReady, loaded.state);
+            EXPECT_NE(nullptr, loaded.reader);
+            EXPECT_EQ(1, stats.vector_index_cache_miss_count);
+        } else {
+            EXPECT_EQ(VectorIndexReaderInitResult::kFallback, loaded.state);
+            EXPECT_EQ(nullptr, loaded.reader);
+            EXPECT_EQ(0, stats.vector_index_cache_miss_count) << "loaded an incomplete .vi";
+        }
     }
 }
 
@@ -2126,9 +2198,14 @@ protected:
         // Storage delete predicates (DELETE ... WHERE on a DUP table). When set, they must be pre-applied
         // before the ANN top-k narrowing, so the search ranks live rows only. Empty -> no delete.
         DisjunctivePredicates delete_predicates;
+<<<<<<< HEAD
+=======
         // Primary-key delete vector: when set, the segment is read as a primary-key segment whose delete vector
         // holds these rowids. Empty -> no delete vector.
         std::vector<uint32_t> deleted_rowids;
+        // Runs after the .vi is written and before the scan, with the .vi path (the vector index cache key).
+        std::function<void(const std::string& vi_path)> before_scan;
+>>>>>>> 559dd70a0c9... [Enhancement][RB-2290] Read the vector index only when the filtered candidates need the ANN search (#72201)
     };
 
     struct ResidualCaseResult {
@@ -2138,10 +2215,19 @@ protected:
         int64_t vector_stage_ns = -1;
         int64_t search_ns = -1;
         int64_t raw_rows_read = -1;
+<<<<<<< HEAD
+        int64_t del_pruned = -1;   // rows the delete-predicate zone-map prune skipped from row-level eval
+        int64_t del_filtered = -1; // rows the delete pre-apply actually removed (rows_del_filtered)
+=======
         int64_t del_pruned = -1;       // rows the delete-predicate zone-map prune skipped from row-level eval
         int64_t del_filtered = -1;     // rows the delete pre-apply actually removed (rows_del_filtered)
+        int64_t gin_filtered = -1;     // rows the inverted index removed from the scan range (rows_gin_filtered)
+        int64_t bitmap_filtered = -1;  // rows the bitmap index removed from the scan range (rows_bitmap_index_filtered)
         int64_t del_vec_filtered = -1; // rows the delete vector removed (rows_del_vec_filtered)
         int64_t vector_filtered = -1;  // live rows the vector stage removed (rows_vector_index_filtered)
+        int64_t cache_hit = -1;        // the scan found the index in the vector index cache
+        int64_t cache_miss = -1;       // the scan read the .vi, or timed out waiting for another reader of it
+        int64_t index_read_ns = -1;    // time reading the .vi; 0 when the scan never read it
     };
 
     // Hands every segment the same delete vector.
@@ -2157,6 +2243,7 @@ protected:
 
     private:
         std::vector<uint32_t> _rowids;
+>>>>>>> 559dd70a0c9... [Enhancement][RB-2290] Read the vector index only when the filtered candidates need the ANN search (#72201)
     };
 
     // L2 and cosine disagree on this data: row 6 is cosine-best (1.0) but l2-worst; row 7 ~0.707.
@@ -2249,6 +2336,9 @@ protected:
             ASSERT_GT(sz, 0);
         }
         ASSERT_EQ(cfg.build_vi, fs::path_exist(vi_path));
+        if (cfg.before_scan) {
+            cfg.before_scan(vi_path);
+        }
 
         // run SegmentIterator: ANN query [0,0,0,0], k=3, residual predicate filter_col >= 4
         OlapReaderStatistics stats;
@@ -2281,11 +2371,6 @@ protected:
         seg_opts.enable_predicate_col_late_materialize = pred_col_late_mat;
         seg_opts.pred_tree = std::move(pred_tree);
         seg_opts.delete_predicates = cfg.delete_predicates;
-        if (!cfg.deleted_rowids.empty()) {
-            seg_opts.is_primary_keys = true;
-            seg_opts.version = 1;
-            seg_opts.delvec_loader = std::make_shared<FixedDelvecLoader>(cfg.deleted_rowids);
-        }
 
         // Activate a global dictionary on the tag column (cid 3) when requested, so _rewrite_predicates
         // rewrites a delete predicate on tag into a global-dict-code (INT) predicate. The maps must outlive
@@ -2388,8 +2473,16 @@ protected:
         result->raw_rows_read = static_cast<int64_t>(stats.raw_rows_read);
         result->del_pruned = stats.rows_del_predicate_zone_map_pruned;
         result->del_filtered = stats.rows_del_filtered;
+<<<<<<< HEAD
+=======
+        result->gin_filtered = stats.rows_gin_filtered;
+        result->bitmap_filtered = stats.rows_bitmap_index_filtered;
         result->del_vec_filtered = stats.rows_del_vec_filtered;
         result->vector_filtered = stats.rows_vector_index_filtered;
+        result->cache_hit = stats.vector_index_cache_hit_count;
+        result->cache_miss = stats.vector_index_cache_miss_count;
+        result->index_read_ns = stats.vector_index_read_file_ns;
+>>>>>>> 559dd70a0c9... [Enhancement][RB-2290] Read the vector index only when the filtered candidates need the ANN search (#72201)
     }
 };
 
@@ -2408,6 +2501,10 @@ TEST_F(VectorResidualPrefilterTest, residual_predicate_prefilters_ann) {
     ResidualCaseResult res;
     run_residual_case(make_ge4_tree(pred), /*above_predicate=*/false, &res);
     EXPECT_EQ(res.ids, (std::vector<int64_t>{4, 5, 6}));
+    // The .vi is new to the cache: the search the four candidates need reads it.
+    EXPECT_GT(res.search_ns, 0);
+    EXPECT_EQ(res.cache_miss, 1);
+    EXPECT_GT(res.index_read_ns, 0);
 }
 
 TEST_F(VectorResidualPrefilterTest, shared_data_ann_uses_segment_filesystem) {
@@ -2462,6 +2559,8 @@ TEST_F(VectorResidualPrefilterTest, delete_preapplied_short_circuit_bounds_topk)
     EXPECT_EQ(res.search_ns, 0) << "sparse-ratio gate should have short-circuited the search";
 }
 
+<<<<<<< HEAD
+=======
 // Primary-key delete vector on a segment answered by its own index search: the delete vector goes into the
 // search filter instead of the scan range. vecs[i] = {i,0,0,0}, query [0,0,0,0] -> dist = i^2, k = 3.
 TEST_F(VectorResidualPrefilterTest, delete_vector_excluded_from_ann_topk) {
@@ -2501,6 +2600,13 @@ TEST_F(VectorResidualPrefilterTest, delete_vector_removes_every_residual_match) 
 
 TEST_F(VectorResidualPrefilterTest, delete_vector_short_circuit_rescans_live_rows) {
     // Only rows {5,6,7} survive: no more than k, so the vector stage scores them exactly instead of searching.
+    int taken = 0;
+    SyncPoint::GetInstance()->SetCallBack("VectorIndexEvaluator::take_delete_vector:taken", [&](void*) { ++taken; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp cleanup([] {
+        SyncPoint::GetInstance()->ClearCallBack("VectorIndexEvaluator::take_delete_vector:taken");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
     ResidualCaseConfig cfg;
     cfg.min_filter_col = 0;
     cfg.deleted_rowids = {0, 1, 2, 3, 4};
@@ -2508,6 +2614,11 @@ TEST_F(VectorResidualPrefilterTest, delete_vector_short_circuit_rescans_live_row
     run_residual_case(PredicateTree{}, /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
     EXPECT_EQ(res.ids, (std::vector<int64_t>{5, 6, 7}));
     EXPECT_EQ(res.search_ns, 0) << "three live rows must be scored exactly, not searched";
+    // The vector stage took the delete vector from an index it only probed, and never read the .vi.
+    EXPECT_EQ(taken, 1) << "the delete vector was applied to the scan range instead of handed to the vector stage";
+    EXPECT_EQ(res.del_vec_filtered, 5);
+    EXPECT_EQ(res.cache_miss, 0);
+    EXPECT_EQ(res.index_read_ns, 0);
 }
 
 TEST_F(VectorResidualPrefilterTest, delete_vector_range_search) {
@@ -2525,6 +2636,13 @@ TEST_F(VectorResidualPrefilterTest, delete_vector_range_search) {
 TEST_F(VectorResidualPrefilterTest, delete_vector_brute_force_fallback) {
     // No .vi: brute force reads every row of the scan range, so the delete vector is applied to it first. It
     // returns every live row with its distance (the TopN above the scan cuts k), and never a deleted one.
+    int taken = 0;
+    SyncPoint::GetInstance()->SetCallBack("VectorIndexEvaluator::take_delete_vector:taken", [&](void*) { ++taken; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp cleanup([] {
+        SyncPoint::GetInstance()->ClearCallBack("VectorIndexEvaluator::take_delete_vector:taken");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
     ResidualCaseConfig cfg;
     cfg.min_filter_col = 0;
     cfg.build_vi = false;
@@ -2532,9 +2650,11 @@ TEST_F(VectorResidualPrefilterTest, delete_vector_brute_force_fallback) {
     ResidualCaseResult res;
     run_residual_case(PredicateTree{}, /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
     EXPECT_EQ(res.ids, (std::vector<int64_t>{2, 3, 4, 5, 6, 7}));
+    EXPECT_EQ(taken, 0);
     EXPECT_EQ(res.del_vec_filtered, 2);
 }
 
+>>>>>>> 559dd70a0c9... [Enhancement][RB-2290] Read the vector index only when the filtered candidates need the ANN search (#72201)
 TEST_F(VectorResidualPrefilterTest, delete_on_global_dict_column_preapplied) {
     // #1 regression. With a global dictionary on the low-cardinality VARCHAR tag column, _rewrite_predicates
     // rewrites a delete predicate on tag into a global-dict-code (INT) predicate. If deletes were applied
@@ -2734,6 +2854,10 @@ TEST_F(VectorResidualPrefilterTest, cardinality_below_k_short_circuits_search) {
     run_residual_case(make_ge_tree(pred, "6"), /*above_predicate=*/false, &res);
     EXPECT_EQ(res.ids, (std::vector<int64_t>{6, 7}));
     EXPECT_EQ(res.search_ns, 0) << "filtered ANN search ran despite cardinality < k";
+    // Probed before the filters, the index is never read for candidates scored exactly.
+    EXPECT_EQ(res.cache_hit, 0);
+    EXPECT_EQ(res.cache_miss, 0) << "the .vi was read although the candidates were scored exactly";
+    EXPECT_EQ(res.index_read_ns, 0);
 }
 
 TEST_F(VectorResidualPrefilterTest, exact_rescan_uses_contiguous_array_read) {
@@ -2784,6 +2908,196 @@ TEST_F(VectorResidualPrefilterTest, sparse_ratio_short_circuits_search) {
     EXPECT_EQ(res.search_ns, 0) << "filtered ANN search ran despite ratio gate";
 }
 
+<<<<<<< HEAD
+=======
+TEST_F(VectorResidualPrefilterTest, gin_narrowed_scope_short_circuits_search) {
+    // tag = 'blue' is resolved by the GIN index on tag and erased from pred_tree, so the vector stage sees
+    // an empty pred_tree over a range already narrowed to {4,5,6,7}. That range must still count as
+    // pre-narrowed: with threshold 0.5 over 8 rows, cardinality 4 <= 4 fires the ratio leg and the
+    // candidates are scored exactly. Before the fix the empty pred_tree made the stage treat the range as
+    // unfiltered and run the filtered HNSW search, which can under-return on a sparse range.
+    double saved = config::vector_index_brute_selectivity_threshold;
+    config::vector_index_brute_selectivity_threshold = 0.5;
+    DeferOp restore([&] { config::vector_index_brute_selectivity_threshold = saved; });
+    ResidualCaseConfig cfg;
+    cfg.with_tag_column = true;
+    cfg.tag_gin_index = true;
+    std::unique_ptr<ColumnPredicate> pred;
+    ResidualCaseResult res;
+    run_residual_case(make_tag_tree(pred, /*eq=*/true, "blue"), /*above_predicate=*/false, &res,
+                      /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.gin_filtered, 4) << "the GIN index must have resolved tag = 'blue', not the residual path";
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{4, 5, 6}));
+    EXPECT_EQ(res.search_ns, 0) << "a GIN-narrowed range was not treated as pre-narrowed";
+    EXPECT_EQ(res.cache_miss, 0) << "the .vi was read although the candidates were scored exactly";
+    EXPECT_EQ(res.index_read_ns, 0);
+}
+
+TEST_F(VectorResidualPrefilterTest, gin_predicate_keeping_every_row_runs_search) {
+    // tag IN ('red','blue') is resolved and erased by the GIN index too, but keeps all 8 rows, so nothing was
+    // narrowed. With threshold 1.0 the ratio leg would fire on any pre-narrowed range; the search must run.
+    double saved = config::vector_index_brute_selectivity_threshold;
+    config::vector_index_brute_selectivity_threshold = 1.0;
+    DeferOp restore([&] { config::vector_index_brute_selectivity_threshold = saved; });
+    ResidualCaseConfig cfg;
+    cfg.min_filter_col = 0;
+    cfg.with_tag_column = true;
+    cfg.tag_gin_index = true;
+    std::unique_ptr<ColumnPredicate> pred(
+            new_column_in_predicate(get_type_info(TYPE_VARCHAR), 3, std::vector<std::string>{"red", "blue"}));
+    ResidualCaseResult res;
+    run_residual_case(single_node_tree(pred.get()), /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{0, 1, 2}));
+    EXPECT_GT(res.search_ns, 0) << "an index predicate that kept every row was treated as narrowing";
+}
+
+TEST_F(VectorResidualPrefilterTest, index_load_wait_timeout_scores_candidates_exactly) {
+    // Another reader holds this .vi in loading when the scan probes it. The probe does not wait; the search the
+    // four candidates need does, times out, and the candidates are scored exactly instead.
+    auto* cache = StorageEnv::GetInstance()->vector_index_cache();
+    ASSERT_NE(nullptr, cache);
+    const int32_t saved_timeout = config::vector_index_cache_loading_wait_timeout_ms;
+    config::vector_index_cache_loading_wait_timeout_ms = 50;
+    DeferOp restore([&] { config::vector_index_cache_loading_wait_timeout_ms = saved_timeout; });
+
+    std::promise<void> loading;
+    std::promise<void> release;
+    std::shared_future<void> released = release.get_future().share();
+    std::thread other_reader;
+    DeferOp join([&] {
+        release.set_value();
+        if (other_reader.joinable()) {
+            other_reader.join();
+        }
+    });
+    ResidualCaseConfig cfg;
+    cfg.before_scan = [&](const std::string& vi_path) {
+        other_reader = std::thread([&, vi_path] {
+            // The loader fails once released, which leaves the entry empty again.
+            auto r = cache->GetOrCreateForQuery(
+                    tenann::CacheKey(vi_path),
+                    [&]() -> tenann::IndexRef {
+                        loading.set_value();
+                        released.wait();
+                        return nullptr;
+                    },
+                    /*wait_for_loading=*/true);
+            (void)r;
+        });
+        loading.get_future().wait();
+    };
+    std::unique_ptr<ColumnPredicate> pred;
+    ResidualCaseResult res;
+    run_residual_case(make_ge4_tree(pred), /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{4, 5, 6}));
+    EXPECT_EQ(res.search_ns, 0) << "the search ran without the index";
+    EXPECT_EQ(res.cache_miss, 1);
+    EXPECT_EQ(res.index_read_ns, 0);
+}
+
+TEST_F(VectorResidualPrefilterTest, index_load_wait_timeout_range_search_scores_segment_exactly) {
+    // No filter narrows the candidates: when the wait for another reader of the .vi times out, every row of the
+    // segment is scored exactly and the radius still applies. dist = i^2 <= 9 keeps {0,1,2,3}.
+    auto* cache = StorageEnv::GetInstance()->vector_index_cache();
+    ASSERT_NE(nullptr, cache);
+    const int32_t saved_timeout = config::vector_index_cache_loading_wait_timeout_ms;
+    config::vector_index_cache_loading_wait_timeout_ms = 50;
+    DeferOp restore([&] { config::vector_index_cache_loading_wait_timeout_ms = saved_timeout; });
+
+    std::promise<void> loading;
+    std::promise<void> release;
+    std::shared_future<void> released = release.get_future().share();
+    std::thread other_reader;
+    DeferOp join([&] {
+        release.set_value();
+        if (other_reader.joinable()) {
+            other_reader.join();
+        }
+    });
+    ResidualCaseConfig cfg;
+    cfg.min_filter_col = 0;
+    cfg.vector_range = 9.0;
+    cfg.before_scan = [&](const std::string& vi_path) {
+        other_reader = std::thread([&, vi_path] {
+            auto r = cache->GetOrCreateForQuery(
+                    tenann::CacheKey(vi_path),
+                    [&]() -> tenann::IndexRef {
+                        loading.set_value();
+                        released.wait();
+                        return nullptr;
+                    },
+                    /*wait_for_loading=*/true);
+            (void)r;
+        });
+        loading.get_future().wait();
+    };
+    ResidualCaseResult res;
+    run_residual_case(PredicateTree{}, /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{0, 1, 2, 3}));
+    EXPECT_EQ(res.distances, (std::vector<float>{0.f, 1.f, 4.f, 9.f}));
+    EXPECT_EQ(res.search_ns, 0) << "the search ran without the index";
+    EXPECT_EQ(res.cache_miss, 1);
+    EXPECT_EQ(res.index_read_ns, 0);
+}
+
+// Cuts one content byte from the .vi and keeps its footer, which then no longer matches the size: an incomplete .vi.
+static void make_vector_index_file_incomplete(const std::shared_ptr<FileSystem>& fs, const std::string& vi_path) {
+    ASSIGN_OR_ABORT(auto file, fs->new_random_access_file(vi_path));
+    ASSIGN_OR_ABORT(auto bytes, file->read_all());
+    ASSERT_GT(bytes.size(), VectorIndexFileFooter::kSize);
+    const size_t content_length = bytes.size() - VectorIndexFileFooter::kSize;
+    WritableFileOptions opts{.mode = FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE};
+    ASSIGN_OR_ABORT(auto wf, fs->new_writable_file(opts, vi_path));
+    ASSERT_OK(wf->append(bytes.substr(0, content_length - 1) + bytes.substr(content_length)));
+    ASSERT_OK(wf->close());
+}
+
+TEST_F(VectorResidualPrefilterTest, incomplete_index_unread_when_candidates_are_scored_exactly) {
+    // filter_col >= 6 leaves 2 <= k candidates: they are scored exactly and the .vi, footer included, is never read.
+    int footer_checks = 0;
+    SyncPoint::GetInstance()->SetCallBack("VectorIndexReaderFactory::check_vector_index_file",
+                                          [&](void*) { ++footer_checks; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp cleanup([] {
+        SyncPoint::GetInstance()->ClearCallBack("VectorIndexReaderFactory::check_vector_index_file");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    ResidualCaseConfig cfg;
+    cfg.before_scan = [&](const std::string& vi_path) { make_vector_index_file_incomplete(_fs, vi_path); };
+    std::unique_ptr<ColumnPredicate> pred;
+    ResidualCaseResult res;
+    run_residual_case(make_ge_tree(pred, "6"), /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{6, 7}));
+    EXPECT_EQ(res.search_ns, 0);
+    EXPECT_EQ(footer_checks, 0) << "the footer was read although the search was skipped";
+    EXPECT_EQ(res.cache_miss, 0);
+    EXPECT_EQ(res.index_read_ns, 0);
+}
+
+TEST_F(VectorResidualPrefilterTest, incomplete_index_found_by_search_scores_candidates_exactly) {
+    // filter_col >= 4 leaves 4 > k candidates, so the search needs the index: its footer shows the .vi is incomplete,
+    // the index is not loaded, and the candidates are scored exactly instead.
+    int footer_checks = 0;
+    SyncPoint::GetInstance()->SetCallBack("VectorIndexReaderFactory::check_vector_index_file",
+                                          [&](void*) { ++footer_checks; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp cleanup([] {
+        SyncPoint::GetInstance()->ClearCallBack("VectorIndexReaderFactory::check_vector_index_file");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    ResidualCaseConfig cfg;
+    cfg.before_scan = [&](const std::string& vi_path) { make_vector_index_file_incomplete(_fs, vi_path); };
+    std::unique_ptr<ColumnPredicate> pred;
+    ResidualCaseResult res;
+    run_residual_case(make_ge4_tree(pred), /*above_predicate=*/false, &res, /*pred_col_late_mat=*/false, &cfg);
+    EXPECT_EQ(res.ids, (std::vector<int64_t>{4, 5, 6}));
+    EXPECT_EQ(res.search_ns, 0) << "the search ran without the index";
+    EXPECT_EQ(footer_checks, 1);
+    EXPECT_EQ(res.cache_miss, 0) << "loaded an incomplete .vi";
+    EXPECT_EQ(res.index_read_ns, 0);
+}
+
+>>>>>>> 559dd70a0c9... [Enhancement][RB-2290] Read the vector index only when the filtered candidates need the ANN search (#72201)
 TEST_F(VectorResidualPrefilterTest, cosine_metric_survives_exact_rescan) {
     // Regression for the PRE-path metric bug: the logical metric used to be initialized ONLY by
     // _setup_brute_force_fallback (the BRUTE route), so the exact-rescan paths reached from PRE (the
