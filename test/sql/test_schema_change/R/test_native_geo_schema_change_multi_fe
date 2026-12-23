@@ -1,0 +1,101 @@
+-- name: test_native_geo_schema_change_multi_fe @multi_fe
+CREATE DATABASE geo_replay_${uuid0};
+-- result:
+-- !result
+USE geo_replay_${uuid0};
+-- result:
+-- !result
+CREATE TABLE geo (id INT NOT NULL, v INT NULL)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+-- result:
+-- !result
+INSERT INTO geo VALUES (1, 10);
+-- result:
+-- !result
+other_fe: sync;
+-- result:
+-- !result
+function: alter_and_wait("ALTER TABLE geo ADD COLUMN (g GEOGRAPHY NULL, p GEOMETRY('EPSG:3857') NULL)")
+-- result:
+None
+-- !result
+other_fe: [ORDER]SELECT column_name, column_type, is_nullable FROM information_schema.columns
+WHERE table_schema = DATABASE() AND table_name = 'geo' ORDER BY ordinal_position;
+-- result:
+id	int(11)	NO
+v	int(11)	YES
+g	GEOGRAPHY	YES
+p	GEOMETRY('EPSG:3857')	YES
+-- !result
+other_fe: [ORDER]SELECT id, g IS NULL, p IS NULL FROM geo ORDER BY id;
+-- result:
+1	1	1
+-- !result
+INSERT INTO geo (id, v, g, p) VALUES
+    (2, 20, ST_GeogFromText('POINT (1 2)'), ST_GeomFromText('POINT (3 4)', 'EPSG:3857')),
+    (3, 30, ST_GeogFromText('POINT EMPTY'), ST_GeomFromText('POINT EMPTY', 'EPSG:3857'));
+-- result:
+-- !result
+other_fe: [ORDER]SELECT id, HEX(ST_AsBinary(g)), HEX(ST_AsBinary(p)), ST_SRID(p) FROM geo ORDER BY id;
+-- result:
+1	None	None	None
+2	0101000000000000000000F03F0000000000000040	010100000000000000000008400000000000001040	3857
+3	0101000000000000000000F87F000000000000F87F	0101000000000000000000F87F000000000000F87F	3857
+-- !result
+function: alter_and_wait("ALTER TABLE geo MODIFY COLUMN p GEOMETRY('EPSG:3857') NULL COMMENT 'replayed' AFTER id")
+-- result:
+None
+-- !result
+other_fe: [ORDER]SELECT column_name, column_type, IF(column_name = 'p', column_comment, '-') FROM information_schema.columns
+WHERE table_schema = DATABASE() AND table_name = 'geo' ORDER BY ordinal_position;
+-- result:
+id	int(11)	-
+p	GEOMETRY('EPSG:3857')	replayed
+v	int(11)	-
+g	GEOGRAPHY	-
+-- !result
+other_fe: [ORDER]SELECT id, HEX(ST_AsBinary(p)) FROM geo ORDER BY id;
+-- result:
+1	None
+2	010100000000000000000008400000000000001040
+3	0101000000000000000000F87F000000000000F87F
+-- !result
+function: alter_and_wait("ALTER TABLE geo DROP COLUMN p")
+-- result:
+None
+-- !result
+other_fe: [ORDER]SELECT column_name FROM information_schema.columns
+WHERE table_schema = DATABASE() AND table_name = 'geo' ORDER BY ordinal_position;
+-- result:
+id
+v
+g
+-- !result
+function: alter_and_wait("ALTER TABLE geo ADD COLUMN p GEOMETRY('EPSG:03857') NULL")
+-- result:
+None
+-- !result
+other_fe: SELECT column_type FROM information_schema.columns
+WHERE table_schema = DATABASE() AND table_name = 'geo' AND column_name = 'p';
+-- result:
+GEOMETRY('EPSG:03857')
+-- !result
+other_fe: [ORDER]SELECT id, p IS NULL FROM geo ORDER BY id;
+-- result:
+1	1
+2	1
+3	1
+-- !result
+INSERT INTO geo (id, v, p) VALUES (4, 40, ST_GeomFromText('POINT (5 6)', 'EPSG:03857'));
+-- result:
+-- !result
+other_fe: [ORDER]SELECT id, HEX(ST_AsBinary(g)), HEX(ST_AsBinary(p)), ST_SRID(p) FROM geo ORDER BY id;
+-- result:
+1	None	None	None
+2	0101000000000000000000F03F0000000000000040	None	None
+3	0101000000000000000000F87F000000000000F87F	None	None
+4	None	010100000000000000000014400000000000001840	3857
+-- !result
+CLEANUP {
+    DROP DATABASE IF EXISTS default_catalog.geo_replay_${uuid0} FORCE;
+} END CLEANUP

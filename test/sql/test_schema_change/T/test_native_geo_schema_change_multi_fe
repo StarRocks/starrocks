@@ -1,0 +1,37 @@
+-- name: test_native_geo_schema_change_multi_fe @multi_fe
+CREATE DATABASE geo_replay_${uuid0};
+USE geo_replay_${uuid0};
+CREATE TABLE geo (id INT NOT NULL, v INT NULL)
+DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1');
+INSERT INTO geo VALUES (1, 10);
+other_fe: sync;
+
+function: alter_and_wait("ALTER TABLE geo ADD COLUMN (g GEOGRAPHY NULL, p GEOMETRY('EPSG:3857') NULL)")
+other_fe: [ORDER]SELECT column_name, column_type, is_nullable FROM information_schema.columns
+WHERE table_schema = DATABASE() AND table_name = 'geo' ORDER BY ordinal_position;
+other_fe: [ORDER]SELECT id, g IS NULL, p IS NULL FROM geo ORDER BY id;
+
+INSERT INTO geo (id, v, g, p) VALUES
+    (2, 20, ST_GeogFromText('POINT (1 2)'), ST_GeomFromText('POINT (3 4)', 'EPSG:3857')),
+    (3, 30, ST_GeogFromText('POINT EMPTY'), ST_GeomFromText('POINT EMPTY', 'EPSG:3857'));
+other_fe: [ORDER]SELECT id, HEX(ST_AsBinary(g)), HEX(ST_AsBinary(p)), ST_SRID(p) FROM geo ORDER BY id;
+
+function: alter_and_wait("ALTER TABLE geo MODIFY COLUMN p GEOMETRY('EPSG:3857') NULL COMMENT 'replayed' AFTER id")
+other_fe: [ORDER]SELECT column_name, column_type, IF(column_name = 'p', column_comment, '-') FROM information_schema.columns
+WHERE table_schema = DATABASE() AND table_name = 'geo' ORDER BY ordinal_position;
+other_fe: [ORDER]SELECT id, HEX(ST_AsBinary(p)) FROM geo ORDER BY id;
+
+function: alter_and_wait("ALTER TABLE geo DROP COLUMN p")
+other_fe: [ORDER]SELECT column_name FROM information_schema.columns
+WHERE table_schema = DATABASE() AND table_name = 'geo' ORDER BY ordinal_position;
+
+function: alter_and_wait("ALTER TABLE geo ADD COLUMN p GEOMETRY('EPSG:03857') NULL")
+other_fe: SELECT column_type FROM information_schema.columns
+WHERE table_schema = DATABASE() AND table_name = 'geo' AND column_name = 'p';
+other_fe: [ORDER]SELECT id, p IS NULL FROM geo ORDER BY id;
+INSERT INTO geo (id, v, p) VALUES (4, 40, ST_GeomFromText('POINT (5 6)', 'EPSG:03857'));
+other_fe: [ORDER]SELECT id, HEX(ST_AsBinary(g)), HEX(ST_AsBinary(p)), ST_SRID(p) FROM geo ORDER BY id;
+
+CLEANUP {
+    DROP DATABASE IF EXISTS default_catalog.geo_replay_${uuid0} FORCE;
+} END CLEANUP
