@@ -274,10 +274,10 @@ BITSHUFFLE_SOURCE=bitshuffle-0.5.1
 BITSHUFFLE_MD5SUM="b3bf6a9838927f7eb62214981c138e2f"
 
 # CROARINGBITMAP
-CROARINGBITMAP_DOWNLOAD="https://github.com/RoaringBitmap/CRoaring/archive/refs/tags/v5.3.2.tar.gz"
-CROARINGBITMAP_NAME=CRoaring-5.3.2.tar.gz
-CROARINGBITMAP_SOURCE=CRoaring-5.3.2
-CROARINGBITMAP_MD5SUM="3ade54623962834928130ca1b3eaad1a"
+CROARINGBITMAP_DOWNLOAD="https://github.com/RoaringBitmap/CRoaring/archive/refs/tags/v5.7.1.tar.gz"
+CROARINGBITMAP_NAME=CRoaring-5.7.1.tar.gz
+CROARINGBITMAP_SOURCE=CRoaring-5.7.1
+CROARINGBITMAP_MD5SUM="ec38bb3b854a915a85194e4b2937816b"
 
 # jemalloc
 JEMALLOC_DOWNLOAD="https://github.com/jemalloc/jemalloc/releases/download/5.3.0/jemalloc-5.3.0.tar.bz2"

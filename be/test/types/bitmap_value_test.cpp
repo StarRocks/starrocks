@@ -1218,8 +1218,8 @@ TEST(BitmapValueTest1, Roaring64Map) {
     }
     ASSERT_EQ(r1_sum, sum);
 }
-TEST_F(BitmapValueTest, croaring_5_3_2_unaligned_deserialize_and_simd_containers) {
-    ASSERT_STREQ("5.3.2", ROARING_VERSION);
+TEST_F(BitmapValueTest, croaring_5_7_1_unaligned_deserialize_and_simd_containers) {
+    ASSERT_STREQ("5.7.1", ROARING_VERSION);
 
     // 1. Odd-aligned (buf + 1) deserialisation across Array, Bitset, and Run containers
     // in both SERIV1 (portable) and SERIV2 (native) formats, plus 64-bit high keys (PR #888).

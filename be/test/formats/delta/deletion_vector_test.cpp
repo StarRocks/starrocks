@@ -76,8 +76,8 @@ TEST_F(DeletionVectorTest, absolutePathTest) {
     ASSERT_EQ("s3://mytable/deletion_vector_d2c639aa-8816-431a-aaf6-d3fe2512ff61.bin", absolute_path.value());
 }
 
-TEST_F(DeletionVectorTest, croaring_5_3_2_cardinality_and_unaligned_deserialize) {
-    ASSERT_STREQ("5.3.2", ROARING_VERSION);
+TEST_F(DeletionVectorTest, croaring_5_7_1_cardinality_and_unaligned_deserialize) {
+    ASSERT_STREQ("5.7.1", ROARING_VERSION);
 
     Roaring64Guard raw(roaring::api::roaring64_bitmap_create(), &roaring::api::roaring64_bitmap_free);
     ASSERT_NE(nullptr, raw.get());
@@ -115,8 +115,8 @@ TEST_F(DeletionVectorTest, croaring_5_3_2_cardinality_and_unaligned_deserialize)
     ASSERT_EQ(512U, SIMD::count_nonzero(filter));
 }
 
-TEST_F(DeletionVectorTest, croaring_5_3_2_portable_deserialize_safe_and_corrupt_rejection) {
-    ASSERT_STREQ("5.3.2", ROARING_VERSION);
+TEST_F(DeletionVectorTest, croaring_5_7_1_portable_deserialize_safe_and_corrupt_rejection) {
+    ASSERT_STREQ("5.7.1", ROARING_VERSION);
 
     Roaring64Guard raw(roaring::api::roaring64_bitmap_create(), &roaring::api::roaring64_bitmap_free);
     ASSERT_NE(nullptr, raw.get());
