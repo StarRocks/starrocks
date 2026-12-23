@@ -303,8 +303,9 @@ jobs:
         run: git -C "${GITHUB_WORKSPACE}" clean -ffdxq 2>/dev/null || rm -rf "${GITHUB_WORKSPACE:?}"/*
 
   # "Fe Cover Checker" and "Be Cover Checker" are required checks of main: every PR to main gets them, as from ci-report.yml on Aliyun.
-  # The cover checker of the jobs above posts them when it ran; one that is still missing for the commit is posted here:
-  #   a PR that is [UT] / [Doc] or synced from CelerData / Mirrorship   success (Skipped)
+  # The cover checker of the jobs above posts them when it ran; one that is still missing for the commit is posted here, and an exempt PR
+  # gets them as passed in any case (it may carry a failure from before it was retitled or labelled):
+  #   a PR that is [UT] / [Doc] or synced from CelerData / Mirrorship   success (Skipped), always
   #   no coverage, and the PR changes the sources of that module          failure (not computed: coverage is checked once its UT runs)
   #   no coverage, and the PR does not change them                        success (no source change)
   COVER-STATUS:
@@ -327,9 +328,11 @@ jobs:
           }
           #             context                          sources of the module (regex on the paths of the PR)
           while IFS='|' read -r ctx src; do
-            if grep -qxF "${ctx}" <<<"${have}"; then echo "${ctx}: posted by the report"; continue; fi
+            # an exempt PR gets passed whatever is there: a failure posted before it was retitled or labelled must not stay
             if [[ "${SKIP_COV}" == true ]]; then
               post "${ctx}" success "Skipped: [UT]/[Doc] PR or synced from CelerData"
+            elif grep -qxF "${ctx}" <<<"${have}"; then
+              echo "${ctx}: posted by the report"
             elif grep -qE "${src}" <<<"${files}"; then
               echo "::error::${ctx}: the PR changes ${src} but no coverage was computed for ${HEAD_SHA::10}"
               post "${ctx}" failure "Coverage was not computed for this commit; it is checked once the UT runs"
