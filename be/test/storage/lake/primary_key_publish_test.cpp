@@ -3053,6 +3053,132 @@ TEST_P(LakePrimaryKeyPublishTest, test_index_load_failure) {
     ASSERT_EQ(kChunkSize, read_rows(tablet_id, version));
 }
 
+// A load written before a tablet split is cross published to every child with the parent's segments, so each
+// child's rowset holds its siblings' rows too. When the table's ORDER BY differs from its primary key, the tablet
+// range maps to no rowid interval of a segment, and the delete vector of a child never covers a sibling's row, so
+// a cold index load meets every sibling key once per cross published load. It must index the owned rows only: a
+// sibling key that two such loads carry is otherwise a duplicate, which fails the load and every publish with it.
+TEST_P(LakePrimaryKeyPublishTest, test_cold_index_load_after_split_skips_sibling_rows_with_separate_sort_key) {
+    const int n = kChunkSize;
+    const int kSplitKey = n / 3;
+    // Keep the index in memory, so that a cold load rebuilds it from every rowset.
+    ConfigResetGuard<int64_t> l0_guard(&config::l0_max_mem_usage, std::numeric_limits<int64_t>::max());
+
+    auto* schema_pb = _tablet_metadata->mutable_schema();
+    schema_pb->clear_sort_key_idxes();
+    schema_pb->add_sort_key_idxes(1);
+    schema_pb->set_primary_key_encoding_type(PrimaryKeyEncodingTypePB::PK_ENCODING_TYPE_V2);
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+    _tablet_schema = TabletSchema::create(_tablet_metadata->schema());
+    _schema = std::make_shared<Schema>(ChunkHelper::convert_schema(_tablet_schema));
+    ASSERT_TRUE(_tablet_schema->has_separate_sort_key());
+
+    const auto parent_id = _tablet_metadata->id();
+    std::vector<uint32_t> indexes(n);
+    std::iota(indexes.begin(), indexes.end(), 0);
+    auto write_to_parent = [&](int (*value_of)(int)) {
+        const int64_t txn_id = next_id();
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(parent_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .set_slot_descriptors(&_slot_pointers)
+                                                   .set_profile(&_dummy_runtime_profile)
+                                                   .build());
+        CHECK_OK(delta_writer->open());
+        CHECK_OK(delta_writer->write(*make_upsert_chunk(n, value_of, _slot_cid_map), indexes.data(), indexes.size()));
+        CHECK_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+        return txn_id;
+    };
+    // Every load writes every key, with values that lay the segment out in descending key order.
+    const std::vector<int64_t> txn_ids = {write_to_parent([](int key) { return 1000 - key; }),
+                                          write_to_parent([](int key) { return 2000 - key; }),
+                                          write_to_parent([](int key) { return 3000 - key; })};
+
+    int parallel_loads = 0;
+    int serial_loads = 0;
+    SyncPoint::GetInstance()->SetCallBack("LakePersistentIndex::load_from_lake_tablet:parallel",
+                                          [&](void*) { ++parallel_loads; });
+    SyncPoint::GetInstance()->SetCallBack("LakePersistentIndex::load_from_lake_tablet:serial",
+                                          [&](void*) { ++serial_loads; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp clear_callbacks([]() {
+        SyncPoint::GetInstance()->ClearCallBack("LakePersistentIndex::load_from_lake_tablet:parallel");
+        SyncPoint::GetInstance()->ClearCallBack("LakePersistentIndex::load_from_lake_tablet:serial");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+
+    for (bool parallel : {false, true}) {
+        for (int child = 0; child < 2; child++) {
+            SCOPED_TRACE(fmt::format("{} load of child {}", parallel ? "parallel" : "serial", child));
+            const int owned_lower = child == 0 ? 0 : kSplitKey;
+            const int owned_upper = child == 0 ? kSplitKey : n;
+            auto child_metadata = std::make_shared<TabletMetadata>(*_tablet_metadata);
+            const auto child_id = next_id();
+            child_metadata->set_id(child_id);
+            set_int_tablet_range(child_metadata.get(), owned_lower, owned_upper);
+            ASSERT_OK(_tablet_mgr->put_tablet_metadata(*child_metadata));
+
+            auto cross_publish = [&](int64_t version, int64_t txn_id) -> Status {
+                ASSIGN_OR_RETURN(auto parent_log, _tablet_mgr->get_txn_log(parent_id, txn_id));
+                ASSIGN_OR_RETURN(auto base, _tablet_mgr->get_tablet_metadata(child_id, version - 1));
+                PublishTabletInfo info(PublishTabletInfo::SPLITTING_TABLET, parent_id, child_id, 2, child);
+                ASSIGN_OR_RETURN(auto child_log, convert_txn_log(parent_log, base, info));
+                RETURN_IF_ERROR(_tablet_mgr->put_txn_log(child_log));
+                return publish_single_version(child_id, version, txn_id).status();
+            };
+            ASSERT_OK(cross_publish(2, txn_ids[0]));
+            ASSERT_OK(cross_publish(3, txn_ids[1]));
+            ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(child_id, 3));
+            ASSERT_EQ(2, metadata->rowsets_size());
+            ASSERT_EQ(0, metadata->sstable_meta().sstables_size());
+            ASSERT_EQ(owned_upper - owned_lower, metadata->rowsets(0).num_dels());
+
+            // Drop the index, as its cache entry expiring does, and publish the next load on a cold one.
+            ASSERT_TRUE(_primary_key_mgr->try_remove_primary_index_cache(child_id));
+            {
+                std::optional<RebuildMemPressureGuard> serial_guard;
+                std::optional<ConfigResetGuard<int32_t>> ratio_guard;
+                if (parallel) {
+                    ratio_guard.emplace(&config::pk_index_parallel_rebuild_mem_ratio, 100);
+                } else {
+                    serial_guard.emplace();
+                }
+                parallel_loads = 0;
+                serial_loads = 0;
+                ASSERT_OK(cross_publish(4, txn_ids[2]));
+                EXPECT_EQ(parallel ? 1 : 0, parallel_loads);
+                EXPECT_EQ(parallel ? 0 : 1, serial_loads);
+            }
+
+            // The cold index located every owned row, at its real rowid: this load displaced exactly those.
+            ASSIGN_OR_ABORT(metadata, _tablet_mgr->get_tablet_metadata(child_id, 4));
+            ASSERT_EQ(3, metadata->rowsets_size());
+            EXPECT_EQ(owned_upper - owned_lower, metadata->rowsets(1).num_dels());
+            // Until compaction drops them, the child still reads its siblings' rows out of the shared segments,
+            // from every load; the owned keys must each read once, at the last value.
+            ASSIGN_OR_ABORT(auto chunk, read(child_id, 4));
+            std::map<int, std::vector<int>> owned_rows;
+            for (size_t i = 0; i < chunk->num_rows(); i++) {
+                const auto row = chunk->get(i);
+                const int key = row[0].get_int32();
+                if (key >= owned_lower && key < owned_upper) {
+                    owned_rows[key].push_back(row[1].get_int32());
+                }
+            }
+            EXPECT_EQ(static_cast<size_t>(owned_upper - owned_lower), owned_rows.size());
+            for (const auto& [key, values] : owned_rows) {
+                EXPECT_EQ(std::vector<int>{3000 - key}, values) << "key " << key;
+            }
+            EXPECT_TRUE(_primary_key_mgr->TEST_check_primary_index_cache_ref(child_id, 1));
+        }
+    }
+}
+
 TEST_P(LakePrimaryKeyPublishTest, test_write_rebuild_persistent_index) {
     if (!GetParam().enable_persistent_index) {
         // only test persistent index
