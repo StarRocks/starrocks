@@ -74,11 +74,7 @@
 #include "storage/rowset/default_value_column_iterator.h"
 #include "storage/rowset/dictcode_column_iterator.h"
 #include "storage/rowset/fill_subfield_iterator.h"
-<<<<<<< HEAD
-#include "storage/rowset/or_match_fallback_visitor.h"
-=======
 #include "storage/rowset/inverted_index_evaluator.h"
->>>>>>> 337c040c214... [Refactor] Move inverted index filtering from SegmentIterator into InvertedIndexEvaluator (#67608)
 #include "storage/rowset/rowid_column_iterator.h"
 #include "storage/rowset/scalar_column_iterator.h"
 #include "storage/rowset/segment.h"
@@ -369,51 +365,6 @@ private:
         bool always_build_rowid() const { return use_vector_index && !refine_distance; }
     };
 
-<<<<<<< HEAD
-    // Inverted index related context, only created when needed
-    struct InvertedIndexContext {
-        InvertedIndexContext() = default;
-        ~InvertedIndexContext() = default;
-
-        // Inverted index state
-        bool has_inverted_index = false;
-        bool has_fallback_predicates = false;
-        std::vector<InvertedIndexIterator*> inverted_index_iterators;
-        std::unordered_set<ColumnId> prune_cols_candidate_by_inverted_index;
-
-        // Reusable buffer of segment-level rowids captured during scan. Owned
-        // here because `InvertedIndexFallbackPredicate` holds a stable pointer
-        // to it and reads rowids[i] for chunk row i during evaluate().
-        std::vector<rowid_t> rowid_buffer;
-
-        // Cleanup method to properly delete iterators
-        void cleanup() {
-            for (auto* iter : inverted_index_iterators) {
-                if (iter != nullptr) {
-                    delete iter;
-                }
-            }
-            inverted_index_iterators.clear();
-            // Filled by the inverted-index stage from the predicates it erased. A reused scan that skips that
-            // stage keeps the full predicate tree, so it must not prune those predicates' columns.
-            prune_cols_candidate_by_inverted_index.clear();
-            has_fallback_predicates = false;
-            has_inverted_index = false;
-        }
-=======
-    // BM25 relevance-scoring context, only created when a BM25 search option is present. Phase-2:
-    // after the MATCH filter fixes the survivor rowids, the selected scorer fills id2score_map, then
-    // the __bm25_score column is emitted per output chunk.
-    struct BM25Context {
-        std::unordered_map<rowid_t, double> id2score_map;
-        BM25Stats stats;               // tablet-local Phase-1 result (N/avgdl/idf/terms), injected via read opts
-        SlotId score_slot_id = -1;     // output slot the synthesized score column fills
-        int index_column_id = -1;      // column uid whose builtin GIN index carries the freqs
-        std::string score_column_name; // "__bm25_score"
-        int64_t topk = 0;              // LIMIT+OFFSET pushed from the FE; 0 = keep/emit all scored rows
->>>>>>> 337c040c214... [Refactor] Move inverted index filtering from SegmentIterator into InvertedIndexEvaluator (#67608)
-    };
-
     Status _init();
     Status _init_internal();
     Status _init_reused_scan();
@@ -530,17 +481,6 @@ private:
     Status _apply_del_predicate();
 
     Status _apply_inverted_index();
-<<<<<<< HEAD
-    // Answer the OR subtrees of the predicate tree with the inverted index. Each
-    // MATCH inside an OR subtree is wrapped with `InvertedIndexFallbackPredicate`,
-    // which carries its row bitmap. A subtree whose leaves are all such MATCHes is
-    // resolved by combining the bitmaps: `row_bitmap` is narrowed to its rows and
-    // the subtree is dropped. A subtree mixing in other predicates narrows
-    // `row_bitmap` where it can and stays in the tree; its MATCH leaves then look
-    // up their bitmaps per row through the rowid captured during scan.
-    Status _apply_inverted_index_to_or_predicates(roaring::Roaring* row_bitmap);
-=======
->>>>>>> 337c040c214... [Refactor] Move inverted index filtering from SegmentIterator into InvertedIndexEvaluator (#67608)
 
     Status _read(Chunk* chunk, vector<rowid_t>* rowid, size_t n, bool predicate_col_late_materialize_read);
 
@@ -654,10 +594,6 @@ private:
     BitmapIndexEvaluator _bitmap_index_evaluator;
     // delete predicates
     std::map<ColumnId, ColumnOrPredicate> _del_predicates;
-    // True once the inverted index has answered some predicates and erased them from the tree: _scan_range
-    // then carries their filtering, so the vector stage must treat it as pre-narrowed even when no residual
-    // predicate is left.
-    bool _gin_resolved_predicates = false;
     // True for a vector (ANN) query on a table carrying non-PK delete predicates: the delete survivors are
     // folded into _scan_range up front by _apply_del_predicate, so the ANN search, the PRE gates and the
     // exact rescan see live rows only. It also tells the read loop to skip its (now redundant) per-chunk
@@ -1458,22 +1394,7 @@ Status SegmentIterator::_init_reused_scan() {
     if (_vector_index_ctx) {
         _vector_index_ctx->id2distance_map.clear();
     }
-<<<<<<< HEAD
-    if (_inverted_index_ctx) {
-        _inverted_index_ctx->cleanup();
-    }
-    // Describes the previous scan's predicate tree. A reused scan that reruns the inverted index sets it
-    // again; one that applies a prepared scan range skips that stage and must not inherit it.
-    _gin_resolved_predicates = false;
-=======
-    if (_bm25_ctx) {
-        // Must clear before the reused scan re-scores: ScoreAllScorer/WandScorer accumulate into
-        // id2score_map (and topk-trim over the whole map), so stale entries from the previous split
-        // child would pollute this child's top-k selection.
-        _bm25_ctx->id2score_map.clear();
-    }
     _inverted_index_evaluator.close();
->>>>>>> 337c040c214... [Refactor] Move inverted index filtering from SegmentIterator into InvertedIndexEvaluator (#67608)
     // Rebuilt from the reuse-time delete predicates by _get_row_ranges_by_zone_map; that population uses
     // map::insert (no overwrite), so a stale entry would make _apply_del_predicate's prune use the old
     // predicate values. Clear it so the reused scan re-groups against the current predicates.
@@ -1759,7 +1680,7 @@ Status SegmentIterator::_get_row_ranges_by_vector_index() {
         matched_cardinality = matched.cardinality();
         RETURN_IF(_scan_range.empty(), Status::OK());
         pre_narrowed = true;
-    } else if (_del_predicate_preapplied || _gin_resolved_predicates) {
+    } else if (_del_predicate_preapplied || _inverted_index_evaluator.resolved_predicates()) {
         // Deletes already folded into _scan_range by _apply_del_predicate, or the inverted index already
         // narrowed _scan_range to the rows its erased predicates select. Treat the range as pre-narrowed so
         // the short-circuit / count gates still guard a filtered-HNSW under-return on a small or sparse
@@ -2101,21 +2022,10 @@ StatusOr<roaring::Roaring> evaluate_delete_survivors_to_bitmap(
 // Adapter over evaluate_pred_tree_to_bitmap: supplies the cid-indexed iterators and, when
 // inverted-index fallback predicates are present (a MATCH inside an OR), the rowid buffer they
 // resolve chunk rows through (their bitmaps are ready -- _apply_inverted_index ran earlier).
-<<<<<<< HEAD
 StatusOr<roaring::Roaring> SegmentIterator::_evaluate_residual_to_bitmap(const roaring::Roaring& candidate) {
-    std::vector<rowid_t>* fallback_rowids =
-            _inverted_index_ctx != nullptr && _inverted_index_ctx->has_fallback_predicates
-                    ? &_inverted_index_ctx->rowid_buffer
-                    : nullptr;
-    return evaluate_pred_tree_to_bitmap(_opts.pred_tree, _schema, _column_iterators, fallback_rowids, candidate,
-                                        &_predicate_need_rewrite);
-=======
-StatusOr<roaring::Roaring> SegmentIterator::_evaluate_residual_to_bitmap(const roaring::Roaring& candidate,
-                                                                         int64_t* expr_read_rows) {
     return evaluate_pred_tree_to_bitmap(_opts.pred_tree, _schema, _column_iterators,
                                         _inverted_index_evaluator.fallback_rowids(), candidate,
-                                        &_predicate_need_rewrite, expr_read_rows);
->>>>>>> 337c040c214... [Refactor] Move inverted index filtering from SegmentIterator into InvertedIndexEvaluator (#67608)
+                                        &_predicate_need_rewrite);
 }
 
 // Narrows _scan_range to the residual survivors and drops the fully evaluated tree, so the read
@@ -5057,22 +4967,6 @@ Status SegmentIterator::_apply_bitmap_index() {
 
         RETURN_IF_ERROR(_bitmap_index_evaluator.init([&cid_2_ucid, prefetch,
                                                       this](ColumnId cid) -> StatusOr<BitmapIndexIterator*> {
-<<<<<<< HEAD
-=======
-            // A virtual column (_tablet_id_, _row_id_, ...) is skipped while cid_2_ucid is built
-            // above, so a miss here means the predicate sits on one. Such a column owns no bitmap
-            // index and has no entry in _column_files, while operator[] would insert and return
-            // unique id 0 -- a REAL column's id, since the first column of a table gets uid 0.
-            // That hands the first column's bitmap index to this predicate with read_file left
-            // nullptr, and the dictionary seek then aborts the BE on a CHECK in PageIO. Report
-            // "no index" instead so the predicate is evaluated against the column values. Mirrors
-            // the find()-based skip in _apply_inverted_index.
-            const auto ucid_it = cid_2_ucid.find(cid);
-            if (ucid_it == cid_2_ucid.end()) {
-                BitmapIndexIterator* no_bitmap_index = nullptr;
-                return no_bitmap_index;
-            }
->>>>>>> 337c040c214... [Refactor] Move inverted index filtering from SegmentIterator into InvertedIndexEvaluator (#67608)
             // NOTE: deliberately the column's OWN unique id, not storage_column_uid(). An extended
             // column (JSON subfield) owns no bitmap index, so this misses every delta column group and
             // then finds no reader in the base segment either -- the column ends up unindexed, which is
@@ -5162,192 +5056,21 @@ Status SegmentIterator::_apply_inverted_index() {
         }
         cid_2_ucid[field->id()] = field->uid();
     }
-<<<<<<< HEAD
     const bool prefetch = _should_prefetch_bitmap_index_pages();
-    for (const auto& [cid, predicates] : _opts.pred_tree.get_all_column_predicate_map()) {
-        const auto it = cid_2_ucid.find(cid);
-        if (it == cid_2_ucid.end()) {
-            continue;
-        }
-
-        // Same as _apply_bitmap_index: deliberately the column's OWN unique id. An extended column
-        // (JSON subfield) owns no inverted index, so this resolves to no index rather than to the root
-        // JSON column's one. Only the value-read path uses storage_column_uid().
-        const ColumnUID ucid = it->second;
-
-        IndexReadOptions index_opts;
-        index_opts.use_page_cache =
-                !_opts.temporary_data && _opts.use_page_cache && !config::disable_storage_page_cache;
-        index_opts.lake_io_opts = _opts.lake_io_opts;
-        index_opts.read_file = _column_files[cid].get();
-        index_opts.stats = _opts.stats;
-        index_opts.segment_rows = num_rows();
-        index_opts.prefetch_bitmap_index_pages = prefetch;
-
-        if (_inverted_index_ctx->inverted_index_iterators[cid] == nullptr) {
-            // Column-mode partial update rewrites a column into a delta column group
-            // (.cols) file and leaves the base segment untouched, so the base segment's
-            // inverted index still reflects pre-update values. Mirror _apply_bitmap_index:
-            // take the index from the DCG segment when the column has been rewritten, so
-            // the index stays consistent with the data actually returned.
-            ASSIGN_OR_RETURN(std::shared_ptr<Segment> segment_ptr, _get_dcg_segment(ucid));
-            if (segment_ptr == nullptr) {
-                // find segment from delta column group failed, using main segment
-                segment_ptr = _segment;
-            } else {
-                std::shared_ptr<TabletIndex> index_meta;
-                RETURN_IF_ERROR(segment_ptr->tablet_schema().get_indexes_for_column(ucid, GIN, index_meta));
-                if (index_meta != nullptr) {
-                    ASSIGN_OR_RETURN(auto imp_type, get_inverted_imp_type(*index_meta));
-                    if (imp_type != InvertedImplementType::BUILTIN) {
-                        // Standalone (CLucene) inverted indexes are not produced by the DCG
-                        // writer, and the base segment's copy is stale for this column, so no
-                        // index is served. Ordinary predicates (e.g. equality) then evaluate
-                        // on the fresh column data, and so does a MATCH that carries the GIN
-                        // index properties (evaluated row by row with the index's tokenizer);
-                        // one without them fails with an explicit error -- preferable to
-                        // silently filtering on pre-update values. Compaction rewrites the
-                        // base segment and restores index acceleration.
-                        continue;
-                    }
-                }
-            }
-            RETURN_IF_ERROR(segment_ptr->new_inverted_index_iterator(
-                    ucid, &_inverted_index_ctx->inverted_index_iterators[cid], _opts, index_opts, predicates));
-            _inverted_index_ctx->has_inverted_index |= (_inverted_index_ctx->inverted_index_iterators[cid] != nullptr);
-        }
-    }
-    return Status::OK();
-}
-
-Status SegmentIterator::_apply_inverted_index_to_or_predicates(roaring::Roaring* row_bitmap) {
-    // Immediate AND-children of the root keep the normal inverted-index filtering path.
-    if (!_opts.pred_tree.has_or_predicate()) {
-        return Status::OK();
-    }
-
-    const auto& iterators = _inverted_index_ctx->inverted_index_iterators;
-    std::unordered_set<ColumnId> erased_col_ids;
-    auto root = _opts.pred_tree.release_root();
-    auto& or_children = root.compound_children();
-    for (auto it = or_children.begin(); it != or_children.end();) {
-        // Load the bitmap of every MATCH in this OR subtree from the inverted index.
-        bool child_has_fallback = false;
-        OrMatchFallbackVisitor visitor{iterators, _obj_pool, &_inverted_index_ctx->rowid_buffer, &child_has_fallback,
-                                       num_rows()};
-        RETURN_IF_ERROR(it->visit(visitor));
-
-        // Combine the bitmaps: union for OR, intersection for AND.
-        auto result = it->visit(OrMatchIndexEvaluator{});
-        if (result.rows.has_value()) {
-            *row_bitmap &= *result.rows;
-        }
-        if (result.exact) {
-            // The index answered the whole subtree; no row needs to evaluate it again.
-            it->visit(PredicateColumnIdCollector{&erased_col_ids});
-            it = or_children.erase(it);
-            _gin_resolved_predicates = true;
-            continue;
-        }
-        // Some leaf needs the column data: evaluate the subtree per row, the MATCH leaves
-        // reading their pre-loaded bitmaps.
-        _inverted_index_ctx->has_fallback_predicates |= child_has_fallback;
-        ++it;
-    }
-    _opts.pred_tree = PredicateTree::create(std::move(root));
-    for (ColumnId cid : erased_col_ids) {
-        if (!remaining_predicates_require_column(_opts.pred_tree, cid)) {
-            _inverted_index_ctx->prune_cols_candidate_by_inverted_index.insert(cid);
-        }
-    }
-    return Status::OK();
-}
-
-Status SegmentIterator::_apply_inverted_index() {
-    RETURN_IF(_scan_range.empty(), Status::OK());
-    RETURN_IF(!_opts.enable_gin_filter, Status::OK());
-
-    RETURN_IF_ERROR(_init_inverted_index_iterators());
-    if (!_inverted_index_ctx || !_inverted_index_ctx->has_inverted_index) {
-        return Status::OK();
-    }
-    SCOPED_RAW_TIMER(&_opts.stats->gin_index_filter_ns);
-
-    roaring::Roaring row_bitmap = range2roaring(_scan_range);
-    size_t input_rows = row_bitmap.cardinality();
-    RETURN_IF_ERROR(_apply_inverted_index_to_or_predicates(&row_bitmap));
-    std::unordered_set<const ColumnPredicate*> erased_preds;
-    std::unordered_set<ColumnId> erased_pred_col_ids;
-
-    std::unordered_map<ColumnId, ColumnId> cid_2_fid;
-    for (int i = 0; i < _schema.num_fields(); i++) {
-        cid_2_fid.emplace(_schema.field(i)->id(), i);
-    }
-
-    for (const auto& [cid, pred_list] : _opts.pred_tree.get_immediate_column_predicate_map()) {
-        InvertedIndexIterator* inverted_iter = _inverted_index_ctx->inverted_index_iterators[cid];
-        if (inverted_iter == nullptr) {
-            continue;
-        }
-        const auto& it = cid_2_fid.find(cid);
-        RETURN_IF(it == cid_2_fid.end(),
-                  Status::InternalError(strings::Substitute("No fid can be mapped by cid $0", cid)));
-        std::string column_name(_schema.field(it->second)->name());
-        for (const ColumnPredicate* pred : pred_list) {
-            if (_inverted_index_ctx->inverted_index_iterators[cid]->is_untokenized() ||
-                pred->type() == PredicateType::kExpr) {
-                Status res = pred->seek_inverted_index(column_name, _inverted_index_ctx->inverted_index_iterators[cid],
-                                                       &row_bitmap);
-                if (res.ok() && pred->type() == PredicateType::kExpr &&
-                    !down_cast<const ColumnExprPredicate*>(pred)->is_answered_exactly_by_inverted_index()) {
-                    // The index only narrowed the rows to candidates; the predicate checks them row by row.
-                } else if (res.ok()) {
-                    erased_preds.emplace(pred);
-                    erased_pred_col_ids.emplace(cid);
-                } else {
-                    LOG(WARNING) << "Failed to seek inverted index for column " << column_name
-                                 << ", reason: " << res.detailed_message();
-                }
-            }
-        }
-    }
-    DCHECK_LE(row_bitmap.cardinality(), _scan_range.span_size());
-    _scan_range = roaring2range(row_bitmap);
-
-    // ---------------------------------------------------------
-    // Erase predicates that hit inverted index.
-    // ---------------------------------------------------------
-    if (!erased_preds.empty()) {
-        erase_column_pred_from_pred_tree(_opts.pred_tree, erased_preds);
-        _gin_resolved_predicates = true;
-
-        for (const auto& cid : erased_pred_col_ids) {
-            if (!remaining_predicates_require_column(_opts.pred_tree, cid)) {
-                // predicate for pred->column_id() has been total erased by
-                // inverted index filtering.These columns may can be pruned.
-                _inverted_index_ctx->prune_cols_candidate_by_inverted_index.insert(cid);
-            }
-        }
-    }
-
-    for (auto* iter : _inverted_index_ctx->inverted_index_iterators) {
-        if (iter != nullptr) {
-            RETURN_IF_ERROR(iter->close());
-        }
-    }
-
-=======
     RETURN_IF_ERROR(_inverted_index_evaluator.init(
-            _opts.pred_tree, num_rows(), [&cid_2_ucid, this](ColumnId cid) -> StatusOr<InvertedIndexIterator*> {
+            _opts.pred_tree, num_rows(),
+            [&cid_2_ucid, prefetch, this](ColumnId cid,
+                                          const PredicateList& predicates) -> StatusOr<InvertedIndexIterator*> {
                 InvertedIndexIterator* iter = nullptr;
-                const auto ucid_it = cid_2_ucid.find(cid);
-                if (ucid_it == cid_2_ucid.end()) {
+                const auto it = cid_2_ucid.find(cid);
+                if (it == cid_2_ucid.end()) {
                     return iter;
                 }
+
                 // Same as _apply_bitmap_index: deliberately the column's OWN unique id. An extended column
                 // (JSON subfield) owns no inverted index, so this resolves to no index rather than to the root
                 // JSON column's one. Only the value-read path uses storage_column_uid().
-                const ColumnUID ucid = ucid_it->second;
+                const ColumnUID ucid = it->second;
 
                 IndexReadOptions index_opts;
                 index_opts.use_page_cache =
@@ -5356,6 +5079,7 @@ Status SegmentIterator::_apply_inverted_index() {
                 index_opts.read_file = _column_files[cid].get();
                 index_opts.stats = _opts.stats;
                 index_opts.segment_rows = num_rows();
+                index_opts.prefetch_bitmap_index_pages = prefetch;
 
                 // Column-mode partial update rewrites a column into a delta column group
                 // (.cols) file and leaves the base segment untouched, so the base segment's
@@ -5375,15 +5099,16 @@ Status SegmentIterator::_apply_inverted_index() {
                             // Standalone (CLucene) inverted indexes are not produced by the DCG
                             // writer, and the base segment's copy is stale for this column, so no
                             // index is served. Ordinary predicates (e.g. equality) then evaluate
-                            // on the fresh column data. MATCH predicates cannot be evaluated
-                            // without an index and fail with an explicit error -- preferable to
+                            // on the fresh column data, and so does a MATCH that carries the GIN
+                            // index properties (evaluated row by row with the index's tokenizer);
+                            // one without them fails with an explicit error -- preferable to
                             // silently filtering on pre-update values. Compaction rewrites the
                             // base segment and restores index acceleration.
                             return iter;
                         }
                     }
                 }
-                RETURN_IF_ERROR(segment_ptr->new_inverted_index_iterator(ucid, &iter, _opts, index_opts));
+                RETURN_IF_ERROR(segment_ptr->new_inverted_index_iterator(ucid, &iter, _opts, index_opts, predicates));
                 return iter;
             }));
     RETURN_IF(!_inverted_index_evaluator.has_inverted_index(), Status::OK());
@@ -5391,7 +5116,6 @@ Status SegmentIterator::_apply_inverted_index() {
     SCOPED_RAW_TIMER(&_opts.stats->gin_index_filter_ns);
     const size_t input_rows = _scan_range.span_size();
     RETURN_IF_ERROR(_inverted_index_evaluator.evaluate(_scan_range, _opts.pred_tree));
->>>>>>> 337c040c214... [Refactor] Move inverted index filtering from SegmentIterator into InvertedIndexEvaluator (#67608)
     _opts.stats->rows_gin_filtered += input_rows - _scan_range.span_size();
     return Status::OK();
 }
