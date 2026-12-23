@@ -72,7 +72,7 @@ public:
 private:
     roaring::Roaring _bitmap;                      // Segment-specific bitmap
     const ColumnExprPredicate* _wrapped_predicate; // Shared across segments
-    const std::vector<rowid_t>* _rowid_buffer;     // Pointer to SegmentIterator's rowid buffer
+    const std::vector<rowid_t>* _rowid_buffer;     // Pointer to InvertedIndexEvaluator's rowid buffer
     mutable std::vector<uint8_t> _tmp_select;      // Reusable buffer for evaluate_and/evaluate_or
 };
 

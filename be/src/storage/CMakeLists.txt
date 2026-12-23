@@ -134,11 +134,6 @@ set(STORAGE_FILES
     rowset/bloom_filter_index_writer.cpp
     rowset/parsed_page.cpp
     rowset/zone_map_index.cpp
-<<<<<<< HEAD
-=======
-    rowset/inverted_index_evaluator.cpp
-    rowset/vector_index_evaluator.cpp
->>>>>>> fbeca16184c... [Refactor] Move vector index search from SegmentIterator into VectorIndexEvaluator (#67887)
     rowset/segment_iterator.cpp
     rowset/read_ahead_budget.cpp
     rowset/segment_prefetch_window.cpp
@@ -148,6 +143,8 @@ set(STORAGE_FILES
     rowset/rowset_meta.cpp
     rowset/horizontal_update_rowset_writer.cpp
     rowset/bitmap_index_evaluator.cpp
+    rowset/inverted_index_evaluator.cpp
+    rowset/vector_index_evaluator.cpp
     rowset/metadata_cache.cpp
     async_delta_writer.cpp
     chunk_helper.cpp

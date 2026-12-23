@@ -20,7 +20,6 @@
 #include <limits>
 #include <queue>
 
-#include "base/testutil/sync_point.h"
 #include "column/array_column.h"
 #include "column/chunk.h"
 #include "column/chunk_factory.h"
@@ -133,24 +132,22 @@ StatusOr<ColumnPtr> resolve_brute_force_vector_column(const Chunk* chunk, const 
                                 vec_col_id));
 }
 
-VectorIndexEvaluator::VectorIndexEvaluator(const VectorSearchOption& option, OlapReaderStatistics* stats)
-        : _stats(stats),
-          _query_vector(option.query_vector),
-          _vector_distance_column_name(option.vector_distance_column_name),
-          _vector_column_id(option.vector_column_id),
-          _vector_slot_id(option.vector_slot_id),
-          _query_params(option.query_params),
-          _vector_range(option.vector_range),
+VectorIndexEvaluator::VectorIndexEvaluator(std::shared_ptr<const VectorSearchOption> option)
+        : _option(std::move(option)),
+          _vector_distance_column_name(_option->vector_distance_column_name),
+          _vector_column_id(_option->vector_column_id),
+          _vector_slot_id(_option->vector_slot_id),
+          _query_params(_option->query_params),
+          _vector_range(_option->vector_range),
           // The explicit bit supports negative similarity thresholds. The fallback keeps manually
           // constructed/legacy options that use the old non-negative sentinel convention working.
-          _has_vector_range(option.has_vector_range || option.vector_range >= 0),
-          _result_order(option.result_order),
-          _refine_distance(option.refine_distance),
-          _topk_underfill_rescan(option.topk_underfill_rescan) {
+          _has_vector_range(_option->has_vector_range || _option->vector_range >= 0),
+          _result_order(_option->result_order),
+          _refine_distance(_option->refine_distance) {
     if (_has_vector_range && _refine_distance) {
-        _k = option.k * option.pq_refine_factor * option.k_factor;
+        _k = _option->k * _option->pq_refine_factor * _option->k_factor;
     } else {
-        _k = option.k * option.k_factor;
+        _k = _option->k * _option->k_factor;
     }
     // Clamp to >= 1: k * a fractional k_factor/pq_refine_factor can truncate to 0, and the top-k
     // heap in _exact_search_over_candidates would then admit no row and return an empty result set.
@@ -160,20 +157,21 @@ VectorIndexEvaluator::VectorIndexEvaluator(const VectorSearchOption& option, Ola
 VectorIndexEvaluator::~VectorIndexEvaluator() = default;
 
 Status VectorIndexEvaluator::_init_reader_from_file(const Segment& segment, FileInfo* vi_file,
-                                                    const std::shared_ptr<TabletIndex>& tablet_index_meta) {
+                                                    const std::shared_ptr<TabletIndex>& tablet_index_meta,
+                                                    OlapReaderStatistics* stats) {
 #ifdef WITH_TENANN
     auto* vector_index_cache = StorageEnv::GetInstance()->vector_index_cache();
     if (vector_index_cache == nullptr) {
         return Status::InternalError("StorageEnv vector index cache is not initialized");
     }
-    DCHECK(_stats != nullptr);
+    DCHECK(stats != nullptr);
 
     VectorIndexReaderFactory factory(*vector_index_cache);
     VectorIndexReaderInitOptions options{
             .segment_num_rows = static_cast<size_t>(segment.num_rows()),
             .query_k = static_cast<int>(_k),
             .refine_distance = _refine_distance,
-            .stats = *_stats,
+            .stats = *stats,
     };
     ASSIGN_OR_RETURN(auto result, factory.create_and_init(*vi_file, tablet_index_meta, _query_params, options));
     if (result.state == VectorIndexReaderInitResult::kFallback) {
@@ -263,8 +261,9 @@ StatusOr<FieldPtr> VectorIndexEvaluator::init(const Segment& segment, const Segm
         std::string index_path;
         if (opts.belonged_to_cloud_native) {
             // Owner tablet id for the .vi name, filled from SegmentMetadataPB by lake Rowset::read()
-            // (the only producer of belonged_to_cloud_native) for every vector-indexed segment;
-            // kLegacyVectorIndexUid for a segment written before the uid existed.
+            // (the only producer of belonged_to_cloud_native) for every vector-indexed segment.
+            DCHECK_GE(opts.segment_vector_index_uid, 0)
+                    << "cloud-native ANN read without a resolved .vi owner tablet id";
             index_path = lake::gen_vector_index_path_from_segment_path(
                     segment.file_name(), opts.segment_vector_index_uid, tablet_index_meta->index_id());
         } else {
@@ -279,8 +278,8 @@ StatusOr<FieldPtr> VectorIndexEvaluator::init(const Segment& segment, const Segm
         }
         // Turns off _use_vector_index on a runtime NotFound / not-supported.
         {
-            SCOPED_RAW_TIMER(&_stats->vector_index_load_ns);
-            RETURN_IF_ERROR(_init_reader_from_file(segment, &vi_file, tablet_index_meta));
+            SCOPED_RAW_TIMER(&opts.stats->vector_index_load_ns);
+            RETURN_IF_ERROR(_init_reader_from_file(segment, &vi_file, tablet_index_meta, opts.stats));
         }
 #else
         _use_vector_index = false; // no TenANN
@@ -323,28 +322,26 @@ StatusOr<FieldPtr> VectorIndexEvaluator::init(const Segment& segment, const Segm
 // bitmap for the PRE gates.
 StatusOr<roaring::Roaring> VectorIndexEvaluator::_narrow_scan_range_by_residual(SparseRange<>& scan_range,
                                                                                 PredicateTree& pred_tree,
-                                                                                const ResidualEvaluator& residual) {
-    // Profiled under VectorIndexSearch: both callers run inside get_row_ranges_by_vector_index_timer. The BM25
-    // pre-fold has its own BM25ScalarPrefold timer.
-    SCOPED_RAW_TIMER(&_stats->residual_bitmap_ns);
+                                                                                const ResidualEvaluator& residual,
+                                                                                OlapReaderStatistics* stats) {
     ASSIGN_OR_RETURN(auto matched, residual(range2roaring(scan_range)));
     const size_t prev_span = scan_range.span_size();
     scan_range = roaring2range(matched);
-    _stats->rows_vector_index_filtered += (prev_span - scan_range.span_size());
+    stats->rows_vector_index_filtered += (prev_span - scan_range.span_size());
     // Every surviving row already passed the whole tree. (Predicates are owned at the reader level.)
     pred_tree = PredicateTree();
     return matched;
 }
 
 Status VectorIndexEvaluator::evaluate(const Segment& segment, SparseRange<>& scan_range, PredicateTree& pred_tree,
-                                      const ResidualEvaluator& residual,
-                                      const ColumnIteratorSupplier& column_supplier) {
+                                      bool scan_range_filtered, const ResidualEvaluator& residual,
+                                      const ColumnIteratorSupplier& column_supplier, OlapReaderStatistics* stats) {
     // Brute pre-narrowing: resolve the residual into an exact bitmap first, so the read loop only
     // touches surviving rows (the embedding column is wide). Outside the TenANN guard: the brute
     // fallback exists in non-TenANN builds too.
     if (_use_brute_force && !pred_tree.empty()) {
-        SCOPED_RAW_TIMER(&_stats->get_row_ranges_by_vector_index_timer);
-        return _narrow_scan_range_by_residual(scan_range, pred_tree, residual).status();
+        SCOPED_RAW_TIMER(&stats->get_row_ranges_by_vector_index_timer);
+        return _narrow_scan_range_by_residual(scan_range, pred_tree, residual, stats).status();
     }
 #ifdef WITH_TENANN
     if (!_use_vector_index) {
@@ -352,7 +349,7 @@ Status VectorIndexEvaluator::evaluate(const Segment& segment, SparseRange<>& sca
     }
     RETURN_IF(scan_range.empty(), Status::OK());
 
-    SCOPED_RAW_TIMER(&_stats->get_row_ranges_by_vector_index_timer);
+    SCOPED_RAW_TIMER(&stats->get_row_ranges_by_vector_index_timer);
 
     // PRE: evaluate the whole predicate tree into an exact bitmap and narrow scan_range before the
     // search (k unchanged).
@@ -360,18 +357,16 @@ Status VectorIndexEvaluator::evaluate(const Segment& segment, SparseRange<>& sca
     uint64_t matched_cardinality = 0;
     bool pre_narrowed = false;
     if (!pred_tree.empty()) {
-        ASSIGN_OR_RETURN(auto matched_tmp, _narrow_scan_range_by_residual(scan_range, pred_tree, residual));
+        ASSIGN_OR_RETURN(auto matched_tmp, _narrow_scan_range_by_residual(scan_range, pred_tree, residual, stats));
         matched = std::move(matched_tmp);
         matched_cardinality = matched.cardinality();
         RETURN_IF(scan_range.empty(), Status::OK());
         pre_narrowed = true;
-    } else if (scan_range.span_size() < segment.num_rows()) {
-        // Something already narrowed scan_range without leaving a residual in pred_tree: a bitmap or
-        // inverted index (both erase the predicates they resolve), a short-key or tablet range, the
-        // delete vector, or pre-applied delete predicates. The search below is then filtered by
-        // DelIdFilter just as with a residual, so it can under-return the same way: treat the remaining
-        // rows as the candidate set and let the short-circuit / count gates guard it. Checking the range
-        // itself, not the mechanism, keeps a new narrowing step from silently bypassing the gates.
+    } else if (scan_range_filtered) {
+        // Deletes already folded into scan_range, or the inverted index already narrowed scan_range to the
+        // rows its erased predicates select. Treat the range as pre-narrowed so the short-circuit / count
+        // gates still guard a filtered-HNSW under-return on a small or sparse candidate set. (With a
+        // residual, the branch above already ran over the narrowed range.)
         matched = range2roaring(scan_range);
         matched_cardinality = matched.cardinality();
         pre_narrowed = true;
@@ -395,27 +390,21 @@ Status VectorIndexEvaluator::evaluate(const Segment& segment, SparseRange<>& sca
     std::vector<int64_t> result_ids;
     std::vector<float> result_distances;
     std::vector<int64_t> filtered_result_ids;
-    // A scan range covering the whole segment makes the filter admit every row; faiss only probes it for
-    // membership, so passing none returns the same result without a probe per visited node.
-    std::optional<DelIdFilter> del_id_filter;
-    if (scan_range.span_size() != segment.num_rows()) {
-        del_id_filter.emplace(scan_range);
-    }
-    tenann::IdFilter* id_filter = del_id_filter ? &*del_id_filter : nullptr;
-    const tenann::PrimitiveSeqView query_view{.data = reinterpret_cast<const uint8_t*>(_query_vector->data()),
-                                              .size = static_cast<uint32_t>(_query_vector->size()),
+    DelIdFilter del_id_filter(scan_range);
+    const tenann::PrimitiveSeqView query_view{.data = reinterpret_cast<const uint8_t*>(_option->query_vector.data()),
+                                              .size = static_cast<uint32_t>(_option->query_vector.size()),
                                               .elem_type = tenann::PrimitiveType::kFloatType};
 
     {
-        SCOPED_RAW_TIMER(&_stats->vector_search_timer);
+        SCOPED_RAW_TIMER(&stats->vector_search_timer);
         if (_has_vector_range) {
-            st = _ann_reader->range_search(query_view, search_k, &result_ids, &result_distances, id_filter,
+            st = _ann_reader->range_search(query_view, search_k, &result_ids, &result_distances, &del_id_filter,
                                            static_cast<float>(_vector_range), _result_order);
         } else {
             result_ids.resize(search_k);
             result_distances.resize(search_k);
             st = _ann_reader->search(query_view, search_k, (result_ids.data()),
-                                     reinterpret_cast<uint8_t*>(result_distances.data()), id_filter);
+                                     reinterpret_cast<uint8_t*>(result_distances.data()), &del_id_filter);
         }
     }
 
@@ -423,9 +412,7 @@ Status VectorIndexEvaluator::evaluate(const Segment& segment, SparseRange<>& sca
         LOG(WARNING) << "Vector index search failed: " << st.to_string();
         return Status::InternalError(st.to_string());
     }
-    SCOPED_RAW_TIMER(&_stats->process_vector_distance_and_id_timer);
-    // Lets a test make the search under-return deterministically (an id of -1 ends the result).
-    TEST_SYNC_POINT_CALLBACK("SegmentIterator::vector_search:result_ids", &result_ids);
+    SCOPED_RAW_TIMER(&stats->process_vector_distance_and_id_timer);
 
     for (size_t i = 0; i < result_ids.size() && result_ids[i] != -1; i++) {
         id2distance_map[result_ids[i]] = result_distances[i];
@@ -433,16 +420,11 @@ Status VectorIndexEvaluator::evaluate(const Segment& segment, SparseRange<>& sca
 
     // Count gate: a filtered HNSW search can under-return on scattered survivors (graph reachability).
     // If it returned fewer than the bitmap could supply, rescan the candidates exactly. Top-k only --
-    // under a radius, returning fewer rows is legitimate. Enabled by the BE config or per query, and
-    // bounded by candidate count so an under-return over a large candidate set keeps the HNSW result
-    // instead of reading the embeddings of most of the segment.
-    if (pre_narrowed && !_has_vector_range &&
-        (config::enable_vector_index_topk_underfill_fallback || _topk_underfill_rescan)) {
+    // under a radius, returning fewer rows is legitimate.
+    if (pre_narrowed && !_has_vector_range && config::enable_vector_index_topk_underfill_fallback) {
         const size_t found = id2distance_map.size();
         const size_t want = std::min(static_cast<size_t>(search_k), static_cast<size_t>(matched_cardinality));
-        const int64_t max_candidates = config::vector_index_topk_underfill_rescan_max_candidates;
-        const bool within_bound = max_candidates <= 0 || matched_cardinality <= static_cast<uint64_t>(max_candidates);
-        if (found < want && within_bound) {
+        if (found < want) {
             return _exact_search_over_candidates(segment, matched, scan_range, column_supplier);
         }
     }
@@ -452,7 +434,7 @@ Status VectorIndexEvaluator::evaluate(const Segment& segment, SparseRange<>& sca
 
     size_t prev_size = scan_range.span_size();
     scan_range = scan_range.intersection(r);
-    _stats->rows_vector_index_filtered += (prev_size - scan_range.span_size());
+    stats->rows_vector_index_filtered += (prev_size - scan_range.span_size());
 
     SparseRangeIterator range_iter = scan_range.new_iterator();
     size_t to_read = scan_range.span_size();
@@ -553,7 +535,7 @@ Status VectorIndexEvaluator::append_distance_column(Chunk* chunk, const Chunk* d
 }
 
 FloatColumn::MutablePtr VectorIndexEvaluator::_brute_force_distance_column(const Column* vector_column) const {
-    const auto& query_vec = *_query_vector;
+    const auto& query_vec = _option->query_vector;
     const size_t dim = query_vec.size();
     const size_t num_rows = vector_column->size();
 

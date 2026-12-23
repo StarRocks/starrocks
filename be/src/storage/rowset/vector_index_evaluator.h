@@ -73,7 +73,7 @@ public:
     // Returns the iterator of a column the read schema may not hold, creating it on first use.
     using ColumnIteratorSupplier = std::function<StatusOr<ColumnIterator*>(ColumnId cid, ColumnUID uid)>;
 
-    VectorIndexEvaluator(const VectorSearchOption& option, OlapReaderStatistics* stats);
+    explicit VectorIndexEvaluator(std::shared_ptr<const VectorSearchOption> option);
     ~VectorIndexEvaluator();
 
     VectorIndexEvaluator(const VectorIndexEvaluator&) = delete;
@@ -86,9 +86,12 @@ public:
                             const Schema& read_schema, bool post_iterator_filtering);
 
     // Narrows `scan_range` to the rows the search returns and records their distances. A residual left in
-    // `pred_tree` is folded into the candidates first and the tree is cleared.
+    // `pred_tree` is folded into the candidates first and the tree is cleared. `scan_range_filtered` is whether
+    // filters no longer in `pred_tree` (delete predicates, or predicates an index answered) already narrowed the range.
+    // `stats` is taken per call: the reader may swap it between creating the iterator and reading.
     Status evaluate(const Segment& segment, SparseRange<>& scan_range, PredicateTree& pred_tree,
-                    const ResidualEvaluator& residual, const ColumnIteratorSupplier& column_supplier);
+                    bool scan_range_filtered, const ResidualEvaluator& residual,
+                    const ColumnIteratorSupplier& column_supplier, OlapReaderStatistics* stats);
 
     // Appends the distance column to `chunk`, whose rows are at `rowids`. On the brute-force path it also drops the
     // rows outside the vector range and the embedding column the read added.
@@ -108,19 +111,20 @@ public:
 
 private:
     Status _init_reader_from_file(const Segment& segment, FileInfo* vi_file,
-                                  const std::shared_ptr<TabletIndex>& tablet_index_meta);
+                                  const std::shared_ptr<TabletIndex>& tablet_index_meta, OlapReaderStatistics* stats);
     StatusOr<FieldPtr> _setup_brute_force_fallback(const Segment& segment, const TabletIndex& index,
                                                    const Schema& read_schema);
     StatusOr<roaring::Roaring> _narrow_scan_range_by_residual(SparseRange<>& scan_range, PredicateTree& pred_tree,
-                                                              const ResidualEvaluator& residual);
+                                                              const ResidualEvaluator& residual,
+                                                              OlapReaderStatistics* stats);
     Status _exact_search_over_candidates(const Segment& segment, const roaring::Roaring& candidates,
                                          SparseRange<>& scan_range, const ColumnIteratorSupplier& column_supplier);
     // Maps an ARRAY<FLOAT> vector column to a per-row distance column (sentinel for null/dim-mismatch).
     FloatColumn::MutablePtr _brute_force_distance_column(const Column* vector_column) const;
     FieldPtr _make_field(size_t i) const;
 
-    OlapReaderStatistics* _stats;
-    std::shared_ptr<const std::vector<float>> _query_vector;
+    // Kept alive for the query vector.
+    std::shared_ptr<const VectorSearchOption> _option;
     std::string _segment_file_name;
 
     int64_t _k = 0;
@@ -134,7 +138,6 @@ private:
     bool _has_vector_range = false;
     int _result_order = 0;
     bool _refine_distance = false;
-    bool _topk_underfill_rescan = false;
 
     // Brute-force fallback (when the .vi is missing or cannot serve the query).
     bool _use_brute_force = false;
