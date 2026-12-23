@@ -286,6 +286,7 @@ public class FoldConstantsRule extends BottomUpScalarOperatorRewriteRule {
                 .add("map_keys")
                 .add("map_values")
                 .add("map_from_arrays")
+                .add("map_from_entries")
                 .add("distinct_map_keys")
                 .add("cardinality")
                 .add("tokenize")
