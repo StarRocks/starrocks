@@ -67,6 +67,10 @@ public class HLLRewriteEquivalent extends IAggregateRewriteEquivalent {
                     ScalarOperator child0 = call0.getChild(0);
                     if (child0 instanceof CastOperator) {
                         CastOperator castOperator = (CastOperator) child0;
+                        if (castOperator.isTruncatingCharCast()) {
+                            // cast(x as char(N)) keeps only N characters, so it only stands for itself
+                            return new RewriteEquivalentContext(castOperator, op);
+                        }
                         // hll_union(hll_hash(cast(x as char))) can be used for rewrite
                         if (castOperator.getType().isStringType()) {
                             return new RewriteEquivalentContext(castOperator.getChild(0), op);
@@ -138,7 +142,8 @@ public class HLLRewriteEquivalent extends IAggregateRewriteEquivalent {
                     if (!castOperator.getType().isStringType()) {
                         return null;
                     }
-                    eqArg = arg0.getChild(0);
+                    // cast(x as char(N)) keeps only N characters, so it only stands for itself
+                    eqArg = castOperator.isTruncatingCharCast() ? castOperator : castOperator.getChild(0);
                 } else {
                     eqArg = arg0;
                 }
