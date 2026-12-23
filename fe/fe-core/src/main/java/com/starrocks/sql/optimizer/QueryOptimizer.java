@@ -1094,13 +1094,14 @@ public class QueryOptimizer extends Optimizer {
         // Put before ScalarOperatorsReuseRule
         result = new PruneSubfieldsForComplexType().rewrite(result, rootTaskContext);
         result = new InlineCteProjectPruneRule().rewrite(result, rootTaskContext);
+        // Must run before ScalarOperatorsReuseRule: it estimates the predicates, and the common sub-expression columns
+        // they read after the reuse have no statistics
+        result = new PredicateReorderRule(rootTaskContext.getOptimizerContext().getSessionVariable()).rewrite(result,
+                rootTaskContext);
         // Must run right before ScalarOperatorsReuseRule, which evaluates the shared parse_json once
         result = new ShareJsonParseRule().rewrite(result, rootTaskContext);
         // This rule should be last
         result = new ScalarOperatorsReuseRule().rewrite(result, rootTaskContext);
-        // Reorder predicates
-        result = new PredicateReorderRule(rootTaskContext.getOptimizerContext().getSessionVariable()).rewrite(result,
-                rootTaskContext);
         result = new ExtractAggregateColumn().rewrite(result, rootTaskContext);
         result = new JoinLocalShuffleRule().rewrite(result, rootTaskContext);
 

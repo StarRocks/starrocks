@@ -51,9 +51,15 @@ import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.util.Arrays;
+import java.util.stream.Collectors;
 
 import static com.starrocks.sql.optimizer.statistics.CachedStatisticStorageTest.DEFAULT_CREATE_TABLE_TEMPLATE;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class PredicateReorderRuleTest {
 
@@ -296,5 +302,57 @@ public class PredicateReorderRuleTest {
         assertEquals(optExpression2.getOp().getPredicate().getChild(1), intEq1);
 
         sessionVariable.disablePredicateReorder();
+    }
+
+    private static String getPlan(String sql, boolean enablePredicateReorder) throws Exception {
+        SessionVariable variable = connectContext.getSessionVariable();
+        if (enablePredicateReorder) {
+            variable.enablePredicateReorder();
+        } else {
+            variable.disablePredicateReorder();
+        }
+        try {
+            return UtFrameUtils.getFragmentPlan(connectContext, sql);
+        } finally {
+            variable.disablePredicateReorder();
+        }
+    }
+
+    // the plan with the items of every line sorted, so that two plans differing only in the order of conjuncts are equal
+    private static String ignoreConjunctOrder(String plan) {
+        return plan.lines()
+                .map(line -> Arrays.stream(line.replaceFirst("(?i)(predicates?|having): ", "$1, ").split(", "))
+                        .map(String::trim).sorted().collect(Collectors.joining(", ")))
+                .collect(Collectors.joining("\n"));
+    }
+
+    // Each predicate reads a column that no input of its node has: a common sub-expression, an aggregate or a grouping.
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "select * from (select v1, v3 from test.t0 limit 10) t where v1 + v1 < 1000 and v1 + v1 > 180",
+            "select * from (select v1 from test.t0 union all select v1 from test.t1 limit 10) t " +
+                    "where v1 + v1 < 1000 and v1 + v1 > 180",
+            "select count(*) from test.t0 a join test.t1 b on a.v1 = b.v1 where a.v3 + b.v3 < 1000 and a.v3 + b.v3 > 10",
+            "select count(*) from test.t0 a join test.t1 b on a.v1 + b.v1 < 1000 and a.v1 + b.v1 > 90",
+            "select count(*) from test.t0 a left join test.t1 b on a.v1 = b.v1 " +
+                    "where coalesce(b.v1, 0) + a.v1 < 1000 and coalesce(b.v1, 0) + a.v1 > 90",
+            "select v1, count(*) from test.t0 group by v1 having count(*) > 0 and sum(v3) > 1",
+            "select v1, count(*) from test.t0 group by v1 having count(*) between 1 and 5",
+            "select v1, avg(v3) from test.t0 group by v1 having avg(v3) + 1 < 1000 and avg(v3) + 1 > 0",
+            "select v1, max(v3) from test.t0 group by v1 having max(v3) between max(v3) and max(v3)",
+            "select * from (select v1, v3, grouping(v1) g from test.t0 group by rollup(v1, v3)) t where g >= 0 and g < 5",
+    })
+    public void testReorderOnlyChangesConjunctOrder(String sql) throws Exception {
+        assertEquals(ignoreConjunctOrder(getPlan(sql, false)), ignoreConjunctOrder(getPlan(sql, true)));
+    }
+
+    @Test
+    public void testReorderCommonSubExpressionPredicate() throws Exception {
+        // v1 is in [0, 100]: v1 + v1 > 180 filters most rows, v1 + v1 < 1000 none
+        String sql = "select * from (select v1, v3 from test.t0 limit 10) t where v1 + v1 < 1000 and v1 + v1 > 180";
+        String plan = getPlan(sql, false);
+        assertTrue(plan.matches("(?s).*predicates: (\\d+: add) < 1000, \\1 > 180.*"), plan);
+        plan = getPlan(sql, true);
+        assertTrue(plan.matches("(?s).*predicates: (\\d+: add) > 180, \\1 < 1000.*"), plan);
     }
 }
