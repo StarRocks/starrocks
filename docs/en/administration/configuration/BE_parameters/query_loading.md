@@ -1256,6 +1256,15 @@ This topic introduces the following types of BE configurations:
 - Description: Maximum size of the rows the partition pass of a column-mode partial update buffers before flushing them to the spill file. A value smaller than 1 MB is treated as 1 MB, and a value larger than 1 GB as 1 GB. The buffered rows are flushed as soon as they exceed this value, also in the middle of a batch read from an update file, so they exceed it by at most one row plus the spare capacity of the buffers. During a flush the pass also holds the serialized copy of the buffer, so its peak memory is about twice the buffered bytes, which can themselves reach twice this value while a large buffer grows, plus the batch of rows being read from the update file and the routing entries of that update file (12 bytes per row). When the rows are read back, each source segment task holds one flushed record both as read and as decoded, up to about twice this value when a single source segment takes most of a flush, plus the rows of one update file that belong to that segment and their sorted copy, and these tasks run in parallel. See `lake_pk_column_mode_spill_min_source_segments`.
 - Introduced in: v4.2.1
 
+### enable_load_spill_to_remote_storage
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Allows load spilling to fall back to object storage when local spill allocation or writes fail. Set this parameter to `false` to keep load spilling on local disk and return local errors without accessing remote spill storage. This parameter is read when each load spill block manager is initialized; updates do not change existing managers. It is independent of the query session variable `enable_spill_to_remote_storage`.
+- Introduced in: -
+
 ### enable_load_spill_parallel_merge
 
 - Default: true

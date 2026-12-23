@@ -92,6 +92,8 @@ public:
 
     bool is_initialized() const { return _initialized; }
 
+    bool remote_spill_enabled() const { return _remote_dir_manager != nullptr; }
+
     // Delete the remote spill parent directory (e.g. <remote_spill_path>/<load_id>).
     // Called in destructor after all spill blocks have been released, so that individual
     // container destructors only delete their own files and this method cleans up the directory.
