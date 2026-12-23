@@ -36,6 +36,7 @@
 
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "cache/datacache.h"
 
@@ -43,6 +44,7 @@ namespace starrocks {
 
 class PageCacheHandle;
 class MemTracker;
+class MetricRegistry;
 struct MemCacheWriteOptions;
 
 // Page cache min size is 256MB
@@ -58,7 +60,7 @@ struct StoragePageCacheMetrics {
 class StoragePageCache {
 public:
     StoragePageCache() = default;
-    virtual ~StoragePageCache() = default;
+    virtual ~StoragePageCache();
 
     void init_metrics();
 
@@ -123,6 +125,8 @@ public:
 private:
     LocalMemCacheEngine* _cache = nullptr;
     std::atomic<bool> _initialized = false;
+    MetricRegistry* _metrics_registry = nullptr;
+    std::vector<std::string> _registered_metric_hooks;
 };
 
 // A handle for StoragePageCache entry. This class make it easy to handle

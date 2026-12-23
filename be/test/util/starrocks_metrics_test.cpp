@@ -42,6 +42,7 @@
 #include "cache/mem_cache/page_cache.h"
 #include "common/config.h"
 #include "testutil/assert.h"
+#include "util/defer_op.h"
 
 namespace starrocks {
 
@@ -61,7 +62,10 @@ protected:
         _page_cache->init_metrics();
     }
 
-    void TearDown() override {}
+    void TearDown() override {
+        _page_cache.reset();
+        _lru_cache.reset();
+    }
 
     std::shared_ptr<LRUCacheEngine> _lru_cache = nullptr;
     std::shared_ptr<StoragePageCache> _page_cache = nullptr;
@@ -321,6 +325,78 @@ TEST_F(StarRocksMetricsTest, PageCacheMetrics) {
     ASSERT_STREQ("1025", lookup_metric->to_string().c_str());
     ASSERT_STREQ("1", hit_metric->to_string().c_str());
     ASSERT_STREQ(std::to_string(_page_cache->get_capacity()).c_str(), capacity_metric->to_string().c_str());
+}
+
+TEST_F(StarRocksMetricsTest, PageCacheMetricsLifecycle) {
+    const bool prev_enable_metric_calculator = config::enable_metric_calculator;
+    DeferOp restore_enable_metric_calculator(
+            [prev_enable_metric_calculator]() { config::enable_metric_calculator = prev_enable_metric_calculator; });
+    config::enable_metric_calculator = false;
+
+    TestMetricsVisitor visitor;
+    auto* metrics = StarRocksMetrics::instance()->metrics();
+    auto* lookup_metric = metrics->get_metric("page_cache_lookup_count");
+    auto* hit_metric = metrics->get_metric("page_cache_hit_count");
+    auto* capacity_metric = metrics->get_metric("page_cache_capacity");
+    ASSERT_NE(nullptr, lookup_metric);
+    ASSERT_NE(nullptr, hit_metric);
+    ASSERT_NE(nullptr, capacity_metric);
+
+    const size_t initial_capacity = _page_cache->get_capacity();
+    metrics->collect(&visitor);
+    ASSERT_STREQ("0", lookup_metric->to_string().c_str());
+    ASSERT_STREQ("0", hit_metric->to_string().c_str());
+    ASSERT_STREQ(std::to_string(initial_capacity).c_str(), capacity_metric->to_string().c_str());
+
+    // A second StoragePageCache calling init_metrics() while the first is still alive must not
+    // deregister the first instance's live hooks upon destruction.
+    {
+        MemCacheOptions temp_opts{.mem_space_size = 2 * 1024 * 1024};
+        auto temp_lru_cache = std::make_shared<LRUCacheEngine>();
+        ASSERT_OK(temp_lru_cache->init(temp_opts));
+        auto temp_page_cache = std::make_shared<StoragePageCache>();
+        temp_page_cache->init(temp_lru_cache.get());
+        temp_page_cache->init_metrics();
+    }
+    {
+        PageCacheHandle handle;
+        ASSERT_FALSE(_page_cache->lookup("missing_key", &handle));
+    }
+    metrics->collect(&visitor);
+    ASSERT_STREQ("1", lookup_metric->to_string().c_str());
+    ASSERT_STREQ("0", hit_metric->to_string().c_str());
+    ASSERT_STREQ(std::to_string(initial_capacity).c_str(), capacity_metric->to_string().c_str());
+
+    // Destroying _page_cache and _lru_cache must deregister hooks so subsequent collect() does not UAF.
+    _page_cache.reset();
+    _lru_cache.reset();
+    metrics->collect(&visitor);
+
+    // Recreating the page cache with a distinct capacity must re-register hooks cleanly.
+    MemCacheOptions new_opts{.mem_space_size = 4 * 1024 * 1024};
+    _lru_cache = std::make_shared<LRUCacheEngine>();
+    ASSERT_OK(_lru_cache->init(new_opts));
+    _page_cache = std::make_shared<StoragePageCache>();
+    _page_cache->init(_lru_cache.get());
+    _page_cache->init_metrics();
+
+    const size_t new_capacity = _page_cache->get_capacity();
+    ASSERT_NE(initial_capacity, new_capacity);
+
+    {
+        std::string key("recreated_key");
+        PageCacheHandle handle;
+        auto data = std::make_unique<std::vector<uint8_t>>(1024);
+        MemCacheWriteOptions write_opts;
+        ASSERT_OK(_page_cache->insert(key, data.get(), write_opts, &handle));
+        data.release();
+        ASSERT_TRUE(_page_cache->lookup(key, &handle));
+    }
+
+    metrics->collect(&visitor);
+    ASSERT_STREQ("1", lookup_metric->to_string().c_str());
+    ASSERT_STREQ("1", hit_metric->to_string().c_str());
+    ASSERT_STREQ(std::to_string(new_capacity).c_str(), capacity_metric->to_string().c_str());
 }
 
 void assert_threadpool_metrics_register(const std::string& pool_name, MetricRegistry* instance) {
