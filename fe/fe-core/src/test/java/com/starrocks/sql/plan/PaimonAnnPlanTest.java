@@ -14,18 +14,21 @@
 
 package com.starrocks.sql.plan;
 
-import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.VectorIndexParams;
 import com.starrocks.connector.GetRemoteFilesParams;
 import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.paimon.PaimonGlobalIndexPlanner;
+import com.starrocks.connector.paimon.PaimonGlobalIndexPlanner.Metadata;
+import com.starrocks.connector.paimon.PaimonGlobalIndexPlanner.Shard;
+import com.starrocks.connector.paimon.PaimonGlobalIndexPlanner.TableBinding;
 import com.starrocks.connector.paimon.PaimonGlobalIndexRequest;
 import com.starrocks.connector.paimon.PaimonScanRangeParams;
 import com.starrocks.connector.paimon.PaimonVectorSearchQuery;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.thrift.TPaimonGlobalIndexRequest;
 import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
@@ -180,23 +183,25 @@ class PaimonAnnPlanTest extends PlanTestBase {
             var resolved = new AtomicReference<PaimonGlobalIndexRequest>();
             new MockUp<PaimonGlobalIndexPlanner>() {
                 @Mock
-                public PaimonGlobalIndexRequest planRequest(FileStoreTable table, long snapshotId,
-                                                            PaimonVectorSearchQuery vector, ScalarOperator predicate,
-                                                            Map<Integer, String> columns) {
+                public Metadata plan(FileStoreTable table, long snapshotId, PaimonVectorSearchQuery vector,
+                                     ScalarOperator predicate, Map<Integer, String> columns, Runnable beforeCoverage) {
                     if (vector == null) {
                         return null;
                     }
-                    var request = PaimonGlobalIndexRequest.builder(table.location().toString(), snapshotId,
-                                    table.schema().id(), table.schema().timeMillis())
+                    beforeCoverage.run();
+                    var request = PaimonGlobalIndexRequest.builder()
                             .withVector(1, vector.columnName(), vector.metricType(), vector.queryVector(), vector.k())
                             .build();
                     planned.set(request);
-                    return request;
+                    var binding = new TableBinding(table.location().toString(), snapshotId,
+                            table.schema().id(), table.schema().timeMillis());
+                    return new Metadata(binding, request, List.of(new Shard(0, 0, 11, 100, List.of())));
                 }
-
+            };
+            new MockUp<PaimonGlobalIndexRequest>() {
                 @Mock
-                public PaimonGlobalIndexPlanner.Metadata metadata(PaimonTable origin, PaimonGlobalIndexRequest request) {
-                    resolved.set(request);
+                public TPaimonGlobalIndexRequest toBeThrift(Invocation invocation) {
+                    resolved.set(invocation.getInvokedInstance());
                     throw new IllegalArgumentException("Simulate unavailable index metadata");
                 }
             };

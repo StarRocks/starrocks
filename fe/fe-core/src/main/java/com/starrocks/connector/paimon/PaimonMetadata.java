@@ -1180,14 +1180,10 @@ public class PaimonMetadata implements ConnectorMetadata {
                                                       PaimonScanRangeParams params, long snapshotId,
                                                       ConnectContext caller) {
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "PaimonGlobalIndex.Evaluate")) {
-            PaimonGlobalIndexRequest request = PaimonGlobalIndexPlanner.planRequest(
-                    fileStore, snapshotId, params.getVectorSearchQuery(), params.getPredicate(),
-                    params.getColumnNames());
-            if (request == null) {
-                return null;
-            }
-            return new PaimonGlobalIndexCollectJob(paimonTable, request,
-                    PaimonGlobalIndexRequest.resultBudget()).collect(caller);
+            var job = new PaimonGlobalIndexCollectJob(paimonTable, PaimonGlobalIndexRequest.resultBudget());
+            var metadata = PaimonGlobalIndexPlanner.plan(fileStore, snapshotId, params.getVectorSearchQuery(),
+                    params.getPredicate(), params.getColumnNames(), () -> job.prepare(caller));
+            return metadata == null ? null : job.collect(metadata);
         }
     }
 
@@ -1203,21 +1199,6 @@ public class PaimonMetadata implements ConnectorMetadata {
     @Override
     public void clear() {
         paimonSplits.clear();
-    }
-
-    @Override
-    public com.starrocks.connector.SerializedMetaSpec getSerializedMetaSpec(String db, String name, long snapshotId,
-            String predicate, com.starrocks.connector.metadata.MetadataTableType type) {
-        ConnectContext caller = ConnectContext.get();
-        if (type != com.starrocks.connector.metadata.MetadataTableType.PAIMON_GLOBAL_INDEX
-                || caller == null || !caller.isMetadataContext()) {
-            throw new IllegalArgumentException("Unsupported Paimon metadata request");
-        }
-        PaimonGlobalIndexRequest request = caller.requireMetadataRequest(predicate, PaimonGlobalIndexRequest.class);
-        if (snapshotId != request.getSnapshotId()) {
-            throw new IllegalArgumentException("Paimon Global Index snapshot binding mismatch");
-        }
-        return PaimonGlobalIndexPlanner.metadata((PaimonTable) getTable(caller, db, name), request);
     }
 
     private void traceScanMetrics(PaimonMetricRegistry metricRegistry,

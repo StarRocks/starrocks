@@ -127,7 +127,9 @@ class PaimonGlobalIndexPlannerTest {
     @Test
     void testPartitionOnlySkipsDiscovery() {
         FileStoreTable table = table();
-        assertNull(PaimonGlobalIndexPlanner.planRequest(table, 1, null, equal(PART), COLUMNS));
+        assertNull(PaimonGlobalIndexPlanner.plan(table, 1, null, equal(PART), COLUMNS, () -> {
+            throw new AssertionError("An ineligible lookup must not start an internal query");
+        }));
         assertNoDiscovery(table);
     }
 
@@ -145,7 +147,7 @@ class PaimonGlobalIndexPlannerTest {
                 new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.NOT, equal(KEY)));
         for (ScalarOperator predicate : unsupported) {
             FileStoreTable table = table();
-            assertNull(PaimonGlobalIndexPlanner.planRequest(table, 1, null, predicate, COLUMNS), predicate.toString());
+            assertNull(PaimonGlobalIndexPlanner.discover(table, 1, null, predicate, COLUMNS), predicate.toString());
             assertNoDiscovery(table);
         }
     }
@@ -155,7 +157,7 @@ class PaimonGlobalIndexPlannerTest {
         for (ScalarOperator residual : List.of(equal(PART),
                 new LikePredicateOperator(TEXT, ConstantOperator.createVarchar("a%")))) {
             FileStoreTable table = table();
-            assertNull(PaimonGlobalIndexPlanner.planRequest(table, 1, null, or(equal(KEY), residual), COLUMNS));
+            assertNull(PaimonGlobalIndexPlanner.discover(table, 1, null, or(equal(KEY), residual), COLUMNS));
             assertNoDiscovery(table);
         }
     }
@@ -167,10 +169,9 @@ class PaimonGlobalIndexPlannerTest {
         ScalarOperator predicate = Utils.compoundAnd(equal(KEY), equal(PART),
                 new LikePredicateOperator(TEXT, ConstantOperator.createVarchar("a%")));
         String original = predicate.toString();
-        var request = PaimonGlobalIndexPlanner.planRequest(table, 1, null, predicate, COLUMNS);
+        var request = PaimonGlobalIndexPlanner.discover(table, 1, null, predicate, COLUMNS).request();
         assertEquals(Set.of(7), request.getRequiredFieldIds());
-        var expected = PaimonGlobalIndexRequest.builder(table.location().toString(), 1,
-                table.schema().id(), table.schema().timeMillis())
+        var expected = PaimonGlobalIndexRequest.builder()
                 .withScalarPredicate(equal(KEY), Map.of(101, table.schema().idToFieldMap().get(7)))
                 .build();
         assertEquals(predicateJson(expected), predicateJson(request));
@@ -193,7 +194,7 @@ class PaimonGlobalIndexPlannerTest {
         for (ScalarOperator predicate : supported) {
             FileStoreTable table = table();
             discover(table, List.of(index(7, "btree"), index(9, "btree")));
-            var request = PaimonGlobalIndexPlanner.planRequest(table, 1, null, predicate, COLUMNS);
+            var request = PaimonGlobalIndexPlanner.discover(table, 1, null, predicate, COLUMNS).request();
             assertNotNull(request, predicate.toString());
             request.validatePredicate(table.schema());
         }
@@ -204,9 +205,9 @@ class PaimonGlobalIndexPlannerTest {
         FileStoreTable table = table();
         discover(table, List.of(index(7, "btree")));
         ScalarOperator partiallyIndexed = or(equal(KEY), new IsNullPredicateOperator(false, TEXT));
-        assertNull(PaimonGlobalIndexPlanner.planRequest(table, 1, null, partiallyIndexed, COLUMNS));
-        var request = PaimonGlobalIndexPlanner.planRequest(table, 1, null,
-                Utils.compoundAnd(equal(KEY), partiallyIndexed), COLUMNS);
+        assertNull(PaimonGlobalIndexPlanner.discover(table, 1, null, partiallyIndexed, COLUMNS));
+        var request = PaimonGlobalIndexPlanner.discover(table, 1, null,
+                Utils.compoundAnd(equal(KEY), partiallyIndexed), COLUMNS).request();
         assertEquals(Set.of(7), request.getRequiredFieldIds());
         assertEquals("b", predicateJson(request).get("o").getAsString());
     }
@@ -217,7 +218,7 @@ class PaimonGlobalIndexPlannerTest {
                 List.of(index(7, "btree"), index(7, "bitmap")))) {
             FileStoreTable table = table();
             discover(table, indexes);
-            assertNull(PaimonGlobalIndexPlanner.planRequest(table, 1, null, equal(KEY), COLUMNS));
+            assertNull(PaimonGlobalIndexPlanner.discover(table, 1, null, equal(KEY), COLUMNS));
         }
     }
 
@@ -228,9 +229,9 @@ class PaimonGlobalIndexPlannerTest {
         // An alias that happens to match the partition column must still bind to the actual data column.
         ColumnRefOperator alias = new ColumnRefOperator(101, IntegerType.INT, "part", true);
         ScalarOperator predicate = equal(alias);
-        var request = PaimonGlobalIndexPlanner.planRequest(table, 1, null, predicate, COLUMNS);
+        var request = PaimonGlobalIndexPlanner.discover(table, 1, null, predicate, COLUMNS).request();
         assertEquals(Set.of(7), request.getRequiredFieldIds());
-        assertEquals(Set.of("key"), request.toBeThrift().getIndexes().keySet());
+        assertEquals(List.of("key"), request.getIndexedColumns());
         assertEquals("key", predicateJson(request).getAsJsonArray("c")
                 .get(0).getAsJsonObject().get("n").getAsString());
         assertEquals("part", ((ColumnRefOperator) predicate.getChild(0)).getName());
@@ -241,28 +242,28 @@ class PaimonGlobalIndexPlannerTest {
     void testSelfJoinColumnRequiresItsOwnScanBinding() {
         FileStoreTable table = table();
         ColumnRefOperator otherScan = new ColumnRefOperator(201, IntegerType.INT, "key", true);
-        assertNull(PaimonGlobalIndexPlanner.planRequest(table, 1, null, equal(otherScan), COLUMNS));
-        assertNull(PaimonGlobalIndexPlanner.planRequest(table, 1, null, or(equal(KEY), equal(otherScan)), COLUMNS));
+        assertNull(PaimonGlobalIndexPlanner.discover(table, 1, null, equal(otherScan), COLUMNS));
+        assertNull(PaimonGlobalIndexPlanner.discover(table, 1, null, or(equal(KEY), equal(otherScan)), COLUMNS));
         assertNoDiscovery(table);
         discover(table, List.of(index(7, "btree")));
-        assertNotNull(PaimonGlobalIndexPlanner.planRequest(table, 1, null, equal(otherScan), Map.of(201, "key")));
+        assertNotNull(PaimonGlobalIndexPlanner.discover(table, 1, null, equal(otherScan), Map.of(201, "key")));
     }
 
     @Test
     void testRenameUsesCurrentSchemaNameAndStableFieldId() {
         FileStoreTable table = table("renamed", 7);
-        assertNull(PaimonGlobalIndexPlanner.planRequest(table, 1, null, equal(KEY), COLUMNS));
+        assertNull(PaimonGlobalIndexPlanner.discover(table, 1, null, equal(KEY), COLUMNS));
         assertNoDiscovery(table);
         discover(table, List.of(index(7, "btree")));
-        var request = PaimonGlobalIndexPlanner.planRequest(table, 1, null, equal(KEY), Map.of(101, "renamed"));
+        var request = PaimonGlobalIndexPlanner.discover(table, 1, null, equal(KEY), Map.of(101, "renamed")).request();
         assertEquals(Set.of(7), request.getRequiredFieldIds());
-        assertEquals(Set.of("renamed"), request.toBeThrift().getIndexes().keySet());
+        assertEquals(List.of("renamed"), request.getIndexedColumns());
     }
 
     @Test
     void testRecreatedColumnCannotUseOldFieldIndex() {
         FileStoreTable table = table("key", 11);
         discover(table, List.of(index(7, "btree")));
-        assertNull(PaimonGlobalIndexPlanner.planRequest(table, 1, null, equal(KEY), COLUMNS));
+        assertNull(PaimonGlobalIndexPlanner.discover(table, 1, null, equal(KEY), COLUMNS));
     }
 }
