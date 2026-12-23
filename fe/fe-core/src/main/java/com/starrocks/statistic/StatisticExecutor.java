@@ -140,10 +140,10 @@ public class StatisticExecutor {
             String sql = StatisticSQLBuilder.buildQueryExternalFullStatisticsSQL(tableUUID, columnNames,
                     columnTypes, version);
             if (last) {
-                return executeStatisticDQL(context, sql);
+                return restoreExternalColumnNames(executeStatisticDQL(context, sql), columnNames);
             }
             try {
-                return executeStatisticDQL(context, sql);
+                return restoreExternalColumnNames(executeStatisticDQL(context, sql), columnNames);
             } catch (UnsupportedStatisticsVersionException e) {
                 if (EXTERNAL_QUERY_SHAPE_UNSUPPORTED_AT.get(version).getAndSet(System.currentTimeMillis()) == 0) {
                     LOG.warn("A backend cannot serialize external statistics result version {}, falling back to " +
@@ -152,6 +152,12 @@ public class StatisticExecutor {
                 }
             }
         }
+    }
+
+    private static List<TStatisticData> restoreExternalColumnNames(List<TStatisticData> rows,
+                                                                  List<String> columnNames) {
+        StatisticUtils.restoreExternalColumnNames(rows, columnNames);
+        return rows;
     }
 
     @VisibleForTesting
