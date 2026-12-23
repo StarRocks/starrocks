@@ -15,6 +15,7 @@
 package com.starrocks.sql.optimizer.rewrite.scalar;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.starrocks.analysis.BinaryType;
 import com.starrocks.analysis.Expr;
 import com.starrocks.catalog.Function;
@@ -30,6 +31,7 @@ import com.starrocks.sql.optimizer.rewrite.ScalarOperatorFunctions;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriteContext;
 
 import java.time.DateTimeException;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 import static com.starrocks.analysis.BinaryType.GE;
@@ -52,6 +54,7 @@ import static com.starrocks.analysis.BinaryType.LT;
 public class SimplifiedDateColumnPredicateRule extends BottomUpScalarOperatorRewriteRule {
     private static final String DATE_PATTERN1 = "%Y%m%d";
     private static final String DATE_PATTERN2 = "%Y-%m-%d";
+    private static final Set<String> MAX_DATES = ImmutableSet.of("99991231", "9999-12-31");
     private static final Pattern DATE_PATTERN_REG = Pattern.compile("\\d{8}");
     private static final Pattern DATE_PATTERN_REG2 = Pattern.compile("\\d{4}-\\d{2}-\\d{2}");
 
@@ -84,6 +87,10 @@ public class SimplifiedDateColumnPredicateRule extends BottomUpScalarOperatorRew
             if (binaryType == BinaryType.GE || binaryType == BinaryType.LT) {
                 return new BinaryPredicateOperator(binaryType, columnRef, right);
             } else if (binaryType == GT || binaryType == LE) {
+                // days_add('9999-12-31', 1) is NULL and would reject every row
+                if (MAX_DATES.contains(((ConstantOperator) right).getVarchar())) {
+                    return predicate;
+                }
                 // date_format(t, '%Y-%m-%d') >/<= '2023-03-27' -> t >=/< days_add('2023-03-27', 1)
                 Function daysAddFn = Expr.getBuiltinFunction(FunctionSet.DAYS_ADD,
                         new Type[] {Type.DATETIME, Type.INT}, Function.CompareMode.IS_IDENTICAL);
