@@ -11,7 +11,7 @@ This repository still ships a Maven build, but you can use the included Gradle s
   export PATH="$HOME/.local/bin:$PATH"
   ```
   If you need a specific version, download the official releases and set `PROTOC`/`THRIFT` environment variables so Gradle picks them up (the projects mostly rely on code generated under `build/generated-sources` so it must exist before compilation).
-- **Python** – some build scripts still call Python helpers (`gen_build_version.py`, `gen_functions.py`). Ensure the `python` (or `python3`) command is in your `PATH`.
+- **Python** – some build scripts still call Python helpers (`gen_build_version.py`, `gen_functions.py`, `gen_zone_index.py`). Ensure the `python` (or `python3`) command is in your `PATH`.
 - **System memory** – Gradle runs code generation and JMockit-heavy tests; the default `org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=512m` (from `gradle.properties`) is usually enough, but you can bump it if you see `OutOfMemoryError`.
 - **Optional tools** – install `curl`, `unzip`, etc., if not already available; they are used by some helper scripts but not enforced.
 
