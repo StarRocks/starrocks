@@ -45,12 +45,12 @@ execute by_id using @one;
 -- result:
 1	10
 -- !result
-execute in_join using @one;
+[ORDER]execute in_join using @one;
 -- result:
 1	10
 2	20
 -- !result
-execute in_subquery using @one;
+[ORDER]execute in_subquery using @one;
 -- result:
 1
 2
@@ -66,7 +66,7 @@ execute by_id using @one;
 -- result:
 1	b one
 -- !result
-execute in_join using @one;
+[ORDER]execute in_join using @one;
 -- result:
 1	b one
 2	b two
@@ -78,7 +78,7 @@ execute in_cte using @one;
 alter view vw as select id, v from b where id > 1;
 -- result:
 -- !result
-execute in_subquery using @one;
+[ORDER]execute in_subquery using @one;
 -- result:
 2
 -- !result
@@ -93,7 +93,7 @@ execute in_cte using @one;
 -- result:
 1	b one	101
 -- !result
-execute by_position using @one;
+[ORDER]execute by_position using @one;
 -- result:
 1	b one	101
 2	b two	102
@@ -105,7 +105,7 @@ execute by_id using @one;
 -- result:
 20	1
 -- !result
-execute by_position using @one;
+[ORDER]execute by_position using @one;
 -- result:
 20	1
 10	2
@@ -145,7 +145,7 @@ execute by_id using @one;
 -- result:
 1	a table
 -- !result
-execute in_join using @one;
+[ORDER]execute in_join using @one;
 -- result:
 1	a table
 -- !result
@@ -163,7 +163,7 @@ execute by_id using @one;
 -- result:
 1	10
 -- !result
-execute in_join using @one;
+[ORDER]execute in_join using @one;
 -- result:
 1	10
 2	20
@@ -172,6 +172,6 @@ execute in_cte using @one;
 -- result:
 1	10
 -- !result
-drop database test_prepare_changed_views_${uuid0} force;
--- result:
--- !result
+CLEANUP {
+    drop database if exists default_catalog.test_prepare_changed_views_${uuid0} force;
+} END CLEANUP

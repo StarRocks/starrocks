@@ -136,6 +136,8 @@ public class ConnectProcessor {
 
     protected final ConnectContext ctx;
     private ByteBuffer packetBuf;
+    // what the statements of the packet were parsed with
+    private PreparedQuery.ParserSettings parserSettings;
 
     protected StmtExecutor executor = null;
     // Set only by callers that audit a statement another executor ran; see setScanStatsExecutor.
@@ -604,6 +606,7 @@ public class ConnectProcessor {
 
     private List<StatementBase> parseStatements(String originStmt) throws AnalysisException {
         try (Timer ignored = Tracers.watchScope(Tracers.Module.PARSER, "Parser")) {
+            parserSettings = PreparedQuery.ParserSettings.of(ctx.getSessionVariable());
             return SqlParser.parse(originStmt, ctx.getSessionVariable());
         } catch (ParsingException parsingException) {
             throw new AnalysisException(parsingException.getMessage());
@@ -698,6 +701,7 @@ public class ConnectProcessor {
     private void executeStmtWithAudit(StatementBase parsedStmt, String auditSql) throws Exception {
         try {
             executor = new StmtExecutor(ctx, parsedStmt);
+            executor.setParserSettings(parserSettings);
             ctx.setExecutor(executor);
 
             SecurityPolicyRewriteRule.markRelationsForRewrite(parsedStmt);

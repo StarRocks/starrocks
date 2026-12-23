@@ -15,17 +15,17 @@ prepare by_alias from select v as x, x as y from vw where id = ?;
 prepare in_cte from with w as (select * from vw) select x.* from w x join w y on x.id = y.id where x.id = ?;
 set @one = 1;
 execute by_id using @one;
-execute in_join using @one;
-execute in_subquery using @one;
+[ORDER]execute in_join using @one;
+[ORDER]execute in_subquery using @one;
 execute in_cte using @one;
 
 -- the body reads another table, and a column has another type
 alter view vw as select id, v from b;
 execute by_id using @one;
-execute in_join using @one;
+[ORDER]execute in_join using @one;
 execute in_cte using @one;
 alter view vw as select id, v from b where id > 1;
-execute in_subquery using @one;
+[ORDER]execute in_subquery using @one;
 
 -- one more column, and other names
 alter view vw as select id, v as name, id + 100 as n from b;
@@ -33,10 +33,10 @@ execute by_id using @one;
 execute in_cte using @one;
 
 -- the same columns in another order, then one that has the name of an alias
-execute by_position using @one;
+[ORDER]execute by_position using @one;
 alter view vw as select 30 - v as v, id from a;
 execute by_id using @one;
-execute by_position using @one;
+[ORDER]execute by_position using @one;
 execute by_alias using @one;
 alter view vw as select id, v, 'a column' as x from a;
 execute by_alias using @one;
@@ -49,13 +49,15 @@ create table vw (id int not null, v varchar(20)) primary key (id) distributed by
 insert into vw values (1, 'a table');
 execute by_id using @one;
 execute by_id using @one;
-execute in_join using @one;
+[ORDER]execute in_join using @one;
 execute in_cte using @one;
 
 -- and the view the place of the table
 drop table vw force;
 create view vw as select id, v from a;
 execute by_id using @one;
-execute in_join using @one;
+[ORDER]execute in_join using @one;
 execute in_cte using @one;
-drop database test_prepare_changed_views_${uuid0} force;
+CLEANUP {
+    drop database if exists default_catalog.test_prepare_changed_views_${uuid0} force;
+} END CLEANUP

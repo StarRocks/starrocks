@@ -12,15 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package com.starrocks.sql.analyzer;
+package com.starrocks.qe;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
-import com.starrocks.qe.ConnectContext;
-import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.AstTraverser;
 import com.starrocks.sql.ast.CTERelation;
@@ -45,34 +43,61 @@ import java.util.List;
  * A second analysis of the same statement starts from those findings, not from the text, so a view that was changed in
  * between is read with its old body.
  */
-public class PreparedQuery {
+class PreparedQuery {
+    /**
+     * What the parser reads from the session. Not kept as a whole SessionVariable, which is large and would be there once
+     * per prepared statement.
+     */
+    record ParserSettings(long sqlMode, String sqlDialect, boolean dialectDowngrade) {
+        static ParserSettings of(SessionVariable session) {
+            return new ParserSettings(session.getSqlMode(), session.getSqlDialect(), session.isEnableDialectDowngrade());
+        }
+
+        private SessionVariable applyTo(SessionVariable session) {
+            SessionVariable settings = session.clone();
+            settings.setSqlMode(sqlMode);
+            settings.setSqlDialect(sqlDialect);
+            settings.setEnableDialectDowngrade(dialectDowngrade);
+            return settings;
+        }
+    }
+
+    private final PrepareStmt stmt;
     private final OriginStatement text;
-    // The settings at PREPARE: SET sql_mode afterwards does not change what the text means. They are not kept as a whole
-    // SessionVariable, which is large and would be there once per prepared statement.
-    private final long sqlMode;
-    private final String sqlDialect;
-    private final boolean dialectDowngrade;
+    // SET sql_mode afterwards does not change what the text means, nor does a SET_VAR hint in it
+    private final ParserSettings settings;
     // Every table the text names, in its order. Analysis qualifies the names in place, so that they keep the catalog
     // and the database that were current at PREPARE.
     private final List<TableRelation> tables;
 
-    // before the first analysis of the statement, while it still is what the parser made of the text
-    PreparedQuery(OriginStatement text, SessionVariable settings, QueryStatement parsed) {
+    /**
+     * To be created before the first analysis of the statement, while it still is what the parser made of the text with
+     * these settings.
+     */
+    PreparedQuery(PrepareStmt parsed, ParserSettings settings) {
+        this(parsed, parsed.getOrigStmt(), settings);
+    }
+
+    private PreparedQuery(PrepareStmt parsed, OriginStatement text, ParserSettings settings) {
+        this.stmt = parsed;
         this.text = text;
-        this.sqlMode = settings.getSqlMode();
-        this.sqlDialect = settings.getSqlDialect();
-        this.dialectDowngrade = settings.isEnableDialectDowngrade();
-        this.tables = collectTables(parsed);
+        this.settings = settings;
+        this.tables = collectTables(parsed.getInnerStmt());
+    }
+
+    PrepareStmt getStmt() {
+        return stmt;
     }
 
     /**
      * True for a query that reads one table of the internal catalog and nothing else, as long as its name still leads
      * to such a table. Its analysis looks the table up every time, and the plan cached for it belongs to its statement.
      */
-    public boolean canAnalyzeAgain(QueryStatement query, ConnectContext session) {
+    boolean canAnalyzeAgain(ConnectContext session) {
         if (tables.size() != 1 || !(tables.get(0).getTable() instanceof OlapTable)) {
             return false;
         }
+        QueryStatement query = (QueryStatement) stmt.getInnerStmt();
         if (!(query.getQueryRelation() instanceof SelectRelation select) || select.getRelation() != tables.get(0)) {
             return false;
         }
@@ -82,18 +107,11 @@ public class PreparedQuery {
         return current == null || current instanceof OlapTable;
     }
 
-    public PrepareStmt parse(SessionVariable current) {
-        SessionVariable settings = current.clone();
-        settings.setSqlMode(sqlMode);
-        settings.setSqlDialect(sqlDialect);
-        settings.setEnableDialectDowngrade(dialectDowngrade);
-        StatementBase parsed = SqlParser.parse(text.getOrigStmt(), settings).get(text.getIdx());
+    PreparedQuery parseAgain(SessionVariable current) {
+        StatementBase parsed = SqlParser.parse(text.getOrigStmt(), settings.applyTo(current)).get(text.getIdx());
         // COM_STMT_PREPARE sends the bare query, which the parser wraps only when it has parameters
-        PrepareStmt stmt = parsed instanceof PrepareStmt prepare
-                ? prepare : new PrepareStmt("", parsed, ImmutableList.of());
-
-        QueryStatement query = (QueryStatement) stmt.getInnerStmt();
-        PreparedQuery again = new PreparedQuery(text, settings, query);
+        PreparedQuery again = new PreparedQuery(parsed instanceof PrepareStmt prepare
+                ? prepare : new PrepareStmt("", parsed, ImmutableList.of()), text, settings);
         for (int i = 0; i < tables.size(); i++) {
             TableName pinned = tables.get(i).getName();
             // the name of a CTE is never qualified
@@ -102,12 +120,15 @@ public class PreparedQuery {
                 again.tables.get(i).getName().setDb(pinned.getDb());
             }
         }
-        query.setPreparedQuery(again);
-        return stmt;
+        return again;
     }
 
-    private static List<TableRelation> collectTables(QueryStatement parsed) {
+    private static List<TableRelation> collectTables(StatementBase parsed) {
         List<TableRelation> tables = new ArrayList<>();
+        if (!(parsed instanceof QueryStatement)) {
+            // the analysis rejects it
+            return tables;
+        }
         new AstTraverser<Void, Void>() {
             @Override
             public Void visitTable(TableRelation node, Void context) {

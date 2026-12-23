@@ -49,10 +49,6 @@ public class PrepareAnalyzer {
             if (!(innerStmt instanceof QueryStatement)) {
                 ErrorReport.reportSemanticException(ErrorCode.ERR_UNSUPPORTED_PS, ErrorType.UNSUPPORTED);
             }
-            QueryStatement query = (QueryStatement) innerStmt;
-            if (query.getPreparedQuery() == null) {
-                query.setPreparedQuery(new PreparedQuery(prepareStmt.getOrigStmt(), session.getSessionVariable(), query));
-            }
             // The parser wraps any statement with a ? placeholder into a PrepareStmt without a name. Only
             // COM_STMT_PREPARE names it and can bind values later; a text-protocol query would be registered
             // and answered with OK without ever being executed.

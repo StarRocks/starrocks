@@ -25,6 +25,7 @@ import com.starrocks.sql.StatementPlanner;
 import com.starrocks.sql.ast.ExecuteStmt;
 import com.starrocks.sql.ast.PrepareStmt;
 import com.starrocks.sql.ast.expression.IntLiteral;
+import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.sql.plan.PlanTestNoneDBBase;
 import com.starrocks.thrift.TFunctionBinaryType;
@@ -84,11 +85,13 @@ public class AIPreparedInvokerViewPrivilegeTest extends PlanTestNoneDBBase {
             executeAsRoot("GRANT USAGE ON AI FUNCTION ai_complete TO " + USER);
             PrepareStmt prepared;
             try (var ignored = caller.bindScope()) {
-                prepared = (PrepareStmt) UtFrameUtils.parseStmtWithNewParser(
-                        "PREPARE invoker_snapshot FROM SELECT answer FROM answers WHERE id = ?", caller);
+                prepared = (PrepareStmt) SqlParser.parse(
+                        "PREPARE invoker_snapshot FROM SELECT answer FROM answers WHERE id = ?",
+                        caller.getSessionVariable()).get(0);
+                caller.putPreparedStmt(prepared.getName(), new PrepareStmtContext(prepared, caller, null));
+                Analyzer.analyze(prepared, caller);
                 Authorizer.check(prepared, caller);
             }
-            caller.putPreparedStmt(prepared.getName(), new PrepareStmtContext(prepared, caller, null));
             Assertions.assertEquals(Set.of("ai_complete"), families(executePrepared(caller, prepared)));
 
             executeAsRoot("ALTER VIEW answers AS SELECT id, ai_sentiment(prompt) AS answer FROM prompts");

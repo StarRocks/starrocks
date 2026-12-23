@@ -14,14 +14,19 @@
 
 package com.starrocks.sql.plan;
 
+import com.starrocks.authentication.PlainPasswordAuthenticationProvider;
 import com.starrocks.catalog.InternalCatalog;
 import com.starrocks.catalog.Table;
+import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.connector.hive.MockedHiveMetadata;
+import com.starrocks.mysql.MysqlChannel;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.ConnectProcessor;
 import com.starrocks.qe.PrepareStmtContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.SqlModeHelper;
+import com.starrocks.qe.StmtExecutor;
 import com.starrocks.sql.PrepareStmtPlanner;
 import com.starrocks.sql.StatementPlanner;
 import com.starrocks.sql.analyzer.Analyzer;
@@ -35,7 +40,6 @@ import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.type.IntegerType;
-import com.starrocks.utframe.UtFrameUtils;
 import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
@@ -49,6 +53,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -242,12 +248,56 @@ public class PreparedStatementNamesTest extends ConnectorPlanTestBase {
 
     @Test
     public void testExecuteKeepsTheHintsOfTheStatement() throws Exception {
-        Prepared prepared = prepare("SELECT /*+ SET_VAR(query_timeout = 7) */ v FROM names_v WHERE id = ?");
+        Prepared prepared = prepareFromPacket("SELECT /*+ SET_VAR(query_timeout = 7) */ v FROM names_v WHERE id = ?", 0);
         PrepareStmtContext context = connectContext.getPreparedStmt(prepared.stmt().getName());
         for (int i = 0; i < 2; i++) {
             prepared.execute(1);
             Assertions.assertEquals(prepared.stmt().getInnerStmt().getAllQueryScopeHints().get(0).getValue(),
                     context.getStmtToExecute(connectContext).getInnerStmt().getAllQueryScopeHints().get(0).getValue());
+        }
+    }
+
+    // a hint takes effect after its own statement is parsed: || is OR here
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "PREPARE names_text FROM %s", "PREPARE names_text FROM '%s'", "%s"})
+    public void testExecuteReadsTheTextWithoutTheModeOfItsHint(String packet) throws Exception {
+        String query = "SELECT /*+ SET_VAR(sql_mode = \"PIPES_AS_CONCAT\") */ id || v FROM names_v WHERE id > 1";
+        String expected = explain(planAlone(query, 1));
+        Assertions.assertTrue(expected.contains(" OR "), expected);
+        Prepared prepared = prepareFromPacket(packet.formatted(query), 0);
+        for (int i = 0; i < 2; i++) {
+            Assertions.assertEquals(expected, explain(prepared.execute(List.of())));
+        }
+    }
+
+    // a packet is parsed as a whole, before the SET in it runs
+    @Test
+    public void testExecuteReadsTheTextWithTheModeItsPacketWasParsedWith() throws Exception {
+        String query = "SELECT id || v FROM names_v WHERE id > 1";
+        String expected = explain(planAlone(query, 1));
+        long sqlMode = connectContext.getSessionVariable().getSqlMode();
+        new MockUp<MysqlChannel>() {
+            @Mock
+            public void sendAndFlush(ByteBuffer packet) {
+                // there is no client to answer
+            }
+        };
+        try {
+            newQuery();
+            connectContext.getAccessControlContext().setAuthenticationProvider(
+                    new PlainPasswordAuthenticationProvider(new byte[0]));
+            ConnectProcessor processor = new ConnectProcessor(connectContext);
+            Deencapsulation.setField(processor, "packetBuf", ByteBuffer.wrap(
+                    ("\3SET sql_mode = 'PIPES_AS_CONCAT'; PREPARE names_packet FROM " + query).getBytes(StandardCharsets.UTF_8)));
+            Deencapsulation.invoke(processor, "handleQuery");
+            Assertions.assertFalse(connectContext.getState().isError(), connectContext.getState().getErrorMessage());
+            Assertions.assertTrue(SqlModeHelper.check(connectContext.getSessionVariable().getSqlMode(),
+                    SqlModeHelper.MODE_PIPES_AS_CONCAT));
+            Prepared prepared = new Prepared(connectContext.getPreparedStmt("names_packet").getStmt());
+            Assertions.assertEquals(expected, explain(prepared.execute(List.of())));
+        } finally {
+            connectContext.getSessionVariable().setSqlMode(sqlMode);
         }
     }
 
@@ -371,22 +421,21 @@ public class PreparedStatementNamesTest extends ConnectorPlanTestBase {
         for (String sql : ddl) {
             starRocksAssert.withView(sql);
         }
-        newQuery();
-        PrepareStmt stmt = (PrepareStmt) UtFrameUtils.parseStmtWithNewParser(
-                "PREPARE names_" + NEXT_STMT_ID.incrementAndGet() + " FROM " + query, connectContext);
-        connectContext.putPreparedStmt(stmt.getName(), new PrepareStmtContext(stmt, connectContext, null));
-        return new Prepared(stmt);
+        return prepareFromPacket("PREPARE names_" + NEXT_STMT_ID.incrementAndGet() + " FROM " + query, 0);
     }
 
     // what ConnectProcessor makes of a packet
-    private static Prepared prepareFromPacket(String packet, int idx) {
+    private static Prepared prepareFromPacket(String packet, int idx) throws Exception {
         StatementBase parsed = SqlParser.parse(packet, connectContext.getSessionVariable()).get(idx);
         PrepareStmt stmt = parsed instanceof PrepareStmt prepare ? prepare : new PrepareStmt("", parsed, List.of());
-        stmt.setName("names_text");
+        if (stmt.getName().isEmpty()) {
+            stmt.setName("names_text");
+        }
         stmt.setOrigStmt(new OriginStatement(packet, idx));
         newQuery();
-        Analyzer.analyze(stmt, connectContext);
-        connectContext.putPreparedStmt(stmt.getName(), new PrepareStmtContext(stmt, connectContext, null));
+        connectContext.getState().reset();
+        new StmtExecutor(connectContext, stmt).execute();
+        Assertions.assertFalse(connectContext.getState().isError(), connectContext.getState().getErrorMessage());
         return new Prepared(stmt);
     }
 
