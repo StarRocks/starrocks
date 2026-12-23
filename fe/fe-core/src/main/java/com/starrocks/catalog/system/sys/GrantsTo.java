@@ -406,7 +406,7 @@ public class GrantsTo {
                             objects.add(Lists.newArrayList(null, null, provider.getName()));
                         }
                     } else {
-                        AIProvider provider = providerMgr.getProviderById(object.getId());
+                        AIProvider provider = providerMgr.getProviderById(object.id());
                         if (provider != null) {
                             objects.add(Lists.newArrayList(null, null, provider.getName()));
                         }

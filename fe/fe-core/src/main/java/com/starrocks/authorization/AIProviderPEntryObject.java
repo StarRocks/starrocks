@@ -23,11 +23,10 @@ import com.starrocks.sql.common.MetaNotFoundException;
 import java.util.List;
 import java.util.Objects;
 
-/** Provider grants follow the persisted UUID, never a reusable provider name. */
-public class AIProviderPEntryObject implements PEntryObject {
-    @SerializedName("id")
-    private final String id;
-
+/**
+ * Provider grants follow the persisted UUID, never a reusable provider name.
+ */
+public record AIProviderPEntryObject(@SerializedName("id") String id) implements PEntryObject {
     public AIProviderPEntryObject(String id) {
         this.id = Objects.requireNonNull(id);
     }
@@ -48,7 +47,8 @@ public class AIProviderPEntryObject implements PEntryObject {
         return new AIProviderPEntryObject(provider.getId());
     }
 
-    public String getId() {
+    @Override
+    public String id() {
         return id;
     }
 
@@ -91,11 +91,6 @@ public class AIProviderPEntryObject implements PEntryObject {
     @Override
     public boolean equals(Object other) {
         return other instanceof AIProviderPEntryObject && Objects.equals(id, ((AIProviderPEntryObject) other).id);
-    }
-
-    @Override
-    public int hashCode() {
-        return Objects.hash(id);
     }
 
     @Override
