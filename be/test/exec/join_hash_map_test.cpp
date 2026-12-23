@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -23,12 +24,14 @@
 #include "column/binary_column.h"
 #include "column/column_helper.h"
 #include "common/config_exec_fwd.h"
+#include "common/system/cpu_info.h"
 #include "exec/join/join_hash_map.hpp"
 #include "exec/join/join_hash_map_helper.h"
 #include "exec/join/join_hash_map_method.h"
 #include "exec/join/join_hash_map_method.hpp"
 #include "exec/join/join_hash_table.h"
 #include "exec/join/join_key_constructor.h"
+#include "exprs/column_ref.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/mem_tracker.h"
 #include "testutil/column_test_helper.h"
@@ -3592,6 +3595,62 @@ TEST_F(JoinHashMapTest, TestProbeKeyConstructorForSerializedNullable) {
             ASSERT_EQ(is_nulls[i] != 0, i >= 10);
         }
     }
+}
+
+TEST_F(JoinHashMapTest, TestRangeDirectMappingRespectsL2ByteBudget) {
+    static std::once_flag cpu_once;
+    std::call_once(cpu_once, []() { CpuInfo::init(); });
+    const size_t l2_bytes = CpuInfo::get_l2_cache_size();
+    ASSERT_GT(l2_bytes, 4096u);
+
+    auto build_with_max_key = [&](int32_t max_key) -> std::string {
+        TQueryOptions opts;
+        opts.__set_batch_size(4096);
+        opts.__set_enable_hash_join_range_direct_mapping_opt(true);
+        opts.__set_enable_hash_join_linear_chained_opt(true);
+        RuntimeState state(TUniqueId(), opts, TQueryGlobals(), nullptr);
+
+        TDescriptorTableBuilder row_desc_builder;
+        add_tuple_descriptor(&row_desc_builder, LogicalType::TYPE_INT, false, 1);
+        add_tuple_descriptor(&row_desc_builder, LogicalType::TYPE_INT, false, 1);
+        auto probe_desc = create_probe_desc(&row_desc_builder);
+        auto build_desc = create_build_desc(&row_desc_builder);
+
+        HashTableParam param;
+        param.with_other_conjunct = false;
+        param.join_type = TJoinOp::INNER_JOIN;
+        param.build_record_desc = build_desc.get();
+        param.probe_record_desc = probe_desc.get();
+        SlotDescriptor* build_slot = *build_desc->slots().begin();
+        auto* col_ref = _object_pool->add(new ColumnRef(build_slot));
+        param.join_keys.push_back(JoinKeyDesc{&_int_type, false, col_ref});
+
+        JoinHashTable ht;
+        ht.create(param);
+
+        auto chunk = std::make_shared<Chunk>();
+        auto col = Int32Column::create();
+        constexpr uint32_t kRows = 1000;
+        col->reserve(kRows);
+        col->append(0);
+        for (uint32_t i = 1; i + 1 < kRows; ++i) {
+            col->append(static_cast<int32_t>(i));
+        }
+        col->append(max_key);
+        chunk->append_column(std::move(col), build_slot->id());
+        Columns key_cols{chunk->get_column_by_slot_id(build_slot->id())};
+        ht.append_chunk(chunk, key_cols);
+        EXPECT_OK(ht.build(&state));
+        return ht.get_hash_map_type();
+    };
+
+    // value_interval = l2_bytes - 16 elements -> ~4 * l2_bytes in uint32_t bytes, MUST NOT pick RANGE_DIRECT_MAPPING.
+    std::string over_l2_type = build_with_max_key(static_cast<int32_t>(l2_bytes - 16));
+    EXPECT_EQ(over_l2_type.find("RANGE_DIRECT_MAPPING-"), std::string::npos) << "got: " << over_l2_type;
+
+    // value_interval = l2_bytes / 4 elements -> fits within L2 in uint32_t bytes, SHOULD pick RANGE_DIRECT_MAPPING.
+    std::string fits_l2_type = build_with_max_key(static_cast<int32_t>(l2_bytes / 4 - 16));
+    EXPECT_NE(fits_l2_type.find("RANGE_DIRECT_MAPPING-"), std::string::npos) << "got: " << fits_l2_type;
 }
 
 } // namespace starrocks
