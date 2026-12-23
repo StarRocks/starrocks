@@ -14,6 +14,9 @@
 
 #pragma once
 
+#include <optional>
+#include <utility>
+
 #include "common/runtime_profile.h"
 #include "exec/join/join_hash_map.h"
 #include "exec/join/join_hash_map_base.h"
@@ -74,6 +77,14 @@ public:
     int64_t mem_usage() const;
     int64_t estimate_build_memory_bytes() const;
     int64_t estimate_append_memory_bytes(const ChunkPtr& chunk) const;
+    std::optional<std::pair<int64_t, int64_t>> single_int_key_min_max() const;
+
+    static std::optional<std::pair<int64_t, int64_t>> int_column_min_max(const Column* raw_col, LogicalType lt,
+                                                                         size_t start_row, size_t end_row);
+    static int64_t estimate_hash_map_build_bytes(
+            const std::vector<JoinKeyDesc>& join_keys, TJoinOp::type join_type, bool with_other_conjunct,
+            size_t row_count, int64_t serialized_key_bytes = 0,
+            std::optional<std::pair<int64_t, int64_t>> int_key_min_max = std::nullopt);
 
 private:
     void _init_probe_column(const HashTableParam& param);

@@ -460,7 +460,13 @@ public:
         return _builder == nullptr ? 0 : _builder->estimate_build_memory_bytes();
     }
     int64_t estimate_append_memory_bytes(const ChunkPtr& chunk) const {
-        return _builder == nullptr ? 0 : _builder->estimate_append_memory_bytes(chunk);
+        if (_builder == nullptr) {
+            return chunk == nullptr ? 0 : static_cast<int64_t>(chunk->memory_usage());
+        }
+        return _builder->estimate_append_memory_bytes(chunk);
+    }
+    std::optional<std::pair<int64_t, int64_t>> single_int_key_min_max() const {
+        return _builder == nullptr ? std::nullopt : _builder->hash_table().single_int_key_min_max();
     }
 
     void close() {
@@ -825,29 +831,76 @@ int64_t AdaptivePartitionHashJoinBuilder::estimate_build_memory_bytes() const {
     if (total_rows == 0) {
         return 0;
     }
-    if (_stage == Stage::BUFFERING) {
-        // _convert_to_single_partition copies buffered chunks into _builders[0] then builds one hash table.
-        const uint64_t rows_plus_one = total_rows + 1;
-        const uint64_t bucket_size = JoinHashMapHelper::calc_bucket_size(static_cast<uint32_t>(rows_plus_one));
-        int64_t ht_delta = static_cast<int64_t>(bucket_size * sizeof(uint32_t) + rows_plus_one * sizeof(uint32_t));
-        if (_hash_table_param.join_type == TJoinOp::RIGHT_OUTER_JOIN ||
-            _hash_table_param.join_type == TJoinOp::FULL_OUTER_JOIN ||
-            _hash_table_param.join_type == TJoinOp::RIGHT_SEMI_JOIN ||
-            _hash_table_param.join_type == TJoinOp::RIGHT_ANTI_JOIN) {
-            ht_delta += static_cast<int64_t>(rows_plus_one * sizeof(uint8_t));
-        }
-        return _mem_tracker.consumption() + ht_delta;
+    if (_partition_num == 1) {
+        return _builders.empty() ? 0 : _builders[0].estimate_build_memory_bytes();
     }
-    return std::accumulate(_builders.begin(), _builders.end(), 0L, [](int64_t sum, const auto& builder) {
-        return sum + builder.estimate_build_memory_bytes();
-    });
+    if (!_need_partition_join_for_build(total_rows)) {
+        // build() calls _convert_to_single_partition() then builds one combined hash table.
+        // In BUFFERING, _unpartition_chunks (tracked by _mem_tracker) are copied into _builders[0].
+        // In APPENDING, _builders[1..N-1] and _partition_input_channels are merged into _builders[0]
+        // before _builders[1..N-1] are erased; ht_mem_usage() covers the payload copy + growth.
+        std::optional<std::pair<int64_t, int64_t>> key_min_max;
+        auto merge_min_max = [&](const std::optional<std::pair<int64_t, int64_t>>& mm) {
+            if (!mm.has_value()) {
+                return;
+            }
+            if (!key_min_max.has_value()) {
+                key_min_max = mm;
+            } else {
+                key_min_max->first = std::min(key_min_max->first, mm->first);
+                key_min_max->second = std::max(key_min_max->second, mm->second);
+            }
+        };
+        if (_stage == Stage::BUFFERING) {
+            if (_hash_table_param.join_keys.size() == 1 && !_hash_table_param.join_keys[0].is_null_safe_equal &&
+                _hash_table_param.join_keys[0].type != nullptr && _hash_table_param.join_keys[0].col_ref != nullptr) {
+                const LogicalType lt = _hash_table_param.join_keys[0].type->type;
+                const SlotId slot_id = _hash_table_param.join_keys[0].col_ref->slot_id();
+                for (const auto& chunk : _unpartition_chunks) {
+                    if (chunk != nullptr && !chunk->is_empty()) {
+                        const auto& col = chunk->get_column_by_slot_id(slot_id);
+                        merge_min_max(JoinHashTable::int_column_min_max(col.get(), lt, 0, col->size()));
+                    }
+                }
+            }
+        } else {
+            for (const auto& builder : _builders) {
+                merge_min_max(builder.single_int_key_min_max());
+            }
+        }
+        const int64_t ht_delta = JoinHashTable::estimate_hash_map_build_bytes(
+                _hash_table_param.join_keys, _hash_table_param.join_type, _hash_table_param.with_other_conjunct,
+                total_rows, 0, key_min_max);
+        return ht_mem_usage() + ht_delta;
+    }
+    // build() calls _flush_buffer_chunks() then builds each partition's hash table.
+    if (_stage == Stage::BUFFERING) {
+        const size_t per_part_rows = (total_rows + _partition_num - 1) / _partition_num;
+        const int64_t per_part_ht =
+                JoinHashTable::estimate_hash_map_build_bytes(_hash_table_param.join_keys, _hash_table_param.join_type,
+                                                             _hash_table_param.with_other_conjunct, per_part_rows);
+        return _mem_tracker.consumption() + static_cast<int64_t>(_partition_num) * per_part_ht;
+    }
+    int64_t total = _mem_tracker.consumption();
+    for (const auto& builder : _builders) {
+        total += builder.estimate_build_memory_bytes();
+    }
+    return total;
 }
 
 int64_t AdaptivePartitionHashJoinBuilder::estimate_append_memory_bytes(const ChunkPtr& chunk) const {
     if (chunk == nullptr || chunk->is_empty()) {
         return 0;
     }
+    if (_partition_num == 1) {
+        return _builders.empty() ? static_cast<int64_t>(chunk->memory_usage())
+                                 : _builders[0].estimate_append_memory_bytes(chunk);
+    }
     const int64_t chunk_bytes = static_cast<int64_t>(chunk->memory_usage());
+    if (!_need_partition_join_for_append(hash_table_row_count())) {
+        // do_append_chunk() converts to single partition before appending chunk.
+        return ht_mem_usage() + chunk_bytes;
+    }
     if (_stage == Stage::BUFFERING) {
         const size_t next_rows = hash_table_row_count() + chunk->num_rows();
         const bool will_transition =

@@ -3992,4 +3992,123 @@ TEST_F(JoinHashMapTest, TestEstimateBuildMemoryBytesAllKeyAndJoinTypes) {
     }
 }
 
+TEST_F(JoinHashMapTest, TestEstimateBuildMemoryBytesRangeDirectMapping) {
+    TQueryOptions opts;
+    opts.__set_batch_size(4096);
+    opts.__set_enable_hash_join_range_direct_mapping_opt(true);
+    opts.__set_enable_hash_join_linear_chained_opt(true);
+    RuntimeState state(TUniqueId(), opts, TQueryGlobals(), nullptr);
+
+    // 1. Wide-range BIGINT LEFT_SEMI_JOIN without other conjuncts: RANGE_DIRECT_MAPPING_SET allocates key_bitset.
+    {
+        TDescriptorTableBuilder db;
+        add_tuple_descriptor(&db, LogicalType::TYPE_BIGINT, false, 1);
+        add_tuple_descriptor(&db, LogicalType::TYPE_BIGINT, false, 1);
+        auto pdesc = create_probe_desc(&db);
+        auto bdesc = create_build_desc(&db);
+        SlotDescriptor* bslot = *bdesc->slots().begin();
+        auto* col_ref = _object_pool->add(new ColumnRef(bslot));
+        TypeDescriptor bigint_td = TYPE_BIGINT_DESC;
+
+        HashTableParam param;
+        param.with_other_conjunct = false;
+        param.join_type = TJoinOp::LEFT_SEMI_JOIN;
+        param.build_record_desc = bdesc.get();
+        param.probe_record_desc = pdesc.get();
+        param.join_keys.push_back(JoinKeyDesc{&bigint_td, false, col_ref});
+
+        JoinHashTable ht;
+        ht.create(param);
+
+        // 100k rows -> bucket_size = 131072, bucket_size * 64 = 8 MiB.
+        // Keys spanning [0, 64'000'000] -> key_bitset = ~8,000,001 bytes (vs ~924 KiB default index).
+        constexpr size_t kRows = 100000;
+        constexpr int64_t kMaxKey = 64000000;
+        auto chunk = std::make_shared<Chunk>();
+        auto col = Int64Column::create();
+        col->reserve(kRows);
+        for (size_t i = 0; i + 1 < kRows; ++i) {
+            col->append(static_cast<int64_t>(i));
+        }
+        col->append(kMaxKey);
+        chunk->append_column(std::move(col), bslot->id());
+        Columns bkeys{chunk->get_column_by_slot_id(bslot->id())};
+        ht.append_chunk(chunk, bkeys);
+
+        const int64_t pre_mem = ht.mem_usage();
+        const int64_t est = ht.estimate_build_memory_bytes();
+        EXPECT_GE(est, (kMaxKey + 1 + 7) / 8);
+
+        ASSERT_OK(ht.build(&state));
+        EXPECT_NE(ht.get_hash_map_type().find("RANGE_DIRECT_MAPPING_SET"), std::string::npos)
+                << "got: " << ht.get_hash_map_type();
+        const int64_t actual_delta = ht.mem_usage() - pre_mem;
+        EXPECT_LE(actual_delta, est + 4096);
+        EXPECT_EQ(0, ht.estimate_build_memory_bytes());
+    }
+
+    // 2. INT INNER_JOIN with interval > bucket_size and <= L2_CACHE_SIZE: RANGE_DIRECT_MAPPING allocates wider `first`.
+    {
+        TDescriptorTableBuilder db;
+        add_tuple_descriptor(&db, LogicalType::TYPE_INT, false, 1);
+        add_tuple_descriptor(&db, LogicalType::TYPE_INT, false, 1);
+        auto pdesc = create_probe_desc(&db);
+        auto bdesc = create_build_desc(&db);
+        SlotDescriptor* bslot = *bdesc->slots().begin();
+        auto* col_ref = _object_pool->add(new ColumnRef(bslot));
+
+        HashTableParam param;
+        param.with_other_conjunct = false;
+        param.join_type = TJoinOp::INNER_JOIN;
+        param.build_record_desc = bdesc.get();
+        param.probe_record_desc = pdesc.get();
+        param.join_keys.push_back(JoinKeyDesc{&_int_type, false, col_ref});
+
+        JoinHashTable ht;
+        ht.create(param);
+
+        constexpr size_t kRows = 500;
+        constexpr int32_t kMaxKey = 20000;
+        auto chunk = std::make_shared<Chunk>();
+        auto col = Int32Column::create();
+        col->reserve(kRows);
+        for (size_t i = 0; i + 1 < kRows; ++i) {
+            col->append(static_cast<int32_t>(i));
+        }
+        col->append(kMaxKey);
+        chunk->append_column(std::move(col), bslot->id());
+        Columns bkeys{chunk->get_column_by_slot_id(bslot->id())};
+        ht.append_chunk(chunk, bkeys);
+
+        const int64_t est = ht.estimate_build_memory_bytes();
+        EXPECT_GE(est, static_cast<int64_t>((kMaxKey + 1 + kRows + 1) * sizeof(uint32_t)));
+        ASSERT_OK(ht.build(&state));
+        EXPECT_EQ(0, ht.estimate_build_memory_bytes());
+    }
+
+    // 3. Direct unit check of estimate_hash_map_build_bytes for DENSE_RANGE_DIRECT_MAPPING, overflow, and 0 rows.
+    {
+        TypeDescriptor bigint_td = TYPE_BIGINT_DESC;
+        std::vector<JoinKeyDesc> keys{JoinKeyDesc{&bigint_td, false, nullptr}};
+        EXPECT_EQ(0, JoinHashTable::estimate_hash_map_build_bytes(keys, TJoinOp::INNER_JOIN, false, 0));
+
+        // 1M rows -> bucket_size = 2M. Interval 4M qualifies for DENSE_RANGE_DIRECT_MAPPING.
+        const int64_t dense_est = JoinHashTable::estimate_hash_map_build_bytes(
+                keys, TJoinOp::INNER_JOIN, false, 1000000, 0, std::make_pair<int64_t, int64_t>(0, 4000000));
+        const int64_t base_est =
+                JoinHashTable::estimate_hash_map_build_bytes(keys, TJoinOp::INNER_JOIN, false, 1000000);
+        EXPECT_GE(dense_est, base_est);
+
+        // Extreme min/max overflow guard and >= UINT32_MAX interval fall back to default index size.
+        EXPECT_EQ(base_est,
+                  JoinHashTable::estimate_hash_map_build_bytes(
+                          keys, TJoinOp::LEFT_SEMI_JOIN, false, 1000000, 0,
+                          std::make_pair(std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max())));
+        EXPECT_EQ(base_est,
+                  JoinHashTable::estimate_hash_map_build_bytes(keys, TJoinOp::LEFT_SEMI_JOIN, false, 1000000, 0,
+                                                               std::make_pair<int64_t, int64_t>(0, 5000000000LL)));
+        EXPECT_FALSE(JoinHashTable::int_column_min_max(nullptr, TYPE_VARCHAR, 0, 1).has_value());
+    }
+}
+
 } // namespace starrocks

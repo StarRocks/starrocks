@@ -738,6 +738,23 @@ size_t fixed_key_bytes_for_estimate(LogicalType data_type) {
     }
 }
 
+template <LogicalType LT>
+std::optional<std::pair<int64_t, int64_t>> extract_int_column_min_max(const Column* raw_col, size_t start_row,
+                                                                      size_t end_row) {
+    using ColumnType = typename RunTimeTypeTraits<LT>::ColumnType;
+    if (raw_col == nullptr || start_row >= end_row || raw_col->size() < end_row) {
+        return std::nullopt;
+    }
+    const Column* data_col = ColumnHelper::get_data_column(raw_col);
+    const auto* typed_col = dynamic_cast<const ColumnType*>(data_col);
+    if (typed_col == nullptr) {
+        return std::nullopt;
+    }
+    const auto data = typed_col->immutable_data();
+    const auto [min_it, max_it] = std::minmax_element(data.data() + start_row, data.data() + end_row);
+    return std::make_pair(static_cast<int64_t>(*min_it), static_cast<int64_t>(*max_it));
+}
+
 } // namespace
 
 int64_t JoinHashTable::estimate_append_memory_bytes(const ChunkPtr& chunk) const {
@@ -769,18 +786,50 @@ int64_t JoinHashTable::estimate_append_memory_bytes(const ChunkPtr& chunk) const
     return extra_bytes;
 }
 
-int64_t JoinHashTable::estimate_build_memory_bytes() const {
-    if (_table_items == nullptr || _table_items->row_count == 0) {
+std::optional<std::pair<int64_t, int64_t>> JoinHashTable::int_column_min_max(const Column* raw_col, LogicalType lt,
+                                                                             size_t start_row, size_t end_row) {
+    if (lt == TYPE_INT) {
+        return extract_int_column_min_max<TYPE_INT>(raw_col, start_row, end_row);
+    }
+    if (lt == TYPE_BIGINT) {
+        return extract_int_column_min_max<TYPE_BIGINT>(raw_col, start_row, end_row);
+    }
+    return std::nullopt;
+}
+
+std::optional<std::pair<int64_t, int64_t>> JoinHashTable::single_int_key_min_max() const {
+    if (_table_items == nullptr || _table_items->row_count == 0 || _table_items->join_keys.size() != 1 ||
+        _table_items->join_keys[0].is_null_safe_equal || _table_items->join_keys[0].type == nullptr) {
+        return std::nullopt;
+    }
+    const LogicalType lt = _table_items->join_keys[0].type->type;
+    if (lt != TYPE_INT && lt != TYPE_BIGINT) {
+        return std::nullopt;
+    }
+    const Column* raw_key_col = nullptr;
+    if (_table_items->join_keys[0].col_ref != nullptr && _table_items->build_chunk != nullptr) {
+        raw_key_col =
+                _table_items->build_chunk->get_column_by_slot_id(_table_items->join_keys[0].col_ref->slot_id()).get();
+    } else if (!_table_items->key_columns.empty() && _table_items->key_columns[0] != nullptr) {
+        raw_key_col = _table_items->key_columns[0].get();
+    }
+    return int_column_min_max(raw_key_col, lt, 1, _table_items->row_count + 1);
+}
+
+int64_t JoinHashTable::estimate_hash_map_build_bytes(const std::vector<JoinKeyDesc>& join_keys, TJoinOp::type join_type,
+                                                     bool with_other_conjunct, size_t row_count,
+                                                     int64_t serialized_key_bytes,
+                                                     std::optional<std::pair<int64_t, int64_t>> int_key_min_max) {
+    if (row_count == 0) {
         return 0;
     }
 
-    const uint64_t row_count = _table_items->row_count;
     const uint64_t rows_plus_one = row_count + 1;
-    const size_t num_keys = _table_items->join_keys.size();
+    const size_t num_keys = join_keys.size();
 
     uint64_t bucket_size = JoinHashMapHelper::calc_bucket_size(static_cast<uint32_t>(rows_plus_one));
-    if (num_keys == 1 && !_table_items->join_keys[0].is_null_safe_equal && _table_items->join_keys[0].type != nullptr) {
-        switch (_table_items->join_keys[0].type->type) {
+    if (num_keys == 1 && !join_keys[0].is_null_safe_equal && join_keys[0].type != nullptr) {
+        switch (join_keys[0].type->type) {
         case LogicalType::TYPE_BOOLEAN:
             bucket_size = 2;
             break;
@@ -795,21 +844,50 @@ int64_t JoinHashTable::estimate_build_memory_bytes() const {
         }
     }
 
-    int64_t target_bytes = 0;
     // Hash table index arrays (`first` and `next`).
-    target_bytes += static_cast<int64_t>(bucket_size * sizeof(uint32_t));
-    target_bytes += static_cast<int64_t>(rows_plus_one * sizeof(uint32_t));
+    const int64_t default_index_bytes =
+            static_cast<int64_t>(bucket_size * sizeof(uint32_t) + rows_plus_one * sizeof(uint32_t));
+    int64_t target_bytes = default_index_bytes;
+
+    // Account for range-direct-mapping structures (`key_bitset`, wide `first`, or `dense_groups`) when eligible.
+    if (num_keys == 1 && !join_keys[0].is_null_safe_equal && join_keys[0].type != nullptr &&
+        (join_keys[0].type->type == TYPE_INT || join_keys[0].type->type == TYPE_BIGINT) &&
+        int_key_min_max.has_value()) {
+        const auto [min_value, max_value] = *int_key_min_max;
+        if (!(min_value == std::numeric_limits<int64_t>::min() && max_value == std::numeric_limits<int64_t>::max())) {
+            const uint64_t value_interval = static_cast<uint64_t>(max_value) - static_cast<uint64_t>(min_value) + 1;
+            if (value_interval < std::numeric_limits<uint32_t>::max()) {
+                static const size_t HALF_L3_CACHE_SIZE = CpuInfo::get_l3_cache_size() / 2;
+                static const size_t L2_CACHE_SIZE = CpuInfo::get_l2_cache_size();
+                if ((join_type == TJoinOp::LEFT_ANTI_JOIN || join_type == TJoinOp::LEFT_SEMI_JOIN) &&
+                    !with_other_conjunct) {
+                    const uint64_t bitset_bytes = (value_interval + 7) / 8;
+                    if (bitset_bytes <= bucket_size * 64 || bitset_bytes <= HALF_L3_CACHE_SIZE) {
+                        target_bytes += std::max<int64_t>(0, static_cast<int64_t>(bitset_bytes) - default_index_bytes);
+                    }
+                } else if (value_interval <= bucket_size || value_interval <= L2_CACHE_SIZE) {
+                    const int64_t rdm_bytes =
+                            static_cast<int64_t>(value_interval * sizeof(uint32_t) + rows_plus_one * sizeof(uint32_t));
+                    target_bytes += std::max<int64_t>(0, rdm_bytes - default_index_bytes);
+                } else if (value_interval / 4 + row_count * 4 <= (bucket_size + bucket_size / 10) * 4) {
+                    const int64_t dense_bytes =
+                            static_cast<int64_t>(((value_interval + 31) / 32) * sizeof(JoinHashTableItems::DenseGroup) +
+                                                 rows_plus_one * sizeof(uint32_t) * 2);
+                    target_bytes += std::max<int64_t>(0, dense_bytes - default_index_bytes);
+                }
+            }
+        }
+    }
 
     // ASOF join separated fingerprints and temporal index structures.
-    if (is_asof_join(_table_items->join_type)) {
+    if (is_asof_join(join_type)) {
         target_bytes += static_cast<int64_t>(bucket_size * sizeof(uint8_t));
         target_bytes += static_cast<int64_t>(rows_plus_one * (sizeof(void*) + 32));
     }
 
     // Key materialization / serialization buffers allocated during construct_key_and_determine_hash_map().
-    if (num_keys == 1 && !_table_items->join_keys[0].is_null_safe_equal) {
-        const LogicalType lt =
-                _table_items->join_keys[0].type != nullptr ? _table_items->join_keys[0].type->type : TYPE_VARCHAR;
+    if (num_keys == 1 && !join_keys[0].is_null_safe_equal) {
+        const LogicalType lt = join_keys[0].type != nullptr ? join_keys[0].type->type : TYPE_VARCHAR;
         if (lt == TYPE_VARCHAR || lt == TYPE_CHAR) {
             // Covers either ONE_KEY_VARCHAR (`build_slice`: 16B/row) or SERIALIZED_FIXED_SIZE_{4,8,16}.
             target_bytes += static_cast<int64_t>(rows_plus_one * sizeof(Slice));
@@ -817,7 +895,7 @@ int64_t JoinHashTable::estimate_build_memory_bytes() const {
     } else if (num_keys > 0) {
         size_t total_fixed_bytes = 0;
         bool all_fixed = true;
-        for (const auto& join_key : _table_items->join_keys) {
+        for (const auto& join_key : join_keys) {
             const size_t sz = join_key.type != nullptr ? fixed_key_bytes_for_estimate(join_key.type->type) : 0;
             if (sz == 0) {
                 all_fixed = false;
@@ -830,36 +908,44 @@ int64_t JoinHashTable::estimate_build_memory_bytes() const {
             const size_t slot_bytes = total_fixed_bytes <= 4 ? 4 : (total_fixed_bytes <= 8 ? 8 : 16);
             target_bytes += static_cast<int64_t>(rows_plus_one * slot_bytes);
         } else {
-            target_bytes += static_cast<int64_t>(rows_plus_one * sizeof(Slice));
-            for (size_t i = 0; i < num_keys; ++i) {
-                const ColumnPtr* key_col = nullptr;
-                if (_table_items->join_keys[i].col_ref != nullptr && _table_items->build_chunk != nullptr) {
-                    key_col = &_table_items->build_chunk->get_column_by_slot_id(
-                            _table_items->join_keys[i].col_ref->slot_id());
-                } else if (i < _table_items->key_columns.size() && _table_items->key_columns[i] != nullptr) {
-                    key_col = &_table_items->key_columns[i];
-                }
-                if (key_col != nullptr && *key_col != nullptr) {
-                    target_bytes += static_cast<int64_t>((*key_col)->byte_size());
-                }
-            }
+            target_bytes += static_cast<int64_t>(rows_plus_one * sizeof(Slice)) + serialized_key_bytes;
         }
     }
 
     // Probe-side build match tracking allocated in probe_prepare() inside build().
-    if (_table_items->join_type == TJoinOp::RIGHT_OUTER_JOIN || _table_items->join_type == TJoinOp::FULL_OUTER_JOIN ||
-        _table_items->join_type == TJoinOp::RIGHT_SEMI_JOIN || _table_items->join_type == TJoinOp::RIGHT_ANTI_JOIN) {
+    if (join_type == TJoinOp::RIGHT_OUTER_JOIN || join_type == TJoinOp::FULL_OUTER_JOIN ||
+        join_type == TJoinOp::RIGHT_SEMI_JOIN || join_type == TJoinOp::RIGHT_ANTI_JOIN) {
         target_bytes += static_cast<int64_t>(rows_plus_one * sizeof(uint8_t));
     }
 
-    // Subtract any hash-table index memory already allocated (0 before build()).
-    int64_t already_allocated = static_cast<int64_t>(
-            _table_items->first.capacity() * sizeof(uint32_t) + _table_items->next.capacity() * sizeof(uint32_t) +
-            _table_items->fps.capacity() * sizeof(uint8_t) + _table_items->build_slice.capacity() * sizeof(Slice));
-    if (_probe_state != nullptr) {
-        already_allocated += static_cast<int64_t>(_probe_state->build_match_index.capacity() * sizeof(uint8_t));
+    return target_bytes;
+}
+
+int64_t JoinHashTable::estimate_build_memory_bytes() const {
+    if (_table_items == nullptr || _table_items->row_count == 0 || _table_items->bucket_size > 0) {
+        return 0;
     }
-    return std::max<int64_t>(0, target_bytes - already_allocated);
+
+    int64_t serialized_key_bytes = 0;
+    const size_t num_keys = _table_items->join_keys.size();
+    if (num_keys > 1 || (num_keys == 1 && _table_items->join_keys[0].is_null_safe_equal)) {
+        for (size_t i = 0; i < num_keys; ++i) {
+            const ColumnPtr* key_col = nullptr;
+            if (_table_items->join_keys[i].col_ref != nullptr && _table_items->build_chunk != nullptr) {
+                key_col = &_table_items->build_chunk->get_column_by_slot_id(
+                        _table_items->join_keys[i].col_ref->slot_id());
+            } else if (i < _table_items->key_columns.size() && _table_items->key_columns[i] != nullptr) {
+                key_col = &_table_items->key_columns[i];
+            }
+            if (key_col != nullptr && *key_col != nullptr) {
+                serialized_key_bytes += static_cast<int64_t>((*key_col)->byte_size());
+            }
+        }
+    }
+
+    return estimate_hash_map_build_bytes(_table_items->join_keys, _table_items->join_type,
+                                         _table_items->with_other_conjunct, _table_items->row_count,
+                                         serialized_key_bytes, single_int_key_min_max());
 }
 
 void JoinHashTable::append_chunk(const ChunkPtr& chunk, const Columns& key_columns) {
