@@ -186,10 +186,10 @@ StarRocks 会使用 `AND` 连接多个返回表达式。表达式必须是合法
 }
 ```
 
-在批量请求中，每个返回的掩码可以通过 `column` 列名或 `action.filterResources` 中从 0 开始的 `index` 标识目标列。
+在批量请求中，每个返回的掩码可以通过 `column` 列名或 `action.filterResources` 中从 0 开始的 `index` 标识目标列。`column` 必须与请求中的列名完全一致（包括大小写），否则查询会失败，而不会返回未掩码的列。
 
 表达式必须是合法的 StarRocks SQL 表达式。非法的行过滤或列掩码表达式会导致查询失败。
 
 ## FE 配置项
 
-所有 OPA 相关 FE 配置项，参见 [FE 配置 - 用户、角色和权限](../../management/FE_parameters/user_query_loading.md#用户角色和权限)。
+所有 OPA 相关 FE 配置项，参见 [FE 配置 - 用户、角色和权限](../../configuration/FE_parameters/user_query_loading.md#用户角色和权限)。

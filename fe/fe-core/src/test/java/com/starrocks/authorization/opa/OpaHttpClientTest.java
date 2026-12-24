@@ -179,6 +179,26 @@ public class OpaHttpClientTest {
     }
 
     @Test
+    public void testBatchColumnMaskForUnrequestedColumnFailsClosed() throws Exception {
+        String policyUrl = startServer("/policy", 200, "{\"result\":true}");
+        String baseUrl = policyUrl.substring(0, policyUrl.length() - "/policy".length());
+        OpaRequest request = OpaRequest.createCheck(context(), PrivilegeType.SELECT, ObjectType.TABLE,
+                OpaResource.table(new TableName("default_catalog", "db1", "tbl1")));
+
+        // An unknown name, another letter case, a non-string name, and an unknown name next to a valid index.
+        List<String> selectors = List.of("\"column\":\"v3\"", "\"column\":\"V1\"", "\"column\":1",
+                "\"column\":{}", "\"column\":\"v3\",\"index\":0");
+        for (int i = 0; i < selectors.size(); i++) {
+            String path = "/batch" + i;
+            register(path, 200, "{\"result\":[{" + selectors.get(i) + ",\"expression\":\"NULL\"}]}");
+            try (OpaHttpClient client = new OpaHttpClient(policyUrl, "", "", baseUrl + path, 1000, 1000)) {
+                Assertions.assertThrows(OpaQueryException.class,
+                        () -> client.getBatchColumnMasks(request, List.of("v1", "v2")), selectors.get(i));
+            }
+        }
+    }
+
+    @Test
     public void testEndpointUrlIsNotIncludedInErrors() throws Exception {
         String policyUrl = startServer("/policy", 200, "{\"result\":true}");
         String baseUrl = policyUrl.substring(0, policyUrl.length() - "/policy".length());

@@ -181,7 +181,13 @@ class OpaHttpClient implements OpaPolicyClient {
             JsonObject itemObject = item.getAsJsonObject();
             String expression = parseExpression(itemObject);
             JsonElement columnElement = itemObject.get("column");
-            if (columnElement != null && columnElement.isJsonPrimitive()) {
+            if (columnElement != null && !columnElement.isJsonNull()) {
+                // Masks are applied by exact column name, so a mask for any other name would be dropped
+                // silently and the intended column returned unmasked. Fail the query instead.
+                if (!columnElement.isJsonPrimitive() || !columnElement.getAsJsonPrimitive().isString()
+                        || !columnNames.contains(columnElement.getAsString())) {
+                    throw new OpaQueryException("OPA batch column masking item must name a requested column");
+                }
                 columnToMask.put(columnElement.getAsString(), expression);
                 continue;
             }

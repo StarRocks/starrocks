@@ -186,10 +186,10 @@ StarRocks は、返された複数の式を `AND` で結合します。式は有
 }
 ```
 
-バッチリクエストでは、返される各マスクは `column` 名、または `action.filterResources` 内の 0 から始まる `index` で対象列を識別できます。
+バッチリクエストでは、返される各マスクは `column` 名、または `action.filterResources` 内の 0 から始まる `index` で対象列を識別できます。`column` は、大文字と小文字を含め、リクエストされた列名と完全に一致する必要があります。一致しない場合、列がマスクされずに返されることはなく、クエリは失敗します。
 
 式は有効な StarRocks SQL 式である必要があります。無効な行フィルター式またはマスク式は、クエリの失敗を引き起こします。
 
 ## FE 設定項目
 
-OPA 関連のすべての FE 設定項目については、[FE 設定 - ユーザー、ロール、権限](../../management/FE_parameters/user_query_loading.md#ユーザーロール権限) を参照してください。
+OPA 関連のすべての FE 設定項目については、[FE 設定 - ユーザー、ロール、権限](../../configuration/FE_parameters/user_query_loading.md#ユーザーロール権限) を参照してください。

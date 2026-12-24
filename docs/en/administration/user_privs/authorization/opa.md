@@ -186,10 +186,10 @@ When `opa_batch_column_masking_url` is set, StarRocks uses it instead of per-col
 }
 ```
 
-In batch requests, each returned mask can identify the target column by `column` name or by zero-based `index` in `action.filterResources`.
+In batch requests, each returned mask can identify the target column by `column` name or by zero-based `index` in `action.filterResources`. `column` must exactly match a requested column name, including letter case. Otherwise, the query fails instead of returning the column unmasked.
 
 Expressions must be valid StarRocks SQL expressions. Invalid row filter or mask expressions fail the query.
 
 ## FE configuration items
 
-For all OPA-related FE configuration items, see [FE configuration - User, role, and privilege](../../management/FE_parameters/user_query_loading.md#user-role-and-privilege).
+For all OPA-related FE configuration items, see [FE configuration - User, role, and privilege](../../configuration/FE_parameters/user_query_loading.md#user-role-and-privilege).
