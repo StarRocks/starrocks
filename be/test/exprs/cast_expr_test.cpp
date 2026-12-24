@@ -21,6 +21,7 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <random>
 #include <vector>
 
 #include "base/string/slice.h"
@@ -2629,7 +2630,108 @@ TEST_F(VectorizedCastExprTest, string_to_array_with_const_input) {
     EXPECT_EQ("CONST: ['[1, 2, 3]','[1, 2, 3]']", result->debug_item(0));
 }
 
+bool is_valid_array(const Slice& src, std::vector<char>& container);
+Slice strip_array_wrapper(const Slice& src);
 void array_delimeter_split(const Slice& src, std::vector<Slice>& res, std::vector<char>& stack);
+
+namespace {
+// The scans of cast(string as array) as they were, visiting every character: the scans skip characters that are not
+// quotes, brackets or delimiters and must give the same results.
+bool is_valid_array_per_char(const Slice& src, std::vector<char>& container) {
+    bool has_bracket = false;
+    container.clear();
+    for (size_t i = 0; i < src.size; ++i) {
+        if (!container.empty() && (container.back() == '\'' || container.back() == '"')) {
+            if (container.back() != src[i]) continue;
+        }
+        if (src[i] == '\'' || src[i] == '"') {
+            if (!container.empty() && container.back() == src[i]) {
+                container.pop_back();
+            } else {
+                container.push_back(src[i]);
+            }
+        } else if (src[i] == '[') {
+            container.push_back(src[i]);
+            has_bracket = true;
+        } else if (src[i] == ']') {
+            if (!container.empty() && container.back() == '[') {
+                container.pop_back();
+            } else {
+                return false;
+            }
+        }
+    }
+    return has_bracket && container.empty();
+}
+
+Slice strip_array_wrapper_per_char(const Slice& src) {
+    size_t length = src.size;
+    if (length < 2) return src;
+    size_t stack_size = src[0] == '[';
+    for (size_t i = 1; i < length - 1; ++i) {
+        stack_size += src[i] == '[';
+        stack_size -= src[i] == ']';
+        if (stack_size == 0) return src;
+    }
+    return {src.data + 1, src.size - 2};
+}
+
+void array_delimeter_split_per_char(const Slice& src, std::vector<Slice>& res, std::vector<char>& stack) {
+    stack.clear();
+    size_t begin = 0;
+    size_t stack_size = 0;
+    for (size_t i = 0; i < src.size; ++i) {
+        if (src[i] == '\'' || src[i] == '"') {
+            if (!stack.empty() && src[i] == stack.back()) {
+                stack.pop_back();
+            } else {
+                stack.push_back(src[i]);
+            }
+        }
+        if (!stack.empty()) continue;
+        if (src[i] == ',' && stack_size == 0) {
+            res.emplace_back(src.data + begin, i - begin);
+            begin = i + 1;
+        }
+        stack_size += src[i] == '[';
+        stack_size -= src[i] == ']';
+    }
+    if (begin <= src.size && stack_size == 0) {
+        res.emplace_back(src.data + begin, src.size - begin);
+    }
+}
+} // namespace
+
+TEST_F(VectorizedCastExprTest, string_to_array_scans_match_per_char_scans) {
+    std::mt19937_64 rng(20261224);
+    const char alphabet[] = "[]'\",a1 \\";
+    std::vector<char> stack;
+    std::vector<char> ref_stack;
+    std::vector<Slice> res;
+    std::vector<Slice> ref_res;
+    for (int round = 0; round < 200000; ++round) {
+        std::string str(rng() % 24, ' ');
+        for (auto& c : str) {
+            c = alphabet[rng() % (sizeof(alphabet) - 1)];
+        }
+        Slice src(str);
+        ASSERT_EQ(is_valid_array_per_char(src, ref_stack), is_valid_array(src, stack)) << str;
+        Slice ref_stripped = strip_array_wrapper_per_char(src);
+        Slice stripped = strip_array_wrapper(src);
+        ASSERT_EQ(ref_stripped.data, stripped.data) << str;
+        ASSERT_EQ(ref_stripped.size, stripped.size) << str;
+        res.clear();
+        ref_res.clear();
+        array_delimeter_split_per_char(src, ref_res, ref_stack);
+        array_delimeter_split(src, res, stack);
+        ASSERT_EQ(ref_res.size(), res.size()) << str;
+        for (size_t i = 0; i < res.size(); ++i) {
+            ASSERT_EQ(ref_res[i].data, res[i].data) << str;
+            ASSERT_EQ(ref_res[i].size, res[i].size) << str;
+        }
+    }
+}
+
 TEST_F(VectorizedCastExprTest, string_split_test) {
     // normal test
     Slice a;
