@@ -60,6 +60,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import javax.annotation.Nullable;
 
 import static com.starrocks.common.util.PropertyAnalyzer.PROPERTIES_WAREHOUSE;
 
@@ -374,45 +375,51 @@ public class TaskRun implements Comparable<TaskRun> {
      * - It's suitable for LDAP-based authorization system, which lacks a proper user for authorization
      */
     private void switchUser(ConnectContext context) {
+        switchToRunAsUser(context, status.getUser(), status.getUserIdentity(), "TaskRun " + taskRunId);
+    }
+
+    /**
+     * Sets the identity that a materialized view's unattended work (refresh, building its plan for query rewrite)
+     * runs as, following {@link Config#mv_use_creator_based_authorization}: the creator {@code user} with all its
+     * roles and the roles of its groups, or ROOT. Nobody can SET ROLE for this work, so all the creator's roles are
+     * activated, not only its default ones. {@code owner} names the work in the warnings.
+     */
+    public static void switchToRunAsUser(ConnectContext context, String user, @Nullable UserIdentity userIdentity,
+                                         String owner) {
         if (!Config.mv_use_creator_based_authorization) {
             context.setQualifiedUser(AuthenticationMgr.ROOT_USER);
             context.setCurrentUserIdentity(UserIdentity.ROOT);
             context.setCurrentRoleIds(Sets.newHashSet(PrivilegeBuiltinConstants.ROOT_ROLE_ID));
-        } else {
-            context.setQualifiedUser(status.getUser());
-            if (status.getUserIdentity() != null) {
-                context.setCurrentUserIdentity(status.getUserIdentity());
-            } else {
-                context.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp(status.getUser(), "%"));
-            }
-            // For internal task runs (e.g., MV refresh), always activate all roles of the task user
-            // to avoid relying on session default roles which may be empty (causing privilege errors).
-            try {
-                context.setCurrentRoleIds(GlobalStateMgr.getCurrentState().getAuthorizationMgr()
-                        .getRoleIdsByUser(context.getCurrentUserIdentity()));
-            } catch (PrivilegeException e) {
-                LOG.warn("TaskRun {} set role failed", taskRunId, e);
-                // Fallback to previous behavior if fetching roles fails
-                context.setCurrentRoleIds(context.getCurrentUserIdentity());
-            }
-            Set<String> groups = resolveCreatorGroups(context);
-            context.setGroups(groups);
-            if (!groups.isEmpty()) {
-                AuthorizationMgr authorizationMgr = GlobalStateMgr.getCurrentState().getAuthorizationMgr();
-                Set<Long> roleIds = new HashSet<>(context.getCurrentRoleIds());
-                groups.forEach(group -> roleIds.addAll(authorizationMgr.getRoleIdListByGroup(group)));
-                context.setCurrentRoleIds(roleIds);
-            }
+            return;
+        }
+        context.setQualifiedUser(user);
+        context.setCurrentUserIdentity(
+                userIdentity != null ? userIdentity : UserIdentity.createAnalyzedUserIdentWithIp(user, "%"));
+        try {
+            context.setCurrentRoleIds(GlobalStateMgr.getCurrentState().getAuthorizationMgr()
+                    .getRoleIdsByUser(context.getCurrentUserIdentity()));
+        } catch (PrivilegeException e) {
+            LOG.warn("{} set role failed", owner, e);
+            // Fallback to previous behavior if fetching roles fails
+            context.setCurrentRoleIds(context.getCurrentUserIdentity());
+        }
+        Set<String> groups = resolveCreatorGroups(context, owner);
+        context.setGroups(groups);
+        if (!groups.isEmpty()) {
+            AuthorizationMgr authorizationMgr = GlobalStateMgr.getCurrentState().getAuthorizationMgr();
+            Set<Long> roleIds = new HashSet<>(context.getCurrentRoleIds());
+            groups.forEach(group -> roleIds.addAll(authorizationMgr.getRoleIdListByGroup(group)));
+            context.setCurrentRoleIds(roleIds);
         }
     }
 
-    private Set<String> resolveCreatorGroups(ConnectContext context) {
+    private static Set<String> resolveCreatorGroups(ConnectContext context, String owner) {
         try {
             return ExecuteAsExecutor.resolveGroups(context, context.getCurrentUserIdentity());
         } catch (Exception e) {
             // Unlike a login, a failed lookup does not fail the task: it runs without groups, as EXECUTE AS does.
-            LOG.warn("TaskRun {} failed to resolve the groups of {}, running without them",
-                    taskRunId, context.getCurrentUserIdentity(), e);
+            LOG.warn("{} failed to resolve the groups of {}, running without them",
+                    owner, context.getCurrentUserIdentity(), e);
             return Set.of();
         }
     }
