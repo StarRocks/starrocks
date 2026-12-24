@@ -169,9 +169,11 @@ public class ScalarOperatorRewriterTest {
     public void testNormalizeIsNull() {
         ColumnRefOperator column1 = new ColumnRefOperator(0, IntegerType.INT, "test0", false);
         IsNullPredicateOperator isnotNull = new IsNullPredicateOperator(true, column1);
+        // MV rewrite canonicalizes predicates that are not bound to a scan, where the declared
+        // nullability is not reliable (outer join null-extended side), so keep the predicate.
         ScalarOperator rewritten = new ScalarOperatorRewriter()
                 .rewrite(isnotNull, ScalarOperatorRewriter.MV_SCALAR_REWRITE_RULES);
-        Assertions.assertEquals(ConstantOperator.TRUE, rewritten);
+        Assertions.assertEquals(isnotNull, rewritten);
 
         ScalarOperator rewritten2 = new ScalarOperatorRewriter()
                 .rewrite(isnotNull, ScalarOperatorRewriter.DEFAULT_REWRITE_SCAN_PREDICATE_RULES);
