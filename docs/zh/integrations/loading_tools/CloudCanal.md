@@ -9,36 +9,33 @@ products: [oss, enterprise, anywhere]
 
 ## 介绍
 
-CloudCanal 是一款全自研、可视化、自动化的数据迁移、同步工具，支持 30+ 款流行关系型数据库、实时数仓、消息中间件、缓存数据库和搜索引擎之间的数据互通，具备实时高效、精确互联、稳定可拓展、一站式、混合部署、复杂数据转换等优点，助力企业打破数据孤岛，从而更好地使用数据。
+CloudCanal 是一款全自研、可视化、自动化的数据迁移、同步工具，支持 60+ 款流行关系型数据库、实时数仓、消息中间件、缓存数据库和搜索引擎之间的数据互通，具备实时高效、精确互联、稳定可拓展、一站式、混合部署、复杂数据转换等优点，助力企业打破数据孤岛，从而更好地使用数据。
 
 ![image.png](../../_assets/3.11-1.png)
 
 ## 功能说明
 
-CloudCanal 提供可视化的界面，可轻松实现数据的结构迁移、全量迁移、增量同步、校验与订正等，此外还可通过设置参数，完成更多精细化、自定义的数据同步配置。目前支持从以下数据源集成数据到 StarRocks:
-  
-| 源端数据源                    | 结构迁移 | 全量迁移 | 增量同步 | 校验订正 |
-| --------------------------- | ------- | ------- | ------ | ------- |
-| MySQL/MariaDB/AuroraMySQL   | 支持     | 支持    | 支持    | 支持     |
-| Oracle                      | 支持     | 支持    | 支持    | 支持     |
-| PostgreSQL/AuroraPostgreSQL | 支持     | 支持    | 支持    | 支持     |
-| SQL Server                  | 支持     | 支持    | 支持    | 支持     |
-| Kafka                       | 不支持   | 不支持   | 支持    | 不支持   |
-| AutoMQ                      | 不支持   | 不支持   | 支持    | 不支持   |
-| TiDB                        | 支持     | 支持    | 支持    | 支持     |
-| Hana                        | 支持     | 支持    | 支持    | 支持     |
-| PolarDB for MySQL           | 支持     | 支持    | 支持    | 支持     |
-| Db2                         | 支持     | 支持    | 支持    | 支持     |
+CloudCanal 提供可视化界面，支持将多种数据源的数据迁移或同步到 StarRocks，包括：
+
+| 数据源类别 | 典型源端 |
+| --- | --- |
+| 关系型数据库 | MySQL、MariaDB、Oracle、PostgreSQL、SQL Server、Db2、SAP HANA |
+| 分布式及国产数据库 | TiDB、OceanBase（MySQL 模式）、PolarDB-X、达梦、KingbaseES、Vastbase |
+| 云数据库 | Aurora MySQL/PostgreSQL、PolarDB MySQL/PostgreSQL、TDSQL MySQL/PostgreSQL、TDSQL-C MySQL、Google Cloud Spanner |
+| NoSQL 数据库 | MongoDB、AWS DynamoDB |
+| 消息系统 | Kafka、AutoMQ、Amazon MSK |
+| 分析型数据库 | ClickHouse、StarRocks |
 
 :::info
+不同链路支持的功能有所差异，包括结构迁移、全量迁移、增量同步、数据校验与订正等。
 
-更多功能及参数设置，请参考 [CloudCanal 数据链路说明](https://www.clougence.com/docs/dataMigrationAndSync/connection/mysql2?target=StarRocks)。
+完整的源端范围、功能支持及使用限制，请参考 [CloudCanal 官方数据链路文档](https://www.clougence.com/docs/dataMigrationAndSync/connection/mysql-to-starrocks/)。
 
 :::
 
 ## 下载安装
 
-[BladePipe](https://www.bladepipe.com/docs/quick/quick_start/)
+[CloudCanal](https://www.clougence.com/docs/quick/quick_start)
 
 ## 操作示例
 
@@ -85,4 +82,4 @@ CloudCanal 提供可视化的界面，可轻松实现数据的结构迁移、全
    - **全量数据迁移**: 已存在的存量数据将会完整迁移到对端，支持断点续传。
    - **增量数据同步**: 增量数据将会持续地同步到对端数据库，并且保持实时（秒级别延迟）。
 
-![image.png](../../_assets/3.11-8.png)
+   ![image.png](../../_assets/3.11-8.png)
