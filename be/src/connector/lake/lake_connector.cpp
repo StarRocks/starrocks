@@ -270,8 +270,7 @@ Status LakeDataSource::open(RuntimeState* state) {
 
     // eval const conjuncts
     RETURN_IF_ERROR(ScanConjunctsManager::eval_const_conjuncts(_conjunct_ctxs, &_status));
-    DictOptimizeParser::rewrite_descriptor(state, _conjunct_ctxs, thrift_lake_scan_node.dict_string_id_to_int_ids,
-                                           &(tuple_desc->decoded_slots()));
+    DictOptimizeParser::rewrite_descriptor(state, tuple_desc);
 
     // Runtime-filter snapshot bookkeeping and the reusable-reader key only feed the prepared-split
     // reuse/reopen path. Skip them when that optimization is off so the flag-off open() stays as

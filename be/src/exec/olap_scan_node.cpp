@@ -194,8 +194,7 @@ Status OlapScanNode::open(RuntimeState* state) {
     RETURN_IF_ERROR(ScanConjunctsManager::eval_const_conjuncts(_conjunct_ctxs, &status));
     _update_status(status);
 
-    DictOptimizeParser::rewrite_descriptor(state, _conjunct_ctxs, _olap_scan_node.dict_string_id_to_int_ids,
-                                           &(_tuple_desc->decoded_slots()));
+    DictOptimizeParser::rewrite_descriptor(state, _tuple_desc);
 
     return Status::OK();
 }
