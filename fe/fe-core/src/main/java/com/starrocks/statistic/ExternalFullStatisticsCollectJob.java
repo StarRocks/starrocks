@@ -1356,7 +1356,7 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
                     resolveNullValues(table))) + ")";
             predicates.add(predicate);
             caseExpr.append(" WHEN ").append(predicate).append(" THEN '")
-                    .append(StringEscapeUtils.escapeSql(partitionName)).append("'");
+                    .append(SqlUtils.escapeSqlString(partitionName)).append("'");
         }
         caseExpr.append(" END");
 
@@ -1509,7 +1509,7 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
     // A partition name as a SQL string literal.
     @VisibleForTesting
     static String partitionNameLiteral(Table table, String partitionName, Collection<String> nullValues) {
-        return "'" + StringEscapeUtils.escapeSql(storedPartitionName(table, partitionName, nullValues)) + "'";
+        return "'" + SqlUtils.escapeSqlString(storedPartitionName(table, partitionName, nullValues)) + "'";
     }
 
     // Number of columns in one branch when a single partition is split into parallel aggregation branches.
@@ -1614,7 +1614,7 @@ public class ExternalFullStatisticsCollectJob extends StatisticsCollectJob {
                         generatePartitionPredicates(partitionName, nullValues)) + ")";
                 predicates.add(predicate);
                 caseExpr.append(" WHEN ").append(predicate).append(" THEN '")
-                        .append(StringEscapeUtils.escapeSql(partitionName)).append("'");
+                        .append(SqlUtils.escapeSqlString(partitionName)).append("'");
             }
             caseExpr.append(" END");
             String where = " WHERE " + Joiner.on(" OR ").join(predicates);
