@@ -79,10 +79,10 @@ public:
 
         const uint32_t c1 = 0xcc9e2d51;
         const uint32_t c2 = 0x1b873593;
-        const uint32_t* blocks = (const uint32_t*)(data + nblocks * 4);
 
-        for (int i = -nblocks; i; i++) {
-            uint32_t k1 = blocks[i];
+        // Keys can be unaligned bytes or objects of a different type, such as an Iceberg int64_t.
+        for (int i = 0; i < nblocks; ++i) {
+            uint32_t k1 = unaligned_load<uint32_t>(data + i * 4);
 
             k1 *= c1;
             k1 = rotl32(k1, 15);
