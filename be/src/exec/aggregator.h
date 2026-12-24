@@ -223,6 +223,8 @@ struct AggregatorParams {
     int64_t limit;
     bool enable_pipeline_share_limit;
     TStreamingPreaggregationMode::type streaming_preaggregation_mode;
+    // Whether FORCE_PREAGGREGATION may hand an over-budget hash table to the source (see TAggregationNode).
+    bool bound_force_preaggregation = false;
     TupleId intermediate_tuple_id;
     TupleId output_tuple_id;
     std::string sql_grouping_keys;
@@ -317,6 +319,7 @@ public:
 
     TStreamingPreaggregationMode::type& streaming_preaggregation_mode() { return _streaming_preaggregation_mode; }
     TStreamingPreaggregationMode::type streaming_preaggregation_mode() const { return _streaming_preaggregation_mode; }
+    bool bound_force_preaggregation() const { return _params->bound_force_preaggregation; }
     const AggHashMapVariant& hash_map_variant() { return _hash_map_variant; }
     const AggHashSetVariant& hash_set_variant() { return _hash_set_variant; }
     std::any& it_hash() { return _it_hash; }
