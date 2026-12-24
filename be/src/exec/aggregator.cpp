@@ -1082,7 +1082,7 @@ RuntimeFilter* Aggregator::build_topn_filters(RuntimeState* state, RuntimeFilter
         _pool->add(_topn_runtime_filter_builder);
         return _topn_runtime_filter_builder->build(this, state->obj_pool());
     } else {
-        return _topn_runtime_filter_builder->runtime_filter();
+        return _topn_runtime_filter_builder->published_runtime_filter();
     }
 }
 
