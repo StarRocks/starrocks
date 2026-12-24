@@ -96,9 +96,6 @@ shell: ossutil64 rm -rf oss://${oss_bucket}/nm_db_${uuid0} >/dev/null || echo "e
 -- result:
 0
 
-<<<<<<< HEAD
--- !result
-=======
 -- !result
 -- name: test_iceberg_name_mapping_renamed_column_orc
 function: create_catalog("iceberg_nmo_${uuid0}", {"type": "iceberg", "iceberg.catalog.type": "hive", "iceberg.catalog.hive.metastore.uris": "${iceberg_catalog_hive_metastore_uris}"})
@@ -169,4 +166,3 @@ drop catalog if exists iceberg_nmo_${uuid0};
 drop catalog if exists hive_nmo_${uuid0};
 shell: ${storage_cli} rm -rf ${storage_root}/nmo_db_${uuid0} >/dev/null || echo "exit 0" >/dev/null
 } END CLEANUP
->>>>>>> af55121 ([BugFix] Correctness fixes: renamed Iceberg columns in ORC files without field ids, unlocked failover partition drop and dict_mapping table, partition expression exactness, CREATE TABLE LIKE in connectors (#88058))

@@ -661,14 +661,9 @@ public class ListPartitionPruner implements PartitionPruner {
      * conjunct definitely folds to false or NULL for it: a NULL value, a value that does not bind, or a partition with
      * several values for a referenced column keeps it.
      */
-<<<<<<< HEAD
-    private Set<Long> evalPartitionExpression(ScalarOperator conjunct, Collection<Long> candidates) {
-        if (containsTruncatingCharCast(conjunct)
-=======
     private Set<Long> evalPartitionExpression(ScalarOperator conjunct, Collection<Long> candidates,
                                               Set<Long> undecided) {
-        if (containsValueChangingCast(conjunct)
->>>>>>> af55121 ([BugFix] Correctness fixes: renamed Iceberg columns in ORC files without field ids, unlocked failover partition drop and dict_mapping table, partition expression exactness, CREATE TABLE LIKE in connectors (#88058))
+        if (containsTruncatingCharCast(conjunct)
                 || !PartitionExpressionEvaluator.isEvaluable(conjunct, columnToPartitionValuesMap::containsKey)
                 || !PartitionExpressionEvaluator.isFoldSafe(conjunct)) {
             return null;
