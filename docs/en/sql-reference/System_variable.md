@@ -985,6 +985,12 @@ Default value: `true`, which means global RF is enabled. If this feature is disa
 * **Data Type**: Boolean
 * **Introduced in**: v3.5.16, v4.0.9
 
+### enable_list_partition_expression_pruning
+
+* **Description**: Whether a predicate on an expression over the partition columns of a StarRocks table that uses list partitioning can prune partitions. A deterministic predicate that references only partition columns, for example `concat(y, m) = '202609'` or `p % 2 = 0`, is evaluated against each partition's values, and a partition is skipped only when the predicate is definitely false for it. A partition with several values for a referenced column is not skipped. The original predicate is still evaluated on the rows. Set it to `false` to plan such queries as before, for example to compare results.
+* **Default**: true
+* **Introduced in**: v26.3
+
 ### enable_load_profile
 
 * **Scope**: Session

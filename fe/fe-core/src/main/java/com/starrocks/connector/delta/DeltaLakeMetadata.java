@@ -611,6 +611,8 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         // Evaluate the cast-on-string-partition residual StarRocks-side: keep a file unless its partition value
         // provably cannot satisfy the residual (partitionMayMatch drops only on a definitive false), consistent
         // with the backend filter and never dropping a possibly-matching file.
+        PartitionCastPredicatePruner.ResidualMatcher matcher =
+                new PartitionCastPredicatePruner.ResidualMatcher(residual.residual);
         return engine.withFileSystemAccess(new CloseableIterator<>() {
             Pair<FileScanTask, DeltaLakeAddFileStatsSerDe> nextMatch = null;
             boolean finished = false;
@@ -639,8 +641,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
                 // the base iterator checks the deadline before each candidate it reads
                 while (baseIterator.hasNext()) {
                     Pair<FileScanTask, DeltaLakeAddFileStatsSerDe> candidate = baseIterator.next();
-                    if (PartitionCastPredicatePruner.partitionMayMatch(
-                            residual.residual, candidate.first.getPartitionValues())) {
+                    if (matcher.mayMatch(candidate.first.getPartitionValues())) {
                         nextMatch = candidate;
                         return;
                     }
