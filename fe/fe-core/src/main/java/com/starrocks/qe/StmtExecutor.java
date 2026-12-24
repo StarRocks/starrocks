@@ -1176,7 +1176,7 @@ public class StmtExecutor {
                         new ExecuteExceptionHandler.RetryContext(0, execPlan, context, parsedStmt);
                 for (int i = 0; i < retryTime; i++) {
                     boolean needRetry = false;
-                    String failure = null;
+                    Throwable failure = null;
                     retryContext.setRetryTime(i);
                     // The plan this attempt actually runs. A previous iteration's
                     // ExecuteExceptionHandler.handle() may have replaced it via rebuildExecPlan(), so the
@@ -1213,7 +1213,7 @@ public class StmtExecutor {
                         handleQueryStmt(attemptPlan);
                         break;
                     } catch (Exception e) {
-                        failure = LogUtil.getUnwoundExceptionMessage(e);
+                        failure = e;
                         // For Arrow Flight SQL, FE doesn't know whether the client has already pull data from BE.
                         // So FE cannot decide whether it is able to retry.
                         if (i == retryTime - 1 || context.isArrowFlightSql()) {
@@ -1239,6 +1239,9 @@ public class StmtExecutor {
                         } else {
                             throw e;
                         }
+                    } catch (Error e) {
+                        failure = e;
+                        throw e;
                     } finally {
                         recordScanStatsAttempt(i, attemptStartMs, attemptPlan, needRetry);
                         boolean isAsync = false;
@@ -1256,7 +1259,7 @@ public class StmtExecutor {
                                     // the handlers of this method, and a failure that no BE reported, e.g. the client
                                     // is gone, has not touched the state yet. Not for an attempt that is retried:
                                     // MySQLReadListener stops the query of a client that left only while it is running.
-                                    context.getState().setError(failure);
+                                    context.getState().setError(LogUtil.getUnwoundExceptionMessage(failure));
                                 }
                                 // Release all resources after the query finish as soon as possible, as query profile is
                                 // asynchronous which can be delayed a long time.

@@ -122,6 +122,7 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.nio.channels.ClosedChannelException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -3264,6 +3265,29 @@ public class StmtExecutorTest {
         Assertions.assertEquals(List.of("Error"), FINAL_STATES);
         Assertions.assertTrue(ctx.getState().isError());
         Assertions.assertEquals(QueryState.ErrType.IO_ERR, ctx.getState().getErrType());
+    }
+
+    @Test
+    public void testFinalProfileOfFailureWithoutMessageIsError(@Mocked DefaultCoordinator coordinator) throws Exception {
+        // What sending the result throws after the FE closed the channel of a client that left during planning.
+        ConnectContext ctx = runProfiledQuery(coordinator, c -> {
+            throw new ClosedChannelException();
+        });
+
+        Assertions.assertEquals(List.of("Error"), FINAL_STATES);
+        Assertions.assertTrue(ctx.getState().isError());
+        Assertions.assertEquals(QueryState.ErrType.IO_ERR, ctx.getState().getErrType());
+    }
+
+    @Test
+    public void testFinalProfileOfQueryFailedWithErrorIsError(@Mocked DefaultCoordinator coordinator) throws Exception {
+        ConnectContext ctx = runProfiledQuery(coordinator, c -> {
+            throw new OutOfMemoryError("Java heap space");
+        });
+
+        Assertions.assertEquals(List.of("Error"), FINAL_STATES);
+        Assertions.assertTrue(ctx.getState().isError());
+        Assertions.assertEquals(QueryState.ErrType.INTERNAL_ERR, ctx.getState().getErrType());
     }
 
     @Test
