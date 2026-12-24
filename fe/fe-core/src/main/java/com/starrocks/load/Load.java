@@ -73,6 +73,7 @@ import com.starrocks.sql.analyzer.CreateSyncMVStmtAnalyzer;
 import com.starrocks.sql.analyzer.ExpressionAnalyzer;
 import com.starrocks.sql.analyzer.Field;
 import com.starrocks.sql.analyzer.IndexAnalyzer;
+import com.starrocks.sql.analyzer.PlannerMetaLocker;
 import com.starrocks.sql.analyzer.RelationFields;
 import com.starrocks.sql.analyzer.RelationId;
 import com.starrocks.sql.analyzer.ResolvedAIFunctionDetector;
@@ -101,6 +102,7 @@ import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
+import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.thrift.TBrokerScanRangeParams;
 import com.starrocks.thrift.TFileFormatType;
@@ -119,8 +121,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import static com.starrocks.catalog.DefaultExpr.isValidDefaultFunction;
@@ -266,6 +270,42 @@ public class Load {
         connectContext.setCurrentUserIdentity(UserIdentity.ROOT);
         connectContext.setCurrentRoleIds(Sets.newHashSet(PrivilegeBuiltinConstants.ROOT_ROLE_ID));
         return connectContext;
+    }
+
+    /**
+     * READ-lock the tables planning a load into {@code table} reads; see {@link PlannerMetaLocker#forLoad}.
+     *
+     * @param timeoutMs bound on the wait for all the locks together, or negative for none
+     * @return the locker holding the locks, which the caller unlocks, or null when the wait timed out
+     */
+    public static PlannerMetaLocker lockTablesToPlan(Database db, OlapTable table, List<ImportColumnDesc> columnDescs,
+                                                     Expr whereExpr, long timeoutMs) throws StarRocksException {
+        List<Expr> exprs = Lists.newArrayList();
+        if (columnDescs != null) {
+            columnDescs.stream().map(ImportColumnDesc::getExpr).filter(Objects::nonNull).forEach(exprs::add);
+        }
+        if (whereExpr != null) {
+            exprs.add(whereExpr);
+        }
+        long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        for (int attempt = 1; ; attempt++) {
+            PlannerMetaLocker locker =
+                    PlannerMetaLocker.forLoad(createLoadConnectContext(db.getFullName()), db, table, exprs);
+            try {
+                if (timeoutMs < 0) {
+                    locker.lock();
+                } else if (!locker.tryLockUntil(deadlineNs)) {
+                    return null;
+                }
+                return locker;
+            } catch (StarRocksPlannerException e) {
+                // A dictionary table was dropped or recreated before it was locked: resolve the names again rather than
+                // fail the load, which would pause a routine load job.
+                if (attempt == 3) {
+                    throw new StarRocksException(e.getMessage(), e);
+                }
+            }
+        }
     }
 
     public static List<ImportColumnDesc> getMaterializedShadowColumnDesc(Table tbl, String dbName, boolean analyze) {
