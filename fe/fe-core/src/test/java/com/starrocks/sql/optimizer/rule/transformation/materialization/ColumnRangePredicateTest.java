@@ -19,6 +19,7 @@ import com.google.common.collect.Range;
 import com.google.common.collect.TreeRangeSet;
 import com.starrocks.analysis.BinaryType;
 import com.starrocks.catalog.FunctionSet;
+import com.starrocks.catalog.ScalarType;
 import com.starrocks.catalog.Type;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
@@ -222,6 +223,26 @@ public class ColumnRangePredicateTest {
         RangePredicate rangePredicate = extractor.visitBinaryPredicate(pred, context);
         String s  = rangePredicate.toScalarOperator().toString();
         Assertions.assertEquals("1: col > 9223372036854775807", s, s);
+    }
+
+    @Test
+    public void testRangeOnExpressionDiffersFromRangeOnItsColumn() {
+        ColumnRefOperator columnRef = new ColumnRefOperator(1, Type.VARCHAR, "c", true);
+        CastOperator prefix = new CastOperator(ScalarType.createCharType(2), columnRef);
+        TreeRangeSet<ConstantOperator> rangeSet = TreeRangeSet.create();
+        rangeSet.add(Range.singleton(ConstantOperator.createVarchar("ab")));
+
+        ColumnRangePredicate onPrefix = new ColumnRangePredicate(prefix, rangeSet);
+        ColumnRangePredicate onColumn = new ColumnRangePredicate(columnRef, rangeSet);
+        Assertions.assertNotEquals(onPrefix, onColumn);
+        // cast(c as char(2)) = 'ab' does not imply c = 'ab', nor the other way round
+        Assertions.assertNotEquals(ConstantOperator.TRUE, onColumn.simplify(onPrefix));
+        Assertions.assertNotEquals(ConstantOperator.TRUE, onPrefix.simplify(onColumn));
+
+        ColumnRangePredicate onSamePrefix = new ColumnRangePredicate(prefix.clone(), rangeSet);
+        Assertions.assertEquals(onPrefix, onSamePrefix);
+        Assertions.assertEquals(onPrefix.hashCode(), onSamePrefix.hashCode());
+        Assertions.assertEquals(ConstantOperator.TRUE, onSamePrefix.simplify(onPrefix));
     }
 
 }
